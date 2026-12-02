@@ -1002,6 +1002,7 @@ fn mem_extended_body(
             let ptr_reg = read_reg(state)?;
             let size = read_u8(state)?;
             let val = state.get_reg(ptr_reg);
+            super::cbgr_helpers::require_reference_capability(state, val, crate::value::Capabilities::READ)?;
             let ptr: *mut u8 = if val.is_fat_ref() {
                 val.as_fat_ref().ptr()
             } else if val.is_thin_ref() {
@@ -1054,6 +1055,7 @@ fn mem_extended_body(
             let value_reg = read_reg(state)?;
             let size = read_u8(state)?;
             let val = state.get_reg(ptr_reg);
+            super::cbgr_helpers::require_reference_capability(state, val, crate::value::Capabilities::WRITE)?;
             let ptr: *mut u8 = if val.is_fat_ref() {
                 val.as_fat_ref().ptr()
             } else if val.is_thin_ref() {

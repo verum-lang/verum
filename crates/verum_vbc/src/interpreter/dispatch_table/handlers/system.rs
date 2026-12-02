@@ -225,14 +225,17 @@ fn atomic_cell(
             (pointer as usize, storage)
         } else if let Some(index) = live_register_slot(state, reference)? {
             require_reference_capability(state, reference, required)?;
-            let slot = state
-                .registers
-                .live_slot_mut(index)
-                .ok_or(InterpreterError::NullPointer)?;
-            (
-                std::ptr::from_mut(slot) as usize,
-                AtomicWordStorage::ValueField,
-            )
+            if let Some((ptr, kind, bytes)) = state.registers.exposed_scalar(index) {
+                if bytes != size || matches!(kind, crate::module::CType::F32 | crate::module::CType::F64) {
+                    return Err(InterpreterError::InvalidOperand {
+                        message: "atomic width or type differs from the addressed scalar".into(),
+                    });
+                }
+                (ptr as usize, AtomicWordStorage::MachineWord)
+            } else {
+                let slot = state.registers.live_slot_mut(index).ok_or(InterpreterError::NullPointer)?;
+                (std::ptr::from_mut(slot) as usize, AtomicWordStorage::ValueField)
+            }
         } else if reference.is_thin_ref() {
             let snapshot = state.heap.thin_ref(reference)?;
             let address = snapshot.ptr as usize;

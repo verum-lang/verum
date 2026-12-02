@@ -1372,36 +1372,6 @@ fn record_argument(value: Value, nullable: bool) -> Result<*mut u8, MarshalError
     Err(MarshalError::InvalidPointer)
 }
 
-fn write_native_scalar(ty: crate::module::CType, value: Value, bytes: &mut [u8]) {
-    use crate::module::CType::*;
-    // Target widths come from the declared C type. A malformed field size
-    // must never authorize a wider write, including inside a packed record.
-    fn store<const N: usize>(bytes: &mut [u8], value: [u8; N]) {
-        if bytes.len() == N {
-            bytes.copy_from_slice(&value);
-        }
-    }
-    match ty {
-        Bool => store(bytes, [value.as_integer_compatible() as u8]),
-        I8 | U8 => store(bytes, [value.as_i64() as u8]),
-        I16 | U16 => store(bytes, (value.as_i64() as u16).to_ne_bytes()),
-        I32 | U32 => store(bytes, (value.as_i64() as u32).to_ne_bytes()),
-        I64 | U64 => store(bytes, value.as_i64().to_ne_bytes()),
-        Size | Ssize => store(bytes, (value.as_i64() as usize).to_ne_bytes()),
-        F32 => store(bytes, (value.as_f64() as f32).to_ne_bytes()),
-        F64 => store(bytes, value.as_f64().to_ne_bytes()),
-        Ptr | CStr | StructPtr | ArrayPtr | FnPtr => {
-            let address = if value.is_inline_int() {
-                value.as_i64() as usize
-            } else {
-                value.as_ptr::<u8>() as usize
-            };
-            store(bytes, address.to_ne_bytes());
-        }
-        Void | StructValue => {}
-    }
-}
-
 /// Marshals a Verum struct (heap object) to a C struct buffer.
 ///
 /// # Safety
@@ -1553,7 +1523,7 @@ pub unsafe fn marshal_verum_struct_to_c_at(
             }
 
             let bytes = std::slice::from_raw_parts_mut(buf.add(off), field.size as usize);
-            write_native_scalar(field.c_type, field_value, bytes);
+            super::write_native_scalar(field.c_type, field_value, bytes);
         }
     }
 }

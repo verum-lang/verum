@@ -203,6 +203,13 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             encode_type_ref(type_ref, output);
         }
 
+        Instruction::LocalStorage { local, type_ref } => {
+            output.push(Opcode::Extended.to_byte());
+            output.push(ExtendedSubOpcode::LocalStorage.to_byte());
+            encode_reg(*local, output);
+            encode_type_ref(type_ref, output);
+        }
+
         Instruction::TypeLayout { dst, type_ref, property } => {
             output.push(Opcode::Extended.to_byte());
             output.push(ExtendedSubOpcode::TypeLayout.to_byte());
@@ -5522,6 +5529,11 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                         .ok_or_else(|| VbcError::Deserialization(format!("invalid type inspection {raw}")))?;
                     let type_ref = decode_type_ref(data, offset)?;
                     Ok(Instruction::TypeInspect { dst, type_ref, query })
+                }
+                Some(ExtendedSubOpcode::LocalStorage) => {
+                    let local = decode_reg(data, offset)?;
+                    let type_ref = decode_type_ref(data, offset)?;
+                    Ok(Instruction::LocalStorage { local, type_ref })
                 }
                 Some(ExtendedSubOpcode::TypeLayout) => {
                     let dst = decode_reg(data, offset)?;

@@ -281,6 +281,13 @@ pub(in super::super) fn handle_extended(
         Some(ExtendedSubOpcode::DropTyped) => super::cbgr::handle_drop_typed(state),
         Some(ExtendedSubOpcode::DiscardException) => super::exceptions::handle_discard_exception(state),
         Some(ExtendedSubOpcode::RethrowException) => super::exceptions::handle_rethrow_exception(state),
+        Some(ExtendedSubOpcode::LocalStorage) => {
+            // The VM already owns a stable logical register. It exposes native
+            // bytes lazily at ToRawPtr, while ordinary borrows keep their grant.
+            let _local = read_reg(state)?;
+            let _declaration = super::bytecode_io::read_type_ref(state)?;
+            Ok(DispatchResult::Continue)
+        }
         Some(ExtendedSubOpcode::TypeLayout) => {
             let dst = read_reg(state)?;
             let raw = read_u8(state)?;

@@ -67,7 +67,7 @@ fn write_operand(instruction: &Instruction) -> Option<Reg> {
         Instruction::DerefMut { ref_reg, .. } => Some(*ref_reg),
         Instruction::RetainCopy { counter, .. } => Some(*counter),
         Instruction::MemExtended { sub_op, operands }
-            if *sub_op == MemSubOpcode::DerefMutRaw as u8 =>
+            if matches!(MemSubOpcode::from_byte(*sub_op), Some(MemSubOpcode::DerefMutRaw | MemSubOpcode::PtrWriteVolatile)) =>
         {
             let mut pos = 0;
             decode_reg(operands, &mut pos).ok()

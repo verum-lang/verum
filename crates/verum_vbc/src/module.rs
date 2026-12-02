@@ -4625,6 +4625,17 @@ impl CType {
         })
     }
 
+    /// Native scalar storage of an addressed language value.
+    pub fn native_scalar(ty: TypeId) -> Option<(Self, u8)> {
+        Self::narrow_scalar(ty).or_else(|| Some(match ty {
+            TypeId::I64 => (Self::I64, 8),
+            TypeId::U64 => (Self::U64, 8),
+            TypeId::F32 => (Self::F32, 4),
+            TypeId::F64 => (Self::F64, 8),
+            _ => return None,
+        }))
+    }
+
     /// Whether sign extension preserves this C integer's value.
     pub fn is_signed_integer(self) -> bool {
         matches!(self, Self::I8 | Self::I16 | Self::I32 | Self::I64 | Self::Ssize)

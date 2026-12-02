@@ -54,6 +54,141 @@ fn volatile_formals_retain_their_pointee_while_using_the_pointer_abi() {
 }
 
 #[test]
+fn volatile_scalars_access_only_the_declared_bytes_and_preserve_the_language_value() {
+    use verum_vbc::Value;
+    let source = r#"
+        @intrinsic("volatile_load_acquire")
+        fn load<T>(pointer: *volatile T) -> T;
+        @intrinsic("volatile_store_release")
+        fn store<T>(pointer: *volatile mut T, value: T);
+        type Short is Int16;
+        fn exchange<T>(pointer: *volatile mut T, value: T) -> T {
+            store<T>(pointer, value);
+            load<T>(pointer as *volatile T)
+        }
+        fn byte(pointer: *volatile mut Byte, value: Byte) -> Byte { exchange<Byte>(pointer, value) }
+        fn short(pointer: *volatile mut Short, value: Short) -> Short { exchange<Short>(pointer, value) }
+        fn unsigned_word(pointer: *volatile mut UInt32, value: UInt32) -> UInt32 { exchange<UInt32>(pointer, value) }
+        fn single(pointer: *volatile mut Float32, value: Float32) -> Float32 { exchange<Float32>(pointer, value) }
+        fn double_value(pointer: *volatile mut Float64, value: Float64) -> Float64 { exchange<Float64>(pointer, value) }
+        fn flag(pointer: *volatile mut Bool, value: Bool) -> Bool { exchange<Bool>(pointer, value) }
+        fn letter(pointer: *volatile mut Char, value: Char) -> Char { exchange<Char>(pointer, value) }
+    "#;
+    #[repr(align(8))]
+    struct Guarded([u8; 24]);
+    for unit in [false, true] {
+        for module in variants(compile(source, unit)) {
+            verum_vbc::validate::validate_module(&module).unwrap();
+            let mut vm = Interpreter::new(module.clone().into());
+            let cases: &[(&str, Value, &[u8])] = &[
+                ("byte", Value::from_i64(213), &[213]),
+                ("short", Value::from_i64(-1234), &(-1234_i16).to_ne_bytes()),
+                ("unsigned_word", Value::from_i64(0xf2345678), &0xf2345678_u32.to_ne_bytes()),
+                ("single", Value::from_f64(-17.25), &(-17.25_f32).to_ne_bytes()),
+                ("double_value", Value::from_f64(103.125), &103.125_f64.to_ne_bytes()),
+                ("flag", Value::from_bool(true), &[1]),
+                ("letter", Value::from_char('λ'), &u32::from('λ').to_ne_bytes()),
+            ];
+            for &(name, value, bytes) in cases {
+                let entry = module.find_function_by_name(&format!("pointer_layout.{name}")).unwrap();
+                let mut memory = Guarded([0xa5; 24]);
+                let pointer = Value::from_ptr(memory.0[8..].as_mut_ptr());
+                let result = vm.execute_function_with_args(entry, &[pointer, value]).unwrap();
+                assert_eq!(result, value, "{name}");
+                let mut expected = [0xa5; 24];
+                expected[8..8 + bytes.len()].copy_from_slice(bytes);
+                assert_eq!(memory.0, expected, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn plain_and_ordered_mmio_use_volatile_memory_instructions_at_the_source_width() {
+    use verum_vbc::instruction::MemoryOrdering;
+    let source = r#"
+        fn fetch(p: *volatile UInt32) -> UInt32 { @intrinsic("volatile_load", p) }
+        fn put(p: *volatile mut UInt32, n: UInt32) { @intrinsic("volatile_store", p, n); }
+        fn acquire(p: *volatile UInt32) -> UInt32 { @intrinsic("volatile_load_acquire", p) }
+        fn release(p: *volatile mut UInt32, n: UInt32) { @intrinsic("volatile_store_release", p, n); }
+    "#;
+    let read = MemSubOpcode::PtrReadVolatile.to_byte();
+    let write = MemSubOpcode::PtrWriteVolatile.to_byte();
+    for unit in [false, true] {
+        for module in variants(compile(source, unit)) {
+            for (name, expected) in [
+                ("fetch", vec![(false, read)]), ("put", vec![(false, write)]),
+                ("acquire", vec![(false, read), (true, MemoryOrdering::Acquire as u8)]),
+                ("release", vec![(true, MemoryOrdering::Release as u8), (false, write)]),
+            ] {
+                let f = module.get_function(module.find_function_by_name(&format!("pointer_layout.{name}")).unwrap()).unwrap();
+                let start = f.bytecode_offset as usize;
+                let body = verum_vbc::bytecode::decode_instructions(&module.bytecode[start..start + f.bytecode_length as usize]).unwrap();
+                let ops: List<_> = body.iter().filter_map(|instruction| match instruction {
+                    Instruction::MemExtended { sub_op, operands } if *sub_op == read || *sub_op == write => {
+                        assert_eq!(operands.last(), Some(&4), "{name}");
+                        Some((false, *sub_op))
+                    }
+                    Instruction::AtomicFence { ordering } => Some((true, *ordering)),
+                    _ => None,
+                }).collect();
+                assert_eq!(ops.as_slice(), expected.as_slice(), "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn volatile_addresses_alias_the_original_scalar_across_calls_and_reborrows() {
+    let program = include_str!("fixtures/volatile_local_storage.vr");
+    for unit in [false, true] {
+        for module in variants(compile(program, unit)) {
+            verum_vbc::validate::validate_module(&module).unwrap();
+            let entry = module.find_function_by_name("pointer_layout.probe").unwrap();
+            let value = Interpreter::new(module.into()).execute_function(entry).unwrap();
+            assert_eq!(value.try_as_i64(), Some(73), "unit={unit}");
+        }
+    }
+}
+
+#[test]
+fn addressable_scalars_require_their_wire_revision() {
+    let previous = verum_vbc::format::RAW_SCALAR_PLACE_VERSION - 1;
+    let load_previous = |source| {
+        let module = compile(source, true);
+        let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        bytes[6..8].copy_from_slice(&previous.to_le_bytes());
+        verum_vbc::deserialize::deserialize_module_validated(&bytes)
+    };
+    let borrowed = "
+        fn read(value: &Int16) -> Int16 { *value }
+        fn probe() -> Int {
+            let value: Int16 = -713 as Int16;
+            read(&value) as Int
+        }
+    ";
+    let error = load_previous(borrowed).unwrap_err();
+    assert!(error.to_string().contains("scalar local storage declaration requires VBC 2.86"), "{error}");
+
+    let module = load_previous("fn probe() -> Int { (-713 as Int16) as Int }").unwrap();
+    let entry = module.find_function_by_name("pointer_layout.probe").unwrap();
+    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(-713));
+}
+
+#[test]
+fn shared_local_storage_retains_its_write_restriction_after_a_raw_cast() {
+    let program = include_str!("fixtures/volatile_readonly_local.vr");
+    for unit in [false, true] {
+        for module in variants(compile(program, unit)) {
+            let entry = module.find_function_by_name("pointer_layout.probe").unwrap();
+            let error = Interpreter::new(module.into()).execute_function(entry).unwrap_err();
+            assert!(matches!(error, verum_vbc::interpreter::InterpreterError::CapabilityDenied { .. }), "{error:?}");
+        }
+    }
+}
+
+#[test]
 fn generic_raw_pointee_and_integer_offset_survive_both_publication_paths() {
     for unit in [false, true] {
         for module in variants(compile(r#"

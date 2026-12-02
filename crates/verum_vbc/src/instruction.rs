@@ -9850,6 +9850,9 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     SetCallWitness = 0x02,
     /// Layout query: `[0x1F][0x05][dst:reg][property:u8][TypeRef]`.
     TypeLayout = 0x05,
+    /// Declared physical storage of an address-taken, fixed local. The register
+    /// keeps its language value. Native references and raw pointers alias this place.
+    LocalStorage = 0x1a,
     /// Declared resource query: `[0x1F][0x06][dst:reg][TypeRef]`.
     TypeResource = 0x06,
     /// Closure creation with declaration-owned capture types in creator scope.
@@ -10168,6 +10171,7 @@ impl ExtendedSubOpcode {
             0x01 => Some(Self::MakeVariantTyped),
             0x02 => Some(Self::SetCallWitness),
             0x05 => Some(Self::TypeLayout),
+            0x1a => Some(Self::LocalStorage),
             0x06 => Some(Self::TypeResource),
             0x07 => Some(Self::NewClosureTyped),
             0x08 => Some(Self::NewClosureWitnessed),
@@ -10271,6 +10275,7 @@ impl ExtendedSubOpcode {
             Self::MakeVariantTyped => "EXT_MAKE_VARIANT_TYPED",
             Self::SetCallWitness => "EXT_SET_CALL_WITNESS",
             Self::TypeLayout => "EXT_TYPE_LAYOUT",
+            Self::LocalStorage => "EXT_LOCAL_STORAGE",
             Self::TypeResource => "EXT_TYPE_RESOURCE",
             Self::NewClosureTyped => "EXT_NEW_CLOSURE_TYPED",
             Self::NewClosureWitnessed => "EXT_NEW_CLOSURE_WITNESSED",
@@ -10725,13 +10730,16 @@ pub enum LayoutProperty {
     Bits = 4,
     /// Packed-array scalar format, or zero for elements held in ordinary Value slots.
     PackedArrayFormat = 5,
+    /// Primitive scalar behind an addressed place, or Unit for non-scalar storage.
+    NativeScalarType = 6,
 }
 
 impl LayoutProperty {
     /// Decode the canonical wire discriminant; unknown queries are rejected.
     pub fn from_byte(value: u8) -> Option<Self> {
         match value { 0 => Some(Self::Size), 1 => Some(Self::Alignment), 2 => Some(Self::Stride),
-            3 => Some(Self::IsSigned), 4 => Some(Self::Bits), 5 => Some(Self::PackedArrayFormat), _ => None }
+            3 => Some(Self::IsSigned), 4 => Some(Self::Bits), 5 => Some(Self::PackedArrayFormat),
+            6 => Some(Self::NativeScalarType), _ => None }
     }
 }
 
@@ -10852,6 +10860,13 @@ pub enum Instruction {    // ===================================================
         type_ref: TypeRef,
         /// The requested layout property.
         property: LayoutProperty,
+    },
+    /// Declare the source type of a stable address-taken local without changing its value.
+    LocalStorage {
+        /// Register reserved for this source binding.
+        local: Reg,
+        /// Source declaration, substituted during specialization.
+        type_ref: TypeRef,
     },
     /// Query resource discipline from exact declarations and generic witnesses.
     /// Returns the ResourceDiscipline wire value; Unknown grants no permission.

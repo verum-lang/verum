@@ -184,7 +184,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.83 selects stack frame capture by operation identity.
 /// VBC 2.84 reads a rank-one tensor's integer indices without a floating-point conversion.
 /// VBC 2.85 erases the initialized bytes of owned Text using its storage receipt.
-pub const VERSION_MINOR: u16 = 85;
+/// VBC 2.86 records the native scalar storage of a register borrowed as a pointer.
+pub const VERSION_MINOR: u16 = 86;
+pub const RAW_SCALAR_PLACE_VERSION: u16 = 86;
 pub const TEXT_ERASURE_VERSION: u16 = 85;
 pub const BACKTRACE_FRAMES_VERSION: u16 = 83;
 pub const DEQUE_STORAGE_RESIZE_VERSION: u16 = 82;

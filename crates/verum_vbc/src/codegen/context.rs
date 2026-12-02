@@ -614,18 +614,6 @@ pub struct CodegenContext {
     /// closures and replaced at each declared function boundary.
     pub current_generic_param_ids: HashMap<String, u16>,
 
-    /// Registers with a LIVE register-reference taken on them (#48
-    /// self-referential-slot corruption class). `emit_ref_instruction`
-    /// pins its `src` here; `free_temp` refuses to recycle a pinned
-    /// slot. Without the pin, the referent's temp could be freed and
-    /// the very next alloc reuse it — codegen then emitted
-    /// `Ref r13<-r10; Mov r10<-r13` (List.fmt_debug element loop),
-    /// storing a ref INTO its own referent slot: the interpreter's
-    /// ref-unwrap recursed to a stack-guard SIGBUS (pre-guard) or a
-    /// soft method-miss (post-guard). Cleared per function by
-    /// `begin_function`.
-    pub ref_pinned_regs: std::collections::HashSet<u16>,
-
     /// Const generic parameters in scope for the current function.
     ///
     /// When compiling generic functions/impls like `fn foo<const N: Int>()` or
@@ -1759,7 +1747,6 @@ impl CodegenContext {
             current_generic_param_ids: HashMap::new(),
             type_generic_params: HashMap::new(),
             type_const_param_names: HashMap::new(),
-            ref_pinned_regs: std::collections::HashSet::new(),
             const_generic_params: HashSet::new(),
             pending_static_call_type_args: None,
             newtype_names: HashSet::new(),
@@ -1804,7 +1791,6 @@ impl CodegenContext {
             current_generic_param_ids: HashMap::new(),
             type_generic_params: HashMap::new(),
             type_const_param_names: HashMap::new(),
-            ref_pinned_regs: std::collections::HashSet::new(),
             const_generic_params: HashSet::new(),
             pending_static_call_type_args: None,
             typed_array_vars: HashMap::new(),
@@ -2841,8 +2827,8 @@ impl CodegenContext {
     /// FFI pointer marks from leaking to the next allocation of the same register.
     pub fn free_temp(&mut self, reg: Reg) {
         // #48: a slot with a LIVE register-ref taken on it must never
-        // be recycled — see `ref_pinned_regs`.
-        if self.ref_pinned_regs.contains(&reg.0) {
+        // be recycled until the function returns.
+        if self.registers.is_referent_pinned(reg) {
             return;
         }
         self.clear_raw_pointer(reg);
@@ -2891,7 +2877,6 @@ impl CodegenContext {
         // Pillar 1: register-keyed — must not leak across functions (and
         // closures re-use low register indices for their own params).
         self.object_ref_param_regs.clear();
-        self.ref_pinned_regs.clear();
         // GENERIC PARAMS ARE NOT CLEARED HERE (#44-B contract repair).
         // compile_function documents (mod.rs ~14078): "For impl methods,
         // impl generics are PRE-SET by compile_item before calling this,

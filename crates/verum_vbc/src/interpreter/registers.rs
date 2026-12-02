@@ -17,6 +17,7 @@
 //!
 //! Each frame's registers are accessed relative to a base offset.
 
+mod native_scalar;
 mod task_pages;
 pub(super) use task_pages::TaskRegisters;
 use task_pages::RegisterPages;
@@ -68,6 +69,7 @@ pub const GEN_NO_CHECK: u32 = 0x7FFE;
 pub struct RegisterFile {
     /// Register storage.
     registers: Vec<Value>,
+    native_scalars: verum_common::Map<u32, native_scalar::NativeScalarCell>,
 
     /// CBGR generation counter per register slot.
     /// Parallel to `registers`: `slot_generations[i]` is the generation for `registers[i]`.
@@ -107,6 +109,7 @@ impl RegisterFile {
     pub fn with_capacity(capacity: usize) -> Self {
         Self {
             registers: vec![Value::unit(); capacity],
+            native_scalars: verum_common::Map::new(),
             slot_generations: vec![GEN_INITIAL; capacity],
             slot_epochs: vec![0u16; capacity],
             top: 0,
@@ -196,12 +199,18 @@ impl RegisterFile {
         // Bump generations of popped slots to invalidate captured CBGR refs
         if let Some(pages) = &mut self.pages {
             for range in pages.ranges(base as usize, self.top) {
+                if !self.native_scalars.is_empty() {
+                    self.native_scalars.retain(|slot, _| !range.contains(&(*slot as usize)));
+                }
                 for generation in &mut self.slot_generations[range] {
                     *generation = generation.wrapping_add(1);
                 }
             }
             pages.truncate(base as usize);
         } else {
+            if !self.native_scalars.is_empty() {
+                self.native_scalars.retain(|slot, _| *slot < base);
+            }
             for generation in &mut self.slot_generations[base as usize..self.top] {
                 *generation = generation.wrapping_add(1);
             }
@@ -244,7 +253,7 @@ impl RegisterFile {
         if idx >= self.registers.len() {
             return Value::unit(); // Return unit for out-of-bounds register reads from bad bytecode
         }
-        self.registers[idx]
+        self.scalar_read(idx, self.registers[idx])
     }
 
     /// Sets a register value.
@@ -285,6 +294,7 @@ impl RegisterFile {
                 }
             }
         }
+        self.scalar_write(idx, value);
         self.registers[idx] = value;
     }
 
@@ -299,7 +309,7 @@ impl RegisterFile {
         debug_assert!((logical as usize) < self.top);
         let idx = self.physical_slot(logical) as usize;
         // SAFETY: Caller guarantees idx is in bounds; debug_assert verifies in debug.
-        unsafe { *self.registers.get_unchecked(idx) }
+        self.scalar_read(idx, unsafe { *self.registers.get_unchecked(idx) })
     }
 
     /// Sets a register value without bounds checking.
@@ -313,6 +323,7 @@ impl RegisterFile {
         debug_assert!((logical as usize) < self.top);
         let idx = self.physical_slot(logical) as usize;
         // SAFETY: Caller guarantees idx is in bounds; debug_assert verifies in debug.
+        self.scalar_write(idx, value);
         unsafe {
             *self.registers.get_unchecked_mut(idx) = value;
         }
@@ -330,13 +341,48 @@ impl RegisterFile {
             "Absolute register index {} out of bounds",
             abs_index
         );
-        self.registers[idx]
+        self.scalar_read(idx, self.registers[idx])
     }
 
     /// Address a live slot for one VM instruction. A register-file resize
     /// invalidates the address, so it must never leave the dispatch operation.
     pub(crate) fn live_slot_mut(&mut self, index: u32) -> Option<&mut Value> {
-        self.is_live_slot(index).then(|| &mut self.registers[index as usize])
+        (self.is_live_slot(index) && !self.native_scalars.contains_key(&index))
+            .then(|| &mut self.registers[index as usize])
+    }
+
+    #[inline]
+    fn scalar_read(&self, index: usize, ordinary: Value) -> Value {
+        if self.native_scalars.is_empty() { return ordinary; }
+        self.native_scalars.get(&(index as u32)).map_or(ordinary, |cell| cell.read())
+    }
+
+    #[inline]
+    fn scalar_write(&mut self, index: usize, value: Value) {
+        if self.native_scalars.is_empty() { return; }
+        let index = index as u32;
+        // A slot reused for a different language value ends the scalar's lifetime.
+        if self.native_scalars.get_mut(&index).is_some_and(|cell| !cell.write(value)) {
+            self.native_scalars.remove(&index);
+        }
+    }
+
+    pub(super) fn expose_scalar(&mut self, index: u32, kind: crate::module::CType, width: u8)
+        -> Option<*mut u8>
+    {
+        if !self.is_live_slot(index) { return None; }
+        if !self.native_scalars.contains_key(&index) {
+            let cell = native_scalar::NativeScalarCell::new(kind, width, self.registers[index as usize])?;
+            self.native_scalars.insert(index, cell);
+        }
+        let cell = self.native_scalars.get_mut(&index)?;
+        (cell.layout() == (kind, width)).then(|| cell.address())
+    }
+
+    pub(super) fn exposed_scalar(&mut self, index: u32) -> Option<(*mut u8, crate::module::CType, u8)> {
+        let cell = self.native_scalars.get_mut(&index)?;
+        let (kind, width) = cell.layout();
+        Some((cell.address(), kind, width))
     }
 
     /// Sets a register value by absolute index (no base offset).
@@ -351,6 +397,7 @@ impl RegisterFile {
             "Absolute register index {} out of bounds",
             abs_index
         );
+        self.scalar_write(idx, value);
         self.registers[idx] = value;
     }
 
@@ -379,6 +426,11 @@ impl RegisterFile {
     /// the ABA problem where generation wraps to a previously-used value.
     #[inline(always)]
     pub fn bump_generation(&mut self, abs_index: u32) {
+        if !self.native_scalars.is_empty() {
+            if let Some(cell) = self.native_scalars.remove(&abs_index) {
+                self.registers[abs_index as usize] = cell.read();
+            }
+        }
         let idx = abs_index as usize;
         debug_assert!(
             self.is_live_slot(abs_index),
@@ -459,6 +511,7 @@ impl RegisterFile {
     /// Clears all registers (resets top to 0).
     pub fn clear(&mut self) {
         self.pop_frame(0);
+        self.native_scalars.clear();
         self.pages = None;
     }
 
@@ -479,7 +532,8 @@ impl RegisterFile {
             debug_assert!(src_idx < self.top && dst_idx < self.top);
             let src_slot = self.physical_slot(src_idx as u32) as usize;
             let dst_slot = self.physical_slot(dst_idx as u32) as usize;
-            self.registers[dst_slot] = self.registers[src_slot];
+            let value = self.get_absolute(src_slot as u32);
+            self.set_absolute(dst_slot as u32, value);
         }
     }
 
@@ -491,14 +545,21 @@ impl RegisterFile {
         debug_assert!(idx1 < self.top && idx2 < self.top);
         let first = self.physical_slot(idx1 as u32) as usize;
         let second = self.physical_slot(idx2 as u32) as usize;
-        self.registers.swap(first, second);
+        if self.native_scalars.is_empty() {
+            self.registers.swap(first, second);
+        } else {
+            let a = self.get_absolute(first as u32);
+            let b = self.get_absolute(second as u32);
+            self.set_absolute(first as u32, b);
+            self.set_absolute(second as u32, a);
+        }
     }
 
     /// Returns an iterator over registers in a frame.
     pub fn frame_iter(&self, base: u32, count: u16) -> impl Iterator<Item = Value> + '_ {
         let start = base as usize;
         let end = (start + count as usize).min(self.top);
-        (start..end).map(|logical| self.registers[self.physical_slot(logical as u32) as usize])
+        (start..end).map(|logical| self.get_absolute(self.physical_slot(logical as u32)))
     }
 }
 

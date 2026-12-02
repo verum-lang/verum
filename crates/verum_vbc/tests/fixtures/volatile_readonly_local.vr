@@ -1,0 +1,12 @@
+@intrinsic("volatile_load")
+fn read_word<T>(address: *volatile T) -> T;
+@intrinsic("volatile_store")
+fn write_word<T>(address: *volatile mut T, value: T);
+fn probe() -> Int {
+    let source: UInt32 = 19_u32;
+    let shared = &source as *volatile UInt32;
+    if read_word<UInt32>(shared) != 19_u32 { return 1; }
+    write_word<UInt32>(shared as *volatile mut UInt32, 73_u32);
+    73
+}
+fn main() -> Int { probe() }

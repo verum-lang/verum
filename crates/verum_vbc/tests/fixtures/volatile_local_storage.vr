@@ -1,0 +1,61 @@
+@intrinsic("volatile_load")
+fn read_word<T>(address: *volatile T) -> T;
+@intrinsic("volatile_store")
+fn write_word<T>(address: *volatile mut T, value: T);
+fn change<T>(address: *volatile mut T, value: T) { write_word<T>(address, value); }
+fn write_borrow(address: &mut Float32, value: Float32) {
+    write_word<Float32>(address as *volatile mut Float32, value);
+}
+fn read_borrow(address: &Float32) -> Float32 {
+    read_word<Float32>(address as *volatile Float32)
+}
+fn ordinary_read(address: &Float32) -> Float32 { *address }
+fn ordinary_write(address: &mut Float32, value: Float32) { *address = value; }
+fn replace_signed(address: &mut Int16, value: Int16) -> Int16 {
+    let old = *address;
+    *address = value;
+    old
+}
+fn set_flag(address: &mut Bool, value: Bool) { *address = value; }
+fn probe() -> Int {
+    let mut word: UInt32 = 0xABABABAB_u32;
+    let p = &mut word as *volatile mut UInt32;
+    let second = &mut word as *volatile mut UInt32;
+    change<UInt32>(p, 0xCACACACA_u32);
+    if word != 0xCACACACA_u32 { return 1; }
+    change<Byte>(second as *volatile mut Byte, 0x11_u8);
+    if word != 0xCACACA11_u32 && word != 0x11CACACA_u32 { return 2; }
+    word = 0x1234_u32;
+    if read_word<UInt32>(p as *volatile UInt32) != 0x1234_u32 { return 3; }
+    let mut signed: Int16 = 27 as Int16;
+    let s = &mut signed as *volatile mut Int16;
+    change<Int16>(s, -713 as Int16);
+    if signed != -713 as Int16 { return 4; }
+    if replace_signed(&mut signed, -19 as Int16) != -713 as Int16 { return 12; }
+    if read_word<Int16>(s as *volatile Int16) != -19 as Int16 { return 13; }
+    let mut flag: Bool = true;
+    set_flag(&mut flag, false);
+    if read_word<Bool>(&flag as *volatile Bool) { return 14; }
+    let mut single: Float32 = 1.5 as Float32;
+    let f = &mut single as *volatile mut Float32;
+    change<Float32>(f, -3.25 as Float32);
+    if single != -3.25 as Float32 { return 5; }
+    single = 6.5 as Float32;
+    if read_word<Float32>(f as *volatile Float32) != 6.5 as Float32 { return 6; }
+    let mut passed: Float32 = 1.25 as Float32;
+    write_borrow(&mut passed, -7.5 as Float32);
+    if passed != -7.5 as Float32 || read_borrow(&passed) != passed { return 7; }
+    {
+        let mut scoped: Int16 = 23 as Int16;
+        write_word<Int16>(&mut scoped as *volatile mut Int16, -99 as Int16);
+        if scoped != -99 as Int16 { return 8; }
+    }
+    if ordinary_read(&passed) != -7.5 as Float32 { return 10; }
+    ordinary_write(&mut passed, 0.125 as Float32);
+    if passed != 0.125 as Float32 || read_borrow(&passed) != passed { return 11; }
+    let text = "after scalar scope";
+    if text != "after scalar scope" { return 9; }
+    73
+}
+
+fn main() -> Int { probe() }

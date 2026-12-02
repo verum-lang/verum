@@ -66,6 +66,8 @@ pub struct RegisterAllocator {
 
     /// Free list for recycled temporaries.
     free_list: Vec<Reg>,
+    /// A frame keeps the storage of a borrowed binding or temporary until return.
+    pinned_referents: verum_common::Set<Reg>,
 
     /// Whether to recycle temporaries (optimization).
     recycle_temps: bool,
@@ -211,6 +213,7 @@ impl RegisterAllocator {
             }],
             peak_usage: 0,
             free_list: Vec::new(),
+            pinned_referents: Default::default(),
             recycle_temps: true,
             type_hints: Vec::new(),
             value_uses: Default::default(),
@@ -356,9 +359,17 @@ impl RegisterAllocator {
         self.variables.values().any(|binding| binding.reg == reg)
     }
 
+    pub(super) fn pin_referent(&mut self, reg: Reg) {
+        self.pinned_referents.insert(reg);
+    }
+
+    pub(super) fn is_referent_pinned(&self, reg: Reg) -> bool {
+        self.pinned_referents.contains(&reg)
+    }
+
     /// Releases a temporary register for reuse.
     pub fn free_temp(&mut self, reg: Reg) {
-        if self.recycle_temps && !self.is_local_register(reg) {
+        if self.recycle_temps && !self.is_referent_pinned(reg) && !self.is_local_register(reg) {
             self.value_uses.forget(reg);
             self.free_list.push(reg);
         }
@@ -503,7 +514,7 @@ impl RegisterAllocator {
                     }
                     removed.push((name.clone(), info.reg, ty));
                     // Recycle the register
-                    if self.recycle_temps && info.kind == RegisterKind::Local {
+                    if self.recycle_temps && info.kind == RegisterKind::Local && !self.is_referent_pinned(info.reg) {
                         self.free_list.push(info.reg);
                     }
                 }
@@ -701,6 +712,7 @@ impl RegisterAllocator {
             scope_stack: self.scope_stack.clone(),
             peak_usage: self.peak_usage,
             free_list: self.free_list.clone(),
+            pinned_referents: self.pinned_referents.clone(),
             type_hints: self.type_hints.clone(),
             value_uses: self.value_uses.clone(),
             source_returns: self.source_returns.clone(),
@@ -723,6 +735,7 @@ impl RegisterAllocator {
         self.scope_stack = snapshot.scope_stack.clone();
         self.peak_usage = snapshot.peak_usage;
         self.free_list = snapshot.free_list.clone();
+        self.pinned_referents.clone_from(&snapshot.pinned_referents);
         self.type_hints = snapshot.type_hints.clone();
         self.value_uses = snapshot.value_uses.clone();
         self.source_returns = snapshot.source_returns.clone();
@@ -745,6 +758,7 @@ impl RegisterAllocator {
         });
         self.peak_usage = 0;
         self.free_list.clear();
+        self.pinned_referents.clear();
         self.type_hints.clear();
         self.value_uses = Default::default();
         self.source_returns = Default::default();
@@ -785,6 +799,8 @@ pub struct RegisterSnapshot {
     peak_usage: u16,
     /// Free list for temporary recycling
     free_list: Vec<Reg>,
+    /// A frame keeps the storage of a borrowed binding or temporary until return.
+    pinned_referents: verum_common::Set<Reg>,
     /// Saved register→owner-type hints (FUNC-REGISTRY-QUALIFICATION-1) — kept
     /// per-function-scoped across nested-function compilation.
     type_hints: Vec<(u16, String)>,

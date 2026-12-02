@@ -19,6 +19,14 @@ pub fn query_with<'a>(
     property: LayoutProperty,
     lookup: impl Fn(TypeId) -> Option<&'a TypeDescriptor>,
 ) -> Option<u64> {
+    if property == LayoutProperty::NativeScalarType {
+        if ty.is_generic() { return None; }
+        let scalar = match ty {
+            TypeRef::Concrete(id @ (TypeId::BOOL | TypeId::CHAR)) => Some(*id),
+            _ => numeric_identity_with(ty, lookup),
+        }.filter(|id| crate::module::CType::native_scalar(*id).is_some());
+        return Some(u64::from(scalar.unwrap_or(TypeId::UNIT).0));
+    }
     if property == LayoutProperty::PackedArrayFormat {
         if ty.is_generic() { return None; }
         let layout = crate::array_storage::PackedElement::for_declaration(ty, lookup);
@@ -38,7 +46,7 @@ pub fn query_with<'a>(
         LayoutProperty::Stride => size
             .checked_add(alignment - 1)
             .map(|n| n & !(alignment - 1)),
-        LayoutProperty::IsSigned | LayoutProperty::PackedArrayFormat => unreachable!("handled before layout"),
+        LayoutProperty::IsSigned | LayoutProperty::PackedArrayFormat | LayoutProperty::NativeScalarType => unreachable!("handled before layout"),
     };
     // Source properties return Int; never wrap an extent into a negative count.
     result.filter(|value| i64::try_from(*value).is_ok())

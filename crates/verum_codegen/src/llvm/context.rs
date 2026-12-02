@@ -284,6 +284,8 @@ pub struct FunctionContext<'a, 'ctx> {
 
     /// Alloca slots for registers in alloca mode (register index → alloca ptr).
     alloca_registers: HashMap<u16, PointerValue<'ctx>>,
+    /// Pinned scalar bindings whose native address may leave this frame.
+    addressed_scalars: Map<u16, super::addressed_scalar::AddressedScalar<'ctx>>,
 
     /// Tracks the LLVM type of each alloca register (for typed loads in alloca mode).
     alloca_register_types: HashMap<u16, BasicTypeEnum<'ctx>>,
@@ -925,6 +927,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             emitting_unwind_cleanup: None,
             alloca_mode: false,
             alloca_registers: HashMap::new(),
+            addressed_scalars: Map::new(),
             alloca_register_types: HashMap::new(),
             wide_int_registers: std::collections::HashSet::new(),
             integer_word_inputs: [None; 2],
@@ -1058,6 +1061,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             emitting_unwind_cleanup: None,
             alloca_mode: false,
             alloca_registers: HashMap::new(),
+            addressed_scalars: Map::new(),
             alloca_register_types: HashMap::new(),
             wide_int_registers: std::collections::HashSet::new(),
             integer_word_inputs: [None; 2],
@@ -3057,6 +3061,27 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         self.alloca_mode = true;
     }
 
+    pub(super) fn initialize_addressed_scalars(&mut self, module: &VbcModule, instructions: &[Instruction]) -> Result<()> {
+        for instruction in instructions {
+            let Instruction::LocalStorage { local, type_ref } = instruction else { continue };
+            let Some(id) = verum_vbc::type_layout::query(module, type_ref, verum_vbc::instruction::LayoutProperty::NativeScalarType) else { continue };
+            let Some((kind, width)) = verum_vbc::module::CType::native_scalar(TypeId(id as u32)) else { continue };
+            if width >= 8 { continue; }
+            if let Some(cell) = self.addressed_scalars.get(&local.0) {
+                if cell.kind != kind { return Err(LlvmLoweringError::unsupported("conflicting scalar local declarations")); }
+                continue;
+            }
+            let cell = super::addressed_scalar::AddressedScalar::allocate(self, local.0, kind, width)?;
+            self.alloca_registers.insert(local.0, cell.address);
+            self.addressed_scalars.insert(local.0, cell);
+        }
+        Ok(())
+    }
+
+    pub(super) fn addressed_scalar(&self, reg: Reg) -> Maybe<super::addressed_scalar::AddressedScalar<'ctx>> {
+        self.addressed_scalars.get(&reg.0).copied()
+    }
+
     pub fn is_alloca_mode(&self) -> bool {
         self.alloca_mode
     }
@@ -3097,6 +3122,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             );
         }
         if self.alloca_mode {
+            if let Some(cell) = self.addressed_scalars.get(&reg) { return cell.load(self); }
             if let Some(&alloca_ptr) = self.alloca_registers.get(&reg) {
                 // Load with the correct type based on the alloca type.
                 // Typed allocas (alloca double, alloca ptr) preserve LLVM type info.
@@ -3403,6 +3429,10 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         // freeing a register that now holds a non-text value after VBC temp register reuse.
 
         if self.alloca_mode {
+            if let Some(cell) = self.addressed_scalars.get(&reg).copied() {
+                if let Err(error) = cell.store(self, value) { self.register_write_error = Some(error); }
+                return;
+            }
             let i64_ty = self.types.i64_type();
 
             // T0272 wide-slot route: a pre-scanned 128-bit register stores

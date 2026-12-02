@@ -2284,7 +2284,7 @@ fn load_managed_ref<'ctx>(
         return Ok(ctx.builder().build_load(ctx.types().i64_type(), pointer, name).or_llvm_err()?.into_int_value());
     }
     let bits = as_i64(ctx, reference, "managed_reference")?;
-    super::element_reference::load(ctx.llvm_context(), ctx.get_module(), ctx.builder(), bits, name)
+    super::element_reference::load(ctx.llvm_context(), ctx.get_module(), ctx.builder(), ctx.vbc_module(), bits, name)
 }
 
 /// Convert any value to i64, handling all types correctly.
@@ -2769,6 +2769,9 @@ fn lower_instruction_impl<'ctx>(
         }
 
         Instruction::TypeInspect { dst, type_ref, query } => lower_type_inspection(ctx, *dst, type_ref, *query),
+
+        // The frame creates the declared cell before storing the first parameter.
+        Instruction::LocalStorage { .. } => Ok(()),
 
         Instruction::TypeLayout { dst, type_ref, property } => {
             let module = ctx.vbc_module().or_internal("TypeLayout requires declaration metadata")?;
@@ -6314,23 +6317,16 @@ fn lower_instruction_impl<'ctx>(
                 };
                 ctx.set_register(dst.0, ptr.into());
             } else {
-                // Non-struct value (IntValue as heap pointer or PointerValue) in alloca mode.
-                // Convert to pointer and load through it. Coherent reference
-                // model: untag the reference to its raw slot pointer first.
-                let ptr = untag_slot_ptr(ctx, val, "deref_ptr")?;
+                let word = load_managed_ref(ctx, val, "deref_load")?;
                 if ref_is_float {
-                    // Float pointee: load 8 bytes as f64 so the result register
-                    // carries the actual IEEE double, then mark it float.
-                    let f64_type = ctx.types().f64_type();
-                    let loaded = ctx
-                        .builder()
-                        .build_load(f64_type, ptr, "deref_load_f64")
+                    // The managed load promotes native Float32 storage to the
+                    // word representation used by the floating-point register.
+                    let loaded = ctx.builder().build_bit_cast(word, ctx.types().f64_type(), "deref_float")
                         .or_llvm_err()?;
                     ctx.set_register(dst.0, loaded);
                     ctx.mark_float_register(dst.0);
                 } else {
-                    let loaded = load_managed_ref(ctx, val, "deref_load")?;
-                    ctx.set_register(dst.0, loaded.into());
+                    ctx.set_register(dst.0, word.into());
                 }
             }
             Ok(())
@@ -6820,12 +6816,12 @@ fn lower_instruction_impl<'ctx>(
                 return Ok(());
             }
 
-            if !ref_val.is_struct_value() && store_val.is_int_value()
-                && store_val.into_int_value().get_type().get_bit_width() == 64
-            {
-                let (data, width) = managed_ref_storage(ctx, ref_val)?;
-                super::element_reference::check_values(ctx, &[(width, store_val.into_int_value())])?;
-                super::element_reference::store(ctx, data, width, store_val.into_int_value())?;
+            let scalar_integer = store_val.is_int_value() && store_val.into_int_value().get_type().get_bit_width() <= 64;
+            if !ref_val.is_struct_value() && (scalar_integer || store_val.is_float_value()) {
+                let (data, format) = managed_ref_storage(ctx, ref_val)?;
+                let word = native_slot_value(ctx, store_val, "replacement_word")?;
+                super::element_reference::check_values(ctx, &[(format, word)])?;
+                super::element_reference::store(ctx, data, format, word)?;
             } else {
                 ctx.builder().build_store(ptr, store_val).or_llvm_err()?;
             }
@@ -26063,6 +26059,9 @@ fn lower_cbgr_extended<'ctx>(
             let mut cursor = 0;
             let dst = read_reg_varlen(operands, &mut cursor)?;
             let src = read_reg_varlen(operands, &mut cursor)?;
+            if cursor < operands.len() {
+                let _source_scalar = read_reg_varlen(operands, &mut cursor)?;
+            }
             if cursor != operands.len() {
                 return Err(LlvmLoweringError::unsupported("unexpected ToRawPtr operands"));
             }
@@ -27590,31 +27589,22 @@ fn lower_mem_extended<'ctx>(
         }
 
         0x18 => {
-            if operands.len() < 3 {
-                return Err(LlvmLoweringError::internal(
-                    "PtrReadVolatile: insufficient operands",
-                ));
-            }
-            let dst_reg = op_reg(operands, 0);
-            let ptr_reg = op_reg(operands, 1);
-            let size_bytes = operands[2];
-            let ptr = as_ptr(ctx, ctx.get_register(ptr_reg)?, "vol_read_ptr")?;
+            let (&size_bytes, registers) = operands.split_last()
+                .ok_or_else(|| LlvmLoweringError::unsupported("missing volatile read width"))?;
+            let [dst, address] = exact_operand_registers(registers)?;
+            let ptr = as_ptr(ctx, ctx.get_register(address.0)?, "vol_read_ptr")?;
             let mut ffi = FfiLowering::new(ctx.llvm_context());
             let value = ffi.lower_deref_raw_volatile(ctx.builder(), ptr, size_bytes)?;
-            ctx.set_register(dst_reg, value.into());
+            let word = as_i64(ctx, value.into(), "vol_read_bits")?;
+            ctx.set_register(dst.0, word.into());
             Ok(())
         }
         0x19 => {
-            if operands.len() < 3 {
-                return Err(LlvmLoweringError::internal(
-                    "PtrWriteVolatile: insufficient operands",
-                ));
-            }
-            let ptr_reg = op_reg(operands, 0);
-            let value_reg = op_reg(operands, 1);
-            let size_bytes = operands[2];
-            let ptr = as_ptr(ctx, ctx.get_register(ptr_reg)?, "vol_write_ptr")?;
-            let value = as_i64(ctx, ctx.get_register(value_reg)?, "vol_write_val")?;
+            let (&size_bytes, registers) = operands.split_last()
+                .ok_or_else(|| LlvmLoweringError::unsupported("missing volatile write width"))?;
+            let [address, source] = exact_operand_registers(registers)?;
+            let ptr = as_ptr(ctx, ctx.get_register(address.0)?, "vol_write_ptr")?;
+            let value = as_i64(ctx, ctx.get_register(source.0)?, "vol_write_val")?;
             let mut ffi = FfiLowering::new(ctx.llvm_context());
             ffi.lower_deref_mut_raw_volatile(ctx.builder(), ptr, value, size_bytes)?;
             Ok(())
@@ -30393,7 +30383,7 @@ fn lower_extended<'ctx>(
         Some(ExtendedSubOpcode::TargetHasAtomic | ExtendedSubOpcode::TargetHasFeature) => Err(LlvmLoweringError::unsupported(
             "target queries require the canonical decoded instruction",
         )),
-        Some(ExtendedSubOpcode::TypeLayout) => Err(LlvmLoweringError::unsupported(
+        Some(ExtendedSubOpcode::LocalStorage | ExtendedSubOpcode::TypeLayout) => Err(LlvmLoweringError::unsupported(
             "TypeLayout requires the canonical decoded instruction",
         )),
         Some(ExtendedSubOpcode::TypeInspect) => Err(LlvmLoweringError::unsupported(
@@ -44141,6 +44131,15 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
 
     let tier = ctx.get_effective_ref_tier(dst.0);
 
+    if let Some(cell) = ctx.addressed_scalar(src) {
+        let reference = cell.reference(ctx)?;
+        ctx.set_register(dst.0, reference.into());
+        ctx.record_reference_site(super::native_call::ReferenceSiteKind::SlotOutput(dst.0));
+        ctx.set_register_tier(dst.0, tier);
+        ctx.mark_ref_param_register(dst.0);
+        return Ok(());
+    }
+
     if ctx.is_alloca_mode() {
         // In alloca mode, skip CBGR struct creation — store the raw pointer
         // as i64. Downstream Deref/ChkRef/DerefMut/DropRef already handle
@@ -44421,6 +44420,15 @@ fn lower_storage_borrow<'ctx>(
     }
 
     let tier = declared_tier.unwrap_or_else(|| ctx.get_effective_ref_tier(dst.0));
+
+    if let Some(cell) = ctx.addressed_scalar(src) {
+        let reference = cell.reference(ctx)?;
+        ctx.set_register(dst.0, reference.into());
+        ctx.record_reference_site(super::native_call::ReferenceSiteKind::SlotOutput(dst.0));
+        ctx.set_register_tier(dst.0, tier);
+        ctx.mark_ref_param_register(dst.0);
+        return Ok(());
+    }
 
     // Resolve the referent class ONCE.  Typed opcodes (Pillar 1) carry the
     // class; only the untyped RefMut falls back to the heuristic mark

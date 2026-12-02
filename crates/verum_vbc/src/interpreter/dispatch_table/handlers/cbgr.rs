@@ -3708,13 +3708,34 @@ fn cbgr_extended_body(
         }
 
         Some(CbgrSubOpcode::ToRawPtr) => {
-            // Create raw pointer from reference (unchecked)
-            // Format: dst:reg, src:reg
             let dst = read_reg(state)?;
             let src_reg = read_reg(state)?;
-
             let src = state.get_reg(src_reg);
-            state.set_reg(dst, src);
+            let mut raw = src;
+            if state.operand_bytecode().is_some_and(|bytes| (state.pc() as usize) < bytes.len()) {
+                let storage = read_reg(state)?;
+                let id = state.get_reg(storage).try_as_i64()
+                    .and_then(|id| u32::try_from(id).ok()).map(TypeId)
+                    .ok_or_else(|| InterpreterError::InvalidOperand {
+                        message: "invalid native scalar storage declaration".into(),
+                    })?;
+                if let Some((kind, width)) = crate::module::CType::native_scalar(id)
+                    && let Some(index) = super::cbgr_helpers::live_register_slot(state, src)?
+                {
+                    let address = state.registers.expose_scalar(index, kind, width)
+                        .ok_or_else(|| InterpreterError::InvalidOperand {
+                            message: "addressed register differs from its declared scalar type".into(),
+                        })?;
+                    raw = if super::cbgr_helpers::is_cbgr_ref_mutable(src) {
+                        Value::from_ptr(address)
+                    } else {
+                        Value::from_thin_ref(crate::value::ThinRef::new(
+                            address, 0, state.heap.current_epoch(), Capabilities::READ_ONLY,
+                        ))
+                    };
+                }
+            }
+            state.set_reg(dst, raw);
             Ok(DispatchResult::Continue)
         }
 

@@ -9,11 +9,10 @@
 // in `core/sys/mmio.vr` for memory-mapped I/O on bare-metal / kernel
 // drivers and by sync primitives that need explicit ordering control.
 //
-// **All declarations are `@llvm_only`** in spirit — they map directly
-// to LLVM `load volatile` / `store volatile` / `fence` intrinsics with
-// no interpreter fallback.  The interpreter doesn't have meaningful
-// MMIO semantics; usage of these intrinsics from interpreter-mode
-// code traps via the standard "no body for intrinsic" path.
+// The pointer must address live, naturally aligned storage for the register
+// type. The interpreter and native code both perform a volatile access of
+// that width. The acquire and release forms also order surrounding accesses.
+// A program can exercise these operations on ordinary memory.
 // =============================================================================
 
 @arch_module(

@@ -3130,6 +3130,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             ctx.position_at_end(entry);
         }
         ctx.initialize_integer_width_flags(&width_flags)?;
+        ctx.initialize_addressed_scalars(vbc_module, &vbc_func.instructions)?;
 
         // Coverage instrumentation: increment function counter on entry.
         // counter_array[func_idx] += 1 (atomic, thread-safe).

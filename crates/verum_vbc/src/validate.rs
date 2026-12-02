@@ -901,6 +901,35 @@ impl<'a> Validator<'a> {
                     reason: format!("invalid immediate fence ordering {ordering}"),
                 });
             }
+            Instruction::CbgrExtended { sub_op, operands }
+                if *sub_op == crate::instruction::CbgrSubOpcode::ToRawPtr as u8 =>
+            {
+                let mut cursor = 0;
+                let decoded = (|| {
+                    let dst = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+                    let src = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+                    let layout = if cursor < operands.len() {
+                        Some(crate::encoding::decode_reg(operands, &mut cursor).ok()?)
+                    } else { None };
+                    (cursor == operands.len()).then_some((dst, src, layout))
+                })();
+                if let Some((dst, src, layout)) = decoded {
+                    self.check_reg(dst, max_reg, &func_name);
+                    self.check_reg(src, max_reg, &func_name);
+                    if let Some(register) = layout {
+                        self.check_reg(register, max_reg, &func_name);
+                        if self.module.header.version_minor < crate::format::RAW_SCALAR_PLACE_VERSION {
+                            self.errors.push(VbcError::InvalidInstructionEncoding {
+                                offset: instr_start, reason: "typed raw pointer conversion requires VBC 2.86".into(),
+                            });
+                        }
+                    }
+                } else {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "invalid raw pointer conversion operands".into(),
+                    });
+                }
+            }
             Instruction::TextExtended { sub_op, operands }
                 if *sub_op == crate::instruction::TextSubOpcode::TryZeroOwned.to_byte() =>
             {
@@ -1147,6 +1176,24 @@ impl<'a> Validator<'a> {
             }
             Instruction::DropTyped { src, type_ref } => {
                 self.check_reg(*src, max_reg, &func_name);
+                self.validate_function_operand(type_ref, func);
+            }
+            Instruction::LocalStorage { local, type_ref } => {
+                if self.module.header.version_minor < crate::format::RAW_SCALAR_PLACE_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "a scalar local storage declaration requires VBC 2.86".into(),
+                    });
+                }
+                self.check_reg(*local, max_reg, &func_name);
+                self.validate_function_operand(type_ref, func);
+            }
+            Instruction::TypeLayout { dst, type_ref, property: crate::instruction::LayoutProperty::NativeScalarType }
+                if self.module.header.version_minor < crate::format::RAW_SCALAR_PLACE_VERSION =>
+            {
+                self.errors.push(VbcError::InvalidInstructionEncoding {
+                    offset: instr_start, reason: "native scalar storage requires VBC 2.86".into(),
+                });
+                self.check_reg(*dst, max_reg, &func_name);
                 self.validate_function_operand(type_ref, func);
             }
             Instruction::TypeLayout { dst, type_ref, property: crate::instruction::LayoutProperty::PackedArrayFormat }

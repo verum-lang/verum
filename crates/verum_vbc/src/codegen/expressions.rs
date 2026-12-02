@@ -9756,7 +9756,7 @@ impl VbcCodegen {
     /// `read_reg` decodes (`< 128` short form, else `0x80 | hi` + `lo`). One
     /// authority for the encoding shared by the F64<->bits inline sequences
     /// and the `transmute` Int<->Float reinterpret (T0178).
-    fn emit_arith_extended_reg2(
+    pub(super) fn emit_arith_extended_reg2(
         &mut self,
         sub_op: crate::instruction::ArithSubOpcode,
         dst: Reg,
@@ -27792,7 +27792,7 @@ impl VbcCodegen {
         None
     }
 
-    fn emit_truncate_to_width(
+    pub(super) fn emit_truncate_to_width(
         &mut self,
         src: Reg,
         width: u32,
@@ -27845,7 +27845,8 @@ impl VbcCodegen {
 
         // Check for &mut arr[idx] as *mut T pattern (byte array element address)
         // This pattern needs special handling because we need the ADDRESS, not the VALUE
-        if let TypeKind::Pointer { .. } = &ty.kind
+        let is_pointer = matches!(ty.kind, TypeKind::Pointer { .. } | TypeKind::VolatilePointer { .. });
+        if is_pointer
             && let Some(result) = self.try_compile_byte_array_element_addr(inner)?
         {
             return Ok(Some(result));
@@ -27856,7 +27857,7 @@ impl VbcCodegen {
         // Without this, the cast falls through to the generic _ arm which is
         // a passthrough, leaving the result as a register-encoded CBGR ref
         // bit-pattern that atomic_load_* misreads as a meaningless raw address.
-        if let TypeKind::Pointer { .. } = &ty.kind
+        if is_pointer
             && let Some(result) = self.try_compile_struct_field_addr(inner)?
         {
             return Ok(Some(result));
@@ -27868,7 +27869,7 @@ impl VbcCodegen {
         // hazard as the struct-field case: without this, every Tier-0
         // atomic op on a `static mut` SIGSEGV'd dereferencing the CBGR-Ref
         // bit-pattern as an address (0xFFFFFFFD_FFFFFFFD garbage).
-        if let TypeKind::Pointer { .. } = &ty.kind
+        if is_pointer
             && let Some(result) = self.try_compile_static_mut_addr(inner)?
         {
             return Ok(Some(result));
@@ -27884,11 +27885,29 @@ impl VbcCodegen {
         // T1537: a raw-address conversion must remain an operation across
         // backends. A passthrough loses the address when native RefField keeps
         // a loaded value alongside its original cell provenance.
-        if matches!(ty.kind, TypeKind::UnsafeReference { .. } | TypeKind::Pointer { .. }) {
+        if is_pointer || matches!(ty.kind, TypeKind::UnsafeReference { .. }) {
+            let place = if is_pointer {
+                self.declared_expression_result(inner, Some(src_reg), source_start, source_end)
+                    .or_else(|| self.projection_operand_declaration(inner))
+                    .and_then(|ty| match ty {
+                        crate::types::TypeRef::Reference { tier, inner, .. }
+                            if tier != crate::types::CbgrTier::Tier2 => self.expand_declared_alias(*inner),
+                        _ => None,
+                    })
+            } else { None };
             let dst = self.ctx.alloc_temp();
             let mut operands = Vec::new();
             Self::write_reg(&mut operands, dst.0);
             Self::write_reg(&mut operands, src_reg.0);
+            if let Some(place) = place {
+                let storage = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::TypeLayout {
+                    dst: storage, type_ref: place,
+                    property: crate::instruction::LayoutProperty::NativeScalarType,
+                });
+                Self::write_reg(&mut operands, storage.0);
+                self.ctx.free_temp(storage);
+            }
             self.ctx.emit(Instruction::CbgrExtended {
                 sub_op: crate::instruction::CbgrSubOpcode::ToRawPtr as u8,
                 operands,
@@ -33022,6 +33041,7 @@ impl VbcCodegen {
     /// generation check), and prevents the silent slot-collision class of
     /// bugs at codegen time.
     fn stabilize_ref_source(&mut self, inner: &Expr, inner_reg: Reg) -> Reg {
+        self.declare_addressed_local(inner, inner_reg);
         // Already-stable sources don't need promotion:
         //
 
@@ -33164,8 +33184,8 @@ impl VbcCodegen {
         self.ctx.record_ref_tier(tier);
         // #48: the referent slot now has a live register-ref — pin it
         // against temp recycling for the rest of this function (see
-        // ref_pinned_regs; the recycle emitted a ref INTO its own slot).
-        self.ctx.ref_pinned_regs.insert(src.0);
+        // the allocator also preserves the source after its lexical scope exits).
+        self.ctx.registers.pin_referent(src);
 
         match tier {
             CbgrTier::Tier0 => {
@@ -33216,6 +33236,7 @@ impl VbcCodegen {
         }
         let dst = self.ctx.alloc_temp();
         if self.borrows_local_binding(expr, src) {
+            self.declare_addressed_local(expr, src);
             self.emit_local_mut_borrow(dst, src);
         } else {
             self.emit_ref_instruction(dst, src, CbgrTier::Tier0, true);
@@ -33223,9 +33244,23 @@ impl VbcCodegen {
         Ok(dst)
     }
 
+    /// The binding owns its physical layout before any alias leaves this frame.
+    fn declare_addressed_local(&mut self, place: &Expr, local: Reg) {
+        let Some(declaration) = Self::named_place_binding(place)
+            .and_then(|name| self.declared_named_binding_type(name, local))
+            .and_then(|ty| self.expand_declared_alias(ty)) else { return };
+        let narrow = declaration.base_type_id()
+            .and_then(crate::module::CType::native_scalar)
+            .is_some_and(|(_, width)| width < 8);
+        if narrow || matches!(declaration, crate::types::TypeRef::Generic(_) | crate::types::TypeRef::AssociatedProjection { .. } | crate::types::TypeRef::RecordFieldProjection { .. }) {
+            self.ctx.registers.pin_referent(local);
+            self.ctx.emit(Instruction::LocalStorage { local, type_ref: declaration });
+        }
+    }
+
     fn emit_local_mut_borrow(&mut self, dst: Reg, src: Reg) {
         self.ctx.record_ref_tier(CbgrTier::Tier0);
-        self.ctx.ref_pinned_regs.insert(src.0);
+        self.ctx.registers.pin_referent(src);
         self.ctx.emit(Instruction::RefLocal { dst, src });
     }
 
@@ -36478,6 +36513,13 @@ impl VbcCodegen {
         use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
         use crate::types::{Mutability, TypeRef};
         let pointer = operands.first();
+        if let CodegenStrategy::InlineSequence(operation) = strategy
+            && let Some(access) = super::volatile_access::VolatileAccess::from_registry(*operation)
+        {
+            let declaration = pointer.and_then(|operand| self.projection_operand_declaration(operand));
+            self.emit_declared_volatile(access, args, dest, declaration)?;
+            return Ok(true);
+        }
         if let CodegenStrategy::InlineSequence(operation @ (
             InlineSequenceId::PtrReadRaw | InlineSequenceId::PtrWriteRaw
         )) = strategy
@@ -37617,34 +37659,6 @@ impl VbcCodegen {
                 }
                 self.ctx.emit(Instruction::LoadUnit { dst: dest });
             }
-            InlineSequenceId::PtrReadVolatile => {
-                if let Some(ptr) = args.first() {
-                    let mut operands = Vec::<u8>::new();
-                    Self::write_reg(&mut operands, dest.0);
-                    Self::write_reg(&mut operands, ptr.0);
-                    operands.push(8);
-                    self.ctx.emit(Instruction::MemExtended {
-                        sub_op: 0x18, // crate::instruction::MemSubOpcode::PtrReadVolatile
-                        operands,
-                    });
-                } else {
-                    self.ctx.emit(Instruction::LoadNil { dst: dest });
-                }
-            }
-            InlineSequenceId::PtrWriteVolatile => {
-                if args.len() >= 2 {
-                    let mut operands = Vec::<u8>::new();
-                    Self::write_reg(&mut operands, args[0].0);
-                    Self::write_reg(&mut operands, args[1].0);
-                    operands.push(8);
-                    self.ctx.emit(Instruction::MemExtended {
-                        sub_op: 0x19, // crate::instruction::MemSubOpcode::PtrWriteVolatile
-                        operands,
-                    });
-                }
-                self.ctx.emit(Instruction::LoadUnit { dst: dest });
-            }
-
             InlineSequenceId::Memcmp => {
                 // Format: dst:reg, ptr1:reg, ptr2:reg, size:reg
                 // Returns: i64 comparison result
@@ -38750,52 +38764,10 @@ impl VbcCodegen {
                 self.ctx.emit(Instruction::LoadUnit { dst: dest });
             }
 
-            // Volatile memory operations (MMIO support)
-            InlineSequenceId::VolatileLoad => {
-                // Volatile load: read from pointer with no optimization
-                // Uses Deref but marked volatile to prevent reordering
-                if !args.is_empty() {
-                    self.ctx.emit(Instruction::Deref {
-                        dst: dest,
-                        ref_reg: args[0],
-                    });
-                    // Keep volatile accesses ordered around the load.
-                    self.ctx.emit(Instruction::AtomicFence { ordering: crate::instruction::MemoryOrdering::SeqCst as u8 });
-                }
-            }
-
-            InlineSequenceId::VolatileStore => {
-                // Volatile store: write to pointer with no optimization
-                if args.len() >= 2 {
-                    // Memory fence before store (SeqCst = 7)
-                    self.ctx.emit(Instruction::AtomicFence { ordering: 7 });
-                    self.ctx.emit(Instruction::DerefMut {
-                        ref_reg: args[0],
-                        value: args[1],
-                    });
-                }
-            }
-
-            InlineSequenceId::VolatileLoadAcquire => {
-                // Volatile load with acquire semantics
-                if !args.is_empty() {
-                    self.ctx.emit(Instruction::Deref {
-                        dst: dest,
-                        ref_reg: args[0],
-                    });
-                    self.ctx.emit(Instruction::AtomicFence { ordering: crate::instruction::MemoryOrdering::Acquire as u8 });
-                }
-            }
-
-            InlineSequenceId::VolatileStoreRelease => {
-                // Volatile store with release semantics
-                if args.len() >= 2 {
-                    self.ctx.emit(Instruction::AtomicFence { ordering: crate::instruction::MemoryOrdering::Release as u8 });
-                    self.ctx.emit(Instruction::DerefMut {
-                        ref_reg: args[0],
-                        value: args[1],
-                    });
-                }
+            InlineSequenceId::VolatileLoad | InlineSequenceId::VolatileStore
+            | InlineSequenceId::VolatileLoadAcquire | InlineSequenceId::VolatileStoreRelease
+            | InlineSequenceId::PtrReadVolatile | InlineSequenceId::PtrWriteVolatile => {
+                return Err(CodegenError::internal("volatile access requires its source pointee declaration"));
             }
 
             InlineSequenceId::CompilerFence => {

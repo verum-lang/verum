@@ -675,7 +675,7 @@ impl<'a> BytecodeSpecializer<'a> {
             | I::TargetHasAtomic { type_ref, .. }
             | I::LoadT { type_ref, .. }
             | I::TypeIdentity { type_ref, .. } | I::TypeInspect { type_ref, .. }
-            | I::TypeLayout { type_ref, .. } => {
+            | I::LocalStorage { type_ref, .. } | I::TypeLayout { type_ref, .. } => {
                 *type_ref = self.instantiate_witness(type_ref)?;
             }
             // NewG carries RUNTIME type-argument REGISTERS on the wire

@@ -63,6 +63,7 @@ mod expressions;
 mod array_coercions;
 mod slice_arguments;
 mod array_elements;
+mod volatile_access;
 mod parsed_field_types;
 mod associated_types;
 mod statements;
@@ -19615,6 +19616,19 @@ impl VbcCodegen {
                     self.ctx.registers.source_returns.record(self.ctx.instructions.len() - 1, semantic_result);
                 }
             }
+        } else if let Some(info) = self.extract_intrinsic_name(func)
+            .and_then(|name| crate::intrinsics::lookup_intrinsic(&name))
+            && let crate::intrinsics::registry::CodegenStrategy::InlineSequence(operation) = info.intrinsic.strategy
+            && let Some(access) = volatile_access::VolatileAccess::from_registry(operation)
+        {
+            let pointer = func.params.first().and_then(|param| match &param.kind {
+                verum_ast::decl::FunctionParamKind::Regular { ty, .. } => self.source_type_in_current_scope(ty),
+                _ => None,
+            });
+            let arguments: verum_common::List<_> = (0..u16::from(info.intrinsic.param_count)).map(Reg).collect();
+            let result = self.ctx.alloc_temp();
+            self.emit_declared_volatile(access, &arguments, result, pointer)?;
+            self.emit_parameter_return(Some(result));
         } else if let Some(info) = self.extract_intrinsic_name(func)
             .and_then(|name| crate::intrinsics::lookup_intrinsic(&name))
             && info.intrinsic.opcode_signature().is_some()

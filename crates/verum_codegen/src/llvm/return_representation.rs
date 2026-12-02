@@ -1667,7 +1667,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 // CBGR validates the original reference. Loading its pointee
                 // before this check would validate a different word.
                 I::ChkRef { ref_reg } => use_input(*ref_reg, 2, &state),
-                I::Nop | I::SetCallWitness { .. } | I::BindMethodReceiver { .. } | I::BindProtocolReceiver { .. } => {}
+                I::Nop | I::LocalStorage { .. } | I::SetCallWitness { .. } | I::BindMethodReceiver { .. } | I::BindProtocolReceiver { .. } => {}
                 I::FfiExtended { sub_op, operands }
                     if *sub_op == verum_vbc::instruction::SystemSubOpcode::StructFieldAddr as u8 =>
                 {
@@ -1927,7 +1927,7 @@ pub(super) fn apply<'ctx>(
         };
         let loaded = if indexed {
             let bits = builder.build_ptr_to_int(pointer, context.i64_type(), "indexed_reference").or_llvm_err()?;
-            super::element_reference::load(context, module, &builder, bits, "reference_value_load")?.into()
+            super::element_reference::load(context, module, &builder, Some(vbc), bits, "reference_value_load")?.into()
         } else {
             builder.build_load(context.i64_type(), pointer, "reference_value_load").or_llvm_err()?
         };

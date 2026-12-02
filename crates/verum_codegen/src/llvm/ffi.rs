@@ -442,9 +442,10 @@ impl<'ctx> FfiLowering<'ctx> {
         let loaded = builder
             .build_load(int_type, ptr, "deref_raw_volatile")
             .or_llvm_err()?;
-        if let Some(instr) = loaded.as_instruction_value() {
-            let _ = instr.set_volatile(true);
-        }
+        loaded.as_instruction_value()
+            .or_internal("volatile load did not produce an LLVM instruction")?
+            .set_volatile(true)
+            .or_llvm_err()?;
         Ok(loaded.into_int_value())
     }
 
@@ -480,7 +481,7 @@ impl<'ctx> FfiLowering<'ctx> {
             }
         };
         let store = builder.build_store(ptr, truncated).or_llvm_err()?;
-        let _ = store.set_volatile(true);
+        store.set_volatile(true).or_llvm_err()?;
         Ok(())
     }
 

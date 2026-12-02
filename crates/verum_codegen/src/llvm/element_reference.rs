@@ -124,6 +124,7 @@ pub(super) fn decode<'ctx>(
         ctx.get_module(),
         ctx.builder(),
         reference,
+        supports_scalar_formats(ctx.vbc_module()),
     )
 }
 
@@ -133,11 +134,18 @@ pub(super) fn supported(ctx: &FunctionContext<'_, '_>) -> bool {
     })
 }
 
+fn supports_scalar_formats(vbc: Option<&verum_vbc::module::VbcModule>) -> bool {
+    vbc.is_some_and(|module| {
+        module.header.version_minor >= verum_vbc::format::RAW_SCALAR_PLACE_VERSION
+    })
+}
+
 fn decode_at<'ctx>(
     llvm: &'ctx Context,
     module: &Module<'ctx>,
     builder: &Builder<'ctx>,
     reference: IntValue<'ctx>,
+    scalar_formats: bool,
 ) -> Result<(IntValue<'ctx>, IntValue<'ctx>)> {
     let layout = TagLayout::for_target(module);
     let word = llvm.i64_type();
@@ -159,22 +167,41 @@ fn decode_at<'ctx>(
             "reference_element_width",
         )
         .or_llvm_err()?;
-    let is_width = |bytes| {
-        builder
+    // Word references are always plain pointers. Only VBC 2.86 and later
+    // can issue the four additional signed/Float32 storage tags.
+    let tagged = if scalar_formats {
+        let tagged = builder
             .build_int_compare(
-                IntPredicate::EQ,
+                IntPredicate::ULT,
                 width,
-                word.const_int(bytes, false),
-                "narrow_element",
+                word.const_int(8, false),
+                "scalar_format",
             )
-            .or_llvm_err()
+            .or_llvm_err()?;
+        let nonzero = builder
+            .build_int_compare(IntPredicate::NE, width, word.const_zero(), "nonzero_format")
+            .or_llvm_err()?;
+        builder
+            .build_and(tagged, nonzero, "typed_reference")
+            .or_llvm_err()?
+    } else {
+        let is_width = |bytes| {
+            builder
+                .build_int_compare(
+                    IntPredicate::EQ,
+                    width,
+                    word.const_int(bytes, false),
+                    "narrow_element",
+                )
+                .or_llvm_err()
+        };
+        let small = builder
+            .build_or(is_width(1)?, is_width(2)?, "small_element")
+            .or_llvm_err()?;
+        builder
+            .build_or(small, is_width(4)?, "packed_element")
+            .or_llvm_err()?
     };
-    let small = builder
-        .build_or(is_width(1)?, is_width(2)?, "small_element")
-        .or_llvm_err()?;
-    let tagged = builder
-        .build_or(small, is_width(4)?, "packed_element")
-        .or_llvm_err()?;
     let address = builder
         .build_and(
             reference,
@@ -194,19 +221,166 @@ fn decode_at<'ctx>(
     ))
 }
 
+const SIGNED_BYTE: u64 = 3;
+const SIGNED_SHORT: u64 = 5;
+const SIGNED_INT: u64 = 6;
+const SINGLE_FLOAT: u64 = 7;
+
+pub(super) fn scalar_format(kind: verum_vbc::module::CType, bytes: u8) -> u64 {
+    use verum_vbc::module::CType;
+    match kind {
+        CType::I8 => SIGNED_BYTE,
+        CType::I16 => SIGNED_SHORT,
+        CType::I32 => SIGNED_INT,
+        CType::F32 => SINGLE_FLOAT,
+        _ => u64::from(bytes),
+    }
+}
+
+/// A tagged address carries the physical format even through an erased call.
+/// Plain word slots and packed sequence references keep their original ABI.
+fn physical_width<'ctx>(builder: &Builder<'ctx>, format: IntValue<'ctx>) -> Result<IntValue<'ctx>> {
+    let word = format.get_type();
+    let mut width = format;
+    for (code, size) in [
+        (SIGNED_BYTE, 1),
+        (SIGNED_SHORT, 2),
+        (SIGNED_INT, 4),
+        (SINGLE_FLOAT, 4),
+    ] {
+        let matches = builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                format,
+                word.const_int(code, false),
+                "scalar_format",
+            )
+            .or_llvm_err()?;
+        width = builder
+            .build_select(matches, word.const_int(size, false), width, "scalar_width")
+            .or_llvm_err()?
+            .into_int_value();
+    }
+    Ok(width)
+}
+
+fn load_value<'ctx>(
+    llvm: &'ctx Context,
+    builder: &Builder<'ctx>,
+    format: IntValue<'ctx>,
+    bits: IntValue<'ctx>,
+) -> Result<IntValue<'ctx>> {
+    let word = llvm.i64_type();
+    let mut value = bits;
+    for (code, ty) in [
+        (SIGNED_BYTE, llvm.i8_type()),
+        (SIGNED_SHORT, llvm.i16_type()),
+        (SIGNED_INT, llvm.i32_type()),
+    ] {
+        let narrow = builder
+            .build_int_truncate(bits, ty, "signed_bits")
+            .or_llvm_err()?;
+        let extended = builder
+            .build_int_s_extend(narrow, word, "signed_value")
+            .or_llvm_err()?;
+        let matches = builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                format,
+                word.const_int(code, false),
+                "signed_format",
+            )
+            .or_llvm_err()?;
+        value = builder
+            .build_select(matches, extended, value, "reference_value")
+            .or_llvm_err()?
+            .into_int_value();
+    }
+    let narrow = builder
+        .build_int_truncate(bits, llvm.i32_type(), "float_bits")
+        .or_llvm_err()?;
+    let number = builder
+        .build_bit_cast(narrow, llvm.f32_type(), "float32")
+        .or_llvm_err()?
+        .into_float_value();
+    let wide = builder
+        .build_float_ext(number, llvm.f64_type(), "promoted_float")
+        .or_llvm_err()?;
+    let encoded = builder
+        .build_bit_cast(wide, word, "float_word")
+        .or_llvm_err()?
+        .into_int_value();
+    let is_float = builder
+        .build_int_compare(
+            IntPredicate::EQ,
+            format,
+            word.const_int(SINGLE_FLOAT, false),
+            "float_format",
+        )
+        .or_llvm_err()?;
+    Ok(builder
+        .build_select(is_float, encoded, value, "reference_word")
+        .or_llvm_err()?
+        .into_int_value())
+}
+
+fn store_value<'ctx>(
+    llvm: &'ctx Context,
+    builder: &Builder<'ctx>,
+    format: IntValue<'ctx>,
+    value: IntValue<'ctx>,
+) -> Result<IntValue<'ctx>> {
+    let word = llvm.i64_type();
+    let number = builder
+        .build_bit_cast(value, llvm.f64_type(), "float_word")
+        .or_llvm_err()?
+        .into_float_value();
+    let narrow = builder
+        .build_float_trunc(number, llvm.f32_type(), "float32")
+        .or_llvm_err()?;
+    let bits = builder
+        .build_bit_cast(narrow, llvm.i32_type(), "float_bits")
+        .or_llvm_err()?
+        .into_int_value();
+    let encoded = builder
+        .build_int_z_extend(bits, word, "float_storage")
+        .or_llvm_err()?;
+    let is_float = builder
+        .build_int_compare(
+            IntPredicate::EQ,
+            format,
+            word.const_int(SINGLE_FLOAT, false),
+            "float_format",
+        )
+        .or_llvm_err()?;
+    Ok(builder
+        .build_select(is_float, encoded, value, "storage_bits")
+        .or_llvm_err()?
+        .into_int_value())
+}
+
 /// Keep each width switch in one internal function. A reference may have
 /// crossed a generic call or a sum before a consumer reads its storage.
 pub(super) fn load<'ctx>(
     llvm: &'ctx Context,
     module: &Module<'ctx>,
     caller: &Builder<'ctx>,
+    vbc: Option<&verum_vbc::module::VbcModule>,
     reference: IntValue<'ctx>,
     name: &str,
 ) -> Result<IntValue<'ctx>> {
+    let scalar_formats = supports_scalar_formats(vbc);
     let word = llvm.i64_type();
     let ty = word.fn_type(&[word.into()], false);
-    let function =
-        super::error::get_or_declare_function(module, "verum_indexed_reference_load", ty);
+    let function = super::error::get_or_declare_function(
+        module,
+        if scalar_formats {
+            "verum_scalar_reference_load"
+        } else {
+            "verum_indexed_reference_load"
+        },
+        ty,
+    );
     if function.count_basic_blocks() == 0 {
         function.set_linkage(Linkage::Internal);
         let builder = llvm.create_builder();
@@ -215,13 +389,23 @@ pub(super) fn load<'ctx>(
             .get_first_param()
             .expect("declared reference")
             .into_int_value();
-        let (address, width) = decode_at(llvm, module, &builder, reference)?;
+        let (address, format) = decode_at(llvm, module, &builder, reference, scalar_formats)?;
+        let width = if scalar_formats {
+            physical_width(&builder, format)?
+        } else {
+            format
+        };
         let pointer = storage_pointer(llvm, &builder, address, width)?;
         let storage = super::slice_cell::CellEnv {
             llvm,
             heap_floor: super::target_triple::heap_floor(module),
         };
-        let value = storage.elem_load(&builder, width, pointer, "slot")?;
+        let bits = storage.elem_load(&builder, width, pointer, "slot")?;
+        let value = if scalar_formats {
+            load_value(llvm, &builder, format, bits)?
+        } else {
+            bits
+        };
         builder.build_return(Some(&value)).or_llvm_err()?;
     }
     Ok(caller
@@ -342,8 +526,16 @@ pub(super) fn store<'ctx>(
     let ty = llvm
         .void_type()
         .fn_type(&[ptr_type.into(), word.into(), word.into()], false);
-    let function =
-        super::error::get_or_declare_function(module, "verum_indexed_reference_store", ty);
+    let scalar_formats = supports_scalar_formats(ctx.vbc_module());
+    let function = super::error::get_or_declare_function(
+        module,
+        if scalar_formats {
+            "verum_scalar_reference_store"
+        } else {
+            "verum_indexed_reference_store"
+        },
+        ty,
+    );
     if function.count_basic_blocks() == 0 {
         function.set_linkage(Linkage::Internal);
         let builder = llvm.create_builder();
@@ -355,11 +547,20 @@ pub(super) fn store<'ctx>(
             llvm,
             heap_floor: super::target_triple::heap_floor(module),
         };
+        let format = width.into_int_value();
+        let (physical, bits) = if scalar_formats {
+            (
+                physical_width(&builder, format)?,
+                store_value(llvm, &builder, format, value.into_int_value())?,
+            )
+        } else {
+            (format, value.into_int_value())
+        };
         storage.elem_store(
             &builder,
-            width.into_int_value(),
+            physical,
             pointer.into_pointer_value(),
-            value.into_int_value(),
+            bits,
             "slot",
         )?;
         builder.build_return(None).or_llvm_err()?;
