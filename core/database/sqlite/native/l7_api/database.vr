@@ -37,13 +37,15 @@ module core.database.sqlite.native.l7_api.database;
 // =============================================================================
 
 mount collections.List;
+mount core.base.memory.Shared;
+mount core.sync.mutex.{Mutex, MutexGuard};
 mount base.{Result, Ok, Err, Text, Maybe};
 mount core.database.sqlite.native.l1_pager.pager.{Pager, PagerError, pager_close};
 mount core.database.sqlite.native.ext.registry.{FnRegistry};
 mount core.database.sqlite.native.pragmas.config.{PragmaConfig};
 mount core.database.sqlite.native.l4_vdbe.{Register, StepResult, VdbeProgram};
 mount core.database.sqlite.native.l5_sql.{
-    CompileError, Expr,
+    CompileError, Expr, SqlStatement,
     parse_one,
 };
 mount core.database.sqlite.native.l6_session.schema_cache.{index_meta_from_create, implicit_indexes};
@@ -196,6 +198,88 @@ public fn db_error_from_conn(e: ConnectionError) -> SqliteApiDbError {
 public type Database is {
     conn: SqliteNativeConnection,
 };
+
+type ScopedConnection is Shared<Mutex<Database>>;
+type ScopedAccess is Shared<Mutex<Maybe<ScopedConnection>>>;
+
+/// Access to the connection while its transaction callback is running.
+public type affine SqliteTransactionSession is { access: ScopedAccess };
+
+/// One synchronous transaction. Fields on the operation may carry caller data.
+public type SqliteTransactionWork is protocol {
+    type Output;
+    fn run(self, session: SqliteTransactionSession) -> Result<Self.Output, SqliteApiDbError>;
+};
+
+type ScopedTransactionCleanup is { access: ScopedAccess };
+implement ScopedTransactionCleanup {
+    fn finish(&self, commit: Bool) -> Result<(), SqliteApiDbError> {
+        let mut permit = self.access.lock_recover();
+        let status = match (*permit).as_ref() {
+            Maybe.Some(connection) => {
+                let mut database = connection.lock_recover();
+                if commit { (*database).commit() } else { (*database).rollback() }
+            }
+            Maybe.None => panic("transaction session already closed"),
+        };
+        // Take the session's connection before letting any waiting user enter.
+        drop((*permit).take());
+        status
+    }
+}
+
+implement Drop for ScopedTransactionCleanup {
+    fn drop(&mut self) {
+        if let Maybe.Some(connection) = self.access.replace_recover(Maybe.None) {
+            let mut database = connection.lock_recover();
+            let _ = (*database).rollback();
+            let _ = (*database).close_storage();
+        }
+    }
+}
+
+implement SqliteTransactionSession {
+    fn enter(&self) -> Result<MutexGuard<Maybe<ScopedConnection>>, SqliteApiDbError> {
+        match self.access.try_lock() {
+            Result.Ok(guard) => Result.Ok(guard),
+            Result.Err(_) => Result.Err(SqliteApiDbError.DbBusy),
+        }
+    }
+
+    public fn execute(&self, sql: &Text) -> Result<(), SqliteApiDbError> {
+        let permit = self.enter()?;
+        match (*permit).as_ref() {
+            Maybe.Some(connection) => {
+                let mut database = connection.lock_recover();
+                (*database).execute_sql(sql.clone(), true)
+            }
+            Maybe.None => Result.Err(SqliteApiDbError.DbMisuse("transaction session has ended")),
+        }
+    }
+
+    public fn query_all(&self, sql: &Text) -> Result<List<List<Register>>, SqliteApiDbError> {
+        let permit = self.enter()?;
+        match (*permit).as_ref() {
+            Maybe.Some(connection) => {
+                let database = connection.lock_recover();
+                (*database).read_rows(sql, false)
+            }
+            Maybe.None => Result.Err(SqliteApiDbError.DbMisuse("transaction session has ended")),
+        }
+    }
+
+    /// Run a synchronous observer while the database is locked for this scope.
+    public fn inspect(&self, observer: fn(&Database) -> Result<(), SqliteApiDbError>) -> Result<(), SqliteApiDbError> {
+        let permit = self.enter()?;
+        match (*permit).as_ref() {
+            Maybe.Some(connection) => {
+                let database = connection.lock_recover();
+                observer(&*database)
+            }
+            Maybe.None => Result.Err(SqliteApiDbError.DbMisuse("transaction session has ended")),
+        }
+    }
+}
 
 fn collect_result_rows(mut stmt: PreparedStatement, first_only: Bool) -> Result<(PreparedStatement, List<List<Register>>), SqliteApiDbError> {
     let mut rows: List<List<Register>> = [];
@@ -353,12 +437,25 @@ implement Database {
 
     /// Generated SQL can transfer its text directly into the compiled program.
     public(in core.database.sqlite.native) fn execute_owned(&mut self, sql: Text) -> Result<(), SqliteApiDbError> {
+        self.execute_sql(sql, false)
+    }
+
+    fn execute_sql(&mut self, sql: Text, scoped: Bool) -> Result<(), SqliteApiDbError> {
         let stmt_ast = match parse_one(&sql) {
             Result.Ok(s)  => s,
             Result.Err(e) => {
                 return Result.Err(DbStmtError(StmtError.StmtCompile(CompileError.CeParse(e))));
             }
         };
+        if scoped {
+            match &stmt_ast {
+                SqlStatement.SBeginTransaction | SqlStatement.SCommit | SqlStatement.SRollback(_)
+                | SqlStatement.SSavepoint(_) | SqlStatement.SRelease(_) => {
+                    return Result.Err(DbMisuse("transaction control belongs to the enclosing scope"));
+                }
+                _ => {}
+            }
+        }
 
         // Apply DDL side-effects BEFORE compiling so that a subsequent
         // same-transaction SELECT sees the new table.
@@ -540,8 +637,8 @@ implement Database {
     // or cleanup on early return, panic or cancellation.
     //
 
-    // For the 90% case use `with_transaction(|d| body)`; for the
-    // advanced manual case use `begin_tx_*` + `commit_tx`/`rollback_tx`.
+    // Use `with_transaction` for scoped SQL and `begin_tx_*` with
+    // `commit_tx` or `rollback_tx` for manual transaction management.
 
     /// SQL-classic BEGIN without an affine handle — the plain
     /// `db.begin(); …; db.commit();` flow every sqlite3 user knows,
@@ -632,61 +729,48 @@ implement Database {
         }
     }
 
-    /// Run `body` inside a deferred transaction. An ordinary Ok triggers a
-    /// commit attempt; Err triggers best-effort rollback, preserving the body
-    /// error even if rollback fails. No panic or cancellation guard is installed.
-    ///
-
-    /// This is the recommended entry point for almost all transactional
-    /// code — the affine `SqliteTransaction` value is created and consumed
-    /// internally so the caller never has to thread it.
-    public fn with_transaction<R>(
-        &mut self,
-        body: fn(&mut Database) -> Result<R, SqliteApiDbError>,
-    ) -> Result<R, SqliteApiDbError> {
-        let tx = match self.begin_tx() {
-            Result.Ok(t)  => t,
-            Result.Err(e) => { return Result.Err(e); }
-        };
-        let body_result = body(self);
-        match body_result {
-            Result.Ok(r) => {
-                match self.commit_tx(tx) {
-                    Result.Ok(_)  => Result.Ok(r),
-                    Result.Err(e) => Result.Err(e),
-                }
-            }
-            Result.Err(body_err) => {
-                // Best-effort rollback — the original body error wins.
-                let _ = self.rollback_tx(tx);
-                Result.Err(body_err)
-            }
-        }
+    /// Run the work in a deferred transaction and return the connection with its outcome.
+    public fn with_transaction<W: SqliteTransactionWork>(self, work: W) -> (Database, Result<W.Output, SqliteApiDbError>) {
+        self.run_scoped_transaction(work, false)
     }
 
-    /// IMMEDIATE-mode variant of `with_transaction`. Useful in
-    /// concurrent-writer setups to avoid SQLITE_BUSY.
-    public fn with_transaction_immediate<R>(
-        &mut self,
-        body: fn(&mut Database) -> Result<R, SqliteApiDbError>,
-    ) -> Result<R, SqliteApiDbError> {
-        let tx = match self.begin_tx_immediate() {
-            Result.Ok(t)  => t,
-            Result.Err(e) => { return Result.Err(e); }
+    /// Begin in IMMEDIATE mode and return the same connection on success or error.
+    public fn with_transaction_immediate<W: SqliteTransactionWork>(self, work: W) -> (Database, Result<W.Output, SqliteApiDbError>) {
+        self.run_scoped_transaction(work, true)
+    }
+
+    fn run_scoped_transaction<W: SqliteTransactionWork>(
+        self, work: W, immediate: Bool,
+    ) -> (Database, Result<W.Output, SqliteApiDbError>) {
+        let mut db = self;
+        let mode = if immediate { TmImmediate } else { TmDeferred };
+        if let Result.Err(error) = db.conn.begin_tx(mode) {
+            return (db, Result.Err(db_error_from_conn(error)));
+        }
+        let outcome: Result<W.Output, SqliteApiDbError>;
+        let completed: Result<(), SqliteApiDbError>;
+        let storage = match {
+            let connection: ScopedConnection = Shared.new(Mutex.new(db));
+            let access: ScopedAccess = Shared.new(Mutex.new(Maybe.Some(connection.clone())));
+            let cleanup = ScopedTransactionCleanup { access: access.clone() };
+            outcome = work.run(SqliteTransactionSession { access });
+            completed = cleanup.finish(outcome.is_ok());
+            drop(cleanup);
+            connection
+        }.try_unwrap() {
+            Result.Ok(storage) => storage,
+            Result.Err(_) => panic("transaction session retained a connection after closing"),
         };
-        let body_result = body(self);
-        match body_result {
-            Result.Ok(r) => {
-                match self.commit_tx(tx) {
-                    Result.Ok(_)  => Result.Ok(r),
-                    Result.Err(e) => Result.Err(e),
-                }
-            }
-            Result.Err(body_err) => {
-                let _ = self.rollback_tx(tx);
-                Result.Err(body_err)
+        let restored = match storage.into_inner() {
+            Result.Ok(database) => database,
+            Result.Err(poisoned) => poisoned.into_inner(),
+        };
+        if outcome.is_ok() {
+            if let Result.Err(error) = completed {
+                return (restored, Result.Err(error));
             }
         }
+        (restored, outcome)
     }
 
     // -------------------------------------------------------------------------

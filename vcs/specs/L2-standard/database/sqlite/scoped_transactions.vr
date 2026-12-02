@@ -1,0 +1,232 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: sqlite, transactions, ownership
+// @description: Scoped transactions return their database, preserve callback results and errors, and revoke access before returning.
+// @expected-exit: 0
+
+module sqlite_scoped_transactions;
+
+mount core.base.result.Result;
+mount core.database.sqlite.native.l4_vdbe.register.Register;
+mount core.database.sqlite.native.l5_sql.{parse_one, SqlStatement};
+mount core.database.sqlite.native.l7_api.{
+    Database, SqliteApiDbError, SqliteTransactionSession, SqliteTransactionWork, open_admin,
+};
+
+const CREATE_ROWS: Text = "CREATE TABLE receipt (n INTEGER)";
+const SAVE_ROW: Text = "INSERT INTO receipt VALUES (19)";
+const UNDO_ROW: Text = "INSERT INTO receipt VALUES (37)";
+const READ_ROWS: Text = "SELECT n FROM receipt ORDER BY n";
+
+type Receipt is { changes: Int, observed: Int };
+type Setup is {};
+implement SqliteTransactionWork for Setup {
+    type Output = ();
+    fn run(self, session: SqliteTransactionSession) -> Result<(), SqliteApiDbError> {
+        session.execute(&CREATE_ROWS)
+    }
+}
+
+type Save is {};
+implement SqliteTransactionWork for Save {
+    type Output = Receipt;
+    fn run(self, session: SqliteTransactionSession) -> Result<Receipt, SqliteApiDbError> {
+        session.execute(&SAVE_ROW)?;
+        let rows = session.query_all(&READ_ROWS)?;
+        Result.Ok(Receipt { changes: 1, observed: rows.len() })
+    }
+}
+type Revert is {};
+implement SqliteTransactionWork for Revert {
+    type Output = Int;
+    fn run(self, session: SqliteTransactionSession) -> Result<Int, SqliteApiDbError> {
+        session.execute(&UNDO_ROW)?;
+        Result.Err(SqliteApiDbError.DbConstraint("callback error"))
+    }
+}
+fn use_transactions() -> Result<Int, SqliteApiDbError> {
+    let initial = open_admin()?;
+    let (db, prepared) = initial.with_transaction(Setup {});
+    prepared?;
+    let (committed, saved) = db.with_transaction(Save {});
+    match &saved {
+        Result.Ok(receipt) if receipt.changes == 1 && receipt.observed == 1 => {},
+        _ => return Result.Ok(2),
+    }
+    if committed.is_in_tx() { return Result.Ok(2); }
+    let (mut restored, failed) = committed.with_transaction_immediate(Revert {});
+    match failed {
+        Result.Err(SqliteApiDbError.DbConstraint(message)) if message == "callback error" => {},
+        _ => return Result.Ok(3),
+    }
+    if restored.is_in_tx() { return Result.Ok(4); }
+    let rows = restored.query_all(&READ_ROWS)?;
+    if rows.len() != 1 || rows[0].len() != 1 { return Result.Ok(5); }
+    match rows[0][0] { Register.RInt(n) if n == 19 => Result.Ok(1), _ => Result.Ok(6) }
+}
+fn probe_write_commit_rollback() -> Int {
+    match use_transactions() { Result.Ok(value) => value, Result.Err(_) => 7 }
+}
+
+type External is { number: &Int };
+implement SqliteTransactionWork for External {
+    type Output = &Int;
+    fn run(self, session: SqliteTransactionSession) -> Result<&Int, SqliteApiDbError> { Result.Ok(self.number) }
+}
+fn outside_lives_on(outside: &Int) -> Result<&Int, SqliteApiDbError> {
+    let db = open_admin()?;
+    let (restored, result) = db.with_transaction(External { number: outside });
+    restored.close();
+    result
+}
+fn probe_unrelated_reference() -> Int {
+    let n: Int = 53;
+    match outside_lives_on(&n) { Result.Ok(value) if *value == 53 => 1, _ => 8 }
+}
+
+type End is {};
+implement SqliteTransactionWork for End {
+    type Output = SqliteTransactionSession;
+    fn run(self, session: SqliteTransactionSession) -> Result<SqliteTransactionSession, SqliteApiDbError> {
+        match session.execute(&"BEGIN IMMEDIATE") {
+            Result.Err(SqliteApiDbError.DbMisuse(_)) => {},
+            _ => return Result.Err(SqliteApiDbError.DbConstraint("nested BEGIN admitted")),
+        }
+        match session.execute(&"COMMIT") {
+            Result.Err(SqliteApiDbError.DbMisuse(_)) => {},
+            _ => return Result.Err(SqliteApiDbError.DbConstraint("inner COMMIT admitted")),
+        }
+        Result.Ok(session)
+    }
+}
+fn boundaries() -> Result<Int, SqliteApiDbError> {
+    let db = open_admin()?;
+    let (mut returned, answer) = db.with_transaction(End {});
+    match &answer {
+        Result.Ok(old) => match old.execute(&"CREATE TABLE stale (n INTEGER)") {
+            Result.Err(SqliteApiDbError.DbMisuse(_)) => {},
+            _ => return Result.Ok(2),
+        },
+        Result.Err(_) => return Result.Ok(6),
+    }
+    returned.begin()?;
+    let (mut active, nested) = returned.with_transaction_immediate(End {});
+    match nested {
+        Result.Err(SqliteApiDbError.DbMisuse(_)) => {},
+        _ => return Result.Ok(3),
+    }
+    if !active.is_in_tx() { return Result.Ok(4); }
+    active.rollback()?;
+    Result.Ok(1)
+}
+fn probe_revoked_and_nested() -> Int {
+    match boundaries() { Result.Ok(n) => n, Result.Err(_) => 5 }
+}
+
+const MAKE: Text = "CREATE TABLE account (n INTEGER)";
+const FIRST: Text = "INSERT INTO account VALUES (23)";
+const SECOND: Text = "INSERT INTO account VALUES (61)";
+const READ: Text = "SELECT n FROM account";
+
+type Populate is { value: Text };
+implement SqliteTransactionWork for Populate {
+    type Output = ();
+    fn run(self, tx: SqliteTransactionSession) -> Result<(), SqliteApiDbError> {
+        tx.execute(&MAKE)?;
+        tx.execute(&self.value)
+    }
+}
+type Dual is {};
+implement SqliteTransactionWork for Dual {
+    type Output = Int;
+    fn run(self, primary: SqliteTransactionSession) -> Result<Int, SqliteApiDbError> {
+        primary.execute(&MAKE)?;
+        primary.execute(&FIRST)?;
+        let fresh = open_admin()?;
+        let (mut other, outcome) = fresh.with_transaction(Populate { value: SECOND });
+        outcome?;
+        row(&mut other)
+    }
+}
+fn row(db: &mut Database) -> Result<Int, SqliteApiDbError> {
+    let values = db.query_all(&READ)?;
+    if values.len() != 1 || values[0].len() != 1 {
+        return Result.Err(SqliteApiDbError.DbConstraint("wrong number of rows"));
+    }
+    match values[0][0] {
+        Register.RInt(n) => Result.Ok(n),
+        _ => Result.Err(SqliteApiDbError.DbConstraint("wrong register type")),
+    }
+}
+fn two() -> Result<Int, SqliteApiDbError> {
+    let a = open_admin()?;
+    let (mut primary, result) = a.with_transaction(Dual {});
+    let right = result?;
+    if primary.is_in_tx() { return Result.Ok(2); }
+    let left = row(&mut primary)?;
+    if left == 23 && right == 61 { Result.Ok(1) } else { Result.Ok(3) }
+}
+fn probe_connection_identity() -> Int {
+    match two() { Result.Ok(n) => n, Result.Err(_) => 4 }
+}
+
+const CREATE_PAYMENT: Text = "CREATE TABLE payment (amount INTEGER)";
+const READ_PAYMENT: Text = "SELECT amount FROM payment";
+
+type AddPayment is {};
+implement SqliteTransactionWork for AddPayment {
+    type Output = ();
+    fn run(self, session: SqliteTransactionSession) -> Result<(), SqliteApiDbError> {
+        session.execute(&CREATE_PAYMENT)?;
+        session.execute(&"INSERT INTO payment VALUES (41)")
+    }
+}
+
+fn payment_total() -> Result<Int, SqliteApiDbError> {
+    let db = open_admin()?;
+    let (mut committed, result) = db.with_transaction(AddPayment {});
+    result?;
+    let rows = committed.query_all(&READ_PAYMENT)?;
+    if rows.len() == 1 && rows[0].len() == 1 {
+        match rows[0][0] { Register.RInt(n) => Result.Ok(n), _ => Result.Ok(0) }
+    } else { Result.Ok(0) }
+}
+
+fn probe_callback_action() -> Int {
+    match payment_total() { Result.Ok(41) => 1, _ => 2 }
+}
+
+fn is_begin(sql: &Text) -> Bool {
+    match parse_one(sql) { Result.Ok(SqlStatement.SBeginTransaction) => true, _ => false }
+}
+fn probe_immediate_and_deferred() -> Int {
+    if is_begin(&"BEGIN IMMEDIATE") && is_begin(&"BEGIN DEFERRED TRANSACTION")
+        && !is_begin(&"BEGIN DEFERRED IMMEDIATE") { 1 } else { 2 }
+}
+
+fn check_open(db: &Database) -> Result<(), SqliteApiDbError> {
+    if db.is_in_tx() { Result.Ok(()) } else { Result.Err(SqliteApiDbError.DbMisuse("no active transaction")) }
+}
+type Inspect is {};
+implement SqliteTransactionWork for Inspect {
+    type Output = ();
+    fn run(self, session: SqliteTransactionSession) -> Result<(), SqliteApiDbError> {
+        session.inspect(check_open)
+    }
+}
+fn probe_ordinary_observer() -> Int {
+    let db = open_admin().unwrap();
+    let (returned, result) = db.with_transaction(Inspect {});
+    if result.is_ok() && !returned.is_in_tx() { 1 } else { 2 }
+}
+
+fn main() {
+    assert_eq(probe_immediate_and_deferred(), 1);
+    assert_eq(probe_ordinary_observer(), 1);
+    assert_eq(probe_write_commit_rollback(), 1);
+    assert_eq(probe_unrelated_reference(), 1);
+    assert_eq(probe_revoked_and_nested(), 1);
+    assert_eq(probe_connection_identity(), 1);
+    assert_eq(probe_callback_action(), 1);
+}

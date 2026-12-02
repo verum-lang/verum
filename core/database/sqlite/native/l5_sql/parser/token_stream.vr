@@ -354,6 +354,8 @@ fn keyword_eq(a: SqlKeyword, b: SqlKeyword) -> Bool {
         (KwOn, KwOn) => true,
         (KwUsing, KwUsing) => true,
         (KwBegin, KwBegin) => true,
+        (KwDeferred, KwDeferred) => true,
+        (KwImmediate, KwImmediate) => true,
         (KwCommit, KwCommit) => true,
         (KwRollback, KwRollback) => true,
         (KwTransaction, KwTransaction) => true,

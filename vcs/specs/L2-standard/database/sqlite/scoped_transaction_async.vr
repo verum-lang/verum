@@ -1,0 +1,22 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, transactions, ownership
+// @description: A transaction operation must finish synchronously before its session closes.
+// @expected-error: E427
+
+module sqlite_scoped_async_work;
+mount core.base.result.Result;
+mount core.database.sqlite.native.l7_api.{SqliteTransactionSession, SqliteTransactionWork, SqliteApiDbError};
+
+type Deferred is {};
+async fn delay() -> Int { 19 }
+
+implement SqliteTransactionWork for Deferred {
+    type Output = Int;
+    async fn run(self, session: SqliteTransactionSession) -> Result<Int, SqliteApiDbError> {
+        Result.Ok(delay().await)
+    }
+}
+
+fn main() {}

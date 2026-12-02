@@ -306,7 +306,7 @@ implement SqliteConnection {
 
     // Spindle façade forwards directly to the loom L7 affine surface.
     // `Transaction` is exposed under the same name; commit_tx/rollback_tx
-    // consume it; `with_transaction(body)` wraps both.
+    // consume it. This connection exposes the explicit transaction methods.
 
     /// Begin a deferred transaction. Callers must finish it through
     /// `commit_tx` / `rollback_tx`; this is an API obligation, not a

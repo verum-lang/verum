@@ -1,0 +1,25 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, transactions, ownership
+// @description: A transaction observer cannot store a borrow of the connection pager for its caller.
+// @expected-error: E312
+
+module sqlite_scoped_expired_observer;
+mount core.base.result.Result;
+mount core.database.sqlite.native.l1_pager.pager.Pager;
+mount core.database.sqlite.native.l7_api.{Database, SqliteApiDbError, SqliteTransactionSession, SqliteTransactionWork};
+type Leak is {};
+implement SqliteTransactionWork for Leak {
+    type Output = &Pager;
+    fn run(self, session: SqliteTransactionSession) -> Result<&Pager, SqliteApiDbError> {
+        let mut retained: Maybe<&Pager> = Maybe.None;
+        session.inspect(|db: &Database| -> Result<(),SqliteApiDbError> {
+            retained = Maybe.Some(db.pager_view());
+            Result.Ok(())
+        })?;
+        match retained { Maybe.Some(page) => Result.Ok(page), Maybe.None => Result.Err(SqliteApiDbError.DbBusy) }
+    }
+}
+
+fn main() {}

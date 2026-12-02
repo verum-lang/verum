@@ -1,0 +1,21 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, transactions, ownership
+// @description: Moving a database into a scoped transaction leaves the returned connection as the only usable database handle.
+// @expected-error: E310
+
+module sqlite_scoped_reuse;
+mount core.base.result.Result;
+mount core.database.sqlite.native.l7_api.{Database, SqliteTransactionWork, SqliteTransactionSession, SqliteApiDbError};
+type Finish is {};
+implement SqliteTransactionWork for Finish {
+    type Output = ();
+    fn run(self, session: SqliteTransactionSession) -> Result<(), SqliteApiDbError> { Result.Ok(()) }
+}
+fn duplicate(db: Database) -> (Database, Database) {
+    let (returned, _) = db.with_transaction(Finish {});
+    (returned, db)
+}
+
+fn main() {}
