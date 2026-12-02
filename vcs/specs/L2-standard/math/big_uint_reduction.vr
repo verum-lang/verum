@@ -1,0 +1,54 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: math, bigint, arithmetic
+// @description: Check normalized long division and public modular exponentiation against independent integer results.
+
+module big_uint_remainders;
+mount core.math.big_uint.{BigUint, rem, modexp};
+mount core.encoding.hex.decode;
+
+fn number(s: &Text) -> BigUint {
+    let bytes = decode(s).unwrap();
+    BigUint.from_bytes_be(bytes.as_slice())
+}
+
+fn check_remainder(dividend: &Text, divisor: &Text, expected: &Text) -> Bool {
+    let a = number(dividend);
+    let b = number(divisor);
+    let result = rem(&a, &b);
+    result.equals(&number(expected))
+}
+
+fn probe_division() -> Int {
+    // zero modulus
+    if !check_remainder("1234", "00", "00") { return -1; }
+    // exact
+    if !check_remainder("abcdef123456", "abcdef123456", "00") { return -2; }
+    // smaller
+    if !check_remainder("0100000000", "0100000001", "0100000000") { return -3; }
+    // single word
+    if !check_remainder("40000000000000000000000000000000003039", "fffffffb", "9c403039") { return -4; }
+    // large shift
+    if !check_remainder("8000000000000000000000000000000000000000000000000000005b", "010000000000000001", "ffffffff8000005c") { return -5; }
+    // add back
+    if !check_remainder("80000000800000000000000100000000", "800000000000000000000001", "800000000000000000000000") { return -6; }
+    // quotient cap
+    if !check_remainder("80000000fffffffeffffffff", "80000000ffffffff", "80000000fffffffe") { return -7; }
+    // quotient correction
+    if !check_remainder("0d49d798d6e3e6c965ce6e26f637a7093cd3bb12eb85d729afea0850", "ea5bd42b67a66187d215c434", "a6f17a54e53848950d0cb248") { return -8; }
+    1
+}
+
+fn probe_wide_power() -> Int {
+    let n = number("b0186219f5fde5909a98312a223476da91fede5b8f0ba10b27c185580d238ec4b00bf95fc71bacb94f7549112a6fc0b60f57b74ef549c2a004987e4eff707648ebb133f5b4bf4bb765cd3b21be4e999912cfd17b7e73c98886f1e1843f6f9e3cfc9dc324adaace3aedcebab29ca29fe3522555338dced0a05cee7e2bc7d572e7798efb4c132cd2ff1832cc9c887f8977e26add039540be0ab6ef407f508956abed67c8f50eec64838c94c6f102e0b20e87f53b61adeed893f67928afdafbb8d75ccea12cf01e7c7f77227addd5736f55d2be3e7e627286cab3c351af61f5cb0151bfafd6d56eafa722718410fd5391cbd8299dbbc86fa493ad701fc44b712be5");
+    let base = number("65a435a16ae53b85315f89bcf6527dc52dbeddbc34baf480abacd00ef18be025ee187700277703b1e022527c871a5fadd87a84e630383d00d39dddca7598404412c526e19d15646c6dbb74e1b6074c1160df2b64584ada0ca478e2363e808c5281017c8082f28fcb0443febd061b511df49c03dd15e4f79217acca2dc062415d9f089f3af5fd9ce181c6d54f2727d935fe403154777382908a287a55a44a384527bcf02f100ea5043f790f3a5168ae0daacea936d4c82d011084dd263976da06ee0680b2f49cbaa0ebdfd06e4dfa38b3d09551fa546827494a505c378db6dadf44684a183ebd4b199e4542c37763dfc9cdb3569887af5f9838f56944df286263");
+    let e = BigUint.from_u64(65537_u64);
+    let value = modexp(&base, &e, &n);
+    if value.equals(&number("01ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff003031300d060960864801650304020105000420ff56ea654e42a863c9f5dbde4b1e351f9b1e8b9381af593e80d1cc2ddf532044")) { 1 } else { -1 }
+}
+
+fn main() {
+    assert_eq(probe_division(), 1);
+    assert_eq(probe_wide_power(), 1);
+}
