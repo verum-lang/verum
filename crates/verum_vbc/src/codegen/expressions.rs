@@ -6750,25 +6750,9 @@ impl VbcCodegen {
                 } else {
                     Reg(0)
                 };
-                // dyn:-prefixed token — same discipline as the
-                // compile_method_call context branch.  The dyn: handler
-                // reads the RECEIVER's type_id from the object header and
-                // walks receiver override -> protocol default -> builtin;
-                // a bare method name would instead fall to the
-                // first-suffix-wins '*.method' scan and could bind a
-                // FOREIGN body (build-order dependent).
-                let ctx_method_name = format!("dyn:{}.{}", ctx_name, method);
-                let method_id = self.intern_string(&ctx_method_name);
                 let result = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::CallM {
-                    dst: result,
-                    receiver: ctx_value_reg,
-                    method_id,
-                    args: crate::instruction::RegRange {
-                        start: args_start,
-                        count: args.len() as u8,
-                    },
-                });
+                self.emit_context_member(&ctx_name, &method, result, ctx_value_reg,
+                    crate::instruction::RegRange { start: args_start, count: args.len() as u8 })?;
                 self.ctx.free_temp(ctx_value_reg);
                 return Ok(Some(result));
             }
@@ -13384,23 +13368,8 @@ impl VbcCodegen {
             };
 
             let result = self.ctx.alloc_temp();
-            // Context method calls use dyn: prefix for type_id dispatch.
-            // Context declarations create TypeDescriptors, enabling
-            // implement Protocol for Type to populate TypeDescriptor.protocols.
-            // The dyn: handler reads type_id from object header → correct dispatch.
-            let ctx_method_name = format!("dyn:{}.{}", ctx_name, method.name);
-            let method_id = self.intern_string(&ctx_method_name);
-
-            // Emit method call on the context value
-            self.ctx.emit(Instruction::CallM {
-                dst: result,
-                receiver: ctx_value_reg,
-                method_id,
-                args: crate::instruction::RegRange {
-                    start: args_start,
-                    count: args.len() as u8,
-                },
-            });
+            self.emit_context_member(&ctx_name, &method.name, result, ctx_value_reg,
+                crate::instruction::RegRange { start: args_start, count: args.len() as u8 })?;
 
             self.ctx.free_temp(ctx_value_reg);
 

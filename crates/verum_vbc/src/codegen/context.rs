@@ -2248,7 +2248,7 @@ impl CodegenContext {
                 b: _,
                 offset: o,
             } => *o = offset,
-            Instruction::CtxProvide { body_offset, .. } => *body_offset = offset,
+            Instruction::CtxProvide { body_offset, .. } | Instruction::ProvideContextMethods { body_offset, .. } => *body_offset = offset,
             Instruction::TryBegin { handler_offset } => *handler_offset = offset,
             _ => {}
         }
@@ -2373,13 +2373,9 @@ impl CodegenContext {
     }
 
     /// Emits a forward CtxProvide instruction with body offset to be patched.
-    pub fn emit_forward_context_provide(&mut self, end_label: &str, ctx_type: u32, value: Reg) {
+    pub fn emit_forward_context_provide(&mut self, end_label: &str, binding: Instruction) {
         self.record_forward_jump(end_label);
-        self.emit(Instruction::CtxProvide {
-            ctx_type,
-            value,
-            body_offset: 0, // Placeholder - will be patched
-        });
+        self.emit(binding);
     }
 
     /// Returns the current instruction index.

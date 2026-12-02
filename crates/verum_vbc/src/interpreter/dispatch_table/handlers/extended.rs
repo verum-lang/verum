@@ -276,6 +276,8 @@ pub(in super::super) fn handle_extended(
             }
             super::method_dispatch::handle_bound_method(state, Some(receiver), protocol)
         }
+        Some(ExtendedSubOpcode::ProvideContextMethods) => super::context::provide_methods(state),
+        Some(ExtendedSubOpcode::CallContextMethod) => super::context::call_method(state),
         Some(ExtendedSubOpcode::CloneTyped) => super::copy_typed::handle(state),
         Some(ExtendedSubOpcode::RetainCopy) => super::retain_copy::handle(state),
         Some(ExtendedSubOpcode::DropTyped) => super::cbgr::handle_drop_typed(state),
@@ -939,6 +941,7 @@ mod make_variant_typed_validation_tests {
             is_transparent_wrapper: false,
         declared_layout: None,
         source_declaration: None,
+        structural_context_methods: None,
         blanket_implementations: Default::default(),
         source_inherent_implementations: Default::default(),
         };

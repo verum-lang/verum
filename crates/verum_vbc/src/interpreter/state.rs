@@ -1066,6 +1066,13 @@ pub struct ContextEntry {
     pub stack_depth: usize,
     kind: ContextEntryKind,
     present: bool,
+    methods: Option<Arc<ContextMethodTable>>,
+}
+
+#[derive(Debug)]
+pub(crate) struct ContextMethodTable {
+    pub receiver: crate::types::TypeRef,
+    pub targets: verum_common::List<crate::module::FunctionId>,
 }
 
 impl ContextEntry {
@@ -1082,14 +1089,20 @@ impl ContextStack {
     pub fn new() -> Self { Self::default() }
 
     pub fn provide(&mut self, ctx_type: u32, value: Value, stack_depth: usize) {
+        self.provide_lexical(ctx_type, value, stack_depth, None);
+    }
+
+    pub(crate) fn provide_lexical(&mut self, ctx_type: u32, value: Value, stack_depth: usize, methods: Option<ContextMethodTable>) {
         self.entries.push(ContextEntry {
             ctx_type, value, stack_depth, kind: ContextEntryKind::Lexical, present: true,
+            methods: methods.map(Arc::new),
         });
     }
 
     pub(crate) fn provide_explicit(&mut self, ctx_type: u32, value: Value, stack_depth: usize) {
         self.entries.push(ContextEntry {
             ctx_type, value, stack_depth, kind: ContextEntryKind::Explicit, present: true,
+            methods: None,
         });
     }
 
@@ -1098,9 +1111,17 @@ impl ContextStack {
     }
 
     pub fn get(&self, ctx_type: u32) -> Option<Value> {
-        self.entries.iter().rev()
-            .find(|entry| !entry.is_frame() && entry.ctx_type == ctx_type)
-            .and_then(|entry| entry.present.then_some(entry.value))
+        self.entry(ctx_type).map(|entry| entry.value)
+    }
+
+    fn entry(&self, ctx_type: u32) -> Option<&ContextEntry> {
+        self.entries.iter().rev().find(|entry| !entry.is_frame() && entry.ctx_type == ctx_type)
+            .filter(|entry| entry.present)
+    }
+
+    pub(crate) fn context_methods(&self, ctx_type: u32, receiver: Value) -> Option<&ContextMethodTable> {
+        let entry = self.entry(ctx_type)?;
+        (entry.value.to_bits() == receiver.to_bits()).then(|| entry.methods.as_deref()).flatten()
     }
 
     pub(crate) fn set_slot(&mut self, ctx_type: u32, value: Value, depth: usize) {
@@ -1111,6 +1132,7 @@ impl ContextStack {
         {
             entry.value = value;
             entry.present = true;
+            entry.methods = None;
         } else {
             self.provide_explicit(ctx_type, value, depth);
         }
@@ -1125,6 +1147,7 @@ impl ContextStack {
             if !current || entry.ctx_type != ctx_type { return true; }
             // Retain the delimiter of a cleared lexical binding for CtxEnd.
             entry.present = false;
+            entry.methods = None;
             !matches!(entry.kind, ContextEntryKind::Explicit)
         });
         if start > 0 {
@@ -1133,6 +1156,7 @@ impl ContextStack {
             self.entries.push(ContextEntry {
                 ctx_type, value: Value::nil(), stack_depth: 0,
                 kind: ContextEntryKind::Explicit, present: false,
+                methods: None,
             });
         }
     }
@@ -1146,6 +1170,7 @@ impl ContextStack {
         self.entries.push(ContextEntry {
             ctx_type: 0, value: Value::nil(), stack_depth: 0,
             kind: ContextEntryKind::Frame { _token: token }, present: false,
+            methods: None,
         });
         Some(address)
     }

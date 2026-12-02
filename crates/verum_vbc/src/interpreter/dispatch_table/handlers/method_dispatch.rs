@@ -612,7 +612,7 @@ fn borrow_method_receiver(
 }
 
 /// Enter a resolved body using the receiver convention on its declaration.
-fn enter_resolved_method(
+pub(super) fn enter_resolved_method(
     state: &mut InterpreterState,
     target: FunctionId,
     receiver: Value,

@@ -53,6 +53,8 @@ pub struct Reachability {
     /// implicit function edges: `drop_fn`, `clone_fn`, and protocol
     /// dispatch-table methods.
     pub reachable_type_ids: HashSet<u32>,
+    /// Runtime lexical installations reachable from these roots, in declared member order.
+    pub structural_context_targets: verum_common::Map<(u32, u16), verum_common::OrderedSet<u32>>,
 }
 
 /// Compute the conservative reachable set for `module`.
@@ -181,6 +183,20 @@ pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<
         };
         for instr in instrs {
             match instr {
+                Instruction::ProvideContextMethods { ctx_type, receiver, methods, .. } => {
+                    for (member, target) in methods.iter().enumerate() {
+                        let invalid = |reason: String| VbcError::InvalidInstructionEncoding {
+                            offset: f.bytecode_offset as usize, reason,
+                        };
+                        let ordinal = u16::try_from(member).map_err(|_| invalid("invalid context method ordinal".into()))?;
+                        let concrete = module.specialized_context_method(*ctx_type, member, receiver, *target)
+                            .map_err(|error| invalid(error.to_string()))?;
+                        // Pre-specialization callers still need the exact generic source body.
+                        let selected = concrete.unwrap_or(*target);
+                        out.structural_context_targets.entry((*ctx_type, ordinal)).or_default().insert(selected.0);
+                        push(selected.0, out, queue);
+                    }
+                }
                 Instruction::DropTyped { type_ref, .. } => {
                     if !scanned_drops.contains(type_ref) {
                         scanned_drops.insert(type_ref.clone());

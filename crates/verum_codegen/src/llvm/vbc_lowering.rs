@@ -1247,6 +1247,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 std::env::var("VERUM_NO_REACHABILITY_LOWERING").as_deref() == Ok("1");
             let has_entry = entry_index.is_some();
             if scoped_lowering_enabled(kill_switch, has_entry) {
+                if let Some(index) = &self.func_name_index {
+                    let _ = index.structural_context_targets.set(Ok(reach.structural_context_targets));
+                }
                 Some(ids)
             } else {
                 None

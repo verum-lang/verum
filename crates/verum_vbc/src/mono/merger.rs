@@ -630,7 +630,7 @@ impl ModuleMerger {
                         *offset = o;
                     }
                 }
-                Instruction::CtxProvide { body_offset, .. } => {
+                Instruction::CtxProvide { body_offset, .. } | Instruction::ProvideContextMethods { body_offset, .. } => {
                     if let Some(o) = to_instr(*body_offset) {
                         *body_offset = o;
                     }

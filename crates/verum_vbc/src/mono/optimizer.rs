@@ -186,7 +186,7 @@ impl SpecializationOptimizer {
             | Instruction::JmpIf { offset, .. }
             | Instruction::JmpNot { offset, .. }
             | Instruction::JmpCmp { offset, .. } => Some(*offset),
-            Instruction::CtxProvide { body_offset, .. } => Some(*body_offset),
+            Instruction::CtxProvide { body_offset, .. } | Instruction::ProvideContextMethods { body_offset, .. } => Some(*body_offset),
             Instruction::TryBegin { handler_offset } => Some(*handler_offset),
             _ => None,
         }
@@ -199,7 +199,7 @@ impl SpecializationOptimizer {
             | Instruction::JmpIf { offset, .. }
             | Instruction::JmpNot { offset, .. }
             | Instruction::JmpCmp { offset, .. } => *offset = new,
-            Instruction::CtxProvide { body_offset, .. } => *body_offset = new,
+            Instruction::CtxProvide { body_offset, .. } | Instruction::ProvideContextMethods { body_offset, .. } => *body_offset = new,
             Instruction::TryBegin { handler_offset } => *handler_offset = new,
             _ => {}
         }

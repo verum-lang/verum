@@ -42,6 +42,8 @@ pub(crate) fn rewrite_named_operands(
         | Instruction::Panic { message_id: id }
         | Instruction::Assert { message_id: id, .. }
         | Instruction::CtxGet { ctx_type: id, .. }
+        | Instruction::ProvideContextMethods { ctx_type: id, .. }
+        | Instruction::CallContextMethod { ctx_type: id, .. }
         | Instruction::CtxProvide { ctx_type: id, .. } => *id = map(*id)?,
         Instruction::CtxCheckNegative { ctx_type, func_name } => {
             *ctx_type = map(*ctx_type)?;
@@ -118,6 +120,10 @@ pub trait IdRemap {
 /// archive merge in lockstep.
 pub fn rewrite_instruction_ids(instr: &mut Instruction, remap: &dyn IdRemap) {
     match instr {
+        Instruction::ProvideContextMethods { receiver, methods, .. } => {
+            rewrite_type_ref_ids(receiver, remap);
+            for method in methods { *method = remap.map_function(*method); }
+        }
         Instruction::BindProtocolReceiver { receiver, application } => {
             rewrite_type_ref_ids(receiver, remap);
             rewrite_type_ref_ids(application, remap);

@@ -107,6 +107,24 @@ pub(crate) fn validate_type_descriptor_diagnostic(
     descriptor: &TypeDescriptor,
     strings: &StringTable,
 ) -> Result<(), SourceDeclarationDiagnostic> {
+    if let Some(methods) = &descriptor.structural_context_methods {
+        if descriptor.kind != TypeKind::Protocol || descriptor.source_declaration.is_some()
+            || descriptor.variants.len() != methods.len() || methods.len() > crate::module::MAX_CONTEXT_METHODS {
+            return Err("structural context header differs from its ordered operations".into());
+        }
+        let mut names = Set::new();
+        for (index, (method, slot)) in methods.iter().zip(&descriptor.variants).enumerate() {
+            verum_ast::source_signature::validate_source_signature(method, true)
+                .map_err(SourceDeclarationDiagnostic::from)?;
+            let count = method.params.iter().filter(|p| matches!(p.kind, FunctionParamKind::Regular { .. })).count();
+            if !names.insert(&method.name.name)
+                || strings.get(slot.name) != Some(method.name.as_str()) || slot.tag != index as u32
+                || slot.method_dispatch != Some(verum_ast::method_dispatch::MethodDispatch::from_declaration(method))
+                || !matches!(&slot.payload, Some(TypeRef::Function { params, is_async, .. }) if params.len() == count && *is_async == method.is_async) {
+                return Err("structural context operation differs from its declaration".into());
+            }
+        }
+    }
     for row in &descriptor.blanket_implementations {
         if descriptor.kind != TypeKind::Protocol || descriptor.source_declaration.is_none()
             || row.protocol.0 != descriptor.id.0 || row.application.is_none()

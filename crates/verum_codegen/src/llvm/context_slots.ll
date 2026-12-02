@@ -2,7 +2,7 @@
 ; inherited overlay. Reads cross it, writes and scope ends stay above it.
 ; Entry kinds are flat=0, lexical=1, frame=2, explicit provide=3.
 ; Bit 2 masks a binding cleared inside its scope.
-%context.entry = type { ptr, i64, i64, i64 }
+%context.entry = type { ptr, i64, i64, i64, ptr }
 @context.head = internal thread_local global ptr null
 @context.depth = internal thread_local global i64 0
 
@@ -15,7 +15,7 @@ declare void @verum_internal_exit_i64(i64) noreturn
 
 define internal ptr @context.push(i64 %key, i64 %value, i64 %kind) {
 entry:
-  %node = call ptr @verum_alloc(i64 32)
+  %node = call ptr @verum_alloc(i64 ptrtoint (ptr getelementptr (%context.entry, ptr null, i32 1) to i64))
   %failed = icmp eq ptr %node, null
   br i1 %failed, label %oom, label %publish
 oom:
@@ -30,6 +30,8 @@ publish:
   store i64 %key, ptr %k
   store i64 %value, ptr %v
   store i64 %kind, ptr %t
+  %methods = getelementptr %context.entry, ptr %node, i32 0, i32 4
+  store ptr null, ptr %methods
   store ptr %node, ptr @context.head
   ret ptr %node
 }
@@ -99,6 +101,55 @@ define void @verum_ctx_provide(i32 %slot, i64 %value, i64 %depth) {
   ret void
 }
 
+; Immutable provider tables contain the declared count followed by concrete method IDs.
+define void @verum_ctx_bind_methods(i32 %slot, ptr %table) {
+  %node = load ptr, ptr @context.head
+  %key_ptr = getelementptr %context.entry, ptr %node, i32 0, i32 1
+  %key = load i64, ptr %key_ptr
+  %expected = zext i32 %slot to i64
+  %matches = icmp eq i64 %key, %expected
+  br i1 %matches, label %bind, label %bad
+bind:
+  %methods = getelementptr %context.entry, ptr %node, i32 0, i32 4
+  store ptr %table, ptr %methods
+  ret void
+bad:
+  call void @verum_internal_exit_i64(i64 1)
+  unreachable
+}
+
+define i32 @verum_ctx_method(i32 %slot, i64 %receiver, i32 %member) {
+  %key = zext i32 %slot to i64
+  %node = call ptr @context.find(i64 %key, i1 false)
+  %missing = icmp eq ptr %node, null
+  br i1 %missing, label %bad, label %test
+test:
+  %kind_ptr = getelementptr %context.entry, ptr %node, i32 0, i32 3
+  %kind = load i64, ptr %kind_ptr
+  %lexical = icmp eq i64 %kind, 1
+  %value_ptr = getelementptr %context.entry, ptr %node, i32 0, i32 2
+  %value = load i64, ptr %value_ptr
+  %same = icmp eq i64 %value, %receiver
+  %methods = getelementptr %context.entry, ptr %node, i32 0, i32 4
+  %table = load ptr, ptr %methods
+  %provided = icmp ne ptr %table, null
+  %live = and i1 %lexical, %provided
+  %ok = and i1 %live, %same
+  br i1 %ok, label %lookup, label %bad
+lookup:
+  %count = load i32, ptr %table
+  %valid = icmp ult i32 %member, %count
+  br i1 %valid, label %load, label %bad
+load:
+  %ordinal = add i32 %member, 1
+  %element = getelementptr i32, ptr %table, i32 %ordinal
+  %target = load i32, ptr %element
+  ret i32 %target
+bad:
+  call void @verum_internal_exit_i64(i64 1)
+  unreachable
+}
+
 ; Remove an entry by updating its predecessor link. A lexical end skips
 ; manual slots inserted during the scope, even after a clear of that scope.
 define internal void @context.end(i64 %key, i8 %mode) {
@@ -131,7 +182,7 @@ next:
 erase:
   %previous = load ptr, ptr %node
   store ptr %previous, ptr %link
-  call void @verum_dealloc(ptr %node, i64 32)
+  call void @verum_dealloc(ptr %node, i64 ptrtoint (ptr getelementptr (%context.entry, ptr null, i32 1) to i64))
   br label %done
 done:
   ret void
@@ -220,7 +271,7 @@ next:
 erase:
   %previous = load ptr, ptr %node
   store ptr %previous, ptr %link
-  call void @verum_dealloc(ptr %node, i64 32)
+  call void @verum_dealloc(ptr %node, i64 ptrtoint (ptr getelementptr (%context.entry, ptr null, i32 1) to i64))
   br label %scan
 inherited:
   call ptr @context.push(i64 %slot, i64 0, i64 4)
@@ -255,7 +306,7 @@ pop:
   %kind = load i64, ptr %t
   %boundary = icmp eq i64 %kind, 2
   store ptr %previous, ptr @context.head
-  call void @verum_dealloc(ptr %node, i64 32)
+  call void @verum_dealloc(ptr %node, i64 ptrtoint (ptr getelementptr (%context.entry, ptr null, i32 1) to i64))
   br i1 %boundary, label %done, label %pop
 done:
   %next = sub i64 %depth, 1

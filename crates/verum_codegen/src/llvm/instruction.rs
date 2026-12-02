@@ -4,6 +4,7 @@
 //! to their LLVM IR equivalents.
 
 use verum_llvm::module::Module;
+mod structural_context;
 use verum_llvm::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
 use verum_llvm::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue};
 use verum_llvm::{AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate};
@@ -6408,6 +6409,10 @@ fn lower_instruction_impl<'ctx>(
         // Context System Operations (0xB0-0xB2)
         // ====================================================================
         Instruction::CtxGet { dst, ctx_type } => lower_ctx_get(ctx, *dst, *ctx_type),
+        Instruction::ProvideContextMethods { ctx_type, value, receiver, methods, .. } =>
+            structural_context::provide(ctx, *ctx_type, *value, receiver, methods),
+        Instruction::CallContextMethod { dst, receiver, ctx_type, member, args } =>
+            structural_context::call(ctx, *dst, *receiver, *ctx_type, *member, args),
 
         Instruction::CtxProvide {
             ctx_type,
@@ -30348,6 +30353,9 @@ fn lower_extended<'ctx>(
             }
             lower_exception_disposition(ctx, dst)
         }
+        Some(ExtendedSubOpcode::ProvideContextMethods | ExtendedSubOpcode::CallContextMethod) => Err(LlvmLoweringError::unsupported(
+            "structural contexts require their canonical decoded instruction",
+        )),
         Some(ExtendedSubOpcode::BindMethodReceiver | ExtendedSubOpcode::BindProtocolReceiver) => Err(LlvmLoweringError::unsupported(
             "BindMethodReceiver requires the canonical decoded instruction",
         )),

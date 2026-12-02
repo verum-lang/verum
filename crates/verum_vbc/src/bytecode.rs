@@ -111,6 +111,24 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             encode_type_ref(type_ref, output);
         }
 
+        Instruction::ProvideContextMethods { ctx_type, value, body_offset, receiver, methods } => {
+            output.extend([Opcode::Extended.to_byte(), ExtendedSubOpcode::ProvideContextMethods.to_byte()]);
+            encode_varint(u64::from(*ctx_type), output);
+            encode_reg(*value, output);
+            encode_signed_varint(i64::from(*body_offset), output);
+            encode_type_ref(receiver, output);
+            encode_varint(methods.len() as u64, output);
+            for method in methods { encode_varint(u64::from(method.0), output); }
+        }
+        Instruction::CallContextMethod { dst, receiver, ctx_type, member, args } => {
+            output.extend([Opcode::Extended.to_byte(), ExtendedSubOpcode::CallContextMethod.to_byte()]);
+            encode_reg(*dst, output);
+            encode_reg(*receiver, output);
+            encode_varint(u64::from(*ctx_type), output);
+            encode_varint(u64::from(*member), output);
+            encode_reg_range(*args, output);
+        }
+
         Instruction::TypeResource { dst, type_ref } | Instruction::TargetHasAtomic { dst, type_ref } => {
             output.push(Opcode::Extended.to_byte());
             output.push(if matches!(instr, Instruction::TargetHasAtomic { .. }) {
@@ -5515,6 +5533,30 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                 Some(ExtendedSubOpcode::TargetHasFeature) => Ok(Instruction::TargetHasFeature {
                     dst: decode_reg(data, offset)?, feature: decode_reg(data, offset)?,
                 }),
+                Some(ExtendedSubOpcode::ProvideContextMethods) => {
+                    let bad = || VbcError::Deserialization("structural context operand exceeds its wire bound".into());
+                    let ctx_type = u32::try_from(decode_varint(data, offset)?).map_err(|_| bad())?;
+                    let value = decode_reg(data, offset)?;
+                    let body_offset = i32::try_from(decode_signed_varint(data, offset)?).map_err(|_| bad())?;
+                    let receiver = decode_type_ref(data, offset)?;
+                    let count = decode_varint(data, offset)?;
+                    if count > crate::module::MAX_CONTEXT_METHODS as u64 { return Err(bad()); }
+                    let mut methods = verum_common::List::with_capacity(count as usize);
+                    for _ in 0..count {
+                        let id = u32::try_from(decode_varint(data, offset)?).map_err(|_| bad())?;
+                        methods.push(crate::module::FunctionId(id));
+                    }
+                    Ok(Instruction::ProvideContextMethods { ctx_type, value, body_offset, receiver, methods })
+                }
+                Some(ExtendedSubOpcode::CallContextMethod) => {
+                    let bad = || VbcError::Deserialization("structural context operand exceeds its wire bound".into());
+                    Ok(Instruction::CallContextMethod {
+                        dst: decode_reg(data, offset)?, receiver: decode_reg(data, offset)?,
+                        ctx_type: u32::try_from(decode_varint(data, offset)?).map_err(|_| bad())?,
+                        member: u16::try_from(decode_varint(data, offset)?).map_err(|_| bad())?,
+                        args: decode_reg_range(data, offset)?,
+                    })
+                }
                 Some(ExtendedSubOpcode::BindProtocolReceiver) => Ok(Instruction::BindProtocolReceiver {
                     receiver: decode_type_ref(data, offset)?,
                     application: decode_type_ref(data, offset)?,
@@ -6904,7 +6946,7 @@ pub(crate) fn map_control_offsets(instruction: &mut Instruction, mut map: impl F
         | Instruction::JmpCmp { offset, .. } => *offset = map(*offset),
         Instruction::TryBegin { handler_offset } => *handler_offset = map(*handler_offset),
         Instruction::Guard { deopt_offset, .. } => *deopt_offset = map(*deopt_offset),
-        Instruction::CtxProvide { body_offset, .. } => *body_offset = map(*body_offset),
+        Instruction::CtxProvide { body_offset, .. } | Instruction::ProvideContextMethods { body_offset, .. } => *body_offset = map(*body_offset),
         Instruction::Switch {
             default_offset,
             cases,

@@ -2230,30 +2230,12 @@ fn scan_module_symbols(module: &VbcModule) -> ModuleSymbolView {
             let body = &module.bytecode[body_start..body_end];
             if let Ok(instructions) = verum_vbc::bytecode::decode_instructions(body) {
                 for instr in &instructions {
-                    match instr {
-                        // UMBRELLA-MOUNT-PRUNE-1: every fn-id-carrying
-                        // operand is a call edge for reachability
-                        // purposes — a function whose id is embedded in
-                        // a closure/spawn/generator/generic-call
-                        // instruction can execute at runtime exactly
-                        // like a direct Call target. Pre-fix only
-                        // Call/TailCall were harvested, so closure
-                        // bodies (`NewClosure`), spawned tasks
-                        // (`Spawn`), generator bodies (`GenCreate`)
-                        // and generic targets (`CallG`) were invisible
-                        // to the BFS and survived only via the
-                        // merge-all safety net that the merge pruner
-                        // removes.
-                        Instruction::Call { func_id, .. }
-                        | Instruction::TailCall { func_id, .. }
-                        | Instruction::NewClosure { func_id, .. }
-                        | Instruction::CallG { func_id, .. }
-                        | Instruction::GenCreate { func_id, .. }
-                        | Instruction::Spawn { func_id, .. } => {
-                            if let Some(callee) = id_to_name.get(func_id) {
-                                callees.push(callee.clone());
-                            }
+                    for func_id in instr.direct_callable_operands() {
+                        if let Some(callee) = id_to_name.get(func_id) {
+                            callees.push(callee.clone());
                         }
+                    }
+                    match instr {
                         Instruction::CallM { method_id, .. } => {
                             if let Some(callee) = name_by_id.get(&StringId(*method_id)) {
                                 callees.push(callee.clone());
@@ -4624,71 +4606,66 @@ fn compute_merge_keep_sets(
             }
         };
         for ins in instrs {
-            match ins {
-                Instruction::Call { func_id, .. }
-                | Instruction::TailCall { func_id, .. }
-                | Instruction::NewClosure { func_id, .. }
-                | Instruction::CallG { func_id, .. }
-                | Instruction::GenCreate { func_id, .. }
-                | Instruction::Spawn { func_id, .. } => {
-                    if let Some(needle) = trace_needle.as_deref() {
-                        let callee_desc = aux[idx]
-                            .fn_name_by_id
-                            .get(func_id)
-                            .copied()
-                            .or_else(|| aux[idx].external_name_by_id.get(func_id).copied())
-                            .unwrap_or("<unknown>");
-                        if callee_desc.contains(needle) {
-                            eprintln!(
-                                "[mount-prune-trace] edge entry={} caller_fid={} -> callee_id={} callee='{}' local={} ext_resolved={}",
-                                decoded[idx].0,
-                                fid,
-                                func_id,
-                                callee_desc,
-                                aux[idx].desc_by_id.contains_key(func_id),
-                                aux[idx]
-                                    .external_name_by_id
-                                    .get(func_id)
-                                    .map(|n| name_to_loc.contains_key(*n))
-                                    .unwrap_or(false),
-                            );
-                        }
-                    }
-                    if aux[idx].desc_by_id.contains_key(func_id) {
-                        push_fn!(idx, *func_id);
-                    } else if let Some(name) =
-                        aux[idx].external_name_by_id.get(func_id).copied()
-                    {
-                        // Exact spelling first; then the query's own
-                        // 2-segment suffix (rooted caller spelling vs
-                        // short descriptor spelling — the mirror image
-                        // of the index-side suffix key).  First-wins
-                        // homonym resolution over-keeps at worst — the
-                        // merge remap still picks the real dispatch
-                        // target; the keep set only guarantees the
-                        // body is PRESENT.
-                        let loc = name_to_loc.get(name).copied().or_else(|| {
-                            let segs: Vec<&str> = name.split('.').collect();
-                            if segs.len() >= 3 {
-                                name_to_loc
-                                    .get(
-                                        format!(
-                                            "{}.{}",
-                                            segs[segs.len() - 2],
-                                            segs[segs.len() - 1]
-                                        )
-                                        .as_str(),
-                                    )
-                                    .copied()
-                            } else {
-                                None
-                            }
-                        });
-                        if let Some((eidx, efid)) = loc {
-                            push_fn!(eidx, efid);
-                        }
+            for func_id in ins.direct_callable_operands() {
+                if let Some(needle) = trace_needle.as_deref() {
+                    let callee_desc = aux[idx]
+                        .fn_name_by_id
+                        .get(func_id)
+                        .copied()
+                        .or_else(|| aux[idx].external_name_by_id.get(func_id).copied())
+                        .unwrap_or("<unknown>");
+                    if callee_desc.contains(needle) {
+                        eprintln!(
+                            "[mount-prune-trace] edge entry={} caller_fid={} -> callee_id={} callee='{}' local={} ext_resolved={}",
+                            decoded[idx].0,
+                            fid,
+                            func_id,
+                            callee_desc,
+                            aux[idx].desc_by_id.contains_key(func_id),
+                            aux[idx]
+                                .external_name_by_id
+                                .get(func_id)
+                                .map(|n| name_to_loc.contains_key(*n))
+                                .unwrap_or(false),
+                        );
                     }
                 }
+                if aux[idx].desc_by_id.contains_key(func_id) {
+                    push_fn!(idx, *func_id);
+                } else if let Some(name) =
+                    aux[idx].external_name_by_id.get(func_id).copied()
+                {
+                    // Exact spelling first; then the query's own
+                    // 2-segment suffix (rooted caller spelling vs
+                    // short descriptor spelling — the mirror image
+                    // of the index-side suffix key).  First-wins
+                    // homonym resolution over-keeps at worst — the
+                    // merge remap still picks the real dispatch
+                    // target; the keep set only guarantees the
+                    // body is PRESENT.
+                    let loc = name_to_loc.get(name).copied().or_else(|| {
+                        let segs: Vec<&str> = name.split('.').collect();
+                        if segs.len() >= 3 {
+                            name_to_loc
+                                .get(
+                                    format!(
+                                        "{}.{}",
+                                        segs[segs.len() - 2],
+                                        segs[segs.len() - 1]
+                                    )
+                                    .as_str(),
+                                )
+                                .copied()
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((eidx, efid)) = loc {
+                        push_fn!(eidx, efid);
+                    }
+                }
+            }
+            match ins {
                 Instruction::New { type_id, .. }
                 | Instruction::NewG { type_id, .. }
                 | Instruction::MakeVariantTyped { type_id, .. } => {
@@ -4877,19 +4854,14 @@ fn collect_cross_module_callee_names(module: &VbcModule, out: &mut HashSet<Strin
             }
         };
         for ins in instrs {
-            match ins {
-                Instruction::Call { func_id, .. }
-                | Instruction::TailCall { func_id, .. }
-                | Instruction::NewClosure { func_id, .. }
-                | Instruction::CallG { func_id, .. }
-                | Instruction::GenCreate { func_id, .. }
-                | Instruction::Spawn { func_id, .. } => {
-                    if !local_ids.contains(func_id)
-                        && let Some(n) = external_name_by_id.get(func_id)
-                    {
-                        out.insert((*n).to_string());
-                    }
+            for func_id in ins.direct_callable_operands() {
+                if !local_ids.contains(func_id)
+                    && let Some(n) = external_name_by_id.get(func_id)
+                {
+                    out.insert((*n).to_string());
                 }
+            }
+            match ins {
                 Instruction::CallM { method_id, .. } => {
                     if let Some(n) = name_by_id.get(&StringId(*method_id)) {
                         out.insert((*n).to_string());

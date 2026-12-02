@@ -666,6 +666,9 @@ impl<'a> BytecodeSpecializer<'a> {
                 *receiver = self.instantiate_witness(receiver)?;
                 *application = self.instantiate_witness(application)?;
             }
+            I::ProvideContextMethods { receiver, .. } => {
+                *receiver = self.instantiate_witness(receiver)?;
+            }
             I::CallClosureTyped { type_ref, .. } | I::BindMethodReceiver { type_ref }
             | I::RetainCopy { type_ref, .. }
             | I::CloneTyped { type_ref, .. }
@@ -1135,6 +1138,7 @@ impl<'a> BytecodeSpecializer<'a> {
             declared_layout: base_desc.and_then(|d| d.declared_layout),
             // A specialized runtime carrier is not a new source declaration.
             source_declaration: None,
+            structural_context_methods: None,
             blanket_implementations: Default::default(),
             source_inherent_implementations: Default::default(),
         };

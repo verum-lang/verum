@@ -84,6 +84,48 @@ pub(in super::super) fn handle_ctx_provide(
     Ok(DispatchResult::Continue)
 }
 
+pub(super) fn provide_methods(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    let invalid = |message: &str| InterpreterError::InvalidOperand { message: message.to_owned() };
+    let context = u32::try_from(read_varint(state)?).map_err(|_| invalid("invalid context slot"))?;
+    let value = read_reg(state)?;
+    let _end = read_signed_varint(state)?;
+    let receiver = read_type_ref(state)?;
+    let receiver = state.resolve_generic_witness(&receiver)?;
+    let count = read_varint(state)?;
+    if count > crate::module::MAX_CONTEXT_METHODS as u64 { return Err(invalid("too many structural context methods")); }
+    let mut targets = verum_common::List::with_capacity(count as usize);
+    for _ in 0..count {
+        let id = u32::try_from(read_varint(state)?).map_err(|_| invalid("invalid context target"))?;
+        targets.push(crate::module::FunctionId(id));
+    }
+    state.module.validate_context_methods(context, &receiver, &targets).map_err(|message| invalid(&message))?;
+    let slot = state.ctx_dense_slot(context);
+    let table = crate::interpreter::state::ContextMethodTable { receiver, targets };
+    state.context_stack.provide_lexical(slot, state.get_reg(value), state.call_stack.depth(), Some(table));
+    Ok(DispatchResult::Continue)
+}
+
+pub(super) fn call_method(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    let invalid = |message: &str| InterpreterError::InvalidOperand { message: message.to_owned() };
+    let dst = read_reg(state)?;
+    let receiver = read_reg(state)?;
+    let context = u32::try_from(read_varint(state)?).map_err(|_| invalid("invalid context slot"))?;
+    let member = usize::try_from(read_varint(state)?).map_err(|_| invalid("invalid context method"))?;
+    let args = read_reg_range(state)?;
+    let slot = state.ctx_dense_slot(context);
+    let value = state.get_reg(receiver);
+    let table = state.context_stack.context_methods(slot, value)
+        .ok_or_else(|| invalid("active structural context lacks its checked method table"))?;
+    let target = *table.targets.get(member).ok_or_else(|| invalid("invalid structural context method ordinal"))?;
+    let context = state.module.structural_context(context).map_err(|message| invalid(&message))?;
+    let witnesses = state.module.context_method_arguments(context, member, &table.receiver, target).map_err(|message| invalid(&message))?;
+    if state.module.get_function(target).is_none_or(|f| f.params.len() != usize::from(args.count) + 1) {
+        return Err(invalid("structural context call arity differs from its selected method"));
+    }
+    super::method_dispatch::enter_resolved_method(state, target, value, receiver, args, dst,
+        (!witnesses.is_empty()).then(|| witnesses.into_iter().collect()))
+}
+
 /// End the innermost lexical context.
 pub(in super::super) fn handle_ctx_pop(
     state: &mut InterpreterState,

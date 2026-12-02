@@ -438,6 +438,18 @@ impl Serializer {
             encode_varint(bytes.len() as u64, &mut self.output);
             self.output.extend_from_slice(&bytes);
         }
+        self.output.push(u8::from(desc.structural_context_methods.is_some()));
+        if let Some(methods) = &desc.structural_context_methods {
+            if methods.len() > crate::module::MAX_CONTEXT_METHODS {
+                return Err(VbcError::Serialization("too many structural context methods".into()));
+            }
+            encode_varint(methods.len() as u64, &mut self.output);
+            for method in methods {
+                let bytes = crate::source_signature_codec::encode(method, true)?;
+                encode_varint(bytes.len() as u64, &mut self.output);
+                self.output.extend_from_slice(&bytes);
+            }
+        }
 
         Ok(())
     }

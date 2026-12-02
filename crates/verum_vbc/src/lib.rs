@@ -101,6 +101,7 @@ pub mod unicode_category;
 mod source_signature_codec;
 mod declaration_bindings_codec;
 pub mod source_declaration_integrity;
+mod context_methods;
 pub mod validate;
 
 /// VBC module disassembler for human-readable bytecode dumps.

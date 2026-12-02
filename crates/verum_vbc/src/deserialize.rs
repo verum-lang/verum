@@ -284,7 +284,7 @@ const MAX_SPECIALIZATION_TABLE_ENTRIES: u32 = 1 << 20;
 const MAX_TYPE_PARAMS_PER_DESCRIPTOR: usize = 64;
 const MAX_FIELDS_PER_DESCRIPTOR: usize = 4 * 1024;
 const MAX_VARIANTS_PER_DESCRIPTOR: usize = 4 * 1024;
-const MAX_METHODS_PER_PROTOCOL_IMPL: usize = 4 * 1024;
+const MAX_METHODS_PER_PROTOCOL_IMPL: usize = crate::module::MAX_CONTEXT_METHODS;
 const MAX_ASSOC_TYPES_PER_PROTOCOL_IMPL: usize = 256;
 
 /// Type-param-level architectural upper bounds. Each type
@@ -1026,7 +1026,33 @@ impl<'a> Deserializer<'a> {
          source_inherent_implementations.push(source);
      }
  }
+ let structural_context_methods = if self.header.as_ref().is_some_and(|header|
+     header.version_minor >= crate::format::STRUCTURAL_CONTEXT_METHOD_VERSION) {
+     match decode_u8(self.data, &mut self.offset)? {
+         0 => None,
+         1 => {
+             let count = decode_varint(self.data, &mut self.offset)?;
+             if count > crate::module::MAX_CONTEXT_METHODS as u64 {
+                 return Err(VbcError::Deserialization("too many structural context methods".into()));
+             }
+             let mut methods = verum_common::List::with_capacity(count as usize);
+             for _ in 0..count {
+                 let bytes = decode_varint(self.data, &mut self.offset)?;
+                 if bytes > crate::source_signature_codec::MAX_SOURCE_SIGNATURE_BYTES as u64 {
+                     return Err(VbcError::Deserialization("structural context signature exceeds its size limit".into()));
+                 }
+                 let data = self.data.get(self.offset..).and_then(|tail| tail.get(..bytes as usize))
+                     .ok_or_else(|| VbcError::Deserialization("truncated structural context signature".into()))?;
+                 methods.push(crate::source_signature_codec::decode(data, true, self.header.as_ref().unwrap().version_minor)?);
+                 self.offset += bytes as usize;
+             }
+             Some(methods)
+         }
+         _ => return Err(VbcError::Deserialization("invalid structural context marker".into())),
+     }
+ } else { None };
  Ok(TypeDescriptor {
+ structural_context_methods,
  blanket_implementations,
  source_inherent_implementations,
  source_declaration,

@@ -883,6 +883,36 @@ impl<'a> Validator<'a> {
         let func_name = format!("fn#{}@0x{:x}", func.id.0, instr_start);
 
         match instr {
+            Instruction::ProvideContextMethods { ctx_type, value, receiver, methods, .. } => {
+                self.check_reg(*value, max_reg, &func_name);
+                self.validate_type_ref(receiver, 0);
+                if self.module.header.version_minor < crate::format::STRUCTURAL_CONTEXT_METHOD_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start,
+                        reason: "structural context binding requires VBC 2.89".into() });
+                }
+                if let Err(message) = self.module.validate_context_methods(*ctx_type, receiver, methods) {
+                    self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start, reason: message.to_string() });
+                } else {
+                    for target in methods {
+                        if let Err(message) = self.module.validate_context_target_owner(func, *target) {
+                            self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start, reason: message.to_string() });
+                        }
+                    }
+                }
+            }
+            Instruction::CallContextMethod { dst, receiver, ctx_type, member, args } => {
+                self.check_reg(*dst, max_reg, &func_name);
+                self.check_reg(*receiver, max_reg, &func_name);
+                self.check_reg_range(*args, max_reg, &func_name);
+                let signature = self.module.structural_context(*ctx_type).ok()
+                    .and_then(|context| context.variants.get(usize::from(*member)))
+                    .and_then(|slot| slot.payload.as_ref());
+                if self.module.header.version_minor < crate::format::STRUCTURAL_CONTEXT_METHOD_VERSION
+                    || !matches!(signature, Some(crate::types::TypeRef::Function { params, .. }) if params.len() == usize::from(args.count)) {
+                    self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start,
+                        reason: "structural context call lacks its declared operation or arguments".into() });
+                }
+            }
             Instruction::RefChecked { dst, src, mutable } | Instruction::RefUnsafe { dst, src, mutable } => {
                 self.check_reg(*dst, max_reg, &func_name);
                 self.check_reg(*src, max_reg, &func_name);

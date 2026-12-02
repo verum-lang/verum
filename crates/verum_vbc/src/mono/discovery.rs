@@ -186,10 +186,23 @@ pub(super) fn discover_with_limit(
             }
             Instruction::CallClosureTyped { type_ref, .. } | Instruction::BindMethodReceiver { type_ref } | Instruction::DropTyped { type_ref, .. } =>
                 std::slice::from_ref(type_ref),
+            Instruction::ProvideContextMethods { receiver, .. } => std::slice::from_ref(receiver),
             _ => continue,
         };
         for ty in operands {
             super::substitution::validate_witness_shape(ty).map_err(super::SpecializationError::from)?;
+        }
+        if let Instruction::ProvideContextMethods { ctx_type, receiver, methods, .. } = instr
+            && concrete(receiver) {
+            let context = module.structural_context(*ctx_type)
+                .map_err(|error| super::SpecializationError::InvalidWitness(error.to_string()))?;
+            for (ordinal, target) in methods.iter().enumerate() {
+                let arguments = module.context_method_arguments(context, ordinal, receiver, *target)
+                    .map_err(|error| super::SpecializationError::InvalidWitness(error.to_string()))?;
+                if !arguments.is_empty() && arguments.iter().all(concrete) {
+                    record_concrete_instantiation(graph, *target, arguments.into(), limit)?;
+                }
+            }
         }
         for (callee, args) in concrete_call(module, instr, function_base)
             .into_iter()

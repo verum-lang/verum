@@ -233,6 +233,7 @@ impl crate::module::VbcModule {
                 | Instruction::Await { .. }
                 | Instruction::AsyncYield
                 | Instruction::CtxProvide { .. }
+                | Instruction::ProvideContextMethods { .. }
                 | Instruction::TailCall { .. }
                 | Instruction::Throw { .. }
                 | Instruction::DiscardException { .. }

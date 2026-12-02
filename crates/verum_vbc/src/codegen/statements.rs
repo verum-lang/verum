@@ -1985,7 +1985,7 @@ impl VbcCodegen {
     fn compile_provide(
         &mut self,
         context: &str,
-        value: &verum_ast::Expr,
+        value: &verum_ast::stmt::ProvidedValue,
     ) -> CodegenResult<Option<Reg>> {
         // Check if this is a layer expansion (provide LayerName;)
         // Layer provides use an empty tuple () as sentinel value expression
@@ -2013,14 +2013,8 @@ impl VbcCodegen {
             .compile_expr(value)?
             .or_internal("provide value has no value")?;
 
-        let context_id = self.context_operand(context)?;
-
-        // Emit context provide instruction with 0 offset (no scoped body)
-        self.ctx.emit(Instruction::CtxProvide {
-            ctx_type: context_id,
-            value: value_reg,
-            body_offset: 0, // No scoped body - context provided for rest of function
-        });
+        let binding = self.context_provision(context, value, value_reg)?;
+        self.ctx.emit(binding);
 
         // Pair the unscoped CtxProvide with a deferred CtxEnd so that
         // when the enclosing block exits, the context-stack push is
@@ -2091,7 +2085,7 @@ impl VbcCodegen {
     fn compile_provide_scope(
         &mut self,
         context: &str,
-        value: &verum_ast::Expr,
+        value: &verum_ast::stmt::ProvidedValue,
         body: &verum_ast::Expr,
         demand: ResultDemand,
     ) -> CodegenResult<Option<Reg>> {
@@ -2100,14 +2094,14 @@ impl VbcCodegen {
             .compile_expr(value)?
             .or_internal("provide-scope value has no value")?;
 
-        let context_id = self.context_operand(context)?;
+        let binding = self.context_provision(context, value, value_reg)?;
 
         // Create end label for body offset calculation
         let end_label = self.ctx.new_label("ctx_end");
 
         // Enter context scope - we'll patch the body_offset later
         self.ctx
-            .emit_forward_context_provide(&end_label, context_id, value_reg);
+            .emit_forward_context_provide(&end_label, binding);
 
         // CTX-HIJACK-TRIPWIRE-1 (T0240) legitimacy carve-out: inside a
         // `provide Ctx = v in { ... }` body the context is definitionally

@@ -762,6 +762,10 @@ fn write_instruction(
 
         // ── Context ──
         CtxGet { dst, ctx_type } => write!(out, "CTX_GET   {}, ctx={}", r(dst), ctx_type),
+        ProvideContextMethods { ctx_type, value, body_offset, receiver, methods } =>
+            write!(out, "CTX_PROVIDE_METHODS ctx={ctx_type}, {}, {receiver:?}, {methods:?}, body={body_offset:+}", r(value)),
+        CallContextMethod { dst, receiver, ctx_type, member, args } =>
+            write!(out, "CALL_CONTEXT_METHOD {}, {}, ctx={ctx_type}, member={member}, {args:?}", r(dst), r(receiver)),
         CtxProvide {
             ctx_type,
             value,

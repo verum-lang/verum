@@ -1538,6 +1538,9 @@ pub struct TypeDescriptor {
     /// Executable protocol method bodies are absent. VBC 2.31.
     #[serde(default)]
     pub source_declaration: Option<verum_ast::TypeDecl>,
+    /// The ordered variants are operations of a plain source context.
+    #[serde(default)]
+    pub structural_context_methods: Option<verum_common::List<verum_ast::FunctionDecl>>,
     /// Exact inherent implementation headers and signatures, once per block.
     #[serde(default)]
     pub source_inherent_implementations: verum_common::List<verum_ast::source_implementation::AssociatedImplementationSource>,
@@ -1673,6 +1676,7 @@ impl Default for TypeDescriptor {
             is_transparent_wrapper: false,
             declared_layout: None,
             source_declaration: None,
+            structural_context_methods: None,
             blanket_implementations: Default::default(),
             source_inherent_implementations: Default::default(),
         }

@@ -153,11 +153,15 @@ pub const CTX_FRAME_LIMIT: usize = 8;
 /// `core/sys/common.vr` and `CTX_SLOT_COUNT` in the interpreter's
 /// `dispatch_table/handlers/ctx_runtime.rs`.
 pub const CTX_SLOT_COUNT: u32 = 256;
+/// Limit for one declaration-ordered structural context table in a wire image.
+pub const MAX_CONTEXT_METHODS: usize = 4096;
 
 /// Keep ordinary provide/get slot numbering stable when a named handler is also present.
 fn push_ctx_type_id(instr: &Instruction, lexical: &mut Vec<u32>, named: &mut Vec<u32>) {
     match instr {
         Instruction::CtxGet { ctx_type, .. }
+        | Instruction::ProvideContextMethods { ctx_type, .. }
+        | Instruction::CallContextMethod { ctx_type, .. }
         | Instruction::CtxProvide { ctx_type, .. }
         | Instruction::CtxCheckNegative { ctx_type, .. } => lexical.push(*ctx_type),
         Instruction::PushContext { name, .. } | Instruction::PopContext { name } => named.push(*name),

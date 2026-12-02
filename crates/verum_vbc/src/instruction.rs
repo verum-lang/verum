@@ -9865,6 +9865,10 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     ProgramStaticGet = 0x1c,
     /// Initialize or update the one program-owned static.
     ProgramStaticSet = 0x1d,
+    /// Install a lexical context and the inherent declarations selected for this provider.
+    ProvideContextMethods = 0x1e,
+    /// Invoke an ordinal of the declared context on its currently installed provider.
+    CallContextMethod = 0x1f,
     /// Declared resource query: `[0x1F][0x06][dst:reg][TypeRef]`.
     TypeResource = 0x06,
     /// Closure creation with declaration-owned capture types in creator scope.
@@ -10187,6 +10191,8 @@ impl ExtendedSubOpcode {
             0x1b => Some(Self::StaticSlotRef),
             0x1c => Some(Self::ProgramStaticGet),
             0x1d => Some(Self::ProgramStaticSet),
+            0x1e => Some(Self::ProvideContextMethods),
+            0x1f => Some(Self::CallContextMethod),
             0x06 => Some(Self::TypeResource),
             0x07 => Some(Self::NewClosureTyped),
             0x08 => Some(Self::NewClosureWitnessed),
@@ -10294,6 +10300,8 @@ impl ExtendedSubOpcode {
             Self::StaticSlotRef => "EXT_STATIC_SLOT_REF",
             Self::ProgramStaticGet => "EXT_PROGRAM_STATIC_GET",
             Self::ProgramStaticSet => "EXT_PROGRAM_STATIC_SET",
+            Self::ProvideContextMethods => "EXT_PROVIDE_CONTEXT_METHODS",
+            Self::CallContextMethod => "EXT_CALL_CONTEXT_METHOD",
             Self::TypeResource => "EXT_TYPE_RESOURCE",
             Self::NewClosureTyped => "EXT_NEW_CLOSURE_TYPED",
             Self::NewClosureWitnessed => "EXT_NEW_CLOSURE_WITNESSED",
@@ -11851,6 +11859,22 @@ pub enum Instruction {    // ===================================================
     // ========================================================================
     // Context
     // ========================================================================
+    /// Bind the checked receiver and its declaration-ordered methods to this lexical entry.
+    ProvideContextMethods {
+        ctx_type: u32,
+        value: Reg,
+        body_offset: i32,
+        receiver: TypeRef,
+        methods: verum_common::List<crate::module::FunctionId>,
+    },
+    /// Invoke the method at the declared ordinal with the receiver loaded by CtxGet.
+    CallContextMethod {
+        dst: Reg,
+        receiver: Reg,
+        ctx_type: u32,
+        member: u16,
+        args: RegRange,
+    },
     /// Get context value.
     CtxGet {
         /// Destination register for context value.
@@ -14113,6 +14137,30 @@ pub enum Instruction {    // ===================================================
 // ============================================================================
 
 impl Instruction {
+    /// Direct executable dependencies of a body, including callable values installed for later use.
+    pub fn direct_callable_operands(&self) -> impl Iterator<Item = &u32> {
+        let direct = match self {
+            Self::Call { func_id, .. } | Self::TailCall { func_id, .. } | Self::NewClosure { func_id, .. }
+            | Self::CallG { func_id, .. } | Self::GenCreate { func_id, .. } | Self::Spawn { func_id, .. } => Some(func_id),
+            _ => None,
+        };
+        let table = match self {
+            Self::ProvideContextMethods { methods, .. } => methods.as_slice(),
+            _ => &[],
+        };
+        direct.into_iter().chain(table.iter().map(|method| &method.0))
+    }
+
+    pub fn direct_callable_operands_mut(&mut self) -> impl Iterator<Item = &mut u32> {
+        let (direct, table): (Option<&mut u32>, &mut [crate::module::FunctionId]) = match self {
+            Self::Call { func_id, .. } | Self::TailCall { func_id, .. } | Self::NewClosure { func_id, .. }
+            | Self::CallG { func_id, .. } | Self::GenCreate { func_id, .. } | Self::Spawn { func_id, .. } => (Some(func_id), &mut []),
+            Self::ProvideContextMethods { methods, .. } => (None, methods.as_mut_slice()),
+            _ => (None, &mut []),
+        };
+        direct.into_iter().chain(table.iter_mut().map(|method| &mut method.0))
+    }
+
     /// Results whose semantic type is fixed by the VBC operation itself.
     /// Numeric loads and arithmetic carry several source types through the same
     /// representation and therefore cannot establish a declaration here.

@@ -78,6 +78,7 @@ mod protocol_applications;
 mod impl_generic_rosters;
 mod protocol_attachments;
 mod receiver_specialization;
+mod structural_contexts;
 mod impl_method_registrations;
 mod source_definition;
 mod blanket_impls;
@@ -10696,29 +10697,7 @@ impl VbcCodegen {
             })
             .collect();
 
-        let contexts: Vec<String> = func
-            .contexts
-            .iter()
-            .filter(|c| {
-                // Skip negative contexts and false conditional contexts
-                if c.is_negative {
-                    return false;
-                }
-                if let verum_common::Maybe::Some(ref cond) = c.condition {
-                    return Self::evaluate_context_condition(cond, self.cfg_evaluator.config());
-                }
-                true
-            })
-            .flat_map(|c| {
-                let name = format!("{}", c.path);
-                // Expand context groups to individual member contexts
-                if let Some(members) = self.context_groups.get(&name) {
-                    members.clone()
-                } else {
-                    vec![name]
-                }
-            })
-            .collect();
+        let contexts = self.callable_context_names(func);
 
         // Extract intrinsic name from @intrinsic("name") attribute if present.
         // This enables industrial-grade intrinsic resolution at declaration time.
@@ -13257,29 +13236,7 @@ impl VbcCodegen {
             })
             .collect();
 
-        let contexts: Vec<String> = func
-            .contexts
-            .iter()
-            .filter(|c| {
-                // Skip negative contexts and false conditional contexts
-                if c.is_negative {
-                    return false;
-                }
-                if let verum_common::Maybe::Some(ref cond) = c.condition {
-                    return Self::evaluate_context_condition(cond, self.cfg_evaluator.config());
-                }
-                true
-            })
-            .flat_map(|c| {
-                let name = format!("{}", c.path);
-                // Expand context groups to individual member contexts
-                if let Some(members) = self.context_groups.get(&name) {
-                    members.clone()
-                } else {
-                    vec![name]
-                }
-            })
-            .collect();
+        let contexts = self.callable_context_names(func);
 
         // Extract intrinsic name from @intrinsic("name") attribute if present.
         // Preserve existing intrinsic_name from register_stdlib_intrinsics() if present.
@@ -16049,6 +16006,7 @@ impl VbcCodegen {
                     is_transparent_wrapper: false,
                     declared_layout: None,
                     source_declaration: None,
+                    structural_context_methods: None,
                     blanket_implementations: Default::default(),
                     source_inherent_implementations: Default::default(),
                 };
@@ -22808,19 +22766,7 @@ impl VbcCodegen {
         let mut referenced: HashSet<u32> = HashSet::new();
         for vbc_func in self.functions.iter() {
             for instr in &vbc_func.instructions {
-                match instr {
-                    Instruction::Call { func_id, .. }
-                    | Instruction::CallG { func_id, .. }
-                    | Instruction::TailCall { func_id, .. }
-                    | Instruction::NewClosure { func_id, .. }
-                    | Instruction::Spawn { func_id, .. }
-                    | Instruction::GenCreate { func_id, .. } => {
-                        if is_name_stub(*func_id) {
-                            referenced.insert(*func_id);
-                        }
-                    }
-                    _ => {}
-                }
+                referenced.extend(instr.direct_callable_operands().copied().filter(|id| is_name_stub(*id)));
             }
         }
         if referenced.is_empty() {
@@ -23028,19 +22974,9 @@ impl VbcCodegen {
         let mut method_names: HashSet<u32> = HashSet::new();
         for vbc_func in self.functions.iter() {
             for instr in &vbc_func.instructions {
-                match instr {
-                    Instruction::Call { func_id, .. }
-                    | Instruction::CallG { func_id, .. }
-                    | Instruction::TailCall { func_id, .. }
-                    | Instruction::NewClosure { func_id, .. }
-                    | Instruction::Spawn { func_id, .. }
-                    | Instruction::GenCreate { func_id, .. } => {
-                        referenced.insert(*func_id);
-                    }
-                    Instruction::CallM { method_id, .. } => {
-                        method_names.insert(*method_id);
-                    }
-                    _ => {}
+                referenced.extend(instr.direct_callable_operands().copied());
+                if let Instruction::CallM { method_id, .. } = instr {
+                    method_names.insert(*method_id);
                 }
             }
         }
@@ -23405,6 +23341,7 @@ impl VbcCodegen {
         self.validate_emitted_value_calls()?;
         self.check_source_declaration_error()?;
         self.check_pending_implementation_attachments()?;
+        self.finish_structural_context_interfaces()?;
         let mut declaration_owners: Map<TypeId, (Maybe<Text>, bool, bool)> = Map::new();
         for ty in &self.types {
             let identity = self.type_declaration_identity(ty);
@@ -23741,16 +23678,7 @@ impl VbcCodegen {
         // Ranges are canonical in `crate::stub_ranges` (stages 1-4).
         let is_stage_stub = |id: u32| -> bool { crate::stub_ranges::is_stub_id(id) };
         for func in &self.functions {
-            for instr in &func.instructions {
-                let fid = match instr {
-                    Instruction::Call { func_id, .. }
-                    | Instruction::CallG { func_id, .. }
-                    | Instruction::TailCall { func_id, .. }
-                    | Instruction::NewClosure { func_id, .. }
-                    | Instruction::Spawn { func_id, .. }
-                    | Instruction::GenCreate { func_id, .. } => *func_id,
-                    _ => continue,
-                };
+            for &fid in func.instructions.iter().flat_map(Instruction::direct_callable_operands) {
                 // STAGE STUB IDs go through the same name-resolution
                 // path as cross-module Calls — they're known-name
                 // entries in `ctx.functions` that need Tier 2 lookup
@@ -24037,13 +23965,7 @@ impl VbcCodegen {
                 crate::bytecode_remap::rewrite_named_operands(&mut i, |id| {
                     string_id_map.get(id as usize).map(|mapped| mapped.0)
                 }).map_err(|error| CodegenError::internal(format!("invalid string operand in function body: {error:?}")))?;
-                match &mut i {
-                    Instruction::Call { func_id, .. }
-                    | Instruction::TailCall { func_id, .. }
-                    | Instruction::NewClosure { func_id, .. }
-                    | Instruction::CallG { func_id, .. }
-                    | Instruction::GenCreate { func_id, .. }
-                    | Instruction::Spawn { func_id, .. } => {
+                for func_id in i.direct_callable_operands_mut() {
                         // SERIALIZE-STUB-IDENTITY-1: a stub-range
                         // sentinel is a BY-NAME reference by contract
                         // (`stub_ranges` module doc) — it must survive
@@ -24059,7 +23981,8 @@ impl VbcCodegen {
                         } else if let Some(&band_id) = xmod_band.get(func_id) {
                             *func_id = band_id;
                         }
-                    }
+                }
+                match &mut i {
                     // Remap func_id inside FfiExtended::CreateCallback operand bytes.
                     // Format: dst:reg (variable-length), fn_id:u32, signature_idx:u32
                     Instruction::FfiExtended { sub_op, operands }
@@ -25009,6 +24932,7 @@ impl VbcCodegen {
             is_transparent_wrapper: ty.is_transparent_wrapper,
             declared_layout: ty.declared_layout,
             source_declaration: ty.source_declaration.clone(),
+            structural_context_methods: ty.structural_context_methods.clone(),
             blanket_implementations,
             source_inherent_implementations: ty.source_inherent_implementations.clone(),
         };
@@ -25418,6 +25342,7 @@ impl VbcCodegen {
                     is_transparent_wrapper: false,
                     declared_layout: ty.declared_layout,
                     source_declaration: None,
+                    structural_context_methods: None,
                     blanket_implementations: Default::default(),
                     source_inherent_implementations: Default::default(),
                 });

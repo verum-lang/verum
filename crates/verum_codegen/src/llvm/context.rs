@@ -58,6 +58,10 @@ pub struct FuncNameIndex {
     /// Full function name → (function_index, param_count).
     /// E.g., "List.push" → (42, 2)
     pub by_name: HashMap<String, FuncIndexEntry>,
+    /// Checked installation sites in this immutable image, grouped by context and member.
+    pub(super) structural_context_targets: std::sync::OnceLock<
+        std::result::Result<Map<(u32, u16), verum_common::OrderedSet<u32>>, Text>,
+    >,
 }
 
 #[derive(Debug, Clone)]
@@ -129,7 +133,7 @@ impl FuncNameIndex {
             by_suffix.entry(fname.to_string()).or_default().push(entry);
         }
 
-        FuncNameIndex { by_suffix, by_name }
+        FuncNameIndex { by_suffix, by_name, structural_context_targets: Default::default() }
     }
 
     /// Find functions matching a method suffix (e.g., ".push").
