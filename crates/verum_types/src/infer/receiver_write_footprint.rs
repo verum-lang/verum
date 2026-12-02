@@ -202,7 +202,8 @@ impl TypeChecker {
             if !fields.values().any(|field| match field {
                 Type::Reference { mutable: true, inner } => matches!(inner.as_ref(), Type::DynProtocol { .. })
                     || !self.may_supply_call_borrow(inner),
-                ty => self.carries_stored_loan(ty) && !self.may_store_writable_reference(ty),
+                ty => self.carries_stored_loan(ty)
+                    && (!self.may_store_writable_reference(ty) || self.monomorphic_record_field(ty)),
             }) {
                 return None;
             }
@@ -252,37 +253,68 @@ impl PreparedReceiver {
     ) -> Option<ReceiverLoanWrites> {
         let mut remaining =
             MAX_SOURCE_CALL_STEPS.checked_sub(source.source.module().items.len())?;
-        let checker = &mut self.checker;
         enum Visit {
-            Enter(SourceFunction, ReceiverOperation),
-            Leave(SourceFunction),
+            Enter {
+                source: SourceFunction,
+                operation: ReceiverOperation,
+                owner: Text,
+                receiver: Type,
+                inside_field: bool,
+            },
+            Leave { source: SourceFunction, inside_field: bool },
         }
         let root = source.identity();
-        let mut pending = List::from_single(Visit::Enter(source, operation));
+        let mut pending = List::from_single(Visit::Enter {
+            source,
+            operation,
+            owner: owner.clone(),
+            receiver: receiver.clone(),
+            inside_field: false,
+        });
         let mut active = Set::new();
         let mut proved = Map::new();
         let mut writes = List::new();
         let mut stores_element = false;
         let mut transforms = Map::new();
+        let mut imported: Option<(Text, Heap<TypeChecker>)> = None;
         while let Some(visit) = pending.pop() {
             remaining = remaining.checked_sub(1)?;
-            let (selected, operation) = match visit {
-                Visit::Enter(selected, operation) => (selected, operation),
-                Visit::Leave(selected) => {
-                    active.remove(&selected.identity());
-                    proved.insert(selected.identity(), selected);
+            let (selected, operation, selected_owner, receiver, inside_field) = match visit {
+                Visit::Enter { source, operation, owner, receiver, inside_field } => {
+                    (source, operation, owner, receiver, inside_field)
+                }
+                Visit::Leave { source, inside_field } => {
+                    active.remove(&source.identity());
+                    proved.insert((source.identity(), inside_field), source);
                     continue;
                 }
             };
-            if proved.contains_key(&selected.identity()) {
+            if proved.contains_key(&(selected.identity(), inside_field)) {
                 continue;
             }
             if !active.insert(selected.identity()) {
                 return None;
             }
+            // Resolve every member in the module that supplied its declaration.
+            // The caller's aliases and private names have no authority there.
+            let root_module = &selected_owner == owner;
+            let checker = if root_module {
+                &mut *self.checker
+            } else {
+                if imported.as_ref().is_none_or(|(owner, _)| owner != &selected_owner) {
+                    remaining = remaining.checked_sub(selected.source.module().items.len())?;
+                    let checker = self.checker.prepare_callable_evidence(
+                        &selected_owner, selected.source.module(), &self.checker.module_registry,
+                    )?;
+                    imported = Some((selected_owner.clone(), Heap::new(checker)));
+                }
+                imported.as_mut()?.1.as_mut()
+            };
             // Only the last checked body still owns every expression receipt
             // in this registry. Generated declarations can share source spans.
-            if self.last_checked.as_ref().map(SourceFunction::identity) != Some(selected.identity()) {
+            let already_checked = root_module
+                && self.last_checked.as_ref().map(SourceFunction::identity) == Some(selected.identity());
+            if !already_checked {
                 let item = &selected.source.module().items[selected.item];
                 let ItemKind::Impl(implementation) = &item.kind else { return None; };
                 remaining = remaining.checked_sub(implementation.items.len())?;
@@ -305,7 +337,9 @@ impl PreparedReceiver {
                     self.reusable = false;
                     return None;
                 }
-                self.last_checked = Some(selected.clone());
+                if root_module {
+                    self.last_checked = Some(selected.clone());
+                }
             }
             let store = if selected.identity() == root && element_parameter {
                 let store =
@@ -320,23 +354,30 @@ impl PreparedReceiver {
             };
             if operation == ReceiverOperation::ReborrowClosedStorage {
                 checker.isolated_reborrow_body(selected.declaration(), None, &mut remaining)?;
-                pending.push(Visit::Leave(selected));
+                pending.push(Visit::Leave { source: selected, inside_field });
                 continue;
             }
-            if let Some(referent) = checker.dynamic_field_reborrow(receiver, selected.declaration()) {
+            if let Some(referent) = checker.dynamic_field_reborrow(&receiver, selected.declaration()) {
                 checker.isolated_reborrow_body(selected.declaration(), Some(&referent), &mut remaining)?;
-                pending.push(Visit::Leave(selected));
+                pending.push(Visit::Leave { source: selected, inside_field });
                 continue;
             }
             let mut transform_sites = List::new();
+            let mut field_writes = List::new();
             let calls = checker.receiver_body_footprint(
-                receiver,
+                &receiver,
                 selected.declaration(),
                 &mut remaining,
-                &mut writes,
+                if inside_field { &mut field_writes } else { &mut writes },
                 store.as_ref(),
                 &mut transform_sites,
             )?;
+            // A nested slot that can be rebound would need its full projection
+            // in the caller's write set. Preserve the existing conservative
+            // result until every selected field member preserves all its loans.
+            if !field_writes.is_empty() {
+                return None;
+            }
             for site in transform_sites {
                 remaining = remaining.checked_sub(1)?;
                 let (owner, function) = checker.type_registry.callable_declaration(site)?;
@@ -348,14 +389,20 @@ impl PreparedReceiver {
                     transforms.insert(source.identity(), (owner.clone(), source));
                 }
             }
-            pending.push(Visit::Leave(selected));
-            for (call, receiver) in calls {
+            pending.push(Visit::Leave { source: selected, inside_field });
+            for (call, receiver, on_field) in calls {
                 let (nested_owner, nested, operation) =
                     checker.receiver_forwarding_target(call, &receiver, false)?;
-                if &nested_owner != owner {
+                if !on_field && nested_owner != selected_owner {
                     return None;
                 }
-                pending.push(Visit::Enter(nested, operation));
+                pending.push(Visit::Enter {
+                    source: nested,
+                    operation,
+                    owner: nested_owner,
+                    receiver,
+                    inside_field: inside_field || on_field,
+                });
             }
         }
         // A registered signature fixes the by-value calling convention. Check
@@ -365,7 +412,7 @@ impl PreparedReceiver {
             let module = source.source.module();
             remaining = remaining.checked_sub(module.items.len())?;
             let item = module.items.get(source.item)?;
-            let mut callee = checker.prepare_callable_evidence(&owner, module, &checker.module_registry)?;
+            let mut callee = self.checker.prepare_callable_evidence(&owner, module, &self.checker.module_registry)?;
             if callee.check_item(item).is_err() || !callee.take_deferred_errors().is_empty()
                 || !callee.diagnostic_sources().is_empty() || callee.diagnostics().iter().any(|d| d.is_error())
             { return None; }
@@ -586,9 +633,10 @@ impl TypeChecker {
                     else {
                         return false;
                     };
-                    if source.resource_modifier.is_some_and(|modifier|
-                        calls.is_none() || modifier == verum_ast::ResourceModifier::Linear)
-                    {
+                    // Affine governs moves. Once the selected destructor and
+                    // every owned component are known, an unused affine value
+                    // may retire here. A linear owner still requires a consumer.
+                    if source.resource_discipline() == verum_common::ResourceDiscipline::Linear {
                         return false;
                     }
                     match &source.body {
@@ -757,7 +805,7 @@ impl TypeChecker {
         writes: &mut List<Text>,
         element_store: Option<&(Span, Text)>,
         transforms: &mut List<Span>,
-    ) -> Option<List<(Span, Type)>> {
+    ) -> Option<List<(Span, Type, bool)>> {
         use BodyNode::{Block as Body, Expression as Value, Pattern as Binding};
         let mut calls = List::new();
         let mut pending = List::from_single(match declaration.body.as_ref()? {
@@ -844,9 +892,7 @@ impl TypeChecker {
                     }
                     ExprKind::Field { expr, field } if is_receiver(expr) => {
                         let ty = self.lookup_field_type(receiver_ty, &field.name)?;
-                        if (self.may_supply_call_borrow(&ty) && self.may_store_writable_reference(&ty))
-                            || !self.footprint_cleanup(&ty, value.span)
-                        {
+                        if !self.footprint_field_read(&ty, value.span) {
                             return None;
                         }
                     }
@@ -1003,7 +1049,7 @@ impl TypeChecker {
                             }
                             let actual = self.type_registry.lookup_expr(func.span)?;
                             let actual = self.unwrap_reference_type(actual);
-                            calls.push((value.span, actual.clone()));
+                            calls.push((value.span, actual.clone(), false));
                         } else if let ExprKind::Field { expr, field } = &func.kind
                             && is_receiver(expr)
                             && let Type::Reference {
@@ -1027,15 +1073,19 @@ impl TypeChecker {
                             {
                                 return None;
                             }
+                        } else if !rooted_in_receiver(func) {
+                            pending.push(Value(func));
                         } else {
-                            // A sibling field may be read or copied; a method on
-                            // it may not expose its address as a new local value.
-                            if rooted_in_receiver(func)
-                                && !self.closed_field_call(receiver_ty, func, value.span)
+                            let closed = self.closed_field_call(receiver_ty, func, value.span);
+                            if let Some(field_ty) = self.inline_field_receiver(receiver_ty, func, value.span)
+                                && (!closed || !self.footprint_field_read(&field_ty, func.span))
                             {
+                                calls.push((value.span, field_ty, true));
+                            } else if closed {
+                                pending.push(Value(func));
+                            } else {
                                 return None;
                             }
-                            pending.push(Value(func));
                         }
                         pending.extend(args.iter().map(Value));
                     }
@@ -1103,6 +1153,32 @@ impl TypeChecker {
     fn footprint_call_returns_closed_value(&self, span: Span) -> bool {
         self.type_registry.lookup_call_target(span).is_some_and(|ty|
             matches!(ty, Type::Function { return_type, .. } if !self.may_supply_call_borrow(&self.unifier.apply(return_type))))
+    }
+
+    fn monomorphic_record_field(&self, ty: &Type) -> bool {
+        self.conversion_nominal_head(ty).is_some_and(|(owner, args)| {
+            args.is_empty() && self.source_type_registration.completed_declaration(&owner)
+                .is_some_and(|decl| decl.generics.is_empty() && decl.value_params.is_empty()
+                    && matches!(decl.body, TypeDeclBody::Record(_)))
+        })
+    }
+
+    fn inline_field_receiver(&self, receiver: &Type, place: &Expr, span: Span) -> Option<Type> {
+        let ExprKind::Field { expr, field } = &place.kind else { return None; };
+        if !is_receiver(expr) || self.deref_adjustments.contains_key(&place.span) { return None; }
+        let ty = self.lookup_field_type(receiver, &field.name)?;
+        let Type::Reference { inner, .. } = self.type_registry.declared_receiver(span)?
+            else { return None; };
+        // A selected method may borrow a field whose destructor would be
+        // opaque on a move. Following that method checks the actual operations
+        // on its contents without retiring the enclosing field.
+        (self.monomorphic_record_field(&ty)
+            && self.types_equivalent(inner, &ty)).then_some(ty)
+    }
+
+    fn footprint_field_read(&mut self, ty: &Type, span: Span) -> bool {
+        !(self.may_supply_call_borrow(ty) && self.may_store_writable_reference(ty))
+            && self.footprint_cleanup(ty, span)
     }
 
     fn closed_field_call(&mut self, receiver: &Type, place: &Expr, span: Span) -> bool {

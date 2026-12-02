@@ -1,0 +1,50 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, transaction, ownership
+// @description: An owned connection keeps its transaction state when returned from BEGIN IMMEDIATE.
+
+module sqlite_owned_transaction;
+
+mount core.base.result.Result;
+mount core.database.sqlite.native.l6_session.connection.{
+    SqliteNativeConnection, ConnectionError, TxMode, open_admin_memory, open_readonly_memory,
+};
+
+fn start(mut engine: SqliteNativeConnection) -> Result<SqliteNativeConnection, ConnectionError> {
+    match engine.begin_tx(TxMode.TmImmediate) {
+        Result.Ok(_) => Result.Ok(engine),
+        Result.Err(error) => Result.Err(error),
+    }
+}
+
+fn probe_active_depth() -> Int {
+    let opened = match open_admin_memory() {
+        Result.Ok(engine) => engine,
+        Result.Err(_) => return -1,
+    };
+    assert(!opened.is_in_tx());
+    match start(opened) {
+        Result.Ok(engine) => {
+            assert(engine.is_in_tx());
+            engine.tx_depth()
+        }
+        Result.Err(_) => -1,
+    }
+}
+
+fn probe_readonly_refusal() -> Int {
+    let opened = match open_readonly_memory() {
+        Result.Ok(engine) => engine,
+        Result.Err(_) => return -1,
+    };
+    match start(opened) {
+        Result.Err(ConnectionError.NotWritable) => 1,
+        _ => 0,
+    }
+}
+
+fn main() {
+    assert_eq(probe_active_depth(), 1);
+    assert_eq(probe_readonly_refusal(), 1);
+}

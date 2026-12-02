@@ -230,3 +230,70 @@ fn a_mutable_field_getter_limits_writes_to_the_selected_nested_place() {
         assert!(found.iter().any(|e| e.contains(required)), "{client}: {found:?}");
     }
 }
+
+#[test]
+fn mutating_the_number_in_an_owned_field_preserves_an_enclosing_loans_source() {
+    let declarations = r#"
+        type Counter is { item: Cell };
+        type Session is { counter: Counter };
+        implement Cell { fn bump(&mut self, n:Int) { self.value = self.value + n; } }
+        implement Counter { fn bump(&mut self, n:Int) { self.item.bump(n); } }
+        implement Session { fn count(&mut self, n:Int) { self.counter.bump(n); } }
+    "#;
+    let found = errors(declarations,
+        "fn after(mut session:Session)->Session { session.count(2); session.count(3); session }");
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn forwarding_a_field_write_does_not_authorize_rebinding_or_an_opaque_call() {
+    for (extra, body) in [
+        ("", "self.pointer = &self.value;"),
+        ("", "self.pointer = other;"),
+        ("fn opaque(cell:&mut Cell, input:&Int);", "opaque(self,other);"),
+    ] {
+        let declarations = format!(r#"
+            {extra}
+            type Holder is {{ cell: Cell }};
+            implement Cell {{ fn update(&mut self, other:&Int) {{ {body} }} }}
+            implement Holder {{ fn update(&mut self, other:&Int) {{ self.cell.update(other); }} }}
+        "#);
+        let found = errors(&declarations,
+            "fn after(mut h:Holder)->Holder { let short=3; h.update(&short); h }");
+        assert!(found.iter().any(|e| e.contains("cannot establish the lifetime")
+            || e.contains("does not live long enough")), "{body}: {found:?}");
+    }
+}
+
+#[test]
+fn nested_writes_may_return_an_affine_receipt_with_closed_fields() {
+    let found = errors(
+        "type affine Receipt is { value:Int };
+         type Writer is { target:Cell };
+         implement Cell { fn tick(&mut self, n:Int)->Receipt {
+             self.value=n; Receipt { value:n }
+         } }
+         implement Writer { fn step(&mut self,n:Int)->Receipt { self.target.tick(n) } }",
+        "fn after(mut writer:Writer)->Writer {
+             let _=writer.step(1); let _=writer.step(2); writer
+         }",
+    );
+    assert!(found.is_empty(), "{found:?}");
+}
+
+#[test]
+fn a_nested_method_must_account_for_a_local_guards_destructor() {
+    let found = errors(
+        "type Drop is protocol { fn drop(&mut self); };
+         type affine Guard is { target:&mut Cell, input:&Int };
+         implement Drop for Guard { fn drop(&mut self) { self.target.pointer=self.input; } }
+         type Writer is { target:Cell };
+         implement Cell { fn change(&mut self, input:&Int)->Int {
+             let guard=Guard { target:self, input:input }; 19
+         } }
+         implement Writer { fn write(&mut self,input:&Int)->Int { self.target.change(input) } }",
+        "fn after(mut writer:Writer)->Writer { {let local=9; let _=writer.write(&local);} writer }",
+    );
+    assert!(found.iter().any(|e| e.contains("cannot establish the lifetime")
+        || e.contains("does not live long enough")), "{found:?}");
+}

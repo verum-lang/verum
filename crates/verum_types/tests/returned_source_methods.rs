@@ -19,6 +19,28 @@ const PROVIDER: &str = r#"
 "#;
 
 #[test]
+fn nested_field_writes_follow_the_source_module_that_owns_each_method() {
+    let enclosing = "mount demo.counter.Cell;
+        public type Session is { cell:Cell };
+        implement Session { public fn step(&mut self, n:Int) { self.cell.step(n); } }";
+    let caller = "mount demo.session.Session; mount demo.counter.Cell;
+        fn advance(mut session:Session)->Session { session.step(3); session }";
+    for (operation, rebinds) in [
+        ("self.count = self.count + n;", false),
+        ("self.pointer = &self.count;", true),
+    ] {
+        let counter = format!("public type Cell is {{ pointer:&Int, count:Int }};
+            implement Cell {{ public fn step(&mut self, n:Int) {{ {operation} }} }}");
+        let found = check(caller, &[("demo.counter", &counter), ("demo.session", enclosing)]);
+        if rebinds {
+            assert!(found.iter().any(|e| e.contains("UnverifiedPayloadLoan")), "{found:?}");
+        } else {
+            assert!(found.is_empty(), "{found:?}");
+        }
+    }
+}
+
+#[test]
 fn receiver_owned_conditional_method_precedes_implicit_layout_operations() {
     let modules = [("demo.model", r#"
         public type Allowed is protocol {};
