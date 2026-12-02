@@ -66,6 +66,8 @@ module core.security.tuf.types;
 mount base.{Result, Ok, Err, Maybe, Some, None, Text};
 mount collections.{List, Map, Set};
 mount encoding.json.{JsonValue};
+mount core.encoding.hex.{encode as hex_encode};
+mount core.hash.crypto.sha256.{digest};
 mount time.rfc3339.{Rfc3339Time};
 
 // =============================================================================
@@ -204,28 +206,28 @@ implement RoleDef {
 @derive(Clone, Debug)
 public type RootMetadata is {
     /// Always "root" per spec.
-    type_:               Text,
+    public(in core.security.tuf) type_:               Text,
     /// Spec version (e.g., "1.0.31"). Informational.
-    spec_version:        Text,
+    public(in core.security.tuf) spec_version:        Text,
     /// If true, repository serves version-prefixed metadata + hash-
     /// prefixed targets (e.g., `1.root.json`, `<hash>.target`).
-    consistent_snapshot: Bool,
+    public(in core.security.tuf) consistent_snapshot: Bool,
     /// Monotonically increasing on every Root rotation.
     @clone(copy) public(in core.security.tuf) version:             Int { >= 1 },
     /// Expiration timestamp.
     public(in core.security.tuf) expires:             Rfc3339Time,
     /// Map keyid → key.
-    keys:                Map<KeyId, TufKey>,
+    public(in core.security.tuf) keys:                Map<KeyId, TufKey>,
     /// Role definitions for the four canonical roles.
-    roles:               RootRoles,
+    public(in core.security.tuf) roles:               RootRoles,
 };
 
 @derive(Clone, Debug)
 public type RootRoles is {
-    root:       RoleDef,
-    targets:    RoleDef,
-    snapshot:   RoleDef,
-    timestamp:  RoleDef,
+    public(in core.security.tuf) root:       RoleDef,
+    public(in core.security.tuf) targets:    RoleDef,
+    public(in core.security.tuf) snapshot:   RoleDef,
+    public(in core.security.tuf) timestamp:  RoleDef,
 };
 
 // =============================================================================
@@ -234,14 +236,14 @@ public type RootRoles is {
 
 @derive(Clone, Debug)
 public type TimestampMetadata is {
-    type_:        Text,
-    spec_version: Text,
+    public(in core.security.tuf) type_:        Text,
+    public(in core.security.tuf) spec_version: Text,
     @clone(copy) public(in core.security.tuf) version:      Int { >= 1 },
     public(in core.security.tuf) expires:      Rfc3339Time,
     /// Single-entry map { "snapshot.json": MetafileSpec }.
     /// Spec §4.6 mandates exactly one entry, but the on-wire format
     /// uses an object so we store as Map for round-trip.
-    meta:         Map<Text, MetafileSpec>,
+    public(in core.security.tuf) meta:         Map<Text, MetafileSpec>,
 };
 
 // =============================================================================
@@ -250,13 +252,13 @@ public type TimestampMetadata is {
 
 @derive(Clone, Debug)
 public type SnapshotMetadata is {
-    type_:        Text,
-    spec_version: Text,
+    public(in core.security.tuf) type_:        Text,
+    public(in core.security.tuf) spec_version: Text,
     @clone(copy) public(in core.security.tuf) version:      Int { >= 1 },
     public(in core.security.tuf) expires:      Rfc3339Time,
     /// Map filename ("targets.json", "<delegation>.json") →
     /// version + hashes spec.
-    meta:         Map<Text, MetafileSpec>,
+    public(in core.security.tuf) meta:         Map<Text, MetafileSpec>,
 };
 
 // =============================================================================
@@ -267,11 +269,11 @@ public type SnapshotMetadata is {
 public type MetafileSpec is {
     /// File length in bytes (optional in some TUF profiles, required
     /// in sigstore profile).
-    length:  Maybe<Int>,
+    public(in core.security.tuf) length:  Maybe<Int>,
     /// Map of hash-algorithm → hex digest.
-    hashes:  Map<Text, Text>,
+    public(in core.security.tuf) hashes:  Map<Text, Text>,
     /// Metadata version this spec refers to.
-    @clone(copy) version: Int { >= 1 },
+    @clone(copy) public(in core.security.tuf) version: Int { >= 1 },
 };
 
 // =============================================================================
@@ -280,25 +282,25 @@ public type MetafileSpec is {
 
 @derive(Clone, Debug)
 public type TargetsMetadata is {
-    type_:        Text,
-    spec_version: Text,
+    public(in core.security.tuf) type_:        Text,
+    public(in core.security.tuf) spec_version: Text,
     @clone(copy) public(in core.security.tuf) version:      Int { >= 1 },
     public(in core.security.tuf) expires:      Rfc3339Time,
     /// Map target-path → TargetFile.
-    targets:      Map<Text, TargetFile>,
+    public(in core.security.tuf) targets:      Map<Text, TargetFile>,
     /// Optional delegation specs (absent for unrelated leaf targets).
-    delegations:  Maybe<Delegations>,
+    public(in core.security.tuf) delegations:  Maybe<Delegations>,
 };
 
 @derive(Clone, Debug)
 public type TargetFile is {
     /// File length in bytes.
-    @clone(copy) length: Int { >= 0 },
+    @clone(copy) public(in core.security.tuf) length: Int { >= 0 },
     /// Map hash-alg → hex.
-    hashes: Map<Text, Text>,
+    public(in core.security.tuf) hashes: Map<Text, Text>,
     /// Free-form custom metadata (registry uses this for SBOM hash,
     /// SLSA attestation reference, etc.).
-    custom: Maybe<JsonValue>,
+    public(in core.security.tuf) custom: Maybe<JsonValue>,
 };
 
 // =============================================================================
@@ -309,26 +311,26 @@ public type TargetFile is {
 public type Delegations is {
     /// Map keyid → key. Delegation keys are scoped to delegations;
     /// they do NOT appear in Root's `keys` map.
-    keys:  Map<KeyId, TufKey>,
+    public(in core.security.tuf) keys:  Map<KeyId, TufKey>,
     /// Ordered list of delegated roles. Order matters: first role
     /// whose path patterns match wins.
-    roles: List<DelegatedRole>,
+    public(in core.security.tuf) roles: List<DelegatedRole>,
 };
 
 @derive(Clone, Debug)
 public type DelegatedRole is {
-    name:       Text,
-    keyids:     List<KeyId>,
-    @clone(copy) threshold:  Int { >= 1 },
+    public(in core.security.tuf) name:       Text,
+    public(in core.security.tuf) keyids:     List<KeyId>,
+    @clone(copy) public(in core.security.tuf) threshold:  Int { >= 1 },
     /// If true, paths NOT matching this role's patterns are NOT
     /// passed on to subsequent delegated roles. Stops the search.
-    terminating: Bool,
+    public(in core.security.tuf) terminating: Bool,
     /// Path patterns (glob-style with `*` and `?`). Mutually
     /// exclusive with `path_hash_prefixes`.
-    paths:               Maybe<List<Text>>,
+    public(in core.security.tuf) paths:               Maybe<List<Text>>,
     /// Hex-prefix matching on SHA-256 of the path. Used by
     /// hashed-bin delegations for evenly-distributed authority.
-    path_hash_prefixes:  Maybe<List<Text>>,
+    public(in core.security.tuf) path_hash_prefixes:  Maybe<List<Text>>,
 };
 
 // =============================================================================
@@ -357,7 +359,7 @@ fn collect_missing_keys(
 ) {
     let mut i: Int = 0;
     while i < keyids.len() {
-        if !keys.contains_key(&keyids[i]) { out.push(keyids[i].clone()); }
+        if keys.get_key_value(&keyids[i]).is_none() { out.push(keyids[i].clone()); }
         i = i + 1;
     }
 }
@@ -375,10 +377,10 @@ public fn delegation_matches(d: &DelegatedRole, path: &Text) -> Bool {
         return false;
     }
     if let Maybe.Some(prefixes) = &d.path_hash_prefixes {
-        // SHA-256 of the path; check hex prefix match. The hashing
-        // is the responsibility of the caller (delegations.vr) — we
-        // surface the structural check here.
-        let _ = prefixes;
+        let path_hash = hex_encode(&digest(path.as_bytes()));
+        for prefix in prefixes {
+            if !prefix.is_empty() && path_hash.starts_with(prefix) { return true; }
+        }
         return false;
     }
     false

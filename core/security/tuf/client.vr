@@ -7,22 +7,19 @@
 //               encoding/{json, hex}, time/{rfc3339, system_time}
 // =============================================================================
 //
-// **Purpose.** Implements the full TUF spec §5 client workflow:
-// secure update of a local trusted-metadata store from a remote
-// repository, with detection of:
+// Updates in-memory trusted metadata through a repository and checks:
 //
 //   - rollback         (an old version replayed)
 //   - freeze           (no new metadata served, stale state forced)
 //   - mix-and-match    (Targets versions disagreeing with Snapshot)
 //   - fast-forward     (a version-skip across a key-rotation)
-//   - endless-data     (oversized response — handled in repository.vr)
-//   - slow-retrieval   (stalled response — handled by HTTP layer)
+//   - oversized metadata and downloaded targets
 //
 // **Workflow (TUF spec §5 numbered steps).**
 //
 //   5.1  Update Root:
 //        Repeatedly fetch root.json at version `prev.version + 1`.
-//        Stop when 404 (no newer root) or freshly-expired check fires.
+//        Stop at the first missing successor. Check expiration on the final root.
 //        Each new root is verified with prev's keys AND new's keys
 //        (cross-signing requirement).
 //
@@ -44,15 +41,14 @@
 //        the new snapshot's entry's version ≥ trusted's.
 //        Check not expired.
 //
-//   5.5  Update Targets (recursively, including delegations):
+//   5.5  Update top-level targets:
 //        Fetch top-level targets per snapshot.meta["targets.json"].
 //        Verify against trusted_root.targets role definition.
 //        Verify hash matches snapshot's claim (when present).
 //        Check version monotonicity.
-//        Process delegations in order; first match wins.
 //
-//   5.6  Lookup target by path: traverse delegation graph, return
-//        the matching TargetFile spec.
+//   5.6  Search matching delegations depth-first in signed priority order.
+//        Each edge supplies its own trusted keys, threshold and path scope.
 //
 //   5.7  Download target: fetch + verify length + hash against
 //        the looked-up TargetFile spec.
@@ -74,7 +70,7 @@
     lifecycle:     Lifecycle.Definition,
     declarations: ShapeDeclarations {
         purpose: Maybe.Some(Purpose {
-            role: "TUF spec §5 full client update workflow with rollback / freeze / mix-and-match / fast-forward detection",
+            role: "Authenticate TUF metadata revisions and resolve signed target descriptions",
             k_min: CveThresholdK.FullWitness,
             v_min: CveThresholdV.NamedCertification,
             e_min: CveThresholdE.StructurallyReady,
@@ -87,27 +83,27 @@
 )
 module core.security.tuf.client;
 
-mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
+mount base.{Result, Ok, Err, Maybe, Some, None, Text};
 mount collections.{List, Map, Set};
-mount core.encoding.json.{JsonValue, JsonMap, decode as json_decode};
+mount core.encoding.json.{JsonValue, JsonMap, decode_bytes_strict as json_decode};
 mount core.encoding.hex.{encode as hex_encode};
 mount core.hash.crypto.sha256.{digest};
 mount core.hash.crypto.sha512.{digest as sha512_digest};
-mount time.system_time.{epoch_seconds};
+mount core.time.rfc3339.{parse as parse_rfc3339};
 
 mount core.security.tuf.types.{
-    RoleName, RoleDef, KeyId, TufKey, Signed, Signature,
+    RoleName, RoleDef, KeyId, TufKey, Signature,
     RootMetadata, RootRoles, TimestampMetadata, SnapshotMetadata,
     TargetsMetadata, TargetFile, MetafileSpec, Delegations, DelegatedRole,
     delegation_matches, role_name_to_text, role_name_from_text,
     validate_root_roles_keys,
 };
 mount core.security.tuf.canonical.{
-    canonical_signing_payload, compute_keyid, CanonicalError,
+    canonical_signing_payload, keytype_from_text, scheme_from_text, CanonicalError,
 };
 mount core.security.tuf.role_verify.{
     verify_role_signatures,
-    check_version_monotonic_root, check_version_monotonic_timestamp,
+    check_version_monotonic_timestamp,
     check_version_monotonic_snapshot, check_version_monotonic_targets,
     check_not_expired_root, check_not_expired_timestamp,
     check_not_expired_snapshot, check_not_expired_targets,
@@ -128,6 +124,8 @@ public const MAX_ROOT_CHAIN_LENGTH: Int = 1024;
 /// Maximum delegation traversal depth. TUF spec §5.6 doesn't impose
 /// a limit; we cap at 32 to bound stack depth for malicious metadata.
 public const MAX_DELEGATION_DEPTH: Int = 32;
+/// Bound the total number of roles visited during one target lookup, including the top-level role.
+public const MAX_VISITED_ROLES: Int = 1024;
 
 // =============================================================================
 // Errors
@@ -145,6 +143,7 @@ public type TufClientError is
     | LengthMismatch { what: Text, expected: Int, actual: Int }
     | RootChainTooLong(Int)
     | DelegationDepthExceeded { limit: Int }
+    | DelegationRoleLimitExceeded { limit: Int }
     | UnsupportedHashAlgorithm(Text);
 
 implement Display for TufClientError {
@@ -164,6 +163,7 @@ implement Display for TufClientError {
             LengthMismatch { what, expected, actual } => f.write_str(
                 f"tuf/client: length mismatch on {what} (expected {expected}, got {actual})".as_str()),
             RootChainTooLong(n)   => f.write_str(f"tuf/client: root chain {n} exceeds {MAX_ROOT_CHAIN_LENGTH}".as_str()),
+            DelegationRoleLimitExceeded { limit } => f.write_str(f"tuf/client: role search exceeds {limit}".as_str()),
             DelegationDepthExceeded { limit } => f.write_str(
                 f"tuf/client: delegation depth exceeded ({limit})".as_str()),
             UnsupportedHashAlgorithm(a) => f.write_str(f"tuf/client: unsupported hash algorithm: {a}".as_str()),
@@ -187,8 +187,7 @@ public type TrustedState is {
     /// Map role-name → trusted Targets metadata. Top-level entry is
     /// keyed `"targets"`; delegations use their declared name.
     targets:    Map<Text, TargetsMetadata>,
-    /// Per-role accumulated key map. Built by chasing delegations.
-    delegated_keys: Map<Text, Map<KeyId, TufKey>>,
+    proofs: Map<Text, TargetsProof>,
 };
 
 public fn trusted_state_new(root: RootMetadata) -> TrustedState {
@@ -197,7 +196,7 @@ public fn trusted_state_new(root: RootMetadata) -> TrustedState {
         timestamp: Maybe.None,
         snapshot:  Maybe.None,
         targets:   Map.new(),
-        delegated_keys: Map.new(),
+        proofs: Map.new(),
     }
 }
 
@@ -205,9 +204,7 @@ public fn trusted_state_new(root: RootMetadata) -> TrustedState {
 // Top-level workflow
 // =============================================================================
 
-/// Run the full TUF spec §5 update workflow against `repo`. Mutates
-/// `state` in place, advancing each role's trusted version. Returns
-/// the final `TrustedState` snapshot.
+/// Advance each trusted role after its metadata passes verification.
 public async fn update<R: TufRepository>(
     state: &mut TrustedState,
     repo:  &R,
@@ -217,7 +214,7 @@ public async fn update<R: TufRepository>(
         .map_err(|e| RoleVerify(e))?;
     update_timestamp(state, repo).await?;
     update_snapshot(state, repo).await?;
-    update_targets(state, repo, &"targets".to_text(), Maybe.None).await?;
+    update_targets(state, repo).await?;
     Result.Ok(())
 }
 
@@ -241,51 +238,49 @@ async fn update_root<R: TufRepository>(
             Result.Err(RepoError.NotFound { .. }) => return Result.Ok(()), // chain end reached
             Result.Err(e) => return Result.Err(Repo(e)),
         };
-        let (new_root, new_root_signed_payload, new_root_signatures) =
-            parse_root(bytes.as_slice())?;
-
-        // (1) verify new root signed by PREVIOUS root's keys
-        verify_role_signatures(
-            &new_root_signed_payload,
-            &new_root_signatures,
-            &state.root.roles.root,
-            &state.root.keys,
-        ).map_err(|e| ChainBroken {
-            role: RoleName.Root,
-            reason: f"prev-root verification failed: {e}",
-        })?;
-
-        // (2) verify new root signed by ITS OWN keys
-        verify_role_signatures(
-            &new_root_signed_payload,
-            &new_root_signatures,
-            &new_root.roles.root,
-            &new_root.keys,
-        ).map_err(|e| ChainBroken {
-            role: RoleName.Root,
-            reason: f"self verification failed: {e}",
-        })?;
-
-        // (3) version monotonic + version increases by 1
-        check_version_monotonic_root(&state.root, &new_root)
-            .map_err(|e| RoleVerify(e))?;
-        if new_root.version != next_version {
-            return Result.Err(InconsistentMetadata {
-                reason: f"root version-skip: expected {next_version} got {new_root.version}",
-            });
-        }
-
-        // (4) all role keyids must reference declared keys
-        let missing = validate_root_roles_keys(&new_root.roles, &new_root.keys);
-        if !missing.is_empty() {
-            return Result.Err(InconsistentMetadata {
-                reason: f"root references undeclared keys: {missing}",
-            });
-        }
-
-        // Promote new root.
-        state.root = new_root;
+        rotate_root(state, bytes.as_slice())?;
     }
+}
+
+/// Authenticate exactly the next root under both the previous and proposed root
+/// roles before replacing the trust anchor. Intermediate roots may be expired.
+public fn rotate_root(state: &mut TrustedState, bytes: &[Byte]) -> Result<(), TufClientError> {
+    let (next, payload, signatures) = parse_root(bytes)?;
+    verify_role_signatures(&payload, &signatures, &state.root.roles.root, &state.root.keys)
+        .map_err(|e| ChainBroken { role: RoleName.Root, reason: f"previous root: {e}" })?;
+    verify_role_signatures(&payload, &signatures, &next.roles.root, &next.keys)
+        .map_err(|e| ChainBroken { role: RoleName.Root, reason: f"proposed root: {e}" })?;
+    let expected = state.root.version + 1;
+    if next.version != expected {
+        return Result.Err(InconsistentMetadata { reason: f"expected root version {expected}, got {next.version}" });
+    }
+    if !same_authority(&state.root.roles.timestamp, &next.roles.timestamp)
+        || !same_authority(&state.root.roles.snapshot, &next.roles.snapshot) {
+        state.timestamp = Maybe.None;
+        state.snapshot = Maybe.None;
+        state.targets.clear();
+        state.proofs.clear();
+    } else if !same_authority(&state.root.roles.targets, &next.roles.targets) {
+        state.targets.clear();
+        state.proofs.clear();
+    }
+    state.root = next;
+    Result.Ok(())
+}
+
+fn same_authority(a: &RoleDef, b: &RoleDef) -> Bool {
+    if a.threshold != b.threshold { return false; }
+    let mut left: Set<KeyId> = Set.new();
+    let mut right: Set<KeyId> = Set.new();
+    for id in &a.keyids { left.insert(id.clone()); }
+    for id in &b.keyids { right.insert(id.clone()); }
+    if left.len() != right.len() { return false; }
+    for id in &a.keyids { if !right.contains(id.clone()) { return false; } }
+    true
+}
+
+implement TrustedState {
+    public fn root_version(&self) -> Int { self.root.version }
 }
 
 // =============================================================================
@@ -307,8 +302,8 @@ async fn update_timestamp<R: TufRepository>(
         check_version_monotonic_timestamp(prev, &new_ts).map_err(|e| RoleVerify(e))?;
     }
     check_not_expired_timestamp(&new_ts).map_err(|e| RoleVerify(e))?;
-    // Timestamp's meta MUST contain exactly one entry: snapshot.json
-    if !new_ts.meta.contains_key(&"snapshot.json".to_text()) {
+    // Timestamp must specify the snapshot to fetch.
+    if !new_ts.meta.contains_key("snapshot.json".to_text()) {
         return Result.Err(InconsistentMetadata {
             reason: "timestamp.meta missing 'snapshot.json'".to_text(),
         });
@@ -330,12 +325,12 @@ async fn update_snapshot<R: TufRepository>(
             role: RoleName.Snapshot,
             reason: "no trusted timestamp".to_text(),
         })?;
-    let snap_spec = timestamp.meta.get(&"snapshot.json".to_text())
+    let snap_spec = timestamp.meta.get("snapshot.json".to_text())
         .ok_or_else(|| InconsistentMetadata {
             reason: "timestamp lacks snapshot.json spec".to_text(),
-        })?
-        .clone();
-    let bytes: List<Byte> = repo.fetch_metadata(&RoleName.Snapshot, Maybe.Some(snap_spec.version)).await
+        })?;
+    let location = if state.root.consistent_snapshot { Maybe.Some(snap_spec.version) } else { Maybe.None };
+    let bytes: List<Byte> = repo.fetch_metadata(&RoleName.Snapshot, location).await
         .map_err(|e| Repo(e))?;
 
     // Length + hash check vs timestamp's claim.
@@ -348,7 +343,7 @@ async fn update_snapshot<R: TufRepository>(
             });
         }
     }
-    verify_hashes(&bytes, &snap_spec.hashes, "snapshot.json")?;
+    if !snap_spec.hashes.is_empty() { verify_hashes(&bytes, &snap_spec.hashes, "snapshot.json")?; }
 
     let (new_snap, signed_payload, signatures) = parse_snapshot(bytes.as_slice())?;
     verify_role_signatures(
@@ -366,7 +361,7 @@ async fn update_snapshot<R: TufRepository>(
         // Mix-and-match: every targets-metadata file present in prev
         // MUST appear in new with version ≥ prev's version.
         for (name, prev_spec) in prev.meta.iter() {
-            match new_snap.meta.get(name) {
+            match new_snap.meta.get(name.clone()) {
                 Maybe.Some(new_spec) => {
                     if new_spec.version < prev_spec.version {
                         return Result.Err(InconsistentMetadata {
@@ -383,6 +378,9 @@ async fn update_snapshot<R: TufRepository>(
         }
     }
     check_not_expired_snapshot(&new_snap).map_err(|e| RoleVerify(e))?;
+    // Previously cached targets belong to the snapshot against which they were verified.
+    state.targets.clear();
+    state.proofs.clear();
     state.snapshot = Maybe.Some(new_snap);
     Result.Ok(())
 }
@@ -391,147 +389,186 @@ async fn update_snapshot<R: TufRepository>(
 // 5.5 — Update targets (with delegation traversal)
 // =============================================================================
 
-async fn update_targets<R: TufRepository>(
-    state: &mut TrustedState,
-    repo:  &R,
-    role_name: &Text,
-    parent_keys: Maybe<&Map<KeyId, TufKey>>,
-) -> Result<(), TufClientError> {
-    let snapshot = state.snapshot.as_ref()
-        .ok_or_else(|| ChainBroken {
-            role: role_name_from_text(role_name),
-            reason: "no trusted snapshot".to_text(),
-        })?;
-    let filename = f"{role_name}.json";
-    // AOT workaround — `f"{filename}"` inside the closure-error
-    // `.ok_or_else(|| ...)` arm reported `undefined variable:
-    // filename` under AOT closure-capture path.  Hoist the message
-    // out so the closure has no captured-name dependency.
-    let missing_msg = f"snapshot lacks {filename} entry";
-    let metafile = snapshot.meta.get(&filename)
-        .ok_or_else(|| InconsistentMetadata {
-            reason: missing_msg.clone(),
-        })?
-        .clone();
+// The cache retains each signed envelope. A role reached through a different
+// parent must satisfy that parent's key set and threshold independently.
+@derive(Clone, Debug)
+type TargetsProof is { payload: List<Byte>, signatures: List<Signature> };
 
-    let bytes: List<Byte> = repo.fetch_metadata(
-        &role_name_from_text(role_name),
-        Maybe.Some(metafile.version),
-    ).await.map_err(|e| Repo(e))?;
-    if let Maybe.Some(expected_len) = metafile.length {
-        if bytes.len() != expected_len {
-            return Result.Err(LengthMismatch {
-                what: filename.clone(),
-                expected: expected_len,
-                actual: bytes.len(),
-            });
+type ChildRole is { name: Text, role: RoleDef, keys: Map<KeyId, TufKey>, lineage: List<Text> };
+type SearchFrame is { delegations: Delegations, index: Int, lineage: List<Text> };
+type TargetSearch is { frames: List<SearchFrame>, visited: Int, started: Bool };
+type SearchStatus is Found(TargetFile) | Need(ChildRole) | Absent;
+
+fn target_spec(state: &TrustedState, name: &Text) -> Result<MetafileSpec, TufClientError> {
+    let filename = f"{name}.json";
+    if let Maybe.Some(snapshot) = &state.snapshot {
+        if let Maybe.Some(spec) = snapshot.meta.get(filename.clone()) { return Result.Ok(spec); }
+    }
+    Result.Err(InconsistentMetadata { reason: f"no trusted snapshot entry for {filename}" })
+}
+
+fn check_targets_bytes(
+    state: &TrustedState, name: &Text, bytes: &List<Byte>, spec: &MetafileSpec,
+    role: &RoleDef, keys: &Map<KeyId, TufKey>,
+) -> Result<(TargetsMetadata, TargetsProof), TufClientError> {
+    if let Maybe.Some(length) = spec.length {
+        if bytes.len() != length {
+            return Result.Err(LengthMismatch { what: name.clone(), expected: length, actual: bytes.len() });
         }
     }
-    if !metafile.hashes.is_empty() {
-        verify_hashes(&bytes, &metafile.hashes, &filename)?;
+    if !spec.hashes.is_empty() { verify_hashes(bytes, &spec.hashes, name)?; }
+    let (meta, payload, signatures) = parse_targets(bytes.as_slice())?;
+    verify_role_signatures(&payload, &signatures, role, keys).map_err(|e| RoleVerify(e))?;
+    if meta.version != spec.version {
+        return Result.Err(InconsistentMetadata { reason: f"{name} version does not match snapshot" });
     }
-
-    let (new_targets, signed_payload, signatures) = parse_targets(bytes.as_slice())?;
-
-    // Choose key map + role def: top-level uses root.targets; delegations
-    // use the parent's delegation block.
-    let (role_def, role_keys) = if role_name == "targets" {
-        (state.root.roles.targets.clone(), state.root.keys.clone())
-    } else {
-        let parent_keys_owned = parent_keys
-            .ok_or_else(|| ChainBroken {
-                role: RoleName.Delegated(role_name.clone()),
-                reason: "delegated role with no parent keys".to_text(),
-            })?
-            .clone();
-        // role_def is built from the parent delegation block (passed
-        // via state.delegated_keys side-channel). For symmetry, we
-        // expect callers to seed `state.delegated_keys[role_name]`
-        // before invoking us.
-        let synth_keyids: List<KeyId> = parent_keys_owned.keys().cloned().collect();
-        (RoleDef { keyids: synth_keyids, threshold: 1 }, parent_keys_owned)
-    };
-
-    verify_role_signatures(&signed_payload, &signatures, &role_def, &role_keys)
-        .map_err(|e| RoleVerify(e))?;
-
-    if new_targets.version != metafile.version {
-        return Result.Err(InconsistentMetadata {
-            reason: f"{role_name} version mismatch: expected {metafile.version} got {new_targets.version}",
-        });
+    if let Maybe.Some(prev) = state.targets.get_ref_by_owned_key(name.clone()) {
+        check_version_monotonic_targets(prev, &meta).map_err(|e| RoleVerify(e))?;
     }
-    if let Maybe.Some(prev) = state.targets.get(role_name) {
-        check_version_monotonic_targets(prev, &new_targets).map_err(|e| RoleVerify(e))?;
-    }
-    check_not_expired_targets(&new_targets).map_err(|e| RoleVerify(e))?;
+    check_not_expired_targets(&meta).map_err(|e| RoleVerify(e))?;
+    Result.Ok((meta, TargetsProof { payload, signatures }))
+}
 
-    state.targets.insert(role_name.clone(), new_targets);
+async fn fetch_targets<R: TufRepository>(
+    state: &TrustedState, repo: &R, name: &Text, role: &RoleDef, keys: &Map<KeyId, TufKey>,
+) -> Result<(TargetsMetadata, TargetsProof), TufClientError> {
+    let spec = target_spec(state, name)?;
+    let wire_role = role_name_from_text(name);
+    let version = if state.root.consistent_snapshot { Maybe.Some(spec.version) } else { Maybe.None };
+    let bytes = repo.fetch_metadata(&wire_role, version).await.map_err(|e| Repo(e))?;
+    check_targets_bytes(state, name, &bytes, &spec, role, keys)
+}
+
+async fn update_targets<R: TufRepository>(state: &mut TrustedState, repo: &R) -> Result<(), TufClientError> {
+    let name = "targets".to_text();
+    let (meta, _) = fetch_targets(state, repo, &name, &state.root.roles.targets, &state.root.keys).await?;
+    state.targets.insert(name, meta);
     Result.Ok(())
 }
 
-// =============================================================================
-// 5.6 — Lookup target
-// =============================================================================
-
-/// Find the `TargetFile` spec for a logical target path by walking
-/// the delegation graph from the top-level Targets metadata. Returns
-/// `Result.Err(TargetNotFound)` if no role claims the path.
-public fn lookup_target(
-    state: &TrustedState,
-    target_path: &Text,
-) -> Result<TargetFile, TufClientError> {
-    let mut visited: Set<Text> = Set.new();
-    lookup_in_role(state, &"targets".to_text(), target_path, &mut visited, 0)
+fn make_child(delegation: &DelegatedRole, keys: &Map<KeyId, TufKey>, lineage: List<Text>) -> ChildRole {
+    ChildRole {
+        name: delegation.name.clone(),
+        role: RoleDef { keyids: delegation.keyids.clone(), threshold: delegation.threshold },
+        keys: keys.clone(), lineage,
+    }
 }
 
-fn lookup_in_role(
-    state: &TrustedState,
-    role_name: &Text,
-    target_path: &Text,
-    visited: &mut Set<Text>,
-    depth: Int,
-) -> Result<TargetFile, TufClientError> {
-    if depth >= MAX_DELEGATION_DEPTH {
-        return Result.Err(DelegationDepthExceeded { limit: MAX_DELEGATION_DEPTH });
-    }
-    if visited.contains(role_name) {
-        return Result.Err(InconsistentMetadata {
-            reason: f"delegation cycle through {role_name}",
-        });
-    }
-    visited.insert(role_name.clone());
+/// Check and retain a delegated targets file for offline lookup against the
+/// current trusted snapshot and the named parent's signed delegation.
+public fn cache_delegated_targets(
+    state: &mut TrustedState, parent: &Text, child: &Text, bytes: &List<Byte>,
+) -> Result<(), TufClientError> {
+    let edge = cached_child_authority(state, parent, child)?;
+    let spec = target_spec(state, child)?;
+    let (meta, proof) = check_targets_bytes(state, child, bytes, &spec, &edge.role, &edge.keys)?;
+    state.proofs.insert(child.clone(), proof);
+    state.targets.insert(child.clone(), meta);
+    Result.Ok(())
+}
 
-    let targets = state.targets.get(role_name)
-        .ok_or_else(|| ChainBroken {
-            role: role_name_from_text(role_name),
-            reason: f"{role_name} metadata not loaded",
-        })?;
-
-    // Direct hit on this Targets metadata.
-    if let Maybe.Some(tf) = targets.targets.get(target_path) {
-        return Result.Ok(tf.clone());
-    }
-
-    // Walk delegations in order; first match wins.
-    if let Maybe.Some(delegations) = &targets.delegations {
-        let mut i: Int = 0;
-        while i < delegations.roles.len() {
-            let delegated = &delegations.roles[i];
-            if delegation_matches(delegated, target_path) {
-                let nested = lookup_in_role(state, &delegated.name, target_path, visited, depth + 1);
-                match nested {
-                    Result.Ok(tf) => return Result.Ok(tf),
-                    Result.Err(TargetNotFound(_)) if !delegated.terminating => {
-                        // Continue scanning siblings.
-                    }
-                    Result.Err(e) => return Result.Err(e),
-                }
-            }
-            i = i + 1;
+fn cached_child_authority(state: &TrustedState, parent: &Text, child: &Text) -> Result<ChildRole, TufClientError> {
+    let parent_meta = state.targets.get_ref_by_owned_key(parent.clone())
+        .ok_or_else(|| InvalidJson("delegating role is not loaded".to_text()))?;
+    if let Maybe.Some(delegations) = &parent_meta.delegations {
+        for entry in &delegations.roles {
+            if entry.name == *child { return Result.Ok(make_child(entry, &delegations.keys, [])); }
         }
     }
+    Result.Err(InconsistentMetadata { reason: "parent does not delegate to this role".to_text() })
+}
 
-    Result.Err(TargetNotFound(target_path.clone()))
+implement TargetSearch {
+    fn new() -> TargetSearch {
+        TargetSearch { frames: List.new(), visited: 1, started: false }
+    }
+
+    fn inspect(&mut self, meta: &TargetsMetadata, path: &Text, lineage: List<Text>) -> Maybe<TargetFile> {
+        if let Maybe.Some(file) = meta.targets.get(path.clone()) { return Maybe.Some(file); }
+        if let Maybe.Some(delegations) = &meta.delegations {
+            self.frames.push(SearchFrame { delegations: delegations.clone(), index: 0, lineage });
+        }
+        Maybe.None
+    }
+
+    fn next_child(&mut self, path: &Text) -> Result<Maybe<ChildRole>, TufClientError> {
+        while let Maybe.Some(mut frame) = self.frames.pop() {
+            while frame.index < frame.delegations.roles.len() {
+                let index = frame.index;
+                frame.index = index + 1;
+                let entry = &frame.delegations.roles[index];
+                if !delegation_matches(entry, path) { continue; }
+                let terminating = entry.terminating;
+                if frame.lineage.contains(&entry.name) {
+                    if terminating { self.frames.clear(); return Result.Ok(Maybe.None); }
+                    continue;
+                }
+                if self.visited >= MAX_VISITED_ROLES {
+                    return Result.Err(DelegationRoleLimitExceeded { limit: MAX_VISITED_ROLES });
+                }
+                self.visited = self.visited + 1;
+                if frame.lineage.len() >= MAX_DELEGATION_DEPTH {
+                    return Result.Err(DelegationDepthExceeded { limit: MAX_DELEGATION_DEPTH });
+                }
+                let mut lineage = frame.lineage.clone();
+                lineage.push(entry.name.clone());
+                let edge = make_child(entry, &frame.delegations.keys, lineage);
+                if terminating { self.frames.clear(); } else { self.frames.push(frame); }
+                return Result.Ok(Maybe.Some(edge));
+            }
+        }
+        Result.Ok(Maybe.None)
+    }
+
+    fn advance(&mut self, state: &TrustedState, path: &Text) -> Result<SearchStatus, TufClientError> {
+        if !self.started {
+            self.started = true;
+            let top = state.targets.get_ref_by_owned_key("targets".to_text())
+                .ok_or_else(|| ChainBroken { role: RoleName.Targets, reason: "targets metadata not loaded".to_text() })?;
+            if let Maybe.Some(file) = self.inspect(top, path, ["targets".to_text()]) { return Result.Ok(SearchStatus.Found(file)); }
+        }
+        while let Maybe.Some(edge) = self.next_child(path)? {
+            if let Maybe.Some(proof) = state.proofs.get_ref_by_owned_key(edge.name.clone()) {
+                verify_role_signatures(&proof.payload, &proof.signatures, &edge.role, &edge.keys)
+                    .map_err(|e| RoleVerify(e))?;
+                let meta = state.targets.get_ref_by_owned_key(edge.name.clone())
+                    .ok_or_else(|| InvalidJson("cached role missing metadata".to_text()))?;
+                if let Maybe.Some(file) = self.inspect(meta, path, edge.lineage) { return Result.Ok(SearchStatus.Found(file)); }
+            } else {
+                return Result.Ok(SearchStatus.Need(edge));
+            }
+        }
+        Result.Ok(SearchStatus.Absent)
+    }
+}
+
+/// Look up a target using metadata already verified and cached in this state.
+public fn lookup_target(state: &TrustedState, target_path: &Text) -> Result<TargetFile, TufClientError> {
+    let mut search = TargetSearch.new();
+    match search.advance(state, target_path)? {
+        SearchStatus.Found(file) => Result.Ok(file),
+        SearchStatus.Need(edge) => Result.Err(ChainBroken {
+            role: RoleName.Delegated(edge.name), reason: "delegated metadata not loaded".to_text(),
+        }),
+        SearchStatus.Absent => Result.Err(TargetNotFound(target_path.clone())),
+    }
+}
+
+// Fetch only delegations encountered in the ordered search for this target.
+async fn resolve_target<R: TufRepository>(
+    state: &TrustedState, repo: &R, target_path: &Text,
+) -> Result<TargetFile, TufClientError> {
+    let mut search = TargetSearch.new();
+    loop {
+        match search.advance(state, target_path)? {
+            SearchStatus.Found(file) => return Result.Ok(file),
+            SearchStatus.Absent => return Result.Err(TargetNotFound(target_path.clone())),
+            SearchStatus.Need(edge) => {
+                let (meta, _) = fetch_targets(state, repo, &edge.name, &edge.role, &edge.keys).await?;
+                if let Maybe.Some(file) = search.inspect(&meta, target_path, edge.lineage) { return Result.Ok(file); }
+            }
+        }
+    }
 }
 
 // =============================================================================
@@ -543,11 +580,11 @@ public async fn download_target<R: TufRepository>(
     repo:  &R,
     target_path: &Text,
 ) -> Result<List<Byte>, TufClientError> {
-    let target_file = lookup_target(state, target_path)?;
+    let target_file = resolve_target(state, repo, target_path).await?;
     let hash_prefix = if state.root.consistent_snapshot {
         // Use SHA-256 if available, else first hash.
-        match target_file.hashes.get(&"sha256".to_text()) {
-            Maybe.Some(h) => Maybe.Some(h.clone()),
+        match target_file.hashes.get("sha256".to_text()) {
+            Maybe.Some(h) => Maybe.Some(h),
             Maybe.None    => target_file.hashes.iter().next().map(|(_, h)| h.clone()),
         }
     } else { Maybe.None };
@@ -576,8 +613,8 @@ fn verify_hashes(bytes: &List<Byte>, expected: &Map<Text, Text>, what: &Text) ->
     }
     for (alg, expected_hex) in expected.iter() {
         let computed = match alg.as_str() {
-            "sha256" => hex_encode(&hash.crypto.sha256.digest(bytes)),
-            "sha512" => hex_encode(&sha512_digest(bytes)),
+            "sha256" => hex_encode(&digest(bytes.as_slice())),
+            "sha512" => hex_encode(&sha512_digest(bytes.as_slice())),
             _        => return Result.Err(UnsupportedHashAlgorithm(alg.clone())),
         };
         if !ct_eq_hex(&computed, expected_hex) {
@@ -616,7 +653,7 @@ fn ct_eq_hex(a: &Text, b: &Text) -> Bool {
 // publisher might have introduced).
 
 fn parse_root(bytes: &[Byte]) -> Result<(RootMetadata, List<Byte>, List<Signature>), TufClientError> {
-    let env = decode_envelope(bytes)?;
+    let env = decode_envelope(bytes, max_bytes_for_role(&RoleName.Root))?;
     let signed_value = env.signed_value;
     let payload = canonical_signing_payload(&signed_value).map_err(|e| Canonical(e))?;
     let root = lift_root(&signed_value)?;
@@ -629,27 +666,28 @@ fn parse_root(bytes: &[Byte]) -> Result<(RootMetadata, List<Byte>, List<Signatur
 /// Callers that bootstrap from a content-pinned root (e.g.,
 /// downstream supply-chain anchors) use this to seed
 /// `trusted_state_new(root)` before running `update`, which
-/// re-validates the root against its own keys + chains forward.
+/// checks subsequent roots under both the previous and proposed root roles.
 public fn parse_root_public(bytes: &[Byte]) -> Result<RootMetadata, TufClientError> {
-    parse_root(bytes).map(|(root, _, _)| root)
+    let (root, _, _) = parse_root(bytes)?;
+    Result.Ok(root)
 }
 
 fn parse_timestamp(bytes: &[Byte]) -> Result<(TimestampMetadata, List<Byte>, List<Signature>), TufClientError> {
-    let env = decode_envelope(bytes)?;
+    let env = decode_envelope(bytes, max_bytes_for_role(&RoleName.Timestamp))?;
     let payload = canonical_signing_payload(&env.signed_value).map_err(|e| Canonical(e))?;
     let ts = lift_timestamp(&env.signed_value)?;
     Result.Ok((ts, payload, env.signatures))
 }
 
 fn parse_snapshot(bytes: &[Byte]) -> Result<(SnapshotMetadata, List<Byte>, List<Signature>), TufClientError> {
-    let env = decode_envelope(bytes)?;
+    let env = decode_envelope(bytes, max_bytes_for_role(&RoleName.Snapshot))?;
     let payload = canonical_signing_payload(&env.signed_value).map_err(|e| Canonical(e))?;
     let sn = lift_snapshot(&env.signed_value)?;
     Result.Ok((sn, payload, env.signatures))
 }
 
 fn parse_targets(bytes: &[Byte]) -> Result<(TargetsMetadata, List<Byte>, List<Signature>), TufClientError> {
-    let env = decode_envelope(bytes)?;
+    let env = decode_envelope(bytes, max_bytes_for_role(&RoleName.Targets))?;
     let payload = canonical_signing_payload(&env.signed_value).map_err(|e| Canonical(e))?;
     let tg = lift_targets(&env.signed_value)?;
     Result.Ok((tg, payload, env.signatures))
@@ -660,239 +698,253 @@ type Envelope is {
     signatures:   List<Signature>,
 };
 
-fn decode_envelope(bytes: &[Byte]) -> Result<Envelope, TufClientError> {
-    let value = json_decode(bytes).map_err(|e| InvalidJson(f"{e}"))?;
-    let obj = value.as_object()
-        .ok_or_else(|| InvalidJson("envelope not an object".to_text()))?;
-    let signed_value = obj.get("signed").cloned()
+fn decode_envelope(bytes: &[Byte], limit: Int) -> Result<Envelope, TufClientError> {
+    let value = json_decode(bytes, limit).map_err(|e| InvalidJson(f"{e}"))?;
+    let obj = value.as_object().ok_or_else(|| InvalidJson("envelope not an object".to_text()))?;
+    let signed_value = obj.get("signed".to_text())
         .ok_or_else(|| InvalidJson("envelope missing 'signed'".to_text()))?;
-    let sigs_arr = obj.get("signatures").and_then(|v| v.as_array())
-        .ok_or_else(|| InvalidJson("envelope missing 'signatures'".to_text()))?;
-    let mut signatures: List<Signature> = List.new();
-    let mut i: Int = 0;
-    while i < sigs_arr.len() {
-        let s_obj = sigs_arr[i].as_object()
-            .ok_or_else(|| InvalidJson(f"signatures[{i}] not an object".to_text()))?;
-        let keyid = s_obj.get("keyid").and_then(|v| v.as_string())
-            .ok_or_else(|| InvalidJson(f"signatures[{i}].keyid missing".to_text()))?;
-        let sig = s_obj.get("sig").and_then(|v| v.as_string())
-            .ok_or_else(|| InvalidJson(f"signatures[{i}].sig missing".to_text()))?;
-        signatures.push(Signature { keyid: KeyId(keyid), sig });
-        i = i + 1;
+    let entries = required_array(obj, "signatures".to_text())?;
+    let mut signatures: List<Signature> = List.with_capacity(entries.len());
+    for entry in entries {
+        let fields = entry.as_object()
+            .ok_or_else(|| InvalidJson("signature not an object".to_text()))?;
+        signatures.push(Signature.new(KeyId(get_string(fields, "keyid")?), get_string(fields, "sig")?));
     }
     Result.Ok(Envelope { signed_value, signatures })
 }
 
-// ----- Per-role lifters -----
-
 fn lift_root(value: &JsonValue) -> Result<RootMetadata, TufClientError> {
-    let obj = value.as_object()
-        .ok_or_else(|| InvalidJson("root.signed not an object".to_text()))?;
-    let type_ = get_string(obj, "_type")?;
-    if type_ != "root" {
-        return Result.Err(InvalidJson(f"root._type {type_} not 'root'"));
+    let obj = metadata_object(value, "root".to_text())?;
+    let consistent_snapshot = match obj.get("consistent_snapshot".to_text()) {
+        Maybe.Some(v) => v.as_bool().ok_or_else(|| InvalidJson("consistent_snapshot not a boolean".to_text()))?,
+        Maybe.None => false,
+    };
+    let keys = lift_key_map(required_object(obj, "keys".to_text())?)?;
+    let roles = lift_root_roles(required_object(obj, "roles".to_text())?)?;
+    if !validate_root_roles_keys(&roles, &keys).is_empty() {
+        return Result.Err(InconsistentMetadata { reason: "root role references an undeclared key".to_text() });
     }
-    let spec_version = get_string(obj, "spec_version").unwrap_or_else(|_| "1.0.0".to_text());
-    let consistent_snapshot = obj.get("consistent_snapshot")
-        .and_then(|v| v.as_bool()).unwrap_or(false);
-    let version = get_int(obj, "version")?;
-    let expires = get_rfc3339(obj, "expires")?;
-    let keys_obj = obj.get("keys").and_then(|v| v.as_object())
-        .ok_or_else(|| InvalidJson("root.keys missing".to_text()))?;
-    let keys = lift_key_map(keys_obj)?;
-    let roles_obj = obj.get("roles").and_then(|v| v.as_object())
-        .ok_or_else(|| InvalidJson("root.roles missing".to_text()))?;
-    let roles = lift_root_roles(roles_obj)?;
-    Result.Ok(RootMetadata { type_, spec_version, consistent_snapshot, version, expires, keys, roles })
+    Result.Ok(RootMetadata {
+        type_: "root".to_text(), spec_version: get_spec_version(obj)?,
+        consistent_snapshot, version: positive_version(obj)?, expires: get_expiration(obj)?, keys, roles,
+    })
 }
 
 fn lift_timestamp(value: &JsonValue) -> Result<TimestampMetadata, TufClientError> {
-    let obj = value.as_object().ok_or_else(|| InvalidJson("timestamp.signed not object".to_text()))?;
-    let type_ = get_string(obj, "_type")?;
-    if type_ != "timestamp" {
-        return Result.Err(InvalidJson(f"timestamp._type {type_}"));
-    }
+    let obj = metadata_object(value, "timestamp".to_text())?;
     Result.Ok(TimestampMetadata {
-        type_,
-        spec_version: get_string(obj, "spec_version").unwrap_or_else(|_| "1.0.0".to_text()),
-        version: get_int(obj, "version")?,
-        expires: get_rfc3339(obj, "expires")?,
-        meta:    lift_metafile_map(obj.get("meta").and_then(|v| v.as_object())
-            .ok_or_else(|| InvalidJson("timestamp.meta missing".to_text()))?)?,
+        type_: "timestamp".to_text(), spec_version: get_spec_version(obj)?,
+        version: positive_version(obj)?, expires: get_expiration(obj)?,
+        meta: lift_metafile_map(required_object(obj, "meta".to_text())?)?,
     })
 }
 
 fn lift_snapshot(value: &JsonValue) -> Result<SnapshotMetadata, TufClientError> {
-    let obj = value.as_object().ok_or_else(|| InvalidJson("snapshot.signed not object".to_text()))?;
-    let type_ = get_string(obj, "_type")?;
-    if type_ != "snapshot" {
-        return Result.Err(InvalidJson(f"snapshot._type {type_}"));
-    }
+    let obj = metadata_object(value, "snapshot".to_text())?;
     Result.Ok(SnapshotMetadata {
-        type_,
-        spec_version: get_string(obj, "spec_version").unwrap_or_else(|_| "1.0.0".to_text()),
-        version: get_int(obj, "version")?,
-        expires: get_rfc3339(obj, "expires")?,
-        meta:    lift_metafile_map(obj.get("meta").and_then(|v| v.as_object())
-            .ok_or_else(|| InvalidJson("snapshot.meta missing".to_text()))?)?,
+        type_: "snapshot".to_text(), spec_version: get_spec_version(obj)?,
+        version: positive_version(obj)?, expires: get_expiration(obj)?,
+        meta: lift_metafile_map(required_object(obj, "meta".to_text())?)?,
     })
 }
 
 fn lift_targets(value: &JsonValue) -> Result<TargetsMetadata, TufClientError> {
-    let obj = value.as_object().ok_or_else(|| InvalidJson("targets.signed not object".to_text()))?;
-    let type_ = get_string(obj, "_type")?;
-    if type_ != "targets" {
-        return Result.Err(InvalidJson(f"targets._type {type_}"));
+    let obj = metadata_object(value, "targets".to_text())?;
+    let entries = required_object(obj, "targets".to_text())?;
+    let mut targets: Map<Text, TargetFile> = Map.with_capacity(entries.len());
+    for (path, file) in entries.iter() {
+        targets.insert(path.clone(), lift_target_file(file)?);
     }
-    let mut targets_map: Map<Text, TargetFile> = Map.new();
-    if let Maybe.Some(t_obj) = obj.get("targets").and_then(|v| v.as_object()) {
-        for (path, tf_v) in t_obj.iter() {
-            targets_map.insert(path.clone(), lift_target_file(tf_v)?);
-        }
-    }
-    let delegations = match obj.get("delegations").and_then(|v| v.as_object()) {
-        Maybe.Some(d) => Maybe.Some(lift_delegations(d)?),
-        Maybe.None    => Maybe.None,
+    let delegations = match obj.get_ref_by_owned_key("delegations".to_text()) {
+        Maybe.Some(JsonValue.JsonObject(fields)) => Maybe.Some(lift_delegations(fields)?),
+        Maybe.None => Maybe.None,
+        _ => return Result.Err(InvalidJson("delegations not an object".to_text())),
     };
     Result.Ok(TargetsMetadata {
-        type_,
-        spec_version: get_string(obj, "spec_version").unwrap_or_else(|_| "1.0.0".to_text()),
-        version: get_int(obj, "version")?,
-        expires: get_rfc3339(obj, "expires")?,
-        targets: targets_map,
-        delegations,
+        type_: "targets".to_text(), spec_version: get_spec_version(obj)?,
+        version: positive_version(obj)?, expires: get_expiration(obj)?, targets, delegations,
     })
 }
 
 fn lift_target_file(v: &JsonValue) -> Result<TargetFile, TufClientError> {
-    let obj = v.as_object().ok_or_else(|| InvalidJson("target file not object".to_text()))?;
-    let length = obj.get("length").and_then(|x| x.as_int())
-        .ok_or_else(|| InvalidJson("target.length missing".to_text()))?;
-    let hashes_obj = obj.get("hashes").and_then(|x| x.as_object())
-        .ok_or_else(|| InvalidJson("target.hashes missing".to_text()))?;
-    let mut hashes: Map<Text, Text> = Map.new();
-    for (k, v) in hashes_obj.iter() {
-        if let Maybe.Some(s) = v.as_string() { hashes.insert(k.clone(), s); }
-    }
-    let custom = obj.get("custom").cloned();
-    Result.Ok(TargetFile { length, hashes, custom })
+    let obj = v.as_object().ok_or_else(|| InvalidJson("target file not an object".to_text()))?;
+    let length = get_int(obj, "length")?;
+    if length < 0 { return Result.Err(InvalidJson("negative target length".to_text())); }
+    let hashes = lift_hashes(required_object(obj, "hashes".to_text())?)?;
+    if hashes.is_empty() { return Result.Err(InvalidJson("target has no hashes".to_text())); }
+    Result.Ok(TargetFile { length, hashes, custom: obj.get("custom".to_text()) })
 }
 
 fn lift_delegations(obj: &JsonMap) -> Result<Delegations, TufClientError> {
-    let keys_obj = obj.get("keys").and_then(|v| v.as_object())
-        .ok_or_else(|| InvalidJson("delegations.keys missing".to_text()))?;
-    let keys = lift_key_map(keys_obj)?;
-    let roles_arr = obj.get("roles").and_then(|v| v.as_array())
-        .ok_or_else(|| InvalidJson("delegations.roles missing".to_text()))?;
-    let mut roles: List<DelegatedRole> = List.with_capacity(roles_arr.len());
-    let mut i: Int = 0;
-    while i < roles_arr.len() {
-        let r_obj = roles_arr[i].as_object()
-            .ok_or_else(|| InvalidJson(f"delegations.roles[{i}] not object".to_text()))?;
-        let name = get_string(r_obj, "name")?;
-        let keyids_arr = r_obj.get("keyids").and_then(|v| v.as_array())
-            .ok_or_else(|| InvalidJson(f"delegations.roles[{i}].keyids missing".to_text()))?;
-        let mut keyids: List<KeyId> = List.with_capacity(keyids_arr.len());
-        let mut j: Int = 0;
-        while j < keyids_arr.len() {
-            keyids.push(KeyId(keyids_arr[j].as_string().unwrap_or_else(|| "".to_text())));
-            j = j + 1;
+    let keys = lift_key_map(required_object(obj, "keys".to_text())?)?;
+    let values = required_array(obj, "roles".to_text())?;
+    let mut roles: List<DelegatedRole> = List.with_capacity(values.len());
+    let mut names: Set<Text> = Set.new();
+    for value in values {
+        let fields = value.as_object().ok_or_else(|| InvalidJson("delegated role not an object".to_text()))?;
+        let name = get_string(fields, "name")?;
+        if !(role_name_from_text(&name) is RoleName.Delegated(_)) { return Result.Err(InvalidJson("reserved delegated role name".to_text())); }
+        if !names.insert(name.clone()) { return Result.Err(InvalidJson("duplicate delegated role".to_text())); }
+        let role = lift_role_def(fields)?;
+        let terminating = match fields.get("terminating".to_text()) {
+            Maybe.Some(JsonValue.JsonBool(flag)) => flag,
+            _ => return Result.Err(InvalidJson("terminating must be a boolean".to_text())),
+        };
+        let paths = optional_strings(fields, "paths".to_text())?;
+        let path_hash_prefixes = optional_strings(fields, "path_hash_prefixes".to_text())?;
+        if paths.is_some() && path_hash_prefixes.is_some() {
+            return Result.Err(InvalidJson("delegation cannot combine paths and path_hash_prefixes".to_text()));
         }
-        let threshold = get_int(r_obj, "threshold")?;
-        let terminating = r_obj.get("terminating").and_then(|v| v.as_bool()).unwrap_or(false);
-        let paths = r_obj.get("paths").and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|x| x.as_string()).collect<List<Text>>());
-        let path_hash_prefixes = r_obj.get("path_hash_prefixes").and_then(|v| v.as_array())
-            .map(|arr| arr.iter().filter_map(|x| x.as_string()).collect<List<Text>>());
-        roles.push(DelegatedRole {
-            name, keyids, threshold, terminating, paths, path_hash_prefixes,
-        });
-        i = i + 1;
+        roles.push(DelegatedRole { name, keyids: role.keyids, threshold: role.threshold, terminating, paths, path_hash_prefixes });
     }
     Result.Ok(Delegations { keys, roles })
 }
 
 fn lift_key_map(obj: &JsonMap) -> Result<Map<KeyId, TufKey>, TufClientError> {
-    let mut out: Map<KeyId, TufKey> = Map.new();
-    for (kid_text, k_v) in obj.iter() {
-        let k_obj = k_v.as_object()
-            .ok_or_else(|| InvalidJson(f"keys.{kid_text} not object".to_text()))?;
-        let keytype_text = get_string(k_obj, "keytype")?;
-        let scheme_text  = get_string(k_obj, "scheme")?;
-        let keyval = k_obj.get("keyval").cloned()
-            .ok_or_else(|| InvalidJson(f"keys.{kid_text}.keyval missing".to_text()))?;
-        let key = TufKey {
-            keytype: security.tuf.canonical.keytype_from_text(&keytype_text),
-            scheme:  security.tuf.canonical.scheme_from_text(&scheme_text),
-            keyval,
-        };
-        out.insert(KeyId(kid_text.clone()), key);
+    let mut out: Map<KeyId, TufKey> = Map.with_capacity(obj.len());
+    for (id, value) in obj.iter() {
+        let fields = value.as_object().ok_or_else(|| InvalidJson("key not an object".to_text()))?;
+        let raw = canonical_signing_payload(value).map_err(|e| Canonical(e))?;
+        let actual = hex_encode(&digest(raw.as_slice()));
+        if actual != *id { return Result.Err(InvalidJson("key identifier does not match canonical key".to_text())); }
+        let keytype = get_string(fields, "keytype")?;
+        let scheme = get_string(fields, "scheme")?;
+        let keyval = fields.get("keyval".to_text()).ok_or_else(|| InvalidJson("keyval missing".to_text()))?;
+        out.insert(KeyId(actual), TufKey.new(keytype_from_text(&keytype), scheme_from_text(&scheme), keyval));
     }
     Result.Ok(out)
 }
 
 fn lift_root_roles(obj: &JsonMap) -> Result<RootRoles, TufClientError> {
     Result.Ok(RootRoles {
-        root:      lift_role_def(obj, "root")?,
-        targets:   lift_role_def(obj, "targets")?,
-        snapshot:  lift_role_def(obj, "snapshot")?,
-        timestamp: lift_role_def(obj, "timestamp")?,
+        root:      lift_role_def(required_object(obj, "root".to_text())?)?,
+        targets:   lift_role_def(required_object(obj, "targets".to_text())?)?,
+        snapshot:  lift_role_def(required_object(obj, "snapshot".to_text())?)?,
+        timestamp: lift_role_def(required_object(obj, "timestamp".to_text())?)?,
     })
 }
 
-fn lift_role_def(obj: &JsonMap, name: &Text) -> Result<RoleDef, TufClientError> {
-    let r = obj.get(name).and_then(|v| v.as_object())
-        .ok_or_else(|| InvalidJson(f"roles.{name} missing"))?;
-    let keyids_arr = r.get("keyids").and_then(|v| v.as_array())
-        .ok_or_else(|| InvalidJson(f"roles.{name}.keyids missing"))?;
-    let mut keyids: List<KeyId> = List.with_capacity(keyids_arr.len());
-    let mut i: Int = 0;
-    while i < keyids_arr.len() {
-        keyids.push(KeyId(keyids_arr[i].as_string().unwrap_or_else(|| "".to_text())));
-        i = i + 1;
+fn lift_role_def(obj: &JsonMap) -> Result<RoleDef, TufClientError> {
+    let values = required_array(obj, "keyids".to_text())?;
+    let mut keyids: List<KeyId> = List.with_capacity(values.len());
+    for value in values {
+        let id = value.as_string().ok_or_else(|| InvalidJson("key identifier must be text".to_text()))?;
+        keyids.push(KeyId(id));
     }
-    let threshold = get_int(r, "threshold")?;
-    Result.Ok(RoleDef { keyids, threshold })
+    RoleDef.new(keyids, get_int(obj, "threshold")?)
+        .ok_or_else(|| InvalidJson("role threshold must be positive".to_text()))
 }
 
 fn lift_metafile_map(obj: &JsonMap) -> Result<Map<Text, MetafileSpec>, TufClientError> {
-    let mut out: Map<Text, MetafileSpec> = Map.new();
-    for (name, v) in obj.iter() {
-        let m_obj = v.as_object()
-            .ok_or_else(|| InvalidJson(f"meta.{name} not object".to_text()))?;
-        let length = m_obj.get("length").and_then(|x| x.as_int());
-        let hashes_obj = m_obj.get("hashes").and_then(|x| x.as_object());
-        let mut hashes: Map<Text, Text> = Map.new();
-        if let Maybe.Some(h_obj) = hashes_obj {
-            for (k, v) in h_obj.iter() {
-                if let Maybe.Some(s) = v.as_string() { hashes.insert(k.clone(), s); }
-            }
-        }
-        let version = get_int(m_obj, "version")?;
-        out.insert(name.clone(), MetafileSpec { length, hashes, version });
+    let mut out: Map<Text, MetafileSpec> = Map.with_capacity(obj.len());
+    for (name, value) in obj.iter() {
+        let fields = value.as_object().ok_or_else(|| InvalidJson("metafile not an object".to_text()))?;
+        let length = match fields.get("length".to_text()) {
+            Maybe.Some(JsonValue.JsonInt(n)) if n >= 0 => Maybe.Some(n),
+            Maybe.None => Maybe.None,
+            _ => return Result.Err(InvalidJson("invalid metafile length".to_text())),
+        };
+        let hashes: Map<Text, Text> = match fields.get_ref_by_owned_key("hashes".to_text()) {
+            Maybe.Some(JsonValue.JsonObject(entries)) => lift_hashes(entries)?,
+            Maybe.None => Map.new(),
+            _ => return Result.Err(InvalidJson("hashes not an object".to_text())),
+        };
+        out.insert(name.clone(), MetafileSpec { length, hashes, version: positive_version(fields)? });
     }
     Result.Ok(out)
 }
 
-// ----- JSON helpers -----
+fn lift_hashes(obj: &JsonMap) -> Result<Map<Text, Text>, TufClientError> {
+    let mut hashes: Map<Text, Text> = Map.with_capacity(obj.len());
+    for (algorithm, value) in obj.iter() {
+        let hash = value.as_string().ok_or_else(|| InvalidJson("hash must be text".to_text()))?;
+        hashes.insert(algorithm.clone(), hash);
+    }
+    Result.Ok(hashes)
+}
+
+fn optional_strings(obj: &JsonMap, key: Text) -> Result<Maybe<List<Text>>, TufClientError> {
+    match obj.get_ref_by_owned_key(key) {
+        Maybe.Some(JsonValue.JsonArray(values)) => {
+            let mut out: List<Text> = List.with_capacity(values.len());
+            for value in values {
+                let text = value.as_string().ok_or_else(|| InvalidJson("path pattern must be text".to_text()))?;
+                out.push(text);
+            }
+            Result.Ok(Maybe.Some(out))
+        }
+        Maybe.None => Result.Ok(Maybe.None),
+        _ => Result.Err(InvalidJson("path patterns must form an array".to_text())),
+    }
+}
+
+fn metadata_object(value: &JsonValue, expected: Text) -> Result<&JsonMap, TufClientError> {
+    let obj = value.as_object().ok_or_else(|| InvalidJson("signed metadata not an object".to_text()))?;
+    if get_string(obj, "_type")? != expected {
+        return Result.Err(InvalidJson("unexpected metadata type".to_text()));
+    }
+    Result.Ok(obj)
+}
+
+fn required_object(obj: &JsonMap, key: Text) -> Result<&JsonMap, TufClientError> {
+    match obj.get_ref_by_owned_key(key) {
+        Maybe.Some(JsonValue.JsonObject(fields)) => Result.Ok(fields),
+        _ => Result.Err(InvalidJson("missing or non-object field".to_text())),
+    }
+}
+
+fn required_array(obj: &JsonMap, key: Text) -> Result<&List<JsonValue>, TufClientError> {
+    match obj.get_ref_by_owned_key(key) {
+        Maybe.Some(JsonValue.JsonArray(values)) => Result.Ok(values),
+        _ => Result.Err(InvalidJson("missing or non-array field".to_text())),
+    }
+}
 
 fn get_string(obj: &JsonMap, key: &Text) -> Result<Text, TufClientError> {
-    obj.get(key).and_then(|v| v.as_string())
-        .ok_or_else(|| InvalidJson(f"missing/non-string field: {key}"))
+    match obj.get(key.clone()) {
+        Maybe.Some(JsonValue.JsonString(value)) => Result.Ok(value),
+        _ => Result.Err(InvalidJson("missing or non-string field".to_text())),
+    }
 }
 
 fn get_int(obj: &JsonMap, key: &Text) -> Result<Int, TufClientError> {
-    obj.get(key).and_then(|v| v.as_int())
-        .ok_or_else(|| InvalidJson(f"missing/non-int field: {key}"))
+    match obj.get(key.clone()) {
+        Maybe.Some(JsonValue.JsonInt(value)) => Result.Ok(value),
+        _ => Result.Err(InvalidJson("missing or non-integer field".to_text())),
+    }
 }
 
-fn get_rfc3339(obj: &JsonMap, key: &Text) -> Result<core.time.rfc3339.Rfc3339Time, TufClientError> {
-    let s = get_string(obj, key)?;
-    core.time.rfc3339.parse(&s)
-        .map_err(|e| InvalidJson(f"{key} parse: {e}"))
+fn get_spec_version(obj: &JsonMap) -> Result<Text, TufClientError> {
+    let version = get_string(obj, "spec_version")?;
+    let parts = version.split(".");
+    if parts.len() != 3 || parts[0] != "1" {
+        return Result.Err(InvalidJson("unsupported TUF specification version".to_text()));
+    }
+    let mut i = 1;
+    while i < 3 {
+        let digits = parts[i].as_bytes();
+        if digits.len() == 0 || (digits.len() > 1 && digits[0] == 48_u8) {
+            return Result.Err(InvalidJson("invalid TUF specification version".to_text()));
+        }
+        let mut j = 0;
+        while j < digits.len() {
+            if digits[j] < 48_u8 || digits[j] > 57_u8 {
+                return Result.Err(InvalidJson("invalid TUF specification version".to_text()));
+            }
+            j = j + 1;
+        }
+        i = i + 1;
+    }
+    Result.Ok(version)
 }
 
-// =============================================================================
-// Tests
-// =============================================================================
+fn positive_version(obj: &JsonMap) -> Result<Int, TufClientError> {
+    let version = get_int(obj, "version")?;
+    if version < 1 { return Result.Err(InvalidJson("metadata version must be positive".to_text())); }
+    Result.Ok(version)
+}
 
+fn get_expiration(obj: &JsonMap) -> Result<core.time.rfc3339.Rfc3339Time, TufClientError> {
+    let value = get_string(obj, "expires")?;
+    parse_rfc3339(&value).map_err(|e| InvalidJson(f"expires: {e}"))
+}

@@ -1,0 +1,85 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: security, tuf, signatures
+// @description: Resolve signed target metadata under its parent's threshold and path restrictions.
+module tuf_delegated_threshold;
+mount core.security.tuf.client.{TrustedState, TufClientError, parse_root_public, trusted_state_new, update, lookup_target, cache_delegated_targets, download_target};
+mount core.security.tuf.repository.{TufRepository, RepoError};
+mount core.security.tuf.types.RoleName;
+mount core.security.tuf.role_verify.{RoleVerifyError, check_not_expired_root};
+
+// Public fixtures contain separately signed publisher envelopes. The delegated
+// role requires two RSA-2048 keys. The insufficient envelope repeats one key
+// and adds a signature by a key outside the delegation.
+type SignedRepository is { under_threshold: Bool };
+
+fn pinned() -> Text { "{\"signatures\":[],\"signed\":{\"_type\":\"root\",\"consistent_snapshot\":false,\"expires\":\"2099-12-01T00:00:00Z\",\"keys\":{\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\":{\"keytype\":\"rsa\",\"keyval\":{\"public\":\"-----BEGIN PUBLIC KEY-----\\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsBhiGfX95ZCamDEqIjR2\\n2pH+3luPC6ELJ8GFWA0jjsSwC/lfxxusuU91SREqb8C2D1e3TvVJwqAEmH5O/3B2\\nSOuxM/W0v0u3Zc07Ib5OmZkSz9F7fnPJiIbx4YQ/b548/J3DJK2qzjrtzrqynKKf\\n41IlVTONztCgXO5+K8fVcud5jvtMEyzS/xgyzJyIf4l34mrdA5VAvgq270B/UIlW\\nq+1nyPUO7GSDjJTG8QLgsg6H9Tthre7Yk/Z5KK/a+7jXXM6hLPAefH93Inrd1XNv\\nVdK+Pn5icobKs8NRr2H1ywFRv6/W1W6vpyJxhBD9U5HL2Cmdu8hvpJOtcB/ES3Er\\n5QIDAQAB\\n-----END PUBLIC KEY-----\\n\"},\"scheme\":\"rsassa-pkcs1v15-sha256\"},\"cf901f57b524f40fb0535edd7a2f67a104fd8ce89fde2898c98304f420cd62db\":{\"keytype\":\"rsa\",\"keyval\":{\"public\":\"-----BEGIN PUBLIC KEY-----\\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA09sFhcCjR/Bv9L1H/Z7F\\nmCKxytvyjKEfZyV4b3LeXJAeKemBBWwZW2InGGhKAN1teeaotSzBQNWztluSfD3X\\nLqoco32aIAf9m4u5SsC+l5/F3QRlfiXCkKaB3zoC47TLIf8bYR/yWisi0/gQm9Ij\\nFg8JvWVcj1sL+Kpmhf3A2qNlb0ZxtOrOWkx0Sa68ysSe2whCFSV4tdSIylOghGaf\\nMk1cxCCD49QVyELkrC8YkWSurkZxLf3YMlT9DCefrOPkf5u4DbLn/VonzTl07ozS\\nIi2cA9nGQabSTpKhM4KeyEIrXnm2abYt9As+UVwn5zlwbPFvRG4ZktWfR0z5mc+V\\nSwIDAQAB\\n-----END PUBLIC KEY-----\\n\"},\"scheme\":\"rsassa-pkcs1v15-sha256\"}},\"roles\":{\"root\":{\"keyids\":[\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\",\"cf901f57b524f40fb0535edd7a2f67a104fd8ce89fde2898c98304f420cd62db\"],\"threshold\":2},\"snapshot\":{\"keyids\":[\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\"],\"threshold\":1},\"targets\":{\"keyids\":[\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\"],\"threshold\":1},\"timestamp\":{\"keyids\":[\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\"],\"threshold\":1}},\"spec_version\":\"1.0.0\",\"version\":1}}".to_text() }
+fn targets() -> Text { "{\"signatures\":[{\"keyid\":\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\",\"sig\":\"5fcef50b95f2a87699596a27d2ee218c4347c49fde016e5fe0643a68620ec081cb8ed596b731c2b98de8c797e38094a9cdde99e847ba47c967e71a8720de1cc4cfb5ca092ffe46e74c90dfd19d85a0f536bbaaece58a8d8e37179666d75a39bd1bdb60e7831395a191d2c7090ea34c79e2ff2028153a469ea4ce3ff8d38b9fdc127c9fe636fb37c05b86b50daa69fbbd2a56a60297d861e1aa053bf94bc0c541eede637a676709f703dab3bb88e2644472602a36416cb84797ac291f26ea69ba150e0429aee0298c6307e0de300dc8cad78e887007c93dcbbc21b559fba445f6028ed0ef7ebf2222512b996ff2cbd53a5a652f8337bab40c5ed9b0a5a8e86526\"}],\"signed\":{\"_type\":\"targets\",\"delegations\":{\"keys\":{\"022136237da9c5a8e13be84536dcd04597dc02717b0fc86097ffd94ae3a0054a\":{\"keytype\":\"rsa\",\"keyval\":{\"public\":\"-----BEGIN PUBLIC KEY-----\\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAssHHp036rq0tZp1S4nlZ\\nM72pRkc+43aCWDTo1QtsDWqvRgcuAbisd8exvshVppWvAZLlB0w3bsIA3zmovojX\\nkLMWQUF3FtVDHkmsMnsapm7pnnnChwA2ipYEzh707j3/CsxzCwSm+vWjmMA8/KuY\\nJXomf4wvFIwdzOJzQxLxLMYDTnvCu84TuL6heWyzXHMgal9xtuatEh1zAIiBe80M\\n7hblevTMdcHa7lho3cN28VDAFWN4eMx33koNxEUavj0TI8Oap3Su65dDSazKqBA/\\nuZECYAyLa/6WBDI/DwUygDGrxXelN7/NBLQuNXWTsXlf/iRM/owOd3qsqw5r7fuI\\npwIDAQAB\\n-----END PUBLIC KEY-----\\n\"},\"scheme\":\"rsassa-pkcs1v15-sha256\"},\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\":{\"keytype\":\"rsa\",\"keyval\":{\"public\":\"-----BEGIN PUBLIC KEY-----\\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsBhiGfX95ZCamDEqIjR2\\n2pH+3luPC6ELJ8GFWA0jjsSwC/lfxxusuU91SREqb8C2D1e3TvVJwqAEmH5O/3B2\\nSOuxM/W0v0u3Zc07Ib5OmZkSz9F7fnPJiIbx4YQ/b548/J3DJK2qzjrtzrqynKKf\\n41IlVTONztCgXO5+K8fVcud5jvtMEyzS/xgyzJyIf4l34mrdA5VAvgq270B/UIlW\\nq+1nyPUO7GSDjJTG8QLgsg6H9Tthre7Yk/Z5KK/a+7jXXM6hLPAefH93Inrd1XNv\\nVdK+Pn5icobKs8NRr2H1ywFRv6/W1W6vpyJxhBD9U5HL2Cmdu8hvpJOtcB/ES3Er\\n5QIDAQAB\\n-----END PUBLIC KEY-----\\n\"},\"scheme\":\"rsassa-pkcs1v15-sha256\"},\"cf901f57b524f40fb0535edd7a2f67a104fd8ce89fde2898c98304f420cd62db\":{\"keytype\":\"rsa\",\"keyval\":{\"public\":\"-----BEGIN PUBLIC KEY-----\\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA09sFhcCjR/Bv9L1H/Z7F\\nmCKxytvyjKEfZyV4b3LeXJAeKemBBWwZW2InGGhKAN1teeaotSzBQNWztluSfD3X\\nLqoco32aIAf9m4u5SsC+l5/F3QRlfiXCkKaB3zoC47TLIf8bYR/yWisi0/gQm9Ij\\nFg8JvWVcj1sL+Kpmhf3A2qNlb0ZxtOrOWkx0Sa68ysSe2whCFSV4tdSIylOghGaf\\nMk1cxCCD49QVyELkrC8YkWSurkZxLf3YMlT9DCefrOPkf5u4DbLn/VonzTl07ozS\\nIi2cA9nGQabSTpKhM4KeyEIrXnm2abYt9As+UVwn5zlwbPFvRG4ZktWfR0z5mc+V\\nSwIDAQAB\\n-----END PUBLIC KEY-----\\n\"},\"scheme\":\"rsassa-pkcs1v15-sha256\"}},\"roles\":[{\"keyids\":[\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\",\"cf901f57b524f40fb0535edd7a2f67a104fd8ce89fde2898c98304f420cd62db\"],\"name\":\"packages\",\"paths\":[\"bin/*\"],\"terminating\":true,\"threshold\":2}]},\"expires\":\"2099-12-01T00:00:00Z\",\"spec_version\":\"1.0.0\",\"targets\":{},\"version\":1}}".to_text() }
+fn snapshot() -> Text { "{\"signatures\":[{\"keyid\":\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\",\"sig\":\"614db0905fc7ddcb8ee34432868526d00c87841418201ed38ec036f87a2b3e4186037419de3bf4cbe2ca29954e131c2fa38dd421731ec0cca9ade3df1bd946bf98f8e790508486361401db96e65a652a1317087df6a2afe87a587b1603d5cc53c199492bb322bd94da100cc723c4ac70f45945f1b98c079058aa34522ec2248ae9ddfe5c0ece2bbb29fdfba88e2a930adbce7836cb162d346c1442b9bacdee7a0946469acf30831ed323d35a0a57bc67c72db1a979da54834ffb29f1a78aebb1d7d7a1af94376799fad50a6d751dc5b8cd54c68c04b82fb14eb58a53bb0f6b3f217e849d3840f891a6e4204958b52ce99dfe540af3cdd9c569d866c72fb10e3b\"}],\"signed\":{\"_type\":\"snapshot\",\"expires\":\"2099-12-01T00:00:00Z\",\"meta\":{\"packages.json\":{\"version\":1},\"targets.json\":{\"hashes\":{\"sha256\":\"ab90dc732222408836537ae1c1a9356a101a1d34d0cdde1838448059e0eebf3e\"},\"length\":2781,\"version\":1}},\"spec_version\":\"1.0.0\",\"version\":1}}".to_text() }
+fn timestamp() -> Text { "{\"signatures\":[{\"keyid\":\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\",\"sig\":\"17606c7968de3e1b510ffc81e2c0974d7bdebfae1a79d70f83da976060f8b91364c3858b34186158f6802c0df85f2bc09b289874388b0593123f266267ca0089a3bb56826543cdcd5a7f3e3697c7d82abbf974682f67b3bd97da481bcf7c1737ff6356655aec16387ea1acf7d1d0b8db1ce41cb29c6a291939f1654d64a7436fb7ec97f2034a9006f9942f8d32e7610f21f770250d901fb7e623c8d47e03f153adacfbead9f6a01b8d5d665edeeadeb75ee8a6a08aa9d53d0cbb5b9e2a3d6c7d285edf60612a37eb064048161f7d3f714cc49d9bbb640a54459af6ee3dab4376c227072aa3c040ca71ed789f01693d280be6db7c96199b8e44161dccc019d1a8\"}],\"signed\":{\"_type\":\"timestamp\",\"expires\":\"2099-12-01T00:00:00Z\",\"meta\":{\"snapshot.json\":{\"hashes\":{\"sha256\":\"1b4c3ee0be49a9db0a1f21edc770960d06418b22d554c27ca0d4f3386c21b846\"},\"length\":881,\"version\":1}},\"spec_version\":\"1.0.0\",\"version\":1}}".to_text() }
+fn packages() -> Text { "{\"signatures\":[{\"keyid\":\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\",\"sig\":\"5b7cd5dcea7ba1b0edd2581a15fbeeeaacf3f3238f47a57ed0f7525b202d1c0b42b0efc995d88975dc79f3eb99872ab1b2529b5afe0d65202e41fe7c37273905f2ab6a94d72a9b9bc48c209ad95b02e4dd7b78bf67d93a8a1062eb6f932d3d43660a39af839cf6ecd1012ff674e506523e3be52c201cd77fecfe54d70b41d01412cff24e01b652202f4b3cbd4dcc74a1e8f122322d6cc7af87cbabd9fa8792068e5ac8894fbfc68a4e2d5b18c7d5237ccee3854331812dcf2ce90e1fa0a8f6c33cb461b9f0c52c4899f7fdd26f3dc5ffbf6d05fa84efdb06e465b9bd7030cd438f5f6ec67cad71525901beaaada3cda90e970e821420c750e7d5d43d958790d3\"},{\"keyid\":\"cf901f57b524f40fb0535edd7a2f67a104fd8ce89fde2898c98304f420cd62db\",\"sig\":\"23ab968c905b8513378672fa43760a6ab41eeee25df384395435fb246a097c84621978357eaf15467896f91a176b989865f200904e3b8364437e380465aa191a1c2ba45f9c95e47dd3eea80f51dd69b651e088a71d9c244cd784597f657ba3e011d1958ab06d548b84fadc982cbdb8830bb90badff7199bdc66de3d60c12db007b5b132ccd7d998edb212282aeb10c7136981dac7e66e176a6fa88f8c75e0af81befc150cc44e860fb537013d327ee046626c694983846419520748dc4ac88c8fe84809975af10c08752a732ed4c8eb5cf85cf24a963cd015a17c1683c3745cc1a3a36b5d2926390099f05f7bdaa3a6d6e0715fb45b60761a9301e5f7e714df4\"}],\"signed\":{\"_type\":\"targets\",\"expires\":\"2099-12-01T00:00:00Z\",\"spec_version\":\"1.0.0\",\"targets\":{\"bin/tool\":{\"hashes\":{\"sha256\":\"27715d5bcd3a220b48f136f116864b03e60821eb2f959b572d130e126dcd295d\"},\"length\":20}},\"version\":1}}".to_text() }
+fn packages_under() -> Text { "{\"signatures\":[{\"keyid\":\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\",\"sig\":\"5b7cd5dcea7ba1b0edd2581a15fbeeeaacf3f3238f47a57ed0f7525b202d1c0b42b0efc995d88975dc79f3eb99872ab1b2529b5afe0d65202e41fe7c37273905f2ab6a94d72a9b9bc48c209ad95b02e4dd7b78bf67d93a8a1062eb6f932d3d43660a39af839cf6ecd1012ff674e506523e3be52c201cd77fecfe54d70b41d01412cff24e01b652202f4b3cbd4dcc74a1e8f122322d6cc7af87cbabd9fa8792068e5ac8894fbfc68a4e2d5b18c7d5237ccee3854331812dcf2ce90e1fa0a8f6c33cb461b9f0c52c4899f7fdd26f3dc5ffbf6d05fa84efdb06e465b9bd7030cd438f5f6ec67cad71525901beaaada3cda90e970e821420c750e7d5d43d958790d3\"},{\"keyid\":\"ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968\",\"sig\":\"5b7cd5dcea7ba1b0edd2581a15fbeeeaacf3f3238f47a57ed0f7525b202d1c0b42b0efc995d88975dc79f3eb99872ab1b2529b5afe0d65202e41fe7c37273905f2ab6a94d72a9b9bc48c209ad95b02e4dd7b78bf67d93a8a1062eb6f932d3d43660a39af839cf6ecd1012ff674e506523e3be52c201cd77fecfe54d70b41d01412cff24e01b652202f4b3cbd4dcc74a1e8f122322d6cc7af87cbabd9fa8792068e5ac8894fbfc68a4e2d5b18c7d5237ccee3854331812dcf2ce90e1fa0a8f6c33cb461b9f0c52c4899f7fdd26f3dc5ffbf6d05fa84efdb06e465b9bd7030cd438f5f6ec67cad71525901beaaada3cda90e970e821420c750e7d5d43d958790d3\"},{\"keyid\":\"022136237da9c5a8e13be84536dcd04597dc02717b0fc86097ffd94ae3a0054a\",\"sig\":\"768bbcca01d1bbd71c909f788f227cf0c33e6176bd993865312cfd161fb566120a1aaa2d18e6a98ab7101e8bb754d96b519a2c91d1104ef16855bb3a60868eea61aff581591aadb71fee1aab05e7daee7be1955746de07aa60f214cf819c5f6b52ca80ce866ae897e58560c523d803d9d781c84f2e5ef9a3e0afbb7fb7de61cf30f752c243b3df493b47fff7eaee8ea1d2ba321000831382569ff6b5afb6d73f6629688bdb4c7b63800ec8321152be48797dd7fb6b97b78ff3adea9f6b8fa0f5cf77ab3aba2b906547e3f4b87f6e7a2074d6bee6512e5a257e46ef3fb1ef9758d89c0a6f733dd2aa468be9c890fc88fb63b11082d4cbf2242f2d4449b2dda6a5\"}],\"signed\":{\"_type\":\"targets\",\"expires\":\"2099-12-01T00:00:00Z\",\"spec_version\":\"1.0.0\",\"targets\":{\"bin/tool\":{\"hashes\":{\"sha256\":\"27715d5bcd3a220b48f136f116864b03e60821eb2f959b572d130e126dcd295d\"},\"length\":20}},\"version\":1}}".to_text() }
+
+implement TufRepository for SignedRepository {
+    async fn fetch_metadata(&self, role: &RoleName, version: Maybe<Int>) -> Result<List<Byte>, RepoError> {
+        if version.is_some() {
+            return Result.Err(RepoError.NotFound { role: role.clone(), version });
+        }
+        let envelope: Text = match role {
+            RoleName.Timestamp => timestamp(),
+            RoleName.Snapshot => snapshot(),
+            RoleName.Targets => targets(),
+            RoleName.Delegated(name) if name == "packages" => if self.under_threshold { packages_under() } else { packages() },
+            _ => return Result.Err(RepoError.NotFound { role: role.clone(), version }),
+        };
+        Result.Ok(envelope.into_bytes())
+    }
+
+    async fn fetch_target(&self, path: &Text, hash_prefix: Maybe<&Text>) -> Result<List<Byte>, RepoError> {
+        if hash_prefix.is_some() || path != "bin/tool" { return Result.Err(RepoError.TargetNotFound(path.clone())); }
+        Result.Ok("Verum signed target\n".to_text().into_bytes())
+    }
+}
+
+fn state() -> TrustedState {
+    let source = pinned();
+    trusted_state_new(parse_root_public(source.as_bytes()).unwrap())
+}
+
+async fn check_signatures() -> Int {
+    let good = SignedRepository { under_threshold: false };
+    let insufficient = SignedRepository { under_threshold: true };
+    let mut trusted = state();
+    update(&mut trusted, &good).await.unwrap();
+    let path = "bin/tool".to_text();
+    let child = "packages".to_text();
+    let parent = "targets".to_text();
+
+    match download_target(&trusted, &insufficient, &path).await {
+        Result.Err(TufClientError.RoleVerify(RoleVerifyError.InsufficientSignatures { valid, threshold })) => {
+            if valid != 1 || threshold != 2 { return -1; }
+        },
+        _ => return -2,
+    }
+    let bytes = download_target(&trusted, &good, &path).await.unwrap();
+    if bytes != "Verum signed target\n".to_text().into_bytes() { return -3; }
+    if lookup_target(&trusted, &path).is_ok() { return -4; }
+    let leaf = packages().into_bytes();
+    if cache_delegated_targets(&mut trusted, &"absent".to_text(), &child, &leaf).is_ok() { return -5; }
+    cache_delegated_targets(&mut trusted, &parent, &child, &leaf).unwrap();
+    if lookup_target(&trusted, &path).is_err() { return -6; }
+    if lookup_target(&trusted, &"elsewhere".to_text()).is_ok() { return -7; }
+    1
+}
+
+fn expired_root_is_refused() -> Bool {
+    let envelope = pinned().replace("2099-12-01T00:00:00Z", "2000-12-01T00:00:00Z");
+    let root = parse_root_public(envelope.as_bytes()).unwrap();
+    check_not_expired_root(&root) is Result.Err(RoleVerifyError.Expired { .. })
+}
+
+async fn main() {
+    assert(expired_root_is_refused());
+    assert_eq(check_signatures().await, 1);
+}

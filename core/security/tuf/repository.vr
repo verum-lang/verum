@@ -91,7 +91,7 @@ public fn max_bytes_for_role(role: &RoleName) -> Int {
 // =============================================================================
 
 public type RepoError is
-    | NotFound { role: RoleName, version: Maybe<Int> }
+    | NotFound { public role: RoleName, public version: Maybe<Int> }
     | TargetNotFound(Text)
     | TooLarge { role: Text, size: Int, limit: Int }
     | NetworkError(HttpError)
