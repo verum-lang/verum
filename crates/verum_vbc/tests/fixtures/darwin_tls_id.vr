@@ -1,0 +1,35 @@
+module darwin_tls_client;
+mount core.sys.darwin.libsystem.safe_gettid;
+mount core.sys.darwin.tls.{create_thread_tls, cleanup_thread_tls, get_current_tcb, get_tid_fast, SysTlsError};
+
+fn probe_current() -> Int {
+    if let Maybe.Some(_) = get_current_tcb() { return 1; }
+    if let Maybe.Some(_) = get_tid_fast() { return 2; }
+
+    let address = match create_thread_tls() {
+        Result.Ok(raw) => raw,
+        _ => return 3,
+    };
+    if address as Int == 0 { return 4; }
+    match get_current_tcb() {
+        Maybe.Some(raw) if raw as Int == address as Int => {},
+        _ => return 5,
+    }
+    let expected = safe_gettid();
+    if expected == 0 { return 6; }
+    match get_tid_fast() {
+        Maybe.Some(id) if id == expected => {},
+        _ => return 7,
+    }
+    match create_thread_tls() {
+        Result.Err(SysTlsError.AlreadyInitialized) => {},
+        _ => return 8,
+    }
+    if cleanup_thread_tls().is_err() { return 9; }
+    if let Maybe.Some(_) = get_current_tcb() { return 10; }
+    if let Maybe.Some(_) = get_tid_fast() { return 11; }
+    if cleanup_thread_tls().is_err() { return 12; }
+    73
+}
+
+fn main() -> Int { probe_current() }

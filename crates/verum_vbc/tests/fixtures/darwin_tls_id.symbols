@@ -1,0 +1,5 @@
+base/result.vr Result Result<T,E>.is_err
+base/maybe.vr Maybe
+intrinsics/atomic.vr atomic_load_u32 atomic_store_u32 atomic_cas_u32 ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL
+sys/darwin/libsystem.vr PthreadKey pthread_setspecific pthread_getspecific pthread_key_create sched_yield getpagesize safe_page_size safe_getpid getpid safe_gettid random_u64 arc4random mmap_ffi mprotect munmap errno __error PROT_READ PROT_WRITE MAP_PRIVATE MAP_ANON PROT_NONE
+sys/darwin/tls.vr SysTlsError DarwinThreadControlBlock DarwinContextSlots DarwinContextEntry MAX_CONTEXT_SLOTS CONTEXT_STACK_DEPTH TCB_MAGIC TLS_KEY TLS_KEY_STATE CREATING READY tcb_destructor init_tls_key create_thread_tls cleanup_thread_tls guard_page_size get_tid_fast get_current_tcb_raw get_current_tcb

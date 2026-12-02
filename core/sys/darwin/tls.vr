@@ -413,8 +413,9 @@ public fn set_errno(err: Int) {
 
 /// Get cached thread ID (fast path).
 public fn get_tid_fast() -> Maybe<UInt64> {
-    match current_tcb_for_access() {
-        Maybe.Some(tcb) => Maybe.Some(tcb.tid),
+    match get_current_tcb() {
+        // SAFETY: this pthread owns the validated mapping until cleanup.
+        Maybe.Some(address) => Maybe.Some(unsafe { (*address).tid }),
         Maybe.None => Maybe.None,
     }
 }
