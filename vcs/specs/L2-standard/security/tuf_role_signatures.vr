@@ -1,0 +1,147 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: security, tuf
+// @description: Count distinct authorized signers and verify RSA signatures, including explicit refusals for unavailable verifiers.
+
+module tuf_role_client;
+
+mount core.security.tuf.types.{KeyId, RoleDef, Signature, TufKey, TufKeyScheme, TufKeyType};
+mount core.security.tuf.role_verify.{RoleVerifyError, verify_one_signature, verify_role_signatures};
+mount core.collections.list.List;
+mount core.collections.map.Map;
+mount core.encoding.json.{JsonValue, json_object, json_string};
+
+fn payload() -> List<Byte> {
+    [116_u8, 104_u8, 114_u8, 101_u8, 115_u8, 104_u8, 111_u8, 108_u8, 100_u8, 116_u8, 101_u8, 115_u8, 116_u8]
+}
+
+fn key(kind: TufKeyType, scheme: TufKeyScheme, material: Text) -> TufKey {
+    let mut fields: Map<Text, JsonValue> = Map.new();
+    fields.insert("public".to_text(), json_string(material));
+    TufKey.new(kind, scheme, json_object(fields))
+}
+
+fn eda_id() -> KeyId { KeyId("2c71a25eef79d4b4501df6a46c2d99774a1544c47ee7345c9b025126dc820bc3".to_text()) }
+fn eda_key() -> TufKey { key(TufKeyType.Ed25519Key, TufKeyScheme.Ed25519Scheme, "8bb5204d1c8497b5ebf5beff14a79de11577d466930f81311db023c0d737a83e".to_text()) }
+fn eda_sig() -> Signature { Signature.new(eda_id(), "f708f816d187149cee80be6e2906f86882485a900d623c1d6ff889ed63c319c4ac9b0890f078e7e3d3b7f7944fa7d911f519de2c75634d8ddc407a54fa65830a".to_text()) }
+
+fn ec_id() -> KeyId { KeyId("b76561e2ee7cb6f3cd1e60f5426ce841b9debe7522949754708ad6e34482666b".to_text()) }
+fn ec_key() -> TufKey { key(TufKeyType.EcdsaP256Key, TufKeyScheme.EcdsaSha2NistP256, "044a05e5ad5d06f405d65e0e0d696d9920eb5432eaa9335b68109b131bf74f5a3793f30bafed6ee8223fda1500c46e87370fa4cddb18e1efdd441d4a24ab0af29c".to_text()) }
+fn ec_sig() -> Signature { Signature.new(ec_id(), "304502206b43b12d075deafa1dace45133e8442eb9524bb5e06b68ac322d1bcba2c66b64022100aa722caedb3d78182d7fedbe9416aa11fcb9b33ff3ef5644cb27ed35f00cb8af".to_text()) }
+
+fn rsa_public() -> Text { "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAsBhiGfX95ZCamDEqIjR2\n2pH+3luPC6ELJ8GFWA0jjsSwC/lfxxusuU91SREqb8C2D1e3TvVJwqAEmH5O/3B2\nSOuxM/W0v0u3Zc07Ib5OmZkSz9F7fnPJiIbx4YQ/b548/J3DJK2qzjrtzrqynKKf\n41IlVTONztCgXO5+K8fVcud5jvtMEyzS/xgyzJyIf4l34mrdA5VAvgq270B/UIlW\nq+1nyPUO7GSDjJTG8QLgsg6H9Tthre7Yk/Z5KK/a+7jXXM6hLPAefH93Inrd1XNv\nVdK+Pn5icobKs8NRr2H1ywFRv6/W1W6vpyJxhBD9U5HL2Cmdu8hvpJOtcB/ES3Er\n5QIDAQAB\n-----END PUBLIC KEY-----\n".to_text() }
+
+fn rsa_id() -> KeyId { KeyId("ac6bcb0c4a6f34e26d566550a19bb73e692ebc0e0e63623adf23c46e0b25a968".to_text()) }
+fn rsa_key() -> TufKey { key(TufKeyType.RsaKey, TufKeyScheme.RsaPkcs1V15Sha256, rsa_public()) }
+fn rsa_sig() -> Signature { Signature.new(rsa_id(), "8d7a394a1393e23dd11cef0d6a551370c7674a70918b76fa5e399bf3701730bda26e395a0854c4e8164403b0939fac33c08cca03bd822a0848e9f1656412ff39a01ddfde63ce5f90ce5e52bf7f60ee5f3143ed40b73addcb46f0926a0b8c502aee82ec504ff155b9829c5cedb8dd88ebded81dc5d816aef38bfef1ec3fc2c6fdd7924947a90cf9b9f1a7f412c85fa60f1fc38c2c7e0270792ffb1878749b38ab58bda5a421dfb3756ba34581b7e2091f93e057da4ddd1a261e88a18b32f8dfdf6c299f97212071c1385fcf794a576cf476d0774400e8fb85ec84617e11876ce687be71be3e28ca433064485b8da1838455df594ed1ac1bc879983145e013b4db".to_text()) }
+
+fn rsab_id() -> KeyId { KeyId("cf901f57b524f40fb0535edd7a2f67a104fd8ce89fde2898c98304f420cd62db".to_text()) }
+fn rsab_key() -> TufKey { key(TufKeyType.RsaKey, TufKeyScheme.RsaPkcs1V15Sha256, "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA09sFhcCjR/Bv9L1H/Z7F\nmCKxytvyjKEfZyV4b3LeXJAeKemBBWwZW2InGGhKAN1teeaotSzBQNWztluSfD3X\nLqoco32aIAf9m4u5SsC+l5/F3QRlfiXCkKaB3zoC47TLIf8bYR/yWisi0/gQm9Ij\nFg8JvWVcj1sL+Kpmhf3A2qNlb0ZxtOrOWkx0Sa68ysSe2whCFSV4tdSIylOghGaf\nMk1cxCCD49QVyELkrC8YkWSurkZxLf3YMlT9DCefrOPkf5u4DbLn/VonzTl07ozS\nIi2cA9nGQabSTpKhM4KeyEIrXnm2abYt9As+UVwn5zlwbPFvRG4ZktWfR0z5mc+V\nSwIDAQAB\n-----END PUBLIC KEY-----\n".to_text()) }
+fn rsab_sig() -> Signature { Signature.new(rsab_id(), "4e312419e218988c95fa56ae3f26bf4e5908ec1201f47a7f6a4c5271e3f20025601eff6803df7e8c7e9b5c3c8be1804911fd3f1499142adae15bd1d875e9f30b783b8fda5eeff4bfcc9d71b3e0cf9b23921b2f1250f6fb350caa008e447ad09de6e39c749b8f19ce7127c589204171d0c6149ff92f4498f469ba3704d5da8a7a075ef8ebc8f8ee06a801e3e09e703a0794e94d5e85b057d58401a716621807fec873aa366976d3e0e4630bac9f85b58a94e64e4886aabdf0c0774e65ed397b57ddcd529f8b8b7ce72fa29176079c0727e52b7941be8a6bbeeebc9b02b7aab58f66e5cbfeb6edcb3511556c5460c9598a09e55271415549dc50f2ebfdc59a30d2".to_text()) }
+
+fn rsac_id() -> KeyId { KeyId("5055a1abfd8b295e5780a4883fa84f290bf04d5f89dbe99da89644ccbb35c61a".to_text()) }
+fn rsac_key() -> TufKey { key(TufKeyType.RsaKey, TufKeyScheme.RsaPkcs1V15Sha256, "-----BEGIN PUBLIC KEY-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEA7EYZFJDuhnLNniJWy+fb\ndm8fFi+ax1euFTOpIHKqxAQhrgB2BSVW8JjlhzeijC7A6A8FPQz5GXNBkBTT0P43\n7e4ycUNE6rAboaNnfRLGJV8FgJVfzwgm3KP8hrtcBXpA445Vax0hZOQE7q28OWp5\nmuaYsO2Nbr4Emn+FMSsFkM813lpxfpd4O6VS9wlzW1Ny448zyyZ0mOdMrYQiLPCq\ni9q/KmMeugnoTC/l05jcf+cECUj6qHYyxksWI9+zxLD5hNeoxRYdU9pdvdgJypnh\nGY3HJdGD2byH0qhSE3LoGHIjCFFNLCYfva9gqFxXBIlFqN6oCLSvWE8Tz043UIqS\nkQIDAQAB\n-----END PUBLIC KEY-----\n".to_text()) }
+fn rsac_sig() -> Signature { Signature.new(rsac_id(), "48eaa7717f7349f1315117e79b3f0950d45ee1a8917af45a36da0c15ff02291726fa66b6e72ad84e9821ece4306700be1553cd411ff798b34dd14a368e2c9f77c5b988e75c796bd93c395ce6e5993cef235fc5e3322dd8da4293c36562c3cecdc7de247e047fb18eeb1b24e6936cf9298bcf954b5826cb1bf06e90e20ba0dc176d89d828413d01a64c417b8692a39592bb9c8bdea3bfd68ce42191ba69055a3ddf36c935c1d8c8d0606dee8242f2b88b21cada1c52dc31e609b1ab50fb90502a076112d3177131e298bdb1b1c18f92ec31177186cb556c824dda4cdc4d122d832d6fca771c7054ae0d535cc735d1865c4413f5b2fd71dcdad0775466caf98156".to_text()) }
+
+fn pss_id() -> KeyId { KeyId("8e03c964005c9c15b1efd7094f80aceec59f0a11a87a03d2a8a34c0e9b26c65a".to_text()) }
+fn pss_key() -> TufKey { key(TufKeyType.RsaKey, TufKeyScheme.RsassaPssSha256, rsa_public()) }
+fn pss_sig() -> Signature { Signature.new(pss_id(), "3a2d159c38e5d0fb0ccb21a5c221932bd7d3cc1527c0e3f458c9471efcf92090bb1f02ca3fb3ad667bf56f760ff88427b4e382d147a54e0efe0ab04739459231264f4836d1e59c98c8848142577381d68d719c823ef2cef391a6143bdd203df544f2119ccdaf22b0511899e619b0a7a932c13ad3640764fa9bc7bc9eab56bc6648c627f32e7b4ab5540b0250a6135f0f76aa379303cbda54d39e4b51776e4b6b26e13ddc49fe595f5b78db0640bf99472f7bddce74554b837f7a61d86233476941d4dc99a1f76ece9ed2637d4f5a1d6c3bdbe9463e0c7329e50d6f359cb4e8418a8d894b85b1cb248d8e6384ed25e475a47dcef4aa8fab0bbc5b0baf0204f0f9".to_text()) }
+
+fn probe_threshold() -> Int {
+    let mut keys: Map<KeyId, TufKey> = Map.new();
+    keys.insert(rsa_id(), rsa_key());
+    keys.insert(rsab_id(), rsab_key());
+    keys.insert(rsac_id(), rsac_key());
+    let role = RoleDef.new([rsa_id(), rsab_id()], 2).unwrap();
+    let msg = payload();
+    let signatures: List<Signature> = [Signature.new(rsa_id(), "00".to_text()), rsa_sig(), rsa_sig(), rsac_sig()];
+    match verify_role_signatures(&msg, &signatures, &role, &keys) {
+        Result.Err(RoleVerifyError.InsufficientSignatures { valid, threshold }) => {
+            if valid != 1 || threshold != 2 { return -1; }
+        }
+        _ => return -2,
+    }
+    let complete: List<Signature> = [rsa_sig(), rsab_sig()];
+    if verify_role_signatures(&msg, &complete, &role, &keys).is_err() { return -3; }
+    let changed: List<Byte> = [0_u8];
+    match verify_role_signatures(&changed, &complete, &role, &keys) {
+        Result.Err(RoleVerifyError.InsufficientSignatures { valid, threshold }) => {
+            if valid != 0 || threshold != 2 { return -4; }
+        }
+        _ => return -5,
+    }
+    if RoleDef.new([rsa_id()], 0).is_some() { return -6; }
+    1
+}
+
+fn probe_rsa() -> Int {
+    let msg = payload();
+    let signature = rsa_sig();
+    let signer = rsa_key();
+    if verify_one_signature(&msg, &signature, &signer).is_err() { return -1; }
+    let changed: List<Byte> = [1_u8, 2_u8];
+    if verify_one_signature(&changed, &signature, &signer).is_ok() { return -2; }
+    1
+}
+
+fn probe_pss() -> Int {
+    let msg = payload();
+    let signature = pss_sig();
+    let signer = pss_key();
+    if verify_one_signature(&msg, &signature, &signer).is_err() { return -1; }
+    let changed: List<Byte> = [1_u8, 2_u8];
+    if verify_one_signature(&changed, &signature, &signer).is_ok() { return -2; }
+    1
+}
+
+fn probe_eda() -> Int {
+    let msg = payload();
+    let signer = eda_key();
+    let signature = eda_sig();
+    match verify_one_signature(&msg, &signature, &signer) {
+        Result.Err(RoleVerifyError.UnavailableVerifier(_)) => 1,
+        _ => -1,
+    }
+}
+
+fn probe_ec() -> Int {
+    let msg = payload();
+    let signer = ec_key();
+    let signature = ec_sig();
+    match verify_one_signature(&msg, &signature, &signer) {
+        Result.Err(RoleVerifyError.UnavailableVerifier(_)) => 1,
+        _ => -1,
+    }
+}
+
+fn probe_scheme() -> Int {
+    let signer = key(TufKeyType.RsaKey, TufKeyScheme.Ed25519Scheme, rsa_public());
+    let msg = payload();
+    let signature = eda_sig();
+    match verify_one_signature(&msg, &signature, &signer) {
+        Result.Err(RoleVerifyError.MalformedKey(_)) => 1,
+        _ => -1,
+    }
+}
+
+// The RSA signature is valid under the 1024-bit key, which is too short for TUF.
+fn probe_refused_key_width() -> Int {
+    let signer = key(TufKeyType.RsaKey, TufKeyScheme.RsaPkcs1V15Sha256, "-----BEGIN PUBLIC KEY-----\nMIGfMA0GCSqGSIb3DQEBAQUAA4GNADCBiQKBgQDobXhW/DkcGrqQ1sjY3UyU4eyh\n1BYWoOJ2NW86zEzyY3mp9cDBwg/vbbLFaosST88VdWbsNYQvIzPLKrjVza4qzXl8\n/ZKc1SinYgJyZ0Kbp426koyMrFteMestA5rQbjB7tcHxlFnXoa7cB9fhXsHv4xfa\nGRonif4YU3RLWbycJwIDAQAB\n-----END PUBLIC KEY-----\n".to_text());
+    let signature = Signature.new(KeyId("eff42d2ea883f4c7e12a005b7e03c7987a56f025dd0db62ff0fad55a65003e5e".to_text()), "a9970bffc22d6003b5b3a3e5f216f5a6c2de1f4680042f9b7b4d2f4c99c18f3c3f2edd300de8b892537fd15e03192c6ff57035d3c60cfa8232bc22487300330b5925c1a0db4bdf1fb996e0f507f4d79a5cdbc7dc8ecc680bd0b1f173c9aa55c7274070c6188f0c238d74c00e623f0271dc3f1bac0b91029216367e8f3fe24fbe".to_text());
+    let msg = payload();
+    match verify_one_signature(&msg, &signature, &signer) {
+        Result.Err(RoleVerifyError.MalformedKey(_)) => 1,
+        _ => -1,
+    }
+}
+
+fn main() {
+    assert_eq(probe_refused_key_width(), 1);
+    assert_eq(probe_threshold(), 1);
+    assert_eq(probe_eda(), 1);
+    assert_eq(probe_ec(), 1);
+    assert_eq(probe_rsa(), 1);
+    assert_eq(probe_pss(), 1);
+    assert_eq(probe_scheme(), 1);
+}

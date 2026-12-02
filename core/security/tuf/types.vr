@@ -63,7 +63,7 @@
 )
 module core.security.tuf.types;
 
-mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
+mount base.{Result, Ok, Err, Maybe, Some, None, Text};
 mount collections.{List, Map, Set};
 mount encoding.json.{JsonValue};
 mount time.rfc3339.{Rfc3339Time};
@@ -139,6 +139,13 @@ public type TufKey is {
     public(in core.security.tuf) keyval: JsonValue,
 };
 
+implement TufKey {
+    /// Build a wire key. Verification checks the scheme and public material.
+    public fn new(keytype: TufKeyType, scheme: TufKeyScheme, keyval: JsonValue) -> TufKey {
+        TufKey { keytype, scheme, keyval }
+    }
+}
+
 /// `keyid` per TUF spec §4.2.2: SHA-256 of the canonical-JSON
 /// encoding of the key. Computed by canonical.vr; stored here as
 /// the canonical hex form.
@@ -153,10 +160,14 @@ public fn key_id_to_text(k: &KeyId) -> &Text { &k.0 }
 
 @derive(Eq, Clone, Debug)
 public type Signature is {
-    keyid: KeyId,
+    public(in core.security.tuf) keyid: KeyId,
     /// Hex-encoded signature bytes.
-    sig:   Text,
+    public(in core.security.tuf) sig:   Text,
 };
+
+implement Signature {
+    public fn new(keyid: KeyId, sig: Text) -> Signature { Signature { keyid, sig } }
+}
 
 // =============================================================================
 // Signed envelope
@@ -174,9 +185,17 @@ public type Signed<T> is {
 
 @derive(Eq, Clone, Debug)
 public type RoleDef is {
-    keyids:    List<KeyId>,
-    @clone(copy) threshold: Int { >= 1 },
+    public(in core.security.tuf) keyids:    List<KeyId>,
+    @clone(copy) public(in core.security.tuf) threshold: Int { >= 1 },
 };
+
+implement RoleDef {
+    /// A role requires a positive number of distinct authorized signers.
+    public fn new(keyids: List<KeyId>, threshold: Int) -> Maybe<RoleDef> {
+        if threshold < 1 { return Maybe.None; }
+        Maybe.Some(RoleDef { keyids, threshold })
+    }
+}
 
 // =============================================================================
 // Root metadata
@@ -192,9 +211,9 @@ public type RootMetadata is {
     /// prefixed targets (e.g., `1.root.json`, `<hash>.target`).
     consistent_snapshot: Bool,
     /// Monotonically increasing on every Root rotation.
-    @clone(copy) version:             Int { >= 1 },
+    @clone(copy) public(in core.security.tuf) version:             Int { >= 1 },
     /// Expiration timestamp.
-    expires:             Rfc3339Time,
+    public(in core.security.tuf) expires:             Rfc3339Time,
     /// Map keyid → key.
     keys:                Map<KeyId, TufKey>,
     /// Role definitions for the four canonical roles.
@@ -217,8 +236,8 @@ public type RootRoles is {
 public type TimestampMetadata is {
     type_:        Text,
     spec_version: Text,
-    @clone(copy) version:      Int { >= 1 },
-    expires:      Rfc3339Time,
+    @clone(copy) public(in core.security.tuf) version:      Int { >= 1 },
+    public(in core.security.tuf) expires:      Rfc3339Time,
     /// Single-entry map { "snapshot.json": MetafileSpec }.
     /// Spec §4.6 mandates exactly one entry, but the on-wire format
     /// uses an object so we store as Map for round-trip.
@@ -233,8 +252,8 @@ public type TimestampMetadata is {
 public type SnapshotMetadata is {
     type_:        Text,
     spec_version: Text,
-    @clone(copy) version:      Int { >= 1 },
-    expires:      Rfc3339Time,
+    @clone(copy) public(in core.security.tuf) version:      Int { >= 1 },
+    public(in core.security.tuf) expires:      Rfc3339Time,
     /// Map filename ("targets.json", "<delegation>.json") →
     /// version + hashes spec.
     meta:         Map<Text, MetafileSpec>,
@@ -263,8 +282,8 @@ public type MetafileSpec is {
 public type TargetsMetadata is {
     type_:        Text,
     spec_version: Text,
-    @clone(copy) version:      Int { >= 1 },
-    expires:      Rfc3339Time,
+    @clone(copy) public(in core.security.tuf) version:      Int { >= 1 },
+    public(in core.security.tuf) expires:      Rfc3339Time,
     /// Map target-path → TargetFile.
     targets:      Map<Text, TargetFile>,
     /// Optional delegation specs (absent for unrelated leaf targets).

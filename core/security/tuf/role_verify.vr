@@ -52,28 +52,25 @@
 )
 module core.security.tuf.role_verify;
 
-mount base.{Result, Ok, Err, Maybe, Some, None, Text, Bool, Int};
+mount base.{Result, Ok, Err, Maybe, Some, None, Text};
 mount collections.{List, Map, Set};
 mount core.encoding.json.{JsonValue};
 mount core.encoding.hex.{decode as hex_decode};
-mount core.encoding.der.{DerError};
+mount core.encoding.der.DerReader;
+mount core.encoding.pem.{decode_one as decode_pem};
+mount core.security.x509.spki.parse_spki;
 mount time.rfc3339.{Rfc3339Time};
 mount time.system_time.{epoch_seconds};
-mount core.security.ecc.ed25519.{
-    Ed25519PublicKey, Ed25519Signature,
-    verify,
-};
-mount core.security.ecc.p256.{P256, P256PublicKey, P256Signature};
 mount core.hash.crypto.sha256.{Sha256};
 mount core.security.sig.rsa.{
     RsaPublicKey as RsaVerifyKey, RsaHash,
     verify_pkcs1_v15_prehashed, verify_pss_prehashed,
 };
 mount core.security.tuf.types.{
-    Signed, Signature, RoleDef, TufKey, TufKeyType, TufKeyScheme, KeyId,
+    Signature, RoleDef, TufKey, TufKeyType, TufKeyScheme, KeyId,
     RootMetadata, TimestampMetadata, SnapshotMetadata, TargetsMetadata,
 };
-mount core.security.tuf.canonical.{canonical_signing_payload, CanonicalError};
+mount core.security.tuf.canonical.{CanonicalError};
 
 // =============================================================================
 // Errors
@@ -81,9 +78,10 @@ mount core.security.tuf.canonical.{canonical_signing_payload, CanonicalError};
 
 public type RoleVerifyError is
     | CanonicalFailed(CanonicalError)
-    | InsufficientSignatures { valid: Int, threshold: Int }
+    | InsufficientSignatures { public valid: Int, public threshold: Int }
     | UnknownKeyId(KeyId)
     | UnsupportedScheme(Text)
+    | UnavailableVerifier(Text)
     | MalformedSignature(Text)
     | MalformedKey(Text)
     | DuplicateKeyId(KeyId)
@@ -98,6 +96,7 @@ implement Display for RoleVerifyError {
             InsufficientSignatures { valid, threshold } => f.write_str(
                 f"tuf/verify: {valid} valid signatures < threshold {threshold}".as_str()),
             UnknownKeyId(k)                 => f.write_str(f"tuf/verify: unknown keyid {k.0}".as_str()),
+            UnavailableVerifier(s)          => f.write_str(f"tuf/verify: verifier unavailable: {s}".as_str()),
             UnsupportedScheme(s)            => f.write_str(f"tuf/verify: unsupported scheme {s}".as_str()),
             MalformedSignature(reason)      => f.write_str(f"tuf/verify: malformed signature: {reason}".as_str()),
             MalformedKey(reason)            => f.write_str(f"tuf/verify: malformed key: {reason}".as_str()),
@@ -137,36 +136,19 @@ public fn verify_role_signatures(
     role_def:       &RoleDef,
     keys:           &Map<KeyId, TufKey>,
 ) -> Result<(), RoleVerifyError> {
-    // Build trusted keyid set for this role (intersection with
-    // key map; missing keys are silently dropped — they cannot
-    // produce a valid signature in any case).
     let mut trusted: Set<KeyId> = Set.new();
-    let mut i: Int = 0;
-    while i < role_def.keyids.len() {
-        let k = &role_def.keyids[i];
-        if keys.contains_key(k) { trusted.insert(k.clone()); }
-        i = i + 1;
+    for id in &role_def.keyids {
+        trusted.insert(id.clone());
     }
 
     let mut valid: Set<KeyId> = Set.new();
-    let mut j: Int = 0;
-    while j < signatures.len() {
-        let sig = &signatures[j];
-        // Per spec §5.1: a keyid not in the trusted set is silently
-        // ignored (a valid sig from an untrusted key counts for nothing).
-        if !trusted.contains(&sig.keyid) {
-            j = j + 1;
-            continue;
+    for sig in signatures {
+        if !trusted.contains(sig.keyid.clone()) || valid.contains(sig.keyid.clone()) { continue; }
+        if let Maybe.Some((_, key)) = keys.get_key_value(&sig.keyid) {
+            if verify_one_signature(signed_payload, sig, key).is_ok() {
+                valid.insert(sig.keyid.clone());
+            }
         }
-        let key = match keys.get(&sig.keyid) {
-            Maybe.Some(k) => k.clone(),
-            Maybe.None    => { j = j + 1; continue; }
-        };
-        match verify_one_signature(signed_payload, sig, &key) {
-            Result.Ok(()) => { valid.insert(sig.keyid.clone()); }
-            Result.Err(_) => {} // bad signature does NOT fail the whole verify; just doesn't count
-        }
-        j = j + 1;
     }
 
     if valid.len() < role_def.threshold {
@@ -184,12 +166,13 @@ public fn verify_one_signature(
 ) -> Result<(), RoleVerifyError> {
     let sig_bytes = hex_decode(&sig.sig)
         .map_err(|e| MalformedSignature(f"hex decode: {e}"))?;
-    match &key.scheme {
-        TufKeyScheme.Ed25519Scheme       => verify_ed25519_sig(payload, &sig_bytes, key),
-        TufKeyScheme.EcdsaSha2NistP256   => verify_ecdsa_p256_sig(payload, &sig_bytes, key),
-        TufKeyScheme.RsaPkcs1V15Sha256   => verify_rsa_pkcs1_sig(payload, &sig_bytes, key),
-        TufKeyScheme.RsassaPssSha256     => verify_rsa_pss_sig(payload, &sig_bytes, key),
-        TufKeyScheme.Other(s)            => Result.Err(UnsupportedScheme(s.clone())),
+    match (&key.keytype, &key.scheme) {
+        (TufKeyType.Ed25519Key, TufKeyScheme.Ed25519Scheme) => Result.Err(UnavailableVerifier("ed25519".to_text())),
+        (TufKeyType.EcdsaP256Key, TufKeyScheme.EcdsaSha2NistP256) => Result.Err(UnavailableVerifier("ecdsa-sha2-nistp256".to_text())),
+        (TufKeyType.RsaKey, TufKeyScheme.RsaPkcs1V15Sha256) => verify_rsa_pkcs1_sig(payload, &sig_bytes, key),
+        (TufKeyType.RsaKey, TufKeyScheme.RsassaPssSha256) => verify_rsa_pss_sig(payload, &sig_bytes, key),
+        (_, TufKeyScheme.Other(s)) => Result.Err(UnsupportedScheme(s.clone())),
+        _ => Result.Err(MalformedKey("key type does not match signature scheme".to_text())),
     }
 }
 
@@ -197,61 +180,14 @@ public fn verify_one_signature(
 // Per-scheme verifiers
 // =============================================================================
 
-fn verify_ed25519_sig(
-    payload: &List<Byte>,
-    sig_bytes: &List<Byte>,
-    key: &TufKey,
-) -> Result<(), RoleVerifyError> {
-    if sig_bytes.len() != 64 {
-        return Result.Err(MalformedSignature(f"ed25519: expected 64 bytes, got {sig_bytes.len()}"));
-    }
-    let pk_hex = extract_keyval_public_hex(key)?;
-    let pk_bytes = hex_decode(&pk_hex)
-        .map_err(|e| MalformedKey(f"ed25519 public hex: {e}"))?;
-    if pk_bytes.len() != 32 {
-        return Result.Err(MalformedKey(f"ed25519: expected 32-byte public key, got {pk_bytes.len()}"));
-    }
-    let mut pk: Ed25519PublicKey = [0_u8; 32];
-    let mut i: Int = 0;
-    while i < 32 { pk[i] = pk_bytes[i]; i = i + 1; }
-    let mut sig: Ed25519Signature = [0_u8; 64];
-    let mut k: Int = 0;
-    while k < 64 { sig[k] = sig_bytes[k]; k = k + 1; }
-    match security.ecc.ed25519.verify(&pk, payload.as_slice(), &sig) {
-        Result.Ok(())  => Result.Ok(()),
-        Result.Err(_)  => Result.Err(MalformedSignature("ed25519: verification failed".to_text())),
-    }
-}
-
-fn verify_ecdsa_p256_sig(
-    payload: &List<Byte>,
-    sig_bytes: &List<Byte>,
-    key: &TufKey,
-) -> Result<(), RoleVerifyError> {
-    let pk_pem_or_hex = extract_keyval_public_hex(key)?;
-    // TUF allows either PEM (PKIX SubjectPublicKeyInfo) or raw
-    // uncompressed point; we support raw uncompressed (0x04 || X || Y).
-    let pk_bytes = hex_decode(&pk_pem_or_hex)
-        .map_err(|e| MalformedKey(f"p256 public hex: {e}"))?;
-    let pk = P256.public_key_from_bytes(pk_bytes.as_slice())
-        .map_err(|_| MalformedKey("p256: invalid uncompressed point".to_text()))?;
-    let sig = P256.signature_from_der(sig_bytes.as_slice())
-        .map_err(|_| MalformedSignature("p256: invalid DER signature".to_text()))?;
-    let digest = Sha256.digest(payload.as_slice());
-    match P256.verify_prehashed(&pk, &digest, &sig) {
-        Result.Ok(())  => Result.Ok(()),
-        Result.Err(_)  => Result.Err(MalformedSignature("p256: verification failed".to_text())),
-    }
-}
-
 fn verify_rsa_pkcs1_sig(
     payload: &List<Byte>,
     sig_bytes: &List<Byte>,
     key: &TufKey,
 ) -> Result<(), RoleVerifyError> {
     let vk = extract_rsa_public_key(key)?;
-    let digest = Sha256.digest(payload.as_slice()).to_list();
-    match verify_pkcs1_v15_prehashed(&vk, RsaHash.Sha256_, &digest, sig_bytes.as_slice()) {
+    let digest = Sha256.digest(payload.as_slice());
+    match verify_pkcs1_v15_prehashed(&vk, &digest[..], sig_bytes.as_slice(), RsaHash.Sha256_) {
         Result.Ok(())  => Result.Ok(()),
         Result.Err(_)  => Result.Err(MalformedSignature("rsa-pkcs1v15: verification failed".to_text())),
     }
@@ -263,8 +199,8 @@ fn verify_rsa_pss_sig(
     key: &TufKey,
 ) -> Result<(), RoleVerifyError> {
     let vk = extract_rsa_public_key(key)?;
-    let digest = Sha256.digest(payload.as_slice()).to_list();
-    match verify_pss_prehashed(&vk, RsaHash.Sha256_, &digest, sig_bytes.as_slice()) {
+    let digest = Sha256.digest(payload.as_slice());
+    match verify_pss_prehashed(&vk, &digest[..], sig_bytes.as_slice(), RsaHash.Sha256_, 32) {
         Result.Ok(())  => Result.Ok(()),
         Result.Err(_)  => Result.Err(MalformedSignature("rsa-pss: verification failed".to_text())),
     }
@@ -274,7 +210,7 @@ fn verify_rsa_pss_sig(
 // Key extraction helpers
 // =============================================================================
 
-fn extract_keyval_public_hex(key: &TufKey) -> Result<Text, RoleVerifyError> {
+fn extract_keyval_public(key: &TufKey) -> Result<Text, RoleVerifyError> {
     let obj = key.keyval.as_object()
         .ok_or_else(|| MalformedKey("keyval not an object".to_text()))?;
     let pub_v = obj.get("public")
@@ -284,13 +220,23 @@ fn extract_keyval_public_hex(key: &TufKey) -> Result<Text, RoleVerifyError> {
 }
 
 fn extract_rsa_public_key(key: &TufKey) -> Result<RsaVerifyKey, RoleVerifyError> {
-    let obj = key.keyval.as_object()
-        .ok_or_else(|| MalformedKey("keyval not an object".to_text()))?;
-    // TUF stores RSA keys as PEM-encoded SubjectPublicKeyInfo —
-    // we delegate parsing to core.security.x509 helpers in a
-    // follow-up; for now expose the failure cleanly.
-    let _ = obj;
-    Result.Err(MalformedKey("rsa key extraction: PEM PKCS#1 parser pending (delegate to x509.spki)".to_text()))
+    let pem = extract_keyval_public(key)?;
+    let block = decode_pem(&pem).map_err(|_| MalformedKey("invalid RSA public key PEM".to_text()))?;
+    if block.label != "PUBLIC KEY" {
+        return Result.Err(MalformedKey("expected PUBLIC KEY".to_text()));
+    }
+    let mut reader = DerReader.new(block.contents.as_slice());
+    let spki = parse_spki(&mut reader).map_err(|_| MalformedKey("invalid subject public key".to_text()))?;
+    reader.expect_end().map_err(|_| MalformedKey("trailing data after subject public key".to_text()))?;
+    match spki.into_rsa_components() {
+        Maybe.Some((n, e)) => {
+            if n.len() < 256 || (n.len() == 256 && n[0] < 128_u8) {
+                return Result.Err(MalformedKey("TUF RSA modulus must be at least 2048 bits".to_text()));
+            }
+            Result.Ok(RsaVerifyKey.new(n, e))
+        }
+        Maybe.None => Result.Err(MalformedKey("expected an RSA public key".to_text())),
+    }
 }
 
 // =============================================================================
