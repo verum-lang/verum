@@ -761,6 +761,11 @@ impl ResultDemand {
 
 type ConstantScope = std::sync::Arc<std::collections::HashMap<String, FunctionInfo>>;
 
+enum ProofRuntime {
+    Proposition,
+    Axiom(Option<String>),
+}
+
 enum StaticCellType {
     Source { owner: String, ty: verum_ast::Type, raw_array_needs_initializer: bool },
     Archived(crate::types::TypeRef),
@@ -10508,52 +10513,17 @@ impl VbcCodegen {
             ItemKind::Meta(_) => {
                 // Macros should be expanded before codegen
             }
-            // Proof-related items are not compiled to bytecode (proof erasure).
-            //
-
-            // Proofs are a purely compile-time phenomenon: they are verified by
-            // the proof_verification phase (see crates/verum_compiler/src/phases/
-            // proof_verification.rs) and then erased from the VBC codegen path.
-            // This enforces the VBC-first architecture invariant that runtime
-            // carries zero proof-term overhead.
-            //
-
-            // All 5 proof-item kinds MUST be listed explicitly here — relying on
-            // the catch-all `_ => {}` arm would silently ignore new proof kinds
-            // added to ItemKind in the future.
             ItemKind::Theorem(thm) | ItemKind::Lemma(thm) | ItemKind::Corollary(thm) => {
-                // Proofs are verified in the verification phase, not
-                // executed — but their NAMES are mounted and cited
-                // exactly like axiom names, so they get the same
-                // erased witness (PROOF-IRRELEVANCE-ERASURE-1): a
-                // theorem is a proposition and its runtime witness is
-                // `true`. With a pure skip here, a `public theorem`
-                // was absent from every module surface and mounting
-                // it died E401 "phantom" at its own declaration.
-                self.register_erased_proof_witness(
-                    &thm.name.name,
-                    &thm.params,
-                    Some("Bool".to_string()),
+                self.register_proof_declaration(
+                    &thm.name.name, &thm.params, ProofRuntime::Proposition,
                 )?;
             }
-            ItemKind::Tactic(_) => {
-                // Tactics run inside the prover, never at runtime, and
-                // are not mountable by name — erased with no witness.
-            }
-            // **PROOF-IRRELEVANCE-ERASURE-1.** An axiom's TRUTH lives in
-            // the verification phase (SMT/kernel discharge) — but its
-            // NAME is legal in term position (`coherence: fn(a: A) ->
-            // transport_coherence_law(p, a)` in core/math/hott.vr), so
-            // a pure skip left every such call site "undefined
-            // function" and lenient-stubbed the enclosing fn. Erasure
-            // semantics: the runtime witness of a verified proposition
-            // is INERT — register the axiom as a callable returning
-            // the erased witness (`true` for Bool propositions, `nil`
-            // for dependent proof objects; a runtime projection of an
-            // erased proof panics loudly, which is the honest
-            // behaviour). Verification still owns the truth.
+            ItemKind::Tactic(_) => {}
             ItemKind::Axiom(ax) => {
-                self.register_axiom_witness(ax)?;
+                let result = ax.return_type.as_ref().and_then(|ty| self.extract_type_name(ty));
+                self.register_proof_declaration(
+                    &ax.name.name, &ax.params, ProofRuntime::Axiom(result),
+                )?;
             }
             // Catch-all for any future item kinds
             #[allow(unreachable_patterns)]
@@ -19986,41 +19956,19 @@ impl VbcCodegen {
         Ok(())
     }
 
-    /// **PROOF-IRRELEVANCE-ERASURE-1** — registers an `axiom` as a
-    /// runtime-callable returning the erased witness of its
-    /// proposition. The verification phase (SMT/kernel) owns the
-    /// TRUTH; the runtime value is deliberately inert: `true` for
-    /// `-> Bool` propositions, `nil` for dependent proof objects
-    /// (`HottPath<...>` etc.). Consumers that store the witness in
-    /// coherence fields never legitimately project it at runtime —
-    /// if one does, the nil dereference panics loudly instead of the
-    /// pre-fix behaviour (call site "undefined function", whole
-    /// enclosing fn lenient-stubbed).
-    fn register_axiom_witness(
-        &mut self,
-        ax: &verum_ast::decl::AxiomDecl,
-    ) -> CodegenResult<()> {
-        let return_type_name = match &ax.return_type {
-            verum_common::Maybe::Some(ty) => self.extract_type_name(ty),
-            verum_common::Maybe::None => None,
-        };
-        self.register_erased_proof_witness(&ax.name.name, &ax.params, return_type_name)
-    }
-
-    /// The shared half of PROOF-IRRELEVANCE-ERASURE-1: register `name`
-    /// as a callable whose body returns the erased witness (`true` for
-    /// Bool propositions, `nil` otherwise). Axioms and theorems share
-    /// it — a `public theorem` is mounted and cited by name exactly as
-    /// an axiom is, and with only a pure skip its name was absent from
-    /// every module surface: the tenth measured corpus E401 was a
-    /// theorem reported as a phantom while sitting at its declaration.
-    fn register_erased_proof_witness(
+    /// Keep a mountable proof name in the declaration table. A proof-layer
+    /// assumption has no implementation that can supply an ordinary value.
+    fn register_proof_declaration(
         &mut self,
         decl_name: &verum_common::Text,
         params: &verum_common::List<verum_ast::decl::FunctionParam>,
-        return_type_name: Option<String>,
+        proof: ProofRuntime,
     ) -> CodegenResult<()> {
         let name = decl_name.to_string();
+        let return_type_name = match &proof {
+            ProofRuntime::Proposition => Some("Bool".to_owned()),
+            ProofRuntime::Axiom(result) => result.clone(),
+        };
         let param_count = params.len();
         let params_with_mutability: Vec<(String, bool)> = params
             .iter()
@@ -20064,16 +20012,6 @@ impl VbcCodegen {
         // register_function's own discipline.
         self.ctx.register_function(name.clone(), info);
 
-        self.ctx.begin_function(&name, &params_with_mutability, None);
-        let dst = self.ctx.alloc_temp();
-        if return_type_name.as_deref() == Some("Bool") {
-            self.ctx.emit(Instruction::LoadTrue { dst });
-        } else {
-            self.ctx.emit(Instruction::LoadNil { dst });
-        }
-        self.ctx.emit(Instruction::Ret { value: dst });
-        let (instructions, register_count) = self.ctx.end_function();
-
         let effective_module = self
             .ctx
             .current_source_module
@@ -20087,6 +20025,21 @@ impl VbcCodegen {
         } else {
             name.clone()
         };
+        self.ctx.begin_function(&name, &params_with_mutability, None);
+        match proof {
+            ProofRuntime::Proposition => {
+                let dst = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::LoadTrue { dst });
+                self.ctx.emit(Instruction::Ret { value: dst });
+            }
+            ProofRuntime::Axiom(_) => {
+                let message_id = self.intern_string(&format!(
+                    "axiom `{descriptor_name}` has no runtime witness"
+                ));
+                self.ctx.emit(Instruction::Panic { message_id });
+            }
+        }
+        let (instructions, register_count) = self.ctx.end_function();
         let name_id = StringId(self.intern_string(&descriptor_name));
         let mut descriptor = self.new_fn_descriptor(name_id);
         descriptor.id = id;
