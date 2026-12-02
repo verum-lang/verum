@@ -1049,6 +1049,11 @@ impl TypeChecker {
                             break;
                         }
 
+                        ItemKind::Axiom(axiom) if is_last && axiom.name.name.as_str() == segment_name
+                            && self.cfg_evaluator.should_include_item(item) => {
+                            return self.selected_source_axiom_scheme(axiom, &owner, span);
+                        }
+
                         // Function - return its type (only for last segment)
                         ItemKind::Function(func) if func.name.name.as_str() == segment_name => {
                             if is_last {

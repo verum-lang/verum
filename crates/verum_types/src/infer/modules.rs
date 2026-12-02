@@ -383,6 +383,8 @@ impl TypeChecker {
     ///
     /// Module declaration: inline "module name { ... }" or file-based (foo.vr defines module foo) — Nested Modules
     fn check_module(&mut self, module: &verum_ast::decl::ModuleDecl) -> Result<()> {
+        use verum_ast::ItemKind;
+
         // Save current module path
         let saved_path = self.current_module_path.clone();
         self.const_eval.declare_count_modules_selected(module, saved_path.as_str(), &self.cfg_evaluator);
@@ -509,10 +511,23 @@ impl TypeChecker {
                 }
             }
 
-            // Phase 3: Type check all items
-            for item in items.iter() {
-                self.check_item(item)?;
-            }
+            // Bare axiom names belong to this inline module. Keep previously
+            // registered constructors and function declarations in their scope.
+            let scoped = items.iter().any(|item| matches!(item.kind, ItemKind::Axiom(_)));
+            if scoped { self.ctx.env.push_scope(); }
+            let result = (|| {
+                for item in items {
+                    if let ItemKind::Axiom(axiom) = &item.kind
+                        && self.cfg_evaluator.should_include_item(item) {
+                        self.register_axiom_signature(axiom)?;
+                    }
+                }
+                for item in items { self.check_item(item)?; }
+                Ok(())
+            })();
+            if scoped { self.ctx.env.pop_scope(); }
+            self.current_module_path = saved_path;
+            return result;
         }
 
         // Restore module path
@@ -1349,6 +1364,13 @@ impl TypeChecker {
 
             for item in items.iter() {
                 match &item.kind {
+                    ItemKind::Axiom(axiom) if axiom.name.name.as_str() == item_name
+                        && self.cfg_evaluator.should_include_item(item) => {
+                        let scheme = self.selected_source_axiom_scheme(axiom, &owner, axiom.name.span)?;
+                        let key = verum_common::qualified_name::qualify_module_name(&owner, &axiom.name.name);
+                        self.bind_imported_callable(register_name, scheme, key);
+                        return Ok(());
+                    }
                     ItemKind::Function(func) if func.name.name.as_str() == item_name => {
                         let scheme = self.scheme_from_source_function(func, &owner)?;
                         let key = verum_common::qualified_name::qualify_module_name(&owner, &func.name.name);
@@ -9217,70 +9239,77 @@ impl TypeChecker {
                 };
             }
         }
-        let saved_owner = std::mem::replace(&mut self.current_module_path, source_module.into());
-        let saved_scope = std::mem::replace(&mut self.resolving_source_signature, true);
-        self.push_decl_param_frame(indexmap::IndexMap::new());
-        // Signature extraction is isolated from the caller's level binders.
-        // Validate before its lenient nominal-type fallback can run.
-        let generics = ast.items.iter().find_map(|item| match &item.kind {
-            verum_ast::ItemKind::Axiom(axiom)
-                if self.cfg_evaluator.should_include_item(item) && axiom.name.name == func_name =>
-                Some(&axiom.generics),
+        let axiom = ast.items.iter().find_map(|item| match &item.kind {
+            verum_ast::ItemKind::Axiom(axiom) if axiom.name.name == func_name
+                && self.cfg_evaluator.should_include_item(item) => Some(axiom),
             _ => None,
-        }).cloned().unwrap_or_default();
-        let result = self.with_declared_universe_scope("function", &func_name.into(), &generics, |checker| {
-            for item in &ast.items {
-                if let verum_ast::ItemKind::Axiom(axiom) = &item.kind
-                    && checker.cfg_evaluator.should_include_item(item)
-                    && axiom.name.name == func_name
-                {
-                    for parameter in &axiom.params {
-                        if let verum_ast::decl::FunctionParamKind::Regular { ty, .. } = &parameter.kind {
-                            checker.validate_universe_annotations(ty)?;
-                        }
-                    }
-                    if let Some(ty) = &axiom.return_type { checker.validate_universe_annotations(ty)?; }
-                }
-            }
-            let Some((ty, vars)) = checker.extract_function_type_in_source_scope(ast, func_name) else {
-                return Ok(None);
-            };
-            // The declaring file owns both its binders and their proof
-            // obligations. Publish these with exactly the variables used in
-            // the imported callable signature, just as for a local function.
-            let mut protocols = Map::new();
-            let mut type_bounds = Map::new();
-            for parameter in &generics {
-                let (name, bounds) = match &parameter.kind {
-                    verum_ast::ty::GenericParamKind::Type { name, bounds, .. }
-                    | verum_ast::ty::GenericParamKind::HigherKinded { name, bounds, .. } => (name, bounds),
-                    _ => continue,
-                };
-                if let Some(Type::Var(variable)) = checker.lookup_decl_param(&name.name).cloned() {
-                    let constraints = checker.convert_type_bounds_for_receiver(bounds, Some(&Type::Var(variable)))?;
-                    if !constraints.is_empty() { protocols.insert(variable, constraints); }
-                    let constraints = checker.extract_type_bounds_from_ast(bounds);
-                    if !constraints.is_empty() { type_bounds.insert(variable, constraints); }
-                }
-            }
-            let scheme = TypeScheme::poly(vars, ty)
-                .with_type_bounds(type_bounds)
-                .with_protocol_bounds(protocols)
-                .with_universe_parameters(checker.current_universe_parameters())
-                .map_err(|message| TypeError::UniverseBinding { message, span: Span::dummy() })?;
-            Ok(Some(scheme))
-        });
-        let result = match result {
-            Ok(signature) => signature,
+        })?;
+        match self.with_source_signature_scope(source_module, |checker| checker.source_axiom_scheme(axiom)) {
+            Ok(scheme) => scheme,
             Err(error) => {
                 self.deferred_soundness_errors.push(error);
                 None
             }
+        }
+    }
+
+    pub(super) fn selected_source_axiom_scheme(
+        &mut self, axiom: &verum_ast::decl::AxiomDecl, owner: &Text, span: Span,
+    ) -> Result<TypeScheme> {
+        self.check_declared_member_visibility(
+            owner, &axiom.name.name, &Some(axiom.visibility.clone()), span, || Some(axiom.name.span),
+        )?;
+        self.with_source_signature_scope(owner, |checker| checker.source_axiom_scheme(axiom))?
+            .ok_or_else(|| TypeError::UnboundVariable { name: axiom.name.name.clone(), span })
+    }
+
+    /// Check explicit axiom domains and result with the ordinary callable
+    /// telescope, including dependent terms, bounds and scoped universe levels.
+    /// A proposition-only declaration remains in the verification environment.
+    fn source_axiom_scheme(&mut self, axiom: &verum_ast::decl::AxiomDecl) -> Result<Option<TypeScheme>> {
+        if axiom.return_type.is_none() || !self.cfg_evaluator.should_include(&axiom.attributes) {
+            return Ok(None);
+        }
+        let signature = verum_ast::FunctionDecl {
+            name: axiom.name.clone(),
+            visibility: axiom.visibility.clone(),
+            generics: axiom.generics.clone(),
+            params: axiom.params.clone(),
+            return_type: axiom.return_type.clone(),
+            generic_where_clause: axiom.generic_where_clause.clone(),
+            meta_where_clause: axiom.meta_where_clause.clone(),
+            attributes: axiom.attributes.clone(),
+            span: axiom.span,
+            is_async: false,
+            is_meta: false,
+            stage_level: 0,
+            is_pure: false,
+            is_generator: false,
+            is_cofix: false,
+            is_unsafe: false,
+            is_transparent: false,
+            extern_abi: None,
+            is_variadic: false,
+            throws_clause: None,
+            std_attr: None,
+            contexts: List::new(),
+            decreases: List::new(),
+            requires: List::new(),
+            ensures: List::new(),
+            body: None,
         };
-        self.pop_decl_param_frame();
-        self.resolving_source_signature = saved_scope;
-        self.current_module_path = saved_owner;
-        result
+        let mut scheme = self.source_function_scheme(&signature)?;
+        // The axiom records an assumption. Its signature cannot establish the
+        // computational properties, returned loans or behavior of a function body.
+        scheme.callable_source = None;
+        Ok(Some(scheme))
+    }
+
+    pub(super) fn register_axiom_signature(&mut self, axiom: &verum_ast::decl::AxiomDecl) -> Result<()> {
+        if let Some(scheme) = self.source_axiom_scheme(axiom)? {
+            self.ctx.env.insert(axiom.name.name.clone(), scheme);
+        }
+        Ok(())
     }
 
     /// A mounted case uses the signature, visibility and generic obligations of its sum.
@@ -9292,137 +9321,6 @@ impl TypeChecker {
         self.source_type_registration.constructor_values.get(&constructor)
             .or_else(|| self.ctx.env.lookup(&constructor)).cloned()
             .ok_or(TypeError::UnboundVariable { name: constructor, span: declaration.span })
-    }
-
-    fn extract_function_type_in_source_scope(
-        &mut self,
-        ast: &verum_ast::Module,
-        func_name: &str,
-    ) -> Option<(Type, List<TypeVar>)> {
-        use crate::context::{TypeParam as ContextTypeParam, Variance};
-        use crate::protocol::ProtocolBound;
-        use verum_ast::ItemKind;
-        use verum_ast::decl::FunctionParamKind;
-        use verum_ast::ty::GenericParamKind;
-        use verum_ast::ty::TypeBoundKind;
-
-        for item in &ast.items {
-            if !self.cfg_evaluator.should_include_item(item) { continue; }
-            // Axioms with a callable signature (e.g. `axiom ua<A, B>(e: Equiv<A, B>)
-            // -> Path<Type>(A, B)` in `core.math.hott`) must be resolvable across
-            // modules the same way as `fn`. They're trusted declarations — the
-            // body is assumed true — but at the type layer they *are* functions
-            // with generics, parameters, and a return type, so cross-module
-            // callers should see them identically. Without this branch,
-            // `mount core.math.hott.{ua}` fails with E401 even though the
-            // declaration exists.
-            if let ItemKind::Axiom(axiom) = &item.kind
-                && axiom.name.name.as_str() == func_name
-            {
-                let mut type_param_map: std::collections::HashMap<Text, Type> =
-                    std::collections::HashMap::new();
-                let mut type_param_list: List<ContextTypeParam> = List::new();
-                let mut quantified_vars: List<TypeVar> = List::new();
-
-                for generic_param in &axiom.generics {
-                    if let GenericParamKind::Type { name, bounds, .. } = &generic_param.kind {
-                        let fresh_var = TypeVar::fresh();
-                        quantified_vars.push(fresh_var);
-                        let type_var = Type::Var(fresh_var);
-                        let name_text: Text = name.name.clone();
-                        type_param_map.insert(name_text.clone(), type_var.clone());
-                        self.decl_param_frames.last_mut()?.insert(name_text.clone(), type_var);
-                        let protocol_bounds: List<ProtocolBound> = bounds
-                            .iter()
-                            .filter_map(|bound| match &bound.kind {
-                                TypeBoundKind::Protocol(path) => {
-                                    Some(ProtocolBound::positive(path.clone(), List::new()))
-                                }
-                                TypeBoundKind::NegativeProtocol(path) => {
-                                    Some(ProtocolBound::negative(path.clone(), List::new()))
-                                }
-                                _ => None,
-                            })
-                            .collect();
-                        type_param_list.push(ContextTypeParam {
-                            name: name_text,
-                            bounds: protocol_bounds,
-                            default: verum_common::Maybe::None,
-                            variance: Variance::Invariant,
-                            is_meta: false,
-                            span: generic_param.span,
-                        });
-                    }
-                }
-
-                let param_types: List<Type> = axiom
-                    .params
-                    .iter()
-                    .filter_map(|p| match &p.kind {
-                        FunctionParamKind::Regular { pattern: _, ty, .. } => {
-                            match self.declared_type(ty) {
-                                Ok(t) => Some(t),
-                                Err(_) => {
-                                    if let verum_ast::ty::TypeKind::Path(path) = &ty.kind
-                                        && path.segments.len() == 1
-                                        && let Some(verum_ast::ty::PathSegment::Name(ident)) =
-                                            path.segments.first()
-                                    {
-                                        type_param_map.get(&ident.name).cloned().or_else(|| {
-                                            Some(Type::Named {
-                                                path: path.clone(),
-                                                args: List::new(),
-                                            })
-                                        })
-                                    } else {
-                                        Some(self.ast_to_type_lenient(ty))
-                                    }
-                                }
-                            }
-                        }
-                        _ => None,
-                    })
-                    .collect();
-
-                let return_type = match &axiom.return_type {
-                    verum_common::Maybe::Some(ret_ty) => match self.declared_type(ret_ty) {
-                        Ok(t) => t,
-                        Err(_) => {
-                            if let verum_ast::ty::TypeKind::Path(path) = &ret_ty.kind
-                                && path.segments.len() == 1
-                                && let Some(verum_ast::ty::PathSegment::Name(ident)) =
-                                    path.segments.first()
-                            {
-                                type_param_map.get(&ident.name).cloned().unwrap_or_else(|| {
-                                    Type::Named {
-                                        path: path.clone(),
-                                        args: List::new(),
-                                    }
-                                })
-                            } else {
-                                self.ast_to_type_lenient(ret_ty)
-                            }
-                        }
-                    },
-                    verum_common::Maybe::None => Type::bool(),
-                };
-
-                return Some((
-                    Type::Function {
-                        property_requirement: crate::computational_properties::PropertyRequirement::Unrestricted,
-                        params: param_types,
-                        return_type: Box::new(return_type),
-                        contexts: None,
-                        type_params: type_param_list,
-                        properties: None,
-                    },
-                    quantified_vars,
-                ));
-            }
-
-        }
-
-        None
     }
 
     /// Extract a constant/static annotation in its already selected source scope.

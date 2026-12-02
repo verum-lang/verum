@@ -175,10 +175,15 @@ impl TypeChecker {
     fn prepare_module_values_in_source_scope(&mut self, module: &Module) -> List<TypeError> {
         let mut errors = List::new();
         for item in &module.items {
-            if let ItemKind::Function(decl) = &item.kind {
-                if let Err(error) = self.register_function_signature(decl) {
-                    errors.push(error);
+            let result = match &item.kind {
+                ItemKind::Function(decl) => self.register_function_signature(decl),
+                ItemKind::Axiom(decl) if self.cfg_evaluator.should_include_item(item) => {
+                    self.register_axiom_signature(decl)
                 }
+                _ => continue,
+            };
+            if let Err(error) = result {
+                errors.push(error);
             }
         }
         for item in &module.items {

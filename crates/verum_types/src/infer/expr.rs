@@ -8324,6 +8324,8 @@ impl TypeChecker {
             .and_then(|(module, name)| module.items.as_ref().map(|items| (items, name)))
             .is_some_and(|(items, name)| items.iter().any(|item| match &item.kind {
                 verum_ast::ItemKind::Function(f) => f.name.name.as_str() == name,
+                verum_ast::ItemKind::Axiom(a) => a.name.name.as_str() == name && a.return_type.is_some()
+                    && self.cfg_evaluator.should_include_item(item) && self.cfg_evaluator.should_include(&a.attributes),
                 verum_ast::ItemKind::Const(c) => c.name.name.as_str() == name,
                 verum_ast::ItemKind::Static(s) => s.name.name.as_str() == name,
                 verum_ast::ItemKind::Type(t) => t.name.name.as_str() == name,
