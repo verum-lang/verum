@@ -1199,43 +1199,54 @@ implement<Params: ToMap + Default> PromptTemplate<Params> {
 
     // Render template with provided parameters
     public fn render(&self, params: &Params) -> Text {
-        let mut result = self.template.clone();
-        for (key, value) in params.to_map() {
-            let placeholder = f"{{{key}}}";
-            result = result.replace(&placeholder, &value);
+        let values = params.to_map();
+        let mut result = Text.new();
+        let mut offset = 0;
+        while let Maybe.Some((opening, closing)) = next_placeholder(&self.template, offset) {
+            result.push_str(&self.template.slice(offset, opening));
+            let key = self.template.slice(opening + 1, closing);
+            match values.get(key) {
+                Maybe.Some(value) => result.push_str(&value),
+                Maybe.None => result.push_str(&self.template.slice(opening, closing + 1)),
+            }
+            offset = closing + 1;
         }
+        result.push_str(&self.template.slice(offset, self.template.len()));
         result
     }
 
     // Validate that all placeholders in template are provided by params
     public fn validate(&self, params: &Params) -> Result<(), Error> {
         let param_map = params.to_map();
-        let mut missing = List.new();
+        let mut missing: List<Text> = List.new();
 
-        // Find all {key} patterns
-        let mut i = 0;
-        while i < self.template.len() {
-            if let Maybe.Some(start) = self.template.find_from("{", i) {
-                if let Maybe.Some(end) = self.template.find_from("}", start) {
-                    let key = self.template.slice(start + 1, end);
-                    if !param_map.contains_key(&key) {
-                        missing.push(key);
-                    }
-                    i = end + 1;
-                } else {
-                    break;
-                }
-            } else {
-                break;
-            }
+        let mut offset = 0;
+        while let Maybe.Some((opening, closing)) = next_placeholder(&self.template, offset) {
+            let key = self.template.slice(opening + 1, closing);
+            if !param_map.contains_key(key) { missing.push(key); }
+            offset = closing + 1;
         }
 
         if missing.is_empty() {
             Ok(())
         } else {
-            Err(Error.new(f"Missing template parameters: {missing.join(\", \")}"))
+            let names = Text.join(missing.as_slice(), ", ");
+            Err(Error.new(f"Missing template parameters: {names}"))
         }
     }
+}
+
+// ASCII braces always lie on UTF-8 boundaries. Successive calls resume
+// after the prior closing brace, including when a replacement contains braces.
+fn next_placeholder(template: &Text, offset: Int) -> Maybe<(Int, Int)> {
+    let bytes = template.as_bytes();
+    let mut i = offset;
+    while i < bytes.len() && bytes[i] != b'{' { i += 1; }
+    if i == bytes.len() { return Maybe.None; }
+    let opening = i;
+    i += 1;
+    while i < bytes.len() && bytes[i] != b'}' { i += 1; }
+    if i < bytes.len() { Maybe.Some((opening, i)) } else { Maybe.None }
 }
 
 // Few-shot prompt builder for in-context learning
@@ -1570,8 +1581,15 @@ implement FunctionCall {
     }
 
     // Parse arguments as JSON
-    public fn parse_arguments<T: Deserialize>(&self) -> Result<T, AgentParseError> {
-        T.from_json(&self.arguments)
+    public fn parse_arguments<T: TryFrom<JsonValue, Error = AgentParseError>>(&self) -> Result<T, AgentParseError> {
+        T.try_from(parse_tool_document(&self.arguments)?)
+    }
+}
+
+fn parse_tool_document(arguments: &Text) -> Result<JsonValue, AgentParseError> {
+    match parse_strict(arguments, arguments.len()) {
+        Result.Ok(document) => Result.Ok(document),
+        Result.Err(error) => Result.Err(AgentParseError.at(error.message, error.byte_offset as USize)),
     }
 }
 

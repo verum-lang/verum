@@ -3,11 +3,11 @@
 // @level: L2
 // @tags: json, agent, typed_response
 module structured_response_probe;
-mount core.base.protocols.TryFrom;
+mount core.base.protocols.{Default, TryFrom};
 mount core.base.result.Result;
 mount core.collections.list.List;
 mount core.encoding.json.{JsonValue, parse};
-mount core.math.agent.{StructuredOutputPrompt, JsonSchema, JsonSchemaType, AgentParseError};
+mount core.math.agent.{StructuredOutputPrompt, JsonSchema, JsonSchemaType, AgentParseError, FunctionCall, PromptTemplate, ToMap};
 
 type Count is { number: Int };
 implement JsonSchemaType for Count {
@@ -56,6 +56,40 @@ fn probe_response_errors() -> Int {
     1
 }
 
+fn probe_typed_function_arguments() -> Int {
+    let call = FunctionCall.new("a", "inventory", "17");
+    let value = match call.parse_arguments<Count>() {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    let malformed = FunctionCall.new("b", "inventory", "17 trailing");
+    let incompatible = FunctionCall.new("c", "inventory", "-2");
+    let fenced = FunctionCall.new("d", "inventory", "```json\n17\n```");
+    if value.number == 17 && malformed.parse_arguments<Count>() is Result.Err(_) &&
+        incompatible.parse_arguments<Count>() is Result.Err(_) && fenced.parse_arguments<Count>() is Result.Err(_) { 1 } else { 0 }
+}
+
+type Words is { name: Text };
+implement Default for Words { fn default() -> Self { Words { name: "" } } }
+implement ToMap for Words {
+    fn to_map(&self) -> Map<Text, Text> {
+        let mut words: Map<Text, Text> = Map.new();
+        words.insert("name", self.name.clone());
+        words.insert("city", "Paris");
+        words
+    }
+}
+
+fn probe_placeholders() -> Int {
+    let words = Words { name: "Ada" };
+    let repeated = PromptTemplate<Words>.new("é {name}, {name}");
+    let missing = PromptTemplate<Words>.new("{name} / {unknown}");
+    if repeated.validate(&words).is_err() || missing.validate(&words).is_ok() { return 0; }
+    let literal = Words { name: "{city}" };
+    if repeated.render(&literal) != "é {city}, {city}" { return 0; }
+    if missing.render(&words) != "Ada / {unknown}" { return 0; }
+    if repeated.render(&words) == "é Ada, Ada" { 1 } else { 0 }
+}
+
 fn probe_schema_document() -> Int {
     let mut names: List<Text> = [];
     names.push("red");
@@ -77,5 +111,7 @@ fn probe_schema_document() -> Int {
 fn main() {
     assert(probe_typed_response() == 1);
     assert(probe_response_errors() == 1);
+    assert(probe_typed_function_arguments() == 1);
+    assert(probe_placeholders() == 1);
     assert(probe_schema_document() == 1);
 }
