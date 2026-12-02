@@ -13,6 +13,48 @@ use verum_vbc::{
     types::{TypeId, TypeRef},
 };
 
+#[cfg(feature = "codegen")]
+#[test]
+fn declared_scalar_aliases_reach_the_system_with_their_abi() {
+    use verum_fast_parser::Parser;
+    use verum_vbc::{
+        codegen::VbcCodegen, deserialize::deserialize_module, serialize::serialize_module,
+    };
+
+    let source = r#"module aliased_foreign_values;
+        type SignedWord is Int32;
+        type Delta is SignedWord;
+        type Count is USize;
+        extern "C" {
+            fn abs(value: Delta) -> SignedWord;
+            fn memchr(data: *const Byte, value: Int32, size: Count) -> *const Byte;
+        }
+        fn magnitude() -> Int { unsafe { abs(-31) as Int } }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let original = VbcCodegen::new().compile_module(&ast).unwrap();
+    let decoded = deserialize_module(&serialize_module(&original).unwrap()).unwrap();
+    for module in [original, decoded] {
+        let signature = |name| {
+            &module.ffi_symbols.iter()
+                .find(|symbol| module.get_string(symbol.name) == Some(name))
+                .expect("declared C function").signature
+        };
+        assert_eq!(signature("abs").param_types.as_slice(), &[CType::I32]);
+        assert_eq!(signature("abs").return_type, CType::I32);
+        assert_eq!(
+            signature("memchr").param_types.as_slice(),
+            &[CType::Ptr, CType::I32, CType::Size]
+        );
+        assert_eq!(signature("memchr").return_type, CType::Ptr);
+        let id = module.find_function_by_name("aliased_foreign_values.magnitude")
+            .or_else(|| module.find_function_by_name("magnitude"))
+            .expect("magnitude");
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(id).unwrap().try_as_i64(), Some(31));
+    }
+}
+
 fn native_entry(name: &str, native: &str, operand: u32) -> VbcModule {
     let mut module = VbcModule::new(name.to_owned());
     let (library, platform) = if cfg!(target_os = "macos") {

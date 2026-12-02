@@ -14554,7 +14554,9 @@ impl VbcCodegen {
                             return CType::StructValue;
                         }
 
-                        match name.as_str() {
+                        // A typedef such as a pthread key has its underlying scalar ABI
+                        // even when an extern declaration spells the local alias.
+                        match self.resolve_type_alias(&name).as_str() {
                             // Signed integers — canonical Verum +
                             // width-tagged + legacy uppercase-short +
                             // Rust-style lowercase aliases. Drift
