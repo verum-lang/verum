@@ -1801,9 +1801,11 @@ impl TypeChecker {
                         actual
                     )
                 };
-                let diag =
-                    Diagnostic::new_error(msg, span_to_line_col(value_expr.span), "E400");
-                self.diagnostics.push(diag);
+                self.push_diagnostic_for(TypeError::OtherWithCodeSpanned {
+                    code: "E400".into(),
+                    msg: msg.into(),
+                    span: value_expr.span,
+                });
                 Ok(())
             }
             // `check_expr` already emitted its own (richer) diagnostic — keep it,

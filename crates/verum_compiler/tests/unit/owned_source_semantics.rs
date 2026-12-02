@@ -19,6 +19,33 @@ mod numeric_capability_contract;
 #[path = "recovery_callable_contracts.rs"]
 mod recovery_callable_contracts;
 
+#[test]
+fn recovered_record_fields_reach_source_admission_once_at_each_value() {
+    let session = crate::Session::new(crate::CompilerOptions::default());
+    let source = "module field_probe;\n\
+                  type Pair is { left: Int, right: Bool };\n\
+                  fn build() -> Pair { Pair {\n\
+                  left: true,\n\
+                  right: 7,\n\
+                  } }";
+    let file = session.load_source_string(source, "field_probe.vr".into()).unwrap();
+    let module = verum_fast_parser::FastParser::new().parse_module_str(source, file).unwrap();
+    let registry = source_registry([("field_probe", "field_probe.vr", &module)]).unwrap();
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_builtins();
+    let diagnostics = check_source_types(&mut checker, "field_probe", &module, &registry, |error| {
+        error.to_diagnostic_with_span(Some(|span| session.convert_span(span)))
+    }).expect_err("both invalid field initializers must prevent admission");
+    assert_eq!(diagnostics.len(), 2, "{diagnostics:?}");
+    for (diagnostic, (field, line, column)) in diagnostics.iter().zip([("left", 4, 7), ("right", 5, 8)]) {
+        assert_eq!(diagnostic.code(), Some("E400"));
+        assert!(diagnostic.message().contains(field), "{diagnostic:?}");
+        let label = &diagnostic.primary_labels()[0].span;
+        assert_eq!(label.file.as_str(), "field_probe.vr");
+        assert_eq!((label.line, label.column), (line, column));
+    }
+}
+
 fn check_release_owners(owners: &[&str]) {
     let session = crate::Session::new(crate::CompilerOptions::default());
     let (registry, phase) = release_stdlib_graph(&session);
