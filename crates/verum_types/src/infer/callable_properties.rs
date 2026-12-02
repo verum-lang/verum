@@ -610,6 +610,8 @@ impl TypeChecker {
             // A checked body also retires its parameters. Publishing a finite
             // footprint here makes it authoritative for later local calls.
             let stored = self.returned_record_inputs(function, Some(result));
+            let tuple_owner = Self::source_forwarding_expression(function)
+                .and_then(|value| self.returned_tuple_owner(value, result));
             let transferred = Self::source_forwarding_expression(function)
                 .and_then(|value| forwarded_parameter_index(function, value));
             for (position, (parameter, input)) in function.params.iter().zip(inputs).enumerate() {
@@ -629,6 +631,7 @@ impl TypeChecker {
                 };
                 if self.return_value_has_trivial_cleanup(&ty) || self.storage_cleanup(&ty, parameter.span, None)
                     || (Some(position) == transferred && self.returned_input_type_matches(&ty, result)) { continue; }
+                if binding.is_some_and(|name| self.tuple_transfers_input(tuple_owner.as_ref(), name, &ty)) { continue; }
                 if let Some(field) = binding.and_then(|name| stored.as_ref()?.get(name))
                     && self.returned_copy_keeps_callables(&ty, field, parameter.span) { continue; }
                 return PropertyRequirement::Unrestricted;

@@ -602,6 +602,42 @@ impl TypeChecker {
             .is_some_and(|(left, right)| left == right)
     }
 
+    /// Packing an affine input beside built-in scalar literals transfers its
+    /// destruction to the output tuple. No later operand can discard a partial
+    /// tuple by calling user code or failing to compute.
+    pub(super) fn returned_tuple_owner<'a>(
+        &self, value: &Expr, result: &'a Type,
+    ) -> Option<(Text, &'a Type)> {
+        use verum_ast::LiteralKind;
+        let ExprKind::Tuple(items) = &value.kind else { return None };
+        let Type::Tuple(types) = result else { return None };
+        if items.len() != types.len() || items.len() > MAX_SOURCE_CALL_STEPS { return None; }
+        let mut owner = None;
+        for (item, ty) in items.iter().zip(types) {
+            match &item.kind {
+                ExprKind::Path(path) if owner.is_none() => {
+                    owner = Some((path.as_ident()?.name.clone(), ty));
+                }
+                ExprKind::Literal(literal) => match (&literal.kind, ty) {
+                    (LiteralKind::Int(n), Type::Int) if n.suffix.is_none() => (),
+                    (LiteralKind::Float(n), Type::Float) if n.suffix.is_none() => (),
+                    (LiteralKind::Bool(_), Type::Bool) | (LiteralKind::Char(_), Type::Char) => (),
+                    _ => return None,
+                },
+                _ => return None,
+            }
+        }
+        owner
+    }
+
+    pub(super) fn tuple_transfers_input(
+        &self, owner: Option<&(Text, &Type)>, name: &Text, input: &Type,
+    ) -> bool {
+        owner.is_some_and(|(binding, target)| binding == name
+            && self.returned_input_type_matches(input, target)
+            && self.type_contains_affine(input))
+    }
+
     /// Releasing the local copy cannot release a callable's last handle while
     /// its returned field still owns another. A record with a custom Drop can
     /// run that destructor independently before either copy releases its fields.
@@ -654,6 +690,7 @@ impl TypeChecker {
         let tail = super::callable_cleanup::plain_tail(body);
         let result = self.unifier.apply(result);
         let stored = self.returned_record_bindings(tail, &result, params.iter().filter_map(|p| binding(&p.pattern)));
+        let tuple_owner = self.returned_tuple_owner(tail, &result);
         let mut calls = List::new();
         let mut selected_cleanup = false;
         for (parameter, input) in params.iter().zip(inputs) {
@@ -663,6 +700,7 @@ impl TypeChecker {
             if let Some(binding) = binding(&parameter.pattern) {
                 if matches!(&tail.kind, ExprKind::Path(path) if path.as_ident().is_some_and(|id| &id.name == binding))
                     && self.returned_input_type_matches(&ty, &result) { continue; }
+                if self.tuple_transfers_input(tuple_owner.as_ref(), binding, &ty) { continue; }
                 if let Some(field) = stored.as_ref().and_then(|fields| fields.get(binding))
                     && self.returned_copy_keeps_callables(&ty, field, site) { continue; }
                 if self.type_contains_affine(&ty)
@@ -721,6 +759,8 @@ impl TypeChecker {
         if !retire_result && self.returns_entire_affine_field(function, instance) { return true; }
         let result = instance.result.as_ref();
         let stored = self.returned_record_inputs(function, result);
+        let tuple_owner = Self::source_forwarding_expression(function)
+            .and_then(|value| self.returned_tuple_owner(value, result?));
         let transferred = Self::source_forwarding_expression(function)
             .and_then(|value| forwarded_parameter_index(function, value));
         let receiver = instance.receiver.as_ref();
@@ -797,6 +837,7 @@ impl TypeChecker {
             if Some(position) == transferred && result.is_some_and(|ty| self.returned_input_type_matches(&formal, ty)) {
                 continue;
             }
+            if index.is_some() && self.tuple_transfers_input(tuple_owner.as_ref(), name, &formal) { continue; }
             if index.is_some() && !self.return_value_has_trivial_cleanup(&formal)
                 && let Some(target) = stored.as_ref().and_then(|fields| fields.get(name))
                 && self.returned_copy_keeps_callables(&formal, target, parameter.span)

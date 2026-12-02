@@ -1010,6 +1010,50 @@ fn closure_invocations_retire_their_own_parameters() {
 }
 
 #[test]
+fn returned_affine_tuple_element_keeps_its_cleanup_with_the_caller() {
+    let protocols = "public type Drop is protocol { fn drop(&mut self); };";
+    let provider = r#"mount core.base.protocols.Drop;
+        public type affine Ticket is { number:Int };
+        public type Copyable is { number:Int };
+        async fn later() -> Int { 4 }
+        implement Drop for Ticket { fn drop(&mut self) { later(); } }
+        implement Drop for Copyable { fn drop(&mut self) { later(); } }
+        public fn tag(ticket:Ticket)->(Ticket,Int) { (ticket,7) }
+        public fn generic_tag<T>(item:T)->(T,Int) { (item,7) }
+        public fn reverse(ticket:Ticket)->(Bool,Ticket) { (true,ticket) }
+        public fn drop_other(ticket:Ticket,other:Ticket)->(Ticket,Int) { (ticket,7) }
+        public fn copy_input(input:Copyable)->(Copyable,Int) { (input,7) }
+        public fn replace_input(ticket:Ticket)->(Ticket,Int) { let ticket=Ticket{number:8}; (ticket,7) }
+        public fn discard(ticket:Ticket)->Int { let left=tag(ticket); 9 }
+        public fn awaiting(ticket:Ticket)->(Ticket,Int) { (ticket,later()) }"#;
+    for (name, signature, accepts) in [
+        ("tag", "fn(Ticket)->(Ticket,Int)", true),
+        ("generic_tag", "fn(Ticket)->(Ticket,Int)", true),
+        ("generic_tag", "fn(Copyable)->(Copyable,Int)", false),
+        ("reverse", "fn(Ticket)->(Bool,Ticket)", true),
+        ("drop_other", "fn(Ticket,Ticket)->(Ticket,Int)", false),
+        ("copy_input", "fn(Copyable)->(Copyable,Int)", false),
+        ("replace_input", "fn(Ticket)->(Ticket,Int)", false),
+        ("discard", "fn(Ticket)->Int", false),
+        ("awaiting", "fn(Ticket)->(Ticket,Int)", false),
+    ] {
+        let client = format!("mount provider.{{Ticket,Copyable,{name}}};
+            fn choose() {{ let selected:{signature} = {name}; }}");
+        assert_callback_check(registry(&[("core.base.protocols", protocols),
+            ("provider", provider), ("client", &client)]), accepts, name);
+    }
+    for (body, accepts) in [
+        ("let selected:fn(Ticket)->(Ticket,Int)=|ticket:Ticket| (ticket,7);", true),
+        ("let selected:fn(Ticket,Ticket)->(Ticket,Int)=|a:Ticket,b:Ticket| (b,7);", false),
+        ("let selected:fn(Copyable)->(Copyable,Int)=|value:Copyable| (value,7);", false),
+    ] {
+        let client = format!("mount provider.{{Ticket,Copyable}}; fn choose() {{ {body} }}");
+        assert_callback_check(registry(&[("core.base.protocols", protocols),
+            ("provider", provider), ("client", &client)]), accepts, body);
+    }
+}
+
+#[test]
 fn shared_owned_fields_register_every_reachable_destructor() {
     let protocol = "public type Drop is protocol { fn drop(&mut self); };";
     for (body, accepts) in [("", true), ("later();", false)] {

@@ -1,0 +1,32 @@
+// @test: run-interpreter
+// @level: L1
+// @tier: 0
+// @expected-exit: 0
+// @description: Returning an affine callback argument beside a scalar transfers its single destruction to the caller.
+
+module returned_tuple_owner;
+mount core.base.protocols.Drop;
+
+type affine Ticket is { number: Int };
+static mut retired: Int = 0;
+
+implement Drop for Ticket {
+    fn drop(&mut self) { unsafe { retired = retired + 1; } }
+}
+
+fn tag(ticket: Ticket) -> (Ticket, Int) { (ticket, 7) }
+
+fn collect() -> Int {
+    let callback: fn(Ticket) -> (Ticket, Int) = tag;
+    let (ticket, number) = callback(Ticket { number: 66 });
+    if unsafe { retired } != 0 { return 0; }
+    ticket.number + number
+}
+
+fn probe_tuple_transfer() -> Int {
+    unsafe { retired = 0; }
+    let result = collect();
+    if result == 73 && unsafe { retired } == 1 { 73 } else { 0 }
+}
+
+fn main() { assert(probe_tuple_transfer() == 73); }
