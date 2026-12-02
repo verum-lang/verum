@@ -1235,6 +1235,18 @@ impl<'a> Validator<'a> {
                 if let crate::instruction::HeapSlotAction::Init(value) = action {
                     self.check_reg(*value, max_reg, &func_name);
                 }
+                if *action == crate::instruction::HeapSlotAction::TryReleaseCallable {
+                    if self.module.header.version_minor < crate::format::HEAP_SLOT_CALLABLE_RELEASE_VERSION {
+                        self.errors.push(VbcError::InvalidInstructionEncoding {
+                            offset: instr_start, reason: "conditional Heap callable release requires VBC 2.94".into(),
+                        });
+                    }
+                    if !matches!(type_ref, TypeRef::Function { is_async: false, contexts, .. } if contexts.is_empty()) {
+                        self.errors.push(VbcError::InvalidInstructionEncoding {
+                            offset: instr_start, reason: "conditional Heap callable release requires a synchronous function".into(),
+                        });
+                    }
+                }
                 self.validate_function_operand(type_ref, func);
             }
             Instruction::DropTyped { src, type_ref } => {

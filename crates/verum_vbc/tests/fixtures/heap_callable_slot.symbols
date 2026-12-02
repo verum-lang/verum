@@ -1,0 +1,8 @@
+base/protocols.vr Drop
+base/result.vr Result
+base/memory.vr Heap Heap<T>.new Heap<T>.into_raw Heap<T>.from_raw Drop@Heap<T>.drop
+mem/allocator.vr AllocError AllocError.message cbgr_alloc cbgr_dealloc
+mem/header.vr HEADER_SIZE GEN_OFFSET EPOCH_CAPS_OFFSET
+intrinsics/atomic.vr atomic_load_u32 ORDERING_ACQUIRE
+intrinsics/runtime/cbgr.vr cbgr_deallocate
+intrinsics/memory.vr forget

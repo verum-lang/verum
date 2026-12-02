@@ -2486,6 +2486,11 @@ fn check_stored_contract(ctx: &FunctionContext<'_, '_>, carrier: PointerValue<'_
     let lookup = if arguments.is_some() { registry.lookup } else { registry.owned };
     let issued = ctx.builder().build_call(lookup, &[carrier.into()], "closure_producer")
         .or_llvm_err()?.basic_value_or("formation identity")?.into_int_value();
+    check_registered_signature(ctx, issued, expected, arguments)
+}
+
+fn check_registered_signature(ctx: &FunctionContext<'_, '_>, issued: IntValue<'_>, expected: &TypeRef,
+    arguments: Option<&verum_vbc::instruction::RegRange>) -> Result<()> {
     let accepted = ctx.llvm_context().append_basic_block(ctx.function(), "closure_signature_accepted");
     let refused = ctx.llvm_context().append_basic_block(ctx.function(), "closure_signature_refused");
     let cases: verum_common::List<_> = compatible_stored_targets(ctx, expected, arguments)?
@@ -2740,6 +2745,11 @@ fn lower_instruction_impl<'ctx>(
                 Some(verum_vbc::type_layout::NumericRepresentation::Integer { bits: 128, .. }));
             let word = if wide { ctx.llvm_context().i128_type() } else { ctx.types().i64_type() };
             let pointer = as_ptr(ctx, ctx.get_register(address.0)?, "heap_slot")?;
+            if *action == HeapSlotAction::TryReleaseCallable {
+                let released = callable_lifecycle::try_release_slot(ctx, pointer, type_ref)?;
+                ctx.set_register(dst.0, released.into());
+                return Ok(());
+            }
             let result = if let HeapSlotAction::Init(source) = action {
                 let value = ctx.get_register(source.0)?;
                 let value = if wide { coerce_value(ctx, value, word.into(), "heap_wide")? } else { native_slot_value(ctx, value, "heap_value")?.into() };

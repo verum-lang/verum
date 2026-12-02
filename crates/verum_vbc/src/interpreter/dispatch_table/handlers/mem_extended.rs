@@ -256,7 +256,7 @@ fn mem_extended_body(
         0x52 => super::list_storage::empty_like(state),
         0x53 => super::deque_storage::resize(state),
         0x28 => super::cbgr::handle_deref(state),
-        0x26 | 0x27 | 0x29 | 0x2A => {
+        0x26 | 0x27 | 0x29 | 0x2A | 0x2C => {
             let dst = read_reg(state)?;
             let address_reg = read_reg(state)?;
             let pointer = state.get_reg(address_reg);
@@ -297,6 +297,8 @@ fn mem_extended_body(
                             .map_err(|error| invalid(&error.to_string()))? => {}
                     Some(Some(_)) => return Err(invalid("Heap payload type differs from the allocating constructor")),
                     Some(None) => return Err(invalid("Heap slot has already transferred its value")),
+                    None if sub_op == crate::instruction::MemSubOpcode::HeapSlotTryReleaseCallable.to_byte() =>
+                        return Err(invalid("conditional release requires an initialized Heap callback slot")),
                     None if matches!(element, crate::types::TypeRef::Dynamic(_)) => {
                         return Err(invalid("Heap erasure requires an initialized allocating type"));
                     }
@@ -304,7 +306,24 @@ fn mem_extended_body(
                     // zeroed Heap images have a live extent without an initializer.
                     None => {}
                 }
-                if sub_op == crate::instruction::MemSubOpcode::HeapSlotTake.to_byte() {
+                if sub_op == crate::instruction::MemSubOpcode::HeapSlotTryReleaseCallable.to_byte() {
+                    if !matches!(&element, crate::types::TypeRef::Function { is_async: false, contexts, .. } if contexts.is_empty()) {
+                        return Err(invalid("conditional Heap callable release requires a synchronous function"));
+                    }
+                    // SAFETY: the aligned live slot and its allocating declaration were checked above.
+                    let callable = unsafe { slot.read() };
+                    state.heap.validate_callable_call(&state.module, callable, &element)?;
+                    let (_, captures) = super::super::synchronous_callable(state, callable)?;
+                    if captures == 0 {
+                        let plan = crate::drop_plan::DropPlan::Callable { signature: element };
+                        super::cbgr::validate_typed_drop(state, callable, &plan)?;
+                        super::cbgr::execute_typed_drop(state, callable, &plan)?;
+                        // SAFETY: this operation exclusively owns the initialized slot.
+                        unsafe { slot.write(Value::nil()) };
+                        state.source_heap_slots.insert(address, None);
+                    }
+                    Value::from_bool(captures == 0)
+                } else if sub_op == crate::instruction::MemSubOpcode::HeapSlotTake.to_byte() {
                     state.source_heap_slots.insert(address, None);
                     // SAFETY: the owner transfers the initialized Value out of its checked slot.
                     unsafe { slot.replace(Value::nil()) }

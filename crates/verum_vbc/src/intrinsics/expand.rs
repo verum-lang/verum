@@ -457,7 +457,7 @@ fn expand_sequence(
                 operands: extended_operands(dest, args),
             });
         }
-        InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotBorrow { .. } => return false,
+        InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. } => return false,
         InlineSequenceId::DequeStorageTake
         | InlineSequenceId::DequeStorageWrite
         | InlineSequenceId::DequeStorageResize

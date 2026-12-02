@@ -169,6 +169,13 @@ remain separately tracked by T1807 and T2719. Taking a reference to a by-value
 parameter is also a frontend lifetime question: the accepted parameter-store
 case tracked by T2785 is not repaired by runtime cleanup.
 
+VBC 2.94 provides `heap_slot_try_release_callable` for the unique owner of
+an initialized Heap slot containing a synchronous function. The operation
+checks the stored function's producer and signature. With zero captures it
+releases one owner, clears the slot and returns true. With captures it
+returns false and preserves the function and all of its owners. The caller
+can deallocate a cleared slot or restore ordinary Heap ownership after a refusal.
+
 ## Storage operations
 
 | Declared shape | Operation |

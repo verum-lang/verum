@@ -36719,7 +36719,7 @@ impl VbcCodegen {
         }
         if let CodegenStrategy::InlineSequence(
             operation @ (InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake
-                | InlineSequenceId::HeapSlotBorrow { .. }),
+                | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. }),
         ) = strategy {
             if !self.ctx.is_unsafe() {
                 return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
@@ -36729,6 +36729,7 @@ impl VbcCodegen {
             let (address, action) = match (*operation, args) {
                 (InlineSequenceId::HeapSlotInit, [address, value]) => (*address, HeapSlotAction::Init(*value)),
                 (InlineSequenceId::HeapSlotTake, [address]) => (*address, HeapSlotAction::Take),
+                (InlineSequenceId::HeapSlotTryReleaseCallable, [address]) => (*address, HeapSlotAction::TryReleaseCallable),
                 (InlineSequenceId::HeapSlotBorrow { mutable }, [address]) => (*address, HeapSlotAction::Borrow { mutable }),
                 _ => return Err(CodegenError::internal("invalid Heap slot operands")),
             };
@@ -36741,6 +36742,13 @@ impl VbcCodegen {
             if mutability != Mutability::Mutable && action != (HeapSlotAction::Borrow { mutable: false }) {
                 return Err(CodegenError::new(CodegenErrorKind::TypeInference(
                     "owning Heap storage requires its mutable raw pointee declaration".into(),
+                )));
+            }
+            if action == HeapSlotAction::TryReleaseCallable
+                && !matches!(&*inner, TypeRef::Function { is_async: false, contexts, .. } if contexts.is_empty())
+            {
+                return Err(CodegenError::new(CodegenErrorKind::TypeInference(
+                    "conditional Heap callable release requires a synchronous function".into(),
                 )));
             }
             if let Some(payload) = operands.get(1) {
@@ -40539,7 +40547,7 @@ impl VbcCodegen {
             // literal producing a struct whose `ptr` field pointed to a
             // freshly-allocated "Clone" of the raw buffer instead of the
             // buffer itself.
-            InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotBorrow { .. } =>
+            InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. } =>
                 return Err(CodegenError::internal("Heap slot requires its declared pointee")),
             InlineSequenceId::DequeStorageTake
             | InlineSequenceId::DequeStorageWrite

@@ -26,6 +26,34 @@ pub(super) fn guard(ctx: &FunctionContext<'_, '_>, valid: IntValue<'_>, message:
     Ok(())
 }
 
+/// A checked empty environment has no user destructor to invoke. The ordinary
+/// lifecycle still owns its reference count and the carrier allocation.
+pub(super) fn try_release_slot<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    slot: PointerValue<'ctx>,
+    signature: &TypeRef,
+) -> Result<IntValue<'ctx>> {
+    let registry = ctx.callable_entries.and_then(|entries| entries.borrow().registry)
+        .or_internal("conditional Heap callable release requires formation evidence")?;
+    let word = ctx.types().i64_type();
+    let value = ctx.builder().build_load(word, slot, "heap_callback").or_llvm_err()?;
+    let pointer = as_ptr(ctx, value, "heap_callback_carrier")?;
+    let issued = ctx.builder().build_call(registry.lookup, &[pointer.into()], "issued_callback")
+        .or_llvm_err()?.basic_value_or("callable formation identity")?.into_int_value();
+    super::check_registered_signature(ctx, issued, signature, None)?;
+    let environment = RuntimeLowering::closure_environment(ctx.llvm_context(), ctx.builder(), pointer)?;
+    let empty = ctx.builder().build_is_null(environment, "callback_has_no_captures").or_llvm_err()?;
+    let release = ctx.llvm_context().append_basic_block(ctx.function(), "release_heap_callback");
+    let done = ctx.llvm_context().append_basic_block(ctx.function(), "heap_callback_result");
+    ctx.builder().build_conditional_branch(empty, release, done).or_llvm_err()?;
+    ctx.position_at_end(release);
+    transition(ctx, value, signature, false)?;
+    ctx.builder().build_store(slot, word.const_zero()).or_llvm_err()?;
+    ctx.builder().build_unconditional_branch(done).or_llvm_err()?;
+    ctx.position_at_end(done);
+    Ok(empty)
+}
+
 pub(super) fn retain(ctx: &FunctionContext<'_, '_>, src: Reg) -> Result<()> {
     let producer = ctx.callable_producer(src)
         .or_internal("callable retain requires its checked producer")?;

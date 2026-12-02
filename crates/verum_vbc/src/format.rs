@@ -192,7 +192,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.91 carries the checked result origins required of bounded shared receiver methods.
 /// VBC 2.92 uses declared scalar types to read and write fields in external records.
 /// VBC 2.93 carries the storage conditions for a reusable callable result.
-pub const VERSION_MINOR: u16 = 93;
+/// VBC 2.94 conditionally releases an environment-free function from its owning Heap slot.
+pub const VERSION_MINOR: u16 = 94;
+pub const HEAP_SLOT_CALLABLE_RELEASE_VERSION: u16 = 94;
 pub const SOURCE_CALLABLE_RESULTS_VERSION: u16 = 93;
 pub const FOREIGN_SCALAR_FIELD_VERSION: u16 = 92;
 pub const SOURCE_RECEIVER_RESULTS_VERSION: u16 = 91;

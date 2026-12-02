@@ -1465,7 +1465,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                         if let HeapSlotAction::Init(value) = action { use_input(*value, 4, &state); }
                         may_write = true;
                         state.invalidate_storage();
-                        write = Some((*dst, R::Unknown));
+                        write = Some((*dst, if *action == HeapSlotAction::TryReleaseCallable { R::Value } else { R::Unknown }));
                     }
                 }
                 I::Deref { dst, ref_reg } => {

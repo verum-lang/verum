@@ -1,0 +1,61 @@
+module callable_slot;
+mount core.base.memory.Heap;
+mount core.base.protocols.Drop;
+mount core.base.result.Result;
+mount core.mem.allocator.cbgr_dealloc;
+
+static mut CALLS: Int = 0;
+static mut RELEASED: Int = 0;
+type Ticket is { number: Int };
+implement Drop for Ticket {
+    fn drop(&mut self) { unsafe { RELEASED = RELEASED + 1; } }
+}
+
+fn named() -> Int {
+    unsafe { CALLS = CALLS + 1; }
+    73
+}
+
+fn named_slot() -> &unsafe mut fn() -> Int {
+    let callback: fn() -> Int = named;
+    Heap.new(callback).into_raw()
+}
+
+fn release(slot: &unsafe mut fn() -> Int) -> Bool {
+    unsafe { @intrinsic("heap_slot_try_release_callable", slot) }
+}
+
+fn release_unary(slot: &unsafe mut fn(Int) -> Int) -> Bool {
+    unsafe { @intrinsic("heap_slot_try_release_callable", slot) }
+}
+
+fn retire(slot: &unsafe mut fn() -> Int) -> Bool {
+    match cbgr_dealloc(slot as &unsafe Byte) { Result.Ok(()) => true, _ => false }
+}
+
+fn captured() -> Int {
+    let ticket = Ticket { number: 31 };
+    let callback: fn() -> Int = move || ticket.number;
+    let slot = Heap.new(callback).into_raw();
+    if release(slot) { return 1; }
+    let saved: &fn() -> Int = unsafe { @intrinsic("heap_slot_ref", slot) };
+    if (*saved)() != 31 || unsafe { RELEASED } != 0 { return 2; }
+    // The failed release preserves the entire value for its ordinary owner.
+    let owner: Heap<fn() -> Int> = unsafe { Heap.from_raw(slot) };
+    31
+}
+
+fn probe_slot() -> Int {
+    let named_ptr = named_slot();
+    if !release(named_ptr) || !retire(named_ptr) { return 3; }
+    let empty: fn() -> Int = move || named();
+    let retained = empty;
+    let slot = Heap.new(empty).into_raw();
+    if !release(slot) || !retire(slot) || unsafe { CALLS } != 0 { return 4; }
+    // The source ticket and the owned capture each run their own destructor.
+    if captured() != 31 || unsafe { RELEASED } != 2 { return 5; }
+    if retained() != 73 || unsafe { CALLS } != 1 { return 6; }
+    73
+}
+
+fn main() -> Int { probe_slot() }

@@ -1273,6 +1273,8 @@ pub enum InlineSequenceId {
     /// Initialize or transfer a language value in storage belonging to Heap.
     HeapSlotInit,
     HeapSlotTake,
+    /// Release a verified empty callback environment and vacate its owning slot.
+    HeapSlotTryReleaseCallable,
     /// Reborrow the allocated payload with the requested access.
     HeapSlotBorrow { mutable: bool },
     /// Query the physical element width of an existing List carrier.
@@ -1699,6 +1701,9 @@ impl Intrinsic {
             // The input is a shared borrow. Inspecting its live closure
             // neither invokes it nor takes ownership of its captures.
             | CodegenStrategy::CallableEnvironmentQuery
+            // The slot operation verifies a live closure with zero captures
+            // before running its owner transition. No user destructor can run.
+            | CodegenStrategy::InlineSequence(InlineSequenceId::HeapSlotTryReleaseCallable)
             // These operations transfer a slot, form a borrow, or release its
             // backing storage. None runs the stored value's destructor.
             | CodegenStrategy::InlineSequence(
@@ -2922,6 +2927,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::HeapSlotTake),
         mlir_op: None,
         doc: "Move the stored language value out of its Heap allocation",
+    },
+    Intrinsic {
+        name: "heap_slot_try_release_callable",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Unsafe, IntrinsicHint::MemoryEffect, IntrinsicHint::Generic, IntrinsicHint::Inline],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::HeapSlotTryReleaseCallable),
+        mlir_op: None,
+        doc: "Vacate an owned Heap function slot if it has no captures, preserving the stored function on refusal",
     },
     Intrinsic {
         name: "heap_slot_ref",
