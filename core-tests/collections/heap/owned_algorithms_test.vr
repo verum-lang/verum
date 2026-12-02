@@ -1,0 +1,157 @@
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{DefaultHasher, Drop, Eq, Hash, Hasher, Ord, PartialEq};
+mount core.collections.heap.BinaryHeap;
+mount core.collections.list.List;
+mount core.intrinsics.control.panic_impl;
+
+static mut RELEASE_COUNT: Int = 0;
+static mut RELEASE_SUM: Int = 0;
+static mut COMPARISONS: Int = 0;
+
+type affine Ticket is { rank: Int, serial: Int };
+
+implement PartialEq for Ticket {
+    fn eq(&self, other: &Ticket) -> Bool { self.rank == other.rank }
+}
+implement Eq for Ticket {}
+implement Ord for Ticket {
+    fn cmp(&self, other: &Ticket) -> Ordering {
+        self.rank.cmp(&other.rank)
+    }
+}
+implement Drop for Ticket {
+    fn drop(&mut self) {
+        unsafe {
+            RELEASE_COUNT += 1;
+            RELEASE_SUM += self.serial;
+        }
+    }
+}
+
+fn release(ticket: Ticket) -> Int { ticket.serial }
+fn pop_serial(items: &mut List<Ticket>) -> Int {
+    match items.pop() {
+        Maybe.Some(ticket) => release(ticket),
+        Maybe.None => panic("missing ticket"),
+    }
+}
+fn even_rank(ticket: &Ticket) -> Bool { ticket.rank % 2 == 0 }
+
+@test
+fn heapify_extract_and_sort_transfer_every_owner() {
+    unsafe { RELEASE_COUNT = 0; RELEASE_SUM = 0; }
+    let mut tickets: List<Ticket> = List.new();
+    tickets.push(Ticket { rank: 2, serial: 1 });
+    tickets.push(Ticket { rank: 1, serial: 2 });
+    tickets.push(Ticket { rank: 4, serial: 4 });
+    tickets.push(Ticket { rank: 3, serial: 8 });
+    tickets.push(Ticket { rank: 5, serial: 16 });
+    let mut heap = BinaryHeap.from_list(tickets);
+    let mut removed = heap.extract_if(even_rank);
+    assert_eq(unsafe { RELEASE_COUNT }, 0);
+    assert_eq(removed.len(), 2);
+    let first = pop_serial(&mut removed);
+    let second = pop_serial(&mut removed);
+    assert((first == 1 && second == 4) || (first == 4 && second == 1));
+    assert_eq(unsafe { RELEASE_COUNT }, 2);
+    let mut sorted = heap.into_sorted_list();
+    assert_eq(pop_serial(&mut sorted), 16);
+    assert_eq(pop_serial(&mut sorted), 8);
+    assert_eq(pop_serial(&mut sorted), 2);
+    assert_eq(unsafe { RELEASE_COUNT }, 5);
+    assert_eq(unsafe { RELEASE_SUM }, 31);
+
+    let mut retained: BinaryHeap<Ticket> = BinaryHeap.new();
+    retained.push(Ticket { rank: 1, serial: 32 });
+    retained.push(Ticket { rank: 4, serial: 64 });
+    retained.push(Ticket { rank: 3, serial: 128 });
+    retained.retain(even_rank);
+    assert_eq(unsafe { RELEASE_COUNT }, 7);
+    assert_eq(unsafe { RELEASE_SUM }, 191);
+    let mut last = retained.into_sorted_list();
+    assert_eq(pop_serial(&mut last), 64);
+    assert_eq(unsafe { RELEASE_COUNT }, 8);
+    assert_eq(unsafe { RELEASE_SUM }, 255);
+}
+
+type affine Measured is { rank: Int, tag: Int };
+implement PartialEq for Measured {
+    fn eq(&self, other: &Measured) -> Bool { self.rank == other.rank }
+}
+implement Eq for Measured {}
+implement Ord for Measured {
+    fn cmp(&self, other: &Measured) -> Ordering {
+        unsafe { COMPARISONS += 1; }
+        self.rank.cmp(&other.rank)
+    }
+}
+
+implement Hash for Measured {
+    fn hash(&self, hasher: &mut Hasher) { hasher.write_int(self.rank); }
+}
+
+fn heapify_within_linear_bound(size: Int) -> Bool {
+    let mut items: List<Measured> = List.with_capacity(size);
+    for rank in range(0, size) { items.push(Measured { rank, tag: 0 }); }
+    unsafe { COMPARISONS = 0; }
+    let heap = BinaryHeap.from_list(items);
+    let count = unsafe { COMPARISONS };
+    match heap.peek() {
+        Maybe.Some(top) => count <= 2 * size && top.rank == size - 1,
+        Maybe.None => false,
+    }
+}
+
+@test
+fn linear_heapify_and_ranked_multiset_comparisons() {
+    assert(heapify_within_linear_bound(31));
+    assert(heapify_within_linear_bound(127));
+    assert(heapify_within_linear_bound(511));
+
+    let mut a: BinaryHeap<Measured> = BinaryHeap.new();
+    let mut b: BinaryHeap<Measured> = BinaryHeap.new();
+    a.push(Measured { rank: 6, tag: 1 });
+    a.push(Measured { rank: 3, tag: 2 });
+    a.push(Measured { rank: 5, tag: 3 });
+    a.push(Measured { rank: 3, tag: 4 });
+    b.push(Measured { rank: 3, tag: 1 });
+    b.push(Measured { rank: 5, tag: 2 });
+    b.push(Measured { rank: 3, tag: 3 });
+    b.push(Measured { rank: 6, tag: 4 });
+    assert(a.eq(&b));
+    {
+        let mut first = DefaultHasher.new();
+        let mut second = DefaultHasher.new();
+        a.hash(&mut first);
+        b.hash(&mut second);
+        assert_eq(first.finish(), second.finish());
+    }
+    b.replace(Measured { rank: 4, tag: 9 });
+    assert(!a.eq(&b));
+}
+
+fn evens_until_three(value: &Int) -> Bool {
+    if *value == 3 { panic_impl("stop", "heap_predicate", 1, 1); }
+    *value % 2 == 0
+}
+
+@test
+fn extracting_a_prefix_then_unwinding_preserves_both_collections() {
+    let mut items: List<Int> = [2, 1, 3, 5];
+    let failed = try { items.extract_if(evens_until_three); false } recover |_| { true };
+    assert(failed);
+    assert_eq(items.len(), 4);
+    assert(items[0] == 2 && items[1] == 1 && items[2] == 3 && items[3] == 5);
+
+    let priorities: List<Int> = [2, 3, 7, 1, 4];
+    let mut heap = BinaryHeap.from_list(priorities);
+    let failed = try { heap.extract_if(evens_until_three); false } recover |_| { true };
+    assert(failed);
+    assert_eq(heap.len(), 5);
+    assert_eq(heap.pop().unwrap(), 7);
+    assert_eq(heap.pop().unwrap(), 4);
+    assert_eq(heap.pop().unwrap(), 3);
+    assert_eq(heap.pop().unwrap(), 2);
+    assert_eq(heap.pop().unwrap(), 1);
+    assert(heap.is_empty());
+}

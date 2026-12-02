@@ -196,8 +196,10 @@ implement<T> List<T> {
     public fn from_slice(slice: &[T]) -> List<T>
     where T: Clone
     {
-        let mut list: List<T> = List.new();
-        list.extend_from_slice(slice);
+        let mut list: List<T> = List.with_capacity(slice.len());
+        for i in range(0, slice.len()) {
+            list.push(slice[i].clone());
+        }
         list
     }
 
@@ -2356,27 +2358,32 @@ implement<T> List<T> {
     /// assert_eq(removed, list([2, 4]));
     /// ```
     public fn extract_if<F: fn(&T) -> Bool>(&mut self, f: F) -> List<T> {
-        let mut extracted: List<T> = List.new();
-        let mut write_idx = 0;
-        let mut read_idx = 0;
-        while read_idx < self.len {
-            let item: &T = &self[read_idx];
-            if f(item) {
-                // Extract this element
-                extracted.push(unsafe { ptr_read(self.ptr.offset(read_idx) as &unsafe T) });
-            } else {
-                // Keep this element
-                if write_idx != read_idx {
-                    unsafe {
-                        let val = ptr_read(self.ptr.offset(read_idx) as &unsafe T);
-                        ptr_write(self.ptr.offset(write_idx) as &unsafe T, val);
-                    }
-                }
-                write_idx = write_idx + 1;
-            }
-            read_idx = read_idx + 1;
+        let mut selected: List<Int> = List.new();
+        for i in range(0, self.len) {
+            if f(&self[i]) { selected.push(i); }
         }
-        self.len = write_idx;
+        self.extract_selected(selected)
+    }
+
+    fn extract_selected(&mut self, selected: List<Int>) -> List<T> {
+        let count = selected.len();
+        let mut extracted: List<T> = List.with_capacity(count);
+        if count == 0 { return extracted; }
+
+        // Every predicate call and allocation precedes the first moved slot.
+        // The first removed slot is the first hole for retained elements.
+        let mut dst = selected[0];
+        let mut next = 0;
+        for i in range(dst, self.len) {
+            if next < count && selected[next] == i {
+                unsafe { extracted.push(list_storage_read(self, i)); }
+                next += 1;
+            } else {
+                unsafe { list_storage_move(self, i, dst, 1); }
+                dst += 1;
+            }
+        }
+        self.len = dst;
         extracted
     }
 

@@ -1,0 +1,26 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: collections, heap, ownership
+// @expected-error: E312
+// @expected-error-count: 1
+
+module heap_borrowed_list_escape;
+mount core.base.protocols.{PartialEq, Eq, Ord};
+mount core.base.ordering.Ordering;
+mount core.collections.heap.BinaryHeap;
+mount core.collections.list.List;
+type Tagged is { value: &Int };
+implement PartialEq for Tagged { fn eq(&self, other: &Tagged) -> Bool { *self.value == *other.value } }
+implement Eq for Tagged {}
+implement Ord for Tagged {
+    fn cmp(&self, other: &Tagged) -> Ordering {
+        if *self.value < *other.value { Ordering.Less } else if *self.value > *other.value { Ordering.Greater } else { Ordering.Equal }
+    }
+}
+fn make_heap() -> BinaryHeap<Tagged> {
+    let value = 7;
+    let mut items: List<Tagged> = List.new();
+    items.push(Tagged { value: &value });
+    BinaryHeap.from_list(items)
+}

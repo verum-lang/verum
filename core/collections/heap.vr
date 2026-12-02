@@ -67,9 +67,7 @@ implement<T: Ord> BinaryHeap<T> {
 
     // Create heap from list (heapify in O(n)).
     public fn from_list(list: List<T>) -> BinaryHeap<T> {
-        let mut heap = BinaryHeap { data: list };
-        heap.heapify();
-        heap
+        BinaryHeap { data: reorder_owned(list, true) }
     }
 
     // Fallible counterpart to `from_list`. Currently always succeeds
@@ -77,9 +75,7 @@ implement<T: Ord> BinaryHeap<T> {
     // sites can write `BinaryHeap.try_from_list(list)?` without a
     // panic-on-OOM hop.
     public fn try_from_list(list: List<T>) -> Result<BinaryHeap<T>, AllocError> {
-        let mut heap = BinaryHeap { data: list };
-        heap.heapify();
-        Result.Ok(heap)
+        Result.Ok(BinaryHeap.from_list(list))
     }
 
     // Number of elements.
@@ -140,37 +136,25 @@ implement<T: Ord> BinaryHeap<T> {
     // Push element onto heap. Panics on OOM — use `try_push`
     // when the operation must be recoverable.
     public fn push(&mut self, value: T) {
+        let index = self.data.len();
         self.data.push(value);
-        self.sift_up(self.data.len() - 1);
+        sift_up(&mut self.data, index);
     }
 
     // Fallible counterpart to `push`. Returns
     // `Result.Err(AllocError.OutOfMemory)` on growth failure; the heap
     // is left untouched in that case so the invariant is preserved.
     public fn try_push(&mut self, value: T) -> Result<Unit, AllocError> {
+        let index = self.data.len();
         self.data.try_push(value)?;
-        self.sift_up(self.data.len() - 1);
+        sift_up(&mut self.data, index);
         Result.Ok(())
     }
 
     // Pop && return maximum element.
     public fn pop(&mut self) -> Maybe<T> {
-        if self.data.is_empty() {
-            return Maybe.None;
-        }
-
-        let len = self.data.len();
-        if len == 1 {
-            return self.data.pop();
-        }
-
-        // Swap first && last, then sift down
-        self.data.swap(0, len - 1);
-        let res = self.data.pop();
-        if !self.data.is_empty() {
-            sift_down(&mut self.data, 0);
-        }
-        res
+        if self.data.is_empty() { return Maybe.None; }
+        Maybe.Some(take_at(&mut self.data, 0))
     }
 
     // Push && pop in single operation (more efficient than push then pop).
@@ -220,14 +204,9 @@ implement<T: Ord> BinaryHeap<T> {
     }
 
     // Convert to sorted list (consumes heap).
-    public fn into_sorted_list(mut self) -> List<T> {
-        let mut res = List.with_capacity(self.len());
-        while let Maybe.Some(v) = self.pop() {
-            res.push(v);
-        }
-        // Result is in descending order, reverse for ascending
-        res.reverse();
-        res
+    public fn into_sorted_list(self) -> List<T> {
+        let BinaryHeap { data } = self;
+        reorder_owned(data, false)
     }
 
     // Get a copy of elements as a list (heap order, not sorted).
@@ -259,36 +238,18 @@ implement<T: Ord> BinaryHeap<T> {
 
     // Retain only elements satisfying predicate (rebuilds heap).
     public fn retain<F: fn(&T) -> Bool>(&mut self, f: F) {
-        self.data.retain(f);
-        self.heapify();
+        self.extract_if(|item: &T| !f(item));
     }
 
     /// Remove and return all elements matching the predicate.
     /// The heap property is maintained after extraction.
-    public fn extract_if<F: fn(&T) -> Bool>(&mut self, f: F) -> List<T>
-    where T: Clone
-    {
-        let mut extracted: List<T> = List.new();
-        let mut kept: List<T> = List.new();
-        let mut i = 0;
-        while i < self.data.len() {
-            let item = &self.data[i];
-            if f(item) {
-                extracted.push(item.clone());
-            } else {
-                kept.push(item.clone());
-            }
-            i = i + 1;
-        }
-        self.data = kept;
-        self.heapify();
-        extracted
+    public fn extract_if<F: fn(&T) -> Bool>(&mut self, f: F) -> List<T> {
+        extract_from_heap(&mut self.data, f)
     }
 
     // Append all elements from other heap.
     public fn append(&mut self, other: &mut BinaryHeap<T>) {
-        self.data.append(&mut other.data);
-        self.heapify();
+        append_heaps(&mut self.data, &mut other.data);
     }
 
     // Iterator over elements (heap order, not sorted).
@@ -360,16 +321,7 @@ implement<T: Ord> BinaryHeap<T> {
 
     /// Remove element at a specific index and restore heap property.
     fn remove_at(&mut self, idx: Int) {
-        let last = self.data.len() - 1;
-        if idx == last {
-            self.data.pop();
-        } else {
-            self.data.swap(idx, last);
-            self.data.pop();
-            // Try sifting down first, then up
-            sift_down(&mut self.data, idx);
-            self.sift_up(idx);
-        }
+        take_at(&mut self.data, idx);
     }
 
     // ==========================================================================
@@ -377,8 +329,8 @@ implement<T: Ord> BinaryHeap<T> {
     // ==========================================================================
 
     /// Return the k largest elements in descending order.
-    /// Uses a partial sort approach: pop k times from the heap clone.
-    /// O(k log n) time complexity.
+    /// Uses a heap of source positions to pop up to k maxima.
+    /// O(n + k log n) time and O(n) positions.
     ///
 
     /// If k >= len(), returns all elements sorted in descending order.
@@ -392,22 +344,11 @@ implement<T: Ord> BinaryHeap<T> {
     public fn top_k(&self, k: Int) -> List<T>
     where T: Clone
     {
-        let mut clone = self.clone();
-        let count = if k < clone.len() { k } else { clone.len() };
-        let mut result = List.with_capacity(count);
-        let mut i = 0;
-        while i < count {
-            match clone.pop() {
-                Maybe.Some(val) => result.push(val),
-                Maybe.None => { break; },
-            }
-            i = i + 1;
-        }
-        result
+        self.ranked_items(k, true)
     }
 
     /// Return the k smallest elements in ascending order.
-    /// O(n + k log n) — rebuilds as min-heap, then pops k times.
+    /// O(n + k log n) time and O(n) positions.
     ///
 
     /// If k >= len(), returns all elements sorted in ascending order.
@@ -421,14 +362,18 @@ implement<T: Ord> BinaryHeap<T> {
     public fn bottom_k(&self, k: Int) -> List<T>
     where T: Clone
     {
-        // Use into_sorted_list then take first k
-        let sorted = self.clone().into_sorted_list();
-        let count = if k < sorted.len() { k } else { sorted.len() };
-        let mut result = List.with_capacity(count);
-        let mut i = 0;
-        while i < count {
-            result.push(sorted[i].clone());
-            i = i + 1;
+        self.ranked_items(k, false)
+    }
+
+    // Keep source elements in their original slots so any loans in their
+    // clones remain anchored to this heap. The selection heap owns indices.
+    fn ranked_items(&self, k: Int, largest_first: Bool) -> List<T>
+    where T: Clone
+    {
+        let order = priority_positions(&self.data, k, largest_first);
+        let mut result: List<T> = List.with_capacity(order.len());
+        for i in range(0, order.len()) {
+            result.push(self.data[order[i]].clone());
         }
         result
     }
@@ -450,8 +395,7 @@ implement<T: Ord> BinaryHeap<T> {
     /// assert(h2.is_empty());
     /// ```
     public fn merge(&mut self, other: &mut BinaryHeap<T>) {
-        self.data.append(&mut other.data);
-        self.heapify();
+        self.append(other);
     }
 
     // ==========================================================================
@@ -462,32 +406,18 @@ implement<T: Ord> BinaryHeap<T> {
     public fn filter<F: fn(&T) -> Bool>(&self, f: F) -> BinaryHeap<T>
     where T: Clone
     {
-        let mut result = BinaryHeap.new();
-        for item in self.data.iter() {
-            if f(item) {
-                result.push(item.clone());
-            }
-        }
-        result
+        BinaryHeap.from_list(self.data.filter(f))
     }
 
     /// Return a new BinaryHeap with each element transformed by the function.
     public fn map<U: Ord, F: fn(&T) -> U>(&self, f: F) -> BinaryHeap<U> {
-        let mut result: BinaryHeap<U> = BinaryHeap.new();
-        for item in self.data.iter() {
-            result.push(f(item));
-        }
-        result
+        BinaryHeap.from_list(self.data.map(f))
     }
 
     /// Fold over all elements, accumulating a result.
     /// Note: iteration order is NOT sorted — it traverses the internal array.
     public fn fold<U>(&self, init: U, f: fn(U, &T) -> U) -> U {
-        let mut acc = init;
-        for item in self.data.iter() {
-            acc = f(acc, item);
-        }
-        acc
+        self.data.fold(init, f)
     }
 
     /// Apply a function to each element for its side effects.
@@ -511,14 +441,7 @@ implement<T: Ord> BinaryHeap<T> {
 
     /// Filter and transform in one pass. Keeps elements for which the function returns Some.
     public fn filter_map<U: Ord, F: fn(&T) -> Maybe<U>>(&self, f: F) -> BinaryHeap<U> {
-        let mut result: BinaryHeap<U> = BinaryHeap.new();
-        for item in self.data.iter() {
-            match f(item) {
-                Maybe.Some(v) => result.push(v),
-                Maybe.None => {}
-            }
-        }
-        result
+        BinaryHeap.from_list(self.data.filter_map(f))
     }
 
     /// Check if any element satisfies the predicate.
@@ -541,41 +464,132 @@ implement<T: Ord> BinaryHeap<T> {
         true
     }
 
-    // ==========================================================================
-    // Internal heap operations
-    // ==========================================================================
+}
 
-    // Build heap from arbitrary data (Floyd's algorithm).
-    fn heapify(&mut self) {
-        let len = self.data.len();
-        if len <= 1 {
-            return;
-        }
-
-        // Start from last non-leaf node
-        let mut i = (len / 2) - 1;
-        while i >= 0 {
-            sift_down(&mut self.data, i);
-            i = i - 1;
+// Rank source slots without copying or moving their elements.
+fn priority_positions<T: Ord>(values: &List<T>, k: Int, largest_first: Bool) -> List<Int> {
+    let len = values.len();
+    let count = if k < len { k } else { len };
+    if count <= 0 { return List.new(); }
+    let mut positions: List<Int> = List.with_capacity(len);
+    for i in range(0, len) { positions.push(i); }
+    if !largest_first {
+        let mut parent = len / 2;
+        while parent > 0 {
+            parent -= 1;
+            sift_indices(&mut positions, values, parent, len, false);
         }
     }
+    let mut result: List<Int> = List.with_capacity(count);
+    let mut end = len;
+    for i in range(0, count) {
+        let position = positions[0];
+        result.push(position);
+        end -= 1;
+        if i + 1 < count {
+            positions.swap(0, end);
+            sift_indices(&mut positions, values, 0, end, largest_first);
+        }
+    }
+    result
+}
 
-    // Move element at idx up to restore heap property.
-    //
+fn sift_indices<T: Ord>(positions: &mut List<Int>, values: &List<T>, start: Int, len: Int, max_heap: Bool) {
+    let mut slot = start;
+    while slot < len / 2 {
+        let left = slot * 2 + 1;
+        let right = left + 1;
+        let mut child = left;
+        if right < len {
+            let order = values[positions[right]].cmp(&values[positions[left]]);
+            if (max_heap && order is Ordering.Greater) || (!max_heap && order is Ordering.Less) { child = right; }
+        }
+        let order = values[positions[child]].cmp(&values[positions[slot]]);
+        if !((max_heap && order is Ordering.Greater) || (!max_heap && order is Ordering.Less)) { break; }
+        positions.swap(slot, child);
+        slot = child;
+    }
+}
 
-    // The `current > 0` precondition guarantees that `parent` is a
-    // non-negative index < current < len, so direct indexing is in
-    // bounds without an unwrap.
-    fn sift_up(&mut self, idx: Int) {
-        let mut current = idx;
-        while current > 0 {
-            let parent = (current - 1) / 2;
-            if self.data[current].cmp(&self.data[parent]) is Ordering.Greater {
-                self.data.swap(current, parent);
-                current = parent;
-            } else {
-                break;
+// A consumed list keeps its allocation for both heap construction and sorting.
+// The path is determined before any slot moves, so user comparisons may unwind
+// with every live element still initialized.
+fn reorder_owned<T: Ord>(mut data: List<T>, build_heap: Bool) -> List<T> {
+    let len = data.len();
+    let mut parent = len / 2;
+    let mut end = len;
+    while (build_heap && parent > 0) || (!build_heap && end > 1) {
+        let start = if build_heap { parent - 1 } else { 0 };
+        let candidate = if build_heap { start } else { end - 1 };
+        if build_heap { parent = start; } else { end = candidate; }
+        let mut slot = sift_destination(&data, start, end, candidate);
+        if slot != candidate {
+            let mut carry: T = unsafe { list_storage_read(&data, candidate) };
+            while slot != start {
+                let child: T = unsafe { list_storage_read(&data, slot) };
+                unsafe { list_storage_write(&mut data, slot, carry); }
+                carry = child;
+                slot = (slot - 1) / 2;
             }
+            if !build_heap {
+                let maximum: T = unsafe { list_storage_read(&data, start) };
+                unsafe { list_storage_write(&mut data, candidate, maximum); }
+            }
+            unsafe { list_storage_write(&mut data, start, carry); }
+        }
+    }
+    data
+}
+
+fn take_at<T: Ord>(data: &mut List<T>, index: Int) -> T {
+    let last = data.len() - 1;
+    let removed = data.swap_remove(index);
+    if index < last {
+        if index > 0 && (data[index].cmp(&data[(index - 1) / 2]) is Ordering.Greater) {
+            sift_up(data, index);
+        } else {
+            sift_down(data, index);
+        }
+    }
+    removed
+}
+
+fn extract_from_heap<T: Ord, F: fn(&T) -> Bool>(data: &mut List<T>, pred: F) -> List<T> {
+    let extracted = data.extract_if(pred);
+    heapify(data);
+    extracted
+}
+
+fn append_heaps<T: Ord>(data: &mut List<T>, other: &mut List<T>) {
+    data.append(other);
+    heapify(data);
+}
+
+// Floyd heap construction performs one downward sift per internal node.
+fn heapify<T: Ord>(data: &mut List<T>) {
+    let len = data.len();
+    let mut parent = len / 2;
+    while parent > 0 {
+        parent -= 1;
+        sift_down(data, parent);
+    }
+}
+
+// Move element at idx up to restore heap property.
+//
+
+// The `current > 0` precondition guarantees that `parent` is a
+// non-negative index < current < len, so direct indexing is in
+// bounds without an unwrap.
+fn sift_up<T: Ord>(data: &mut List<T>, idx: Int) {
+    let mut current = idx;
+    while current > 0 {
+        let parent = (current - 1) / 2;
+        if data[current].cmp(&data[parent]) is Ordering.Greater {
+            data.swap(current, parent);
+            current = parent;
+        } else {
+            break;
         }
     }
 }
@@ -589,28 +603,31 @@ fn replace_root<T: Ord>(data: &mut List<T>, value: T) -> T {
     old
 }
 
-fn sift_down<T: Ord>(data: &mut List<T>, idx: Int) {
-    let len = data.len();
-    let mut current = idx;
+// Compare with the candidate in its original slot before moving any owner.
+fn sift_destination<T: Ord>(data: &List<T>, start: Int, end: Int, candidate: Int) -> Int {
+    let mut slot = start;
+    while slot < end / 2 {
+        let left = slot * 2 + 1;
+        let right = left + 1;
+        let child = if right < end && (data[right].cmp(&data[left]) is Ordering.Greater) {
+            right
+        } else { left };
+        if !(data[child].cmp(&data[candidate]) is Ordering.Greater) { break; }
+        slot = child;
+    }
+    slot
+}
 
-    loop {
-        let left = 2 * current + 1;
-        let right = 2 * current + 2;
-        let mut largest = current;
+fn sift_down<T: Ord>(data: &mut List<T>, start: Int) {
+    sift_prefix(data, start, data.len());
+}
 
-        if left < len && data[left].cmp(&data[largest]) is Ordering.Greater {
-            largest = left;
-        }
-        if right < len && data[right].cmp(&data[largest]) is Ordering.Greater {
-            largest = right;
-        }
-
-        if largest == current {
-            break;
-        }
-
-        data.swap(current, largest);
-        current = largest;
+fn sift_prefix<T: Ord>(data: &mut List<T>, start: Int, end: Int) {
+    let mut slot = sift_destination(data, start, end, start);
+    // Rotate each child into its parent's slot while the old root descends.
+    while slot != start {
+        data.swap(start, slot);
+        slot = (slot - 1) / 2;
     }
 }
 
@@ -642,7 +659,7 @@ implement<T: Ord> PeekMut<T> {
 
     /// Move the old top out, install the new value and restore heap order in O(log n).
     public fn replace(self, new_value: T) -> T {
-        replace_root(&mut self.heap.data, new_value)
+        self.heap.replace(new_value).unwrap()
     }
 
     /// Pop the top element. Equivalent to `heap.pop()` but through the guard.
@@ -825,18 +842,12 @@ implement<T: Ord> IntoIterator for BinaryHeap<T> {
 
 implement<T: Ord + Eq> PartialEq for BinaryHeap<T> {
     fn eq(&self, other: &BinaryHeap<T>) -> Bool {
-        if self.data.len() != other.data.len() {
-            return false;
-        }
-        // Compare sorted contents since heap order may differ
-        let mut a = self.data.clone();
-        let mut b = other.data.clone();
-        a.sort();
-        b.sort();
-        for i in range(0, a.len()) {
-            if a[i] != b[i] {
-                return false;
-            }
+        let len = self.data.len();
+        if len != other.data.len() { return false; }
+        let left = priority_positions(&self.data, len, true);
+        let right = priority_positions(&other.data, len, true);
+        for i in range(0, len) {
+            if !self.data[left[i]].eq(&other.data[right[i]]) { return false; }
         }
         true
     }
@@ -888,7 +899,7 @@ implement<T: Ord + Display> Display for BinaryHeap<T> {
 
 implement<T: Ord> FromIterator<T> for BinaryHeap<T> {
     fn from_iter<I: Iterator<Item = T>>(iter: I) -> BinaryHeap<T> {
-        let list: List<T> = iter.collect();
+        let list = List<T>.from_iter(iter);
         BinaryHeap.from_list(list)
     }
 }
@@ -901,17 +912,15 @@ implement<T: Ord> Extend<T> for BinaryHeap<T> {
     }
 }
 
-implement<T: Ord + Hash + Clone> Hash for BinaryHeap<T> {
-    /// Hash a heap by its SORTED contents — matches `Eq`'s
-    /// order-independent semantics (line 819) so the contract
-    /// `a == b → hash(a) == hash(b)` holds across different internal
-    /// heap arrangements of the same multiset of elements.
+implement<T: Ord + Hash> Hash for BinaryHeap<T> {
+    /// Hash the length and elements in ascending order, independent of the
+    /// arrangement of equal heaps.
     fn hash(&self, hasher: &mut Hasher) {
-        let mut sorted = self.data.clone();
-        sorted.sort();
-        hasher.write_int(sorted.len());
-        for item in sorted.iter() {
-            item.hash(hasher);
+        let len = self.len();
+        let order = priority_positions(&self.data, len, false);
+        hasher.write_int(len);
+        for i in range(0, len) {
+            self.data[order[i]].hash(hasher);
         }
     }
 }
@@ -999,8 +1008,7 @@ public type MinHeap<T: Ord> is BinaryHeap<Reverse<T>>;
 public fn heap<T: Ord>(values: &[T]) -> BinaryHeap<T>
 where T: Clone
 {
-    let list: List<T> = values.iter().map(|v| v.clone()).collect();
-    BinaryHeap.from_list(list)
+    BinaryHeap.from_list(List.from_slice(values))
 }
 
 // Create min-heap from values.
@@ -1009,20 +1017,20 @@ where T: Clone
 {
     let mut list: List<Reverse<T>> = List.with_capacity(values.len());
     for i in range(0, values.len()) {
-        let v: &T = &values[i];
-        list.push(Reverse.new(v.clone()));
+        list.push(Reverse { value: values[i].clone() });
     }
     BinaryHeap.from_list(list)
 }
 
 // Heap sort (ascending order).
 public fn list_heap_sort<T: Ord>(list: &mut List<T>) {
-    let mut heap = BinaryHeap.from_list(list.clone());
-    list.clear();
-    while let Maybe.Some(v) = heap.pop() {
-        list.push(v);
+    heapify(list);
+    let mut end = list.len();
+    while end > 1 {
+        end -= 1;
+        list.swap(0, end);
+        sift_prefix(list, 0, end);
     }
-    list.reverse();
 }
 
 /// Alias for list_heap_sort for convenience.
