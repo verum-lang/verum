@@ -1,0 +1,17 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: database, pool, callback, async
+// @expected-error: E400
+
+mount core.base.result.Result;
+mount core.database.common.error.{AdapterId, DbError};
+mount core.database.common.pool_impl.{ConnectionPool, PoolConfig};
+
+async fn open_connection() -> Result<Int, DbError> {
+    Result.Ok(41)
+}
+
+fn invalid_pool() -> Result<ConnectionPool<Int>, DbError> {
+    ConnectionPool.launch(PoolConfig.default(AdapterId.AdMysql), open_connection)
+}

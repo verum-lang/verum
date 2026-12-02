@@ -1,0 +1,79 @@
+// @test: run
+// @level: L2
+// @tier: 0
+// @tags: database, pool, callback, ownership
+// @expected-exit: 0
+
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.common.error.{AdapterId, DbError, PoolErrorKind};
+mount core.database.common.pool_impl.{ConnectionPool, PoolConfig};
+mount core.mem.allocator.AllocError;
+
+static mut OPEN_COUNT: Int = 0;
+
+fn open_connection() -> Result<Int, DbError> {
+    let slots: Result<List<Int>, AllocError> = List.try_with_capacity(9);
+    match slots {
+        Result.Ok(values) => {
+            if values.capacity() < 9 {
+                return Result.Err(DbError.PoolFailure { kind: PoolErrorKind.PekHealthCheckFailed });
+            }
+            unsafe {
+                OPEN_COUNT = OPEN_COUNT + 1;
+                Result.Ok(OPEN_COUNT)
+            }
+        }
+        Result.Err(_) => Result.Err(DbError.PoolFailure { kind: PoolErrorKind.PekHealthCheckFailed }),
+    }
+}
+
+fn launch(minimum: Int) -> Result<ConnectionPool<Int>, DbError> {
+    let config = PoolConfig.default(AdapterId.AdMysql).with_min(minimum).with_max(1);
+    ConnectionPool.launch(config, open_connection)
+}
+
+fn observe_pool() -> Int {
+    unsafe { OPEN_COUNT = 0; }
+    let lazy = match launch(0) {
+        Result.Ok(pool) => pool, Result.Err(_) => panic("lazy pool failed to launch"),
+    };
+    assert_eq(unsafe { OPEN_COUNT }, 0);
+
+    let first = match lazy.acquire() {
+        Result.Ok(handle) => handle, Result.Err(_) => panic("first checkout failed"),
+    };
+    let first_id = first.id();
+    assert_eq(*first.conn_ref(), 1);
+    first.release_healthy();
+
+    let reused = match lazy.acquire() {
+        Result.Ok(handle) => handle, Result.Err(_) => panic("retained checkout failed"),
+    };
+    assert(reused.id() != first_id);
+    assert_eq(*reused.conn_ref(), 1);
+    reused.release_discard("reopen".clone());
+
+    let reopened = match lazy.acquire() {
+        Result.Ok(handle) => handle, Result.Err(_) => panic("reopening discarded connection failed"),
+    };
+    assert_eq(*reopened.conn_ref(), 2);
+    reopened.release_healthy();
+    assert(lazy.drain(1000).is_ok());
+
+    let warm = match launch(1) {
+        Result.Ok(pool) => pool, Result.Err(_) => panic("warm pool failed to launch"),
+    };
+    assert_eq(unsafe { OPEN_COUNT }, 3);
+    let cached = match warm.acquire() {
+        Result.Ok(handle) => handle, Result.Err(_) => panic("warm checkout failed"),
+    };
+    let value = *cached.conn_ref();
+    cached.release_healthy();
+    assert(warm.drain(1000).is_ok());
+    value
+}
+
+fn main() {
+    assert_eq(observe_pool(), 3);
+}
