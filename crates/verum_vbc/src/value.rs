@@ -876,6 +876,11 @@ impl Value {
         Value(nanbox::encode_pointer(ptr as u64))
     }
 
+    /// Encode an address supplied by guest arithmetic or a foreign function.
+    pub(crate) fn from_exposed_address(address: u128) -> Option<Self> {
+        (address <= u128::from(PAYLOAD_MASK)).then(|| Value(nanbox::encode_pointer(address as u64)))
+    }
+
     /// Creates a small string value (up to 6 non-NUL bytes).
     ///
     /// The 48-bit payload holds six bytes with zero padding, without a length
@@ -1440,9 +1445,10 @@ impl Value {
             self.as_f64() as i64
         } else if self.is_int() {
             self.as_i64()
+        } else if let Some(address) = nanbox::pointer_address(self.0) {
+            address as i64
         } else if self.is_ptr() {
-            // Pointer values (e.g., variant objects like Maybe<Byte>) — compare by address.
-            // This enables comparison operations on variant values without crashing.
+            // VM handles keep their existing comparison by tagged payload.
             (self.0 & PAYLOAD_MASK) as i64
         } else if self.is_unit() || self.is_nil() {
             0

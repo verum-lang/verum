@@ -8274,6 +8274,29 @@ impl VbcCodegen {
                 }
             }
 
+            // A raw address and a scalar borrowed by C can both occupy an integer
+            // register. The selected foreign parameter determines which reaches C.
+            if let Some(crate::types::TypeRef::Function { params, .. }) = &func_info.callable_signature {
+                for (i, parameter) in params.iter().enumerate().take(args.len()) {
+                    if scalar_ref_args.contains(&(i as u8))
+                        || self.get_ffi_symbol(ffi_symbol_id).and_then(|s| s.signature.param_types.get(i))
+                            != Some(&crate::module::CType::Ptr)
+                        || !matches!(self.expand_declared_alias(parameter.clone()),
+                            Some(crate::types::TypeRef::Reference { tier: CbgrTier::Tier2, .. }))
+                    {
+                        continue;
+                    }
+                    let register = args_start.0 + i as u16;
+                    let mut raw = Default::default();
+                    Self::write_reg(&mut raw, register);
+                    Self::write_reg(&mut raw, register);
+                    raw.push(crate::module::CType::Ptr as u8);
+                    self.ctx.emit(Instruction::FfiExtended {
+                        sub_op: crate::instruction::SystemSubOpcode::MarshalToC as u8,
+                        operands: raw,
+                    });
+                }
+            }
             self.ctx.emit(Instruction::FfiExtended {
                 sub_op: 0x10, // CallFfiC
                 operands,

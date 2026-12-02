@@ -612,15 +612,9 @@ impl Marshaller {
             CTypeRuntime::Ptr
             | CTypeRuntime::StructPtr(_)
             | CTypeRuntime::ArrayPtr
-            | CTypeRuntime::FnPtr => Ok(Value::from_ptr(raw as *mut u8)),
-
-            // C string - return as pointer, caller can convert to string
-            CTypeRuntime::CStr => {
-                if raw == 0 {
-                    Ok(Value::nil())
-                } else {
-                    Ok(Value::from_ptr(raw as *mut u8))
-                }
+            | CTypeRuntime::FnPtr
+            | CTypeRuntime::CStr => {
+                Value::from_exposed_address(raw.into()).ok_or(MarshalError::InvalidPointer)
             }
 
             // Struct by value - raw contains the data or pointer to return buffer

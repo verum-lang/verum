@@ -1744,9 +1744,20 @@ fn ffi_extended_body(
             // Format: dst:reg, src:reg, c_type:u8
             let dst = read_reg(state)?;
             let src = read_reg(state)?;
-            let _c_type = read_u8(state)?;
-            // In interpreter, values are already in Verum representation — pass through
-            state.set_reg(dst, state.get_reg(src));
+            let c_type = read_u8(state)?;
+            let value = state.get_reg(src);
+            let foreign = if sub_op == Some(SystemSubOpcode::MarshalToC)
+                && c_type == crate::module::CType::Ptr as u8 && value.is_int()
+            {
+                Value::from_exposed_address(value.as_i128_raw()).ok_or_else(|| {
+                    InterpreterError::InvalidOperand {
+                        message: "integer address exceeds the VBC pointer representation".into(),
+                    }
+                })?
+            } else {
+                value
+            };
+            state.set_reg(dst, foreign);
             Ok(DispatchResult::Continue)
         }
 

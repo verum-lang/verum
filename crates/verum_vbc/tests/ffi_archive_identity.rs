@@ -55,6 +55,55 @@ fn declared_scalar_aliases_reach_the_system_with_their_abi() {
     }
 }
 
+#[cfg(feature = "codegen")]
+#[test]
+fn explicit_integer_addresses_reach_c_as_pointers() {
+    use verum_fast_parser::Parser;
+    use verum_vbc::{
+        codegen::VbcCodegen, deserialize::deserialize_module_validated,
+        ffi::{CTypeRuntime, marshal::Marshaller}, serialize::serialize_module, value::Value,
+    };
+
+    let source = r#"module foreign_addresses;
+        extern "C" {
+            fn memchr(data: *const Byte, value: Int32, size: USize) -> *const Byte;
+        }
+        fn address(bits: Int) -> *const Byte { unsafe { bits as *const Byte } }
+        fn wide(bits: UInt128) -> *const Byte { unsafe { memchr(bits as *const Byte, 41, 4) } }
+        fn find(bits: Int) -> *const Byte { unsafe { memchr(address(bits), 41, 4) } }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let original = VbcCodegen::new().compile_module(&ast).unwrap();
+    let wire = deserialize_module_validated(&serialize_module(&original).unwrap()).unwrap();
+    let data = [5u8, 17, 41, 53];
+    for module in [original, wire] {
+        let wide = module.find_function_by_name("foreign_addresses.wide").unwrap();
+        let find = module.find_function_by_name("foreign_addresses.find").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        let base = data.as_ptr() as usize as i64;
+        let found = vm.execute_function_with_args(find, &[Value::from_i64(base)]).unwrap();
+        assert_eq!(found.as_ptr::<u8>().cast_const(), data[2..].as_ptr());
+        for (entry, bits) in [
+            (find, Value::from_i64(-1)),
+            (find, Value::from_i64(1_i64 << 48)),
+            (wide, Value::from_u128((1_u128 << 80) + 17)),
+        ] {
+            let err = vm.execute_function_with_args(entry, &[bits]).unwrap_err();
+            assert!(err.to_string().contains("exceeds the VBC pointer representation"));
+        }
+    }
+
+    let mut marshaller = Marshaller::new();
+    for bits in [0_u64, (1_u64 << 47) + 17] {
+        let ptr = marshaller.c_to_value(bits, CTypeRuntime::Ptr).unwrap();
+        assert!(ptr.is_ptr());
+        assert_eq!(ptr.as_integer_compatible(), bits as i64);
+    }
+    let zero_cell = marshaller.value_to_c_ref(Value::from_i64(0), CTypeRuntime::Ptr, Some(0)).unwrap();
+    assert_ne!(zero_cell, 0);
+    assert!(marshaller.c_to_value(u64::MAX, CTypeRuntime::Ptr).is_err());
+}
+
 fn native_entry(name: &str, native: &str, operand: u32) -> VbcModule {
     let mut module = VbcModule::new(name.to_owned());
     let (library, platform) = if cfg!(target_os = "macos") {

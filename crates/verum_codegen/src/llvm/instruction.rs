@@ -34816,15 +34816,14 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
         // Marshalling (0x20-0x2F) - type conversion
         // ================================================================
         Some(SystemSubOpcode::MarshalToC) | Some(SystemSubOpcode::MarshalFromC) => {
-            // In AOT mode, Verum values map directly to LLVM types
-            // MarshalToC/MarshalFromC is essentially a pass-through
-            if operands.len() < 2 {
-                return Err(LlvmLoweringError::internal(
-                    "Marshal: insufficient operands",
-                ));
+            // Native operands already have their machine representation.
+            let mut cursor = 0;
+            let dst_reg = read_reg_varlen(operands, &mut cursor)?;
+            let src_reg = read_reg_varlen(operands, &mut cursor)?;
+            if operands.len() != cursor + 1 {
+                return Err(LlvmLoweringError::internal("Marshal: expected a C type"));
             }
-            let dst_reg = op_reg(operands, 0);
-            let src_val = ctx.get_register(op_reg(operands, 1))?;
+            let src_val = ctx.get_register(src_reg)?;
             ctx.set_register(dst_reg, src_val);
             Ok(())
         }
