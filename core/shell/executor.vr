@@ -31,7 +31,7 @@ module core.shell.executor;
 mount core.{Maybe, Result, List, Text};
 mount core.base.protocols.{Display, Debug, Clone};
 mount core.time.duration.{Duration};
-mount core.async.timer.{sleep};
+mount core.async.timer.{sleep, timeout};
 mount core.async.cancellation.{CancellationToken, CancelReason};
 mount core.async.backoff.{Backoff, BackoffStrategy};
 mount core.io.process.{ExitStatus};
@@ -175,7 +175,7 @@ implement Executor {
                         }
                         match backoff.next_delay() {
                             Maybe.None    => return Result.Err(error),
-                            Maybe.Some(d) => sleep_then(&d, &self.cancel_token).await,
+                            Maybe.Some(d) => self.wait_before_retry(&d, &token).await,
                         }
                         attempt = attempt + 1;
                         outcome = sh_with_cancel(cmd_text, &token, self.grace).await;
@@ -206,7 +206,7 @@ implement Executor {
                         }
                         match backoff.next_delay() {
                             Maybe.None    => return Result.Err(error),
-                            Maybe.Some(d) => sleep_then(&d, &self.cancel_token).await,
+                            Maybe.Some(d) => self.wait_before_retry(&d, &token).await,
                         }
                         attempt = attempt + 1;
                         outcome = run_with_cancel(program, args.clone(), &token, self.grace).await;
@@ -249,17 +249,11 @@ implement Executor {
             }
         }
     }
-}
-
-async fn sleep_then(d: &Duration, token: &Maybe<CancellationToken>) {
-    match token {
-        Maybe.None => sleep(*d).await,
-        Maybe.Some(t) => {
-            // If cancellation fires during the sleep, wake immediately.
-            select {
-                _ = sleep(*d).await => {},
-                _ = t.cancelled().await => {},
-            }
+    async fn wait_before_retry(&self, delay: &Duration, token: &CancellationToken) {
+        if self.timeout.is_none() && self.cancel_token.is_none() {
+            sleep(*delay).await;
+        } else {
+            let _ = timeout(*delay, token.cancelled()).await;
         }
     }
 }

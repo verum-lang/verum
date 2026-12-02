@@ -4,6 +4,7 @@ mount core.async.cancellation.CancellationToken;
 mount core.shell.executor.{Executor, ShellRetryPolicy};
 mount core.shell.result.ShellError;
 mount core.time.duration.Duration;
+mount core.time.instant.Instant;
 
 static mut inspected: Int = 0;
 fn retry_temporary(error: &ShellError) -> Bool {
@@ -75,7 +76,9 @@ async fn probe_recovers_on_second_attempt() -> Int {
     let args: List<Text> = ["-c", "if test -d \"$1\"; then printf recovered; elif mkdir \"$1\"; then exit 23; else exit 91; fi",
         "retry", marker.clone()];
     unsafe { inspected = 0; }
-    let shell = Executor.new().with_retry(retry_policy(2));
+    let delay = Duration.from_millis(25);
+    let policy = ShellRetryPolicy.custom(2, Backoff.exponential_no_jitter(delay, delay), retry_temporary);
+    let shell = Executor.new().with_cancel(CancellationToken.new()).with_retry(policy);
     let recovered = match shell.run(&program, args).await {
         Ok(done) => done.code() == 0 && done.stdout() == "recovered",
         Err(_) => false,
@@ -91,7 +94,7 @@ async fn probe_recovers_on_second_attempt() -> Int {
 async fn probe_cancelled() -> Int {
     let caller = CancellationToken.new();
     caller.cancel();
-    let shell = Executor.new().with_cancel(caller).with_timeout(Duration.from_millis(0));
+    let shell = Executor.new().with_cancel(caller);
     let text = "exit 97";
     match shell.sh(&text).await {
         Err(ShellError.Cancelled { .. }) => 73,
@@ -124,6 +127,32 @@ async fn probe_timeout_reaps_child() -> Int {
     if stopped { 73 } else { 74 }
 }
 
+async fn cancelled_during_backoff(caller_deadline: Bool) -> Int {
+    unsafe { inspected = 0; }
+    let delay = Duration.from_millis(4500);
+    let retry = ShellRetryPolicy.custom(2, Backoff.exponential_no_jitter(delay, delay), retry_temporary);
+    let shell = if caller_deadline {
+        let caller = CancellationToken.with_timeout(Duration.from_millis(400));
+        Executor.new().with_retry(retry).with_cancel(caller).with_timeout(Duration.from_millis(6000))
+    } else {
+        Executor.new().with_retry(retry).with_timeout(Duration.from_millis(400))
+    };
+    let program = "/bin/sh";
+    let start = Instant.now();
+    let cancelled = match shell.run(&program, ["-c", "exit 23"]).await {
+        Err(ShellError.Cancelled { .. }) => true,
+        _ => false,
+    };
+    let elapsed = start.elapsed().as_millis();
+    if !cancelled { return 11; }
+    if unsafe { inspected } != 1 { return 12; }
+    if elapsed >= 2500 { return 19; }
+    73
+}
+
+async fn probe_backoff_deadline() -> Int { cancelled_during_backoff(false).await }
+async fn probe_backoff_caller() -> Int { cancelled_during_backoff(true).await }
+
 @test
 @cfg(any(target_os = "linux", target_os = "macos"))
 async fn test_process_outcomes_and_retries() {
@@ -139,4 +168,6 @@ async fn test_process_outcomes_and_retries() {
 async fn test_cancellation_before_and_after_spawn() {
     assert_eq(probe_cancelled().await, 73);
     assert_eq(probe_timeout_reaps_child().await, 73);
+    assert_eq(probe_backoff_deadline().await, 73);
+    assert_eq(probe_backoff_caller().await, 73);
 }
