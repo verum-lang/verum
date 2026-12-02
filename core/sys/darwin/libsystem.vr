@@ -1491,12 +1491,9 @@ public fn safe_getpid() -> Int {
     unsafe { getpid() }
 }
 
-/// Get thread ID
-@intrinsic("sys_gettid")
+/// Darwin's kernel identifier for the calling thread.
 public fn safe_gettid() -> UInt64 {
-    let mut tid: UInt64 = 0;
-    unsafe { pthread_threadid_np(PthreadT(0), &mut tid) };
-    tid
+    @intrinsic("sys_gettid")
 }
 
 /// Draw a full-width word from Darwin's system random generator.

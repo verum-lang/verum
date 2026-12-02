@@ -1,0 +1,20 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sys, thread
+// @expected-exit: 0
+
+@cfg(target_os = "macos")
+module public_kernel_thread;
+
+mount core.sys.common.get_thread_id;
+mount core.sys.darwin.libsystem.safe_gettid;
+
+fn probe_system_identity() -> Int {
+    let first = get_thread_id();
+    if first == 0_u64 || get_thread_id() != first { return 0; }
+    let query = safe_gettid;
+    if query() == first { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_system_identity() == 1 { 0 } else { 1 } }
