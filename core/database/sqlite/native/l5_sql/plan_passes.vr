@@ -62,14 +62,17 @@ public type PlanPassFn is fn(PlanNode) -> (PlanNode, Int);
 public type PlanPass is FlattenProjects | MergeFilters | PushDownLimits
     | RemoveRedundantDistinct | Custom(PlanPassFn);
 
-/// A reusable rewrite consumes the current plan and reports its edits.
-public type PlanRewrite is protocol {
-    fn rewrite(&self, plan: PlanNode) -> (PlanNode, Int);
+/// One sweep calls each pass in order. Each call consumes the previous plan.
+public type PlanPassSequence is protocol {
+    fn pass_count(&self) -> Int;
+    fn rewrite_at(&self, index: Int, plan: PlanNode) -> (PlanNode, Int);
 };
 
-implement PlanRewrite for PlanPass {
-    fn rewrite(&self, plan: PlanNode) -> (PlanNode, Int) {
-        match self {
+implement PlanPassSequence for List<PlanPass> {
+    fn pass_count(&self) -> Int { self.len() }
+
+    fn rewrite_at(&self, index: Int, plan: PlanNode) -> (PlanNode, Int) {
+        match &self[index] {
             PlanPass.FlattenProjects => flatten_project_chains(plan),
             PlanPass.MergeFilters => merge_filter_chains(plan),
             PlanPass.PushDownLimits => limit_pushdown_unsorted(plan),
@@ -79,9 +82,11 @@ implement PlanRewrite for PlanPass {
     }
 }
 
-implement PlanRewrite for fn(PlanNode) -> (PlanNode, Int) {
-    fn rewrite(&self, plan: PlanNode) -> (PlanNode, Int) {
-        (*self)(plan)
+implement PlanPassSequence for List<fn(PlanNode) -> (PlanNode, Int)> {
+    fn pass_count(&self) -> Int { self.len() }
+
+    fn rewrite_at(&self, index: Int, plan: PlanNode) -> (PlanNode, Int) {
+        self[index](plan)
     }
 }
 
@@ -107,22 +112,23 @@ fn empty_report() -> PlanPassReport {
 /// `max_iter` to defend against pathological cycles in user-
 /// supplied passes (the built-in passes are all idempotent and
 /// converge in 1-3 iterations on real workloads).
-public fn run_plan_passes<P: PlanRewrite>(
+public fn run_plan_passes<P: PlanPassSequence>(
     plan: PlanNode,
-    passes: List<P>,
+    passes: P,
     max_iter: Int,
 ) -> (PlanNode, PlanPassReport) {
     let mut p = plan;
     let mut report = empty_report();
     let cap = if max_iter <= 0 { 8 } else { max_iter };
+    let pass_count = passes.pass_count();
     let mut iter: Int = 0;
 
     while iter < cap {
         iter = iter + 1;
         let mut iter_edits: Int = 0;
         let mut i: Int = 0;
-        while i < passes.len() {
-            let (np, edits) = passes[i].rewrite(p);
+        while i < pass_count {
+            let (np, edits) = passes.rewrite_at(i, p);
             p = np;
             iter_edits = iter_edits + edits;
             report.passes_run = report.passes_run + 1;

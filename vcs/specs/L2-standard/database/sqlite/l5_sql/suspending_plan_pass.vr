@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E400
+// @expected-error-count: 1
+// @description: A pass registry requiring synchronous callbacks rejects an actual await.
+
+module suspending_plan_pass;
+mount core.database.sqlite.native.l5_sql.{PlanNode, PlanPass};
+
+async fn count_edit() -> Int { 1 }
+async fn rewrite(plan: PlanNode) -> (PlanNode, Int) { (plan, count_edit().await) }
+
+fn register() -> PlanPass { PlanPass.Custom(rewrite) }

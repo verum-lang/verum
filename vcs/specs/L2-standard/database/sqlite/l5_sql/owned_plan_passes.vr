@@ -2,14 +2,14 @@
 // @level: L2
 // @tier: 0
 // @expected-exit: 0
-// @description: Run the standard SQLite plan rewrites to a fixed point and preserve a LIMIT above DISTINCT.
+// @description: Run standard and caller-supplied SQLite passes, preserving VALUES and the LIMIT above DISTINCT.
 
 module owned_plan_passes_client;
 mount core.base.memory.Heap;
 mount core.base.maybe.Maybe;
 mount core.collections.list.List;
 mount core.database.sqlite.native.l5_sql.ast.{Expr, SqlLiteral};
-mount core.database.sqlite.native.l5_sql.{PlanNode, run_plan_passes, standard_pipeline};
+mount core.database.sqlite.native.l5_sql.{PlanNode, PlanPass, PlanPassFn, run_plan_passes, standard_pipeline};
 
 fn input_rows() -> PlanNode {
     let rows: List<List<Expr>> = [
@@ -53,7 +53,34 @@ fn probe_limit_above_distinct() -> Int {
     }
 }
 
+fn count_edit(plan: PlanNode) -> (PlanNode, Int) { (plan, 7) }
+
+fn probe_callback_list() -> Int {
+    let callback: PlanPassFn = count_edit;
+    let passes: List<PlanPassFn> = List.from([callback]);
+    let (plan, report) = run_plan_passes(PlanNode.PnNoop, passes, 2);
+    if plan is PlanNode.PnNoop && report.iterations + 0 == 2 &&
+        report.total_edits + 0 == 14 && report.passes_run + 0 == 2 { 73 } else { 0 }
+}
+
+fn probe_mixed_list() -> Int {
+    let passes: List<PlanPass> = List.from([PlanPass.MergeFilters, PlanPass.Custom(count_edit)]);
+    let (plan, report) = run_plan_passes(PlanNode.PnNoop, passes, 3);
+    if plan is PlanNode.PnNoop && report.iterations + 0 == 3 &&
+        report.total_edits + 0 == 21 && report.passes_run + 0 == 6 { 73 } else { 0 }
+}
+
+fn probe_empty_list() -> Int {
+    let passes: List<PlanPassFn> = List.new();
+    let (plan, report) = run_plan_passes(PlanNode.PnNoop, passes, 4);
+    if plan is PlanNode.PnNoop && report.iterations + 0 == 1 &&
+        report.total_edits + 0 == 0 && report.passes_run + 0 == 0 { 73 } else { 0 }
+}
+
 fn main() {
     assert(probe_nested_distinct() == 73);
     assert(probe_limit_above_distinct() == 73);
+    assert(probe_callback_list() == 73);
+    assert(probe_mixed_list() == 73);
+    assert(probe_empty_list() == 73);
 }
