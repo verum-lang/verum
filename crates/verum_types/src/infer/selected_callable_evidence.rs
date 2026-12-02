@@ -1312,7 +1312,7 @@ impl TypeChecker {
         found
     }
 
-    pub(super) fn protocol_dispatch_type_is_known(&self, ty: &Type) -> bool {
+    pub(in crate::infer) fn protocol_dispatch_type_is_known(&self, ty: &Type) -> bool {
         !ty.contains_type(|part| matches!(part,
             Type::Unknown | Type::Var(_) | Type::RecordField { .. } | Type::Array { size: None, .. }
             | Type::Meta { value: crate::ty::ValueTerm::Parameter(_) | crate::ty::ValueTerm::Inference(_), .. }

@@ -451,7 +451,12 @@ fn generic_forwarders_preserve_the_selected_shared_receivers_result_origins() {
         ("self.ptr", "&short", Some("short")),
         ("&self.marker", "incoming", Some("local")),
     ] {
-        for operation in ["duplicate_value", "relay"] {
+        for operation in [
+            "duplicate_value(&local)",
+            "relay(&local)",
+            "let via=relay; via(&local)",
+            "let via:fn(&Payload)->Payload=relay; via(&local)",
+        ] {
             let other = if field == "self.ptr" { "&self.marker" } else { "self.ptr" };
             let client = format!("mount api.{{Duplicate,Other,duplicate_value,relay}};
                 type Payload is {{ptr:&Int,marker:Int}};
@@ -462,7 +467,7 @@ fn generic_forwarders_preserve_the_selected_shared_receivers_result_origins() {
                     fn duplicate(&self)->Self {{Payload{{ptr:{field},marker:self.marker}}}}
                 }}
                 fn receive(incoming:&Int)->Payload {{
-                    let short=5; let local=Payload{{ptr:{input},marker:2}}; {operation}(&local)
+                    let short=5; let local=Payload{{ptr:{input},marker:2}}; {operation}
                 }}");
             let errors = imported_diagnostics([("api",contract.into()),("consumer",client.into())]);
             match short {
@@ -472,6 +477,33 @@ fn generic_forwarders_preserve_the_selected_shared_receivers_result_origins() {
             }
         }
     }
+}
+
+#[test]
+fn a_reassigned_or_runtime_selected_callable_cannot_supply_a_fixed_return_origin() {
+    let functions = "fn detached(p:&Payload)->Payload { Payload{ptr:p.ptr,marker:p.marker} }
+        fn lending(p:&Payload)->Payload { Payload{ptr:&p.marker,marker:p.marker} }";
+    for (extra, application) in [
+        ("", "let mut via:fn(&Payload)->Payload=detached; via=lending; via(&local)"),
+        (", via:fn(&Payload)->Payload", "via(&local)"),
+    ] {
+        let client = format!("fn run(incoming:&Int{extra})->Payload {{
+            let local=Payload{{ptr:incoming,marker:1}}; {application}
+        }}");
+        let errors = diagnostics(functions, &client);
+        assert!(errors.iter().any(|error| error.contains("local")
+            && error.contains("does not live long enough")), "{application}: {errors:?}");
+    }
+}
+
+#[test]
+fn retaining_a_named_body_keeps_the_ascribed_callable_monomorphic() {
+    let errors = diagnostics("fn echo<T>(input:T)->T {input}",
+        "fn wrong()->Bool {let only_int:fn(Int)->Int=echo; only_int(true)}");
+    assert!(!errors.is_empty(), "a stored fn(Int)->Int accepted a Bool argument");
+    let accepted = diagnostics("fn echo<T>(input:T)->T {input}",
+        "fn right()->Int {let only_int:fn(Int)->Int=echo; only_int(4)}");
+    assert!(accepted.is_empty(), "{accepted:?}");
 }
 
 #[test]

@@ -9786,12 +9786,19 @@ impl TypeChecker {
                     // An immutable alias keeps the exact declared callable as well
                     // as quantified values. Generalizing only its type loses
                     // body authority, levels and obligations.
-                    let aliased_scheme = if ty.is_none() && !is_mutable_binding {
+                    let aliased_scheme = if !is_mutable_binding
+                        && (ty.is_none() || matches!(&resolved_ty, Type::Function { .. }))
+                    {
                         if let ExprKind::Path(path) = &val.kind {
                             let name = self.path_to_string(path);
-                            self.callee_scheme_with_mount_authority(name.as_str())
-                                .filter(|scheme| scheme.callable_source.is_some()
-                                    || !scheme.vars.is_empty() || !scheme.universe_parameters().is_empty())
+                            self.callee_scheme_with_mount_authority(name.as_str()).and_then(|scheme| {
+                                if ty.is_some() {
+                                    self.monomorphic_source_alias(&scheme, &resolved_ty, val.span)
+                                } else {
+                                    (scheme.callable_source.is_some() || !scheme.vars.is_empty()
+                                        || !scheme.universe_parameters().is_empty()).then_some(scheme)
+                                }
+                            })
                         } else { None }
                     } else { None };
 

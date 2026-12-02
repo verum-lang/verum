@@ -177,6 +177,46 @@ impl TypeChecker {
         Ok(instance.ty)
     }
 
+    /// An exact, closed function annotation fixes the arguments of the named
+    /// initializer. Keep its result derivation without re-generalizing that
+    /// annotation. The value expression already admitted the actual bounds.
+    pub(super) fn monomorphic_source_alias(
+        &self,
+        source: &TypeScheme,
+        annotation: &Type,
+        span: Span,
+    ) -> Option<TypeScheme> {
+        let declaration = source.callable_source.as_ref()?;
+        if declaration.1.is_method()
+            || source.impl_self_type.is_some()
+            || !self.protocol_dispatch_type_is_known(annotation)
+        {
+            return None;
+        }
+        let Type::Function { params, return_type, contexts, type_params, .. } = annotation else {
+            return None;
+        };
+        let Type::Function { params: inputs, return_type: output, contexts: required, .. } =
+            source.try_instantiate().ok()?.ty else {
+                return None;
+            };
+        if !type_params.is_empty() || inputs.len() != params.len() || &required != contexts {
+            return None;
+        }
+        let types = inputs.iter().zip(params).chain(std::iter::once((output.as_ref(), return_type.as_ref())));
+        let mut matcher = crate::unify::Unifier::new();
+        for (input, chosen) in types.clone() {
+            matcher.unify(input, chosen, span).ok()?;
+        }
+        if !types.into_iter().all(|(input, chosen)| matcher.apply(input) == *chosen) {
+            return None;
+        }
+        let mut alias = TypeScheme::mono(annotation.clone());
+        alias.callable_source = Some(declaration.clone());
+        alias.returned_value = source.returned_value.clone();
+        Some(alias)
+    }
+
     pub(super) fn instantiate_value_instance(
         &mut self,
         scheme: &TypeScheme,
