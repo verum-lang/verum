@@ -6301,6 +6301,7 @@ impl TypeChecker {
             self.closure_return_scope.replace(super::reference_origin::ClosureReturnScope {
                 depth: self.ctx.env.scope_depth() + 1,
                 mutable_origins: captures.mutable_origins,
+                copied_slots: verum_common::Set::new(),
             }),
             std::mem::replace(&mut self.in_call_arg_context, false),
             self.current_function_return_type.take(),
@@ -8028,6 +8029,7 @@ impl TypeChecker {
                 }
             }
         }
+        self.observe_independent_call_inputs(expr.span, func, args);
         let known_writes = if self.check_declared_raw_store(expr.span, args, &params, &resolved_return)? {
             true
         } else if let Some((owner, layout)) = self.declared_storage_layout_operand(expr.span, args, &params, &resolved_return) {

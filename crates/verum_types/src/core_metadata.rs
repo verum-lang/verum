@@ -29,7 +29,8 @@ mod source_signature_wire;
 // the old Equality(Function) payload cannot establish which was authored.
 // Schema 12 carries inferred obligations on results of bound receiver methods.
 // A legacy body-free header cannot establish that its obligation set is empty.
-pub const CORE_METADATA_VERSION: u32 = 12;
+// Schema 13 preserves callable-result storage conditions across independent imports.
+pub const CORE_METADATA_VERSION: u32 = 13;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";

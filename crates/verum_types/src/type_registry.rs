@@ -131,6 +131,8 @@ pub struct TypeRegistry {
     func_return_types: Map<Span, Type>,
     receiver_result_conditions: Map<Span, List<verum_ast::ty::ReceiverResultCondition>>,
     checked_receiver_result_bodies: Set<Span>,
+    callable_result_conditions: Map<Span, List<verum_ast::ty::CallableResultCondition>>,
+    checked_callable_result_bodies: Set<Span>,
 }
 
 impl TypeRegistry {
@@ -155,6 +157,28 @@ impl TypeRegistry {
     pub(crate) fn checked_receiver_results(&self, function: Span) -> Option<&[verum_ast::ty::ReceiverResultCondition]> {
         self.checked_receiver_result_bodies.contains(&function)
             .then(|| self.receiver_result_conditions(function))
+    }
+
+    pub(crate) fn retain_callable_result(&mut self, function: Span, condition: verum_ast::ty::CallableResultCondition) {
+        let conditions = self.callable_result_conditions.entry(function).or_default();
+        if !conditions.contains(&condition) { conditions.push(condition); }
+    }
+
+    pub(crate) fn callable_results(&self, function: Span) -> &[verum_ast::ty::CallableResultCondition] {
+        self.callable_result_conditions.get(&function).map_or(&[], List::as_slice)
+    }
+
+    pub(crate) fn complete_callable_result_check(&mut self, function: Span, complete: bool) {
+        if complete {
+            self.checked_callable_result_bodies.insert(function);
+        } else {
+            self.checked_callable_result_bodies.remove(&function);
+            self.callable_result_conditions.remove(&function);
+        }
+    }
+
+    pub(crate) fn checked_callable_results(&self, function: Span) -> Option<&[verum_ast::ty::CallableResultCondition]> {
+        self.checked_callable_result_bodies.contains(&function).then(|| self.callable_results(function))
     }
     /// Create a new empty type registry
     pub fn new() -> Self {

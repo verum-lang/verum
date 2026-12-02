@@ -95,6 +95,7 @@ pub(super) struct CopiedCapture {
 pub(super) struct ClosureReturnScope {
     pub depth: usize,
     pub mutable_origins: List<RecordReceiver>,
+    pub copied_slots: verum_common::Set<u64>,
 }
 
 pub(super) struct ClosureCaptures {
@@ -979,6 +980,9 @@ impl TypeChecker {
             if can_lend_exclusively && !transfers_reference
                 && let Some(slot) = self.ctx.env.record_source(&capture.name, false) {
                 if callable { self.ctx.env.mark_copied_callable(&capture.name); }
+                if let Some(scope) = &mut self.closure_return_scope {
+                    scope.copied_slots.insert(slot.binding);
+                }
                 capture.origins.push(slot);
             }
             let origin = if capture.origins.len() == 1 {
@@ -1179,30 +1183,35 @@ impl TypeChecker {
             return self.ctx.env.lookup(&name.name).is_some_and(|scheme| scheme.returns_shared_capture)
                 && !self.ctx.env.binding_place_is_mutable(&name.name);
         }
+        self.single_copied_reference_origin(value)
+            .is_some_and(|origin| self.ctx.env.is_incoming_referent(origin.binding))
+    }
+
+    pub(super) fn single_copied_reference_origin(&mut self, value: &Expr) -> Option<RecordReceiver> {
+        let value = unparen(value);
         let ExprKind::Closure { move_: true, async_: false, contexts, params, body, .. } = &value.kind else {
-            return false;
+            return None;
         };
-        if !contexts.is_empty() { return false; }
+        if !contexts.is_empty() { return None; }
         let mut tail = unparen(body);
         if let ExprKind::Block(block) = &tail.kind {
-            let Some(result) = block.expr.as_deref().filter(|_| block.stmts.is_empty()) else { return false };
+            let result = block.expr.as_deref().filter(|_| block.stmts.is_empty())?;
             tail = unparen(result);
         }
-        let ExprKind::Path(path) = &tail.kind else { return false; };
-        let Some(name) = path.as_ident() else { return false; };
+        let ExprKind::Path(path) = &tail.kind else { return None; };
+        let name = path.as_ident()?;
         if params.iter().any(|param| match &param.pattern.kind {
             verum_ast::PatternKind::Ident { name: parameter, subpattern: None, .. } => parameter.name == name.name,
             verum_ast::PatternKind::Wildcard => false,
             _ => true,
         }) || self.ctx.env.binding_place_is_mutable(&name.name) {
-            return false;
+            return None;
         }
-        let Some(scheme) = self.ctx.env.lookup(&name.name) else { return false };
+        let scheme = self.ctx.env.lookup(&name.name)?;
         if !matches!(&scheme.ty, Type::Reference { mutable: false, .. } | Type::CheckedReference { mutable: false, .. }) {
-            return false;
+            return None;
         }
         self.ctx.env.record_source(&name.name, true)
-            .is_some_and(|origin| self.ctx.env.is_incoming_referent(origin.binding))
     }
 
     fn shared_callable_result_origins(&mut self, operation: &Expr) -> Option<List<RecordReceiver>> {
@@ -1249,6 +1258,17 @@ impl TypeChecker {
     ) -> crate::Result<()> {
         if !self.carries_stored_loan(result) {
             self.record_evaluated_origins(span, Some(List::new()));
+            return Ok(());
+        }
+        // The same declared result type is read again in this invocation.
+        // When the completed factory requires that type to have no stored
+        // loan, its actual clone cannot lend the source slot into another call.
+        if callable.is_none() && args.is_empty() && let Some((source,true)) = receiver
+            && let ExprKind::Path(path) = &unparen(source).kind
+            && let Some(place) = path.as_ident().and_then(|name| self.ctx.env.record_source(&name.name,false))
+            && self.condition_copied_argument_read(&place,span)
+        {
+            self.record_owned_value_origins(span,Some(List::new()),true);
             return Ok(());
         }
         if let Some(operation) = callable
@@ -1387,7 +1407,9 @@ impl TypeChecker {
                 other => other.reference_parts().is_none() && self.operand_has_complete_payload(argument),
             })
         } else { false };
-        self.record_owned_value_origins(span, Some(found), complete);
+        let conditioned = callable.is_some_and(|operation|
+            self.condition_captured_call_result(span, operation, result, &mut found));
+        self.record_owned_value_origins(span, Some(found), complete || conditioned);
         Ok(())
     }
 
@@ -2258,6 +2280,7 @@ impl TypeChecker {
         let Some(write_span) = self.ctx.env.unverified_payload_write(source) else {
             return true;
         };
+        if self.condition_copied_argument_read(source, write_span) { return true; }
         let mut place = self.ctx.env.record_storage_name(source.binding).unwrap_or_else(|| "value".into());
         for field in &source.fields {
             place.push('.');

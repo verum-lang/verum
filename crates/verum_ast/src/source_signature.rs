@@ -6,6 +6,8 @@
 
 mod semantic_identity;
 pub use semantic_identity::semantically_equal_signatures;
+mod callable_results;
+pub use callable_results::{checked_callable_results, needs_checked_callable_results, set_checked_callable_results};
 
 use crate::decl::{FunctionDecl, FunctionParamKind};
 use crate::ty::{
@@ -32,6 +34,7 @@ pub fn signature_uses_universes(function: &FunctionDecl) -> Result<bool> {
 pub struct SourceConstraintFeatures {
     pub classified_predicates: bool,
     pub receiver_results: bool,
+    pub callable_results: bool,
 }
 
 pub fn signature_constraint_features(function: &FunctionDecl) -> Result<SourceConstraintFeatures> {
@@ -70,6 +73,9 @@ pub fn validate_published_source_signature(function: &FunctionDecl, is_method: b
             function.name.name
         )
         .into());
+    }
+    if !is_method && needs_checked_callable_results(function) && checked_callable_results(function).is_none() {
+        return Err(format!("{} lacks checked callable-result evidence; rebuild from its declaring source", function.name.name).into());
     }
     Ok(())
 }
@@ -353,7 +359,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
                 if bounds.iter().any(|bound| matches!(bound.kind, crate::ty::TypeBoundKind::Equality(_))))));
     if !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
-        && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result
+        && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result
     {
         return Ok(None);
     }
@@ -437,6 +443,7 @@ struct SignatureScan {
     uses_callable_contexts: bool,
     requires_constraint_classification: bool,
     uses_receiver_result: bool,
+    uses_callable_result: bool,
     uses_refinements: bool,
     universe_in_rank_two: bool,
     rank_two_depth: usize,
@@ -452,6 +459,7 @@ impl SignatureScan {
         SourceConstraintFeatures {
             classified_predicates: self.requires_constraint_classification,
             receiver_results: self.uses_receiver_result,
+            callable_results: self.uses_callable_result,
         }
     }
 
@@ -464,6 +472,7 @@ impl SignatureScan {
             uses_callable_contexts: false,
             requires_constraint_classification: false,
             uses_receiver_result: false,
+            uses_callable_result: false,
             uses_refinements: false,
             universe_in_rank_two: false,
             rank_two_depth: 0,
@@ -708,6 +717,9 @@ impl Visitor for SignatureScan {
             WherePredicateKind::ReceiverResults(_) => {
                 self.fail("a receiver-result requirement belongs to a function's generic where clause");
             }
+            WherePredicateKind::CallableResults(_) => {
+                self.fail("a callable-result requirement belongs to a function's generic where clause");
+            }
         }
     }
     fn visit_type_decl(&mut self, declaration: &crate::TypeDecl) {
@@ -817,6 +829,7 @@ impl Visitor for SignatureScan {
         }
         if let Some(clause) = &function.generic_where_clause {
             let mut saw_receiver_results = false;
+            let mut saw_callable_results = false;
             for predicate in &clause.predicates {
                 if let WherePredicateKind::ReceiverResults(requirements) = &predicate.kind {
                     self.uses_receiver_result = true;
@@ -839,6 +852,12 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate receiver-result requirement in the function telescope");
                     }
                     saw_receiver_results = true;
+                } else if let WherePredicateKind::CallableResults(conditions) = &predicate.kind {
+                    self.uses_callable_result = true;
+                    if self.validate && (saw_callable_results || !callable_results::valid_callable_results(function, conditions)) {
+                        self.fail("invalid or duplicate callable-result requirement in the function telescope");
+                    }
+                    saw_callable_results = true;
                 } else {
                     self.requires_constraint_classification |=
                         matches!(predicate.kind, WherePredicateKind::Value { .. });

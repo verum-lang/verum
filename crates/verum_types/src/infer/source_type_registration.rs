@@ -25,6 +25,9 @@ pub(super) struct ReceiverResultForwarder {
 #[derive(Debug, Default)]
 pub(crate) struct SourceTypeRegistration {
     pub(super) captured_result_sites: Map<verum_ast::Span, CapturedResultSite>,
+    pub(super) captured_callable_sites: super::callable_result_conditions::CaptureResultSites,
+    pub(super) independent_callable_inputs: Map<verum_ast::Span, verum_common::Set<verum_ast::ty::CallableResultInput>>,
+    pub(super) callable_result_forwarder: Option<super::callable_result_conditions::CallableResultForwarder>,
     pub(super) receiver_result_forwarder: Option<ReceiverResultForwarder>,
     /// A source evidence query checks its obligations on an iterative worklist.
     pub(super) checking_callable_evidence: bool,

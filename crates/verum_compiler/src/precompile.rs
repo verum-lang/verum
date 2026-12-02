@@ -3304,6 +3304,9 @@ fn inject_declared_module_free_fn_keys(
                     if let Some(conditions) = verum_ast::source_signature::checked_receiver_results(signature) {
                         verum_ast::source_signature::set_checked_receiver_results(&mut source_signature, conditions);
                     }
+                    if let Some(conditions) = verum_ast::source_signature::checked_callable_results(signature) {
+                        verum_ast::source_signature::set_checked_callable_results(&mut source_signature, conditions);
+                    }
                     if !verum_ast::source_signature::semantically_equal_signatures(&source_signature, signature)
                         .map_err(|error| anyhow::anyhow!("{qualified}: {error}"))?
                     {
@@ -3322,6 +3325,9 @@ fn inject_declared_module_free_fn_keys(
                 }
                 if verum_ast::source_signature::needs_checked_receiver_results(&source_signature) {
                     anyhow::bail!("absent checked receiver-result evidence for {qualified}; rebuild from its declaring source");
+                }
+                if verum_ast::source_signature::needs_checked_callable_results(&source_signature) {
+                    anyhow::bail!("absent checked callable-result evidence for {qualified}; rebuild from its declaring source");
                 }
                 let params: List<ParamDescriptor> = fd
                     .params

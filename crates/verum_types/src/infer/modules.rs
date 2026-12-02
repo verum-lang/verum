@@ -9416,10 +9416,15 @@ impl TypeChecker {
                         let terms = std::mem::take(&mut checker.source_type_registration.body_terms);
                         let sites = std::mem::replace(&mut checker.source_type_registration.captured_result_sites,
                             Self::captured_receiver_sites(func));
+                        let callable_sites = std::mem::replace(&mut checker.source_type_registration.captured_callable_sites,
+                            super::callable_result_conditions::CaptureResultSites::for_function(func));
+                        let callable_forwarder = checker.source_type_registration.callable_result_forwarder.take();
                         let forwarder = checker.source_type_registration.receiver_result_forwarder.take();
                         let result = checker.check_function_inner(func);
                         checker.source_type_registration.receiver_result_forwarder = forwarder;
                         checker.source_type_registration.captured_result_sites = sites;
+                        checker.source_type_registration.captured_callable_sites = callable_sites;
+                        checker.source_type_registration.callable_result_forwarder = callable_forwarder;
                         checker.source_type_registration.body_terms = terms;
                         checker.source_type_registration.unsafe_function_body = previous;
                         checker.source_type_registration.referent_overwrites = previous_overwrites;
@@ -9433,10 +9438,15 @@ impl TypeChecker {
         self.source_type_registration.callable_assumptions.truncate(callable_depth);
         self.source_type_registration.type_equalities.truncate(equality_depth);
         self.unifier.exit_rigid_scope(saved_rigid);
-        if func.body.is_some() && verum_ast::source_signature::needs_checked_receiver_results(func) {
+        if func.body.is_some() {
             let complete = result.is_ok() && self.deferred_soundness_errors.len() == deferred_before
                 && !self.diagnostics.iter().skip(diagnostics_before).any(|entry| entry.is_error());
-            self.type_registry.complete_receiver_result_check(func.span, complete);
+            if verum_ast::source_signature::needs_checked_receiver_results(func) {
+                self.type_registry.complete_receiver_result_check(func.span, complete);
+            }
+            if verum_ast::source_signature::needs_checked_callable_results(func) {
+                self.type_registry.complete_callable_result_check(func.span, complete);
+            }
         }
         result.map(Some)
     }
@@ -9855,6 +9865,8 @@ impl TypeChecker {
         scheme.where_clauses = structural_conditions.clone();
         scheme.type_equalities = type_equalities.clone();
         scheme.receiver_results = self.signature_receiver_results(func, &scheme)?;
+        scheme.callable_results = self.signature_callable_results(func, &scheme)?;
+        self.source_type_registration.callable_result_forwarder = self.callable_result_forwarder(func);
         self.source_type_registration.receiver_result_forwarder = self.receiver_result_forwarder(func);
         for site in self.source_type_registration.captured_result_sites.values_mut() {
             site.declared_protocol = scheme.receiver_results.iter().find(|condition|
@@ -11749,6 +11761,7 @@ impl TypeChecker {
         final_scheme.where_clauses = structural_conditions;
         final_scheme.type_equalities = type_equalities;
         final_scheme.receiver_results = self.signature_receiver_results(func, &final_scheme)?;
+        final_scheme.callable_results = self.signature_callable_results(func, &final_scheme)?;
         final_scheme.explicit_method_vars = source_explicit_slots;
         final_scheme.value_parameters = source_value_parameters;
         final_scheme.returned_value = source_returned_value;

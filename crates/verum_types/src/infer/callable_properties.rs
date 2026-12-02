@@ -206,7 +206,7 @@ fn synchronous_parameters(function: &FunctionDecl) -> Set<Text> {
 
 // This is a work budget for preliminary evidence, not a semantic call-depth
 // limit. Exhaustion leaves the callable's contract open for ordinary checking.
-const MAX_SOURCE_CALL_STEPS: usize = 4096;
+pub(super) const MAX_SOURCE_CALL_STEPS: usize = 4096;
 
 #[derive(Clone, Debug)]
 enum CallableSource {
@@ -683,7 +683,7 @@ impl TypeChecker {
 
     /// A complete, statement-free forwarding expression has no hidden local
     /// work. This is a restricted proof form, not a second expression inferrer.
-    fn source_forwarding_expression(function: &FunctionDecl) -> Option<&Expr> {
+    pub(super) fn source_forwarding_expression(function: &FunctionDecl) -> Option<&Expr> {
         use verum_ast::decl::FunctionBody;
         match function.body.as_ref()? {
             FunctionBody::Block(block) if block.stmts.is_empty() => block.expr.as_deref(),

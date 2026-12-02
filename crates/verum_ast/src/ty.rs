@@ -1443,6 +1443,26 @@ pub enum WherePredicateKind {
     /// that it does not return a reference to the receiver slot itself.
     /// An empty list records a body checked without these requirements.
     ReceiverResults(List<ReceiverResultCondition>),
+
+    /// Requirements inferred from invoking a value captured by a returned
+    /// closure. They belong to the declaration's checked source interface.
+    CallableResults(List<CallableResultCondition>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
+pub struct CallableResultCondition {
+    /// Ordinal of the result type in the declaring generic telescope.
+    pub parameter: u16,
+    /// When present, a checked callable at this exact argument projection
+    /// may establish independence from its own storage for borrowed results.
+    /// Otherwise the instantiated type must have no stored loans.
+    pub source: Option<CallableResultInput>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
+pub struct CallableResultInput {
+    pub input: u16,
+    pub fields: List<Text>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]

@@ -300,6 +300,7 @@ pub struct TypeScheme {
     /// Exact declaration equations, separate from directional callable bounds.
     pub type_equalities: List<TypeEquality>,
     pub(crate) receiver_results: List<ReceiverResultRequirement>,
+    pub(crate) callable_results: List<CallableResultRequirement>,
     /// Constructor applications retain the selected nominal and its argument
     /// telescope; bounds are discharged after the caller has inferred arguments.
     pub(crate) nominal_applications: List<NominalApplication>,
@@ -320,6 +321,8 @@ pub struct TypeScheme {
     /// A callable at one of these field paths may return a loan of its own
     /// captured receiver. A path also bounds any uninspected descendants.
     pub(crate) lending_callable_fields: List<List<Text>>,
+    /// Immutable callable fields proven to return independently of their own storage.
+    pub(crate) independent_callable_fields: List<List<Text>>,
     /// Installed only by the language registrar for a direct terminating
     /// operation. A source function returning Never has its own write footprint.
     pub(crate) builtin_trap_arity: Option<usize>,
@@ -371,6 +374,7 @@ pub struct InstantiatedScheme {
     pub where_clauses: List<crate::protocol::WhereClause>,
     pub type_equalities: List<TypeEquality>,
     pub(crate) receiver_results: List<ReceiverResultRequirement>,
+    pub(crate) callable_results: List<CallableResultRequirement>,
     pub(crate) nominal_applications: List<NominalApplication>,
     pub(crate) referent_overwrites: List<ReferentOverwrite>,
     /// A generic function whose whole returned value is a selected call.
@@ -401,6 +405,21 @@ pub(crate) struct ReceiverResultRequirement {
 impl ReceiverResultRequirement {
     fn try_apply_subst(&self, substitution: &Substitution) -> Result<Self, Text> {
         Ok(Self { subject: self.subject.try_apply_subst(substitution)?, ..self.clone() })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct CallableResultRequirement {
+    pub condition: verum_ast::ty::CallableResultCondition,
+    pub subject: Type,
+}
+
+impl CallableResultRequirement {
+    fn try_apply_subst(&self, substitution: &Substitution) -> Result<Self, Text> {
+        Ok(Self {
+            subject: self.subject.try_apply_subst(substitution)?,
+            condition: self.condition.clone(),
+        })
     }
 }
 
@@ -595,6 +614,8 @@ impl TypeScheme {
                 .collect::<Result<_, _>>()?,
             receiver_results: self.receiver_results.iter().map(|requirement|
                 requirement.try_apply_subst(&subst)).collect::<Result<_, _>>()?,
+            callable_results: self.callable_results.iter().map(|requirement|
+                requirement.try_apply_subst(&subst)).collect::<Result<_, _>>()?,
             type_equalities: self.type_equalities.iter()
                 .map(|equality| equality.try_apply_subst(&subst))
                 .collect::<Result<_, _>>()?,
@@ -631,6 +652,7 @@ impl TypeScheme {
             where_clauses: List::new(),
             type_equalities: List::new(),
             receiver_results: List::new(),
+            callable_results: List::new(),
             nominal_applications: List::new(),
             impl_var_count: 0,
             impl_self_type: None,
@@ -638,6 +660,7 @@ impl TypeScheme {
             returned_value: None,
             returns_shared_capture: false,
             lending_callable_fields: List::new(),
+            independent_callable_fields: List::new(),
             builtin_trap_arity: None,
             explicit_method_vars: None,
             value_parameters: List::new(),

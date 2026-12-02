@@ -5,6 +5,89 @@ use verum_fast_parser::FastParser;
 use verum_types::TypeChecker;
 
 #[test]
+fn returned_callables_keep_the_selected_field_and_the_actual_referent() {
+    let declarations = "
+        type Action<R,A> is { run:fn(R)->A };
+        type Frame is { number:Int };
+        implement Frame { fn loan(&self,n:Int)->&Int {&self.number} }
+        fn capture<R,A>(action:Action<R,A>)->Action<R,A> {
+            Action {run:move |n:R| -> A {(action.run)(n)}}
+        }
+        fn relay<R,A>(operation:Action<R,A>)->Action<R,A> {capture(operation)}
+        fn relay_again<R,A>(operation:Action<R,A>)->Action<R,A> {relay(operation)}
+    ";
+    for maker in ["capture", "relay", "relay_again"] {
+        let safe = diagnostics(declarations,&format!("
+            fn scalar()->Int {{
+                let action:Action<Int,Int> = Action{{run:|n:Int|->Int {{n+4}}}};
+                let wrapped={maker}(action); (wrapped.run)(69)
+            }}
+            fn read()->Int {{
+                let local=73; let copied=&local;
+                let action:Action<Int,&Int> = Action{{run:move |n:Int|->&Int {{copied}}}};
+                let wrapped={maker}(action); *(wrapped.run)(9)
+            }}"));
+        assert!(safe.is_empty(),"{maker}: {safe:?}");
+        for invalid in [
+            "let frame=Frame{number:8}; let wrapped=MAKE(Action{run:frame.loan}); (wrapped.run)(9)",
+            "let local=9; let copied=&local; let wrapped=MAKE(Action{run:move |n:Int|->&Int {copied}}); (wrapped.run)(9)",
+        ] {
+            let errors=diagnostics(declarations,&format!("fn escape()->&Int {{ {} }}",invalid.replace("MAKE",maker)));
+            assert!(errors.iter().any(|e|e.contains("does not live long enough") || e.contains("captured storage")),"{maker}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn invoking_two_callbacks_checks_the_shared_copy_of_their_argument() {
+    let declarations = r#"
+        type Action<R, A> is { run: fn(R) -> A };
+        type Duplicate is protocol { fn duplicate(&self) -> Self; };
+        type Reading is { number: Int };
+        implement Duplicate for Reading {
+            fn duplicate(&self) -> Self { Reading { number: self.number } }
+        }
+        implement Duplicate for Payload {
+            fn duplicate(&self) -> Self { Payload { ptr: &self.marker, marker: self.marker } }
+        }
+        fn compose<R: Duplicate, A, B>(first: Action<R, A>, next: fn(A) -> Action<R, B>)
+                -> Action<R, B> {
+            Action { run: move |input: R| -> B {
+                let a: A = (first.run)(input.duplicate());
+                let second: Action<R, B> = next(a);
+                (second.run)(input)
+            } }
+        }
+    "#;
+    let accepted = diagnostics(declarations, r#"
+        fn add(first: Int) -> Action<Reading, Int> {
+            Action { run: move |input: Reading| -> Int { first + input.number } }
+        }
+        fn read(input: Reading) -> Int {
+            let first: Action<Reading, Int> = Action { run: |r: Reading| -> Int { r.number } };
+            let combined = compose(first, add);
+            (combined.run)(input)
+        }
+    "#);
+    assert!(accepted.is_empty(), "{accepted:?}");
+
+    let rejected = diagnostics(declarations, r#"
+        fn add(first: Int) -> Action<Payload, Int> {
+            Action { run: move |input: Payload| -> Int { first + *input.ptr } }
+        }
+        fn read(input: Payload) -> Int {
+            let first: Action<Payload, Int> = Action { run: |p: Payload| -> Int { *p.ptr } };
+            let combined = compose(first, add);
+            (combined.run)(input)
+        }
+    "#);
+    assert!(
+        rejected.iter().any(|e| e.contains("independent of its captured storage")),
+        "{rejected:?}",
+    );
+}
+
+#[test]
 fn wrapping_a_callback_preserves_the_shared_reference_it_captured_from_its_caller() {
     let wrapper = "
         fn carried(input:&Int)->fn(Int)->&Int {

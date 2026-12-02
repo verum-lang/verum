@@ -19,6 +19,7 @@ pub(super) struct PendingValueObligation {
     nominal_applications: List<crate::context::NominalApplication>,
     referent_overwrites: List<crate::context::ReferentOverwrite>,
     receiver_results: List<crate::context::ReceiverResultRequirement>,
+    callable_results: List<crate::context::CallableResultRequirement>,
     forwarded_result: Option<(Text, verum_common::Shared<verum_ast::FunctionDecl>, Type)>,
     span: Span,
 }
@@ -43,6 +44,20 @@ pub(super) fn declaration_premises(
 }
 
 impl TypeChecker {
+    pub(super) fn required_callable_inputs(&self, call: Span, callee: Span) -> List<verum_ast::ty::CallableResultInput> {
+        self.pending_value_obligations.iter()
+            .filter(|entry| entry.span == call || entry.span == callee)
+            .flat_map(|entry| &entry.callable_results)
+            .filter_map(|requirement| requirement.condition.source.clone())
+            .collect()
+    }
+
+    pub(super) fn may_forward_callable_inputs(&self, call: Span, callee: Span) -> bool {
+        self.pending_value_obligations.iter().any(|entry| (entry.span == call || entry.span == callee)
+            && entry.forwarded_result.as_ref().is_some_and(|(_, source, _)|
+                verum_ast::source_signature::needs_checked_callable_results(source)))
+    }
+
     /// The signature and its premises form one declaration-owned object.
     /// Select projection owners in that object before applying call arguments.
     pub(super) fn resolve_call_output(
@@ -136,7 +151,7 @@ impl TypeChecker {
         self.pending_value_obligations.push(PendingValueObligation {
             inference_variables: List::new(),
             value_parameters: parameters, type_bounds: Map::new(), protocol_bounds: Map::new(),
-            where_clauses: List::new(), type_equalities: List::new(), nominal_applications, referent_overwrites, receiver_results: List::new(), forwarded_result: None, span,
+            where_clauses: List::new(), type_equalities: List::new(), nominal_applications, referent_overwrites, receiver_results: List::new(), callable_results: List::new(), forwarded_result: None, span,
         });
         Ok(())
     }
@@ -244,6 +259,9 @@ impl TypeChecker {
                         && retained.method == pending.method
                 })
             });
+            obligation.callable_results.retain(|pending| {
+                !scheme.callable_results.iter().any(|retained| retained.condition == pending.condition)
+            });
             if obligation
                 .forwarded_result
                 .as_ref()
@@ -300,6 +318,7 @@ impl TypeChecker {
             || !instance.type_equalities.is_empty()
             || !instance.nominal_applications.is_empty()
             || !instance.receiver_results.is_empty()
+            || !instance.callable_results.is_empty()
             || !instance.referent_overwrites.is_empty()
             || instance.result_forwarder.is_some()
             || !instance.value_parameters.is_empty()
@@ -326,6 +345,7 @@ impl TypeChecker {
                 nominal_applications: instance.nominal_applications.clone(),
                 referent_overwrites: instance.referent_overwrites.clone(),
                 receiver_results: instance.receiver_results.clone(),
+                callable_results: instance.callable_results.clone(),
                 forwarded_result: instance.result_forwarder.as_ref().map(|(owner, declaration)|
                     (owner.clone(), declaration.clone(), instance.ty.clone())),
                 span,
@@ -396,6 +416,9 @@ impl TypeChecker {
                 for condition in &obligation.receiver_results {
                     self.prove_receiver_result(condition, obligation.span)?;
                 }
+                for condition in &obligation.callable_results {
+                    self.prove_callable_result(condition, obligation.span)?;
+                }
                 if let Some((owner, function, signature)) = &obligation.forwarded_result {
                     self.check_forwarded_consuming_result(owner, function, signature, obligation.span)?;
                 }
@@ -421,6 +444,7 @@ impl TypeChecker {
             .map_err(|message| TypeError::UniverseBinding { message, span })?;
         let needs_call_conditions = !instance.where_clauses.is_empty() || !instance.value_parameters.is_empty()
             || !instance.receiver_results.is_empty()
+            || !instance.callable_results.is_empty()
             || !instance.type_equalities.is_empty()
             || !instance.nominal_applications.is_empty()
             || !instance.referent_overwrites.is_empty();
@@ -443,6 +467,7 @@ impl TypeChecker {
                 nominal_applications: instance.nominal_applications.clone(),
                 referent_overwrites: instance.referent_overwrites.clone(),
                 receiver_results: instance.receiver_results.clone(),
+                callable_results: instance.callable_results.clone(),
                 forwarded_result: instance.result_forwarder.as_ref().map(|(owner, declaration)|
                     (owner.clone(), declaration.clone(), instance.ty.clone())),
                 span,

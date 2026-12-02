@@ -1053,25 +1053,38 @@ impl TypeChecker {
         let Type::Function { params, return_type, .. } = &signature else { return Ok(()) };
         if !self.carries_stored_loan(return_type) { return Ok(()) }
         let mut arguments = params.clone();
+        let mut positions: List<_> = (0..params.len()).map(u16::try_from)
+            .collect::<std::result::Result<_,_>>().map_err(|_|TypeError::OtherWithCodeSpanned {
+                code:"E312".into(), msg:"too many inputs for a forwarded callable result".into(), span:site })?;
         let mut owner = owner.clone();
         let mut declaration = declaration.clone();
         let mut remaining = MAX_SOURCE_CALL_STEPS;
         let mut visited = Set::new();
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
         loop {
+            if verum_ast::source_signature::checked_callable_results(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
+                let checked = self.scheme_from_source_function(&declaration, owner.as_str())?;
+                self.check_forwarded_callable_results(&checked, &arguments, &positions, site)?;
+            }
             if verum_ast::source_signature::checked_receiver_results(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
                 let checked = self.scheme_from_source_function(&declaration, owner.as_str())?;
                 self.check_forwarded_receiver_requirements(&declaration, &arguments, &checked.receiver_results, site)?;
             }
             let Some(expression) = Self::source_forwarding_expression(&declaration) else { break };
             let captures = super::captured_result_conditions::captured_result_calls(&declaration);
-            if (captures.is_empty() && !matches!(expression.kind, ExprKind::MethodCall { .. } | ExprKind::Call { .. }))
+            let captured_call = crate::infer::callable_result_conditions::CaptureResultSites::for_function(&declaration).has_sites();
+            if (!captured_call && captures.is_empty() && !matches!(expression.kind, ExprKind::MethodCall { .. } | ExprKind::Call { .. }))
                 || !visited.insert((owner.clone(), declaration.span))
             { break }
             let Some(source) = self.callable_source_module(&owner) else { break };
             let Some(next) = remaining.checked_sub(source.module().items.len().saturating_add(1)) else { break };
             remaining = next;
             let Some(mut checker) = self.prepare_callable_evidence(&owner, source.module(), &graph) else { break };
+            if captured_call {
+                let checked = checker.scheme_from_source_function(&declaration, owner.as_str())?;
+                self.check_forwarded_callable_results(&checked, &arguments, &positions, site)?;
+                if captures.is_empty() { break; }
+            }
             if !captures.is_empty() {
                 let checked = checker.scheme_from_source_function(&declaration, owner.as_str())?;
                 self.check_forwarded_receiver_requirements(&declaration, &arguments, &checked.receiver_results, site)?;
@@ -1097,11 +1110,13 @@ impl TypeChecker {
                     let Some(target) = checker.type_registry.callable_declaration(func.span)
                         .or_else(|| checker.type_registry.callable_declaration(expression.span))
                     else { break };
-                    let next: Option<List<_>> = args.iter().map(|arg|
-                        arguments.get(forwarded_parameter_index(&declaration, arg)?).cloned()).collect();
+                    let next: Option<List<_>> = args.iter().map(|arg| {
+                        let input = forwarded_parameter_index(&declaration, arg)?;
+                        Some((arguments.get(input)?.clone(),*positions.get(input)?))
+                    }).collect();
                     let Some(next) = next else { break };
                     (owner, declaration) = target.clone();
-                    arguments = next;
+                    (arguments, positions) = next.into_iter().unzip();
                 }
                 _ => break,
             }

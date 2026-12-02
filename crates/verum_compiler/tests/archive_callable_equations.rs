@@ -35,7 +35,10 @@ fn errors(checker: &mut TypeChecker, source: &str) -> List<Text> {
     failures
         .iter()
         .chain(checker.diagnostic_sources())
-        .map(|error| format!("{error:?}").into())
+        .map(|error| {
+            let diagnostic = error.to_diagnostic();
+            format!("{} {error:?}", diagnostic.code().unwrap_or("unclassified")).into()
+        })
         .collect()
 }
 
@@ -68,6 +71,71 @@ fn publish(module: &VbcModule) -> Result<CoreMetadata, Text> {
     verum_types::core_metadata::decode_metadata(&verum_types::core_metadata::encode_metadata(
         &metadata,
     )?)
+}
+
+#[test]
+fn generic_callables_publish_their_selected_input_and_preserve_its_storage() {
+    use verum_ast::ItemKind;
+    use verum_ast::source_signature::{checked_callable_results,set_checked_callable_results};
+    use verum_ast::ty::{CallableResultCondition,CallableResultInput};
+    let source = r#"
+        module archive.equalities;
+        public fn wrap<X,A>(tag:X, f:fn(Int)->A)->fn(Int)->A { move |n:Int|->A {f(n)} }
+        public fn relay<X,A>(tag:X, f:fn(Int)->A)->fn(Int)->A {wrap(tag, f)}
+    "#;
+    let mut ast = parse(source);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, source);
+    assert!(failures.is_empty(),"{failures:#?}");
+    let unchecked = VbcCodegen::with_config(CodegenConfig::new(OWNER))
+        .collect_declaration_interface(&[&ast]).unwrap();
+    assert!(publish(&unchecked).unwrap_err().contains("callable-result"));
+    checker.commit_resolved_call_targets(&mut ast);
+    let condition=CallableResultCondition{parameter:1,source:Some(CallableResultInput{input:1,fields:List::new()})};
+    for item in &ast.items {
+        if let ItemKind::Function(f) = &item.kind {
+            assert_eq!(checked_callable_results(f),Some(std::slice::from_ref(&condition)),"{}",f.name.name);
+            let mut invalid=verum_ast::source_signature::capture_source_signature(f,false).unwrap();
+            let mut missing=condition.clone();
+            missing.source.as_mut().unwrap().input=3;
+            set_checked_callable_results(&mut invalid,&[missing]);
+            assert!(verum_ast::source_signature::validate_published_source_signature(&invalid,false).is_err());
+        }
+    }
+    for interface in [true,false] {
+        let mut producer=VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module=if interface {producer.collect_declaration_interface(&[&ast])} else {producer.compile_module(&ast)}.unwrap();
+        for mut wire in [verum_vbc::serialize::serialize_module(&module).unwrap(),verum_vbc::serialize::serialize_archive_member(&module).unwrap()] {
+            verum_vbc::deserialize::deserialize_module(&wire).expect("current checked wire");
+            let old=verum_vbc::format::SOURCE_CALLABLE_RESULTS_VERSION-1;
+            wire[6..8].copy_from_slice(&old.to_le_bytes());
+            assert!(verum_vbc::deserialize::deserialize_module(&wire).unwrap_err().to_string().contains("callable-result"));
+        }
+        let metadata=publish(&module).expect("checked sidecar from independently reopened archive");
+        for eager in [false,true] {
+            for name in ["wrap","relay"] {
+                let good=format!("mount archive.equalities.{name};
+                    fn read()->Int {{ let outside=73; let copied=&outside;
+                        let f:fn(Int)->&Int=move |n:Int|->&Int {{copied}};
+                        let kept={name}(19, f); *kept(0) }}");
+                let diagnostics=consumer_errors(&metadata,&good,eager);
+                assert!(diagnostics.is_empty(),"{name}, eager={eager}: {diagnostics:?}");
+                let bad=format!("mount archive.equalities.{name};
+                    type Meter is {{n:Int}}; implement Meter {{fn get(&self, x:Int)->&Int {{&self.n}} }}
+                    fn escape()->&Int {{ let meter=Meter{{n:9}}; let kept={name}(19, meter.get); kept(0) }}");
+                let diagnostics=consumer_errors(&metadata,&bad,eager);
+                assert!(diagnostics.iter().any(|e|e.starts_with("E312 ")),
+                    "{name}, eager={eager}: {diagnostics:?}");
+                let opaque=format!("mount archive.equalities.{name};
+                    fn inspect(read:fn(Int)->&Int)->Int {{ let wrapped={name}(19, read); 7 }}");
+                let diagnostics=consumer_errors(&metadata,&opaque,eager);
+                assert!(diagnostics.iter().any(|e|e.starts_with("E312 ") && e.contains("captured storage")),
+                    "{name}, eager={eager}: {diagnostics:?}");
+            }
+        }
+    }
 }
 
 #[test]

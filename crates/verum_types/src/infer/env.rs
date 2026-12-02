@@ -9848,6 +9848,9 @@ impl TypeChecker {
                         && matches!(scheme.ty, Type::Function { .. })
                         && self.is_stored_shared_reference_callable(val);
                     scheme.lending_callable_fields = self.lending_callable_fields(val);
+                    if !is_mutable_binding {
+                        scheme.independent_callable_fields = self.independent_callable_fields(val);
+                    }
                     // Resolve an alias while its initializer's lexical bindings
                     // are still visible (the new pattern may shadow one).
                     let origin = if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
