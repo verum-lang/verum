@@ -17156,9 +17156,12 @@ impl TypeChecker {
                 && borrowed_deref_target.is_none()
                 && tc.observe_consumed_parameter_result(span, receiver, args, &result.ty);
             if !consumed_parameter {
+                // A selected static call has no runtime receiver. Its type
+                // qualifier cannot lend a temporary to the result.
+                let result_receiver = tc.type_registry.explicit_input_target(span).is_none()
+                    .then_some((receiver, kind.is_none_or(|kind| kind.meta().is_borrowed)));
                 tc.observe_call_result_origins(
-                    span, &result.ty, args, parameters, None,
-                    Some((receiver, kind.is_none_or(|kind| kind.meta().is_borrowed))), precise_origins,
+                    span, &result.ty, args, parameters, None, result_receiver, precise_origins,
                 )?;
             }
             if !preserves_input_payloads {

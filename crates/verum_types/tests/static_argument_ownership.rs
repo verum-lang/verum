@@ -16,6 +16,15 @@ const PROVIDER: &str = r#"
         public fn number(value: Int) -> Int { value }
     }
     public type Sink is protocol { fn store(value: Ticket) -> Int; };
+    public type Rule<T> is { accept: fn(T) -> Bool };
+    implement<T> Rule<T> {
+        public fn new(accept: fn(T) -> Bool) -> Rule<T> { Rule { accept } }
+    }
+    public type Slot<T> is { value: T };
+    implement<T> Slot<T> {
+        public fn new(value: T) -> Slot<T> { Slot { value } }
+        public fn get(&self) -> &T { &self.value }
+    }
 "#;
 
 fn errors(body: &str) -> List<Text> {
@@ -82,4 +91,51 @@ fn static_borrows_copies_and_first_transfers_are_available() {
         let failures = errors(source);
         assert!(failures.is_empty(), "{source}: {failures:?}");
     }
+}
+
+#[test]
+fn generic_static_qualifiers_supply_no_result_loan() {
+    let failures = errors(
+        r#"
+        mount provider.{Rule, Slot};
+        fn even(n: Int) -> Bool { n % 2 == 0 }
+        fn explicit() -> Rule<Int> { Rule<Int>.new(even) }
+        fn inferred() -> Rule<Int> { Rule.new(even) }
+        fn retain(input: &Int) -> Slot<&Int> { Slot<&Int>.new(input) }
+    "#,
+    );
+    assert!(failures.is_empty(), "{failures:?}");
+}
+
+#[test]
+fn static_arguments_and_value_receivers_keep_their_own_loans() {
+    for (definition, text) in [
+        (
+            "fn f() -> Slot<&Int> { let local = 1; Slot<&Int>.new(&local) }",
+            "local",
+        ),
+        (
+            "fn f() -> Slot<fn() -> &Int> { let local = 1; Slot<fn() -> &Int>.new(|| &local) }",
+            "local",
+        ),
+        (
+            "fn f() -> &Int { let owner = Slot<Int>.new(1); owner.get() }",
+            "owner",
+        ),
+    ] {
+        let failures = errors(&format!("mount provider.Slot;\n{definition}"));
+        assert!(
+            failures
+                .iter()
+                .any(|e| e.contains(text) && e.contains("does not live long enough")),
+            "{definition}: {failures:?}"
+        );
+    }
+    let failures = errors("mount provider.Slot; fn f() -> Slot<Bool> { Slot<Int>.new(42) }");
+    assert!(
+        failures
+            .iter()
+            .any(|e| e.contains("type mismatch") || e.contains("Type mismatch")),
+        "{failures:?}"
+    );
 }

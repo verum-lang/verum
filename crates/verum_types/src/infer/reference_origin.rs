@@ -1734,12 +1734,14 @@ impl TypeChecker {
                 }
                 // A consumed receiver passes on any loans in its value. Only
                 // a borrowed (or unresolved) receiver also lends its own slot.
-                if !self.type_registry.consumes_receiver(unparen(value).span)
-                    && let Some(sources) = self.borrowed_call_input_origins(receiver, AutoBorrowRoot::SharedOnly)
-                {
-                    for source in sources { add(found, source); }
+                if self.type_registry.explicit_input_target(value.span).is_none() {
+                    if !self.type_registry.consumes_receiver(value.span)
+                        && let Some(sources) = self.borrowed_call_input_origins(receiver, AutoBorrowRoot::SharedOnly)
+                    {
+                        for source in sources { add(found, source); }
+                    }
+                    self.collect_reference_candidates(receiver, found);
                 }
-                self.collect_reference_candidates(receiver, found);
                 for arg in args {
                     self.collect_reference_candidates(arg, found);
                 }
