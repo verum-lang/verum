@@ -61,7 +61,7 @@ fn test_env_ctx_get_huge_positive_slot_returns_zero() {
 // =============================================================================
 //
 // Use slot 8 — within the CONTEXT_SLOT_COUNT range, but above the
-// reserved slots (EXEC_ENV_SLOT=0, SUPERVISOR_SLOT=1, RECOVERY_SLOT=2).
+// static runtime slots, below the compiler-assigned dynamic region.
 //
 // §A — DEFECT SURFACED 2026-05-27: round-trip via `env_ctx_set(slot, V);
 // env_ctx_get(slot) == V` fails under --interp.  Tracing the source:

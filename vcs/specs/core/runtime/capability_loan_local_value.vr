@@ -1,0 +1,14 @@
+module capability_loan_local_value;
+// @test: typecheck-fail
+// @level: L0
+// @tier: 0
+// @tags: runtime, borrow, escape
+// @expected-error: E312
+
+mount core.runtime.env.CapabilityLoan;
+fn outside() -> CapabilityLoan<Int> {
+    let value = 5;
+    CapabilityLoan.new(&value)
+}
+
+fn main() {}

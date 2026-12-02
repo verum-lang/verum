@@ -1,0 +1,26 @@
+module execution_environment_fork;
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: runtime, ownership
+// @expected-exit: 0
+
+mount core.runtime.env.ExecutionEnv;
+
+fn probe_distinct_fork() -> Int {
+    let root = ExecutionEnv.new();
+    let other = ExecutionEnv.new();
+    assert(root.parent_id().is_none());
+    assert(other.parent_id().is_none());
+    assert(root.id() != other.id());
+    {
+        let child = root.fork();
+        assert(child.id() != root.id());
+        assert(child.id() != other.id());
+        assert_eq(child.parent_id().expect("direct parent"), root.id());
+    }
+    assert(root.parent_id().is_none());
+    73
+}
+
+fn main() -> Int { if probe_distinct_fork() == 73 { 0 } else { 1 } }

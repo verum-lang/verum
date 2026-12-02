@@ -1,0 +1,15 @@
+module scoped_environment_loan_escape;
+// @test: typecheck-fail
+// @tier: 0
+// @level: L0
+// @tags: runtime, ownership, escape
+// @expected-error: E312
+
+mount core.runtime.{ExecutionEnv, run};
+fn escape() -> &ExecutionEnv {
+    let mut saved: Maybe<&ExecutionEnv> = Maybe.None;
+    let _ = run(|env| { saved = Maybe.Some(env); });
+    saved.expect("saved scope")
+}
+
+fn main() {}

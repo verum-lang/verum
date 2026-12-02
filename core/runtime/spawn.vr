@@ -1,73 +1,8 @@
 /// # SupervisorSpawnConfig - Task Spawn Configuration
 ///
 
-/// Spec: 26-unified-execution-architecture.md#spawn-configuration-type
-/// Spec: 26-unified-execution-architecture.md#spawn_with()
-///
-
-/// Provides fine-grained control over spawned task behavior with a zero-cost
-/// builder pattern. SupervisorSpawnConfig allows customization of:
-/// - Recovery strategy (retry, circuit breaker)
-/// - Restart policy (permanent, transient, temporary)
-/// - Isolation level (shared, send-only, full)
-/// - Priority level (for scheduling hints)
-/// - Context injection (add contexts to child environment)
-/// - Supervision attachment (link to supervisor)
-///
-
-/// ## Architecture
-///
-
-/// ```
-/// ┌────────────────────────────────────────────────────────────────────────────┐
-/// │ spawn_with() FLOW │
-/// ├────────────────────────────────────────────────────────────────────────────┤
-/// │ │
-/// │ SupervisorSpawnConfig ExecutionEnv │
-/// │ ┌─────────────┐ ┌─────────────┐ │
-/// │ │ recovery │──override───▶│error_recovery│ │
-/// │ │ restart │──override───▶│concurrency │ │
-/// │ │ isolation │──override───▶│concurrency │ │
-/// │ │ priority │──hint───────▶│scheduler │ │
-/// │ │ contexts │──merge──────▶│capabilities │ │
-/// │ │ supervisor │──link───────▶│error_recovery│ │
-/// │ └─────────────┘ └─────────────┘ │
-/// │ │ │ │
-/// │ │ ┌──────────────────┘ │
-/// │ │ │ │
-/// │ ▼ ▼ │
-/// │ ┌──────────────────────┐ │
-/// │ │ fork() + apply() │ ~100-170ns total │
-/// │ └──────────┬───────────┘ │
-/// │ │ │
-/// │ ▼ │
-/// │ ┌──────────────────────┐ │
-/// │ │ spawn on executor │ ~150ns (V-LLSI) │
-/// │ └──────────────────────┘ │
-/// │ │
-/// └────────────────────────────────────────────────────────────────────────────┘
-/// ```
-///
-
-/// ## Performance
-///
-
-/// | Operation | Time | Notes |
-/// |-------------------------|-----------|----------------------------------|
-/// | SupervisorSpawnConfig.new() | ~10ns | Zero-cost builder init |
-/// | Each builder method | ~0-5ns | Inline assignment |
-/// | apply_to_env() | ~50-100ns | Conditional overrides |
-/// | Context merge | ~5-30ns | Per context |
-/// | spawn_with() overhead | ~100-170ns| Over baseline spawn |
-///
-
-/// ## Zero-Allocation Design
-///
-
-/// SupervisorSpawnConfig uses inline storage for all fields:
-/// - No heap allocation for default configs
-/// - Inline context storage (up to 4 contexts)
-/// - Overflow to heap only for >4 contexts (rare)
+/// Configure an execution environment for a scoped child. The default detached path
+/// submits a Send future to the active async runtime and returns its typed join handle.
 
 @arch_module(
     exposes: [Capability.Spawn(TaskLifetime.Detached)],
@@ -78,13 +13,19 @@
 )
 module core.runtime.spawn;
 
-mount core.{List, Map, Text, Maybe, Result, TypeId, Any};
+mount core.{List, Map, Text, Maybe, Result, TypeId};
 mount core.sync.{AtomicU64, MemoryOrdering};
-mount core.intrinsics.memory.{null_ptr};
 mount sys.{monotonic_nanos};
-mount async.{Future, Task, JoinHandle};
+mount core.async.future.Future;
+mount core.async.task.{JoinHandle, spawn as submit_to_runtime};
+mount core.async.spawn_config.CircuitBreakerConfig;
+mount core.async.executor.current_runtime;
+mount core.runtime.is_initialized;
 
 mount super.env.{
+    CapabilityBinding,
+    CapabilityContext,
+    CapabilityLoan,
     ExecutionEnv,
     EnvIsolationLevel,
     RestartStrategy,
@@ -103,23 +44,6 @@ mount super.supervisor.{
     ChildSpec,
     ChildId,
 };
-// THE MODULE WAS RIGHT AND THE NAME WAS WRONG. This mount said
-// `core.intrinsics.{FutureHandle}`, and `core.intrinsics` has no such
-// type — it re-exports `RawFutureHandle` (mod.vr:151), declared
-// `is (*const Byte)` in intrinsics/runtime/async_ops.vr:34.
-// `core.runtime.async_ops` does declare a `FutureHandle`, but it is
-// `is (Int)` — a different type, and not the one the single use site
-// wants: the line below is annotated "cast wrapped future to OPAQUE
-// handle for intrinsic", and `spawn_with_env(future: RawFutureHandle, …)`
-// is what it feeds.
-//
-// Repointing the MODULE compiles the `cannot find` error away and leaves
-// `expected 'RawFutureHandle', found 'FutureHandle'` behind, which is how
-// the wrong half announces itself.
-mount core.intrinsics.{
-            RawFutureHandle,
-};
-
 // =============================================================================
 // Priority Level
 // =============================================================================
@@ -177,58 +101,31 @@ implement Default for PriorityLevel {
 // Inline Context Storage
 // =============================================================================
 
-/// Inline context entry (fits in 24 bytes)
-@repr(C)
-@size(24)
-public type InlineContextEntry is {
-    /// Type ID hash for fast matching
-    type_id_hash: UInt64,
-
-    /// Pointer to context value
-    value_ptr: *const (),
-
-    /// Padding
-    _padding: UInt64,
-};
-
-/// Inline context storage (4 entries = 96 bytes)
+/// The first four typed bindings are held inline.
 public type InlineContextStorage is {
-    /// Inline entries
-    entries: [InlineContextEntry; 4],
-
-    /// Number of inline entries
+    entries: [Maybe<CapabilityBinding>; 4],
     count: UInt8,
-
-    /// Padding
-    _padding: [Byte; 7],
 };
 
 implement InlineContextStorage {
     public fn new() -> Self {
-        Self {
-            entries: [InlineContextEntry {
-                type_id_hash: 0,
-                value_ptr: null_ptr(),
-                _padding: 0,
-            }; 4],
-            count: 0,
-            _padding: [0; 7],
-        }
+        Self { entries: [Maybe.None; 4], count: 0 }
     }
 
-    /// Add context (returns false if overflow)
-    public fn push(&mut self, type_id: TypeId, value: &dyn Any) -> Bool {
-        if self.count >= 4 {
-            return false;
-        }
-        let idx = self.count as Int;
-        self.entries[idx] = InlineContextEntry {
-            type_id_hash: type_id.hash_value() as UInt64,
-            value_ptr: value as &unsafe Byte as *const (),
-            _padding: 0,
-        };
+    /// Return the unconsumed binding when all four slots are occupied.
+    public fn push(&mut self, binding: CapabilityBinding) -> Maybe<CapabilityBinding> {
+        if self.count >= 4 { return Maybe.Some(binding); }
+        self.entries[self.count as Int] = Maybe.Some(binding);
         self.count += 1;
-        true
+        Maybe.None
+    }
+
+    fn bindings(&self) -> CapabilityContext {
+        let mut bindings = CapabilityContext.new();
+        for i in 0..self.count as Int {
+            if let Maybe.Some(item) = &self.entries[i] { bindings = bindings.provide_dynamic(item.clone()); }
+        }
+        bindings
     }
 
     /// Get number of entries
@@ -248,28 +145,10 @@ implement InlineContextStorage {
 // SupervisorSpawnConfig
 // =============================================================================
 
-/// Spawn configuration for task spawning with custom overrides
-///
-
-/// SupervisorSpawnConfig allows customization of spawned task behavior:
-/// - Override parent error recovery strategy
-/// - Override parent restart policy
-/// - Override parent isolation level
-/// - Set task priority
-/// - Add new contexts (merged with parent contexts)
-/// - Attach to supervisor
-///
-
-/// ## Performance
-/// - Building config: <50ns (zero-cost builder pattern)
-/// - Applying overrides: ~50-100ns (conditional pointer swaps)
-/// - Context merging: ~5-30ns per context
-///
-
-/// ## Thread Safety
-/// - Config is value type (Copy for small configs)
-/// - Safe to build and pass across threads
-/// - Applied to task-local ExecutionEnv fork
+/// Options for a scoped child environment and for submission to an active scheduler.
+/// The configuration can borrow capability holders and a supervisor. Apply these
+/// options while their providers live. A detached scheduler returns the future
+/// when it cannot honor an override.
 public type SupervisorSpawnConfig is {
     /// Task name for identification and logging
     name: Maybe<Text>,
@@ -289,22 +168,11 @@ public type SupervisorSpawnConfig is {
     /// Circuit breaker configuration (creates new breaker for this task)
     circuit_breaker: Maybe<RecoveryCircuitBreakerConfig>,
 
-    /// Retry configuration (creates retry policy for this task)
-    retry: Maybe<RuntimeRetryConfig>,
-
     /// Inline context storage (up to 4 contexts)
     contexts_inline: InlineContextStorage,
 
-    /// Overflow contexts (heap allocated, rare).
-    ///
-
-    /// Owns the spilled-context list when the inline 4-slot storage
-    /// is full. Pre-fix this was `Maybe<&List<...>>` (a *reference*),
-    /// initialised with `Maybe.Some(&List.new())` — which borrowed a
-    /// temporary that dropped at end of expression, leaving a dangling
-    /// reference and (separately) an immutable view that couldn't
-    /// accept the subsequent `push`. Owning the list fixes both.
-    contexts_overflow: Maybe<List<(TypeId, &dyn Any)>>,
+    /// Bindings supplied after four inline slots are used.
+    contexts_overflow: CapabilityContext,
 
     /// Supervisor attachment
     supervisor: Maybe<&SupervisorHandle>,
@@ -337,14 +205,22 @@ implement SupervisorSpawnConfig {
             isolation: Maybe.None,
             priority: PriorityLevel.Normal,
             circuit_breaker: Maybe.None,
-            retry: Maybe.None,
             contexts_inline: InlineContextStorage.new(),
-            contexts_overflow: Maybe.None,
+            contexts_overflow: CapabilityContext.new(),
             supervisor: Maybe.None,
             child_spec: Maybe.None,
             deadline_ns: 0,
             stack_size: 0,
         }
+    }
+
+    fn uses_scheduler_defaults(&self) -> Bool {
+        self.name.is_none() && self.recovery.is_none() && self.restart.is_none()
+            && self.isolation.is_none() && self.priority is PriorityLevel.Normal
+            && self.circuit_breaker.is_none()
+            && self.contexts_inline.is_empty() && self.contexts_overflow.is_empty()
+            && self.supervisor.is_none() && self.child_spec.is_none()
+            && self.deadline_ns == 0 && self.stack_size == 0
     }
 
     /// Set task name for identification and logging
@@ -423,10 +299,6 @@ implement SupervisorSpawnConfig {
     /// - 0ns (inline)
     @inline
     public fn with_retry(mut self, config: RuntimeRetryConfig) -> Self {
-        // `Retry` CARRIES the config — see recovery.vr:404. Passing it
-        // bare put the constructor FUNCTION in a field that wants a
-        // strategy, so the retry policy never reached `recovery`.
-        self.retry = Maybe.Some(config);
         self.recovery = Maybe.Some(RuntimeRecoveryStrategy.Retry(config));
         self
     }
@@ -438,24 +310,8 @@ implement SupervisorSpawnConfig {
     /// - 0ns (inline)
     @inline
     public fn with_simple_retry(mut self, max_attempts: UInt16, delay_ms: UInt32) -> Self {
-        // `RuntimeRetryConfig` has four fields: max_attempts, backoff,
-        // jitter, retry_on. The literal here used to name six, four of which
-        // (`backoff_base_ms`, `backoff_max_ms`, `jitter_factor`,
-        // `retryable_errors`) do not exist on it, and it passed
-        // `RecoveryBackoffStrategy.Fixed` bare even though `Fixed` is a
-        // RECORD variant carrying the delay. The delay was therefore never
-        // reaching the strategy at all.
-        //
-        // The same repair stopped one line short: `Retry` carries the
-        // config too, and was still passed bare below.
-        let cfg = RuntimeRetryConfig {
-            max_attempts: max_attempts as Int,
-            backoff: RecoveryBackoffStrategy.Fixed { delay_ms: delay_ms as UInt64 },
-            jitter: JitterConfig.None,
-            retry_on: RetryPredicate.AllErrors,
-        };
-        self.retry = Maybe.Some(cfg);
-        self.recovery = Maybe.Some(RuntimeRecoveryStrategy.Retry(cfg));
+        self.recovery = Maybe.Some(RuntimeRecoveryStrategy.Retry(
+            RuntimeRetryConfig.fixed(max_attempts as Int, delay_ms as UInt64)));
         self
     }
 
@@ -472,21 +328,8 @@ implement SupervisorSpawnConfig {
         max_ms: UInt32,
         jitter: Float32,
     ) -> Self {
-        // Same four-field shape as `with_simple_retry` above. `jitter` is a
-        // 0.0–1.0 fraction at this API; `JitterConfig.Proportional` takes a
-        // 0–100 percentage, so it is scaled rather than handed over raw.
-        let cfg = RuntimeRetryConfig {
-            max_attempts: max_attempts as Int,
-            backoff: RecoveryBackoffStrategy.Exponential {
-                base_ms: base_ms as UInt64,
-                max_ms: max_ms as UInt64,
-                multiplier: 2,
-            },
-            jitter: JitterConfig.Proportional((jitter * 100.0) as UInt8),
-            retry_on: RetryPredicate.AllErrors,
-        };
-        self.retry = Maybe.Some(cfg);
-        self.recovery = Maybe.Some(RuntimeRecoveryStrategy.Retry(cfg));
+        self.recovery = Maybe.Some(RuntimeRecoveryStrategy.Retry(RuntimeRetryConfig.exponential(
+            max_attempts as Int, base_ms as UInt64, max_ms as UInt64, (jitter * 100.0) as UInt8)));
         self
     }
 
@@ -497,11 +340,7 @@ implement SupervisorSpawnConfig {
     /// - 0ns (inline)
     @inline
     public fn with_restart_limits(mut self, max_restarts: Int, time_window_secs: UInt64) -> Self {
-        self.restart = Maybe.Some(RuntimeRestartPolicy {
-            strategy: RestartStrategy.Permanent,
-            max_restarts: max_restarts,
-            time_window_secs: time_window_secs,
-        });
+        self.restart = Maybe.Some(RuntimeRestartPolicy.for_task(RestartStrategy.Permanent, max_restarts, time_window_secs));
         self
     }
 
@@ -515,35 +354,16 @@ implement SupervisorSpawnConfig {
     /// ## Performance
     /// - ~5-10ns for inline storage (first 4)
     /// - ~30ns for overflow (5+)
-    public fn with_context<T>(mut self, value: &T) -> Self {
-        let type_id = TypeId.of<T>();
-
-        // Try inline storage first
-        if !self.contexts_inline.push(type_id, value as &dyn Any) {
-            // Overflow to heap. Lazily initialise the owned List on
-            // first overflow.
-            if self.contexts_overflow.is_none() {
-                self.contexts_overflow = Maybe.Some(List.new());
-            }
-            // Populate-guard above just stored Maybe.Some(...). `as_mut`
-            // gives a `Maybe<&mut List<...>>`; .expect() unwraps the
-            // invariant.
-            let overflow = self.contexts_overflow.as_mut()
-                .expect("with_context: contexts_overflow must be Some after populate-guard");
-            overflow.push((type_id, value as &dyn Any));
+    public fn with_context<T>(mut self, loan: &CapabilityLoan<T>) -> Self {
+        if self.contexts_inline.len() < 4 {
+            let _ = self.contexts_inline.push(CapabilityBinding.from(loan));
+        } else {
+            self.contexts_overflow = self.contexts_overflow.provide(loan);
         }
         self
     }
 
-    /// Attach task to supervisor
-    ///
-
-    /// The task will be supervised and automatically restarted according to
-    /// the supervisor's strategy and the child specification.
-    ///
-
-    /// ## Performance
-    /// - ~5ns (pointer assignment)
+    /// Keep a borrow of the supervisor when applying this configuration to a child.
     @inline
     public fn with_supervisor(mut self, supervisor: &SupervisorHandle) -> Self {
         self.supervisor = Maybe.Some(supervisor);
@@ -594,78 +414,24 @@ implement SupervisorSpawnConfig {
         self
     }
 
-    /// Apply configuration overrides to a forked environment
-    ///
-
-    /// This is called internally by `spawn_with()` to customize the child environment.
-    ///
-
-    /// ## Performance
-    /// - ~50-100ns (conditional pointer swaps + context merging)
-    public fn apply_to_env(&self, env: &mut ExecutionEnv) {
-        // Apply recovery strategy override
-        if let Maybe.Some(strategy) = &self.recovery {
-            // Set recovery strategy in error_recovery context
-            env.error_recovery_mut().set_recovery_strategy(*strategy);
-        }
-
-        // Apply retry configuration
-        if let Maybe.Some(config) = &self.retry {
-            env.error_recovery_mut().register_retry_policy(
-                TypeId.of<()>(), // Default type
-                config.clone(),
-            );
-        }
-
-        // Apply circuit breaker configuration.
-        // The env-level API takes the simpler `CircuitBreakerConfig`
-        // (3 Int fields) while spawn config holds the richer
-        // `RecoveryCircuitBreakerConfig` (UInt16/UInt32 + ErrorPredicate).
-        // Map the load-bearing fields across; the recovery-only
-        // `error_predicate` is informational at the spawn-config layer
-        // and isn't part of the env's circuit-breaker primitive.
-        if let Maybe.Some(config) = &self.circuit_breaker {
-            let name = self.name.as_ref()
-                .map(|n| n.clone())
-                .unwrap_or_else(|| "spawn_task".into());
-            let env_config = CircuitBreakerConfig.new(
-                config.failure_threshold as Int, config.timeout_ms as Int, config.required_successes as Int
-            );
-            env.error_recovery_mut().register_circuit_breaker(name, env_config);
-        }
-
-        // Apply restart policy override
-        if let Maybe.Some(policy) = &self.restart {
-            env.concurrency_mut().restart_policy = Maybe.Some(*policy);
-        }
-
-        // Apply isolation level override
-        if let Maybe.Some(isolation) = &self.isolation {
-            env.concurrency_mut().isolation = *isolation;
-        }
-
-        // Apply inline contexts
-        for i in 0..self.contexts_inline.count {
-            let entry = &self.contexts_inline.entries[i as Int];
-            // Apply context to capabilities
-            env.capabilities_mut().set_slot_raw(
-                entry.type_id_hash,
-                entry.value_ptr,
-            );
-        }
-
-        // Apply overflow contexts
-        if let Maybe.Some(overflow) = &self.contexts_overflow {
-            for (type_id, value) in overflow.iter() {
-                env.capabilities_mut().provide_dynamic(*type_id, *value);
+    /// Transfer the scoped configuration into a fork. The returned environment borrows
+    /// exactly the capability holders and supervisor supplied by the caller.
+    public fn apply_to_env(&self, env: ExecutionEnv) -> ExecutionEnv {
+        let inline = self.contexts_inline.bindings();
+        let overflow = self.contexts_overflow.fork();
+        let breaker = match &self.circuit_breaker {
+            Maybe.Some(settings) => {
+                let (failures, cooldown, trials) = settings.thresholds();
+                let name = match &self.name { Maybe.Some(name) => name.clone(), Maybe.None => "spawn_task" };
+                Maybe.Some((name, CircuitBreakerConfig.new(failures, cooldown, trials)))
             }
-        }
-
-        // Link to supervisor if specified
-        if let Maybe.Some(supervisor) = &self.supervisor {
-            env.error_recovery_mut().supervision = Maybe.Some(*supervisor);
-        }
+            Maybe.None => Maybe.None,
+        };
+        let child = env.with_spawn_options(self.recovery.clone(), self.restart,
+            self.isolation, breaker, self.supervisor);
+        child.with_bindings(inline).with_bindings(overflow)
     }
+
 }
 
 implement Default for SupervisorSpawnConfig {
@@ -683,9 +449,8 @@ implement Clone for SupervisorSpawnConfig {
             isolation: self.isolation,
             priority: self.priority,
             circuit_breaker: self.circuit_breaker.clone(),
-            retry: self.retry.clone(),
             contexts_inline: self.contexts_inline,
-            contexts_overflow: self.contexts_overflow.clone(),
+            contexts_overflow: self.contexts_overflow.fork(),
             supervisor: self.supervisor,
             child_spec: self.child_spec.clone(),
             deadline_ns: self.deadline_ns,
@@ -734,33 +499,21 @@ implement SpawnConfigBuilder {
     /// Set as permanent worker (always restart)
     @inline
     public fn permanent(mut self) -> Self {
-        self.config.restart = Maybe.Some(RuntimeRestartPolicy {
-            strategy: RestartStrategy.Permanent,
-            max_restarts: 10,
-            time_window_secs: 60,
-        });
+        self.config.restart = Maybe.Some(RuntimeRestartPolicy.for_task(RestartStrategy.Permanent, 10, 60));
         self
     }
 
     /// Set as transient task (restart on failure only)
     @inline
     public fn transient(mut self) -> Self {
-        self.config.restart = Maybe.Some(RuntimeRestartPolicy {
-            strategy: RestartStrategy.Transient,
-            max_restarts: 5,
-            time_window_secs: 60,
-        });
+        self.config.restart = Maybe.Some(RuntimeRestartPolicy.for_task(RestartStrategy.Transient, 5, 60));
         self
     }
 
     /// Set as temporary task (never restart)
     @inline
     public fn temporary(mut self) -> Self {
-        self.config.restart = Maybe.Some(RuntimeRestartPolicy {
-            strategy: RestartStrategy.Temporary,
-            max_restarts: 0,
-            time_window_secs: 0,
-        });
+        self.config.restart = Maybe.Some(RuntimeRestartPolicy.for_task(RestartStrategy.Temporary, 0, 0));
         self
     }
 
@@ -795,7 +548,7 @@ implement SpawnConfigBuilder {
     /// Enable circuit breaker with default settings
     @inline
     public fn with_circuit_breaker_default(mut self) -> Self {
-        self.config = self.config.with_circuit_breaker(RecoveryCircuitBreakerConfig.default());
+        self.config = self.config.with_circuit_breaker(RecoveryCircuitBreakerConfig.task_default());
         self
     }
 
@@ -819,15 +572,15 @@ implement SpawnConfigBuilder {
     /// Returns Err if validation fails.
     public fn build(self) -> Result<SupervisorSpawnConfig, Text> {
         // Validation checks
-        if let Maybe.Some(retry) = &self.config.retry {
-            if retry.max_attempts == 0 {
-                return Result.Err("retry max_attempts must be > 0".into());
+        if let Maybe.Some(RuntimeRecoveryStrategy.Retry(retry)) = &self.config.recovery {
+            if !retry.allows_attempts() {
+                return Result.Err("retry max_attempts must be > 0");
             }
         }
 
         if let Maybe.Some(restart) = &self.config.restart {
-            if restart.strategy == RestartStrategy.Permanent && restart.max_restarts == 0 {
-                return Result.Err("permanent restart requires max_restarts > 0".into());
+            if !restart.has_restart_budget() {
+                return Result.Err("permanent restart requires max_restarts > 0");
             }
         }
 
@@ -849,271 +602,74 @@ implement SpawnConfigBuilder {
 // spawn_with Function
 // =============================================================================
 
-/// Spawn an async task with custom configuration
-///
+/// A rejected submission retains the future so the caller can poll or resubmit it.
+public type ConfiguredSpawnError<F> is NoActiveExecutor(F) | ScopedEnvironment(F) | UnsupportedConfiguration(F);
 
-/// Spec: 26-unified-execution-architecture.md Lines 521-556
-///
-
-/// This function spawns a new async task with the ability to override
-/// parent environment settings (recovery, restart, isolation, etc.).
-///
-
-/// ## Performance
-/// - Overhead vs spawn(): ~100-170ns
-/// - Environment fork: ~50-70ns
-/// - Config application: ~50-100ns
-///
-
-/// ## Behavior
-/// 1. Get or create current ExecutionEnv
-/// 2. Fork environment (inherits parent state)
-/// 3. Apply SupervisorSpawnConfig overrides to forked environment
-/// 4. Spawn task with customized environment
-/// 5. Return JoinHandle for awaiting result
-///
-
-/// ## Thread Safety
-/// - ExecutionEnv is task-local (not shared across threads)
-/// - Config overrides are applied to forked environment only
-/// - Parent environment is unchanged
-///
-
-/// ## Example
-/// ```verum
-/// let handle = spawn_with(
-///  async {
-///  // Work here with automatic retry on failure
-///  Result.Ok(42)
-///  },
-///  SupervisorSpawnConfig.new()
-///  .with_name("my-task")
-///  .with_simple_retry(3, 100),
-/// );
-///
-
-/// let result = handle.await;
-/// ```
-public fn spawn_with<F, T>(
-    future: F,
-    config: SupervisorSpawnConfig,
-) -> JoinHandle<T>
-where type
-    F: Future<T> + Send,
-    T: Send,
+/// Submit a Send future with the executor's supported defaults. Borrowed environment
+/// bindings stay in the current scope. An override needs a scheduler that can retain
+/// that configuration through each poll, cancellation and completion.
+public fn spawn_with<F: Future + Send>(future: F, config: SupervisorSpawnConfig)
+    -> Result<JoinHandle<F.Output>, ConfiguredSpawnError<F>>
+where F.Output: Send
 {
-    // Get current environment
-    let parent_env = current_env();
-
-    // Fork environment for child task
-    let mut child_env = parent_env.fork();
-
-    // Apply configuration overrides
-    config.apply_to_env(&mut child_env);
-
-    // Check if supervised
-    match config.supervisor {
-        Maybe.Some(supervisor) => {
-            // Use supervisor's spawn mechanism
-            let spec = config.child_spec.unwrap_or_else(|| {
-                let name = config.name.unwrap_or_else(|| "spawned".into());
-                ChildSpec.new(name)
-            });
-
-            return spawn_supervised_internal(supervisor, future, spec, child_env);
-        }
-        Maybe.None => {}
-    }
-
-    // Spawn directly on executor
-    spawn_on_env(future, child_env)
-}
-
-/// Spawn task with specific ExecutionEnv
-///
-
-/// Internal helper that integrates with the executor.
-fn spawn_on_env<F, T>(
-    future: F,
-    child_env: ExecutionEnv,
-) -> JoinHandle<T>
-where type
-    F: Future<T> + Send,
-    T: Send,
-{
-    // Generate task ID
-    let task_id = EnvTaskId.new(Maybe.Some(child_env.concurrency.task_id));
-
-    // Wrap future to set environment as current for the task
-    let wrapped_future = async move {
-        // Set environment as current for this task
-        ctx_set(EXEC_ENV_SLOT, &child_env as &unsafe Byte);
-
-        // Execute future. The annotation is load-bearing: `F: Future<T>`
-        // gives the await its type, and without it inference reports
-        // `error<E404>: Ambiguous type for result` — the last of this
-        // file's five (T1366).
-        let result: T = future.await;
-
-        // Clear environment before task completion
-        ctx_set(EXEC_ENV_SLOT, 0 as &unsafe Byte);
-
-        result
-    };
-
-    // Spawn on executor - cast wrapped future to opaque handle for intrinsic
-    let handle: RawFutureHandle = transmute(wrapped_future);
-    let opaque_result = core.intrinsics.spawn_with_env(handle, task_id as UInt64);
-    // Cast opaque join handle back to typed JoinHandle
-    transmute(opaque_result)
-}
-
-/// Internal: Spawn supervised task
-fn spawn_supervised_internal<F, T>(
-    supervisor: &SupervisorHandle,
-    future: F,
-    spec: ChildSpec,
-    child_env: ExecutionEnv,
-) -> JoinHandle<T>
-where type
-    F: Future<T> + Send,
-    T: Send,
-{
-    // This integrates with the supervisor module
-    // Convert to opaque types for the intrinsic
-    let opaque_result = core.intrinsics.spawn_supervised(
-        transmute(supervisor),
-        transmute(future),
-        transmute(spec),
-        transmute(child_env),
-    );
-    // Cast opaque join handle back to typed JoinHandle
-    transmute(opaque_result)
+    if is_initialized() { return Result.Err(ConfiguredSpawnError.ScopedEnvironment(future)); }
+    if !config.uses_scheduler_defaults() { return Result.Err(ConfiguredSpawnError.UnsupportedConfiguration(future)); }
+    if current_runtime().is_none() { return Result.Err(ConfiguredSpawnError.NoActiveExecutor(future)); }
+    Result.Ok(submit_to_runtime(future))
 }
 
 // =============================================================================
 // Convenience Functions
 // =============================================================================
 
-/// Spawn a task with retry recovery
-///
-
-/// ## Example
-/// ```verum
-/// let handle = spawn_with_retry(
-///  async { fetch_data().await },
-///  3, // max attempts
-///  100, // delay ms
-/// );
-/// ```
-public fn spawn_with_retry<F, T>(
+/// Request retry scheduling. A scheduler without retry support returns the future.
+public fn spawn_with_retry<F: Future + Send>(
     future: F,
     max_attempts: UInt16,
     delay_ms: UInt32,
-) -> JoinHandle<T>
-where type
-    F: Future<T> + Send,
-    T: Send,
+) -> Result<JoinHandle<F.Output>, ConfiguredSpawnError<F>>
+where F.Output: Send
 {
     spawn_with(future, SupervisorSpawnConfig.new().with_simple_retry(max_attempts, delay_ms))
 }
 
-/// Spawn a high-priority task
-///
-
-/// ## Example
-/// ```verum
-/// let handle = spawn_high_priority(async {
-///  handle_user_request().await
-/// });
-/// ```
-public fn spawn_high_priority<F, T>(future: F) -> JoinHandle<T>
-where type
-    F: Future<T> + Send,
-    T: Send,
+/// Request high priority. An unsupported request returns the future.
+public fn spawn_high_priority<F: Future + Send>(future: F) -> Result<JoinHandle<F.Output>, ConfiguredSpawnError<F>>
+where F.Output: Send
 {
     spawn_with(future, SupervisorSpawnConfig.new().with_priority(PriorityLevel.High))
 }
 
-/// Spawn a background task
-///
-
-/// ## Example
-/// ```verum
-/// let handle = spawn_background(async {
-///  cleanup_old_logs().await
-/// });
-/// ```
-public fn spawn_background<F, T>(future: F) -> JoinHandle<T>
-where type
-    F: Future<T> + Send,
-    T: Send,
+/// Request background priority. An unsupported request returns the future.
+public fn spawn_background<F: Future + Send>(future: F) -> Result<JoinHandle<F.Output>, ConfiguredSpawnError<F>>
+where F.Output: Send
 {
     spawn_with(future, SupervisorSpawnConfig.new().with_priority(PriorityLevel.Background))
 }
 
-/// Spawn a task with timeout
-///
-
-/// ## Example
-/// ```verum
-/// let handle = spawn_with_timeout(
-///  async { slow_operation().await },
-///  5000, // 5 seconds
-/// );
-/// ```
-public fn spawn_with_timeout<F, T>(
+/// Request a timeout in milliseconds. An unsupported request returns the future.
+public fn spawn_with_timeout<F: Future + Send>(
     future: F,
     timeout_ms: UInt64,
-) -> JoinHandle<T>
-where type
-    F: Future<T> + Send,
-    T: Send,
+) -> Result<JoinHandle<F.Output>, ConfiguredSpawnError<F>>
+where F.Output: Send
 {
     spawn_with(future, SupervisorSpawnConfig.new().with_timeout_ms(timeout_ms))
 }
 
-/// Spawn a named task
-///
-
-/// ## Example
-/// ```verum
-/// let handle = spawn_named("data-processor", async {
-///  process_data().await
-/// });
-/// ```
-public fn spawn_named<N: Into<Text>, F, T>(
+/// Request a scheduler-provided task name. An unsupported request returns the future.
+public fn spawn_named<N: Into<Text>, F: Future + Send>(
     name: N,
     future: F,
-) -> JoinHandle<T>
-where type
-    F: Future<T> + Send,
-    T: Send,
+) -> Result<JoinHandle<F.Output>, ConfiguredSpawnError<F>>
+where F.Output: Send
 {
     spawn_with(future, SupervisorSpawnConfig.new().with_name(name))
 }
 
-/// Spawn an isolated task (full memory isolation)
-///
-
-/// ## Example
-/// ```verum
-/// let handle = spawn_isolated(async {
-///  untrusted_code().await
-/// });
-/// ```
-public fn spawn_isolated<F, T>(future: F) -> JoinHandle<T>
-where type
-    F: Future<T> + Send,
-    T: Send,
+/// Request full isolation. An unsupported request returns the future.
+public fn spawn_isolated<F: Future + Send>(future: F) -> Result<JoinHandle<F.Output>, ConfiguredSpawnError<F>>
+where F.Output: Send
 {
     spawn_with(future, SupervisorSpawnConfig.new().with_isolation(EnvIsolationLevel.Full))
 }
-
-// =============================================================================
-// Imports from other modules (forward declarations)
-// =============================================================================
-
-mount super.{current_env, EXEC_ENV_SLOT};
-mount sys.common.ctx_set;
-mount super.env.EnvTaskId;

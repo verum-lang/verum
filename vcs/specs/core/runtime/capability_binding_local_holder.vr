@@ -1,0 +1,14 @@
+module capability_binding_local_holder;
+// @test: typecheck-fail
+// @level: L0
+// @tier: 0
+// @tags: runtime, borrow, escape
+// @expected-error: E312
+
+mount core.runtime.env.{CapabilityBinding, CapabilityLoan};
+fn outside(value: &Int) -> CapabilityBinding {
+    let loan = CapabilityLoan.new(value);
+    CapabilityBinding.from(&loan)
+}
+
+fn main() {}

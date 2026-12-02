@@ -1,0 +1,14 @@
+module capability_context_local_holder;
+// @test: typecheck-fail
+// @level: L0
+// @tier: 0
+// @tags: runtime, borrow, escape
+// @expected-error: E312
+
+mount core.runtime.env.{CapabilityContext, CapabilityLoan};
+fn outside(source: &Int) -> CapabilityContext {
+    let loan = CapabilityLoan.new(source);
+    CapabilityContext.new().provide(&loan)
+}
+
+fn main() {}

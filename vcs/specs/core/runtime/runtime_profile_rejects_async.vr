@@ -1,0 +1,35 @@
+module runtime_profile_rejects_async;
+// @test: typecheck-fail
+// @tier: 0
+// @level: L0
+// @tags: runtime, profile, async
+// @expected-error: E400
+mount core.runtime.{ExecutionEnv, RuntimeConfig, RuntimeInitError, with_runtime};
+mount core.runtime.executor.NoopExecutor;
+mount core.runtime.config.NoopDriver;
+mount core.runtime.stack_alloc.StackAllocator;
+mount core.sync.{AtomicInt, MemoryOrdering};
+mount core.intrinsics.control.panic_impl;
+static OPENED: AtomicInt = AtomicInt.new(0);
+static mut FAILED: Int = 0;
+static CLOSED: AtomicInt = AtomicInt.new(0);
+static ENTERED: AtomicInt = AtomicInt.new(0);
+type Profile is { storage: StackAllocator<64> };
+implement RuntimeConfig for Profile {
+    type Allocator = StackAllocator<64>;
+    type Executor = NoopExecutor;
+    type IoDriver = NoopDriver;
+    fn init() -> Result<Self, RuntimeInitError> {
+        OPENED.fetch_add(1, MemoryOrdering.SeqCst);
+        Result.Ok(Self { storage: StackAllocator<64>.new() })
+    }
+    fn shutdown(&mut self) { CLOSED.fetch_add(1, MemoryOrdering.SeqCst); }
+    fn allocator_ref(&self) -> &StackAllocator<64> { &self.storage }
+    @cfg(feature = "async")
+    fn executor_handle(&self) -> &NoopExecutor { &NoopExecutor }
+    @cfg(feature = "io")
+    fn io_driver_ref(&self) -> &NoopDriver { &NoopDriver }
+}
+async fn suspend(profile: &Profile, env: &mut ExecutionEnv) {}
+fn reject() { let _ = with_runtime<Profile>(suspend); }
+fn main() {}

@@ -80,6 +80,21 @@ public type RuntimeRetryConfig is {
     retry_on: RetryPredicate,
 };
 
+implement RuntimeRetryConfig {
+    public(in core.runtime) fn fixed(attempts: Int, delay_ms: UInt64) -> Self {
+        Self { max_attempts: attempts, backoff: RecoveryBackoffStrategy.Fixed { delay_ms: delay_ms },
+            jitter: JitterConfig.None, retry_on: RetryPredicate.AllErrors }
+    }
+
+    public(in core.runtime) fn exponential(attempts: Int, base_ms: UInt64, max_ms: UInt64, jitter_percent: UInt8) -> Self {
+        Self { max_attempts: attempts, backoff: RecoveryBackoffStrategy.Exponential {
+            base_ms: base_ms, max_ms: max_ms, multiplier: 2,
+        }, jitter: JitterConfig.Proportional(jitter_percent), retry_on: RetryPredicate.AllErrors }
+    }
+
+    public(in core.runtime) fn allows_attempts(&self) -> Bool { self.max_attempts > 0 }
+}
+
 /// Retry predicate - determines which errors trigger retry
 public type RetryPredicate is
     /// Retry on all errors
@@ -138,6 +153,17 @@ implement RecoveryRetryPolicy {
     public fn reset(&mut self) {
         self.current_attempt = 0;
         self.last_error = Maybe.None;
+    }
+}
+
+implement Clone for RecoveryRetryPolicy {
+    fn clone(&self) -> RecoveryRetryPolicy {
+        RecoveryRetryPolicy {
+            config: self.config.clone(),
+            current_attempt: self.current_attempt,
+            total_retries: self.total_retries,
+            last_error: self.last_error.clone(),
+        }
     }
 }
 
@@ -374,6 +400,16 @@ public type RecoveryCircuitBreakerConfig is {
     /// Error predicate (which errors count as failures)
     error_predicate: ErrorPredicate,
 };
+
+implement RecoveryCircuitBreakerConfig {
+    public(in core.runtime) fn task_default() -> Self {
+        Self { failure_threshold: 5, required_successes: 1, timeout_ms: 30000, error_predicate: ErrorPredicate.AllErrors }
+    }
+
+    public(in core.runtime) fn thresholds(&self) -> (Int, Int, Int) {
+        (self.failure_threshold as Int, self.timeout_ms as Int, self.required_successes as Int)
+    }
+}
 
 /// Error predicate for circuit breaker
 public type ErrorPredicate is

@@ -5,7 +5,7 @@
 // @expected-exit: 0
 
 module runtime_facade_checks;
-mount core.runtime.{benchmark, Bencher, is_initialized, shutdown};
+mount core.runtime.{benchmark, Bencher, ExecutionEnv, is_initialized, run};
 mount core.sys.common.{ctx_get, ctx_set, ctx_clear};
 mount core.intrinsics.runtime.time.monotonic_nanos;
 
@@ -37,13 +37,15 @@ fn probe_default() -> Int {
     if unsafe { call_count } == 1000 { 1 } else { 0 }
 }
 
+fn read_environment(env: &mut ExecutionEnv) { let _ = env.id(); }
+
 fn probe_empty_runtime() -> Int {
     if is_initialized() { return 0; }
     let state: Byte = 47;
     let live = unsafe { &state as &unsafe Byte };
     ctx_set(3_u8, live);
-    shutdown();
-    shutdown();
+    assert(run(read_environment).is_ok());
+    assert(run(read_environment).is_ok());
     let retained = match ctx_get(3_u8) {
         Maybe.Some(address) => address == live,
         Maybe.None => false,

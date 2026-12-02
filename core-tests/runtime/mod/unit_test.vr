@@ -11,7 +11,7 @@
 //   * Bencher record — new / with_iterations / iter / ns_per_iter /
 //     elapsed
 //   * BenchmarkResult record
-//   * EXEC_ENV_SLOT / SUPERVISOR_SLOT / RECOVERY_SLOT constants
+//   * scoped entry and restoration
 // =============================================================================
 
 // `Runtime` is alias-mounted: the bare name collides with the
@@ -24,41 +24,20 @@ mount core.runtime.{
     is_initialized,
     Runtime as RuntimeInfo,
     Bencher, BenchmarkResult,
-    EXEC_ENV_SLOT, SUPERVISOR_SLOT, RECOVERY_SLOT,
+    ExecutionEnv, run,
 };
 
 // =============================================================================
-// Section 1: reserved context-slot constants
+// Scoped entry and restoration
 // =============================================================================
 
-@test
-fn test_reserved_slots_are_stable() {
-    // These indices are an ABI-ish contract: install_runtime writes
-    // EXEC_ENV_SLOT and shutdown clears all three.  Renumbering them
-    // silently breaks every runtime consumer.
-    assert_eq(EXEC_ENV_SLOT, 0);
-    assert_eq(SUPERVISOR_SLOT, 1);
-    assert_eq(RECOVERY_SLOT, 2);
-}
+fn inspect_environment(env: &mut ExecutionEnv) { let _ = env.id(); }
 
 @test
-fn test_reserved_slots_are_distinct() {
-    assert(EXEC_ENV_SLOT != SUPERVISOR_SLOT);
-    assert(SUPERVISOR_SLOT != RECOVERY_SLOT);
-    assert(EXEC_ENV_SLOT != RECOVERY_SLOT);
-}
-
-// =============================================================================
-// Section 2: is_initialized — default state
-// =============================================================================
-
-@ignore  // STUB-STAGE-INSUITE-1 — is_initialized binds a stage-stub id
-         // (FunctionNotFound 0x2000_00xx); task #11 family.
-@test
-fn test_is_initialized_false_without_init() {
-    // The conformance suite never calls runtime.init() — a fresh test
-    // process must observe an uninitialized runtime.
-    assert(!is_initialized(), "runtime must not report initialized before init()");
+fn test_scope_restores_the_parent() {
+    assert(!is_initialized());
+    assert(run(inspect_environment).is_ok());
+    assert(!is_initialized());
 }
 
 // =============================================================================

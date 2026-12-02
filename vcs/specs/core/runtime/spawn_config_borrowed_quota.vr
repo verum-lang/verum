@@ -1,0 +1,25 @@
+module spawn_config_borrowed_quota;
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: runtime, ownership
+// @expected-exit: 0
+
+mount core.runtime.env.{CapabilityLoan, ExecutionEnv};
+mount core.runtime.spawn.SupervisorSpawnConfig;
+type Quota is { limit: Int };
+fn probe_issued_budget() -> Int {
+    let quota = Quota { limit: 73 };
+    let loan = CapabilityLoan.new(&quota);
+    let parent_quota = Quota { limit: 41 };
+    let original = CapabilityLoan.new(&parent_quota);
+    let config = SupervisorSpawnConfig.new().with_context(&original).with_context(&original)
+        .with_context(&original).with_context(&original).with_context(&loan);
+    let env = config.apply_to_env(ExecutionEnv.new());
+    match env.capabilities().get<Quota>() {
+        Maybe.Some(available) => available.limit,
+        Maybe.None => 0,
+    }
+}
+
+fn main() -> Int { if probe_issued_budget() == 73 { 0 } else { 1 } }

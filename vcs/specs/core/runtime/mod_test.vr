@@ -6,19 +6,14 @@
 // @tier: 0
 // @tags: runtime, initialization, execution-env, core
 // @description: Tests for runtime module types, constants, and function
-//               signatures. Runtime initialization functions (init, shutdown,
-//               current_env) require actual runtime to execute, so we test
-//               type existence and constant values only.
+//               signatures. The scoped runtime fixtures also execute them.
 // =============================================================================
 
 mount core.runtime.{
     ExecutionEnv, MemoryContext, CapabilityContext,
     RecoveryContext, ConcurrencyContext,
     ExecutionTier, RuntimeRestartPolicy, EnvIsolationLevel,
-    EXEC_ENV_SLOT, SUPERVISOR_SLOT, RECOVERY_SLOT,
-    // Function existence verification
-    current_env, current_env_mut, is_initialized,
-    init, shutdown,
+    is_initialized, run,
 };
 mount core.runtime.spawn.{
     SpawnConfig, SpawnConfigBuilder, PriorityLevel,
@@ -33,59 +28,16 @@ mount core.runtime.supervisor.{
 };
 
 // =============================================================================
-// SECTION 1: Context Slot Constants
+// Scoped runtime entry
 // =============================================================================
 
-@test
-fn test_exec_env_slot() {
-    assert_eq(EXEC_ENV_SLOT, 0);
-}
+fn read_environment(env: &mut ExecutionEnv) { let _ = env.id(); }
 
 @test
-fn test_supervisor_slot() {
-    assert_eq(SUPERVISOR_SLOT, 1);
-}
-
-@test
-fn test_recovery_slot() {
-    assert_eq(RECOVERY_SLOT, 2);
-}
-
-@test
-fn test_slots_unique() {
-    assert(EXEC_ENV_SLOT != SUPERVISOR_SLOT);
-    assert(SUPERVISOR_SLOT != RECOVERY_SLOT);
-    assert(EXEC_ENV_SLOT != RECOVERY_SLOT);
-}
-
-// =============================================================================
-// SECTION 2: Function Existence Verification
-// =============================================================================
-
-@test
-fn test_current_env_exists() {
-    // Verify the function exists and has correct type
-    let _ = current_env;
-}
-
-@test
-fn test_current_env_mut_exists() {
-    let _ = current_env_mut;
-}
-
-@test
-fn test_is_initialized_exists() {
-    let _ = is_initialized;
-}
-
-@test
-fn test_init_exists() {
-    let _ = init;
-}
-
-@test
-fn test_shutdown_exists() {
-    let _ = shutdown;
+fn test_scoped_environment() {
+    assert(!is_initialized());
+    assert(run(read_environment).is_ok());
+    assert(!is_initialized());
 }
 
 // =============================================================================

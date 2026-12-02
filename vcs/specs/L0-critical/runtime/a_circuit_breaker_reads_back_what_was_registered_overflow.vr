@@ -4,88 +4,34 @@
 // @tags: runtime, circuit-breaker, layout, regression
 // @timeout: 60000
 // @expected-exit: 0
-// @skip: T1430 — the overflow Map is initialised with `&Map.new()` at env.vr:768, a reference to a temporary that dies at the end of the expression; five sibling fields carry the same shape and one of them already panics with a CBGR use-after-free
-//
-// A CIRCUIT BREAKER READS BACK WHAT WAS REGISTERED — OVERFLOW (T1416).
-//
-// SKIPPED, and the skip is the whole reason this file is separate from
-// its inline twin. The ninth registration overflows to a heap `Map`, and
-// reading it back dies:
-//     Panic: method 'get' not found on receiver of runtime kind
-//            `<unknown-tag>` (raw bits 0x7ffb800012000027)
-// `env.vr:734` initialises that map with `Some(&Map.new())` — a
-// reference to a TEMPORARY. The file's own comment at `:411` calls the
-// identical shape a known defect for three other fields; this is the
-// fourth, and nothing named it until this spec.
-//
-// REMOVE THE @skip when that field owns its map. The expected reading is
-// the inline twin's, one slot further along.
-//
-// `RecoveryContext.get_circuit_breaker` has TWO branches behind ONE
-// return type: the first eight breakers live in a fixed inline array of
-// `EnvInlineCircuitBreaker` (a `@repr(C)` shape whose offset 0 is a
-// 24-byte name array), the ninth onward in a heap `Map` of real
-// `CircuitBreaker`s.
-//
-// The inline branch used to REINTERPRET rather than convert:
-// `cb.as_ref()` resolved — by accident, because a field-identical twin
-// type lives in `runtime/recovery.vr` — to that twin's method, whose
-// body is an `llvm.bitcast` to `RecoveryCircuitBreaker` (8 fields, no
-// `@repr`), returned under a signature naming `CircuitBreaker` (4
-// fields). Reading `config.failure_threshold` off the result therefore
-// read bytes out of the SERVICE NAME on the inline path and a real
-// config on the overflow path, with nothing to tell a caller which.
-//
-// WHY NINE REGISTRATIONS. Eight is the inline capacity
-// (`env.vr`: `if self.circuit_breaker_count < 8`). A spec that registers
-// one breaker exercises only the inline branch and would pass while the
-// overflow branch was broken — and vice versa. The ninth is what makes
-// this a differential test of the two branches rather than of one.
-//
-// The assertion is on the VALUES that were registered, because the
-// defect delivered plausible garbage rather than an obvious zero: a
-// service name's first bytes read as an `Int` are a large positive
-// number, which `!= 0` and looks like a threshold.
 
-mount core.runtime.env.{RecoveryContext};
-mount core.async.spawn_config.{CircuitBreakerConfig};
-mount core.io.println;
-
-fn main() {
+module recovery_boundaries;
+mount core.runtime.env.RecoveryContext;
+mount core.async.spawn_config.CircuitBreakerConfig;
+fn probe_overflow() -> Int {
     let mut ctx = RecoveryContext.new();
-
-    // Eight inline, then one that must overflow.
-    let mut i = 0;
-    while i < 9 {
-        let cfg = CircuitBreakerConfig.new(10 + i, 1000 + i, 1 + i);
-        ctx.register_circuit_breaker(f"svc{i}", cfg);
-        i = i + 1;
+    let names = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine"];
+    for i in 0..9 {
+        ctx.register_circuit_breaker(names[i].clone(), CircuitBreakerConfig.new(10+i, 100+i, 2+i));
     }
-
-    // svc0 is inline (slot 0); svc8 went to overflow.
-    match ctx.get_circuit_breaker(&"svc0") {
-        Some(cb) => {
-            let config = cb.configuration();
-            println(f"inline   threshold={config.failures_to_open()} reset={config.cooldown_ms()}");
-            assert_eq(config.failures_to_open(), 10);
-            assert_eq(config.cooldown_ms(), 1000);
-        }
-        None => { println("inline   NOT FOUND"); assert(false); }
-    }
-
-    match ctx.get_circuit_breaker(&"svc8") {
-        Some(cb) => {
-            let config = cb.configuration();
-            println(f"overflow threshold={config.failures_to_open()} reset={config.cooldown_ms()}");
-            assert_eq(config.failures_to_open(), 18);
-            assert_eq(config.cooldown_ms(), 1008);
-        }
-        None => { println("overflow NOT FOUND"); assert(false); }
-    }
-
-    // A name nobody registered must miss both branches.
-    match ctx.get_circuit_breaker(&"absent") {
-        Some(cb) => { println("absent FOUND (wrong)"); assert(false); }
-        None => println("absent  none, as expected"),
-    }
+    assert(ctx.get_circuit_breaker(&"missing").is_none());
+    let a = ctx.get_circuit_breaker(&"one").expect("first service");
+    let b = ctx.get_circuit_breaker(&"nine").expect("ninth service");
+    assert_eq(a.configuration().failures_to_open(),10);
+    assert_eq(b.configuration().cooldown_ms(),108);
+    assert_eq(b.configuration().trial_limit(),10);
+    ctx.register_circuit_breaker("one", CircuitBreakerConfig.new(70000, 4294967303, 68001));
+    let wide = ctx.get_circuit_breaker(&"one").expect("wide replacement");
+    assert_eq(wide.configuration().failures_to_open(), 70000);
+    assert_eq(wide.configuration().trial_limit(), 68001);
+    assert_eq(wide.configuration().cooldown_ms(), 4294967303);
+    ctx.register_circuit_breaker("one", CircuitBreakerConfig.new(4, 600, 2));
+    assert_eq(ctx.get_circuit_breaker(&"one").expect("updated").configuration().cooldown_ms(), 600);
+    ctx.register_circuit_breaker("abcdefghijklmnopqrstuvwx-A", CircuitBreakerConfig.new(2, 9, 1));
+    ctx.register_circuit_breaker("abcdefghijklmnopqrstuvwx-B", CircuitBreakerConfig.new(3, 17, 1));
+    assert_eq(ctx.get_circuit_breaker(&"abcdefghijklmnopqrstuvwx-A").expect("first long name").configuration().cooldown_ms(), 9);
+    assert_eq(ctx.get_circuit_breaker(&"abcdefghijklmnopqrstuvwx-B").expect("second long name").configuration().cooldown_ms(), 17);
+    73
 }
+
+fn main() -> Int { if probe_overflow() == 73 { 0 } else { 1 } }

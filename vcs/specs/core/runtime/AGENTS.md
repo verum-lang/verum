@@ -36,7 +36,7 @@ Task scheduling priority hint.
 - `default()` - Returns Normal
 
 ### SpawnConfig
-Zero-cost builder for task spawn configuration.
+Scoped child configuration. `with_context(&loan)` retains a borrow of the supplied capability holder. `apply_to_env(parent.fork())` applies its bindings to the child.
 
 **Fields:**
 - `name` - Task name (optional)
@@ -60,6 +60,11 @@ Zero-cost builder for task spawn configuration.
 - `with_exponential_retry(count, base, max)` - Exponential backoff
 - `with_restart_limits(count, window)` - Restart limits
 - `clone()` - Clone configuration
+
+The external `spawn_config_borrowed_quota.vr` case exercises a replacement
+past the four inline entries. `rejected_submission_returns_future.vr` polls the
+original futures returned for a missing scheduler and an unsupported override.
+`configured_spawn_requires_send.vr` fixes the rejection of a thread-local future.
 
 ### SpawnConfigBuilder
 Validated builder pattern for SpawnConfig.

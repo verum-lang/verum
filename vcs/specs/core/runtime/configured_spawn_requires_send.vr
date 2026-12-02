@@ -1,0 +1,19 @@
+module configured_spawn_requires_send;
+// @test: typecheck-fail
+// @tier: 0
+// @level: L0
+// @tags: runtime, spawn, ownership
+// @expected-error: E405
+
+mount core.runtime.spawn.{SupervisorSpawnConfig,spawn_with};
+mount core.async.future.Future;
+mount core.async.waker.Context;
+mount core.async.poll.Poll;
+mount core.sync.Send;
+type Value is { n: Int };
+implement Send for Value {}
+type ThreadLocal is { payload: Int };
+implement Future for ThreadLocal { type Output = Value; fn poll(&mut self, ctx: &mut Context) -> Poll<Value> { Poll.Ready(Value { n: self.payload }) } }
+fn check(task: ThreadLocal) { let _ = spawn_with(task, SupervisorSpawnConfig.new()); }
+
+fn main() {}

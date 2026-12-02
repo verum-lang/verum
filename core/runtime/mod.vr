@@ -168,21 +168,12 @@ public mount .env.{
     ExecutionEnv,
     MemoryContext,
     CapabilityContext,
+    CapabilityLoan,
     RecoveryContext,
     ConcurrencyContext,
     ExecutionTier,
     RuntimeRestartPolicy,
     EnvIsolationLevel,
-};
-
-mount .env.{
-    EnvFlags,
-    GenTracker,
-    MiddlewareChain,
-    ParallelismConfig,
-    CpuAffinity,
-    EnvTaskId,
-    TaskLocalStorage,
 };
 
 // Recovery strategies
@@ -243,282 +234,98 @@ public mount .task_queue.{
 // Protocol Imports from Other Modules
 // =============================================================================
 
-mount core.sys.common.{
-    ctx_clear,
-    ctx_get,
-    ctx_set,
-    ContextSlots,
-    CONTEXT_SLOT_COUNT,
-};
-mount core.intrinsics.{ptr_to_mut_ref};
-mount core.intrinsics.runtime.time.{monotonic_nanos};
+mount core.sys.common.{ctx_has, ctx_set, ctx_push_frame, ctx_pop_frame, SysContextError};
+mount core.intrinsics.runtime.time.monotonic_nanos;
+mount mem.Alloc;
 
-mount mem.{
-    Alloc,
-    Layout,
-    AllocError,
-};
+/// The slot holds the current frame token until its matching pop. Environment and profile
+/// references are passed directly to the synchronous callback.
+const RUNTIME_SCOPE_SLOT: UInt8 = 12_u8;
 
-// PlatformIOEngine is defined in .config, imported below via re-exports
+public type RuntimeScopeError is Initialization(RuntimeInitError) | Context(SysContextError);
 
-// =============================================================================
-// Global Runtime State
-// =============================================================================
+type affine RuntimeFrame is {};
 
-/// Context slot index for ExecutionEnv
-public const EXEC_ENV_SLOT: Int = 0;
-
-/// Context slot index for current supervisor
-public const SUPERVISOR_SLOT: Int = 1;
-
-/// Context slot index for recovery context
-public const RECOVERY_SLOT: Int = 2;
-
-/// Get the current execution environment from thread-local storage
-@inline
-public fn current_env() -> &ExecutionEnv {
-    ctx_get(EXEC_ENV_SLOT as UInt8)
-        .map(|ptr| unsafe { ptr as &ExecutionEnv })
-        .expect("ExecutionEnv not initialized - call runtime.init() first")
+implement RuntimeFrame {
+    fn enter() -> Result<Self, RuntimeScopeError> {
+        match ctx_push_frame() {
+            Result.Ok(token) => {
+                ctx_set(RUNTIME_SCOPE_SLOT, token);
+                Result.Ok(RuntimeFrame {})
+            }
+            Result.Err(error) => Result.Err(RuntimeScopeError.Context(error)),
+        }
+    }
 }
 
-/// Get mutable access to current execution environment
-@inline
-public fn current_env_mut() -> &mut ExecutionEnv {
-    ctx_get(EXEC_ENV_SLOT as UInt8)
-        .map(|ptr| unsafe { ptr as &mut ExecutionEnv })
-        .expect("ExecutionEnv not initialized - call runtime.init() first")
+implement Drop for RuntimeFrame {
+    fn drop(&mut self) { ctx_pop_frame(); }
 }
 
-/// Check if runtime is initialized
-@inline
-public fn is_initialized() -> Bool {
-    ctx_get(EXEC_ENV_SLOT as UInt8).is_some()
+type affine RuntimeOwner<R: RuntimeConfig> is { profile: R };
+
+implement<R: RuntimeConfig> Drop for RuntimeOwner<R> {
+    fn drop(&mut self) { self.profile.shutdown(); }
 }
 
-// =============================================================================
-// Runtime Initialization
-// =============================================================================
+/// Whether this thread is executing a scoped runtime callback.
+@inline
+public fn is_initialized() -> Bool { ctx_has(RUNTIME_SCOPE_SLOT) }
 
-/// Initialize the runtime with the default configuration for this build target.
-///
+/// A synchronous operation receives the environment for this invocation.
+/// The consuming receiver can carry the caller's inputs without sharing a mutable callback.
+public type RuntimeOperation is protocol { fn apply(self, env: &mut ExecutionEnv); };
 
-/// ## Build Target Selection
-/// - `@cfg(runtime = "full")` → FullRuntime (work-stealing, heap, threads, completion I/O)
-/// - `@cfg(runtime = "single_thread")` → SingleThreadRuntime (single-threaded async)
-/// - `@cfg(runtime = "no_async")` → SyncRuntime (blocking I/O, threads)
-/// - `@cfg(runtime = "no_heap")` → EmbeddedRuntime with StackAllocator
-/// - `@cfg(runtime = "embedded")` → EmbeddedRuntime (minimal)
-///
+type RuntimeCallback is { call: fn(&mut ExecutionEnv) };
 
-/// ## Example
-/// ```verum
-/// fn main() {
-///  runtime.init().expect("Failed to initialize runtime");
-///  defer runtime.shutdown();
-///
-
-///  // Runtime is now available
-///  let env = runtime.current_env();
-///  print(f"CBGR tier: {env.memory.cbgr_tier}");
-/// }
-/// ```
-public fn init() -> Result<(), RuntimeInitError> {
-    @cfg(runtime = "full")
-    {
-        match FullRuntime.init() {
-            Result.Ok(runtime) => return install_runtime(runtime),
-            Result.Err(e) => return Result.Err(e),
-        }
+implement RuntimeOperation for RuntimeCallback {
+    fn apply(self, env: &mut ExecutionEnv) {
+        let operation = self.call;
+        operation(env);
     }
+}
 
-    @cfg(runtime = "single_thread")
-    {
-        match SingleThreadRuntime.init() {
-            Result.Ok(runtime) => return install_runtime(runtime),
-            Result.Err(e) => return Result.Err(e),
-        }
-    }
+/// Run a synchronous callback with a fresh environment. The previous context frame is
+/// restored on return and unwind. Nested calls receive distinct environments.
+public fn run(operation: fn(&mut ExecutionEnv)) -> Result<(), RuntimeScopeError> {
+    run_operation(RuntimeCallback { call: operation })
+}
 
-    @cfg(runtime = "no_async")
-    {
-        match SyncRuntime.init() {
-            Result.Ok(runtime) => return install_runtime(runtime),
-            Result.Err(e) => return Result.Err(e),
-        }
-    }
-
-    @cfg(any(runtime = "no_heap", runtime = "embedded"))
-    {
-        match EmbeddedRuntime.init() {
-            Result.Ok(runtime) => return install_runtime(runtime),
-            Result.Err(e) => return Result.Err(e),
-        }
-    }
-
+/// Run a declared operation, including one that enters another runtime scope.
+public fn run_operation<Work: RuntimeOperation>(operation: Work) -> Result<(), RuntimeScopeError> {
+    let frame = RuntimeFrame.enter()?;
+    let mut env = ExecutionEnv.new();
+    operation.apply(&mut env);
     Result.Ok(())
 }
 
-/// Initialize the runtime with a custom configuration.
-///
+fn as_allocator<A: Alloc>(allocator: &A) -> &dyn Alloc { allocator }
 
-/// ## Example
-/// ```verum
-/// type MyRuntime is {
-///  allocator: MyCustomAllocator,
-///  executor: ProfileExecutor,
-///  io_driver: PollDriver,
-/// };
-///
+@cfg(feature = "async")
+fn as_executor<E: RuntimeExecutor>(executor: &E) -> &dyn RuntimeExecutor { executor }
 
-/// implement RuntimeConfig for MyRuntime { ... }
-///
+@cfg(feature = "io")
+fn as_driver<D: RuntimeIoDriver>(driver: &D) -> &dyn RuntimeIoDriver { driver }
 
-/// fn main() {
-///  runtime.init_with<MyRuntime>().expect("Failed to initialize");
-///  // ...
-/// }
-/// ```
-public fn init_with<R: RuntimeConfig>() -> Result<(), RuntimeInitError> {
-    let runtime = R.init()?;
-    install_runtime(runtime)
-}
-
-/// Shutdown the runtime and release all resources.
-///
-
-/// Must be called before program exit to ensure proper cleanup.
-/// All spawned tasks should complete before calling shutdown.
-public fn shutdown() {
-    if !is_initialized() {
-        return;
-    }
-
-    // Shutdown in reverse initialization order
-    @cfg(feature = "async")
-    {
-        let env = current_env_mut();
-        if let Maybe.Some(executor) = env.concurrency.executor {
-            executor.shutdown();
-        }
-    }
-
-    @cfg(feature = "io")
-    {
-        let env = current_env_mut();
-        env.concurrency.io_driver.shutdown();
-    }
-
-    // Clear thread-local storage
-    ctx_clear(EXEC_ENV_SLOT as UInt8);
-    ctx_clear(SUPERVISOR_SLOT as UInt8);
-    ctx_clear(RECOVERY_SLOT as UInt8);
-}
-
-// =============================================================================
-// Internal Implementation
-// =============================================================================
-
-/// Counter for generating unique environment IDs
-static mut ENV_ID_COUNTER: UInt64 = 0;
-
-/// Get the next unique environment ID
-fn next_env_id() -> UInt64 {
-    unsafe {
-        ENV_ID_COUNTER = ENV_ID_COUNTER + 1;
-        ENV_ID_COUNTER
-    }
-}
-
-/// Install a configured runtime into thread-local storage
-fn install_runtime<R: RuntimeConfig>(runtime: R) -> Result<(), RuntimeInitError> {
-    // Build ExecutionEnv from runtime configuration
-    let env = ExecutionEnv {
-        id: next_env_id(),
-        created_at: monotonic_nanos(),
-        parent_id: Maybe.None,
-        flags: EnvFlags.default(),
-        memory: MemoryContext {
-            cbgr_tier: detect_cbgr_tier(),
-            allocator: runtime.allocator_ref(),
-            // T1367 — these three were omitted, and an omitted field is
-            // not a compile error on the annotated path: it reads back
-            // as a float zero whatever the declared type says.
-            gen_tracker: GenTracker.new(),
-            send_boundary: false,
-            send_boundary_count: 0,
-        },
-        capabilities: CapabilityContext {
-            slots: ContextSlots.new(),
-            static_deps: Map.new(),
-            dynamic_ctx: Map.new(),
-            parent_snapshot: Maybe.None,
-            middleware_chain: MiddlewareChain.empty(),
-        },
-        error_recovery: RecoveryContext.new(),
-        concurrency: ConcurrencyContext {
-            @cfg(feature = "async")
-            executor: Maybe.Some(runtime.executor_handle() as &dyn RuntimeExecutor),
-            @cfg(feature = "io")
-            io_driver: runtime.io_driver_ref(),
-            isolation: EnvIsolationLevel.Shared,
-            parallelism: detect_parallelism(),
-            task_id: EnvTaskId.main(),
-            // T1367 — `restart_policy` and `task_locals` were omitted here
-            // while `ExecutionEnv.new` in core/runtime/env.vr sets both.
-            // Two construction sites of one type disagreeing about its
-            // shape, and neither was reported: an omitted field is not a
-            // compile error on this path, and what the slot holds is not
-            // of the declared type. Same values as env.vr's, so the two
-            // sites now agree.
-            restart_policy: Maybe.None,
-            task_locals: TaskLocalStorage {
-                slots: [&() as &dyn Any; 8],
-                slot_count: 0,
-            },
-        },
+/// Initialize a profile for one callback, borrow its services for the environment and
+/// shut the profile down when the callback and its environment have finished.
+public fn with_runtime<R: RuntimeConfig, F: fn(&R, &mut ExecutionEnv)>(operation: F) -> Result<(), RuntimeScopeError>
+where R.Allocator: Alloc, R.Executor: RuntimeExecutor, R.IoDriver: RuntimeIoDriver
+{
+    let owner = match R.init() {
+        Result.Ok(profile) => RuntimeOwner { profile: profile },
+        Result.Err(error) => return Result.Err(RuntimeScopeError.Initialization(error)),
     };
-
-    // Store in thread-local context slot
-    ctx_set(EXEC_ENV_SLOT as UInt8, &env as &unsafe Byte);
-
+    let frame = RuntimeFrame.enter()?;
+    let mut executor: Maybe<&dyn RuntimeExecutor> = Maybe.None;
+    let mut driver: Maybe<&dyn RuntimeIoDriver> = Maybe.None;
+    @cfg(feature = "async")
+    { executor = Maybe.Some(as_executor(owner.profile.executor_handle())); }
+    @cfg(feature = "io")
+    { driver = Maybe.Some(as_driver(owner.profile.io_driver_ref())); }
+    let mut env = ExecutionEnv.configured(as_allocator(owner.profile.allocator_ref()), executor, driver);
+    operation(&owner.profile, &mut env);
     Result.Ok(())
-}
-
-/// Detect optimal CBGR tier based on platform capabilities
-fn detect_cbgr_tier() -> ExecutionTier {
-    // Tier 0: Full runtime checks (default for debug)
-    @cfg(debug_assertions)
-    {
-        return ExecutionTier.Tier0_Full;
-    }
-
-    // Tier 1: Epoch-based (production default)
-    @cfg(all(not(debug_assertions), not(runtime = "embedded")))
-    {
-        return ExecutionTier.Tier1_Epoch;
-    }
-
-    // Tier 2: Generation-only (embedded with some safety)
-    @cfg(all(runtime = "embedded", feature = "cbgr_gen"))
-    {
-        return ExecutionTier.Tier2_Gen;
-    }
-
-    // Tier 3: Unchecked (embedded, performance-critical)
-    @cfg(all(runtime = "embedded", not(feature = "cbgr_gen")))
-    {
-        return ExecutionTier.Tier3_Unchecked;
-    }
-}
-
-/// Detect available parallelism for this platform
-fn detect_parallelism() -> ParallelismConfig {
-    // Default single-threaded configuration
-    ParallelismConfig {
-        worker_count: 1,
-        affinity: CpuAffinity.None,
-    }
 }
 
 // =============================================================================
@@ -534,22 +341,8 @@ fn detect_parallelism() -> ParallelismConfig {
 public type Runtime is ();
 
 implement Runtime {
-    /// Get the current global CBGR epoch.
-    ///
-
-    /// Returns 0 when the runtime has not been initialized or CBGR is
-    /// not active (e.g., embedded targets).
-    public fn current_epoch() -> UInt32 {
-        if is_initialized() {
-            let env = current_env();
-            // The epoch lives in the memory context; surface a summary value.
-            // CBGR allocation headers store epoch in the lower 16 bits of a
-            // UInt32 field, so the return type must be UInt32 to match.
-            0 as UInt32
-        } else {
-            0 as UInt32
-        }
-    }
+    /// This metrics facade currently reports zero for the global epoch.
+    public fn current_epoch() -> UInt32 { 0 as UInt32 }
 
     /// Get the current runtime memory usage in bytes.
     ///
@@ -559,17 +352,8 @@ implement Runtime {
         0
     }
 
-    /// Advance the global CBGR epoch.
-    ///
-
-    /// This increments the epoch counter, invalidating all references
-    /// created before this point. Used primarily in testing and manual
-    /// memory management scenarios.
-    public fn advance_epoch() {
-        // Epoch advancement is handled by the CBGR subsystem
-        // In the interpreter, this increments the global epoch counter
-        // In AOT, this calls the CBGR epoch advancement intrinsic
-    }
+    /// Epoch advancement through the metrics facade is currently unavailable.
+    public fn advance_epoch() {}
 
     /// Get the number of active allocations.
     public fn allocation_count() -> Int {

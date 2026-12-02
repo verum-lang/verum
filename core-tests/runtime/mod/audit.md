@@ -1,5 +1,11 @@
 # `runtime/mod` audit
 
+`run` and `run_operation` now lend the environment to a synchronous callback. The
+current coverage includes nested scope restoration, an issued capability and its
+expired-holder rejections, and profile cleanup during ordinary return and panic.
+The numbered audit below records the former TLS accessors for comparison.
+
+
 Module: `core/runtime/mod.vr` (643 LOC) — runtime module root.
 Re-exports the public surface from 9 submodules under a single
 `core.runtime.*` namespace.
