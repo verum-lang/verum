@@ -376,8 +376,13 @@ RETURNS, and `*map.entry(k).or_insert_with(f) += 1` would write to a
 stack temp instead of the map — no crash, no diagnostic, a map that
 silently stops counting.
 
-The `RefField` arm keeps the killing walk bit-for-bit, because changing
-that arm's verdict is a separate question with T1056 attached to it.
+At the producer, `RefField` follows each live alias through the function's
+control-flow graph. A `Deref` or `Ret` on a reachable path needs the field
+address. A comparison or variant constructor that writes the same register
+defines a fresh value on that path. Other branches and surviving copies
+retain the original field reference. This lets a method read a nested
+record and then reuse the receiver register for its Boolean result. The
+bounded analysis reports a lowering error if it exhausts its state budget.
 
 ---
 

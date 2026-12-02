@@ -10888,11 +10888,7 @@ fn load_returned_slot_address<'ctx>(
                 .and_then(|fd| fd.instructions.as_ref())
         })
         .map(|here| {
-            slot_address_fate(
-                &here[ctx.current_vbc_instr_idx() + 1..],
-                dst,
-                Aliasing::Conservative,
-            )
+            caller_slot_address_fate(&here[ctx.current_vbc_instr_idx() + 1..], dst)
         })
         .unwrap_or(SlotAddressFate::DerefedHere);
     let load = callee_hands_back_address && wanted_here == SlotAddressFate::Dropped;
@@ -24289,115 +24285,32 @@ fn emit_slice_elem_load<'ctx>(
     env.elem_width(ctx.builder(), fatref_ptr, "sl")
 }
 
-/// What becomes of a slot ADDRESS held in `seed` before this function
-/// ends?
-///
-/// **SLOT-ESCAPE-WALK-1 (T1188)** — extracted from the RefField arm
-/// below, where it decided `yield_slot_address`. Lifted out because the
-/// CALL SITE needs the same answer about a CALLEE: `fn as_str(&self) ->
-/// &Text { &self.inner }` compiles to a RETURNED slot address, and the
-/// caller is then the one that must load through it.
-///
-/// The walk starts after the producer. `Mov` propagates the alias set,
-/// recognized replacements and consumed owners kill their previous aliases
-/// in killing mode, and the first use of a live alias as a reference
-/// determines its fate. It is
-/// O(instructions), and a function with no seed answers without
-/// walking.
-///
-/// The fates are kept apart rather than collapsed to a bool because the
-/// two callers ask different questions of the same walk: RefField asks
-/// "does the address leave this instruction's own function", the call
-/// site asks "does the callee hand one back". Only `Returned` answers
-/// the second.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SlotAddressFate {
-    /// Nothing reads it as an address — every consumer wants the VALUE.
     Dropped,
-    /// `Deref` consumes it here; that arm performs the load.
     DerefedHere,
-    /// `DerefMut` writes THROUGH it here, so the address is the point.
     StoredThrough,
-    /// `Ret` hands it to the caller, which becomes the consumer.
     Returned,
 }
 
-/// How the forward walk treats a write to a register already in the
-/// alias set.
-///
-/// **BRANCH-BLIND-ALIAS-KILL-1 (T1188)** — the walk is linear over an
-/// instruction list that has branches in it, so two `Mov`s into the same
-/// register may be on MUTUALLY EXCLUSIVE arms and are seen as
-/// consecutive. Measured in `MapEntry.or_insert_with`:
-///
-/// ```text
-///  6: Call { dst: Reg(5), ... }        entry.get_mut()      seed {5}
-///  7: Mov  { dst: 2, src: 5 }          Occupied arm         alias {2,5}
-/// 17: Mov  { dst: 2, src: 6 }          Vacant arm — KILLED 2
-/// 20: Ret  { value: 8 }                8 came from 2, unseen
-/// ```
-///
-/// so the walk answered `Dropped` for a value the function RETURNS. The
-/// two readers need opposite treatments of that:
-///
-/// * `Killing` — a recognized register replacement or consuming drop
-///   ends its previous alias. The RefField producer uses this mode.
-/// * `Conservative` — never remove. The alias set over-approximates, so
-///   every error ends in "this address is wanted here", which means "do
-///   not load", which is what the compiler did before this change. The
-///   call site uses this because its dangerous direction is the other
-///   one: loading through a `&mut` that the caller returns would hand
-///   back a value where an address was promised, and
-///   `*map.entry(k).or_insert_with(f) += 1` would stop writing to the
-///   map with nothing to see.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Aliasing {
-    Killing,
-    Conservative,
-}
-
-fn slot_address_fate(
-    instrs: &[verum_vbc::Instruction],
-    seed: u16,
-    aliasing: Aliasing,
-) -> SlotAddressFate {
-    let mut alias = verum_common::Set::new();
-    alias.insert(seed);
-    for ins in instrs.iter() {
-        match ins {
-            verum_vbc::Instruction::Mov { dst: d, src } if alias.contains(&src.0) => {
-                alias.insert(d.0);
+/// A call result may still be returned on an earlier branch even when an
+/// unrelated branch reuses the register. Keep every observed copy here:
+/// loading a possibly forwarded mutable reference would sever it from its slot.
+fn caller_slot_address_fate(instructions: &[Instruction], seed: u16) -> SlotAddressFate {
+    let mut aliases = verum_common::Set::from_iter([seed]);
+    for instruction in instructions {
+        match instruction {
+            Instruction::Mov { dst, src } if aliases.contains(&src.0) => {
+                aliases.insert(dst.0);
             }
-            // A dereference consumes the old operand before defining its new result.
-            verum_vbc::Instruction::Deref { ref_reg, .. } if alias.contains(&ref_reg.0) => {
+            Instruction::Deref { ref_reg, .. } if aliases.contains(&ref_reg.0) => {
                 return SlotAddressFate::DerefedHere;
             }
-            verum_vbc::Instruction::Mov { dst: d, .. }
-            | verum_vbc::Instruction::Deref { dst: d, .. }
-            | verum_vbc::Instruction::DropTyped { src: d, .. }
-            | verum_vbc::Instruction::LoadI { dst: d, .. }
-            | verum_vbc::Instruction::LoadSmallI { dst: d, .. }
-            | verum_vbc::Instruction::LoadUnit { dst: d }
-            | verum_vbc::Instruction::GetF { dst: d, .. }
-            | verum_vbc::Instruction::Call { dst: d, .. }
-            | verum_vbc::Instruction::CallM { dst: d, .. }
-            | verum_vbc::Instruction::CallG { dst: d, .. }
-            | verum_vbc::Instruction::CallClosure { dst: d, .. }
-            | verum_vbc::Instruction::CallClosureTyped { dst: d, .. }
-            | verum_vbc::Instruction::CallV { dst: d, .. }
-            | verum_vbc::Instruction::CallC { dst: d, .. }
-            | verum_vbc::Instruction::CallR { dst: d, .. }
-                if aliasing == Aliasing::Killing =>
-            {
-                alias.remove(&d.0);
-            }
-            verum_vbc::Instruction::DerefMut { ref_reg, .. } if alias.contains(&ref_reg.0) => {
+            Instruction::DerefMut { ref_reg, .. } if aliases.contains(&ref_reg.0) => {
                 return SlotAddressFate::StoredThrough;
             }
-            verum_vbc::Instruction::Ret { value } => {
-                if alias.contains(&value.0) {
-                    return SlotAddressFate::Returned;
-                }
+            Instruction::Ret { value } if aliases.contains(&value.0) => {
+                return SlotAddressFate::Returned;
             }
             _ => {}
         }
@@ -24859,35 +24772,18 @@ fn lower_cbgr_extended<'ctx>(
             // of `&self.x` would have to deref first — which is
             // precisely the Deref case, and it is the CONSUMER that
             // performs the load in both address shapes.
-            let yield_slot_address = {
-                {
-                    ctx.vbc_module()
-                        .and_then(|vbc| {
-                            ctx.func_name_index()
-                                .and_then(|ix| ix.find_by_name(ctx.function_name().as_str()))
-                                .and_then(|entry| vbc.functions.get(entry.index))
-                                .and_then(|fd| fd.instructions.as_ref())
-                        })
-                        .map(|instrs| {
-                            // Both address fates, exactly as before the
-                            // walk was split: consumed HERE by `Deref`
-                            // (T1155) or handed to the caller by `Ret`
-                            // (T1056).  `StoredThrough` is deliberately
-                            // NOT here — it is new information this arm
-                            // has never acted on, and reading it would
-                            // change a verdict this task did not measure.
-                            matches!(
-                                slot_address_fate(
-                                    &instrs[ctx.current_vbc_instr_idx() + 1..],
-                                    dst,
-                                    Aliasing::Killing,
-                                ),
-                                SlotAddressFate::DerefedHere | SlotAddressFate::Returned
-                            )
-                        })
-                        .unwrap_or(false)
-                }
-            };
+            let yield_slot_address = ctx.vbc_module()
+                .and_then(|vbc| {
+                    ctx.func_name_index()
+                        .and_then(|ix| ix.find_by_name(ctx.function_name().as_str()))
+                        .and_then(|entry| vbc.functions.get(entry.index))
+                        .and_then(|fd| fd.instructions.as_ref())
+                })
+                .map(|body| super::vbc_lowering::field_borrow_needs_address(
+                    body, ctx.current_vbc_instr_idx(), verum_vbc::Reg(dst),
+                ))
+                .transpose()?
+                .unwrap_or(false);
             if std::env::var("VERUM_TRACE_REFFIELD").is_ok() {
                 let fd_found = ctx.vbc_module().and_then(|vbc| {
                     ctx.func_name_index()

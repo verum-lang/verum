@@ -64,7 +64,7 @@ use super::instruction::{integer_branch_condition, lower_instruction_with_produc
 #[path = "instruction_flow.rs"]
 mod instruction_flow;
 use instruction_flow::InstructionFlow;
-pub(super) use instruction_flow::{has_linear_fallthrough, unwind_cleanup_ranges};
+pub(super) use instruction_flow::{field_borrow_needs_address, has_linear_fallthrough, unwind_cleanup_ranges};
 use super::types::{RefTier, TypeLowering};
 use super::well_known_types::WellKnownType as WKT;
 use verum_common::well_known_types::type_names as tn;

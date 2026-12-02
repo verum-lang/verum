@@ -25,6 +25,52 @@ fn a_terminal_instruction_has_no_normal_successor() {
 }
 
 #[test]
+fn field_borrow_survives_only_along_paths_that_keep_its_register_or_a_copy() {
+    let field = I::CbgrExtended {
+        sub_op: verum_vbc::instruction::CbgrSubOpcode::RefField as u8,
+        operands: vec![4, 0, 0],
+    };
+    for replacement in [
+        I::CmpI { dst: Reg(4), a: Reg(1), b: Reg(2), op: CompareOp::Eq },
+        I::CmpU { dst: Reg(4), a: Reg(1), b: Reg(2), sub_op: verum_vbc::instruction::CmpSubOpcode::LtU },
+        I::CmpF { dst: Reg(4), a: Reg(1), b: Reg(2), op: CompareOp::Eq },
+        I::MakeVariant { dst: Reg(4), tag: 0, field_count: 0 },
+        I::MakeVariantTyped { dst: Reg(4), type_id: 515, tag: 0, field_count: 0 },
+        field.clone(),
+    ] {
+        let returns = I::Ret { value: Reg(4) };
+        let killed = [field.clone(), replacement.clone(), returns.clone()];
+        assert!(!super::field_borrow_needs_address(&killed, 0, Reg(4)).unwrap());
+
+        let branch = [
+            field.clone(), I::JmpIf { cond: Reg(0), offset: 2 },
+            replacement.clone(), returns,
+        ];
+        assert!(super::field_borrow_needs_address(&branch, 0, Reg(4)).unwrap());
+
+        let copy = [
+            field.clone(), I::Mov { dst: Reg(5), src: Reg(4) },
+            replacement, I::Ret { value: Reg(5) },
+        ];
+        assert!(super::field_borrow_needs_address(&copy, 0, Reg(4)).unwrap());
+    }
+}
+
+#[test]
+fn field_borrow_analysis_limits_many_simultaneous_aliases() {
+    let mut body = List::from_iter([I::CbgrExtended {
+        sub_op: verum_vbc::instruction::CbgrSubOpcode::RefField as u8,
+        operands: vec![1, 0, 0],
+    }]);
+    for dst in 2..802 {
+        body.push(I::Mov { dst: Reg(dst), src: Reg(1) });
+    }
+    body.push(I::RetV);
+    let err = super::field_borrow_needs_address(&body, 0, Reg(1)).unwrap_err();
+    assert!(err.to_string().contains("native field-borrow analysis limit"));
+}
+
+#[test]
 fn word_width_requires_a_word_on_every_loop_and_recovery_edge() {
     use verum_common::Set;
     use verum_vbc::instruction::UnaryIntOp;

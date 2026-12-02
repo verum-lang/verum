@@ -80,6 +80,41 @@ fn returned_call_result_does_not_retain_field_reference_identity() {
     }
 }
 
+#[test]
+fn comparing_a_nested_field_and_returning_a_variant_preserves_the_receiver() {
+    source_image::run(r#"
+        type Scale is Raw | Rounded;
+        type Reading is Missing | Present(Int);
+        type Sample is { padding: Int, number: Int };
+        type Meter is { sample: Sample };
+        type Device is { meter: Meter, serial: Int };
+        implement Sample {
+            fn read(&self, scale: Scale) -> Int {
+                match scale { Scale.Raw => self.number, Scale.Rounded => 0 }
+            }
+        }
+        implement Meter {
+            fn ready(&self) -> Bool { self.sample.read(Scale.Raw) == 23 }
+        }
+        implement Device {
+            fn current(&self) -> Reading {
+                if self.meter.ready() { Reading.Present(self.serial) } else { Reading.Missing }
+            }
+        }
+        fn device(n: Int) -> Device {
+            Device { meter: Meter { sample: Sample { padding: 5, number: n } }, serial: 73 }
+        }
+        fn main() -> Int {
+            let cold = device(0);
+            let hot = device(23);
+            if cold.meter.ready() { return 11; }
+            if !hot.meter.ready() { return 12; }
+            if !(cold.current() is Reading.Missing) { return 13; }
+            match hot.current() { Reading.Present(n) => n, Reading.Missing => 14 }
+        }
+    "#);
+}
+
 fn execute(source: &str, first: i64, second: i64, choose: bool) -> (i64, [i64; 5]) {
     execute_with_runtime(source, first, second, choose, &[])
 }

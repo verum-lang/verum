@@ -94,6 +94,62 @@ impl<'a> Edges<'a> {
     }
 }
 
+/// Follow this particular field borrow, including copies that survive a write
+/// to the original register. A write kills the old value only on its own path.
+/// Each reachable (instruction, alias register) pair is queued at most once.
+pub(in crate::llvm) fn field_borrow_needs_address(
+    body: &[Instruction],
+    producer: usize,
+    seed: verum_vbc::Reg,
+) -> Result<bool> {
+    use verum_vbc::Instruction as I;
+
+    const MAX_ALIAS_STATES: usize = 262_144;
+    let start = (producer + 1, seed);
+    let mut pending = List::from_iter([start]);
+    let mut visited = verum_common::Set::from_iter([start]);
+    while let Some((pc, live)) = pending.pop() {
+        let Some(op) = body.get(pc) else { continue };
+        let mut copied_to = None;
+        match op {
+            I::Ret { value } if *value == live => return Ok(true),
+            I::Deref { ref_reg, .. } if *ref_reg == live => return Ok(true),
+            I::Mov { dst, src } if *src == live => copied_to = Some(*dst),
+            I::Mov { dst, .. } | I::Deref { dst, .. } | I::DropTyped { src: dst, .. }
+            | I::LoadI { dst, .. } | I::LoadSmallI { dst, .. } | I::LoadUnit { dst }
+            | I::GetF { dst, .. } | I::Call { dst, .. } | I::CallM { dst, .. }
+            | I::CallG { dst, .. } | I::CallClosure { dst, .. } | I::CallClosureTyped { dst, .. }
+            | I::CallV { dst, .. } | I::CallC { dst, .. } | I::CallR { dst, .. }
+            | I::MakeVariant { dst, .. } | I::MakeVariantTyped { dst, .. }
+                if *dst == live => continue,
+            I::CbgrExtended { sub_op, operands }
+                if *sub_op == verum_vbc::instruction::CbgrSubOpcode::RefField as u8
+                    && verum_vbc::encoding::decode_reg(operands, &mut 0).ok() == Some(live) =>
+            {
+                continue;
+            }
+            _ if op.intrinsic_result_type().is_some_and(|(dst, _)| dst == live) => continue,
+            _ => {}
+        }
+        let mut exhausted = false;
+        Edges::of(op).successors(pc, body.len(), |next| {
+            for reg in std::iter::once(live).chain(copied_to) {
+                if !exhausted && visited.insert((next, reg)) {
+                    if visited.len() > MAX_ALIAS_STATES {
+                        exhausted = true;
+                        break;
+                    }
+                    pending.push((next, reg));
+                }
+            }
+        })?;
+        if exhausted {
+            return Err(LlvmLoweringError::unsupported("native field-borrow analysis limit"));
+        }
+    }
+    Ok(false)
+}
+
 /// Start and exclusive end of the typed drops in each exceptional rethrow
 /// prefix. The bytecode validator enforces the single exceptional entry.
 pub(in crate::llvm) fn unwind_cleanup_ranges(body: &[Instruction]) -> verum_common::Map<usize, usize> {
