@@ -34,6 +34,10 @@ pub(crate) struct SourceTypeRegistration {
     /// Environment slots known at a literal or static function value. An
     /// erased callable parameter has no such receipt.
     pub(super) callable_inputs: Map<verum_ast::Span, Option<List<Type>>>,
+    /// A selected bound method can borrow a pointee that already lives outside
+    /// its callable. All observations of the expression must agree.
+    pub(super) bound_method_external_storage: Map<verum_ast::Span, bool>,
+    pub(super) lending_callable_values: Map<verum_ast::Span, List<List<Text>>>,
     /// Isolated source evidence retained during a single top-level item.
     pub(super) receiver_proofs: Option<super::callable_properties::ReceiverProofs>,
     /// The callee of a direct call has its own selected-call receipt.

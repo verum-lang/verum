@@ -1645,12 +1645,12 @@ impl TypeChecker {
     /// can copy its existing reference. Taking the address of an inline field
     /// creates a loan of different storage.
     pub(super) fn receiver_result_only_uses_payloads(
-        &mut self, body: &ReturnedValue, subject: &Type, span: verum_ast::Span,
+        &mut self, body: &ReturnedValue, subject: &Type, output: &Type, span: verum_ast::Span,
     ) -> bool {
         use ReturnedValueNode as Node;
         if !body.writes.is_empty() { return false; }
         let receiver = Type::Reference { mutable: false, inner: Box::new(subject.clone()) };
-        let Some(facts) = self.returned_body_types(body, &[], Some(&receiver), Some(subject), span)
+        let Some(facts) = self.returned_body_types(body, &[], Some(&receiver), Some(output), span)
             else { return false; };
         let mut outside: List<bool> = List::new();
         for (index, node) in body.nodes.iter().enumerate() {

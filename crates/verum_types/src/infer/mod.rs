@@ -42,6 +42,7 @@ mod preparation;
 mod dependent_records;
 mod dependent_methods;
 mod reference_origin;
+mod bound_callable_loans;
 mod returned_values;
 mod stored_loans;
 mod write_places;

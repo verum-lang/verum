@@ -317,6 +317,9 @@ pub struct TypeScheme {
     /// An immutable local callable identified by its checked body returns a
     /// shared reference stored in its capture, independently of its arguments.
     pub(crate) returns_shared_capture: bool,
+    /// A callable at one of these field paths may return a loan of its own
+    /// captured receiver. A path also bounds any uninspected descendants.
+    pub(crate) lending_callable_fields: List<List<Text>>,
     /// Installed only by the language registrar for a direct terminating
     /// operation. A source function returning Never has its own write footprint.
     pub(crate) builtin_trap_arity: Option<usize>,
@@ -634,6 +637,7 @@ impl TypeScheme {
             receiver_kind: None,
             returned_value: None,
             returns_shared_capture: false,
+            lending_callable_fields: List::new(),
             builtin_trap_arity: None,
             explicit_method_vars: None,
             value_parameters: List::new(),
@@ -2465,6 +2469,17 @@ impl TypeEnv {
 
     pub(crate) fn binds_in_current_scope(&self, name: &str) -> bool {
         self.bindings.contains_key(name)
+    }
+
+    pub(crate) fn local_lending_callable_fields(&mut self, name: &str) -> Option<&mut List<List<Text>>> {
+        let mut scope = self;
+        while scope.parent.is_some() {
+            if let Some(binding) = scope.bindings.get_mut(name) {
+                return Some(&mut binding.lending_callable_fields);
+            }
+            scope = scope.parent.as_deref_mut()?;
+        }
+        None
     }
 
     /// Whether the first visible binding is a declared type-parameter mirror.

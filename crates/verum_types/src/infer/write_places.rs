@@ -23,7 +23,7 @@ pub(super) enum PlaceOperand {
     Value(Option<EvaluatedOperand>),
 }
 
-fn unparen(mut expr: &Expr) -> &Expr {
+pub(super) fn unparen(mut expr: &Expr) -> &Expr {
     while let ExprKind::Paren(inner) = &expr.kind {
         expr = inner;
     }
@@ -259,6 +259,7 @@ impl TypeChecker {
             self.type_registry.register_expr(expr.span, ty.clone());
         }
         let operand = unparen(expr);
+        self.observe_lending_callable_fields(operand);
         // Inference can skip all parentheses in one step. Cleanup and call
         // selection inspect the inner operation, which has its own source span.
         if operand.span != expr.span && !operand.span.is_empty()

@@ -555,7 +555,7 @@ impl TypeChecker {
                 &requirement.method,
                 &graph,
                 &mut remaining,
-            ) && self.receiver_result_only_uses_payloads(&body, &subject, site)
+            ) && self.receiver_result_only_uses_payloads(&body, &subject, &subject, site)
             {
                 return Ok(());
             }

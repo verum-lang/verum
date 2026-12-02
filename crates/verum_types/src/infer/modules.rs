@@ -22155,7 +22155,36 @@ impl TypeChecker {
         let actual = crate::protocol::inherent_receiver_view(pattern, receiver, value.receiver_kind);
         let binding = self.unifier.unify(pattern, actual.as_ref(), span)?;
         value.ty = self.instantiate_method_for_receiver(&value.ty.apply_subst(&binding), receiver);
+        let shared_method = value.receiver_kind == Some(crate::core_metadata::ReceiverKind::SelfRef);
+        let borrowed_receiver = shared_method
+            && matches!(captured, Type::Reference { mutable: false, inner } | Type::CheckedReference { mutable: false, inner }
+                if self.types_equivalent(inner, &pattern.apply_subst(&binding)));
         self.check_named_callable_contract(&scheme, span, &mut value, Some(receiver))?;
+        let Type::Function { params, contexts, return_type, .. } = &value.ty else {
+            return Ok(Some(value.ty));
+        };
+        let Some(mutable_result) = self.reference_mode(return_type, span)? else {
+            return Ok(Some(value.ty));
+        };
+        let stored_receiver_payload = if shared_method
+            && params.is_empty() && contexts.as_ref().is_none_or(|required| required.is_empty())
+            && !mutable_result {
+            scheme.returned_value.as_ref().is_some_and(|body|
+                self.receiver_result_only_uses_payloads(body, captured, return_type, span))
+        } else { false };
+        let complete_capture = shared_method && !mutable_binding
+            && (!self.carries_stored_loan(captured) || self.complete_slot_value_origins(place));
+        let external_storage = complete_capture && (borrowed_receiver || stored_receiver_payload);
+        self.source_type_registration.bound_method_external_storage.entry(span)
+            .and_modify(|previous| *previous &= external_storage).or_insert(external_storage);
+        if complete_capture {
+            // Formation moves the receiver or copies its reference. A loan of
+            // the bound value's own storage arises only when it is invoked.
+            let origins = self.aggregate_origins(place, captured);
+            self.record_owned_value_origins(span, Some(origins), true);
+        } else {
+            self.record_evaluated_origins(span, None);
+        }
         Ok(Some(value.ty))
     }
 

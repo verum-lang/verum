@@ -9847,6 +9847,7 @@ impl TypeChecker {
                     scheme.returns_shared_capture = !is_mutable_binding
                         && matches!(scheme.ty, Type::Function { .. })
                         && self.is_stored_shared_reference_callable(val);
+                    scheme.lending_callable_fields = self.lending_callable_fields(val);
                     // Resolve an alias while its initializer's lexical bindings
                     // are still visible (the new pattern may shadow one).
                     let origin = if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
@@ -12011,6 +12012,7 @@ with .to_float() or .to_int() (at {:?})",
                     let carries = tc.carries_stored_loan(&stored);
                     let complete = carries && tc.complete_slot_value_origins(right);
                     tc.retain_assignment_origins(left, &origins, carries, complete)?;
+                    tc.store_lending_callable_fields(left, right);
                     Ok(stored)
                 })?;
                 self.record_receiver_field_assignment(_span, left, right, &stored_type);

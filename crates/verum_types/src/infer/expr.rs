@@ -6183,11 +6183,12 @@ impl TypeChecker {
     /// balanced.
     fn enter_closure_capture_tracking(
         &mut self,
-        span: Span,
+        expression: &Expr,
         body: &Expr,
         params: &[verum_ast::expr::ClosureParam],
         is_move: bool,
     ) -> Result<(crate::aliasing::RefId, super::reference_origin::ClosureCaptures)> {
+        let span = expression.span;
         // Determine which outer variables the closure references. Must run
         // BEFORE entering closure scope, or the lookup sees the closure's own
         // bindings instead of the enclosing ones.
@@ -6230,7 +6231,8 @@ impl TypeChecker {
             }
             self.source_type_registration.observe_callable_inputs(span, complete.then_some(owners));
         }
-        let copied = self.observe_closure_capture_origins(span, &captures);
+        let returns_shared_capture = self.is_stored_shared_reference_callable(expression);
+        let copied = self.observe_closure_capture_origins(span, &captures, returns_shared_capture);
         Ok((closure_id, copied))
     }
 
@@ -6293,7 +6295,7 @@ impl TypeChecker {
         else {
             unreachable!()
         };
-        let (closure_id, captures) = self.enter_closure_capture_tracking(expression.span, body, params, *move_)?;
+        let (closure_id, captures) = self.enter_closure_capture_tracking(expression, body, params, *move_)?;
         let saved = (
             self.residual_loan_target.take(),
             self.closure_return_scope.replace(super::reference_origin::ClosureReturnScope {

@@ -909,6 +909,7 @@ impl TypeChecker {
         &mut self,
         span: verum_ast::Span,
         captures: &[(verum_common::Text, Option<verum_common::Text>, crate::aliasing::CaptureMode, verum_ast::Span)],
+        returns_shared_capture: bool,
     ) -> ClosureCaptures {
         let mut origins = List::new();
         let mut copied = List::new();
@@ -946,7 +947,11 @@ impl TypeChecker {
                 copied.push(CopiedCapture { name: name.clone(), scheme, origins: payloads });
             }
         }
-        self.record_evaluated_origins(span, Some(origins));
+        // A callback that stores only one incoming shared reference carries
+        // exactly that loan when it replaces an owned record field.
+        let complete = returns_shared_capture && captures.len() == 1 && mutable_origins.is_empty()
+            && matches!(origins.as_slice(), [origin] if self.ctx.env.is_incoming_referent(origin.binding));
+        self.record_owned_value_origins(span, Some(origins), complete);
         ClosureCaptures { copied, mutable_origins }
     }
 
@@ -1210,6 +1215,25 @@ impl TypeChecker {
         (!origins.is_empty()).then_some(origins)
     }
 
+    fn callable_storage_loan(&mut self, operation: &Expr) -> Option<RecordReceiver> {
+        let operation = unparen(operation);
+        if !self.lending_callable_fields(operation).iter().any(|field| field.is_empty()) {
+            return None;
+        }
+        if let Some((place, ty)) = self.call_input_place(operation)
+            && self.is_callable_value(&ty)
+            && lexical_place_root(operation).is_some_and(|name| self.ctx.env.binding_loan_region(name).is_some())
+        {
+            return Some(place);
+        }
+        if !matches!(operation.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. }
+            | ExprKind::Field { .. } | ExprKind::Closure { .. }) { return None; }
+        let actual = self.observed_operand_type(operation)
+            .or_else(|| self.type_registry.lookup_expr(operation.span).cloned())?;
+        if !self.is_callable_value(&actual) { return None; }
+        self.ctx.env.borrowed_temporary(self.borrow_tracker.scope_depth() + 1, None)
+    }
+
     /// A call result may carry any evaluated input or callable capture unless
     /// the selected body establishes a narrower result. This observation is
     /// deliberately independent of permission to mutate those inputs.
@@ -1319,6 +1343,12 @@ impl TypeChecker {
         }
         if let Some(callable) = callable {
             self.collect_evaluated_operand_origins(callable, &mut found);
+            if self.reference_mode(result, span)?.is_some()
+                && let Some(storage) = self.callable_storage_loan(callable)
+                && !found.contains(&storage)
+            {
+                found.push(storage);
+            }
         }
         if let Some((receiver, borrowed)) = receiver {
             if borrowed {
@@ -1623,6 +1653,11 @@ impl TypeChecker {
     fn evaluated_result_origins(&self, value: &Expr) -> Option<&List<RecordReceiver>> {
         let value = unparen(value);
         match &value.kind {
+            ExprKind::Field { .. }
+                if self.source_type_registration.bound_method_external_storage.contains_key(&value.span) =>
+            {
+                self.evaluated_value_origins.get(&value.span)?.origins.as_ref()
+            }
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::MetaFunction { .. } | ExprKind::Closure { .. }
             | ExprKind::Binary { .. } | ExprKind::Index { .. } | ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Record { .. }
             | ExprKind::Comprehension { .. } | ExprKind::MapComprehension { .. } | ExprKind::SetComprehension { .. }

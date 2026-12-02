@@ -34,6 +34,52 @@ fn wrapping_a_callback_preserves_the_shared_reference_it_captured_from_its_calle
 }
 
 #[test]
+fn invoking_a_bound_method_keeps_its_owned_receiver_alive_for_the_returned_reference() {
+    let declarations = "
+        type Frame is { value:Int };
+        type Operation is { run:fn()->&Int };
+        type PairOps is { first:fn()->&Int, second:fn()->&Int };
+        implement Frame { fn read(&self)->&Int { &self.value } }
+        implement Payload { fn saved(&self)->&Int { self.ptr } }
+    ";
+    for valid in [
+        "fn use_local()->Int { let owner=Frame{value:31}; let read=owner.read; *read() }",
+        "fn outside(owner:&Frame)->&Int { let read=owner.read; let alias=read; alias() }",
+        "fn keep_operation()->fn()->&Int { let owner=Frame{value:31}; owner.read }",
+        "fn saved(input:&Int)->&Int { let owner=Payload{ptr:input,marker:31}; let read=owner.saved; read() }",
+        "fn stored(input:&Int)->&Int { let op=Operation{run:move || -> &Int {input}}; (op.run)() }",
+        "fn replaced(input:&Int)->&Int { let owner=Frame{value:31}; let mut op=Operation{run:owner.read};
+            op.run=move || -> &Int {input}; (op.run)() }",
+        "fn sibling(input:&Int)->&Int { let owner=Frame{value:31};
+            let pair=PairOps{first:owner.read,second:move || -> &Int {input}}; (pair.second)() }",
+        "fn in_order(input:&Int)->&Int { let owner=Frame{value:31}; let mut first:fn()->&Int=move || -> &Int {input};
+            let pair=PairOps{first,second:{first=owner.read; first}}; (pair.first)() }",
+    ] {
+        let errors = diagnostics(declarations, valid);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+    }
+    for invalid in [
+        "fn escaped()->&Int { let owner=Frame{value:31}; let read=owner.read; read() }",
+        "fn escaped()->&Int { let owner=Frame{value:31}; let read=owner.read; let alias=read; alias() }",
+        "fn escaped()->&Int { let owner=Frame{value:31}; let op=Operation{run:owner.read}; (op.run)() }",
+        "fn escaped()->&Int { ((Frame{value:31}).read)() }",
+        "fn escaped()->&Int { let owner=Frame{value:31}; let borrowed=&owner; let read=borrowed.read; read() }",
+        "fn escaped()->&Int { let local=9; let owner=Payload{ptr:&local,marker:31}; let read=owner.saved; read() }",
+        "fn escaped(input:&Int)->&Int { let owner=Frame{value:31}; let mut op=Operation{run:move || -> &Int {input}};
+            op.run=owner.read; (op.run)() }",
+        "fn escaped(input:&Int,flag:Bool)->&Int { let owner=Frame{value:31}; let mut op=Operation{run:move || -> &Int {input}};
+            if flag { op.run=owner.read; } (op.run)() }",
+        "fn escaped(input:&Int)->&Int { let owner=Frame{value:31};
+            let pair=PairOps{first:owner.read,second:move || -> &Int {input}}; (pair.first)() }",
+        "fn escaped(input:&Int)->&Int { let owner=Frame{value:31}; let mut first=owner.read;
+            let pair=PairOps{first,second:{first=move || -> &Int {input}; first}}; (pair.first)() }",
+    ] {
+        let errors = diagnostics(declarations, invalid);
+        assert!(errors.iter().any(|e| e.contains("does not live long enough")), "{invalid}: {errors:?}");
+    }
+}
+
+#[test]
 fn an_immediately_consumed_unwind_callback_can_transfer_an_external_mutable_reference() {
     let declarations = r#"
         type Site is { file: Text, line: Int, column: Int };
