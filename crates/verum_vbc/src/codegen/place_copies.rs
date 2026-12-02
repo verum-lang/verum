@@ -322,6 +322,9 @@ impl VbcCodegen {
                 self.semantic_formal_type(&ast, &self.ctx.current_generic_param_ids, &[])
             }
             ExprKind::Field { expr: receiver, field } => {
+                if let Some(slot) = self.declared_static_place(expr) {
+                    return self.static_cell_type(slot);
+                }
                 // The receiver's semantic declaration owns this projection.
                 // A layout offset or a same-named field on another type cannot
                 // supply its ownership or replace missing archive evidence.

@@ -179,14 +179,40 @@ fn execute(archive: &VbcArchive, source: &str) {
     .unwrap();
     for module in [module, wire] {
         let entry = module.find_function_by_name("app.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
         assert_eq!(
-            Interpreter::new(module.into())
-                .execute_function(entry)
-                .unwrap()
-                .try_as_i64(),
+            vm.execute_function(entry).unwrap().try_as_i64(),
             Some(73)
         );
     }
+}
+
+#[test]
+fn borrowed_method_replaces_a_qualified_archived_static() {
+    let provider = r#"
+        module core.provider;
+        public type Counter is { value: Int };
+        implement Counter {
+            public fn install(&mut self, value: Int) -> Int {
+                let old = self.value;
+                *self = Counter { value: value };
+                old
+            }
+        }
+        public static mut COUNT: Counter = Counter { value: 17 };
+        public fn current() -> Int { COUNT.value }
+    "#;
+    let archive = compile_provider(provider, "").unwrap();
+    execute(&archive, r#"
+        module app;
+        mount core.provider.current;
+        fn main() -> Int {
+            if core.provider.COUNT.install(71) != 17 || current() != 71 { return -1; }
+            if core.provider.COUNT.install(73) != 71 { return -2; }
+            current()
+        }
+    "#);
 }
 
 #[test]

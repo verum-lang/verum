@@ -5117,7 +5117,7 @@ impl VbcCodegen {
         Ok(Some(reference))
     }
 
-    fn declared_static_place(&self, expr: &Expr) -> Option<u16> {
+    pub(super) fn declared_static_place(&self, expr: &Expr) -> Option<u16> {
         let place = Self::normalized_place(expr);
         if let Some(name) = Self::named_place_binding(place) {
             self.static_place_slot(name)
