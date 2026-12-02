@@ -1709,6 +1709,7 @@ impl Intrinsic {
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake
                 | InlineSequenceId::HeapSlotBorrow { .. } | InlineSequenceId::Forget
+                | InlineSequenceId::PtrWriteRaw | InlineSequenceId::PtrWriteVolatile
                 | InlineSequenceId::CbgrDeallocUser
                 // The old and incoming owners exchange places without invoking
                 // either owner's Clone or Drop implementation.

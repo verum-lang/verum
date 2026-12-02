@@ -1076,6 +1076,36 @@ fn returned_affine_tuple_element_keeps_its_cleanup_with_the_caller() {
 }
 
 #[test]
+fn a_raw_store_transfers_its_affine_input_and_keeps_other_cleanup() {
+    let protocols = "public type Drop is protocol { fn drop(&mut self); };";
+    let provider = r#"mount core.base.protocols.Drop;
+        public type affine Ticket is { number:Int };
+        public type Copied is { number:Int };
+        async fn later() {}
+        implement Drop for Ticket { fn drop(&mut self) { later(); } }
+        implement Drop for Copied { fn drop(&mut self) { later(); } }
+        unsafe fn raw<T>(slot:*mut T, value:T) { @intrinsic("ptr_write", slot, value) }
+        unsafe fn volatile<T>(slot:*mut T, value:T) { @intrinsic("ptr_write_volatile", slot, value) }
+        public fn store_word(slot:*mut Int, value:Int) { unsafe { raw(slot,value); } }
+        public fn store_ticket(slot:*mut Ticket, value:Ticket) { unsafe { raw(slot,value); } }
+        public fn volatile_ticket(slot:*mut Ticket, value:Ticket) { unsafe { volatile(slot,value); } }
+        public fn store_copied(slot:*mut Copied, value:Copied) { unsafe { raw(slot,value); } }
+        public fn ignore_ticket(slot:*mut Int, value:Ticket) { unsafe { raw(slot,7); } }"#;
+    for (name, signature, accepts) in [
+        ("store_word", "fn(*mut Int,Int)", true),
+        ("store_ticket", "fn(*mut Ticket,Ticket)", true),
+        ("volatile_ticket", "fn(*mut Ticket,Ticket)", true),
+        ("store_copied", "fn(*mut Copied,Copied)", false),
+        ("ignore_ticket", "fn(*mut Int,Ticket)", false),
+    ] {
+        let client = format!("mount provider.{{Ticket,Copied,{name}}};
+            fn choose() {{ let selected: {signature} = {name}; }}");
+        assert_callback_check(registry(&[("core.base.protocols", protocols),
+            ("provider", provider), ("client", &client)]), accepts, name);
+    }
+}
+
+#[test]
 fn shared_owned_fields_register_every_reachable_destructor() {
     let protocol = "public type Drop is protocol { fn drop(&mut self); };";
     for (body, accepts) in [("", true), ("later();", false)] {

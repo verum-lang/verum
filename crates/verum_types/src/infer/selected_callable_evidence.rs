@@ -788,6 +788,7 @@ impl TypeChecker {
         {
             return false;
         }
+        let stored_input = self.transferred_raw_store_input(function);
         let mut actuals = instance.parameters.iter().enumerate();
         let self_name = Text::from("self");
         let mut retired = List::new();
@@ -840,6 +841,7 @@ impl TypeChecker {
             if Some(position) == transferred && result.is_some_and(|ty| self.returned_input_type_matches(&formal, ty)) {
                 continue;
             }
+            if Some(position) == stored_input && self.type_contains_affine(&formal) { continue; }
             if index.is_some() && self.tuple_transfers_input(tuple_owner.as_ref(), name, &formal) { continue; }
             if index.is_some() && !self.return_value_has_trivial_cleanup(&formal)
                 && let Some(target) = stored.as_ref().and_then(|fields| fields.get(name))

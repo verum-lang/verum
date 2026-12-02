@@ -134,7 +134,8 @@ fn raw_slice_construction_is_synchronous_for_both_permissions() {
 
 #[test]
 fn scalar_memory_access_is_synchronous_only_for_its_issued_operation() {
-    for name in ["load_byte", "load_i32", "load_i64", "store_byte", "store_i32", "store_i64"] {
+    for name in ["load_byte", "load_i32", "load_i64", "store_byte", "store_i32", "store_i64",
+                 "ptr_write", "ptr_write_volatile"] {
         let mut intrinsic = lookup_intrinsic(name).expect(name).intrinsic.clone();
         intrinsic.name = "unrelated_surface_name";
         assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Synchronous, "{name}");

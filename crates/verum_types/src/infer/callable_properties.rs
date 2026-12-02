@@ -61,6 +61,17 @@ pub(super) fn forwarded_parameter_index(function: &FunctionDecl, mut value: &Exp
     matches.next().is_none().then_some(index)
 }
 
+/// A checked raw store transfers a whole affine input when its destination
+/// and value are distinct parameters. Preparing a copyable place can still
+/// invoke Clone and leave its original owner to be retired at function exit.
+fn raw_store_parameters(function: &FunctionDecl) -> Option<(usize, usize)> {
+    let (operation, [address, value]) = direct_intrinsic_body(function)? else { return None };
+    if !operation.is_raw_pointer_store() { return None; }
+    let destination = forwarded_parameter_index(function, address)?;
+    let incoming = forwarded_parameter_index(function, value)?;
+    (destination != incoming).then_some((destination, incoming))
+}
+
 pub(super) fn intrinsic_unit_result(declaration: &FunctionDecl) -> Option<Type> {
     if declaration.body.is_some() {
         let (operation, _) = direct_intrinsic_body(declaration)?;
@@ -627,6 +638,7 @@ impl TypeChecker {
                 .and_then(|value| self.returned_tuple_owner(value, result));
             let transferred = Self::source_forwarding_expression(function)
                 .and_then(|value| forwarded_parameter_index(function, value));
+            let stored_input = self.transferred_raw_store_input(function);
             for (position, (parameter, input)) in function.params.iter().zip(inputs).enumerate() {
                 use verum_ast::FunctionParamKind::*;
                 let (ty, binding) = match &parameter.kind {
@@ -644,6 +656,7 @@ impl TypeChecker {
                 };
                 if self.return_value_has_trivial_cleanup(&ty) || self.storage_cleanup(&ty, parameter.span, None)
                     || (Some(position) == transferred && self.returned_input_type_matches(&ty, result)) { continue; }
+                if Some(position) == stored_input && self.type_contains_affine(&ty) { continue; }
                 if binding.is_some_and(|name| self.tuple_transfers_input(tuple_owner.as_ref(), name, &ty)) { continue; }
                 if let Some(field) = binding.and_then(|name| stored.as_ref()?.get(name))
                     && self.returned_copy_keeps_callables(&ty, field, parameter.span) { continue; }
@@ -690,6 +703,40 @@ impl TypeChecker {
             FunctionBody::Expr(expression) => Some(expression),
             _ => None,
         }
+    }
+
+    /// A wrapper around a selected raw write moves its affine argument into
+    /// the same slot. Every expression outside the call must be a plain block.
+    pub(super) fn transferred_raw_store_input(&self, function: &FunctionDecl) -> Option<usize> {
+        fn only_expression(block: &verum_ast::Block) -> Option<&Expr> {
+            match (block.stmts.as_slice(), block.expr.as_deref()) {
+                ([], Some(value)) => Some(value),
+                ([stmt], None) if stmt.attributes.is_empty() => match &stmt.kind {
+                    verum_ast::StmtKind::Expr { expr, .. } => Some(expr),
+                    _ => None,
+                },
+                _ => None,
+            }
+        }
+        if let Some((_, input)) = raw_store_parameters(function) { return Some(input); }
+        let mut call = match function.body.as_ref()? {
+            verum_ast::FunctionBody::Block(block) => only_expression(block)?,
+            verum_ast::FunctionBody::Expr(value) => value,
+        };
+        loop {
+            call = match &call.kind {
+                ExprKind::Block(block) | ExprKind::Unsafe(block) => only_expression(block)?,
+                ExprKind::Paren(value) => value,
+                _ => break,
+            };
+        }
+        let ExprKind::Call { args, .. } = &call.kind else { return None };
+        let (_, target) = self.type_registry.callable_declaration(call.span)?;
+        let (destination, input) = raw_store_parameters(target)?;
+        if args.len() != 2 || target.params.len() != 2 { return None; }
+        let value = forwarded_parameter_index(function, args.get(input)?)?;
+        let address = forwarded_parameter_index(function, args.get(destination)?)?;
+        (value != address).then_some(value)
     }
 
     /// Identify the borrowed input whose previous contents a selected exchange
