@@ -1,0 +1,58 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: runtime, monotonic-clock, context-slots
+// @expected-exit: 0
+
+module runtime_facade_checks;
+mount core.runtime.{benchmark, Bencher, is_initialized, shutdown};
+mount core.sys.common.{ctx_get, ctx_set, ctx_clear};
+mount core.intrinsics.runtime.time.monotonic_nanos;
+
+static mut call_count: Int = 0;
+fn count_call() { unsafe { call_count += 1; } }
+fn value_call() -> Int { count_call(); 37 }
+
+fn probe_elapsed() -> Int {
+    unsafe { call_count = 0; }
+    let mut timer = Bencher.new().with_iterations(7);
+    let start = monotonic_nanos();
+    timer.iter(value_call);
+    let finish = monotonic_nanos();
+    let elapsed = timer.elapsed();
+    if unsafe { call_count } == 7 && elapsed > 0 && elapsed as UInt64 <= finish - start
+        && timer.ns_per_iter() == elapsed / 7 { 1 } else { 0 }
+}
+
+fn probe_empty() -> Int {
+    unsafe { call_count = 0; }
+    let mut timer = Bencher.new().with_iterations(0);
+    timer.iter(count_call);
+    if unsafe { call_count } == 0 && timer.ns_per_iter() == 0 { 1 } else { 0 }
+}
+
+fn probe_default() -> Int {
+    unsafe { call_count = 0; }
+    let _ = benchmark("count", value_call);
+    if unsafe { call_count } == 1000 { 1 } else { 0 }
+}
+
+fn probe_empty_runtime() -> Int {
+    if is_initialized() { return 0; }
+    let state: Byte = 47;
+    let live = unsafe { &state as &unsafe Byte };
+    ctx_set(3_u8, live);
+    shutdown();
+    shutdown();
+    let retained = match ctx_get(3_u8) {
+        Maybe.Some(address) => address == live,
+        Maybe.None => false,
+    };
+    ctx_clear(3_u8);
+    if retained && !is_initialized() { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_elapsed() == 1 && probe_empty() == 1 && probe_default() == 1
+        && probe_empty_runtime() == 1 { 0 } else { 1 }
+}

@@ -245,13 +245,15 @@ public mount .task_queue.{
 // Protocol Imports from Other Modules
 // =============================================================================
 
-mount sys.common.{
+mount core.sys.common.{
+    ctx_clear,
     ctx_get,
     ctx_set,
     ContextSlots,
     CONTEXT_SLOT_COUNT,
 };
 mount core.intrinsics.{ptr_to_mut_ref};
+mount core.intrinsics.runtime.time.{monotonic_nanos};
 
 mount mem.{
     Alloc,
@@ -277,7 +279,7 @@ public const RECOVERY_SLOT: Int = 2;
 /// Get the current execution environment from thread-local storage
 @inline
 public fn current_env() -> &ExecutionEnv {
-    ctx_get(EXEC_ENV_SLOT)
+    ctx_get(EXEC_ENV_SLOT as UInt8)
         .map(|ptr| unsafe { ptr as &ExecutionEnv })
         .expect("ExecutionEnv not initialized - call runtime.init() first")
 }
@@ -285,7 +287,7 @@ public fn current_env() -> &ExecutionEnv {
 /// Get mutable access to current execution environment
 @inline
 public fn current_env_mut() -> &mut ExecutionEnv {
-    ctx_get(EXEC_ENV_SLOT)
+    ctx_get(EXEC_ENV_SLOT as UInt8)
         .map(|ptr| unsafe { ptr as &mut ExecutionEnv })
         .expect("ExecutionEnv not initialized - call runtime.init() first")
 }
@@ -293,7 +295,7 @@ public fn current_env_mut() -> &mut ExecutionEnv {
 /// Check if runtime is initialized
 @inline
 public fn is_initialized() -> Bool {
-    ctx_get(EXEC_ENV_SLOT).is_some()
+    ctx_get(EXEC_ENV_SLOT as UInt8).is_some()
 }
 
 // =============================================================================
@@ -394,11 +396,10 @@ public fn shutdown() {
         return;
     }
 
-    let env = current_env_mut();
-
     // Shutdown in reverse initialization order
     @cfg(feature = "async")
     {
+        let env = current_env_mut();
         if let Maybe.Some(executor) = env.concurrency.executor {
             executor.shutdown();
         }
@@ -406,13 +407,14 @@ public fn shutdown() {
 
     @cfg(feature = "io")
     {
+        let env = current_env_mut();
         env.concurrency.io_driver.shutdown();
     }
 
     // Clear thread-local storage
-    ctx_clear(EXEC_ENV_SLOT);
-    ctx_clear(SUPERVISOR_SLOT);
-    ctx_clear(RECOVERY_SLOT);
+    ctx_clear(EXEC_ENV_SLOT as UInt8);
+    ctx_clear(SUPERVISOR_SLOT as UInt8);
+    ctx_clear(RECOVERY_SLOT as UInt8);
 }
 
 // =============================================================================
@@ -430,17 +432,12 @@ fn next_env_id() -> UInt64 {
     }
 }
 
-/// Get monotonic time in nanoseconds
-fn monotonic_ns() -> UInt64 {
-    sys.monotonic_time_ns()
-}
-
 /// Install a configured runtime into thread-local storage
 fn install_runtime<R: RuntimeConfig>(runtime: R) -> Result<(), RuntimeInitError> {
     // Build ExecutionEnv from runtime configuration
     let env = ExecutionEnv {
         id: next_env_id(),
-        created_at: monotonic_ns(),
+        created_at: monotonic_nanos(),
         parent_id: Maybe.None,
         flags: EnvFlags.default(),
         memory: MemoryContext {
@@ -486,7 +483,7 @@ fn install_runtime<R: RuntimeConfig>(runtime: R) -> Result<(), RuntimeInitError>
     };
 
     // Store in thread-local context slot
-    ctx_set(EXEC_ENV_SLOT, &env as &unsafe Byte);
+    ctx_set(EXEC_ENV_SLOT as UInt8, &env as &unsafe Byte);
 
     Result.Ok(())
 }
@@ -611,14 +608,14 @@ implement Bencher {
     }
 
     /// Run the benchmark function for the configured number of iterations.
-    public fn iter<F>(&mut self, f: F) {
-        let start = sys.monotonic_nanos();
+    public fn iter<F: fn() -> R, R>(&mut self, f: F) {
+        let start = monotonic_nanos();
         let mut i = 0;
         while i < self.iterations {
             f();
             i = i + 1;
         }
-        self.elapsed_ns = sys.monotonic_nanos() - start;
+        self.elapsed_ns = (monotonic_nanos() - start) as Int;
     }
 
     /// Get nanoseconds per iteration.
@@ -642,7 +639,7 @@ implement Bencher {
 }
 
 /// Run a benchmark and return the result.
-public fn benchmark<F>(name: Text, f: F) -> BenchmarkResult {
+public fn benchmark<F: fn() -> R, R>(name: Text, f: F) -> BenchmarkResult {
     let mut b = Bencher.new();
     b.iter(f);
     BenchmarkResult {
