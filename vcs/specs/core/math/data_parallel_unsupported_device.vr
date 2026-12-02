@@ -1,4 +1,4 @@
-// @test: run-interpreter
+// @test: run-interpreter-panic
 // @tier: 0
 // @level: L2
 // @expected-panic: data-parallel tensor transfer requires a supported CPU placement
