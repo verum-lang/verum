@@ -643,6 +643,9 @@ impl TypeChecker {
     /// run that destructor independently before either copy releases its fields.
     pub(super) fn returned_copy_keeps_callables(&mut self, ty: &Type, target: &Type, site: Span) -> bool {
         if !self.returned_input_type_matches(ty, target) { return false; }
+        // The returned record stores this whole parameter in exactly one field.
+        // Moving an affine value transfers its destructor to the field owner.
+        if self.type_contains_affine(ty) { return true; }
         let mut pending = List::from_single(ty.clone());
         let mut remaining = MAX_SOURCE_CALL_STEPS;
         while let Some(component) = pending.pop() {

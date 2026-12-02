@@ -901,6 +901,12 @@ fn a_matched_temporary_retires_only_the_payload_that_stays_in_the_callback() {
             type Tickets is Both {{ first:Ticket, second:Ticket }} | Empty;
             public type Wrapper is {{ item:Ticket }};
             public type Parcel is Wrapped(Wrapper) | Empty;
+            implement Wrapper {{
+                fn from_ticket(item:Ticket)->Wrapper {{ Wrapper{{item}} }}
+                fn replacement(item:Ticket)->Wrapper {{ Wrapper{{item:Ticket{{n:5}}}} }}
+                fn observing(item:&Ticket)->Wrapper {{ Wrapper{{item:Ticket{{n:item.n}}}} }}
+                fn asynchronous(item:Ticket)->Wrapper {{ later(); Wrapper{{item}} }}
+            }}
             fn create(n:Int)->Envelope {{ Envelope.Sent(Ticket{{n}}) }}
             fn named(n:Int)->Pair {{ Pair.Packed{{item:Ticket{{n}},n}} }}
             fn pair(n:Int)->Tickets {{ Tickets.Both{{first:Ticket{{n}},second:Ticket{{n}}}} }}
@@ -918,6 +924,18 @@ fn a_matched_temporary_retires_only_the_payload_that_stays_in_the_callback() {
                 Envelope.Sent(item) => Parcel.Wrapped(Wrapper{{item}}), Envelope.Empty => Parcel.Empty }} }}
             public fn named_enclose(n:Int)->Parcel {{ match named(n) {{
                 Pair.Packed{{item, ..}} => Parcel.Wrapped(Wrapper{{item}}), Pair.Empty => Parcel.Empty }} }}
+            public fn via_associated(n:Int)->Parcel {{ match create(n) {{
+                Envelope.Sent(item) => Parcel.Wrapped(Wrapper.from_ticket(item)), Envelope.Empty => Parcel.Empty }} }}
+            public fn wrap_ticket(item:Ticket)->Wrapper {{ Wrapper{{item}} }}
+            public fn discard_wrapper(item:Ticket)->Int {{ let wrapped=Wrapper.from_ticket(item); 5 }}
+            public fn via_associated_one(n:Int)->Parcel {{ match pair(n) {{
+                Tickets.Both{{first, ..}} => Parcel.Wrapped(Wrapper.from_ticket(first)), Tickets.Empty => Parcel.Empty }} }}
+            public fn via_replacement(n:Int)->Parcel {{ match create(n) {{
+                Envelope.Sent(item) => Parcel.Wrapped(Wrapper.replacement(item)), Envelope.Empty => Parcel.Empty }} }}
+            public fn via_observation(n:Int)->Parcel {{ match create(n) {{
+                Envelope.Sent(item) => Parcel.Wrapped(Wrapper.observing(&item)), Envelope.Empty => Parcel.Empty }} }}
+            public fn via_async(n:Int)->Parcel {{ match create(n) {{
+                Envelope.Sent(item) => Parcel.Wrapped(Wrapper.asynchronous(item)), Envelope.Empty => Parcel.Empty }} }}
             public fn enclose_one(n:Int)->Parcel {{ match pair(n) {{
                 Tickets.Both{{first, ..}} => Parcel.Wrapped(Wrapper{{item:first}}), Tickets.Empty => Parcel.Empty }} }}
             public fn replace_before_wrapping(n:Int)->Parcel {{ match create(n) {{
@@ -931,11 +949,15 @@ fn a_matched_temporary_retires_only_the_payload_that_stays_in_the_callback() {
             ("forward", "Int", "Ticket", true), ("named_forward", "Int", "Ticket", true),
             ("leave_sibling", "Int", "Ticket", can_retire), ("shadowed", "Int", "Ticket", can_retire),
             ("enclose", "Int", "Parcel", true), ("named_enclose", "Int", "Parcel", true),
+            ("via_associated", "Int", "Parcel", true), ("via_associated_one", "Int", "Parcel", can_retire),
+            ("wrap_ticket", "Ticket", "Wrapper", true), ("discard_wrapper", "Ticket", "Int", can_retire),
+            ("via_replacement", "Int", "Parcel", can_retire), ("via_observation", "Int", "Parcel", can_retire),
+            ("via_async", "Int", "Parcel", false),
             ("enclose_one", "Int", "Parcel", can_retire), ("replace_before_wrapping", "Int", "Parcel", can_retire),
             ("observe_payload", "Int", "Parcel", can_retire),
             ("borrowed", "&Envelope", "Int", true),
         ] {
-            let client = format!("mount provider.{{Ticket,Envelope,Parcel,{name}}};
+            let client = format!("mount provider.{{Ticket,Envelope,Wrapper,Parcel,{name}}};
                 fn request() {{ let selected:fn({arg})->{result}={name}; }}");
             assert_callback_check(registry(&[("core.base.protocols", protocol), ("provider", &provider),
                 ("client", &client)]), valid, &format!("{name} / {drop_body}"));

@@ -84,7 +84,7 @@ pub(super) fn enclosing_constructor(
 ) -> Option<ReturnedValue> {
     let bindings = Map::from_iter([(binding.clone(), 0)]);
     let mut nodes = List::from_single(ReturnedValueNode::Parameter(0));
-    let result = append_expression(checker, value, &bindings, &mut nodes)?;
+    let result = append_value(checker, value, &bindings, &mut nodes, true)?;
     let body = ReturnedValue { nodes, result, locals: List::new(), writes: List::new() };
     constructor_inputs(&body)?[0].then_some(body)
 }
@@ -631,6 +631,50 @@ fn append_expression(
     bindings: &Map<Text, usize>,
     nodes: &mut List<ReturnedValueNode>,
 ) -> Option<usize> {
+    append_value(checker, value, bindings, nodes, false)
+}
+
+/// A checked associated function can perform exactly the same move as a
+/// one-field record literal. The selected body must store its sole owned
+/// parameter directly. A projection, copy, default, cleanup or extra
+/// statement cannot establish this transfer.
+fn selected_record_field(
+    checker: &TypeChecker,
+    receiver: &Expr,
+    span: verum_ast::Span,
+    bindings: &Map<Text, usize>,
+) -> Option<(Text, Text)> {
+    let ExprKind::Path(path) = &unparen(receiver).kind else { return None; };
+    let name = &path.as_ident()?.name;
+    if bindings.contains_key(name) || checker.ctx.env.is_bound_value(name)
+        || checker.type_registry.declared_receiver(span).is_some()
+    {
+        return None;
+    }
+    let (_, declaration) = checker.type_registry.callable_declaration(span)?;
+    if !super::callable_properties::has_explicit_source_semantics(declaration) { return None; }
+    let Type::Function { params, contexts, .. } = checker.type_registry.explicit_input_target(span)? else {
+        return None;
+    };
+    let [input] = params.as_slice() else { return None; };
+    if checker.is_reference_type(input) || contexts.as_ref().is_some_and(|scope| !scope.is_empty()) {
+        return None;
+    }
+    let body = checker.type_registry.returned_value(span)?;
+    let [ReturnedValueNode::Parameter(0), ReturnedValueNode::Record { owner, fields }] =
+        body.nodes.as_slice() else { return None; };
+    let [(field, 0)] = fields.as_slice() else { return None; };
+    (body.result == 1 && body.locals.is_empty() && body.writes.is_empty())
+        .then(|| (owner.clone(), field.clone()))
+}
+
+fn append_value(
+    checker: &TypeChecker,
+    value: &Expr,
+    bindings: &Map<Text, usize>,
+    nodes: &mut List<ReturnedValueNode>,
+    expand_match_constructors: bool,
+) -> Option<usize> {
     enum Step<'a> {
         Enter(&'a Expr),
         Binding(&'a Text),
@@ -780,6 +824,11 @@ fn append_expression(
                         && let Some(owner) = variant_constructor(checker, receiver, &method.name, args.len(), bindings) {
                         pending.push(Step::Variant(owner, method.name.clone(), args.len()));
                         pending.extend(args.iter().rev().map(Step::Enter));
+                    } else if expand_match_constructors && let [argument] = args.as_slice()
+                        && let Some((owner, field)) = selected_record_field(checker, receiver, expression.span, bindings)
+                    {
+                        pending.push(Step::Record(owner, List::from_single(field)));
+                        pending.push(Step::Enter(argument));
                     } else {
                         pending.push(Step::Call(expression.span, true, args.len()));
                         pending.extend(args.iter().rev().map(Step::Enter));
