@@ -62,18 +62,9 @@
 // # Architecture
 //
 
-// RSA modular arithmetic is extremely expensive to implement
-// portably in pure Verum. Verify routes through `@intrinsic`:
+// The public RSA operation uses core.math.big_uint modular exponentiation.
+// PSS and PKCS#1 v1.5 validate their complete RFC 8017 encodings in Verum.
 //
-
-//  * `verum.rsa.verify_pss`
-//  * `verum.rsa.verify_pkcs1_v15`
-//
-
-// The runtime binds these to Verum's multi-precision integer
-// backend (tracked separately as `core.math.bigint` — P2 work).
-//
-
 // =============================================================================
 
 @arch_module(
@@ -82,6 +73,11 @@
     lifecycle: Lifecycle.Definition
 )
 module core.security.sig.rsa;
+mount core.math.big_uint.{BigUint, modexp};
+mount core.hash.crypto.sha256.Sha256;
+mount core.hash.crypto.sha384.Sha384;
+mount core.hash.crypto.sha512.Sha512;
+
 mount core.hash.crypto.sha256.{Sha256};
 mount core.hash.crypto.sha384.{Sha384};
 mount core.hash.crypto.sha512.{Sha512};
@@ -238,8 +234,8 @@ public fn verify_pss(
     hash: RsaHash,
     salt_length: Int,
 ) -> Result<(), RsaError> {
-    @intrinsic("verum.rsa.verify_pss",
-               public_key, message, signature, hash, salt_length)
+    let digest = hash_bytes(&hash, message);
+    verify_pss_prehashed(public_key, digest.as_slice(), signature, hash, salt_length)
 }
 
 // =============================================================================
@@ -260,8 +256,8 @@ public fn verify_pkcs1_v15(
     signature: &[Byte],
     hash: RsaHash,
 ) -> Result<(), RsaError> {
-    @intrinsic("verum.rsa.verify_pkcs1_v15",
-               public_key, message, signature, hash)
+    let digest = hash_bytes(&hash, message);
+    verify_pkcs1_v15_prehashed(public_key, digest.as_slice(), signature, hash)
 }
 
 // =============================================================================
@@ -270,6 +266,43 @@ public fn verify_pkcs1_v15(
 // specific DER encoding).
 // =============================================================================
 
+fn hash_length(hash: &RsaHash) -> Int {
+    match hash { RsaHash.Sha256_ => 32, RsaHash.Sha384_ => 48, RsaHash.Sha512_ => 64 }
+}
+
+fn hash_bytes(hash: &RsaHash, bytes: &[Byte]) -> List<Byte> {
+    let mut out: List<Byte> = List.with_capacity(hash_length(hash));
+    match hash {
+        RsaHash.Sha256_ => { let sum = Sha256.digest(bytes); out.extend_from_slice(&sum[..]); }
+        RsaHash.Sha384_ => { let sum = Sha384.digest(bytes); out.extend_from_slice(&sum[..]); }
+        RsaHash.Sha512_ => { let sum = Sha512.digest(bytes); out.extend_from_slice(&sum[..]); }
+    }
+    out
+}
+
+// RFC 8017 §5.2.2: an out-of-range signature must be rejected before exponentiation.
+fn recover_encoded(key: &RsaPublicKey, signature: &[Byte], pss: Bool) -> Result<(List<Byte>, Int), RsaError> {
+    let n = BigUint.from_bytes_be(key.n.as_slice());
+    let e = BigUint.from_bytes_be(key.e.as_slice());
+    let bits = n.bit_len();
+    if bits < 2 || e.bit_len() < 2 || e.cmp(&n) >= 0 {
+        return Result.Err(RsaError.InvalidPublicKey("invalid modulus or exponent".to_text()));
+    }
+    if (key.n[key.n.len() - 1] & 1_u8) == 0_u8 || (key.e[key.e.len() - 1] & 1_u8) == 0_u8 {
+        return Result.Err(RsaError.InvalidPublicKey("modulus and exponent must be odd".to_text()));
+    }
+    if signature.len() != (bits + 7) / 8 { return Result.Err(RsaError.VerificationFailed); }
+    let s = BigUint.from_bytes_be(signature);
+    if s.cmp(&n) >= 0 { return Result.Err(RsaError.VerificationFailed); }
+    let m = modexp(&s, &e, &n);
+    let used_bits = if pss { bits - 1 } else { bits };
+    match m.to_bytes_be((used_bits + 7) / 8) {
+        Maybe.Some(bytes) => Result.Ok((bytes, used_bits)),
+        Maybe.None => Result.Err(RsaError.VerificationFailed),
+    }
+}
+
+/// RFC 8017 §§8.1.2 and 9.1.2 with MGF1 using the selected message hash.
 public fn verify_pss_prehashed(
     public_key: &RsaPublicKey,
     digest: &[Byte],
@@ -277,16 +310,92 @@ public fn verify_pss_prehashed(
     hash: RsaHash,
     salt_length: Int,
 ) -> Result<(), RsaError> {
-    @intrinsic("verum.rsa.verify_pss_prehashed",
-               public_key, digest, signature, hash, salt_length)
+    let hlen = hash_length(&hash);
+    if digest.len() != hlen || salt_length < 0 { return Result.Err(RsaError.VerificationFailed); }
+    let (em, used_bits) = recover_encoded(public_key, signature, true)?;
+    let len = em.len();
+    if salt_length > len - hlen - 2 || em[len - 1] != 0xbc_u8 {
+        return Result.Err(RsaError.VerificationFailed);
+    }
+    let db_len = len - hlen - 1;
+    let keep = 0xff_u8 >> ((len * 8 - used_bits) as Byte);
+    if (em[0] & keep) != em[0] { return Result.Err(RsaError.VerificationFailed); }
+
+    let h = &em.as_slice()[db_len..len - 1];
+    let mut seed: List<Byte> = List.with_capacity(hlen + 4);
+    seed.extend_from_slice(h);
+    seed.extend_from_slice(&[0_u8, 0_u8, 0_u8, 0_u8]);
+    let mut db: List<Byte> = List.with_capacity(db_len);
+    let mut counter: Int = 0;
+    while db.len() < db_len {
+        seed[hlen] = ((counter >> 24) & 255) as Byte;
+        seed[hlen + 1] = ((counter >> 16) & 255) as Byte;
+        seed[hlen + 2] = ((counter >> 8) & 255) as Byte;
+        seed[hlen + 3] = (counter & 255) as Byte;
+        let mask = hash_bytes(&hash, seed.as_slice());
+        let mut i = 0;
+        while i < hlen && db.len() < db_len {
+            let at = db.len();
+            db.push(em[at] ^ mask[i]);
+            i = i + 1;
+        }
+        counter = counter + 1;
+    }
+    db[0] = db[0] & keep;
+    let separator = db_len - salt_length - 1;
+    let mut i = 0;
+    while i < separator {
+        if db[i] != 0_u8 { return Result.Err(RsaError.VerificationFailed); }
+        i = i + 1;
+    }
+    if db[separator] != 1_u8 { return Result.Err(RsaError.VerificationFailed); }
+    let mut input: List<Byte> = [0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8, 0_u8];
+    input.extend_from_slice(digest);
+    input.extend_from_slice(&db.as_slice()[separator + 1..]);
+    let expected = hash_bytes(&hash, input.as_slice());
+    i = 0;
+    while i < hlen {
+        if expected[i] != h[i] { return Result.Err(RsaError.VerificationFailed); }
+        i = i + 1;
+    }
+    Result.Ok(())
 }
 
+/// RFC 8017 §§8.2.2 and 9.2: validate the entire EMSA-PKCS1-v1_5 encoding,
+/// including at least eight padding octets and the digest algorithm's DER identifier.
 public fn verify_pkcs1_v15_prehashed(
     public_key: &RsaPublicKey,
     digest: &[Byte],
     signature: &[Byte],
     hash: RsaHash,
 ) -> Result<(), RsaError> {
-    @intrinsic("verum.rsa.verify_pkcs1_v15_prehashed",
-               public_key, digest, signature, hash)
+    let hlen = hash_length(&hash);
+    if digest.len() != hlen { return Result.Err(RsaError.VerificationFailed); }
+    let (em, _) = recover_encoded(public_key, signature, false)?;
+    let oid_tail: Byte = match hash { RsaHash.Sha256_ => 1_u8, RsaHash.Sha384_ => 2_u8, RsaHash.Sha512_ => 3_u8 };
+    let prefix: [Byte; 19] = [
+        0x30_u8, (hlen + 17) as Byte, 0x30_u8, 0x0d_u8, 0x06_u8, 0x09_u8, 0x60_u8,
+        0x86_u8, 0x48_u8, 0x01_u8, 0x65_u8, 0x03_u8, 0x04_u8, 0x02_u8, oid_tail,
+        0x05_u8, 0x00_u8, 0x04_u8, hlen as Byte,
+    ];
+    let prefix_start = em.len() - hlen - 19;
+    if prefix_start < 11 || em[0] != 0_u8 || em[1] != 1_u8 || em[prefix_start - 1] != 0_u8 {
+        return Result.Err(RsaError.VerificationFailed);
+    }
+    let mut i = 2;
+    while i < prefix_start - 1 {
+        if em[i] != 0xff_u8 { return Result.Err(RsaError.VerificationFailed); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 19 {
+        if em[prefix_start + i] != prefix[i] { return Result.Err(RsaError.VerificationFailed); }
+        i = i + 1;
+    }
+    i = 0;
+    while i < hlen {
+        if em[prefix_start + 19 + i] != digest[i] { return Result.Err(RsaError.VerificationFailed); }
+        i = i + 1;
+    }
+    Result.Ok(())
 }

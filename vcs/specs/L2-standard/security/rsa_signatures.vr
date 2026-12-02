@@ -1,0 +1,110 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: security, rsa
+// @description: Verify RFC 8017 PKCS#1 and PSS signatures from an independent implementation.
+
+module rsa_verify_client;
+
+mount core.security.sig.rsa.{RsaPublicKey, RsaHash, verify_pkcs1_v15, verify_pss, verify_pkcs1_v15_prehashed, verify_pss_prehashed};
+mount core.collections.list.List;
+mount core.encoding.hex.decode;
+
+fn bytes(hex: &Text) -> List<Byte> { decode(hex).unwrap() }
+
+fn key() -> RsaPublicKey { RsaPublicKey.new(bytes("b0186219f5fde5909a98312a223476da91fede5b8f0ba10b27c185580d238ec4b00bf95fc71bacb94f7549112a6fc0b60f57b74ef549c2a004987e4eff707648ebb133f5b4bf4bb765cd3b21be4e999912cfd17b7e73c98886f1e1843f6f9e3cfc9dc324adaace3aedcebab29ca29fe3522555338dced0a05cee7e2bc7d572e7798efb4c132cd2ff1832cc9c887f8977e26add039540be0ab6ef407f508956abed67c8f50eec64838c94c6f102e0b20e87f53b61adeed893f67928afdafbb8d75ccea12cf01e7c7f77227addd5736f55d2be3e7e627286cab3c351af61f5cb0151bfafd6d56eafa722718410fd5391cbd8299dbbc86fa493ad701fc44b712be5"), [1_u8, 0_u8, 1_u8]) }
+
+fn probe_sha256_pkcs1() -> Int {
+    let public_key = key();
+    let signature = bytes("65a435a16ae53b85315f89bcf6527dc52dbeddbc34baf480abacd00ef18be025ee187700277703b1e022527c871a5fadd87a84e630383d00d39dddca7598404412c526e19d15646c6dbb74e1b6074c1160df2b64584ada0ca478e2363e808c5281017c8082f28fcb0443febd061b511df49c03dd15e4f79217acca2dc062415d9f089f3af5fd9ce181c6d54f2727d935fe403154777382908a287a55a44a384527bcf02f100ea5043f790f3a5168ae0daacea936d4c82d011084dd263976da06ee0680b2f49cbaa0ebdfd06e4dfa38b3d09551fa546827494a505c378db6dadf44684a183ebd4b199e4542c37763dfc9cdb3569887af5f9838f56944df286263");
+    let digest = bytes("ff56ea654e42a863c9f5dbde4b1e351f9b1e8b9381af593e80d1cc2ddf532044");
+    let message = "Verum RSA verification".to_text();
+    if verify_pkcs1_v15(&public_key, message.as_bytes(), signature.as_slice(), RsaHash.Sha256_).is_err() { return -1; }
+    if verify_pkcs1_v15_prehashed(&public_key, digest.as_slice(), signature.as_slice(), RsaHash.Sha256_).is_err() { return -2; }
+    let other = "Different message".to_text();
+    if verify_pkcs1_v15(&public_key, other.as_bytes(), signature.as_slice(), RsaHash.Sha256_).is_ok() { return -3; }
+    1
+}
+
+fn probe_sha256_pss() -> Int {
+    let public_key = key();
+    let signature = bytes("afe980ac8348023b3876bc443f77503e5eb96a06d3aefa88ae6c0dfab80d448251627068700b44bff887fa39492a386c3bcc4332be4ad40b14d7364572f0d15ddbbc57d04cac56ce0152176fc63298473ec37d82d1f94e90677dba0bdaece4e77603e0c22e1eb19be99b380fdc4079b6422869ee749d82898a0956c4d2a31af1e72f7a2d087dba76d728556ab29bbb2cc63524e16966800c6724368166d5b9926a43030ffb7044a26a9cb3f818e3458901bf379e2eacc21410d819fe2792178de1dfc5a5bac81e39a6f18c7c5e1de0a44882f108d98900c2261ba42468affd93575916c5a308ef1c553a163f1f5f737a372db25ac00437dada101ee172015be7");
+    let digest = bytes("ff56ea654e42a863c9f5dbde4b1e351f9b1e8b9381af593e80d1cc2ddf532044");
+    let message = "Verum RSA verification".to_text();
+    if verify_pss(&public_key, message.as_bytes(), signature.as_slice(), RsaHash.Sha256_, 32).is_err() { return -1; }
+    if verify_pss_prehashed(&public_key, digest.as_slice(), signature.as_slice(), RsaHash.Sha256_, 32).is_err() { return -2; }
+    let other = "Different message".to_text();
+    if verify_pss(&public_key, other.as_bytes(), signature.as_slice(), RsaHash.Sha256_, 32).is_ok() { return -3; }
+    if verify_pss_prehashed(&public_key, digest.as_slice(), signature.as_slice(), RsaHash.Sha256_, 0).is_ok() { return -4; }
+    1
+}
+
+fn probe_sha384_pkcs1() -> Int {
+    let public_key = key();
+    let signature = bytes("504ef4b07aa7cceb745de508a33719bce7530e8510299f95c9e7ac9e518724f3c8c693d9520df35fb820451638ad2a7d15f032e75a6a9900d2800f9bfb97a24e061177e653bd4c38df40a3b9da384cda90f30d1e30d329951269c493fe9a2b05fd09a071477c0530196842bc41533b3bc0925e2e0fecd7bd6f0f031781792ade65e59f6f460cc850319093647bfee472d3455ca722adc98d6db08488ba289c4c537b067a54d698fcd0633ca69544d3324bf76304ff548562a369ada0a40eb8e9598e8fa306114c4b490b7a37f0641f52810e1df918f7033fe1e9e8aa10acc5aaef0f4008700dadcc12c55abdc9856bad3550b3639df45f7545ca87ca451522f8");
+    let message = "Verum RSA verification".to_text();
+    if verify_pkcs1_v15(&public_key, message.as_bytes(), signature.as_slice(), RsaHash.Sha384_).is_err() { return -1; }
+    1
+}
+
+fn probe_sha384_pss() -> Int {
+    let public_key = key();
+    let signature = bytes("3f420d734a98dd15ce7f9e58d3ca208088ebf45d933d65682b76687ee78332f8f2794e864999a90ef85f6f381cea855dcce0ac03719e7d9e29ab1a8d66d3131f8a3bee66b4f62c25dd77aed4caeb12272b971b5cfdf11811a1f1171709a2c1f5a8661876bccf0380afa3a9131f6a4a65b62b97c2bd894cd73a441d4a3b0e8cab6893b9c6375e438719ca4284e0c4dc14f6935a8d48cdf113587cd3ed2b630c8a215c18572341a21c296da30166ea393f28e24ca091db270de3e9b4d71b503fe4b0721db79c0e371db98168e71ec41f8bcb53c753fc5f19befedf26a4ece3487f4c240eaeac81d05f0dc220610eddf51e24a7f5232958692fcf6c906a1503eddf");
+    let digest = bytes("285fcb8f3e3d33e37d23a573f278943db018343efc78811f1a2c6c9be11ad5b237c09c154ae0aaaf8638ab2a8ccd2ca9");
+    if verify_pss_prehashed(&public_key, digest.as_slice(), signature.as_slice(), RsaHash.Sha384_, 48).is_err() { return -2; }
+    1
+}
+
+fn probe_sha512_pkcs1() -> Int {
+    let public_key = key();
+    let signature = bytes("3d4c3796388557442c1f689530f787b3736bcb300ee87be76757d57ed09ff49e13e6eab498701d646dcba3fe93f83392b719bf01790e74fdb475663a6f5b4767fd4f74f740754ca69a7978eb06298cc80d8d793555b8e0bfa3cfbcf38f44f315d19c108f60db2d8d4e80874829e0f527ade584fe6dbe65b18969045530e46f8394028c89f9fe82836da0a2563a0d721bc8d684f8bae2d0b0ce9b614933ea568695fddfbcae40af581e865ff1e8df1b2fa2e88470bb4b6cfdcb7d7cea92c59db22fbc37c82929c5b2e2f37b469e0547ab15f79169b6463bdf11a9f6cb3d164287d5a7c3e1b4b73fb73486fe05848a95c9b4d07d1f796cf4c8f32ad4b769f3331d");
+    let message = "Verum RSA verification".to_text();
+    if verify_pkcs1_v15(&public_key, message.as_bytes(), signature.as_slice(), RsaHash.Sha512_).is_err() { return -1; }
+    1
+}
+
+fn probe_sha512_pss() -> Int {
+    let public_key = key();
+    let signature = bytes("2431b226acc21592dd94ad89c856ae29958e3cf8e3ae4f104c6d102a870005116c9ece55ed6f200e4c392ca403766b3625d0fc60f994fec43b65245773d3b41bf1cfc5709e723647cb75ca04408a269c677d6cd4653a3a36332f912c80b79e0d806ee2ec4cc158fce7c8b80c183ea50a50c7a1628afda75c58ec05e0d72f72d5975681be50c9109c8306ea36aee17187fb2fa93214160d2e08c0bec3b7c04f765c2426ebe8d2ed3896fd50ae20505ac68cb34f447882fc96327ecd8ac8f4b260918872272fe12aeb76980b2125a2c459b12b96fe7c753e4213ca455b112d980038f97a4fcc0a0b25a9e080c8b330cc291a27164e967d4cbfc81da218c7e3419e");
+    let digest = bytes("c0772ea349ed6d7555acc3cb2a4b80e7fa345c663a0b5b03b27e190d315f28acdfadb207b92191eedaa1705f36f3fc19dd78502baf442e919f674adebfe8701f");
+    if verify_pss_prehashed(&public_key, digest.as_slice(), signature.as_slice(), RsaHash.Sha512_, 64).is_err() { return -2; }
+    1
+}
+
+// This modulus is 2049 bits. PSS encodes the representative in 256 bytes
+// and transmits the signature in 257. The independent signer used an empty salt.
+fn probe_non_byte_aligned() -> Int {
+    let public_key = RsaPublicKey.new(bytes("01cc816b653f3a8cc2590cdce6c97596d30b3af21dcbfad3a4138c1af50de5e9c8a596d0db189a4eafb5eb065e917c8037fdb238753b5b47e0ee25bce6fc1e3a59dbfa7cc5235e6146758cbcdfe15a7156a18e7e556d67d5c8a7c6b7554e3acca1ceb4caa58467e255f6da2e77467cd422afab7d081bdcf4d87ad585e9ab6782bf3e3763c12d6b32e9035b7d2dca4713beb881d7978031c666ab5c8c4e8551230f8e889c5691f550ef877b2b310936fe02f06b458654d10a9d0621a7328ac1f063d09cd641d8997bf7e58d26584fa8b6154f924b2de335f564a16cb1c895df67410c7340b0a582d664b2112bb6dfc9900e3028eda5fc14d763813a29b44b5b5731"), [1_u8, 0_u8, 1_u8]);
+    let signature = bytes("010e4bd3b898f87d96a446ae5dd05edb32be25d07c1cff81e7cc70a5d780501e0bdb432ab54db6455ec61cf341e981e646a05ae765c5b4edd6ff2a02c07cbc078fe3f04bfdcad9f839c4a686360e5bbefeca30cae9dcc790c2d00c7031ecb1081aaab7dff17c0862c781b231ec6f53d5f4c6dc751f33459949f57682d5e5fe5978229cf3c9754e6079124a9708ceac80148cfdd0dc4c9bea4d6ec64316cbd9094d718c13a36ed6a1c8fd348762071f1a505e110241772e66b8dedef75b3fe5d318af114486eef78dcac55b9a204d8948e946c9b208024c6ea072cdfeb2314eb4c33ecd062a24f97c78e40229ce65243b26f915e7202c5ff8ec0139667681367872");
+    let digest = bytes("ff56ea654e42a863c9f5dbde4b1e351f9b1e8b9381af593e80d1cc2ddf532044");
+    if verify_pss_prehashed(&public_key, digest.as_slice(), signature.as_slice(), RsaHash.Sha256_, 0).is_err() { return -1; }
+    if verify_pss_prehashed(&public_key, digest.as_slice(), signature.as_slice(), RsaHash.Sha256_, 1).is_ok() { return -2; }
+    1
+}
+
+fn probe_invalid_inputs() -> Int {
+    let n = bytes("b0186219f5fde5909a98312a223476da91fede5b8f0ba10b27c185580d238ec4b00bf95fc71bacb94f7549112a6fc0b60f57b74ef549c2a004987e4eff707648ebb133f5b4bf4bb765cd3b21be4e999912cfd17b7e73c98886f1e1843f6f9e3cfc9dc324adaace3aedcebab29ca29fe3522555338dced0a05cee7e2bc7d572e7798efb4c132cd2ff1832cc9c887f8977e26add039540be0ab6ef407f508956abed67c8f50eec64838c94c6f102e0b20e87f53b61adeed893f67928afdafbb8d75ccea12cf01e7c7f77227addd5736f55d2be3e7e627286cab3c351af61f5cb0151bfafd6d56eafa722718410fd5391cbd8299dbbc86fa493ad701fc44b712be5");
+    let digest = bytes("ff56ea654e42a863c9f5dbde4b1e351f9b1e8b9381af593e80d1cc2ddf532044");
+    let public_key = key();
+    let no_key = RsaPublicKey.new([], []);
+    let even_exponent = RsaPublicKey.new(n.clone(), [4_u8]);
+    let short: List<Byte> = [0_u8];
+    if verify_pkcs1_v15_prehashed(&no_key, digest.as_slice(), n.as_slice(), RsaHash.Sha256_).is_ok() { return -1; }
+    if verify_pkcs1_v15_prehashed(&even_exponent, digest.as_slice(), n.as_slice(), RsaHash.Sha256_).is_ok() { return -2; }
+    if verify_pkcs1_v15_prehashed(&public_key, digest.as_slice(), n.as_slice(), RsaHash.Sha256_).is_ok() { return -3; }
+    if verify_pkcs1_v15_prehashed(&public_key, digest.as_slice(), short.as_slice(), RsaHash.Sha256_).is_ok() { return -4; }
+    if verify_pss_prehashed(&public_key, short.as_slice(), n.as_slice(), RsaHash.Sha256_, 32).is_ok() { return -5; }
+    if verify_pss_prehashed(&public_key, digest.as_slice(), n.as_slice(), RsaHash.Sha256_, -1).is_ok() { return -6; }
+    1
+}
+
+fn main() {
+    assert_eq(probe_non_byte_aligned(), 1);
+    assert_eq(probe_invalid_inputs(), 1);
+    assert_eq(probe_sha256_pkcs1(), 1);
+    assert_eq(probe_sha256_pss(), 1);
+    assert_eq(probe_sha384_pkcs1(), 1);
+    assert_eq(probe_sha384_pss(), 1);
+    assert_eq(probe_sha512_pkcs1(), 1);
+    assert_eq(probe_sha512_pss(), 1);
+}
