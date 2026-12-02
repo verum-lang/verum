@@ -1638,13 +1638,21 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             let target = self.functions.get(&descriptor.id.0).copied();
             let intrinsic = vbc_module.strings.get(intrinsic_id).unwrap_or("<invalid intrinsic name>");
             if let (Some(target), Some(implementation)) = (target, native_intrinsics.get(intrinsic)) {
-                if let Some(info) = verum_vbc::intrinsics::lookup_intrinsic(intrinsic)
-                    && let verum_vbc::intrinsics::registry::CodegenStrategy::BlockingPool(op) = info.intrinsic.strategy
-                    && !op.accepts_declaration(descriptor)
-                {
-                    return Err(LlvmLoweringError::type_lowering(format!(
-                        "intrinsic '{intrinsic}' has an incompatible worker pool signature"
-                    )));
+                if let Some(info) = verum_vbc::intrinsics::lookup_intrinsic(intrinsic) {
+                    use verum_vbc::intrinsics::registry::{CodegenStrategy, accepts_callable_environment_query};
+                    match info.intrinsic.strategy {
+                        CodegenStrategy::CallableEnvironmentQuery if !accepts_callable_environment_query(descriptor) => {
+                            return Err(LlvmLoweringError::type_lowering(format!(
+                                "intrinsic '{intrinsic}' requires an immutable borrow of a synchronous function and a Bool result"
+                            )));
+                        }
+                        CodegenStrategy::BlockingPool(op) if !op.accepts_declaration(descriptor) => {
+                            return Err(LlvmLoweringError::type_lowering(format!(
+                                "intrinsic '{intrinsic}' has an incompatible worker pool signature"
+                            )));
+                        }
+                        _ => {}
+                    }
                 }
                 if target.get_type() != implementation.get_type() {
                     return Err(LlvmLoweringError::TypeLowering(format!(

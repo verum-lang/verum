@@ -76,7 +76,9 @@ pub struct IntrinsicInfo {
 impl IntrinsicInfo {
     /// This intrinsic must retain its declaration-owned runtime call.
     pub fn is_runtime_call(&self) -> bool {
-        matches!(self.intrinsic.strategy, registry::CodegenStrategy::RuntimeCall | registry::CodegenStrategy::BlockingPool(_))
+        use registry::CodegenStrategy;
+        matches!(self.intrinsic.strategy, CodegenStrategy::RuntimeCall
+            | CodegenStrategy::BlockingPool(_) | CodegenStrategy::CallableEnvironmentQuery)
     }
 }
 

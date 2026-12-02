@@ -1504,6 +1504,16 @@ fn try_dispatch_intrinsic_function(
                 let arg = state.registers.get(caller_base, args_start);
                 return state.execute_signal_watch(op, arg).map(Some);
             }
+            if matches!(intrinsic.strategy, crate::intrinsics::registry::CodegenStrategy::CallableEnvironmentQuery) {
+                if !crate::intrinsics::registry::accepts_callable_environment_query(descriptor) {
+                    return Err(InterpreterError::InvalidBytecode { pc: state.pc() as usize,
+                        message: format!("intrinsic '{name}' requires an immutable borrow of a synchronous function and a Bool result") });
+                }
+                let argument = state.registers.get(caller_base, args_start);
+                let function = super::cbgr_helpers::read_live_reference(state, argument)?;
+                let (_, captures) = super::super::synchronous_callable(state, function)?;
+                return Ok(Some(Value::from_bool(captures == 0)));
+            }
             if let crate::intrinsics::registry::CodegenStrategy::BlockingPool(op) = intrinsic.strategy {
                 if !op.accepts_declaration(descriptor) {
                     return Err(InterpreterError::InvalidBytecode { pc: state.pc() as usize,

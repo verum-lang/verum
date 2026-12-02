@@ -54,6 +54,21 @@ pub fn appends_owned_element(
         && explicit_arity == 1
 }
 
+/// Inspect the environment of a live synchronous function without invoking it.
+pub const CALLABLE_ENVIRONMENT_QUERY: &str = "callable_is_environment_free";
+
+/// The function's argument and result types are opaque to the environment check.
+pub fn accepts_callable_environment_query(declaration: &crate::module::FunctionDescriptor) -> bool {
+    use crate::types::{CbgrTier, Mutability, TypeId, TypeRef};
+    let Some([Some(TypeRef::Reference { inner, tier: CbgrTier::Tier0, mutability: Mutability::Immutable })]) =
+        declaration.semantic_parameter_types() else { return false };
+    let logical = TypeRef::Concrete(TypeId::BOOL);
+    declaration.contexts.is_empty() && declaration.return_type == logical
+        && declaration.semantic_return.as_ref() == Some(&logical)
+        && matches!(&**inner, TypeRef::Function { is_async: false, contexts, .. } if contexts.is_empty())
+        && declaration.params[0].type_ref == **inner
+}
+
 const fn signal_watch(name: &'static str, op: crate::signal_watch::SignalWatchOp) -> Intrinsic {
     Intrinsic {
         // Installing/restoring a disposition and draining its counter change
@@ -331,6 +346,8 @@ pub enum CodegenStrategy {
     /// Preserve the selected FunctionId; neither host constant folding nor an
     /// invented inline instruction supplies an implementation of this contract.
     RuntimeCall,
+    /// Ask about the actual environment of the supplied callable.
+    CallableEnvironmentQuery,
     /// A declaration-owned blocking worker operation.
     BlockingPool(PoolOperation),
 
@@ -1679,6 +1696,9 @@ impl Intrinsic {
                 | InlineSequenceId::AtomicFetchXor | InlineSequenceId::AtomicExchange, width,
             ) if supports_atomic_storage(u32::from(width) * 8) => IntrinsicCallBound::Synchronous,
             CodegenStrategy::RetainCopy
+            // The input is a shared borrow. Inspecting its live closure
+            // neither invokes it nor takes ownership of its captures.
+            | CodegenStrategy::CallableEnvironmentQuery
             // These operations transfer a slot, form a borrow, or release its
             // backing storage. None runs the stored value's destructor.
             | CodegenStrategy::InlineSequence(
@@ -6441,6 +6461,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::RuntimeCall,
         mlir_op: None,
         doc: "Get number of CPU cores",
+    },
+    Intrinsic {
+        name: CALLABLE_ENVIRONMENT_QUERY,
+        category: IntrinsicCategory::Control,
+        hints: &[],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::CallableEnvironmentQuery,
+        mlir_op: None,
+        doc: "Whether a synchronous function carries no captured environment",
     },
     PoolOperation::Create.entry(),
     PoolOperation::Submit.entry(),

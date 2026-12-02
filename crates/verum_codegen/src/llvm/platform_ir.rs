@@ -10535,13 +10535,70 @@ impl<'ctx> PlatformIR<'ctx> {
     // Thread Pool
     // ========================================================================
 
+    /// Classify the same callable carrier before handing it to any worker.
+    fn emit_callable_environment_query(
+        &self, module: &Module<'ctx>,
+        intrinsics: &mut super::native_intrinsic::NativeIntrinsicImplementations<'ctx>,
+    ) -> super::error::Result<FunctionValue<'ctx>> {
+        use verum_vbc::intrinsics::registry::CALLABLE_ENVIRONMENT_QUERY;
+        let ctx = self.context;
+        let word = ctx.i64_type();
+        let logical = ctx.bool_type();
+        let abi = logical.fn_type(&[word.into()], false);
+        let function = self.get_or_declare_fn(module, "verum_worker_callable_is_environment_free", abi);
+        let query = self.get_or_declare_fn(module, "verum_callable_is_environment_free", abi);
+        let entry = verum_vbc::intrinsics::lookup_intrinsic(CALLABLE_ENVIRONMENT_QUERY)
+            .or_internal("missing callable environment query")?.intrinsic;
+        if function.count_basic_blocks() != 0 {
+            intrinsics.register(entry, query, abi)?;
+            return Ok(function);
+        }
+        function.set_linkage(verum_llvm::module::Linkage::Internal);
+        let builder = ctx.create_builder();
+        let start = ctx.append_basic_block(function, "entry");
+        let classify = ctx.append_basic_block(function, "classify");
+        let raw_code = ctx.append_basic_block(function, "raw_code");
+        let inspect = ctx.append_basic_block(function, "closure");
+        let invalid = ctx.append_basic_block(function, "invalid");
+        let value = function.get_nth_param(0).or_internal("missing callable")?.into_int_value();
+        builder.position_at_end(start);
+        let nonnull = builder.build_int_compare(IntPredicate::NE, value, word.const_zero(), "nonnull").or_llvm_err()?;
+        builder.build_conditional_branch(nonnull, classify, invalid).or_llvm_err()?;
+        builder.position_at_end(invalid);
+        builder.build_return(Some(&logical.const_zero())).or_llvm_err()?;
+        builder.position_at_end(classify);
+        let tag = builder.build_and(value, word.const_int(1, false), "raw_tag").or_llvm_err()?;
+        let tagged = builder.build_int_compare(IntPredicate::NE, tag, word.const_zero(), "tagged").or_llvm_err()?;
+        builder.build_conditional_branch(tagged, raw_code, inspect).or_llvm_err()?;
+        builder.position_at_end(raw_code);
+        builder.build_return(Some(&logical.const_int(1, false))).or_llvm_err()?;
+        builder.position_at_end(inspect);
+        let pointer = builder.build_int_to_ptr(value, ctx.ptr_type(AddressSpace::default()), "callback").or_llvm_err()?;
+        let environment = super::runtime::RuntimeLowering::closure_environment(ctx, &builder, pointer)?;
+        let empty = builder.build_is_null(environment, "empty").or_llvm_err()?;
+        builder.build_return(Some(&empty)).or_llvm_err()?;
+        // The declared query receives the address of a live callable slot. It
+        // never takes ownership of that slot's closure or its captures.
+        query.set_linkage(verum_llvm::module::Linkage::Internal);
+        builder.position_at_end(ctx.append_basic_block(query, "read_borrowed_callable"));
+        let address = query.get_nth_param(0).or_internal("missing callable borrow")?.into_int_value();
+        let slot = builder.build_int_to_ptr(address, ctx.ptr_type(AddressSpace::default()), "slot").or_llvm_err()?;
+        let value = builder.build_load(word, slot, "callable").or_llvm_err()?;
+        let eligible = builder.build_call(function, &[value.into()], "eligible").or_llvm_err()?
+            .basic_value_or("callable environment query returns a Bool")?;
+        builder.build_return(Some(&eligible)).or_llvm_err()?;
+        intrinsics.register(entry, query, abi)?;
+        Ok(function)
+    }
+
     fn emit_pool_ir(
         &self, module: &Module<'ctx>,
         intrinsics: &mut super::native_intrinsic::NativeIntrinsicImplementations<'ctx>,
     ) -> super::error::Result<()> {
         self.emit_pool_worker_entry(module)?;
         self.emit_pool_create(module)?;
-        self.emit_pool_enqueue(module)?;
+        let callable_query = self.emit_callable_environment_query(module, intrinsics)?;
+        self.emit_pool_enqueue(module, callable_query)?;
         self.emit_pool_await(module)?;
         self.emit_pool_destroy(module)?;
         self.emit_pool_global(module, intrinsics)?;
@@ -11182,7 +11239,7 @@ impl<'ctx> PlatformIR<'ctx> {
     }
 
     /// Enqueue a callback; only a submission whose caller owns a result creates a receipt.
-    fn emit_pool_enqueue(&self, module: &Module<'ctx>) -> super::error::Result<()> {
+    fn emit_pool_enqueue(&self, module: &Module<'ctx>, callable_query: FunctionValue<'ctx>) -> super::error::Result<()> {
         let ctx = self.context;
         let i64_type = ctx.i64_type();
         let i8_type = ctx.i8_type();
@@ -11241,23 +11298,11 @@ impl<'ctx> PlatformIR<'ctx> {
         // Only the compiler's raw code callback or an environment-free Verum
         // function may cross this word-only boundary. Check before enqueue:
         // the originating frame is still live even for an indirect callback.
-        let inspect = ctx.append_basic_block(func, "inspect_callback");
         let admitted = ctx.append_basic_block(func, "admitted");
         let refused = ctx.append_basic_block(func, "refused_callback");
-        let nonnull = builder.build_int_compare(IntPredicate::NE, func_arg,
-            i64_type.const_zero(), "has_callback").or_llvm_err()?;
-        let tagged = builder.build_and(func_arg, i64_type.const_int(1, false), "raw_tag").or_llvm_err()?;
-        let raw = builder.build_int_compare(IntPredicate::NE, tagged,
-            i64_type.const_zero(), "raw_function").or_llvm_err()?;
-        let classify = ctx.append_basic_block(func, "classify_callback");
-        builder.build_conditional_branch(nonnull, classify, refused).or_llvm_err()?;
-        builder.position_at_end(classify);
-        builder.build_conditional_branch(raw, admitted, inspect).or_llvm_err()?;
-        builder.position_at_end(inspect);
-        let closure = builder.build_int_to_ptr(func_arg, ptr_type, "callback").or_llvm_err()?;
-        let environment = super::runtime::RuntimeLowering::closure_environment(ctx, &builder, closure)?;
-        let captureless = builder.build_is_null(environment, "captureless").or_llvm_err()?;
-        builder.build_conditional_branch(captureless, admitted, refused).or_llvm_err()?;
+        let eligible = builder.build_call(callable_query, &[func_arg.into()], "captureless").or_llvm_err()?
+            .basic_value_or("callable environment query returns a Bool")?.into_int_value();
+        builder.build_conditional_branch(eligible, admitted, refused).or_llvm_err()?;
         builder.position_at_end(refused);
         self.emit_runtime_failure(module, &builder, verum_vbc::intrinsics::registry::PoolOperation::CAPTURE_REFUSAL)?;
         builder.position_at_end(admitted);

@@ -1,0 +1,67 @@
+module worker_callback;
+mount core.base.protocols.Drop;
+
+@intrinsic("callable_is_environment_free")
+fn can_transfer<T>(callback: &fn() -> T) -> Bool;
+
+@intrinsic("callable_is_environment_free")
+fn unary_can_transfer(callback: &fn(Int) -> Int) -> Bool;
+
+static mut CALLS: Int = 0;
+static mut DROPS: Int = 0;
+type Token is { value: Int };
+type CallbackSlot is { callback: fn() -> Int };
+type Inspector is { enabled: Bool };
+implement Inspector {
+    fn allows(&self, callback: &fn() -> Int) -> Bool {
+        self.enabled && can_transfer(callback)
+    }
+}
+implement Drop for Token {
+    fn drop(&mut self) { unsafe { DROPS = DROPS + 1; } }
+}
+fn named() -> Int {
+    unsafe { CALLS = CALLS + 1; }
+    73
+}
+fn twice(value: Int) -> Int { value + value }
+fn indirect(callback: &fn() -> Int) -> Bool { can_transfer(callback) }
+
+fn inspect_owned() -> Int {
+    let token = Token { value: 17 };
+    let callback: fn() -> Int = move || token.value;
+    if indirect(&callback) || unsafe { DROPS } != 0 { return 1; }
+    callback()
+}
+
+fn inspect_temporary() -> Bool {
+    let token = Token { value: 31 };
+    can_transfer(&(move || token.value))
+}
+
+fn inspect_borrow(counter: &mut Int) -> Bool {
+    let callback: fn() -> Int = || { *counter = *counter + 1; *counter };
+    indirect(&callback)
+}
+
+fn probe_environment() -> Int {
+    let extra: Int = 9;
+    let mut counter: Int = 0;
+    let owned: fn() -> Int = move || extra + 1;
+    let unary: fn(Int) -> Int = twice;
+    if !indirect(&named) || !unary_can_transfer(&unary) { return 11; }
+    let ordinary = CallbackSlot { callback: named };
+    let captured = CallbackSlot { callback: owned };
+    if !can_transfer(&ordinary.callback) || can_transfer(&captured.callback) { return 18; }
+    let inspector = Inspector { enabled: true };
+    if !inspector.allows(&ordinary.callback) || inspector.allows(&captured.callback) { return 19; }
+    if !indirect(&(|| 3)) { return 12; }
+    if indirect(&owned) || inspect_borrow(&mut counter) { return 13; }
+    if unsafe { CALLS } != 0 || counter != 0 { return 14; }
+    if inspect_owned() != 17 || unsafe { DROPS } != 2 { return 15; }
+    if inspect_temporary() { return 16; }
+    if unsafe { DROPS } != 4 { return 20 + unsafe { DROPS }; }
+    named()
+}
+
+fn main() -> Int { probe_environment() }
