@@ -4189,7 +4189,7 @@ impl ProofValidator {
                     } => StmtKind::Provide {
                         context: context.clone(),
                         alias: alias.clone(),
-                        value: Heap::new(self.normalize_types_impl(value, depth)),
+                        value: Heap::new(self.normalize_types_impl(value, depth)).into(),
                     },
                     StmtKind::ProvideScope {
                         context,
@@ -4199,7 +4199,7 @@ impl ProofValidator {
                     } => StmtKind::ProvideScope {
                         context: context.clone(),
                         alias: alias.clone(),
-                        value: Heap::new(self.normalize_types_impl(value, depth)),
+                        value: Heap::new(self.normalize_types_impl(value, depth)).into(),
                         block: Heap::new(self.normalize_types_impl(scope_block, depth)),
                     },
                     StmtKind::Empty => StmtKind::Empty,
@@ -7730,7 +7730,7 @@ impl ProofValidator {
                 StmtKind::Provide {
                     context: context.clone(),
                     alias: alias.clone(),
-                    value: Heap::new(new_value),
+                    value: Heap::new(new_value).into(),
                 }
             }
             StmtKind::ProvideScope {
@@ -7744,7 +7744,7 @@ impl ProofValidator {
                 StmtKind::ProvideScope {
                     context: context.clone(),
                     alias: alias.clone(),
-                    value: Heap::new(new_value),
+                    value: Heap::new(new_value).into(),
                     block: Heap::new(new_block),
                 }
             }

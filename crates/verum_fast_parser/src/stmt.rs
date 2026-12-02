@@ -900,7 +900,7 @@ impl<'a> RecursiveParser<'a> {
                 StmtKind::Provide {
                     context,
                     alias: Maybe::None,
-                    value: Heap::new(unit_value),
+                    value: Heap::new(unit_value).into(),
                 },
                 span,
             ));
@@ -1035,7 +1035,7 @@ impl<'a> RecursiveParser<'a> {
                             StmtKind::ProvideScope {
                                 context: ctx,
                                 alias: als,
-                                value: Heap::new(val),
+                                value: Heap::new(val).into(),
                                 block: Heap::new(inner),
                             },
                             wrap_span,
@@ -1085,7 +1085,7 @@ impl<'a> RecursiveParser<'a> {
                 StmtKind::ProvideScope {
                     context,
                     alias,
-                    value: Heap::new(value),
+                    value: Heap::new(value).into(),
                     block: Heap::new(block_expr),
                 },
                 span,
@@ -1111,7 +1111,7 @@ impl<'a> RecursiveParser<'a> {
             StmtKind::Provide {
                 context,
                 alias,
-                value: Heap::new(value),
+                value: Heap::new(value).into(),
             },
             span,
         ))

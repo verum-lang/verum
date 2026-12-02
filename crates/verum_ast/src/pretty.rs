@@ -4411,7 +4411,7 @@ mod tests {
             StmtKind::Provide {
                 context: Text::from("Database"),
                 alias: verum_common::Maybe::None,
-                value: verum_common::Heap::new(value),
+                value: verum_common::Heap::new(value).into(),
             },
             span,
         );
@@ -4430,7 +4430,7 @@ mod tests {
             StmtKind::Provide {
                 context: Text::from("Database"),
                 alias: verum_common::Maybe::Some(Text::from("source")),
-                value: verum_common::Heap::new(value),
+                value: verum_common::Heap::new(value).into(),
             },
             span,
         );

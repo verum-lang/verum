@@ -943,7 +943,7 @@ impl AstSink {
             StmtKind::Provide {
                 context: Text::from(context_name?),
                 alias: Maybe::None,
-                value: Heap::new(value?),
+                value: Heap::new(value?).into(),
             },
             span,
         ))

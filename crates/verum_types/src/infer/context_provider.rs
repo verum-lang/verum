@@ -30,6 +30,7 @@ impl TypeChecker {
             return Ok(());
         };
         self.lazy_load_receiver_methods(&provider);
+        let mut methods = List::new();
         for method in &declaration.methods {
             let missing = || TypeError::OtherWithCodeSpanned {
                 code: "E405".into(),
@@ -107,7 +108,15 @@ impl TypeChecker {
                 }
             }
             self.check_provider_method_scheme(target, &scheme, &required, span)?;
+            methods.push(verum_ast::stmt::ContextMethodSelection {
+                member: method.name.name.clone(), owner: owner.clone(), span: source.span,
+            });
         }
+        self.type_registry.register_context_provider(span, crate::type_registry::StructuralContextProvider {
+            context: self.context_checker.context_identity(context).into(),
+            receiver: self.unifier.apply(&provider),
+            methods,
+        });
         Ok(())
     }
 

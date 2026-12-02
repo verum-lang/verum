@@ -351,6 +351,19 @@ impl crate::TypeRegistry {
 }
 
 impl CommitTables<'_> {
+    fn stamp_context_provider(&self, site: Span, value: &mut verum_ast::stmt::ProvidedValue) {
+        let Some((registry, unifier)) = self.inferred else { return; };
+        value.selected = registry.structural_context_provider(site).map(|selection| {
+            let receiver = unifier.map(|unifier| unifier.apply(&selection.receiver));
+            let receiver = crate::dependent_helpers::convert_internal_to_ast(
+                receiver.as_ref().unwrap_or(&selection.receiver),
+            );
+            verum_common::Heap::new(verum_ast::stmt::ContextProviderSelection {
+                context: selection.context.clone(), receiver, methods: selection.methods.clone(),
+            })
+        });
+    }
+
     /// A generic factory can acquire its type arguments from later uses of a
     /// local. Only carry a closed, source-representable nominal application.
     fn inferred_application(&self, value: &verum_ast::Expr) -> Option<verum_ast::Type> {
@@ -498,9 +511,13 @@ fn commit_resolved_in_stmt(
         StmtKind::Expr { expr, .. } => commit_resolved_in_expr(expr, table, false),
         StmtKind::Item(item) => commit_resolved_in_items(std::slice::from_mut(item), table),
         StmtKind::Defer(e) | StmtKind::Errdefer(e) => commit_resolved_in_expr(e, table, false),
-        StmtKind::Provide { value, .. } => commit_resolved_in_expr(value, table, false),
+        StmtKind::Provide { value, .. } => {
+            commit_resolved_in_expr(value, table, false);
+            table.stamp_context_provider(stmt.span, value);
+        }
         StmtKind::ProvideScope { value, block, .. } => {
             commit_resolved_in_expr(value, table, false);
+            table.stamp_context_provider(stmt.span, value);
             commit_resolved_in_expr(block, table, false);
         }
         _ => {}

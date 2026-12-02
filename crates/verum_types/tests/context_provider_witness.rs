@@ -114,6 +114,60 @@ fn structural_witnesses_substitute_the_actual_provider_and_restore_the_outer_sco
 }
 
 #[test]
+fn each_structural_provision_retains_its_own_checked_method_declarations() {
+    use verum_ast::visitor::{Visitor, walk_stmt};
+    use verum_ast::{Stmt, StmtKind};
+    #[derive(Default)]
+    struct Provisions(List<(verum_ast::Span, Option<verum_ast::stmt::ContextProviderSelection>)>);
+    impl Visitor for Provisions {
+        fn visit_stmt(&mut self, stmt: &Stmt) {
+            if let StmtKind::Provide { value, .. } | StmtKind::ProvideScope { value, .. } = &stmt.kind {
+                self.0.push((stmt.span, value.selected.as_deref().cloned()));
+            }
+            walk_stmt(self, stmt);
+        }
+    }
+
+    let source = format!("{STRUCTURAL}
+        fn install(a: FileStore<Int>, b: Memory) {{
+            provide Storage = a;
+            provide Storage = b in {{ need(); }}
+        }}");
+    let mut module = Parser::new(&source).parse_module().unwrap();
+    let mut checker = TypeChecker::new();
+    checker.set_current_module_path("demo.contexts");
+    checker.register_primitives();
+    assert!(checker.prepare_module_declarations(&module).is_empty());
+    for item in &module.items { checker.check_item(item).unwrap(); }
+    checker.commit_resolved_call_targets(&mut module);
+    let mut sites = Provisions::default();
+    for item in &module.items {
+        sites.visit_item(item);
+    }
+    assert_eq!(sites.0.len(), 2);
+    for ((site, stamped), marker) in sites.0.iter().zip(["self.slot", "self.value + key"]) {
+        let provider = checker.type_registry.structural_context_provider(*site).unwrap();
+        let stamped = stamped.as_ref().expect("checked provide carries its declaration");
+        assert_eq!(stamped.context, provider.context);
+        assert_eq!(stamped.methods, provider.methods);
+        assert_eq!(provider.context.as_str(), "demo.contexts.Storage");
+        assert_eq!(provider.methods.len(), 2);
+        assert_eq!(provider.methods[0].member.as_str(), "read");
+        assert_eq!(provider.methods[1].member.as_str(), "live");
+        for method in &provider.methods {
+            assert_eq!(method.owner.as_str(), "demo.contexts");
+        }
+        let read = provider.methods[0].span;
+        assert!(source[read.start as usize..read.end as usize].contains(marker));
+    }
+    let restored: verum_ast::Module = serde_json::from_slice(&serde_json::to_vec(&module).unwrap()).unwrap();
+    let mut raw = Provisions::default();
+    for item in &restored.items { raw.visit_item(item); }
+    assert_eq!(raw.0.len(), 2);
+    assert!(raw.0.iter().all(|(_, selection)| selection.is_none()));
+}
+
+#[test]
 fn structural_witnesses_check_all_methods_and_their_declaration_contracts() {
     let required = "
         context Storage { fn read(key: Int) -> Int; fn live() -> Bool; }

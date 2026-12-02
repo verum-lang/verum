@@ -244,7 +244,7 @@ fn test_provide_stmt() {
         StmtKind::Provide {
             context: context.clone(),
             alias: Maybe::None,
-            value: value.clone(),
+            value: value.clone().into(),
         },
         span,
     );
@@ -293,7 +293,7 @@ fn test_stmt_construction_never_panics() {
         StmtKind::Provide {
             context: Text::from("Context"),
             alias: Maybe::None,
-            value: Heap::new(Expr::ident(test_ident("value"))),
+            value: Heap::new(Expr::ident(test_ident("value"))).into(),
         },
         span,
     );

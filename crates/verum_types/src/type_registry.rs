@@ -45,6 +45,14 @@ use crate::ty::Type;
 
 pub(crate) type CallableDeclaration = (Text, Shared<verum_ast::FunctionDecl>);
 
+/// Exact inherent declarations checked for a plain context at one provide statement.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StructuralContextProvider {
+    pub context: Text,
+    pub receiver: Type,
+    pub methods: verum_common::List<verum_ast::stmt::ContextMethodSelection>,
+}
+
 /// A declaration chosen from this receiver's bounds. Its implementation
 /// can be selected only after the caller specializes the receiver and arguments.
 #[derive(Debug, Clone, PartialEq)]
@@ -100,6 +108,8 @@ pub struct TypeRegistry {
     expr_types: Map<Span, Type>,
     /// Callable selected for an executed call, distinct from its result type.
     call_targets: Map<Span, CallTarget>,
+    /// Conflicting resolutions at a shared expansion span cannot establish a provider.
+    context_providers: Map<Span, Option<StructuralContextProvider>>,
     /// Word arithmetic can enter an overloaded object method. Repeated
     /// observations of the same intrinsic must agree on both operand types.
     integer_dispatch_inputs: Map<Span, Option<[Type; 2]>>,
@@ -126,6 +136,21 @@ impl TypeRegistry {
     /// Create a new empty type registry
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub(crate) fn register_context_provider(&mut self, span: Span, selected: StructuralContextProvider) {
+        if span.is_empty() {
+            return;
+        }
+        self.context_providers.entry(span)
+            .and_modify(|previous| {
+                if previous.as_ref() != Some(&selected) { *previous = None; }
+            })
+            .or_insert(Some(selected));
+    }
+
+    pub fn structural_context_provider(&self, span: Span) -> Option<&StructuralContextProvider> {
+        self.context_providers.get(&span)?.as_ref()
     }
 
     pub(crate) fn record_receiver_kind(
@@ -518,6 +543,7 @@ impl TypeRegistry {
         self.integer_dispatch_inputs.clear();
         self.expr_types.clear();
         self.call_targets.clear();
+        self.context_providers.clear();
         self.consuming_receivers.clear();
         self.var_types.clear();
         self.func_return_types.clear();
@@ -532,6 +558,9 @@ impl TypeRegistry {
     ///
     /// * `unifier` - The unifier containing the accumulated substitutions
     pub fn apply_substitution(&mut self, unifier: &crate::unify::Unifier) {
+        for selected in self.context_providers.values_mut().flatten() {
+            selected.receiver = unifier.apply(&selected.receiver);
+        }
         for inputs in self.integer_dispatch_inputs.values_mut().flatten() {
             for ty in inputs { *ty = unifier.apply(ty); }
         }

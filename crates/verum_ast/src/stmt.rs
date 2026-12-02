@@ -8,7 +8,44 @@ use crate::pattern::Pattern;
 use crate::span::{Span, Spanned};
 use crate::ty::Type;
 use serde::{Deserialize, Serialize};
-use verum_common::{Heap, Maybe, Text};
+use verum_common::{Heap, List, Maybe, Text};
+
+/// A checked structural provider keeps the chosen inherent declaration of each method.
+#[derive(Debug, Clone, PartialEq, verum_ast_derive::DefinitionNode)]
+pub struct ContextProviderSelection {
+    pub context: Text,
+    pub receiver: Type,
+    pub methods: List<ContextMethodSelection>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, verum_ast_derive::DefinitionNode)]
+pub struct ContextMethodSelection {
+    pub member: Text,
+    pub owner: Text,
+    pub span: Span,
+}
+
+/// The expression is the sole source-syntax field. Semantic evidence is filled after checking.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
+#[serde(transparent)]
+pub struct ProvidedValue {
+    expression: Heap<Expr>,
+    #[serde(skip)]
+    pub selected: Option<Heap<ContextProviderSelection>>,
+}
+
+impl From<Heap<Expr>> for ProvidedValue {
+    fn from(expression: Heap<Expr>) -> Self { Self { expression, selected: None } }
+}
+
+impl std::ops::Deref for ProvidedValue {
+    type Target = Expr;
+    fn deref(&self) -> &Expr { &self.expression }
+}
+
+impl std::ops::DerefMut for ProvidedValue {
+    fn deref_mut(&mut self) -> &mut Expr { &mut self.expression }
+}
 
 /// A statement in Verum.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
@@ -110,7 +147,7 @@ pub enum StmtKind {
         context: Text,
         /// Optional alias for the context (enables multiple instances of same context type)
         alias: Maybe<Text>,
-        value: Heap<Expr>,
+        value: ProvidedValue,
     },
 
     /// Block-scoped provide statement: provide ContextName = expr in { block }
@@ -121,7 +158,7 @@ pub enum StmtKind {
         context: Text,
         /// Optional alias for the context
         alias: Maybe<Text>,
-        value: Heap<Expr>,
+        value: ProvidedValue,
         block: Heap<Expr>,
     },
 
