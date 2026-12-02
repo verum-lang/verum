@@ -103,8 +103,12 @@ impl VbcModule {
             };
             let Some(destination) = static_initializer_destination(body) else { continue };
             let slot = u16::try_from(destination.slot).map_err(|_| Text::from("invalid source static slot"))?;
-            let scalar = match descriptor.return_type {
-                TypeRef::Concrete(ty) if CType::native_scalar(ty).is_some() => Some(ty),
+            // Transparent aliases use the scalar storage selected by their declaration.
+            // A reference or nominal record keeps its own storage convention.
+            let canonical = descriptor.return_type.clone()
+                .expand_aliases_while(|id| self.get_type(id), |_| true);
+            let scalar = match canonical {
+                Some(TypeRef::Concrete(ty)) if CType::native_scalar(ty).is_some() => Some(ty),
                 _ => None,
             };
             let identity = (destination.thread_local, scalar);

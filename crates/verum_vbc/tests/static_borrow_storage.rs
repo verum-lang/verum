@@ -24,6 +24,52 @@ fn run(module: VbcModule, name: &str) -> i64 {
 }
 
 #[test]
+fn aliased_program_and_thread_scalars_share_their_declared_native_storage() {
+    let original = compile(r#"
+        type Counter is UInt64;
+        type Ticket is Counter;
+        type Small is Int16;
+        static mut NUMBER: Ticket = 17;
+        @thread_local static mut DELTA: Small = -7;
+        unsafe fn raw_read<T>(address: *const T) -> T { @intrinsic("ptr_read", address) }
+        unsafe fn raw_write<T>(address: *mut T, value: T) { @intrinsic("ptr_write", address, value) }
+        fn probe() -> Int {
+            unsafe {
+                let ticket = &mut NUMBER as *mut UInt64;
+                let delta = &mut DELTA as *mut Int16;
+                if raw_read(ticket as *const UInt64) != 17 || raw_read(delta as *const Int16) != -7 { return 11; }
+                raw_write(ticket, 73 as UInt64);
+                raw_write(delta, -31 as Int16);
+                if (NUMBER as UInt64) != 73 || (DELTA as Int16) != -31 { return 12; }
+                NUMBER = 97;
+                if raw_read(ticket as *const UInt64) != 97 { return 13; }
+            }
+            73
+        }"#);
+    let wire = deserialize_module_validated(&serialize_module(&original).unwrap()).unwrap();
+    for module in [original, wire] {
+        let slots = module.source_static_declarations().unwrap();
+        assert!(slots.iter().any(|d| !d.thread_local && d.scalar == Some(verum_vbc::TypeId::U64)));
+        assert!(slots.iter().any(|d| d.thread_local && d.scalar == Some(verum_vbc::TypeId::I16)));
+        assert_eq!(run(module, "storage.probe"), 73);
+    }
+}
+
+#[cfg(all(target_os = "macos", feature = "ffi"))]
+#[test]
+fn darwin_uses_the_integer_key_written_into_its_declared_static() {
+    let original = compile(include_str!("fixtures/darwin_pthread_key.vr"));
+    let wire = deserialize_module_validated(&serialize_module(&original).unwrap()).unwrap();
+    for module in [original, wire] {
+        assert_eq!(module.source_static_declarations().unwrap()[0].scalar, Some(verum_vbc::TypeId::U64));
+        let getter = module.find_ffi_symbol("pthread_getspecific").unwrap();
+        assert_eq!(module.get_ffi_symbol(getter).unwrap().signature.param_types.as_slice(),
+            &[verum_vbc::module::CType::Size]);
+        assert_eq!(run(module, "darwin_key.main"), 73);
+    }
+}
+
+#[test]
 fn returned_references_borrow_the_static_across_frame_reuse() {
     let module = compile(r#"
         type Token is { id: Int };

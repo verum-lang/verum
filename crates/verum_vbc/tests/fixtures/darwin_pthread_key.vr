@@ -1,0 +1,32 @@
+module darwin_key;
+
+type ThreadKey is USize;
+static mut KEY: ThreadKey = 0;
+
+extern "C" {
+    fn pthread_key_create(key: *mut ThreadKey, destructor: *const Byte) -> Int32;
+    fn pthread_getspecific(key: ThreadKey) -> *mut UInt64;
+    fn pthread_setspecific(key: ThreadKey, value: *const UInt64) -> Int32;
+    fn pthread_key_delete(key: ThreadKey) -> Int32;
+}
+
+fn main() -> Int {
+    unsafe {
+        if pthread_key_create(&mut KEY as *mut ThreadKey, 0 as *const Byte) != 0 { return 11; }
+        let empty = pthread_getspecific(KEY) as Int == 0;
+        let mut token: UInt64 = 73;
+        let address = &mut token as *const UInt64;
+        let wrote = pthread_setspecific(KEY, address);
+        let same = (pthread_getspecific(KEY) as Int) == (address as Int);
+        let cleared = pthread_setspecific(KEY, 0 as *const UInt64);
+        let empty_again = pthread_getspecific(KEY) as Int == 0;
+        let deleted = pthread_key_delete(KEY);
+        if !empty { return 12; }
+        if wrote != 0 { return 13; }
+        if !same { return 14; }
+        if cleared != 0 { return 15; }
+        if !empty_again { return 16; }
+        if deleted != 0 { return 17; }
+        73
+    }
+}

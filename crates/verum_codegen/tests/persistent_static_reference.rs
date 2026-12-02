@@ -6,6 +6,11 @@
 mod source_image;
 
 #[test]
+fn pthread_reads_and_clears_the_key_created_in_an_aliased_static() {
+    source_image::run(include_str!("../../verum_vbc/tests/fixtures/darwin_pthread_key.vr"));
+}
+
+#[test]
 fn nested_shared_record_and_scalar_borrows_select_their_physical_storage() {
     source_image::run(
         r#"
