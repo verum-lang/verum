@@ -34,25 +34,30 @@
 )
 module core.runtime.thread;
 
-mount core.time.{Duration};
-mount sys.{monotonic_nanos};
+mount core.time.{Duration, Time};
+mount core.sys.common.get_thread_id;
+mount core.intrinsics.runtime.time.num_cpus;
 
 // Platform-specific thread imports
 @cfg(target_os = "linux")
-mount sys.linux.thread.{
-    Thread as PlatformThread,
+mount core.sys.linux.thread.{
+    LinuxThread as PlatformThread,
     spawn as platform_spawn,
+    yield_now as platform_yield,
 };
 
 @cfg(target_os = "macos")
-mount sys.darwin.thread.{
-    Thread as PlatformThread,
+mount core.sys.darwin.thread.{
+    DarwinThread as PlatformThread,
     spawn as platform_spawn,
+    yield_now as platform_yield,
 };
 
 @cfg(target_os = "windows")
-mount sys.windows.thread.{
-    Thread as PlatformThread,
+mount core.sys.windows.thread.{
+    WindowsThread as PlatformThread,
+    spawn as platform_spawn,
+    yield_now as platform_yield,
 };
 
 // =============================================================================
@@ -71,7 +76,7 @@ public type ThreadId is {
 implement ThreadId {
     /// Get the thread ID of the current thread.
     public fn current() -> ThreadId {
-        ThreadId { id: sys.get_thread_id() as UInt64 }
+        ThreadId { id: get_thread_id() }
     }
 }
 
@@ -192,7 +197,7 @@ implement ThreadJoinHandle<T> {
     /// Get the spawned thread's ID. Returns `ThreadId { id: 0 }` in
     /// the narrow window between `spawn()` returning the handle and
     /// the wrapper running its first instruction; once the wrapper
-    /// captures `sys.get_thread_id()` the real value is visible.
+    /// captures its thread ID the real value is visible.
     public fn id(&self) -> ThreadId {
         ThreadId { id: *self.tid.get_ref() }
     }
@@ -258,7 +263,7 @@ implement ThreadBuilder {
         let tid_ref = tid_storage.clone();
 
         let wrapper = fn() {
-            *tid_ref.get_mut() = sys.get_thread_id();
+            *tid_ref.get_mut() = get_thread_id();
             let value = f();
             *result_ref.get_mut() = Maybe.Some(value);
         };
@@ -319,39 +324,22 @@ implement Thread {
     /// Signals to the OS scheduler that this thread is willing to
     /// give up its remaining time slice.
     public fn yield_now() {
-        @cfg(target_os = "linux")
-        {
-            // `sys.linux.thread.yield_now()`, symmetric with the two
-            // branches below. This was open-coded as `@syscall(24)` /
-            // `@syscall(124)`, and `@syscall` is not a meta-function:
-            // both typed as `Unit`, so the loop never yielded (T1352).
-            sys.linux.thread.yield_now();
-        }
-
-        @cfg(target_os = "macos")
-        {
-            sys.darwin.thread.yield_now();
-        }
-
-        @cfg(target_os = "windows")
-        {
-            sys.windows.thread.yield_now();
-        }
+        platform_yield();
     }
 
     /// Sleep the current thread for the given duration.
     public fn sleep(duration: Duration) {
-        core.time.Time.sleep(duration);
+        Time.sleep(duration);
     }
 
     /// Sleep the current thread for the given number of milliseconds.
     public fn sleep_ms(ms: Int) {
-        core.time.Time.sleep_ms(ms);
+        Time.sleep_ms(ms);
     }
 
     /// Get the number of available hardware threads (CPUs/cores).
     public fn available_parallelism() -> Int {
-        sys.num_cpus()
+        num_cpus()
     }
 
     /// Park the current thread until it is unparked.

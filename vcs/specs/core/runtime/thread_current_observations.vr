@@ -1,0 +1,36 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: runtime, thread, time
+// @expected-exit: 0
+
+module public_thread_observations;
+mount core.runtime.thread.{Thread, ThreadId};
+mount core.sys.common.get_thread_id;
+mount core.intrinsics.runtime.time.{monotonic_nanos, num_cpus};
+mount core.time.duration.Duration;
+
+fn probe_identity() -> Int {
+    let system = get_thread_id();
+    if system == 0_u64 { return 0; }
+    let earlier = ThreadId.current();
+    Thread.yield_now();
+    if earlier == Thread.current_id() && system == get_thread_id() { 1 } else { 0 }
+}
+
+fn probe_platform_time() -> Int {
+    let cpus = Thread.available_parallelism();
+    if cpus <= 0 || cpus != num_cpus() { return 0; }
+    Thread.sleep_ms(0);
+    Thread.sleep(Duration.millis(-1));
+    let before = monotonic_nanos();
+    Thread.sleep_ms(5);
+    if monotonic_nanos() - before < 4_000_000_u64 { return 0; }
+    let next = monotonic_nanos();
+    Thread.sleep(Duration.millis(5));
+    if monotonic_nanos() - next >= 4_000_000_u64 { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_identity() == 1 && probe_platform_time() == 1 { 0 } else { 1 }
+}
