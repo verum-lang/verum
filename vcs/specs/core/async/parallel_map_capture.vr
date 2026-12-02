@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E312
+
+module parallel_map_capture;
+mount core.async.parallel.parallel_map;
+
+fn escaped() -> List<&Int> {
+    let values: List<Int> = [2];
+    let local = 17;
+    parallel_map(values, 2, |_n: Int| &local)
+}
+fn main() {}

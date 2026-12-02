@@ -1,56 +1,33 @@
-# `core/async/parallel.vr` — audit
+# Collection helpers in core.async.parallel
 
-Pure-data collection-processing primitives.  Today every function is a
-sequential fallback; the test contract is the *result* (the in →
-out relation), which the parallel rewrite must preserve.
+The module processes owned list elements in input order. The worker count is
+a scheduling hint. The full standard-library checker accepts the module.
 
-## Public API surface
-
-| Name | Shape | Status under interpreter |
-|---|---|---|
-| `parallel_map<T,U>(List<T>, Int, fn(T)->U) -> List<U>` | length-preserving lift | green (6 unit, 2 property) |
-| `parallel_filter_map<T,U>(List<T>, Int, fn(T)->Maybe<U>) -> List<U>` | filtering lift | green (5 unit, 1 property) |
-| `parallel_for_each<T>(List<T>, Int, fn(T)->())` | side-effect sink | green (3 unit) |
-| `parallel_reduce<T>(List<T>, Int, fn(T,T)->T) -> Maybe<T>` | fold₁ | green (5 unit, 2 property) |
-| `parallel_scan_exclusive(List<Int>, Int, fn(Int,Int)->Int) -> List<Int>` | Blelloch exclusive prefix scan | green (7 unit, 2 property) |
-
-Unit tests cover boundary cases (empty input, singleton, size-2, the
-canonical [1,2,3,4] → [0,1,3,6] example) and the worker-count
-hint-only contract (negative / zero / mismatched worker_count must
-not change the result).
-
-## Cross-stdlib usage
-
-| Site | Risk |
+| Operation | Checked interpreter behavior |
 |---|---|
-| Used inside `core/text/` parallel-walk routines and `core/collections/` algorithms when present | None observed |
+| `parallel_map` | Calls the mapper once per input and preserves input order. The result owns every returned element. |
+| `parallel_filter_map` | Keeps the payload of each `Some` in order. A mapper returning only `None` can declare its result as `Maybe<Int>`. |
+| `parallel_for_each` | Calls a synchronous visitor once per element. A move-captured `Shared<AtomicInt>` observes visits across the call. |
+| `parallel_reduce` | Consumes the owned iterator and reduces left to right. An empty list returns `None` and a singleton returns its element. |
+| `parallel_scan_exclusive` | Runs the Blelloch exclusive scan on an empty list or a power-of-two length and rejects other lengths. |
 
-## Crate-side hardcodes
+The eight properties in `property_test.vr` cover map length and order,
+worker-count invariance, reductions, filtering, and scans against addition
+and maximum reference implementations. The ownership regression also covers
+independent reference counts, affine inputs and a result borrowing an
+external argument. Two type-check failures pin attempts to return references
+to a function's own local through its callback.
+[vcs/specs/core/async](../../../vcs/specs/core/async)
 
-No special-case opcode / WKT reservation observed.  Functions go
-through the normal user-function dispatch path.
+## Remaining coverage
 
-## Language-implementation gaps
+The original unit, property and integration sources retain their callback
+syntax. Four unit cases require compiler or interpreter work. Three use
+mutable stack captures whose shared-cell lifecycle is tracked in T2867.
+VBC argument inference rejects the unannotated `|_x| Maybe.None` in the
+fourth case. In the integration file a visitor that pushes into a captured
+list lacks a proved synchronous callable, and a mutable scalar capture
+hits the same lifecycle restriction. The map/filter/reduce pipeline and
+scan integration cases execute in both the source-built and restored VBC.
 
-1. **AOT global crash — SIGABRT in compiler.phase.generate_native.**
-   Reproduces on every test under `--aot`, not specific to parallel
-   (base/maybe `test_none_construction` crashes identically).
-   Backtrace shows `__pthread_cond_wait` then `llvm::SmallVectorBase::grow_pod`.
-   Tracked separately under task #10.  Interpreter tier is fully green.
-
-## Action items landed in this branch
-
-* Created `core-tests/async/parallel/{unit_test.vr,property_test.vr,integration_test.vr,audit.md}`.
-* 38 tests under interpreter — all green.
-* Pinned worker_count-invariance properties (varying the worker hint
-  must not change the result), the textbook Blelloch [1,2,3,4]→[0,1,3,6]
-  identity, and the reference-equivalent exclusive prefix-scan-vs-
-  reference identity over six representative input sizes.
-
-## Action items deferred
-
-* AOT validation pending task #10 (LLVM SmallVector hang during
-  generate_native, global compiler defect).
-* Once `core.async.executor` supports work-stealing parallelism, the
-  five functions need new tests confirming non-trivial speedup and
-  the absence of result divergence vs sequential fallback.
+The native-compiled path has a separate validation requirement.

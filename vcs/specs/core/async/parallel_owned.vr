@@ -1,0 +1,106 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+
+module parallel_owned;
+mount core.async.parallel.{parallel_map, parallel_filter_map, parallel_for_each, parallel_reduce, parallel_scan_exclusive};
+mount core.base.memory.Shared;
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
+
+fn probe_order_and_calls() -> Int {
+    let calls = Shared.new(AtomicInt.new(0));
+    let observed = calls.clone();
+    let input: List<Int> = [4, 3, 5];
+    let mapped: List<Int> = parallel_map(input, 0, move |n: Int| {
+        let i = observed.fetch_add(1, MemoryOrdering.AcqRel);
+        i * 10 + n
+    });
+    if calls.load(MemoryOrdering.Acquire) != 3 || mapped.len() != 3 { return 2; }
+    if mapped[0] != 4 || mapped[1] != 13 || mapped[2] != 25 { return 3; }
+    let visited = calls.clone();
+    let kept: List<Int> = parallel_filter_map(mapped, -1, move |n: Int| {
+        visited.fetch_add(1, MemoryOrdering.AcqRel);
+        if n % 2 == 1 { Maybe.Some(n + 1) } else { Maybe.None }
+    });
+    if calls.load(MemoryOrdering.Acquire) != 6 || kept.len() != 2 { return 4; }
+    if kept[0] == 14 && kept[1] == 26 { 1 } else { 5 }
+}
+
+fn probe_empty_outputs() -> Int {
+    let empty: List<Int> = [];
+    let mapped: List<Int> = parallel_map(empty, 3, |n: Int| n + 4);
+    let inputs: List<Int> = [2, 4];
+    let none: List<Int> = parallel_filter_map(inputs, 1, |_n: Int| -> Maybe<Int> { Maybe.None });
+    if mapped.len() == 0 && none.len() == 0 { 1 } else { 2 }
+}
+
+fn probe_retained_elements() -> Int {
+    let owner = Shared.new(31);
+    let initial = owner.strong_count();
+    {
+        let held = owner.clone();
+        let with_capture = owner.strong_count();
+        let input: List<Int> = [3, 5];
+        let results: List<Shared<Int>> = parallel_map(input, 2, move |_n: Int| held.clone());
+        if results.len() != 2 || owner.strong_count() != with_capture + 2 { return 2; }
+    }
+    if owner.strong_count() == initial { 1 } else { 3 }
+}
+
+fn repeat_ref(external: &Int) -> List<&Int> {
+    let inputs: List<Int> = [2, 4];
+    parallel_map(inputs, 1, |_n: Int| external)
+}
+
+fn probe_valid_borrow() -> Int {
+    let value = 42;
+    let refs = repeat_ref(&value);
+    if refs.len() == 2 && *refs[0] == 42 && *refs[1] == 42 { 1 } else { 2 }
+}
+
+type affine Ticket is { number: Int };
+
+fn probe_affine_items() -> Int {
+    let entries: List<Ticket> = [Ticket {number: 2}, Ticket {number: 5}, Ticket {number: 3}];
+    let numbers: List<Int> = parallel_map(entries, 2, |entry: Ticket| entry.number);
+    if numbers.len() != 3 || numbers[0] != 2 || numbers[1] != 5 || numbers[2] != 3 { return 2; }
+    let more: List<Ticket> = [Ticket {number: 3}, Ticket {number: 5}];
+    let result = parallel_reduce(more, 3, |a: Ticket, b: Ticket| Ticket {number: a.number + b.number});
+    match result { Maybe.Some(ticket) => if ticket.number == 8 { 1 } else { 3 }, Maybe.None => 4 }
+}
+
+fn probe_reduce_and_foreach() -> Int {
+    let count = Shared.new(AtomicInt.new(0));
+    let observed = count.clone();
+    let visits: List<Int> = [10, 20, 30];
+    parallel_for_each(visits, 8, move |n: Int| { observed.fetch_add(n, MemoryOrdering.AcqRel); });
+    if count.load(MemoryOrdering.Acquire) != 60 { return 2; }
+    let none: List<Int> = [];
+    if !(parallel_reduce(none, 1, |a: Int, b: Int| a + b) is Maybe.None) { return 3; }
+    let single: List<Int> = [7];
+    if !(parallel_reduce(single, 1, |a: Int, b: Int| a + b) is Maybe.Some(7)) { return 4; }
+    let values: List<Int> = [2, 4, 6];
+    if parallel_reduce(values, 4, |a: Int, b: Int| a + b) is Maybe.Some(12) { 1 } else { 5 }
+}
+
+fn probe_scan() -> Int {
+    let none: List<Int> = [];
+    let empty = parallel_scan_exclusive(none, 0, |a: Int, b: Int| a + b);
+    let single: List<Int> = [99];
+    let one = parallel_scan_exclusive(single, 3, |a: Int, b: Int| a + b);
+    let input: List<Int> = [2, 5, 1, 7];
+    let sums = parallel_scan_exclusive(input, 0, |a: Int, b: Int| a + b);
+    if empty.len() != 0 || one.len() != 1 || one[0] != 3 { return 2; }
+    if sums.len() != 4 || sums[0] != 0 || sums[1] != 2 || sums[2] != 7 || sums[3] != 8 { return 3; }
+    1
+}
+
+fn main() {
+    assert(probe_order_and_calls() == 1);
+    assert(probe_empty_outputs() == 1);
+    assert(probe_retained_elements() == 1);
+    assert(probe_valid_borrow() == 1);
+    assert(probe_affine_items() == 1);
+    assert(probe_reduce_and_foreach() == 1);
+    assert(probe_scan() == 1);
+}

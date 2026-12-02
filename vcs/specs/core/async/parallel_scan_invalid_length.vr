@@ -1,0 +1,13 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: exclusive scan length must be a power of two
+
+module parallel_scan_shape;
+mount core.async.parallel.parallel_scan_exclusive;
+fn probe_invalid_length() -> Int {
+    let values: List<Int> = [3, 5, 2];
+    let xs = parallel_scan_exclusive(values, 0, |a: Int, b: Int| a + b);
+    xs.len()
+}
+fn main() { probe_invalid_length(); }

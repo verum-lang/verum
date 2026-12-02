@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E312
+
+module parallel_filter_capture;
+mount core.async.parallel.parallel_filter_map;
+
+fn escaped() -> List<&Int> {
+    let values: List<Int> = [2];
+    let local = 17;
+    parallel_filter_map(values, 2, |_n: Int| Maybe.Some(&local))
+}
+fn main() {}

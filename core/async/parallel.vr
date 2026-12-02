@@ -6,9 +6,8 @@
 // =============================================================================
 //
 
-// Provides parallel_map and related utilities for processing collections
-// across multiple workers. Currently uses a sequential fallback; true
-// parallelism via spawn will be added when the runtime supports it.
+// Collection operations process owned elements in input order. The worker
+// count is a scheduling hint for implementations that distribute the work.
 //
 
 // =============================================================================
@@ -32,19 +31,17 @@ module core.async.parallel;
 ///
 
 /// Example:
-///  let doubled = parallel_map([1, 2, 3], 4, |x| x * 2);
+///  let numbers: List<Int> = [1, 2, 3];
+///  let doubled = parallel_map(numbers, 4, |x| x * 2);
 ///  // doubled == [2, 4, 6]
-public fn parallel_map<T, U>(
+public fn parallel_map<T, U, F: fn(T) -> U>(
     items: List<T>,
     worker_count: Int,
-    f: fn(T) -> U
+    f: F,
 ) -> List<U> {
-    let mut results = [];
-    let mut i = 0;
-    let n = items.len();
-    while i < n {
-        results.push(f(items[i]));
-        i = i + 1;
+    let mut results: List<U> = List.with_capacity(items.len());
+    for item in items {
+        results.push(f(item));
     }
     results
 }
@@ -53,20 +50,16 @@ public fn parallel_map<T, U>(
 ///
 
 /// Equivalent to map + filter in a single pass.
-public fn parallel_filter_map<T, U>(
+public fn parallel_filter_map<T, U, F: fn(T) -> Maybe<U>>(
     items: List<T>,
     worker_count: Int,
-    f: fn(T) -> Maybe<U>
+    f: F,
 ) -> List<U> {
-    let mut results = [];
-    let mut i = 0;
-    let n = items.len();
-    while i < n {
-        match f(items[i]) {
-            Maybe.Some(val) => results.push(val),
-            Maybe.None => {}
+    let mut results: List<U> = List.with_capacity(items.len());
+    for item in items {
+        if let Maybe.Some(value) = f(item) {
+            results.push(value);
         }
-        i = i + 1;
     }
     results
 }
@@ -75,36 +68,23 @@ public fn parallel_filter_map<T, U>(
 public fn parallel_for_each<T>(
     items: List<T>,
     worker_count: Int,
-    f: fn(T) -> ()
+    f: fn(T) -> (),
 ) {
-    let mut i = 0;
-    let n = items.len();
-    while i < n {
-        f(items[i]);
-        i = i + 1;
+    for item in items {
+        f(item);
     }
 }
 
-/// Reduce a list in parallel using an associative binary operation.
+/// Reduce an owned list from left to right with an associative operation.
 ///
 
 /// Returns Maybe.None for an empty list.
-public fn parallel_reduce<T>(
+public fn parallel_reduce<T, F: fn(T, T) -> T>(
     items: List<T>,
     worker_count: Int,
-    f: fn(T, T) -> T
+    f: F,
 ) -> Maybe<T> {
-    let n = items.len();
-    if n == 0 {
-        return Maybe.None;
-    }
-    let mut acc = items[0];
-    let mut i = 1;
-    while i < n {
-        acc = f(acc, items[i]);
-        i = i + 1;
-    }
-    Maybe.Some(acc)
+    items.into_iter().reduce(f)
 }
 
 // =============================================================================
@@ -145,13 +125,13 @@ public fn parallel_reduce<T>(
 ///
 
 /// Example (addition):
-///  let xs = [1, 2, 3, 4];
+///  let xs: List<Int> = [1, 2, 3, 4];
 ///  let scanned = parallel_scan_exclusive(xs, 0, |a, b| a + b);
 ///  // scanned == [0, 1, 3, 6]
 ///
 
 /// Example (max):
-///  let xs = [3, 1, 4, 1];
+///  let xs: List<Int> = [3, 1, 4, 1];
 ///  let maxed = parallel_scan_exclusive(xs, 0, |a, b| if a > b { a } else { b });
 ///  // maxed == [0, 3, 3, 4]
 public fn parallel_scan_exclusive(
@@ -161,16 +141,12 @@ public fn parallel_scan_exclusive(
 ) -> List<Int> {
     let n = items.len();
     let mut xs = items;
-    if n <= 1 {
-        // With 0 or 1 element the exclusive scan is simply [] or [zero].
-        let mut out = [];
-        let mut i = 0;
-        while i < n {
-            out.push(zero);
-            i = i + 1;
-        }
-        return out;
+    if n == 0 { return xs; }
+    if n == 1 {
+        xs[0] = zero;
+        return xs;
     }
+    assert((n & (n - 1)) == 0, "exclusive scan length must be a power of two");
 
     // --- up-sweep (reduce) ---
     // Walk the tree level by level from the leaves toward the root, combining
