@@ -68,6 +68,15 @@ implement AdapterId {
 /// at construction.
 public type SqlState is { code: Text };
 
+public(in core.database) const SQLSTATE_INTERNAL_ERROR: SqlState = SqlState { code: "XX000" };
+public(in core.database) const SQLSTATE_DATA_CORRUPTED: SqlState = SqlState { code: "XX001" };
+public(in core.database) const SQLSTATE_INDEX_CORRUPTED: SqlState = SqlState { code: "XX002" };
+public(in core.database) const SQLSTATE_DISK_FULL: SqlState = SqlState { code: "53100" };
+public(in core.database) const SQLSTATE_READ_ONLY_TRANSACTION: SqlState = SqlState { code: "25006" };
+public(in core.database) const SQLSTATE_INTEGRITY_CONSTRAINT: SqlState = SqlState { code: "23000" };
+public(in core.database) const SQLSTATE_INVALID_PARAMETER: SqlState = SqlState { code: "22023" };
+public(in core.database) const SQLSTATE_STACKED_DIAGNOSTICS: SqlState = SqlState { code: "0Z002" };
+
 implement SqlState {
     /// Construct after validating the 5-character ASCII shape. Returns
     /// `Maybe.None` on malformed input — never panics.

@@ -13,7 +13,7 @@ module core.database.mysql.error;
 
 mount base.{Text, Maybe, None, Some};
 mount core.database.common.error.{
-    DbError, AdapterId, AdapterSpecific, SqlState,
+    DbError, AdapterId, AdapterSpecific, SqlState, SQLSTATE_INTERNAL_ERROR,
     ConnectionErrorKind, AuthErrorKind, TimeoutPhase,
 };
 mount core.database.mysql.wire.backend.ErrPacket;
@@ -59,7 +59,7 @@ public fn dberr_from_mysql(err: ErrPacket) -> DbError {
     };
     let state = match SqlState.parse(&state_text) {
         Maybe.Some(s) => s,
-        Maybe.None    => SqlState.parse(&"XX000").unwrap(),
+        Maybe.None => SQLSTATE_INTERNAL_ERROR,
     };
     DbError.QueryFailed {
         sql_state: state,

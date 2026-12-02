@@ -19,7 +19,7 @@ module core.database.postgres.error;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
 mount core.database.common.error.{
-    DbError, AdapterId, AdapterSpecific, SqlState,
+    DbError, AdapterId, AdapterSpecific, SqlState, SQLSTATE_INTERNAL_ERROR,
     ConnectionErrorKind, AuthErrorKind, TimeoutPhase,
 };
 mount core.database.postgres.wire.backend.Diagnostic;
@@ -57,10 +57,7 @@ public fn dberr_from_pg(d: Diagnostic) -> DbError {
     }
     let state = match SqlState.parse(&code) {
         Maybe.Some(s) => s,
-        Maybe.None    => match SqlState.parse(&"XX000".clone()) {
-            Maybe.Some(s2) => s2,
-            Maybe.None     => SqlState.parse(&"XX000".clone()).unwrap(),
-        }
+        Maybe.None => SQLSTATE_INTERNAL_ERROR,
     };
     let position = parse_optional_int(&position_text);
     DbError.QueryFailed {

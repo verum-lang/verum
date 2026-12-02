@@ -29,7 +29,12 @@
 )
 module core.database.sqlite.error;
 
-mount core.database.common.error.{DbError, AdapterId, AdapterSpecific, SqlState, AuthErrorKind, EncodeFault};
+mount core.database.common.error.{
+    DbError, AdapterId, AdapterSpecific, SqlState, AuthErrorKind, EncodeFault,
+    SQLSTATE_READ_ONLY_TRANSACTION, SQLSTATE_DATA_CORRUPTED, SQLSTATE_DISK_FULL,
+    SQLSTATE_INTEGRITY_CONSTRAINT, SQLSTATE_INVALID_PARAMETER, SQLSTATE_STACKED_DIAGNOSTICS,
+    SQLSTATE_INDEX_CORRUPTED,
+};
 mount core.database.sqlite.native.l7_api.SqliteApiDbError;
 
 /// Map a native result at the adapter error boundary. Busy and locked
@@ -41,15 +46,15 @@ public fn dberr_from_loom(e: SqliteApiDbError) -> DbError {
         SqliteApiDbError.DbBusy => adapter_err("BUSY", "database is busy", true),
         SqliteApiDbError.DbLocked => adapter_err("LOCKED", "database is locked", true),
         SqliteApiDbError.DbOutOfMemory => adapter_err("NOMEM", "out of memory", false),
-        SqliteApiDbError.DbReadonly => query_error(&"25006", "attempt to write a read-only database"),
+        SqliteApiDbError.DbReadonly => query_error(SQLSTATE_READ_ONLY_TRANSACTION, "attempt to write a read-only database"),
         SqliteApiDbError.DbInterrupted => DbError.Cancelled,
         SqliteApiDbError.DbIoError(message) => adapter_err("IOERR", message, false),
-        SqliteApiDbError.DbCorrupt(message) => query_error(&"XX001", message),
-        SqliteApiDbError.DbFull => query_error(&"53100", "database or disk is full"),
+        SqliteApiDbError.DbCorrupt(message) => query_error(SQLSTATE_DATA_CORRUPTED, message),
+        SqliteApiDbError.DbFull => query_error(SQLSTATE_DISK_FULL, "database or disk is full"),
         SqliteApiDbError.DbCannotOpen(message) => adapter_err("CANTOPEN", message, false),
-        SqliteApiDbError.DbConstraint(message) => query_error(&"23000", message),
-        SqliteApiDbError.DbDataTypeMismatch => query_error(&"22023", "datatype mismatch"),
-        SqliteApiDbError.DbMisuse(message) => query_error(&"0Z002", message),
+        SqliteApiDbError.DbConstraint(message) => query_error(SQLSTATE_INTEGRITY_CONSTRAINT, message),
+        SqliteApiDbError.DbDataTypeMismatch => query_error(SQLSTATE_INVALID_PARAMETER, "datatype mismatch"),
+        SqliteApiDbError.DbMisuse(message) => query_error(SQLSTATE_STACKED_DIAGNOSTICS, message),
         SqliteApiDbError.DbAuthDenied => DbError.AuthFailed {
             kind: AuthErrorKind.AekRoleNotPermitted("operation"),
         },
@@ -60,7 +65,7 @@ public fn dberr_from_loom(e: SqliteApiDbError) -> DbError {
                 reason: "bind parameter index out of range",
             },
         },
-        SqliteApiDbError.DbNotADatabase => query_error(&"XX002", "file is not a database"),
+        SqliteApiDbError.DbNotADatabase => query_error(SQLSTATE_INDEX_CORRUPTED, "file is not a database"),
         SqliteApiDbError.DbCompileError(error) => adapter_err("COMPILE", f"{error}", false),
         SqliteApiDbError.DbConnectionError(error) => adapter_err("CONN", f"{error}", false),
         SqliteApiDbError.DbStmtError(error) => adapter_err("STMT", f"{error}", false),
@@ -68,9 +73,8 @@ public fn dberr_from_loom(e: SqliteApiDbError) -> DbError {
     }
 }
 
-fn query_error(code: &Text, message: Text) -> DbError {
-    let state = SqlState.parse(code).expect("invalid SQLite adapter SQLSTATE");
-    DbError.QueryFailed { sql_state: state, message, position: Maybe.None }
+fn query_error(sql_state: SqlState, message: Text) -> DbError {
+    DbError.QueryFailed { sql_state, message, position: Maybe.None }
 }
 
 fn adapter_err(code: Text, message: Text, retryable: Bool) -> DbError {

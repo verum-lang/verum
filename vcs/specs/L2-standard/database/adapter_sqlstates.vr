@@ -1,0 +1,47 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: database, sqlite, mysql, postgres
+// @expected-exit: 0
+
+mount core.database.common.error.{DbError, SqlState};
+mount core.database.sqlite.error.dberr_from_loom;
+mount core.database.sqlite.native.l7_api.SqliteApiDbError;
+mount core.database.mysql.error.dberr_from_mysql;
+mount core.database.mysql.wire.backend.parse_err;
+mount core.database.mysql.wire.types.CAP_PROTOCOL_41;
+mount core.database.postgres.error.dberr_from_pg;
+mount core.database.postgres.wire.backend.{Diagnostic, parse_error_response};
+
+fn check_error(error: DbError, expected: &Text, detail: &Text) {
+    match error {
+        DbError.QueryFailed { sql_state, message, position } => {
+            assert_eq(*sql_state.code(), *expected);
+            assert_eq(message, *detail);
+            assert(position is Maybe.None);
+        }
+        _ => panic("expected a query error"),
+    }
+}
+
+fn main() {
+    check_error(dberr_from_loom(SqliteApiDbError.DbReadonly), &"25006", &"attempt to write a read-only database");
+    check_error(dberr_from_loom(SqliteApiDbError.DbCorrupt("corrupt")), &"XX001", &"corrupt");
+    check_error(dberr_from_loom(SqliteApiDbError.DbFull), &"53100", &"database or disk is full");
+    check_error(dberr_from_loom(SqliteApiDbError.DbConstraint("integrity")), &"23000", &"integrity");
+    check_error(dberr_from_loom(SqliteApiDbError.DbDataTypeMismatch), &"22023", &"datatype mismatch");
+    check_error(dberr_from_loom(SqliteApiDbError.DbMisuse("misuse")), &"0Z002", &"misuse");
+    check_error(dberr_from_loom(SqliteApiDbError.DbNotADatabase), &"XX002", &"file is not a database");
+    assert(SqlState.parse(&"oops!") is Maybe.None);
+
+    check_error(dberr_from_pg(Diagnostic.empty()), &"XX000", &"");
+    let pg_valid = parse_error_response([b'C', b'4', b'0', b'0', b'0', b'1', 0, b'M', b'g', 0, 0]).unwrap();
+    check_error(dberr_from_pg(pg_valid), &"40001", &"g");
+    let pg_invalid = parse_error_response([b'C', b'z', b'z', b'z', b'z', b'z', 0, b'M', b'b', 0, 0]).unwrap();
+    check_error(dberr_from_pg(pg_invalid), &"XX000", &"b");
+
+    let my_valid: [Byte; 10] = [255_u8, 42, 0, b'#', b'4', b'0', b'0', b'0', b'1', b'g'];
+    check_error(dberr_from_mysql(parse_err(&my_valid[..], CAP_PROTOCOL_41).unwrap()), &"40001", &"g");
+    let my_invalid: [Byte; 10] = [255_u8, 42, 0, b'#', b'z', b'z', b'z', b'z', b'z', b'b'];
+    check_error(dberr_from_mysql(parse_err(&my_invalid[..], CAP_PROTOCOL_41).unwrap()), &"XX000", &"b");
+}
