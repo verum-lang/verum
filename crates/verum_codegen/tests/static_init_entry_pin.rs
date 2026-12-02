@@ -17,7 +17,7 @@
 use verum_codegen::llvm::{LoweringConfig, VbcToLlvmLowering};
 use verum_llvm::context::Context;
 use verum_vbc::instruction::{Instruction, Reg};
-use verum_vbc::module::{FunctionDescriptor, VbcModule};
+use verum_vbc::module::{FunctionDescriptor, FunctionId, VbcModule};
 
 /// Build a module shaped like a program with one static initializer and
 /// one finalizer: `main` returns 0; `static_seed` / `static_drop` are
@@ -40,6 +40,7 @@ fn module_with_static_lifecycle() -> VbcModule {
 
     let ctor_name = module.intern_string("static_seed");
     let mut ctor_desc = FunctionDescriptor::new(ctor_name);
+    ctor_desc.id = FunctionId(1);
     ctor_desc.register_count = 2;
     ctor_desc.instructions = Some(vec![Instruction::RetV]);
     let ctor_id = module.add_function(ctor_desc);
@@ -47,6 +48,7 @@ fn module_with_static_lifecycle() -> VbcModule {
 
     let dtor_name = module.intern_string("static_drop");
     let mut dtor_desc = FunctionDescriptor::new(dtor_name);
+    dtor_desc.id = FunctionId(2);
     dtor_desc.register_count = 2;
     dtor_desc.instructions = Some(vec![Instruction::RetV]);
     let dtor_id = module.add_function(dtor_desc);
@@ -139,7 +141,6 @@ fn a_module_without_statics_carries_no_lifecycle_wrappers() {
 
 #[test]
 fn monomorphized_lifecycle_keeps_its_mapped_native_entry_calls() {
-    use verum_vbc::module::FunctionId;
     use verum_vbc::mono::{ModuleMerger, MonomorphizationResolver};
 
     let mut source = module_with_static_lifecycle();
