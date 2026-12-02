@@ -212,28 +212,13 @@ implement<T> List<T> {
         list
     }
 
-    // Create list from array/slice.
-    // Enables List.from([1, 2, 3]) syntax.
-    //
-    // Index-based iteration, which is equivalent here to `for item in
-    // array`.  It was once the only form that worked: `for X in [T; N]`
-    // used to lower to a silent no-op (`List.from([1,2,3]).len() == 0`)
-    // and to panic the compiler on a stack-only Int array.  Both are
-    // fixed — measured 2026-09-04 in the monomorphic shape, in a generic
-    // `[T; _]` parameter, and in this exact body (for + clone + push),
-    // all three returning the right length.  Kept as-is because it is
-    // correct and hot; the loop form is now equally available.
-    public fn from(array: [T; _]) -> List<T>
-    where T: Clone
-    {
-        let n = array.len();
-        let mut l = List.with_capacity(n);
-        let mut i: Int = 0;
-        while i < n {
-            l.push(array[i].clone());
-            i = i + 1;
+    /// Move the elements of an owned array into a list in source order.
+    public fn from(array: [T; _]) -> List<T> {
+        let mut list: List<T> = List.with_capacity(array.len());
+        for item in array {
+            list.push(item);
         }
-        l
+        list
     }
 
     /// Create a single-element list. Mirror of `Maybe.Some(x)` /

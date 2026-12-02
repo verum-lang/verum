@@ -1,0 +1,64 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, list, ownership
+// @expected-exit: 0
+
+module public_owned_list;
+mount core.collections.list.List;
+
+static mut RETIRED: Int = 0;
+static mut COPIED: Int = 0;
+type affine Ticket is { number: Int };
+implement Drop for Ticket {
+    fn drop(&mut self) { unsafe { RETIRED += self.number; } }
+}
+
+type affine CopyCounted is { value: Int };
+implement Clone for CopyCounted {
+    fn clone(&self) -> CopyCounted {
+        unsafe { COPIED += 1; }
+        CopyCounted { value: self.value }
+    }
+}
+
+fn probe_owners() -> Int {
+    unsafe { RETIRED = 0; }
+    {
+        let items: List<Ticket> = List.from([Ticket { number: 3 }, Ticket { number: 7 }]);
+        if items.len() != 2 || items[0].number != 3 || items[1].number != 7 { return 0; }
+        if unsafe { RETIRED } != 0 { return 0; }
+    }
+    let empty: [Ticket; 0] = [];
+    let none: List<Ticket> = List.from(empty);
+    if none.len() == 0 && unsafe { RETIRED } == 10 { 1 } else { 0 }
+}
+
+fn update(first: &mut Int, second: &mut Int) {
+    let loans: List<&mut Int> = List.from([first, second]);
+    let mut increment: Int = 5;
+    for target in loans {
+        *target += increment;
+        increment += 3;
+    }
+}
+
+fn probe_loans() -> Int {
+    let mut left: Int = 4;
+    let mut right: Int = 9;
+    update(&mut left, &mut right);
+    if left == 9 && right == 17 { 1 } else { 0 }
+}
+
+fn probe_borrowed_copy() -> Int {
+    unsafe { COPIED = 0; }
+    let values = [CopyCounted { value: 3 }, CopyCounted { value: 8 }];
+    let preserved: List<CopyCounted> = List.from_slice(&values[..]);
+    if unsafe { COPIED } != 2 || values[1].value != 8 { return 0; }
+    let moved: List<CopyCounted> = List.from(values);
+    if preserved[0].value == 3 && moved[1].value == 8 && unsafe { COPIED } == 2 { 1 } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_owners() == 1 && probe_loans() == 1 && probe_borrowed_copy() == 1 { 0 } else { 1 }
+}

@@ -1,0 +1,22 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: collections, list, ownership
+// @expected-error: E310
+// @expected-error: E310
+// @expected-error-count: 2
+
+module owned_list_conflicts;
+mount core.collections.list.List;
+
+type affine Ticket is { number: Int };
+
+fn overlap() {
+    let mut value: Int = 9;
+    let aliases: List<&mut Int> = List.from([&mut value, &mut value]);
+}
+
+fn reused(items: [Ticket; 1]) -> Int {
+    let members: List<Ticket> = List.from(items);
+    items[0].number + members.len()
+}
