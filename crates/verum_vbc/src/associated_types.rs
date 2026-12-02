@@ -237,7 +237,7 @@ fn qualify_equation(
 /// though its equation cannot be installed in the owner's universal binder table.
 /// Both the receiver and the member are read in this implementation's lexical scope.
 enum ClosedMember {
-    DifferentReceiver,
+    DifferentHead,
     Inherited,
     Value(TypeRef),
 }
@@ -300,16 +300,29 @@ fn closed_source_type(
 
 fn closed_member(
     declarations: &impl DeclarationLookup, owner: &str, implementation: &ImplDecl,
-    protocol_id: ProtocolId, actual: &TypeRef, member: &str, depth: usize, remaining: &mut usize,
+    row: &crate::types::ProtocolImpl, actual: &TypeRef, application: &[TypeRef],
+    member: &str, depth: usize, remaining: &mut usize,
 ) -> VbcResult<Option<ClosedMember>> {
     use verum_ast::decl::{ImplItemKind, ImplKind};
     let ImplKind::Protocol { protocol, protocol_args, for_type } = &implementation.kind else { return Ok(None); };
-    if !implementation.generics.is_empty() || !protocol_args.is_empty() || implementation.specialize_attr.is_some()
+    if !implementation.generics.is_empty() || implementation.specialize_attr.is_some()
         || implementation.generic_where_clause.iter().chain(&implementation.meta_where_clause)
             .any(|clause| !clause.predicates.is_empty()) { return Ok(None); }
-    if declarations.closed_nominal(owner, &protocol.to_string().replace("::", ".")) != Some(TypeId(protocol_id.0)) { return Ok(None); }
+    if declarations.closed_nominal(owner, &protocol.to_string().replace("::", ".")) != Some(TypeId(row.protocol.0)) { return Ok(None); }
     let Some(receiver) = closed_source_type(declarations, owner, for_type, None, depth + 1, remaining)? else { return Ok(None); };
-    if &receiver != actual { return Ok(Some(ClosedMember::DifferentReceiver)); }
+    if &receiver != actual { return Ok(Some(ClosedMember::DifferentHead)); }
+    if protocol_args.len() != application.len() { return Ok(None); }
+    if !application.is_empty() {
+        let Some(head) = &row.application else { return Ok(None); };
+        if head.arguments.len() != application.len() { return Ok(None); }
+        for ((written, emitted), requested) in protocol_args.iter().zip(&head.arguments).zip(application) {
+            let Some(written) = written.type_for_declared_slot() else { return Ok(None); };
+            let Some(declared) = closed_source_type(declarations, owner, &written, Some(actual), depth + 1, remaining)?
+                else { return Ok(None); };
+            if &declared != emitted { return Ok(None); }
+            if &declared != requested { return Ok(Some(ClosedMember::DifferentHead)); }
+        }
+    }
     let mut rows = implementation.items.iter().filter_map(|item| match &item.kind {
         ImplItemKind::Type { name, type_params, ty } if name.as_str() == member => Some((type_params, ty)),
         _ => None,
@@ -376,7 +389,7 @@ fn projection_in(
 ) -> VbcResult<Option<TypeRef>> {
     if !arguments.is_empty() { return Ok(None); }
     let Some((owner, arguments)) = nominal_subject(declarations, base)? else { return Ok(None); };
-    if qualifier.is_some_and(|application| !application.args.is_empty()) { return Ok(None); }
+    let application = qualifier.map_or(&[][..], |q| q.args.as_slice());
     let mut selected: Option<(usize, &crate::types::ProtocolImpl, Option<TypeRef>)> = None;
     for (index, row) in owner.protocols.iter().enumerate() {
         if qualifier.is_some_and(|application| application.protocol != row.protocol) { continue; }
@@ -385,14 +398,27 @@ fn projection_in(
         let Some((_, arity)) = members.find(|(name, _)| *name == assoc) else { continue; };
         // An erased equation is still a declaration of this member. It cannot
         // make a competing protocol the unique owner of an unqualified name.
-        if !protocol.type_params.is_empty() || arity != 0 { return Ok(None); }
+        if protocol.type_params.len() != application.len() || arity != 0 { return Ok(None); }
+        if !application.is_empty() {
+            // Only explicit type slots of this protocol and a closed source
+            // implementation can establish the applied head here.
+            let Some(source) = &protocol.source_declaration else { return Ok(None); };
+            if !source.value_params.is_empty() || source.generics.len() != application.len()
+                || source.generic_where_clause.iter().chain(&source.meta_where_clause)
+                    .any(|clause| !clause.predicates.is_empty())
+                || !source.generics.iter().all(|p| matches!(&p.kind,
+                    verum_ast::ty::GenericParamKind::Type { bounds, .. } if bounds.is_empty()))
+                || row.source_implementation.as_ref().is_none_or(|s| s.uniform_requirements().is_some())
+            { return Ok(None); }
+        }
         let closed = if let Some(source) = &row.source_implementation && source.uniform_requirements().is_none() {
             let implementation = declarations.implementation(owner.id, index, source)
                 .map_err(|why| VbcError::AssociatedType(why.to_string()))?;
-            match closed_member(declarations, source.origin_module(), &implementation, row.protocol, base, assoc, depth + 1, remaining)? {
-                Some(ClosedMember::DifferentReceiver) => continue,
+            match closed_member(declarations, source.origin_module(), &implementation, row, base, application, assoc, depth + 1, remaining)? {
+                Some(ClosedMember::DifferentHead) => continue,
                 Some(ClosedMember::Inherited) => {
-                    if row.associated_types.iter().any(|(name, _)| declarations.spelling(*name) == Some(assoc)) {
+                    if !application.is_empty()
+                        || row.associated_types.iter().any(|(name, _)| declarations.spelling(*name) == Some(assoc)) {
                         return Ok(None);
                     }
                     let Some(ty) = declared_default(declarations, protocol, base, assoc, depth + 1, remaining)?

@@ -5,6 +5,73 @@ use verum_vbc::interpreter::Interpreter;
 use verum_vbc::module::VbcModule;
 use verum_vbc::{deserialize::deserialize_module_validated, serialize::serialize_module};
 
+#[test]
+fn closed_equations_are_selected_by_both_protocol_arguments() {
+    use verum_vbc::associated_types::resolve_projection;
+    use verum_vbc::types::{ProtocolApplication, ProtocolId, TypeId, TypeRef};
+
+    let api = Parser::new(r#"module applied.api;
+        public type For<Input, Key> is protocol {
+            type Part;
+            fn part(&self) -> Self.Part;
+        };
+    "#).parse_module().unwrap();
+    let client = Parser::new(r#"module applied.client;
+        mount applied.api.For;
+        type Packet is { n: Int };
+        type Reader is {};
+        type Open is {};
+        implement For<Int, Int> for Reader {
+            type Part = Int;
+            fn part(&self) -> Int { 42 }
+        }
+        implement For<Int, Bool> for Reader {
+            type Part = Packet;
+            fn part(&self) -> Packet { Packet { n: 23 } }
+        }
+        implement<T> For<Int, T> for Open { type Part = Int; fn part(&self) -> Int { 5 } }
+    "#).parse_module().unwrap();
+    let units = [("applied.client", &client), ("applied.api", &api)];
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("applied.client"));
+    compiler.initialize();
+    compiler.collect_owned_unit_declarations(&units).unwrap();
+    compiler.resolve_pending_imports();
+    compiler.compile_owned_unit_items(&units, ItemFailurePolicy::Strict).unwrap();
+    let source = compiler.finalize_module().unwrap();
+    let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+
+    for mut module in [source, wire] {
+        let id = |name| module.types.iter().find(|ty| {
+            module.get_string(ty.name).and_then(|n| n.rsplit('.').next()) == Some(name)
+        }).unwrap().id;
+        let reader = TypeRef::Concrete(id("Reader"));
+        let open = TypeRef::Concrete(id("Open"));
+        let packet = TypeRef::Concrete(id("Packet"));
+        let protocol = ProtocolId(id("For").0);
+        let integer = TypeRef::Concrete(TypeId::I64);
+        let boolean = TypeRef::Concrete(TypeId::BOOL);
+        let application = |args| ProtocolApplication { protocol, args };
+        let ints = application(vec![integer.clone(), integer.clone()]);
+        let mixed = application(vec![integer.clone(), boolean.clone()]);
+        let reversed = application(vec![boolean, integer.clone()]);
+        let resolve = |receiver, qualifier, family_args: &[TypeRef]| {
+            resolve_projection(&module, receiver, qualifier, "Part", family_args).unwrap()
+        };
+        assert_eq!(resolve(&reader, Some(&ints), &[]), Some(integer.clone()));
+        assert_eq!(resolve(&reader, Some(&mixed), &[]), Some(packet));
+        assert_eq!(resolve(&reader, Some(&reversed), &[]), None);
+        assert_eq!(resolve(&reader, None, &[]), None);
+        assert_eq!(resolve(&reader, Some(&ints), &[integer]), None);
+        assert_eq!(resolve(&open, Some(&ints), &[]), None);
+
+        let owner = module.types.iter_mut().find(|ty| Some(ty.id) == reader.base_type_id()).unwrap();
+        let row = owner.protocols.iter_mut().find(|row| row.application.as_ref()
+            .is_some_and(|head| head.arguments == mixed.args)).unwrap();
+        row.application.as_mut().unwrap().arguments = ints.args.clone();
+        assert_eq!(resolve_projection(&module, &reader, Some(&ints), "Part", &[]).unwrap(), None);
+    }
+}
+
 fn compile_client(client: &str) -> Result<VbcModule, CodegenError> {
     let nominal = Parser::new("module fixture.data; public type Packet<A> is { public item:A };")
         .parse_module()
