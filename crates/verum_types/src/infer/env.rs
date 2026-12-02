@@ -10174,7 +10174,18 @@ impl TypeChecker {
                 Ok(result_ty.or_else(|| expected.cloned()).unwrap_or_else(Type::unit))
             }
             RecoverBody::Closure { param, body, .. } => {
-                self.check_recover_handler(&param.pattern, None, body, error_type, expected, residuals, result_span)
+                let declared = param.ty.as_ref().map(|annotation| self.declared_type(annotation)).transpose()?;
+                let issued = declared.as_ref().filter(|ty| self.conversion_nominal_head(ty)
+                    .is_some_and(|(name, args)| args.is_empty()
+                        && verum_vbc::intrinsics::registry::is_public_panic_record(&name)));
+                // Only an issued panic has a second source of type evidence.
+                // An ordinary thrown value retains its own lexical contract.
+                let checked = self.check_recover_handler(&param.pattern, None, body,
+                    issued.unwrap_or(error_type), expected, residuals, result_span)?;
+                if let Some(declared) = declared {
+                    self.unifier.unify(error_type, &declared, param.span)?;
+                }
+                Ok(checked)
             }
         }
     }

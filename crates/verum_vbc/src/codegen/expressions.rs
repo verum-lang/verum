@@ -33734,6 +33734,7 @@ impl VbcCodegen {
         demand: ResultDemand,
         pending: Option<usize>,
         owner: Option<verum_ast::Span>,
+        issued: Option<crate::TypeId>,
     ) -> CodegenResult<Option<crate::types::TypeRef>> {
         let mut declaration = Some(crate::types::TypeRef::Concrete(crate::types::TypeId::NEVER));
         match recover {
@@ -33791,7 +33792,11 @@ impl VbcCodegen {
             verum_ast::RecoverBody::Closure { param, body, .. } => {
                 self.ctx.enter_scope();
                 let result: CodegenResult<_> = (|| {
-                    self.compile_pattern_bind(&param.pattern, error)?;
+                    if let Some(id) = issued {
+                        self.bind_produced_pattern(&param.pattern, error, &crate::TypeRef::Concrete(id))?;
+                    } else {
+                        self.compile_pattern_bind(&param.pattern, error)?;
+                    }
                     let observed = match &param.pattern.kind {
                         verum_ast::PatternKind::Ident { name, by_ref: false, subpattern: None, .. }
                             if pending.is_some() => self.ctx.registers.observe_binding_lookups(name.as_str()),
@@ -33860,6 +33865,12 @@ impl VbcCodegen {
         let dest = self.ctx.alloc_temp();
         let handler_label = self.ctx.new_label("recover_handler");
         let end_label = self.ctx.new_label("try_end");
+        let issued = self.recovery_panic_type(recover)?;
+        let thrown_handler = issued.map(|id| {
+            let label = self.ctx.new_label("recover_thrown_value");
+            self.ctx.emit_forward_jump(&label, |handler_offset| Instruction::TryBegin { handler_offset });
+            (id, label)
+        });
 
         // TryBegin sets up exception handler - handler_offset will be patched
         self.ctx
@@ -33884,6 +33895,9 @@ impl VbcCodegen {
 
         // Clear exception handler
         self.ctx.emit(Instruction::TryEnd);
+        if thrown_handler.is_some() {
+            self.ctx.emit(Instruction::TryEnd);
+        }
 
         // Jump past recover body (normal path)
         self.ctx
@@ -33892,13 +33906,9 @@ impl VbcCodegen {
         // Exception handler entry point
         self.ctx.define_label(&handler_label);
 
-        // Get the exception value
         let exception_reg = self.ctx.alloc_temp();
-        let pending = self.ctx.current_pc();
-        self.ctx
-            .emit(Instruction::GetException { dst: exception_reg });
-
-        let recovered_type = self.compile_recover_body(recover, exception_reg, dest, demand, Some(pending), Some(span))?;
+        let pending = self.emit_recovery_input(thrown_handler, exception_reg)?;
+        let recovered_type = self.compile_recover_body(recover, exception_reg, dest, demand, pending, Some(span), issued)?;
         if span.start < span.end {
             let declaration = super::place_copies::join_result_types(normal_type, recovered_type);
             self.ctx.declared_result_types.insert(span, declaration);
@@ -33908,6 +33918,57 @@ impl VbcCodegen {
         self.ctx.define_label(&end_label);
 
         Ok(Some(dest))
+    }
+
+    fn recovery_panic_type(
+        &self,
+        recover: &verum_ast::RecoverBody,
+    ) -> CodegenResult<Option<crate::TypeId>> {
+        let annotation = match recover {
+            verum_ast::RecoverBody::Closure { param, .. } => param.ty.as_ref(),
+            _ => None,
+        };
+        let declared = annotation.map(|ty| self.resolve_query_type(ty)).transpose()?;
+        Ok(declared.and_then(|ty| {
+            let crate::TypeRef::Concrete(id) = ty else { return None };
+            let descriptor = self.type_by_id(id)?;
+            let name = self.ctx.strings.get(descriptor.name.0 as usize)?;
+            let owner = descriptor.origin_module.and_then(|origin| self.ctx.strings.get(origin.0 as usize))
+                .map(String::as_str).unwrap_or(&self.config.module_name);
+            let qualified = crate::module::qualify_module_name(owner, name);
+            crate::intrinsics::registry::is_public_panic_record(&qualified).then_some(id)
+        }))
+    }
+
+    /// A runtime panic owns its message and source location. An explicit
+    /// throw owns its original value, even if it is itself a panic record.
+    fn emit_recovery_input(
+        &mut self,
+        thrown_handler: Option<(crate::TypeId, String)>,
+        dest: Reg,
+    ) -> CodegenResult<Option<usize>> {
+        let Some((panic_id, thrown)) = thrown_handler else {
+            let entry = self.ctx.current_pc();
+            self.ctx.emit(Instruction::GetException { dst: dest });
+            return Ok(Some(entry));
+        };
+
+        let ready = self.ctx.new_label("recover_panic_value");
+        let (site, fields) = self.panic_record_layout(panic_id)?;
+        self.emit_issued_panic_record(dest, panic_id, site, &fields)?;
+        self.ctx.emit(Instruction::TryEnd);
+        self.ctx.emit_forward_jump(&ready, |offset| Instruction::Jmp { offset });
+
+        // TakePanic rethrows ordinary values without changing their issuer.
+        self.ctx.define_label(&thrown);
+        self.ctx.emit(Instruction::GetException { dst: dest });
+        let same = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::IsType { dst: same, value: dest, type_id: panic_id.0 });
+        self.ctx.emit_forward_jump(&ready, |offset| Instruction::JmpIf { cond: same, offset });
+        self.ctx.free_temp(same);
+        self.ctx.emit(Instruction::Throw { error: dest });
+        self.ctx.define_label(&ready);
+        Ok(None)
     }
 
     /// Compiles try-finally: try { ... } finally { ... }
@@ -34555,7 +34616,7 @@ impl VbcCodegen {
                 dst: error_reg,
             });
 
-            self.compile_recover_body(recover_body, error_reg, dest, demand, None, None)?;
+            self.compile_recover_body(recover_body, error_reg, dest, demand, None, None, None)?;
 
             self.ctx.free_temp(error_reg);
         } else {
@@ -37496,7 +37557,7 @@ impl VbcCodegen {
         &self,
         declared_return: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<(crate::types::TypeId, crate::types::TypeId, Vec<String>)> {
-        use crate::types::{TypeId, TypeKind, TypeRef};
+        use crate::types::{TypeId, TypeRef};
         let id = if let Some(return_type) = declared_return {
             match return_type {
                 TypeRef::Instantiated { base, args } if *base == TypeId::RESULT && args.len() == 2 => {
@@ -37519,6 +37580,12 @@ impl VbcCodegen {
                 "raw catch_unwind requires the canonical {contract} descriptor; mount core.intrinsics.control"
             )))?
         };
+        let (site_id, fields) = self.panic_record_layout(id)?;
+        Ok((id, site_id, fields))
+    }
+
+    fn panic_record_layout(&self, id: crate::TypeId) -> CodegenResult<(crate::TypeId, Vec<String>)> {
+        use crate::types::{TypeId, TypeKind, TypeRef};
         let td = self.type_by_id(id).ok_or_else(|| CodegenError::internal("catch_unwind error descriptor is missing"))?;
         let valid = td.kind == TypeKind::Record && td.fields.len() == 2
             && self.ctx.strings.get(td.fields[0].name.0 as usize).map(String::as_str) == Some("message")
@@ -37550,7 +37617,55 @@ impl VbcCodegen {
             }
             names.push(name.clone());
         }
-        Ok((id, site_id, names))
+        Ok((site_id, names))
+    }
+
+    fn emit_issued_panic_record(
+        &mut self,
+        dest: Reg,
+        panic_type: crate::TypeId,
+        site_type: crate::TypeId,
+        site_fields: &[String],
+    ) -> CodegenResult<()> {
+        use crate::intrinsics::registry::InlineSequenceId;
+        let message = self.ctx.alloc_temp();
+        let file = self.ctx.alloc_temp();
+        let line = self.ctx.alloc_temp();
+        let column = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::TakePanic { message, file, line, column });
+        let location = self.ctx.alloc_temp();
+        let length = self.ctx.alloc_temp();
+        self.emit_intrinsic_inline_sequence(InlineSequenceId::TextByteLen,
+            &[file], length, 0, None)?;
+        let absent = self.ctx.new_label("panic_site_absent");
+        let done = self.ctx.new_label("panic_site_ready");
+        self.ctx.emit_forward_jump(&absent, |offset| Instruction::JmpNot { cond: length, offset });
+        let site = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::New { dst: site, type_id: site_type.0, field_count: site_fields.len() as u32 });
+        for (index, name) in site_fields.iter().enumerate() {
+            let value = match name.as_str() {
+                "file" => file, "line" => line, "column" => column,
+                _ => { self.ctx.emit(Instruction::LoadI { dst: length, value: 0 }); length }
+            };
+            self.ctx.emit(Instruction::SetF { obj: site, field_idx: index as u32, value });
+        }
+        if !site_fields.iter().any(|name| name == "file") {
+            self.ctx.emit(Instruction::DropTyped { src: file, type_ref: crate::TypeRef::Concrete(crate::TypeId::TEXT) });
+        }
+        self.emit_make_variant(location, verum_common::well_known_types::maybe_success_tag(), 1, Some("Maybe"));
+        self.ctx.emit(Instruction::SetVariantData { variant: location, field: 0, value: site });
+        self.ctx.emit_forward_jump(&done, |offset| Instruction::Jmp { offset });
+        self.ctx.define_label(&absent);
+        self.ctx.emit(Instruction::DropTyped { src: file, type_ref: crate::TypeRef::Concrete(crate::TypeId::TEXT) });
+        self.emit_make_variant(location, verum_common::well_known_types::maybe_none_tag(), 0, Some("Maybe"));
+        self.ctx.define_label(&done);
+        for reg in [site, length, column, line, file] { self.ctx.free_temp(reg); }
+        self.ctx.emit(Instruction::New { dst: dest, type_id: panic_type.0, field_count: 2 });
+        self.ctx.emit(Instruction::SetF { obj: dest, field_idx: 0, value: message });
+        self.ctx.emit(Instruction::SetF { obj: dest, field_idx: 1, value: location });
+        self.ctx.free_temp(location);
+        self.ctx.free_temp(message);
+        Ok(())
     }
 
     /// Emits an inline sequence for optimized intrinsic operations.
@@ -39517,46 +39632,10 @@ impl VbcCodegen {
                     self.ctx
                         .emit_forward_jump(&el, |o| Instruction::Jmp { offset: o });
                     self.ctx.define_label(&hl);
-                    let message = self.ctx.alloc_temp();
-                    let file = self.ctx.alloc_temp();
-                    let line = self.ctx.alloc_temp();
-                    let column = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::TakePanic { message, file, line, column });
-                    let location = self.ctx.alloc_temp();
-                    let length = self.ctx.alloc_temp();
-                    self.emit_intrinsic_inline_sequence(InlineSequenceId::TextByteLen,
-                        &[file], length, 0, None)?;
-                    let absent = self.ctx.new_label("panic_site_absent");
-                    let done = self.ctx.new_label("panic_site_ready");
-                    self.ctx.emit_forward_jump(&absent, |offset| Instruction::JmpNot { cond: length, offset });
-                    let site = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::New { dst: site, type_id: site_type.0, field_count: site_fields.len() as u32 });
-                    for (index, name) in site_fields.iter().enumerate() {
-                        let value = match name.as_str() {
-                            "file" => file, "line" => line, "column" => column,
-                            _ => { self.ctx.emit(Instruction::LoadI { dst: length, value: 0 }); length }
-                        };
-                        self.ctx.emit(Instruction::SetF { obj: site, field_idx: index as u32, value });
-                    }
-                    if !site_fields.iter().any(|name| name == "file") {
-                        self.ctx.emit(Instruction::DropTyped { src: file, type_ref: crate::TypeRef::Concrete(crate::TypeId::TEXT) });
-                    }
-                    self.emit_make_variant(location, verum_common::well_known_types::maybe_success_tag(), 1, Some("Maybe"));
-                    self.ctx.emit(Instruction::SetVariantData { variant: location, field: 0, value: site });
-                    self.ctx.emit_forward_jump(&done, |offset| Instruction::Jmp { offset });
-                    self.ctx.define_label(&absent);
-                    self.ctx.emit(Instruction::DropTyped { src: file, type_ref: crate::TypeRef::Concrete(crate::TypeId::TEXT) });
-                    self.emit_make_variant(location, verum_common::well_known_types::maybe_none_tag(), 0, Some("Maybe"));
-                    self.ctx.define_label(&done);
-                    for reg in [site, length, column, line, file] { self.ctx.free_temp(reg); }
                     let public_error = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::New { dst: public_error, type_id: panic_type.0, field_count: 2 });
-                    self.ctx.emit(Instruction::SetF { obj: public_error, field_idx: 0, value: message });
-                    self.ctx.emit(Instruction::SetF { obj: public_error, field_idx: 1, value: location });
+                    self.emit_issued_panic_record(public_error, panic_type, site_type, &site_fields)?;
                     self.emit_make_result_err(dest, public_error, "catch_unwind")?;
                     self.ctx.free_temp(public_error);
-                    self.ctx.free_temp(location);
-                    self.ctx.free_temp(message);
                     self.ctx.define_label(&el);
                 }
             }

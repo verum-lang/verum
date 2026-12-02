@@ -417,6 +417,11 @@ pub enum CodegenStrategy {
 /// Declared intrinsic functions carry their own Result error TypeRef instead.
 pub use verum_common::well_known_types::CATCH_UNWIND_ERROR_TYPE;
 
+/// Public records that a lexical recovery can request from an issued panic.
+pub fn is_public_panic_record(qualified: &str) -> bool {
+    matches!(qualified, CATCH_UNWIND_ERROR_TYPE | "core.base.panic.PanicInfo")
+}
+
 /// Identifier for pre-defined inline instruction sequences.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum InlineSequenceId {

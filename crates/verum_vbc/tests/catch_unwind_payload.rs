@@ -338,6 +338,48 @@ fn located_panic_preserves_owned_fields_and_rethrows_nonpanic_issuers() {
 }
 
 #[test]
+fn typed_lexical_recovery_distinguishes_issued_and_explicit_values() {
+    let cases = r#"
+        fn lexical_site() -> Int {
+            try { raise_site("сообщение с местом", "исходник.vr", 719, 23); 0 }
+            recover |info: IntrinsicPanicInfo| { verify(&info) }
+        }
+        fn lexical_throw() -> Int {
+            try { throw IntrinsicPanicInfo { message: "ordinary", location: Maybe.None } }
+            recover |info: IntrinsicPanicInfo| {
+                if info.message == "ordinary" && info.location is Maybe.None { 47 } else { 2 }
+            }
+        }
+        fn throw_number() -> Int { throw 39; }
+        fn pass_other() -> Int {
+            try {
+                try { throw_number() } recover |_info: IntrinsicPanicInfo| { 2 }
+            } recover |actual| { actual }
+        }
+    "#;
+    let declarations = include_str!("fixtures/located_panic.vr");
+    let compiled = compile(&format!("{declarations}\n{cases}")).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&compiled).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [compiled, wire] {
+        let mut vm = Interpreter::try_new_validated(module.clone().into()).unwrap();
+        for (case, expected) in [("lexical_site", 73), ("lexical_throw", 47), ("pass_other", 39)] {
+            let entry = module.find_function_by_name(&format!("core.intrinsics.control.{case}")).unwrap();
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(expected), "{case}");
+        }
+    }
+
+    let unrelated = format!("{declarations}\n{cases}").replace(
+        "module core.intrinsics.control;", "module unrelated.packet;");
+    let module = compile(&unrelated).unwrap();
+    let entry = module.find_function_by_name("unrelated.packet.lexical_throw").unwrap();
+    let code = module.functions[entry.0 as usize].instructions.as_ref().unwrap();
+    assert!(!code.iter().any(|op| matches!(op, verum_vbc::Instruction::TakePanic { .. })));
+    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(47));
+}
+
+#[test]
 fn incompatible_catch_location_and_older_panic_wire_are_rejected() {
     use verum_vbc::{Instruction, instruction::{ExtendedSubOpcode, Reg}};
     let source = include_str!("fixtures/located_panic.vr");

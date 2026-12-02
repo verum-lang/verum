@@ -62,6 +62,14 @@ fn recovery_receives_the_actual_thrown_type() {
 }
 
 #[test]
+fn a_recovery_parameter_annotation_checks_the_issued_value_even_when_unused() {
+    let valid = errors("fn probe()->Int {try {throw 73} recover |payload:Int| {payload}}");
+    assert!(valid.is_empty(), "{valid:?}");
+    let incompatible = errors("fn probe()->Int {try {throw 73} recover |_payload:Bool| {37}}");
+    assert_mismatch(&incompatible, "Bool", "Int");
+}
+
+#[test]
 fn recovery_cannot_reinterpret_a_thrown_payload() {
     let found =
         errors("fn probe()->Bool {try {throw 73} recover |error| {let wrong:Bool=error; wrong}}");
