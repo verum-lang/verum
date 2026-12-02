@@ -284,10 +284,8 @@ impl TypeChecker {
             let contexts = if method.contexts.is_empty() {
                 None
             } else {
-                self.ensure_using_types_registered(&method.contexts);
                 let requirement = self
-                    .context_resolver
-                    .resolve_requirement(&method.contexts, method.span)
+                    .resolve_declared_callable_contexts(&method.contexts, method.span)
                     .map_err(|error| invalid(method.span, error.to_string()))?;
                 Some(crate::di::requirement::ContextExpr::Concrete(requirement))
             };
@@ -814,6 +812,9 @@ impl TypeChecker {
         } else {
             signature
         };
+        if let Type::Function { contexts: Some(contexts), .. } = &signature {
+            self.check_callable_contexts(contexts, span)?;
+        }
         Ok(signature)
     }
 
