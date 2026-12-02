@@ -60,7 +60,7 @@ fn archive_relocates_reads_and_borrows_to_the_same_slot() {
     let product = producer.compile_module(&ast).unwrap();
     let library = deserialize_module_validated(&serialize_module(&product).unwrap()).unwrap();
     let mut consumer = VbcCodegen::with_config(CodegenConfig::new("app"));
-    assert_eq!(consumer.ctx_mut().register_thread_local("other"), 0);
+    assert_eq!(consumer.ctx_mut().register_thread_local("other").unwrap(), 0);
     consumer.import_archive_module_types(&library);
     let ids = library.functions.iter().map(|f| {
         let next = consumer.next_func_id_mut();

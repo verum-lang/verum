@@ -8,7 +8,7 @@
 //! - Defer stack for cleanup
 //! - CBGR tier decisions for reference operations
 
-use super::error::{CodegenError, CodegenOptionExt, CodegenResult};
+use super::error::{CodegenError, CodegenErrorKind, CodegenOptionExt, CodegenResult};
 use super::registers::{RegisterAllocator, RegisterInfo};
 use crate::cbgr::DereferenceCodegen;
 use crate::instruction::{Instruction, Reg};
@@ -16,7 +16,7 @@ use crate::module::{ConstId, FunctionId};
 use crate::types::{CbgrTier, TypeParamId, TypeRef};
 use std::collections::{HashMap, HashSet};
 use verum_cbgr::tier_types::Tier0Reason;
-use verum_common::{List, Map, Text};
+use verum_common::{List, Map, Maybe, Text};
 
 #[path = "function_registry.rs"]
 mod function_registry;
@@ -891,8 +891,8 @@ pub struct CodegenContext {
     /// `thread_local_vars` (mangled fn-local names included).
     pub static_mut_byte_widths: HashMap<String, u32>,
 
-    /// Next available TLS slot for `@thread_local` statics.
-    pub next_tls_slot: u16,
+    /// Program and thread-local declarations share the VBC u16 slot space.
+    next_static_slot: Maybe<u16>,
 }
 
 /// Basic type kind for variable type tracking.
@@ -1775,7 +1775,7 @@ impl CodegenContext {
             thread_local_vars: HashMap::new(),
             program_static_slots: Default::default(),
             static_mut_byte_widths: HashMap::new(),
-            next_tls_slot: 0,
+            next_static_slot: Some(0),
         };
         // Optional metadata uses StringId::EMPTY in both index and wire
         // namespaces. A real source spelling must never claim that identity.
@@ -1808,31 +1808,32 @@ impl CodegenContext {
             thread_local_vars: HashMap::new(),
             program_static_slots: Default::default(),
             static_mut_byte_widths: HashMap::new(),
-            next_tls_slot: 0,
+            next_static_slot: Some(0),
             ..Self::new()
         }
     }
 
-    /// Allocate a TLS slot for a `@thread_local` static variable.
-    /// Returns the slot index assigned to this variable.
-    pub fn register_thread_local(&mut self, name: &str) -> u16 {
+    /// Resolve an existing static binding or allocate its first storage slot.
+    pub fn register_thread_local(&mut self, name: &str) -> CodegenResult<u16> {
         if let Some(&slot) = self.thread_local_vars.get(name) {
-            return slot;
+            return Ok(slot);
         }
-        let slot = self.next_tls_slot;
-        self.next_tls_slot += 1;
+        let slot = self.next_static_slot.ok_or_else(|| {
+            CodegenError::new(CodegenErrorKind::StaticSlotLimit(name.into()))
+        })?;
+        self.next_static_slot = slot.checked_add(1);
         self.thread_local_vars.insert(name.to_string(), slot);
-        slot
+        Ok(slot)
     }
 
-    pub(super) fn register_declared_static(&mut self, owner: &str, name: &str, thread_local: bool) -> u16 {
+    pub(super) fn register_declared_static(&mut self, owner: &str, name: &str, thread_local: bool) -> CodegenResult<u16> {
         let binding = if owner.is_empty() { name.into() } else { format!("{owner}.{name}") };
-        let slot = self.register_thread_local(&binding);
+        let slot = self.register_thread_local(&binding)?;
         self.thread_local_vars.entry(name.to_string()).or_insert(slot);
         if !thread_local {
             self.program_static_slots.insert(slot);
         }
-        slot
+        Ok(slot)
     }
 
     pub(super) fn emit_static_read(&mut self, dst: Reg, slot: u16) {

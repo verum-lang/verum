@@ -156,6 +156,8 @@ pub enum CodegenErrorKind {
         /// Maximum available registers.
         max: usize,
     },
+    /// Every encodable static storage slot already belongs to a declaration.
+    StaticSlotLimit(verum_common::Text),
 
     // === Context System Errors ===
     /// CTX-HIJACK-TRIPWIRE-1 (T0240): a method call's receiver names a
@@ -408,6 +410,7 @@ impl CodegenError {
             CodegenErrorKind::StaticAssertionFailed { .. }
             | CodegenErrorKind::AmbiguousConstructor { .. }
             | CodegenErrorKind::MissingRecordField { .. }
+            | CodegenErrorKind::StaticSlotLimit(_)
             | CodegenErrorKind::InvalidSourceSignature(_)
             | CodegenErrorKind::SourceSubstitution(_)
             | CodegenErrorKind::InvalidSourceMount(_) => SkipClass::Fatal,
@@ -527,6 +530,7 @@ impl fmt::Display for CodegenErrorKind {
             Self::ReturnOutsideFunction => write!(f, "return statement outside of function"),
             Self::InvalidJumpTarget(t) => write!(f, "invalid jump target: {}", t),
             Self::RegisterAllocationFailed => write!(f, "register allocation failed"),
+            Self::StaticSlotLimit(name) => write!(f, "all 65536 VBC static storage slots are in use while declaring `{name}`"),
             Self::RegisterOverflow { needed, max } => {
                 write!(
                     f,

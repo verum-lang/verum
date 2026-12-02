@@ -10343,7 +10343,7 @@ impl VbcCodegen {
                         self.nested_function_scope.join("$"),
                         bare
                     );
-                    let slot = self.ctx.register_declared_static(&owner, &mangled, thread_local);
+                    let slot = self.register_static_slot(&owner, &mangled, thread_local)?;
                     if let Some(w) = Self::static_mut_byte_width(&static_decl.ty) {
                         self.ctx.static_mut_byte_widths.insert(mangled.clone(), w);
                     }
@@ -10369,7 +10369,7 @@ impl VbcCodegen {
                     self.queue_static_cell(mangled, slot, static_decl);
                 } else {
                     let name = static_decl.name.name.to_string();
-                    let slot = self.ctx.register_declared_static(&owner, &name, thread_local);
+                    let slot = self.register_static_slot(&owner, &name, thread_local)?;
                     if let Some(w) = Self::static_mut_byte_width(&static_decl.ty) {
                         // T0133: WIDE cells hydrate to zero — a non-zero
                         // initializer would silently diverge between the
@@ -16759,6 +16759,11 @@ impl VbcCodegen {
             Some(error) => Err(error),
             None => Ok(()),
         }
+    }
+
+    fn register_static_slot(&mut self, owner: &str, name: &str, thread_local: bool) -> CodegenResult<u16> {
+        self.ctx.register_declared_static(owner, name, thread_local)
+            .inspect_err(|error| self.record_source_declaration_error(error.clone()))
     }
 
     fn queue_static_cell(&mut self, name: String, slot: u16, declaration: &verum_ast::decl::StaticDecl) {
@@ -26229,7 +26234,7 @@ impl VbcCodegen {
         //
         // **task #10/§3.3 close-out + AOT cascade Class B partial close.**
         //
-        // Pre-fix: each stdlib precompile pass restarted `next_tls_slot`
+        // Pre-fix: each stdlib precompile pass restarted its static storage slots
         // at 0.  Different archive modules' `static mut` declarations
         // therefore picked overlapping slot literals (hazard.vr assigned
         // slot 0 to GLOBAL_HAZARD_DOMAIN; sys/common.vr also assigned
@@ -26274,7 +26279,9 @@ impl VbcCodegen {
             if let Some(destination) = crate::module::static_initializer_destination(&ctor_instrs) {
                 let owner = archive_desc.origin_module.and_then(|id| archive_module.get_string(id))
                     .unwrap_or(archive_module.name.as_str());
-                let user_slot = self.ctx.register_declared_static(owner, archive_name, destination.thread_local);
+                let Ok(user_slot) = self.register_static_slot(owner, archive_name, destination.thread_local) else {
+                    return 0;
+                };
                 tls_slot_remap.insert(destination.slot, i64::from(user_slot));
                 if archive_desc.return_type_name.is_some() {
                     let ty = remap_type_ref_archive(&archive_desc.return_type, &type_id_remap);
