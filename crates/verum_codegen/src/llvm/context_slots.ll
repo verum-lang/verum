@@ -6,6 +6,9 @@
 @context.head = internal thread_local global ptr null
 @context.depth = internal thread_local global i64 0
 
+!verum.runtime.context_slots = !{!0}
+!0 = !{i32 1}
+
 declare ptr @verum_alloc(i64)
 declare void @verum_dealloc(ptr, i64)
 declare void @verum_internal_exit_i64(i64) noreturn

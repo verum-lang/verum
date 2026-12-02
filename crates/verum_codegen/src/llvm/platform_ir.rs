@@ -15076,6 +15076,21 @@ impl<'ctx> PlatformIR<'ctx> {
         );
         let ir = self.context.create_module_from_ir(bytes)
             .map_err(|error| LlvmLoweringError::internal(error.to_string()))?;
+        if module.get_global_metadata_size("verum.runtime.context_slots") != 0 {
+            for entry in ir.get_functions().filter(|entry| {
+                entry.count_basic_blocks() != 0
+                    && entry.get_linkage() == verum_llvm::module::Linkage::External
+            }) {
+                let name = entry.get_name().to_str().map_err(|error| LlvmLoweringError::internal(error.to_string()))?;
+                let installed = module.get_function(name).filter(|function| {
+                    function.count_basic_blocks() != 0 && function.get_type() == entry.get_type()
+                });
+                if installed.is_none() {
+                    return Err(LlvmLoweringError::internal(format!("incomplete installed context runtime at {name}")));
+                }
+            }
+            return Ok(());
+        }
         ir.set_triple(&module.get_triple());
         ir.set_data_layout(&module.get_data_layout());
         if super::target_triple::target_is_linux(module) || super::target_triple::target_is_freebsd(module) {

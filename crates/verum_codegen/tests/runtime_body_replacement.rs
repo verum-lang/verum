@@ -40,3 +40,19 @@ fn repeated_platform_emission_preserves_tls_calls_without_orphan_users() {
         module.verify().unwrap();
     }
 }
+
+#[test]
+fn incomplete_installed_context_runtime_is_reported() {
+    let vbc = VbcCodegen::new().compile_module(
+        &Parser::new("fn main() {}").parse_module().unwrap()).unwrap();
+    let context = Context::create();
+    let mut lower = VbcToLlvmLowering::new(&context,
+        LoweringConfig::debug("partial-context").with_debug_info(false));
+    lower.lower_module(&vbc).unwrap();
+    let module = lower.module();
+    let previous = module.get_function("verum_ctx_get").unwrap();
+    previous.as_global_value().set_name("old_context_entry");
+    module.add_function("verum_ctx_get", previous.get_type(), None);
+    let error = PlatformIR::new(&context).emit_platform_functions(module).unwrap_err();
+    assert!(error.to_string().contains("incomplete installed context runtime"), "{error}");
+}
