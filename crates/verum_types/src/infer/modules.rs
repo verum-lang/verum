@@ -16827,9 +16827,11 @@ impl TypeChecker {
                 // associated constant), not only a namespace. A static lookup
                 // miss leaves ordinary receiver synthesis responsible for its
                 // declaration and type; it cannot invent a namespace failure.
-                tc.try_resolve_pre_receiver_method(
-                    current_receiver, first_method, first_type_args, first_args, *first_span, false,
-                )?
+                tc.with_call_argument_context(|tc| {
+                    tc.try_resolve_pre_receiver_method(
+                        current_receiver, first_method, first_type_args, first_args, *first_span, false,
+                    )
+                })?
             } else { None };
             let mut current_ty = if let Some(resolved) = &namespace_first {
                 resolved.ty.clone()
@@ -22758,6 +22760,18 @@ impl TypeChecker {
         })
     }
 
+    pub(super) fn check_static_call_arguments(&mut self, args: &[Expr], params: &[Type]) -> Result<()> {
+        self.with_call_argument_context(|checker| {
+            for (argument, parameter) in args.iter().zip(params) {
+                let parameter = checker.unifier.apply(parameter);
+                checker.check_expr(argument, &parameter)?;
+            }
+            Ok(())
+        })?;
+        self.check_call_loans(args, Some(params), None)?;
+        self.consume_affine_call_args(args, params)
+    }
+
     fn try_resolve_pre_receiver_method(
         &mut self,
         receiver: &Expr,
@@ -22858,10 +22872,7 @@ impl TypeChecker {
                             }
                         };
 
-                        for (arg, param_ty) in args.iter().zip(params.iter()) {
-                            let resolved_param = self.unifier.apply(param_ty);
-                            self.check_expr(arg, &resolved_param)?;
-                        }
+                        self.check_static_call_arguments(args, params)?;
 
                         let resolved_return = self.unifier.apply(return_type);
                         self.type_registry.register_call_target(span, self.unifier.apply(method_ty));
@@ -22913,10 +22924,7 @@ impl TypeChecker {
                             }
                             if compatible {
                                 // Found matching candidate - type check args properly
-                                for (arg, param_ty) in args.iter().zip(params.iter()) {
-                                    let resolved_param = self.unifier.apply(param_ty);
-                                    self.check_expr(arg, &resolved_param)?;
-                                }
+                                self.check_static_call_arguments(args, params)?;
                                 let resolved_return = self.unifier.apply(return_type);
                                 self.type_registry.register_call_target(span, self.unifier.apply(candidate));
                                 {
@@ -22980,10 +22988,7 @@ impl TypeChecker {
                             }
                         };
 
-                        for (arg, param_ty) in args.iter().zip(params.iter()) {
-                            let resolved_param = self.unifier.apply(param_ty);
-                            self.check_expr(arg, &resolved_param)?;
-                        }
+                        self.check_static_call_arguments(args, params)?;
 
                         let mut resolved_return = self.unifier.apply(return_type);
 
@@ -23343,10 +23348,7 @@ impl TypeChecker {
                             }
 
                             // Type check each argument
-                            for (arg, param_ty) in args.iter().zip(params.iter()) {
-                                let resolved_param = self.unifier.apply(param_ty);
-                                self.check_expr(arg, &resolved_param)?;
-                            }
+                            self.check_static_call_arguments(args, params)?;
 
                             self.type_registry.register_call_target(span, self.unifier.apply(&func_result.ty));
                             let resolved_return = self.unifier.apply(return_type);
@@ -23434,10 +23436,7 @@ impl TypeChecker {
                                 }
 
                                 // Type check each argument
-                                for (arg, param_ty) in args.iter().zip(params.iter()) {
-                                    let resolved_param = self.unifier.apply(param_ty);
-                                    self.check_expr(arg, &resolved_param)?;
-                                }
+                                self.check_static_call_arguments(args, params)?;
 
                                 self.type_registry.register_call_target(span, self.unifier.apply(&func_result.ty));
                             let resolved_return = self.unifier.apply(return_type);
@@ -24283,10 +24282,7 @@ impl TypeChecker {
                         {
                             return self.check_constructor_call(args, params, return_type, span).map(Some);
                         }
-                        for (arg, param_ty) in args.iter().zip(params.iter()) {
-                            let resolved_param = self.unifier.apply(param_ty);
-                            self.check_expr(arg, &resolved_param)?;
-                        }
+                        self.check_static_call_arguments(args, params)?;
 
                         let resolved_return = self.unifier.apply(return_type);
                         self.type_registry.register_declared_static_target(span, self.unifier.apply(&instance.ty), &scheme);
@@ -24371,10 +24367,7 @@ impl TypeChecker {
 
                                 self.retain_value_instance_obligations(&instance, span)?;
                                 // Type check each argument and accumulate substitution
-                                for (arg, param_ty) in args.iter().zip(params.iter()) {
-                                    let resolved_param = self.unifier.apply(param_ty);
-                                    self.check_expr(arg, &resolved_param)?;
-                                }
+                                self.check_static_call_arguments(args, params)?;
 
                                 // Apply accumulated substitution to return type
                                 let resolved_return = self.unifier.apply(return_type);
@@ -24636,10 +24629,7 @@ impl TypeChecker {
                                         });
                                         bounds
                                     });
-                                    for (arg, param_ty) in args.iter().zip(inst_params.iter()) {
-                                        let resolved_param = self.unifier.apply(param_ty);
-                                        self.check_expr(arg, &resolved_param)?;
-                                    }
+                                    self.check_static_call_arguments(args, inst_params)?;
                                     self.pending_protocol_static_calls.push((
                                         span,
                                         verum_common::Text::from(type_name),
@@ -24726,10 +24716,7 @@ impl TypeChecker {
                                 }) = best_match
                                 {
                                     // Now do proper type checking with unification
-                                    for (arg, param_ty) in args.iter().zip(params.iter()) {
-                                        let resolved_param = self.unifier.apply(param_ty);
-                                        self.check_expr(arg, &resolved_param)?;
-                                    }
+                                    self.check_static_call_arguments(args, params)?;
                                     let resolved_return = self.unifier.apply(return_type);
                                     return Ok(Some(InferResult::new(resolved_return)));
                                 }

@@ -133,9 +133,7 @@ impl TypeChecker {
         if params.len() != operands.len() {
             return Err(self.arity_error(method.name.clone(), params.len(), operands.len(), span));
         }
-        for (operand, parameter) in operands.iter().zip(params) {
-            self.check_expr(operand, &self.unifier.apply(parameter))?;
-        }
+        self.check_static_call_arguments(operands, params)?;
         let result = self.unifier.apply(return_type);
         let signature = self.unifier.apply(&signature);
         self.type_registry.register_bound_member_target(span, signature, &selected.method, None, None);
