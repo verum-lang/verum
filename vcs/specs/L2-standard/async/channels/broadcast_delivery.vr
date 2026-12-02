@@ -1,0 +1,61 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, broadcast, ownership
+// @description: Broadcast endpoints own their registrations and each cursor observes its own backlog.
+
+mount core.async.broadcast.{broadcast_channel, broadcast_channel_with, LagPolicy, TryRecvResult};
+mount core.base.memory.Shared;
+
+fn main() {
+    let (sender, slow) = broadcast_channel<Int>(2);
+    {
+        let producer = sender.clone();
+        let fast = producer.subscribe();
+        let cursor = fast;
+        assert_eq(sender.sender_count(), 2);
+        assert_eq(sender.receiver_count(), 2);
+        assert(producer.send(11) is Result.Ok(2));
+        assert(cursor.try_recv() is TryRecvResult.Value(11));
+        assert(producer.send(22) is Result.Ok(2));
+        assert(cursor.try_recv() is TryRecvResult.Value(22));
+        assert(producer.send(33) is Result.Ok(2));
+        assert(cursor.try_recv() is TryRecvResult.Value(33));
+    }
+    assert_eq(sender.sender_count(), 1);
+    assert_eq(sender.receiver_count(), 1);
+    assert(slow.try_recv() is TryRecvResult.Lagged(1));
+    let late = sender.subscribe();
+    assert(late.try_recv() is TryRecvResult.Empty);
+    sender.close();
+    assert(sender.send(44) is Result.Err(_));
+    assert(slow.try_recv() is TryRecvResult.Value(22));
+    assert(slow.try_recv() is TryRecvResult.Value(33));
+    assert(slow.try_recv() is TryRecvResult.Closed);
+    assert(late.try_recv() is TryRecvResult.Closed);
+
+    let (publisher, oldest) = broadcast_channel_with<Int>(1, LagPolicy.DropOldest);
+    assert(publisher.send(1) is Result.Ok(1));
+    assert(publisher.send(2) is Result.Ok(1));
+    assert(oldest.try_recv() is TryRecvResult.Value(2));
+
+    let (strict, evicted) = broadcast_channel_with<Int>(1, LagPolicy.DropSlowReceiver);
+    let active = strict.subscribe();
+    assert(strict.send(7) is Result.Ok(2));
+    assert(active.try_recv() is TryRecvResult.Value(7));
+    assert(strict.send(8) is Result.Ok(2));
+    assert(evicted.try_recv() is TryRecvResult.Closed);
+    assert(evicted.try_recv() is TryRecvResult.Closed);
+    assert_eq(strict.receiver_count(), 1);
+    assert(active.try_recv() is TryRecvResult.Value(8));
+
+    let (handles, first) = broadcast_channel<Shared<Int>>(1);
+    let second = handles.subscribe();
+    let shared = Shared.new(99);
+    assert(handles.send(shared.clone()) is Result.Ok(2));
+    let a = match first.try_recv() { TryRecvResult.Value(value) => value, _ => panic("missing first value") };
+    let b = match second.try_recv() { TryRecvResult.Value(value) => value, _ => panic("missing second value") };
+    assert(a.ptr_eq(&shared));
+    assert(b.ptr_eq(&a));
+    assert_eq(*b.get(), 99);
+}

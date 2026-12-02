@@ -1,0 +1,39 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, broadcast, waker
+// @description: A pending receive retains one waker and publication wakes it once.
+
+mount core.async.broadcast.{broadcast_channel, BroadcastReceiver, BroadcastSender, TryRecvResult};
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, RawWaker, RawWakerVTable, Waker};
+
+static CHANNEL: (BroadcastSender<Int>, BroadcastReceiver<Int>) = broadcast_channel<Int>(2);
+static DATA: Byte = 1;
+static mut CLONES: Int = 0;
+static mut LISTENERS_SEEN: Int = 0;
+
+fn copy_waker(data: &unsafe Byte) -> RawWaker {
+    CLONES = CLONES + 1;
+    RawWaker.new(data, CALLBACKS)
+}
+fn notify(_data: &unsafe Byte) {
+    LISTENERS_SEEN = LISTENERS_SEEN + CHANNEL.0.receiver_count();
+}
+fn release_waker(_data: &unsafe Byte) {}
+static CALLBACKS: RawWakerVTable = RawWakerVTable.new(copy_waker, notify, notify, release_waker);
+
+fn main() {
+    let waker = Waker.from_raw(RawWaker.new(&DATA as &unsafe Byte, CALLBACKS));
+    let mut cx = Context.from_waker(&waker);
+    let mut receive = CHANNEL.1.recv();
+    assert(receive.poll(&mut cx) is Poll.Pending);
+    assert_eq(CLONES, 1);
+    assert(CHANNEL.0.send(41) is Result.Ok(1));
+    assert_eq(LISTENERS_SEEN, 1);
+    assert(CHANNEL.0.send(42) is Result.Ok(1));
+    assert_eq(LISTENERS_SEEN, 1);
+    assert(CHANNEL.1.try_recv() is TryRecvResult.Value(41));
+    assert(CHANNEL.1.try_recv() is TryRecvResult.Value(42));
+}

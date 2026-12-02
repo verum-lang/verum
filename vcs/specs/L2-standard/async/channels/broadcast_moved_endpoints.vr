@@ -1,0 +1,22 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, broadcast, ownership
+// @expected-error: E310
+// @description: Each handle transfers its single registration when moved.
+
+mount core.async.broadcast.broadcast_channel;
+
+fn moved_receiver() {
+    let (sender, receiver) = broadcast_channel<Int>(1);
+    let active = receiver;
+    let _observation = active.try_recv();
+    let _stale = receiver.try_recv();
+}
+
+fn moved_sender() {
+    let (sender, receiver) = broadcast_channel<Int>(1);
+    let producer = sender;
+    let _count = producer.receiver_count();
+    let _stale = sender.sender_count();
+}

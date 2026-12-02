@@ -143,20 +143,19 @@ type RecvSlot is {
 
 /// Ring buffer of fixed capacity. `write_pos` is a monotonically increasing
 /// counter; buffer index is `write_pos % capacity`. Each receiver has its
-/// own `read_pos` and `waker` slot. Receiver drops mark themselves via
-/// `dropped` flag; senders periodically compact the receiver list.
+/// own `read_pos` and `waker` slot. Each receiver removes its registration on drop.
 type BroadcastInner<T> is {
-    /// Ring buffer; each slot holds Maybe.Some(value) when occupied, Maybe.None when free.
-    buffer: Mutex<List<Maybe<T>>>,
+    /// Published messages remain alive until their last reader releases them.
+    buffer: Mutex<List<Shared<T>>>,
     /// Capacity of the ring buffer (immutable).
     capacity: Int,
     /// Monotonically increasing write position.
     write_pos: AtomicInt,
     /// Number of active senders.
     sender_count: AtomicInt,
-    /// Number of active receivers (approximate; actual live ones walk slots).
+    /// Number of active receivers, updated under the ring lock.
     receiver_count: AtomicInt,
-    /// Per-receiver slots (with waker). Protected by slots_lock.
+    /// Registrations used to collect receiver wakeups.
     slots: Mutex<List<Shared<RecvSlot>>>,
     /// Monotonic counter for receiver-slot IDs.
     next_slot_id: AtomicInt,
@@ -166,16 +165,10 @@ type BroadcastInner<T> is {
     lag_policy: LagPolicy,
 };
 
-/// Create new shared inner state, pre-filled with empty slots.
+/// Reserve ring storage. The first publication at each position creates its slot.
 fn new_inner<T>(capacity: Int, policy: LagPolicy) -> BroadcastInner<T> {
-    let mut buf: List<Maybe<T>> = [];
-    let mut i = 0;
-    while i < capacity {
-        buf.push(Maybe.None);
-        i = i + 1;
-    }
     BroadcastInner {
-        buffer: Mutex.new(buf),
+        buffer: Mutex.new(List.with_capacity(capacity)),
         capacity: capacity,
         write_pos: AtomicInt.new(0),
         sender_count: AtomicInt.new(1),
@@ -187,20 +180,21 @@ fn new_inner<T>(capacity: Int, policy: LagPolicy) -> BroadcastInner<T> {
     }
 }
 
+/// The final endpoints dispose of buffered publications after leaving the ring lock.
+fn retire_unobserved<T>(inner: &BroadcastInner<T>) {
+    if inner.sender_count.load(MemoryOrdering.Acquire) == 0
+        && inner.receiver_count.load(MemoryOrdering.Acquire) == 0 {
+        let mut messages = inner.buffer.replace_recover(List.new());
+        messages.clear();
+    }
+}
+
 /// Wake all receivers currently registered (snapshot + fire outside lock).
-fn wake_all_receivers<T>(inner: &BroadcastInner<T>) {
-    let snapshot = {
-        let guard = inner.slots.lock().unwrap_or_else(|p| p.into_inner());
-        let mut copy: List<Shared<RecvSlot>> = [];
-        for slot in guard.iter() {
-            copy.push(slot.clone());
-        }
-        copy
-    };
+fn wake_all_receivers(slots: &Mutex<List<Shared<RecvSlot>>>) {
+    let snapshot = slots.snapshot_handles();
     for slot in snapshot {
         if slot.dropped.load(MemoryOrdering.Acquire) { continue; }
-        let mut w = slot.waker.lock().unwrap_or_else(|p| p.into_inner());
-        if let Maybe.Some(waker) = w.take() {
+        if let Maybe.Some(waker) = slot.waker.replace_recover(Maybe.None) {
             waker.wake();
         }
     }
@@ -216,7 +210,7 @@ fn wake_all_receivers<T>(inner: &BroadcastInner<T>) {
 /// Can be cloned to create additional senders. All senders share the same
 /// underlying channel. When all senders are dropped, the channel is closed
 /// and receivers wake to observe the closure.
-public type BroadcastSender<T> is {
+public type affine BroadcastSender<T> is {
     inner: Shared<BroadcastInner<T>>,
 };
 
@@ -232,31 +226,28 @@ implement<T> BroadcastSender<T> {
     /// the `LagPolicy` determines what happens (default: receiver observes
     /// `BroadcastRecvError.Lagged(skipped)` on its next recv).
     public fn send(&self, value: T) -> Result<Int, BroadcastSendError<T>> {
-        if self.inner.closed.load(MemoryOrdering.Acquire) {
-            return Result.Err(BroadcastSendError { value: value });
-        }
-
-        let active = self.inner.receiver_count.load(MemoryOrdering.Acquire);
-        if active == 0 {
-            return Result.Err(BroadcastSendError { value: value });
-        }
-
-        let capacity = self.inner.capacity;
-        let pos = self.inner.write_pos.load(MemoryOrdering.Acquire);
-        let idx = pos % capacity;
-
-        // Insert under buffer lock.
-        {
-            let mut buf = self.inner.buffer.lock().unwrap_or_else(|p| p.into_inner());
-            buf[idx] = Maybe.Some(value);
-        }
-
-        // Publish write position (release — observers see the slot write).
-        self.inner.write_pos.store(pos + 1, MemoryOrdering.Release);
-
-        // Fire all receiver wakers.
-        wake_all_receivers(&self.inner);
-
+        // Keep the displaced publication alive while the ring is locked.
+        let (active, _retired) = {
+            let mut buf = self.inner.buffer.lock_recover();
+            let count = self.inner.receiver_count.load(MemoryOrdering.Acquire);
+            if count == 0 || self.inner.closed.load(MemoryOrdering.Acquire) {
+                return Result.Err(BroadcastSendError { value: value });
+            }
+            let pos = self.inner.write_pos.load(MemoryOrdering.Acquire);
+            let message = Shared.new(value);
+            let retired = if buf.len() < self.inner.capacity {
+                buf.push(message);
+                Maybe.None
+            } else {
+                let position = pos % self.inner.capacity;
+                let previous = buf[position].clone();
+                buf[position] = message;
+                Maybe.Some(previous)
+            };
+            self.inner.write_pos.store(pos + 1, MemoryOrdering.Release);
+            (count, retired)
+        };
+        wake_all_receivers(&self.inner.slots);
         Result.Ok(active)
     }
 
@@ -266,26 +257,24 @@ implement<T> BroadcastSender<T> {
     /// New receiver starts at the current write_pos and does NOT see
     /// previously-sent messages.
     public fn subscribe(&self) -> BroadcastReceiver<T> {
-        if self.inner.closed.load(MemoryOrdering.Acquire) {
-            // Still create the receiver; it will observe Closed on first recv.
-        }
-        self.inner.receiver_count.fetch_add(1, MemoryOrdering.AcqRel);
+        let inner = self.inner.clone();
+        let publication = inner.buffer.lock_recover();
         let slot = Shared.new(RecvSlot {
-            id: self.inner.next_slot_id.fetch_add(1, MemoryOrdering.Relaxed),
+            id: inner.next_slot_id.fetch_add(1, MemoryOrdering.Relaxed),
             read_pos: AtomicInt.new(
-                self.inner.write_pos.load(MemoryOrdering.Acquire)
+                inner.write_pos.load(MemoryOrdering.Acquire)
             ),
             waker: Mutex.new(Maybe.None),
             dropped: AtomicBool.new(false),
         });
+        let receiver = BroadcastReceiver { inner: inner.clone(), slot: slot.clone() };
         {
-            let mut slots = self.inner.slots.lock().unwrap_or_else(|p| p.into_inner());
-            slots.push(slot.clone());
+            let mut slots = inner.slots.lock_recover();
+            slots.push(slot);
         }
-        BroadcastReceiver {
-            inner: self.inner.clone(),
-            slot: slot,
-        }
+        inner.receiver_count.fetch_add(1, MemoryOrdering.AcqRel);
+        drop(publication);
+        receiver
     }
 
     /// Number of active receivers (approximate — reflects atomic counter).
@@ -300,8 +289,11 @@ implement<T> BroadcastSender<T> {
 
     /// Close the channel — subsequent recv returns `Result.Err(Closed)`.
     public fn close(&self) {
-        self.inner.closed.store(true, MemoryOrdering.Release);
-        wake_all_receivers(&self.inner);
+        {
+            let _guard = self.inner.buffer.lock_recover();
+            self.inner.closed.store(true, MemoryOrdering.Release);
+        }
+        wake_all_receivers(&self.inner.slots);
     }
 
     /// Is the channel closed?
@@ -323,8 +315,8 @@ implement<T> Drop for BroadcastSender<T> {
             .fetch_sub(1, MemoryOrdering.AcqRel) - 1;
         if remaining == 0 {
             // Last sender — close the channel and wake receivers.
-            self.inner.closed.store(true, MemoryOrdering.Release);
-            wake_all_receivers(&self.inner);
+            self.close();
+            retire_unobserved(self.inner.get());
         }
     }
 }
@@ -339,7 +331,7 @@ implement<T> Drop for BroadcastSender<T> {
 /// Each receiver tracks its own position. Implements both `Future` (so that
 /// `rx.recv().await` works in an idiomatic way) and `Stream` (so that
 /// `for await msg in rx { ... }` works with combinators).
-public type BroadcastReceiver<T> is {
+public type affine BroadcastReceiver<T> is {
     inner: Shared<BroadcastInner<T>>,
     slot: Shared<RecvSlot>,
 };
@@ -355,11 +347,12 @@ implement<T> BroadcastReceiver<T> {
 
     /// Non-blocking receive attempt. Returns current status.
     public fn try_recv(&self) -> TryRecvResult<T> {
-        poll_recv_inner(&self.inner, &self.slot, Maybe.None)
+        poll_recv_inner(self.inner.get(), self.slot.get(), Maybe.None)
     }
 
     /// Number of messages available to read (may be stale).
     public fn len(&self) -> Int {
+        if self.slot.dropped.load(MemoryOrdering.Acquire) { return 0; }
         let write_pos = self.inner.write_pos.load(MemoryOrdering.Acquire);
         let read_pos = self.slot.read_pos.load(MemoryOrdering.Acquire);
         let behind = write_pos - read_pos;
@@ -386,11 +379,30 @@ implement<T> BroadcastReceiver<T> {
 implement<T> Drop for BroadcastReceiver<T> {
     fn drop(&mut self) {
         // Mark slot as dropped so sender can skip on next broadcast.
-        self.slot.dropped.store(true, MemoryOrdering.Release);
-        self.inner.receiver_count.fetch_sub(1, MemoryOrdering.AcqRel);
-        // Best-effort compaction: remove our slot under the slots lock.
-        let mut slots = self.inner.slots.lock().unwrap_or_else(|p| p.into_inner());
-        slots.retain(|s| s.id != self.slot.id);
+        {
+            let _publication = self.inner.buffer.lock_recover();
+            if !self.slot.dropped.swap(true, MemoryOrdering.AcqRel) {
+                self.inner.receiver_count.fetch_sub(1, MemoryOrdering.AcqRel);
+            }
+        }
+        // Remove the registration before invoking a pending future's waker.
+        let id = self.slot.id;
+        {
+            let mut slots = self.inner.slots.lock_recover();
+            let mut index = 0;
+            while index < slots.len() {
+                if slots[index].id == id {
+                    // This receiver keeps its own strong handle through deregistration.
+                    let _removed = slots.remove(index);
+                    break;
+                }
+                index = index + 1;
+            }
+        }
+        retire_unobserved(self.inner.get());
+        if let Maybe.Some(waker) = self.slot.waker.replace_recover(Maybe.None) {
+            waker.wake();
+        }
     }
 }
 
@@ -401,7 +413,7 @@ implement<T> Future for BroadcastReceiver<T> {
     type Output = Result<T, BroadcastRecvError>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<T, BroadcastRecvError>> {
-        match poll_recv_inner(&self.inner, &self.slot, Maybe.Some(cx)) {
+        match poll_recv_inner(self.inner.get(), self.slot.get(), Maybe.Some(cx)) {
             TryRecvResult.Value(v) => Poll.Ready(Result.Ok(v)),
             TryRecvResult.Lagged(n) => Poll.Ready(Result.Err(BroadcastRecvError.Lagged(n))),
             TryRecvResult.Closed => Poll.Ready(Result.Err(BroadcastRecvError.Closed)),
@@ -415,7 +427,7 @@ implement<T> Stream for BroadcastReceiver<T> {
     type Item = Result<T, BroadcastRecvError>;
 
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Result<T, BroadcastRecvError>>> {
-        match poll_recv_inner(&self.inner, &self.slot, Maybe.Some(cx)) {
+        match poll_recv_inner(self.inner.get(), self.slot.get(), Maybe.Some(cx)) {
             TryRecvResult.Value(v) => Poll.Ready(Maybe.Some(Result.Ok(v))),
             TryRecvResult.Lagged(n) => Poll.Ready(Maybe.Some(Result.Err(BroadcastRecvError.Lagged(n)))),
             TryRecvResult.Closed => Poll.Ready(Maybe.None),
@@ -431,7 +443,7 @@ implement<T> AsyncIterator for BroadcastReceiver<T> {
 
     @inline
     async fn next(&mut self) -> Maybe<Result<T, BroadcastRecvError>> {
-        StreamNext { stream: self }.await
+        StreamNext.new(self).await
     }
 }
 
@@ -448,7 +460,7 @@ implement<T> Future for BroadcastRecv<T> {
     type Output = Result<T, BroadcastRecvError>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<T, BroadcastRecvError>> {
-        match poll_recv_inner(&self.inner, &self.slot, Maybe.Some(cx)) {
+        match poll_recv_inner(self.inner.get(), self.slot.get(), Maybe.Some(cx)) {
             TryRecvResult.Value(v) => Poll.Ready(Result.Ok(v)),
             TryRecvResult.Lagged(n) => Poll.Ready(Result.Err(BroadcastRecvError.Lagged(n))),
             TryRecvResult.Closed => Poll.Ready(Result.Err(BroadcastRecvError.Closed)),
@@ -461,75 +473,62 @@ implement<T> Future for BroadcastRecv<T> {
 // Core poll helper — used by both Future and Stream impls
 // =============================================================================
 
-/// Snapshot-and-read one item, or register waker if empty.
-/// If `cx` is Some, the slot's waker is replaced with cx.waker(); otherwise
-/// try-recv semantics apply (no waker update).
+/// Register a waker only when the first observation finds no value.
 fn poll_recv_inner<T>(
     inner: &BroadcastInner<T>,
     slot: &RecvSlot,
     cx: Maybe<&Context>,
 ) -> TryRecvResult<T> {
-    let capacity = inner.capacity;
-    let write_pos = inner.write_pos.load(MemoryOrdering.Acquire);
-    let read_pos = slot.read_pos.load(MemoryOrdering.Acquire);
-
-    // Lag detection.
-    let behind = write_pos - read_pos;
-    if behind > capacity {
-        let missed = behind - capacity;
-        let new_pos = write_pos - capacity;
-        slot.read_pos.store(new_pos, MemoryOrdering.Release);
-        return TryRecvResult.Lagged(missed);
+    match read_or_register(inner, slot, Maybe.None) {
+        TryRecvResult.Empty => match cx {
+            Maybe.Some(ctx) => read_or_register(inner, slot, Maybe.Some(ctx.waker().clone())),
+            Maybe.None => TryRecvResult.Empty,
+        },
+        ready => ready,
     }
+}
 
-    // Empty?
-    if read_pos >= write_pos {
-        if inner.closed.load(MemoryOrdering.Acquire) {
-            return TryRecvResult.Closed;
-        }
-        // Register waker if async context was provided.
-        if let Maybe.Some(ctx) = cx {
-            let mut w = slot.waker.lock().unwrap_or_else(|p| p.into_inner());
-            *w = Maybe.Some(ctx.waker().clone());
-            // Re-check after register to close lost-wake race.
-            let write_pos_2 = inner.write_pos.load(MemoryOrdering.Acquire);
-            if read_pos < write_pos_2 {
-                // New value landed; clear waker and retry read below.
-                *w = Maybe.None;
-                drop(w);
-                // Fall through to value-read path by recursing once.
-                return poll_recv_inner(inner, slot, Maybe.None);
-            }
-            if inner.closed.load(MemoryOrdering.Acquire) {
-                *w = Maybe.None;
+/// A sender and a cursor observe the same ring position while holding this lock.
+/// Rechecking under the lock after cloning a waker closes the empty-to-ready race.
+fn read_or_register<T>(
+    inner: &BroadcastInner<T>,
+    slot: &RecvSlot,
+    replacement: Maybe<Waker>,
+) -> TryRecvResult<T> {
+    let buf = inner.buffer.lock_recover();
+    if slot.dropped.load(MemoryOrdering.Acquire) { return TryRecvResult.Closed; }
+    let write = inner.write_pos.load(MemoryOrdering.Acquire);
+    let mut read = slot.read_pos.load(MemoryOrdering.Acquire);
+    let behind = write - read;
+    if behind > inner.capacity {
+        read = write - inner.capacity;
+        match inner.lag_policy {
+            LagPolicy.LagTolerant => {
+                slot.read_pos.store(read, MemoryOrdering.Release);
+                return TryRecvResult.Lagged(behind - inner.capacity);
+            },
+            LagPolicy.DropSlowReceiver => {
+                if !slot.dropped.swap(true, MemoryOrdering.AcqRel) {
+                    inner.receiver_count.fetch_sub(1, MemoryOrdering.AcqRel);
+                }
                 return TryRecvResult.Closed;
-            }
-        }
-        return TryRecvResult.Empty;
-    }
-
-    // Read slot at read_pos.
-    let idx = read_pos % capacity;
-    let buf = inner.buffer.lock().unwrap_or_else(|p| p.into_inner());
-    let value_maybe = buf[idx];
-    drop(buf);
-
-    // Advance our read_pos regardless (we've observed this slot).
-    slot.read_pos.store(read_pos + 1, MemoryOrdering.Release);
-
-    match value_maybe {
-        Maybe.Some(v) => TryRecvResult.Value(v),
-        Maybe.None => {
-            // Slot never written — only possible if write_pos was bumped
-            // without a corresponding buf write (can't happen in current impl,
-            // but defensive).
-            if inner.closed.load(MemoryOrdering.Acquire) {
-                TryRecvResult.Closed
-            } else {
-                TryRecvResult.Empty
-            }
+            },
+            LagPolicy.DropOldest => {},
         }
     }
+    if read < write {
+        let message = buf[read % inner.capacity].clone();
+        slot.read_pos.store(read + 1, MemoryOrdering.Release);
+        drop(buf);
+        return TryRecvResult.Value(*message.get());
+    }
+    if inner.closed.load(MemoryOrdering.Acquire) { return TryRecvResult.Closed; }
+    if replacement.is_some() {
+        let old = slot.waker.replace_recover(replacement);
+        drop(buf);
+        drop(old);
+    }
+    TryRecvResult.Empty
 }
 
 // =============================================================================
@@ -558,11 +557,12 @@ public fn broadcast_channel_with<T>(capacity: Int, policy: LagPolicy)
         dropped: AtomicBool.new(false),
     });
     {
-        let mut slots = inner.slots.lock().unwrap_or_else(|p| p.into_inner());
+        let mut slots = inner.slots.lock_recover();
         slots.push(slot.clone());
     }
 
-    let sender = BroadcastSender { inner: inner.clone() };
-    let receiver = BroadcastReceiver { inner: inner, slot: slot };
-    (sender, receiver)
+    (
+        BroadcastSender { inner: inner.clone() },
+        BroadcastReceiver { inner: inner, slot: slot },
+    )
 }

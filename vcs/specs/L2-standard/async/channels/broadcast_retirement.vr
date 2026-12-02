@@ -1,0 +1,69 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, broadcast, ownership
+// @description: Overwriting and retiring the last endpoints release each publication once outside the ring lock.
+
+mount core.async.broadcast.{broadcast_channel, BroadcastReceiver, BroadcastSender, TryRecvResult};
+mount core.base.memory.Shared;
+
+static mut retired: Int = 0;
+static mut republished: Bool = false;
+
+type affine Publication is { id: Int };
+static channel: (BroadcastSender<Publication>, BroadcastReceiver<Publication>) = broadcast_channel<Publication>(1);
+
+implement Drop for Publication {
+    fn drop(&mut self) {
+        retired = retired + self.id;
+        if self.id == 31 {
+            republished = channel.0.send(Publication { id: 41 }) is Result.Ok(1);
+        }
+    }
+}
+
+fn remaining_receiver() -> BroadcastReceiver<Publication> {
+    let (sender, live) = broadcast_channel<Publication>(1);
+    assert(sender.send(Publication { id: 13 }) is Result.Ok(1));
+    live
+}
+
+fn main() {
+    {
+        let (sender, live) = broadcast_channel<Publication>(1);
+        assert(sender.send(Publication { id: 3 }) is Result.Ok(1));
+        assert_eq(retired, 0);
+        assert(sender.send(Publication { id: 7 }) is Result.Ok(1));
+        assert_eq(retired, 3);
+    }
+    assert_eq(retired, 10);
+    {
+        let live = remaining_receiver();
+        assert_eq(retired, 10);
+        assert_eq(live.len(), 1);
+    }
+    assert_eq(retired, 23);
+    assert(channel.0.send(Publication { id: 31 }) is Result.Ok(1));
+    assert(channel.0.send(Publication { id: 37 }) is Result.Ok(1));
+    assert(republished);
+    assert_eq(retired, 91);
+    {
+        let origin = Shared.new(Publication { id: 17 });
+        let (sender, left) = broadcast_channel<Shared<Publication>>(1);
+        let right = sender.subscribe();
+        assert(sender.send(origin.clone()) is Result.Ok(2));
+        let a = match left.try_recv() {
+            TryRecvResult.Value(item) => item,
+            _ => panic("left receiver missed the publication"),
+        };
+        let b = match right.try_recv() {
+            TryRecvResult.Value(item) => item,
+            _ => panic("right receiver missed the publication"),
+        };
+        assert(a.ptr_eq(&origin));
+        assert(b.ptr_eq(&origin));
+        assert_eq(a.get().id, 17);
+        assert_eq(retired, 91);
+    }
+    assert_eq(retired, 108);
+}
