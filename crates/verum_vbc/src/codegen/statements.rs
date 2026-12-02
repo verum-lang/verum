@@ -1971,7 +1971,7 @@ impl VbcCodegen {
         let saved_array_facts = std::mem::take(&mut self.ctx.array_result_facts);
 
         // Deferred statements discard their result, including a local block tail.
-        let deferred_result = self.compile_expr_with_demand(expr, ResultDemand::Discarded);
+        let deferred_result = self.compile_full_expression(expr, ResultDemand::Discarded);
 
         // Restore the actual stream even if the deferred body failed to compile.
         let defer_instrs = std::mem::replace(&mut self.ctx.instructions, saved_instrs);

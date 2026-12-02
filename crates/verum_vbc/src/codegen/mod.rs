@@ -19371,7 +19371,7 @@ impl VbcCodegen {
                 verum_ast::FunctionBody::Expr(expr) => {
                     let result_start = self.ctx.instructions.len();
                     let result = self
-                        .compile_expr_with_demand(expr, ResultDemand::CallableReturn)
+                        .compile_full_expression(expr, ResultDemand::CallableReturn)
                         .map_err(|e| e.with_context(format!("in function {}", lookup_name)))?;
                     let semantic_result = self.declared_expression_result(
                         expr, result, result_start, self.ctx.instructions.len());
@@ -20293,7 +20293,9 @@ impl VbcCodegen {
                 ResultDemand::Discarded
             };
             let binding_result = result_bindings.as_ref().and_then(|bindings| bindings.get(&index));
-            if let Some(reg) = self.compile_stmt_with_demand(stmt, statement_demand, binding_result)? {
+            let statement_result = self.with_borrowed_callables(value_uses::BorrowedCallableScan::statement(stmt), |cg|
+                cg.compile_stmt_with_demand(stmt, statement_demand, binding_result))?;
+            if let Some(reg) = statement_result {
                 result = Some(reg);
             }
             if local_unwind.is_none() && self.ctx.registers.scope_declaration_count() > declaration_start {
@@ -20314,7 +20316,7 @@ impl VbcCodegen {
                         && !binding.is_cell && binding.pattern_alias.is_none());
             let tail_demand = if owned_tail { demand.for_transferred_value() } else { demand };
             result = self.with_forwarded_result(block.span, Self::normalized_place(expr).span, |cg|
-                cg.compile_expr_with_demand(expr, tail_demand))?;
+                cg.compile_full_expression(expr, tail_demand))?;
         }
 
         // T1506: preserve the result while its binding is still in scope.

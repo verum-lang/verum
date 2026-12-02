@@ -11028,8 +11028,12 @@ fn is_shared_wrapper(type_name: &str) -> bool {
 /// - Strategy 4: Direct LLVM function call
 /// The current native ABI passes scalar references as cell addresses and
 /// record references as object handles. Use the declaration, never callee names.
-fn parameter_uses_cell_address(param: &verum_vbc::module::ParamDescriptor) -> bool {
-    type_uses_cell_address(&param.type_ref)
+fn parameter_uses_cell_address(callee: &verum_vbc::module::FunctionDescriptor, index: usize) -> bool {
+    // The slot ABI of both `fn` and `&fn` is a word. The source declaration
+    // tells a caller whether to pass the field value or the callable slot.
+    callee.params.get(index).is_some_and(|param| type_uses_cell_address(&param.type_ref))
+        || matches!(callee.semantic_parameter_types().and_then(|params| params.get(index)),
+            Some(Some(TypeRef::Reference { inner, .. })) if matches!(&**inner, TypeRef::Function { .. }))
 }
 
 fn type_uses_cell_address(ty: &TypeRef) -> bool {
@@ -11073,7 +11077,7 @@ fn declared_call_arguments<'ctx>(
     for (index, register) in arguments.iter().enumerate() {
         let mut value = ctx.get_register(register.0)?;
         let mut view = ArgumentView::Register(register.0);
-        if declaration.params.get(index).is_some_and(parameter_uses_cell_address) {
+        if parameter_uses_cell_address(declaration, index) {
             view = ArgumentView::FieldCellOrRegister(register.0);
             value = field_address_or_value(ctx, register.0, value, "refield_arg_addr")?;
         }
@@ -20908,8 +20912,7 @@ fn lower_selected_method<'ctx>(
         let wants_cell = ctx.vbc_module().and_then(|vbc| {
             ctx.func_name_index().and_then(|ix| ix.find_by_name(&func_name))
                 .and_then(|entry| vbc.functions.get(entry.index))
-                .and_then(|fd| fd.params.first())
-        }).is_some_and(parameter_uses_cell_address);
+        }).is_some_and(|fd| parameter_uses_cell_address(fd, 0));
         if wants_cell {
             receiver_view = if matches!(receiver_view, super::native_call::ArgumentView::Register(_)) {
                 super::native_call::ArgumentView::FieldCellOrRegister(receiver.0)
@@ -20953,8 +20956,7 @@ fn lower_selected_method<'ctx>(
         let wants_cell = ctx.vbc_module().and_then(|vbc| {
             ctx.func_name_index().and_then(|ix| ix.find_by_name(&func_name))
                 .and_then(|entry| vbc.functions.get(entry.index))
-                .and_then(|fd| fd.params.get(pidx))
-        }).is_some_and(parameter_uses_cell_address);
+        }).is_some_and(|fd| parameter_uses_cell_address(fd, pidx));
         if wants_cell {
             view = if matches!(view, super::native_call::ArgumentView::Register(_)) {
                 super::native_call::ArgumentView::FieldCellOrRegister(r.0)

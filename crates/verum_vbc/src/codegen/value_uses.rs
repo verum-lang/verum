@@ -39,6 +39,59 @@ pub(super) struct LocalUnwind {
     initialized: verum_common::Set<Reg>,
 }
 
+/// Only evaluated operands belong to this full expression. Nested blocks and
+/// callable bodies establish their own temporary lifetimes when compiled.
+#[derive(Default)]
+pub(super) struct BorrowedCallableScan {
+    found: bool,
+    depth: usize,
+}
+
+impl BorrowedCallableScan {
+    pub(super) fn operand(op: verum_ast::UnOp, expr: &verum_ast::Expr) -> bool {
+        use verum_ast::{ExprKind, UnOp};
+        matches!(op, UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut
+            | UnOp::RefUnsafe | UnOp::RefUnsafeMut)
+            && matches!(super::VbcCodegen::normalized_place(expr).kind, ExprKind::Closure { .. })
+    }
+
+    pub(super) fn expression(expr: &verum_ast::Expr) -> bool {
+        let mut scan = Self::default();
+        verum_ast::Visitor::visit_expr(&mut scan, expr);
+        scan.found
+    }
+
+    pub(super) fn statement(stmt: &verum_ast::Stmt) -> bool {
+        if matches!(stmt.kind, verum_ast::StmtKind::Defer(_) | verum_ast::StmtKind::Errdefer(_)) {
+            return false;
+        }
+        let mut scan = Self::default();
+        verum_ast::Visitor::visit_stmt(&mut scan, stmt);
+        scan.found
+    }
+}
+
+impl verum_ast::Visitor for BorrowedCallableScan {
+    fn visit_expr(&mut self, expr: &verum_ast::Expr) {
+        use verum_ast::ExprKind;
+        if self.found || matches!(expr.kind, ExprKind::Closure { .. }) { return; }
+        // At the bound reserve a guard conservatively. Only emitted owned
+        // closure environments can actually be registered for destruction.
+        if self.depth >= 24 || matches!(&expr.kind, ExprKind::Unary { op, expr } if Self::operand(*op, expr)) {
+            self.found = true;
+            return;
+        }
+        self.depth += 1;
+        verum_ast::walk_expr(self, expr);
+        self.depth -= 1;
+    }
+
+    fn visit_block(&mut self, _: &verum_ast::Block) {}
+    fn visit_item(&mut self, _: &verum_ast::Item) {}
+    fn visit_pattern(&mut self, _: &verum_ast::Pattern) {}
+    fn visit_type(&mut self, _: &verum_ast::Type) {}
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(super) enum PatternProjection {
     Variant(u32),
@@ -102,6 +155,8 @@ pub(super) struct ValueUseRecorder {
     // live. They are independent of the optional receipt budget and never
     // grant ownership permission. Nested functions reset/restore this recorder.
     return_use_capture: List<ReturnUseCapture>,
+    /// Ordered owners established while evaluating each active full expression.
+    pub(super) borrowed_callables: List<List<(Reg, TypeRef)>>,
 }
 impl ValueUseRecorder {
     pub(super) fn captured_declaration(&self, binding: &super::RegisterInfo) -> Maybe<TypeRef> {
@@ -798,6 +853,42 @@ impl super::VbcCodegen {
         Some(self.begin_initialized_unwind(initialized))
     }
 
+    pub(super) fn with_borrowed_callables(
+        &mut self, possible: bool, compile: impl FnOnce(&mut Self) -> super::CodegenResult<Option<Reg>>,
+    ) -> super::CodegenResult<Option<Reg>> {
+        if !possible { return compile(self); }
+        let region = self.begin_initialized_unwind(Default::default());
+        self.ctx.registers.value_uses.borrowed_callables.push(List::new());
+        let result = compile(self);
+        let mut owners = self.ctx.registers.value_uses.borrowed_callables.pop()
+            .expect("full expression has an owner scope");
+        let result = match result {
+            Ok(result) => result,
+            Err(error) => {
+                self.ctx.unwind_cleanup_depth -= 1;
+                return Err(error);
+            }
+        };
+        let result_fact = result.and_then(|reg| self.ctx.registers.value_uses.fact(reg));
+        owners.reverse();
+        for (reg, declaration) in &owners {
+            let type_ref = self.runtime_member_witness(declaration.clone());
+            self.ctx.emit(Instruction::DropTyped { src: *reg, type_ref });
+        }
+        self.end_local_unwind(region, owners);
+        if let (Some(reg), Some(fact)) = (result, result_fact) {
+            self.ctx.registers.value_uses.forward_result(reg, fact);
+        }
+        Ok(result)
+    }
+
+    pub(super) fn compile_full_expression(
+        &mut self, expr: &verum_ast::Expr, demand: super::ResultDemand,
+    ) -> super::CodegenResult<Option<Reg>> {
+        self.with_borrowed_callables(BorrowedCallableScan::expression(expr), |cg|
+            cg.compile_expr_with_demand(expr, demand))
+    }
+
     pub(super) fn begin_initialized_unwind(&mut self, initialized: verum_common::Set<Reg>) -> LocalUnwind {
         let entry = self.ctx.current_pc();
         // The set of later lexical declarations becomes known at scope exit.
@@ -898,7 +989,8 @@ impl super::VbcCodegen {
     pub(super) fn emit_local_drop(&mut self, src: Reg, declared: Option<&TypeRef>) {
         let declared = declared.map(|ty| self.local_drop_declaration(ty));
         if let Some(ty) = declared.as_ref()
-            && (matches!(ty, TypeRef::Reference { .. } | TypeRef::Tuple(_) | TypeRef::Generic(_))
+            && (matches!(ty, TypeRef::Reference { .. } | TypeRef::Tuple(_) | TypeRef::Generic(_)
+                | TypeRef::Function { .. } | TypeRef::Rank2Function { .. })
                 || ty.fixed_array_parts().is_some() || ty.runtime_array_element().is_some()
                 || matches!(ty, TypeRef::Concrete(base)
                     if crate::drop_plan::builtin_drop_plan(*base).is_some())
@@ -919,7 +1011,8 @@ impl super::VbcCodegen {
             // Structural owners need their declaration even without explicit
             // Drop glue: a sum's active payload and generic owned fields cannot
             // be recovered from the erased record layout. References retire
-            // only their binding slot and leave the referent live.
+            // only their binding slot and leave the referent live. A callable
+            // stored across a call still owns the issued environment.
             let type_ref = self.runtime_member_witness(ty.clone());
             self.ctx.emit(Instruction::DropTyped { src, type_ref });
         } else {

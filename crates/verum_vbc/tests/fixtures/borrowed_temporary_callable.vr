@@ -1,0 +1,91 @@
+module temporary_callback;
+mount core.base.protocols.Drop;
+
+type Token is { value: Int };
+type Slot is { callback: fn() -> Int };
+type Step is Stop | Next(Int);
+static mut DROPS: Int = 0;
+implement Drop for Token { fn drop(&mut self) { unsafe { DROPS = DROPS + 1; } } }
+
+fn observe(callback: &fn() -> Int) -> Int { (*callback)() }
+fn fail(_callback: &fn() -> Int) { panic("stop observing"); }
+fn pair(left: &fn() -> Int, right: &fn() -> Int) -> Int { (*left)() + (*right)() }
+fn failed_value() -> Int { panic("before second argument"); }
+fn second(_first: &fn() -> Int, value: Int) -> Int { value }
+
+fn inline_owner() -> Int {
+    let token = Token { value: 17 };
+    let result = observe(&(move || token.value));
+    if unsafe { DROPS } != 1 { return -1; }
+    result
+}
+
+fn stored_borrow() -> Int {
+    let token = Token { value: 19 };
+    let owner: fn() -> Int = move || token.value;
+    let callback = &owner;
+    observe(callback) + observe(callback)
+}
+
+fn field_owner() -> Int {
+    let token = Token { value: 23 };
+    let slot = Slot { callback: move || token.value };
+    observe(&slot.callback) + observe(&slot.callback)
+}
+
+fn unwind_first_argument(token: Token) { fail(&(move || token.value)); }
+
+fn conditional(token: Token, enabled: Bool) -> Bool {
+    enabled && observe(&(move || token.value)) == 37
+}
+
+fn nested_arguments() -> Int {
+    let token = Token { value: 41 };
+    pair(&(move || token.value), &(move || token.value))
+}
+
+fn unwind_during_arguments(token: Token) -> Int {
+    second(&(move || token.value), failed_value())
+}
+
+fn loop_condition(token: Token) -> Int {
+    let before = unsafe { DROPS };
+    let mut count = 0;
+    while count < 3 && observe(&(move || token.value)) == 47 {
+        count = count + 1;
+        if unsafe { DROPS } != before + count { return -1; }
+    }
+    count
+}
+
+fn next_step(callback: &fn() -> Int, count: Int) -> Step {
+    let value: Int = (*callback)();
+    if count < 3 { Step.Next(value) } else { Step.Stop }
+}
+
+fn loop_subject(token: Token) -> Int {
+    let mut count = 0;
+    while let Step.Next(value) = next_step(&(move || token.value), count) {
+        if value != 47 { return -1; }
+        count = count + 1;
+    }
+    count
+}
+
+fn probe_retirement() -> Int {
+    if inline_owner() != 17 || unsafe { DROPS } != 2 { return 11; }
+    if stored_borrow() != 38 || unsafe { DROPS } != 4 { return 12; }
+    if field_owner() != 46 || unsafe { DROPS } != 6 { return 13; }
+    let caught = try { unwind_first_argument(Token { value: 31 }); false } recover |_| { true };
+    if !caught || unsafe { DROPS } != 8 { return 14; }
+    if conditional(Token { value: 37 }, false) || unsafe { DROPS } != 9 { return 15; }
+    if !conditional(Token { value: 37 }, true) || unsafe { DROPS } != 11 { return 16; }
+    if nested_arguments() != 82 || unsafe { DROPS } != 14 { return 17; }
+    let interrupted = try { unwind_during_arguments(Token { value: 43 }); false } recover |_| { true };
+    if !interrupted || unsafe { DROPS } != 16 { return 18; }
+    if loop_condition(Token { value: 47 }) != 3 || unsafe { DROPS } != 20 { return 19; }
+    if loop_subject(Token { value: 47 }) != 3 || unsafe { DROPS } != 25 { return 20; }
+    73
+}
+
+fn main() -> Int { probe_retirement() }

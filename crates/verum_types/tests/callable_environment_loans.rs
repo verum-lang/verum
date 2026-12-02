@@ -78,6 +78,24 @@ fn a_named_source_function_preserves_an_owned_scalar_capture() {
 }
 
 #[test]
+fn retaining_a_callback_borrow_requires_a_live_callable_owner() {
+    let declare = "fn observe(callback:&fn()->Int)->Int { (*callback)() }";
+    let named = format!("{declare}
+        fn read(value:Int)->Int {{
+            let owner:fn()->Int=move || value;
+            let callback=&owner; observe(callback)+observe(callback)
+        }}");
+    let errors = diagnostics(&named);
+    assert!(errors.is_empty(), "{errors:?}");
+    let temporary = format!("{declare}
+        fn read(value:Int)->Int {{
+            let callback=&(move || value); observe(callback)+observe(callback)
+        }}");
+    let errors = diagnostics(&temporary);
+    assert!(errors.iter().any(|error| error.contains("does not live long enough")), "{errors:?}");
+}
+
+#[test]
 fn a_named_source_function_preserves_a_live_shared_capture() {
     let errors = diagnostics("fn receive(input:&Int)->Int {
         let read:fn(Int)->Int=|value| *input+value; execute(closed);

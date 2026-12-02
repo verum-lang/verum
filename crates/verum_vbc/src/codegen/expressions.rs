@@ -5840,9 +5840,39 @@ impl VbcCodegen {
         }
 
         let operand_start = self.ctx.instructions.len();
-        let inner_reg = self
+        let produced = self
             .compile_expr(inner)?
             .or_internal("unary operand has no value")?;
+        // A borrowed closure literal owns its environment until the end of
+        // the full expression, including an unwind from a consuming call.
+        let inner_reg = if super::value_uses::BorrowedCallableScan::operand(op, inner)
+            && matches!(self.ctx.instructions.last(), Some(Instruction::NewClosure {
+                dst, owns_captures: true, .. }) if *dst == produced)
+        {
+            let declaration = self.compiled_callable_signature(inner).cloned()
+                .or_internal("borrowed closure lacks its declared signature")?;
+            let name = self.ctx.new_label("$borrowed_callable");
+            let owner = self.ctx.define_var(&name, false);
+            let discipline = self.value_resource_discipline(&declaration);
+            let previous = if let Some(owners) = self.ctx.registers.value_uses.borrowed_callables.last_mut() {
+                owners.push((owner, declaration.clone()));
+                // A loop may revisit this operand within the same full
+                // expression. The guard initialized its slot to Unit on entry.
+                let previous = self.ctx.alloc_temp();
+                self.ctx.emit(Instruction::Mov { dst: previous, src: owner });
+                Some(previous)
+            } else { None };
+            self.ctx.registers.value_uses.set_type(owner, declaration.clone(), discipline);
+            self.ctx.emit(Instruction::Mov { dst: owner, src: produced });
+            self.ctx.free_temp(produced);
+            if let Some(previous) = previous {
+                // Publish the replacement before a previous destructor can unwind.
+                let type_ref = self.runtime_member_witness(declaration);
+                self.ctx.emit(Instruction::DropTyped { src: previous, type_ref });
+                self.ctx.free_temp(previous);
+            }
+            owner
+        } else { produced };
 
         let dest = self.ctx.alloc_temp();
         if op == UnOp::Neg
@@ -18861,7 +18891,7 @@ impl VbcCodegen {
 
         // Compile condition
         let cond_reg = self
-            .compile_expr(condition)?
+            .compile_full_expression(condition, ResultDemand::Used)?
             .or_internal("while condition has no value")?;
 
         // Exit if false
@@ -18905,13 +18935,24 @@ impl VbcCodegen {
         self.ctx.define_label(&loop_ctx.continue_label);
 
         self.ctx.enter_scope();
+        let earlier_borrows = self.ctx.registers.value_uses.borrowed_callables.last()
+            .map_or(0, |owners| owners.len());
         let subject = self.bind_conditional_subject(pattern, scrutinee_expr, &loop_ctx.break_label)?;
+        let subject_borrows: verum_common::List<_> = self.ctx.registers.value_uses.borrowed_callables
+            .last().into_iter().flat_map(|owners| owners.iter().skip(earlier_borrows))
+            .cloned().collect();
         self.acquire_conditional_fields(&subject);
         self.compile_block_with_demand(body, ResultDemand::Discarded)?;
         for instruction in self.ctx.exit_edge_defers(self.ctx.registers.scope_level(), false) {
             self.ctx.emit(instruction);
         }
         self.retire_conditional_owners(loop_ctx.scope_level);
+        // A matched subject and its bindings may borrow the callback through
+        // the body. This iteration releases it before evaluating the next one.
+        for (reg, declaration) in subject_borrows.into_iter().rev() {
+            let type_ref = self.runtime_member_witness(declaration);
+            self.ctx.emit(Instruction::DropTyped { src: reg, type_ref });
+        }
 
         // Jump back to start
         self.ctx
@@ -32903,7 +32944,7 @@ impl VbcCodegen {
         // The closure's begin_function installed its own return contract;
         // never use the enclosing expression hint as conversion authority.
         let body_start = self.ctx.instructions.len();
-        let result = self.compile_expr_with_demand(body, ResultDemand::CallableReturn)?;
+        let result = self.compile_full_expression(body, ResultDemand::CallableReturn)?;
         // Infer while closure parameters and compiled block results are still
         // in scope. The surrounding function's return context is not evidence.
         let mut tail = body;
