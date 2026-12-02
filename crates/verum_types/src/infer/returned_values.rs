@@ -14,6 +14,7 @@ const MAX_RETURNED_VALUE_STEPS: usize = 4096;
 enum ReceiverProjection {
     Address,
     RetainedValue,
+    StoredLoan,
 }
 
 struct ScalarCallProof {
@@ -1004,6 +1005,7 @@ impl TypeChecker {
         let mut budget = MAX_RETURNED_VALUE_STEPS;
         let mut graph = None;
         let mut provider = None;
+        let mut instance: Option<crate::unify::Unifier> = None;
         loop {
             if !seen.insert(span) {
                 return None;
@@ -1011,9 +1013,6 @@ impl TypeChecker {
             let checker = provider.as_mut().unwrap_or(&mut *self);
             let body = checker.type_registry.returned_value(span)?.clone();
             budget = budget.checked_sub(body.nodes.len().max(1))?;
-            if !body.writes.is_empty() {
-                return None;
-            }
             let Type::Function {
                 params,
                 contexts,
@@ -1026,8 +1025,34 @@ impl TypeChecker {
             if !params.is_empty() || contexts.as_ref().is_some_and(|scope| !scope.is_empty()) {
                 return None;
             }
-            let receiver = checker.type_registry.declared_receiver(span)?.clone();
+            let mut receiver = checker.type_registry.declared_receiver(span)?.clone();
             let mut returned = checker.unifier.apply(&return_type);
+            if let Some(instance) = &instance {
+                receiver = instance.apply(&checker.unifier.apply(&receiver));
+                returned = instance.apply(&returned);
+            }
+            if projection == ReceiverProjection::StoredLoan
+                && let Type::Reference { inner, .. } = &receiver
+                && checker.result_reads_receiver_storage(inner, span, true)
+                && !body.nodes.iter().any(|node| matches!(node, ReturnedValueNode::SelectedCall { .. }))
+            {
+                let facts = checker.returned_body_types(&body, &params, Some(&receiver), Some(&returned), span)?;
+                // Every return reads an existing reference from the selected
+                // field. Scalar bookkeeping may advance the cursor without
+                // replacing a loan or mutating an external referent.
+                if facts.writes_through_borrow
+                    || facts.writes.iter().any(|ty| checker.carries_stored_loan(ty)
+                        || !checker.has_builtin_cleanup(ty))
+                    || !body.locals.iter().all(|index| facts.nodes.get(*index)
+                        .is_some_and(|ty| checker.return_value_has_trivial_cleanup(ty)))
+                {
+                    return None;
+                }
+                return Some(fields);
+            }
+            if !body.writes.is_empty() {
+                return None;
+            }
             if projection == ReceiverProjection::Address
                 && !matches!(
                     checker.place_reference_head(&returned, span).ok()?,
@@ -1152,7 +1177,7 @@ impl TypeChecker {
                         return None;
                     }
                     path.reverse();
-                    if projection == ReceiverProjection::RetainedValue
+                    if projection != ReceiverProjection::Address
                         && path.len() + 2 + usize::from(wraps) != body.nodes.len()
                     {
                         return None;
@@ -1165,31 +1190,25 @@ impl TypeChecker {
                     else {
                         return None;
                     };
+                    let closed = |checker: &TypeChecker, ty: &Type| {
+                        !ty.contains_type(|part| matches!(
+                            part,
+                            Type::Var(_) | Type::RecordField { .. }
+                                | Type::Meta { value: crate::ty::ValueTerm::Inference(_), .. }
+                        )) && !checker.contains_unresolved_projection(ty)
+                    };
                     if checker.type_registry.declared_receiver(next).is_none() {
                         // Inference variables are local to their checker. A
                         // call-site type crossing this boundary must be closed.
-                        if checking_evidence
-                            || [&projected, &returned].into_iter().any(|ty| {
-                                ty.contains_type(|part| {
-                                    matches!(
-                                        part,
-                                        Type::Var(_)
-                                            | Type::RecordField { .. }
-                                            | Type::Meta {
-                                                value: crate::ty::ValueTerm::Inference(_),
-                                                ..
-                                            }
-                                    )
-                                }) || checker.contains_unresolved_projection(ty)
-                            })
-                        {
+                        if checking_evidence || !closed(checker, &projected) || !closed(checker, &returned) {
                             return None;
                         }
                         let graph = graph.get_or_insert_with(|| {
                             Shared::new(parking_lot::RwLock::new(registry.read().clone()))
                         });
-                        provider =
-                            Some(checker.checked_projection_owner(span, graph, &mut budget)?);
+                        provider = Some(checker.checked_projection_owner(
+                            span, graph, &mut budget, projection == ReceiverProjection::StoredLoan,
+                        )?);
                     }
                     let checker = provider.as_mut().unwrap_or(&mut *self);
                     let nested = checker.type_registry.declared_receiver(next)?;
@@ -1207,11 +1226,26 @@ impl TypeChecker {
                     else {
                         return None;
                     };
-                    if (needed && !writable)
-                        || projected != *input
-                        || returned != checker.unifier.apply(output)
-                    {
+                    if needed && !writable {
                         return None;
+                    }
+                    let output = checker.unifier.apply(output);
+                    instance = None;
+                    if projected != *input || returned != output {
+                        if projection != ReceiverProjection::StoredLoan
+                            || !closed(checker, &projected) || !closed(checker, &returned)
+                        {
+                            return None;
+                        }
+                        // The declaring module checked its cursor for every T.
+                        // Only the concrete field may bind those variables. The
+                        // outer return is checked afterwards, never used to infer T.
+                        let mut matcher = crate::unify::Unifier::new();
+                        matcher.unify(&input, &projected, next).ok()?;
+                        if matcher.apply(&input) != projected || matcher.apply(&output) != returned {
+                            return None;
+                        }
+                        instance = Some(matcher);
                     }
                     fields.extend(path);
                     span = next;
@@ -1275,11 +1309,12 @@ impl TypeChecker {
                 ReturnedValueNode::SelectedCall { .. } | ReturnedValueNode::Record { .. }
             )
             && let (Some(receiver), Some(declared)) = (receiver, declared_receiver.as_ref())
-            && let Some(fields) =
-                self.forwarded_receiver_field(span, ReceiverProjection::RetainedValue)
+            && let Some(fields) = self.forwarded_receiver_field(span, ReceiverProjection::RetainedValue)
+                .or_else(|| self.forwarded_receiver_field(span, ReceiverProjection::StoredLoan))
         {
-            // The new handle owns its share of the selected field. Only loans
-            // inside that field travel with the result, including external loans.
+            // Both a retained handle and a forwarded stored reference carry
+            // the field's contents. A fresh address of the field carries the
+            // receiver's lifetime instead.
             let handle = self.borrowed_input_field_type(declared, false, &fields, span)?;
             let mut places =
                 self.closed_call_input_origins(receiver, declared, CallInputUse::Observed)?;
@@ -1479,6 +1514,10 @@ impl TypeChecker {
     pub(super) fn returns_shared_receiver_backing(
         &self, receiver: &Type, span: verum_ast::Span
     ) -> bool {
+        self.result_reads_receiver_storage(receiver, span, false)
+    }
+
+    fn result_reads_receiver_storage(&self, receiver: &Type, span: verum_ast::Span, include_stored_references: bool) -> bool {
         let Some(body) = self.type_registry.returned_value(span) else {
             return false;
         };
@@ -1495,6 +1534,15 @@ impl TypeChecker {
                     pending.extend(fields.iter().copied());
                 }
                 Some(ReturnedValueNode::Literal(_)) => (),
+                Some(ReturnedValueNode::Field { source, name }) if include_stored_references => {
+                    if !matches!(body.nodes.get(*source), Some(ReturnedValueNode::Receiver))
+                        || !matches!(self.lookup_field_type(receiver, name),
+                            Some(Type::Reference { mutable: false, .. } | Type::CheckedReference { mutable: false, .. }))
+                    {
+                        return false;
+                    }
+                    found = true;
+                }
                 Some(ReturnedValueNode::BorrowedIndex { source, mutable: false, .. }) => {
                     let Some(ReturnedValueNode::Field { source, name }) = body.nodes.get(*source) else {
                         return false;

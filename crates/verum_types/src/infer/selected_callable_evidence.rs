@@ -263,7 +263,7 @@ impl TypeChecker {
         let ExprKind::Call { args, .. } = &subject.kind else { return false; };
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
         let mut remaining = MAX_SOURCE_CALL_STEPS;
-        let Some(checker) = self.checked_projection_owner(call, &graph, &mut remaining) else { return false; };
+        let Some(checker) = self.checked_projection_owner(call, &graph, &mut remaining, false) else { return false; };
         let Some((slot, Some(replacement))) = checker.exchange_parameters(subject.span) else { return false; };
         args.get(slot).is_some_and(|argument| matches!(&argument.kind, ExprKind::Path(path)
             if matches!(path.segments.as_slice(), [verum_ast::PathSegment::SelfValue])))
@@ -934,19 +934,30 @@ impl TypeChecker {
         }).collect()
     }
 
-    /// Check a selected inherent method in its declaring module. Its body can
+    /// Check a selected method in its declaring module. Its body can
     /// then supply the resolved inner calls and field types to a client.
     pub(in crate::infer) fn checked_projection_owner(
         &self,
         call: Span,
         graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
         remaining: &mut usize,
+        include_protocol_impl: bool,
     ) -> Option<TypeChecker> {
         let (owner, declaration) = self.type_registry.callable_declaration(call)?;
         let selected = self.selected_callable_source(call, owner, declaration)?;
-        let item = selected.inherent_method_item()?;
         let module = selected.source.module();
         *remaining = remaining.checked_sub(module.items.len())?;
+        let item = if let Some(item) = selected.inherent_method_item() {
+            item
+        } else {
+            // An implementation selected by protocol dispatch needs its
+            // associated types and sibling requirements during conformance.
+            if !include_protocol_impl { return None; }
+            let item = module.items.get(selected.item)?;
+            let ItemKind::Impl(implementation) = &item.kind else { return None };
+            *remaining = remaining.checked_sub(implementation.items.len())?;
+            item.clone()
+        };
         let mut checker = self.prepare_callable_evidence(owner, module, graph)?;
         checker.check_item(&item).ok()?;
         (checker.take_deferred_errors().is_empty()

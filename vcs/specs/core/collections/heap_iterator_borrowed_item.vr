@@ -1,0 +1,29 @@
+// @test: run
+// @level: L2
+// @tags: collections, heap, ownership
+
+module heap_iterator_borrowed_item;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.collections.heap.BinaryHeap;
+mount core.collections.list.List;
+
+fn first_item(heap: &BinaryHeap<Int>) -> Maybe<&Int> {
+    let mut cursor = heap.iter();
+    cursor.next()
+}
+
+fn probe_first_item() -> Int {
+    let empty: BinaryHeap<Int> = BinaryHeap.new();
+    assert(first_item(&empty) is Maybe.None);
+    let values: List<Int> = [31, 73, 52];
+    let heap = BinaryHeap.from_list(values);
+    match first_item(&heap) {
+        Maybe.Some(item) => *item,
+        Maybe.None => 0,
+    }
+}
+
+fn main() {
+    assert_eq(probe_first_item(), 73);
+}

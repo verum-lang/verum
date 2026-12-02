@@ -277,3 +277,48 @@ fn cursor_results_keep_every_returning_branch_and_source_place() {
         }
     }
 }
+
+#[test]
+fn forwarding_a_selected_cursor_method_preserves_the_source_of_its_item() {
+    let declarations = "
+        type Event<T> is End | Value(T);
+        type Cursor is { input: &Int, marker: Int };
+        type Wrapper is { cursor: Cursor };
+        type Advance is protocol { fn advance(&mut self) -> Event<&Int>; };
+        implement Advance for Wrapper {
+            fn advance(&mut self) -> Event<&Int> { self.cursor.advance() }
+        }";
+    let from_input = "
+        fn read(input: &Int) -> Event<&Int> {
+            let mut cursor = Wrapper { cursor: Cursor { input, marker: 0 } };
+            cursor.advance()
+        }";
+    let from_local = "
+        fn read() -> Event<&Int> {
+            let input = 9;
+            let mut cursor = Wrapper { cursor: Cursor { input: &input, marker: 0 } };
+            cursor.advance()
+        }";
+    let stored = "if self.marker > 0 { return Event.End; }
+                  self.marker += 1; Event.Value(self.input)";
+    let cases = [
+        (stored, from_input, None),
+        (stored, from_local, Some("input")),
+        ("Event.Value(&self.marker)", from_input, Some("cursor")),
+        ("if self.marker == 0 { Event.Value(self.input) } else { Event.Value(&self.marker) }",
+         from_input, Some("cursor")),
+    ];
+    for (body, caller, rejected_binding) in cases {
+        let source = format!("{declarations} implement Advance for Cursor {{
+            fn advance(&mut self) -> Event<&Int> {{ {body} }}
+        }} {caller}");
+        let errors = check_module(&source, None);
+        match rejected_binding {
+            None => assert!(errors.is_empty(), "{body}: {errors:?}"),
+            Some(binding) => assert!(
+                errors.iter().any(|e| e.contains(binding) && e.contains("long enough")),
+                "{body}: {errors:?}"
+            ),
+        }
+    }
+}

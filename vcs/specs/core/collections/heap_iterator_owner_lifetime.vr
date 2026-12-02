@@ -1,0 +1,18 @@
+// @test: typecheck-fail
+// @level: L2
+// @tags: collections, heap, ownership
+// @expected-error: E312
+// @expected-error-count: 1
+
+module heap_iterator_owner_lifetime;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.collections.heap.BinaryHeap;
+mount core.collections.list.List;
+
+fn first_item() -> Maybe<&Int> {
+    let values: List<Int> = [31, 73, 52];
+    let local_heap = BinaryHeap.from_list(values);
+    let mut cursor = local_heap.iter();
+    cursor.next()
+}
