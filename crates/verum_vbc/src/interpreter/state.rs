@@ -703,6 +703,8 @@ pub struct InterpreterState {
     tls_slots: HashMap<usize, verum_common::Heap<Cell<Value>>>,
     /// Persistent guest values owned by this running program and its scheduled tasks.
     program_slots: verum_common::Map<u16, verum_common::Heap<Cell<Value>>>,
+    /// Constructors that completed in this interpreter's current program instance.
+    pub(super) initialized_statics: verum_common::Set<FunctionId>,
 
     /// Process-wide backing cells for `static mut X: T = init;` declarations.
     /// Task #26 [E2] enabler — gives `&STATIC_MUT as *mut T` a stable byte-
@@ -2813,6 +2815,7 @@ impl InterpreterState {
             awaiting_task: None,
             tls_slots: HashMap::new(),
             program_slots: Default::default(),
+            initialized_statics: Default::default(),
             static_mut_cells: HashMap::new(),
             static_mut_wide_cells: HashMap::new(),
             cbgr_bypass_depth: 0,
@@ -3326,6 +3329,7 @@ impl InterpreterState {
         self.nurseries.clear();
         self.tls_slots.clear();
         self.program_slots.clear();
+        self.initialized_statics.clear();
         // Drop process-wide static-mut cells alongside TLS — they share
         // the same slot-id namespace and per-interpreter lifetime
         // (Task #26 [E2]).  Freeing them on reset keeps test isolation

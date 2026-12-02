@@ -455,9 +455,9 @@ impl Interpreter {
     /// `Maybe<LocalHeap>` and its pattern-match misfires, causing
     /// `Shared::new(...)` to crash with "Expected int, got None".
     ///
-    /// Call this before executing user code. Running TLS inits is
-    /// idempotent — each ctor re-executes and re-writes its slot — so
-    /// callers do not need to track whether they have been run.
+    /// Call this before executing user code. Each successful source
+    /// initializer runs once per program instance. A failed initializer
+    /// remains pending, and resetting the instance starts a new lifetime.
     pub fn run_global_ctors(&mut self) -> InterpreterResult<()> {
         if self.state.module.global_ctors.is_empty() {
             return Ok(());
@@ -507,7 +507,7 @@ impl Interpreter {
                 .and_then(|desc| self.state.module.get_string(desc.name))
                 .map(|name| name.starts_with("__tls_init_"))
                 .unwrap_or(false);
-            if is_tls_init {
+            if is_tls_init && !self.state.initialized_statics.contains(&ctor) {
                 // **Lenient stage-N stub recovery (task #47 close-out)**:
                 // if a TLS init body's execution panics because it called
                 // a stage-N stub that never got a real body, emit the
@@ -617,6 +617,7 @@ impl Interpreter {
                     }
                     return Err(e);
                 }
+                self.state.initialized_statics.insert(ctor);
             }
         }
         Ok(())

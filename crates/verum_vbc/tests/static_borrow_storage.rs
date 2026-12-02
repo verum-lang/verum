@@ -209,3 +209,33 @@ fn equal_local_static_names_in_different_modules_use_distinct_cells() {
         assert_eq!(run(image, "beta.read"), 73);
     }
 }
+
+#[test]
+fn restarting_initialization_retries_only_the_failed_initializer() {
+    let original = compile(r#"
+        static mut ATTEMPTS: Int = 0;
+        fn attempt() -> Int {
+            ATTEMPTS += 1;
+            if ATTEMPTS == 1 { panic("first attempt"); }
+            73
+        }
+        static VALUE: Int = attempt();
+        fn attempts() -> Int { ATTEMPTS }
+        fn value() -> Int { VALUE }
+    "#);
+    let wire = deserialize_module_validated(&serialize_module(&original).unwrap()).unwrap();
+    for image in [original, wire] {
+        let attempts = image.find_function_by_name("storage.attempts").unwrap();
+        let value = image.find_function_by_name("storage.value").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        assert!(vm.run_global_ctors().is_err());
+        assert_eq!(vm.execute_function(attempts).unwrap().try_as_i64(), Some(1));
+        vm.run_global_ctors().unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(attempts).unwrap().try_as_i64(), Some(2));
+        assert_eq!(vm.execute_function(value).unwrap().try_as_i64(), Some(73));
+        vm.reset();
+        assert!(vm.run_global_ctors().is_err());
+        assert_eq!(vm.execute_function(attempts).unwrap().try_as_i64(), Some(1));
+    }
+}
