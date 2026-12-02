@@ -48,14 +48,18 @@ others observing Poisoned, etc.) need `@test(spawn_n=4)`-style
 test fixtures — not yet available at the core-tests level.
 Cross-reference `vcs/specs/L2-standard/sync/once/`.
 
-### §3.2 OnceGuard.drop SOUNDNESS fix pinned in doc-comment
+### §3.2 Initializer ownership and recovery
 
-The doc-comment at `once.vr:50-72` documents a load-bearing
-soundness fix (CAS-based poisoning to avoid overwriting a
-successful COMPLETE with POISONED in a panic-during-publication
-race window).  This MUST stay — regression here silently breaks
-every Once consumer.  Pin a regression test at the language
-level once the multi-threaded harness lands.
+A successful compare-exchange gives one caller the RUNNING state. Other
+callers wait while it holds that state. A panicking or throwing initializer
+publishes POISONED before it propagates the original failure. A fallible
+initializer returning Err releases its claim and permits a retry.
+
+The public regression in `vcs/specs/core/sync/once_lock_publication.vr`
+checks publication of a record, return of the losing value, retry after
+failure, panic recovery and a new initialization after exclusive take.
+`vcs/specs/core/sync/once_lock_retirement.vr` observes destruction of the
+rejected payload, the value removed by take and the final stored payload.
 
 ### §3.3 Closed — OnceState Eq / Display / Debug / name impls
 
@@ -93,6 +97,5 @@ refactor.  Deferred.
 | Item | Scope | Estimated effort |
 |---|---|---|
 | Live Once.call_once + multi-threaded harness | `vcs/specs/L2-standard/sync/once/` | 1 day |
-| OnceGuard.drop SOUNDNESS regression pin (multi-thread) | language-level | 30 min once harness lands |
+| Concurrent initializer panic with simultaneous observers | language-level | Requires a multi-thread fixture |
 | `OnceCallResult` refactor of `try_call_once` Result<Bool, E> | refactor + ripple through consumers | 1 day |
-| OnceLock<T> single-threaded get_or_init / get / set / take coverage | `core-tests/sync/once/integration_test.vr` | 1 day |

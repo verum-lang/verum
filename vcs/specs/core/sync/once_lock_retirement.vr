@@ -1,0 +1,48 @@
+// @test: run-interpreter
+// @level: L1
+// @tier: 0
+// @tags: sync, once, ownership, drop
+// @expected-exit: 0
+// @description: Each rejected, taken and stored payload runs its destructor once.
+
+module affine_once_lock;
+mount core.sync.once.OnceLock;
+
+static mut RETIRED: Int = 0;
+type affine Ticket is { number: Int };
+implement Drop for Ticket {
+    fn drop(&mut self) { unsafe { RETIRED += self.number; } }
+}
+
+fn probe_retirement() -> Int {
+    unsafe { RETIRED = 0; }
+    {
+        let mut slot: OnceLock<Ticket> = OnceLock.new();
+        match slot.set(Ticket { number: 7 }) {
+            Result.Ok(_) => {}
+            Result.Err(_) => { return 11; }
+        }
+        if unsafe { RETIRED } != 0 { return 12; }
+        match slot.set(Ticket { number: 19 }) {
+            Result.Err(rejected) => { if rejected.number != 19 { return 13; } }
+            Result.Ok(_) => { return 14; }
+        }
+        if unsafe { RETIRED } != 19 { return 15; }
+        {
+            match slot.take() {
+                Maybe.Some(winner) => { if winner.number != 7 { return 16; } }
+                Maybe.None => { return 17; }
+            }
+        }
+        if unsafe { RETIRED } != 26 { return 18; }
+        match slot.set(Ticket { number: 29 }) {
+            Result.Ok(_) => {}
+            Result.Err(_) => { return 19; }
+        }
+    }
+    if unsafe { RETIRED } == 55 { 1 } else { 20 }
+}
+fn main() -> Int {
+    let n = probe_retirement();
+    if n == 1 { 0 } else { n }
+}
