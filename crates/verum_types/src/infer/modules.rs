@@ -9692,7 +9692,7 @@ impl TypeChecker {
                 span: func.span,
             });
         }
-        let explicit_return_type = declared_output.or_else(|| super::callable_properties::owned_slot_body_result(func));
+        let explicit_return_type = declared_output.or_else(|| super::callable_properties::intrinsic_unit_result(func));
         let term_owner = (param_types.iter().any(Type::contains_term_parameter)
             || explicit_return_type.as_ref().is_some_and(Type::contains_term_parameter))
             .then(|| self.term_owner(func));

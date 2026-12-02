@@ -61,9 +61,22 @@ pub(super) fn forwarded_parameter_index(function: &FunctionDecl, mut value: &Exp
     matches.next().is_none().then_some(index)
 }
 
-pub(super) fn owned_slot_body_result(declaration: &FunctionDecl) -> Option<Type> {
-    let (operation, _) = direct_intrinsic_body(declaration)?;
-    (operation.owned_slot_write_carrier().is_some() || operation.is_raw_pointer_store())
+pub(super) fn intrinsic_unit_result(declaration: &FunctionDecl) -> Option<Type> {
+    if declaration.body.is_some() {
+        let (operation, _) = direct_intrinsic_body(declaration)?;
+        return (operation.owned_slot_write_carrier().is_some() || operation.is_raw_pointer_store())
+            .then_some(Type::Unit);
+    }
+    let name = crate::core_pipeline::extract_intrinsic_name(declaration)?;
+    let operation = lookup_intrinsic(&name)?.intrinsic;
+    use verum_vbc::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
+    // Both tiers complete these storage operations without a result value.
+    // A zero result-register count alone also describes diverging operations.
+    (matches!(operation.strategy,
+        CodegenStrategy::OpcodeWithSize(verum_vbc::instruction::Opcode::AtomicStore, 1 | 2 | 4 | 8)
+        | CodegenStrategy::InlineSequence(InlineSequenceId::CbgrDeallocUser))
+        && usize::from(operation.param_count) == declaration.params.len()
+        && !has_implicit_call_computation(declaration))
         .then_some(Type::Unit)
 }
 

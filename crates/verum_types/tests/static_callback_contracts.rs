@@ -488,6 +488,37 @@ fn typed_atomic_store_can_run_in_a_synchronous_callback() {
 }
 
 #[test]
+fn a_mounted_zero_result_intrinsic_keeps_unit_at_a_discarded_call() {
+    let consumer = "mount platform.publish;
+        fn accept(callback:fn(*mut UInt32)->*mut UInt32) {}
+        fn write(address:*mut UInt32)->*mut UInt32 { publish(address,2,0); address }
+        fn install() { accept(write); }";
+    let store = r#"@intrinsic("atomic_store_u32")
+        public fn publish(address:*mut UInt32,value:UInt32,order:UInt8);"#;
+    let found = errors_with_provider(consumer, Some(store));
+    assert!(found.is_empty(), "{found:?}");
+    let release = r#"@intrinsic("cbgr_deallocate") public unsafe fn release(address:Int);"#;
+    let free = "mount platform.release;
+        fn accept(callback:fn(Int)->Int) {}
+        fn free(address:Int)->Int { unsafe { release(address); } address }
+        fn install() { accept(free); }";
+    let found = errors_with_provider(free, Some(release));
+    assert!(found.is_empty(), "{found:?}");
+
+    let wrong = "mount platform.publish;
+        fn word(address:*mut UInt32)->UInt32 { publish(address,2,0) }";
+    assert!(!errors_with_provider(wrong, Some(store)).is_empty());
+    for rejected in [
+        r#"@intrinsic("missing_operation")
+            public fn publish(address:*mut UInt32,value:UInt32,order:UInt8);"#,
+        "public async fn publish(address:*mut UInt32,value:UInt32,order:UInt8) {}",
+    ] {
+        let found = errors_with_provider(consumer, Some(rejected));
+        assert!(found.iter().any(|error| error.contains("Async")), "{rejected}: {found:?}");
+    }
+}
+
+#[test]
 fn constructing_a_raw_slice_preserves_a_synchronous_callback_contract() {
     let declarations = r#"
         @intrinsic("slice_from_raw_parts") unsafe fn borrowed(p:*const Byte,n:USize)->&[Byte];
