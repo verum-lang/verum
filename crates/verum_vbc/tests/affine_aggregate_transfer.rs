@@ -83,6 +83,11 @@ fn record_destructuring_retires_each_owner_once() {
                 "probe_borrowed",
                 "probe_fresh",
                 "probe_unwind",
+                "probe_nested_transfer",
+                "probe_mixed_nested_borrow",
+                "probe_borrowed_subtree",
+                "probe_sibling_subtrees",
+                "probe_nested_unwind",
             ] {
                 let entry = vm
                     .module()

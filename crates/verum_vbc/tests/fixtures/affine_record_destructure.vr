@@ -67,3 +67,71 @@ fn probe_unwind() -> Int {
     let caught = try { explode(pair()); false } recover |_| { true };
     if caught && retired_left(0) == a + 1 && retired_right(0) == b + 1 { 1 } else { -10 }
 }
+
+type Envelope is { inner: Pair, extra: RecordToken };
+fn envelope() -> Envelope {
+    Envelope { inner: pair(), extra: RecordToken { tag: 22 } }
+}
+implement Envelope {
+    fn take_nested(self) -> RecordToken {
+        let Envelope { inner: Pair { left: saved, .. }, .. } = self;
+        saved
+    }
+}
+fn probe_nested_transfer() -> Int {
+    let a = retired_left(0);
+    let b = retired_right(0);
+    {
+        let saved = envelope().take_nested();
+        if saved.tag != 11 || retired_left(0) != a || retired_right(0) != b + 2 { return -11; }
+    }
+    if retired_left(0) == a + 1 && retired_right(0) == b + 2 { 1 } else { -12 }
+}
+fn probe_mixed_nested_borrow() -> Int {
+    let a = retired_left(0);
+    let b = retired_right(0);
+    {
+        let source = envelope();
+        {
+            let Envelope { inner: Pair { left: ref lent, right: owned }, extra: ref sibling } = source;
+            if lent.tag != 11 || owned.tag != 22 || sibling.tag != 22 { return -13; }
+            if retired_left(0) != a || retired_right(0) != b { return -14; }
+        }
+        if retired_left(0) != a || retired_right(0) != b + 1 { return -15; }
+    }
+    if retired_left(0) == a + 1 && retired_right(0) == b + 2 { 1 } else { -16 }
+}
+fn probe_borrowed_subtree() -> Int {
+    let a = retired_left(0);
+    let b = retired_right(0);
+    {
+        let Envelope { inner: Pair { left: ref first, right: ref second }, extra } = envelope();
+        if first.tag != 11 || second.tag != 22 || extra.tag != 22 { return -17; }
+        if retired_left(0) != a || retired_right(0) != b { return -18; }
+    }
+    if retired_left(0) == a + 1 && retired_right(0) == b + 2 { 1 } else { -19 }
+}
+type Branches is { a: Pair, b: Pair };
+fn probe_sibling_subtrees() -> Int {
+    let a = retired_left(0);
+    let b = retired_right(0);
+    {
+        let roots = Branches { a: pair(), b: pair() };
+        {
+            let Branches { a: Pair { left, .. }, b: Pair { right, .. } } = roots;
+            if left.tag != 11 || right.tag != 22 { return -20; }
+        }
+        if retired_left(0) != a + 1 || retired_right(0) != b + 1 { return -21; }
+    }
+    if retired_left(0) == a + 2 && retired_right(0) == b + 2 { 1 } else { -22 }
+}
+fn nested_failure(source: Envelope) {
+    let Envelope { inner: Pair { right, .. }, .. } = source;
+    if right.tag == 22 { @intrinsic("panic_impl", "nested retirement", "records", 1, 0); }
+}
+fn probe_nested_unwind() -> Int {
+    let a = retired_left(0);
+    let b = retired_right(0);
+    let caught = try { nested_failure(envelope()); false } recover |_| { true };
+    if caught && retired_left(0) == a + 1 && retired_right(0) == b + 2 { 1 } else { -23 }
+}

@@ -8,6 +8,13 @@ use crate::instruction::{Instruction, Reg};
 
 use verum_ast::{Stmt, StmtKind};
 
+#[derive(Clone, Copy)]
+enum RecordFieldTransfer {
+    Take(u32),
+    Enter(u32),
+    Leave,
+}
+
 impl VbcCodegen {
     /// Compiles a statement and returns the result register (if any).
     pub fn compile_stmt(&mut self, stmt: &Stmt) -> CodegenResult<Option<Reg>> {
@@ -460,39 +467,99 @@ impl VbcCodegen {
             if id.builtin_value_storage() == Some(crate::types::BuiltinValueStorage::Immediate))
     }
 
-    /// The named fields become independent owners after the pattern has bound them.
-    /// A named scrutinee retains its omitted fields, and a temporary needs a local
-    /// so both its remaining fields and any field borrows survive this statement.
+    /// Compute the field paths before emitting mutations. Each frame borrows one
+    /// record pattern in the AST, so nesting adds work to this list, not the stack.
     fn owned_record_pattern(
-        &mut self, pattern: &verum_ast::Pattern, value: &verum_ast::Expr, reg: Reg,
+        &mut self,
+        pattern: &verum_ast::Pattern,
+        value: &verum_ast::Expr,
+        reg: Reg,
         declaration: &crate::types::TypeRef,
-    ) -> Option<(Reg, verum_common::List<u32>)> {
+    ) -> Option<(Reg, verum_common::List<RecordFieldTransfer>)> {
+        use crate::types::{TypeKind, TypeRef};
         use verum_ast::PatternKind;
-        use verum_common::ResourceDiscipline;
-        let PatternKind::Record { fields, .. } = &pattern.kind else { return None; };
-        let owner = self.type_by_id(declaration.base_type_id()?)?;
-        if owner.kind != crate::types::TypeKind::Record || owner.drop_fn.is_some()
-            || owner.is_transparent_wrapper || matches!(declaration, crate::types::TypeRef::Reference { .. })
-            || !matches!(self.value_resource_discipline(declaration), ResourceDiscipline::Affine | ResourceDiscipline::Linear)
-        {
+        use verum_common::{List, ResourceDiscipline};
+
+        let PatternKind::Record { fields, .. } = &pattern.kind else { return None };
+        if !matches!(self.value_resource_discipline(declaration), ResourceDiscipline::Affine | ResourceDiscipline::Linear) {
             return None;
         }
         let temporary = self.observation_owns_temporary(value, reg);
-        if !temporary && !self.consumes_named_place(value, reg) { return None; }
-        let mut moved = verum_common::List::new();
-        for field in fields {
-            match field.pattern.as_ref().map(|pattern| &pattern.kind) {
-                Some(PatternKind::Wildcard | PatternKind::Ident { by_ref: true, subpattern: None, .. }) => continue,
-                Some(PatternKind::Ident { subpattern: None, .. }) | None => {},
-                _ => return None,
+        if !temporary && !self.consumes_named_place(value, reg) { return None }
+
+        let record_layout = |ty: &TypeRef| {
+            if matches!(ty, TypeRef::Reference { .. }) { return None }
+            self.type_by_id(ty.base_type_id()?).filter(|owner|
+                owner.kind == TypeKind::Record && owner.drop_fn.is_none() && !owner.is_transparent_wrapper)
+        };
+        let mut frames = List::new();
+        frames.push((fields.iter(), declaration.clone(), record_layout(declaration)?));
+        let mut steps = List::new();
+        while let Some((fields, ty, owner)) = frames.last_mut() {
+            let Some(field) = fields.next() else {
+                frames.pop();
+                if !frames.is_empty() {
+                    // A borrowed or ignored subtree transfers no obligations.
+                    if matches!(steps.last(), Some(RecordFieldTransfer::Enter(_))) {
+                        steps.pop();
+                    } else {
+                        steps.push(RecordFieldTransfer::Leave);
+                    }
+                }
+                continue;
+            };
+            let binding = field.pattern.as_ref().map(|pattern| &pattern.kind);
+            if matches!(binding, Some(PatternKind::Wildcard | PatternKind::Ident { by_ref: true, subpattern: None, .. })) {
+                continue;
             }
             let ordinal = owner.fields.iter().position(|member|
                 self.ctx.strings.get(member.name.0 as usize).is_some_and(|name| name == field.name.as_str()))?;
-            let ty = self.declared_field_at(declaration, ordinal)?;
-            if self.declaration_requires_drop(&ty) { moved.push(u32::try_from(ordinal).ok()?); }
+            let field_ty = self.declared_field_at(ty, ordinal)?;
+            let slot = u32::try_from(ordinal).ok()?;
+            match binding {
+                Some(PatternKind::Record { fields: nested, .. }) => {
+                    let layout = record_layout(&field_ty)?;
+                    steps.push(RecordFieldTransfer::Enter(slot));
+                    frames.push((nested.iter(), field_ty, layout));
+                }
+                Some(PatternKind::Ident { subpattern: None, .. }) | None => {
+                    if self.declaration_requires_drop(&field_ty) {
+                        steps.push(RecordFieldTransfer::Take(slot));
+                    }
+                }
+                _ => return None,
+            }
         }
-        let owner = if temporary { self.own_pattern_subject(reg, declaration) } else { reg };
-        Some((owner, moved))
+        let root = if temporary { self.own_pattern_subject(reg, declaration) } else { reg };
+        Some((root, steps))
+    }
+
+    /// Bindings already hold their values. Clear each transferred field in its
+    /// own record, retaining the records that still own siblings or back borrows.
+    fn retire_record_pattern_fields(&mut self, root: Reg, steps: &[RecordFieldTransfer]) {
+        if steps.is_empty() { return }
+        let retired = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::LoadUnit { dst: retired });
+        let mut parents = verum_common::List::new();
+        let mut owner = root;
+        for step in steps {
+            match *step {
+                RecordFieldTransfer::Take(field_idx) => {
+                    self.ctx.emit(Instruction::SetF { obj: owner, field_idx, value: retired });
+                }
+                RecordFieldTransfer::Enter(field_idx) => {
+                    let nested = self.ctx.alloc_temp();
+                    self.ctx.emit(Instruction::GetF { dst: nested, obj: owner, field_idx });
+                    parents.push(owner);
+                    owner = nested;
+                }
+                RecordFieldTransfer::Leave => {
+                    self.ctx.free_temp(owner);
+                    owner = parents.pop().expect("paired record pattern projection");
+                }
+            }
+        }
+        self.ctx.free_temp(retired);
     }
 
     /// Project a declaration onto the names introduced by a binding pattern.
@@ -1609,13 +1676,8 @@ impl VbcCodegen {
             } else {
                 self.compile_pattern_bind(pattern, bound)?;
             }
-            if let Some((owner, fields)) = record && !fields.is_empty() {
-                let retired = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::LoadUnit { dst: retired });
-                for field_idx in fields {
-                    self.ctx.emit(Instruction::SetF { obj: owner, field_idx, value: retired });
-                }
-                self.ctx.free_temp(retired);
+            if let Some((owner, steps)) = record {
+                self.retire_record_pattern_fields(owner, steps.as_slice());
             }
             if transfer {
                 self.ctx.clear_transferred_source(reg);

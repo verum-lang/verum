@@ -43,22 +43,29 @@ const RESOURCE: &str = "type affine Token is { value: Int };";
 
 #[test]
 fn a_destructured_record_cannot_be_passed_again() {
-    let source = format!(
-        "{RESOURCE}
-         type Packet is {{ first: Token, second: Token }};
-         fn take(packet: Packet) -> Int {{ packet.first.value }}
-         fn invalid(source: Packet) -> Int {{
-             let Packet {{ first, .. }} = source;
-             take(source) + first.value
-         }}"
-    );
-    let errors = diagnostics(&source);
-    assert!(
-        errors
-            .iter()
-            .any(|e| e.contains("MovedValueUsed") || e.contains("PartiallyMovedValue")),
-        "{errors:?}"
-    );
+    for (owner, pattern) in [
+        ("Packet", "Packet { first, .. }"),
+        ("Envelope", "Envelope { nested: Packet { first, .. }, .. }"),
+    ] {
+        let source = format!(
+            "{RESOURCE}
+             type Packet is {{ first: Token, second: Token }};
+             type Envelope is {{ nested: Packet, extra: Token }};
+             fn take(value: {owner}) {{}}
+             fn invalid(source: {owner}) -> Int {{
+                 let {pattern} = source;
+                 take(source);
+                 first.value
+             }}"
+        );
+        let errors = diagnostics(&source);
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains("MovedValueUsed") || e.contains("PartiallyMovedValue")),
+            "{pattern}: {errors:?}"
+        );
+    }
 }
 
 #[test]
