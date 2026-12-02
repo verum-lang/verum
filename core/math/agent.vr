@@ -43,6 +43,8 @@ mount core.math.tensor.{
     sum_axis, mean_axis, min_axis, max_axis, norm_axis,
     index_select,
 };
+mount core.collections.deque.Deque;
+mount core.base.memory.replace;
 mount core.math.nn.{Module, Linear};
 mount core.math.gpu.ComputeDevice;
 mount core.io.path.{Path};
@@ -406,9 +408,20 @@ where
 fn greedy_predictions(logits: &DynTensor<Float>, length: USize) -> DynTensor<USize> {
     assert(logits.rank() == 3 && logits.dim(0) == 1 && logits.dim(1) == length,
         "expected model logits shaped [1, prefix length, vocabulary]");
+    return greedy_batch_predictions(logits, 1, length);
+}
+
+fn causal_vocabulary(logits: &DynTensor<Float>, rows: USize, width: USize) -> USize {
+    assert(logits.rank() == 3 && logits.dim(0) == rows && logits.dim(1) == width,
+        "expected model logits shaped [batch, prefix length, vocabulary]");
     let vocabulary = logits.dim(2);
     assert(vocabulary > 0 && vocabulary - 1 <= 0xFFFF_FFFF as USize,
         "model vocabulary must have representable U32 token IDs");
+    vocabulary
+}
+
+fn greedy_batch_predictions(logits: &DynTensor<Float>, rows: USize, width: USize) -> DynTensor<USize> {
+    causal_vocabulary(logits, rows, width);
     let predictions = argmax_axis(logits, -1);
     flatten(&predictions)
 }
@@ -423,7 +436,6 @@ public type AgentRequest is {
     input_ids: List<U32>,
     max_new_tokens: USize,
     generated: List<U32>,
-    is_complete: Bool,
 };
 
 // End-of-sequence token
@@ -432,36 +444,35 @@ public const EOS_TOKEN: U32 = 2;
 // Continuous batching scheduler for high-throughput LLM serving
 public type ContinuousBatcher<M> is {
     model: M,
-    pending_requests: List<AgentRequest>,
+    pending_requests: Deque<AgentRequest>,
     active_requests: List<AgentRequest>,
     max_batch_size: USize,
-    kv_caches: Map<U64, KVCache>,
     next_request_id: U64,
 };
 
 implement<M: Module<DynTensor<USize>, DynTensor<Float>>> ContinuousBatcher<M> {
     // Create new continuous batcher
     public fn new(model: M, max_batch_size: USize) -> Self {
+        assert(max_batch_size > 0, "generation batch size must be positive");
         ContinuousBatcher {
             model,
-            pending_requests: List.new(),
+            pending_requests: Deque.new(),
             active_requests: List.new(),
             max_batch_size,
-            kv_caches: Map.new(),
             next_request_id: 0,
         }
     }
 
     // Add request to queue
     public fn add_request(&mut self, input_ids: List<U32>, max_new_tokens: USize) -> U64 {
+        assert(max_new_tokens == 0 || !input_ids.is_empty(), "generation needs a nonempty prefix");
         let id = self.next_request_id;
         self.next_request_id += 1;
-        self.pending_requests.push(AgentRequest {
+        self.pending_requests.push_back(AgentRequest {
             id,
             input_ids,
             max_new_tokens,
             generated: List.new(),
-            is_complete: false,
         });
         id
     }
@@ -470,81 +481,72 @@ implement<M: Module<DynTensor<USize>, DynTensor<Float>>> ContinuousBatcher<M> {
     // Returns list of (request_id, generated_tokens) for completed requests
     public fn step(&mut self) -> List<(U64, List<U32>)> using [ComputeDevice] {
         // Admit new requests if capacity available
-        while self.active_requests.len() < self.max_batch_size && !self.pending_requests.is_empty() {
-            let request = self.pending_requests.remove(0);
-            // Initialize KV cache for this request
-            self.kv_caches.insert(request.id, KVCache.new(32, 1, 32, 128, 4096));
-            self.active_requests.push(request);
+        while (self.active_requests.len() as USize) < self.max_batch_size {
+            match self.pending_requests.pop_front() {
+                Maybe.Some(request) => self.active_requests.push(request),
+                Maybe.None => break,
+            }
         }
 
         if self.active_requests.is_empty() {
             return List.new();
         }
 
-        // Batch inputs
-        let (batched_input, _attention_mask) = self.prepare_batch();
+        let next_tokens = self.predict_next_tokens();
+        let mut row: Int = 0;
 
-        // Forward pass
-        let logits = self.model.forward(batched_input);
-
-        // Sample next tokens
-        let next_tokens = sample_tokens(&logits);
-
-        // Update each request
-        let mut completed = List.new();
-        for (i, request) in self.active_requests.iter_mut().enumerate() {
-            let token = next_tokens[i];
-            request.generated.push(token);
-
-            // Check completion
-            if token == EOS_TOKEN || request.generated.len() >= request.max_new_tokens {
-                request.is_complete = true;
-                completed.push((request.id, request.generated.clone()));
-                // Free KV cache
-                self.kv_caches.remove(&request.id);
+        let active = replace(&mut self.active_requests, List.new());
+        let mut completed: List<(U64, List<U32>)> = List.new();
+        for mut request in active {
+            let finished = if request.max_new_tokens == 0 {
+                true
+            } else {
+                let token = next_tokens[row];
+                row = row + 1;
+                request.generated.push(token);
+                token == EOS_TOKEN || (request.generated.len() as USize) >= request.max_new_tokens
+            };
+            if finished {
+                completed.push((request.id, request.generated));
+            } else {
+                self.active_requests.push(request);
             }
         }
-
-        // Remove completed requests
-        self.active_requests.retain(|r| !r.is_complete);
-
         completed
     }
 
-    // Prepare batched input from active requests
-    fn prepare_batch(&self) -> (DynTensor<USize>, DynTensor<Float>) {
-        // For simplicity, pad to max length in batch
-        let max_len = self.active_requests.iter()
-            .map(|r| r.input_ids.len() + r.generated.len())
-            .max()
-            .unwrap_or(0);
-
-        let batch_size = self.active_requests.len();
-        let mut input_data = List.new();
-        let mut mask_data = List.new();
-
-        for request in &self.active_requests {
-            let mut tokens: List<USize> = request.input_ids.iter()
-                .chain(request.generated.iter())
-                .map(|&t| t as USize)
-                .collect();
-            let orig_len = tokens.len();
-
-            // Pad
-            while tokens.len() < max_len {
-                tokens.push(0);
-            }
-            input_data.extend(tokens);
-
-            // Attention mask
-            for i in 0..max_len {
-                mask_data.push(if i < orig_len { 1.0 } else { 0.0 });
+    // A causal model can read right-padded rows in one call. Only each
+    // row's last real position predicts that request's next token.
+    fn predict_next_tokens(&self) -> List<U32> {
+        let mut lengths: List<USize> = List.new();
+        let mut width: USize = 0;
+        for request in self.active_requests.iter() {
+            if request.max_new_tokens > 0 {
+                let length = (request.input_ids.len() + request.generated.len()) as USize;
+                if length > width { width = length; }
+                lengths.push(length);
             }
         }
-
-        let input = from_slice_usize(&input_data).reshape(&[batch_size, max_len]);
-        let mask = from_slice(&mask_data).reshape(&[batch_size, max_len]);
-        (input, mask)
+        let mut next_tokens: List<U32> = List.new();
+        if lengths.is_empty() { return next_tokens; }
+        let mut ids: List<USize> = List.new();
+        for request in self.active_requests.iter() {
+            if request.max_new_tokens > 0 {
+                for i in 0..request.input_ids.len() { ids.push(request.input_ids[i] as USize); }
+                for i in 0..request.generated.len() { ids.push(request.generated[i] as USize); }
+                let length = (request.input_ids.len() + request.generated.len()) as USize;
+                for _ in length..width { ids.push(0); }
+            }
+        }
+        let rows = lengths.len() as USize;
+        let input = DynTensor.from_indices(ids.as_slice(), &[rows, width]);
+        let logits = self.model.forward(input);
+        let predictions = greedy_batch_predictions(&logits, rows, width);
+        for i in 0..lengths.len() {
+            let position: USize = (i as USize) * width + lengths[i] - 1;
+            next_tokens.push(predictions.class_index(position) as U32);
+        }
+        next_tokens
     }
 
     // Get number of pending requests

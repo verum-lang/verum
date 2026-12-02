@@ -1,0 +1,61 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, inference, tokenization
+
+module causal_generation_client;
+mount core.math.agent.ContinuousBatcher;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.nn.Module;
+mount core.math.tensor.DynTensor;
+
+static mut forwards: Int = 0;
+type NextDigit is ();
+
+implement Module<DynTensor<USize>, DynTensor<Float>> for NextDigit {
+    fn forward(&self, input: DynTensor<USize>) -> DynTensor<Float> {
+        provide ComputeDevice = CPUDevice;
+        assert(input.rank() == 2, "token IDs must have batch and time axes");
+        unsafe { forwards += 1; }
+        let ids = input.to_indices();
+        let mut scores: List<Float> = List.new();
+        for i in 0..ids.len() {
+            let prediction = (ids[i] + 1) % 10;
+            for class in (0 as USize)..(10 as USize) {
+                scores.push(if prediction == class { 50.0 } else { -50.0 });
+            }
+        }
+        DynTensor<Float>.from_slice(scores.as_slice(), &[input.dim(0), input.dim(1), 10])
+    }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+
+fn probe_batching() -> Int {
+    provide ComputeDevice = CPUDevice;
+    unsafe { forwards = 0; }
+    let model: NextDigit = NextDigit;
+    let mut batch = ContinuousBatcher<NextDigit>.new(model, 3);
+    let empty = batch.add_request([], 0);
+    let short = batch.add_request([0_u32], 3);
+    let long = batch.add_request([8_u32, 4_u32, 6_u32], 1);
+    let queued = batch.add_request([6_u32], 1);
+    let first = batch.step();
+    assert(first.len() == 2 && first[0].0 == empty && first[0].1.is_empty());
+    assert(first[1].0 == long && first[1].1.len() == 1 && first[1].1[0] == 7);
+    assert(unsafe { forwards } == 1 && batch.pending_count() == 1 && batch.active_count() == 1);
+    let second = batch.step();
+    assert(second.len() == 2 && second[0].0 == short && second[1].0 == queued);
+    assert(second[0].1.len() == 2 && second[0].1[0] == 1 && second[0].1[1] == 2);
+    assert(second[1].1.len() == 1 && second[1].1[0] == 7);
+    let drained: List<(U64, List<U32>)> = batch.step();
+    assert(drained.is_empty() && unsafe { forwards } == 2);
+    let zero = batch.add_request([], 0);
+    let last = batch.step();
+    assert(last.len() == 1 && last[0].0 == zero && last[0].1.is_empty());
+    assert(unsafe { forwards } == 2);
+    73
+}
+
+fn main() -> Int { if probe_batching() == 73 { 0 } else { 1 } }
