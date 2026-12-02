@@ -48,9 +48,7 @@ mount core.base.memory.replace;
 mount core.math.nn.{Module, Linear};
 mount core.math.gpu.ComputeDevice;
 mount core.io.path.{Path};
-// Prelude is curated (core/mod.vr): serde is mounted explicitly.
-mount core.base.serde.{Serialize, Deserialize};
-mount core.base.protocols.{Describable, ErrorSource, TryFrom};
+mount core.base.protocols.{Describable, ErrorSource, Into, TryFrom};
 mount core.encoding.json.{JsonValue, parse_strict, stringify};
 mount core.base.error.ErrorProtocol;
 mount core.math.internal.{Value};
@@ -1128,7 +1126,7 @@ public type MessageContent is
     | TextContent(Text)
     | ImageUrl { url: Text, detail: ImageDetail }
     | FunctionCallContent { name: Text, arguments: Text }
-    | FunctionResultContent { name: Text, content: Text }
+    | FunctionResultContent { public name: Text, public content: Text }
     | MultiPart(List<MessageContent>);
 
 // Image detail level for vision models
@@ -1596,12 +1594,12 @@ fn parse_tool_document(arguments: &Text) -> Result<JsonValue, AgentParseError> {
 // Result of a function call execution
 public type FunctionCallResult is {
     call_id: Text,
-    output: Result<Value, Error>,
+    output: Result<JsonValue, Error>,
 };
 
 implement FunctionCallResult {
     // Create successful result
-    public fn success(call_id: Text, value: Value) -> Self {
+    public fn success(call_id: Text, value: JsonValue) -> Self {
         FunctionCallResult { call_id, output: Ok(value) }
     }
 
@@ -1613,8 +1611,8 @@ implement FunctionCallResult {
     // Convert to message content
     public fn to_message_content(&self) -> MessageContent {
         let content = match &self.output {
-            Ok(v) => v.to_json(),
-            Err(e) => f"Error: {e.message()}",
+            Ok(v) => stringify(v),
+            Err(e) => f"Error: {e}",
         };
         MessageContent.FunctionResultContent {
             name: self.call_id.clone(),
@@ -1626,7 +1624,7 @@ implement FunctionCallResult {
 // Protocol for tools that can be executed
 public type ExecutableTool is protocol {
     fn schema(&self) -> FunctionSchema;
-    fn execute(&self, arguments: Text) -> Result<Value, Error>;
+    fn execute(&self, arguments: Text) -> Result<JsonValue, Error>;
 };
 
 // Generic callable tool with typed parameters and output
@@ -1636,7 +1634,7 @@ public type CallableTool<Params, Output> is {
     func: fn(Params) -> Output,
 };
 
-implement<Params: JsonSchemaType + Deserialize, Output: Serialize> CallableTool<Params, Output> {
+implement<Params: JsonSchemaType + TryFrom<JsonValue, Error = AgentParseError>, Output: Into<JsonValue>> CallableTool<Params, Output> {
     // Create tool from function
     public fn new(
         name: Text,
@@ -1656,19 +1654,27 @@ implement<Params: JsonSchemaType + Deserialize, Output: Serialize> CallableTool<
     }
 
     // Execute with JSON arguments
-    public fn execute(&self, arguments: Text) -> Result<Value, Error> {
-        let params: Params = Params.from_json(&arguments)?;
-        let output = (self.func)(params);
-        Ok(output.to_value())
+    public fn execute(&self, arguments: Text) -> Result<JsonValue, Error> {
+        let document = match parse_tool_document(&arguments) {
+            Result.Ok(document) => document,
+            Result.Err(error) => return Result.Err(Error.new(f"{error}")),
+        };
+        let params: Params = match Params.try_from(document) {
+            Result.Ok(params) => params,
+            Result.Err(error) => return Result.Err(Error.new(f"{error}")),
+        };
+        let output: Output = (self.func)(params);
+        let result: JsonValue = output.into();
+        Result.Ok(result)
     }
 }
 
-implement<Params: JsonSchemaType + Deserialize, Output: Serialize> ExecutableTool for CallableTool<Params, Output> {
+implement<Params: JsonSchemaType + TryFrom<JsonValue, Error = AgentParseError>, Output: Into<JsonValue>> ExecutableTool for CallableTool<Params, Output> {
     fn schema(&self) -> FunctionSchema {
         self.schema()
     }
 
-    fn execute(&self, arguments: Text) -> Result<Value, Error> {
+    fn execute(&self, arguments: Text) -> Result<JsonValue, Error> {
         self.execute(arguments)
     }
 }

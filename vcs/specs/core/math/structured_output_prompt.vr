@@ -3,11 +3,11 @@
 // @level: L2
 // @tags: json, agent, typed_response
 module structured_response_probe;
-mount core.base.protocols.{Default, TryFrom};
+mount core.base.protocols.{Default, Into, TryFrom};
 mount core.base.result.Result;
 mount core.collections.list.List;
 mount core.encoding.json.{JsonValue, parse};
-mount core.math.agent.{StructuredOutputPrompt, JsonSchema, JsonSchemaType, AgentParseError, FunctionCall, PromptTemplate, ToMap};
+mount core.math.agent.{StructuredOutputPrompt, JsonSchema, JsonSchemaType, AgentParseError, CallableTool, ExecutableTool, FunctionCall, FunctionCallResult, MessageContent, PromptTemplate, ToMap};
 
 type Count is { number: Int };
 implement JsonSchemaType for Count {
@@ -90,6 +90,34 @@ fn probe_placeholders() -> Int {
     if repeated.render(&words) == "é Ada, Ada" { 1 } else { 0 }
 }
 
+type Total is { value: Int };
+implement Into<JsonValue> for Total {
+    fn into(self) -> JsonValue { JsonValue.JsonInt(self.value) }
+}
+fn twice(count: Count) -> Total { Total { value: 2 * count.number } }
+
+fn execute_tool<T: ExecutableTool>(tool: &T, arguments: Text) -> Result<JsonValue, Error> {
+    tool.execute(arguments)
+}
+
+fn probe_callable_tool() -> Int {
+    let tool = CallableTool<Count, Total>.new("twice", "double a count", twice);
+    if !(tool.execute("7") is Result.Ok(JsonValue.JsonInt(14))) { return 0; }
+    if tool.execute("-2").is_err() && tool.execute("7 trailing").is_err() { 1 } else { 0 }
+}
+
+fn probe_tool_result_message() -> Int {
+    let tool = CallableTool<Count, Total>.new("twice", "double a count", twice);
+    let value = match execute_tool(&tool, "8") {
+        Result.Ok(value) => value, Result.Err(_) => return 0,
+    };
+    let result = FunctionCallResult.success("call-a", value);
+    match result.to_message_content() {
+        MessageContent.FunctionResultContent { name, content } if name == "call-a" && content == "16" => 1,
+        _ => 0,
+    }
+}
+
 fn probe_schema_document() -> Int {
     let mut names: List<Text> = [];
     names.push("red");
@@ -113,5 +141,7 @@ fn main() {
     assert(probe_response_errors() == 1);
     assert(probe_typed_function_arguments() == 1);
     assert(probe_placeholders() == 1);
+    assert(probe_callable_tool() == 1);
+    assert(probe_tool_result_message() == 1);
     assert(probe_schema_document() == 1);
 }
