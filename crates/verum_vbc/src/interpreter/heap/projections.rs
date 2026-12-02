@@ -593,6 +593,13 @@ impl Heap {
             .transpose()
     }
 
+    /// Validate the issuing owner and observe the address without reading the pointee.
+    pub(crate) fn projection_address(&self, value: Value) -> InterpreterResult<Option<usize>> {
+        value.projection_id().map(|id| {
+            self.resolve_slot(self.projection_target(id)?).map(|reference| reference.ptr as usize)
+        }).transpose()
+    }
+
     pub(crate) fn projection_len(&self, value: Value) -> InterpreterResult<Option<usize>> {
         let Some(id) = value.projection_id() else {
             return Ok(None);

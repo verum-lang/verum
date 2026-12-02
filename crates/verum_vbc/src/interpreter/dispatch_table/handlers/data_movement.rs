@@ -296,6 +296,12 @@ pub(in super::super) fn handle_cvt_toi(
         val.as_f64().trunc() as i64
     } else if val.is_bool() {
         if val.as_bool() { 1 } else { 0 }
+    } else if let Some(address) = state.heap.projection_address(val)? {
+        address as i64
+    } else if val.is_thin_ref() {
+        state.heap.thin_ref(val)?.ptr as usize as i64
+    } else if val.is_func_ref() {
+        i64::from(val.as_func_id().0)
     } else if val.is_ptr() {
         // Pointer to Int: extract the memory address as an integer.
         // This supports `ptr as Int` for pointer arithmetic and ordering.

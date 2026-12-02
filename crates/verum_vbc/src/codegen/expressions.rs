@@ -27887,15 +27887,13 @@ impl VbcCodegen {
         // backends. A passthrough loses the address when native RefField keeps
         // a loaded value alongside its original cell provenance.
         if is_pointer || matches!(ty.kind, TypeKind::UnsafeReference { .. }) {
-            let place = if is_pointer {
-                self.declared_expression_result(inner, Some(src_reg), source_start, source_end)
-                    .or_else(|| self.projection_operand_declaration(inner))
-                    .and_then(|ty| match ty {
-                        crate::types::TypeRef::Reference { tier, inner, .. }
-                            if tier != crate::types::CbgrTier::Tier2 => self.expand_declared_alias(*inner),
-                        _ => None,
-                    })
-            } else { None };
+            let place = self.declared_expression_result(inner, Some(src_reg), source_start, source_end)
+                .or_else(|| self.projection_operand_declaration(inner))
+                .and_then(|ty| match ty {
+                    crate::types::TypeRef::Reference { tier, inner, .. }
+                        if tier != crate::types::CbgrTier::Tier2 => self.expand_declared_alias(*inner),
+                    _ => None,
+                });
             let dst = self.ctx.alloc_temp();
             let mut operands = Vec::new();
             Self::write_reg(&mut operands, dst.0);
@@ -27919,7 +27917,7 @@ impl VbcCodegen {
         }
 
         // Determine source type from expression
-        let src_kind = self.infer_expr_type_kind(inner);
+        let mut src_kind = self.infer_expr_type_kind(inner);
 
         // Determine target type, normalizing path-based aliases to canonical TypeKind
         let target_kind = &ty.kind;
@@ -27953,6 +27951,21 @@ impl VbcCodegen {
                 src_reg = value;
                 source_type = Some((**inner).clone());
             }
+        }
+
+        if matches!(target_kind, TypeKind::Int)
+            && matches!(source_type.as_ref(), Some(
+                TypeRef::Reference { tier: CbgrTier::Tier2, .. } | TypeRef::Function { .. }
+            ))
+        {
+            // An address cast produces an integer even when the VM keeps the
+            // original pointer in a protected projection or a callable owner.
+            let address = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::CvtToI { dst: address, src: src_reg });
+            self.ctx.free_temp(src_reg);
+            src_reg = address;
+            src_kind = Some(TypeKind::Int);
+            source_type = Some(TypeRef::Concrete(TypeId::U64));
         }
 
         // Floating registers carry binary64. A binary32 destination imposes

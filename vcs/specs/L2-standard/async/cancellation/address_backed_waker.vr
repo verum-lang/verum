@@ -1,0 +1,92 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, cancellation, waker, ownership
+
+module waker_addresses;
+
+mount core.async.cancellation.{CancellationToken, CancelledFuture};
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, Waker, RawWaker, RawWakerVTable};
+
+static FIRST: Byte = 1;
+static SECOND: Byte = 2;
+static SAME_BYTE: Byte = 1;
+static mut EVENTS: Int = 0;
+static CONSUME: fn(&unsafe Byte) = record;
+static NOTIFY: fn(&unsafe Byte) = record;
+static CALLBACKS: RawWakerVTable = RawWakerVTable.new(clone_original, CONSUME, NOTIFY, release);
+
+fn clone_original(data: &unsafe Byte) -> RawWaker { RawWaker.new(data, CALLBACKS) }
+fn release(_data: &unsafe Byte) {}
+fn record(data: &unsafe Byte) {
+    // All recipients of this callback point to a live static byte.
+    unsafe { EVENTS = 10 * EVENTS + (*data as Int); }
+}
+fn record_alternate(_data: &unsafe Byte) { unsafe { EVENTS = 10 * EVENTS + 3; } }
+fn clone_different_wake(data: &unsafe Byte) -> RawWaker { RawWaker.new(data, DIFFERENT_WAKE) }
+fn clone_different_ref(data: &unsafe Byte) -> RawWaker { RawWaker.new(data, DIFFERENT_REF) }
+static DIFFERENT_WAKE: RawWakerVTable = RawWakerVTable.new(clone_different_wake, record_alternate, NOTIFY, release);
+static DIFFERENT_REF: RawWakerVTable = RawWakerVTable.new(clone_different_ref, CONSUME, record_alternate, release);
+
+fn make(data: &unsafe Byte, table: RawWakerVTable) -> Waker { Waker.from_raw(RawWaker.new(data, table)) }
+static ORIGINAL: Waker = make(&FIRST as &unsafe Byte, CALLBACKS);
+static CLONED: Waker = ORIGINAL.clone();
+static SAME: Waker = make(&FIRST as &unsafe Byte, CALLBACKS);
+static OTHER: Waker = make(&SECOND as &unsafe Byte, CALLBACKS);
+static EQUAL_CONTENTS: Waker = make(&SAME_BYTE as &unsafe Byte, CALLBACKS);
+static OTHER_WAKE: Waker = make(&FIRST as &unsafe Byte, DIFFERENT_WAKE);
+static OTHER_REF: Waker = make(&FIRST as &unsafe Byte, DIFFERENT_REF);
+
+fn probe_identity() -> Int {
+    unsafe { EVENTS = 0; }
+    ORIGINAL.wake_by_ref();
+    OTHER.wake_by_ref();
+    if unsafe { EVENTS } != 12 { return 11; }
+    if !ORIGINAL.will_wake(&CLONED) || !ORIGINAL.will_wake(&SAME) { return 12; }
+    if ORIGINAL.will_wake(&OTHER) || ORIGINAL.will_wake(&EQUAL_CONTENTS) { return 13; }
+    if ORIGINAL.will_wake(&OTHER_WAKE) || ORIGINAL.will_wake(&OTHER_REF) { return 14; }
+    OTHER_REF.wake_by_ref();
+    OTHER_WAKE.clone().wake();
+    if unsafe { EVENTS } == 1233 { 73 } else { 15 }
+}
+
+static TOKEN: CancellationToken = CancellationToken.new();
+static mut OBSERVER: CancelledFuture = TOKEN.cancelled();
+static mut INITIAL: Context = Context.from_waker(&ORIGINAL);
+static mut REPLACEMENT: Context = Context.from_waker(&OTHER);
+
+fn probe_replacement() -> Int {
+    unsafe {
+        EVENTS = 0;
+        if !(OBSERVER.poll(&mut INITIAL) is Poll.Pending) { return 21; }
+        if !(OBSERVER.poll(&mut REPLACEMENT) is Poll.Pending) { return 22; }
+        TOKEN.cancel();
+        if EVENTS != 2 { return 23; }
+        if OBSERVER.poll(&mut REPLACEMENT) is Poll.Ready(_) { 73 } else { 24 }
+    }
+}
+
+fn address(data: &unsafe Byte) -> Int { data as Int }
+fn unsigned_address(data: &unsafe Byte) -> USize { data as USize }
+fn probe_addresses() -> Int {
+    let a = &FIRST as &unsafe Byte;
+    let b = &SAME_BYTE as &unsafe Byte;
+    if address(a) == 0 || address(a) == address(b) { return 31; }
+    if unsigned_address(a) == unsigned_address(b) { return 32; }
+    if address(a) != address(&FIRST as &unsafe Byte) { return 33; }
+    if address(0 as &unsafe Byte) != 0 || address(7 as &unsafe Byte) != 7 { return 34; }
+    if unsafe { *a != *b } { return 35; }
+    let left: Byte = 1;
+    let right: Byte = 1;
+    let raw_left = &left as &unsafe Byte;
+    let raw_right = &right as &unsafe Byte;
+    if address(raw_left) == address(raw_right) || address(raw_left) != address(&left as &unsafe Byte) { return 36; }
+    73
+}
+
+fn main() -> Int {
+    if probe_identity() != 73 || probe_replacement() != 73 || probe_addresses() != 73 { 1 } else { 0 }
+}

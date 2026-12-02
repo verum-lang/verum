@@ -33,6 +33,42 @@ fn returned_addresses_preserve_scalar_width_and_sign() {
 }
 
 #[test]
+fn address_casts_observe_live_storage_and_reject_revoked_projections() {
+    let source = r#"
+        static mut NUMBER: Byte = 23;
+        fn shared() -> &unsafe Byte { &NUMBER as &unsafe Byte }
+        fn exclusive() -> &mut Byte { &mut NUMBER }
+        fn address(data: &unsafe Byte) -> Int { data as Int }
+        fn unsigned_address(data: *const Byte) -> USize { data as USize }
+    "#;
+    let module = VbcCodegen::new().compile_module(&Parser::new(source).parse_module().unwrap()).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(
+        &verum_vbc::serialize::serialize_module(&module).unwrap(),
+    ).unwrap();
+    for image in [module, wire] {
+        let lookup = |name| image.find_function_by_name(name).unwrap();
+        let (shared, exclusive) = (lookup("shared"), lookup("exclusive"));
+        let (address, unsigned) = (lookup("address"), lookup("unsigned_address"));
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        let mut bytes = [23u8, 23];
+        for byte in &mut bytes {
+            let pointer = std::ptr::from_mut(byte);
+            for entry in [address, unsigned] {
+                let result = vm.execute_function_with_args(entry, &[Value::from_ptr(pointer)]).unwrap();
+                assert_eq!(result.try_as_i64(), Some(pointer as usize as i64));
+            }
+        }
+        let grant = vm.execute_function(shared).unwrap();
+        let observed = vm.execute_function_with_args(address, &[grant]).unwrap().try_as_i64().unwrap();
+        assert_ne!(observed, 0);
+        vm.execute_function(exclusive).unwrap();
+        assert!(matches!(vm.execute_function_with_args(address, &[grant]),
+            Err(verum_vbc::interpreter::InterpreterError::CbgrViolation { .. })));
+    }
+}
+
+#[test]
 fn generic_raw_memory_operations_use_the_declared_scalar_width() {
     let source = r#"
         module scalar_access;
