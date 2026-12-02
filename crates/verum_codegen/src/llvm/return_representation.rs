@@ -1490,6 +1490,17 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     };
                     write = Some((*dst, value));
                 }
+                I::StaticSlotRef { dst, mutable, .. } => {
+                    let markers = sites.get(&pc);
+                    let representation = if markers.is_some_and(|m| m.contains(&ReferenceSiteKind::StaticObjectOutput(dst.0))) {
+                        R::Value
+                    } else if markers.is_some_and(|m| m.contains(&ReferenceSiteKind::SlotOutput(dst.0))) {
+                        if *mutable { R::Slot } else { R::ReadOnlyFieldSlot }
+                    } else {
+                        R::Unknown
+                    };
+                    write = Some((*dst, representation));
+                }
                 I::RefLocal { dst, src }
                 | I::RefChecked { dst, src, .. }
                 | I::RefUnsafe { dst, src, .. } => {

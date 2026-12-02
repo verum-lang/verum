@@ -992,3 +992,21 @@ contract. Neither path treats an interior address in a process-wide pointer
 set as sufficient lifetime evidence. The serialized-bytecode controls in
 `crates/verum_vbc/tests/managed_field_lifetime.rs` cover positional and named
 projections, frame return, mutation, readonly refusal and owner retirement.
+
+## References to static declarations
+
+VBC 2.87 represents a borrow of a declared static with `StaticSlotRef`. The
+instruction carries the declaration's slot, referent type, mutability and
+thread-local flag. Archive import relocates that slot together with its
+initializer and accesses. A local binding can shadow a static of the same name.
+
+Each running interpreter owns stable storage for its initialized program
+statics. Returning from the borrowing function leaves the cell alive. An
+exclusive borrow revokes earlier grants to that cell, and resetting the
+interpreter retires its outstanding grants.
+
+In native code a shared reference to a boxed record or tuple carries its
+object address. A scalar reference carries the address of the stored word.
+The native return analysis retains the selected representation when another
+record holds and returns the reference. The public `noop_context().waker()`
+path exercises this case across the factory call and subsequent cloning.

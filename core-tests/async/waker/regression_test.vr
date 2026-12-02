@@ -10,6 +10,15 @@
 
 mount core.async.waker.{Waker, Context, noop_waker, noop_context};
 
+@test
+fn regression_noop_context_waker_outlives_the_factory_frame() {
+    let cx = noop_context();
+    let borrowed: &Waker = cx.waker();
+    let cloned = borrowed.clone();
+    cloned.wake_by_ref();
+    borrowed.wake_by_ref();
+}
+
 // =============================================================================
 // §A  `&RawWakerVTable` reference fields + module-static or stack-
 //     local backing produced NULL deref / use-after-free in noop_waker

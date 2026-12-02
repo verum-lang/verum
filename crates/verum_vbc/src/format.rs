@@ -185,7 +185,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.84 reads a rank-one tensor's integer indices without a floating-point conversion.
 /// VBC 2.85 erases the initialized bytes of owned Text using its storage receipt.
 /// VBC 2.86 records the native scalar storage of a register borrowed as a pointer.
-pub const VERSION_MINOR: u16 = 86;
+/// VBC 2.87 borrows persistent storage independently of an executing call frame.
+pub const VERSION_MINOR: u16 = 87;
+pub const STATIC_SLOT_REFERENCE_VERSION: u16 = 87;
 pub const RAW_SCALAR_PLACE_VERSION: u16 = 86;
 pub const TEXT_ERASURE_VERSION: u16 = 85;
 pub const BACKTRACE_FRAMES_VERSION: u16 = 83;

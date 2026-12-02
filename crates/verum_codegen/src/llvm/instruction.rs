@@ -2342,6 +2342,18 @@ fn value_is_i128(val: &BasicValueEnum<'_>) -> bool {
     matches!(val, BasicValueEnum::IntValue(v) if v.get_type().get_bit_width() == 128)
 }
 
+fn program_static_address<'ctx>(ctx: &FunctionContext<'_, 'ctx>, slot: u16) -> PointerValue<'ctx> {
+    let word = ctx.types().i64_type();
+    let module = ctx.get_module();
+    let name = format!("__verum_program_static_{slot}");
+    module.get_global(&name).unwrap_or_else(|| {
+        let cell = module.add_global(word, None, &name);
+        cell.set_initializer(&word.const_zero());
+        cell.set_linkage(verum_llvm::module::Linkage::Internal);
+        cell
+    }).as_pointer_value()
+}
+
 fn as_i64<'ctx>(
     ctx: &FunctionContext<'_, 'ctx>,
     val: BasicValueEnum<'ctx>,
@@ -6563,6 +6575,45 @@ fn lower_instruction_impl<'ctx>(
         Instruction::AtomicFence { ordering } => lower_atomic_fence(ctx, *ordering),
 
         // TLS operations (0xE9-0xEA) — use runtime array in single-threaded AOT
+        Instruction::ProgramStaticGet { dst, slot } => {
+            let address = program_static_address(ctx, *slot);
+            let value = ctx.builder().build_load(ctx.types().i64_type(), address, "program_static").or_llvm_err()?;
+            ctx.set_register(dst.0, value);
+            Ok(())
+        }
+        Instruction::ProgramStaticSet { slot, value } => {
+            let address = program_static_address(ctx, *slot);
+            let word = coerce_value(ctx, ctx.get_register(value.0)?, ctx.types().i64_type().into(), "static_value")?;
+            ctx.builder().build_store(address, word).or_llvm_err()?;
+            Ok(())
+        }
+        Instruction::StaticSlotRef { dst, slot, type_ref, mutable, thread_local } => {
+            use super::native_call::ReferenceSiteKind;
+            use verum_vbc::types::TypeKind;
+            let i64_type = ctx.types().i64_type();
+            let result = if *thread_local {
+                let signature = ctx.types().ptr_type().fn_type(&[i64_type.into()], false);
+                let address = super::error::get_or_declare_function(ctx.get_module(), "verum_tls_slot_address", signature);
+                ctx.builder().build_call(address, &[i64_type.const_int(u64::from(*slot), false).into()], "static_slot")
+                    .or_llvm_err()?.basic_value_or("static slot address")?.into_pointer_value()
+            } else {
+                program_static_address(ctx, *slot)
+            };
+            let module = ctx.vbc_module().or_internal("static borrow requires its declaring module")?;
+            let payload = type_ref.base_type_id().and_then(|id| module.get_type(id))
+                .is_some_and(|ty| matches!(ty.kind, TypeKind::Record | TypeKind::Tuple) && !ty.is_transparent_wrapper);
+            let (reference, site) = if !mutable && (payload || matches!(type_ref, verum_vbc::TypeRef::Tuple(_))) {
+                // Immutable record receivers address the allocated object, including
+                // when another record stores this reference and later returns it.
+                let object = ctx.builder().build_load(i64_type, result, "static_object").or_llvm_err()?;
+                (object, ReferenceSiteKind::StaticObjectOutput(dst.0))
+            } else {
+                (result.into(), ReferenceSiteKind::SlotOutput(dst.0))
+            };
+            ctx.set_register(dst.0, reference);
+            ctx.record_reference_site(site);
+            Ok(())
+        }
         Instruction::TlsGet { dst, slot } => {
             let module = ctx.get_module();
             let i64_type = ctx.types().i64_type();
@@ -30383,8 +30434,9 @@ fn lower_extended<'ctx>(
         Some(ExtendedSubOpcode::TargetHasAtomic | ExtendedSubOpcode::TargetHasFeature) => Err(LlvmLoweringError::unsupported(
             "target queries require the canonical decoded instruction",
         )),
-        Some(ExtendedSubOpcode::LocalStorage | ExtendedSubOpcode::TypeLayout) => Err(LlvmLoweringError::unsupported(
-            "TypeLayout requires the canonical decoded instruction",
+        Some(ExtendedSubOpcode::ProgramStaticGet | ExtendedSubOpcode::ProgramStaticSet |
+            ExtendedSubOpcode::StaticSlotRef | ExtendedSubOpcode::LocalStorage | ExtendedSubOpcode::TypeLayout) => Err(LlvmLoweringError::unsupported(
+            "storage and layout operations require their canonical decoded instruction",
         )),
         Some(ExtendedSubOpcode::TypeInspect) => Err(LlvmLoweringError::unsupported(
             "TypeInspect requires the canonical decoded instruction",

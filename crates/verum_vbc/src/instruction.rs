@@ -9853,6 +9853,12 @@ pub enum ExtendedSubOpcode {    /// Reserved no-op — forward-compat anchor. Al
     /// Declared physical storage of an address-taken, fixed local. The register
     /// keeps its language value. Native references and raw pointers alias this place.
     LocalStorage = 0x1a,
+    /// Borrow the initialized persistent Value slot selected by a declaration.
+    StaticSlotRef = 0x1b,
+    /// Read a program-owned static, independent of the worker execution context.
+    ProgramStaticGet = 0x1c,
+    /// Initialize or update the one program-owned static.
+    ProgramStaticSet = 0x1d,
     /// Declared resource query: `[0x1F][0x06][dst:reg][TypeRef]`.
     TypeResource = 0x06,
     /// Closure creation with declaration-owned capture types in creator scope.
@@ -10172,6 +10178,9 @@ impl ExtendedSubOpcode {
             0x02 => Some(Self::SetCallWitness),
             0x05 => Some(Self::TypeLayout),
             0x1a => Some(Self::LocalStorage),
+            0x1b => Some(Self::StaticSlotRef),
+            0x1c => Some(Self::ProgramStaticGet),
+            0x1d => Some(Self::ProgramStaticSet),
             0x06 => Some(Self::TypeResource),
             0x07 => Some(Self::NewClosureTyped),
             0x08 => Some(Self::NewClosureWitnessed),
@@ -10276,6 +10285,9 @@ impl ExtendedSubOpcode {
             Self::SetCallWitness => "EXT_SET_CALL_WITNESS",
             Self::TypeLayout => "EXT_TYPE_LAYOUT",
             Self::LocalStorage => "EXT_LOCAL_STORAGE",
+            Self::StaticSlotRef => "EXT_STATIC_SLOT_REF",
+            Self::ProgramStaticGet => "EXT_PROGRAM_STATIC_GET",
+            Self::ProgramStaticSet => "EXT_PROGRAM_STATIC_SET",
             Self::TypeResource => "EXT_TYPE_RESOURCE",
             Self::NewClosureTyped => "EXT_NEW_CLOSURE_TYPED",
             Self::NewClosureWitnessed => "EXT_NEW_CLOSURE_WITNESSED",
@@ -10867,6 +10879,33 @@ pub enum Instruction {    // ===================================================
         local: Reg,
         /// Source declaration, substituted during specialization.
         type_ref: TypeRef,
+    },
+    /// Borrow the same persistent slot that ordinary TLS reads and writes select.
+    StaticSlotRef {
+        /// Destination managed reference.
+        dst: Reg,
+        /// Declaration-owned slot, remapped when importing its archive.
+        slot: u16,
+        /// Type stored by the declaration's initializer.
+        type_ref: TypeRef,
+        /// Explicitly thread-local declarations use the current execution context.
+        thread_local: bool,
+        /// Whether the source borrow permits writing this slot.
+        mutable: bool,
+    },
+    /// Read the word retained by a program-owned declaration.
+    ProgramStaticGet {
+        /// Destination register.
+        dst: Reg,
+        /// Declaring slot, relocated on archive import.
+        slot: u16,
+    },
+    /// Install a word in a program-owned declaration.
+    ProgramStaticSet {
+        /// Declaring slot, relocated on archive import.
+        slot: u16,
+        /// Source register.
+        value: Reg,
     },
     /// Query resource discipline from exact declarations and generic witnesses.
     /// Returns the ResourceDiscipline wire value; Unknown grants no permission.

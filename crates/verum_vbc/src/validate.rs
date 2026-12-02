@@ -1178,6 +1178,23 @@ impl<'a> Validator<'a> {
                 self.check_reg(*src, max_reg, &func_name);
                 self.validate_function_operand(type_ref, func);
             }
+            Instruction::StaticSlotRef { dst, type_ref, .. } => {
+                if self.module.header.version_minor < crate::format::STATIC_SLOT_REFERENCE_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "a persistent slot borrow requires VBC 2.87".into(),
+                    });
+                }
+                self.check_reg(*dst, max_reg, &func_name);
+                self.validate_function_operand(type_ref, func);
+            }
+            Instruction::ProgramStaticGet { dst: reg, .. } | Instruction::ProgramStaticSet { value: reg, .. } => {
+                if self.module.header.version_minor < crate::format::STATIC_SLOT_REFERENCE_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "program static storage requires VBC 2.87".into(),
+                    });
+                }
+                self.check_reg(*reg, max_reg, &func_name);
+            }
             Instruction::LocalStorage { local, type_ref } => {
                 if self.module.header.version_minor < crate::format::RAW_SCALAR_PLACE_VERSION {
                     self.errors.push(VbcError::InvalidInstructionEncoding {

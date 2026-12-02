@@ -882,6 +882,8 @@ pub struct CodegenContext {
     /// to their TLS slot index. When reading, emits `TlsGet { slot }`.
     /// When writing, emits `TlsSet { slot, val }`.
     pub thread_local_vars: HashMap<String, u16>,
+    /// Slots belonging to the running program. Other declared slots are explicit TLS.
+    pub(super) program_static_slots: verum_common::Set<u16>,
 
     /// T0133: declared byte widths for `static mut` slots the native
     /// cell model covers (scalars = 8; fixed scalar arrays = elem*N).
@@ -1771,6 +1773,7 @@ impl CodegenContext {
             context_aliases: HashMap::new(),
             active_pattern_cache: HashMap::new(),
             thread_local_vars: HashMap::new(),
+            program_static_slots: Default::default(),
             static_mut_byte_widths: HashMap::new(),
             next_tls_slot: 0,
         };
@@ -1803,6 +1806,7 @@ impl CodegenContext {
             context_aliases: HashMap::new(),
             active_pattern_cache: HashMap::new(),
             thread_local_vars: HashMap::new(),
+            program_static_slots: Default::default(),
             static_mut_byte_widths: HashMap::new(),
             next_tls_slot: 0,
             ..Self::new()
@@ -1821,7 +1825,39 @@ impl CodegenContext {
         slot
     }
 
-    /// Check if a name refers to a `@thread_local` static variable.
+    pub(super) fn register_declared_static(&mut self, owner: &str, name: &str, thread_local: bool) -> u16 {
+        let binding = if owner.is_empty() { name.into() } else { format!("{owner}.{name}") };
+        let slot = self.register_thread_local(&binding);
+        self.thread_local_vars.entry(name.to_string()).or_insert(slot);
+        if !thread_local {
+            self.program_static_slots.insert(slot);
+        }
+        slot
+    }
+
+    pub(super) fn emit_static_read(&mut self, dst: Reg, slot: u16) {
+        if self.program_static_slots.contains(&slot) {
+            self.emit(Instruction::ProgramStaticGet { dst, slot });
+        } else {
+            let key = self.alloc_temp();
+            self.emit(Instruction::LoadI { dst: key, value: i64::from(slot) });
+            self.emit(Instruction::TlsGet { dst, slot: key });
+            self.free_temp(key);
+        }
+    }
+
+    pub(super) fn emit_static_write(&mut self, slot: u16, value: Reg) {
+        if self.program_static_slots.contains(&slot) {
+            self.emit(Instruction::ProgramStaticSet { slot, value });
+        } else {
+            let key = self.alloc_temp();
+            self.emit(Instruction::LoadI { dst: key, value: i64::from(slot) });
+            self.emit(Instruction::TlsSet { slot: key, val: value });
+            self.free_temp(key);
+        }
+    }
+
+    /// Resolve a source static to its slot within the current declaration scope.
     ///
     /// FN-LOCAL-STATIC-ONCE-1 (task #16): a `static` declared inside a
     /// fn body is HOISTED to a module-level synthetic cell registered
@@ -1839,6 +1875,12 @@ impl CodegenContext {
         if self.thread_local_vars.is_empty() {
             return None;
         }
+        let lookup = |key: &str| {
+            self.lexical_source_scope()
+                .and_then(|owner| self.thread_local_vars.get(&format!("{owner}.{key}")))
+                .or_else(|| self.thread_local_vars.get(key))
+                .copied()
+        };
         if !name.contains('$')
             && let Some(cf) = self.current_function.as_deref()
         {
@@ -1847,18 +1889,18 @@ impl CodegenContext {
             // segment (covers `Type.method` / `module.fn` forms —
             // collection pushed only the undotted fn name).
             let mangled = format!("{}$static${}", cf, name);
-            if let Some(&slot) = self.thread_local_vars.get(&mangled) {
+            if let Some(slot) = lookup(&mangled) {
                 return Some(slot);
             }
             let bare = cf.rsplit('.').next().unwrap_or(cf);
             if bare != cf {
                 let mangled = format!("{}$static${}", bare, name);
-                if let Some(&slot) = self.thread_local_vars.get(&mangled) {
+                if let Some(slot) = lookup(&mangled) {
                     return Some(slot);
                 }
             }
         }
-        self.thread_local_vars.get(name).copied()
+        lookup(name)
     }
 
     /// Sets the tier context from escape analysis results.

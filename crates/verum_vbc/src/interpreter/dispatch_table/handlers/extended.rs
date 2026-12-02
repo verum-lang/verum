@@ -281,6 +281,31 @@ pub(in super::super) fn handle_extended(
         Some(ExtendedSubOpcode::DropTyped) => super::cbgr::handle_drop_typed(state),
         Some(ExtendedSubOpcode::DiscardException) => super::exceptions::handle_discard_exception(state),
         Some(ExtendedSubOpcode::RethrowException) => super::exceptions::handle_rethrow_exception(state),
+        Some(ExtendedSubOpcode::StaticSlotRef) => {
+            let dst = read_reg(state)?;
+            let slot = read_u16(state)?;
+            let _declaration = super::bytecode_io::read_type_ref(state)?;
+            let flags = read_u8(state)?;
+            if flags > 3 {
+                return Err(InterpreterError::InvalidOperand { message: "invalid static borrow flags".into() });
+            }
+            let reference = state.borrow_static_slot(slot, flags & 1 != 0, flags & 2 != 0)?;
+            state.set_reg(dst, reference);
+            Ok(DispatchResult::Continue)
+        }
+        Some(ExtendedSubOpcode::ProgramStaticGet) => {
+            let dst = read_reg(state)?;
+            let slot = read_u16(state)?;
+            let value = state.read_program_slot(slot)?;
+            state.set_reg(dst, value);
+            Ok(DispatchResult::Continue)
+        }
+        Some(ExtendedSubOpcode::ProgramStaticSet) => {
+            let src = read_reg(state)?;
+            let slot = read_u16(state)?;
+            state.write_program_slot(slot, state.get_reg(src));
+            Ok(DispatchResult::Continue)
+        }
         Some(ExtendedSubOpcode::LocalStorage) => {
             // The VM already owns a stable logical register. It exposes native
             // bytes lazily at ToRawPtr, while ordinary borrows keep their grant.

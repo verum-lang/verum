@@ -209,6 +209,25 @@ pub fn encode_instruction(instr: &Instruction, output: &mut Vec<u8>) -> usize {
             encode_reg(*local, output);
             encode_type_ref(type_ref, output);
         }
+        Instruction::StaticSlotRef { dst, slot, type_ref, mutable, thread_local } => {
+            output.push(Opcode::Extended.to_byte());
+            output.push(ExtendedSubOpcode::StaticSlotRef.to_byte());
+            encode_reg(*dst, output);
+            crate::encoding::encode_u16(*slot, output);
+            encode_type_ref(type_ref, output);
+            output.push(u8::from(*mutable) | (u8::from(*thread_local) << 1));
+        }
+        Instruction::ProgramStaticGet { dst, slot } | Instruction::ProgramStaticSet { value: dst, slot } => {
+            output.push(Opcode::Extended.to_byte());
+            let operation = if matches!(instr, Instruction::ProgramStaticGet { .. }) {
+                ExtendedSubOpcode::ProgramStaticGet
+            } else {
+                ExtendedSubOpcode::ProgramStaticSet
+            };
+            output.push(operation.to_byte());
+            encode_reg(*dst, output);
+            crate::encoding::encode_u16(*slot, output);
+        }
 
         Instruction::TypeLayout { dst, type_ref, property } => {
             output.push(Opcode::Extended.to_byte());
@@ -5534,6 +5553,28 @@ pub fn decode_instruction(data: &[u8], offset: &mut usize) -> VbcResult<Instruct
                     let local = decode_reg(data, offset)?;
                     let type_ref = decode_type_ref(data, offset)?;
                     Ok(Instruction::LocalStorage { local, type_ref })
+                }
+                Some(ExtendedSubOpcode::StaticSlotRef) => {
+                    let dst = decode_reg(data, offset)?;
+                    let slot = crate::encoding::decode_u16(data, offset)?;
+                    let type_ref = decode_type_ref(data, offset)?;
+                    let flags = decode_u8(data, offset)?;
+                    if flags > 3 {
+                        return Err(VbcError::InvalidInstructionEncoding {
+                            offset: *offset - 1, reason: "invalid static borrow flags".into(),
+                        });
+                    }
+                    Ok(Instruction::StaticSlotRef { dst, slot, type_ref, mutable: flags & 1 != 0, thread_local: flags & 2 != 0 })
+                }
+                Some(ExtendedSubOpcode::ProgramStaticGet) => {
+                    let dst = decode_reg(data, offset)?;
+                    let slot = crate::encoding::decode_u16(data, offset)?;
+                    Ok(Instruction::ProgramStaticGet { dst, slot })
+                }
+                Some(ExtendedSubOpcode::ProgramStaticSet) => {
+                    let value = decode_reg(data, offset)?;
+                    let slot = crate::encoding::decode_u16(data, offset)?;
+                    Ok(Instruction::ProgramStaticSet { slot, value })
                 }
                 Some(ExtendedSubOpcode::TypeLayout) => {
                     let dst = decode_reg(data, offset)?;

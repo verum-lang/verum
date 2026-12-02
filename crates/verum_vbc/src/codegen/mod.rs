@@ -762,7 +762,7 @@ impl ResultDemand {
 type ConstantScope = std::sync::Arc<std::collections::HashMap<String, FunctionInfo>>;
 
 enum StaticCellType {
-    Source { owner: String, ty: verum_ast::Type },
+    Source { owner: String, ty: verum_ast::Type, raw_array_needs_initializer: bool },
     Archived(crate::types::TypeRef),
 }
 
@@ -10322,7 +10322,7 @@ impl VbcCodegen {
             ItemKind::Protocol(_) | ItemKind::Predicate(_) => {
                 // Protocols and predicates don't produce bytecode directly
             }
-            // Constants and statics: register as zero-argument functions
+            // A constant has a value. A static additionally has storage identity.
             ItemKind::Const(const_decl) => {
                 self.register_constant_with_value(
                     &const_decl.name.name,
@@ -10331,86 +10331,11 @@ impl VbcCodegen {
                 )?;
             }
             ItemKind::Static(static_decl) => {
-                // `static mut` needs writable backing storage: the constant-function
-                // codegen path that plain `static` uses re-executes the initializer
-                // on every read, so writes made from one frame are invisible to
-                // subsequent reads (`EPOCH_COUNTER = EPOCH_COUNTER + 1` bumps a local
-                // copy; `Epoch.current()` from another frame reads the initializer
-                // again and returns `1`). Route mutable statics through the same TLS
-                // slot mechanism that `@thread_local` uses — that's a real heap slot
-                // that survives across frames and matches the "process-wide writable
-                // global" semantics the user expects.
-                // A `static` OF A NON-SCALAR TYPE IS A CELL, NOT A
-                // CONSTANT (T1275).
-                //
-                // The constant path re-runs the initialiser on EVERY
-                // read — this arm's own comment says so, which is why
-                // `static mut` was routed to TLS. Measured, and it is
-                // not a subtlety:
-                //
-                //     static C: Counter = Counter.make();   // prints INIT RAN
-                //     C.n; C.n
-                //         ->  INIT RAN / read1 1 / INIT RAN / read2 1
-                //
-                // Two reads, two objects. For `static SLOT: Mutex<T>`
-                // that means every `lock()` gets a FRESH mutex: the
-                // write lands (`in_scope 7`) and the next lock reads the
-                // initialiser again (`next_lock 42`), so every global
-                // registry in `core/` was permanently empty.
-                //
-                // Scalars keep the constant path: re-running `= 42` is
-                // unobservable, and they are what the path was built for
-                // (`static_mut_byte_width` is the same scalar classifier
-                // the T0133 guard below uses, so the two cannot drift).
-                // Everything else gets the one real cell.
-                //
-                // Radius, counted rather than assumed: `core/` declares
-                // SEVEN module-level immutable statics, and every one is
-                // a process-wide-cell type — `Mutex` x3, `Waker`,
-                // `OnceCell`, `Lazy`, `GlobalAllocator`. Not one is a
-                // constant, so nothing that wanted re-evaluation loses
-                // it.
-                let declared_is_scalar = Self::static_mut_byte_width(&static_decl.ty).is_some();
-                let is_thread_local = item.attributes.iter().any(|a| a.is_named("thread_local"))
-                    || static_decl.is_mut
-                    || !declared_is_scalar;
-                // FN-LOCAL-STATIC-ONCE-1 (task #16): a `static` declared
-                // INSIDE a fn body (this arm is reached through
-                // `collect_nested_declarations_from_block`, which leaves
-                // the enclosing fn name(s) on `nested_function_scope`) is
-                // hoisted to a module-level synthetic static named
-                // `<fn>$static$<name>` and routed through the SAME
-                // `__tls_init_*` / global-ctor machinery as module-level
-                // `static mut` — UNCONDITIONALLY, mut or not.
-                //
-                // Pre-fix, a non-mut fn-local static fell into the
-                // constant-function else-branch below: every ACCESS
-                // re-ran the initializer (a fresh zero-arg call), so a
-                // `static SEED: AtomicU64 = AtomicU64.new(0x853c...)`
-                // inside `random_u64()` (core/runtime/recovery.vr:900)
-                // produced a NEW atomic cell per access — the xorshift
-                // state never persisted and "jitter" was a deterministic
-                // constant.  A mut fn-local static took the TLS branch
-                // but registered under its BARE name: two fns each
-                // declaring `static mut N` silently shared one slot
-                // (module-global last-wins), and it aliased any
-                // module-level static of the same name.
-                //
-                // The mangled hoist gives fn-local statics (a) once-init
-                // at ctor time — `__tls_init_<fn>$static$<name>` runs
-                // via `run_global_ctors` on Tier 0 and via the identical
-                // `module.global_ctors` → `@llvm.global_ctors` path on
-                // Tier 1 AOT, no extra work — and (b) per-declaration
-                // cell identity.  Body accesses resolve through the
-                // scope-first probe in `CodegenContext::is_thread_local`
-                // / `get_constant_type` and the scoped
-                // `static_mut_type_names` helper
-                // (`scoped_static_type_name`), so no AST rewrite is
-                // needed: the identifier keeps its source name and the
-                // ONE resolution authority maps it onto the hoisted
-                // cell.  Recursion/laziness is NOT provided (ctor-time
-                // init, matching module statics); thread-locality
-                // matches module-level `static mut` (same machinery).
+                // Every static has one initialized address, including scalar values.
+                // Qualify function-local declarations so identical spellings in different
+                // functions retain independent storage and share the ordinary lookup path.
+                let thread_local = item.attributes.iter().any(|a| a.is_named("thread_local"));
+                let owner = self.lexical_type_scope().to_owned();
                 if !self.nested_function_scope.is_empty() {
                     let bare = static_decl.name.name.to_string();
                     let mangled = format!(
@@ -10418,7 +10343,7 @@ impl VbcCodegen {
                         self.nested_function_scope.join("$"),
                         bare
                     );
-                    let slot = self.ctx.register_thread_local(&mangled);
+                    let slot = self.ctx.register_declared_static(&owner, &mangled, thread_local);
                     if let Some(w) = Self::static_mut_byte_width(&static_decl.ty) {
                         self.ctx.static_mut_byte_widths.insert(mangled.clone(), w);
                     }
@@ -10442,10 +10367,9 @@ impl VbcCodegen {
                     // emits `__tls_init_<mangled>` and registers it in
                     // static_init_functions → module.global_ctors.
                     self.queue_static_cell(mangled, slot, static_decl);
-                } else if is_thread_local {
-                    // Assign a TLS slot for this variable
+                } else {
                     let name = static_decl.name.name.to_string();
-                    let slot = self.ctx.register_thread_local(&name);
+                    let slot = self.ctx.register_declared_static(&owner, &name, thread_local);
                     if let Some(w) = Self::static_mut_byte_width(&static_decl.ty) {
                         // T0133: WIDE cells hydrate to zero — a non-zero
                         // initializer would silently diverge between the
@@ -10453,7 +10377,9 @@ impl VbcCodegen {
                         // address view. Refuse LOUDLY until element-wise
                         // ctor hydration lands (scalar statics get their
                         // ctor writeback in compile_pending_tls_inits).
-                        if w > 8 && !Self::static_init_is_all_zero(&static_decl.value) {
+                        if w > 8 && (static_decl.is_mut || thread_local)
+                            && !Self::static_init_is_all_zero(&static_decl.value)
+                        {
                             return Err(CodegenError::internal(format!(
                                 "static mut '{}': non-zero initializers for \
                                  statics wider than 8 bytes are not yet \
@@ -10468,97 +10394,21 @@ impl VbcCodegen {
                         self.ctx.static_mut_byte_widths.insert(name.clone(), w);
                     }
 
-                    // Also register with qualified name for cross-module imports
-                    let module_name = &self.config.module_name;
-                    if !module_name.is_empty() && module_name != "main" {
-                        let qualified_name = format!("{}.{}", module_name, name);
-                        self.ctx.thread_local_vars.insert(qualified_name, slot);
+                    let declared_type = Self::extract_type_name_from_ast(&static_decl.ty);
+                    let primitive = self.type_kind_to_var_type(&static_decl.ty.kind);
+                    self.ctx.register_constant_type(&name, primitive);
+                    if !declared_type.is_empty() {
+                        self.static_mut_type_names.insert(name.clone(), declared_type.clone());
                     }
-
-                    // Register the type for correct instruction selection
-                    if let Some(var_type) = Some(&static_decl.ty) {
-                        let vt = self.type_kind_to_var_type(&var_type.kind);
-                        self.ctx.register_constant_type(&name, vt);
-                    }
-
-                    // Record the declared *type name* (separate from the
-                    // VarTypeKind above, which only carries primitive
-                    // discriminators like Int/Float/Bool/Text/Unit).
-                    // `extract_expr_type_name` consults this map when a
-                    // bare reference to a static-mut binding flows into a
-                    // let-binding or a field-access receiver; without it,
-                    // the path's type is unknown and `resolve_field_index`
-                    // falls through to the global interned-name fallback —
-                    // producing wildly wrong byte offsets for record-typed
-                    // static muts.  Both the bare name and the module-
-                    // qualified alias are recorded so cross-module mounts
-                    // of the same static surface the type identically.
-                    let declared_type_name = Self::extract_type_name_from_ast(&static_decl.ty);
-                    if !declared_type_name.is_empty() {
-                        self.static_mut_type_names
-                            .insert(name.clone(), declared_type_name.clone());
-                        let module_name = &self.config.module_name;
-                        if !module_name.is_empty() && module_name != "main" {
-                            let qualified_name = format!("{}.{}", module_name, name);
-                            self.static_mut_type_names
-                                .insert(qualified_name, declared_type_name);
+                    if !owner.is_empty() && owner != "main" {
+                        let qualified = format!("{owner}.{name}");
+                        if !declared_type.is_empty() {
+                            self.static_mut_type_names.insert(qualified, declared_type);
                         }
                     }
 
                     // Queue the init expression for compilation as a TLS initializer
                     self.queue_static_cell(name, slot, static_decl);
-                } else {
-                    self.register_constant_with_value(
-                        &static_decl.name.name,
-                        &static_decl.value,
-                        &static_decl.ty,
-                    )?;
-                    // AN IMMUTABLE STATIC HAS A DECLARED TYPE TOO (T1275).
-                    //
-                    // The `static mut` branch above records it; this one
-                    // did not, and the whole type chain downstream of the
-                    // name then had nothing to start from. `*g` on the
-                    // guard of a `static SLOT: Mutex<T>` lost its
-                    // user-`Deref` dispatch and fell to the bare `Deref`
-                    // opcode, whose identity arm hands the GUARD back:
-                    //
-                    //     static SI: Mutex<Int> = Mutex.new(42);
-                    //     *SI.lock().unwrap_or_else(…)
-                    //         ->  {{{{0}}, 42, {0}}}     the whole Mutex
-                    //
-                    // The 42 is visible inside it, so nothing was lost or
-                    // zeroed — only the projection never happened, and
-                    // every caller of a global registry read a default.
-                    //
-                    // Measured discriminator, one function pair in one
-                    // programme: the LOCAL spelling lowers to
-                    // `CallM MutexGuard.deref` + `Deref` and answers 42;
-                    // the static's lowers to `ChkRef` + a bare `Deref`.
-                    // Annotating the binding (`let g: MutexGuard<Int>`)
-                    // or binding the static to a local first restores it
-                    // — both supply by hand the fact this map holds.
-                    //
-                    // Same two keys as the branch above: the bare name
-                    // and the module-qualified alias, so a cross-module
-                    // mount of the same static surfaces the type
-                    // identically.
-                    let declared_type_name =
-                        Self::extract_type_name_from_ast(&static_decl.ty);
-                    if !declared_type_name.is_empty() {
-                        let bare = static_decl.name.name.to_string();
-                        self.static_mut_type_names
-                            .insert(bare.clone(), declared_type_name.clone());
-                        let module_name = &self.config.module_name;
-                        if !module_name.is_empty() && module_name != "main" {
-                            let qualified_name = format!("{}.{}", module_name, bare);
-                            self.static_mut_type_names
-                                .insert(qualified_name, declared_type_name);
-                        }
-                    }
-                    // Track static init functions as global constructors
-                    if let Some(info) = self.ctx.lookup_function(&static_decl.name.name) {
-                        self.static_init_functions.push(info.id);
-                    }
                 }
             }
             // Active pattern declarations - compile as callable functions
@@ -16913,14 +16763,16 @@ impl VbcCodegen {
 
     fn queue_static_cell(&mut self, name: String, slot: u16, declaration: &verum_ast::decl::StaticDecl) {
         let owner = self.ctx.current_source_module.as_deref().unwrap_or_else(|| self.source_module_root()).to_owned();
-        self.static_cell_types.insert(slot, StaticCellType::Source { owner, ty: declaration.ty.clone() });
+        let raw_array_needs_initializer = Self::static_mut_byte_width(&declaration.ty).is_some_and(|size| size > 8)
+            && !Self::static_init_is_all_zero(&declaration.value);
+        self.static_cell_types.insert(slot, StaticCellType::Source { owner, ty: declaration.ty.clone(), raw_array_needs_initializer });
         self.pending_tls_inits.push((name, declaration.value.clone(), slot, self.ctx.current_source_module.clone()));
     }
 
     fn static_cell_type(&self, slot: u16) -> Option<crate::types::TypeRef> {
         match self.static_cell_types.get(&slot)? {
             StaticCellType::Archived(ty) => Some(ty.clone()),
-            StaticCellType::Source { owner, ty } => self.semantic_formal_type_in_declaration(
+            StaticCellType::Source { owner, ty, .. } => self.semantic_formal_type_in_declaration(
                 ty, &Default::default(), &[], &Default::default(), &formal_parameters::DeclarationTypeScope {
                     owner, substitution: &Default::default(), receiver: None,
                 }),
@@ -16935,13 +16787,8 @@ impl VbcCodegen {
         self.ctx.is_thread_local(name)
     }
 
-    /// Compiles pending @thread_local static initializations.
-    ///
-    /// Each @thread_local static gets an init function that:
-    /// 1. Evaluates the initializer expression
-    /// 2. Stores the result in the TLS slot via TlsSet
-    ///
-    /// These init functions are registered as global constructors.
+    /// Emit one constructor per source static. Its declared storage class
+    /// selects the destination for the evaluated initializer.
     fn compile_pending_tls_inits(&mut self) -> CodegenResult<()> {
         let mut tls_inits = std::mem::take(&mut self.pending_tls_inits).into_iter();
 
@@ -16990,17 +16837,7 @@ impl VbcCodegen {
                 }
             };
             if let Some(result_reg) = initialized {
-                // Store result in TLS slot
-                let slot_reg = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::LoadI {
-                    dst: slot_reg,
-                    value: slot as i64,
-                });
-                self.ctx.emit(Instruction::TlsSet {
-                    slot: slot_reg,
-                    val: result_reg,
-                });
-                self.ctx.free_temp(slot_reg);
+                self.ctx.emit_static_write(slot, result_reg);
                 // T0133 non-zero scalar initializers: the native cell
                 // (the `&STATIC as *T` view) must observe the ctor's
                 // value, not its zero default. For SCALAR statics the
@@ -17072,6 +16909,14 @@ impl VbcCodegen {
     /// (module-level static) fallback.  ONE authority; do not inline
     /// `static_mut_type_names.get(<ident>)` at new sites.
     pub(crate) fn scoped_static_type_name(&self, name: &str) -> Option<String> {
+        if let Some(slot) = self.ctx.is_thread_local(name)
+            && let Some(StaticCellType::Source { ty, .. }) = self.static_cell_types.get(&slot)
+        {
+            let declared = Self::extract_type_name_from_ast(ty);
+            if !declared.is_empty() {
+                return Some(declared);
+            }
+        }
         if !name.contains('$')
             && let Some(cf) = self.ctx.current_function.as_deref()
         {
@@ -26456,62 +26301,52 @@ impl VbcCodegen {
             // null-derefing at the first GetF inside the method body.
             let mut prev_loadi: Option<(crate::instruction::Reg, i64)> = None;
             let mut last_new: Option<(crate::instruction::Reg, u32)> = None;
-            for instr in ctor_instrs.iter() {
-                match instr {
-                    crate::instruction::Instruction::LoadI { dst, value } => {
+            let mut destination = None;
+            for instr in &ctor_instrs {
+                use crate::instruction::Instruction as I;
+                let (archive_slot, value, thread_local) = match instr {
+                    I::LoadI { dst, value } => {
                         prev_loadi = Some((*dst, *value));
+                        continue;
                     }
-                    crate::instruction::Instruction::New { dst, type_id, .. } => {
+                    I::New { dst, type_id, .. } => {
                         last_new = Some((*dst, *type_id));
+                        prev_loadi = None;
+                        continue;
                     }
-                    crate::instruction::Instruction::TlsSet { slot, val } => {
-                        if let Some((load_dst, archive_slot)) = prev_loadi
-                            && load_dst == *slot
-                        {
-                            // Allocate a user-side slot keyed on NAME so
-                            // downstream consumers in OTHER archive
-                            // modules that mount this NAME hit the same
-                            // user_slot.
-                            let user_slot =
-                                self.ctx.register_thread_local(archive_name) as i64;
-                            tls_slot_remap.insert(archive_slot, user_slot);
-                            if archive_desc.return_type_name.is_some() {
-                                let ty = remap_type_ref_archive(&archive_desc.return_type, &type_id_remap);
-                                self.static_cell_types.insert(user_slot as u16, StaticCellType::Archived(ty));
-                            }
-
-                            // If the val we're about to store originated
-                            // from a record `New { type_id }`, recover
-                            // the canonical type name and populate
-                            // static_mut_type_names for both the bare
-                            // archive name and the module-qualified key.
-                            if let Some((new_dst, archive_type_id)) = last_new
-                                && new_dst == *val
-                                && let Some(&user_tid) = type_id_remap.get(&archive_type_id)
-                                && let Some(td) = self.type_by_id(crate::types::TypeId(user_tid))
-                                && let Some(canonical_name) =
-                                    self.ctx.strings.get(td.name.0 as usize).cloned()
-                            {
-                                // `td.name` is the simple type-name as
-                                // re-registered into `self.ctx.strings`
-                                // by `import_archive_module_types`; the
-                                // same key that `type_field_layouts` is
-                                // populated under.  Insert it for the
-                                // bare archive name so subsequent reads
-                                // of `STATIC` in user code surface the
-                                // right type, and ALSO for the dotted
-                                // archive-qualified key (some lookup
-                                // sites probe via the `<module>.<NAME>`
-                                // form).
-                                self.static_mut_type_names
-                                    .insert(archive_name.to_string(), canonical_name);
-                            }
-                            break;
-                        }
+                    I::ProgramStaticSet { slot, value } => (i64::from(*slot), *value, false),
+                    I::TlsSet { slot, val } => {
+                        let Some((source, literal)) = prev_loadi.take() else { continue };
+                        if source != *slot { continue; }
+                        (literal, *val, true)
                     }
                     _ => {
                         prev_loadi = None;
+                        continue;
                     }
+                };
+                // The initializer expression can assign other statics. Its final
+                // storage write publishes the value of this declaration.
+                destination = Some((archive_slot, value, thread_local, last_new));
+                prev_loadi = None;
+            }
+            if let Some((archive_slot, value, thread_local, last_new)) = destination {
+                let owner = archive_desc.origin_module.and_then(|id| archive_module.get_string(id))
+                    .unwrap_or(archive_module.name.as_str());
+                let user_slot = self.ctx.register_declared_static(owner, archive_name, thread_local);
+                tls_slot_remap.insert(archive_slot, i64::from(user_slot));
+                if archive_desc.return_type_name.is_some() {
+                    let ty = remap_type_ref_archive(&archive_desc.return_type, &type_id_remap);
+                    self.static_cell_types.insert(user_slot, StaticCellType::Archived(ty));
+                }
+                if let Some((source, old_type)) = last_new
+                    && source == value
+                    && let Some(&id) = type_id_remap.get(&old_type)
+                    && let Some(ty) = self.type_by_id(crate::types::TypeId(id))
+                    && let Some(name) = self.ctx.strings.get(ty.name.0 as usize).cloned()
+                {
+                    self.static_mut_type_names.insert(archive_name.to_owned(), name.clone());
+                    self.static_mut_type_names.insert(format!("{owner}.{archive_name}"), name);
                 }
             }
         }
@@ -26529,7 +26364,7 @@ impl VbcCodegen {
             std::collections::HashMap::new();
 
         let mut copied = 0usize;
-        for archive_desc in archive_module.functions.iter() {
+        'archive_body: for archive_desc in archive_module.functions.iter() {
             let archive_fid = archive_desc.id.0;
             let codegen_fid = match func_id_remap.get(&archive_fid) {
                 Some(&fid) => fid,
@@ -26592,6 +26427,37 @@ impl VbcCodegen {
             // shared per-instruction helper.
             for instr in instructions.iter_mut() {
                 crate::bytecode_remap::rewrite_instruction_ids(instr, &remap);
+            }
+
+            // References embed the declaring slot directly. The archive's numeric
+            // slot has no meaning in the consumer until its initializer is imported.
+            for instruction in &mut instructions {
+                use crate::instruction::Instruction as I;
+                if let I::StaticSlotRef { slot, .. } | I::ProgramStaticGet { slot, .. }
+                    | I::ProgramStaticSet { slot, .. } = instruction
+                {
+                    let Some(mapped) = tls_slot_remap.get(&i64::from(*slot)).and_then(|v| u16::try_from(*v).ok()) else {
+                        self.record_source_declaration_error(CodegenError::internal(format!(
+                            "archive static access has no declaring initializer for slot {slot}"
+                        )));
+                        continue 'archive_body;
+                    };
+                    *slot = mapped;
+                }
+                if let I::MemExtended { sub_op, operands } = instruction
+                    && matches!(crate::instruction::MemSubOpcode::from_byte(*sub_op),
+                        Some(crate::instruction::MemSubOpcode::StaticMutAddr | crate::instruction::MemSubOpcode::StaticMutAddrSized))
+                {
+                    let mut offset = 0;
+                    if crate::encoding::decode_reg(operands, &mut offset).is_ok()
+                        && let Some(bytes) = operands.get_mut(offset..offset + 2)
+                    {
+                        let old = u16::from_le_bytes([bytes[0], bytes[1]]);
+                        if let Some(new) = tls_slot_remap.get(&i64::from(old)).and_then(|v| u16::try_from(*v).ok()) {
+                            bytes.copy_from_slice(&new.to_le_bytes());
+                        }
+                    }
+                }
             }
 
             // THIRD PASS — TLS slot remap (peephole on LoadI → TlsSet /

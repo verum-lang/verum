@@ -34,6 +34,13 @@ struct HeapSlotRef {
 
 impl HeapSlotRef {
     fn place(self) -> Self { Self { caps: Capabilities(0), ..self } }
+
+    fn raw_value(owner: usize, len: usize, offset: usize, caps: Capabilities) -> Self {
+        Self {
+            owner, offset, caps, storage: SlotStorage::Raw { len },
+            shape: ProjectionShape::Element(ProjectionEncoding::Value), container: None,
+        }
+    }
 }
 
 /// Physical encoding comes from the existing runtime storage descriptor.
@@ -344,18 +351,18 @@ impl Heap {
         offset: usize,
         caps: Capabilities,
     ) -> InterpreterResult<Value> {
-        let target = HeapSlotRef {
-            owner,
-            offset,
-            caps,
-            storage: SlotStorage::Raw { len },
-            shape: ProjectionShape::Element(ProjectionEncoding::Value),
-            container: None,
-        };
+        let target = HeapSlotRef::raw_value(owner, len, offset, caps);
         self.resolve_slot(target)?;
         // A field projection keeps the allocation's storage fixed. Other
         // fields and shared views retain their tickets until owner retirement.
         self.cache_projection(target)
+    }
+
+    /// A declaration owns this word until the interpreter releases its state.
+    /// A new exclusive borrow invalidates prior grants to the same word.
+    pub(crate) fn borrow_static_value(&mut self, word: &std::cell::Cell<Value>, caps: Capabilities) -> InterpreterResult<Value> {
+        let target = HeapSlotRef::raw_value(word.as_ptr() as usize, std::mem::size_of::<Value>(), 0, caps);
+        self.issue_independent_element(target)
     }
 
     fn issue_projection(&mut self, target: HeapSlotRef) -> InterpreterResult<Value> {

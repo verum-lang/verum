@@ -2519,80 +2519,97 @@ impl<'ctx> PlatformIR<'ctx> {
         Ok(())
     }
 
+    /// Reload the base when the full execution context replaces the minimal TLS array.
+    fn emit_tls_slot_base(
+        &self, module: &Module<'ctx>, get_context: Option<FunctionValue<'ctx>>,
+    ) -> super::error::Result<FunctionValue<'ctx>> {
+        let ctx = self.context;
+        let word = ctx.i64_type();
+        let pointer = ctx.ptr_type(AddressSpace::default());
+        let function = self.get_or_declare_fn(module, "verum_tls_slot_base", pointer.fn_type(&[], false));
+        Self::clear_runtime_body(function)?;
+        let builder = ctx.create_builder();
+        builder.position_at_end(ctx.append_basic_block(function, "entry"));
+        let base = if let Some(get_context) = get_context {
+            let context = builder.build_call(get_context, &[], "ec").or_llvm_err()?
+                .basic_value_or("missing execution context")?.into_pointer_value();
+            // SAFETY: EC_TLS_SLOTS starts the array of words in every execution context.
+            unsafe { builder.build_in_bounds_gep(ctx.i8_type(), context, &[word.const_int(Self::EC_TLS_SLOTS, false)], "slots") }.or_llvm_err()?
+        } else {
+            let array = word.array_type(Self::TLS_SLOT_COUNT as u32);
+            let global = module.get_global("__verum_tls_slots").unwrap_or_else(|| {
+                let global = module.add_global(array, None, "__verum_tls_slots");
+                global.set_initializer(&array.const_zero());
+                global.set_linkage(verum_llvm::module::Linkage::Internal);
+                global.set_thread_local(true);
+                global
+            });
+            global.as_pointer_value()
+        };
+        builder.build_return(Some(&base)).or_llvm_err()?;
+        Ok(function)
+    }
+
+    /// The getter, setter and managed borrow all address the same bounded word.
+    fn emit_tls_slot_address(
+        &self, module: &Module<'ctx>, base_fn: FunctionValue<'ctx>,
+    ) -> super::error::Result<FunctionValue<'ctx>> {
+        let ctx = self.context;
+        let word = ctx.i64_type();
+        let pointer = ctx.ptr_type(AddressSpace::default());
+        let function = self.get_or_declare_fn(module, "verum_tls_slot_address", pointer.fn_type(&[word.into()], false));
+        if function.count_basic_blocks() != 0 { return Ok(function); }
+        let builder = ctx.create_builder();
+        let entry = ctx.append_basic_block(function, "entry");
+        let valid = ctx.append_basic_block(function, "in_bounds");
+        let invalid = ctx.append_basic_block(function, "invalid_slot");
+        builder.position_at_end(entry);
+        let slot = function.get_first_param().or_internal("missing TLS slot")?.into_int_value();
+        let in_bounds = builder.build_int_compare(IntPredicate::ULT, slot, word.const_int(Self::TLS_SLOT_COUNT, false), "valid").or_llvm_err()?;
+        builder.build_conditional_branch(in_bounds, valid, invalid).or_llvm_err()?;
+        builder.position_at_end(invalid);
+        let trap = self.get_or_declare_fn(module, "llvm.trap", ctx.void_type().fn_type(&[], false));
+        builder.build_call(trap, &[], "").or_llvm_err()?;
+        builder.build_unreachable().or_llvm_err()?;
+        builder.position_at_end(valid);
+        let base = builder.build_call(base_fn, &[], "slots").or_llvm_err()?
+            .basic_value_or("missing TLS slots")?.into_pointer_value();
+        // SAFETY: both layouts start at the first word and slot is strictly below count.
+        let address = unsafe { builder.build_in_bounds_gep(word, base, &[slot], "slot_address") }.or_llvm_err()?;
+        builder.build_return(Some(&address)).or_llvm_err()?;
+        Ok(function)
+    }
+
     /// Emit TLS slot operations as LLVM IR.
     pub fn emit_tls_operations(&self, module: &Module<'ctx>) -> super::error::Result<()> {
         let ctx = self.context;
         let i64_type = ctx.i64_type();
         let void_type = ctx.void_type();
 
-        // Global TLS slot array (256 slots, thread-local)
-        // Note: LLVM thread_local attribute for true TLS
-        if module.get_global("__verum_tls_slots").is_none() {
-            let arr_type = i64_type.array_type(256);
-            let g = module.add_global(arr_type, None, "__verum_tls_slots");
-            g.set_initializer(&arr_type.const_zero());
-            g.set_linkage(verum_llvm::module::Linkage::Internal);
-            g.set_thread_local(true);
-        }
-
-        // verum_tls_get(slot: i64) -> i64
+        let base_fn = self.emit_tls_slot_base(module, None)?;
+        let address_fn = self.emit_tls_slot_address(module, base_fn)?;
         let get_type = i64_type.fn_type(&[i64_type.into()], false);
-        let get_fn = super::error::get_or_declare_function(module, "verum_tls_get", get_type);
+        let get_fn = self.get_or_declare_fn(module, "verum_tls_get", get_type);
         if get_fn.count_basic_blocks() == 0 {
             let builder = ctx.create_builder();
-            let entry = ctx.append_basic_block(get_fn, "entry");
-            builder.position_at_end(entry);
-            let slot = get_fn
-                .get_first_param()
-                .or_internal("missing first param")?
-                .into_int_value();
-            if let Some(tls_global) = module.get_global("__verum_tls_slots") {
-                // SAFETY: GEP into a struct or object at a fixed slot offset; the object was allocated with the expected layout
-                let ptr = unsafe {
-                    builder
-                        .build_in_bounds_gep(
-                            i64_type.array_type(256),
-                            tls_global.as_pointer_value(),
-                            &[i64_type.const_zero(), slot],
-                            "tls_ptr",
-                        )
-                        .or_llvm_err()?
-                };
-                let val = builder.build_load(i64_type, ptr, "tls_val").or_llvm_err()?;
-                builder.build_return(Some(&val)).or_llvm_err()?;
-            } else {
-                builder
-                    .build_return(Some(&i64_type.const_zero()))
-                    .or_llvm_err()?;
-            }
+            builder.position_at_end(ctx.append_basic_block(get_fn, "entry"));
+            let slot = get_fn.get_first_param().or_internal("missing TLS slot")?;
+            let address = builder.build_call(address_fn, &[slot.into()], "cell").or_llvm_err()?
+                .basic_value_or("missing TLS address")?.into_pointer_value();
+            let value = builder.build_load(i64_type, address, "tls_value").or_llvm_err()?;
+            builder.build_return(Some(&value)).or_llvm_err()?;
         }
 
-        // verum_tls_set(slot: i64, value: i64) -> void
         let set_type = void_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        let set_fn = super::error::get_or_declare_function(module, "verum_tls_set", set_type);
+        let set_fn = self.get_or_declare_fn(module, "verum_tls_set", set_type);
         if set_fn.count_basic_blocks() == 0 {
             let builder = ctx.create_builder();
-            let entry = ctx.append_basic_block(set_fn, "entry");
-            builder.position_at_end(entry);
-            let slot = set_fn
-                .get_nth_param(0)
-                .or_internal("missing param 0")?
-                .into_int_value();
-            let value = set_fn.get_nth_param(1).or_internal("missing param 1")?;
-            if let Some(tls_global) = module.get_global("__verum_tls_slots") {
-                // SAFETY: GEP into a struct or object at a fixed slot offset; the object was allocated with the expected layout
-                let ptr = unsafe {
-                    builder
-                        .build_in_bounds_gep(
-                            i64_type.array_type(256),
-                            tls_global.as_pointer_value(),
-                            &[i64_type.const_zero(), slot],
-                            "tls_ptr",
-                        )
-                        .or_llvm_err()?
-                };
-                builder.build_store(ptr, value).or_llvm_err()?;
-            }
+            builder.position_at_end(ctx.append_basic_block(set_fn, "entry"));
+            let slot = set_fn.get_first_param().or_internal("missing TLS slot")?;
+            let value = set_fn.get_nth_param(1).or_internal("missing TLS value")?;
+            let address = builder.build_call(address_fn, &[slot.into()], "cell").or_llvm_err()?
+                .basic_value_or("missing TLS address")?.into_pointer_value();
+            builder.build_store(address, value).or_llvm_err()?;
             builder.build_return(None).or_llvm_err()?;
         }
 
@@ -15164,6 +15181,7 @@ impl<'ctx> PlatformIR<'ctx> {
     const EC_THREAD_NAME: u64 = 7720;
     const EC_TLS_SLOTS: u64 = 7728;
     const EC_EXCEPTION_HANDLERS: u64 = 9776;
+    const TLS_SLOT_COUNT: u64 = (Self::EC_EXCEPTION_HANDLERS - Self::EC_TLS_SLOTS) / 8;
     const EC_EXCEPTION_HANDLER_COUNT: u64 = 222768;
     const EC_DEFERS: u64 = 222776;
     const EC_DEFER_COUNT: u64 = 239160;
@@ -15370,88 +15388,8 @@ impl<'ctx> PlatformIR<'ctx> {
             }
         }
 
-        // 3. verum_tls_get(slot: i64) -> i64 (override with EC-based impl)
-        {
-            let fn_type = i64_type.fn_type(&[i64_type.into()], false);
-            let func = self.get_or_declare_fn(module, "verum_tls_get", fn_type);
-            // Remove existing blocks to replace with EC-based implementation
-            Self::clear_runtime_body(func)?;
-            let get_ctx_fn = module
-                .get_function("get_or_create_context")
-                .or_missing_fn("get_or_create_context")?;
-            let builder = ctx.create_builder();
-            let entry = ctx.append_basic_block(func, "entry");
-            builder.position_at_end(entry);
-            let slot = func
-                .get_first_param()
-                .or_internal("missing first param")?
-                .into_int_value();
-            let ec = builder
-                .build_call(get_ctx_fn, &[], "ctx")
-                .or_llvm_err()?
-            .basic_value_or("expected basic value")?
-                .into_pointer_value();
-            // offset = EC_TLS_SLOTS + slot*8
-            let slot_offset = builder
-                .build_int_mul(slot, i64_type.const_int(8, false), "so")
-                .or_llvm_err()?;
-            let base_offset = builder
-                .build_int_add(
-                    slot_offset,
-                    i64_type.const_int(Self::EC_TLS_SLOTS, false),
-                    "bo",
-                )
-                .or_llvm_err()?;
-            // SAFETY: GEP into a struct or object at a fixed slot offset; the object was allocated with the expected layout
-            let tls_ptr = unsafe {
-                builder
-                    .build_gep(i8_type, ec, &[base_offset], "tls_p")
-                    .or_llvm_err()?
-            };
-            let val = builder.build_load(i64_type, tls_ptr, "val").or_llvm_err()?;
-            builder.build_return(Some(&val)).or_llvm_err()?;
-        }
-
-        // 4. verum_tls_set(slot: i64, value: i64) (override with EC-based impl)
-        {
-            let fn_type = void_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-            let func = self.get_or_declare_fn(module, "verum_tls_set", fn_type);
-            Self::clear_runtime_body(func)?;
-            let get_ctx_fn = module
-                .get_function("get_or_create_context")
-                .or_missing_fn("get_or_create_context")?;
-            let builder = ctx.create_builder();
-            let entry = ctx.append_basic_block(func, "entry");
-            builder.position_at_end(entry);
-            let slot = func
-                .get_nth_param(0)
-                .or_internal("missing param 0")?
-                .into_int_value();
-            let value = func.get_nth_param(1).or_internal("missing param 1")?;
-            let ec = builder
-                .build_call(get_ctx_fn, &[], "ctx")
-                .or_llvm_err()?
-            .basic_value_or("expected basic value")?
-                .into_pointer_value();
-            let slot_offset = builder
-                .build_int_mul(slot, i64_type.const_int(8, false), "so")
-                .or_llvm_err()?;
-            let base_offset = builder
-                .build_int_add(
-                    slot_offset,
-                    i64_type.const_int(Self::EC_TLS_SLOTS, false),
-                    "bo",
-                )
-                .or_llvm_err()?;
-            // SAFETY: GEP into the execution context TLS slots region at computed offset; slot index is validated by caller
-            let tls_ptr = unsafe {
-                builder
-                    .build_gep(i8_type, ec, &[base_offset], "tls_p")
-                    .or_llvm_err()?
-            };
-            builder.build_store(tls_ptr, value).or_llvm_err()?;
-            builder.build_return(None).or_llvm_err()?;
-        }
+        let get_context = module.get_function("get_or_create_context").or_missing_fn("get_or_create_context")?;
+        self.emit_tls_slot_base(module, Some(get_context))?;
         Ok(())
     }
 

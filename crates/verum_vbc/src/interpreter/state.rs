@@ -19,7 +19,7 @@
 //! initialization before the full Verum runtime loads. This ensures consistent behavior
 //! between interpreter (Tier 0) and JIT/AOT (Tier 1-3) execution.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -700,7 +700,9 @@ pub struct InterpreterState {
     /// Thread-local storage for VBC interpreter. Provides per-interpreter TLS
     /// accessed via TlsGet/TlsSet opcodes, indexed by integer keys. Used by
     /// the context system and other thread-local state.
-    pub tls_slots: HashMap<usize, Value>,
+    tls_slots: HashMap<usize, verum_common::Heap<Cell<Value>>>,
+    /// Persistent guest values owned by this running program and its scheduled tasks.
+    program_slots: verum_common::Map<u16, verum_common::Heap<Cell<Value>>>,
 
     /// Process-wide backing cells for `static mut X: T = init;` declarations.
     /// Task #26 [E2] enabler — gives `&STATIC_MUT as *mut T` a stable byte-
@@ -2810,6 +2812,7 @@ impl InterpreterState {
             arg_stack: Vec::new(),
             awaiting_task: None,
             tls_slots: HashMap::new(),
+            program_slots: Default::default(),
             static_mut_cells: HashMap::new(),
             static_mut_wide_cells: HashMap::new(),
             cbgr_bypass_depth: 0,
@@ -3322,6 +3325,7 @@ impl InterpreterState {
         self.awaiting_task = None;
         self.nurseries.clear();
         self.tls_slots.clear();
+        self.program_slots.clear();
         // Drop process-wide static-mut cells alongside TLS — they share
         // the same slot-id namespace and per-interpreter lifetime
         // (Task #26 [E2]).  Freeing them on reset keeps test isolation
@@ -3424,13 +3428,34 @@ impl InterpreterState {
     /// Returns `None` if the slot has not been set.
     #[inline]
     pub fn tls_get(&self, slot: usize) -> Option<Value> {
-        self.tls_slots.get(&slot).copied()
+        self.tls_slots.get(&slot).map(|value| value.get())
     }
 
     /// Sets a value in a TLS slot.
     #[inline]
     pub fn tls_set(&mut self, slot: usize, value: Value) {
-        self.tls_slots.insert(slot, value);
+        self.tls_slots.entry(slot).or_insert_with(|| verum_common::Heap::new(Cell::new(value))).set(value);
+    }
+
+    pub(crate) fn read_program_slot(&self, slot: u16) -> InterpreterResult<Value> {
+        self.program_slots.get(&slot).map(|value| value.get()).ok_or_else(|| {
+            InterpreterError::InvalidOperand { message: format!("program static slot {slot} is uninitialized") }
+        })
+    }
+
+    pub(crate) fn write_program_slot(&mut self, slot: u16, value: Value) {
+        self.program_slots.entry(slot).or_insert_with(|| verum_common::Heap::new(Cell::new(value))).set(value);
+    }
+
+    pub(crate) fn borrow_static_slot(&mut self, slot: u16, mutable: bool, thread_local: bool) -> InterpreterResult<Value> {
+        let value = if thread_local { self.tls_slots.get(&usize::from(slot)) } else { self.program_slots.get(&slot) };
+        let value = value.ok_or_else(|| {
+            InterpreterError::InvalidOperand { message: format!("static slot {slot} is uninitialized") }
+        })?;
+        let caps = if mutable { crate::value::Capabilities::MUT_EXCLUSIVE } else { crate::value::Capabilities::READ_ONLY };
+        // The box stays in its declaring slot across updates and table growth.
+        // Reset clears the projection table before dropping the boxes.
+        self.heap.borrow_static_value(value, caps)
     }
 
     /// Returns the stable byte address of the process-wide cell backing

@@ -2376,16 +2376,7 @@ impl VbcCodegen {
                 // Check if this is a @thread_local static variable
                 if let Some(slot) = self.ctx.is_thread_local(name) {
                     let dest = self.ctx.alloc_temp();
-                    let slot_reg = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::LoadI {
-                        dst: slot_reg,
-                        value: slot as i64,
-                    });
-                    self.ctx.emit(Instruction::TlsGet {
-                        dst: dest,
-                        slot: slot_reg,
-                    });
-                    // Note: slot_reg NOT freed — must remain valid through TlsGet lowering
+                    self.ctx.emit_static_read(dest, slot);
                     return Ok(Some(dest));
                 }
 
@@ -4331,25 +4322,19 @@ impl VbcCodegen {
 
                 // Check if it's a @thread_local static variable
                 if let Some(slot) = self.ctx.is_thread_local(name) {
-                    let slot_reg = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::LoadI {
-                        dst: slot_reg,
-                        value: slot as i64,
-                    });
                     // The cell owns the previous value until the new owner is
                     // installed. A destructor may reenter and read this cell.
                     let previous = self.static_cell_type(slot).filter(|ty| self.declaration_requires_drop(ty))
                         .map(|ty| {
                             let old = self.ctx.alloc_temp();
-                            self.ctx.emit(Instruction::TlsGet { dst: old, slot: slot_reg });
+                            self.ctx.emit_static_read(old, slot);
                             (old, ty)
                         });
-                    self.ctx.emit(Instruction::TlsSet { slot: slot_reg, val: value_reg });
+                    self.ctx.emit_static_write(slot, value_reg);
                     if let Some((old, ty)) = previous {
                         self.emit_local_drop(old, Some(&ty));
                         self.ctx.free_temp(old);
                     }
-                    // Note: slot_reg NOT freed — must remain valid through TlsSet lowering
                     return Ok(Some(value_reg));
                 }
 
@@ -4693,15 +4678,7 @@ impl VbcCodegen {
                 if let Some(slot) = self.ctx.is_thread_local(name) {
                     // Load current TLS value
                     let current_reg = self.ctx.alloc_temp();
-                    let slot_reg = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::LoadI {
-                        dst: slot_reg,
-                        value: slot as i64,
-                    });
-                    self.ctx.emit(Instruction::TlsGet {
-                        dst: current_reg,
-                        slot: slot_reg,
-                    });
+                    self.ctx.emit_static_read(current_reg, slot);
 
                     // Evaluate right side
                     let right_reg = self.compile_expr(value)?.ok_or_else(|| {
@@ -4714,14 +4691,9 @@ impl VbcCodegen {
                     self.emit_compound_numeric(operation, destination.as_ref(), target.span,
                         current_reg, current_reg, right_reg)?;
 
-                    // Store result back to TLS
-                    self.ctx.emit(Instruction::TlsSet {
-                        slot: slot_reg,
-                        val: current_reg,
-                    });
+                    self.ctx.emit_static_write(slot, current_reg);
                     self.ctx.free_temp(current_reg);
                     self.ctx.free_temp(right_reg);
-                    // Note: slot_reg NOT freed — must remain valid through TlsSet lowering
                     return Ok(None);
                 }
 
@@ -5146,6 +5118,24 @@ impl VbcCodegen {
     }
 
     fn compile_unary(&mut self, op: UnOp, inner: &Expr) -> CodegenResult<Option<Reg>> {
+        if matches!(op, UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut | UnOp::RefUnsafe | UnOp::RefUnsafeMut) {
+            let place = Self::normalized_place(inner);
+            let slot = if let Some(name) = Self::named_place_binding(place) {
+                self.static_place_slot(name)
+            } else {
+                self.try_flatten_module_path_resolved(place)
+                    .and_then(|path| self.static_place_slot(&path.join(".")))
+            };
+            if let Some(slot) = slot {
+                let type_ref = self.static_cell_type(slot)
+                    .ok_or_else(|| CodegenError::internal(format!("missing referent declaration for static slot {slot}")))?;
+                let dst = self.ctx.alloc_temp();
+                let mutable = matches!(op, UnOp::RefMut | UnOp::RefCheckedMut | UnOp::RefUnsafeMut);
+                let thread_local = !self.ctx.program_static_slots.contains(&slot);
+                self.ctx.emit(Instruction::StaticSlotRef { dst, slot, type_ref, mutable, thread_local });
+                return Ok(Some(dst));
+            }
+        }
         if matches!(op, UnOp::RefMut | UnOp::RefCheckedMut | UnOp::RefUnsafeMut)
             && let ExprKind::Index { expr: base, index } = &Self::normalized_place(inner).kind {
             self.require_mutable_index_projection(base, index)?;
@@ -22930,17 +22920,8 @@ impl VbcCodegen {
 
                 // Handle @thread_local static variables
                 if let Some(slot) = self.ctx.is_thread_local(var_name) {
-                    // Load current TLS value
                     let current_reg = self.ctx.alloc_temp();
-                    let slot_reg = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::LoadI {
-                        dst: slot_reg,
-                        value: slot as i64,
-                    });
-                    self.ctx.emit(Instruction::TlsGet {
-                        dst: current_reg,
-                        slot: slot_reg,
-                    });
+                    self.ctx.emit_static_read(current_reg, slot);
 
                     // Apply operation
                     let result_reg = self.ctx.alloc_temp();
@@ -22949,14 +22930,9 @@ impl VbcCodegen {
                     self.emit_compound_numeric(Self::compound_to_binary_op(op)?, destination.as_ref(),
                         pattern.span, result_reg, current_reg, value_reg)?;
 
-                    // Store back to TLS
-                    self.ctx.emit(Instruction::TlsSet {
-                        slot: slot_reg,
-                        val: result_reg,
-                    });
+                    self.ctx.emit_static_write(slot, result_reg);
                     self.ctx.free_temp(current_reg);
                     self.ctx.free_temp(result_reg);
-                    // Note: slot_reg NOT freed — must remain valid through TlsSet lowering
                     return Ok(());
                 }
 
@@ -28658,6 +28634,19 @@ impl VbcCodegen {
             Some(slot) => slot,
             None => return Ok(None),
         };
+
+        match self.static_cell_types.get(&slot) {
+            Some(super::StaticCellType::Source { raw_array_needs_initializer: true, .. }) => {
+                return Err(CodegenError::with_span(CodegenErrorKind::UnsupportedExpr(
+                    format!("static array {name} has no initialized flat storage for a raw pointer")), expr.span));
+            }
+            Some(super::StaticCellType::Archived(crate::types::TypeRef::Array { .. }))
+                if !self.ctx.static_mut_byte_widths.contains_key(&name) => {
+                return Err(CodegenError::with_span(CodegenErrorKind::UnsupportedExpr(
+                    format!("archived static array {name} lacks its flat storage layout")), expr.span));
+            }
+            _ => {}
+        }
 
         // T0133: a static wider than one word routes through the SIZED
         // twin — the interpreter allocates a stable 8-aligned cell of the

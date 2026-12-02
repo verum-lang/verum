@@ -131,6 +131,7 @@ pub fn rewrite_instruction_ids(instr: &mut Instruction, remap: &dyn IdRemap) {
         | Instruction::TargetHasAtomic { type_ref, .. }
         | Instruction::TypeIdentity { type_ref, .. } | Instruction::TypeInspect { type_ref, .. }
         | Instruction::LocalStorage { type_ref, .. }
+        | Instruction::StaticSlotRef { type_ref, .. }
         | Instruction::TypeLayout { type_ref, .. }
         | Instruction::LoadT { type_ref, .. } => {
             rewrite_type_ref_ids(type_ref, remap);

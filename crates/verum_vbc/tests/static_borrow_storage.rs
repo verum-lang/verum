@@ -1,0 +1,211 @@
+//! Managed static references use the declaring slot across calls and archive relocation.
+#![cfg(feature = "codegen")]
+
+use verum_fast_parser::Parser;
+use verum_vbc::{
+    Instruction, Reg, VbcModule,
+    bytecode::{decode_instruction, encode_instruction},
+    codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen},
+    deserialize::deserialize_module_validated,
+    interpreter::Interpreter,
+    serialize::serialize_module,
+};
+
+fn compile(source: &str) -> VbcModule {
+    let ast = Parser::new(source).parse_module().unwrap();
+    VbcCodegen::with_config(CodegenConfig::new("storage")).compile_module(&ast).unwrap()
+}
+
+fn run(module: VbcModule, name: &str) -> i64 {
+    let entry = module.find_function_by_name(name).unwrap();
+    let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+    vm.run_global_ctors().unwrap();
+    vm.execute_function(entry).unwrap().try_as_i64().unwrap()
+}
+
+#[test]
+fn returned_references_borrow_the_static_across_frame_reuse() {
+    let module = compile(r#"
+        type Token is { id: Int };
+        type Stored<T> is { value: &T };
+        static ROOT: Token = Token { id: 73 };
+        static mut NUMBER: Int = 17;
+        fn store<T>(value: &T) -> Stored<T> { Stored { value: value } }
+        fn saved() -> Stored<Token> { store(&ROOT) }
+        fn number() -> &mut Int { &mut NUMBER }
+        fn shadow(ROOT: Int) -> Int { let local = &ROOT; *local }
+        fn probe() -> Int {
+            let token = saved();
+            let mut cell = number();
+            *cell = 29;
+            if shadow(41) != 41 || NUMBER != 29 { return 0; }
+            token.value.id
+        }
+    "#);
+    let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for image in [module, wire] {
+        assert_eq!(run(image, "storage.probe"), 73);
+    }
+}
+
+#[test]
+fn archive_relocates_reads_and_borrows_to_the_same_slot() {
+    let ast = Parser::new(r#"
+        module provider;
+        public static NUMBER: Int = 73;
+        public fn borrowed() -> &Int { &NUMBER }
+        public fn value() -> Int { NUMBER }
+    "#).parse_module().unwrap();
+    let mut producer = VbcCodegen::with_config(CodegenConfig::new("provider"));
+    let product = producer.compile_module(&ast).unwrap();
+    let library = deserialize_module_validated(&serialize_module(&product).unwrap()).unwrap();
+    let mut consumer = VbcCodegen::with_config(CodegenConfig::new("app"));
+    assert_eq!(consumer.ctx_mut().register_thread_local("other"), 0);
+    consumer.import_archive_module_types(&library);
+    let ids = library.functions.iter().map(|f| {
+        let next = consumer.next_func_id_mut();
+        let imported = verum_vbc::FunctionId(*next);
+        *next += 1;
+        (f.id.0, imported)
+    }).collect();
+    assert!(consumer.merge_archive_function_bodies(&library, &ids) > 0);
+    let app = Parser::new(r#"
+        module app;
+        fn probe(r: &Int) -> Int {
+            let qualified = &provider.NUMBER;
+            if *qualified == 73 { *r } else { 0 }
+        }
+    "#).parse_module().unwrap();
+    consumer.collect_unit_declarations(&[&app]).unwrap();
+    consumer.compile_unit_items(&[&app], ItemFailurePolicy::Strict).unwrap();
+    let image = consumer.finalize_module_from_state().unwrap();
+    let wire = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
+    for module in [image, wire] {
+        let borrowed = module.find_function_by_name("provider.borrowed").unwrap();
+        let value = module.find_function_by_name("provider.value").unwrap();
+        let probe = module.find_function_by_name("app.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        let reference = vm.execute_function(borrowed).unwrap();
+        assert_eq!(vm.execute_function(value).unwrap().try_as_i64(), Some(73));
+        assert_eq!(vm.execute_function_with_args(probe, &[reference]).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
+fn persistent_borrows_validate_their_wire_revision_and_permissions() {
+    let mut bytes = Default::default();
+    let instruction = Instruction::StaticSlotRef {
+        dst: Reg(307), slot: 531, mutable: true, thread_local: false,
+        type_ref: verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::INT),
+    };
+    encode_instruction(&instruction, &mut bytes);
+    assert_eq!(decode_instruction(&bytes, &mut 0).unwrap(), instruction);
+    *bytes.last_mut().unwrap() = 4;
+    assert!(decode_instruction(&bytes, &mut 0).is_err());
+
+    let previous = verum_vbc::format::STATIC_SLOT_REFERENCE_VERSION - 1;
+    for (source, uses_borrow) in [
+        ("static N: Int = 13; fn read() -> &Int { &N }", true),
+        ("@thread_local static N: Int = 13; fn read() -> Int { N }", false),
+    ] {
+        let mut bytes = serialize_module(&compile(source)).unwrap();
+        bytes[6..8].copy_from_slice(&previous.to_le_bytes());
+        let image = deserialize_module_validated(&bytes);
+        if uses_borrow {
+            assert!(image.is_err(), "an old archive cannot contain persistent storage instructions");
+        } else {
+            assert_eq!(run(image.unwrap(), "storage.read"), 13);
+        }
+    }
+}
+
+#[test]
+fn each_reference_tier_addresses_the_initialized_scalar() {
+    for qualifier in ["", "checked ", "unsafe "] {
+        let module = compile(&format!(r#"
+            static NUMBER: Int = 89;
+            fn saved() -> &{qualifier}Int {{ &{qualifier}NUMBER }}
+            fn unused(n: Int) -> Int {{ n + 4 }}
+            fn probe() -> Int {{
+                let reference = saved();
+                if unused(5) == 9 {{ *reference }} else {{ 0 }}
+            }}
+        "#));
+        let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+        for image in [module, wire] {
+            assert_eq!(run(image, "storage.probe"), 89);
+        }
+    }
+}
+
+#[test]
+fn conflicting_grants_and_reset_retire_only_the_issued_reference() {
+    let module = compile(r#"
+        static mut NUMBER: Int = 19;
+        static OTHER: Int = 23;
+        fn shared() -> &Int { &NUMBER }
+        fn exclusive() -> &mut Int { &mut NUMBER }
+        fn other() -> &Int { &OTHER }
+        fn read(value: &Int) -> Int { *value }
+    "#);
+    let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for image in [module, wire] {
+        let get = |name| image.find_function_by_name(&format!("storage.{name}")).unwrap();
+        let (shared, exclusive, other, read) = (get("shared"), get("exclusive"), get("other"), get("read"));
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        let grant = vm.execute_function(shared).unwrap();
+        let sibling = vm.execute_function(other).unwrap();
+        let writer = vm.execute_function(exclusive).unwrap();
+        assert_eq!(vm.execute_function_with_args(read, &[sibling]).unwrap().try_as_i64(), Some(23));
+        assert_eq!(vm.execute_function_with_args(read, &[writer]).unwrap().try_as_i64(), Some(19));
+        assert!(vm.execute_function_with_args(read, &[grant]).is_err());
+        vm.reset();
+        vm.run_global_ctors().unwrap();
+        let fresh = vm.execute_function(other).unwrap();
+        assert_eq!(vm.execute_function_with_args(read, &[fresh]).unwrap().try_as_i64(), Some(23));
+        assert!(vm.execute_function_with_args(read, &[sibling]).is_err());
+    }
+}
+
+#[test]
+fn managed_reads_preserve_nonzero_fixed_array_initializers() {
+    let module = compile("static NUMBERS: [Int; 3] = [19, 23, 41]; fn probe() -> Int { NUMBERS[1] }");
+    let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for image in [module, wire] {
+        assert_eq!(run(image, "storage.probe"), 23);
+    }
+}
+
+#[test]
+fn two_program_instances_own_independent_initialized_cells() {
+    let module = compile("static mut NUMBER: Int = 17; fn change() { NUMBER = 73; } fn read() -> Int { NUMBER }");
+    let bytes = serialize_module(&module).unwrap();
+    for image in [module, deserialize_module_validated(&bytes).unwrap()] {
+        let change = image.find_function_by_name("storage.change").unwrap();
+        let read = image.find_function_by_name("storage.read").unwrap();
+        let mut first = Interpreter::try_new_validated(image.clone().into()).unwrap();
+        let mut second = Interpreter::try_new_validated(image.into()).unwrap();
+        first.run_global_ctors().unwrap();
+        second.run_global_ctors().unwrap();
+        first.execute_function(change).unwrap();
+        assert_eq!(first.execute_function(read).unwrap().try_as_i64(), Some(73));
+        assert_eq!(second.execute_function(read).unwrap().try_as_i64(), Some(17));
+    }
+}
+
+#[test]
+fn equal_local_static_names_in_different_modules_use_distinct_cells() {
+    let first = Parser::new("module alpha; public fn read() -> Int { static ROOT: Int = 19; *(&ROOT) }").parse_module().unwrap();
+    let second = Parser::new("module beta; public fn read() -> Int { static ROOT: Int = 73; *(&ROOT) }").parse_module().unwrap();
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("storage"));
+    compiler.collect_unit_declarations(&[&first, &second]).unwrap();
+    compiler.compile_unit_items(&[&first, &second], ItemFailurePolicy::Strict).unwrap();
+    let original = compiler.finalize_module_from_state().unwrap();
+    let wire = deserialize_module_validated(&serialize_module(&original).unwrap()).unwrap();
+    for image in [original, wire] {
+        assert_eq!(run(image.clone(), "alpha.read"), 19);
+        assert_eq!(run(image, "beta.read"), 73);
+    }
+}

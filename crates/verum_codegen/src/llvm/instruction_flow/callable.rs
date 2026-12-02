@@ -176,6 +176,7 @@ fn transfer(
         | I::GetVariantData { dst, .. }
         | I::MakeVariant { dst, .. }
         | I::MakeVariantTyped { dst, .. }
+        | I::ProgramStaticGet { dst, .. } | I::StaticSlotRef { dst, .. }
         | I::TlsGet { dst, .. }
         | I::IsVar { dst, .. }
         | I::GetException { dst }

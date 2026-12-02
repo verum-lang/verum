@@ -675,7 +675,7 @@ impl<'a> BytecodeSpecializer<'a> {
             | I::TargetHasAtomic { type_ref, .. }
             | I::LoadT { type_ref, .. }
             | I::TypeIdentity { type_ref, .. } | I::TypeInspect { type_ref, .. }
-            | I::LocalStorage { type_ref, .. } | I::TypeLayout { type_ref, .. } => {
+            | I::StaticSlotRef { type_ref, .. } | I::LocalStorage { type_ref, .. } | I::TypeLayout { type_ref, .. } => {
                 *type_ref = self.instantiate_witness(type_ref)?;
             }
             // NewG carries RUNTIME type-argument REGISTERS on the wire
@@ -875,7 +875,8 @@ impl<'a> BytecodeSpecializer<'a> {
         match instr {
             I::RetainCopy { dst, .. } | I::CloneTyped { dst, .. } => Some(*dst),
             I::DropTyped { src, .. } | I::PtrWriteRecord { value: src, .. } => Some(*src),
-            I::HeapSlot { dst, .. } | I::DerefWideRef { dst, .. } | I::Mov { dst, .. }
+            I::ProgramStaticGet { dst, .. } | I::ProgramStaticSet { value: dst, .. }
+            | I::StaticSlotRef { dst, .. } | I::HeapSlot { dst, .. } | I::DerefWideRef { dst, .. } | I::Mov { dst, .. }
             | I::LoadI { dst, .. }
             | I::TypeResource { dst, .. }
             | I::TargetHasAtomic { dst, .. }
