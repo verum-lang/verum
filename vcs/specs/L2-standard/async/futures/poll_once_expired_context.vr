@@ -1,0 +1,31 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, future, lifetime
+// @expected-error: E312
+// @description: Polling a caller-owned future cannot return a reference to a local wake context.
+
+mount core.async.intrinsics.future_poll_sync;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, Waker, noop_waker};
+
+type Selected is {};
+implement Future for Selected {
+    type Output = &Waker;
+    fn poll(&mut self, cx: &mut Context) -> Poll<&Waker> { Poll.Ready(cx.waker()) }
+}
+fn escape(task: &mut Selected) -> &Waker {
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    match future_poll_sync(task, &mut cx) {
+        Maybe.Some(value) => value,
+        Maybe.None => panic("unexpected pending"),
+    }
+}
+
+fn main() {
+    let mut task = Selected {};
+    let escaped = escape(&mut task);
+    escaped.wake_by_ref();
+}

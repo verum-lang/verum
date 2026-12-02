@@ -1,0 +1,68 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, future, waker
+// @description: Single polling forwards the supplied waker and preserves a ready borrowed result.
+
+mount core.async.future_poll_sync;
+mount core.async.intrinsics.yield_now;
+mount core.async.future.{ready, Future};
+mount core.async.waker.{Context, Waker, RawWaker, RawWakerVTable};
+mount core.async.poll.Poll;
+
+static DATA: Byte = 19;
+static mut wakes: Int = 0;
+fn clone_raw(data: &unsafe Byte) -> RawWaker { RawWaker.new(data, CALLBACKS) }
+fn notify(data: &unsafe Byte) {
+    unsafe { wakes = wakes + (*data as Int); }
+}
+fn release(_data: &unsafe Byte) {}
+static CALLBACKS: RawWakerVTable = RawWakerVTable.new(clone_raw, notify, notify, release);
+
+type Borrowed is { value: &Int };
+implement Future for Borrowed {
+    type Output = &Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<&Int> { Poll.Ready(self.value) }
+}
+
+type CallerWaker is {};
+implement Future for CallerWaker {
+    type Output = &Waker;
+    fn poll(&mut self, cx: &mut Context) -> Poll<&Waker> { Poll.Ready(cx.waker()) }
+}
+
+fn main() {
+    let waker = Waker.from_raw(RawWaker.new(&DATA as &unsafe Byte, CALLBACKS));
+    let mut state = yield_now();
+    {
+        let mut cx = Context.from_waker(&waker);
+        assert(future_poll_sync(&mut state, &mut cx) is Maybe.None);
+        assert_eq(wakes, 19);
+    }
+    {
+        let mut cx = Context.from_waker(&waker);
+        assert(future_poll_sync(&mut state, &mut cx) is Maybe.Some(()));
+        assert_eq(wakes, 19);
+    }
+    {
+        let mut cx = Context.from_waker(&waker);
+        let mut immediate = ready(41);
+        assert(future_poll_sync(&mut immediate, &mut cx) is Maybe.Some(41));
+    }
+    {
+        let mut task = CallerWaker {};
+        let mut cx = Context.from_waker(&waker);
+        match future_poll_sync(&mut task, &mut cx) {
+            Maybe.Some(selected) => selected.wake_by_ref(),
+            Maybe.None => panic("the caller waker was ready"),
+        }
+        assert_eq(wakes, 38);
+    }
+    let source = 29;
+    let mut borrowed = Borrowed { value: &source };
+    let mut cx = Context.from_waker(&waker);
+    match future_poll_sync(&mut borrowed, &mut cx) {
+        Maybe.Some(value) => assert_eq(*value, 29),
+        Maybe.None => panic("borrowed payload was ready"),
+    }
+}

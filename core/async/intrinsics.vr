@@ -24,7 +24,7 @@
 module core.async.intrinsics;
 
 mount super.poll.Poll;
-mount super.waker.{Waker, Context, RawWaker, RawWakerVTable, noop_waker};
+mount super.waker.Context;
 mount super.future.Future;
 mount super.task.{Task, JoinHandle};
 
@@ -132,22 +132,11 @@ public fn executor_block_on<F: Future>(future: F) -> F.Output;
 // Polling Intrinsics
 // =============================================================================
 
-/// Synchronously poll a future once.
-///
-
-/// Returns Maybe.Some(result) if the future completed, Maybe.None if it's pending.
-/// Does NOT register a waker — the future won't make progress unless
-/// polled again.
-///
-
-/// Use cases:
-/// - Checking if a future has completed
-/// - Driving futures in a manual event loop
-/// - Testing
-public fn future_poll_sync<F: Future>(future: &mut F) -> Maybe<F.Output> {
-    let waker = noop_waker();
-    let mut cx = Context.from_waker(&waker);
-    match future.poll(&mut cx) {
+/// Poll the future once with the caller's wake context.
+/// A pending future may retain a clone of the supplied waker for later notification.
+/// A ready result keeps the lifetime of any references supplied by the future or context.
+public fn future_poll_sync<F: Future>(future: &mut F, cx: &mut Context) -> Maybe<F.Output> {
+    match future.poll(cx) {
         Poll.Ready(val) => Maybe.Some(val),
         Poll.Pending => Maybe.None,
     }
