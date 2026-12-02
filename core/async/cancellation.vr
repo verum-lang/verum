@@ -359,8 +359,11 @@ implement CancellationFlag {
         if previous_id != 0 {
             for index in range(0, wg.len()) {
                 if wg[index].id == previous_id {
-                    let next = WaiterEntry { id: previous_id, waker: replacement };
-                    let previous: WaiterEntry = replace(&mut wg[index], next);
+                    let last = wg.len() - 1;
+                    let previous: WaiterEntry = (*wg).swap_remove(index);
+                    (*wg).push(WaiterEntry { id: previous_id, waker: replacement });
+                    // Return the replacement to its original place in wake order.
+                    (*wg).swap(index, last);
                     drop(wg);
                     drop(previous);
                     return previous_id;
@@ -369,7 +372,7 @@ implement CancellationFlag {
         }
 
         let id = self.next_id.fetch_add(1, MemoryOrdering.Relaxed);
-        wg.push(WaiterEntry { id: id, waker: replacement });
+        (*wg).push(WaiterEntry { id: id, waker: replacement });
         id
     }
 
@@ -378,7 +381,7 @@ implement CancellationFlag {
         let mut wg = self.waiters.lock_recover();
         for index in range(0, wg.len()) {
             if wg[index].id == id {
-                let removed: WaiterEntry = wg.remove(index);
+                let removed: WaiterEntry = (*wg).remove(index);
                 drop(wg);
                 drop(removed);
                 return;

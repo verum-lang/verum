@@ -1,0 +1,142 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: async, cancellation, ownership, waker
+
+module cancellation_observers;
+mount core.async.cancellation.{CancelReason, CancellationToken, CancellationTokenSource, CancelledFuture};
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, Waker, RawWaker, RawWakerVTable};
+mount core.base.memory.replace;
+mount core.base.maybe.Maybe;
+
+static mut CLONES: Int = 0;
+static mut DROPS: Int = 0;
+static mut CONSUMED_WAKES: Int = 0;
+static mut WAKES: Int = 0;
+
+static CALLBACKS: RawWakerVTable = RawWakerVTable.new(retain_waker, wake, notify, release_waker);
+fn retain_waker(data: &unsafe Byte) -> RawWaker {
+    unsafe { CLONES += 1; }
+    RawWaker.new(data, CALLBACKS)
+}
+fn release_waker(_data: &unsafe Byte) { unsafe { DROPS += 1; } }
+fn notify(data: &unsafe Byte) {
+    // The raw data is an opaque task ID. The callback never dereferences it.
+    unsafe { WAKES = WAKES * 10 + (data as Int); }
+}
+fn wake(data: &unsafe Byte) { unsafe { CONSUMED_WAKES += 1; } notify(data); }
+fn counted_waker(data: &unsafe Byte) -> Waker { Waker.from_raw(RawWaker.new(data, CALLBACKS)) }
+
+static FIRST: Waker = counted_waker(1 as &unsafe Byte);
+static EQUIVALENT: Waker = FIRST.clone();
+static SECOND: Waker = counted_waker(2 as &unsafe Byte);
+static THIRD: Waker = counted_waker(3 as &unsafe Byte);
+static FOURTH: Waker = counted_waker(4 as &unsafe Byte);
+
+// Each context and its referenced waker live throughout this single-threaded program.
+static mut CX1: Context = Context.from_waker(&FIRST);
+static mut CX2: Context = Context.from_waker(&EQUIVALENT);
+static mut CX3: Context = Context.from_waker(&SECOND);
+static mut CX4: Context = Context.from_waker(&THIRD);
+static mut CX5: Context = Context.from_waker(&FOURTH);
+static SOURCE: CancellationToken = CancellationToken.new();
+static OTHER: CancellationToken = CancellationToken.new();
+static mut FUT: CancelledFuture = SOURCE.cancelled();
+static mut CANCELLED: Maybe<CancelledFuture> = Maybe.Some(OTHER.cancelled());
+
+fn probe_waiter_lifecycle() -> Int {
+    unsafe {
+        CLONES = 0;
+        DROPS = 0;
+        CONSUMED_WAKES = 0;
+        WAKES = 0;
+        if !FIRST.will_wake(&EQUIVALENT) { return 9; }
+        if FIRST.will_wake(&SECOND) { return 10; }
+        if !(FUT.poll(&mut CX1) is Poll.Pending) { return 11; }
+        if CLONES != 1 || DROPS != 0 { return 12; }
+        for _ in range(0, 12) { if !(FUT.poll(&mut CX2) is Poll.Pending) { return 13; } }
+        if CLONES != 1 || DROPS != 0 { return 14; }
+        if !(FUT.poll(&mut CX3) is Poll.Pending) { return 15; }
+        if CLONES != 2 || DROPS != 1 { return 16; }
+        SOURCE.cancel();
+        if WAKES != 2 || CONSUMED_WAKES != 1 { return 17; }
+        if !(FUT.poll(&mut CX3) is Poll.Ready(_)) { return 18; }
+        if let Maybe.Some(ref mut other) = CANCELLED {
+            if !(other.poll(&mut CX2) is Poll.Pending) { return 19; }
+        } else { return 20; }
+        if CLONES != 3 { return 21; }
+        let empty: Maybe<CancelledFuture> = Maybe.None;
+        let removed = replace(&mut CANCELLED, empty);
+        drop(removed);
+        if DROPS != 2 { return 22; }
+        OTHER.cancel();
+        if WAKES != 2 || CONSUMED_WAKES != 1 { return 23; }
+        73
+    }
+}
+
+static ORDER_SOURCE: CancellationToken = CancellationToken.new();
+static mut OLDEST: CancelledFuture = ORDER_SOURCE.cancelled();
+static mut MIDDLE: CancelledFuture = ORDER_SOURCE.cancelled();
+static mut NEWEST: CancelledFuture = ORDER_SOURCE.cancelled();
+
+fn probe_waiter_order() -> Int {
+    unsafe {
+        WAKES = 0;
+        if !(OLDEST.poll(&mut CX1) is Poll.Pending) { return 31; }
+        if !(MIDDLE.poll(&mut CX4) is Poll.Pending) { return 32; }
+        if !(NEWEST.poll(&mut CX5) is Poll.Pending) { return 33; }
+        if !(OLDEST.poll(&mut CX3) is Poll.Pending) { return 34; }
+        ORDER_SOURCE.cancel();
+        if WAKES == 234 { 73 } else { WAKES }
+    }
+}
+
+static mut CALLS: Int = 0;
+static OBSERVED: CancellationToken = CancellationToken.new();
+
+fn late() { unsafe { CALLS += 10; } }
+fn observe_publication() {
+    if OBSERVED.is_cancelled() && OBSERVED.reason() is Maybe.Some(CancelReason.Cancelled) { unsafe { CALLS += 1; } }
+}
+
+fn probe_reentrant() -> Int {
+    unsafe { CALLS = 0; }
+    let _guard = OBSERVED.register(observe_publication);
+    OBSERVED.cancel();
+    OBSERVED.cancel();
+    let _late = OBSERVED.register(late);
+    if unsafe { CALLS } == 11 { 73 } else { 21 }
+}
+
+fn probe_direction() -> Int {
+    let parent = CancellationToken.new();
+    let source: CancellationTokenSource = parent.child_source();
+    let child: CancellationToken = source.token();
+    if child.is_cancelled() { return 11; }
+    source.cancel();
+    if !child.is_cancelled() || parent.is_cancelled() { return 12; }
+    let other: CancellationTokenSource = parent.child_source();
+    parent.cancel();
+    if other.reason() is Maybe.Some(CancelReason.ParentCancelled) { 73 } else { 13 }
+}
+
+fn probe_combined() -> Int {
+    let first = CancellationToken.new();
+    let second = CancellationToken.new();
+    let inputs: List<CancellationToken> = [first.clone(), second.clone()];
+    let combined: CancellationToken = CancellationToken.combine(inputs.as_slice());
+    if combined.is_cancelled() { return 14; }
+    second.cancel();
+    if first.is_cancelled() { return 15; }
+    if combined.reason() is Maybe.Some(CancelReason.ParentCancelled) { 73 } else { 16 }
+}
+
+fn main() -> Int {
+    if probe_waiter_lifecycle() != 73 || probe_waiter_order() != 73 { return 1; }
+    if probe_reentrant() != 73 || probe_direction() != 73 || probe_combined() != 73 { return 2; }
+    0
+}
