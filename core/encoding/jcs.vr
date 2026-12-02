@@ -181,8 +181,7 @@ fn emit(v: &JsonValue, out: &mut List<Byte>) -> Result<(), JcsError> {
 }
 
 fn emit_object(m: &Map<Text, JsonValue>, out: &mut List<Byte>) -> Result<(), JcsError> {
-    let mut keys: List<Text> = List.with_capacity(m.len());
-    for (key, _) in m.iter() { keys.push(key); }
+    let mut keys = m.keys_list();
     // Sort by UTF-16 code-unit order (§3.2.3). For ASCII-only keys
     // this equals byte-lex; for multi-byte UTF-8 we decode to
     // code points and compare as UTF-16 surrogate-aware sequence.

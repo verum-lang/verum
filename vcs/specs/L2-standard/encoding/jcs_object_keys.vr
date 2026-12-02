@@ -1,0 +1,46 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: encoding, json
+// @description: Preserve object names during JCS canonicalization and sort by UTF-16 code units.
+
+module jcs_object_client;
+mount core.encoding.json.{JsonValue, decode_bytes_strict};
+mount core.encoding.jcs.canonicalize;
+
+fn matches_bytes(source: &Text, expected: &Text) -> Bool {
+    let value = decode_bytes_strict(source.as_bytes(), source.len()).unwrap();
+    let result = canonicalize(&value).unwrap();
+    let raw = expected.as_bytes();
+    if result.len() != raw.len() { return false; }
+    let mut i = 0;
+    while i < raw.len() {
+        if result[i] != raw[i] { return false; }
+        i = i + 1;
+    }
+    true
+}
+
+fn probe_single() -> Int {
+    if matches_bytes("{\"item\":123}", "{\"item\":123}") { 1 } else { -1 }
+}
+
+fn probe_three() -> Int {
+    if matches_bytes("{\"z\":1,\"a\":2,\"m\":3}", "{\"a\":2,\"m\":3,\"z\":1}") { 1 } else { -1 }
+}
+
+fn probe_nested() -> Int {
+    if matches_bytes("{\"\":1,\"𐀀\":2,\"b\":[2,1],\"a\":{\"z\":3,\"t\":\"line\\n\\\"\\\\\"}}", "{\"a\":{\"t\":\"line\\n\\\"\\\\\",\"z\":3},\"b\":[2,1],\"𐀀\":2,\"\":1}") { 1 } else { -1 }
+}
+
+fn probe_nonfinite() -> Int {
+    let invalid = JsonValue.JsonFloat(Float.nan());
+    if canonicalize(&invalid).is_err() { 1 } else { -1 }
+}
+
+fn main() {
+    assert_eq(probe_single(), 1);
+    assert_eq(probe_three(), 1);
+    assert_eq(probe_nested(), 1);
+    assert_eq(probe_nonfinite(), 1);
+}
