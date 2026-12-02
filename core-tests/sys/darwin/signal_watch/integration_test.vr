@@ -1,4 +1,5 @@
 mount core.sys.darwin.signal_watch.SignalWatch;
+mount core.sys.signal.{Signal, raise_signal};
 
 @cfg(target_os = "macos")
 @ffi("libSystem.B.dylib")
@@ -28,4 +29,18 @@ fn test_kernel_delivery_drain_restore_and_resubscribe() {
     match unsafe { watch.install(-1) } { Result.Err(_) => {}, _ => panic("invalid signal registered"), }
     assert(round_trip(&mut watch, 28));
     assert(round_trip(&mut watch, 28));
+}
+
+@cfg(target_os = "macos")
+@test
+fn public_raise_reaches_a_kernel_watch() {
+    let mut watch = SignalWatch.new();
+    let number = Signal.Winch.to_raw() as Int32;
+    assert(unsafe { watch.install(number) } is Result.Ok(_));
+    assert(watch.take() is Result.Ok(0));
+    assert(raise_signal(Signal.Winch) is Result.Ok(_));
+    assert(watch.take() is Result.Ok(1));
+    assert(watch.take() is Result.Ok(0));
+    assert(watch.restore() is Result.Ok(_));
+    assert(watch.take() is Result.Err(_));
 }

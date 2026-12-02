@@ -153,7 +153,8 @@ fn law_signal_error_eq_reflexive_per_variant() {
         SignalError.Uncatchable(Signal.Kill),
         SignalError.InvalidSignal(99),
         SignalError.RegistrationFailed(13),
-        SignalError.RaiseFailed(Signal.Term),
+        SignalError.RaiseFailed(Signal.Term, 1),
+        SignalError.Unsupported(Signal.Term),
     ];
     for v in variants.iter() {
         // Use a fresh-construction copy to drive the structural
@@ -168,7 +169,8 @@ fn law_signal_error_eq_reflexive_per_variant() {
             SignalError.Uncatchable(s) => SignalError.Uncatchable(s),
             SignalError.InvalidSignal(n) => SignalError.InvalidSignal(n),
             SignalError.RegistrationFailed(n) => SignalError.RegistrationFailed(n),
-            SignalError.RaiseFailed(s) => SignalError.RaiseFailed(s),
+            SignalError.RaiseFailed(s, code) => SignalError.RaiseFailed(s, code),
+            SignalError.Unsupported(s) => SignalError.Unsupported(s),
         };
         assert((*v).eq(&copy));
     }

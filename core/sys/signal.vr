@@ -117,28 +117,6 @@ fn signal(sig: Int, handler: fn(Int)) -> fn(Int) {
     }
 }
 
-/// Send a signal to the current process.  Linux: kill(getpid(), sig)
-/// via syscalls.  macOS: same pattern via libSystem.
-@cfg(any(target_os = "linux", target_os = "macos"))
-fn raise(sig: Int) -> Int {
-    @cfg(target_os = "linux")
-    {
-        let pid = super.linux.syscall.getpid();
-        return match super.linux.syscall.kill(pid, sig) {
-            Result.Ok(()) => 0,
-            Result.Err(_) => -1,
-        };
-    }
-    @cfg(target_os = "macos")
-    {
-        // libSystem provides raise() — but we don't need a separate
-        // declaration; reuse kill via libSystem.
-        // TODO: route through safe_kill when added to darwin/libsystem.
-        let _ = sig;
-        return 0;
-    }
-}
-
 // =============================================================================
 // Signal Types
 // =============================================================================
@@ -476,17 +454,25 @@ public fn ignore_signal(sig: Signal) -> Result<(), SignalError> {
 
 /// Send a signal to the current process.
 public fn raise_signal(sig: Signal) -> Result<(), SignalError> {
-    let signum = sig.to_raw();
-
-    @cfg(any(target_os = "linux", target_os = "macos"))
+    @cfg(target_os = "macos")
     {
-        let result = raise(signum);
-        if result != 0 {
-            return Result.Err(SignalError.RaiseFailed(sig));
+        let pid = core.sys.darwin.libsystem.safe_getpid() as Int32;
+        let result = unsafe { core.sys.darwin.libsystem.kill(pid, sig.to_raw() as Int32) };
+        if result < 0 {
+            let code = core.sys.darwin.libsystem.errno();
+            return Result.Err(SignalError.RaiseFailed(sig, code));
         }
+        return Result.Ok(());
     }
-
-    Result.Ok(())
+    @cfg(target_os = "linux")
+    {
+        return match kill(getpid(), sig.to_raw()) {
+            Result.Ok(()) => Result.Ok(()),
+            Result.Err(error) => Result.Err(SignalError.RaiseFailed(sig, error.code)),
+        };
+    }
+    @cfg(not(any(target_os = "linux", target_os = "macos")))
+    { Result.Err(SignalError.Unsupported(sig)) }
 }
 
 // =============================================================================
@@ -643,8 +629,10 @@ public type SignalError is
     | InvalidSignal(Int)
     /// Failed to register handler.
     | RegistrationFailed(Int)
-    /// Failed to raise signal.
-    | RaiseFailed(Signal);
+    /// Sending the signal failed with the indicated OS error code.
+    | RaiseFailed(Signal, Int)
+    /// This operation has no backend on the selected platform.
+    | Unsupported(Signal);
 
 implement Debug for SignalError {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
@@ -652,7 +640,8 @@ implement Debug for SignalError {
             Uncatchable(sig) => f.write_str(f"SignalError.Uncatchable({sig})"),
             InvalidSignal(n) => f.write_str(f"SignalError.InvalidSignal({n})"),
             RegistrationFailed(n) => f.write_str(f"SignalError.RegistrationFailed({n})"),
-            RaiseFailed(sig) => f.write_str(f"SignalError.RaiseFailed({sig})"),
+            RaiseFailed(sig, code) => f.write_str(f"SignalError.RaiseFailed({sig}, {code})"),
+            Unsupported(sig) => f.write_str(f"SignalError.Unsupported({sig})"),
         }
     }
 }
@@ -663,7 +652,8 @@ implement Display for SignalError {
             Uncatchable(sig) => f.write_str(f"cannot catch signal {sig.name()}"),
             InvalidSignal(n) => f.write_str(f"invalid signal number: {n}"),
             RegistrationFailed(n) => f.write_str(f"failed to register handler for signal {n}"),
-            RaiseFailed(sig) => f.write_str(f"failed to raise signal {sig.name()}"),
+            RaiseFailed(sig, code) => f.write_str(f"failed to raise signal {sig.name()} (OS error {code})"),
+            Unsupported(sig) => f.write_str(f"unsupported signal operation for {sig.name()}"),
         }
     }
 }
@@ -674,7 +664,8 @@ implement Describable for SignalError {
             Uncatchable(sig) => f"cannot catch signal {sig.name()}",
             InvalidSignal(n) => f"invalid signal number: {n}",
             RegistrationFailed(n) => f"failed to register handler for signal {n}",
-            RaiseFailed(sig) => f"failed to raise signal {sig.name()}",
+            RaiseFailed(sig, code) => f"failed to raise signal {sig.name()} (OS error {code})",
+            Unsupported(sig) => f"unsupported signal operation for {sig.name()}",
         }
     }
 }
@@ -685,7 +676,8 @@ implement PartialEq for SignalError {
             (SignalError.Uncatchable(a),       SignalError.Uncatchable(b))       => a == b,
             (SignalError.InvalidSignal(a),     SignalError.InvalidSignal(b))     => a == b,
             (SignalError.RegistrationFailed(a),SignalError.RegistrationFailed(b))=> a == b,
-            (SignalError.RaiseFailed(a),       SignalError.RaiseFailed(b))       => a == b,
+            (SignalError.RaiseFailed(a, x), SignalError.RaiseFailed(b, y)) => a == b && x == y,
+            (SignalError.Unsupported(a), SignalError.Unsupported(b)) => a == b,
             _ => false,
         }
     }

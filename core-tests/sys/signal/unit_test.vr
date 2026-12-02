@@ -9,7 +9,7 @@
 //   Signal — 18-variant POSIX signal algebra + name + is_catchable +
 //            to_raw / from_raw round-trip
 //   SignalError — Uncatchable / InvalidSignal / RegistrationFailed /
-//                 RaiseFailed 4-variant
+//                 RaiseFailed / Unsupported
 //   SignalFlag — atomic flag for signal-safe handler-to-mainloop
 //                communication
 //
@@ -265,9 +265,12 @@ fn test_signal_error_registration_failed_construction() {
 
 @test
 fn test_signal_error_raise_failed_construction() {
-    let e = SignalError.RaiseFailed(Signal.Term);
+    let e = SignalError.RaiseFailed(Signal.Term, 13);
     match e {
-        SignalError.RaiseFailed(s) => assert(s.eq(&Signal.Term)),
+        SignalError.RaiseFailed(s, code) => {
+            assert(s.eq(&Signal.Term));
+            assert_eq(code, 13);
+        },
         _ => assert(false),
     };
 }
