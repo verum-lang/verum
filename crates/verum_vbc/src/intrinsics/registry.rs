@@ -1737,6 +1737,9 @@ impl Intrinsic {
             // Both tiers read OS entropy on the calling thread. The draw
             // observes external state and can block or fail.
             | CodegenStrategy::InlineSequence(InlineSequenceId::RandomU64)
+            // Both tiers read the calling thread's identifier without
+            // entering a scheduler or invoking a callback.
+            | CodegenStrategy::InlineSequence(InlineSequenceId::SysGettid)
             // Tape recording and reverse replay run to completion on the
             // caller's stack. They may allocate, change tape state or fail.
             | CodegenStrategy::DirectOpcode(Opcode::GradBegin | Opcode::GradEnd)

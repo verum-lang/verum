@@ -8,6 +8,16 @@ use verum_vbc::{
 };
 
 #[test]
+fn reading_the_current_thread_id_has_a_synchronous_call_bound() {
+    let mut intrinsic = lookup_intrinsic("sys_gettid").unwrap().intrinsic.clone();
+    assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Synchronous);
+    intrinsic.name = "same_thread_query";
+    assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Synchronous);
+    intrinsic.strategy = CodegenStrategy::RuntimeCall;
+    assert_eq!(intrinsic.call_bound(), IntrinsicCallBound::Unknown);
+}
+
+#[test]
 fn entropy_reads_synchronously_and_byte_construction_requires_checked_words() {
     use verum_vbc::{intrinsics::registry::InlineSequenceId, types::TypeId};
 
