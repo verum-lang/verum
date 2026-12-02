@@ -6,6 +6,7 @@ use super::*;
 /// own execution scope.
 pub(super) enum Retirement {
     Value(Span, Option<Span>, List<ArgumentSite>),
+    ConsumedReceiver { call: Span, value: Span, receiver: Option<Span>, arguments: List<ArgumentSite> },
     Iterator(Span),
     Match(Span, Option<Span>, List<ArgumentSite>, List<ReturnedCase>),
 }
@@ -179,6 +180,17 @@ impl Visitor for ScopeCleanup<'_> {
                     argument_sites(subject), cases.unwrap_or_default()));
             }
             ExprKind::For { iter, .. } => self.sites.push(Retirement::Iterator(iter.span)),
+            ExprKind::MethodCall { receiver, args, .. }
+                if args.is_empty() && self.checker.type_registry.consumes_receiver(expression.span)
+                    && let Some(owner) = temporary_owner(receiver) =>
+            {
+                self.sites.push(Retirement::ConsumedReceiver {
+                    call: expression.span,
+                    value: owner.span,
+                    receiver: method_receiver_site(owner),
+                    arguments: argument_sites(owner),
+                });
+            }
             ExprKind::Field { expr: owner, .. }
             | ExprKind::TupleIndex { expr: owner, .. }
             | ExprKind::OptionalChain { expr: owner, .. }
@@ -216,6 +228,22 @@ impl TypeChecker {
         }
         sites.into_iter().all(|retirement| {
             let (site, receiver, arguments) = match &retirement {
+                Retirement::ConsumedReceiver { call, value, receiver, arguments } => {
+                    // With no further arguments to evaluate, the selected method owns the
+                    // temporary. Check that method for the transfer or destruction of self.
+                    if let Some(pending) = pending.as_deref_mut()
+                        && let Some(actual) = self.type_registry.lookup_expr(*value)
+                        && let Some(selected) = self.type_registry.consuming_source_receiver(*call)
+                        && self.returned_input_type_matches(actual, selected)
+                        && let Some(mut obligation) = self.call_obligation(*call, Some(*value), &[], false, instance)
+                    {
+                        if pending.len() >= MAX_SOURCE_CALL_STEPS { return false; }
+                        if let Some(matcher) = instance { obligation.instance.specialize(matcher); }
+                        pending.push(obligation);
+                        return true;
+                    }
+                    (*value, *receiver, arguments.as_slice())
+                }
                 Retirement::Value(site, receiver, arguments) | Retirement::Match(site, receiver, arguments, _) =>
                     (*site, *receiver, arguments.as_slice()),
                 Retirement::Iterator(site) => (*site, None, &[][..]),
@@ -239,7 +267,7 @@ impl TypeChecker {
             };
             let checked = if matches!(retirement, Retirement::Iterator(_)) {
                 pending.as_deref_mut().is_some_and(|pending| self.iteration_cleanup(&ty, site, pending))
-            } else if matches!(retirement, Retirement::Value(..)) && matches!(ty, Type::Function { .. })
+            } else if matches!(retirement, Retirement::Value(..) | Retirement::ConsumedReceiver { .. }) && matches!(ty, Type::Function { .. })
                 && self.write_value_has_no_selected_drop(&ty, site)
                 && let Some(Some(captures)) = self.source_type_registration.callable_inputs.get(&site).cloned()
             {

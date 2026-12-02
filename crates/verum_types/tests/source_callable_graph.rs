@@ -815,6 +815,63 @@ fn parenthesized_temporaries_retain_the_selected_cleanup() {
 }
 
 #[test]
+fn a_temporary_receiver_transfers_an_affine_field_to_its_consumer() {
+    let protocol = "public type Drop is protocol { fn drop(&mut self); };";
+    for (name, output, accepted) in [
+        ("into_ticket", "Ticket", true),
+        ("inspect", "Int", false),
+        ("discard", "Int", false),
+        ("alternate", "Ticket", false),
+        ("discard_after_transfer", "Int", false),
+    ] {
+        let provider = format!("mount core.base.protocols.Drop;
+            public type affine Ticket is {{ n: Int }};
+            async fn suspend() {{}}
+            implement Drop for Ticket {{ fn drop(&mut self) {{ suspend(); }} }}
+            type Packet is {{ ticket: Ticket }};
+            implement Packet {{
+                fn into_ticket(self) -> Ticket {{ let Packet {{ ticket }} = self; ticket }}
+                fn inspect(&self) -> Int {{ self.ticket.n }}
+                fn discard(self) -> Int {{ self.ticket.n }}
+                fn alternate(self) -> Ticket {{
+                    if self.ticket.n == 0 {{ return Ticket {{ n: 1 }}; }}
+                    let Packet {{ ticket }} = self; ticket
+                }}
+                fn discard_after_transfer(self) -> Int {{ let ticket = self.into_ticket(); ticket.n }}
+            }}
+            fn make() -> Packet {{ Packet {{ ticket: Ticket {{ n: 7 }} }} }}
+            public fn run() -> {output} {{ ((make())).{name}() }}");
+        let client = format!("mount provider.{{Ticket, run}};
+            fn check() {{ let operation: fn() -> {output} = run; }}");
+        assert_callback_check(registry(&[
+            ("core.base.protocols", protocol), ("provider", &provider), ("client", &client),
+        ]), accepted, name);
+    }
+
+    let protocols = "public type Drop is protocol { fn drop(&mut self); };
+        public type Deref is protocol { type Target; fn deref(&self) -> &Self.Target; };";
+    for (drop_body, accepted) in [("", true), ("suspend();", false)] {
+        let provider = format!("mount core.base.protocols.{{Drop, Deref}};
+            type Inner is {{ n: Int }};
+            implement Inner {{ fn finish(self) -> Int {{ self.n }} }}
+            type affine Marker is {{ n: Int }};
+            async fn suspend() {{}}
+            implement Drop for Marker {{ fn drop(&mut self) {{ {drop_body} }} }}
+            type Envelope is {{ inner: Inner, marker: Marker }};
+            implement Deref for Envelope {{
+                type Target = Inner;
+                fn deref(&self) -> &Inner {{ &self.inner }}
+            }}
+            fn make() -> Envelope {{ Envelope {{ inner: Inner {{ n: 5 }}, marker: Marker {{ n: 8 }} }} }}
+            public fn run() -> Int {{ make().finish() }}");
+        let client = "mount provider.run; fn check() { let operation: fn() -> Int = run; }";
+        assert_callback_check(registry(&[
+            ("core.base.protocols", protocols), ("provider", &provider), ("client", client),
+        ]), accepted, "autoderef");
+    }
+}
+
+#[test]
 fn a_matched_temporary_retires_only_the_payload_that_stays_in_the_callback() {
     let protocol = "public type Drop is protocol { fn drop(&mut self); };";
     for (drop_body, can_retire) in [("", true), ("@intrinsic(\"syscall0\", self.n);", false), ("later();", false)] {

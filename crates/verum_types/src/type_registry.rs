@@ -73,6 +73,8 @@ struct CallTarget {
     declaration: Option<CallableDeclaration>,
     explicit_inputs: StaticInputs,
     declared_receiver: Option<Type>,
+    /// Concrete type on which the resolver selected the consuming source method.
+    consuming_source_receiver: Option<Type>,
     returned_value: Option<Shared<crate::context::ReturnedValue>>,
     structural_receiver: Option<Type>,
     /// The resolver selected data construction, independently of callable properties.
@@ -226,6 +228,14 @@ impl TypeRegistry {
         scheme: &crate::TypeScheme,
     ) {
         use verum_ast::FunctionParamKind;
+        let consuming_receiver = scheme.callable_source.as_ref().and_then(|(_, source)| {
+            let [parameter] = source.params.as_slice() else { return None; };
+            (scheme.receiver_kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
+                && matches!(parameter.kind, FunctionParamKind::SelfValue | FunctionParamKind::SelfValueMut)
+                && self.call_targets.get(&span).is_none_or(|previous|
+                    previous.consuming_source_receiver.as_ref() == Some(&receiver)))
+                .then(|| receiver.clone())
+        });
         let declared_receiver = scheme.callable_source.as_ref().and_then(|(_, source)| {
             if !source.contexts.is_empty() || source.is_unsafe || source.extern_abi.is_some()
                 || source.is_variadic || source.body.is_none() { return None; }
@@ -245,6 +255,13 @@ impl TypeRegistry {
             Some(Type::Reference { inner: Box::new(receiver), mutable })
         });
         self.record_call_target(span, ty, scheme.callable_source.clone(), StaticInputs::Unknown, declared_receiver, scheme.returned_value.clone(), None, None, None);
+        if let Some(target) = self.call_targets.get_mut(&span) {
+            target.consuming_source_receiver = consuming_receiver.filter(|_| target.declaration.is_some());
+        }
+    }
+
+    pub(crate) fn consuming_source_receiver(&self, span: Span) -> Option<&Type> {
+        self.call_targets.get(&span)?.consuming_source_receiver.as_ref()
     }
 
     /// The structural operation resolver, rather than a callable property,
@@ -302,6 +319,7 @@ impl TypeRegistry {
             declaration,
             explicit_inputs: agreed,
             declared_receiver: same_rule.then_some(declared_receiver).flatten(),
+            consuming_source_receiver: None,
             returned_value: same_rule.then_some(returned_value).flatten(),
             structural_receiver: same_rule.then_some(structural_receiver).flatten(),
             constructed_value: same_rule.then_some(constructed_value).flatten(),
