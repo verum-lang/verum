@@ -317,6 +317,86 @@ fn a_factory_checks_duplicate_on_the_owned_input_of_its_returned_function() {
     }
 }
 
+#[test]
+fn a_composed_transition_requires_each_component_in_the_reopened_archive() {
+    use verum_ast::source_signature::checked_callable_results;
+
+    let source = r#"
+        module archive.equalities;
+        public fn wrap<A,B>(choose:async fn(Int)->async fn(Int)->(A,B))->async fn(Int)->(A,B) {
+            move |input:Int| -> (A,B) {
+                let (first,second)=(input,2);
+                let actual:async fn(Int)->(A,B)=choose(first);
+                actual(second)
+            }
+        }
+        public fn relay<X,Y>(f:async fn(Int)->async fn(Int)->(X,Y))->async fn(Int)->(X,Y) { wrap(f) }
+    "#;
+    let mut ast = parse(source);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let errors_at_source = errors(&mut checker, source);
+    assert!(errors_at_source.is_empty(), "{errors_at_source:?}");
+    checker.commit_resolved_call_targets(&mut ast);
+    for interface in [true, false] {
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface {
+            codegen.collect_declaration_interface(&[&ast])
+        } else {
+            codegen.compile_module(&ast)
+        }
+        .expect("a checked transition");
+        let metadata = publish(&module).expect("a validated independent archive");
+        for factory in ["wrap", "relay"] {
+            let signature = metadata
+                .functions
+                .get(&format!("{OWNER}.{factory}").into())
+                .and_then(|item| item.source_signature.as_ref())
+                .unwrap();
+            let conditions = checked_callable_results(signature).unwrap();
+            assert_eq!(
+                conditions
+                    .iter()
+                    .map(|condition| condition.parameter)
+                    .collect::<List<_>>()
+                    .as_slice(),
+                &[0, 1]
+            );
+            assert!(
+                conditions
+                    .iter()
+                    .all(|condition| condition.source.is_none())
+            );
+            for eager in [false, true] {
+                for (left, right, allowed) in [
+                    ("Int", "Int", true),
+                    ("&Int", "Int", false),
+                    ("Int", "&Int", false),
+                ] {
+                    let client = format!("mount archive.equalities.{factory};
+                        fn caller(op:async fn(Int)->async fn(Int)->({left},{right}))
+                            ->async fn(Int)->({left},{right}) {{{factory}(op)}}");
+                    let diagnostics = consumer_errors(&metadata, &client, eager);
+                    if allowed {
+                        assert!(
+                            diagnostics.is_empty(),
+                            "{factory}, eager={eager}: {diagnostics:?}"
+                        );
+                    } else {
+                        assert!(
+                            diagnostics
+                                .iter()
+                                .any(|e| e.contains("E312") && e.contains("captured storage")),
+                            "{factory}, eager={eager}: {diagnostics:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn consumer_errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<Text> {
     let metadata = Shared::new(metadata.clone()).into_arc();
     let mut checker = if eager {
