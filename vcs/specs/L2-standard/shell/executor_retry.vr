@@ -1,0 +1,114 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: shell, process, retry, cancellation
+
+module shell_executor_retries;
+mount core.async.backoff.Backoff;
+mount core.async.cancellation.CancellationToken;
+mount core.shell.executor.{Executor, ShellRetryPolicy};
+mount core.shell.result.ShellError;
+mount core.time.duration.Duration;
+
+static mut inspected: Int = 0;
+fn retry_temporary(error: &ShellError) -> Bool {
+    unsafe { inspected += 1; }
+    match error {
+        ShellError.NonZeroExit { status, .. } => status.code() == 23,
+        _ => false,
+    }
+}
+
+fn retry_policy(limit: Int) -> ShellRetryPolicy {
+    ShellRetryPolicy.custom(limit, Backoff.exponential_no_jitter(
+        Duration.from_millis(0), Duration.from_millis(0)), retry_temporary)
+}
+
+async fn probe_plain_status() -> Int {
+    let shell = Executor.new();
+    let text = "printf original-status >&2; exit 23";
+    match shell.sh(&text).await {
+        Ok(done) => if done.code() == 23 && done.stderr() == "original-status" { 73 } else { 11 },
+        Err(_) => 12,
+    }
+}
+
+async fn probe_last_error() -> Int {
+    unsafe { inspected = 0; }
+    let shell = Executor.new().with_retry(retry_policy(3));
+    let text = "printf retry-diagnostic >&2; exit 23";
+    match shell.sh(&text).await {
+        Err(ShellError.NonZeroExit { status, stderr, .. }) => {
+            if status.code() == 23 && stderr == "retry-diagnostic" && unsafe { inspected } == 2 { 73 } else { 21 }
+        }
+        _ => 22,
+    }
+}
+
+async fn probe_unmatched_error() -> Int {
+    unsafe { inspected = 0; }
+    let shell = Executor.new().with_retry(retry_policy(4));
+    let program = "/bin/sh";
+    match shell.run(&program, ["-c", "printf other-status >&2; exit 7"]).await {
+        Err(ShellError.NonZeroExit { status, stderr, .. }) => {
+            if status.code() == 7 && stderr == "other-status" && unsafe { inspected } == 1 { 73 } else { 31 }
+        }
+        _ => 32,
+    }
+}
+
+async fn probe_direct_output() -> Int {
+    unsafe { inspected = 0; }
+    let shell = Executor.new().with_retry(retry_policy(3));
+    let program = "/bin/sh";
+    match shell.run(&program, ["-c", "printf '%s' \"$1\"", "word", "a b"]).await {
+        Ok(done) => if done.code() == 0 && done.stdout() == "a b" && unsafe { inspected } == 0 { 73 } else { 41 },
+        Err(_) => 42,
+    }
+}
+
+async fn probe_recovers_on_second_attempt() -> Int {
+    let raw = Executor.new();
+    let mktemp = "/usr/bin/mktemp";
+    let directory = match raw.run(&mktemp, ["-d"]).await {
+        Ok(done) => done.stdout().trim(),
+        Err(_) => return 61,
+    };
+    if directory.is_empty() { return 62; }
+    let marker = f"{directory}/first-attempt";
+    let program = "/bin/sh";
+    let args: List<Text> = ["-c", "if test -d \"$1\"; then printf recovered; elif mkdir \"$1\"; then exit 23; else exit 91; fi",
+        "retry", marker.clone()];
+    unsafe { inspected = 0; }
+    let shell = Executor.new().with_retry(retry_policy(2));
+    let recovered = match shell.run(&program, args).await {
+        Ok(done) => done.code() == 0 && done.stdout() == "recovered",
+        Err(_) => false,
+    };
+    let rmdir = "/bin/rmdir";
+    let cleaned = match raw.run(&rmdir, [marker, directory]).await {
+        Ok(done) => done.success(),
+        Err(_) => false,
+    };
+    if recovered && cleaned && unsafe { inspected } == 1 { 73 } else { 63 }
+}
+
+async fn probe_cancelled() -> Int {
+    let caller = CancellationToken.new();
+    caller.cancel();
+    let shell = Executor.new().with_cancel(caller).with_timeout(Duration.from_millis(0));
+    let text = "exit 97";
+    match shell.sh(&text).await {
+        Err(ShellError.Cancelled { .. }) => 73,
+        _ => 51,
+    }
+}
+
+async fn main() -> Int {
+    if probe_plain_status().await != 73 || probe_last_error().await != 73 { return 1; }
+    if probe_unmatched_error().await != 73 || probe_direct_output().await != 73 { return 2; }
+    if probe_cancelled().await != 73 { return 3; }
+    if probe_recovers_on_second_attempt().await != 73 { return 4; }
+    0
+}

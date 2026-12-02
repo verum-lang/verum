@@ -516,25 +516,26 @@ implement CancellationToken {
     /// Create a child source whose token is cancelled when this token is cancelled
     /// (and can independently be cancelled without affecting this parent).
     public fn child_source(&self) -> CancellationTokenSource {
-        let (source, child) = CancellationTokenSource.new_link_target();
-        self.inner.get().attach_child(child);
+        let source = CancellationTokenSource.new();
+        source.token.link_parent(self);
         source
+    }
+
+    // The parent stores a weak handle to this flag. Cancellation travels from
+    // parent to child and the caller keeps the child alive independently.
+    public(in core) fn link_parent(&self, parent: &CancellationToken) {
+        parent.inner.get().attach_child(self.inner.downgrade());
     }
 
     /// Create a linked token that is cancelled when any of the inputs fires.
     /// The returned token shares no state with inputs beyond the propagation
     /// direction (input → returned).
     public fn combine(tokens: &[CancellationToken]) -> CancellationToken {
-        let (combined, child) = CancellationTokenSource.new_link_target();
+        let combined = CancellationToken.new();
         for t in tokens {
-            t.inner.get().attach_child(child.clone());
+            combined.link_parent(t);
         }
-        // Return the observer token; combined source is dropped here,
-        // but parent→child linkage keeps the flag alive through the
-        // children-list references of inputs until inputs are dropped.
-        // To keep the flag alive independently, callers should hold
-        // the returned token until they are done observing.
-        combined.token
+        combined
     }
 
     /// Convenience: create a token that auto-cancels after `duration`.
@@ -670,12 +671,6 @@ implement CancellationTokenSource {
     /// Create a new Source with its root Token.
     public fn new() -> CancellationTokenSource {
         CancellationTokenSource { token: CancellationToken.new() }
-    }
-
-    fn new_link_target() -> (CancellationTokenSource, Weak<CancellationFlag>) {
-        let inner = Shared.new(CancellationFlag.new());
-        let child = inner.downgrade();
-        (CancellationTokenSource { token: CancellationToken { inner: inner } }, child)
     }
 
     /// Create a Source linked to a parent — when the parent token fires,
