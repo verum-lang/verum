@@ -27,26 +27,20 @@ pub struct MountPath<'a> {
     pub span: Span,
 }
 
-#[derive(Debug)]
-enum Step<'a> {
-    Tree(&'a MountTree),
-    LeavePrefix,
-}
-
 /// Iterates path-based leaves without recursion or module lookups.
 /// File mounts are handled separately by the session loader, not this iterator.
 #[derive(Debug)]
 pub struct MountPaths<'a> {
-    work: List<Step<'a>>,
-    prefixes: List<&'a Path>,
+    siblings: std::slice::Iter<'a, MountTree>,
+    groups: List<(&'a Path, std::slice::Iter<'a, MountTree>)>,
 }
 
 /// Visit complete named/glob paths in source order. Construction and iteration
 /// perform no registry reads, so consumers retain control of observed lookups.
 pub fn mount_paths(tree: &MountTree) -> MountPaths<'_> {
     MountPaths {
-        work: List::from_iter([Step::Tree(tree)]),
-        prefixes: List::new(),
+        siblings: std::slice::from_ref(tree).iter(),
+        groups: List::new(),
     }
 }
 
@@ -65,21 +59,18 @@ impl<'a> MountPaths<'a> {
         &mut self,
         include: &mut impl FnMut(&Path, MountPathKind, Option<&Ident>) -> bool,
     ) -> Maybe<MountPath<'a>> {
-        while let Some(step) = self.work.pop() {
-            let tree = match step {
-                Step::Tree(tree) => tree,
-                Step::LeavePrefix => {
-                    self.prefixes.pop();
-                    continue;
-                }
+        loop {
+            let Some(tree) = self.siblings.next() else {
+                let (_, outer) = self.groups.pop()?;
+                self.siblings = outer;
+                continue;
             };
             let (leaf, kind) = match &tree.kind {
                 MountTreeKind::Path(path) => (path, MountPathKind::Named),
                 MountTreeKind::Glob(path) => (path, MountPathKind::Glob),
                 MountTreeKind::Nested { prefix, trees } => {
-                    self.prefixes.push(prefix);
-                    self.work.push(Step::LeavePrefix);
-                    self.work.extend(trees.iter().rev().map(Step::Tree));
+                    let outer = std::mem::replace(&mut self.siblings, trees.iter());
+                    self.groups.push((prefix, outer));
                     continue;
                 }
                 MountTreeKind::File { .. } => continue,
@@ -87,13 +78,13 @@ impl<'a> MountPaths<'a> {
             if !include(leaf, kind, tree.alias.as_ref()) {
                 continue;
             }
-            let path = if self.prefixes.is_empty() {
+            let path = if self.groups.is_empty() {
                 leaf.clone()
             } else {
                 Path::new(
-                    self.prefixes
+                    self.groups
                         .iter()
-                        .copied()
+                        .map(|(prefix, _)| *prefix)
                         .chain(std::iter::once(leaf))
                         .flat_map(|part| part.segments.iter().cloned())
                         .collect(),
@@ -107,7 +98,6 @@ impl<'a> MountPaths<'a> {
                 span: tree.span,
             });
         }
-        None
     }
 }
 
