@@ -1,0 +1,44 @@
+module darwin_sync_client;
+mount core.sys.darwin.thread.{DarwinMutex, DarwinCondvar, DarwinOnce, DarwinThreadError};
+static mut RUNS: Int = 0;
+fn initialize() { unsafe { RUNS = RUNS + 1; } }
+fn under_lock() -> Int { 73 }
+static mut INITIALIZATIONS: Int = 0;
+fn initialize_after_retry() {
+    unsafe { INITIALIZATIONS = INITIALIZATIONS + 1; }
+    if unsafe { INITIALIZATIONS } == 1 { throw 31; }
+    initialize();
+}
+fn fails_under_lock() -> Int { throw 47 }
+fn probe_objects() -> Int {
+    let mut m = match DarwinMutex.new() { Result.Ok(value) => value, _ => return 1 };
+    let mut other = match DarwinMutex.new() { Result.Ok(value) => value, _ => return 2 };
+    let mut c = match DarwinCondvar.new() { Result.Ok(value) => value, _ => return 3 };
+    if m.lock().is_err() || m.try_lock() || !other.try_lock() { return 4; }
+    other.unlock();
+    match c.wait_timeout(&mut m, -1) {
+        Result.Err(DarwinThreadError.CondWaitFailed { .. }) => {},
+        _ => return 10,
+    }
+    if m.try_lock() { return 11; }
+    match c.wait_timeout(&mut m, 2) { Result.Ok(false) => {}, _ => return 5 }
+    if m.try_lock() { return 6; }
+    m.unlock();
+    c.signal();
+    c.broadcast();
+    match m.with_lock(under_lock) { Result.Ok(73) => {}, _ => return 7 }
+    let lock_failure = try { m.with_lock(fails_under_lock); false } recover |_| { true };
+    if !lock_failure || !m.try_lock() { return 12; }
+    m.unlock();
+    let mut first = DarwinOnce.new();
+    let mut second = DarwinOnce.new();
+    if first.is_complete() || second.is_complete() { return 8; }
+    let failed = try { first.call_once(initialize_after_retry); false } recover |_| { true };
+    if !failed || first.is_complete() { return 13; }
+    first.call_once(initialize_after_retry);
+    first.call_once(initialize_after_retry);
+    second.call_once(initialize);
+    if !first.is_complete() || !second.is_complete() || unsafe { RUNS } != 2 || unsafe { INITIALIZATIONS } != 2 { return 9; }
+    73
+}
+fn main() -> Int { probe_objects() }

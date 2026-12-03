@@ -1,0 +1,9 @@
+base/protocols.vr Drop
+base/result.vr Result Result<T,E>.is_err
+intrinsics/atomic.vr atomic_load_u32 atomic_store_u32 atomic_cas_u32 ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_RELAXED
+intrinsics/runtime/cbgr.vr cbgr_deallocate
+mem/allocator.vr AllocError cbgr_alloc_zeroed cbgr_dealloc
+sys/darwin/thread.vr LockedDarwinMutex Drop@LockedDarwinMutex.drop DarwinOnceGuard Drop@DarwinOnceGuard.drop DarwinMutex DarwinCondvar DarwinOnce DarwinThreadError DarwinMutex.new DarwinMutex.lock DarwinMutex.try_lock DarwinMutex.unlock DarwinMutex.with_lock Drop@DarwinMutex.drop DarwinCondvar.new DarwinCondvar.wait_timeout DarwinCondvar.signal DarwinCondvar.broadcast Drop@DarwinCondvar.drop DarwinOnce.new DarwinOnce.call_once DarwinOnce.is_complete yield_now ONCE_INIT ONCE_RUNNING ONCE_COMPLETE
+sys/darwin/libsystem.vr PthreadMutex PthreadMutexAttr PthreadCond PthreadCondAttr DarwinTimespec pthread_mutex_init pthread_mutex_lock pthread_mutex_trylock pthread_mutex_unlock pthread_mutex_destroy pthread_cond_init pthread_cond_timedwait pthread_cond_destroy pthread_cond_signal pthread_cond_broadcast sched_yield clock_gettime_ffi CLOCK_REALTIME errno __error
+sys/darwin/errno.vr ENOMEM EINVAL ETIMEDOUT
+base/maybe.vr Maybe

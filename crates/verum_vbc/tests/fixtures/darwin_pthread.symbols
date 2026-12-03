@@ -1,0 +1,14 @@
+base/protocols.vr Drop
+base/result.vr Result Result<T,E>.is_err
+base/mod.vr Maybe
+base/maybe.vr Maybe
+base/memory.vr Heap Heap<T>.try_new Heap<T>.as_ref Heap<T>.as_mut Heap<T>.into_raw Heap<T>.from_raw Drop@Heap<T>.drop Heap<T>.validate_cbgr Heap<T>.header_generation Heap<T>.current_epoch GEN_OFFSET EPOCH_CAPS_OFFSET drop
+mem/allocator.vr AllocError AllocError.message cbgr_alloc cbgr_dealloc
+mem/header.vr HEADER_SIZE GEN_OFFSET EPOCH_CAPS_OFFSET
+intrinsics/atomic.vr atomic_load_u32 atomic_store_u32 atomic_cas_u32 ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL
+intrinsics/runtime/cbgr.vr cbgr_deallocate
+intrinsics/memory.vr forget
+sys/darwin/thread.vr DarwinThread DarwinThreadFn DarwinThreadError callback_can_cross_thread ThreadEntryData take_thread_entry release_callback thread_entry native_thread_entry create_pthread join_pthread DarwinThread.spawn DarwinThread.start_packet DarwinThread.create DarwinThread.join DarwinThread.detach DarwinThread.id DarwinThread.is_finished Drop@DarwinThread.drop current_tid yield_now
+sys/darwin/libsystem.vr PthreadT PthreadAttr PthreadKey pthread_create pthread_join pthread_self pthread_detach pthread_threadid_np pthread_attr_init pthread_attr_setstacksize pthread_attr_destroy pthread_setspecific pthread_getspecific pthread_key_create sched_yield _exit getpagesize safe_page_size safe_getpid getpid safe_gettid random_u64 arc4random mmap_ffi mprotect munmap errno __error PROT_READ PROT_WRITE MAP_PRIVATE MAP_ANON PROT_NONE
+sys/darwin/tls.vr SysTlsError DarwinThreadControlBlock DarwinContextSlots DarwinContextEntry MAX_CONTEXT_SLOTS CONTEXT_STACK_DEPTH TCB_MAGIC TLS_KEY TLS_KEY_STATE CREATING READY tcb_destructor init_tls_key create_thread_tls cleanup_thread_tls guard_page_size get_tid_fast current_tcb_for_access get_current_tcb_raw get_current_tcb
+sys/darwin/errno.vr ENOMEM

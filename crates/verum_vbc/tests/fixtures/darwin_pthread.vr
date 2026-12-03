@@ -1,0 +1,39 @@
+module darwin_worker;
+mount core.sys.darwin.thread.{DarwinThread, DarwinThreadError, current_tid, yield_now};
+mount core.sys.darwin.tls.get_tid_fast;
+mount core.intrinsics.atomic.{atomic_load_u32, atomic_store_u32, ORDERING_ACQUIRE, ORDERING_RELEASE};
+
+static mut OPEN: UInt32 = 0;
+static mut ENTERED: UInt32 = 0;
+static mut CHILD: UInt64 = 0;
+fn worker(arg: &unsafe Byte) -> &unsafe Byte {
+    unsafe { atomic_store_u32(&mut ENTERED as *mut UInt32, 1, ORDERING_RELEASE); }
+    let mut attempts = 0;
+    while unsafe { atomic_load_u32(&mut OPEN as *const UInt32, ORDERING_ACQUIRE) } == 0 && attempts < 200000 {
+        yield_now();
+        attempts = attempts + 1;
+    }
+    match get_tid_fast() {
+        Maybe.Some(tid) => { unsafe { CHILD = tid; } arg }
+        Maybe.None => 0 as &unsafe Byte,
+    }
+}
+fn probe_native() -> Int {
+    let parent = current_tid();
+    let mut handle = match DarwinThread.spawn(worker, 73 as &unsafe Byte) {
+        Result.Ok(thread) => thread,
+        Result.Err(_) => return 1,
+    };
+    let id = handle.id();
+    if handle.is_finished() || id == 0 { return 2; }
+    unsafe { atomic_store_u32(&mut OPEN as *mut UInt32, 1, ORDERING_RELEASE); }
+    let output = match handle.join() {
+        Result.Ok(value) => value as Int,
+        Result.Err(_) => return 3,
+    };
+    if !handle.is_finished() || output != 73 { return 4; }
+    if unsafe { atomic_load_u32(&mut ENTERED as *const UInt32, ORDERING_ACQUIRE) } != 1 { return 5; }
+    if parent == 0 || id == parent || id != unsafe { CHILD } { return 6; }
+    match handle.join() { Result.Err(DarwinThreadError.AlreadyJoined) => 73, _ => 7 }
+}
+fn main() -> Int { probe_native() }

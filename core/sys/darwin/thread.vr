@@ -30,8 +30,8 @@ module core.sys.darwin.thread;
 // =============================================================================
 
 mount sys.common.OSError;
-mount core.intrinsics.{
-    spin_hint,
+mount core.intrinsics.runtime.sync.spin_hint;
+mount core.intrinsics.atomic.{
     atomic_load_u32, atomic_store_u32, atomic_cas_u32,
     atomic_fetch_add_u32,
     ORDERING_RELAXED, ORDERING_ACQUIRE, ORDERING_RELEASE,
@@ -40,16 +40,19 @@ mount super.libsystem.{
     PthreadT, PthreadAttr, PthreadMutex, PthreadMutexAttr,
     PthreadCond, PthreadCondAttr, DarwinTimespec,
     pthread_self, pthread_create, pthread_join, pthread_detach, pthread_exit,
+    pthread_attr_init, pthread_attr_setstacksize, pthread_attr_destroy,
     pthread_mutex_init, pthread_mutex_destroy, pthread_mutex_lock,
     pthread_mutex_trylock, pthread_mutex_unlock,
     pthread_cond_init, pthread_cond_destroy, pthread_cond_wait,
     pthread_cond_timedwait, pthread_cond_signal, pthread_cond_broadcast,
     pthread_threadid_np,
     __ulock_wait, __ulock_wake,
-    sched_yield,
+    sched_yield, _exit, clock_gettime_ffi, CLOCK_REALTIME,
     errno,
 };
 mount super.tls.{create_thread_tls, cleanup_thread_tls};
+mount super.errno.{ENOMEM, EINVAL, ETIMEDOUT};
+mount core.mem.allocator.{cbgr_alloc_zeroed, cbgr_dealloc};
 
 // =============================================================================
 // Error Type
@@ -65,6 +68,7 @@ public type DarwinThreadError is
     | CondInitFailed { code: Int }
     | CondWaitFailed { code: Int }
     | TlsInitFailed
+    | CapturedCallback
     | AlreadyJoined
     | AlreadyDetached
     ;
@@ -80,6 +84,7 @@ implement DarwinThreadError {
             CondInitFailed { code } => f"Failed to initialize condvar (code={code})",
             CondWaitFailed { code } => f"Failed to wait on condvar (code={code})",
             TlsInitFailed => "Failed to initialize TLS for new thread",
+            DarwinThreadError.CapturedCallback => "Thread callback carries a captured environment",
             DarwinThreadError.AlreadyJoined => "DarwinThread has already been joined",
             AlreadyDetached => "DarwinThread has already been detached",
         }
@@ -103,6 +108,7 @@ implement Debug for DarwinThreadError {
             CondInitFailed { code }   => f.write_str(f"CondInitFailed {{ code: {code} }}".as_str()),
             CondWaitFailed { code }   => f.write_str(f"CondWaitFailed {{ code: {code} }}".as_str()),
             TlsInitFailed             => f.write_str("TlsInitFailed"),
+            DarwinThreadError.CapturedCallback => f.write_str("CapturedCallback"),
             DarwinThreadError.AlreadyJoined             => f.write_str("AlreadyJoined"),
             AlreadyDetached           => f.write_str("AlreadyDetached"),
         }
@@ -119,6 +125,7 @@ implement PartialEq for DarwinThreadError {
             (MutexLockFailed { code: a },  MutexLockFailed { code: b })  => a == b,
             (CondInitFailed { code: a },   CondInitFailed { code: b })   => a == b,
             (CondWaitFailed { code: a },   CondWaitFailed { code: b })   => a == b,
+            (DarwinThreadError.CapturedCallback, DarwinThreadError.CapturedCallback) => true,
             (TlsInitFailed,                TlsInitFailed)                => true,
             (DarwinThreadError.AlreadyJoined,                DarwinThreadError.AlreadyJoined)                => true,
             (AlreadyDetached,              AlreadyDetached)              => true,
@@ -134,7 +141,7 @@ implement Eq for DarwinThreadError {}
 // =============================================================================
 
 /// DarwinThread handle
-public type DarwinThread is {
+public type affine DarwinThread is {
     /// pthread handle
     handle: PthreadT,
     /// DarwinThread ID (cached)
@@ -146,72 +153,145 @@ public type DarwinThread is {
 /// DarwinThread function type
 public type DarwinThreadFn is fn(&unsafe Byte) -> &unsafe Byte;
 
-/// DarwinThread entry wrapper data
-type ThreadEntryData is {
-    func: DarwinThreadFn,
-    arg: &unsafe Byte,
-};
+@intrinsic("callable_is_environment_free")
+fn callback_can_cross_thread<I, O>(callback: &fn(I) -> O) -> Bool;
 
-/// Internal thread entry point that initializes TLS
-fn thread_entry(data: &unsafe Byte) -> &unsafe Byte {
-    let entry_data = data as &ThreadEntryData;
+// A successful pthread_create transfers the packet and its callback slot to
+// exactly one named C entry. The payload itself contains only raw addresses.
+type ThreadEntryData is { callback: *mut Byte, arg: *mut Byte };
 
-    // Initialize TLS for this thread
-    match create_thread_tls() {
-        Result.Ok(_) => {}
-        Result.Err(_) => {
-            // TLS init failed - cannot proceed safely
-            return 0 as &unsafe Byte;
-        }
-    }
+fn take_thread_entry(data: *mut Byte) -> ThreadEntryData {
+    // SAFETY: this entry alone owns the allocated and initialized packet.
+    let packet: ThreadEntryData = unsafe { @intrinsic("heap_slot_take", data as &unsafe mut ThreadEntryData) };
+    let _ = cbgr_dealloc(data as &unsafe Byte);
+    packet
+}
 
-    // Call the actual thread function
-    let result = (entry_data.func)(entry_data.arg);
+fn release_callback<I, O>(slot: &unsafe mut fn(I) -> O) {
+    // SAFETY: the parent admitted this immutable callable before pthread_create.
+    // The operation retires its real carrier, including an owned empty closure.
+    let released: Bool = unsafe { @intrinsic("heap_slot_try_release_callable", slot) };
+    // A changed formation violates the exclusive transfer. No user cleanup
+    // or panic hook can safely cross the foreign entry in this case.
+    if !released { unsafe { _exit(70_i32); } }
+    let _ = cbgr_dealloc(slot as &unsafe Byte);
+}
 
-    // Cleanup TLS before thread exit
-    let _ = cleanup_thread_tls();
-
+fn thread_entry(data: *mut Byte) -> *mut Byte {
+    let packet = take_thread_entry(data);
+    let slot = packet.callback as &unsafe mut fn(&unsafe Byte) -> &unsafe Byte;
+    let result = if create_thread_tls().is_err() { 0 as *mut Byte } else {
+        // SAFETY: slot remains initialized throughout this invocation.
+        let callback: &fn(&unsafe Byte) -> &unsafe Byte = unsafe { @intrinsic("heap_slot_ref", slot) };
+        let outcome = try { (*callback)(packet.arg as &unsafe Byte) } recover |_| { 0 as &unsafe Byte };
+        let _ = cleanup_thread_tls();
+        outcome as *const Byte as *mut Byte
+    };
+    release_callback(slot);
     result
 }
 
+fn native_thread_entry(data: *mut Byte) -> *mut Byte {
+    let packet = take_thread_entry(data);
+    let slot = packet.callback as &unsafe mut fn(*mut Byte) -> *mut Byte;
+    // SAFETY: the parent transferred this initialized callback with its argument.
+    let callback: &fn(*mut Byte) -> *mut Byte = unsafe { @intrinsic("heap_slot_ref", slot) };
+    let result = try { (*callback)(packet.arg) } recover |_| { 0 as *mut Byte };
+    release_callback(slot);
+    result
+}
+
+fn create_pthread(handle: *mut PthreadT, attr: *const PthreadAttr, packet: *mut Byte, with_tls: Bool) -> Int32 {
+    // The FFI boundary requires the actual C trampoline for the selected declaration.
+    if with_tls {
+        unsafe { pthread_create(handle, attr, thread_entry, packet) }
+    } else {
+        unsafe { pthread_create(handle, attr, native_thread_entry, packet) }
+    }
+}
+
+// The C ABI writes the joined thread's returned pointer to a live machine word.
+fn join_pthread(handle: PthreadT) -> Result<&unsafe Byte, DarwinThreadError> {
+    let mut retval: USize = 0;
+    let result = unsafe { pthread_join(handle, &mut retval as *mut USize as *mut *mut Byte) };
+
+    if result != 0 {
+        return Result.Err(JoinFailed { code: result });
+    }
+
+    Result.Ok(retval as &unsafe Byte)
+}
+
 implement DarwinThread {
-    /// Spawn a new thread.
-    ///
-
-    /// The thread function will be called with TLS already initialized.
+    /// The callback receives its opaque argument on a pthread with initialized TLS.
     public fn spawn(func: DarwinThreadFn, arg: &unsafe Byte) -> Result<DarwinThread, DarwinThreadError> {
-        // Allocate entry data (leaked - thread will use it)
-        // In a real implementation, this would use proper allocation
-        let entry_data = ThreadEntryData {
-            func: func,
-            arg: arg,
+        DarwinThread.start_packet(func, arg as *const Byte as *mut Byte, 0, true)
+    }
+
+    /// The caller supplies its native entry, including TLS initialization and cleanup.
+    /// On success the new pthread receives arg. On failure it belongs to the caller.
+    public(in core) fn start_native(entry: fn(*mut Byte) -> *mut Byte, arg: *mut Byte, stack_size: USize)
+        -> Result<DarwinThread, DarwinThreadError>
+    {
+        DarwinThread.start_packet(entry, arg, stack_size, false)
+    }
+
+    fn start_packet<I, O>(action: fn(I) -> O, arg: *mut Byte, stack_size: USize, with_tls: Bool)
+        -> Result<DarwinThread, DarwinThreadError>
+    {
+        let callback = match Heap.try_new(action) {
+            Result.Ok(owner) => owner,
+            Result.Err(_) => return Result.Err(DarwinThreadError.CreateFailed { code: ENOMEM }),
         };
-
-        let mut handle = PthreadT(0);
-        let attr = PthreadAttr { _opaque: [0; 8] };  // Default attributes
-
-        let result = unsafe {
-            pthread_create(
-                &mut handle,
-                &attr,
-                thread_entry,
-                &entry_data as &unsafe Byte,
-            )
+        // The worker receives this exact slot after the parent has verified its live callable.
+        if !callback_can_cross_thread(callback.as_ref()) { return Result.Err(DarwinThreadError.CapturedCallback); }
+        let mut packet = match Heap.try_new(ThreadEntryData { callback: 0 as *mut Byte, arg }) {
+            Result.Ok(owner) => owner,
+            Result.Err(_) => return Result.Err(DarwinThreadError.CreateFailed { code: ENOMEM }),
         };
+        let slot = callback.into_raw();
+        packet.as_mut().callback = slot as *mut Byte;
+        let data = packet.into_raw();
+        match DarwinThread.create(data as *mut Byte, stack_size, with_tls) {
+            Result.Ok(thread) => Result.Ok(thread),
+            Result.Err(error) => {
+                // SAFETY: no child received either allocation when creation failed.
+                drop(unsafe { Heap.from_raw(data) });
+                drop(unsafe { Heap.from_raw(slot) });
+                Result.Err(error)
+            }
+        }
+    }
 
-        if result != 0 {
-            return Result.Err(CreateFailed { code: result });
+    fn create(data: *mut Byte, stack_size: USize, with_tls: Bool) -> Result<DarwinThread, DarwinThreadError> {
+        let mut handle_word: USize = 0;
+        let output = &mut handle_word as *mut USize as *mut PthreadT;
+        let code = if stack_size == 0 {
+            // A null attribute pointer requests the pthread defaults.
+            create_pthread(output, 0 as *const PthreadAttr, data, with_tls)
+        } else {
+            // The local buffer is live and aligned throughout the synchronous attribute calls.
+            let mut storage: PthreadAttr = [0_u64; 8];
+            let attr = (&mut storage[0]) as *mut UInt64 as *mut PthreadAttr;
+            let initialized = unsafe { pthread_attr_init(attr) };
+            if initialized != 0 {
+                return Result.Err(DarwinThreadError.CreateFailed { code: initialized as Int });
+            }
+            let configured = unsafe { pthread_attr_setstacksize(attr, stack_size) };
+            let created = if configured == 0 {
+                create_pthread(output, attr as *const PthreadAttr, data, with_tls)
+            } else { configured };
+            let _ = unsafe { pthread_attr_destroy(attr) };
+            created
+        };
+        if code != 0 {
+            return Result.Err(DarwinThreadError.CreateFailed { code: code as Int });
         }
 
-        // Get thread ID
         let mut tid: UInt64 = 0;
+        let handle = handle_word as PthreadT;
         unsafe { pthread_threadid_np(handle, &mut tid) };
-
-        Result.Ok(DarwinThread {
-            handle: handle,
-            tid: tid,
-            finished: false,
-        })
+        Result.Ok(DarwinThread { handle, tid, finished: false })
     }
 
     /// Wait for thread to finish and get its return value.
@@ -220,15 +300,9 @@ implement DarwinThread {
             return Result.Err(DarwinThreadError.AlreadyJoined);
         }
 
-        let mut retval: &unsafe Byte = 0 as &unsafe Byte;
-        let result = unsafe { pthread_join(self.handle, &mut retval) };
-
-        if result != 0 {
-            return Result.Err(JoinFailed { code: result });
-        }
-
+        let value = join_pthread(self.handle)?;
         self.finished = true;
-        Result.Ok(retval)
+        Result.Ok(value)
     }
 
     /// Detach thread (will be cleaned up automatically when done).
@@ -258,6 +332,12 @@ implement DarwinThread {
     }
 }
 
+implement Drop for DarwinThread {
+    fn drop(&mut self) {
+        if !self.finished { let _ = self.detach(); }
+    }
+}
+
 /// Get the current thread's pthread handle.
 /// Yield the remaining time slice to the scheduler.
 ///
@@ -281,7 +361,7 @@ public fn current_thread() -> PthreadT {
 /// Get the current thread's ID.
 public fn current_tid() -> UInt64 {
     let mut tid: UInt64 = 0;
-    unsafe { pthread_threadid_np(PthreadT(0), &mut tid) };
+    unsafe { pthread_threadid_np(0 as PthreadT, &mut tid) };
     tid
 }
 
@@ -295,33 +375,35 @@ public fn spawn(func: DarwinThreadFn, arg: &unsafe Byte) -> Result<DarwinThread,
 // =============================================================================
 
 /// DarwinMutex (mutual exclusion lock)
-public type DarwinMutex is {
-    inner: PthreadMutex,
-    initialized: Bool,
+public type affine DarwinMutex is {
+    inner: *mut PthreadMutex,
 };
+
+// A scoped acquisition releases the same native object during a normal return or an unwind.
+type affine LockedDarwinMutex is { address: *mut PthreadMutex };
+implement Drop for LockedDarwinMutex {
+    fn drop(&mut self) { unsafe { pthread_mutex_unlock(self.address) }; }
+}
 
 implement DarwinMutex {
     /// Create a new mutex.
     public fn new() -> Result<DarwinMutex, DarwinThreadError> {
-        let mut mutex = DarwinMutex {
-            inner: PthreadMutex { _opaque: [0; 8] },
-            initialized: false,
+        // A live pthread object must stay at the same aligned address until destruction.
+        let address = match cbgr_alloc_zeroed(PthreadMutex.size, PthreadMutex.alignment) {
+            Result.Ok((ptr, _, _)) => ptr as *mut PthreadMutex,
+            Result.Err(_) => return Result.Err(DarwinThreadError.MutexInitFailed { code: ENOMEM }),
         };
-
-        let attr = PthreadMutexAttr { _opaque: [0; 2] };
-        let result = unsafe { pthread_mutex_init(&mut mutex.inner, &attr) };
-
-        if result != 0 {
-            return Result.Err(MutexInitFailed { code: result });
+        let code = unsafe { pthread_mutex_init(address, 0 as *const PthreadMutexAttr) };
+        if code != 0 {
+            let _ = cbgr_dealloc(address as &unsafe Byte);
+            return Result.Err(DarwinThreadError.MutexInitFailed { code: code as Int });
         }
-
-        mutex.initialized = true;
-        Result.Ok(mutex)
+        Result.Ok(DarwinMutex { inner: address })
     }
 
     /// Lock the mutex (blocking).
     public fn lock(&mut self) -> Result<(), DarwinThreadError> {
-        let result = unsafe { pthread_mutex_lock(&mut self.inner) };
+        let result = unsafe { pthread_mutex_lock(self.inner) };
         if result != 0 {
             Result.Err(MutexLockFailed { code: result })
         } else {
@@ -334,29 +416,27 @@ implement DarwinMutex {
 
     /// Returns true if lock acquired, false if already locked.
     public fn try_lock(&mut self) -> Bool {
-        let result = unsafe { pthread_mutex_trylock(&mut self.inner) };
+        let result = unsafe { pthread_mutex_trylock(self.inner) };
         result == 0
     }
 
     /// Unlock the mutex.
     public fn unlock(&mut self) {
-        unsafe { pthread_mutex_unlock(&mut self.inner) };
+        unsafe { pthread_mutex_unlock(self.inner) };
     }
 
     /// Execute a function while holding the lock.
     public fn with_lock<T>(&mut self, f: fn() -> T) -> Result<T, DarwinThreadError> {
         self.lock()?;
-        let result = f();
-        self.unlock();
-        Result.Ok(result)
+        let guard = LockedDarwinMutex { address: self.inner };
+        Result.Ok(f())
     }
 }
 
 implement Drop for DarwinMutex {
     fn drop(&mut self) {
-        if self.initialized {
-            unsafe { pthread_mutex_destroy(&mut self.inner) };
-            self.initialized = false;
+        if unsafe { pthread_mutex_destroy(self.inner) } == 0 {
+            let _ = cbgr_dealloc(self.inner as &unsafe Byte);
         }
     }
 }
@@ -366,28 +446,24 @@ implement Drop for DarwinMutex {
 // =============================================================================
 
 /// Condition variable for thread synchronization
-public type DarwinCondvar is {
-    inner: PthreadCond,
-    initialized: Bool,
+public type affine DarwinCondvar is {
+    inner: *mut PthreadCond,
 };
 
 implement DarwinCondvar {
     /// Create a new condition variable.
     public fn new() -> Result<DarwinCondvar, DarwinThreadError> {
-        let mut cond = DarwinCondvar {
-            inner: PthreadCond { _opaque: [0; 6] },
-            initialized: false,
+        // A live pthread object must stay at the same aligned address until destruction.
+        let address = match cbgr_alloc_zeroed(PthreadCond.size, PthreadCond.alignment) {
+            Result.Ok((ptr, _, _)) => ptr as *mut PthreadCond,
+            Result.Err(_) => return Result.Err(DarwinThreadError.CondInitFailed { code: ENOMEM }),
         };
-
-        let attr = PthreadCondAttr { _opaque: [0; 2] };
-        let result = unsafe { pthread_cond_init(&mut cond.inner, &attr) };
-
-        if result != 0 {
-            return Result.Err(CondInitFailed { code: result });
+        let code = unsafe { pthread_cond_init(address, 0 as *const PthreadCondAttr) };
+        if code != 0 {
+            let _ = cbgr_dealloc(address as &unsafe Byte);
+            return Result.Err(DarwinThreadError.CondInitFailed { code: code as Int });
         }
-
-        cond.initialized = true;
-        Result.Ok(cond)
+        Result.Ok(DarwinCondvar { inner: address })
     }
 
     /// Wait on the condition variable.
@@ -396,7 +472,7 @@ implement DarwinCondvar {
     /// The mutex must be locked before calling. It will be unlocked
     /// while waiting and re-locked before returning.
     public fn wait(&mut self, mutex: &mut DarwinMutex) -> Result<(), DarwinThreadError> {
-        let result = unsafe { pthread_cond_wait(&mut self.inner, &mut mutex.inner) };
+        let result = unsafe { pthread_cond_wait(self.inner, mutex.inner) };
         if result != 0 {
             Result.Err(CondWaitFailed { code: result })
         } else {
@@ -409,9 +485,11 @@ implement DarwinCondvar {
 
     /// Returns Result.Ok(true) if signaled, Result.Ok(false) if timed out.
     public fn wait_timeout(&mut self, mutex: &mut DarwinMutex, timeout_ms: Int) -> Result<Bool, DarwinThreadError> {
-        // Calculate absolute timeout
+        if timeout_ms < 0 { return Result.Err(CondWaitFailed { code: EINVAL }); }
         let mut ts = DarwinTimespec { tv_sec: 0, tv_nsec: 0 };
-        unsafe { super.libsystem.clock_gettime_ffi(0, &mut ts) };  // CLOCK_REALTIME
+        if unsafe { clock_gettime_ffi(CLOCK_REALTIME as Int32, &mut ts) } != 0 {
+            return Result.Err(CondWaitFailed { code: errno() });
+        }
         ts.tv_sec += timeout_ms / 1000;
         ts.tv_nsec += (timeout_ms % 1000) * 1_000_000;
         if ts.tv_nsec >= 1_000_000_000 {
@@ -419,11 +497,11 @@ implement DarwinCondvar {
             ts.tv_nsec -= 1_000_000_000;
         }
 
-        let result = unsafe { pthread_cond_timedwait(&mut self.inner, &mut mutex.inner, &ts) };
+        let result = unsafe { pthread_cond_timedwait(self.inner, mutex.inner, &ts) };
 
         if result == 0 {
             Result.Ok(true)
-        } else if result == 60 {  // ETIMEDOUT on macOS
+        } else if result as Int == ETIMEDOUT {
             Result.Ok(false)
         } else {
             Result.Err(CondWaitFailed { code: result })
@@ -432,20 +510,19 @@ implement DarwinCondvar {
 
     /// Signal one waiting thread.
     public fn signal(&mut self) {
-        unsafe { pthread_cond_signal(&mut self.inner) };
+        unsafe { pthread_cond_signal(self.inner) };
     }
 
     /// Signal all waiting threads.
     public fn broadcast(&mut self) {
-        unsafe { pthread_cond_broadcast(&mut self.inner) };
+        unsafe { pthread_cond_broadcast(self.inner) };
     }
 }
 
 implement Drop for DarwinCondvar {
     fn drop(&mut self) {
-        if self.initialized {
-            unsafe { pthread_cond_destroy(&mut self.inner) };
-            self.initialized = false;
+        if unsafe { pthread_cond_destroy(self.inner) } == 0 {
+            let _ = cbgr_dealloc(self.inner as &unsafe Byte);
         }
     }
 }
@@ -503,47 +580,40 @@ implement DarwinSpinLock {
 // =============================================================================
 
 /// One-time initialization primitive
-public type DarwinOnce is {
-    state: UInt32,  // 0 = not run, 1 = running, 2 = complete
-    mutex: PthreadMutex,
+public type affine DarwinOnce is {
+    state: UInt32,
 };
 
 public const ONCE_INIT: UInt32 = 0;
 public const ONCE_RUNNING: UInt32 = 1;
 public const ONCE_COMPLETE: UInt32 = 2;
 
+// The winning caller publishes completion on success and restores the initial state on unwind.
+type affine DarwinOnceGuard is { state: *mut UInt32, terminal: UInt32 };
+implement Drop for DarwinOnceGuard {
+    fn drop(&mut self) { atomic_store_u32(self.state, self.terminal, ORDERING_RELEASE); }
+}
+
 implement DarwinOnce {
     /// Create a new DarwinOnce.
     public fn new() -> DarwinOnce {
-        DarwinOnce {
-            state: ONCE_INIT,
-            mutex: PthreadMutex { _opaque: [0; 8] },
-        }
+        DarwinOnce { state: ONCE_INIT }
     }
 
     /// Run the initialization function exactly once.
     public fn call_once(&mut self, init_fn: fn()) {
-        // Fast path: already initialized
-        if atomic_load_u32(&self.state, ORDERING_ACQUIRE) == ONCE_COMPLETE {
-            return;
-        }
-
-        // Slow path: need to initialize or wait
-        unsafe { pthread_mutex_lock(&mut self.mutex) };
-
-        match atomic_load_u32(&self.state, ORDERING_RELAXED) {
-            0 => {  // ONCE_INIT
-                atomic_store_u32(&mut self.state, ONCE_RUNNING, ORDERING_RELAXED);
+        let state = &mut self.state as *mut UInt32;
+        loop {
+            if atomic_load_u32(state as *const UInt32, ORDERING_ACQUIRE) == ONCE_COMPLETE { return; }
+            let (_, claimed) = atomic_cas_u32(state, ONCE_INIT, ONCE_RUNNING, ORDERING_ACQUIRE, ORDERING_RELAXED);
+            if claimed {
+                let mut guard = DarwinOnceGuard { state, terminal: ONCE_INIT };
                 init_fn();
-                atomic_store_u32(&mut self.state, ONCE_COMPLETE, ORDERING_RELEASE);
+                guard.terminal = ONCE_COMPLETE;
+                return;
             }
-            1 => {  // ONCE_RUNNING - another thread is initializing
-                // Just wait for it to complete
-            }
-            _ => {}  // ONCE_COMPLETE - already done
+            yield_now();
         }
-
-        unsafe { pthread_mutex_unlock(&mut self.mutex) };
     }
 
     /// Check if initialization is complete.
@@ -573,9 +643,6 @@ const ULF_NO_ERRNO: UInt32 = 0x01000000;
 
 /// ULF_WAKE_ALL flag — wake all waiters
 const ULF_WAKE_ALL: UInt32 = 0x00000100;
-
-/// macOS ETIMEDOUT
-const ETIMEDOUT: Int = 60;
 
 /// Wait on a futex-like address if value matches expected.
 ///

@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: stdlib, darwin, threads, async
+// @description: A Darwin pthread entry must finish synchronously.
+// @expected-error: E400
+// @expected-error-count: 1
+
+module asynchronous_worker;
+mount core.sys.darwin.thread.DarwinThread;
+async fn delayed(arg: &unsafe Byte) -> &unsafe Byte { arg }
+fn main() { let _ = DarwinThread.spawn(delayed, 0 as &unsafe Byte); }

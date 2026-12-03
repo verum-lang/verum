@@ -1,0 +1,11 @@
+module refused_worker;
+mount core.sys.darwin.thread.{DarwinThread, DarwinThreadError, DarwinThreadFn};
+fn probe_captured() -> Int {
+    let token: Int = 73;
+    let callback: DarwinThreadFn = move |arg: &unsafe Byte| if token == 73 { arg } else { 0 as &unsafe Byte };
+    match DarwinThread.spawn(callback, 73 as &unsafe Byte) {
+        Result.Err(DarwinThreadError.CapturedCallback) => 73,
+        _ => 1,
+    }
+}
+fn main() -> Int { probe_captured() }

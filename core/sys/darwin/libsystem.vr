@@ -296,14 +296,18 @@ extern {
     // errno-numbered value on failure. Migrated to Int32 for ABI honesty.
     /// Create thread
     public fn pthread_create(
-        thread: &mut PthreadT,
-        attr: &PthreadAttr,
-        start_routine: fn(&unsafe Byte) -> &unsafe Byte,
-        arg: &unsafe Byte,
+        thread: *mut PthreadT,
+        attr: *const PthreadAttr,
+        start_routine: fn(*mut Byte) -> *mut Byte,
+        arg: *mut Byte,
     ) -> Int32;
 
+    public fn pthread_attr_init(attr: *mut PthreadAttr) -> Int32;
+    public fn pthread_attr_setstacksize(attr: *mut PthreadAttr, size: USize) -> Int32;
+    public fn pthread_attr_destroy(attr: *mut PthreadAttr) -> Int32;
+
     /// Join thread
-    public fn pthread_join(thread: PthreadT, value_ptr: &mut (&unsafe Byte)) -> Int32;
+    public fn pthread_join(thread: PthreadT, value_ptr: *mut *mut Byte) -> Int32;
 
     /// Detach thread
     public fn pthread_detach(thread: PthreadT) -> Int32;
@@ -312,41 +316,41 @@ extern {
     public fn pthread_exit(value_ptr: &unsafe Byte) -> !;
 
     /// Initialize mutex
-    public fn pthread_mutex_init(mutex: &mut PthreadMutex, attr: &PthreadMutexAttr) -> Int32;
+    public fn pthread_mutex_init(mutex: *mut PthreadMutex, attr: *const PthreadMutexAttr) -> Int32;
 
     /// Destroy mutex
-    public fn pthread_mutex_destroy(mutex: &mut PthreadMutex) -> Int32;
+    public fn pthread_mutex_destroy(mutex: *mut PthreadMutex) -> Int32;
 
     /// Lock mutex
-    public fn pthread_mutex_lock(mutex: &mut PthreadMutex) -> Int32;
+    public fn pthread_mutex_lock(mutex: *mut PthreadMutex) -> Int32;
 
     /// Try lock mutex
-    public fn pthread_mutex_trylock(mutex: &mut PthreadMutex) -> Int32;
+    public fn pthread_mutex_trylock(mutex: *mut PthreadMutex) -> Int32;
 
     /// Unlock mutex
-    public fn pthread_mutex_unlock(mutex: &mut PthreadMutex) -> Int32;
+    public fn pthread_mutex_unlock(mutex: *mut PthreadMutex) -> Int32;
 
     /// Initialize condition variable
-    public fn pthread_cond_init(cond: &mut PthreadCond, attr: &PthreadCondAttr) -> Int32;
+    public fn pthread_cond_init(cond: *mut PthreadCond, attr: *const PthreadCondAttr) -> Int32;
 
     /// Destroy condition variable
-    public fn pthread_cond_destroy(cond: &mut PthreadCond) -> Int32;
+    public fn pthread_cond_destroy(cond: *mut PthreadCond) -> Int32;
 
     /// Wait on condition variable
-    public fn pthread_cond_wait(cond: &mut PthreadCond, mutex: &mut PthreadMutex) -> Int32;
+    public fn pthread_cond_wait(cond: *mut PthreadCond, mutex: *mut PthreadMutex) -> Int32;
 
     /// Timed wait on condition variable
     public fn pthread_cond_timedwait(
-        cond: &mut PthreadCond,
-        mutex: &mut PthreadMutex,
+        cond: *mut PthreadCond,
+        mutex: *mut PthreadMutex,
         abstime: &DarwinTimespec,
     ) -> Int32;
 
     /// Signal condition variable
-    public fn pthread_cond_signal(cond: &mut PthreadCond) -> Int32;
+    public fn pthread_cond_signal(cond: *mut PthreadCond) -> Int32;
 
     /// Broadcast condition variable
-    public fn pthread_cond_broadcast(cond: &mut PthreadCond) -> Int32;
+    public fn pthread_cond_broadcast(cond: *mut PthreadCond) -> Int32;
 
     // =========================================================================
     // Low-level ulock (futex equivalent on macOS/XNU)
@@ -689,36 +693,27 @@ extern {
 // Type Definitions
 // =============================================================================
 
-/// pthread_t type
-public type PthreadT is (Int);
+/// Darwin's pthread_t is an opaque pointer.
+public type PthreadT is *mut Byte;
 
 /// Darwin defines pthread_key_t as an unsigned long.
 public type PthreadKey is USize;
 
-/// pthread_attr_t (opaque)
-public type PthreadAttr is {
-    _opaque: [Int; 8],
-};
+/// Opaque, eight-byte-aligned storage for the 64-byte Darwin LP64 pthread_attr_t.
+/// Only pthread_attr_init and the other pthread attribute functions interpret it.
+public type PthreadAttr is [UInt64; 8];
 
 /// pthread_mutex_t (opaque)
-public type PthreadMutex is {
-    _opaque: [Int; 8],
-};
+public type PthreadMutex is [UInt64; 8];
 
 /// pthread_mutexattr_t (opaque)
-public type PthreadMutexAttr is {
-    _opaque: [Int; 2],
-};
+public type PthreadMutexAttr is [UInt64; 2];
 
 /// pthread_cond_t (opaque)
-public type PthreadCond is {
-    _opaque: [Int; 6],
-};
+public type PthreadCond is [UInt64; 6];
 
 /// pthread_condattr_t (opaque)
-public type PthreadCondAttr is {
-    _opaque: [Int; 2],
-};
+public type PthreadCondAttr is [UInt64; 2];
 
 /// Mach port type
 public type MachPort is (UInt32);
