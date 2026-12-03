@@ -1,0 +1,58 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, retrieval
+module agent_memory_store_client;
+mount core.math.agent.MemoryStore;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.internal.Value;
+mount core.math.nn.Module;
+mount core.math.tensor.DynTensor;
+
+type Direction is ();
+implement Module<Text, DynTensor<Float>> for Direction {
+    fn forward(&self, input: Text) -> DynTensor<Float> {
+        provide ComputeDevice = CPUDevice;
+        let coordinates: [Float; 2] = if input == "west" { [-3.0, 0.0] }
+            else if input == "north" { [0.0, 2.0] }
+            else if input == "diagonal" { [3.0, 4.0] }
+            else if input == "east" { [5.0e307, 0.0] }
+            else {
+                assert(input == "east again", "unexpected embedding request");
+                [1.0e-300, 0.0]
+            };
+        DynTensor<Float>.from_slice(&coordinates[..], &[2])
+    }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+
+fn retire(metadata: &Map<Text, Value>) -> Bool { metadata.contains_key("remove") }
+
+fn probe_memory_alignment() -> Int {
+    let encoder: Direction = Direction;
+    let mut store = MemoryStore.new(encoder, 2);
+    assert(store.is_empty() && store.retrieve(&"unused", 4).is_empty());
+    let mut marked: Map<Text, Value> = Map.new();
+    marked.insert("remove", 1_u64);
+    let blank: Map<Text, Value> = Map.new();
+    store.add("west", blank);
+    let mut batch_metadata: List<Map<Text, Value>> = List.new();
+    batch_metadata.push(blank);
+    batch_metadata.push(marked);
+    batch_metadata.push(blank);
+    batch_metadata.push(blank);
+    store.add_batch(["north", "east", "diagonal", "east again"], batch_metadata);
+    assert(store.len() == 5 && store.retrieve(&"unused", 0).is_empty());
+    let ranked = store.retrieve(&"east", 9);
+    assert(ranked.len() == 5 && ranked[0].0 == "east" && ranked[1].0 == "east again");
+    assert(ranked[2].0 == "diagonal" && (ranked[2].1 - 0.6).abs() < 0.000001);
+    assert(ranked[3].0 == "north" && ranked[3].1 == 0.0 && ranked[4].0 == "west" && ranked[4].1 == -1.0);
+    store.remove(retire);
+    let after = store.retrieve(&"east", 2);
+    assert(store.len() == 4 && after.len() == 2 && after[0].0 == "east again" && after[1].0 == "diagonal");
+    73
+}
+
+fn main() -> Int { if probe_memory_alignment() == 73 { 0 } else { 1 } }

@@ -41,7 +41,7 @@ mount core.math.tensor.{
     add, sub, mul, div, matmul, softmax, argmax, argmax_axis, topk,
     reshape, flatten, unsqueeze, squeeze, transpose, clip,
     sum_axis, mean_axis, min_axis, max_axis, norm_axis,
-    index_select,
+    div_scalar, index_select, tensor_abs, tensor_dot, tensor_max,
 };
 mount core.collections.deque.Deque;
 mount core.base.memory.replace;
@@ -768,11 +768,15 @@ where
 // Memory Store
 // =============================================================================
 
-// Vector memory store for retrieval-augmented generation (RAG)
+type MemoryEntry is {
+    embedding: DynTensor<Float>,
+    content: Text,
+    metadata: Map<Text, Value>,
+};
+
+// Each stored embedding has unit length and owns its content and metadata.
 public type MemoryStore<E> is {
-    embeddings: DynTensor<Float>,   // [num_memories, embed_dim]
-    contents: List<Text>,
-    metadata: List<Map<Text, Value>>,
+    entries: List<MemoryEntry>,
     embed_model: E,
     embed_dim: USize,
 };
@@ -780,10 +784,9 @@ public type MemoryStore<E> is {
 implement<E: Module<Text, DynTensor<Float>>> MemoryStore<E> {
     // Create new memory store
     public fn new(embed_model: E, embed_dim: USize) -> Self {
+        assert(embed_dim > 0, "memory embeddings need a positive dimension");
         MemoryStore {
-            embeddings: zeros(&[0, embed_dim]),
-            contents: List.new(),
-            metadata: List.new(),
+            entries: List.new(),
             embed_model,
             embed_dim,
         }
@@ -791,68 +794,67 @@ implement<E: Module<Text, DynTensor<Float>>> MemoryStore<E> {
 
     // Add memory
     public fn add(&mut self, content: Text, metadata: Map<Text, Value>) {
-        let text_input: Text = content.clone();
-        let embedding: DynTensor<Float> = self.embed_model.forward(text_input);
-        self.embeddings = cat(&[&self.embeddings, &embedding.unsqueeze(0)], 0);
-        self.contents.push(content);
-        self.metadata.push(metadata);
+        let embedding = memory_unit_vector(self.embed_model.forward(content.clone()), self.embed_dim);
+        self.entries.push(MemoryEntry { embedding, content, metadata });
     }
 
     // Add multiple memories
     public fn add_batch(&mut self, contents: List<Text>, metadata_list: List<Map<Text, Value>>) {
-        for (content, meta) in contents.iter().zip(metadata_list.iter()) {
-            self.add(content.clone(), meta.clone());
+        assert(contents.len() == metadata_list.len(), "each memory needs one metadata map");
+        let mut metadata = metadata_list.into_iter();
+        for content in contents {
+            self.add(content, metadata.next().unwrap());
         }
     }
 
     // Retrieve top-k similar memories
     public fn retrieve(&self, query: &Text, k: USize) -> List<(Text, Float)> {
-        if self.contents.is_empty() {
-            return List.new();
+        let mut matches: List<(Text, Float)> = List.new();
+        if self.entries.is_empty() || k == 0 { return matches; }
+        let direction = memory_unit_vector(self.embed_model.forward(query.clone()), self.embed_dim);
+        let mut scores: List<(Int, Float)> = List.new();
+        for i in 0..self.entries.len() {
+            scores.push((i, tensor_dot(&self.entries[i].embedding, &direction)));
         }
-
-        let query_text: Text = query.clone();
-        let query_embed: DynTensor<Float> = self.embed_model.forward(query_text);
-
-        // Cosine similarity
-        let query_norm = div(&query_embed, &norm(&query_embed));
-        let embed_norms = div(&self.embeddings, &norm_axis(&self.embeddings, -1).unsqueeze(-1));
-        let similarities = matmul(&embed_norms, &query_norm.unsqueeze(-1)).squeeze(-1);
-
-        // Top-k
-        let (values, indices) = topk(&similarities, k.min(self.contents.len()));
-
-        indices.iter().enumerate().map(|(i, &idx)| {
-            (self.contents[idx as USize].clone(), values.item_at(i))
-        }).collect()
+        scores.sort_by(compare_memory_scores);
+        let count = k.min(scores.len() as USize);
+        for i in (0 as USize)..count {
+            let (index, score) = scores[i];
+            matches.push((self.entries[index].content.clone(), score));
+        }
+        matches
     }
 
     // Remove memories by filter
     public fn remove(&mut self, filter: fn(&Map<Text, Value>) -> Bool) {
-        let keep_indices: List<USize> = self.metadata.iter()
-            .enumerate()
-            .filter(|(_, m)| !filter(m))
-            .map(|(i, _)| i)
-            .collect();
-
-        if keep_indices.len() == self.contents.len() {
-            return; // Nothing to remove
-        }
-
-        self.embeddings = index_select(&self.embeddings, 0, &from_slice_usize(&keep_indices));
-        self.contents = keep_indices.iter().map(|&i| self.contents[i].clone()).collect();
-        self.metadata = keep_indices.iter().map(|&i| self.metadata[i].clone()).collect();
+        self.entries.retain(|entry| !filter(&entry.metadata));
     }
 
     // Get number of stored memories
     public fn len(&self) -> USize {
-        self.contents.len()
+        self.entries.len() as USize
     }
 
     // Check if store is empty
     public fn is_empty(&self) -> Bool {
-        self.contents.is_empty()
+        self.entries.is_empty()
     }
+}
+
+fn memory_unit_vector(embedding: DynTensor<Float>, dimension: USize) -> DynTensor<Float> {
+    assert(embedding.rank() == 1 && embedding.dim(0) == dimension, "wrong memory embedding shape");
+    let scale = tensor_max(&tensor_abs(&embedding));
+    assert(scale.is_finite() && scale > 0.0, "cosine similarity needs a finite nonzero embedding");
+    let scaled = div_scalar(&embedding, scale);
+    let length = tensor_dot(&scaled, &scaled).sqrt();
+    assert(length.is_finite(), "cosine similarity needs finite coordinates");
+    div_scalar(&scaled, length)
+}
+
+fn compare_memory_scores(a: &(Int, Float), b: &(Int, Float)) -> Ordering {
+    if a.1 > b.1 { Ordering.Less }
+    else if a.1 < b.1 { Ordering.Greater }
+    else { a.0.cmp(&b.0) }
 }
 
 // =============================================================================
