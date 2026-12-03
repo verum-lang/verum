@@ -53,6 +53,37 @@ fn rejects_method(source: &str) {
     );
 }
 
+#[test]
+fn concrete_method_checks_its_own_associated_family_in_the_where_clause() {
+    let declarations = r#"
+        module conditional;
+        type Allowed is protocol {};
+        type Enabled is { value:Int };
+        type Disabled is { value:Int };
+        implement Allowed for Enabled {}
+        type Source is protocol {
+            type Item;
+            fn guarded(&self)->Int where Self.Item:Allowed { 73 }
+        };
+        type Sibling is protocol { type Item; };
+        type Both is { value:Int };
+    "#;
+    for (selected, sibling, allowed) in [
+        ("Enabled", "Disabled", true),
+        ("Disabled", "Enabled", false),
+    ] {
+        let client = format!("{declarations}
+            implement Source for Both {{ type Item={selected}; }}
+            implement Sibling for Both {{ type Item={sibling}; }}
+            fn read()->Int {{ Both{{value:9}}.guarded() }}");
+        if allowed {
+            accepts(&client);
+        } else {
+            rejects_method(&client);
+        }
+    }
+}
+
 const DECLARATIONS: &str = r#"
     module conditional;
     type Allowed is protocol {};

@@ -743,6 +743,43 @@ fn consuming_methods_with_value_arguments_keep_the_loans_of_the_item_accumulator
 }
 
 #[test]
+fn an_imported_method_keeps_its_associated_owner_in_where_clauses() {
+    let api = r#"
+        module archive.equalities;
+        public type Enabled is protocol {};
+        public type Supplier is protocol {
+            type Item;
+            fn guarded(&self)->Int where Self.Item:Enabled { 73 }
+        };
+        public type Sibling is protocol { type Item; };
+    "#;
+    for interface in [true, false] {
+        let metadata = publish(&produce(api, interface)).expect("reopened method declarations");
+        for eager in [false, true] {
+            for (chosen, other, valid) in [("First", "Second", true), ("Second", "First", false)] {
+                let client = format!(r#"
+                    mount archive.equalities.{{Enabled,Supplier,Sibling}};
+                    type First is {{ n:Int }};
+                    type Second is {{ n:Int }};
+                    type Both is {{ n:Int }};
+                    implement Enabled for First {{}}
+                    implement Supplier for Both {{ type Item={chosen}; }}
+                    implement Sibling for Both {{ type Item={other}; }}
+                    fn sample()->Int {{ Both{{n:9}}.guarded() }}
+                "#);
+                let failures = consumer_errors(&metadata, &client, eager);
+                if valid {
+                    assert!(failures.is_empty(), "selected {chosen}, eager={eager}: {failures:?}");
+                } else {
+                    assert!(failures.iter().any(|e| e.starts_with("E405 ")),
+                        "selected {chosen}, eager={eager}: {failures:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_fallible_default_keeps_item_loans_on_early_and_normal_returns() {
     let api = r#"
         module archive.equalities;

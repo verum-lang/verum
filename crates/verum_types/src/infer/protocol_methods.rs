@@ -262,19 +262,25 @@ impl TypeChecker {
                         ));
                     };
                     let equalities = self.declared_where_equalities(ty, bounds)?;
-                    if !equalities.is_empty() {
-                        // A projected equation retains the protocol header
-                        // that selected its member before Self is substituted.
-                        for premise in &self.source_type_registration.projection_assumptions {
-                            if !scope.where_clauses.contains(premise) {
-                                scope.where_clauses.push(premise.clone());
-                            }
-                        }
-                    }
+                    let has_equations = !equalities.is_empty();
                     self.source_type_registration.type_equalities.extend(equalities.iter().cloned());
                     scope.type_equalities.extend(equalities);
                     let subject = self.ast_to_type(ty)?;
                     let bounds = self.convert_type_bounds_for_receiver(bounds, Some(&subject))?;
+                    let projects_self = |ty: &Type| ty.contains_type(|part| part.self_projection_name().is_some());
+                    let uses_self_family = projects_self(&subject) || bounds.iter().any(|bound|
+                        bound.args.iter().chain(bound.associated_types.values()).any(projects_self));
+                    if has_equations || uses_self_family {
+                        // Preserve the declaring protocol of Self.Item before
+                        // replacing Self with a concrete receiver in this method.
+                        for premise in &self.source_type_registration.projection_assumptions {
+                            if (has_equations || premise.ty.is_declared_self())
+                                && !scope.where_clauses.contains(premise)
+                            {
+                                scope.where_clauses.push(premise.clone());
+                            }
+                        }
+                    }
                     let clause = crate::protocol::WhereClause { ty: subject, bounds };
                     self.source_type_registration.projection_assumptions.push(clause.clone());
                     scope.where_clauses.push(clause);
