@@ -60,6 +60,7 @@ fn postgres_backup_clones_keep_the_workers_failure_after_the_terminal_event_was_
             "semaphore_waiters.symbols",
             "database_stream_completion.symbols",
             "postgres_backup_close.symbols",
+            "tcp_read_interrupt.symbols",
         ],
     );
     joined_task::check_both_images(
@@ -80,6 +81,7 @@ fn mysql_binlog_clones_drain_the_terminal_event_and_observe_the_same_outcome() {
             "semaphore_waiters.symbols",
             "database_stream_completion.symbols",
             "mysql_binlog_close.symbols",
+            "tcp_read_interrupt.symbols",
         ],
     );
     joined_task::check_both_images(

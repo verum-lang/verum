@@ -21,14 +21,14 @@
 //   The actor:
 //     1. Pre-start: opens PgReplicationConnection (physical mode)
 //        + issues BASE_BACKUP via base_backup.start (sync). Both
-//        run inside spawn_blocking; the await on the join handle
+//        run on the blocking worker; the startup notification
 //        yields to the executor while connect + handshake + the
 //        BASE_BACKUP command + tablespace-metadata read all run.
 //     2. Once tablespace metadata is in hand, returns the
 //        AsyncBaseBackupSession handle to the caller (synchronous-
 //        looking access to tablespaces() — the metadata is
 //        already eagerly read).
-//     3. A second spawn_blocking task drains the session:
+//     3. The same worker drains its session:
 //          for each tablespace: next_tablespace_data → push
 //            BseTsChunk events; on Maybe.None push BseTsEnd.
 //          drain manifest_bytes → push BseManifestChunk; push
@@ -78,8 +78,10 @@ mount core.database.postgres.base_backup.{
     BaseBackupOptions, BaseBackupSession, BackupTablespace,
     start,
 };
-mount core.async.channel.{Sender, SerializedReceiver, bounded_channel};
-mount core.async.task.{spawn_blocking, JoinHandle};
+mount core.async.channel.{Sender, SerializedReceiver, OneshotSender, bounded_channel, oneshot};
+mount core.async.task.{WorkerOperation, spawn_worker_operation};
+mount core.sync.Send;
+mount core.net.tcp.{TcpReadLease, TcpReadInterrupt, read_interrupt_pair};
 
 // =============================================================================
 // Tunables
@@ -108,6 +110,7 @@ public type BackupStreamEvent is
 // =============================================================================
 
 type BackupShared is {
+    interrupt: TcpReadInterrupt,
     /// Eagerly-read tablespace metadata. Available before the
     /// caller drains the chunk stream — useful for sizing a
     /// receive buffer or reserving disk per tablespace.
@@ -164,28 +167,18 @@ public async fn connect_and_start_async(
     cfg: PgReplicationConfig,
     opts: BaseBackupOptions,
 ) -> Result<AsyncBaseBackupSession, DbError> {
-    // Phase 1 — sync connect + sync start (offloaded to blocking pool).
-    let init_jh: JoinHandle<Result<BaseBackupSession, DbError>> =
-        spawn_blocking(move || -> Result<BaseBackupSession, DbError> {
-        let conn = core.database.postgres.replication.connect_replication(&cfg)?;
-        core.database.postgres.base_backup.start(conn, &opts)
-    });
-    let session: BaseBackupSession = match init_jh.await {
-        Result.Ok(r)  => r?,
+    let (event_tx, event_rx) = bounded_channel<BackupStreamEvent>(DEFAULT_EVENT_CAPACITY);
+    let (ready, startup) = oneshot<Result<List<BackupTablespace>, DbError>>();
+    let (lease, interrupt) = read_interrupt_pair();
+    let job = BackupJob { cfg, opts, event_tx, ready, lease };
+    let join = spawn_worker_operation(job);
+    let tablespaces = match startup.await {
+        Result.Ok(result) => result?,
         Result.Err(_) => { return Result.Err(actor_dropped("init: blocking-pool join")); }
     };
 
-    let tablespaces: List<BackupTablespace> = *session.tablespaces();
-
-    // Phase 2 — launch drain actor.
-    let (event_tx, event_rx) = bounded_channel<BackupStreamEvent>(DEFAULT_EVENT_CAPACITY);
-
-    let join = spawn_blocking(move || -> Result<(), DbError> {
-        run_drain(session, event_tx)
-    });
-
     let shared = BackupShared {
-        tablespaces: tablespaces,
+        tablespaces: tablespaces, interrupt,
         event_rx: SerializedReceiver.new(event_rx),
         completion: StreamCompletion.new(join),
     };
@@ -195,6 +188,39 @@ public async fn connect_and_start_async(
 // =============================================================================
 // Drain loop
 // =============================================================================
+
+type affine BackupJob is {
+    cfg: PgReplicationConfig,
+    opts: BaseBackupOptions,
+    event_tx: Sender<BackupStreamEvent>,
+    ready: OneshotSender<Result<List<BackupTablespace>, DbError>>,
+    lease: TcpReadLease,
+};
+
+implement Send for BackupJob {}
+implement WorkerOperation for BackupJob {
+    type Output = Result<(), DbError>;
+    async fn run(self) -> Result<(), DbError> { start_backup(self) }
+}
+
+fn start_backup(job: BackupJob) -> Result<(), DbError> {
+    let BackupJob { cfg, opts, event_tx, ready, lease } = job;
+    let conn = match connect_replication(&cfg) {
+        Result.Ok(conn) => conn,
+        Result.Err(error) => { let _ = ready.send(Result.Err(error)); return Result.Ok(()); }
+    };
+    if let Result.Err(error) = conn.conn_ref().attach_read_interrupt(&lease) {
+        let _ = ready.send(Result.Err(error));
+        return Result.Ok(());
+    }
+    let session = match start(conn, &opts) {
+        Result.Ok(session) => session,
+        Result.Err(error) => { let _ = ready.send(Result.Err(error)); return Result.Ok(()); }
+    };
+    let tablespaces: List<BackupTablespace> = *session.tablespaces();
+    if ready.send(Result.Ok(tablespaces)) is Result.Err(_) { return Result.Ok(()); }
+    run_drain(session, event_tx)
+}
 
 fn send_event(tx: &Sender<BackupStreamEvent>, event: BackupStreamEvent) -> Result<(), DbError> {
     match tx.send(event) {

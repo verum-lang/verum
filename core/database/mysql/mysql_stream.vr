@@ -29,7 +29,7 @@
 module core.database.mysql.mysql_stream;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
-mount core.net.tcp.TcpStream;
+mount core.net.tcp.{TcpStream, TcpReadLease};
 mount core.net.tls.{TlsStream, TlsConfig, LegacyTlsError};
 mount core.net.addr.SocketAddr;
 mount core.io.IoError;
@@ -43,6 +43,13 @@ public type MysqlStream is
     | MsTls(TlsStream);
 
 implement MysqlStream {
+    public(in core.database.mysql) fn attach_read_interrupt(&self, lease: &TcpReadLease) -> Result<(), IoError> {
+        match self {
+            MsPlain(tcp) => lease.attach(tcp),
+            MsTls(tls) => tls.attach_read_interrupt(lease),
+        }
+    }
+
     /// Read the local endpoint without exposing the transport.
     public fn local_addr(&self) -> Result<SocketAddr, IoError> {
         match self {

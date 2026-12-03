@@ -39,7 +39,7 @@ mount core.async.poll.{Poll};
 mount core.async.waker.{Context};
 mount core.async.future.{Future};
 mount core.async.cancellation.{CancellationToken, CancellationError};
-mount core.net.tcp.{TcpStream};
+mount core.net.tcp.{TcpStream, TcpReadLease};
 mount core.net.addr.SocketAddr;
 
 // =============================================================================
@@ -430,6 +430,10 @@ async fn negotiate(
 }
 
 implement TlsStream {
+    public(in core) fn attach_read_interrupt(&self, lease: &TcpReadLease) -> Result<(), IoError> {
+        lease.attach(&self.inner)
+    }
+
     /// Perform a TLS client handshake over an existing TCP connection.
     ///
 

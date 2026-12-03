@@ -44,7 +44,7 @@ mount core.base.result.{Result, Ok, Err};
 mount core.base.maybe.{Maybe, None, Some};
 mount core.text.text.Text;
 mount core.collections.list.List;
-mount core.net.tcp.TcpStream;
+mount core.net.tcp.{TcpStream, TcpReadLease};
 mount core.database.common.error.{DbError, AdapterId, AdapterSpecific};
 mount core.database.mysql.config.{
     MysqlConfig, MysqlTlsMode,
@@ -243,6 +243,15 @@ fn connect_transport(config: &MysqlConfig) -> Result<TcpStream, DbError> {
 }
 
 implement MysqlConnection {
+    public(in core.database.mysql) fn attach_read_interrupt(&self, lease: &TcpReadLease) -> Result<(), DbError> {
+        match self.stream.attach_read_interrupt(lease) {
+            Result.Ok(()) => Result.Ok(()),
+            Result.Err(error) => Result.Err(DbError.Adapter(
+                AdapterSpecific.new(AdMysql, "READ_INTERRUPT", f"{error}", false)
+            )),
+        }
+    }
+
     public fn state(&self) -> MysqlConnState { self.state.clone() }
     public fn server_version(&self) -> Text { self.server_version.clone() }
     public fn connection_id(&self) -> Int { self.connection_id }

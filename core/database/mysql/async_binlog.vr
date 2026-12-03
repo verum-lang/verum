@@ -61,15 +61,17 @@ mount core.database.common.actor.StreamCompletion;
 mount base.{Result, Ok, Err, Text, Maybe, None, Some, Bool};
 mount collections.List;
 mount core.database.common.error.{
-    DbError, AdapterId, AdMysql, AdapterSpecific,
+    DbError, AdapterId, AdMysql, AdapterSpecific, ConnectionErrorKind,
 };
 mount core.database.mysql.config.MysqlConfig;
 mount core.database.mysql.binlog.{
     BinlogConfig, BinlogStream, BinlogEvent,
-    connect_binlog,
+    start_binlog_dump,
 };
-mount core.async.channel.{Sender, Receiver, SerializedReceiver, TryRecvError, bounded_channel};
-mount core.async.task.spawn_blocking;
+mount core.async.channel.{Sender, Receiver, SerializedReceiver, TryRecvError, OneshotSender, bounded_channel, oneshot};
+mount core.async.task.{WorkerOperation, spawn_worker_operation};
+mount core.sync.Send;
+mount core.net.tcp.{TcpReadLease, TcpReadInterrupt, read_interrupt_pair};
 
 // =============================================================================
 // Tunables
@@ -95,9 +97,17 @@ public type MysqlBinlogActorEvent is
 
 type BinlogShared is {
     shutdown: Sender<()>,
+    interrupt: TcpReadInterrupt,
     events: SerializedReceiver<MysqlBinlogActorEvent>,
     completion: StreamCompletion,
 };
+
+implement Drop for BinlogShared {
+    fn drop(&mut self) {
+        let _ = self.shutdown.try_send(());
+        let _ = self.interrupt.interrupt();
+    }
+}
 
 public type AsyncMysqlBinlogStream is { inner: Shared<BinlogShared> };
 
@@ -134,6 +144,9 @@ implement AsyncMysqlBinlogStream {
         // A full queue already contains the shutdown signal. A disconnected
         // worker has already closed its event channel.
         let _ = state.shutdown.try_send(());
+        if let Result.Err(error) = state.interrupt.interrupt() {
+            return Result.Err(DbError.Adapter(AdapterSpecific.new(AdMysql, "READ_INTERRUPT", f"{error}", false)));
+        }
         loop {
             match self.next_event().await {
                 Maybe.Some(MbaEvent(_)) => {},
@@ -151,30 +164,25 @@ implement AsyncMysqlBinlogStream {
 // Constructor
 // =============================================================================
 
-/// Open a sync binlog stream (offloaded to spawn_blocking — the
-/// SCRAM handshake + COM_BINLOG_DUMP[_GTID] are sync), then launch
-/// the actor.
+/// The blocking worker opens the binlog stream and signals when the
+/// dump request has been written to the connection. The worker owns the stream.
 public async fn connect_binlog_async(
     mysql_cfg: MysqlConfig,
     binlog_cfg: BinlogConfig,
 ) -> Result<AsyncMysqlBinlogStream, DbError> {
-    let conn_jh = spawn_blocking(move || -> Result<BinlogStream, DbError> {
-        connect_binlog(&mysql_cfg, binlog_cfg)
-    });
-    let stream: BinlogStream = match conn_jh.await {
-        Result.Ok(r)  => r?,
-        Result.Err(_) => { return Result.Err(actor_dropped("connect: blocking-pool join")); }
-    };
-
     let (cmd_tx, cmd_rx) = bounded_channel<()>(1);
     let (event_tx, event_rx) = bounded_channel<MysqlBinlogActorEvent>(DEFAULT_EVENT_CAPACITY);
-
-    let join = spawn_blocking(move || -> Result<(), DbError> {
-        run_actor(stream, cmd_rx, event_tx)
-    });
+    let (ready, startup) = oneshot<Result<(), DbError>>();
+    let (lease, interrupt) = read_interrupt_pair();
+    let job = BinlogJob { mysql_cfg, binlog_cfg, cmd_rx, event_tx, ready, lease };
+    let join = spawn_worker_operation(job);
+    match startup.await {
+        Result.Ok(result) => result?,
+        Result.Err(_) => { return Result.Err(actor_dropped("connect: blocking-pool join")); }
+    }
 
     let state = BinlogShared {
-        shutdown: cmd_tx, events: SerializedReceiver.new(event_rx),
+        shutdown: cmd_tx, interrupt, events: SerializedReceiver.new(event_rx),
         completion: StreamCompletion.new(join),
     };
     Result.Ok(AsyncMysqlBinlogStream { inner: Shared.new(state) })
@@ -184,10 +192,42 @@ public async fn connect_binlog_async(
 // Actor body
 // =============================================================================
 
+type affine BinlogJob is {
+    mysql_cfg: MysqlConfig,
+    binlog_cfg: BinlogConfig,
+    cmd_rx: Receiver<()>,
+    event_tx: Sender<MysqlBinlogActorEvent>,
+    ready: OneshotSender<Result<(), DbError>>,
+    lease: TcpReadLease,
+};
+
+implement Send for BinlogJob {}
+implement WorkerOperation for BinlogJob {
+    type Output = Result<(), DbError>;
+    async fn run(self) -> Result<(), DbError> { start_binlog(self) }
+}
+
+fn open_worker_stream(cfg: &MysqlConfig, binlog: BinlogConfig, lease: &TcpReadLease) -> Result<BinlogStream, DbError> {
+    let conn = core.database.mysql.connection.connect(cfg)?;
+    conn.attach_read_interrupt(lease)?;
+    start_binlog_dump(conn, binlog)
+}
+
+fn start_binlog(job: BinlogJob) -> Result<(), DbError> {
+    let BinlogJob { mysql_cfg, binlog_cfg, cmd_rx, event_tx, ready, lease } = job;
+    let stream = match open_worker_stream(&mysql_cfg, binlog_cfg, &lease) {
+        Result.Ok(stream) => stream,
+        Result.Err(error) => { let _ = ready.send(Result.Err(error)); return Result.Ok(()); }
+    };
+    if ready.send(Result.Ok(())) is Result.Err(_) { return stream.close(); }
+    run_actor(stream, cmd_rx, event_tx, &lease)
+}
+
 fn run_actor(
     mut stream: BinlogStream,
     mut shutdown: Receiver<()>,
     event_tx: Sender<MysqlBinlogActorEvent>,
+    lease: &TcpReadLease,
 ) -> Result<(), DbError> {
     loop {
         match shutdown.try_recv() {
@@ -200,12 +240,20 @@ fn run_actor(
             }
             Result.Ok(Maybe.None) => break,
             Result.Err(e) => {
+                if interrupted_read(&e, lease) { break; }
                 let _ = stream.close();
                 return publish_outcome(&event_tx, Result.Err(e));
             }
         }
     }
     publish_outcome(&event_tx, stream.close())
+}
+
+fn interrupted_read(error: &DbError, lease: &TcpReadLease) -> Bool {
+    match error {
+        DbError.ConnectionFailed { source: ConnectionErrorKind.CekServerTerminated, adapter: AdMysql } => lease.interrupted(),
+        _ => false,
+    }
 }
 
 fn publish_outcome(events: &Sender<MysqlBinlogActorEvent>, result: Result<(), DbError>) -> Result<(), DbError> {

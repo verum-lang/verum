@@ -19,8 +19,10 @@ async fn binlog_outcome(failed: Bool) -> Bool {
     let rt = AsyncRuntime.new();
     let worker = rt.spawn(CompletedBinlogWorker { outcome: terminal });
     if rt.run_until_idle() != 1 { return false; }
+    let (lease, interrupt) = read_interrupt_pair();
+    drop(lease);
     let handle = AsyncMysqlBinlogStream { inner: Shared.new(BinlogShared {
-        shutdown: signal, events: SerializedReceiver.new(rx), completion: StreamCompletion.new(worker),
+        shutdown: signal, interrupt, events: SerializedReceiver.new(rx), completion: StreamCompletion.new(worker),
     }) };
     let cloned = handle.clone();
     if failed && !(handle.next_event_message().await is Result.Err(DbError.Cancelled)) { return false; }
@@ -36,5 +38,10 @@ async fn binlog_outcome(failed: Bool) -> Bool {
 
 async fn probe_binlog_close() -> Int {
     if !binlog_outcome(false).await || !binlog_outcome(true).await { return -1; }
+    let (lease, cancel) = read_interrupt_pair();
+    let disconnect = DbError.ConnectionFailed { source: ConnectionErrorKind.CekServerTerminated, adapter: AdMysql };
+    if interrupted_read(&disconnect, &lease) { return -2; }
+    if cancel.interrupt().is_err() || !interrupted_read(&disconnect, &lease) { return -3; }
+    if interrupted_read(&DbError.Cancelled, &lease) { return -4; }
     73
 }

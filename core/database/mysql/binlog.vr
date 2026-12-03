@@ -415,8 +415,11 @@ public fn connect_binlog(
     mysql_cfg: &MysqlConfig,
     binlog_cfg: BinlogConfig,
 ) -> Result<BinlogStream, DbError> {
-    let mut conn = mysql_connect(mysql_cfg)?;
+    start_binlog_dump(mysql_connect(mysql_cfg)?, binlog_cfg)
+}
 
+public(in core.database.mysql) fn start_binlog_dump(mut conn: MysqlConnection, binlog_cfg: BinlogConfig)
+    -> Result<BinlogStream, DbError> {
     // Tell the server which checksum we expect (per-session
     // override of @@global.binlog_checksum).
     let checksum_sql = match binlog_cfg.checksum {

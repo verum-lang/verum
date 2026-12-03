@@ -42,7 +42,7 @@
 module core.database.postgres.pg_stream;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
-mount core.net.tcp.TcpStream;
+mount core.net.tcp.{TcpStream, TcpReadLease};
 mount core.net.tls.{TlsStream, TlsConfig, LegacyTlsError};
 mount core.net.addr.SocketAddr;
 mount core.io.IoError;
@@ -56,6 +56,13 @@ public type PgStream is
     | PsTls(TlsStream);
 
 implement PgStream {
+    public(in core.database.postgres) fn attach_read_interrupt(&self, lease: &TcpReadLease) -> Result<(), IoError> {
+        match self {
+            PsPlain(tcp) => lease.attach(tcp),
+            PsTls(tls) => tls.attach_read_interrupt(lease),
+        }
+    }
+
     /// Read the local endpoint without exposing the transport.
     public fn local_addr(&self) -> Result<SocketAddr, IoError> {
         match self {

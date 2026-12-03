@@ -19,9 +19,11 @@ async fn probe_backup_final_result() -> Int {
     let (tx, rx) = bounded_channel<BackupStreamEvent>(1);
     if !(send_event(&tx, BseFailed(DbError.Cancelled)) is Result.Ok(())) { return -2; }
     drop(tx);
+    let (lease, interrupt) = read_interrupt_pair();
+    drop(lease);
     let handle = AsyncBaseBackupSession {
         inner: Shared.new(BackupShared {
-            tablespaces: List.new(), event_rx: SerializedReceiver.new(rx), completion: StreamCompletion.new(worker),
+            interrupt, tablespaces: List.new(), event_rx: SerializedReceiver.new(rx), completion: StreamCompletion.new(worker),
         }),
     };
     let other = handle.clone();

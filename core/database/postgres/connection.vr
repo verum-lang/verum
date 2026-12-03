@@ -44,7 +44,7 @@ mount core.base.maybe.{Maybe, None, Some};
 mount core.text.text.Text;
 mount base.memory.{Shared, replace};
 mount core.collections.list.List;
-mount core.net.tcp.TcpStream;
+mount core.net.tcp.{TcpStream, TcpReadLease};
 mount core.net.addr.{SocketAddr};
 mount core.net.resolve.{ToSocketAddrs};
 mount core.io.IoError;
@@ -333,6 +333,15 @@ fn connect_with_optional_replication(
 }
 
 implement PgConnection {
+    public(in core.database.postgres) fn attach_read_interrupt(&self, lease: &TcpReadLease) -> Result<(), DbError> {
+        match self.stream.attach_read_interrupt(lease) {
+            Result.Ok(()) => Result.Ok(()),
+            Result.Err(error) => Result.Err(DbError.Adapter(
+                AdapterSpecific.new(AdPostgres, "READ_INTERRUPT", f"{error}", false)
+            )),
+        }
+    }
+
     public fn state(&self) -> PgConnState { self.state.clone() }
     public fn tx_status(&self) -> TxStatus { self.tx_status.clone() }
     public fn parameters(&self) -> &List<(Text, Text)> { &self.parameters }
