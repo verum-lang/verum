@@ -37,12 +37,9 @@
 module core.math.agent;
 
 mount core.math.tensor.{
-    DynTensor, Device, zeros, ones, full, slice, slice_assign, cat, from_slice, narrow,
-    add, sub, mul, div, matmul, softmax, argmax, argmax_axis, topk,
-    reshape, flatten, unsqueeze, squeeze, transpose, clip,
-    sum_axis, mean_axis, min_axis, max_axis, norm_axis,
-    div_scalar, index_select, tensor_abs, tensor_dot, tensor_max,
-    eq, full_like, maximum, minimum, tensor_round, zeros_like,
+    DynTensor, Device, zeros, slice, slice_assign, add, sub, div, div_scalar,
+    argmax, argmax_axis, flatten, clip, min_axis, max_axis, eq, full_like,
+    maximum, minimum, narrow, tensor_abs, tensor_dot, tensor_max, tensor_round, zeros_like,
 };
 mount core.collections.deque.Deque;
 mount core.base.memory.{Shared, replace};
@@ -1184,41 +1181,6 @@ fn extract_action(response: &Text) -> Maybe<Text> {
     }
 }
 
-// Create tensor from U32 slice
-fn tensor_u32(values: &[U32]) -> DynTensor<USize> {
-    from_slice_usize(&values.iter().map(|&v| v as USize).collect<List<_>>())
-}
-
-// Create tensor from U32 list
-fn from_slice_u32(values: &List<U32>) -> DynTensor<USize> {
-    from_slice_usize(&values.iter().map(|&v| v as USize).collect<List<_>>())
-}
-
-// Create tensor from USize slice
-fn from_slice_usize(values: &List<USize>) -> DynTensor<USize> {
-    DynTensor.from_indices(values.as_slice(), &[values.len() as USize])
-}
-
-// Quantized matrix multiplication
-fn quantized_matmul(
-    input: &DynTensor<Float>,
-    weight: &DynTensor<I8>,
-    scale: &DynTensor<Float>,
-    zero_point: &DynTensor<I8>,
-) -> DynTensor<Float> {
-    @vbc(QUANTIZED_MATMUL, input, weight, scale, zero_point)
-}
-
-// Tensor norm
-fn norm(x: &DynTensor<Float>) -> DynTensor<Float> {
-    @vbc(TENSOR_NORM, x)
-}
-
-// Full tensor like another
-fn full_like(x: &DynTensor<Float>, value: Float) -> DynTensor<Float> {
-    full(&x.shape(), value)
-}
-
 // Generate unique request ID
 fn generate_request_id() -> U64 {
     @vbc(GENERATE_REQUEST_ID)
@@ -1668,7 +1630,11 @@ implement FunctionSchema {
 
     // Convert to JSON for LLM API
     public fn to_json(&self) -> Text {
-        @vbc(FUNCTION_SCHEMA_TO_JSON, self)
+        let mut object: Map<Text, JsonValue> = Map.new();
+        object.insert("name", JsonValue.JsonString(self.name.clone()));
+        object.insert("description", JsonValue.JsonString(self.description.clone()));
+        object.insert("parameters", self.parameters.document);
+        stringify(&JsonValue.JsonObject(object))
     }
 }
 
@@ -1786,11 +1752,24 @@ implement<Params: JsonSchemaType + TryFrom<JsonValue, Error = AgentParseError>, 
     }
 }
 
+type RegisteredFunction is {
+    schema: FunctionSchema,
+    call: async fn(Text) -> Result<JsonValue, Error>,
+};
+
+fn registered_function<T: ExecutableTool>(tool: T) -> RegisteredFunction {
+    let schema = tool.schema();
+    let owner: Shared<T> = Shared.new(tool);
+    RegisteredFunction { schema, call: move |input: Text| -> Result<JsonValue, Error> {
+        owner.get().execute(input)
+    } }
+}
+
 // Function calling agent with structured tool use
 public type FunctionCallingAgent<M, Tok> is {
     model: M,
     tokenizer: Tok,
-    tools: Map<Text, Heap<ExecutableTool>>,
+    tools: Map<Text, RegisteredFunction>,
     max_tool_calls: USize,
     tool_choice: ToolChoice,
 };
@@ -1819,8 +1798,10 @@ where
     }
 
     // Register a tool
-    public fn register_tool<T: ExecutableTool>(&mut self, tool: T) {
-        self.tools.insert(tool.schema().name.clone(), Heap.new(tool));
+    public fn with_tool<T: ExecutableTool>(mut self, tool: T) -> Self {
+        let function = registered_function(tool);
+        self.tools.insert(function.schema.name.clone(), function);
+        self
     }
 
     // Set maximum tool calls per generation
@@ -1837,7 +1818,9 @@ where
 
     // Get schemas for all registered tools
     public fn tool_schemas(&self) -> List<FunctionSchema> {
-        self.tools.values().map(|t| t.schema()).collect()
+        let mut schemas: List<FunctionSchema> = List.new();
+        for tool in self.tools.values() { schemas.push(tool.schema); }
+        schemas
     }
 
     // Generate response with function calling
@@ -1845,142 +1828,145 @@ where
         &self,
         messages: List<ChatMessage>,
     ) -> Result<ChatMessage, Error> {
-        let tools_json = self.tools.values()
-            .map(|t| t.schema().to_json())
-            .collect<List<_>>();
-
-        let mut conversation = messages;
-        let mut tool_calls_count = 0;
-
+        let mut tools_json: List<Text> = List.new();
+        if !(self.tool_choice is ToolChoice.None) {
+            for schema in self.tool_schemas() { tools_json.push(schema.to_json()); }
+        }
+        let mut conversation = format_chat_messages(messages, &tools_json);
+        let mut used: USize = 0;
         loop {
-            // Generate response with tool awareness
-            let response = self.generate_response(&conversation, &tools_json)?;
-
-            // Check for function calls in response
-            match parse_function_calls(&response) {
-                Maybe.Some(calls) if tool_calls_count < self.max_tool_calls => {
-                    // Add assistant message with function calls
-                    conversation.push(ChatMessage {
-                        role: AgentRole.Assistant,
-                        content: MessageContent.TextContent(response.clone()),
-                        name: Maybe.None,
-                    });
-
-                    // Execute each function call
-                    for call in &calls {
-                        let result = if let Maybe.Some(tool) = self.tools.get(&call.name) {
-                            tool.execute(call.arguments.clone())
-                        } else {
-                            Err(Error.new(f"Unknown tool: {call.name}"))
-                        };
-
-                        // Add function result to conversation
-                        let result_obj = FunctionCallResult {
-                            call_id: call.id.clone(),
-                            output: result,
-                        };
-                        conversation.push(ChatMessage {
-                            role: AgentRole.ToolResult,
-                            content: result_obj.to_message_content(),
-                            name: Maybe.Some(call.name.clone()),
-                        });
+            let response = self.generate_response(&conversation);
+            if self.tool_choice is ToolChoice.None { return Result.Ok(ChatMessage.assistant(response)); }
+            let calls = match parse_function_calls(&response)? {
+                Maybe.Some(batch) => batch,
+                Maybe.None => {
+                    if used == 0 && !(self.tool_choice is ToolChoice.Auto) {
+                        return Result.Err(Error.new("a function call was required"));
                     }
-                    tool_calls_count += calls.len();
+                    return Result.Ok(ChatMessage.assistant(response));
                 }
-                _ => {
-                    // No function calls or max reached - return final response
-                    return Ok(ChatMessage {
-                        role: AgentRole.Assistant,
-                        content: MessageContent.TextContent(response),
-                        name: Maybe.None,
-                    });
+            };
+            let count = calls.len() as USize;
+            if count > self.max_tool_calls - used {
+                return Result.Err(Error.new("function call budget exceeded"));
+            }
+            if let ToolChoice.Specific(required) = &self.tool_choice {
+                for call in &calls {
+                    if call.name != *required {
+                        return Result.Err(Error.new(f"expected function {required}"));
+                    }
                 }
             }
+            append_chat_message(&mut conversation, ChatMessage.assistant(response));
+            for call in calls {
+                let output = match self.tools.get_ref_by_owned_key(call.name.clone()) {
+                    Maybe.Some(function) => (function.call)(call.arguments),
+                    Maybe.None => Result.Err(Error.new(f"Unknown tool: {call.name}")),
+                };
+                let result = FunctionCallResult { call_id: call.id, output };
+                append_chat_message(&mut conversation, ChatMessage {
+                    role: AgentRole.ToolResult,
+                    content: result.to_message_content(),
+                    name: Maybe.Some(call.name),
+                });
+            }
+            used += count;
         }
     }
 
     // Generate response (internal)
-    fn generate_response(
-        &self,
-        messages: &List<ChatMessage>,
-        tools_json: &List<Text>,
-    ) -> Result<Text, Error> {
-        // Format messages for model
-        let input_text = format_chat_messages(messages, tools_json);
-        let tokens = self.tokenizer.encode(&input_text);
-        let input_tensor = from_slice_u32(&tokens).unsqueeze(0);
-
-        let mut generated = List.new();
-        let mut current_input = input_tensor;
-
-        // Generate until EOS or max tokens
-        for _ in 0..1024 {
-            let logits = self.model.forward(current_input.clone());
-            let next_token = sample_greedy(&logits.slice(&[.., -1, ..]));
-
-            if next_token == EOS_TOKEN {
-                break;
-            }
-            generated.push(next_token);
-            current_input = cat(&[&current_input, &tensor_u32(&[next_token]).unsqueeze(0)], -1);
-        }
-
-        Ok(self.tokenizer.decode(&generated))
+    fn generate_response(&self, conversation: &Text) -> Text {
+        let tokens = self.tokenizer.encode(conversation);
+        let generated = generate_tokens(&self.model, &tokens, 1024, Maybe.None);
+        self.tokenizer.decode(generated.as_slice())
     }
 }
 
 // Parse function calls from model response
-fn parse_function_calls(response: &Text) -> Maybe<List<FunctionCall>> {
-    @vbc(PARSE_FUNCTION_CALLS, response)
+fn parse_function_calls(response: &Text) -> Result<Maybe<List<FunctionCall>>, Error> {
+    let trimmed = response.trim();
+    if !trimmed.starts_with("{") { return Result.Ok(Maybe.None); }
+    let mut envelope = match parse_tool_document(&trimmed) {
+        Result.Ok(JsonValue.JsonObject(object)) => object,
+        Result.Ok(_) => return Result.Err(Error.new("expected a function call document")),
+        Result.Err(error) => return Result.Err(Error.new(error.message)),
+    };
+    let entries = match envelope.remove("tool_calls") {
+        Maybe.None => return Result.Ok(Maybe.None),
+        Maybe.Some(JsonValue.JsonArray(entries)) => entries,
+        _ => return Result.Err(Error.new("tool_calls must be an array")),
+    };
+    if entries.is_empty() { return Result.Err(Error.new("tool_calls must contain a call")); }
+    let mut calls: List<FunctionCall> = List.new();
+    for entry in entries {
+        let mut fields = match entry {
+            JsonValue.JsonObject(fields) => fields,
+            _ => return Result.Err(Error.new("expected a function call object")),
+        };
+        let id = match fields.remove("id") {
+            Maybe.Some(JsonValue.JsonString(id)) if !id.is_empty() => id,
+            _ => return Result.Err(Error.new("function call needs an id")),
+        };
+        let name = match fields.remove("name") {
+            Maybe.Some(JsonValue.JsonString(name)) if !name.is_empty() => name,
+            _ => return Result.Err(Error.new("function call needs a name")),
+        };
+        let arguments = match fields.remove("arguments") {
+            Maybe.Some(value) => stringify(&value),
+            Maybe.None => return Result.Err(Error.new("function call needs arguments")),
+        };
+        calls.push(FunctionCall.new(id, name, arguments));
+    }
+    Result.Ok(Maybe.Some(calls))
 }
 
 // Format chat messages with tool information
-fn format_chat_messages(messages: &List<ChatMessage>, tools_json: &List<Text>) -> Text {
+fn format_chat_messages(messages: List<ChatMessage>, tools_json: &List<Text>) -> Text {
     let mut result = "".to_text();
 
     // Add tools section if tools available
     if !tools_json.is_empty() {
-        result = f"Available tools:\n";
+        result.push_str("Available tools:\n");
         for tool_json in tools_json {
-            result = f"{result}{tool_json}\n";
+            result.push_str(tool_json);
+            result.push_str("\n");
         }
-        result = f"{result}\n";
+        result.push_str("\n");
     }
 
     // Add messages
-    for msg in messages {
-        let role_str = match msg.role {
-            AgentRole.System => "system",
-            AgentRole.User => "user",
-            AgentRole.Assistant => "assistant",
-            AgentRole.ToolResult => "tool",
-        };
-        let content_str = match &msg.content {
-            MessageContent.TextContent(t) => t.clone(),
-            MessageContent.ImageUrl { url, .. } => f"[Image: {url}]",
-            MessageContent.FunctionCallContent { name, arguments } => f"[Call: {name}({arguments})]",
-            MessageContent.FunctionResultContent { name, content } => f"[Result from {name}]: {content}",
-            MessageContent.MultiPart(parts) => {
-                parts.iter().map(|p| format_content_part(p)).collect<List<_>>().join("\n")
-            }
-        };
-        result = f"{result}<|{role_str}|>\n{content_str}\n<|end|>\n";
-    }
-
+    for msg in messages { append_chat_message(&mut result, msg); }
     result
 }
 
-// Format a single content part
-fn format_content_part(content: &MessageContent) -> Text {
-    match content {
-        MessageContent.TextContent(t) => t.clone(),
-        MessageContent.ImageUrl { url, .. } => f"[Image: {url}]",
-        MessageContent.FunctionCallContent { name, arguments } => f"[Call: {name}({arguments})]",
-        MessageContent.FunctionResultContent { name, content } => f"[Result from {name}]: {content}",
-        MessageContent.MultiPart(parts) => {
-            parts.iter().map(|p| format_content_part(p)).collect<List<_>>().join("\n")
+fn append_chat_message(output: &mut Text, msg: ChatMessage) {
+    let role_str = match msg.role {
+        AgentRole.System => "system",
+        AgentRole.User => "user",
+        AgentRole.Assistant => "assistant",
+        AgentRole.ToolResult => "tool",
+    };
+    output.push_str(&f"<|{role_str}|>\n");
+    let mut pending: List<Maybe<MessageContent>> = List.new();
+    pending.push(Maybe.Some(msg.content));
+    while let Maybe.Some(piece) = pending.pop() {
+        match piece {
+            Maybe.None => output.push_str("\n"),
+            Maybe.Some(part) => match part {
+                MessageContent.TextContent(text) => output.push_str(&text),
+                MessageContent.ImageUrl { url, .. } => output.push_str(&f"[Image: {url}]"),
+                MessageContent.FunctionCallContent { name, arguments } => output.push_str(&f"[Call: {name}({arguments})]"),
+                MessageContent.FunctionResultContent { name, content } => output.push_str(&f"[Result from {name}]: {content}"),
+                MessageContent.MultiPart(mut parts) => {
+                    while let Maybe.Some(child) = parts.pop() {
+                        pending.push(Maybe.Some(child));
+                        if !parts.is_empty() { pending.push(Maybe.None); }
+                    }
+                },
+            },
         }
     }
+    output.push_str("\n<|end|>\n");
 }
 
 // Parse error type

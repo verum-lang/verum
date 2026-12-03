@@ -1,0 +1,134 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, agent, tools, json
+module function_call_round_trip;
+
+mount core.math.agent.{ChatMessage, ExecutableTool, FunctionCallingAgent, FunctionSchema, JsonSchema, LlmTokenizer, ToolChoice};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.nn.Module;
+mount core.math.tensor.DynTensor;
+mount core.encoding.json.{JsonValue, parse};
+
+static mut called: Int = 0;
+
+type Arithmetic is { addition: Bool };
+implement ExecutableTool for Arithmetic {
+    fn schema(&self) -> FunctionSchema {
+        if self.addition { FunctionSchema.new("offset", "Add three", JsonSchema.integer()) }
+        else { FunctionSchema.new("scale", "Multiply by three", JsonSchema.integer()) }
+    }
+    fn execute(&self, arguments: Text) -> Result<JsonValue, Error> {
+        unsafe { called += 1; }
+        match parse(&arguments) {
+            Result.Ok(JsonValue.JsonInt(n)) if n >= 0 => Result.Ok(JsonValue.JsonInt(if self.addition { n + 3 } else { n * 3 })),
+            _ => Result.Err(Error.new("expected a nonnegative integer")),
+        }
+    }
+}
+
+type NumericModel is ();
+implement Module<DynTensor<USize>, DynTensor<Float>> for NumericModel {
+    fn forward(&self, input: DynTensor<USize>) -> DynTensor<Float> {
+        provide ComputeDevice = CPUDevice;
+        let ids = input.to_indices();
+        let mut logits: List<Float> = List.new();
+        for token in &ids {
+            let next: USize = if *token >= 8 && *token < 24 { *token + 24 } else { 2 };
+            for i in (0 as USize)..(48 as USize) { logits.push(if i == next { 40.0 } else { -40.0 }); }
+        }
+        DynTensor<Float>.from_slice(logits.as_slice(), &[1, input.dim(1), 48])
+    }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+
+type ActionCodec is ();
+implement LlmTokenizer for ActionCodec {
+    fn encode(&self, prompt: &Text) -> List<U32> {
+        if prompt.contains("<|assistant|>\ntotal 17\n<|end|>") { return [14_u32]; }
+        if prompt.contains("[Result from first]: 5") {
+            assert(prompt.contains("[Result from second]: 12"), "expected second id and value");
+            return [9_u32];
+        }
+        if prompt.contains("[Result from failure]: Error:") {
+            assert(prompt.contains("expected a nonnegative integer"), "lost tool failure");
+            return [10_u32];
+        }
+        if prompt.contains("[Result from missing]: Error:") {
+            assert(prompt.contains("Unknown tool: absent"), "lost unknown tool name");
+            return [10_u32];
+        }
+        if prompt.contains("<|user|>\ndisabled\n") {
+            assert(!prompt.contains("Available tools:"), "disabled tools advertised to model"); return [11_u32];
+        }
+        if prompt.contains("<|user|>\nplain\n") { return [14_u32]; }
+        if prompt.contains("<|user|>\nmalformed\n") { return [12_u32]; }
+        if prompt.contains("<|user|>\nempty\n") { return [13_u32]; }
+        if prompt.contains("<|user|>\nfail\n") { return [15_u32]; }
+        if prompt.contains("<|user|>\nunknown\n") { return [16_u32]; }
+        assert(prompt.contains("Add three") && prompt.contains("Multiply by three"), "tool schemas absent");
+        assert(prompt.contains("\"integer\"") && prompt.contains("\"offset\"") && prompt.contains("\"scale\""), "wrong schema values");
+        [8_u32]
+    }
+    fn decode(&self, tokens: &[U32]) -> Text {
+        assert(tokens.len() == 1, "expected one model token before EOS");
+        match tokens[0] {
+            32 => "{\"tool_calls\":[{\"id\":\"first\",\"name\":\"offset\",\"arguments\":2},{\"id\":\"second\",\"name\":\"scale\",\"arguments\":4}]}",
+            33 => "total 17",
+            34 => "error recorded",
+            35 => "{\"tool_calls\":[]}",
+            36 => "{\"tool_calls\":[{\"id\":\"bad\",\"name\":\"scale\"}]}",
+            37 => "{\"tool_calls\":[]}",
+            38 => "plain answer",
+            39 => "{\"tool_calls\":[{\"id\":\"failure\",\"name\":\"scale\",\"arguments\":-2}]}",
+            _ => "{\"tool_calls\":[{\"id\":\"missing\",\"name\":\"absent\",\"arguments\":1}]}",
+        }
+    }
+    fn vocab_size(&self) -> USize { 48 }
+}
+
+fn service(limit: USize, choice: ToolChoice) -> FunctionCallingAgent<NumericModel, ActionCodec> {
+    let model: NumericModel = NumericModel;
+    let codec: ActionCodec = ActionCodec;
+    FunctionCallingAgent.new(model, codec)
+        .with_tool(Arithmetic { addition: true })
+        .with_tool(Arithmetic { addition: false })
+        .with_max_tool_calls(limit)
+        .with_tool_choice(choice)
+}
+
+fn probe_two_typed_calls() -> Int {
+    unsafe { called = 0; }
+    let agent = service(2, ToolChoice.Required);
+    let response = agent.generate_with_tools([ChatMessage.user("calculate")]).unwrap();
+    assert(unsafe { called } == 2, "wrong call count");
+    let verifier = service(0, ToolChoice.None);
+    assert(verifier.generate_with_tools([response]) is Result.Ok(_));
+    73
+}
+
+fn probe_function_errors() -> Int {
+    unsafe { called = 0; }
+    let bounded = service(1, ToolChoice.Auto);
+    assert(bounded.generate_with_tools([ChatMessage.user("calculate")]) is Result.Err(_));
+    let choice = service(2, ToolChoice.Specific("offset"));
+    assert(choice.generate_with_tools([ChatMessage.user("calculate")]) is Result.Err(_));
+    assert(unsafe { called } == 0, "part of a refused batch ran");
+    let agent = service(2, ToolChoice.Auto);
+    assert(agent.generate_with_tools([ChatMessage.user("malformed")]) is Result.Err(_));
+    assert(agent.generate_with_tools([ChatMessage.user("empty")]) is Result.Err(_));
+    assert(agent.generate_with_tools([ChatMessage.user("fail")]) is Result.Ok(_));
+    assert(agent.generate_with_tools([ChatMessage.user("unknown")]) is Result.Ok(_));
+    let disabled = service(0, ToolChoice.None);
+    assert(disabled.generate_with_tools([ChatMessage.user("disabled")]) is Result.Ok(_));
+    let required = service(1, ToolChoice.Required);
+    assert(required.generate_with_tools([ChatMessage.user("plain")]) is Result.Err(_));
+    assert(unsafe { called } == 1, "wrong rejected call count");
+    73
+}
+
+fn main() -> Int {
+    if probe_two_typed_calls() == 73 && probe_function_errors() == 73 { 0 } else { 1 }
+}
