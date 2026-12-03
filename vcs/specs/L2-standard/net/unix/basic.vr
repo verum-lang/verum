@@ -48,7 +48,7 @@ fn typecheck_poll_read(stream: &mut UnixStream, cx: &mut Context, buf: &mut List
     let _: Poll<Result<Int, IoError>> = stream.poll_read(cx, buf);
 }
 
-fn typecheck_poll_write(stream: &mut UnixStream, cx: &mut Context, buf: &List<Byte>) {
+fn typecheck_poll_write(stream: &mut UnixStream, cx: &mut Context, buf: List<Byte>) {
     let _: Poll<Result<Int, IoError>> = stream.poll_write(cx, buf);
 }
 

@@ -1,0 +1,107 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, io, partial-write, waker
+// @description: An async writer can keep its owned window and resume at the next unwritten byte.
+
+module app.async_owned_write;
+mount core.async.future.Future;
+mount core.async.io_protocols.{AsyncWrite, WriteFuture, write_async};
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, RawWaker, RawWakerVTable, Waker, noop_waker};
+mount core.collections.list.List;
+mount core.io.protocols.{IoErrorKind, IoResult, StreamError};
+mount core.sync.{AtomicInt, MemoryOrdering};
+
+static WAKES: AtomicInt = AtomicInt.new(0);
+static BYTE: Byte = 0;
+static CALLBACKS: RawWakerVTable = RawWakerVTable.new(copy_waker, wake, wake, release);
+
+fn copy_waker(data: &unsafe Byte) -> RawWaker { RawWaker.new(data, CALLBACKS) }
+fn wake(_data: &unsafe Byte) { WAKES.fetch_add(1, MemoryOrdering.SeqCst); }
+fn release(_data: &unsafe Byte) {}
+
+fn bytes() -> List<Byte> { List.from([11_u8, 29_u8, 41_u8, 53_u8]) }
+
+type Writer is { attempt: Int, first: List<Byte> };
+
+implement AsyncWrite for Writer {
+    fn poll_write(&mut self, cx: &mut Context, window: List<Byte>) -> Poll<IoResult<Int>> {
+        self.attempt = self.attempt + 1;
+        if self.attempt == 1 && window.len() == 4 && window[0] == 11_u8 {
+            self.first = window;
+            cx.waker().wake_by_ref();
+            return Poll.Pending;
+        }
+        if self.attempt == 2 && window.len() == 4 && window[1] == 29_u8 {
+            return Poll.Ready(Result.Ok(2));
+        }
+        if self.attempt == 3 && window.len() == 2 && window[0] == 41_u8 {
+            return Poll.Ready(Result.Ok(1));
+        }
+        if self.attempt == 4 && window.len() == 1 && window[0] == 53_u8 && self.first[3] == 53_u8 {
+            return Poll.Ready(Result.Ok(1));
+        }
+        Poll.Ready(Result.Err(StreamError.new(IoErrorKind.InvalidData)))
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+    fn poll_shutdown(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+}
+
+fn poll_count(future: &mut WriteFuture<Writer>, waker: &Waker) -> Int {
+    let mut cx = Context.from_waker(waker);
+    match future.poll(&mut cx) {
+        Poll.Pending => -1,
+        Poll.Ready(Result.Ok(count)) => count,
+        Poll.Ready(Result.Err(_)) => -2,
+    }
+}
+
+fn probe_partial_write() -> Int {
+    let before = WAKES.load(MemoryOrdering.SeqCst);
+    let waker = Waker.from_raw(RawWaker.new(&BYTE as &unsafe Byte, CALLBACKS));
+    let mut future = write_async(Writer {attempt:0, first:List.new()}, bytes());
+    if poll_count(&mut future, &waker) != -1 { return 11; }
+    if poll_count(&mut future, &waker) != -1 { return 12; }
+    if poll_count(&mut future, &waker) != -1 { return 13; }
+    if poll_count(&mut future, &waker) == 4 && WAKES.load(MemoryOrdering.SeqCst) == before + 3 { 73 } else { 14 }
+}
+
+type Fixed is { count:Int };
+implement AsyncWrite for Fixed {
+    fn poll_write(&mut self, _cx: &mut Context, _window: List<Byte>) -> Poll<IoResult<Int>> {
+        if self.count == 6 { return Poll.Ready(Result.Err(StreamError.new(IoErrorKind.Interrupted))); }
+        Poll.Ready(Result.Ok(self.count))
+    }
+    fn poll_flush(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+    fn poll_shutdown(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+}
+
+fn probe_error_results() -> Int {
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    let mut zero = write_async(Fixed{count:0}, bytes());
+    let mut negative = write_async(Fixed{count:-1}, bytes());
+    let mut over = write_async(Fixed{count:5}, bytes());
+    let mut interrupted = write_async(Fixed{count:6}, bytes());
+    let mut empty = write_async(Fixed{count:6}, List.new());
+    if !match zero.poll(&mut cx) { Poll.Ready(Result.Err(e)) => e.kind() is IoErrorKind.WriteZero, _ => false } { return 21; }
+    if !match negative.poll(&mut cx) { Poll.Ready(Result.Err(e)) => e.kind() is IoErrorKind.InvalidData, _ => false } { return 22; }
+    if !match over.poll(&mut cx) { Poll.Ready(Result.Err(e)) => e.kind() is IoErrorKind.InvalidData, _ => false } { return 23; }
+    if !match interrupted.poll(&mut cx) { Poll.Ready(Result.Err(e)) => e.kind() is IoErrorKind.Interrupted, _ => false } { return 24; }
+    if empty.poll(&mut cx) is Poll.Ready(Result.Ok(0)) { 73 } else { 25 }
+}
+
+async fn probe_await_write() -> Int {
+    match write_async(Fixed { count: 4 }, bytes()).await {
+        Result.Ok(4) => 73,
+        _ => 31,
+    }
+}
+
+async fn main() {
+    assert_eq(probe_partial_write(), 73);
+    assert_eq(probe_error_results(), 73);
+    assert_eq(probe_await_write().await, 73);
+}

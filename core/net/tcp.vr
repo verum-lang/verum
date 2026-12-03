@@ -854,7 +854,7 @@ implement AsyncRead for TcpStream {
 }
 
 implement AsyncWrite for TcpStream {
-    fn poll_write(&mut self, cx: &mut Context, buf: &List<Byte>) -> Poll<IoResult<Int>> {
+    fn poll_write(&mut self, cx: &mut Context, buf: List<Byte>) -> Poll<IoResult<Int>> {
         self.poll_write_bytes(cx, buf.as_slice())
     }
 
@@ -877,7 +877,7 @@ implement AsyncWrite for TcpStream {
 // =============================================================================
 
 implement TcpStream {
-    fn poll_write_bytes(&mut self, cx: &mut Context, buf: &[Byte]) -> Poll<IoResult<Int>> {
+    fn poll_write_bytes(&self, cx: &Context, buf: &[Byte]) -> Poll<IoResult<Int>> {
         if buf.len() == 0 {
             return Poll.Ready(Result.Ok(0));
         }

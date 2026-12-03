@@ -1,0 +1,24 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: async, io, ownership
+// @expected-error: E312
+// @description: A writer cannot store a borrow of the window owned by the current poll call.
+
+module app.async_write_local_borrow;
+mount core.async.io_protocols.AsyncWrite;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.collections.list.List;
+mount core.io.protocols.IoResult;
+
+type Writer is { saved: &List<Byte> };
+implement AsyncWrite for Writer {
+    fn poll_write(&mut self, _cx: &mut Context, bytes: List<Byte>) -> Poll<IoResult<Int>> {
+        self.saved = &bytes;
+        Poll.Pending
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+    fn poll_shutdown(&mut self, _cx: &mut Context) -> Poll<IoResult<()>> { Poll.Ready(Result.Ok(())) }
+}

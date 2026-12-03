@@ -465,7 +465,26 @@ implement AsyncRead for UnixStream {
 }
 
 implement AsyncWrite for UnixStream {
-    fn poll_write(&mut self, cx: &mut Context, buf: &List<Byte>) -> Poll<Result<Int, IoError>> {
+    fn poll_write(&mut self, cx: &mut Context, buf: List<Byte>) -> Poll<Result<Int, IoError>> {
+        self.poll_write_buffer(cx, &buf)
+    }
+
+    fn poll_flush(&mut self, _cx: &mut Context) -> Poll<Result<(), IoError>> {
+        Poll.Ready(Result.Ok(()))
+    }
+
+    fn poll_shutdown(&mut self, _cx: &mut Context) -> Poll<Result<(), IoError>> {
+        match self.shutdown(ShutdownKind.Write) {
+            Result.Ok(()) => Poll.Ready(Result.Ok(())),
+            Result.Err(e) => Poll.Ready(Result.Err(e.to_io_error())),
+        }
+    }
+}
+
+// Ergonomic async wrappers + cancellable variants (mirror TcpStream).
+
+implement UnixStream {
+    fn poll_write_buffer(&self, cx: &Context, buf: &List<Byte>) -> Poll<Result<Int, IoError>> {
         if buf.is_empty() {
             return Poll.Ready(Result.Ok(0));
         }
@@ -489,21 +508,6 @@ implement AsyncWrite for UnixStream {
         }
     }
 
-    fn poll_flush(&mut self, _cx: &mut Context) -> Poll<Result<(), IoError>> {
-        Poll.Ready(Result.Ok(()))
-    }
-
-    fn poll_shutdown(&mut self, _cx: &mut Context) -> Poll<Result<(), IoError>> {
-        match self.shutdown(ShutdownKind.Write) {
-            Result.Ok(()) => Poll.Ready(Result.Ok(())),
-            Result.Err(e) => Poll.Ready(Result.Err(e.to_io_error())),
-        }
-    }
-}
-
-// Ergonomic async wrappers + cancellable variants (mirror TcpStream).
-
-implement UnixStream {
     /// Async read — `buf` is `&mut List<Byte>` (red-team §4 fix).
     pub async fn read_async(&mut self, buf: &mut List<Byte>) -> Result<Int, IoError> {
         let mut fut = UnixReadFut { stream: self, buf: buf };
@@ -569,7 +573,7 @@ implement<'a> Future for UnixWriteFut<'a> {
     type Output = Result<Int, IoError>;
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<Int, IoError>> {
         let UnixWriteFut { stream, buf } = self;
-        (**stream).poll_write(cx, *buf)
+        (**stream).poll_write_buffer(cx, *buf)
     }
 }
 

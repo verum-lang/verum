@@ -14,6 +14,7 @@ mount core.net.tls.{
     Certificate, PrivateKey, TlsReadFut, TlsWriteFut,
 };
 mount core.async.io_protocols.{AsyncRead, AsyncWrite};
+mount core.io.IoError;
 mount core.async.poll.{Poll};
 mount core.async.waker.{Context};
 mount core.async.cancellation.{CancellationToken, CancellationTokenSource, CancellationError};
@@ -26,15 +27,18 @@ fn typecheck_poll_read(stream: &mut TlsStream, cx: &mut Context, buf: &mut List<
     stream.poll_read(cx, buf)
 }
 
-fn typecheck_poll_write(stream: &mut TlsStream, cx: &mut Context, buf: &List<Byte>)
+fn typecheck_poll_write(stream: &mut TlsStream, cx: &mut Context, buf: List<Byte>)
     -> Poll<Result<Int, IoError>>
 {
     stream.poll_write(cx, buf)
 }
 
-fn typecheck_poll_flush_shutdown(stream: &mut TlsStream, cx: &mut Context) {
-    let _: Poll<Result<(), IoError>> = stream.poll_flush(cx);
-    let _: Poll<Result<(), IoError>> = stream.poll_shutdown(cx);
+fn typecheck_poll_flush(stream: &mut TlsStream, cx: &mut Context) -> Poll<Result<(), IoError>> {
+    stream.poll_flush(cx)
+}
+
+fn typecheck_poll_shutdown(stream: &mut TlsStream, cx: &mut Context) -> Poll<Result<(), IoError>> {
+    stream.poll_shutdown(cx)
 }
 
 // Channel binding for SCRAM-SHA-256-PLUS
@@ -51,7 +55,7 @@ fn typecheck_alpn(stream: &TlsStream) -> Maybe<&Text> {
 fn typecheck_config_builder() -> TlsConfig {
     TlsConfig.client()
         .with_min_version(TlsVersion.Tls13)
-        .with_alpn(["h2".into(), "http/1.1".into()])
+        .with_alpn(List.from(["h2", "http/1.1"]))
         .with_system_certs(true)
 }
 

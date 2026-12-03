@@ -88,8 +88,8 @@ public type AsyncWrite is protocol {
     /// ready to accept data.
     ///
 
-    /// `buf` is `&List<Byte>` per the §4 fix — byte-typed end-to-end.
-    fn poll_write(&mut self, cx: &mut Context, buf: &List<Byte>) -> Poll<IoResult<Int>>;
+    /// The writer owns this window. A pending poll leaves all bytes unwritten.
+    fn poll_write(&mut self, cx: &mut Context, buf: List<Byte>) -> Poll<IoResult<Int>>;
 
     /// Attempt to flush any buffered data to the underlying sink.
     ///
@@ -173,7 +173,7 @@ implement<R: AsyncRead> Future for ReadFuture<R> {
 
 /// # Example
 /// ```verum
-/// let n = write_async(&mut writer, &data).await;
+/// let n = write_async(writer, data).await;
 /// ```
 public type WriteFuture<W> is {
     writer: W,
@@ -196,9 +196,9 @@ implement<W: AsyncWrite> Future for WriteFuture<W> {
         if remaining == 0 {
             return Poll.Ready(Result.Ok(self.written));
         }
-        // Write remaining portion
-        let slice = self.buf.slice(self.written, self.buf.len());
-        match self.writer.poll_write(cx, &slice) {
+        let wake = cx.waker();
+        let window = self.buf.slice(self.written, self.buf.len());
+        match self.writer.poll_write(cx, window) {
             Poll.Ready(Result.Ok(n)) => {
                 if n == 0 {
                     return Poll.Ready(Result.Err(StreamError.new(IoErrorKind.WriteZero)));
@@ -210,8 +210,8 @@ implement<W: AsyncWrite> Future for WriteFuture<W> {
                 if self.written == self.buf.len() {
                     Poll.Ready(Result.Ok(self.written))
                 } else {
-                    // Re-register waker and return pending to write more
-                    cx.waker().wake_by_ref();
+                    // A partial write needs another poll by this task.
+                    wake.wake_by_ref();
                     Poll.Pending
                 }
             }

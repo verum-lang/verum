@@ -608,8 +608,8 @@ implement AsyncRead for TlsStream {
 }
 
 implement AsyncWrite for TlsStream {
-    fn poll_write(&mut self, cx: &mut Context, buf: &List<Byte>) -> Poll<Result<Int, IoError>> {
-        @intrinsic("verum.tls.poll_write", &self.session, cx, buf)
+    fn poll_write(&mut self, cx: &mut Context, buf: List<Byte>) -> Poll<Result<Int, IoError>> {
+        self.poll_write_buffer(cx, &buf)
     }
 
     fn poll_flush(&mut self, cx: &mut Context) -> Poll<Result<(), IoError>> {
@@ -622,6 +622,10 @@ implement AsyncWrite for TlsStream {
 }
 
 implement TlsStream {
+    fn poll_write_buffer(&self, cx: &Context, buf: &List<Byte>) -> Poll<Result<Int, IoError>> {
+        @intrinsic("verum.tls.poll_write", &self.session, cx, buf)
+    }
+
     /// Cancellable async read.
     ///
 
@@ -702,7 +706,7 @@ implement<'a> Future for TlsWriteFut<'a> {
     type Output = Result<Int, IoError>;
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<Int, IoError>> {
         let TlsWriteFut { stream, buf } = self;
-        (**stream).poll_write(cx, *buf)
+        (**stream).poll_write_buffer(cx, *buf)
     }
 }
 
