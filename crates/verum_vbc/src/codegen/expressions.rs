@@ -36676,6 +36676,28 @@ impl VbcCodegen {
         use crate::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
         use crate::types::{Mutability, TypeRef};
         let pointer = operands.first();
+        if matches!(strategy, CodegenStrategy::InlineSequence(InlineSequenceId::DropInPlace))
+            && let Some(TypeRef::Reference {
+                inner, mutability: Mutability::Mutable, tier: CbgrTier::Tier0 | CbgrTier::Tier1,
+            }) = pointer.and_then(|operand| self.projection_operand_declaration(operand))
+        {
+            if !self.ctx.is_unsafe() {
+                return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                    "in-place destruction requires unsafe access to initialized storage".into(),
+                )));
+            }
+            let [address] = args else {
+                return Err(CodegenError::internal("in-place destruction requires one address"));
+            };
+            // Take the value before calling its destructor. The field cell
+            // must no longer own it when destruction returns or unwinds.
+            let previous = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::LoadUnit { dst: dest });
+            self.emit_value_exchange(previous, *address, dest);
+            self.emit_local_drop(previous, Some(&inner));
+            self.ctx.free_temp(previous);
+            return Ok(true);
+        }
         if let CodegenStrategy::InlineSequence(operation) = strategy
             && let Some(access) = super::volatile_access::VolatileAccess::from_registry(*operation)
         {

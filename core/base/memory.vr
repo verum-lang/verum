@@ -1200,7 +1200,7 @@ implement<T> ManuallyDrop<T> {
     /// Must not be called more than once. After calling this,
     /// the contained value is no longer valid.
     public unsafe fn drop(&mut self) {
-        drop_in_place(&mut self.value);
+        unsafe { @intrinsic("drop_in_place", &mut self.value); }
     }
 }
 
