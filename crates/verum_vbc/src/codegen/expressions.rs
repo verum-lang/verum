@@ -11097,8 +11097,19 @@ impl VbcCodegen {
             .compile_expr(func)?
             .or_internal("indirect call func has no value")?;
 
-        let signature = self.compiled_callable_signature(func).cloned()
+        let inferred = self.compiled_callable_signature(func).cloned()
             .or_else(|| self.declared_expression_result(func, Some(func_reg), 0, self.ctx.instructions.len()));
+        // A field's producer keeps named types in its callable contract. The
+        // expression checker may have expanded those names in the result.
+        let field_contract = match (&Self::normalized_place(func).kind, inferred.as_ref()) {
+            (ExprKind::Field { expr: owner, field }, Some(crate::TypeRef::Function { .. })) =>
+                self.declared_expression_result(owner, None, 0, 0)
+                    .and_then(|owner| self.projected_field_declaration(owner, &field.name)),
+            _ => None,
+        };
+        let signature = field_contract.filter(|field| matches!(field, crate::TypeRef::Function { .. })
+            && crate::mono::witnessed_signature(field)
+            && self.body_declaration_type(field).as_ref() == inferred.as_ref()).or(inferred);
         // Calling through a reference observes its live callable. The pointee
         // declaration supplies the argument ownership and the wire signature.
         let (func_reg, signature) = match signature {

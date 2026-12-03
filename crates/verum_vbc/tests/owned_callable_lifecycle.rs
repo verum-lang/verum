@@ -298,3 +298,17 @@ fn a_legacy_capture_flag_cannot_authorize_shared_ownership() {
         }
     }
 }
+
+#[test]
+fn callable_field_retains_its_declared_refined_result() {
+    check(r#"
+        type NonNegative is Float{>= 0.0};
+        type Meter<T> is { state: T, read: fn(T) -> NonNegative };
+        fn squared(x: Float) -> NonNegative { x * x }
+        fn observed<T>(meter: &Meter<T>) -> Float { (meter.read)(meter.state) }
+        fn probe() -> Int {
+            let meter: Meter<Float> = Meter { state: -7.0, read: squared };
+            if observed(&meter) == 49.0 { 73 } else { 0 }
+        }
+    "#);
+}
