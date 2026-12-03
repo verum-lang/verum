@@ -1,0 +1,26 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: action, callbacks, generics
+module stored_transitions;
+
+mount core.action.monads.io.{Io, io_bind, io_run, io_unit};
+mount core.action.monads.reader.{Reader, reader_ask, reader_local, reader_run};
+mount core.action.monads.state.{State, state_bind, state_get, state_modify, state_run};
+
+fn advance(value: Int) -> Int { value + 2 }
+fn read_current(_unit: ()) -> State<Int, Int> { state_get<Int>() }
+
+fn probe_transitions() -> Int {
+    let first: Io<Int> = io_unit(12);
+    let joined: Io<Int> = io_bind<Int, Int>(first, io_unit);
+    let reader: Reader<Int, Int> = reader_local(advance, reader_ask());
+    let update: State<Int, ()> = state_modify(advance);
+    let read: State<Int, Int> = state_bind(update, read_current);
+    let (observed, final_state) = state_run(read, 19);
+    assert(observed == 21 && final_state == 21);
+    io_run(joined) + reader_run(reader, 17) + observed + final_state
+}
+
+fn main() -> Int { if probe_transitions() == 73 { 0 } else { 1 } }

@@ -25,7 +25,7 @@
 /// access to a mutable cell of type `S`.
 @derive(Clone)
 public type State<S, A> is {
-    run: fn(S) -> (A, S),
+    run: async fn(S) -> (A, S),
 };
 
 /// `pure : A -> State<S, A>` — return a value without modifying the

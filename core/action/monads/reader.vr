@@ -19,7 +19,7 @@
 /// without imposing it on the function value directly.
 @derive(Clone)
 public type Reader<R, A> is {
-    run: fn(R) -> A,
+    run: async fn(R) -> A,
 };
 
 /// `pure : A -> Reader<R, A>` — return a constant value regardless

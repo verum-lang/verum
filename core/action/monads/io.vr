@@ -47,7 +47,7 @@
 public type Io<A> is {
     /// The suspended computation. Calling `thunk()` performs the
     /// side effect and yields the value.
-    thunk: fn() -> A,
+    thunk: async fn() -> A,
 };
 
 /// `pure : A -> Io<A>` — wrap a pure value as a no-effect thunk.
