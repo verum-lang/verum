@@ -1140,6 +1140,48 @@ fn consuming_methods_with_value_arguments_keep_the_loans_of_the_item_accumulator
 }
 
 #[test]
+fn an_imported_bounded_identity_uses_the_callers_associated_member() {
+    let api = r#"
+        module archive.equalities;
+        public type Mark is protocol { fn mark(&self)->Int; };
+        public fn identity<T:Mark>(value:T)->T {value}
+    "#;
+    let mut ast = parse(api);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, api);
+    assert!(failures.is_empty(), "{failures:?}");
+    checker.commit_resolved_call_targets(&mut ast);
+    let mut emitter = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+    let interface = emitter.collect_declaration_interface(&[&ast]).unwrap();
+    let wire = verum_vbc::serialize::serialize_module(&interface).unwrap();
+    let metadata = publish(&verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap()).unwrap();
+    for eager in [true, false] {
+        for call in ["identity(value)", "identity<Self.Item>(value)"] {
+            for constraint in ["where Self.Item:Mark", "where Self.Other:Mark", ""] {
+                let client = format!(r#"
+                    module caller;
+                    mount archive.equalities.{{Mark,identity}};
+                    type Foreign is protocol {{ type Item; }};
+                    type Boxed<T> is {{ item:T }};
+                    implement<T> Foreign for Boxed<T> {{ type Item=T; }}
+                    type Stream is protocol {{ type Item; type Other;
+                        fn take(self,value:Self.Item)->Self.Item {constraint} {{{call}}}
+                    }};
+                "#);
+                let failures = consumer_errors(&metadata, &client, eager);
+                if constraint == "where Self.Item:Mark" {
+                    assert!(failures.is_empty(), "{eager} {client}: {failures:?}");
+                } else {
+                    assert!(failures.iter().any(|entry| entry.starts_with("E405 ")), "{eager} {client}: {failures:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn an_imported_method_keeps_its_associated_owner_in_where_clauses() {
     let api = r#"
         module archive.equalities;

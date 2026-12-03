@@ -6880,9 +6880,26 @@ impl TypeChecker {
                 Some(MethodProjection::Implementation(receiver, protocol)) if arguments.is_empty()
                     && checker.types_structurally_equal(receiver, base) =>
                     checker.resolve_selected_method_association(base, protocol, &assoc),
-                _ if call.is_some() || !arguments.is_empty() => checker.resolve_associated_family(
-                    base, &assoc, &arguments, &[],
-                ).map_err(TypeError::Other)?.map(|application| application.result),
+                _ if call.is_some() || !arguments.is_empty() => {
+                    // A substituted caller type can already be a projection of
+                    // its own rigid binder. Its declaring premise survives an
+                    // unconstrained callee parameter. A callee-owned projection
+                    // was handled above with its own declaration and arguments.
+                    let inferred;
+                    let premises = if let Some(scope) = call
+                        && matches!(base, Type::Var(binder) if self.unifier.is_rigid(*binder))
+                    {
+                        match scope.caller {
+                            Some(premises) => premises,
+                            None => {
+                                inferred = self.caller_protocol_premises();
+                                inferred.as_slice()
+                            }
+                        }
+                    } else { &[] };
+                    checker.resolve_associated_family(base, &assoc, &arguments, premises)
+                        .map_err(TypeError::Other)?.map(|application| application.result)
+                }
                 _ => checker.try_find_associated_type(base, &assoc),
             };
             drop(checker);

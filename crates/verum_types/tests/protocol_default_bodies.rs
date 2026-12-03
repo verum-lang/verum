@@ -497,6 +497,28 @@ fn associated_static_members_require_the_bound_on_that_projection() {
 }
 
 #[test]
+fn a_bounded_identity_uses_the_callers_rigid_associated_member() {
+    let declarations = r#"
+        type Mark is protocol { fn mark(&self)->Int; };
+        type Other is protocol { type Item; };
+        type Bucket<T> is { stored:T };
+        implement<T> Other for Bucket<T> { type Item=T; }
+        fn identity<T:Mark>(value:T)->T {value}
+    "#;
+    for call in ["identity(value)", "identity<Self.Item>(value)"] {
+        accepted(&format!("{declarations} type Stream is protocol {{ type Item;
+            fn emit(self,value:Self.Item)->Self.Item where Self.Item:Mark {{{call}}}
+        }};"));
+        rejected(&format!("{declarations} type Stream is protocol {{ type Item;
+            fn emit(self,value:Self.Item)->Self.Item {{{call}}}
+        }};"));
+        rejected(&format!("{declarations} type Stream is protocol {{ type Item; type Entry;
+            fn emit(self,value:Self.Item)->Self.Item where Self.Entry:Mark {{{call}}}
+        }};"));
+    }
+}
+
+#[test]
 fn structural_conditions_survive_free_function_registration_and_body_checking() {
     let api = r#"
         type Seed is protocol { fn seed() -> Self; };
