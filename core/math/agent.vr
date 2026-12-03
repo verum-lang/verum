@@ -37,7 +37,7 @@
 module core.math.agent;
 
 mount core.math.tensor.{
-    DynTensor, Device, zeros, ones, full, slice, slice_assign, cat, from_slice,
+    DynTensor, Device, zeros, ones, full, slice, slice_assign, cat, from_slice, narrow,
     add, sub, mul, div, matmul, softmax, argmax, argmax_axis, topk,
     reshape, flatten, unsqueeze, squeeze, transpose, clip,
     sum_axis, mean_axis, min_axis, max_axis, norm_axis,
@@ -596,9 +596,13 @@ public type Message is AgentMessage;
 
 // LLM-based agent with tool use capability
 public type LLMAgent<M, Tok> is {
+    conversation: Conversation<M, Tok>,
+    tools: Map<Text, Heap<Tool>>,
+};
+
+type Conversation<M, Tok> is {
     model: M,
     tokenizer: Tok,
-    tools: Map<Text, Heap<Tool>>,
     memory: List<AgentMessage>,
     system_prompt: Text,
     max_tokens: USize,
@@ -612,12 +616,8 @@ where
     // Create new LLM agent
     public fn new(model: M, tokenizer: Tok, system_prompt: Text) -> Self {
         LLMAgent {
-            model,
-            tokenizer,
+            conversation: Conversation { model, tokenizer, memory: List.new(), system_prompt, max_tokens: 1024 },
             tools: Map.new(),
-            memory: List.new(),
-            system_prompt,
-            max_tokens: 1024,
         }
     }
 
@@ -628,34 +628,37 @@ where
 
     // Set maximum generation tokens
     public fn with_max_tokens(mut self, max_tokens: USize) -> Self {
-        self.max_tokens = max_tokens;
+        self.conversation.max_tokens = max_tokens;
         self
     }
 
     // Generate response
     public fn generate(&self, prompt: &Text) -> Text {
-        let mut messages = self.memory.clone();
-        messages.push(AgentMessage { role: AgentRole.User, content: prompt.clone() });
+        self.conversation.generate(prompt)
+    }
+}
 
-        let input = format_messages(&messages, &self.system_prompt);
+implement<M, Tok> Conversation<M, Tok>
+where
+    M: Module<DynTensor<USize>, DynTensor<Float>>,
+    Tok: LlmTokenizer,
+{
+    fn generate(&self, prompt: &Text) -> Text {
+        let history = format_messages(&self.memory, &self.system_prompt);
+        let input = f"{history}<|user|>\n{prompt}\n<|end|>\n";
         let tokens = self.tokenizer.encode(&input);
-        let input_tensor = from_slice_u32(&tokens).unsqueeze(0);
+        let generated = generate_tokens(&self.model, &tokens, self.max_tokens, Maybe.Some(0.9));
+        self.tokenizer.decode(generated.as_slice())
+    }
 
-        let mut generated = List.new();
-        let mut current_input = input_tensor;
+    fn respond(&mut self, observation: Text) -> Text {
+        let response = self.generate(&observation);
+        record_agent_turn(&mut self.memory, observation, &response);
+        response
+    }
 
-        for _ in 0..self.max_tokens {
-            let logits = self.model.forward(current_input.clone());
-            let next_token = sample_top_p(&logits.slice(&[.., -1, ..]), 0.9);
-
-            if next_token == EOS_TOKEN {
-                break;
-            }
-            generated.push(next_token);
-            current_input = cat(&[&current_input, &tensor_u32(&[next_token]).unsqueeze(0)], -1);
-        }
-
-        self.tokenizer.decode(&generated)
+    fn reset(&mut self) {
+        self.memory.clear();
     }
 }
 
@@ -665,10 +668,7 @@ where
     Tok: LlmTokenizer,
 {
     fn think(&mut self, observation: Text) -> Text {
-        self.memory.push(AgentMessage { role: AgentRole.User, content: observation.clone() });
-        let response = self.generate(&observation);
-        self.memory.push(AgentMessage { role: AgentRole.Assistant, content: response.clone() });
-        response
+        self.conversation.respond(observation)
     }
 
     fn act(&mut self, action: Text) -> Result<Value, Error> {
@@ -677,7 +677,7 @@ where
 
         if let Maybe.Some(tool) = self.tools.get(&tool_name) {
             let result = tool.execute(&args)?;
-            self.memory.push(AgentMessage {
+            self.conversation.memory.push(AgentMessage {
                 role: AgentRole.ToolResult,
                 content: format_value(&result),
             });
@@ -688,8 +688,13 @@ where
     }
 
     fn reset(&mut self) {
-        self.memory.clear();
+        self.conversation.reset();
     }
+}
+
+fn record_agent_turn(memory: &mut List<AgentMessage>, observation: Text, response: &Text) {
+    memory.push(AgentMessage { role: AgentRole.User, content: observation });
+    memory.push(AgentMessage { role: AgentRole.Assistant, content: response.clone() });
 }
 
 // =============================================================================
@@ -1016,18 +1021,33 @@ public fn repetition_penalty(
 
 // Greedy sampling (argmax)
 public fn sample_greedy(logits: &DynTensor<Float>) -> U32 {
-    argmax(logits).item() as U32
+    argmax(logits) as U32
 }
 
-// Sample multiple tokens from logits
-fn sample_tokens(logits: &DynTensor<Float>) -> List<U32> {
-    let shape = logits.shape();
-    let batch_size = shape[0];
-    let mut result: List<U32> = List.new();
-    for i in 0..batch_size {
-        result.push(sample_greedy(&logits.slice(&[i..i+1, -1, ..])));
+fn generate_tokens<M: Module<DynTensor<USize>, DynTensor<Float>>>(
+    model: &M, tokens: &List<U32>, limit: USize, nucleus: Maybe<Float>,
+) -> List<U32> {
+    let mut generated: List<U32> = List.new();
+    if limit == 0 { return generated; }
+    assert(!tokens.is_empty(), "generation needs a nonempty prefix");
+    let mut prefix: List<USize> = List.new();
+    for i in 0..tokens.len() { prefix.push(tokens[i] as USize); }
+    for _ in 0..limit {
+        let length = prefix.len() as USize;
+        let input = DynTensor.from_indices(prefix.as_slice(), &[1, length]);
+        let logits = model.forward(input);
+        let vocabulary = causal_vocabulary(&logits, 1, length);
+        let final_step: DynTensor<Float> = narrow(&logits, 1, length - 1, 1);
+        let last = final_step.reshape(&[vocabulary]);
+        let token = match nucleus {
+            Maybe.Some(p) => sample_top_p(&last, p),
+            Maybe.None => sample_greedy(&last),
+        };
+        if token == EOS_TOKEN { break; }
+        generated.push(token);
+        prefix.push(token as USize);
     }
-    result
+    generated
 }
 
 // =============================================================================

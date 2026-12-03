@@ -5,7 +5,7 @@
 // @tags: math, tensor, inference, tokenization
 
 module causal_generation_client;
-mount core.math.agent.ContinuousBatcher;
+mount core.math.agent.{Agent, ContinuousBatcher, LLMAgent, LlmTokenizer};
 mount core.math.gpu.{ComputeDevice, CPUDevice};
 mount core.math.nn.Module;
 mount core.math.tensor.DynTensor;
@@ -58,4 +58,46 @@ fn probe_batching() -> Int {
     73
 }
 
-fn main() -> Int { if probe_batching() == 73 { 0 } else { 1 } }
+type ConversationTokenizer is ();
+implement LlmTokenizer for ConversationTokenizer {
+    fn encode(&self, text: &Text) -> List<U32> {
+        let opening: Text = "<|system|>\nrules\n<|end|>\n<|user|>\nfirst\n<|end|>\n";
+        if *text == opening { return [0_u32]; }
+        let continuation = f"{opening}<|assistant|>\n1\n<|end|>\n<|user|>\nsecond\n<|end|>\n";
+        assert(*text == continuation, "history or current user turn repeated");
+        [4_u32]
+    }
+    fn decode(&self, tokens: &[U32]) -> Text {
+        let mut bytes: List<Byte> = List.new();
+        for i in 0..tokens.len() { bytes.push((48 + tokens[i]) as Byte); }
+        match Text.from_bytes(bytes.as_slice()) {
+            Result.Ok(text) => text,
+            Result.Err(_) => panic("digit decoding failed"),
+        }
+    }
+    fn vocab_size(&self) -> USize { 10 }
+}
+
+fn probe_history() -> Int {
+    unsafe { forwards = 0; }
+    let model: NextDigit = NextDigit;
+    let tokenizer: ConversationTokenizer = ConversationTokenizer;
+    let mut agent = LLMAgent.new(model, tokenizer, "rules").with_max_tokens(2);
+    assert(agent.think("first") == "1");
+    assert(agent.generate(&"second") == "56");
+    assert(agent.think("second") == "56");
+    assert(unsafe { forwards } == 6);
+    agent.reset();
+    assert(agent.think("first") == "1");
+    assert(unsafe { forwards } == 8);
+    let next_model: NextDigit = NextDigit;
+    let next_tokenizer: ConversationTokenizer = ConversationTokenizer;
+    let empty = LLMAgent.new(next_model, next_tokenizer, "rules").with_max_tokens(0);
+    assert(empty.generate(&"first").is_empty());
+    assert(unsafe { forwards } == 8);
+    73
+}
+
+fn main() -> Int {
+    if probe_batching() == 73 && probe_history() == 73 { 0 } else { 1 }
+}

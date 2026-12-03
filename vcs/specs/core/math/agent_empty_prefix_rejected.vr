@@ -1,0 +1,35 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: generation needs a nonempty prefix
+// @tags: math, agent, generation
+
+module agent_empty_prefix;
+mount core.math.agent.{LLMAgent, LlmTokenizer};
+mount core.math.nn.Module;
+mount core.math.tensor.DynTensor;
+
+type Model is ();
+implement Module<DynTensor<USize>, DynTensor<Float>> for Model {
+    fn forward(&self, _input: DynTensor<USize>) -> DynTensor<Float> {
+        panic("empty prefix reached the model")
+    }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+
+type Tokenizer is ();
+implement LlmTokenizer for Tokenizer {
+    fn encode(&self, _text: &Text) -> List<U32> { List.new() }
+    fn decode(&self, _tokens: &[U32]) -> Text { panic("invalid generation reached token decoding") }
+    fn vocab_size(&self) -> USize { 10 }
+}
+
+fn probe_invalid() -> Int {
+    let model: Model = Model;
+    let tokenizer: Tokenizer = Tokenizer;
+    let agent = LLMAgent.new(model, tokenizer, "rules").with_max_tokens(2);
+    agent.generate(&"input").len()
+}
+
+fn main() -> Int { probe_invalid() }
