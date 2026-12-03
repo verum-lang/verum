@@ -26,6 +26,10 @@ fn check_mapped_class(bin: Int) {
         assert(HeapPageHeader.slot_generation(page, last) == 0_u32);
         atomic_store_u8((table + last) as *mut UInt8, 73_u8, ORDERING_RELEASE);
         assert(HeapPageHeader.slot_generation(page, last) == 73_u32);
+        assert(HeapPageHeader.validate_generation(page, last, 73_u32));
+        assert(!HeapPageHeader.validate_generation(page, -1, 0_u32));
+        assert(!HeapPageHeader.validate_generation(page, count, 0_u32));
+        assert(!HeapPageHeader.validate_generation(page, last, 74_u32));
         if last > 0 { assert(HeapPageHeader.slot_generation(page, 0) == 0_u32); }
 
         let first = HeapPageHeader.alloc_block(page).unwrap();

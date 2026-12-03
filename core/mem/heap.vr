@@ -374,7 +374,8 @@ implement HeapPageHeader {
     /// Validate reference generation
     @inline
     public unsafe fn validate_generation(page: *const HeapPageHeader, index: Int, expected_gen: UInt32) -> Bool {
-        unsafe { HeapPageHeader.slot_generation(page, index) } == expected_gen
+        let capacity = unsafe { (*page).capacity } as Int;
+        index >= 0 && index < capacity && unsafe { HeapPageHeader.slot_generation(page, index) } == expected_gen
     }
 }
 
