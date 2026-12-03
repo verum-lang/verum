@@ -1,0 +1,24 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: loss scale must be positive and finite
+// @tags: math, tensor, mixed-precision
+module mixed_precision_invalid_scale;
+mount core.math.advanced.MixedPrecisionContext;
+fn probe_scale() -> Int {
+    let invalid = MixedPrecisionContext.with_scale(Float.infinity());
+    0
+}
+fn probe_nan() -> Int {
+    let invalid = MixedPrecisionContext.with_scale(Float.nan());
+    0
+}
+fn probe_zero() -> Int {
+    let invalid = MixedPrecisionContext.with_scale(0.0);
+    0
+}
+fn probe_negative() -> Int {
+    let invalid = MixedPrecisionContext.with_scale(-2.0);
+    0
+}
+fn main() -> Int { probe_scale() }

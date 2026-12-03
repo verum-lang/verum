@@ -577,6 +577,16 @@ implement<T: RealField> DynTensor<T> {
         @vbc(TENSOR_GET_SCALAR, self.data.storage, index)
     }
 
+    /// Inspect logical elements of the real storage, including strided views.
+    public(in core.math) fn has_nonfinite(&self) -> Bool {
+        let count = self.numel();
+        for index in 0..count {
+            let value: Float = scalar_at(self, index);
+            if !value.is_finite() { return true; }
+        }
+        false
+    }
+
     // Set element at indices
     public fn set(&mut self, indices: &[USize], value: T) {
         let index = coordinate_index(self.shape(), indices);

@@ -1,0 +1,99 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, mixed-precision
+module mixed_precision_gradients;
+mount core.math.advanced.MixedPrecisionContext;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DType, DynTensor, full};
+
+fn probe_strided_gradients() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let values: [Float; 6] = [8.0, -16.0, 24.0, 32.0, 40.0, -48.0];
+    let source = DynTensor<Float>.from_slice(&values[..], &[2, 3]);
+    let transposed = source.permute(&[1, 0]);
+    let mut grads: List<DynTensor<Float>> = List.of(transposed);
+    let mut scaler = MixedPrecisionContext.with_scale(8.0);
+    assert(scaler.unscale_and_check(&mut grads));
+    assert(grads[0].dim(0) == 3 && grads[0].dim(1) == 2);
+    assert(grads[0].get(&[0, 1]) == 4.0 && grads[0].get(&[1, 0]) == -2.0);
+    assert(grads[0].get(&[2, 1]) == -6.0 && source.get(&[1, 2]) == -48.0);
+    let restored = scaler.scale_loss(&grads[0]);
+    assert(restored.get(&[1, 1]) == 40.0);
+    73
+}
+
+fn probe_nonfinite() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let values: [Float; 4] = [0.0, 8.0, -12.0, Float.infinity()];
+    let first = DynTensor<Float>.from_slice(&values[..], &[2, 2]);
+    let second = full<Float>(&[1], 24.0);
+    let mut grads: List<DynTensor<Float>> = List.of(first);
+    grads.push(second);
+    let mut scaler = MixedPrecisionContext.with_scale(8.0);
+    assert(!scaler.unscale_and_check(&mut grads), "infinite gradient must trigger overflow");
+    assert(grads[0].get(&[1, 1]) == Float.infinity(), "infinite gradient must stay infinite");
+    assert(grads[0].get(&[0, 1]) == 1.0 && grads[1].item() == 3.0, "all gradients must be unscaled after overflow");
+    let one = full<Float>(&[1], 1.0);
+    assert(scaler.scale_loss(&one).item() == 4.0, "current scale must be four");
+    let mut nan_grad: List<DynTensor<Float>> = List.of(full<Float>(&[1], Float.nan()));
+    assert(!scaler.unscale_and_check(&mut nan_grad), "NaN gradient must trigger overflow");
+    assert(nan_grad[0].item().is_nan(), "NaN must stay NaN after unscaling");
+    assert(scaler.scale_loss(&one).item() == 2.0, "current scale must be two");
+    73
+}
+
+fn probe_growth() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let one = full<Float>(&[1], 1.0);
+    let mut scaler = MixedPrecisionContext.with_scale(2.0);
+    let mut zero: List<DynTensor<Float>> = List.of(full<Float>(&[1], 0.0));
+    for step in 0..1999 { assert(scaler.unscale_and_check(&mut zero)); }
+    assert(scaler.scale_loss(&one).item() == 2.0, "current scale must be two");
+    assert(scaler.unscale_and_check(&mut zero));
+    assert(scaler.scale_loss(&one).item() == 4.0, "current scale must be four");
+    73
+}
+
+fn probe_float32() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let one = full<Float32>(&[1], 1.0 as Float32);
+    let mut scaler = MixedPrecisionContext.with_scale(4.0);
+    let mut grads: List<DynTensor<Float32>> = List.of(full<Float32>(&[1], -10.0 as Float32));
+    assert(scaler.unscale_and_check(&mut grads));
+    assert(grads[0].dtype() is DType.F32);
+    assert((grads[0].item() as Float) == -2.5);
+    let loss = scaler.scale_loss(&one);
+    assert(loss.dtype() is DType.F32 && (loss.item() as Float) == 4.0);
+    73
+}
+
+fn probe_wide_scale() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let mut factor = 1.0;
+    for step in 0..128 { factor *= 2.0; }
+    let mut scaler = MixedPrecisionContext.with_scale(factor);
+    // Both results fit Float32, even though the scale 2^128 does not.
+    let loss = full<Float32>(&[1], 0.000000000931322574615478515625 as Float32);
+    assert(scaler.scale_loss(&loss).item() as Float == 316912650057057350374175801344.0);
+    let gradient = full<Float32>(&[1], 1267650600228229401496703205376.0 as Float32);
+    let mut grads: List<DynTensor<Float32>> = List.of(gradient);
+    assert(scaler.unscale_and_check(&mut grads));
+    assert(grads[0].item() as Float == 0.0000000037252902984619140625);
+
+    let mut tiny = 1.0;
+    for step in 0..151 { tiny *= 0.5; }
+    let mut small = MixedPrecisionContext.with_scale(tiny);
+    let four = full<Float32>(&[1], 4.0 as Float32);
+    let scaled = small.scale_loss(&four);
+    assert(scaled.item() as Float == tiny * 4.0);
+    let mut subnormal: List<DynTensor<Float32>> = List.of(scaled);
+    assert(small.unscale_and_check(&mut subnormal) && subnormal[0].item() as Float == 4.0);
+    73
+}
+
+fn main() -> Int {
+    let early = probe_strided_gradients() + probe_nonfinite() + probe_growth();
+    if early + probe_float32() + probe_wide_scale() == 365 { 0 } else { 1 }
+}

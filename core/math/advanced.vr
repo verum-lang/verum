@@ -52,7 +52,7 @@ module core.math.advanced;
 mount core.intrinsics.memory.list_storage_stride;
 mount super.tensor.{
     DynTensor, Tensor, DType, Device, Layout, TensorHandle,
-    zeros, ones, full, matmul,
+    zeros, ones, full, matmul, div_scalar,
 };
 mount super.autodiff.{GradientTape, GradientScope, checkpoint, stop_gradient, with_no_grad};
 mount super.gpu.{
@@ -396,15 +396,17 @@ implement MixedPrecisionContext {
 
     // Create with custom settings
     public fn with_scale(initial_scale: Float) -> Self {
+        assert(initial_scale > 0.0 && initial_scale.is_finite(), "loss scale must be positive and finite");
         MixedPrecisionContext {
             loss_scale: initial_scale,
             ..Self.new()
         }
     }
 
-    // Scale loss for FP16 gradient computation
+    // Apply the full loss scale before rounding to the tensor's storage precision.
     public fn scale_loss<T: RealField>(&self, loss: &DynTensor<T>) -> DynTensor<T> {
-        loss.mul_scalar(self.loss_scale as T)
+        let wide = loss.cast<Float>();
+        wide.mul_scalar(self.loss_scale).cast<T>()
     }
 
     // Unscale gradients and check for overflow
@@ -412,25 +414,25 @@ implement MixedPrecisionContext {
 
     // Returns `true` if gradients are valid (no overflow), `false` otherwise.
     public fn unscale_and_check<T: RealField>(&mut self, grads: &mut List<DynTensor<T>>) -> Bool {
-        let inv_scale = (1.0 / self.loss_scale) as T;
-
-        // Unscale all gradients
-        for grad in grads.iter_mut() {
-            *grad = grad.mul_scalar(inv_scale);
+        let mut has_overflow = false;
+        for index in 0..grads.len() {
+            let wide = grads[index].cast<Float>();
+            let unscaled = div_scalar(&wide, self.loss_scale).cast<T>();
+            if unscaled.has_nonfinite() { has_overflow = true; }
+            grads.set(index, unscaled);
         }
-
-        // Check for inf/nan
-        let has_overflow = grads.iter().any(|g| g.has_inf_or_nan());
 
         if has_overflow {
             self.overflow_count += 1;
-            self.loss_scale *= self.backoff_factor;
+            let reduced = self.loss_scale * self.backoff_factor;
+            if reduced > 0.0 { self.loss_scale = reduced; }
             self.steps_since_growth = 0;
             false
         } else {
             self.steps_since_growth += 1;
             if self.steps_since_growth >= self.growth_interval {
-                self.loss_scale *= self.growth_factor;
+                let grown = self.loss_scale * self.growth_factor;
+                if grown.is_finite() { self.loss_scale = grown; }
                 self.steps_since_growth = 0;
             }
             true
