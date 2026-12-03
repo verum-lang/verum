@@ -1,0 +1,18 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: quic, lifetime, handshake-driver
+// @expected-error: E312
+// @expected-error-count: 1
+
+module application_quic_borrow;
+
+mount core.net.quic.connection_sm.handshake_driver.{HandshakeDriver, HandshakeOutput};
+mount core.net.tls13.handshake.server_sm.ServerSm;
+
+fn escaping_completion(machine: ServerSm) -> Maybe<&HandshakeOutput> {
+    let driver = HandshakeDriver.server(machine);
+    driver.completion()
+}
+
+fn main() {}

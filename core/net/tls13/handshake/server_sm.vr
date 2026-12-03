@@ -173,6 +173,24 @@ public type ServerStepOutput is {
     connected:          Maybe<ServerConnected>,
 };
 
+/// A successful transition has finished using the server policy and its providers.
+pub(in core.net) type ServerHandshakeStep is
+      AwaitingClientFinished(WaitClientFinished, List<Byte>)
+    | Established(ServerConnected);
+
+implement ServerHandshakeStep {
+    pub(in core.net) fn into_state(self) -> (ServerSm, ServerStepOutput) {
+        match self {
+            ServerHandshakeStep.AwaitingClientFinished(waiting, flight) =>
+                (ServerSm.WaitClientFinishedSm(waiting),
+                 ServerStepOutput { outbound_handshake: flight, connected: Maybe.None }),
+            ServerHandshakeStep.Established(session) =>
+                (ServerSm.ServerConnectedSm(session.clone()),
+                 ServerStepOutput { outbound_handshake: [], connected: Maybe.Some(session) }),
+        }
+    }
+}
+
 // =============================================================================
 // Step — driven by inbound handshake message
 // =============================================================================
@@ -196,6 +214,11 @@ implement ServerSm {
 
     /// Feed an inbound handshake message.
     public fn on_handshake(self, wire: &[Byte]) -> Result<(ServerSm, ServerStepOutput), TlsError> {
+        let step = self.advance_handshake(wire)?;
+        Result.Ok(step.into_state())
+    }
+
+    pub(in core.net) fn advance_handshake(self, wire: &[Byte]) -> Result<ServerHandshakeStep, TlsError> {
         let mut r = Tls13HandshakeReader.new(wire);
         let msg = decode_handshake(&mut r).map_err(|_| TlsError.DecodeError)?;
 
@@ -215,7 +238,7 @@ fn on_client_hello(
     ws: WaitClientHello,
     msg: HandshakeMessage,
     wire: &[Byte],
-) -> Result<(ServerSm, ServerStepOutput), TlsError> {
+) -> Result<ServerHandshakeStep, TlsError> {
     match msg {
         HandshakeMessage.ClientHelloMsg(ch) => {
             // Version: require supported_versions containing TLS 1.3.
@@ -323,7 +346,7 @@ fn on_client_hello(
             out_wire.extend_from_slice(cv_wire.as_slice());
             out_wire.extend_from_slice(fin_wire.as_slice());
 
-            let next = ServerSm.WaitClientFinishedSm(WaitClientFinished {
+            let next = WaitClientFinished {
                 transcript: transcript,
                 suite: suite,
                 hash: hash,
@@ -331,11 +354,8 @@ fn on_client_hello(
                 client_hs_traffic: client_hs,
                 server_hs_traffic: server_hs,
                 master_secret_seed: master_input,
-            });
-            Result.Ok((next, ServerStepOutput {
-                outbound_handshake: out_wire,
-                connected: Maybe.None,
-            }))
+            };
+            Result.Ok(ServerHandshakeStep.AwaitingClientFinished(next, out_wire))
         },
         _ => Result.Err(TlsError.UnexpectedMessage),
     }
@@ -345,7 +365,7 @@ fn on_client_finished(
     mut wf: WaitClientFinished,
     msg: HandshakeMessage,
     wire: &[Byte],
-) -> Result<(ServerSm, ServerStepOutput), TlsError> {
+) -> Result<ServerHandshakeStep, TlsError> {
     match msg {
         HandshakeMessage.FinishedMsg(fin) => {
             // Compute expected client Finished MAC = HMAC(client_hs_finished_key,
@@ -400,11 +420,7 @@ fn on_client_finished(
                 exporter_master:   exporter,
             }) };
 
-            Result.Ok((ServerSm.ServerConnectedSm(connected.clone()),
-                ServerStepOutput {
-                    outbound_handshake: [],
-                    connected: Maybe.Some(connected),
-                }))
+            Result.Ok(ServerHandshakeStep.Established(connected))
         },
         _ => Result.Err(TlsError.UnexpectedMessage),
     }

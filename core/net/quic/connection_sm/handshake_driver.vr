@@ -53,7 +53,7 @@ mount core.net.quic.recovery.{PnSpaceKind};
 mount core.net.quic.connection_sm.dispatch.{CryptoChunk};
 
 mount core.net.tls13.handshake.client_sm.{ClientSm, StepOutput};
-mount core.net.tls13.handshake.server_sm.{ServerSm, ServerStepOutput};
+mount core.net.tls13.handshake.server_sm.{ServerSm, ServerHandshakeStep};
 mount core.net.tls13.error.{TlsError};
 mount core.net.tls13.keyschedule.{TrafficSecret};
 
@@ -197,6 +197,8 @@ implement CryptoStream {
 
 public type HandshakeRole is AsClient(ClientSm) | AsServer(ServerSm);
 
+type HandshakeStep is ClientStep(ClientSm, StepOutput) | ServerStep(ServerHandshakeStep);
+
 public type HandshakeDriver is {
     role:       Maybe<HandshakeRole>,
     /// Per-space inbound CRYPTO reassembly + outbound offset tracking.
@@ -297,10 +299,35 @@ implement HandshakeDriver {
     fn feed_tls(&mut self, wire: List<Byte>) ->
         Result<(List<Byte>, Maybe<HandshakeOutput>), TlsError>
     {
-        let (next, outbound, connected) = advance_role(
-            self.role.take(), wire)?;
-        self.role = Maybe.Some(next);
-        Result.Ok((outbound, connected))
+        let step = match self.role.take() {
+            Maybe.Some(HandshakeRole.AsClient(sm)) => {
+                let (next, output) = sm.on_handshake(wire.as_slice())?;
+                HandshakeStep.ClientStep(next, output)
+            },
+            Maybe.Some(HandshakeRole.AsServer(sm)) =>
+                HandshakeStep.ServerStep(sm.advance_handshake(wire.as_slice())?),
+            Maybe.None => return Result.Err(TlsError.UnexpectedMessage),
+        };
+        match step {
+            HandshakeStep.ClientStep(next, step) => {
+                self.role = Maybe.Some(HandshakeRole.AsClient(next));
+                let connected = match step.connected {
+                    Maybe.Some(session) => Maybe.Some(HandshakeOutput.ClientHandshakeOutput(session)),
+                    Maybe.None => Maybe.None,
+                };
+                Result.Ok((step.outbound_handshake, connected))
+            },
+            HandshakeStep.ServerStep(transition) => {
+                let (next, step) = transition.into_state();
+                self.role = Maybe.Some(HandshakeRole.AsServer(next));
+                let (outbound, completed) = step.into_output();
+                let connected = match completed {
+                    Maybe.Some(session) => Maybe.Some(HandshakeOutput.ServerHandshakeOutput(session)),
+                    Maybe.None => Maybe.None,
+                };
+                Result.Ok((outbound, connected))
+            },
+        }
     }
 
     /// A TLS flight may contain ServerHello and Handshake-protected messages in one buffer.
@@ -352,29 +379,5 @@ fn start_client_role(role: Maybe<HandshakeRole>) -> Result<(ClientSm, List<Byte>
     match role {
         Maybe.Some(HandshakeRole.AsClient(sm)) => sm.start(),
         _ => Result.Err(TlsError.UnexpectedMessage),
-    }
-}
-
-fn advance_role(role: Maybe<HandshakeRole>, wire: List<Byte>)
-    -> Result<(HandshakeRole, List<Byte>, Maybe<HandshakeOutput>), TlsError> {
-    match role {
-        Maybe.Some(HandshakeRole.AsClient(sm)) => {
-            let (sm2, step) = sm.on_handshake(wire.as_slice())?;
-            let connected: Maybe<HandshakeOutput> = match step.connected {
-                Maybe.Some(c) => Maybe.Some(HandshakeOutput.ClientHandshakeOutput(c)),
-                Maybe.None    => Maybe.None,
-            };
-            Result.Ok((HandshakeRole.AsClient(sm2), step.outbound_handshake, connected))
-        },
-        Maybe.Some(HandshakeRole.AsServer(sm)) => {
-            let (sm2, step) = sm.on_handshake(wire.as_slice())?;
-            let (outbound, completion) = step.into_output();
-            let connected: Maybe<HandshakeOutput> = match completion {
-                Maybe.Some(c) => Maybe.Some(HandshakeOutput.ServerHandshakeOutput(c)),
-                Maybe.None    => Maybe.None,
-            };
-            Result.Ok((HandshakeRole.AsServer(sm2), outbound, connected))
-        },
-        Maybe.None => Result.Err(TlsError.UnexpectedMessage),
     }
 }

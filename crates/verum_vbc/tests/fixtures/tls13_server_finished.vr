@@ -29,7 +29,8 @@ fn receive_test_finished(change_mac: Bool) -> Result<(ServerSm, ServerStepOutput
     if change_mac { mac[0] = mac[0] ^ 1_u8; }
     let mut wire: List<Byte> = [20, 0, 0, 32];
     wire.extend_from_slice(mac.as_slice());
-    on_client_finished(waiting, HandshakeMessage.FinishedMsg(Finished { verify_data: mac }), wire.as_slice())
+    let finished = on_client_finished(waiting, HandshakeMessage.FinishedMsg(Finished { verify_data: mac }), wire.as_slice())?;
+    Result.Ok(finished.into_state())
 }
 
 fn take_completed_session() -> Maybe<ServerConnected> {
