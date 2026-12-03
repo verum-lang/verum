@@ -97,8 +97,8 @@ implement Styled for TextInput {
 // TextInputState — mutable state + editing operations
 // =============================================================================
 
-/// History snapshot — (value, cursor, anchor).
-type Snapshot is (Text, Int, Int);
+/// Contents and selection before an edit.
+type Snapshot is { value: Text, cursor: Int, anchor: Int };
 
 /// Bounded undo history (default capacity).
 const DEFAULT_HISTORY_CAP: Int = 64;
@@ -186,22 +186,32 @@ implement TextInputState {
 
     // ---- history -----------------------------------------------------------
 
+    fn current_snapshot(&self) -> Snapshot {
+        Snapshot { value: self.value.clone(), cursor: self.cursor, anchor: self.anchor }
+    }
+
+    fn restore(&mut self, previous: Snapshot) {
+        self.value = previous.value;
+        self.cursor = previous.cursor;
+        self.anchor = previous.anchor;
+    }
+
     /// Push the current state onto the undo stack (discarding redo).
     fn snapshot(&mut self) {
         if self.undo.len() >= self.history_cap {
             self.undo.remove(0);
         }
-        self.undo.push(Snapshot(self.value.clone(), self.cursor, self.anchor));
+        let current = self.current_snapshot();
+        self.undo.push(current);
         self.redo.clear();
     }
 
     public fn undo(&mut self) -> Bool {
         match self.undo.pop() {
-            Maybe.Some((v, c, a)) => {
-                self.redo.push(Snapshot(self.value.clone(), self.cursor, self.anchor));
-                self.value = v;
-                self.cursor = c;
-                self.anchor = a;
+            Maybe.Some(previous) => {
+                let current = self.current_snapshot();
+                self.redo.push(current);
+                self.restore(previous);
                 true
             }
             Maybe.None => false,
@@ -210,11 +220,10 @@ implement TextInputState {
 
     public fn redo(&mut self) -> Bool {
         match self.redo.pop() {
-            Maybe.Some((v, c, a)) => {
-                self.undo.push(Snapshot(self.value.clone(), self.cursor, self.anchor));
-                self.value = v;
-                self.cursor = c;
-                self.anchor = a;
+            Maybe.Some(previous) => {
+                let current = self.current_snapshot();
+                self.undo.push(current);
+                self.restore(previous);
                 true
             }
             Maybe.None => false,

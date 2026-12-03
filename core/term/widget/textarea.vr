@@ -109,7 +109,7 @@ implement Pos {
 // TextAreaState
 // =============================================================================
 
-type Snapshot is (List<Text>, Pos, Pos);
+type Snapshot is { lines: List<Text>, cursor: Pos, anchor: Pos };
 
 const HISTORY_CAP: Int = 64;
 
@@ -179,17 +179,29 @@ implement TextAreaState {
 
     // ---- history -----------------------------------------------------------
 
+    fn current_snapshot(&self) -> Snapshot {
+        Snapshot { lines: self.lines.clone(), cursor: self.cursor, anchor: self.anchor }
+    }
+
+    fn restore(&mut self, previous: Snapshot) {
+        self.lines = previous.lines;
+        self.cursor = previous.cursor;
+        self.anchor = previous.anchor;
+    }
+
     fn snapshot(&mut self) {
         if self.undo.len() >= HISTORY_CAP { self.undo.remove(0); }
-        self.undo.push(Snapshot(self.lines.clone(), self.cursor, self.anchor));
+        let current = self.current_snapshot();
+        self.undo.push(current);
         self.redo.clear();
     }
 
     public fn undo(&mut self) -> Bool {
         match self.undo.pop() {
-            Maybe.Some((ls, c, a)) => {
-                self.redo.push(Snapshot(self.lines.clone(), self.cursor, self.anchor));
-                self.lines = ls; self.cursor = c; self.anchor = a;
+            Maybe.Some(previous) => {
+                let current = self.current_snapshot();
+                self.redo.push(current);
+                self.restore(previous);
                 true
             }
             Maybe.None => false,
@@ -198,9 +210,10 @@ implement TextAreaState {
 
     public fn redo(&mut self) -> Bool {
         match self.redo.pop() {
-            Maybe.Some((ls, c, a)) => {
-                self.undo.push(Snapshot(self.lines.clone(), self.cursor, self.anchor));
-                self.lines = ls; self.cursor = c; self.anchor = a;
+            Maybe.Some(previous) => {
+                let current = self.current_snapshot();
+                self.undo.push(current);
+                self.restore(previous);
                 true
             }
             Maybe.None => false,
