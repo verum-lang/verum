@@ -421,7 +421,11 @@ fn consumer_errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<T
     checker.set_current_module_path("archive.client");
     let module = parse(source);
     checker.register_stdlib_types_for_module(&module);
-    errors(&mut checker, source)
+    let mut failures = errors(&mut checker, source);
+    for diagnostic in checker.diagnostics().iter().filter(|diagnostic| diagnostic.is_error()) {
+        failures.push(format!("{} {}", diagnostic.code().unwrap_or("unclassified"), diagnostic.message()).into());
+    }
+    failures
 }
 
 #[test]
@@ -1217,4 +1221,76 @@ fn non_declaration_roles_never_publish_an_unconstrained_callable() {
             .unwrap_err()
             .contains("declaration-owned source signature")
     );
+}
+
+#[test]
+fn a_body_free_sum_keeps_its_declared_storage_in_lazy_and_eager_consumers() {
+    let source = r#"
+        module archive.equalities;
+        public type MaybeValue<T> is Pending | Ready(T);
+        public type Extract is protocol {
+            type Item;
+            fn read(&mut self)->MaybeValue<Self.Item>;
+            fn finish(mut self)->MaybeValue<Self.Item> { self.read() }
+        };
+        public type ArchivedMeter is { public value:Int };
+        implement Extract for ArchivedMeter {
+            type Item=Int;
+            fn read(&mut self)->MaybeValue<Int> { MaybeValue.Ready(self.value) }
+            fn finish(mut self)->MaybeValue<Int> { self.read() }
+        }
+        public fn consume<F:Extract>(source:F)->MaybeValue<F.Item> { source.finish() }
+    "#;
+    let mut ast = parse(source);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.set_current_module_path(OWNER);
+    checker.register_primitives();
+    let failures = errors(&mut checker, source);
+    assert!(failures.is_empty(), "{failures:?}");
+    assert!(!checker.diagnostics().iter().any(|d| d.is_error()), "{:?}", checker.diagnostics());
+    checker.commit_resolved_call_targets(&mut ast);
+    for interface in [true, false] {
+        let mut generator = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface {
+            generator.collect_declaration_interface(&[&ast])
+        } else {
+            generator.compile_module(&ast)
+        }.unwrap();
+        let metadata = publish(&module).unwrap();
+        for eager in [false, true] {
+            let archived = consumer_errors(&metadata, r#"
+                mount archive.equalities.{MaybeValue,ArchivedMeter,consume};
+                fn inspect()->Int {
+                    match consume(ArchivedMeter{value:73}) {
+                        MaybeValue.Ready(value)=>value,
+                        MaybeValue.Pending=>0,
+                    }
+                }
+            "#, eager);
+            assert!(archived.is_empty(), "archived implementation, interface={interface}, eager={eager}: {archived:?}");
+            for (item, expression, allowed) in [("Int", "self.value", true), ("&Int", "&self.value", false)] {
+                let client = format!(r#"
+                    mount archive.equalities.{{MaybeValue,Extract,consume}};
+                    type Meter is {{ value:Int }};
+                    implement Extract for Meter {{
+                        type Item={item};
+                        fn read(&mut self)->MaybeValue<{item}> {{ MaybeValue.Ready({expression}) }}
+                    }}
+                    fn inspect()->{item} {{
+                        match consume(Meter{{value:73}}) {{
+                            MaybeValue.Ready(value)=>value,
+                            MaybeValue.Pending=>panic("pending"),
+                        }}
+                    }}
+                "#);
+                let diagnostics = consumer_errors(&metadata, &client, eager);
+                if allowed {
+                    assert!(diagnostics.is_empty(), "interface={interface} eager={eager}: {diagnostics:?}");
+                } else {
+                    assert!(diagnostics.iter().any(|error| error.starts_with("E312 ")),
+                        "interface={interface} eager={eager}: {diagnostics:?}");
+                }
+            }
+        }
+    }
 }

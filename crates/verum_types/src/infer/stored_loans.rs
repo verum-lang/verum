@@ -2,7 +2,7 @@
 //! Inspect borrowed semantic nodes without materializing recursive type instances.
 use super::TypeChecker;
 use crate::Type;
-use verum_common::{List, Map, Set};
+use verum_common::{List, Map, Set, Text};
 
 const MAX_LOAN_SHAPE_STEPS: usize = 4096;
 
@@ -228,12 +228,49 @@ impl TypeChecker {
             .unwrap_or(false)
     }
 
+    /// A sum's payload and its positional binders come from the same
+    /// declaration. An importer may never have installed a flat type binding
+    /// for the qualified name used in a method's return type.
+    fn declared_loan_layout(
+        &self,
+        name: &Text,
+        arity: usize,
+    ) -> Option<(&Type, impl Iterator<Item = &Type>, bool)> {
+        let fields = self.ctx.lookup_type(&format!("__struct_fields_{name}"))
+            .or_else(|| self.ctx.lookup_type(&format!("__newtype_inner_{name}")))
+            .or_else(|| self.ctx.lookup_type(&format!("__tuple_fields_{name}")))
+            .or_else(|| self.ctx.type_aliases.get(name));
+        let (body, slots, named, is_declared_sum) = if fields.is_none() && name.contains(".")
+            && let Some((slots, body)) = self.unifier.declared_variant_template(name)
+        {
+            if !matches!(body, Type::Variant(_)) || slots.len() != arity {
+                return None;
+            }
+            (body, slots.as_slice(), None, true)
+        } else {
+            let body = fields.or_else(|| self.ctx.lookup_type(name))?;
+            if self.conversion_nominal_head(body).is_some_and(|(owner, _)| owner == *name) {
+                return None;
+            }
+            let parameters = match self.ctx.lookup_type(&format!("__type_params_{name}")) {
+                Some(Type::Record(parameters)) if parameters.len() == arity => Some(parameters),
+                None if arity == 0 => None,
+                _ => return None,
+            };
+            let is_sum = fields.is_none() && name.contains(".") && matches!(body, Type::Variant(_));
+            (body, &[][..], parameters, is_sum)
+        };
+        let parameters = slots.iter().chain(named.into_iter().flat_map(|fields| fields.values()));
+        Some((body, parameters, is_declared_sum))
+    }
+
     fn stored_loan_shape(&self, ty: &Type, inspection: LoanInspection) -> bool {
         if let Some(present) = immediate(ty, inspection) {
             return present;
         }
         let mut pending = List::from_iter([Node { ty, scope: 0 }]);
         let mut scopes: List<Bindings<'_>> = List::from_iter([List::new()]);
+        let mut sum_owners: List<Option<Text>> = List::from_single(None);
         let mut scope_ids = Map::new();
         let mut visited = Set::new();
         // Non-regular recursive applications can keep constructing distinct
@@ -294,39 +331,42 @@ impl TypeChecker {
                 | Type::Exists { body: inner, .. }
                 | Type::Forall { body: inner, .. } => pending.push(child(inner)),
                 Type::Named { .. } | Type::Generic { .. } => {
-                    let Some((name, args)) = self.conversion_nominal_head(node.ty) else {
+                    let Some((mut name, args)) = self.conversion_nominal_head(node.ty) else {
                         return true;
                     };
-                    // Width-specific scalars have a nominal carrier. Only the
-                    // registrar's exact definition proves their scalar storage;
-                    // a same-named source record still needs its real layout.
-                    if self.has_registered_scalar_storage(node.ty) {
+                    if let Some(owner) = &sum_owners[node.scope]
+                        && !name.contains(".")
+                    {
+                        // Compact archive payloads may spell a sibling type
+                        // without its module. The flat alias can belong to a
+                        // different module in the importing program.
+                        let Some((module, _)) = owner.rsplit_once('.') else { return true };
+                        let declared = |key: &Text| {
+                            self.source_type_registration.completed_declaration(key).is_some()
+                                || self.core_metadata.as_ref().is_some_and(|metadata|
+                                    Self::metadata_type_with_declaring_key(metadata, key).is_some())
+                        };
+                        let qualified: Text = format!("{module}.{name}").into();
+                        if declared(&qualified) {
+                            name = qualified;
+                        } else if let Some(binding) = self.core_metadata.as_ref()
+                            .and_then(|metadata| metadata.declaration_type_bindings.get(&Text::from(module)))
+                            .and_then(|bindings| bindings.get(&name))
+                        {
+                            let Some(target) = binding.as_ref().filter(|target| declared(target)) else {
+                                return true;
+                            };
+                            name = target.clone();
+                        } else if self.has_registered_scalar_storage(node.ty) {
+                            continue;
+                        } else {
+                            return true;
+                        }
+                    } else if self.has_registered_scalar_storage(node.ty) {
                         continue;
                     }
-                    let Some(body) = self
-                        .ctx
-                        .lookup_type(&format!("__struct_fields_{name}"))
-                        .or_else(|| self.ctx.lookup_type(&format!("__newtype_inner_{name}")))
-                        .or_else(|| self.ctx.lookup_type(&format!("__tuple_fields_{name}")))
-                        .or_else(|| self.ctx.type_aliases.get(&name))
-                        .or_else(|| self.ctx.lookup_type(&name))
-                    else {
+                    let Some((body, parameters, is_declared_sum)) = self.declared_loan_layout(&name, args.len()) else {
                         return true;
-                    };
-                    // A nominal identity alone is not a stored layout. This is
-                    // distinct from a recursive edge inside a declared body.
-                    if self
-                        .conversion_nominal_head(body)
-                        .is_some_and(|(owner, _)| owner == name)
-                    {
-                        return true;
-                    }
-                    let parameters = match self.ctx.lookup_type(&format!("__type_params_{name}")) {
-                        Some(Type::Record(parameters)) if parameters.len() == args.len() => {
-                            Some(parameters)
-                        }
-                        None if args.is_empty() => None,
-                        _ => return true,
                     };
                     if let Some(carrier) = self.declared_runtime_storage_carrier(&name)
                         && let positions = carrier.retained_storage_parameters()
@@ -353,24 +393,24 @@ impl TypeChecker {
                     }
                     let mut bindings = List::new();
                     let mut key = List::new();
-                    if let Some(parameters) = parameters {
-                        for (parameter, argument) in parameters.values().zip(args) {
-                            let Some(argument) =
-                                self.loan_node(child(argument), &scopes, &mut remaining)
-                            else {
-                                return true;
-                            };
-                            key.push((std::ptr::from_ref(parameter).addr(), argument.key()));
-                            bindings.push((parameter, argument));
-                        }
+                    for (parameter, argument) in parameters.zip(args) {
+                        let Some(argument) = self.loan_node(child(argument), &scopes, &mut remaining)
+                        else {
+                            return true;
+                        };
+                        key.push((std::ptr::from_ref(parameter).addr(), argument.key()));
+                        bindings.push((parameter, argument));
                     }
-                    let scope = if key.is_empty() {
+                    let owner = is_declared_sum.then_some(name);
+                    let key = (owner.clone(), key);
+                    let scope = if key.0.is_none() && key.1.is_empty() {
                         0
                     } else if let Some(id) = scope_ids.get(&key) {
                         *id
                     } else {
                         let id = scopes.len();
                         scopes.push(bindings);
+                        sum_owners.push(owner);
                         scope_ids.insert(key, id);
                         id
                     };

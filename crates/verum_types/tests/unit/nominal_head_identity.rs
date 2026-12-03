@@ -1,7 +1,7 @@
 //! T1676: metadata and source applications retain the same declared owner.
 use super::*;
 use crate::core_metadata::{
-    CoreMetadata, FunctionDescriptor, GenericParam, ParamDescriptor, TypeDescriptor,
+    CoreMetadata, FieldDescriptor, FunctionDescriptor, GenericParam, ParamDescriptor, TypeDescriptor,
     TypeDescriptorKind, VariantCase, VariantPayload,
 };
 use crate::infer::parse_descriptor_type_string as parse_type;
@@ -272,6 +272,97 @@ fn json_metadata() -> CoreMetadata {
         .functions
         .insert("core.encoding.json.JsonValue.as_object".into(), accessor);
     serde_json::from_slice(&serde_json::to_vec(&metadata).unwrap()).unwrap()
+}
+
+#[test]
+fn sum_storage_uses_its_declaring_owner_and_actual_payload_positions() {
+    let mut metadata = CoreMetadata::default();
+    for (owner, payload) in [("alpha", "Right"), ("beta", "&Int")] {
+        let mut nested = descriptor("Nested", owner, &[]);
+        nested.kind = TypeDescriptorKind::Record {
+            fields: List::from_single(FieldDescriptor {
+                name: "value".into(),
+                ty: if owner == "alpha" { "Int" } else { "&Int" }.into(),
+                is_public: true,
+                declared_visibility: None,
+            }),
+        };
+        let mut sum = descriptor("Envelope", owner, &["Left", "Right"]);
+        sum.kind = TypeDescriptorKind::Variant {
+            cases: List::from_iter([
+                VariantCase { name: "Empty".into(), payload: None },
+                VariantCase {
+                    name: "Filled".into(),
+                    payload: Some(VariantPayload::Tuple(List::from_iter([payload.into()]))),
+                },
+            ]),
+        };
+        let mut outer = descriptor("WithNested", owner, &[]);
+        outer.kind = TypeDescriptorKind::Variant {
+            cases: List::from_single(VariantCase {
+                name: "Payload".into(),
+                payload: Some(VariantPayload::Tuple(List::from_single("Nested".into()))),
+            }),
+        };
+        for declaration in [sum, nested, outer] {
+            let key = TypeChecker::metadata_declaring_key(&declaration);
+            metadata.types.insert(key.clone(), declaration.clone());
+            metadata.type_declaration_order.push(key);
+            if owner == "alpha" {
+                metadata.types.insert(declaration.name.clone(), declaration);
+            }
+        }
+    }
+    for (owner, target) in [
+        ("public_copy", Some("alpha.Nested")),
+        ("public_loan", Some("beta.Nested")),
+        ("ambiguous", None),
+    ] {
+        let mut alias_user = descriptor("Envelope", owner, &[]);
+        alias_user.kind = TypeDescriptorKind::Variant {
+            cases: List::from_single(VariantCase {
+                name: "Value".into(),
+                payload: Some(VariantPayload::Tuple(List::from_single("Chosen".into()))),
+            }),
+        };
+        let key = TypeChecker::metadata_declaring_key(&alias_user);
+        metadata.types.insert(key.clone(), alias_user);
+        metadata.type_declaration_order.push(key);
+        metadata.declaration_type_bindings.entry(owner.into()).or_default()
+            .insert("Chosen".into(), target.map(Text::from));
+    }
+
+    let borrow = Type::reference(false, Type::Int);
+    for eager in [false, true] {
+        for owners in [["alpha", "beta"], ["beta", "alpha"]] {
+            let mut checker = checker(metadata.clone(), eager);
+            for owner in owners {
+                for name in ["Envelope", "Nested", "WithNested"] {
+                    assert!(checker.ensure_mounted_type_loaded_with_parameter_key(name, owner).is_some());
+                }
+            }
+            for (owner, borrowed) in [("alpha", false), ("beta", true)] {
+                let ty = Type::Generic { name: format!("{owner}.WithNested").into(), args: List::new() };
+                assert_eq!(checker.carries_stored_loan(&ty), borrowed, "eager={eager}, mounts={owners:?}, {ty}");
+            }
+            for (owner, borrowed) in [("public_copy", false), ("public_loan", true), ("ambiguous", true)] {
+                assert!(checker.ensure_mounted_type_loaded_with_parameter_key("Envelope", owner).is_some());
+                let ty = Type::Generic { name: format!("{owner}.Envelope").into(), args: List::new() };
+                assert_eq!(checker.carries_stored_loan(&ty), borrowed, "eager={eager}, {ty}");
+            }
+            for (owner, args, expected) in [
+                ("alpha", List::from_iter([borrow.clone(), Type::Int]), false),
+                ("alpha", List::from_iter([Type::Int, borrow.clone()]), true),
+                ("beta", List::from_iter([Type::Int, Type::Int]), true),
+                ("alpha", List::from_iter([Type::Int]), true),
+                ("absent", List::from_iter([Type::Int, Type::Int]), true),
+            ] {
+                let ty = Type::Generic { name: format!("{owner}.Envelope").into(), args };
+                assert_eq!(checker.carries_stored_loan(&ty), expected,
+                    "eager={eager}, mounts={owners:?}, {ty}");
+            }
+        }
+    }
 }
 
 fn source_errors(value: &str, eager: bool) -> List<TypeError> {
