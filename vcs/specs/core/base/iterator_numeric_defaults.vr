@@ -1,0 +1,38 @@
+// @test: run
+// @level: L2
+// @tags: iterator, protocols
+
+module iterator_numeric_defaults;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+
+type Countdown is { remaining: Int };
+
+implement Iterator for Countdown {
+    type Item = Int;
+
+    fn next(&mut self) -> Maybe<Int> {
+        if self.remaining == 0 { return Maybe.None; }
+        let item = self.remaining;
+        self.remaining -= 1;
+        Maybe.Some(item)
+    }
+
+    fn fold<B, F: fn(B, Self.Item) -> B>(self, initial: B, step: F) -> B { initial }
+}
+
+fn add_items(total: Int, item: Int) -> Int { total + item }
+
+fn probe_numeric_defaults() -> Int {
+    let folded = Countdown { remaining: 4 }.fold(19, add_items);
+    let sum: Int = Countdown { remaining: 4 }.sum();
+    let product: Int = Countdown { remaining: 4 }.product();
+    let empty_sum: Int = Countdown { remaining: 0 }.sum();
+    let empty_product: Int = Countdown { remaining: 0 }.product();
+    match (folded, sum, product, empty_sum, empty_product) {
+        (19, 10, 24, 0, 1) => 73,
+        _ => 0,
+    }
+}
+
+fn main() { assert_eq(probe_numeric_defaults(), 73); }

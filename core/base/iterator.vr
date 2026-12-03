@@ -474,15 +474,23 @@ public type Iterator is protocol {
     // =========================================================================
 
     /// Sum all elements.
-    fn sum(self) -> Self.Item
+    fn sum(mut self) -> Self.Item
     where Self.Item: Add<Output = Self.Item> + Zero {
-        self.fold(Self.Item.zero(), |a, b| a + b)
+        let mut total: Self.Item = Self.Item.zero();
+        while let Maybe.Some(item) = self.next() {
+            total = total + item;
+        }
+        total
     }
 
     /// Product of all elements.
-    fn product(self) -> Self.Item
+    fn product(mut self) -> Self.Item
     where Self.Item: Mul<Output = Self.Item> + One {
-        self.fold(Self.Item.one(), |a, b| a * b)
+        let mut total: Self.Item = Self.Item.one();
+        while let Maybe.Some(item) = self.next() {
+            total = total * item;
+        }
+        total
     }
 
     /// Sum elements by extracting a numeric key from each item.

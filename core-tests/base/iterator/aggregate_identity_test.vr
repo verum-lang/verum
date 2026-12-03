@@ -45,16 +45,20 @@ pure fn bump(amount: &OffsetAmount) -> OffsetAmount { OffsetAmount { bits: amoun
 
 @test
 fn aggregation_uses_the_declared_identity_and_operator() {
+    let empty_sum: OffsetAmount = CountedAmounts { remaining: 0 }.sum();
+    let empty_product: OffsetAmount = CountedAmounts { remaining: 0 }.product();
     let sum: OffsetAmount = CountedAmounts { remaining: 2 }.sum();
     let product: OffsetAmount = CountedAmounts { remaining: 2 }.product();
-    let empty_sum: OffsetAmount = CountedAmounts { remaining: 0 }.sum_by(bump);
-    let empty_product: OffsetAmount = CountedAmounts { remaining: 0 }.product_by(bump);
+    let empty_mapped_sum: OffsetAmount = CountedAmounts { remaining: 0 }.sum_by(bump);
+    let empty_mapped_product: OffsetAmount = CountedAmounts { remaining: 0 }.product_by(bump);
     let mapped_sum: OffsetAmount = CountedAmounts { remaining: 2 }.sum_by(bump);
     let mapped_product: OffsetAmount = CountedAmounts { remaining: 2 }.product_by(bump);
     assert_eq(sum.bits, 23);
     assert_eq(product.bits, 26);
     assert_eq(empty_sum.bits, 17);
     assert_eq(empty_product.bits, 18);
+    assert_eq(empty_mapped_sum.bits, 17);
+    assert_eq(empty_mapped_product.bits, 18);
     assert_eq(mapped_sum.bits, 25);
     assert_eq(mapped_product.bits, 33);
 }
