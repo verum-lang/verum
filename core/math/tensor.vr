@@ -1707,12 +1707,16 @@ public fn exponential_lr_schedule(t: USize, lr_max: Float, decay_rate: Float) ->
 
 // Softmax along axis
 public fn softmax<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_SOFTMAX, x.data, axis)
+    let dimension = normalize_axis(axis, x.rank());
+    let storage: TensorStorage = @vbc(TENSOR_SOFTMAX, x.data.storage, dimension);
+    from_storage<T>(storage, x.device())
 }
 
 // Log-softmax along axis
 public fn log_softmax<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
-    @vbc(TENSOR_LOG_SOFTMAX, x.data, axis)
+    let dimension = normalize_axis(axis, x.rank());
+    let storage: TensorStorage = @vbc(TENSOR_LOG_SOFTMAX, x.data.storage, dimension);
+    from_storage<T>(storage, x.device())
 }
 
 // =============================================================================

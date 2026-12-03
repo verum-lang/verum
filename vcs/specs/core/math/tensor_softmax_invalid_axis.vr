@@ -1,0 +1,17 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: tensor axis out of bounds
+// @tags: math, tensor, softmax, bounds
+
+module tensor_softmax_invalid_axis;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{full, softmax};
+
+fn probe_axis() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let logits = full<Float>(&[0, 3], 0.0);
+    softmax(&logits, -3).rank() as Int
+}
+
+fn main() -> Int { probe_axis() }
