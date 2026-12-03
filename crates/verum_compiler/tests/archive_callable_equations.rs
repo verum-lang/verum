@@ -743,6 +743,75 @@ fn consuming_methods_with_value_arguments_keep_the_loans_of_the_item_accumulator
 }
 
 #[test]
+fn a_fallible_default_keeps_item_loans_on_early_and_normal_returns() {
+    let api = r#"
+        module archive.equalities;
+        public type Part<T> is End | Item(T);
+        public type Outcome<T,E> is Kept(T) | Stopped(E);
+        public type Walk is protocol {
+            type Item;
+            fn read(&mut self)->Part<Self.Item>;
+            fn attempt<B,E,F:fn(B,Self.Item)->Outcome<B,E>>(mut self,initial:B,step:F)->Outcome<B,E> {
+                let mut acc=initial;
+                while let Part.Item(value)=self.read() {
+                    acc=match step(acc,value) {
+                        Outcome.Kept(next)=>next,
+                        Outcome.Stopped(reason)=>return Outcome.Stopped(reason),
+                    };
+                }
+                Outcome.Kept(acc)
+            }
+        };
+    "#;
+    let mut ast = parse(api);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, api);
+    assert!(failures.is_empty(), "fallible declaring body: {failures:?}");
+    checker.commit_resolved_call_targets(&mut ast);
+    for interface in [true, false] {
+        let mut code = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface {
+            code.collect_declaration_interface(&[&ast])
+        } else {
+            code.compile_module(&ast)
+        }.expect("fallible protocol producer");
+        let metadata = publish(&module).expect("reopened independent archive");
+        for eager in [false, true] {
+            for outcome in ["Kept", "Stopped"] {
+                for (field, init, valid) in [
+                    ("self.external", "outside", true),
+                    ("self.external", "&short", false),
+                    ("&self.value", "outside", false),
+                ] {
+                    let client = format!(r#"
+                        mount archive.equalities.{{Walk,Part,Outcome}};
+                        type Input is {{external:&Int,value:Int}};
+                        implement Walk for Input {{
+                            type Item=&Int;
+                            fn read(&mut self)->Part<&Int> {{ Part.Item({field}) }}
+                        }}
+                        fn choose(old:&Int,new:&Int)->Outcome<&Int,&Int> {{ Outcome.{outcome}(new) }}
+                        fn sample(outside:&Int)->Outcome<&Int,&Int> {{
+                            let short=4;
+                            Input{{external:{init},value:9}}.attempt(outside,choose)
+                        }}
+                    "#);
+                    let failures = consumer_errors(&metadata, &client, eager);
+                    if valid {
+                        assert!(failures.is_empty(), "{outcome}, eager={eager}: {failures:?}");
+                    } else {
+                        assert!(failures.iter().any(|error| error.starts_with("E312 ")),
+                            "{outcome} {field} {init}, eager={eager}: {failures:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_nested_consuming_default_checks_each_selected_implementation() {
     let api = r#"
         module archive.equalities;

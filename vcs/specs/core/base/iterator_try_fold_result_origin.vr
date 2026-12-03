@@ -1,0 +1,53 @@
+// @test: run
+// @level: L2
+// @tags: iterator, ownership
+
+module iterator_try_fold_result_origin;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+
+type Countdown is { remaining: Int, stop_after: Int };
+implement Iterator for Countdown {
+    type Item = Int;
+
+    fn next(&mut self) -> Maybe<Int> {
+        if self.remaining == self.stop_after { panic("polled after the error"); }
+        if self.remaining == 0 { return Maybe.None; }
+        self.remaining -= 1;
+        Maybe.Some(self.remaining)
+    }
+}
+
+type Outside is { item: &Int, emitted: Bool };
+implement Iterator for Outside {
+    type Item = &Int;
+
+    fn next(&mut self) -> Maybe<&Int> {
+        if self.emitted { return Maybe.None; }
+        self.emitted = true;
+        Maybe.Some(self.item)
+    }
+}
+
+fn add(total: Int, item: Int) -> Result<Int, Int> { Result.Ok(total + item) }
+fn stop_at_three(total: Int, item: Int) -> Result<Int, Int> {
+    if item == 3 { Result.Err(total * 10 + item) } else { Result.Ok(total + item) }
+}
+fn stop_at_item(previous: &Int, item: &Int) -> Result<&Int, &Int> { Result.Err(item) }
+fn first_error(item: &Int) -> Result<&Int, &Int> {
+    Outside { item: item, emitted: false }.try_fold(item, stop_at_item)
+}
+
+fn probe_try_fold() -> Int {
+    let empty = Countdown { remaining: 0, stop_after: -1 }.try_fold(73, add);
+    let full = Countdown { remaining: 4, stop_after: -1 }.try_fold(0, add);
+    let early = Countdown { remaining: 5, stop_after: 3 }.try_fold(0, stop_at_three);
+    let outside = 73;
+    match (empty, full, early, first_error(&outside)) {
+        (Result.Ok(73), Result.Ok(6), Result.Err(43), Result.Err(item)) => *item,
+        _ => 0,
+    }
+}
+
+fn main() { assert_eq(probe_try_fold(), 73); }
