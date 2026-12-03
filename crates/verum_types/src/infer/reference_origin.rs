@@ -990,15 +990,28 @@ impl TypeChecker {
         span: verum_ast::Span,
         captures: &[(verum_common::Text, Option<verum_common::Text>, crate::aliasing::CaptureMode, verum_ast::Span)],
         returns_shared_capture: bool,
+        is_move: bool,
     ) -> ClosureCaptures {
         let mut origins = List::new();
         let mut copied = List::new();
         let mut mutable_origins = List::new();
+        let mut known_shared_moves = is_move && !captures.is_empty();
         for (name, _, mode, capture_span) in captures {
-            let Some(scheme) = self.ctx.env.lookup(name).cloned() else { continue; };
+            let Some(scheme) = self.ctx.env.lookup(name).cloned() else {
+                known_shared_moves = false;
+                continue;
+            };
             let carries_loans = self.carries_stored_loan(&scheme.ty);
             let mutable = *mode == crate::aliasing::CaptureMode::MutBorrow
                 || self.ctx.env.binding_place_is_mutable(name);
+            if known_shared_moves {
+                known_shared_moves = !mutable
+                    && matches!(self.unifier.apply(&scheme.ty), Type::Reference { mutable: false, inner }
+                        if !self.carries_stored_loan(&inner))
+                    && self.ctx.env.record_source(name, true).is_some()
+                    && self.ctx.env.record_source(name, false)
+                        .is_some_and(|place| self.ctx.env.storage_has_payload_origins(place.binding));
+            }
             // Mutable capture cells do not have an owned lifecycle receipt.
             // Keep their source storage until that boundary is established.
             if mutable
@@ -1029,7 +1042,8 @@ impl TypeChecker {
         }
         // A callback that stores only one incoming shared reference carries
         // exactly that loan when it replaces an owned record field.
-        let complete = returns_shared_capture && captures.len() == 1 && mutable_origins.is_empty()
+        let complete = known_shared_moves || returns_shared_capture && captures.len() == 1
+            && mutable_origins.is_empty()
             && matches!(origins.as_slice(), [origin] if self.ctx.env.is_incoming_referent(origin.binding));
         self.record_owned_value_origins(span, Some(origins), complete);
         ClosureCaptures { copied, mutable_origins }
@@ -1454,10 +1468,23 @@ impl TypeChecker {
             self.record_owned_value_origins(span, Some(origins), true);
             return Ok(());
         }
+        let payload_inputs = callable.and_then(|operation| {
+            let signature = self.observed_operand_type(operation)
+                .or_else(|| self.type_registry.lookup_expr(operation.span).cloned())?;
+            Some(self.callback_payload_inputs(operation, &signature))
+        }).unwrap_or_default();
         let mut found = List::new();
         let mut returned_parameters = None;
         for (index, argument) in args.iter().enumerate() {
             let mut argument_origins = List::new();
+            if u16::try_from(index).is_ok_and(|index| payload_inputs.contains(&index))
+                && let Some(Type::Reference { mutable: false, inner }) = params.and_then(|p| p.get(index))
+                && let Some(origins) = self.shared_input_origins(argument, inner, span, false) {
+                for origin in origins {
+                    if !found.contains(&origin) { found.push(origin); }
+                }
+                continue;
+            }
             let actual = self.observed_operand_type(argument)
                 .or_else(|| self.type_registry.lookup_expr(argument.span).cloned());
             let borrowed = params.and_then(|params| params.get(index))
@@ -1519,15 +1546,15 @@ impl TypeChecker {
                 return self.callable_has_closed_environment(operation);
             }
             self.bounded_callback_environment(operation)
+                || !payload_inputs.is_empty() && self.operand_has_complete_payload(operation)
         });
         let complete = if self.type_registry.constructed_value(span).is_some() {
             args.iter().all(|argument| self.operand_has_complete_payload(argument))
         } else if closed_operation && let Some(parameters) = params.filter(|ps| ps.len() == args.len()) {
-            parameters.iter().zip(args).all(|(parameter, argument)| match self.unifier.apply(parameter) {
+            parameters.iter().zip(args).enumerate().all(|(index, (parameter, argument))| match self.unifier.apply(parameter) {
                 Type::Reference { mutable: false, inner } => {
-                    // A callback may lend the input slot or a reference
-                    // already stored in it. Both bound the returned value.
-                    let Some(bounds) = self.shared_input_bounds(argument, &inner, span) else { return false; };
+                    let lends_storage = !u16::try_from(index).is_ok_and(|index| payload_inputs.contains(&index));
+                    let Some(bounds) = self.shared_input_origins(argument, &inner, span, lends_storage) else { return false; };
                     for bound in bounds {
                         if !found.contains(&bound) { found.push(bound); }
                     }
@@ -1640,6 +1667,12 @@ impl TypeChecker {
     fn shared_input_bounds(
         &mut self, input: &Expr, owner: &Type, span: verum_ast::Span,
     ) -> Option<List<RecordReceiver>> {
+        self.shared_input_origins(input, owner, span, true)
+    }
+
+    fn shared_input_origins(
+        &mut self, input: &Expr, owner: &Type, span: verum_ast::Span, include_storage: bool,
+    ) -> Option<List<RecordReceiver>> {
         if self.deref_adjustments.contains_key(&input.span) { return None; }
         let actual = self.observed_operand_type(input)?;
         let places = match actual {
@@ -1658,7 +1691,7 @@ impl TypeChecker {
             _ => return None,
         };
         if places.is_empty() { return None; }
-        let mut bounds = places.clone();
+        let mut bounds = if include_storage { places.clone() } else { List::new() };
         for place in places {
             if !self.ctx.env.storage_has_payload_origins(place.binding)
                 || !self.check_payload_origin_observation(&place, span) { return None; }
@@ -3068,6 +3101,20 @@ impl TypeChecker {
         }
     }
 
+    pub(super) fn callable_has_readonly_captures(&mut self, value: &Expr) -> bool {
+        let value = unparen(value);
+        match &value.kind {
+            ExprKind::Closure { move_: true, .. } => self.source_type_registration.callable_inputs
+                .get(&value.span).and_then(Option::as_ref).is_some_and(|owners|
+                    !owners.is_empty() && owners.iter().all(|ty| matches!(ty,
+                        Type::Reference { mutable: false, inner } if !self.carries_stored_loan(inner)))),
+            ExprKind::Path(path) => path.as_ident().is_some_and(|entry|
+                !self.ctx.env.binding_place_is_mutable(&entry.name)
+                    && self.ctx.env.lookup(&entry.name).is_some_and(|scheme| scheme.readonly_callback_captures)),
+            _ => false,
+        }
+    }
+
     /// An unknown callee can store an incoming loan in each writable carrier.
     /// Retain that loan in the carrier's region before allowing later reads to
     /// reuse its payload facts. Scalar-only destinations cannot retain loans.
@@ -3217,7 +3264,8 @@ impl TypeChecker {
             let storage = concrete.as_ref().unwrap_or(payload);
             let writes_payload = mode == Some(true) && self.carries_stored_loan(storage);
             let writes_through_value = mode.is_none() && writable_source
-                && !self.callable_has_closed_environment(argument);
+                && !self.callable_has_closed_environment(argument)
+                && !self.callable_has_readonly_captures(argument);
             if is_callee && writes_through_value {
                 // A copied callable's slot limits the lifetime of its lending
                 // result. Its hidden environment can still mutate caller storage.

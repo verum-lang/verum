@@ -9853,6 +9853,10 @@ impl TypeChecker {
                         if let Some(body) = self.closed_closure_returned_value(val) {
                             scheme.returned_value = Some(Shared::new(body));
                         }
+                        if matches!(scheme.ty, Type::Function { .. }) {
+                            scheme.payload_only_callback_inputs = self.callback_payload_inputs(val, &scheme.ty);
+                            scheme.readonly_callback_captures = self.callable_has_readonly_captures(val);
+                        }
                     }
                     // Resolve an alias while its initializer's lexical bindings
                     // are still visible (the new pattern may shadow one).

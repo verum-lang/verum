@@ -125,6 +125,27 @@ fn an_immutable_closure_cannot_lend_a_short_arguments_inline_field() {
 }
 
 #[test]
+fn a_mapper_can_return_an_independent_captured_reference() {
+    let errors = diagnostics("fn preserve(other:&Int,outside:&Int)->Payload {
+        let value=Payload{ptr:other,marker:3};
+        let pick=move |p:&Payload| Payload{ptr:outside,marker:p.marker};
+        pick(&value)
+    }");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn a_mapper_keeps_the_storage_of_its_captured_reference_live() {
+    let errors = diagnostics("fn invalid(other:&Int)->Payload {
+        let n=3; let borrowed=&n;
+        let value=Payload{ptr:other,marker:4};
+        let pick=move |p:&Payload| Payload{ptr:borrowed,marker:p.marker};
+        pick(&value)
+    }");
+    assert!(errors.iter().any(|error| error.contains("`n` does not live long enough")), "{errors:?}");
+}
+
+#[test]
 fn a_reassigned_closure_does_not_keep_its_initial_result_proof() {
     let errors = diagnostics("fn invalid(outside:&Int)->Payload {
         let value=Payload{ptr:outside,marker:3};

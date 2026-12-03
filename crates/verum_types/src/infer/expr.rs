@@ -6230,7 +6230,7 @@ impl TypeChecker {
             self.source_type_registration.observe_callable_inputs(span, complete.then_some(owners));
         }
         let returns_shared_capture = self.is_stored_shared_reference_callable(expression);
-        let copied = self.observe_closure_capture_origins(span, &captures, returns_shared_capture);
+        let copied = self.observe_closure_capture_origins(span, &captures, returns_shared_capture, is_move);
         Ok((closure_id, copied))
     }
 

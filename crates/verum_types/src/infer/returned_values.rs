@@ -84,7 +84,7 @@ pub(super) fn enclosing_constructor(
 ) -> Option<ReturnedValue> {
     let bindings = Map::from_iter([(binding.clone(), 0)]);
     let mut nodes = List::from_single(ReturnedValueNode::Parameter(0));
-    let result = append_value(checker, value, &bindings, &mut nodes, true)?;
+    let result = append_value(checker, value, &bindings, &mut nodes, true, None)?;
     let body = ReturnedValue { nodes, result, locals: List::new(), writes: List::new() };
     constructor_inputs(&body)?[0].then_some(body)
 }
@@ -658,7 +658,29 @@ fn append_expression(
     bindings: &Map<Text, usize>,
     nodes: &mut List<ReturnedValueNode>,
 ) -> Option<usize> {
-    append_value(checker, value, bindings, nodes, false)
+    append_value(checker, value, bindings, nodes, false, None)
+}
+
+/// Extra inputs of a move closure follow its ordinary arguments. The caller
+/// checks the type and storage of every capture found by this bounded walk.
+struct ClosureCaptureBindings {
+    arguments: usize,
+    names: List<Text>,
+    nodes: Map<Text, usize>,
+}
+
+fn result_binding(
+    name: &Text, bindings: &Map<Text, usize>, nodes: &mut List<ReturnedValueNode>,
+    captures: Option<&mut ClosureCaptureBindings>,
+) -> Option<usize> {
+    if let Some(&node) = bindings.get(name) { return Some(node); }
+    let captures = captures?;
+    if let Some(&node) = captures.nodes.get(name) { return Some(node); }
+    let node = nodes.len();
+    nodes.push(ReturnedValueNode::Parameter(captures.arguments.checked_add(captures.names.len())?));
+    captures.nodes.insert(name.clone(), node);
+    captures.names.push(name.clone());
+    Some(node)
 }
 
 /// A checked associated function can perform exactly the same move as a
@@ -701,6 +723,7 @@ fn append_value(
     bindings: &Map<Text, usize>,
     nodes: &mut List<ReturnedValueNode>,
     expand_match_constructors: bool,
+    mut captures: Option<&mut ClosureCaptureBindings>,
 ) -> Option<usize> {
     enum Step<'a> {
         Enter(&'a Expr),
@@ -749,13 +772,14 @@ fn append_value(
                 ExprKind::Match { expr, arms } => borrowed_variant_match(checker, expr, arms, bindings, nodes)?,
                 ExprKind::Path(path) => {
                     let slot = match path.segments.as_slice() {
-                        [verum_ast::ty::PathSegment::Name(name)] => bindings.get(&name.name),
+                        [verum_ast::ty::PathSegment::Name(name)] =>
+                            result_binding(&name.name, bindings, nodes, captures.as_deref_mut())?,
                         [verum_ast::ty::PathSegment::SelfValue] => {
-                            bindings.get(&Text::from("self"))
+                            *bindings.get(&Text::from("self"))?
                         }
                         _ => return None,
                     };
-                    values.push(*slot?);
+                    values.push(slot);
                     continue;
                 }
                 ExprKind::Block(block) if block.stmts.is_empty() => {
@@ -927,7 +951,7 @@ fn append_value(
                 _ => return None,
             },
             Step::Binding(name) => {
-                values.push(*bindings.get(name)?);
+                values.push(result_binding(name, bindings, nodes, captures.as_deref_mut())?);
                 continue;
             }
             Step::Field(name) => ReturnedValueNode::Field {
@@ -1022,6 +1046,12 @@ impl TypeChecker {
     /// An exact closure with no captures can use the same return derivation as
     /// a named function. A selected call may introduce additional inputs.
     pub(super) fn closed_closure_returned_value(&self, value: &Expr) -> Option<ReturnedValue> {
+        self.closure_returned_value(value, None)
+    }
+
+    fn closure_returned_value(
+        &self, value: &Expr, captures: Option<&mut ClosureCaptureBindings>,
+    ) -> Option<ReturnedValue> {
         let ExprKind::Closure {
             params,
             body,
@@ -1052,11 +1082,69 @@ impl TypeChecker {
             }
             nodes.push(ReturnedValueNode::Parameter(index));
         }
-        let result = append_expression(self, body, &bindings, &mut nodes)?;
+        let result = append_value(self, body, &bindings, &mut nodes, false, captures)?;
         if nodes.iter().any(|node| matches!(node, ReturnedValueNode::SelectedCall { .. })) {
             return None;
         }
         Some(ReturnedValue { nodes, result, locals: List::new(), writes: List::new() })
+    }
+
+    /// Which ordinary shared arguments can go out of scope while the returned
+    /// value survives? An argument's stored references may still contribute.
+    pub(super) fn callback_payload_inputs(&mut self, value: &Expr, signature: &Type) -> List<u16> {
+        let mut proven = List::new();
+        let Type::Function { params, return_type, contexts, .. } = self.unifier.apply(signature)
+            else { return proven; };
+        if contexts.as_ref().is_some_and(|c| !c.is_empty()) || self.may_store_writable_reference(&return_type)
+            || !self.carries_stored_loan(&return_type)
+            || !params.iter().any(|ty| matches!(ty, Type::Reference { mutable: false, .. })) {
+            return proven;
+        }
+        let ordinary = params.len();
+        let mut parameter_types = params;
+        let value = unparen(value);
+        let body = match &value.kind {
+            ExprKind::Path(path) => {
+                let name = self.path_to_string(path);
+                if self.ctx.env.binding_place_is_mutable(&name) { return proven; }
+                let Some(scheme) = self.callee_scheme_with_mount_authority(&name) else { return proven };
+                if !scheme.payload_only_callback_inputs.is_empty() { return scheme.payload_only_callback_inputs; }
+                let Some(body) = scheme.returned_value else { return proven; };
+                body
+            }
+            ExprKind::Closure { move_, .. } => {
+                let mut captures = ClosureCaptureBindings {
+                    arguments: ordinary, names: List::new(), nodes: Map::new(),
+                };
+                let Some(body) = self.closure_returned_value(value, move_.then_some(&mut captures))
+                    else { return proven; };
+                for name in captures.names {
+                    if !self.ctx.env.is_locally_bound_value(&name) || self.ctx.env.binding_place_is_mutable(&name) {
+                        return proven;
+                    }
+                    let Some(capture) = self.ctx.env.lookup(&name) else { return proven };
+                    let ty = self.unifier.apply(&capture.ty);
+                    if !matches!(ty, Type::Reference { mutable: false, .. }) { return proven; }
+                    parameter_types.push(ty);
+                }
+                Shared::new(body)
+            }
+            _ => return proven,
+        };
+        if !body.writes.is_empty() { return proven; }
+        let Some(facts) = self.returned_body_types(&body, &parameter_types, None, Some(&return_type), value.span)
+            else { return proven; };
+        let mut remaining = MAX_RETURNED_VALUE_STEPS;
+        for (index, parameter) in parameter_types.as_slice()[..ordinary].iter().enumerate() {
+            if !matches!(parameter, Type::Reference { mutable: false, .. }) { continue; }
+            let Some(left) = remaining.checked_sub(body.nodes.len()) else { break };
+            remaining = left;
+            if self.result_uses_payloads(&body, &facts, Some(index))
+                && let Ok(index) = u16::try_from(index) {
+                proven.push(index);
+            }
+        }
+        proven
     }
 
     pub(super) fn returned_value_origins(
@@ -1757,7 +1845,6 @@ impl TypeChecker {
     pub(super) fn borrowed_method_returns_payload(
         &mut self, body: &ReturnedValue, subject: &Type, output: &Type, mutable: bool, span: verum_ast::Span,
     ) -> bool {
-        use ReturnedValueNode as Node;
         if !mutable && !body.writes.is_empty() { return false; }
         let receiver = Type::Reference { mutable, inner: Box::new(subject.clone()) };
         let Some(facts) = self.returned_body_types(body, &[], Some(&receiver), Some(output), span)
@@ -1765,13 +1852,27 @@ impl TypeChecker {
         if facts.writes_through_borrow || facts.writes.iter().any(|field| self.carries_stored_loan(field)) {
             return false;
         }
+        self.result_uses_payloads(body, &facts, None)
+    }
+
+    fn result_uses_payloads(
+        &self, body: &ReturnedValue, facts: &ReturnedBodyTypes, argument: Option<usize>,
+    ) -> bool {
+        use ReturnedValueNode as Node;
         let mut outside: List<bool> = List::new();
         for (index, node) in body.nodes.iter().enumerate() {
             let Some(ty) = facts.nodes.get(index) else { return false; };
             let known = |part: &usize| outside.get(*part) == Some(&true);
             let independent = !self.carries_stored_loan(ty) || match node {
-                Node::Field {source, ..} | Node::TupleIndex {source, ..} =>
-                    matches!(body.nodes.get(*source), Some(Node::Receiver)) || known(source),
+                Node::Parameter(input) => argument.is_some_and(|arg| arg != *input),
+                Node::Field {source, ..} | Node::TupleIndex {source, ..} => {
+                    let input = match body.nodes.get(*source) {
+                        Some(Node::Receiver) => argument.is_none(),
+                        Some(Node::Parameter(input)) => Some(*input) == argument,
+                        _ => false,
+                    };
+                    input || known(source)
+                }
                 Node::Record {fields, ..} => fields.iter().all(|(_, part)| known(part)),
                 Node::Tuple(parts) | Node::Variant {fields:parts, ..} => parts.iter().all(known),
                 Node::Choice {arms, ..} => arms.iter().all(known),

@@ -323,6 +323,12 @@ pub struct TypeScheme {
     pub(crate) lending_callable_fields: List<List<Text>>,
     /// Immutable callable fields proven to return independently of their own storage.
     pub(crate) independent_callable_fields: List<List<Text>>,
+    /// Ordinary shared arguments whose existing contents bound this immutable
+    /// callable's return value even after their own storage is retired.
+    pub(crate) payload_only_callback_inputs: List<u16>,
+    /// The actual immutable move closure captures only shared references to
+    /// values whose storage cannot hold an incoming loan.
+    pub(crate) readonly_callback_captures: bool,
     /// Installed only by the language registrar for a direct terminating
     /// operation. A source function returning Never has its own write footprint.
     pub(crate) builtin_trap_arity: Option<usize>,
@@ -669,6 +675,8 @@ impl TypeScheme {
             returns_shared_capture: false,
             lending_callable_fields: List::new(),
             independent_callable_fields: List::new(),
+            payload_only_callback_inputs: List::new(),
+            readonly_callback_captures: false,
             builtin_trap_arity: None,
             explicit_method_vars: None,
             value_parameters: List::new(),
