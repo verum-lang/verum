@@ -206,13 +206,40 @@ fn an_earlier_field_destructor_observes_the_not_yet_retired_sibling() {
 
 #[test]
 fn owned_capture_instructions_require_their_declared_wire_version() {
+    use verum_vbc::instruction::{Reg, RegRange};
+    use verum_vbc::types::{TypeId, TypeRef};
+
     for unit in [false, true] {
-        // This floor predates later record layouts and typed closure calls.
-        // Construct and release an owned Int capture using only its own ABI.
         let mut codegen = VbcCodegen::with_config(CodegenConfig::new("owned_callables"));
         codegen.initialize();
-        let module = compile_source(&mut codegen,
-            "fn probe()->Int { let value=73; let callback=||value; value }", unit);
+        let mut module = compile_source(&mut codegen,
+            "fn probe()->Int { let n=73; let captured=||n; captured() }", unit);
+        let capture = module.functions.iter().find(|f| f.closure_capture_count == Some(1)).unwrap().id;
+        let probe = module.find_function_by_name("owned_callables.probe").unwrap();
+        let int = TypeRef::Concrete(TypeId::INT);
+        // Encode the 2.63 program directly. Today's source lowering also emits
+        // unwind handlers, which have their own, later version requirements.
+        let start = module.bytecode.len();
+        for instruction in [
+            Instruction::LoadI { dst: Reg(0), value: 73 },
+            Instruction::NewClosure {
+                dst: Reg(1), func_id: capture.0, captures: vec![Reg(0)], owns_captures: true,
+                capture_types: Some(vec![Some(int.clone())]), lexical_types: vec![],
+            },
+            Instruction::CallClosure { dst: Reg(2), closure: Reg(1), args: RegRange::new(Reg(0), 0) },
+            Instruction::DropTyped { src: Reg(1), type_ref: TypeRef::Function {
+                is_async: false, params: vec![], return_type: Box::new(int), contexts: Default::default(),
+            } },
+            Instruction::Ret { value: Reg(2) },
+        ] {
+            verum_vbc::bytecode::encode_instruction(&instruction, &mut module.bytecode);
+        }
+        let descriptor = module.functions.iter_mut().find(|f| f.id == probe).unwrap();
+        descriptor.bytecode_offset = start as u32;
+        descriptor.bytecode_length = (module.bytecode.len() - start) as u32;
+        descriptor.register_count = 3;
+        descriptor.instructions = None;
+        descriptor.value_uses = None;
         let current = serialize_module(&module).unwrap();
         let floor = verum_vbc::format::OWNED_CLOSURE_ENVIRONMENT_VERSION;
         for minor in [floor - 1, floor] {
@@ -228,7 +255,12 @@ fn owned_capture_instructions_require_their_declared_wire_version() {
                 }
             } else {
                 direct_result.unwrap();
-                assert_eq!(execute(wire_result.unwrap()).unwrap(), 73);
+                for image in [direct, wire_result.unwrap()] {
+                    let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+                    assert_eq!(vm.execute_function(probe).unwrap().try_as_i64(), Some(73));
+                    let heap = vm.state.heap.stats();
+                    assert_eq!(heap.total_allocs, heap.total_frees);
+                }
             }
         }
     }
