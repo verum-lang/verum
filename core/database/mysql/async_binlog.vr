@@ -206,7 +206,7 @@ type affine BinlogJob is {
 implement Send for BinlogJob {}
 implement WorkerOperation for BinlogJob {
     type Output = Result<(), DbError>;
-    async fn run(self) -> Result<(), DbError> { start_binlog(self) }
+    async fn run(self) -> Result<(), DbError> { start_binlog(self).await }
 }
 
 fn open_worker_stream(cfg: &MysqlConfig, binlog: BinlogConfig, lease: &TcpReadLease) -> Result<BinlogStream, DbError> {
@@ -215,17 +215,17 @@ fn open_worker_stream(cfg: &MysqlConfig, binlog: BinlogConfig, lease: &TcpReadLe
     start_binlog_dump(conn, binlog)
 }
 
-fn start_binlog(job: BinlogJob) -> Result<(), DbError> {
+async fn start_binlog(job: BinlogJob) -> Result<(), DbError> {
     let BinlogJob { mysql_cfg, binlog_cfg, cmd_rx, event_tx, ready, lease } = job;
     let stream = match open_worker_stream(&mysql_cfg, binlog_cfg, &lease) {
         Result.Ok(stream) => stream,
         Result.Err(error) => { let _ = ready.send(Result.Err(error)); return Result.Ok(()); }
     };
     if ready.send(Result.Ok(())) is Result.Err(_) { return stream.close(); }
-    run_actor(stream, cmd_rx, event_tx, &lease)
+    run_actor(stream, cmd_rx, event_tx, &lease).await
 }
 
-fn run_actor(
+async fn run_actor(
     mut stream: BinlogStream,
     mut shutdown: Receiver<()>,
     event_tx: Sender<MysqlBinlogActorEvent>,
@@ -238,17 +238,17 @@ fn run_actor(
         }
         match stream.next_event() {
             Result.Ok(Maybe.Some(ev)) => {
-                if event_tx.send(MbaEvent(ev)) is Result.Err(_) { break; }
+                if event_tx.send_async(MbaEvent(ev)).await is Result.Err(_) { break; }
             }
             Result.Ok(Maybe.None) => break,
             Result.Err(e) => {
                 if interrupted_read(&e, lease) { break; }
                 let _ = stream.close();
-                return publish_outcome(&event_tx, Result.Err(e));
+                return publish_outcome(&event_tx, Result.Err(e)).await;
             }
         }
     }
-    publish_outcome(&event_tx, stream.close())
+    publish_outcome(&event_tx, stream.close()).await
 }
 
 fn interrupted_read(error: &DbError, lease: &TcpReadLease) -> Bool {
@@ -258,10 +258,10 @@ fn interrupted_read(error: &DbError, lease: &TcpReadLease) -> Bool {
     }
 }
 
-fn publish_outcome(events: &Sender<MysqlBinlogActorEvent>, result: Result<(), DbError>) -> Result<(), DbError> {
+async fn publish_outcome(events: &Sender<MysqlBinlogActorEvent>, result: Result<(), DbError>) -> Result<(), DbError> {
     match &result {
-        Result.Ok(()) => { let _ = events.send(MbaClosed); }
-        Result.Err(error) => { let _ = events.send(MbaTerminated(*error)); }
+        Result.Ok(()) => { let _ = events.send_async(MbaClosed).await; }
+        Result.Err(error) => { let _ = events.send_async(MbaTerminated(*error)).await; }
     }
     result
 }

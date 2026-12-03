@@ -14,7 +14,7 @@ async fn binlog_outcome(failed: Bool) -> Bool {
     let (signal, mut worker_commands) = bounded_channel<()>(1);
     let (tx, rx) = bounded_channel<MysqlBinlogActorEvent>(1);
     let outcome: Result<(), DbError> = if failed { Result.Err(DbError.Cancelled) } else { Result.Ok(()) };
-    let terminal = publish_outcome(&tx, outcome);
+    let terminal = publish_outcome(&tx, outcome).await;
     drop(tx);
     let rt = AsyncRuntime.new();
     let worker = rt.spawn(CompletedBinlogWorker { outcome: terminal });
@@ -43,5 +43,27 @@ async fn probe_binlog_close() -> Int {
     if interrupted_read(&disconnect, &lease) { return -2; }
     if cancel.interrupt().is_err() || !interrupted_read(&disconnect, &lease) { return -3; }
     if interrupted_read(&DbError.Cancelled, &lease) { return -4; }
+    if !binlog_queue_progress(false).await || !binlog_queue_progress(true).await { return -5; }
     73
+}
+
+async fn binlog_queue_turn() {}
+
+async fn finish_binlog_queue(tx: Sender<MysqlBinlogActorEvent>) -> Int {
+    if publish_outcome(&tx, Result.Err(DbError.Cancelled)).await is Result.Err(DbError.Cancelled) { 73 } else { -1 }
+}
+
+async fn binlog_queue_progress(disconnect: Bool) -> Bool {
+    let (tx, mut rx) = bounded_channel<MysqlBinlogActorEvent>(1);
+    if tx.try_send(MbaClosed).is_err() { return false; }
+    let worker = spawn finish_binlog_queue(tx);
+    for turn in 0..4 { binlog_queue_turn().await; }
+    if disconnect {
+        drop(rx);
+        worker.await == 73
+    } else {
+        (rx.recv_fut().await is Maybe.Some(MbaClosed))
+            && (rx.recv_fut().await is Maybe.Some(MbaTerminated(DbError.Cancelled)))
+            && worker.await == 73
+    }
 }

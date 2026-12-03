@@ -17,7 +17,7 @@ async fn probe_backup_final_result() -> Int {
     let worker = runtime.spawn(FailedBackupWorker {});
     if runtime.run_until_idle() != 1 { return -1; }
     let (tx, rx) = bounded_channel<BackupStreamEvent>(1);
-    if !(send_event(&tx, BseFailed(DbError.Cancelled)) is Result.Ok(())) { return -2; }
+    if !(send_event(&tx, BseFailed(DbError.Cancelled)).await is Result.Ok(())) { return -2; }
     drop(tx);
     let (lease, interrupt) = read_interrupt_pair();
     drop(lease);
@@ -32,6 +32,32 @@ async fn probe_backup_final_result() -> Int {
     if !(handle.close().await is Result.Err(DbError.Cancelled)) { return -5; }
     let (disconnected, gone) = bounded_channel<BackupStreamEvent>(1);
     drop(gone);
-    if !(send_event(&disconnected, BseFinished) is Result.Err(DbError.Adapter(_))) { return -6; }
+    if !(send_event(&disconnected, BseFinished).await is Result.Err(DbError.Adapter(_))) { return -6; }
+    if !backup_queue_progress(false).await || !backup_queue_progress(true).await { return -7; }
     73
+}
+
+async fn backup_queue_turn() {}
+
+async fn finish_backup_queue(tx: Sender<BackupStreamEvent>) -> Int {
+    match send_event(&tx, BseFinished).await {
+        Result.Ok(()) => 73,
+        Result.Err(DbError.Adapter(_)) => 41,
+        _ => -1,
+    }
+}
+
+async fn backup_queue_progress(disconnect: Bool) -> Bool {
+    let (tx, mut rx) = bounded_channel<BackupStreamEvent>(1);
+    if tx.try_send(BseManifestEnd).is_err() { return false; }
+    let worker = spawn finish_backup_queue(tx);
+    for turn in 0..4 { backup_queue_turn().await; }
+    if disconnect {
+        drop(rx);
+        worker.await == 41
+    } else {
+        (rx.recv_fut().await is Maybe.Some(BseManifestEnd))
+            && (rx.recv_fut().await is Maybe.Some(BseFinished))
+            && worker.await == 73
+    }
 }

@@ -202,10 +202,10 @@ type affine BackupJob is {
 implement Send for BackupJob {}
 implement WorkerOperation for BackupJob {
     type Output = Result<(), DbError>;
-    async fn run(self) -> Result<(), DbError> { start_backup(self) }
+    async fn run(self) -> Result<(), DbError> { start_backup(self).await }
 }
 
-fn start_backup(job: BackupJob) -> Result<(), DbError> {
+async fn start_backup(job: BackupJob) -> Result<(), DbError> {
     let BackupJob { cfg, opts, event_tx, ready, lease } = job;
     let conn = match connect_replication(&cfg) {
         Result.Ok(conn) => conn,
@@ -221,17 +221,17 @@ fn start_backup(job: BackupJob) -> Result<(), DbError> {
     };
     let tablespaces: List<BackupTablespace> = *session.tablespaces();
     if ready.send(Result.Ok(tablespaces)) is Result.Err(_) { return Result.Ok(()); }
-    run_drain(session, event_tx)
+    run_drain(session, event_tx).await
 }
 
-fn send_event(tx: &Sender<BackupStreamEvent>, event: BackupStreamEvent) -> Result<(), DbError> {
-    match tx.send(event) {
+async fn send_event(tx: &Sender<BackupStreamEvent>, event: BackupStreamEvent) -> Result<(), DbError> {
+    match tx.send_async(event).await {
         Result.Ok(()) => Result.Ok(()),
         Result.Err(_) => Result.Err(actor_dropped("event receiver")),
     }
 }
 
-fn run_drain(
+async fn run_drain(
     mut session: BaseBackupSession,
     event_tx: Sender<BackupStreamEvent>,
 ) -> Result<(), DbError> {
@@ -242,14 +242,14 @@ fn run_drain(
         loop {
             match session.next_tablespace_data() {
                 Result.Ok(Maybe.Some(bytes)) => {
-                    send_event(&event_tx, BseTsChunk { ts_idx: ts_idx, bytes: bytes })?;
+                    send_event(&event_tx, BseTsChunk { ts_idx: ts_idx, bytes: bytes }).await?;
                 }
                 Result.Ok(Maybe.None) => {
-                    send_event(&event_tx, BseTsEnd { ts_idx: ts_idx })?;
+                    send_event(&event_tx, BseTsEnd { ts_idx: ts_idx }).await?;
                     break;
                 }
                 Result.Err(e) => {
-                    let _ = event_tx.send(BseFailed(e));
+                    let _ = event_tx.send_async(BseFailed(e)).await;
                     return Result.Err(e);
                 }
             }
@@ -261,14 +261,14 @@ fn run_drain(
     loop {
         match session.manifest_bytes() {
             Result.Ok(Maybe.Some(bytes)) => {
-                send_event(&event_tx, BseManifestChunk { bytes: bytes })?;
+                send_event(&event_tx, BseManifestChunk { bytes: bytes }).await?;
             }
             Result.Ok(Maybe.None) => {
-                send_event(&event_tx, BseManifestEnd)?;
+                send_event(&event_tx, BseManifestEnd).await?;
                 break;
             }
             Result.Err(e) => {
-                let _ = event_tx.send(BseFailed(e));
+                let _ = event_tx.send_async(BseFailed(e)).await;
                 return Result.Err(e);
             }
         }
@@ -276,8 +276,8 @@ fn run_drain(
 
     // Phase C — finalise (drain to RFQ, consume session).
     match session.finish() {
-        Result.Ok(())  => send_event(&event_tx, BseFinished),
-        Result.Err(e)  => { let _ = event_tx.send(BseFailed(e)); Result.Err(e) }
+        Result.Ok(())  => send_event(&event_tx, BseFinished).await,
+        Result.Err(e)  => { let _ = event_tx.send_async(BseFailed(e)).await; Result.Err(e) }
     }
 }
 
