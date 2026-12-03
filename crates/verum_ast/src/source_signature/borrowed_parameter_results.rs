@@ -22,10 +22,32 @@ pub fn checked_borrowed_parameter_results(
         })
 }
 
+pub fn checked_static_borrowed_parameter_results(
+    function: &FunctionDecl,
+) -> Option<&[ReceiverResultCondition]> {
+    function.generic_where_clause.as_ref()?.predicates.iter().find_map(|predicate| {
+        match &predicate.kind {
+            WherePredicateKind::StaticBorrowedParameterResults(conditions) => Some(conditions.as_slice()),
+            _ => None,
+        }
+    })
+}
+
 pub fn set_checked_borrowed_parameter_results(
     function: &mut FunctionDecl,
     conditions: &[ReceiverResultCondition],
 ) {
+    set_results(function, conditions, false);
+}
+
+pub fn set_checked_static_borrowed_parameter_results(
+    function: &mut FunctionDecl,
+    conditions: &[ReceiverResultCondition],
+) {
+    set_results(function, conditions, true);
+}
+
+fn set_results(function: &mut FunctionDecl, conditions: &[ReceiverResultCondition], is_static: bool) {
     let span = function.span;
     let mut conditions = List::from(conditions);
     conditions.sort();
@@ -33,11 +55,15 @@ pub fn set_checked_borrowed_parameter_results(
     let clause = function
         .generic_where_clause
         .get_or_insert_with(|| WhereClause::empty(span));
-    let kind = WherePredicateKind::BorrowedParameterResults(conditions);
+    let kind = if is_static {
+        WherePredicateKind::StaticBorrowedParameterResults(conditions)
+    } else {
+        WherePredicateKind::BorrowedParameterResults(conditions)
+    };
     if let Some(predicate) = clause.predicates.iter_mut().find(|predicate| {
         matches!(
             predicate.kind,
-            WherePredicateKind::BorrowedParameterResults(_)
+            WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::StaticBorrowedParameterResults(_)
         )
     }) {
         predicate.kind = kind;

@@ -347,7 +347,9 @@ impl TypeRegistry {
                 && !source.is_unsafe
                 && source.extern_abi.is_none()
                 && !source.is_variadic
-                && source.body.is_some()
+                && (source.body.is_some()
+                    || (scheme.impl_self_type.is_some()
+                        && verum_ast::source_signature::checked_static_borrowed_parameter_results(source).is_some()))
         });
         let constructed_value = scheme.value_declaration.as_ref()
             .filter(|declaration| declaration.constructor.is_some())

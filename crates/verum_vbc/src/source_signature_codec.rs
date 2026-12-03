@@ -52,10 +52,15 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::SOURCE_CONSUMED_RECEIVER_RESULTS_VERSION {
+    if minor >= crate::format::STATIC_BORROWED_PARAMETER_RESULTS_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
+    if features.static_borrowed_parameter_results {
+        return Err(VbcError::Deserialization(
+            "static borrowed parameter-result requirements require VBC 2.103; rebuild from source".into(),
+        ));
+    }
     if minor < crate::format::SOURCE_BORROWED_CALLBACK_RESULTS_VERSION && features.borrowed_callback_results {
         return Err(VbcError::Deserialization(
             "borrowed callback input requirements require VBC 2.99; rebuild from source".into(),
@@ -93,7 +98,7 @@ fn check_constraint_version(
             "borrowed parameter-result requirements require VBC 2.101; rebuild from source".into(),
         ));
     }
-    if features.consumed_receiver_results {
+    if minor < crate::format::SOURCE_CONSUMED_RECEIVER_RESULTS_VERSION && features.consumed_receiver_results {
         return Err(VbcError::Deserialization(
             "projected receiver-result conditions require VBC 2.102; rebuild from source".into(),
         ));

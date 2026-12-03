@@ -9424,7 +9424,8 @@ impl TypeChecker {
                         let callable_forwarder = checker.source_type_registration.callable_result_forwarder.take();
                         let borrowed_sites = std::mem::replace(&mut checker.source_type_registration.borrowed_callback_sites,
                             super::borrowed_callback_results::BorrowedCallbackSites::for_function(func));
-                        let owned_site = (!checker.in_impl_block).then(|| super::owned_parameter_results::OwnedParameterResultSite::for_function(func)).flatten();
+                        let owned_site = (!checker.in_impl_block || checker.in_inherent_impl)
+                            .then(|| super::owned_parameter_results::OwnedParameterResultSite::for_function(func)).flatten();
                         let owned_site = std::mem::replace(&mut checker.source_type_registration.owned_parameter_result_site, owned_site);
                         let forwarder = checker.source_type_registration.receiver_result_forwarder.take();
                         let applied = checker.source_type_registration.applied_consumption.take();

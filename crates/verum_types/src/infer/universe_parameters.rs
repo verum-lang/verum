@@ -352,7 +352,10 @@ impl TypeChecker {
         validator.result?;
         // A lexically well-formed level annotation is not a formation proof.
         // Apply the same representability boundary as archived signatures.
-        verum_ast::source_signature::source_signature(function, false)
+        // Header registration also validates universes before it enters the
+        // body scope. The descriptor and its implementation establish the owner.
+        let static_header = verum_ast::source_signature::checked_static_borrowed_parameter_results(function).is_some();
+        verum_ast::source_signature::source_signature(function, static_header)
             .map(|_| ())
             .map_err(|message| error_at(message, function.span))
     }

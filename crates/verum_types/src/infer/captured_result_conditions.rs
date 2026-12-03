@@ -284,7 +284,8 @@ impl TypeChecker {
         function: &FunctionDecl,
     ) -> Option<crate::infer::source_type_registration::ReceiverResultForwarder> {
         use crate::infer::source_type_registration::ReceiverResultForwarder;
-        if self.in_impl_block || function.generics.is_empty() {
+        if (self.in_impl_block && !(self.in_inherent_impl && Self::is_static_result_forwarder(function)))
+            || function.generics.is_empty() {
             return None;
         }
         let call = Self::source_forwarding_expression(function)?;
@@ -631,7 +632,7 @@ impl TypeChecker {
                 }
             }
         }
-        if let Type::Var(variable) = &subject
+        if !self.in_impl_block && let Type::Var(variable) = &subject
             && self.unifier.is_rigid(*variable)
             && let Some(forwarder) = &self.source_type_registration.receiver_result_forwarder
             && (site == forwarder.call || site == forwarder.callee)

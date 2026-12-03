@@ -134,16 +134,69 @@ impl OwnedParameterResultSite {
 }
 
 impl TypeChecker {
+    pub(super) fn is_static_result_forwarder(function: &FunctionDecl) -> bool {
+        if !needs_checked_consumed_results(function)
+            || !super::callable_properties::has_explicit_source_semantics(function) {
+            return false;
+        }
+        let Some(call) = Self::source_forwarding_expression(function) else { return false };
+        matches!(&call.kind, ExprKind::Call { func, args, .. }
+            if matches!(func.kind, ExprKind::Path(_)) && !args.is_empty()
+            && args.len().checked_mul(function.params.len()).is_some_and(|steps| steps <= MAX_SOURCE_CALL_STEPS)
+            && args.iter().all(|arg| forwarded_parameter_index(function, arg).is_some()))
+    }
+
+    /// Specialize the method's own type binder through its declared by-value
+    /// input. Type arguments from the enclosing implementation occupy separate slots.
+    pub(in crate::infer) fn check_static_input_results(
+        &mut self, function: &FunctionDecl, arguments: &[Type], site: Span,
+    ) -> Result<()> {
+        use verum_ast::source_signature::checked_static_borrowed_parameter_results;
+        use verum_common::Map;
+        let invalid = || TypeError::OtherWithCodeSpanned {
+            code: "E312".into(), span: site,
+            msg: "the static borrowed-result condition lacks its declared by-value input".into(),
+        };
+        let conditions = checked_static_borrowed_parameter_results(function).ok_or_else(invalid)?;
+        if conditions.is_empty() { return Ok(()); }
+        if arguments.len() != function.params.len() { return Err(invalid()); }
+        let binders: Map<_, _> = function.generics.iter().enumerate().filter_map(|(index, binder)| {
+            let GenericParamKind::Type { name, .. } = &binder.kind else { return None };
+            Some((name.as_str(), u16::try_from(index).ok()?))
+        }).collect();
+        let mut inputs: Map<u16, &Type> = Map::new();
+        for (parameter, actual) in function.params.iter().zip(arguments) {
+            let FunctionParamKind::Regular { ty, .. } = &parameter.kind else { continue };
+            let TypeKind::Path(path) = &ty.kind else { continue };
+            let Some(binder) = path.as_ident().and_then(|part| binders.get(&part.as_str())) else { continue };
+            if let Some(previous) = inputs.insert(*binder, actual)
+                && !self.types_equivalent(previous, actual) { return Err(invalid()); }
+        }
+        for condition in conditions {
+            let subject = inputs.get(&condition.parameter).ok_or_else(invalid)?;
+            let requirement = ReceiverResultRequirement {
+                consuming_arguments: None,
+                binding: ReceiverResultBinding::BorrowedParameter(condition.parameter),
+                subject: (*subject).clone(),
+                protocol: condition.protocol.clone(),
+                method: condition.method.clone(),
+                input_name: None,
+            };
+            self.prove_borrowed_parameter_result(&requirement, subject, site)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn borrowed_parameter_requirements(
         &self,
         function: &FunctionDecl,
         scheme: &TypeScheme,
     ) -> Result<List<ReceiverResultRequirement>> {
-        let candidate = (!self.in_impl_block)
-            .then(|| OwnedParameterResultSite::for_function(function))
-            .flatten();
+        let candidate = (!self.in_impl_block || self.in_inherent_impl)
+            .then(|| OwnedParameterResultSite::for_function(function)).flatten();
         let mut selections = List::new();
         for condition in checked_borrowed_parameter_results(function)
+            .or_else(|| verum_ast::source_signature::checked_static_borrowed_parameter_results(function))
             .into_iter()
             .chain(function.body.as_ref().map(|_| {
                 self.type_registry

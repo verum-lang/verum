@@ -457,6 +457,15 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
             ItemKind::Impl(impl_decl) => {
                 for impl_item in impl_decl.items.iter_mut() {
                     if let verum_ast::decl::ImplItemKind::Function(func) = &mut impl_item.kind {
+                        if matches!(impl_decl.kind, verum_ast::decl::ImplKind::Inherent(_))
+                            && verum_ast::source_signature::needs_checked_consumed_results(func)
+                            && let Some((registry, _)) = table.inferred
+                            && registry.checked_consumed_applications(func.span).is_some()
+                        {
+                            verum_ast::source_signature::set_checked_static_borrowed_parameter_results(
+                                func, registry.inferred_borrowed_parameter_results(func.span),
+                            );
+                        }
                         if let Some((registry, _)) = table.inferred
                             && let Some(conditions) = registry.checked_borrowed_callback_results(func.span)
                         {

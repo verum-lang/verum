@@ -1055,10 +1055,11 @@ impl TypeChecker {
         owner: &Text,
         declaration: &Shared<FunctionDecl>,
         signature: &Type,
+        inherent_static: bool,
         site: Span,
     ) -> crate::Result<()> {
         if self.source_type_registration.checking_callable_evidence {
-            return self.check_discovered_consumption(owner, declaration, signature, site);
+            return self.check_discovered_consumption(owner, declaration, signature, inherent_static, site);
         }
         let signature = self.unifier.apply(signature);
         let Type::Function { params, return_type, .. } = &signature else { return Ok(()) };
@@ -1072,6 +1073,10 @@ impl TypeChecker {
         let mut remaining = MAX_SOURCE_CALL_STEPS;
         let mut visited = Set::new();
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        if inherent_static {
+            let checked = self.checked_applied_source_signature(&owner, &declaration, true, &graph, &mut remaining, site)?;
+            return self.check_static_input_results(&checked, params, site);
+        }
         loop {
             if declaration.body.is_none()
                 && verum_ast::source_signature::needs_checked_consumed_results(&declaration)
@@ -1091,6 +1096,7 @@ impl TypeChecker {
                 declaration = self.checked_applied_source_signature(
                     &owner,
                     &declaration,
+                    false,
                     &graph,
                     &mut remaining,
                     site,

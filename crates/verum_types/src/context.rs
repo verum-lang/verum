@@ -301,6 +301,8 @@ pub struct TypeScheme {
     pub type_equalities: List<TypeEquality>,
     pub(crate) receiver_results: List<ReceiverResultRequirement>,
     pub(crate) callable_results: List<CallableResultRequirement>,
+    /// The selected inherent static declaration returns a call on its own by-value inputs.
+    pub(crate) static_result_forwarder: bool,
     /// Constructor applications retain the selected nominal and its argument
     /// telescope; bounds are discharged after the caller has inferred arguments.
     pub(crate) nominal_applications: List<NominalApplication>,
@@ -615,7 +617,7 @@ impl TypeScheme {
             );
         }
         Ok(InstantiatedScheme {
-            result_forwarder: (self.impl_self_type.is_none() && !self.vars.is_empty()
+            result_forwarder: (self.static_result_forwarder || self.impl_self_type.is_none() && !self.vars.is_empty()
                 && (self.returned_value.as_ref().is_some_and(|body| matches!(
                     body.nodes.get(body.result), Some(ReturnedValueNode::SelectedCall { .. })))
                     || self.callable_source.as_ref().is_some_and(|(_, source)|
@@ -672,6 +674,7 @@ impl TypeScheme {
             type_equalities: List::new(),
             receiver_results: List::new(),
             callable_results: List::new(),
+            static_result_forwarder: false,
             nominal_applications: List::new(),
             impl_var_count: 0,
             impl_self_type: None,

@@ -1464,6 +1464,9 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
 
     /// A consuming method checked the loans of its receiver and ordinary associated members.
     ConsumedReceiverResults(List<ConsumedResultCondition>),
+
+    /// An inherent static member checked the borrowed operations on its own by-value type parameters.
+    StaticBorrowedParameterResults(List<ReceiverResultCondition>),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

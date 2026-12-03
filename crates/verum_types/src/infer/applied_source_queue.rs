@@ -13,12 +13,26 @@ fn invalid(span: Span, note: &str) -> TypeError {
 pub(in crate::infer) struct CheckedConsumptionSource {
     pub owner: Text,
     pub source: verum_common::Shared<FunctionDecl>,
+    pub inherent_static: bool,
 }
 
 #[derive(Debug)]
 struct VerifiedConsumptionSource {
     original: verum_common::Shared<FunctionDecl>,
     header: verum_common::Shared<FunctionDecl>,
+    inherent_static: bool,
+}
+
+fn checked_inputs(function: &FunctionDecl, inherent_static: bool) -> bool {
+    use verum_ast::source_signature::{
+        checked_borrowed_parameter_results, checked_consumed_applications,
+        checked_static_borrowed_parameter_results,
+    };
+    if inherent_static {
+        checked_static_borrowed_parameter_results(function).is_some()
+    } else {
+        checked_consumed_applications(function).is_some() && checked_borrowed_parameter_results(function).is_some()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -81,6 +95,7 @@ impl TypeChecker {
         owner: &Text,
         declaration: &verum_common::Shared<FunctionDecl>,
         signature: &Type,
+        inherent_static: bool,
         site: Span,
     ) -> crate::Result<()> {
         let Some(discovery) = self.source_type_registration.consume_discovery.as_mut() else {
@@ -91,16 +106,14 @@ impl TypeChecker {
         }
         let key = (owner.clone(), declaration.span);
         let source = if let Some(known) = discovery.known.get(&key) {
-            if !same_consuming_declaration(owner, &known.original, declaration) {
+            if known.inherent_static != inherent_static || !same_consuming_declaration(owner, &known.original, declaration) {
                 return Err(invalid(
                     site,
                     "another consuming declaration shares the selected source location",
                 ));
             }
             known.header.clone()
-        } else if verum_ast::source_signature::checked_consumed_applications(declaration).is_some()
-            && verum_ast::source_signature::checked_borrowed_parameter_results(declaration).is_some()
-        {
+        } else if checked_inputs(declaration, inherent_static) {
             declaration.clone()
         } else {
             if declaration.body.is_none() {
@@ -114,7 +127,7 @@ impl TypeChecker {
                 .iter()
                 .find(|entry| entry.owner == *owner && entry.source.span == declaration.span)
             {
-                if !same_consuming_declaration(owner, &prior.source, declaration) {
+                if prior.inherent_static != inherent_static || !same_consuming_declaration(owner, &prior.source, declaration) {
                     return Err(invalid(
                         site,
                         "ambiguous consuming declaration at the selected source location",
@@ -127,6 +140,7 @@ impl TypeChecker {
                 discovery.unresolved.push(CheckedConsumptionSource {
                     owner: owner.clone(),
                     source: declaration.clone(),
+                    inherent_static,
                 });
             }
             return Ok(());
@@ -143,6 +157,9 @@ impl TypeChecker {
                 "the selected consuming declaration is not callable",
             ));
         };
+        if inherent_static {
+            return self.check_static_input_results(&source, &params, site);
+        }
         let checked = self.scheme_from_source_function(&source, owner.as_str())?;
         self.check_forwarded_receiver_requirements(&checked, &params, &return_type, site)
     }
@@ -151,12 +168,13 @@ impl TypeChecker {
         &mut self,
         owner: &Text,
         declaration: &verum_common::Shared<FunctionDecl>,
+        inherent_static: bool,
         graph: &verum_common::Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
         budget: &mut usize,
         site: Span,
     ) -> crate::Result<verum_common::Shared<FunctionDecl>> {
         use verum_ast::source_signature::{
-            checked_borrowed_parameter_results, checked_consumed_applications, needs_checked_consumed_results,
+            needs_checked_consumed_results,
             set_checked_consumed_applications, set_checked_consumed_results,
         };
         let invalid_at = |message| invalid(site, message);
@@ -166,6 +184,7 @@ impl TypeChecker {
             CheckedConsumptionSource {
                 owner: owner.clone(),
                 source: declaration.clone(),
+                inherent_static,
             },
             false,
         ));
@@ -174,7 +193,8 @@ impl TypeChecker {
             let key = (entry.owner.clone(), entry.source.span);
             if let Some(prior) = known.get(&key) {
                 let prior: &VerifiedConsumptionSource = prior;
-                if !same_consuming_declaration(&entry.owner, &prior.original, &entry.source) {
+                if prior.inherent_static != entry.inherent_static
+                    || !same_consuming_declaration(&entry.owner, &prior.original, &entry.source) {
                     return Err(invalid_at(
                         "ambiguous consuming declaration in the evidence graph",
                     ));
@@ -184,9 +204,7 @@ impl TypeChecker {
             if !recheck && !active.insert(key.clone()) {
                 return Err(invalid_at("cyclic unverified consuming declarations"));
             }
-            if (checked_consumed_applications(&entry.source).is_some()
-                && checked_borrowed_parameter_results(&entry.source).is_some())
-                || !needs_checked_consumed_results(&entry.source)
+            if checked_inputs(&entry.source, entry.inherent_static) || !needs_checked_consumed_results(&entry.source)
             {
                 active.remove(&key);
                 known.insert(
@@ -194,6 +212,7 @@ impl TypeChecker {
                     VerifiedConsumptionSource {
                         original: entry.source.clone(),
                         header: entry.source,
+                        inherent_static: entry.inherent_static,
                     },
                 );
                 continue;
@@ -213,7 +232,19 @@ impl TypeChecker {
                 known: std::mem::take(&mut known),
                 unresolved: List::new(),
             });
-            let result = checker.check_function(&entry.source);
+            let result = if entry.inherent_static {
+                let selected = checker.selected_callable_source(site, &entry.owner, &entry.source)
+                    .ok_or_else(|| invalid_at("cannot select the declaring implementation of a static method"))?;
+                let verum_ast::ItemKind::Impl(block) = &selected.source.module().items[selected.item].kind else {
+                    return Err(invalid_at("the selected static member lacks its implementation"));
+                };
+                if !matches!(block.kind, verum_ast::decl::ImplKind::Inherent(_)) {
+                    return Err(invalid_at("the selected static member is not inherent"));
+                }
+                checker.check_selected_impl_member(block, &entry.source)
+            } else {
+                checker.check_function(&entry.source).map(|_| ())
+            };
             let discovery = checker
                 .source_type_registration
                 .consume_discovery
@@ -252,23 +283,27 @@ impl TypeChecker {
                 .checked_consumed_applications(entry.source.span)
                 .ok_or_else(|| invalid_at("missing checked applied receiver obligations"))?;
             let mut function =
-                verum_ast::source_signature::capture_source_signature(&entry.source, false)
+                verum_ast::source_signature::capture_source_signature(&entry.source, entry.inherent_static)
                     .map_err(|why| TypeError::OtherWithCodeSpanned {
                         code: "E312".into(),
                         msg: why,
                         span: site,
                     })?;
-            set_checked_consumed_results(&mut function, ordinary);
-            set_checked_consumed_applications(&mut function, applied);
-            verum_ast::source_signature::set_checked_borrowed_parameter_results(
-                &mut function, checker.type_registry.inferred_borrowed_parameter_results(entry.source.span),
-            );
+            let parameters = checker.type_registry.inferred_borrowed_parameter_results(entry.source.span);
+            if entry.inherent_static {
+                verum_ast::source_signature::set_checked_static_borrowed_parameter_results(&mut function, parameters);
+            } else {
+                set_checked_consumed_results(&mut function, ordinary);
+                set_checked_consumed_applications(&mut function, applied);
+                verum_ast::source_signature::set_checked_borrowed_parameter_results(&mut function, parameters);
+            }
             active.remove(&key);
             known.insert(
                 key,
                 VerifiedConsumptionSource {
                     original: entry.source,
                     header: verum_common::Shared::new(function),
+                    inherent_static: entry.inherent_static,
                 },
             );
         }

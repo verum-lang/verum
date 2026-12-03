@@ -15,7 +15,10 @@ pub use borrowed_callback_results::{
 };
 mod consumed_applications;
 mod borrowed_parameter_results;
-pub use borrowed_parameter_results::{checked_borrowed_parameter_results, set_checked_borrowed_parameter_results};
+pub use borrowed_parameter_results::{
+    checked_borrowed_parameter_results, checked_static_borrowed_parameter_results,
+    set_checked_borrowed_parameter_results, set_checked_static_borrowed_parameter_results,
+};
 mod consumed_results;
 pub use consumed_applications::{checked_consumed_applications, set_checked_consumed_applications};
 pub use consumed_results::{
@@ -54,6 +57,7 @@ pub struct SourceConstraintFeatures {
     pub consumed_applications: bool,
     pub borrowed_callback_results: bool,
     pub borrowed_parameter_results: bool,
+    pub static_borrowed_parameter_results: bool,
     pub consumed_receiver_results: bool,
 }
 
@@ -487,6 +491,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
     if !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
         && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_borrowed_parameter_results
+        && !needs.uses_static_borrowed_parameter_results
     {
         return Ok(None);
     }
@@ -562,6 +567,9 @@ fn supported(scan: &SignatureScan, is_method: bool) -> Result<()> {
     if is_method && scan.uses_borrowed_parameter_results {
         return Err("borrowed parameter-result requirements belong to free function declarations".into());
     }
+    if !is_method && scan.uses_static_borrowed_parameter_results {
+        return Err("static borrowed parameter-result requirements need a declaring implementation".into());
+    }
     Ok(())
 }
 
@@ -579,6 +587,7 @@ struct SignatureScan {
     uses_consumed_applications: bool,
     uses_borrowed_callback_results: bool,
     uses_borrowed_parameter_results: bool,
+    uses_static_borrowed_parameter_results: bool,
     uses_consumed_receiver_results: bool,
     uses_refinements: bool,
     universe_in_rank_two: bool,
@@ -601,6 +610,7 @@ impl SignatureScan {
             consumed_applications: self.uses_consumed_applications,
             borrowed_callback_results: self.uses_borrowed_callback_results,
             borrowed_parameter_results: self.uses_borrowed_parameter_results,
+            static_borrowed_parameter_results: self.uses_static_borrowed_parameter_results,
             consumed_receiver_results: self.uses_consumed_receiver_results,
         }
     }
@@ -620,6 +630,7 @@ impl SignatureScan {
             uses_consumed_applications: false,
             uses_borrowed_callback_results: false,
             uses_borrowed_parameter_results: false,
+            uses_static_borrowed_parameter_results: false,
             uses_consumed_receiver_results: false,
             uses_refinements: false,
             universe_in_rank_two: false,
@@ -871,7 +882,7 @@ impl Visitor for SignatureScan {
             WherePredicateKind::BorrowedCallbackResults(_) => {
                 self.fail("a borrowed callback result belongs to a function's generic where clause");
             }
-            WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedParameterResults(_) => {
+            WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::StaticBorrowedParameterResults(_) => {
                 self.fail("a consuming-result requirement belongs to a function's generic where clause");
             }
         }
@@ -1033,8 +1044,13 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate applied consuming receiver in a function declaration");
                     }
                     saw_consumed_applications = true;
-                } else if let WherePredicateKind::BorrowedParameterResults(conditions) = &predicate.kind {
-                    self.uses_borrowed_parameter_results = true;
+                } else if let WherePredicateKind::BorrowedParameterResults(conditions)
+                    | WherePredicateKind::StaticBorrowedParameterResults(conditions) = &predicate.kind {
+                    if matches!(predicate.kind, WherePredicateKind::StaticBorrowedParameterResults(_)) {
+                        self.uses_static_borrowed_parameter_results = true;
+                    } else {
+                        self.uses_borrowed_parameter_results = true;
+                    }
                     if self.validate && (self.nominal_depth != 0 || saw_borrowed_parameter_results
                         || !borrowed_parameter_results::valid(function, conditions)) {
                         self.fail("invalid or duplicate borrowed parameter result in the function telescope");
@@ -1610,7 +1626,12 @@ fn scan_source_associated_implementation(
                     return Err("associated implementation carrier contains a method body".into());
                 }
                 let nominal_depth = scan.nominal_depth;
-                if matches!(declaration.kind, ImplKind::Inherent(_)) { scan.nominal_depth = 0; }
+                if matches!(declaration.kind, ImplKind::Inherent(_)) {
+                    if checked_borrowed_parameter_results(function).is_some() {
+                        return Err("an inherent member cannot publish a free borrowed parameter-result requirement".into());
+                    }
+                    scan.nominal_depth = 0;
+                }
                 scan.visit_function(function);
                 scan.nominal_depth = nominal_depth;
             }

@@ -5106,7 +5106,8 @@ impl TypeChecker {
                                     if std::env::var("VERUM_TRACE_METHOD_LOOKUP").is_ok() { eprintln!("[implvc-set] site=decls.rs:5179 count={}", type_param_names.len()); }
 
                                     publish_domain(&mut func_scheme);
-
+                                    func_scheme.receiver_results = checker.borrowed_parameter_requirements(func, &func_scheme)?;
+                                    func_scheme.static_result_forwarder = Self::is_static_result_forwarder(func);
 
                                     checker.register_static_method(
                                         &Text::from(type_name_str.as_str()), &func.name.name, func_scheme, false,

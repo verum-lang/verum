@@ -23,7 +23,7 @@ pub(super) struct PendingValueObligation {
     referent_overwrites: List<crate::context::ReferentOverwrite>,
     receiver_results: List<crate::context::ReceiverResultRequirement>,
     callable_results: List<crate::context::CallableResultRequirement>,
-    forwarded_result: Option<(Text, verum_common::Shared<verum_ast::FunctionDecl>, Type)>,
+    forwarded_result: Option<(Text, verum_common::Shared<verum_ast::FunctionDecl>, Type, bool)>,
     span: Span,
 }
 
@@ -57,9 +57,9 @@ impl TypeChecker {
 
     pub(super) fn may_forward_callable_inputs(&self, call: Span, callee: Span) -> bool {
         self.pending_value_obligations.iter().any(|entry| (entry.span == call || entry.span == callee)
-            && entry.forwarded_result.as_ref().is_some_and(|(_, source, _)|
-                verum_ast::source_signature::needs_checked_callable_results(source)
-                    || !verum_ast::source_signature::borrowed_callback_parameters(source).is_empty()))
+            && entry.forwarded_result.as_ref().is_some_and(|(_, source, _, inherent_static)|
+                !*inherent_static && (verum_ast::source_signature::needs_checked_callable_results(source)
+                    || !verum_ast::source_signature::borrowed_callback_parameters(source).is_empty())))
     }
 
     /// The signature and its premises form one declaration-owned object.
@@ -270,8 +270,8 @@ impl TypeChecker {
             if obligation
                 .forwarded_result
                 .as_ref()
-                .is_some_and(|(source_owner, source, _)| {
-                    source_owner == owner
+                .is_some_and(|(source_owner, source, _, inherent_static)| {
+                    !*inherent_static && source_owner == owner
                         && source.span == function.span
                         && source.name == function.name
                 })
@@ -352,7 +352,7 @@ impl TypeChecker {
                 receiver_results: instance.receiver_results.clone(),
                 callable_results: instance.callable_results.clone(),
                 forwarded_result: instance.result_forwarder.as_ref().map(|(owner, declaration)|
-                    (owner.clone(), declaration.clone(), instance.ty.clone())),
+                    (owner.clone(), declaration.clone(), instance.ty.clone(), instance.impl_self_type.is_some())),
                 span,
             });
         }
@@ -424,8 +424,8 @@ impl TypeChecker {
                 for condition in &obligation.callable_results {
                     self.prove_callable_result(condition, obligation.span)?;
                 }
-                if let Some((owner, function, signature)) = &obligation.forwarded_result {
-                    self.check_forwarded_consuming_result(owner, function, signature, obligation.span)?;
+                if let Some((owner, function, signature, inherent_static)) = &obligation.forwarded_result {
+                    self.check_forwarded_consuming_result(owner, function, signature, *inherent_static, obligation.span)?;
                 }
                 for application in &obligation.nominal_applications {
                     let arguments: List<_> = application.arguments.iter()
@@ -474,7 +474,7 @@ impl TypeChecker {
                 receiver_results: instance.receiver_results.clone(),
                 callable_results: instance.callable_results.clone(),
                 forwarded_result: instance.result_forwarder.as_ref().map(|(owner, declaration)|
-                    (owner.clone(), declaration.clone(), instance.ty.clone())),
+                    (owner.clone(), declaration.clone(), instance.ty.clone(), instance.impl_self_type.is_some())),
                 span,
             });
         }

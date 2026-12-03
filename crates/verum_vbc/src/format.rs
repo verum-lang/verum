@@ -201,7 +201,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.100 computes RFC 7748 X25519 from fixed octet operands.
 /// VBC 2.101 carries the selected borrowed methods whose results an owned parameter supplies.
 /// VBC 2.102 records selected result requirements on an associated member of a consumed receiver.
-pub const VERSION_MINOR: u16 = 102;
+/// VBC 2.103 retains selected borrowed operations of inherent static method inputs.
+pub const VERSION_MINOR: u16 = 103;
+pub const STATIC_BORROWED_PARAMETER_RESULTS_VERSION: u16 = 103;
 pub const SOURCE_CONSUMED_RECEIVER_RESULTS_VERSION: u16 = 102;
 pub const SOURCE_BORROWED_PARAMETER_RESULTS_VERSION: u16 = 101;
 pub const X25519_SCALAR_MULT_VERSION: u16 = 100;
