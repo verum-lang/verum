@@ -312,10 +312,10 @@ fn test_slices_for_bin_medium_returns_eight() {
 
 @test
 fn test_slices_for_bin_large_returns_multiple() {
-    // Sizes > 64 KiB → ceil(size / 64KiB)
-    assert_eq(slices_for_bin(48), 2);   // 81920 bytes → ceil(81920/65536) = 2
-    let s = slices_for_bin(72);          // 5 MiB / 64 KiB = 80
-    assert(s >= 80);
+    assert_eq(slices_for_bin(48), 2);
+    // The block alone occupies eighty slices. The header and generation
+    // table require a further slice.
+    assert_eq(slices_for_bin(72), 81);
 }
 
 @test
@@ -335,16 +335,12 @@ fn test_page_size_for_bin_medium_is_512_KiB() {
 
 @test
 fn test_blocks_per_page_small_bin_zero() {
-    // 64 KiB page - 64 byte header = 65472 / 8 byte block = 8184 blocks
-    let b = blocks_per_page(0);
-    assert(b > 8000 && b <= 8184);
+    assert_eq(blocks_per_page(0), 7267);
 }
 
 @test
 fn test_blocks_per_page_bin_seven_64_byte_blocks() {
-    // 64 KiB page - 64 header = 65472 / 64 = 1023 blocks
-    let b = blocks_per_page(7);
-    assert(b > 1000 && b <= 1023);
+    assert_eq(blocks_per_page(7), 1006);
 }
 
 @test

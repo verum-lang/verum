@@ -9,7 +9,7 @@
 
 mount core.prelude.*;
 mount core.mem.size_class.{
-    BIN_COUNT, BIN_HUGE, SIZE_CLASSES,
+    BIN_COUNT, BIN_HUGE, SIZE_CLASSES, PAGE_HEADER_SIZE,
     SMALL_SIZE_MAX, MEDIUM_SIZE_MAX,
     size_to_bin, bin_to_size,
     is_small_size, is_medium_size,
@@ -87,15 +87,15 @@ fn integration_fat_ref_size_lands_in_bin_three() {
 
 @test
 fn integration_blocks_per_page_bounded_by_page_size() {
-    // For every bin, blocks_per_page * bin_size + page_header ≤ page_size.
-    let header_size: Int = 64;
     let mut b: Int = 0;
     while b < BIN_COUNT {
         let bsize = bin_to_size(b);
         let bcount = blocks_per_page(b);
         let psize = page_size_for_bin(b);
-        let total_used = bcount * bsize + header_size;
+        let total_used = PAGE_HEADER_SIZE + bcount * (bsize + 1);
+        assert(bcount >= 1);
         assert(total_used <= psize);
+        assert(total_used + bsize + 1 > psize);
         b = b + 1;
     }
 }

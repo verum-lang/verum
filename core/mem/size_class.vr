@@ -336,9 +336,9 @@ public fn slices_for_bin(bin: Int) -> Int {
     } else if size <= 65536 {
         8  // Medium: 8 slices (512 KiB)
     } else {
-        // Large: calculate needed slices
+        // A large page needs room for at least one block and its generation byte.
         let slice_size = 65536;
-        (size + slice_size - 1) / slice_size
+        (PAGE_HEADER_SIZE + size + 1 + slice_size - 1) / slice_size
     }
 }
 
@@ -358,14 +358,9 @@ public fn blocks_per_page(bin: Int) -> Int {
     let block_size = SIZE_CLASSES[bin];
     let page_size = page_size_for_bin(bin);
 
-    // Account for the per-page metadata header.  Uses the canonical
-    // constant so size_class.vr and heap.vr cannot drift on the
-    // available-block accounting — pre-fix this site hardcoded 64
-    // while heap.vr declared 128, silently overcounting blocks by ~64
-    // bytes / page and risking block-write overruns into page metadata.
-    let usable = page_size - PAGE_HEADER_SIZE;
-
-    usable / block_size
+    // Blocks are contiguous. The same mapping holds one generation byte per
+    // block directly after the data, including for the last block.
+    (page_size - PAGE_HEADER_SIZE) / (block_size + 1)
 }
 
 /// Adjust size for alignment requirements
