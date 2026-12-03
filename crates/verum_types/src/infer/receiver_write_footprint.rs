@@ -157,6 +157,30 @@ struct PreparedReceiver {
     reusable: bool,
 }
 
+// An implementation can be checked in a module that cannot name the
+// caller's model of a generic parameter. Only the original receiver's
+// exact field can use storage evidence from the call site.
+struct CallerReceiver<'a> {
+    checker: &'a mut TypeChecker,
+    receiver: &'a Type,
+    span: Span,
+}
+
+impl CallerReceiver<'_> {
+    fn closed_field(&mut self, receiver: &Type, name: &Text, expected: &Type) -> bool {
+        if !self.checker.types_equivalent(receiver, self.receiver)
+            || !self.checker.protocol_dispatch_type_is_known(receiver)
+        {
+            return false;
+        }
+        let Some(actual) = self.checker.lookup_field_type(self.receiver, name) else {
+            return false;
+        };
+        self.checker.types_equivalent(&actual, expected)
+            && self.checker.closed_write_storage(&actual, self.span)
+    }
+}
+
 pub(in crate::infer) enum ReceiverLoanWrites {
     Fields(List<Text>),
     ArgumentFields(List<(Text, usize)>),
@@ -273,7 +297,8 @@ impl TypeChecker {
                 }
             }
         };
-        let result = prepared.prove(&owner, &inner, source, element_parameter, operation);
+        let mut caller = CallerReceiver { checker: self, receiver: &inner, span };
+        let result = prepared.prove(&owner, &inner, source, element_parameter, operation, &mut caller);
         if !snapshot.shares_read_context(&self.module_registry.read()) {
             return None;
         }
@@ -292,6 +317,7 @@ impl PreparedReceiver {
         source: SourceFunction,
         element_parameter: bool,
         operation: ReceiverOperation,
+        caller: &mut CallerReceiver<'_>,
     ) -> Option<ReceiverLoanWrites> {
         let mut remaining =
             MAX_SOURCE_CALL_STEPS.checked_sub(source.source.module().items.len())?;
@@ -414,6 +440,7 @@ impl PreparedReceiver {
                 if inside_field { &mut field_writes } else { &mut writes },
                 store.as_ref(),
                 &mut transform_sites,
+                caller,
             )?;
             // A nested slot that can be rebound would need its full projection
             // in the caller's write set. Preserve the existing conservative
@@ -852,6 +879,7 @@ impl TypeChecker {
         writes: &mut List<Text>,
         element_store: Option<&(Span, Text)>,
         transforms: &mut List<Span>,
+        caller: &mut CallerReceiver<'_>,
     ) -> Option<List<(Span, Type, bool)>> {
         use BodyNode::{Block as Body, Expression as Value, Pattern as Binding};
         let mut calls = List::new();
@@ -939,7 +967,9 @@ impl TypeChecker {
                     }
                     ExprKind::Field { expr, field } if is_receiver(expr) => {
                         let ty = self.lookup_field_type(receiver_ty, &field.name)?;
-                        if !self.footprint_field_read(&ty, value.span) {
+                        if !self.footprint_field_read(&ty, value.span)
+                            && !caller.closed_field(receiver_ty, &field.name, &ty)
+                        {
                             return None;
                         }
                     }
@@ -1123,7 +1153,7 @@ impl TypeChecker {
                         } else if !rooted_in_receiver(func) {
                             pending.push(Value(func));
                         } else {
-                            let closed = self.closed_field_call(receiver_ty, func, value.span);
+                            let closed = self.closed_field_call(receiver_ty, func, value.span, caller);
                             if let Some(field_ty) = self.inline_field_receiver(receiver_ty, func, value.span)
                                 && (!closed || !self.footprint_field_read(&field_ty, func.span))
                             {
@@ -1228,7 +1258,15 @@ impl TypeChecker {
             && self.footprint_cleanup(ty, span)
     }
 
-    fn closed_field_call(&mut self, receiver: &Type, place: &Expr, span: Span) -> bool {
+    fn closed_write_storage(&mut self, ty: &Type, span: Span) -> bool {
+        !self.carries_stored_loan(ty)
+            && !self.may_store_writable_reference(ty)
+            && self.footprint_cleanup(ty, span)
+    }
+
+    fn closed_field_call(
+        &mut self, receiver: &Type, place: &Expr, span: Span, caller: &mut CallerReceiver<'_>,
+    ) -> bool {
         if !self.footprint_call_returns_closed_value(span)
             || !self.type_registry.callable_declaration(span)
                 .is_some_and(|(_, function)| !function.is_unsafe)
@@ -1247,10 +1285,21 @@ impl TypeChecker {
             return false;
         }
         let Some(field_ty) = self.lookup_field_type(receiver, &field.name) else { return false; };
-        self.types_equivalent(inner, &field_ty)
-            && !self.carries_stored_loan(&field_ty)
-            && !self.may_store_writable_reference(&field_ty)
-            && self.footprint_cleanup(&field_ty, span)
+        if !self.types_equivalent(inner, &field_ty) {
+            // The body was checked with its own generic parameters. Match its
+            // lexical self to the concrete caller before checking the selected
+            // field borrow. The caller's inference variables stay untouched.
+            let Some(lexical) = self.type_registry.lookup_expr(expr.span) else { return false; };
+            let mut matcher = crate::unify::Unifier::new();
+            if !self.protocol_dispatch_type_is_known(receiver)
+                || matcher.unify(self.unwrap_reference_type(lexical), receiver, span).is_err()
+                || !self.types_equivalent(&matcher.apply(inner), &field_ty)
+            {
+                return false;
+            }
+        }
+        self.closed_write_storage(&field_ty, span)
+            || caller.closed_field(receiver, &field.name, &field_ty)
     }
 
     fn is_declared_footprint_operation(&mut self, span: Span) -> bool {

@@ -2732,3 +2732,43 @@ fn a_method_can_write_to_owned_history_beside_opaque_elements() {
         }
     }
 }
+
+#[test]
+fn a_closed_generic_field_is_checked_at_the_callers_instantiation() {
+    let source = r#"
+        mount core.collections.list.List;
+        type Part<T> is { history:List<T> };
+        implement<T> Part<T> { fn put(&mut self, value:T) { self.history.push(value); } }
+        public type Holder<T> is { part:Part<T>, callbacks:List<fn(&mut Int)> };
+        implement<T> Holder<T> { public fn put(&mut self, value:T) { self.part.put(value); } }
+    "#;
+    for (caller, expected) in [
+        ("fn keep(mut holder:Holder<Int>)->Holder<Int> { holder.put(5);holder.put(7);holder }", None),
+        (
+            "type Token is { id:Int }; fn local_payload(mut holder:Holder<Token>)->Holder<Token> {
+                holder.put(Token{id:5});holder.put(Token{id:7});holder
+            }",
+            None,
+        ),
+        (
+            "fn escape(mut holder:Holder<&Int>)->Holder<&Int> { {let local=9;holder.put(&local);} holder }",
+            Some("does not live long enough"),
+        ),
+        (
+            "type Borrowed is { input:&Int }; fn escape(mut holder:Holder<Borrowed>)->Holder<Borrowed> {
+                {let local=9;holder.put(Borrowed{input:&local});} holder
+            }",
+            Some("does not live long enough"),
+        ),
+    ] {
+        let diagnostics = registered_errors([
+            ("core.collections.list", list_with_push()),
+            ("nested", source.into()),
+            ("consumer", format!("mount nested.Holder; {caller}").into()),
+        ]);
+        match expected {
+            None => assert!(diagnostics.is_empty(), "{caller}: {diagnostics:?}"),
+            Some(message) => assert!(diagnostics.iter().any(|d| d.contains(message)), "{caller}: {diagnostics:?}"),
+        }
+    }
+}
