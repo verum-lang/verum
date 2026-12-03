@@ -1,0 +1,17 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: softmax needs a positive finite temperature
+// @tags: math, giry, softmax
+module invalid_proposal_temperature;
+mount core.math.examples.PointSimplicialSet;
+mount core.math.giry.{FunctorProposal, LlmOracle};
+
+fn probe_infinite_temperature() -> Int {
+    let names: List<Text> = ["one"];
+    let oracle = LlmOracle<PointSimplicialSet, PointSimplicialSet>.new("model", names, Float.infinity());
+    let proposals: List<FunctorProposal> = [FunctorProposal.new("one", 0.0)];
+    oracle.softmax_probs(&proposals).len()
+}
+
+fn main() -> Int { probe_infinite_temperature() }

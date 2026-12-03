@@ -37,6 +37,7 @@
 )
 module core.math.giry;
 
+mount core.math.constants.Positive;
 mount core.math.category.{Functor, Monad, KleisliCategory};
 mount core.math.analysis.{MeasurableSpace, MeasureSpace, ProbabilitySpace};
 mount core.math.infinity_category.{InfinityCategory, InfinityFunctor};
@@ -545,6 +546,13 @@ public type FunctorProposal is {
     log_prob: Float,
 };
 
+implement FunctorProposal {
+    /// Pair an identifier with its unnormalised log-probability.
+    public fn new(name: Text, log_prob: Float) -> Self {
+        FunctorProposal { name, log_prob }
+    }
+}
+
 /// Context embedding: a dense Float vector representing the query context.
 public type ContextEmbedding is {
     /// Dense embedding vector.
@@ -592,14 +600,16 @@ implement<C: InfinityCategory, D: InfinityCategory> LlmOracle<C, D> {
     public fn new(
         model_id: Text,
         functor_vocab: List<Text>,
-        temperature: Float{> 0.0},
-    ) -> Self {
-        LlmOracle {
+        temperature: Positive,
+    ) -> LlmOracle<C, D> {
+        assert(temperature > 0.0 && temperature.is_finite(), "softmax needs a positive finite temperature");
+        let oracle: LlmOracle<C, D> = LlmOracle {
             model_id,
             functor_vocab,
             temperature,
             collapse: fn(proposals: List<FunctorProposal>, choice: Text) -> Int { 0 },
-        }
+        };
+        oracle
     }
 
     /// **query** — intrinsic LLM call.
@@ -620,29 +630,43 @@ implement<C: InfinityCategory, D: InfinityCategory> LlmOracle<C, D> {
 
     /// Numerically stable (log-sum-exp trick applied via max subtraction).
     public fn softmax_probs(&self, proposals: &List<FunctorProposal>) -> List<Float> {
-        let scaled: List<Float> = proposals.map(|p: &FunctorProposal| -> Float {
-            p.log_prob / self.temperature
-        });
-        let max_val: Float = scaled.fold(
-            Float.NEG_INFINITY,
-            fn(acc: Float, v: Float) -> Float {
-                if v > acc { v } else { acc }
-            },
-        );
-        let exps: List<Float> = scaled.map(|v: Float| -> Float {
-            Float.exp(v - max_val)
-        });
-        let total: Float = exps.fold(0.0, fn(acc: Float, v: Float) -> Float {
-            acc + v
-        });
-        exps.map(|v: Float| -> Float { v / total })
+        let count = proposals.len();
+        let mut weights: List<Float> = List.with_capacity(count);
+        if count == 0 { return weights; }
+        let mut maximum: Float = Float.neg_infinity();
+        for i in 0..count {
+            let score: Float = proposals[i].log_prob;
+            assert(score.is_finite() || score == Float.neg_infinity(), "invalid functor log-probability");
+            if score > maximum { maximum = score; }
+        }
+        assert(maximum.is_finite(), "no functor proposal has positive mass");
+        let mut total: Float = 0.0;
+        for i in 0..count {
+            let score: Float = proposals[i].log_prob;
+            let difference: Float = score - maximum;
+            // Finite scores of opposite signs can overflow before division.
+            let shifted: Float = if difference.is_finite() || score == Float.neg_infinity() {
+                difference / self.temperature
+            } else {
+                score / self.temperature - maximum / self.temperature
+            };
+            let weight: Float = shifted.exp();
+            weights.push(weight);
+            total += weight;
+        }
+        for i in 0..count {
+            let probability: Float = weights[i] / total;
+            weights.set(i, probability);
+        }
+        weights
     }
 
     /// Softmax output sums to 1 (formal obligation).
     @verify(formal)
     public fn softmax_unit_sum(&self, proposals: &List<FunctorProposal>) -> Bool {
         let probs: List<Float> = self.softmax_probs(proposals);
-        let total: Float = probs.fold(0.0, fn(acc: Float, v: Float) -> Float { acc + v });
+        let mut total: Float = 0.0;
+        for i in 0..probs.len() { total += probs[i]; }
         (total - 1.0).abs() < 1.0e-9
     }
 
@@ -650,7 +674,11 @@ implement<C: InfinityCategory, D: InfinityCategory> LlmOracle<C, D> {
     @verify(formal)
     public fn softmax_bounded(&self, proposals: &List<FunctorProposal>) -> Bool {
         let probs: List<Float> = self.softmax_probs(proposals);
-        probs.all(|p: &Float| -> Bool { *p >= 0.0 && *p <= 1.0 })
+        for i in 0..probs.len() {
+            let p: Float = probs[i];
+            if !(p >= 0.0 && p <= 1.0) { return false; }
+        }
+        true
     }
 }
 

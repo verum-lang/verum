@@ -1,0 +1,20 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: no functor proposal has positive mass
+// @tags: math, giry, softmax
+module masked_proposals;
+mount core.math.examples.PointSimplicialSet;
+mount core.math.giry.{FunctorProposal, LlmOracle};
+
+fn probe_masked() -> Int {
+    let names: List<Text> = ["a", "b"];
+    let temperature: Float = 1.0;
+    let oracle = LlmOracle<PointSimplicialSet, PointSimplicialSet>.new("model", names, temperature);
+    let scores: List<FunctorProposal> = [
+        FunctorProposal.new("a", Float.neg_infinity()), FunctorProposal.new("b", Float.neg_infinity()),
+    ];
+    oracle.softmax_probs(&scores).len()
+}
+
+fn main() -> Int { probe_masked() }

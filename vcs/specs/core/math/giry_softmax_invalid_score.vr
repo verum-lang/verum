@@ -1,0 +1,21 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: invalid functor log-probability
+// @tags: math, giry, softmax
+module invalid_proposal_scores;
+mount core.math.examples.PointSimplicialSet;
+mount core.math.giry.{FunctorProposal, LlmOracle};
+
+fn normalize(score: Float) -> Int {
+    let names: List<Text> = ["valid", "invalid"];
+    let oracle = LlmOracle<PointSimplicialSet, PointSimplicialSet>.new("model", names, 1.0);
+    let proposals: List<FunctorProposal> = [
+        FunctorProposal.new("valid", 0.0), FunctorProposal.new("invalid", score),
+    ];
+    oracle.softmax_probs(&proposals).len()
+}
+
+fn probe_positive_infinity() -> Int { normalize(Float.infinity()) }
+fn probe_nan() -> Int { normalize(Float.nan()) }
+fn main() -> Int { probe_positive_infinity() }
