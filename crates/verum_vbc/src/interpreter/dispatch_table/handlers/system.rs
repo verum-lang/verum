@@ -211,6 +211,9 @@ pub(super) fn integer_cell(
         if let Some((pointer, encoding)) = state.heap.projection_storage(reference, required)? {
             let storage = match encoding {
                 ProjectionEncoding::Value => IntegerWordStorage::ValueField,
+                ProjectionEncoding::Native(layout) if layout.is_integer_of_width(size) => {
+                    IntegerWordStorage::MachineWord
+                }
                 _ if encoding.width() == usize::from(size)
                     && encoding.packed_type().is_some_and(|id| id.is_integer()) =>
                 {

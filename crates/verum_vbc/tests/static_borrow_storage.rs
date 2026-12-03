@@ -340,6 +340,42 @@ fn scalar_statics_share_their_bytes_across_managed_raw_and_volatile_access() {
 }
 
 #[test]
+fn atomic_operations_access_the_declared_integer_width_of_a_static() {
+    for width in [8, 16, 32, 64] {
+        let module = compile(&format!(r#"
+            static mut CELL: UInt{width} = 31;
+            fn probe() -> Int {{
+                let previous = @intrinsic("atomic_fetch_add_u{width}", &mut CELL, 42_u{width}, 0_u8);
+                let current = @intrinsic("atomic_load_u{width}", &CELL, 0_u8);
+                previous as Int * 100 + current as Int
+            }}
+        "#));
+        let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+        for image in [module, wire] {
+            assert_eq!(run(image, "storage.probe"), 3173, "UInt{width}");
+        }
+    }
+}
+
+#[test]
+fn an_atomic_load_refuses_a_mismatched_static_storage_layout() {
+    for (ty, initial) in [("UInt16", "73"), ("Float32", "1.0"), ("Bool", "true")] {
+        let module = compile(&format!(r#"
+            static CELL: {ty} = {initial};
+            fn probe() -> Int {{ @intrinsic("atomic_load_u32", &CELL, 0_u8) as Int }}
+        "#));
+        let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+        for image in [module, wire] {
+            let entry = image.find_function_by_name("storage.probe").unwrap();
+            let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+            vm.run_global_ctors().unwrap();
+            let error = vm.execute_function(entry).expect_err("wrong physical cell");
+            assert!(error.to_string().contains("integer width or type"), "{ty} {error}");
+        }
+    }
+}
+
+#[test]
 fn scalar_statics_keep_the_declared_width_sign_and_float_encoding() {
     let module = compile(include_str!("fixtures/static_scalar_encoding.vr"));
     let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
