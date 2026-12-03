@@ -1,0 +1,69 @@
+module concrete_allocator_test;
+
+mount core.base.result.Result;
+mount core.intrinsics.runtime.mem_raw.{load_byte, store_byte};
+mount core.mem.allocator.{Allocator, MemStackAllocator, SimpleAllocator};
+
+fn counting_allocator_control() -> Int {
+    let allocator = match SimpleAllocator.init() {
+        Result.Ok(value) => value, Result.Err(_) => return 1,
+    };
+    let first = match allocator.alloc_zeroed(13, 8) {
+        Result.Ok((ptr, _, _)) => ptr, Result.Err(_) => return 2,
+    };
+    if load_byte(first as Int + 12) != 0 { return 3; }
+    store_byte(first as Int, 73);
+    if allocator.active_allocations() != 1 || allocator.total_bytes_allocated() != 13 { return 4; }
+    let resized = match allocator.realloc(first, 13, 29, 8) {
+        Result.Ok((ptr, _, _)) => ptr, Result.Err(_) => return 5,
+    };
+    if allocator.active_allocations() != 1 || allocator.total_bytes_allocated() != 29 { return 6; }
+    let value = load_byte(resized as Int);
+    if allocator.dealloc(resized) is Result.Err(_) { return 7; }
+    if allocator.active_allocations() != 0 { return 8; }
+    value
+}
+
+fn exercise_reservations(allocator: &MemStackAllocator) -> Int {
+    let first = match allocator.alloc(3, 1) {
+        Result.Ok((ptr, _, _)) => ptr, Result.Err(_) => return 2,
+    };
+    let aligned = match allocator.alloc(13, 64) {
+        Result.Ok((ptr, _, _)) => ptr, Result.Err(_) => return 3,
+    };
+    let address = aligned as Int;
+    if address < (first as Int) + 3 || address % 64 != 0 { return 4; }
+    store_byte(address + 12, 73);
+    let resized = match allocator.realloc(aligned, 13, 32, 32) {
+        Result.Ok((ptr, _, _)) => ptr, Result.Err(_) => return 5,
+    };
+    if (resized as Int) < address + 13 || (resized as Int) % 32 != 0 { return 6; }
+    let used = allocator.bytes_used();
+    if used != (resized as Int) - (first as Int) + 32 || allocator.peak() != used { return 7; }
+    if allocator.alloc(384, 1) is Result.Ok(_) || allocator.alloc(7, 3) is Result.Ok(_) { return 8; }
+    if allocator.allocation_count() != 3 || allocator.bytes_remaining() != 384 - used { return 9; }
+    load_byte(resized as Int + 12)
+}
+
+fn stack_allocator_control() -> Int {
+    let mut allocator = match MemStackAllocator.init(384) {
+        Result.Ok(value) => value, Result.Err(_) => return 1,
+    };
+    let value = exercise_reservations(&allocator);
+    let used = allocator.bytes_used();
+    allocator.reset();
+    if allocator.bytes_used() != 0 || allocator.allocation_count() != 0 || allocator.peak() != used { return 10; }
+    allocator.shutdown();
+    if allocator.alloc(1, 1) is Result.Ok(_) { return 11; }
+    value
+}
+
+@test
+fn successful_requests_update_the_counting_allocator() {
+    assert_eq(counting_allocator_control(), 73);
+}
+
+@test
+fn bump_reservations_preserve_alignment_and_bytes() {
+    assert_eq(stack_allocator_control(), 73);
+}

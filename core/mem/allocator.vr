@@ -93,6 +93,7 @@ mount sys.windows.kernel32.{VirtualAlloc, VirtualFree};
 mount sys.windows.ntdll.{MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, MEM_LARGE_PAGES, PAGE_READWRITE, PAGE_NOACCESS};
 
 mount sys.common.OSError;
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
 mount core.intrinsics.runtime.mem_raw.{memcpy_addr, memset_addr};
 
 // =============================================================================
@@ -1642,17 +1643,17 @@ implement Allocator for TieredAllocator {
 /// proper CBGR metadata (generation + epoch capabilities).
 public type SimpleAllocator is {
     /// Number of active allocations for tracking.
-    active_allocs: Int,
+    active_allocs: AtomicInt,
     /// Total bytes allocated through this allocator.
-    total_bytes: Int,
+    total_bytes: AtomicInt,
 };
 
 implement SimpleAllocator {
     /// Initialize the simple allocator.
     public fn init() -> Result<SimpleAllocator, AllocError> {
         Result.Ok(SimpleAllocator {
-            active_allocs: 0,
-            total_bytes: 0,
+            active_allocs: AtomicInt.new(0),
+            total_bytes: AtomicInt.new(0),
         })
     }
 
@@ -1661,7 +1662,7 @@ implement SimpleAllocator {
 
     /// In debug mode, reports if there are outstanding allocations.
     public fn shutdown(&self) {
-        if self.active_allocs != 0 {
+        if self.active_allocations() != 0 {
             // In production this is a no-op; in debug builds it would
             // log a warning about leaked allocations.
         }
@@ -1669,57 +1670,38 @@ implement SimpleAllocator {
 
     /// Returns the number of active (not yet freed) allocations.
     public fn active_allocations(&self) -> Int {
-        self.active_allocs
+        self.active_allocs.load(MemoryOrdering.Relaxed)
     }
 
-    /// Returns the total bytes allocated (cumulative).
+    /// Returns the bytes charged by successful requests, adjusted by each resize.
     public fn total_bytes_allocated(&self) -> Int {
-        self.total_bytes
+        self.total_bytes.load(MemoryOrdering.Relaxed)
     }
 }
 
 implement Allocator for SimpleAllocator {
     fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
         let result = cbgr_alloc(size, align);
-        match &result {
-            Result.Ok(_) => {
-                // Track allocation (safe to cast away const for internal tracking)
-                unsafe {
-                    let self_mut = &mut *(self as &unsafe SimpleAllocator);
-                    self_mut.active_allocs = self_mut.active_allocs + 1;
-                    self_mut.total_bytes = self_mut.total_bytes + size;
-                }
-            }
-            Result.Err(_) => {}
+        if result is Result.Ok(_) {
+            self.active_allocs.fetch_add(1, MemoryOrdering.Relaxed);
+            self.total_bytes.fetch_add(size, MemoryOrdering.Relaxed);
         }
         result
     }
 
     fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
         let result = cbgr_alloc_zeroed(size, align);
-        match &result {
-            Result.Ok(_) => {
-                unsafe {
-                    let self_mut = &mut *(self as &unsafe SimpleAllocator);
-                    self_mut.active_allocs = self_mut.active_allocs + 1;
-                    self_mut.total_bytes = self_mut.total_bytes + size;
-                }
-            }
-            Result.Err(_) => {}
+        if result is Result.Ok(_) {
+            self.active_allocs.fetch_add(1, MemoryOrdering.Relaxed);
+            self.total_bytes.fetch_add(size, MemoryOrdering.Relaxed);
         }
         result
     }
 
     fn dealloc(&self, ptr: &unsafe Byte) -> Result<(), AllocError> {
         let result = cbgr_dealloc(ptr);
-        match &result {
-            Result.Ok(()) => {
-                unsafe {
-                    let self_mut = &mut *(self as &unsafe SimpleAllocator);
-                    self_mut.active_allocs = self_mut.active_allocs - 1;
-                }
-            }
-            Result.Err(_) => {}
+        if result is Result.Ok(()) {
+            self.active_allocs.fetch_sub(1, MemoryOrdering.Relaxed);
         }
         result
     }
@@ -1732,14 +1714,8 @@ implement Allocator for SimpleAllocator {
         align: Int,
     ) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
         let result = cbgr_realloc(ptr, old_size, new_size, align);
-        match &result {
-            Result.Ok(_) => {
-                unsafe {
-                    let self_mut = &mut *(self as &unsafe SimpleAllocator);
-                    self_mut.total_bytes = self_mut.total_bytes + (new_size - old_size);
-                }
-            }
-            Result.Err(_) => {}
+        if result is Result.Ok(_) {
+            self.total_bytes.fetch_add(new_size - old_size, MemoryOrdering.Relaxed);
         }
         result
     }
@@ -1774,19 +1750,19 @@ implement Allocator for SimpleAllocator {
 ///
 
 /// - Cannot free individual allocations
-/// - Fixed capacity — panics on overflow (use `try_alloc` for fallible)
-/// - Not thread-safe — use one per thread
+/// - A request that exceeds the remaining capacity returns OutOfMemory.
+/// - Reset and shutdown require exclusive access to the arena.
 public type MemStackAllocator is {
     /// Base pointer to the backing memory region.
-    base: &unsafe Byte,
+    base: *mut Byte,
     /// Current bump offset from base.
-    offset: Int,
+    offset: AtomicInt,
     /// Total capacity in bytes.
     capacity: Int,
     /// High-water mark for diagnostics.
-    peak_usage: Int,
+    peak_usage: AtomicInt,
     /// Number of allocations performed.
-    alloc_count: Int,
+    alloc_count: AtomicInt,
 };
 
 implement MemStackAllocator {
@@ -1810,11 +1786,11 @@ implement MemStackAllocator {
         match result {
             Result.Ok((ptr, _gen, _caps)) => {
                 Result.Ok(MemStackAllocator {
-                    base: ptr,
-                    offset: 0,
+                    base: ptr as *mut Byte,
+                    offset: AtomicInt.new(0),
                     capacity: capacity,
-                    peak_usage: 0,
-                    alloc_count: 0,
+                    peak_usage: AtomicInt.new(0),
+                    alloc_count: AtomicInt.new(0),
                 })
             }
             Result.Err(e) => Result.Err(e),
@@ -1832,23 +1808,23 @@ implement MemStackAllocator {
     /// After reset, the full capacity is available again.
     /// Previously returned pointers become invalid.
     public fn reset(&mut self) {
-        self.offset = 0;
-        self.alloc_count = 0;
+        self.offset.store(0, MemoryOrdering.Relaxed);
+        self.alloc_count.store(0, MemoryOrdering.Relaxed);
     }
 
     /// Returns the number of bytes currently in use.
     public fn bytes_used(&self) -> Int {
-        self.offset
+        self.offset.load(MemoryOrdering.Relaxed)
     }
 
     /// Returns the remaining capacity in bytes.
     public fn bytes_remaining(&self) -> Int {
-        self.capacity - self.offset
+        self.capacity - self.bytes_used()
     }
 
     /// Returns the peak memory usage (high-water mark).
     public fn peak(&self) -> Int {
-        self.peak_usage
+        self.peak_usage.load(MemoryOrdering.Relaxed)
     }
 
     /// Returns the total capacity in bytes.
@@ -1858,43 +1834,42 @@ implement MemStackAllocator {
 
     /// Returns the number of allocations performed since last reset.
     public fn allocation_count(&self) -> Int {
-        self.alloc_count
+        self.alloc_count.load(MemoryOrdering.Relaxed)
     }
 
     /// Shutdown the allocator and release the backing memory.
     public fn shutdown(&mut self) {
         if self.capacity > 0 {
-            let _ = cbgr_dealloc(self.base);
+            let _ = cbgr_dealloc(self.base as &unsafe Byte);
+            self.base = 0 as *mut Byte;
             self.capacity = 0;
-            self.offset = 0;
+            self.offset.store(0, MemoryOrdering.Relaxed);
         }
     }
 }
 
 implement Allocator for MemStackAllocator {
     fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
-        // Align the current offset
-        let aligned_offset = align_up(self.offset, align);
-        let new_offset = aligned_offset + size;
-
-        if new_offset > self.capacity {
-            return Result.Err(AllocError.OutOfMemory { requested: size });
+        if size <= 0 { return Result.Err(AllocError.InvalidSize { size: size }); }
+        if align <= 0 || (align & (align - 1)) != 0 {
+            return Result.Err(AllocError.InvalidAlignment { alignment: align });
         }
-
-        let ptr = unsafe { self.base.offset(aligned_offset) };
-
-        // Update state (safe interior mutation for bump allocator)
-        unsafe {
-            let self_mut = &mut *(self as &unsafe MemStackAllocator);
-            self_mut.offset = new_offset;
-            self_mut.alloc_count = self_mut.alloc_count + 1;
-            if new_offset > self_mut.peak_usage {
-                self_mut.peak_usage = new_offset;
+        let base = self.base as Int;
+        loop {
+            let previous = self.offset.load(MemoryOrdering.Relaxed);
+            let remaining = self.capacity - previous;
+            let address = base + previous;
+            let padding = (align - (address & (align - 1))) & (align - 1);
+            if padding > remaining || size > remaining - padding {
+                return Result.Err(AllocError.OutOfMemory { requested: size });
+            }
+            let end = previous + padding + size;
+            if self.offset.compare_exchange(previous, end, MemoryOrdering.Relaxed, MemoryOrdering.Relaxed) is Result.Ok(_) {
+                self.alloc_count.fetch_add(1, MemoryOrdering.Relaxed);
+                self.peak_usage.fetch_max(end, MemoryOrdering.Relaxed);
+                return Result.Ok(((address + padding) as &unsafe Byte, 0_u32, 0_u16));
             }
         }
-
-        // Return with dummy generation/caps (arena-managed, not individually tracked)
-        Result.Ok((ptr, 0 as UInt32, 0 as UInt16))
     }
 
     fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
