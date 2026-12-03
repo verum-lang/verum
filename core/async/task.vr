@@ -644,7 +644,10 @@ public(in super) fn spawn_tracked<F: Future + Send>(future: F, completion: &Shar
 where F.Output: Send
 {
     let (handle, control) = active_runtime().submit(future, Maybe.Some(completion), true);
-    (handle, control.expect("nursery submission has no observer"))
+    match control {
+        Maybe.Some(child) => (handle, child),
+        Maybe.None => panic("nursery submission has no observer"),
+    }
 }
 
 fn spawn_set_member<F: Future<Output = T> + Send, T: Send>(future: F, completion: &Shared<SetCompletion>) -> SetMember<T> {
