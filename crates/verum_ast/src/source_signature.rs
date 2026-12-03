@@ -28,7 +28,7 @@ mod consumed_results;
 pub use consumed_applications::{checked_consumed_applications, set_checked_consumed_applications};
 pub use consumed_results::{
     checked_consumed_results, needs_checked_consumed_default, needs_checked_consumed_results,
-    set_checked_consumed_results,
+    needs_checked_slot_applications, protocol_type_parameters, set_checked_consumed_results,
 };
 
 use crate::decl::{FunctionDecl, FunctionParamKind};
@@ -117,7 +117,7 @@ pub fn validate_published_source_signature(function: &FunctionDecl, is_method: b
         return Err(format!("{} lacks checked borrowed callback input evidence; rebuild from its declaring source", function.name.name).into());
     }
     if !is_method
-        && needs_checked_consumed_results(function)
+        && (needs_checked_consumed_results(function) || needs_checked_slot_applications(function))
         && checked_consumed_applications(function).is_none()
     {
         return Err(format!("{} lacks checked applied consuming-receiver evidence; rebuild from its declaring source", function.name.name).into());

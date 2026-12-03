@@ -3,7 +3,8 @@ use crate::ty::{
     ConsumedResultCondition, ConsumedResultSubject, GenericParamKind, WhereClause, WherePredicate,
     WherePredicateKind,
 };
-use verum_common::List;
+use crate::{Type, TypeKind};
+use verum_common::{List, Set};
 
 pub fn checked_consumed_results(function: &FunctionDecl) -> Option<&[ConsumedResultCondition]> {
     function
@@ -20,8 +21,6 @@ pub fn checked_consumed_results(function: &FunctionDecl) -> Option<&[ConsumedRes
 /// inside a nominal application. Either declaration can depend on the
 /// implementation chosen by its caller.
 pub fn needs_checked_consumed_results(function: &FunctionDecl) -> bool {
-    use crate::{Type, TypeKind, ty::GenericArg};
-
     if function.is_method() || function.extern_abi.is_some() || function.generics.is_empty() {
         return false;
     }
@@ -40,12 +39,12 @@ pub fn needs_checked_consumed_results(function: &FunctionDecl) -> bool {
     ) {
         return false;
     }
-    let parameters: verum_common::Set<_> = function
+    let parameters: Set<_> = function
         .generics
         .iter()
         .filter_map(|binder| {
             if let GenericParamKind::Type { name, .. } = &binder.kind {
-                Some(name.name.clone())
+                Some(name.as_str())
             } else {
                 None
             }
@@ -54,10 +53,7 @@ pub fn needs_checked_consumed_results(function: &FunctionDecl) -> bool {
     if parameters.is_empty() {
         return false;
     }
-    let is_parameter = |ty: &Type| {
-        matches!(&ty.kind,
-        TypeKind::Path(path) if path.as_ident().is_some_and(|id| parameters.contains(&id.name)))
-    };
+    let is_parameter = |ty: &Type| names_parameter(ty, &parameters);
     let inputs = function
         .params
         .iter()
@@ -68,10 +64,62 @@ pub fn needs_checked_consumed_results(function: &FunctionDecl) -> bool {
     if super::needs_checked_receiver_results(function) && inputs.clone().any(is_parameter) {
         return true;
     }
+    contains_nominal_parameter(inputs, &parameters)
+}
 
-    // Only owned nominal arguments contribute here. Following a
-    // reference, projection or function type would attribute its contents
-    // to the wrong input. Walk nested constructors on a bounded worklist.
+/// Generic type parameters with a named positive protocol bound, including
+/// bounds introduced in the declaration's where clause.
+pub fn protocol_type_parameters(function: &FunctionDecl) -> Set<&str> {
+    use crate::ty::{TypeBound, TypeBoundKind};
+    let has_protocol = |bounds: &[TypeBound]| bounds.iter().any(|bound| {
+        matches!(&bound.kind, TypeBoundKind::Protocol(_) | TypeBoundKind::GenericProtocol(_))
+    });
+    let constraints: Set<_> = function.generic_where_clause.iter()
+        .flat_map(|clause| &clause.predicates)
+        .filter_map(|predicate| {
+            let WherePredicateKind::Type { ty, bounds } = &predicate.kind else { return None };
+            let TypeKind::Path(path) = &ty.kind else { return None };
+            has_protocol(bounds).then_some(path.as_ident()?.as_str())
+        }).collect();
+    function.generics.iter().filter_map(|generic| {
+        let GenericParamKind::Type { name, bounds, .. } = &generic.kind else { return None };
+        (has_protocol(bounds) || constraints.contains(&name.as_str())).then_some(name.as_str())
+    }).collect()
+}
+
+/// A free function can remove a value from an exclusive slot and consume it
+/// through a protocol selected by the caller. A scalar result can still leave
+/// the updated value in that slot.
+pub fn needs_checked_slot_applications(function: &FunctionDecl) -> bool {
+    if function.is_method() || function.extern_abi.is_some() || function.generics.is_empty()
+        || function.is_async || function.is_generator || function.is_unsafe || function.is_variadic
+    {
+        return false;
+    }
+    let slots = function.params.iter().filter_map(|parameter| {
+        let FunctionParamKind::Regular { ty, .. } = &parameter.kind else { return None };
+        let TypeKind::Reference { mutable: true, inner } = &ty.kind else { return None };
+        matches!(inner.kind, TypeKind::Generic { .. }).then_some(inner.as_ref())
+    });
+    if slots.clone().next().is_none() {
+        return false;
+    }
+    let parameters = protocol_type_parameters(function);
+    !parameters.is_empty() && contains_nominal_parameter(slots, &parameters)
+}
+
+fn names_parameter(ty: &Type, parameters: &Set<&str>) -> bool {
+    matches!(&ty.kind, TypeKind::Path(path)
+        if path.as_ident().is_some_and(|name| parameters.contains(&name.as_str())))
+}
+
+/// Follow owned arguments of nested nominal applications. A reference,
+/// projection or function argument belongs to a different source.
+fn contains_nominal_parameter<'a>(
+    inputs: impl Iterator<Item = &'a Type>,
+    parameters: &Set<&str>,
+) -> bool {
+    use crate::ty::GenericArg;
     let mut pending = List::new();
     let mut remaining = super::MAX_NODES;
     for input in inputs {
@@ -84,7 +132,7 @@ pub fn needs_checked_consumed_results(function: &FunctionDecl) -> bool {
                 return true;
             };
             remaining = next;
-            if is_parameter(ty) {
+            if names_parameter(ty, parameters) {
                 return true;
             }
             if let TypeKind::Generic { args, .. } = &ty.kind {

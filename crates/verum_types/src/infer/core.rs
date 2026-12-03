@@ -436,9 +436,11 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                     && let Some(conditions) = registry.checked_consumed_applications(func.span)
                 {
                     verum_ast::source_signature::set_checked_consumed_applications(func, conditions);
-                    verum_ast::source_signature::set_checked_borrowed_parameter_results(
-                        func, registry.inferred_borrowed_parameter_results(func.span),
-                    );
+                    if registry.consumed_result_conditions(func.span).is_some() {
+                        verum_ast::source_signature::set_checked_borrowed_parameter_results(
+                            func, registry.inferred_borrowed_parameter_results(func.span),
+                        );
+                    }
                 }
                 if let Some((registry, _)) = table.inferred
                     && let Some(conditions) = registry.consumed_result_conditions(func.span)

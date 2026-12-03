@@ -9471,6 +9471,8 @@ impl TypeChecker {
             if verum_ast::source_signature::needs_checked_consumed_results(func)
                 || verum_ast::source_signature::needs_checked_parameter_writes(func) {
                 self.type_registry.complete_consumed_result_check(func.span, complete);
+            } else if !self.in_impl_block && verum_ast::source_signature::needs_checked_slot_applications(func) {
+                self.type_registry.complete_consumed_application_check(func.span, complete);
             }
         }
         result.map(Some)

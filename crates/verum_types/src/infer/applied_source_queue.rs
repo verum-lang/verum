@@ -1,6 +1,7 @@
 use super::{MAX_SOURCE_CALL_STEPS, TypeChecker};
 use crate::{Type, TypeError};
 use verum_ast::{FunctionDecl, Span};
+use verum_ast::source_signature::{needs_checked_consumed_results, needs_checked_slot_applications};
 use verum_common::{List, Map, Text};
 fn invalid(span: Span, note: &str) -> TypeError {
     TypeError::OtherWithCodeSpanned {
@@ -32,7 +33,8 @@ fn checked_inputs(function: &FunctionDecl, static_member: bool) -> bool {
         checked_static_borrowed_parameter_results(function).is_some()
             || verum_ast::source_signature::checked_implementation_parameter_results(function).is_some()
     } else {
-        checked_consumed_applications(function).is_some() && checked_borrowed_parameter_results(function).is_some()
+        checked_consumed_applications(function).is_some()
+            && (!needs_checked_consumed_results(function) || checked_borrowed_parameter_results(function).is_some())
     }
 }
 
@@ -102,8 +104,9 @@ impl TypeChecker {
         let Some(discovery) = self.source_type_registration.consume_discovery.as_mut() else {
             return Ok(());
         };
-        if !verum_ast::source_signature::needs_checked_consumed_results(declaration)
-            && !verum_ast::source_signature::needs_checked_parameter_writes(declaration) {
+        if !(needs_checked_consumed_results(declaration)
+            || verum_ast::source_signature::needs_checked_parameter_writes(declaration)
+            || !static_member && needs_checked_slot_applications(declaration)) {
             return Ok(());
         }
         let key = (owner.clone(), declaration.span);
@@ -176,7 +179,6 @@ impl TypeChecker {
         site: Span,
     ) -> crate::Result<verum_common::Shared<FunctionDecl>> {
         use verum_ast::source_signature::{
-            needs_checked_consumed_results,
             set_checked_consumed_applications, set_checked_consumed_results,
         };
         let invalid_at = |message| invalid(site, message);
@@ -207,7 +209,8 @@ impl TypeChecker {
                 return Err(invalid_at("cyclic unverified consuming declarations"));
             }
             if checked_inputs(&entry.source, entry.static_member) || !(needs_checked_consumed_results(&entry.source)
-                || verum_ast::source_signature::needs_checked_parameter_writes(&entry.source))
+                || verum_ast::source_signature::needs_checked_parameter_writes(&entry.source)
+                || !entry.static_member && needs_checked_slot_applications(&entry.source))
             {
                 active.remove(&key);
                 known.insert(
@@ -285,10 +288,6 @@ impl TypeChecker {
                     "cannot publish the requirements of a rejected consuming declaration",
                 ));
             }
-            let ordinary = checker
-                .type_registry
-                .consumed_result_conditions(entry.source.span)
-                .ok_or_else(|| invalid_at("missing checked consuming receiver obligations"))?;
             let applied = checker
                 .type_registry
                 .checked_consumed_applications(entry.source.span)
@@ -306,9 +305,13 @@ impl TypeChecker {
             } else if entry.static_member {
                 verum_ast::source_signature::set_checked_static_borrowed_parameter_results(&mut function, parameters);
             } else {
-                set_checked_consumed_results(&mut function, ordinary);
                 set_checked_consumed_applications(&mut function, applied);
-                verum_ast::source_signature::set_checked_borrowed_parameter_results(&mut function, parameters);
+                if needs_checked_consumed_results(&entry.source) {
+                    let ordinary = checker.type_registry.consumed_result_conditions(entry.source.span)
+                        .ok_or_else(|| invalid_at("missing checked consuming receiver obligations"))?;
+                    set_checked_consumed_results(&mut function, ordinary);
+                    verum_ast::source_signature::set_checked_borrowed_parameter_results(&mut function, parameters);
+                }
             }
             active.remove(&key);
             known.insert(

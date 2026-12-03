@@ -1,4 +1,6 @@
 //! A current sidecar must not turn absent archive call obligations into none.
+#[path = "fixtures/borrowed_slot_applications.rs"]
+mod borrowed_slot_applications;
 #[path = "fixtures/scoped_poll_results.rs"]
 mod scoped_poll_results;
 #[path = "fixtures/static_parameter_results.rs"]
@@ -1869,7 +1871,7 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
         module archive.equalities;
         public type MaybeValue<T> is Pending | Ready(T);
         public type Completion<F,V> is Waiting(F) | Finished(V);
-        public type Tick is {step:Int};
+        public type Tick is { public step: Int };
         public type Work is protocol {
             fn read(&mut self, clock:&mut Tick)->MaybeValue<Int>;
         };
@@ -1894,6 +1896,8 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
             }
         }
     "#;
+    let source = format!("{source}\n{}", borrowed_slot_applications::provider("Int", true));
+    let source = source.as_str();
     let mut ast = parse(source);
     let mut checker = TypeChecker::with_minimal_context();
     checker.set_current_module_path(OWNER);
@@ -2046,6 +2050,7 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
         );
         let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
         let metadata = publish(&decoded).unwrap();
+        borrowed_slot_applications::check_clients(&metadata, false);
         if !interface {
             let client = r#"
                 module archive.client;
@@ -2198,7 +2203,7 @@ fn a_consuming_application_checks_an_associated_output_across_a_declaration_inte
         module archive.equalities;
         public type MaybeValue<T> is Pending | Ready(T);
         public type Completion<F,V> is Waiting(F) | Finished(V);
-        public type Tick is {step:Int};
+        public type Tick is { public step: Int };
         public type Work is protocol {
             type Value;
             fn read(&mut self, clock:&mut Tick)->MaybeValue<Self.Value>;
@@ -2228,6 +2233,8 @@ fn a_consuming_application_checks_an_associated_output_across_a_declaration_inte
             }
         }
     "#;
+    let source = format!("{source}\n{}", borrowed_slot_applications::provider("F.Value", false));
+    let source = source.as_str();
     let mut ast = parse(source);
     let mut checker = TypeChecker::with_minimal_context();
     checker.set_current_module_path(OWNER);
@@ -2272,6 +2279,7 @@ fn a_consuming_application_checks_an_associated_output_across_a_declaration_inte
             .collect_declaration_interface(&[&ast])
             .unwrap();
         let metadata = publish(&body).unwrap();
+        borrowed_slot_applications::check_clients(&metadata, true);
         let signature = metadata
             .functions
             .get(&"archive.equalities.consume".into())

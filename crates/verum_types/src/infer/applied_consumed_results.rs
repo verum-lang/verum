@@ -26,9 +26,9 @@ impl TypeChecker {
         &self,
         function: &FunctionDecl,
     ) -> Option<AppliedConsumptionScope> {
+        use verum_ast::source_signature::{needs_checked_consumed_results, needs_checked_slot_applications};
         if self.in_impl_block
-            || !verum_ast::source_signature::needs_checked_consumed_results(function)
-        {
+            || !(needs_checked_consumed_results(function) || needs_checked_slot_applications(function)) {
             return None;
         }
         let mut binders = Map::new();

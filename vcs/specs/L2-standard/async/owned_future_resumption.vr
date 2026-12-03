@@ -7,7 +7,8 @@
 module app.owned_future_resumption;
 mount core.async.future.Future;
 mount core.async.poll.Poll;
-mount core.async.waker.{Context, noop_waker};
+mount core.async.waker.{Context, Waker, noop_waker};
+mount core.base.memory.Shared;
 
 type Step<F, T> is Waiting(F) | Finished(T);
 
@@ -28,15 +29,38 @@ implement<F: Future> Driver for Task<F> {
     fn poll_inner(&mut self) -> Poll<F.Output> { self.future.poll(&mut self.cx) }
 }
 
-fn poll_once<F: Future>(future: F, cx: &mut Context) -> Step<F, F.Output> {
-    let task = Task { future, cx: Context.from_waker(cx.waker()) };
+fn poll_woken<F: Future>(future: F, wake: &Waker) -> Step<F, F.Output> {
+    let task = Task { future, cx: Context.from_waker(wake) };
     match task.step() {
         Step.Waiting(task) => Step.Waiting(task.future),
         Step.Finished(value) => Step.Finished(value),
     }
 }
 
-type Number is { pending: Bool, value: Int };
+fn poll_once<F: Future>(future: F, cx: &mut Context) -> Step<F, F.Output> {
+    poll_woken(future, cx.waker())
+}
+
+fn poll_slot<F: Future>(slot: &mut Maybe<F>, wake: &Waker) -> Maybe<F.Output> {
+    match slot.take() {
+        Maybe.None => Maybe.None,
+        Maybe.Some(future) => match poll_woken(future, wake) {
+            Step.Waiting(pending) => {
+                let previous = core.base.memory.replace(slot, Maybe.Some(pending));
+                core.base.memory.drop(previous);
+                Maybe.None
+            }
+            Step.Finished(value) => Maybe.Some(value),
+        }
+    }
+}
+
+static mut retired: Int = 0;
+type affine Lease is { releases: Int };
+implement Drop for Lease {
+    fn drop(&mut self) { unsafe { retired = retired + self.releases; } }
+}
+type Number is { pending: Bool, value: Int, ticket: Shared<Lease> };
 implement Future for Number {
     type Output = Int;
     fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
@@ -53,7 +77,8 @@ fn probe_two_polls() -> Int {
     let waker = noop_waker();
     let mut first = Context.from_waker(&waker);
     let mut second = Context.from_waker(&waker);
-    match poll_once(Number { pending: true, value: 73 }, &mut first) {
+    let number = Number { pending: true, value: 73, ticket: Shared.new(Lease { releases: 1 }) };
+    match poll_once(number, &mut first) {
         Step.Waiting(number) => match poll_once(number, &mut second) {
             Step.Finished(value) => value,
             Step.Waiting(_) => 2,
@@ -62,4 +87,38 @@ fn probe_two_polls() -> Int {
     }
 }
 
-fn main() { assert_eq(probe_two_polls(), 73); }
+fn probe_slot() -> Int {
+    unsafe { retired = 0; }
+    let waker = noop_waker();
+    let mut slot = Maybe.Some(Number { pending: true, value: 73, ticket: Shared.new(Lease { releases: 1 }) });
+    if poll_slot(&mut slot, &waker).is_some() { return 1; }
+    if (unsafe { retired }) != 0 { return 2; }
+    let value = poll_slot(&mut slot, &waker).unwrap_or(3);
+    if slot.is_some() || (unsafe { retired }) != 1 { return 4; }
+    if poll_slot(&mut slot, &waker).is_some() || (unsafe { retired }) != 1 { return 5; }
+    value
+}
+
+type FromCaller is { number: &Int };
+implement Future for FromCaller {
+    type Output = &Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<&Int> { Poll.Ready(self.number) }
+}
+
+fn read_slot(number: &Int) -> Int {
+    let waker = noop_waker();
+    let mut slot = Maybe.Some(FromCaller { number });
+    match poll_slot(&mut slot, &waker) { Maybe.Some(n) => *n, Maybe.None => 0 }
+}
+
+fn probe_external() -> Int {
+    let first = 41;
+    let second = 32;
+    read_slot(&first) + read_slot(&second)
+}
+
+fn main() {
+    assert_eq(probe_two_polls(), 73);
+    assert_eq(probe_slot(), 73);
+    assert_eq(probe_external(), 73);
+}

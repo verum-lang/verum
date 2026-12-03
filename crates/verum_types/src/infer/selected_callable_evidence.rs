@@ -1069,7 +1069,8 @@ impl TypeChecker {
         }
         let signature = self.unifier.apply(signature);
         let Type::Function { params, return_type, .. } = &signature else { return Ok(()) };
-        let writes_input_results = verum_ast::source_signature::needs_checked_parameter_writes(declaration);
+        let writes_input_results = verum_ast::source_signature::needs_checked_parameter_writes(declaration)
+            || !static_member && verum_ast::source_signature::needs_checked_slot_applications(declaration);
         if !writes_input_results && !self.carries_stored_loan(return_type) { return Ok(()) }
         let mut arguments = params.clone();
         let mut positions: List<_> = (0..params.len()).map(u16::try_from)
@@ -1085,6 +1086,15 @@ impl TypeChecker {
             return self.check_static_input_results(&checked, params, site);
         }
         loop {
+            let slot_applications = verum_ast::source_signature::needs_checked_slot_applications(&declaration);
+            let missing_application = verum_ast::source_signature::checked_consumed_applications(&declaration).is_none();
+            if declaration.body.is_none() && slot_applications && missing_application {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: "E312".into(),
+                    msg: "the imported slot operation lacks checked applied receiver results; rebuild from its declaring source".into(),
+                    span: site,
+                });
+            }
             if declaration.body.is_none()
                 && verum_ast::source_signature::needs_checked_consumed_results(&declaration)
                 && verum_ast::source_signature::checked_borrowed_parameter_results(&declaration).is_none()
@@ -1096,9 +1106,9 @@ impl TypeChecker {
                 });
             }
             if declaration.body.is_some()
-                && verum_ast::source_signature::needs_checked_consumed_results(&declaration)
-                && (verum_ast::source_signature::checked_consumed_applications(&declaration).is_none()
-                    || verum_ast::source_signature::checked_borrowed_parameter_results(&declaration).is_none())
+                && (slot_applications && missing_application
+                    || verum_ast::source_signature::needs_checked_consumed_results(&declaration)
+                    && (missing_application || verum_ast::source_signature::checked_borrowed_parameter_results(&declaration).is_none()))
             {
                 declaration = self.checked_applied_source_signature(
                     &owner,
