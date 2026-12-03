@@ -14299,9 +14299,20 @@ impl VbcCodegen {
             return Ok(Some(dst));
         }
 
-        // Generic static-method dispatch on a typed receiver: route `Foo.method` or
-        // `Foo<T>.method` through the qualified-function registry. This unifies the
-        // bare-Path and TypeExpr forms — type arguments are layout-irrelevant in VBC.
+        // The implementation can rename, reorder or specialize the nominal
+        // parameters. Match its declared receiver to the written application
+        // before passing witnesses to the selected method's frame.
+        if let ExprKind::TypeExpr(ty) = &receiver.kind
+            && let Some(owner) = self.explicit_type_witness(ty, None)
+            && let Some((function, receiver_ty)) =
+                self.declared_static_receiver_method(&owner, method.as_str(), args.len())?
+        {
+            return self.compile_static_call_on(
+                &function.clone(), args, type_args, Some(FactoryReceiver::ExplicitSelf(&receiver_ty)),
+            );
+        }
+
+        // Generic static-method dispatch through the qualified-function registry.
         //
         // For variant constructors (`TypeName.Variant(args)`), forward the
         // syntactic parent (`static_receiver_type`) directly to the
