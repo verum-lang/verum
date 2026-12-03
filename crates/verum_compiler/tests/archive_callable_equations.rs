@@ -1740,7 +1740,9 @@ fn a_consuming_application_checks_an_associated_output_across_a_declaration_inte
             fn read_inner(&mut self)->MaybeValue<F.Value> {self.work.read(&mut self.clock)}
         }
         public fn consume<F:Work>(work:F)->Completion<F,F.Value> {
-            let driver=Both{work:work,clock:Tick{step:1}};
+            with_driver(Both{work:work,clock:Tick{step:1}})
+        }
+        public fn with_driver<F:Work>(driver:Both<F>)->Completion<F,F.Value> {
             match driver.finish() {
                 Completion.Finished(value)=>Completion.Finished(value),
                 Completion.Waiting(pending)=>Completion.Waiting(pending.work),
@@ -1803,6 +1805,16 @@ fn a_consuming_application_checks_an_associated_output_across_a_declaration_inte
             checked_consumed_applications(signature),
             Some(std::slice::from_ref(&condition))
         );
+        let owned = metadata.functions.get(&"archive.equalities.with_driver".into()).unwrap()
+            .source_signature.as_ref().unwrap();
+        assert!(owned.body.is_none());
+        assert_eq!(checked_consumed_applications(owned), Some(std::slice::from_ref(&condition)));
+        let mut incomplete = owned.clone();
+        incomplete.generic_where_clause.as_mut().unwrap().predicates.retain(|p|
+            !matches!(p.kind, verum_ast::ty::WherePredicateKind::ConsumedApplications(_)));
+        assert!(verum_ast::source_signature::validate_published_source_signature(&incomplete, false)
+            .expect_err("an owned nominal input can have a conditional consuming result")
+            .contains("applied consuming"));
         for eager in [false, true] {
             let prefix = "mount archive.equalities.{MaybeValue,Completion,Tick,Work,consume}; type Selected is {value:Int};";
             let allowed = format!(

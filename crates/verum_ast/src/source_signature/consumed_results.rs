@@ -16,15 +16,89 @@ pub fn checked_consumed_results(function: &FunctionDecl) -> Option<&[ConsumedRes
         })
 }
 
-/// A producer with an owned, bounded type parameter can inherit a consuming
-/// default. Distinguish an unrestricted checked body from an older header.
+/// A consumed value can be supplied as a bare protocol parameter or owned
+/// inside a nominal application. Either declaration can depend on the
+/// implementation chosen by its caller.
 pub fn needs_checked_consumed_results(function: &FunctionDecl) -> bool {
-    super::needs_checked_receiver_results(function) && function.params.iter().any(|parameter| {
-        let FunctionParamKind::Regular { ty, .. } = &parameter.kind else { return false };
-        let crate::TypeKind::Path(path) = &ty.kind else { return false };
-        path.as_ident().is_some_and(|name| function.generics.iter().any(|binder|
-            matches!(&binder.kind, GenericParamKind::Type { name: parameter, .. } if parameter.name == name.name)))
-    })
+    use crate::{Type, TypeKind, ty::GenericArg};
+
+    if function.is_method() || function.extern_abi.is_some() || function.generics.is_empty() {
+        return false;
+    }
+    let Some(output) = function.return_type.as_ref() else {
+        return false;
+    };
+    if matches!(
+        output.kind,
+        TypeKind::Unit
+            | TypeKind::Never
+            | TypeKind::Bool
+            | TypeKind::Int
+            | TypeKind::Float
+            | TypeKind::Char
+            | TypeKind::Text
+    ) {
+        return false;
+    }
+    let parameters: verum_common::Set<_> = function
+        .generics
+        .iter()
+        .filter_map(|binder| {
+            if let GenericParamKind::Type { name, .. } = &binder.kind {
+                Some(name.name.clone())
+            } else {
+                None
+            }
+        })
+        .collect();
+    if parameters.is_empty() {
+        return false;
+    }
+    let is_parameter = |ty: &Type| {
+        matches!(&ty.kind,
+        TypeKind::Path(path) if path.as_ident().is_some_and(|id| parameters.contains(&id.name)))
+    };
+    let inputs = function
+        .params
+        .iter()
+        .filter_map(|parameter| match &parameter.kind {
+            FunctionParamKind::Regular { ty, .. } => Some(ty),
+            _ => None,
+        });
+    if super::needs_checked_receiver_results(function) && inputs.clone().any(is_parameter) {
+        return true;
+    }
+
+    // Only owned nominal arguments contribute here. Following a
+    // reference, projection or function type would attribute its contents
+    // to the wrong input. Walk nested constructors on a bounded worklist.
+    let mut pending = List::new();
+    let mut remaining = super::MAX_NODES;
+    for input in inputs {
+        if !matches!(input.kind, TypeKind::Generic { .. }) {
+            continue;
+        }
+        pending.push(input);
+        while let Some(ty) = pending.pop() {
+            let Some(next) = remaining.checked_sub(1) else {
+                return true;
+            };
+            remaining = next;
+            if is_parameter(ty) {
+                return true;
+            }
+            if let TypeKind::Generic { args, .. } = &ty.kind {
+                if args.len() > remaining.saturating_sub(pending.len()) {
+                    return true;
+                }
+                pending.extend(args.iter().filter_map(|arg| match arg {
+                    GenericArg::Type(inner) => Some(inner),
+                    _ => None,
+                }));
+            }
+        }
+    }
+    false
 }
 
 pub fn needs_checked_consumed_default(function: &FunctionDecl) -> bool {
