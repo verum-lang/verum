@@ -4,10 +4,56 @@ use super::*;
 use verum_common::List;
 
 impl VbcCodegen {
+    /// The requested minimum applies to the complete record, including its stride in an array.
+    pub(super) fn record_alignment(
+        attributes: &[verum_ast::attr::Attribute],
+    ) -> CodegenResult<Option<u32>> {
+        use verum_ast::{BinOp, Expr, ExprKind, LiteralKind};
+
+        fn is_align(expr: &Expr) -> bool {
+            matches!(&expr.kind, ExprKind::Path(path) if path.as_ident().is_some_and(|id| id.as_str() == "align"))
+        }
+        fn value(args: &[Expr]) -> CodegenResult<u32> {
+            if let [expr] = args
+                && let ExprKind::Literal(literal) = &expr.kind
+                && let LiteralKind::Int(integer) = &literal.kind
+                && let Ok(value) = u32::try_from(integer.value)
+                && value.is_power_of_two()
+            {
+                return Ok(value);
+            }
+            Err(CodegenError::unsupported_expr("record alignment must be a positive power-of-two integer"))
+        }
+
+        let mut requested: Option<u32> = None;
+        for attr in attributes {
+            let args = attr.args.as_ref().map_or(&[][..], |args| args.as_slice());
+            match attr.name.as_str() {
+                "align" => {
+                    let alignment = value(args)?;
+                    requested = Some(alignment.max(requested.unwrap_or(1)));
+                }
+                "repr" => {
+                    for arg in args {
+                        let alignment = match &arg.kind {
+                            ExprKind::Call { func, args, .. } if is_align(func) => value(args)?,
+                            ExprKind::Binary { op: BinOp::Assign, left, right } if is_align(left) =>
+                                value(std::slice::from_ref(right.as_ref()))?,
+                            _ => continue,
+                        };
+                        requested = Some(alignment.max(requested.unwrap_or(1)));
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(requested)
+    }
+
     pub(super) fn ffi_field_layout(
         &mut self,
         ty: &verum_ast::ty::Type,
-        siblings: &Map<Text, List<verum_ast::decl::RecordField>>,
+        siblings: &Map<Text, &verum_ast::decl::TypeDecl>,
         active: &mut List<Text>,
         array_depth: usize,
     ) -> CodegenResult<(CType, u16, u16, Option<u16>)> {
@@ -77,9 +123,9 @@ impl VbcCodegen {
                 ));
             }
             if !active.iter().any(|entry| entry.as_str() == name)
-                && let Some(fields) = siblings.get(&Text::from(name.as_str())).cloned()
+                && let Some(record) = siblings.get_borrowed(name.as_str())
             {
-                self.generate_ffi_struct_layout_inner(&name, &fields, siblings, active)?;
+                self.generate_ffi_struct_layout(record, siblings, active)?;
             }
         }
         let c_type = self.verum_type_to_ctype(&Some(ty.clone()));

@@ -5764,25 +5764,14 @@ impl VbcCodegen {
     /// - is_repr_c: true if @repr(C)
     fn extract_type_layout_hints(
         attrs: &verum_common::List<verum_ast::attr::Attribute>,
-    ) -> (u32, bool, bool) {
+    ) -> CodegenResult<(u32, bool, bool)> {
+        let requested_alignment = Self::record_alignment(attrs)?;
         let mut alignment = 8u32;
         let mut is_packed = false;
-        let mut is_repr_c = false;
+        let is_repr_c = Self::has_repr_c(attrs);
 
         for attr in attrs.iter() {
             match attr.name.as_str() {
-                "align" => {
-                    if let verum_common::Maybe::Some(ref args) = attr.args
-                        && let Some(first) = args.first()
-                        && let verum_ast::ExprKind::Literal(lit) = &first.kind
-                        && let verum_ast::LiteralKind::Int(int_lit) = &lit.kind
-                    {
-                        let val = int_lit.value as u32;
-                        if val > 0 && val.is_power_of_two() {
-                            alignment = val;
-                        }
-                    }
-                }
                 "repr" => {
                     if let verum_common::Maybe::Some(ref args) = attr.args
                         && let Some(first) = args.first()
@@ -5792,9 +5781,6 @@ impl VbcCodegen {
                             "packed" => {
                                 is_packed = true;
                                 alignment = 1;
-                            }
-                            "C" => {
-                                is_repr_c = true;
                             }
                             "cache_optimal" => {
                                 // Cache line alignment (64 bytes)
@@ -5808,7 +5794,7 @@ impl VbcCodegen {
             }
         }
 
-        (alignment, is_packed, is_repr_c)
+        Ok((requested_alignment.unwrap_or(alignment), is_packed, is_repr_c))
     }
 
     /// - @target_feature("...")
@@ -8962,14 +8948,7 @@ impl VbcCodegen {
             // `super.darwin.tls.ctx_get` resolve through.
             let previous_scope = self.ctx.current_source_module.take();
             self.ctx.current_source_module = Some(self.source_file_owner(module, &self.config.module_name));
-            let result = (|| -> CodegenResult<()> {
-                for item in module.items.iter() {
-                    if self.should_compile_item(item) {
-                        self.collect_declarations(item)?;
-                    }
-                }
-                Ok(())
-            })();
+            let result = self.collect_sibling_declarations(&module.items);
             self.ctx.current_source_module = previous_scope;
             result?;
             let fields = self.declared_field_type_names(module, &self.config.module_name);
@@ -8983,6 +8962,25 @@ impl VbcCodegen {
         for (parent, module) in files {
             self.config.module_name = (*parent).to_owned();
             self.retain_default_method_types(&[module]);
+        }
+        Ok(())
+    }
+
+    /// Lay out ordinary native records in their declaration scope. Array extents
+    /// see the constants collected so far, and record fields can refer to later siblings.
+    fn collect_sibling_declarations(&mut self, items: &[Item]) -> CodegenResult<()> {
+        let mut siblings = None;
+        for item in items {
+            if !self.should_compile_item(item) { continue; }
+            if let ItemKind::Type(record) = &item.kind
+                && matches!(record.body, verum_ast::decl::TypeDeclBody::Record(_))
+                && Self::has_repr_c(&record.attributes)
+                && self.ffi_record_layout(record.name.as_str()).is_none()
+            {
+                let records = siblings.get_or_insert_with(|| self.local_native_records(items));
+                self.generate_ffi_struct_layout(record, records, &mut verum_common::List::new())?;
+            }
+            self.collect_declarations(item)?;
         }
         Ok(())
     }
@@ -10441,14 +10439,7 @@ impl VbcCodegen {
                     let count_scope = self.child_count_module_scope(&module_name);
                     let previous_count_scope = self.count_module_scope.replace(count_scope);
                     let prev_source = self.scope_to_inline_module(&module_name);
-                    let result = (|| -> CodegenResult<()> {
-                        for item in items.iter() {
-                            if self.should_compile_item(item) {
-                                self.collect_declarations(item)?;
-                            }
-                        }
-                        Ok(())
-                    })();
+                    let result = self.collect_sibling_declarations(items);
                     self.ctx.current_source_module = prev_source;
                     self.count_module_scope = previous_count_scope;
                     result?;
@@ -13832,28 +13823,12 @@ impl VbcCodegen {
     }
 
     /// Checks if a type definition has @repr(C) attribute.
-    fn has_repr_c(&self, attributes: &verum_common::List<verum_ast::attr::Attribute>) -> bool {
-        use verum_ast::expr::ExprKind;
-
-        for attr in attributes.iter() {
-            if attr.name.as_str() == "repr" {
-                // Check for @repr(C) - the arg should be an identifier "C"
-                if let verum_common::Maybe::Some(ref args) = attr.args
-                    && let Some(first_arg) = args.first()
-                {
-                    // The argument is a Path expression for an identifier like "C"
-                    if let ExprKind::Path(path) = &first_arg.kind
-                        && let Some(PathSegment::Name(ident)) = path.segments.first()
-                    {
-                        let name = ident.name.as_str();
-                        if name == "C" || name == "c" {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-        false
+    fn has_repr_c(attributes: &verum_common::List<verum_ast::attr::Attribute>) -> bool {
+        attributes.iter().filter(|attr| attr.name.as_str() == "repr").any(|attr| {
+            attr.args.iter().flatten().any(|arg| matches!(&arg.kind,
+                verum_ast::ExprKind::Path(path) if path.as_ident().is_some_and(|id| id.as_str().eq_ignore_ascii_case("C"))
+            ))
+        })
     }
 
     /// Checks if a type definition has @bitfield attribute.
@@ -14043,29 +14018,14 @@ impl VbcCodegen {
     /// Calculates C-compatible struct layout with proper field alignment and padding.
     fn generate_ffi_struct_layout(
         &mut self,
-        type_name: &str,
-        fields: &verum_common::List<verum_ast::decl::RecordField>,
-    ) -> CodegenResult<u16> {
-        let no_siblings = Map::new();
-        let mut in_progress = verum_common::List::new();
-        self.generate_ffi_struct_layout_inner(type_name, fields, &no_siblings, &mut in_progress)
-    }
-
-    /// The body of [`Self::generate_ffi_struct_layout`], plus what a record
-    /// with a RECORD-TYPED FIELD needs: the sibling declarations, so a nested
-    /// type's layout can be built before the outer type is sized (T1359).
-    ///
-    /// `in_progress` is the recursion stack, and it is a real guard rather
-    /// than a formality: a record that contains itself by value is not
-    /// expressible in C either, and without the stack this function would
-    /// recurse until it overflowed instead of saying so.
-    fn generate_ffi_struct_layout_inner(
-        &mut self,
-        type_name: &str,
-        fields: &verum_common::List<verum_ast::decl::RecordField>,
-        siblings: &Map<Text, verum_common::List<verum_ast::decl::RecordField>>,
+        record: &verum_ast::decl::TypeDecl,
+        siblings: &Map<Text, &verum_ast::decl::TypeDecl>,
         in_progress: &mut verum_common::List<Text>,
     ) -> CodegenResult<u16> {
+        let type_name = record.name.as_str();
+        let verum_ast::decl::TypeDeclBody::Record(fields) = &record.body else {
+            return Err(CodegenError::internal("native record layout requires record fields"));
+        };
         if in_progress.len() >= 8 {
             return Err(CodegenError::unsupported_expr("native aggregate nesting exceeds 8 levels"));
         }
@@ -14074,7 +14034,9 @@ impl VbcCodegen {
         // Calculate C-compatible layout
         let mut layout_fields = verum_common::List::new();
         let mut current_offset: u32 = 0;
-        let mut max_align: u16 = 1;
+        let requested_alignment = Self::record_alignment(&record.attributes)?.unwrap_or(1);
+        let mut max_align = u16::try_from(requested_alignment)
+            .map_err(|_| CodegenError::unsupported_expr("native record alignment exceeds the layout limit"))?;
 
         for field in fields.iter() {
             let field_name = field.name.name.to_string();
@@ -14111,6 +14073,10 @@ impl VbcCodegen {
         let alignment = max_align as u32;
         if alignment > 0 {
             current_offset = (current_offset + alignment - 1) & !(alignment - 1);
+        }
+
+        if current_offset > u32::from(u16::MAX) {
+            return Err(CodegenError::unsupported_expr("native record exceeds the layout size limit"));
         }
 
         // Create the layout
@@ -14199,6 +14165,21 @@ impl VbcCodegen {
         }
     }
 
+    fn local_native_records<'a>(
+        &self, items: &'a [Item],
+    ) -> Map<Text, &'a verum_ast::decl::TypeDecl> {
+        let mut records = Map::new();
+        for item in items {
+            if let ItemKind::Type(record) = &item.kind
+                && matches!(record.body, verum_ast::decl::TypeDeclBody::Record(_))
+                && self.should_compile_item(item)
+            {
+                records.entry(record.name.name.clone()).or_insert(record);
+            }
+        }
+        records
+    }
+
     /// MACH-TIMEBASE-FFI-WRITEBACK-1 (#32): generate FFI struct layouts for
     /// record types referenced in FFI extern signatures BEFORE Pass 2 builds
     /// those signatures — so `&mut <record>` OUT-params (and by-value record
@@ -14228,35 +14209,22 @@ impl VbcCodegen {
     /// generation is idempotent against `@repr(C)` records that Pass 2 also
     /// handles (keyed by declaration on both sides).
     fn pregenerate_ffi_struct_layouts(&mut self, module: &Module) -> CodegenResult<()> {
-        use verum_ast::decl::{FunctionParamKind, TypeDeclBody};
+        use verum_ast::decl::FunctionParamKind;
 
         // 1. Index this module's record type declarations by name (respecting
         //    @cfg gating so we don't materialise a cross-platform record).
-        let mut record_fields: Map<Text, verum_common::List<verum_ast::decl::RecordField>> = Map::new();
-        for item in module.items.iter() {
-            if !self.should_compile_item(item) {
-                continue;
-            }
-            if let ItemKind::Type(type_decl) = &item.kind
-                && let TypeDeclBody::Record(fields) = &type_decl.body
-            {
-                record_fields
-                    .entry(type_decl.name.name.clone())
-                    .or_insert_with(|| fields.clone());
-            }
-        }
-        if record_fields.is_empty() {
+        let records = self.local_native_records(&module.items);
+        let mut needed = verum_common::Set::new();
+        if records.is_empty() {
             return Ok(());
         }
 
-        // 2. Collect the record type names referenced by any FFI extern
-        //    signature (param or return position, by value or by pointer).
-        let mut needed: std::collections::HashSet<String> = std::collections::HashSet::new();
+        // Ordinary records also need a native layout if an extern signature uses them.
         let mut note = |ty: &verum_ast::ty::Type| {
             if let Some(name) = Self::ffi_referenced_struct_name(ty)
-                && record_fields.contains_key(&Text::from(name.as_str()))
+                && records.get_borrowed(name.as_str()).is_some()
             {
-                needed.insert(name);
+                needed.insert(Text::from(name));
             }
         };
         for item in module.items.iter() {
@@ -14301,24 +14269,16 @@ impl VbcCodegen {
         //    outer first gave `CType::Ptr`, and the two answers are eight
         //    bytes apart per field. One binary, one source file, two layouts,
         //    chosen by the hasher's seed. Sorting removes the seed from the
-        //    output; the recursion inside `generate_ffi_struct_layout_inner`
+        //    output; the recursion inside `generate_ffi_struct_layout`
         //    removes the ORDER from it, so neither alone is load-bearing and
         //    both are cheap (T1359).
-        let mut ordered: Vec<String> = needed.into_iter().collect();
+        let mut ordered: verum_common::List<_> = needed.into_iter().collect();
         ordered.sort();
         for name in ordered {
-            if self.ffi_record_layout(&name).is_some() {
-                continue;
-            }
-            if let Some(fields) = record_fields.get(&Text::from(name.as_str())) {
-                let fields = fields.clone();
-                let mut in_progress = verum_common::List::new();
-                self.generate_ffi_struct_layout_inner(
-                    &name,
-                    &fields,
-                    &record_fields,
-                    &mut in_progress,
-                )?;
+            if self.ffi_record_layout(name.as_str()).is_none()
+                && let Some(record) = records.get(&name)
+            {
+                self.generate_ffi_struct_layout(record, &records, &mut verum_common::List::new())?;
             }
         }
         Ok(())
@@ -15631,9 +15591,9 @@ impl VbcCodegen {
             // For `type Point is { x: Int, y: Int }`, register `Point` as constructor
             TypeDeclBody::Record(fields) => {
                 let type_id = self.claim_local_type_id(&type_name);
-                if self.has_repr_c(&type_decl.attributes) {
+                if Self::has_repr_c(&type_decl.attributes) {
                     if !self.ffi_record_layouts.contains_key(&type_id) {
-                        self.generate_ffi_struct_layout(&type_name, fields)?;
+                        self.generate_ffi_struct_layout(type_decl, &Map::new(), &mut verum_common::List::new())?;
                     }
                     self.ffi_record_layouts.get_mut(&type_id)
                         .or_internal("declared C record layout has no matching owner")?.declared_repr_c = true;
@@ -15696,7 +15656,7 @@ impl VbcCodegen {
                 // @repr(C) uses C-compatible layout rules.
                 // @repr(cache_optimal) reorders fields for cache locality.
                 let (type_align, is_packed, _is_repr_c) =
-                    Self::extract_type_layout_hints(&type_decl.attributes);
+                    Self::extract_type_layout_hints(&type_decl.attributes)?;
                 let field_size = if is_packed { 1u32 } else { 8u32 }; // packed: minimum size per field
                 type_desc.size = (fields.len() as u32) * field_size;
                 type_desc.alignment = type_align;

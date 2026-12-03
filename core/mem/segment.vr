@@ -19,7 +19,7 @@
 // ```
 // MemSegment (32 MiB)
 // ┌─────────────────────────────────────────────────────────────────────────┐
-// │ SegmentHeader (4 KiB, first slice) │
+// │ Segment header and descriptors (first 64 KiB slice) │
 // │ - thread_id, used_slices, commit_mask, purge_mask │
 // │ - slice_info[512] for tracking slice usage │
 // ├─────────────────────────────────────────────────────────────────────────┤
@@ -193,7 +193,7 @@ implement SliceInfo {
 // MemSegment Header
 // =============================================================================
 
-/// MemSegment header structure (fits in first slice, < 4 KiB)
+/// Segment header and its 512 slice descriptors occupy the first 64 KiB slice.
 /// Manages 32 MiB of virtual memory divided into 512 slices.
 @repr(C, align(64))
 public type MemSegment is {

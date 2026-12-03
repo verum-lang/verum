@@ -266,3 +266,123 @@ fn windows_pipe_attributes_marshal_the_declared_length_and_inheritance() {
         }
     }
 }
+
+#[test]
+fn explicit_record_alignment_controls_offsets_tail_padding_and_array_stride() {
+    #[repr(C, align(32))]
+    struct Cell {
+        tag: u8,
+        payload: i64,
+    }
+    #[repr(C)]
+    struct Batch {
+        lead: u8,
+        cells: [Cell; 2],
+        tail: u16,
+    }
+
+    let batch = "@repr(C) type Batch is { lead: Byte, cells: [Cell; 2], tail: UInt16 };";
+    for attrs in [
+        "@repr(C, align(32))",
+        "@align(32) @repr(C)",
+        "@repr(C, align = 32)",
+        "@repr(align(32), C)",
+    ] {
+        let cell = format!("{attrs} type Cell is {{ tag: Byte, payload: Int64 }};");
+        for source in [format!("{batch}\n{cell}"), format!("{cell}\n{batch}")] {
+            let module = compile(&source);
+            let restored = verum_vbc::deserialize::deserialize_module_validated(
+                &verum_vbc::serialize::serialize_module(&module).unwrap(),
+            )
+            .unwrap();
+            for image in [&module, &restored] {
+                let layout = |name| {
+                    image
+                        .ffi_layouts
+                        .iter()
+                        .find(|layout| image.get_string(layout.name) == Some(name))
+                        .unwrap()
+                };
+                let declared = image
+                    .types
+                    .iter()
+                    .find(|ty| image.get_string(ty.name) == Some("Cell"))
+                    .unwrap()
+                    .declared_layout
+                    .unwrap();
+                assert_eq!((declared.size, declared.alignment), (32, 32));
+                let cell = layout("Cell");
+                assert_eq!(usize::from(cell.align), std::mem::align_of::<Cell>());
+                assert_eq!(cell.size as usize, std::mem::size_of::<Cell>());
+                assert_eq!(
+                    cell.fields[1].offset as usize,
+                    std::mem::offset_of!(Cell, payload)
+                );
+                let batch = layout("Batch");
+                assert_eq!(usize::from(batch.align), std::mem::align_of::<Batch>());
+                assert_eq!(batch.size as usize, std::mem::size_of::<Batch>());
+                assert_eq!(
+                    batch.fields[1].offset as usize,
+                    std::mem::offset_of!(Batch, cells)
+                );
+                assert_eq!(
+                    batch.fields[2].offset as usize,
+                    std::mem::offset_of!(Batch, tail)
+                );
+                let array = &image.ffi_layouts[batch.fields[1].nested_layout.unwrap() as usize];
+                assert_eq!(array.fields[1].offset as usize, std::mem::size_of::<Cell>());
+            }
+        }
+    }
+
+    let declaration =
+        "const WIDTH: Int = 2; @repr(C, align(32)) type Counted is { items: [UInt16; WIDTH] };";
+    for source in [declaration.to_owned(), format!("module nested {{ {declaration} }}")] {
+        let counted = compile(&source);
+        let layout = counted
+            .ffi_layouts
+            .iter()
+            .find(|l| counted.get_string(l.name) == Some("Counted"))
+            .unwrap();
+        assert_eq!((layout.size, layout.align), (32, 32));
+        assert_eq!(layout.fields[0].size, 4);
+    }
+
+    for value in ["0", "3", "65536", "4, 8"] {
+        let source = format!("@repr(C, align({value})) type Invalid is {{ item: Byte }};");
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let error = VbcCodegen::new().compile_module(&ast).unwrap_err();
+        assert!(error.to_string().contains("alignment"), "{value}: {error}");
+    }
+}
+
+#[test]
+fn mapped_segment_header_has_its_declared_alignment() {
+    use verum_ast::ItemKind;
+    let mut ast = Parser::new(include_str!("../../../core/mem/segment.vr"))
+        .parse_module()
+        .unwrap();
+    ast.items.retain(|item| {
+        matches!(&item.kind, ItemKind::Type(decl)
+        if matches!(decl.name.as_str(), "MemSegment" | "SliceInfo"))
+    });
+    let module = VbcCodegen::new().compile_module(&ast).unwrap();
+    let restored = verum_vbc::deserialize::deserialize_module_validated(
+        &verum_vbc::serialize::serialize_module(&module).unwrap(),
+    )
+    .unwrap();
+    for image in [&module, &restored] {
+        let header = image
+            .ffi_layouts
+            .iter()
+            .find(|layout| image.get_string(layout.name) == Some("MemSegment"))
+            .unwrap();
+        assert_eq!((header.size, header.align), (4352, 64));
+        assert_eq!(
+            (header.fields[12].offset, header.fields[13].offset),
+            (56, 120)
+        );
+        let slices = &header.fields[18];
+        assert_eq!((slices.offset, slices.size), (216, 4096));
+    }
+}
