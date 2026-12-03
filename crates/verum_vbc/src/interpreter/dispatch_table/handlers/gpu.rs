@@ -24,6 +24,47 @@ pub(in super::super) fn handle_gpu_extended(
     dispatch_enveloped(state, gpu_extended_body)
 }
 
+/// The VM records sizes for simulated device allocations and accepts interior pointers.
+fn gpu_buffer_room(state: &InterpreterState, address: usize) -> Option<usize> {
+    let buffers = &state.gpu_context.allocated_buffers;
+    buffers.get(&address).copied().or_else(|| {
+        buffers.iter().find_map(|(&start, &len)| {
+            let offset = address.checked_sub(start)?;
+            (offset < len).then(|| len - offset)
+        })
+    })
+}
+
+/// The CBGR bridge returns an integer address, while a foreign ABI can supply a
+/// raw pointer directly. Only a live allocation witnesses an integer address.
+fn transfer_address(
+    state: &InterpreterState,
+    value: Value,
+    bytes: usize,
+    host: bool,
+) -> InterpreterResult<usize> {
+    let invalid = || InterpreterError::InvalidOperand {
+        message: "GPU transfer exceeds a live buffer or has an invalid address".into(),
+    };
+    if !(value.is_int() || value.is_regular_ptr()) {
+        return Err(invalid());
+    }
+    let address = super::ffi_extended::value_as_addr(value);
+    if address == 0 { return Err(invalid()); }
+    let room = if host {
+        super::cbgr::bridge_extent_room(state, address).or_else(|| gpu_buffer_room(state, address))
+    } else {
+        gpu_buffer_room(state, address)
+    };
+    match room {
+        Some(room) if bytes <= room => Ok(address),
+        // Preserve the host raw-pointer ABI for storage owned outside the VM.
+        // The foreign caller supplies a readable/writable range of `bytes`.
+        None if host && value.is_regular_ptr() && !state.heap.contains(address as *const _) => Ok(address),
+        _ => Err(invalid()),
+    }
+}
+
 /// `GpuExtended` sub-op arms. Invoked through
 /// [`dispatch_enveloped`](super::envelope::dispatch_enveloped), which owns the
 /// sub-op byte, the operand-length envelope and the pc reposition — the
@@ -483,43 +524,30 @@ fn gpu_extended_body(
             Ok(DispatchResult::Continue)
         }
 
-        // Dedicated direction-specific memcpy (synchronous)
-        Some(GpuSubOpcode::MemcpyH2D)
-        | Some(GpuSubOpcode::MemcpyD2H)
-        | Some(GpuSubOpcode::MemcpyD2D) => {
-            // In interpreter, all memory is CPU-accessible, so these are equivalent
+        // A stream argument is present only in the two asynchronous forms. The
+        // interpreter completes these copies synchronously on its CPU backing.
+        Some(op @ (GpuSubOpcode::MemcpyH2D | GpuSubOpcode::MemcpyD2H | GpuSubOpcode::MemcpyD2D
+            | GpuSubOpcode::MemcpyAsyncH2D | GpuSubOpcode::MemcpyAsyncD2H)) => {
             let dst = read_reg(state)?;
-            let dst_ptr_reg = read_reg(state)?;
-            let src_ptr_reg = read_reg(state)?;
-            let size_reg = read_reg(state)?;
-            let dst_ptr = state.get_reg(dst_ptr_reg).as_ptr::<u8>();
-            let src_ptr = state.get_reg(src_ptr_reg).as_ptr::<u8>();
-            let size = state.get_reg(size_reg).as_i64() as usize;
-            if !dst_ptr.is_null() && !src_ptr.is_null() && size > 0 {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, size);
-                }
+            let destination = read_reg(state)?;
+            let source = read_reg(state)?;
+            let length = read_reg(state)?;
+            if matches!(op, GpuSubOpcode::MemcpyAsyncH2D | GpuSubOpcode::MemcpyAsyncD2H) {
+                let _stream = read_reg(state)?;
             }
-            state.set_reg(dst, Value::from_i64(0)); // success
-            Ok(DispatchResult::Continue)
-        }
-
-        // Dedicated direction-specific memcpy (asynchronous) - sync in interpreter
-        Some(GpuSubOpcode::MemcpyAsyncH2D) | Some(GpuSubOpcode::MemcpyAsyncD2H) => {
-            let dst = read_reg(state)?;
-            let dst_ptr_reg = read_reg(state)?;
-            let src_ptr_reg = read_reg(state)?;
-            let size_reg = read_reg(state)?;
-            let _stream_reg = read_reg(state)?; // Ignored in interpreter
-            let dst_ptr = state.get_reg(dst_ptr_reg).as_ptr::<u8>();
-            let src_ptr = state.get_reg(src_ptr_reg).as_ptr::<u8>();
-            let size = state.get_reg(size_reg).as_i64() as usize;
-            if !dst_ptr.is_null() && !src_ptr.is_null() && size > 0 {
-                unsafe {
-                    std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, size);
-                }
+            let bytes = state.get_reg(length).try_as_i64().and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| InterpreterError::InvalidOperand { message: "GPU transfer length must be nonnegative".into() })?;
+            if bytes != 0 {
+                let dst_host = matches!(op, GpuSubOpcode::MemcpyD2H | GpuSubOpcode::MemcpyAsyncD2H);
+                let src_host = matches!(op, GpuSubOpcode::MemcpyH2D | GpuSubOpcode::MemcpyAsyncH2D);
+                let destination = transfer_address(state, state.get_reg(destination), bytes, dst_host)?;
+                let source = transfer_address(state, state.get_reg(source), bytes, src_host)?;
+                // SAFETY: both VM-owned spans were checked, and a raw foreign
+                // host span is supplied under the host pointer ABI above. The
+                // byte copy also permits overlapping regions of one allocation.
+                unsafe { std::ptr::copy(source as *const u8, destination as *mut u8, bytes) };
             }
-            state.set_reg(dst, Value::from_i64(0)); // success
+            state.set_reg(dst, Value::from_i64(0));
             Ok(DispatchResult::Continue)
         }
 
