@@ -1,0 +1,339 @@
+use super::TypeChecker;
+use super::callable_properties::MAX_SOURCE_CALL_STEPS;
+use crate::context::{ReceiverResultBinding, ReceiverResultRequirement};
+use crate::core_metadata::ReceiverKind;
+use crate::{Type, TypeError, TypeVar};
+use verum_ast::ty::{ConsumedApplicationCondition, ConsumedApplicationPart, GenericParamKind};
+use verum_ast::{FunctionDecl, Span};
+use verum_common::{List, Map, Text};
+
+#[derive(Debug)]
+pub(super) struct AppliedConsumptionScope {
+    pub function: Span,
+    binders: Map<TypeVar, u16>,
+}
+
+fn invalid(span: Span, reason: &str) -> TypeError {
+    TypeError::OtherWithCodeSpanned {
+        code: "E312".into(),
+        msg: reason.into(),
+        span,
+    }
+}
+
+impl TypeChecker {
+    pub(in crate::infer) fn applied_consumption_scope(
+        &self,
+        function: &FunctionDecl,
+    ) -> Option<AppliedConsumptionScope> {
+        if self.in_impl_block
+            || !verum_ast::source_signature::needs_checked_consumed_results(function)
+        {
+            return None;
+        }
+        let mut binders = Map::new();
+        for (index, parameter) in function.generics.iter().enumerate() {
+            if let GenericParamKind::Type { name, .. } = &parameter.kind {
+                let Type::Var(binder) = self.ctx.lookup_type(name.name.as_str())? else {
+                    return None;
+                };
+                binders.insert(*binder, u16::try_from(index).ok()?);
+            }
+        }
+        Some(AppliedConsumptionScope {
+            function: function.span,
+            binders,
+        })
+    }
+
+    /// A declaration can select an implementation using a type supplied by its
+    /// importer. Load the same instantiated prerequisites before checking that
+    /// implementation in the declaring module. Selection is repeated there.
+    pub(in crate::infer) fn load_selected_result_prerequisites(
+        &self,
+        checker: &mut TypeChecker,
+        receiver: &Type,
+        bound: &crate::protocol::ProtocolBound,
+        site: Span,
+    ) -> crate::Result<()> {
+        enum Step {
+            Check(Type, crate::protocol::ProtocolBound),
+            Loaded(Type, crate::protocol::ProtocolBound),
+        }
+        let invalid = |message| invalid(site, message);
+        let mut pending = List::from_single(Step::Check(receiver.clone(), bound.clone()));
+        let mut active = List::new();
+        let mut completed = List::new();
+        let mut budget = MAX_SOURCE_CALL_STEPS;
+        while let Some(step) = pending.pop() {
+            budget = budget
+                .checked_sub(1)
+                .ok_or_else(|| invalid("too many applied receiver implementation prerequisites"))?;
+            let (subject, constraint) = match step {
+                Step::Check(subject, constraint) => (subject, constraint),
+                Step::Loaded(subject, constraint) => {
+                    active.pop();
+                    checker.load_source_bound_implementations(
+                        &subject,
+                        &constraint,
+                        &[],
+                        &Default::default(),
+                        site,
+                    )?;
+                    completed.push((subject, constraint));
+                    continue;
+                }
+            };
+            if completed
+                .iter()
+                .any(|(ty, known)| ty == &subject && known == &constraint)
+            {
+                continue;
+            }
+            if active
+                .iter()
+                .any(|(ty, known)| ty == &subject && known == &constraint)
+            {
+                return Err(invalid(
+                    "cyclic applied receiver implementation prerequisites",
+                ));
+            }
+            let registry = self.protocol_checker.read();
+            let prerequisites = if constraint.is_negative {
+                None
+            } else {
+                registry.find_impl_for_instantiation(
+                    &subject,
+                    &constraint.protocol,
+                    &constraint.args,
+                )
+            };
+            active.push((subject.clone(), constraint.clone()));
+            pending.push(Step::Loaded(subject, constraint));
+            if let Some((implementation, substitution)) = prerequisites {
+                for clause in &implementation.where_clauses {
+                    if clause.bounds.len() > budget.saturating_sub(pending.len()) {
+                        return Err(invalid(
+                            "too many applied receiver implementation prerequisites",
+                        ));
+                    }
+                    let clause = clause.try_apply_subst(&substitution).map_err(|why| {
+                        TypeError::OtherWithCodeSpanned {
+                            code: "E312".into(),
+                            msg: why,
+                            span: site,
+                        }
+                    })?;
+                    for required in clause.bounds {
+                        pending.push(Step::Check(clause.ty.clone(), required));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn receiver_application(
+        &self,
+        subject: &Type,
+        scope: &AppliedConsumptionScope,
+    ) -> Option<List<ConsumedApplicationPart>> {
+        enum Work<'a> {
+            Type(&'a Type, usize),
+            Nominal(Text, u16),
+        }
+        let mut parts = List::new();
+        let mut pending = List::from_single(Work::Type(subject, 1));
+        let mut remaining = MAX_SOURCE_CALL_STEPS;
+        let mut binder = false;
+        while let Some(step) = pending.pop() {
+            remaining = remaining.checked_sub(1)?;
+            match step {
+                Work::Nominal(owner, arguments) => {
+                    parts.push(ConsumedApplicationPart::Nominal { owner, arguments })
+                }
+                Work::Type(Type::Var(variable), _) => {
+                    parts.push(ConsumedApplicationPart::Parameter(
+                        *scope.binders.get(variable)?,
+                    ));
+                    binder = true;
+                }
+                Work::Type(ty @ (Type::Named { args, .. } | Type::Generic { args, .. }), depth) => {
+                    if depth > 128 || args.len() >= remaining.saturating_sub(pending.len()) {
+                        return None;
+                    }
+                    let owner = self
+                        .get_exact_type_name(ty)
+                        .filter(|name| name.contains("."))?;
+                    pending.push(Work::Nominal(owner, u16::try_from(args.len()).ok()?));
+                    pending.extend(args.iter().rev().map(|arg| Work::Type(arg, depth + 1)));
+                }
+                Work::Type(_, _) => return None,
+            }
+        }
+        (binder && matches!(parts.last(), Some(ConsumedApplicationPart::Nominal { arguments, .. }) if *arguments > 0)).then_some(parts)
+    }
+
+    /// Check the ordinary selected declaration before recording its nominal
+    /// receiver. The free function owns every binder named by the packet.
+    pub(in crate::infer) fn defer_applied_consumption(
+        &mut self,
+        receiver: &Type,
+        protocol: &verum_ast::Path,
+        member: &Text,
+        signature: &Type,
+        site: Span,
+    ) -> crate::Result<bool> {
+        if !matches!(receiver, Type::Named { args, .. } | Type::Generic { args, .. } if !args.is_empty())
+        {
+            return Ok(false);
+        }
+        let Type::Function {
+            params,
+            return_type,
+            ..
+        } = signature
+        else {
+            return Ok(false);
+        };
+        let owner = {
+            let protocols = self.protocol_checker.read();
+            let Some(declaration) = protocols.lookup_protocol(protocol) else {
+                return Ok(false);
+            };
+            let Some(method) = declaration.methods.get(member) else {
+                return Ok(false);
+            };
+            if !method.has_default
+                || method.receiver_kind() != Some(ReceiverKind::SelfValue)
+                || method.is_async
+                || !method.context_requirements.is_empty()
+                || method.scope.as_ref().is_none_or(|scope| {
+                    !scope.checks_consumed_result
+                        || scope.requires_unsafe
+                        || scope.is_generator
+                        || scope.is_variadic
+                        || scope.extern_abi.is_some()
+                })
+                || !declaration
+                    .source_parameters
+                    .as_ref()
+                    .is_some_and(|parameters| parameters.is_empty())
+            {
+                return Ok(false);
+            }
+            declaration.name.clone()
+        };
+        let output = self.resolve_method_output_projections(return_type, receiver, protocol);
+        if !self.carries_stored_loan(&output) {
+            return Ok(true);
+        }
+        if self.source_type_registration.checking_callable_evidence
+            && self.source_type_registration.applied_consumption.is_none()
+        {
+            return Ok(false);
+        }
+        let scope = self
+            .source_type_registration
+            .applied_consumption
+            .as_ref()
+            .ok_or_else(|| {
+                invalid(
+                    site,
+                    "the declaration cannot retain the applied receiver of this consuming result",
+                )
+            })?;
+        let condition = ConsumedApplicationCondition {
+            receiver: self.receiver_application(receiver, scope).ok_or_else(|| invalid(site, "cannot retain the applied receiver of this consuming result in its type telescope"))?,
+            protocol: owner,
+            method: member.clone(),
+            arguments: u16::try_from(params.len()).map_err(|_| invalid(site, "too many value arguments on a consuming method"))?,
+        };
+        self.type_registry
+            .retain_consumed_application(scope.function, condition);
+        Ok(true)
+    }
+
+    fn restore_applied_receiver(
+        &self,
+        function: &FunctionDecl,
+        parts: &[ConsumedApplicationPart],
+    ) -> Option<Type> {
+        if parts.len() > MAX_SOURCE_CALL_STEPS {
+            return None;
+        }
+        let mut values = List::new();
+        for part in parts {
+            let value = match part {
+                ConsumedApplicationPart::Parameter(index) => {
+                    let parameter = function.generics.get(usize::from(*index))?;
+                    let GenericParamKind::Type { name, .. } = &parameter.kind else {
+                        return None;
+                    };
+                    self.ctx.lookup_type(name.name.as_str())?.clone()
+                }
+                ConsumedApplicationPart::Nominal { owner, arguments } => {
+                    let count = usize::from(*arguments);
+                    let arity = self.recorded_type_arity(owner.as_str()).or_else(|| {
+                        if let Some((declaration, source)) =
+                            self.declaring_source_type_declaration(owner.as_str())
+                        {
+                            (format!("{source}.{}", declaration.name.name) == owner.as_str())
+                                .then_some(declaration.generics.len())
+                        } else {
+                            let descriptor = Self::metadata_type_with_declaring_key(
+                                self.core_metadata.as_ref()?,
+                                owner,
+                            )?;
+                            Some(descriptor.generic_params.len())
+                        }
+                    });
+                    if arity != Some(count) {
+                        return None;
+                    }
+                    let start = values.len().checked_sub(count)?;
+                    Type::Named {
+                        path: Self::text_to_path(owner),
+                        args: values.split_off(start),
+                    }
+                }
+            };
+            values.push(value);
+        }
+        if values.len() != 1 {
+            return None;
+        }
+        values.pop()
+    }
+
+    pub(in crate::infer) fn applied_receiver_requirements(
+        &self,
+        function: &FunctionDecl,
+    ) -> crate::Result<List<ReceiverResultRequirement>> {
+        let published = verum_ast::source_signature::checked_consumed_applications(function)
+            .unwrap_or_default();
+        let inferred = if function.body.is_some() {
+            self.type_registry
+                .inferred_consumed_applications(function.span)
+        } else {
+            &[]
+        };
+        let mut requirements = List::new();
+        for condition in published.iter().chain(inferred) {
+            let subject = self.restore_applied_receiver(function, &condition.receiver).ok_or_else(||
+                invalid(function.span, "unknown declaration, type binder or arity in an applied consuming receiver"))?;
+            let member = ReceiverResultRequirement {
+                consuming_arguments: Some(condition.arguments),
+                binding: ReceiverResultBinding::Application(condition.receiver.clone()),
+                subject,
+                protocol: condition.protocol.clone(),
+                method: condition.method.clone(),
+                input_name: None,
+            };
+            if !requirements.contains(&member) {
+                requirements.push(member);
+            }
+        }
+        Ok(requirements)
+    }
+}

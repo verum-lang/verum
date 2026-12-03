@@ -1051,9 +1051,15 @@ impl TypeChecker {
     /// Reconstruct the selected member under the caller's actual type arguments.
     /// A named function and a stored function value use this same obligation.
     pub(in crate::infer) fn check_forwarded_consuming_result(
-        &mut self, owner: &Text, declaration: &Shared<FunctionDecl>, signature: &Type, site: Span,
+        &mut self,
+        owner: &Text,
+        declaration: &Shared<FunctionDecl>,
+        signature: &Type,
+        site: Span,
     ) -> crate::Result<()> {
-        if self.source_type_registration.checking_callable_evidence { return Ok(()) }
+        if self.source_type_registration.checking_callable_evidence {
+            return self.check_discovered_consumption(owner, declaration, signature, site);
+        }
         let signature = self.unifier.apply(signature);
         let Type::Function { params, return_type, .. } = &signature else { return Ok(()) };
         if !self.carries_stored_loan(return_type) { return Ok(()) }
@@ -1067,12 +1073,26 @@ impl TypeChecker {
         let mut visited = Set::new();
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
         loop {
+            if declaration.body.is_some()
+                && verum_ast::source_signature::needs_checked_consumed_results(&declaration)
+                && verum_ast::source_signature::checked_consumed_applications(&declaration)
+                    .is_none()
+            {
+                declaration = self.checked_applied_source_signature(
+                    &owner,
+                    &declaration,
+                    &graph,
+                    &mut remaining,
+                    site,
+                )?;
+            }
             if verum_ast::source_signature::checked_callable_results(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
                 let checked = self.scheme_from_source_function(&declaration, owner.as_str())?;
                 self.check_forwarded_callable_results(&checked, &arguments, &positions, site)?;
             }
             if verum_ast::source_signature::checked_receiver_results(&declaration).is_some_and(|conditions| !conditions.is_empty())
-                || verum_ast::source_signature::checked_consumed_results(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
+                || verum_ast::source_signature::checked_consumed_results(&declaration).is_some_and(|conditions| !conditions.is_empty())
+                || verum_ast::source_signature::checked_consumed_applications(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
                 let checked = self.scheme_from_source_function(&declaration, owner.as_str())?;
                 self.check_forwarded_receiver_requirements(&checked, &arguments, return_type, site)?;
             }
@@ -1133,11 +1153,20 @@ impl TypeChecker {
     /// A consuming default can receive an item from another, borrowed protocol
     /// method. Check that implementation in the default's lexical environment.
     pub(in crate::infer) fn check_consumed_default_result(
-        &mut self, receiver: &Type, path: &verum_ast::Path, name: &Text, signature: &Type, site: Span,
+        &mut self,
+        receiver: &Type,
+        path: &verum_ast::Path,
+        name: &Text,
+        signature: &Type,
+        site: Span,
     ) -> crate::Result<bool> {
         use crate::core_metadata::ReceiverKind;
+        if !self.protocol_dispatch_type_is_known(receiver) {
+            return self.defer_applied_consumption(receiver, path, name, signature, site);
+        }
         if self.source_type_registration.checking_callable_evidence
-            || !self.protocol_dispatch_type_is_known(receiver) {
+            && self.source_type_registration.consume_discovery.is_none()
+        {
             return Ok(false);
         }
         let Type::Function { return_type, .. } = signature else { return Ok(false) };
@@ -1182,13 +1211,19 @@ impl TypeChecker {
         };
         if !verum_ast::source_signature::needs_checked_consumed_default(&declaration) { return Ok(false) }
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
-        if graph.read().get_by_path(&implementation_owner).is_none()
-            && let Some(local) = self.callable_source_module(&implementation_owner)
-        {
+        // The concrete argument can be declared by the importer of this default.
+        // Its own selected implementations remain available during specialization.
+        for source_owner in [&implementation_owner, &self.current_module_path] {
+            if graph.read().get_by_path(source_owner).is_some() {
+                continue;
+            }
+            let Some(local) = self.callable_source_module(source_owner) else {
+                continue;
+            };
             let module = local.module();
             let mut registry = graph.write();
             let id = registry.allocate_id();
-            let path = verum_modules::ModulePath::from_str(&implementation_owner);
+            let path = verum_modules::ModulePath::from_str(source_owner);
             let mut info = verum_modules::ModuleInfo::new(id, path.clone(), module.clone(), module.file_id, Text::new());
             info.exports = verum_modules::extract_exports_from_module(module, id, &path)
                 .map_err(|error| crate::TypeError::OtherWithCodeSpanned { code: "E405".into(), msg: error.to_string().into(), span: site })?;
@@ -1200,14 +1235,16 @@ impl TypeChecker {
         let mut checker = self.prepare_callable_evidence(&owner, selected.source.module(), &graph).ok_or_else(unavailable)?;
         let protocol = checker.protocol_checker.read().get_protocol_definition(&protocol_name).cloned().ok_or_else(unavailable)?;
         let bound = crate::protocol::ProtocolBound::simple(Self::text_to_path(&protocol_name));
-        checker.load_source_bound_implementations(receiver, &bound, &[], &Default::default(), site)?;
+        self.load_selected_result_prerequisites(&mut checker, receiver, &bound, site)?;
         {
             let protocols = checker.protocol_checker.read();
             let same_implementation = protocols.find_impl_for_instantiation(receiver, &bound.protocol, &[])
                 .and_then(|(implementation, _)| protocols.source_member_for_implementation(implementation, name))
                 .is_some_and(|(owner, implementation, member)| owner == implementation_owner
                     && implementation == selected_impl && member.is_none());
-            if !same_implementation { return Err(unavailable()) }
+            if !same_implementation {
+                return Err(unavailable());
+            }
         }
         // A method-generic default was checked for every value operand. Its
         // universal judgement and the selected receiver premises can be reused

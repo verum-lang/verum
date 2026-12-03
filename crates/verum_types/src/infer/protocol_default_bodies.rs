@@ -60,12 +60,22 @@ impl TypeChecker {
     /// Return the exact owner variables used to check this body. A concrete
     /// default invocation specializes them with its selected protocol arguments.
     pub(super) fn check_selected_protocol_default(
-        &mut self, protocol: &Protocol, parameters: &[GenericParam], function: &FunctionDecl,
+        &mut self,
+        protocol: &Protocol,
+        parameters: &[GenericParam],
+        function: &FunctionDecl,
     ) -> Result<List<Type>> {
         self.with_protocol_body_environment(parameters, function, |checker| {
             let arguments = checker.install_protocol_body_owner(protocol, parameters, function, None)?;
             let consuming = parameters.is_empty() && verum_ast::source_signature::needs_checked_consumed_default(function);
             let previous = checker.source_type_registration.consumed_default_scope.take();
+            let mutating = function.return_type.as_ref()
+                .filter(|_| consuming)
+                .map(|output| (function.span, output.span));
+            let previous_mutation = std::mem::replace(
+                &mut checker.source_type_registration.consumed_mutation_scope,
+                mutating,
+            );
             let diagnostics = (checker.diagnostics.len(), checker.deferred_soundness_errors.len());
             let source_errors = checker.diagnostic_sources.len();
             let mut result = checker.check_function(function);
@@ -108,17 +118,27 @@ impl TypeChecker {
                     && diagnostics.1 == checker.deferred_soundness_errors.len()
                     && !checker.diagnostics.iter().skip(diagnostics.0).any(|entry| entry.is_error()));
             }
+            checker.source_type_registration.consumed_mutation_scope = previous_mutation;
             checker.source_type_registration.consumed_default_scope = previous;
             result.map(|_| arguments)
         })
     }
 
     pub(super) fn check_concrete_protocol_default(
-        &mut self, protocol: &Protocol, function: &FunctionDecl, receiver: &Type,
+        &mut self,
+        protocol: &Protocol,
+        function: &FunctionDecl,
+        receiver: &Type,
     ) -> Result<()> {
         self.with_protocol_body_environment(&[], function, |checker| {
             checker.install_protocol_body_owner(protocol, &[], function, Some(receiver))?;
-            checker.check_function(function).map(|_| ())
+            let previous = std::mem::replace(
+                &mut checker.source_type_registration.concrete_consuming_result,
+                true,
+            );
+            let checked = checker.check_function(function);
+            checker.source_type_registration.concrete_consuming_result = previous;
+            checked.map(|_| ())
         })
     }
 

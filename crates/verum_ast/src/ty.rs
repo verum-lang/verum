@@ -1419,8 +1419,7 @@ pub struct WherePredicate {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
-pub enum WherePredicateKind {
-    /// Generic type constraint: where type T: Protocol
+pub enum WherePredicateKind {    /// Generic type constraint: where type T: Protocol
     /// Example: fn sort<T>(list: List<T>) where type T: Ord
     Type { ty: Type, bounds: List<TypeBound> },
 
@@ -1450,6 +1449,48 @@ pub enum WherePredicateKind {
 
     /// Methods whose selected result must survive consumption of its receiver.
     ConsumedResults(List<ConsumedResultCondition>),
+
+    /// Consuming calls on nominal applications of this declaration's binders.
+    /// A checked empty packet is distinct from a legacy, unexamined body.
+    ConsumedApplications(List<ConsumedApplicationCondition>),
+}
+
+/// The receiver is a postfix type tree. A nominal takes its ordered children
+/// from the stack. There are no back-edges or recursive serialized values.
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    verum_ast_derive::DefinitionNode,
+)]
+pub enum ConsumedApplicationPart {
+    Parameter(u16),
+    Nominal { owner: Text, arguments: u16 },
+}
+
+#[derive(
+    Debug,
+    Clone,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Serialize,
+    Deserialize,
+    verum_ast_derive::DefinitionNode,
+)]
+pub struct ConsumedApplicationCondition {
+    pub receiver: List<ConsumedApplicationPart>,
+    pub protocol: Text,
+    pub method: Text,
+    pub arguments: u16,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]

@@ -477,7 +477,10 @@ impl VbcCodegen {
             verum_ast::source_signature::validate_published_source_signature(function, true)
                 .map_err(|error| invalid(error, span))?;
             if let Some(clause) = &mut generic_where {
-                clause.predicates.retain(|predicate| !matches!(predicate.kind, WherePredicateKind::ConsumedResults(_)));
+                clause.predicates.retain(|predicate| !matches!(
+                    predicate.kind,
+                    WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedApplications(_)
+                ));
             }
         }
         let meta_where = function.meta_where_clause.clone();

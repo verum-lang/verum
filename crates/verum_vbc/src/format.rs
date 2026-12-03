@@ -194,7 +194,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.93 carries the storage conditions for a reusable callable result.
 /// VBC 2.94 conditionally releases an environment-free function from its owning Heap slot.
 /// VBC 2.96 checks forwarded consuming methods with ordinary operands.
-pub const VERSION_MINOR: u16 = 96;
+/// VBC 2.97 preserves the whole applied receiver of a consuming result obligation.
+pub const VERSION_MINOR: u16 = 97;
+pub const SOURCE_CONSUMED_APPLICATIONS_VERSION: u16 = 97;
 pub const SOURCE_CONSUMED_CALL_ARGUMENTS_VERSION: u16 = 96;
 pub const SOURCE_CONSUMED_RESULTS_VERSION: u16 = 95;
 pub const HEAP_SLOT_CALLABLE_RELEASE_VERSION: u16 = 94;

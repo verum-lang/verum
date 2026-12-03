@@ -408,10 +408,7 @@ impl CommitTables<'_> {
     }
 }
 
-fn commit_resolved_in_items(
-    items: &mut [verum_ast::decl::Item],
-    table: &CommitTables<'_>,
-) {
+fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitTables<'_>) {
     use verum_ast::decl::{ItemKind, TypeDeclBody};
     use verum_common::{List, Maybe};
     // Each pending reference names a distinct existing item. Namespace depth
@@ -425,6 +422,11 @@ fn commit_resolved_in_items(
                 }
             }
             ItemKind::Function(func) => {
+                if let Some((registry, _)) = table.inferred
+                    && let Some(conditions) = registry.checked_consumed_applications(func.span)
+                {
+                    verum_ast::source_signature::set_checked_consumed_applications(func, conditions);
+                }
                 if let Some((registry, _)) = table.inferred
                     && let Some(conditions) = registry.consumed_result_conditions(func.span)
                 {
@@ -478,6 +480,7 @@ fn commit_resolved_in_protocol_items(
                 && let Some(conditions) = registry.consumed_result_conditions(decl.span)
             {
                 verum_ast::source_signature::set_checked_consumed_results(decl, conditions);
+                verum_ast::source_signature::set_checked_consumed_applications(decl, &[]);
             }
             for body in decl.body.iter_mut().chain(default_impl.iter_mut()) {
                 commit_resolved_in_function_body(body, table);

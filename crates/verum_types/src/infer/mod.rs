@@ -32,6 +32,7 @@ mod source_dyn_protocol;
 mod universe_parameters;
 mod atomic_access;
 mod call_obligations;
+mod applied_consumed_results;
 mod type_equalities;
 mod context_methods;
 mod context_provider;

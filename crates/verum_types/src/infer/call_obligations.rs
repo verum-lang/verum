@@ -254,7 +254,8 @@ impl TypeChecker {
         {
             obligation.receiver_results.retain(|pending| {
                 !scheme.receiver_results.iter().any(|retained| {
-                    retained.parameter == pending.parameter
+                    retained.binding == pending.binding
+                        && retained.consuming_arguments == pending.consuming_arguments
                         && retained.protocol == pending.protocol
                         && retained.method == pending.method
                 })

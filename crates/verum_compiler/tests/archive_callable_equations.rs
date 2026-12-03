@@ -477,6 +477,43 @@ fn consumer_errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<T
     failures
 }
 
+/// Reconstruct an older producer from a fixture whose applied-receiver
+/// tables are all empty. Earlier versions had no field for these facts.
+fn before_applied_consumption(module: &VbcModule) -> (VbcModule, List<Text>, List<Text>) {
+    fn clear(function: &mut verum_ast::FunctionDecl) -> bool {
+        let Some(facts) = verum_ast::source_signature::checked_consumed_applications(function) else {
+            return false;
+        };
+        assert!(facts.is_empty());
+        function.generic_where_clause.as_mut().unwrap().predicates.retain(|predicate| {
+            !matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ConsumedApplications(_))
+        });
+        true
+    }
+    let mut previous = module.clone();
+    let mut functions = List::new();
+    let mut methods = List::new();
+    for function in &mut previous.functions {
+        if let Some(header) = function.source_signature.as_mut()
+            && clear(header)
+        {
+            functions.push(header.name.name.clone());
+        }
+    }
+    for descriptor in &mut previous.types {
+        let Some(declaration) = &mut descriptor.source_declaration else { continue };
+        let verum_ast::TypeDeclBody::Protocol(protocol) = &mut declaration.body else { continue };
+        for item in &mut protocol.items {
+            if let verum_ast::decl::ProtocolItemKind::Function { decl, .. } = &mut item.kind
+                && clear(decl)
+            {
+                methods.push(decl.name.name.clone());
+            }
+        }
+    }
+    (previous, functions, methods)
+}
+
 #[test]
 fn an_imported_consuming_default_checks_the_actual_borrowed_member() {
     use verum_ast::source_signature::checked_consumed_results;
@@ -584,9 +621,17 @@ fn an_imported_consuming_default_checks_the_actual_borrowed_member() {
         }
         let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
         verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        bytes[6..8].copy_from_slice(&96u16.to_le_bytes());
+        assert!(verum_vbc::deserialize::deserialize_module(&bytes).unwrap_err().to_string().contains("2.97"));
+
+        let (previous, wrappers, defaults) = before_applied_consumption(&module);
+        assert!(["finish_feed", "relay"].iter().all(|name| wrappers.iter().any(|entry| entry.as_str() == *name)));
+        assert_eq!(defaults.as_slice(), &[Text::from("finish")]);
+        let mut bytes = verum_vbc::serialize::serialize_module(&previous).unwrap();
         bytes[6..8].copy_from_slice(&95u16.to_le_bytes());
-        verum_vbc::deserialize::deserialize_module_validated(&bytes)
+        let legacy = verum_vbc::deserialize::deserialize_module_validated(&bytes)
             .expect("an ordinary zero-argument consuming default remains a 2.95 header");
+        assert!(publish(&legacy).unwrap_err().contains("rebuild"));
         bytes[6..8].copy_from_slice(&94u16.to_le_bytes());
         assert!(
             verum_vbc::deserialize::deserialize_module(&bytes)
@@ -729,6 +774,11 @@ fn consuming_methods_with_value_arguments_keep_the_loans_of_the_item_accumulator
         }.expect("a checked producer for the declaring module");
         let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
         verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        let (previous, _, defaults) = before_applied_consumption(&module);
+        assert!(!defaults.is_empty());
+        bytes = verum_vbc::serialize::serialize_module(&previous).unwrap();
+        bytes[6..8].copy_from_slice(&96u16.to_le_bytes());
+        verum_vbc::deserialize::deserialize_module_validated(&bytes).expect("genuine 2.96 method arguments");
         bytes[6..8].copy_from_slice(&95u16.to_le_bytes());
         assert!(verum_vbc::deserialize::deserialize_module(&bytes).unwrap_err().to_string().contains("2.96"));
         let metadata = publish(&module).expect("independently reopened producer and sidecar");
@@ -1340,6 +1390,334 @@ fn a_body_free_sum_keeps_its_declared_storage_in_lazy_and_eager_consumers() {
                         "interface={interface} eager={eager}: {diagnostics:?}");
                 }
             }
+        }
+    }
+}
+
+#[test]
+fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
+    use verum_ast::ItemKind;
+    use verum_ast::source_signature::checked_consumed_applications;
+    use verum_ast::ty::{ConsumedApplicationCondition, ConsumedApplicationPart as Part};
+    let source = r#"
+        module archive.equalities;
+        public type MaybeValue<T> is Pending | Ready(T);
+        public type Completion<F,V> is Waiting(F) | Finished(V);
+        public type Tick is {step:Int};
+        public type Work is protocol {
+            fn read(&mut self, clock:&mut Tick)->MaybeValue<Int>;
+        };
+        public type Driver is protocol {
+            fn read_inner(&mut self)->MaybeValue<Int>;
+            fn finish(mut self)->Completion<Self,Int> {
+                match self.read_inner() {
+                    MaybeValue.Ready(value)=>Completion.Finished(value),
+                    MaybeValue.Pending=>Completion.Waiting(self),
+                }
+            }
+        };
+        public type Both<F> is {work:F, clock:Tick};
+        implement<F:Work> Driver for Both<F> {
+            fn read_inner(&mut self)->MaybeValue<Int> {self.work.read(&mut self.clock)}
+        }
+        public fn consume<F:Work>(work:F)->Completion<F,Int> {
+            let driver=Both{work:work,clock:Tick{step:1}};
+            match driver.finish() {
+                Completion.Finished(value)=>Completion.Finished(value),
+                Completion.Waiting(pending)=>Completion.Waiting(pending.work),
+            }
+        }
+    "#;
+    let mut ast = parse(source);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.set_current_module_path(OWNER);
+    checker.register_primitives();
+    let failed = errors(&mut checker, source);
+    assert!(failed.is_empty(), "declaring provider: {failed:#?}");
+    assert!(
+        !checker.diagnostics().iter().any(|d| d.is_error()),
+        "{:?}",
+        checker.diagnostics()
+    );
+    checker.commit_resolved_call_targets(&mut ast);
+    let condition = ConsumedApplicationCondition {
+        receiver: List::from_iter([
+            Part::Parameter(0),
+            Part::Nominal {
+                owner: "archive.equalities.Both".into(),
+                arguments: 1,
+            },
+        ]),
+        protocol: "archive.equalities.Driver".into(),
+        method: "finish".into(),
+        arguments: 0,
+    };
+    let provider = ast
+        .items
+        .iter()
+        .find_map(|i| match &i.kind {
+            ItemKind::Function(function) if function.name.name.as_str() == "consume" => {
+                Some(function)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        checked_consumed_applications(provider),
+        Some(std::slice::from_ref(&condition))
+    );
+    let scalar = r#"
+            type Selected is { value:Int };
+            implement Work for Selected {
+                fn read(&mut self, _clock:&mut Tick)->MaybeValue<Int> { MaybeValue.Ready(self.value) }
+            }
+            fn examine()->Int {
+                match consume(Selected{value:73}) {
+                    Completion.Finished(value)=>value, _=>panic("waiting"),
+                }
+            }
+        "#;
+    let retained = r#"
+            type Selected is { saved:&Tick };
+            implement Work for Selected {
+                fn read(&mut self, _clock:&mut Tick)->MaybeValue<Int> { MaybeValue.Pending }
+            }
+            fn examine(outside:&Tick)->&Tick {
+                match consume(Selected{saved:outside}) {
+                    Completion.Waiting(stored)=>stored.saved, _=>panic("ready"),
+                }
+            }
+        "#;
+    let writing = r#"
+            type Selected is { saved:&Tick };
+            implement Work for Selected {
+                fn read(&mut self, clock:&mut Tick)->MaybeValue<Int> {
+                    self.saved=clock;
+                    MaybeValue.Pending
+                }
+            }
+            fn examine(outside:&Tick)->&Tick {
+                match consume(Selected{saved:outside}) {
+                    Completion.Waiting(stored)=>stored.saved, _=>panic("ready"),
+                }
+            }
+        "#;
+    for (accepts, client) in [(true, scalar), (true, retained), (false, writing)] {
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.set_current_module_path(OWNER);
+        checker.register_primitives();
+        let failures = errors(&mut checker, &format!("{source}\n{client}"));
+        let diagnostics = checker.diagnostics();
+        if accepts {
+            assert!(failures.is_empty() && diagnostics.iter().all(|d| !d.is_error()),
+                "source: {failures:#?} {diagnostics:#?}");
+        } else {
+            assert!(failures.iter().any(|e| e.starts_with("E312 "))
+                || diagnostics.iter().any(|d| d.is_error() && d.code() == Some("E312")),
+                "source: {failures:#?} {diagnostics:#?}");
+        }
+    }
+    for interface in [true, false] {
+        let mut generator = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let body = if interface {
+            generator.collect_declaration_interface(&[&ast])
+        } else {
+            generator.compile_module(&ast)
+        }
+        .unwrap();
+        let metadata = publish(&body).unwrap();
+        let mut unchecked_default = body.clone();
+        let driver = unchecked_default
+            .types
+            .iter_mut()
+            .filter_map(|ty| ty.source_declaration.as_mut())
+            .find(|ty| ty.name.as_str() == "Driver")
+            .expect("provider protocol");
+        let verum_ast::TypeDeclBody::Protocol(protocol) = &mut driver.body else {
+            unreachable!()
+        };
+        let finish = protocol
+            .items
+            .iter_mut()
+            .find_map(|item| match &mut item.kind {
+                verum_ast::decl::ProtocolItemKind::Function { decl, .. }
+                    if decl.name.as_str() == "finish" =>
+                {
+                    Some(decl)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(checked_consumed_applications(finish), Some([].as_slice()));
+        finish
+            .generic_where_clause
+            .as_mut()
+            .unwrap()
+            .predicates
+            .retain(|p| {
+                !matches!(
+                    p.kind,
+                    verum_ast::ty::WherePredicateKind::ConsumedApplications(_)
+                )
+            });
+        let missing = verum_ast::source_signature::validate_published_source_type_declaration(driver)
+            .expect_err("the older default does not attest preservation of its receiver");
+        assert!(missing.contains("mutating consumed-receiver"), "{missing}");
+        let runtime = verum_vbc::serialize::serialize_module(&unchecked_default).unwrap();
+        verum_vbc::deserialize::deserialize_module_validated(&runtime).expect("executable program");
+        let archive = verum_vbc::serialize::serialize_archive_member(&unchecked_default).unwrap();
+        let incomplete = verum_vbc::deserialize::deserialize_module_validated(&archive).unwrap();
+        let error = publish(&incomplete).expect_err("the older consuming default requires source validation");
+        // An executable producer also emits the selected default's concrete
+        // method. Its original implementation header no longer matches the
+        // edited protocol declaration, which can be detected before publication.
+        assert!(
+            error.contains("mutating consumed-receiver")
+                || (!interface && error.contains("archive.equalities.Both.finish lacks its declaration-owned implementation header")),
+            "interface={interface}: {error}"
+        );
+
+        let signature = metadata
+            .functions
+            .get(&"archive.equalities.consume".into())
+            .unwrap()
+            .source_signature
+            .as_ref()
+            .unwrap();
+        assert!(signature.body.is_none());
+        assert_eq!(
+            checked_consumed_applications(signature),
+            Some(std::slice::from_ref(&condition))
+        );
+        for eager in [false, true] {
+            // The archive lacks an implementation-body summary for a worker
+            // that keeps an existing reference unchanged across a forwarding
+            // call. That case is checked above in the declaring source.
+            for (accepts, client) in [(true, scalar), (false, writing)] {
+                let imports = "mount archive.equalities.{MaybeValue,Completion,Tick,Work,consume};";
+                let failures = consumer_errors(&metadata, &format!("{imports}\n{client}"), eager);
+                if accepts {
+                    assert!(failures.is_empty(), "interface={interface} eager={eager}: {failures:#?}");
+                } else {
+                    assert!(failures.iter().any(|e| e.starts_with("E312 ")),
+                        "interface={interface} eager={eager}: {failures:#?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_consuming_application_checks_an_associated_output_across_a_declaration_interface() {
+    use verum_ast::ItemKind;
+    use verum_ast::source_signature::checked_consumed_applications;
+    use verum_ast::ty::{ConsumedApplicationCondition, ConsumedApplicationPart as Part};
+    let source = r#"
+        module archive.equalities;
+        public type MaybeValue<T> is Pending | Ready(T);
+        public type Completion<F,V> is Waiting(F) | Finished(V);
+        public type Tick is {step:Int};
+        public type Work is protocol {
+            type Value;
+            fn read(&mut self, clock:&mut Tick)->MaybeValue<Self.Value>;
+        };
+        public type Driver is protocol {
+            type Value;
+            fn read_inner(&mut self)->MaybeValue<Self.Value>;
+            fn finish(mut self)->Completion<Self,Self.Value> {
+                match self.read_inner() {
+                    MaybeValue.Ready(value)=>Completion.Finished(value),
+                    MaybeValue.Pending=>Completion.Waiting(self),
+                }
+            }
+        };
+        public type Both<F> is {work:F, clock:Tick};
+        implement<F:Work> Driver for Both<F> {
+            type Value=F.Value;
+            fn read_inner(&mut self)->MaybeValue<F.Value> {self.work.read(&mut self.clock)}
+        }
+        public fn consume<F:Work>(work:F)->Completion<F,F.Value> {
+            let driver=Both{work:work,clock:Tick{step:1}};
+            match driver.finish() {
+                Completion.Finished(value)=>Completion.Finished(value),
+                Completion.Waiting(pending)=>Completion.Waiting(pending.work),
+            }
+        }
+    "#;
+    let mut ast = parse(source);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.set_current_module_path(OWNER);
+    checker.register_primitives();
+    let failed = errors(&mut checker, source);
+    assert!(failed.is_empty(), "declaring provider: {failed:#?}");
+    assert!(
+        !checker.diagnostics().iter().any(|d| d.is_error()),
+        "{:?}",
+        checker.diagnostics()
+    );
+    checker.commit_resolved_call_targets(&mut ast);
+    let condition = ConsumedApplicationCondition {
+        receiver: List::from_iter([
+            Part::Parameter(0),
+            Part::Nominal {
+                owner: "archive.equalities.Both".into(),
+                arguments: 1,
+            },
+        ]),
+        protocol: "archive.equalities.Driver".into(),
+        method: "finish".into(),
+        arguments: 0,
+    };
+    let provider = ast
+        .items
+        .iter()
+        .find_map(|i| match &i.kind {
+            ItemKind::Function(function) if function.name.name.as_str() == "consume" => {
+                Some(function)
+            }
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(
+        checked_consumed_applications(provider),
+        Some(std::slice::from_ref(&condition))
+    );
+    {
+        let interface = true;
+        let body = VbcCodegen::with_config(CodegenConfig::new(OWNER))
+            .collect_declaration_interface(&[&ast])
+            .unwrap();
+        let metadata = publish(&body).unwrap();
+        let signature = metadata
+            .functions
+            .get(&"archive.equalities.consume".into())
+            .unwrap()
+            .source_signature
+            .as_ref()
+            .unwrap();
+        assert!(signature.body.is_none());
+        assert_eq!(
+            checked_consumed_applications(signature),
+            Some(std::slice::from_ref(&condition))
+        );
+        for eager in [false, true] {
+            let prefix = "mount archive.equalities.{MaybeValue,Completion,Tick,Work,consume}; type Selected is {value:Int};";
+            let allowed = format!(
+                "{prefix} implement Work for Selected {{type Value=Int; fn read(&mut self, clock:&mut Tick)->MaybeValue<Int> {{MaybeValue.Ready(self.value)}} }} fn inspect()->Int {{ match consume(Selected{{value:73}}) {{Completion.Finished(n)=>n,_=>0,}} }}"
+            );
+            let rejected = format!(
+                "{prefix} implement Work for Selected {{type Value=&Int; fn read(&mut self, clock:&mut Tick)->MaybeValue<&Int> {{MaybeValue.Ready(&self.value)}} }} fn escape()->&Int {{ match consume(Selected{{value:73}}) {{Completion.Finished(n)=>n,_=>panic(\"pending\"),}} }}"
+            );
+            let good = consumer_errors(&metadata, &allowed, eager);
+            let bad = consumer_errors(&metadata, &rejected, eager);
+            assert!(
+                good.is_empty(),
+                "interface={interface} eager={eager} owned: {good:#?}"
+            );
+            assert!(
+                bad.iter().any(|e| e.starts_with("E312 ")),
+                "interface={interface} eager={eager} borrowed: {bad:#?}"
+            );
         }
     }
 }

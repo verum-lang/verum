@@ -8,8 +8,13 @@ mod semantic_identity;
 pub use semantic_identity::semantically_equal_signatures;
 mod callable_results;
 pub use callable_results::{checked_callable_results, needs_checked_callable_results, set_checked_callable_results};
+mod consumed_applications;
 mod consumed_results;
-pub use consumed_results::{checked_consumed_results, needs_checked_consumed_default, needs_checked_consumed_results, set_checked_consumed_results};
+pub use consumed_applications::{checked_consumed_applications, set_checked_consumed_applications};
+pub use consumed_results::{
+    checked_consumed_results, needs_checked_consumed_default, needs_checked_consumed_results,
+    set_checked_consumed_results,
+};
 
 use crate::decl::{FunctionDecl, FunctionParamKind};
 use crate::ty::{
@@ -39,6 +44,7 @@ pub struct SourceConstraintFeatures {
     pub callable_results: bool,
     pub consumed_results: bool,
     pub consumed_call_arguments: bool,
+    pub consumed_applications: bool,
 }
 
 pub fn signature_constraint_features(function: &FunctionDecl) -> Result<SourceConstraintFeatures> {
@@ -83,6 +89,12 @@ pub fn validate_published_source_signature(function: &FunctionDecl, is_method: b
     }
     if !is_method && needs_checked_consumed_results(function) && checked_consumed_results(function).is_none() {
         return Err(format!("{} lacks checked consumed-result evidence; rebuild from its declaring source", function.name.name).into());
+    }
+    if !is_method
+        && needs_checked_consumed_results(function)
+        && checked_consumed_applications(function).is_none()
+    {
+        return Err(format!("{} lacks checked applied consuming-receiver evidence; rebuild from its declaring source", function.name.name).into());
     }
     Ok(())
 }
@@ -310,9 +322,16 @@ pub fn validate_published_source_type_declaration(declaration: &crate::TypeDecl)
         for item in &body.items {
             if let crate::decl::ProtocolItemKind::Function { decl, .. } = &item.kind
                 && body.declared_default_methods.contains(&decl.name.name)
-                && needs_checked_consumed_default(decl) && checked_consumed_results(decl).is_none()
+                && needs_checked_consumed_default(decl)
             {
-                return Err(format!("{}.{} lacks checked consumed-result evidence; rebuild from its declaring source",
+                let missing = if checked_consumed_results(decl).is_none() {
+                    "consumed-result"
+                } else if checked_consumed_applications(decl).is_none() {
+                    "mutating consumed-receiver"
+                } else {
+                    continue;
+                };
+                return Err(format!("{}.{} lacks checked {missing} evidence; rebuild from its declaring source",
                     declaration.name.name, decl.name.name).into());
             }
         }
@@ -439,7 +458,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
                 if bounds.iter().any(|bound| matches!(bound.kind, crate::ty::TypeBoundKind::Equality(_))))));
     if !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
-        && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result
+        && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications
     {
         return Ok(None);
     }
@@ -526,6 +545,7 @@ struct SignatureScan {
     uses_callable_result: bool,
     uses_consumed_result: bool,
     uses_consumed_call_arguments: bool,
+    uses_consumed_applications: bool,
     uses_refinements: bool,
     universe_in_rank_two: bool,
     rank_two_depth: usize,
@@ -544,6 +564,7 @@ impl SignatureScan {
             callable_results: self.uses_callable_result,
             consumed_results: self.uses_consumed_result,
             consumed_call_arguments: self.uses_consumed_call_arguments,
+            consumed_applications: self.uses_consumed_applications,
         }
     }
 
@@ -559,6 +580,7 @@ impl SignatureScan {
             uses_callable_result: false,
             uses_consumed_result: false,
             uses_consumed_call_arguments: false,
+            uses_consumed_applications: false,
             uses_refinements: false,
             universe_in_rank_two: false,
             rank_two_depth: 0,
@@ -806,7 +828,7 @@ impl Visitor for SignatureScan {
             WherePredicateKind::CallableResults(_) => {
                 self.fail("a callable-result requirement belongs to a function's generic where clause");
             }
-            WherePredicateKind::ConsumedResults(_) => {
+            WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedApplications(_) => {
                 self.fail("a consuming-result requirement belongs to a function's generic where clause");
             }
         }
@@ -920,6 +942,7 @@ impl Visitor for SignatureScan {
             let mut saw_receiver_results = false;
             let mut saw_callable_results = false;
             let mut saw_consumed_results = false;
+            let mut saw_consumed_applications = false;
             for predicate in &clause.predicates {
                 if let WherePredicateKind::ReceiverResults(requirements) = &predicate.kind {
                     self.uses_receiver_result = true;
@@ -957,6 +980,12 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate consuming-result requirement in the function telescope");
                     }
                     saw_consumed_results = true;
+                } else if let WherePredicateKind::ConsumedApplications(conditions) = &predicate.kind {
+                    self.uses_consumed_applications = true;
+                    if self.validate && (saw_consumed_applications || !consumed_applications::valid(function, conditions)) {
+                        self.fail("invalid or duplicate applied consuming receiver in a function declaration");
+                    }
+                    saw_consumed_applications = true;
                 } else {
                     self.requires_constraint_classification |=
                         matches!(predicate.kind, WherePredicateKind::Value { .. });

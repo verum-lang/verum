@@ -348,6 +348,10 @@ fn source_call_path(expression: &Expr) -> Option<verum_ast::Path> {
 
 #[path = "selected_callable_evidence.rs"]
 mod selected_callable_evidence;
+#[path = "forwarded_borrowed_results.rs"]
+mod forwarded_borrowed_results;
+#[path = "applied_source_queue.rs"]
+pub(super) mod applied_source_queue;
 #[path = "captured_result_conditions.rs"]
 mod captured_result_conditions;
 #[path = "consumed_method_results.rs"]

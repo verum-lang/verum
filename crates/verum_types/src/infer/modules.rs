@@ -9387,7 +9387,10 @@ impl TypeChecker {
         self.ctx.env.insert(name, TypeScheme::mono(func_type));
     }
 
-    pub(super) fn check_function(&mut self, func: &verum_ast::FunctionDecl) -> Result<Option<Type>> {
+    pub(super) fn check_function(
+        &mut self,
+        func: &verum_ast::FunctionDecl,
+    ) -> Result<Option<Type>> {
         // Skip functions gated by @cfg predicates that don't match the current platform.
         if !self.cfg_evaluator.should_include(&func.attributes) {
             return Ok(None);
@@ -9420,7 +9423,9 @@ impl TypeChecker {
                             super::callable_result_conditions::CaptureResultSites::for_function(func));
                         let callable_forwarder = checker.source_type_registration.callable_result_forwarder.take();
                         let forwarder = checker.source_type_registration.receiver_result_forwarder.take();
+                        let applied = checker.source_type_registration.applied_consumption.take();
                         let result = checker.check_function_inner(func);
+                        checker.source_type_registration.applied_consumption = applied;
                         checker.source_type_registration.receiver_result_forwarder = forwarder;
                         checker.source_type_registration.captured_result_sites = sites;
                         checker.source_type_registration.captured_callable_sites = callable_sites;
@@ -9871,9 +9876,10 @@ impl TypeChecker {
         scheme.callable_results = self.signature_callable_results(func, &scheme)?;
         self.source_type_registration.callable_result_forwarder = self.callable_result_forwarder(func);
         self.source_type_registration.receiver_result_forwarder = self.receiver_result_forwarder(func);
+        self.source_type_registration.applied_consumption = self.applied_consumption_scope(func);
         for site in self.source_type_registration.captured_result_sites.values_mut() {
             site.declared_protocol = scheme.receiver_results.iter().find(|condition|
-                condition.parameter == site.parameter && condition.method == site.method)
+                condition.binding == crate::context::ReceiverResultBinding::Parameter(site.parameter) && condition.method == site.method)
                 .map(|condition| condition.protocol.clone());
         }
         self.record_callable_declaration(&mut scheme, func);
@@ -17194,6 +17200,9 @@ impl TypeChecker {
                 }
             }
             tc.type_registry.record_receiver_kind(span, kind);
+            if args.is_empty() && let Some(member) = &selected_member {
+                tc.retain_mutating_consumed_receiver(receiver, member, &result.ty);
+            }
             let consumed_self = if let Some(selected) = &selected_member
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
             {
@@ -17203,10 +17212,21 @@ impl TypeChecker {
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
                 && borrowed_deref_target.is_none()
                 && tc.observe_consumed_parameter_result(span, receiver, args, &result.ty);
-            let conditional = selected_member.as_ref().and_then(|member| {
+            let selected_field = if tc.source_type_registration.concrete_consuming_result
+                && args.is_empty()
+                && borrowed_deref_target.is_none()
+            {
+                tc.selected_borrowed_field_at_call(span, receiver, kind, &result.ty, selected_member.as_ref())
+            } else {
+                None
+            };
+            let conditional = selected_field.or_else(|| {
+                let member = selected_member.as_ref()?;
                 if args.is_empty() && tc.carries_stored_loan(&result.ty) {
                     tc.consumed_receiver_payload(receiver, member)
-                } else { None }
+                } else {
+                    None
+                }
             });
             // The selected borrowed-result proof also rejects writes through
             // a loan and replacements of every loan-bearing receiver field.

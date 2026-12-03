@@ -135,9 +135,39 @@ pub struct TypeRegistry {
     checked_callable_result_bodies: Set<Span>,
     consumed_result_conditions: Map<Span, List<verum_ast::ty::ConsumedResultCondition>>,
     checked_consumed_result_bodies: Set<Span>,
+    consumed_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
 }
 
 impl TypeRegistry {
+    pub(crate) fn retain_consumed_application(
+        &mut self,
+        function: Span,
+        condition: verum_ast::ty::ConsumedApplicationCondition,
+    ) {
+        let conditions = self.consumed_applications.entry(function).or_default();
+        if !conditions.contains(&condition) {
+            conditions.push(condition);
+        }
+    }
+
+    pub(crate) fn inferred_consumed_applications(
+        &self,
+        function: Span,
+    ) -> &[verum_ast::ty::ConsumedApplicationCondition] {
+        self.consumed_applications
+            .get(&function)
+            .map_or(&[], List::as_slice)
+    }
+
+    pub(crate) fn checked_consumed_applications(
+        &self,
+        function: Span,
+    ) -> Option<&[verum_ast::ty::ConsumedApplicationCondition]> {
+        self.checked_consumed_result_bodies
+            .contains(&function)
+            .then(|| self.inferred_consumed_applications(function))
+    }
+
     pub(crate) fn retain_consumed_result_condition(&mut self, function: Span, condition: verum_ast::ty::ConsumedResultCondition) {
         let conditions = self.consumed_result_conditions.entry(function).or_default();
         if !conditions.contains(&condition) {
@@ -160,6 +190,7 @@ impl TypeRegistry {
         } else {
             self.checked_consumed_result_bodies.remove(&function);
             self.consumed_result_conditions.remove(&function);
+            self.consumed_applications.remove(&function);
         }
     }
 

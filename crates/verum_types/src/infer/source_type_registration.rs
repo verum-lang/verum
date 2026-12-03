@@ -26,11 +26,19 @@ pub(super) struct ReceiverResultForwarder {
 pub(crate) struct SourceTypeRegistration {
     /// Function and output spans of the owning protocol default under its selected-method assumptions.
     pub(super) consumed_default_scope: Option<(verum_ast::Span, verum_ast::Span)>,
+    pub(super) consumed_mutation_scope: Option<(verum_ast::Span, verum_ast::Span)>,
     pub(super) captured_result_sites: Map<verum_ast::Span, CapturedResultSite>,
     pub(super) captured_callable_sites: super::callable_result_conditions::CaptureResultSites,
-    pub(super) independent_callable_inputs: Map<verum_ast::Span, verum_common::Set<verum_ast::ty::CallableResultInput>>,
-    pub(super) callable_result_forwarder: Option<super::callable_result_conditions::CallableResultForwarder>,
+    pub(super) independent_callable_inputs:
+        Map<verum_ast::Span, verum_common::Set<verum_ast::ty::CallableResultInput>>,
+    pub(super) callable_result_forwarder:
+        Option<super::callable_result_conditions::CallableResultForwarder>,
     pub(super) receiver_result_forwarder: Option<ReceiverResultForwarder>,
+    pub(super) applied_consumption:
+        Option<super::applied_consumed_results::AppliedConsumptionScope>,
+    pub(super) concrete_consuming_result: bool,
+    pub(super) consume_discovery:
+        Option<super::callable_properties::applied_source_queue::ConsumptionDiscovery>,
     /// A source evidence query checks its obligations on an iterative worklist.
     pub(super) checking_callable_evidence: bool,
     /// Dependencies of callbacks checked inside a selected declaration. Only
@@ -73,10 +81,12 @@ pub(crate) struct SourceTypeRegistration {
     /// callable runs under its own declaration and closure identity.
     pub(super) unsafe_function_body: Option<Option<crate::aliasing::RefId>>,
     pub active_impl_bounds: verum_common::Set<(Text, Text)>,
-    pub(super) loading_owner_candidates: verum_common::Set<(Text, super::implementation_sources::ProtocolOwnerSelection)>,
+    pub(super) loading_owner_candidates:
+        verum_common::Set<(Text, super::implementation_sources::ProtocolOwnerSelection)>,
     /// Public sequence methods imported by each source scope. Store the
     /// actual receiver pattern so a method on [Int] cannot apply to [Bool].
-    pub(super) structural_methods: Map<Text, Vec<super::implementation_sources::ImportedStructuralMethod>>,
+    pub(super) structural_methods:
+        Map<Text, Vec<super::implementation_sources::ImportedStructuralMethod>>,
     pub headers: Vec<super::source_protocol_header::SourceProtocolHeader>,
     pub(super) term_parameters: Option<Map<Text, Type>>,
     pub(super) body_terms: Map<u64, Type>,

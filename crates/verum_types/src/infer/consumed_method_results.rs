@@ -23,7 +23,20 @@ impl TypeChecker {
         receiver: &Expr,
         selected: &crate::type_registry::BoundMember,
     ) -> Option<Span> {
-        let (function, output) = self.source_type_registration.consumed_default_scope?;
+        self.lexical_consumed_receiver(
+            receiver,
+            selected,
+            self.source_type_registration.consumed_default_scope?,
+        )
+    }
+
+    fn lexical_consumed_receiver(
+        &mut self,
+        receiver: &Expr,
+        selected: &crate::type_registry::BoundMember,
+        scope: (Span, Span),
+    ) -> Option<Span> {
+        let (function, output) = scope;
         if self.current_function_return_span != Some(output)
             || self.closure_return_depth().is_some()
         {
@@ -47,6 +60,38 @@ impl TypeChecker {
             return None;
         }
         Some(function)
+    }
+
+    /// Even a scalar-returning member can leave a borrowed field changed
+    /// when the consuming default returns the receiver on another branch.
+    pub(in crate::infer) fn retain_mutating_consumed_receiver(
+        &mut self,
+        receiver: &Expr,
+        member: &crate::type_registry::BoundMember,
+        result: &Type,
+    ) {
+        let Some(scope) = self.source_type_registration.consumed_mutation_scope else {
+            return;
+        };
+        if member.kind != ReceiverKind::SelfMut
+            || self.carries_stored_loan(result)
+            || self
+                .current_function_return_type
+                .as_ref()
+                .is_none_or(|ty| !self.carries_stored_loan(ty))
+        {
+            return;
+        }
+        if let Some(function) = self.lexical_consumed_receiver(receiver, member, scope) {
+            self.type_registry.retain_consumed_result_condition(
+                function,
+                ConsumedResultCondition {
+                    subject: ConsumedResultSubject::Receiver,
+                    protocol: member.protocol.clone(),
+                    method: member.name.clone(),
+                },
+            );
+        }
     }
 
     pub(in crate::infer) fn consumed_receiver_payload(
@@ -293,28 +338,13 @@ impl TypeChecker {
                 completed.insert(key);
                 continue;
             }
-            let body = self
-                .checked_borrowed_method_result(
-                    receiver,
-                    &condition.protocol,
-                    &condition.method,
-                    kind,
-                    &graph,
-                    &mut remaining,
-                )
-                .ok_or_else(|| {
-                    unavailable("the selected borrowed member has no checked structural result")
-                })?;
-            if !self.borrowed_method_returns_payload(
-                &body,
-                receiver,
-                &output,
-                kind == ReceiverKind::SelfMut,
-                site,
-            ) {
-                return Err(unavailable(
-                    "the selected borrowed member can return a loan of its storage",
-                ));
+            let body = self.checked_borrowed_method_result(receiver, &condition.protocol, &condition.method,
+                kind, &graph, &mut remaining);
+            let valid = body.as_ref().is_some_and(|body| self.borrowed_method_returns_payload(
+                body, receiver, &output, kind == ReceiverKind::SelfMut, site));
+            if !valid && self.borrowed_member_field_result(receiver, &condition.protocol,
+                &condition.method, kind, &output, site, &mut remaining).is_none() {
+                return Err(unavailable("the selected borrowed member can return a loan of its storage"));
             }
             completed.insert(key);
         }

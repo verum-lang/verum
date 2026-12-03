@@ -962,3 +962,94 @@ fn callable_bound_payloads_are_validated_and_distinct_from_exact_equations() {
     assert!(validate_source_signature(&declaration, false).unwrap_err().to_string()
         .contains("callable bound requires a function signature"));
 }
+
+#[test]
+fn applied_consuming_receivers_keep_the_constructor_and_bound_parameter_order() {
+    use verum_ast::source_signature::{
+        checked_consumed_applications, set_checked_consumed_applications,
+        signature_constraint_features,
+    };
+    use verum_ast::ty::{ConsumedApplicationCondition, ConsumedApplicationPart as Part};
+    let mut source = function();
+    source
+        .generics
+        .extend([level("u"), ordinary("A"), ordinary("B")]);
+    let nominal = |owner: &str, arguments| Part::Nominal {
+        owner: owner.into(),
+        arguments,
+    };
+    let condition = ConsumedApplicationCondition {
+        receiver: List::from_iter([
+            Part::Parameter(2),
+            Part::Parameter(1),
+            nominal("library.Pair", 2),
+            Part::Parameter(2),
+            nominal("library.Driver", 2),
+        ]),
+        protocol: "library.Advance".into(),
+        method: "advance".into(),
+        arguments: 1,
+    };
+    set_checked_consumed_applications(&mut source, &[condition.clone(), condition.clone()]);
+    let header = source_signature(&source, false).unwrap().unwrap();
+    assert!(
+        signature_constraint_features(&header)
+            .unwrap()
+            .consumed_applications
+    );
+    let bytes = serde_json::to_vec(&header).unwrap();
+    let reloaded = serde_json::from_slice(&bytes).unwrap();
+    assert_eq!(
+        checked_consumed_applications(&reloaded),
+        Some(std::slice::from_ref(&condition))
+    );
+    validate_source_signature(&reloaded, false).unwrap();
+    let mut invalid = List::from_iter([
+        List::new(),
+        List::from_iter([Part::Parameter(0), nominal("library.Driver", 1)]),
+        List::from_iter([Part::Parameter(3), nominal("library.Driver", 1)]),
+        List::from_single(Part::Parameter(1)),
+        List::from_iter([Part::Parameter(1), nominal("Driver", 1)]),
+        List::from_iter([Part::Parameter(1), nominal("library..Driver", 1)]),
+        List::from_iter([Part::Parameter(1), nominal("library.Driver", 2)]),
+        List::from_iter([
+            Part::Parameter(2),
+            Part::Parameter(1),
+            nominal("library.Driver", 1),
+        ]),
+        List::from_iter([nominal("library.Scalar", 0), nominal("library.Driver", 1)]),
+    ]);
+    let nested: List<_> = std::iter::once(Part::Parameter(1))
+        .chain(std::iter::repeat_n(nominal("library.Driver", 1), 128))
+        .collect();
+    invalid.push(nested);
+    for receiver in invalid {
+        let mut malformed = header.clone();
+        set_checked_consumed_applications(
+            &mut malformed,
+            &[ConsumedApplicationCondition {
+                receiver,
+                ..condition.clone()
+            }],
+        );
+        assert!(validate_source_signature(&malformed, false).is_err());
+    }
+    let mut duplicate = header.clone();
+    let predicates = &mut duplicate.generic_where_clause.as_mut().unwrap().predicates;
+    predicates.push(predicates[0].clone());
+    assert!(validate_source_signature(&duplicate, false).is_err());
+    let mut misplaced = header.clone();
+    misplaced.meta_where_clause = misplaced.generic_where_clause.take();
+    assert!(validate_source_signature(&misplaced, false).is_err());
+    let mut oversized = List::from_iter(std::iter::repeat_n(Part::Parameter(1), 65_535));
+    oversized.push(nominal("library.Wide", u16::MAX));
+    let mut capped = header;
+    set_checked_consumed_applications(
+        &mut capped,
+        &[ConsumedApplicationCondition {
+            receiver: oversized,
+            ..condition
+        }],
+    );
+    assert!(validate_source_signature(&capped, false).is_err());
+}

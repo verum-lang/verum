@@ -394,10 +394,16 @@ pub struct TypeEquality {
 /// A conditional use of a selected shared receiver method, instantiated in
 /// the same substitution as the function's parameter and result types.
 #[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ReceiverResultBinding {
+    Parameter(u16),
+    Application(List<verum_ast::ty::ConsumedApplicationPart>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReceiverResultRequirement {
     /// The caller selects an inherited consuming default on this subject.
     pub consuming_arguments: Option<u16>,
-    pub parameter: u16,
+    pub binding: ReceiverResultBinding,
     pub subject: Type,
     pub protocol: Text,
     pub method: Text,
@@ -602,7 +608,7 @@ impl TypeScheme {
                 && (self.returned_value.as_ref().is_some_and(|body| matches!(
                     body.nodes.get(body.result), Some(ReturnedValueNode::SelectedCall { .. })))
                     || self.callable_source.as_ref().is_some_and(|(_, source)|
-                        crate::TypeChecker::returns_captured_protocol_call(source))))
+                        crate::TypeChecker::returns_captured_protocol_call(source) || (source.body.is_some() && verum_ast::source_signature::needs_checked_consumed_results(source)))))
                 .then(|| self.callable_source.clone()).flatten(),
             ty: self.ty.try_apply_subst(&subst)?,
             receiver_kind: self.receiver_kind,

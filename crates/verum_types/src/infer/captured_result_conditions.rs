@@ -433,7 +433,7 @@ impl TypeChecker {
         scheme: &crate::context::TypeScheme,
     ) -> crate::Result<List<crate::context::ReceiverResultRequirement>> {
         use crate::context::ReceiverResultRequirement;
-        let mut requirements = List::new();
+        let mut requirements = self.applied_receiver_requirements(function)?;
         let mut selections: List<_> =
             verum_ast::source_signature::checked_receiver_results(function)
                 .unwrap_or_default()
@@ -593,7 +593,7 @@ impl TypeChecker {
                 .filter(|_| named_inputs.next().is_none());
             requirements.push(ReceiverResultRequirement {
                 consuming_arguments,
-                parameter: parameter_index,
+                binding: crate::context::ReceiverResultBinding::Parameter(parameter_index),
                 subject: actual,
                 protocol,
                 method: method_name.clone(),
@@ -609,6 +609,29 @@ impl TypeChecker {
         site: Span,
     ) -> crate::Result<()> {
         let subject = self.unifier.try_apply(&requirement.subject, site)?;
+        if let crate::context::ReceiverResultBinding::Application(parts) = &requirement.binding
+            && let Some(metadata) = self.core_metadata.clone()
+        {
+            use verum_ast::ty::ConsumedApplicationPart;
+            for owner in parts
+                .iter()
+                .filter_map(|part| match part {
+                    ConsumedApplicationPart::Nominal { owner, .. } => Some(owner),
+                    _ => None,
+                })
+                .chain(std::iter::once(&requirement.protocol))
+            {
+                let Some(descriptor) = Self::metadata_type_with_declaring_key(&metadata, owner)
+                else {
+                    continue;
+                };
+                if let Some((module, name)) = owner.rsplit_once('.') {
+                    if descriptor.source_declaration.is_some() || owner == &requirement.protocol {
+                        self.ensure_mounted_type_loaded_with_parameter_key(name, module);
+                    }
+                }
+            }
+        }
         if let Type::Var(variable) = &subject
             && self.unifier.is_rigid(*variable)
             && let Some(forwarder) = &self.source_type_registration.receiver_result_forwarder
@@ -635,6 +658,34 @@ impl TypeChecker {
                 );
             }
             return Ok(());
+        }
+        if !self.protocol_dispatch_type_is_known(&subject)
+            && let Some(arguments) = requirement.consuming_arguments
+            && matches!(&subject, Type::Named { args, .. } | Type::Generic { args, .. } if !args.is_empty())
+            && self.source_type_registration.applied_consumption.is_some()
+        {
+            let methods = self.applied_protocol_methods_in_hierarchy(
+                &requirement.protocol,
+                &[],
+                super::protocol_methods::ProtocolMethodReceiver::Call(&subject),
+                &requirement.method,
+                site,
+            )?;
+            if let [member] = methods.as_slice()
+                && member.owner == requirement.protocol
+                && member.arguments.is_empty()
+                && member.method.receiver_kind() == Some(ReceiverKind::SelfValue)
+                && matches!(&member.method.ty, Type::Function { params, .. } if params.len() == usize::from(arguments))
+                && self.defer_applied_consumption(
+                    &subject,
+                    &Self::text_to_path(&requirement.protocol),
+                    &requirement.method,
+                    &member.method.ty,
+                    site,
+                )?
+            {
+                return Ok(());
+            }
         }
         if self.protocol_dispatch_type_is_known(&subject) {
             if let Some(arguments) = requirement.consuming_arguments {

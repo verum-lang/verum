@@ -254,6 +254,16 @@ impl TypeChecker {
                         // against the selected implementation at a consuming call.
                         continue;
                     }
+                    if let verum_ast::ty::WherePredicateKind::ConsumedApplications(requirements) = &predicate.kind {
+                        // Only the empty attestation on a checked consuming default
+                        // belongs to a method. Its receiver conditions are in scope.
+                        if !requirements.is_empty() || !scope.checks_consumed_result
+                            || scope.consumed_results.is_none()
+                        {
+                            return Err(invalid(predicate.span, "invalid consuming default mutation evidence"));
+                        }
+                        continue;
+                    }
                     let verum_ast::ty::WherePredicateKind::Type { ty, bounds } = &predicate.kind
                     else {
                         return Err(invalid(

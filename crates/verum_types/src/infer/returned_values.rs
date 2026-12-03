@@ -1782,6 +1782,98 @@ impl TypeChecker {
         outside.get(body.result) == Some(&true)
     }
 
+    pub(super) fn selected_borrowed_leaf(
+        &mut self,
+        body: &ReturnedValue,
+        subject: &Type,
+        kind: crate::core_metadata::ReceiverKind,
+        parameters: &[Type],
+        output: &Type,
+        span: verum_ast::Span,
+    ) -> Option<Option<Text>> {
+        use ReturnedValueNode as Node;
+        if !body.writes.is_empty()
+            || !body.locals.is_empty()
+            || body.nodes.len() > MAX_RETURNED_VALUE_STEPS
+        {
+            return None;
+        }
+        let declared = Type::reference(
+            kind == crate::core_metadata::ReceiverKind::SelfMut,
+            subject.clone(),
+        );
+        let facts =
+            self.returned_body_types(body, parameters, Some(&declared), Some(output), span)?;
+        if facts.writes_through_borrow
+            || !facts.writes.is_empty()
+            || body
+                .nodes
+                .iter()
+                .any(|node| matches!(node, Node::SelectedCall { .. }))
+        {
+            return None;
+        }
+        if !self.carries_stored_loan(output) {
+            return Some(None);
+        }
+        let mut pending = List::from_single(body.result);
+        let mut visited = Set::new();
+        let mut leaf = None;
+        while let Some(index) = pending.pop() {
+            if !visited.insert(index) {
+                continue;
+            }
+            let ty = facts.nodes.get(index)?;
+            if !self.carries_stored_loan(ty) {
+                continue;
+            }
+            match body.nodes.get(index)? {
+                Node::Field { source, name }
+                    if matches!(body.nodes.get(*source), Some(Node::Receiver))
+                        && matches!(
+                            ty,
+                            Type::Reference { mutable: false, .. }
+                                | Type::CheckedReference { mutable: false, .. }
+                        ) =>
+                {
+                    if leaf.as_ref().is_some_and(|known| known != name) {
+                        return None;
+                    }
+                    leaf = Some(name.clone());
+                }
+                Node::Tuple(parts) | Node::Variant { fields: parts, .. } => {
+                    pending.extend(parts.iter().copied())
+                }
+                Node::Record { fields, .. } => {
+                    pending.extend(fields.iter().map(|(_, value)| *value))
+                }
+                Node::Choice { arms, .. } => pending.extend(arms.iter().copied()),
+                _ => return None,
+            }
+            if pending.len() > MAX_RETURNED_VALUE_STEPS {
+                return None;
+            }
+        }
+        leaf.map(Some)
+    }
+
+    pub(super) fn selected_field_contents(
+        &mut self,
+        expression: &Expr,
+        declared: &Type,
+        fields: &[Text],
+        span: verum_ast::Span,
+    ) -> Option<List<RecordReceiver>> {
+        let target = self.borrowed_input_field_type(declared, false, fields, span)?;
+        let mut places =
+            self.closed_call_input_origins(expression, declared, CallInputUse::Observed)?;
+        for place in &mut places {
+            place.fields.extend(fields.iter().cloned());
+        }
+        self.read_value_origins(Type::reference(false, target), places, span, true)
+            .map(|(_, contents)| contents)
+    }
+
     pub(super) fn constructor_accepts_match_payload(
         &mut self,
         body: &ReturnedValue,
