@@ -1128,6 +1128,8 @@ pub struct VbcCodegen {
     /// compiled — compile_function's name lookup bound every sibling
     /// to the slot-winner's id and the dedupe kept one).
     impl_method_registrations: HashMap<String, Vec<impl_method_registrations::ImplMethodRegistration>>,
+    /// Whether a checked indexed List declaration selects runtime storage or a specialized body.
+    indexed_list_members: Map<(Text, verum_ast::Span), bool>,
     /// The declaring protocol of each locally registered default body.
     default_method_protocols: HashMap<FunctionId, crate::types::TypeId>,
 
@@ -2424,6 +2426,7 @@ impl VbcCodegen {
             type_name_first_qualifier: std::collections::HashMap::new(),
             ambiguous_bare_type_names: std::collections::HashSet::new(),
             impl_method_registrations: HashMap::new(),
+            indexed_list_members: Map::new(),
             default_method_protocols: HashMap::new(),
             current_impl_ast_generics: None,
             current_impl_definition: None,
@@ -9885,6 +9888,21 @@ impl VbcCodegen {
     }
 
     fn collect_declarations(&mut self, item: &Item) -> CodegenResult<()> {
+        if let ItemKind::Impl(declaration) = &item.kind {
+            use crate::intrinsics::registry::IndexedListOperation;
+            let module = self.ctx.current_source_module.as_deref().unwrap_or_else(|| self.source_module_root());
+            if WKT::from_declaration(WKT::List.as_str(), module) == Some(WKT::List) {
+                let module = Text::from(module);
+                for member in &declaration.items {
+                    let verum_ast::decl::ImplItemKind::Function(function) = &member.kind else { continue };
+                    let arity = function.params.len().saturating_sub(1);
+                    if IndexedListOperation::select(WKT::List, function.name.as_str(), arity).is_some() {
+                        let builtin = IndexedListOperation::declaration(&module, declaration, function).is_some();
+                        self.indexed_list_members.insert((module.clone(), function.span), builtin);
+                    }
+                }
+            }
+        }
         let definition = if matches!(&item.kind, ItemKind::Impl(_)) {
             Some(self.implementation_source_definition(item)?)
         } else { None };

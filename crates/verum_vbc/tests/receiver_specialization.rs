@@ -9,6 +9,33 @@ use verum_vbc::{
 };
 
 #[test]
+fn indexed_storage_belongs_to_the_unconstrained_list_implementation() {
+    use verum_ast::{ItemKind, decl::ImplItemKind};
+    use verum_vbc::intrinsics::registry::IndexedListOperation;
+
+    let standard = include_str!("../../../core/collections/list.vr");
+    let additions = r#"
+        implement List<Int> { fn remove(&mut self, index: Int) -> Int { 909 } }
+        implement<T: Clone> List<T> { fn insert(&mut self, index: Int, item: T) {} }
+    "#;
+    let program = format!("{standard}\n{additions}");
+    let ast = Parser::new(&program).parse_module().unwrap();
+    let mut matched = verum_common::List::new();
+    for item in &ast.items {
+        let ItemKind::Impl(owner) = &item.kind else { continue };
+        for member in &owner.items {
+            let ImplItemKind::Function(function) = &member.kind else { continue };
+            assert_eq!(IndexedListOperation::declaration("client.collections", owner, function), None);
+            if let Some(operation) = IndexedListOperation::declaration("core.collections.list", owner, function) {
+                assert!((function.span.start as usize) < standard.len());
+                matched.push(operation);
+            }
+        }
+    }
+    assert_eq!(matched.as_slice(), &[IndexedListOperation::Insert, IndexedListOperation::Remove]);
+}
+
+#[test]
 fn specialized_self_selects_its_own_body_in_either_declaration_order() {
     let integer = "implement Measure for Cell<Int> { fn width(&self) -> Int { 41 } }";
     let boolean = "implement Measure for Cell<Bool> { fn width(&self) -> Int { 73 } }";

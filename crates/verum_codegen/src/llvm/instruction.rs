@@ -16269,6 +16269,10 @@ fn lower_call_method<'ctx>(
     // len/is_empty go through compiled list.vr via Strategy 1/2.
     let is_list_method = ctx.is_list_register(receiver.0) || method_name_str.starts_with("List.");
     if is_list_method {
+        use verum_vbc::intrinsics::registry::IndexedListOperation;
+        let indexed = IndexedListOperation::select(
+            verum_common::well_known_types::WellKnownType::List, bare_method_early, usize::from(args.count),
+        );
         match bare_method_early {
             "contains" if args.count == 1 => {
                 // Inline linear scan: iterate backing array, compare with value
@@ -17288,7 +17292,7 @@ fn lower_call_method<'ctx>(
                 ctx.set_register(dst.0, ctx.types().i64_type().const_zero().into());
                 return Ok(());
             }
-            "insert" if args.count == 2 => {
+            _ if indexed == Some(IndexedListOperation::Insert) => {
                 // Insert at index via LLVM IR helper (emitted by define_list_ir_helpers)
                 let recv_val = deref_marked_receiver(ctx, receiver.0, "recv_slot")?;
                 let list_ptr = as_ptr(ctx, recv_val, "list_ptr")?;
@@ -17310,7 +17314,7 @@ fn lower_call_method<'ctx>(
                 ctx.set_register(dst.0, i64_type.const_zero().into());
                 return Ok(());
             }
-            "remove" if args.count == 1 => {
+            _ if indexed == Some(IndexedListOperation::Remove) => {
                 // Remove at index via LLVM IR helper (emitted by define_list_ir_helpers)
                 let recv_val = deref_marked_receiver(ctx, receiver.0, "recv_slot")?;
                 let list_ptr = as_ptr(ctx, recv_val, "list_ptr")?;

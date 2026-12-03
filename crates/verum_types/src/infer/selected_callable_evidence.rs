@@ -1470,6 +1470,43 @@ impl TypeChecker {
             })
     }
 
+    pub(in crate::infer) fn selected_indexed_list_operation(
+        &self,
+        site: Span,
+        method: &verum_ast::Ident,
+        arity: usize,
+    ) -> Option<verum_vbc::intrinsics::registry::IndexedListOperation> {
+        use verum_common::well_known_types::WellKnownType;
+        use verum_vbc::intrinsics::registry::IndexedListOperation;
+        let operation = IndexedListOperation::select(WellKnownType::List, method.as_str(), arity)?;
+        let (module, function) = self.type_registry.callable_declaration(site)?;
+        if WellKnownType::from_declaration(WellKnownType::List.as_str(), module)
+            != Some(WellKnownType::List)
+        {
+            return None;
+        }
+        let verum_ast::expr::ResolvedCallTarget::StaticCall {
+            source_method: Some((selected, location)),
+            ..
+        } = self.resolved_call_targets.get(&site)?
+        else {
+            return None;
+        };
+        if selected != module
+            || *location != function.span
+            || function.name.name != method.name
+            || function.body.is_none()
+        {
+            return None;
+        }
+        let source = self.selected_callable_source(site, module, function)?;
+        let ItemKind::Impl(owner) = &source.source.module().items[source.item].kind else {
+            return None;
+        };
+        (IndexedListOperation::declaration(module, owner, function) == Some(operation))
+            .then_some(operation)
+    }
+
     /// Resolve in the checker's call-site environment before traversing a
     /// provider's body. Generated declarations can share names and spans.
     pub(super) fn selected_callable_source(

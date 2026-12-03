@@ -10608,6 +10608,10 @@ pub(super) fn dispatch_array_method(
 
     let len = get_array_length(ptr, header)?;
     let caller_base = state.reg_base();
+    use crate::intrinsics::registry::IndexedListOperation;
+    let indexed = (header.type_id == TypeId::LIST).then(|| IndexedListOperation::select(
+        verum_common::well_known_types::WellKnownType::List, method, usize::from(args.count),
+    )).flatten();
 
     match method {
         "collect" => {
@@ -10735,10 +10739,7 @@ pub(super) fn dispatch_array_method(
                 Ok(Some(result))
             }
         }
-        "insert" => {
-            if header.type_id != TypeId::LIST {
-                return Ok(None);
-            }
+        _ if indexed == Some(IndexedListOperation::Insert) => {
             let idx = state.registers.get(caller_base, Reg(args.start.0)).as_i64() as usize;
             let new_val = state.registers.get(caller_base, Reg(args.start.0 + 1));
             // First push a dummy to ensure capacity (this also increments len)
@@ -10761,10 +10762,7 @@ pub(super) fn dispatch_array_method(
             }
             Ok(Some(Value::unit()))
         }
-        "remove" => {
-            if header.type_id != TypeId::LIST {
-                return Ok(None);
-            }
+        _ if indexed == Some(IndexedListOperation::Remove) => {
             let idx = state.registers.get(caller_base, Reg(args.start.0)).as_i64() as usize;
             let data_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) as *mut Value };
             let current_len = unsafe { (*data_ptr).as_i64() } as usize;

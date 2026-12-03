@@ -3002,6 +3002,67 @@ impl TypeChecker {
         self.retain_slot_payload(owner, value, &parameters[payload], span)
     }
 
+    /// Report whether the chosen indexed storage operation accounted for its
+    /// result. A removal always preserves the other elements' loans, even
+    /// when a prior write prevents an exact bound on the removed value.
+    pub(super) fn observe_indexed_list_transfer(
+        &mut self,
+        span: verum_ast::Span,
+        receiver: &Expr,
+        member: &verum_ast::Ident,
+        args: &[Expr],
+    ) -> crate::Result<Option<bool>> {
+        use verum_vbc::intrinsics::registry::IndexedListOperation;
+        let Some(operation) = self.selected_indexed_list_operation(span, member, args.len()) else {
+            return Ok(None);
+        };
+        let Some(Type::Reference {
+            mutable: true,
+            inner,
+        }) = self.type_registry.declared_receiver(span)
+        else {
+            return Ok(None);
+        };
+        let Some(element) = self.declared_list_element(inner) else {
+            return Ok(None);
+        };
+        let Some(Type::Function {
+            params,
+            return_type,
+            ..
+        }) = self.type_registry.lookup_call_target(span)
+        else {
+            return Ok(None);
+        };
+        if params.first() != Some(&Type::Int)
+            || params.len() != args.len()
+            || args
+                .iter()
+                .any(|arg| self.deref_adjustments.contains_key(&arg.span))
+        {
+            return Ok(None);
+        }
+        match operation {
+            IndexedListOperation::Insert
+                if self.types_equivalent(&element, &params[1])
+                    && self.unifier.apply(return_type) == Type::Unit =>
+            {
+                Ok(self
+                    .retain_slot_payload(receiver, &args[1], &element, span)?
+                    .then_some(true))
+            }
+            IndexedListOperation::Remove if self.types_equivalent(&element, return_type) => {
+                let origins = self.slot_value_origins(receiver, &element, true);
+                let complete = origins.is_some();
+                if complete {
+                    self.record_owned_value_origins(span, origins, true);
+                }
+                Ok(Some(complete))
+            }
+            _ => Ok(None),
+        }
+    }
+
     /// A dynamically intercepted method is selected by its nominal runtime
     /// owner. A source extension, protocol member, or signature without the
     /// declared element operand cannot grant the same write contract.

@@ -11502,6 +11502,7 @@ impl VbcCodegen {
                         recv,
                         args,
                         type_args,
+                        source_method.as_ref(),
                     )?
                 {
                     return Ok(redirect);
@@ -12411,6 +12412,7 @@ impl VbcCodegen {
         receiver: &Expr,
         args: &verum_common::List<Expr>,
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
+        checked_source: Option<&(verum_common::Text, verum_ast::Span)>,
     ) -> CodegenResult<Option<Option<Reg>>> {
         // The TYPE component is the segment before the final `.method`,
         // tolerating a mount-upgraded `module.path.Type.method` form
@@ -12446,8 +12448,21 @@ impl VbcCodegen {
         // dispatcher routes through `dispatch_primitive_method` /
         // `dispatch_array_method` first, then falls back to the
         // compiled body for non-intercepted methods.
+        // A checked source specialization owns its body. A checked standard
+        // declaration uses List storage and keeps its identity through dispatch.
+        let indexed_source = if let Some(source) = checked_source
+            && let Some(owner) = verum_common::well_known_types::WellKnownType::from_name(base_type)
+            && crate::intrinsics::registry::IndexedListOperation::select(owner, method_name, args.len()).is_some()
+        {
+            match self.indexed_list_members.get(source) {
+                Some(false) => return Ok(None),
+                Some(true) => Some(source),
+                None if verum_common::well_known_types::WellKnownType::from_declaration(base_type, &source.0) != Some(owner) => return Ok(None),
+                None => None,
+            }
+        } else { None };
         let method_ident = verum_ast::Ident::new(method_name, receiver.span);
-        let result = self.compile_method_call(receiver, &method_ident, args, None, type_args)?;
+        let result = self.compile_method_call_inner(receiver, &method_ident, args, None, type_args, false, indexed_source)?;
         Ok(Some(result))
     }
 
@@ -13137,7 +13152,7 @@ impl VbcCodegen {
         }
         let adjusted = Expr::ident(verum_ast::Ident::new(binding.clone(), span));
         let result = self.compile_method_call_inner(
-            &adjusted, method, args, resolved_target, type_args, receiver_is_borrowed,
+            &adjusted, method, args, resolved_target, type_args, receiver_is_borrowed, None,
         );
         if let Ok(Some(reg)) = &result {
             self.ctx.emit(Instruction::Mov {
@@ -13290,7 +13305,7 @@ impl VbcCodegen {
         resolved_target: Option<&verum_ast::expr::ResolvedCallTarget>,
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
     ) -> CodegenResult<Option<Reg>> {
-        self.compile_method_call_inner(receiver, method, args, resolved_target, type_args, false)
+        self.compile_method_call_inner(receiver, method, args, resolved_target, type_args, false, None)
     }
 
     pub(super) fn type_parameter_static_receiver(&self, receiver: &Expr) -> CodegenResult<Option<crate::types::TypeRef>> {
@@ -13327,6 +13342,7 @@ impl VbcCodegen {
         resolved_target: Option<&verum_ast::expr::ResolvedCallTarget>,
         type_args: &verum_common::List<verum_ast::ty::GenericArg>,
         receiver_is_borrowed: bool,
+        indexed_source: Option<&(verum_common::Text, verum_ast::Span)>,
     ) -> CodegenResult<Option<Reg>> {
         self.constrain_open_list_receiver(receiver, method.as_str(), args, type_args)?;
         // ──────────────────────────────────────────────────────────
@@ -16358,7 +16374,7 @@ impl VbcCodegen {
         let specialized = match applied_method {
             Some(function) => Some(function),
             None => self.receiver_specialization(&effective_method_name,
-                receiver_result_declaration.as_ref(), args.len() + 1, None)?.cloned(),
+                receiver_result_declaration.as_ref(), args.len() + 1, indexed_source)?.cloned(),
         };
         let exact_receiver_target = specialized.as_ref().filter(|info| info.has_source_body)
             .map(|info| info.id.0);
@@ -16413,9 +16429,19 @@ impl VbcCodegen {
                 .is_some_and(|descriptor| descriptor.parent_type == Some(crate::types::TypeId::DEQUE))
         }) && receiver_result_declaration.as_ref().map(crate::receiver_methods::pointee)
             .and_then(|ty| ty.base_type_id()) == Some(crate::types::TypeId::DEQUE);
-        let devirt_func_id: Option<u32> = if receiver_slots == 0 {
-            // CallM retains the selected nominal owner; the static declaration
-            // authorizes arguments only, without a synthetic self parameter.
+        // A sibling specialization needs its own body. When method selection
+        // instead picks the ordinary List declaration, keep the same indexed
+        // storage dispatch it would have used without that sibling.
+        let selected_list_storage = indexed_source.is_some() || exact_receiver_target.is_some()
+            && receiver_result_declaration.as_ref().map(crate::receiver_methods::pointee)
+                .and_then(|ty| ty.base_type_id()) == Some(crate::types::TypeId::LIST)
+            && resolved_method.as_ref().and_then(|method| self.declared_callable_descriptors.get(&method.id))
+                .is_some_and(|descriptor| descriptor.origin_module.and_then(|id| self.ctx.strings.get(id.0 as usize))
+                    .zip(descriptor.source_signature.as_ref()).is_some_and(|(module, source)|
+                        self.indexed_list_members.get(&(module.as_str().into(), source.span)) == Some(&true)));
+        let devirt_func_id: Option<u32> = if receiver_slots == 0 || selected_list_storage {
+            // Associated methods retain their nominal owner. Indexed List
+            // operations use the checked declaration's runtime storage handler.
             None
         } else if exact_receiver_target.is_some() {
             exact_receiver_target

@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: collections, ownership
+// @expected-error: E312
+// @expected-error-count: 1
+
+module list_indexed_element_escape;
+mount core.collections.list.List;
+mount core.base.memory.Heap;
+
+type Payload<T> is { value: T };
+
+fn transfer<T>(entries: &mut List<T>) -> T { entries.remove(0) }
+
+fn escape() -> Heap<Payload<&Int>> {
+    let local = 73;
+    let mut entries: List<Heap<Payload<&Int>>> = [Heap.new(Payload { value: &local })];
+    transfer(&mut entries)
+}

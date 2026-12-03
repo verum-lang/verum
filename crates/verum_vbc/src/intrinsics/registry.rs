@@ -54,6 +54,118 @@ pub fn appends_owned_element(
         && explicit_arity == 1
 }
 
+/// Indexed members of the runtime List. Inserting transfers the incoming
+/// element. Removing transfers an element already present in the allocation.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum IndexedListOperation {
+    /// Transfer the incoming element into the backing allocation.
+    Insert,
+    /// Return the element previously stored at the index.
+    Remove,
+}
+
+impl IndexedListOperation {
+    /// Select the indexed operation for this canonical owner, member and argument count.
+    pub fn select(
+        owner: verum_common::well_known_types::WellKnownType,
+        member: &str,
+        arity: usize,
+    ) -> Option<Self> {
+        use verum_common::well_known_types::WellKnownType;
+        match (owner, member, arity) {
+            (WellKnownType::List, "insert", 2) => Some(Self::Insert),
+            (WellKnownType::List, "remove", 1) => Some(Self::Remove),
+            _ => None,
+        }
+    }
+
+    /// Only the unconstrained inherent implementation of the canonical List
+    /// owns these two runtime methods. A specialized implementation keeps its
+    /// selected body even when its method name and argument types coincide.
+    pub fn declaration(
+        module: &str,
+        declaration: &verum_ast::decl::ImplDecl,
+        method: &verum_ast::FunctionDecl,
+    ) -> Option<Self> {
+        use verum_ast::{
+            FunctionParamKind, GenericArg, TypeKind, decl::ImplKind, ty::GenericParamKind,
+        };
+        use verum_common::well_known_types::WellKnownType;
+        let (receiver, operands) = method.params.split_first()?;
+        let operation = Self::select(WellKnownType::List, method.name.as_str(), operands.len())?;
+        let ImplKind::Inherent(target) = &declaration.kind else {
+            return None;
+        };
+        let [parameter] = declaration.generics.as_slice() else {
+            return None;
+        };
+        let GenericParamKind::Type {
+            name,
+            bounds,
+            default: None,
+        } = &parameter.kind
+        else {
+            return None;
+        };
+        let TypeKind::Generic { base, args } = &target.kind else {
+            return None;
+        };
+        let TypeKind::Path(owner) = &base.kind else {
+            return None;
+        };
+        let [GenericArg::Type(argument)] = args.as_slice() else {
+            return None;
+        };
+        let is_element = |ty: &verum_ast::Type| {
+            matches!(&ty.kind, TypeKind::Path(path)
+            if path.as_ident().is_some_and(|id| id.name == name.name))
+        };
+        if WellKnownType::from_declaration(owner.as_ident()?.as_str(), module)
+            != Some(WellKnownType::List)
+            || declaration.is_unsafe
+            || declaration.specialize_attr.is_some()
+            || declaration.generic_where_clause.is_some()
+            || declaration.meta_where_clause.is_some()
+            || parameter.is_implicit
+            || !bounds.is_empty()
+            || !is_element(argument)
+            || !matches!(receiver.kind, FunctionParamKind::SelfRefMut)
+            || method.params.iter().any(|p| !p.attributes.is_empty())
+            || method.is_async
+            || method.is_generator
+            || method.is_meta
+            || method.is_unsafe
+            || method.is_variadic
+            || !method.attributes.is_empty()
+            || method.std_attr.is_some()
+            || method.throws_clause.is_some()
+            || method.extern_abi.is_some()
+            || method.generic_where_clause.is_some()
+            || method.meta_where_clause.is_some()
+            || !method.requires.is_empty()
+            || !method.ensures.is_empty()
+            || !method.contexts.is_empty()
+            || !method.generics.is_empty()
+            || !matches!(&operands[0].kind, FunctionParamKind::Regular { ty, default_value: None, .. } if matches!(ty.kind, TypeKind::Int))
+        {
+            return None;
+        }
+        match operation {
+            Self::Insert
+                if matches!(&operands[1].kind, FunctionParamKind::Regular { ty, default_value: None, .. } if is_element(ty))
+                    && method
+                        .return_type
+                        .as_ref()
+                        .is_none_or(|ty| matches!(ty.kind, TypeKind::Unit)) =>
+            {
+                Some(operation)
+            }
+            Self::Remove if method.return_type.as_ref().is_some_and(is_element) => Some(operation),
+            _ => None,
+        }
+    }
+}
+
 /// Inspect the environment of a live synchronous function without invoking it.
 pub const CALLABLE_ENVIRONMENT_QUERY: &str = "callable_is_environment_free";
 
