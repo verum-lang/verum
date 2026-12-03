@@ -95,7 +95,7 @@ public type InfinityFunctor<C, D> is protocol {
 /// The simplex map of a functor, with its source and target retained
 /// when it is stored or composed. The map can also be checked pointwise.
 public type FunctorAction<C, D> is {
-    map: fn(&Simplex) -> Simplex,
+    map: async fn(&Simplex) -> Simplex,
 };
 
 implement<C, D> FunctorAction<C, D> {
@@ -125,7 +125,7 @@ implement<C: InfinityCategory, D: InfinityCategory> FunctorAction<C, D> {
 
 /// Lift the simplex map of a declared ∞-functor.
 public fn functor_action<C, D, F: InfinityFunctor<C, D>>() -> FunctorAction<C, D> {
-    FunctorAction { map: |simplex| F.map_simplex(simplex) }
+    FunctorAction { map: |simplex: &Simplex| F.map_simplex(simplex) }
 }
 
 public fn identity_functor<C>() -> FunctorAction<C, C> {

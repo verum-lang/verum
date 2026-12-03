@@ -1,0 +1,15 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+module lifted_simplicial_map;
+mount core.math.infinity_category.functor_action;
+mount core.math.examples.{IdentityInfinityFunctor, PointSimplicialSet};
+mount core.math.simplicial.{simplex_two, simplex_vertex_count};
+fn probe_lift() -> Int {
+    let action = functor_action<PointSimplicialSet, PointSimplicialSet, IdentityInfinityFunctor>();
+    let input = simplex_two();
+    let result = action.apply(&input);
+    if result.dimension() == 2 && simplex_vertex_count(&result) == 3 { 73 } else { 1 }
+}
+fn main() -> Int { if probe_lift() == 73 { 0 } else { 1 } }

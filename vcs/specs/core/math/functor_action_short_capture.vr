@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+module borrowed_simplex_map;
+mount core.math.infinity_category.FunctorAction;
+mount core.math.simplicial.{Simplex, simplex_zero, simplex_one};
+fn escaped() -> FunctorAction<Int, Int> {
+    let local = 8;
+    let loan = &local;
+    FunctorAction.from_map(move |_input: &Simplex| if *loan == 0 { simplex_zero() } else { simplex_one() })
+}
