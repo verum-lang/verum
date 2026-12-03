@@ -239,8 +239,13 @@ impl TypeChecker {
             if !fields.values().any(|field| match field {
                 Type::Reference { mutable: true, inner } => matches!(inner.as_ref(), Type::DynProtocol { .. })
                     || !self.may_supply_call_borrow(inner),
+                // A managed container can hold aliases while the selected
+                // method only changes a disjoint field. Its declared storage
+                // qualifies the receiver for the body proof below.
                 ty => self.carries_stored_loan(ty)
-                    && (!self.may_store_writable_reference(ty) || self.monomorphic_record_field(ty)),
+                    && (!self.may_store_writable_reference(ty) || self.monomorphic_record_field(ty)
+                        || self.conversion_nominal_head(ty).is_some_and(|(owner, _)|
+                            self.declared_runtime_storage_carrier(&owner).is_some())),
             }) {
                 return None;
             }

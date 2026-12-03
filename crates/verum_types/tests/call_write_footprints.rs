@@ -2693,3 +2693,42 @@ fn forwarding_a_reborrow_to_a_generic_method_respects_the_actual_sink_layout() {
     let rejected = module_errors("format_writer", &caller("Stored"));
     assert!(rejected.iter().any(|e| e.contains("does not live long enough")), "{rejected:?}");
 }
+
+#[test]
+fn a_method_can_write_to_owned_history_beside_opaque_elements() {
+    let source = r#"
+        mount core.collections.list.List;
+        type Session<T> is { entries:List<T>, history:List<Int> };
+        implement<T> Session<T> {
+            fn remember(&mut self, value:Int) -> Int { self.history.push(value); value }
+        }
+    "#;
+    for (caller, expected) in [
+        (
+            "fn twice(mut session:Session<fn(&mut Int)>)->Int {
+                let a=session.remember(4); let b=session.remember(7); a+b
+            }",
+            None,
+        ),
+        (
+            "fn transfer(mut session:Session<&Int>)->Session<&Int> {
+                {let short=9;session.entries.push(&short);} session
+            }",
+            Some("does not live long enough"),
+        ),
+        (
+            "fn unknown(mut session:Session<fn(&mut Int)>, change:fn(&mut Session<fn(&mut Int)>))
+                -> Session<fn(&mut Int)> { change(&mut session); session }",
+            Some("cannot establish the lifetime"),
+        ),
+    ] {
+        let diagnostics = registered_errors([
+            ("core.collections.list", list_with_push()),
+            ("consumer", format!("{source} {caller}").into()),
+        ]);
+        match expected {
+            None => assert!(diagnostics.is_empty(), "{caller}: {diagnostics:?}"),
+            Some(message) => assert!(diagnostics.iter().any(|d| d.contains(message)), "{caller}: {diagnostics:?}"),
+        }
+    }
+}
