@@ -677,21 +677,19 @@ impl TypeChecker {
                             return false;
                         }
                         for argument in arguments {
-                            if calls.is_some() {
-                                // A live allocation owns smaller runtime values. Every
-                                // distinct element type and its destructor are still
-                                // checked once, including other cases of a recursive sum.
-                                if elements.contains(argument) { continue; }
-                                let mut element = argument.clone();
-                                let mut shape = List::from_single(&mut element);
-                                while let Some(node) = shape.pop() {
-                                    let Some(next) = remaining.checked_sub(1) else { return false; };
-                                    remaining = next;
-                                    node.for_each_child_mut(|child| shape.push(child));
-                                }
-                                drop(shape);
-                                elements.push(element);
+                            // A backing allocation owns smaller runtime values. Both
+                            // cleanup proofs check each distinct payload, including
+                            // every alternative of a recursively stored sum.
+                            if elements.contains(argument) { continue; }
+                            let mut element = argument.clone();
+                            let mut shape = List::from_single(&mut element);
+                            while let Some(node) = shape.pop() {
+                                let Some(next) = remaining.checked_sub(1) else { return false; };
+                                remaining = next;
+                                node.for_each_child_mut(|child| shape.push(child));
                             }
+                            drop(shape);
+                            elements.push(element);
                             pending.push(Step::Inspect(argument.clone()));
                         }
                         if builtin_spine { continue; }

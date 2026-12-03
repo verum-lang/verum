@@ -2187,6 +2187,43 @@ fn replacing_a_recursive_collection_checks_every_owned_component() {
 }
 
 #[test]
+fn disjoint_receiver_updates_can_return_recursive_owned_data() {
+    let map = "public type Map<K,V> is { keys: &unsafe K, values: &unsafe V };";
+    for (extra_case, accepted) in [
+        ("Number(Int)", true),
+        ("Deferred(List<Guard>)", false),
+        ("Borrowed(&Int)", false),
+    ] {
+        let provider = format!(
+            "mount core.collections.list.List; mount core.collections.map.Map;
+             mount core.base.protocols.Drop;
+             type Guard is {{ marker: Int }};
+             implement Drop for Guard {{ fn drop(&mut self) {{}} }}
+             public type Node is Empty | Array(List<Node>) | Object(Map<Int, Node>) | {extra_case};
+             public type Session is {{ prior: List<fn(&mut Int)>, counts: List<Int> }};
+             implement Session {{
+                 public fn advance(&mut self, n: Int) -> Node {{ self.counts.push(n); Node.Empty }}
+             }}"
+        );
+        let found = registered_errors([
+            ("core.base.protocols", "public type Drop is protocol { fn drop(&mut self); };".into()),
+            ("core.collections.list", list_with_push()),
+            ("core.collections.map", map.into()),
+            ("app.session", provider.into()),
+            ("consumer", "mount app.session.Session;
+                fn advance_twice(mut session: Session) -> Session {
+                    session.advance(4); session.advance(7); session
+                }".into()),
+        ]);
+        if accepted {
+            assert!(found.is_empty(), "{extra_case}: {found:?}");
+        } else {
+            assert!(found.iter().any(|e| e.contains("possible write")), "{extra_case}: {found:?}");
+        }
+    }
+}
+
+#[test]
 fn discarded_positional_owners_use_their_instantiated_components() {
     let products = "type Stamp is (Int); type Pair<T> is (T,Stamp);
         type Envelope<T> is {public owner:&mut T,public borrowed:&Int,public route:Pair<Int>};
