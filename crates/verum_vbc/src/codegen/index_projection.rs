@@ -615,9 +615,16 @@ impl VbcCodegen {
             // an owned field still needs writable storage all the way to its owner.
             let writes_field = !matches!(self.projection_operand_declaration(base),
                 Some(crate::types::TypeRef::Reference { .. }));
-            let (owner, _, ordinal) = self.compile_field_storage(expr, &field.name, writes_field)?;
+            let (owner, declaration, ordinal) =
+                self.compile_field_storage(expr, &field.name, writes_field)?;
             let value = self.ctx.alloc_temp();
-            self.ctx.emit(Instruction::GetF { dst: value, obj: owner, field_idx: ordinal });
+            let instruction = match self.foreign_scalar_field(
+                expr, owner, declaration.base_type_id(), &field.name, ordinal,
+            )? {
+                Some(field) => field.load(value, owner),
+                None => Instruction::GetF { dst: value, obj: owner, field_idx: ordinal },
+            };
+            self.ctx.emit(instruction);
             self.ctx.free_temp(owner);
             Ok(value)
         } else {

@@ -14,6 +14,53 @@ use verum_vbc::{
 };
 
 #[test]
+fn indexing_a_foreign_inline_array_does_not_read_a_managed_slot() {
+    let record = "@repr(C) type Payload is { lead: Byte, words: [UInt32; 2], tail: Byte };";
+    for body in [
+        "fn change(p: *mut Payload, i: Int) { unsafe { (*p).words[i] = 77_u32; } }",
+        "fn change(p: *mut Payload, i: Int) { let item = unsafe { &mut *p }; item.words[i] = 77_u32; }",
+    ] {
+        let ast = Parser::new(&format!("{record}\n{body}"))
+            .parse_module()
+            .unwrap();
+        let error = VbcCodegen::new().compile_module(&ast).unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("foreign field words requires an aggregate value projection"),
+            "{error}"
+        );
+    }
+
+    let source = format!(
+        "{record}\n{}",
+        r#"
+        fn managed(i: Int) -> Int {
+            let mut item = Payload { lead: 9_u8, words: [11_u32, 13_u32], tail: 7_u8 };
+            item.words[i] = 73_u32;
+            if item.lead == 9_u8 && item.tail == 7_u8 && item.words[0] == 11_u32 {
+                item.words[1] as Int
+            } else { 1 }
+        }
+    "#
+    );
+    let module = VbcCodegen::new()
+        .compile_module(&Parser::new(&source).parse_module().unwrap())
+        .unwrap();
+    let restored =
+        verum_vbc::deserialize::deserialize_module_validated(&serialize_module(&module).unwrap())
+            .unwrap();
+    for image in [module, restored] {
+        let entry = image.find_function_by_name("managed").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        let result = vm
+            .execute_function_with_args(entry, &[Value::from_i64(1)])
+            .unwrap();
+        assert_eq!(result.try_as_i64(), Some(73));
+    }
+}
+
+#[test]
 fn same_named_record_declarations_keep_their_own_foreign_layouts() {
     use verum_vbc::codegen::ItemFailurePolicy;
     use verum_vbc::deserialize::deserialize_module_validated;

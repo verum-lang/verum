@@ -28545,7 +28545,7 @@ impl VbcCodegen {
         }
     }
 
-    fn foreign_scalar_field(
+    pub(super) fn foreign_scalar_field(
         &mut self, base: &Expr, register: Reg, owner: Option<crate::types::TypeId>, name: &str, ordinal: u32,
     ) -> CodegenResult<Option<crate::encoding::ForeignScalarField>> {
         let reborrow = self.foreign_record_reborrow_owner(base);
