@@ -51,7 +51,13 @@ fn independent_source_failures_are_reported_together_without_an_archive() {
     let core = root.path().join("core");
     std::fs::create_dir(&core).unwrap();
     std::fs::write(core.join("mod.vr"), "module core; public module first; public module second; public module valid;").unwrap();
-    std::fs::write(core.join("first.vr"), "module core.first; public fn first_failure() -> Int { true }").unwrap();
+    std::fs::write(core.join("first.vr"), r#"module core.first;
+public fn first_failure<T>(only_first: T) -> Int { true }
+public fn valid<T>(value: T) -> T { value }
+@cfg(any()) fn omitted() -> Int { missing_inactive }
+public fn independent() -> Bool { 41 }
+public fn leaked() -> Int { only_first }
+"#).unwrap();
     std::fs::write(core.join("second.vr"), "module core.second; public fn second_failure() -> Bool { 7 }").unwrap();
     std::fs::write(core.join("valid.vr"), "module core.valid; public fn valid() -> Int { 73 }").unwrap();
     let output = root.path().join("runtime.vbca");
@@ -64,7 +70,13 @@ fn independent_source_failures_are_reported_together_without_an_archive() {
         assert!(error.contains("core.first") && error.contains("core.second"), "{error}");
         let rendered = session.format_diagnostics();
         assert!(rendered.contains("first.vr") && rendered.contains("second.vr"), "{rendered}");
-        assert_eq!(session.error_count(), 2, "{rendered}");
+        assert_eq!(session.error_count(), 4, "{rendered}");
+        for location in ["first.vr:2:", "first.vr:5:", "first.vr:6:"] {
+            assert!(rendered.contains(location), "{location}: {rendered}");
+        }
+        let reported = session.diagnostics();
+        assert!(reported.iter().any(|d| d.code() == Some("E100") && d.message().contains("only_first")));
+        assert!(reported.iter().all(|d| !d.message().contains("missing_inactive")));
         let result = (error, rendered);
         if let Some(serial) = &serial {
             assert_eq!(&result, serial, "worker count changed diagnostics");

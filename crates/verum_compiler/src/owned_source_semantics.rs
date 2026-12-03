@@ -263,9 +263,13 @@ pub(crate) fn check_source_types(
                 if Some(index) == header { continue; }
                 if let Err(error) = checker.check_item(item) {
                     errors.push(render(&error));
-                    // A nested checker may return before restoring its local scope.
-                    // Do not check another item under the failed item's authority.
-                    break;
+                    // A named function restores its body scope on every exit.
+                    // Other declarations can leave partial module-level bindings.
+                    if !matches!(&item.kind, ItemKind::Function(_))
+                        || checker.check_analysis_control().is_err()
+                    {
+                        break;
+                    }
                 }
             }
         });
