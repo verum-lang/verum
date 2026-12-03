@@ -202,7 +202,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.101 carries the selected borrowed methods whose results an owned parameter supplies.
 /// VBC 2.102 records selected result requirements on an associated member of a consumed receiver.
 /// VBC 2.103 retains selected borrowed operations of inherent static method inputs.
-pub const VERSION_MINOR: u16 = 103;
+/// VBC 2.104 retains borrowed-input requirements of a selected protocol implementation.
+pub const VERSION_MINOR: u16 = 104;
+pub const IMPLEMENTATION_PARAMETER_RESULTS_VERSION: u16 = 104;
 pub const STATIC_BORROWED_PARAMETER_RESULTS_VERSION: u16 = 103;
 pub const SOURCE_CONSUMED_RECEIVER_RESULTS_VERSION: u16 = 102;
 pub const SOURCE_BORROWED_PARAMETER_RESULTS_VERSION: u16 = 101;

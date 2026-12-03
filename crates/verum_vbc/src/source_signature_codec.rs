@@ -52,11 +52,16 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::STATIC_BORROWED_PARAMETER_RESULTS_VERSION {
+    if minor >= crate::format::IMPLEMENTATION_PARAMETER_RESULTS_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
-    if features.static_borrowed_parameter_results {
+    if features.implementation_parameter_results {
+        return Err(VbcError::Deserialization(
+            "selected implementation parameter results require VBC 2.104; rebuild from source".into(),
+        ));
+    }
+    if minor < crate::format::STATIC_BORROWED_PARAMETER_RESULTS_VERSION && features.static_borrowed_parameter_results {
         return Err(VbcError::Deserialization(
             "static borrowed parameter-result requirements require VBC 2.103; rebuild from source".into(),
         ));

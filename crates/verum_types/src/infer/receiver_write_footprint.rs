@@ -228,11 +228,12 @@ impl TypeChecker {
         &mut self,
         span: Span,
     ) -> Option<ReceiverLoanWrites> {
-        // A body on the synchrony worklist must pass the same ownership
-        // check as an ordinary caller. Its receiver checker has no nested
-        // call queue: that checker follows receiver calls on its own worklist.
+        // Synchrony and consuming-result worklists check the enclosing body
+        // under its ordinary ownership rules. The nested receiver checker
+        // follows receiver calls on its own worklist.
         if self.source_type_registration.checking_callable_evidence
             && self.source_type_registration.nested_callable_calls.is_none()
+            && self.source_type_registration.consume_discovery.is_none()
         {
             return None;
         }

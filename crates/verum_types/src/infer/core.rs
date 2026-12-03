@@ -134,6 +134,11 @@ impl TypeChecker {
             // protocol method happens to have the same callable type.
             methods.insert(method_name, scheme);
         } else if !existing.declared_inherent
+            // Re-entering the same import can freshen every quantifier of a
+            // single implementation. Its lexical identity survives freshening.
+            && !(scheme.protocol_implementation.is_some()
+                && scheme.protocol_implementation == existing.protocol_implementation
+                && scheme.callable_source.is_some() && scheme.callable_source == existing.callable_source)
             && (existing.ty != scheme.ty || existing.impl_self_type != scheme.impl_self_type
                 || existing.callable_source != scheme.callable_source)
         {
@@ -457,14 +462,18 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
             ItemKind::Impl(impl_decl) => {
                 for impl_item in impl_decl.items.iter_mut() {
                     if let verum_ast::decl::ImplItemKind::Function(func) = &mut impl_item.kind {
-                        if matches!(impl_decl.kind, verum_ast::decl::ImplKind::Inherent(_))
-                            && verum_ast::source_signature::needs_checked_consumed_results(func)
+                        if (verum_ast::source_signature::needs_checked_consumed_results(func)
+                            || verum_ast::source_signature::needs_checked_parameter_writes(func))
                             && let Some((registry, _)) = table.inferred
                             && registry.checked_consumed_applications(func.span).is_some()
                         {
-                            verum_ast::source_signature::set_checked_static_borrowed_parameter_results(
-                                func, registry.inferred_borrowed_parameter_results(func.span),
-                            );
+                            let conditions = registry.inferred_borrowed_parameter_results(func.span);
+                            match &impl_decl.kind {
+                                verum_ast::decl::ImplKind::Inherent(_) if !func.is_method() =>
+                                    verum_ast::source_signature::set_checked_static_borrowed_parameter_results(func, conditions),
+                                _ =>
+                                    verum_ast::source_signature::set_checked_implementation_parameter_results(func, conditions),
+                            }
                         }
                         if let Some((registry, _)) = table.inferred
                             && let Some(conditions) = registry.checked_borrowed_callback_results(func.span)
@@ -3084,7 +3093,7 @@ impl TypeChecker {
         Ok(())
     }
 
-    fn register_stdlib_impls_for_target(&mut self, type_name: &Text) -> Vec<Text> {
+    pub(super) fn register_stdlib_impls_for_target(&mut self, type_name: &Text) -> Vec<Text> {
         use crate::protocol::ProtocolImpl;
         let mut proto_deps: Vec<Text> = Vec::new();
         // Take both descriptors and index positions from the installed snapshot;

@@ -5530,6 +5530,8 @@ impl TypeChecker {
                         if !method_type_bounds.is_empty() {
                             method_scheme = method_scheme.with_type_bounds(method_type_bounds);
                         }
+                        method_scheme.static_result_forwarder = verum_ast::source_signature::needs_checked_consumed_results(func);
+                        method_scheme.protocol_implementation = Some(impl_decl.span);
                         // Collect for later registration (after scope exit)
                         if crate::ctor_trace_enabled() {
                             eprintln!(
@@ -9424,13 +9426,17 @@ impl TypeChecker {
                         let callable_forwarder = checker.source_type_registration.callable_result_forwarder.take();
                         let borrowed_sites = std::mem::replace(&mut checker.source_type_registration.borrowed_callback_sites,
                             super::borrowed_callback_results::BorrowedCallbackSites::for_function(func));
-                        let owned_site = (!checker.in_impl_block || checker.in_inherent_impl)
-                            .then(|| super::owned_parameter_results::OwnedParameterResultSite::for_function(func)).flatten();
+                        let owned_site = super::owned_parameter_results::OwnedParameterResultSite::for_function(func);
                         let owned_site = std::mem::replace(&mut checker.source_type_registration.owned_parameter_result_site, owned_site);
+                        let owned_scope = checker.source_type_registration.owned_parameter_scope.take();
                         let forwarder = checker.source_type_registration.receiver_result_forwarder.take();
                         let applied = checker.source_type_registration.applied_consumption.take();
                         let result = checker.check_function_inner(func);
+                        if result.is_ok() {
+                            checker.finish_accumulated_result();
+                        }
                         checker.source_type_registration.applied_consumption = applied;
+                        checker.source_type_registration.owned_parameter_scope = owned_scope;
                         checker.source_type_registration.receiver_result_forwarder = forwarder;
                         checker.source_type_registration.captured_result_sites = sites;
                         checker.source_type_registration.captured_callable_sites = callable_sites;
@@ -9462,7 +9468,8 @@ impl TypeChecker {
             if !verum_ast::source_signature::borrowed_callback_parameters(func).is_empty() {
                 self.type_registry.complete_borrowed_callback_check(func.span, complete);
             }
-            if verum_ast::source_signature::needs_checked_consumed_results(func) {
+            if verum_ast::source_signature::needs_checked_consumed_results(func)
+                || verum_ast::source_signature::needs_checked_parameter_writes(func) {
                 self.type_registry.complete_consumed_result_check(func.span, complete);
             }
         }
@@ -9886,11 +9893,9 @@ impl TypeChecker {
         scheme.callable_results = self.signature_callable_results(func, &scheme)?;
         self.source_type_registration.callable_result_forwarder = self.callable_result_forwarder(func);
         self.source_type_registration.receiver_result_forwarder = self.receiver_result_forwarder(func);
+        self.source_type_registration.owned_parameter_scope = self.owned_parameter_scope(func);
         self.source_type_registration.applied_consumption = self.applied_consumption_scope(func);
-        if let Some(site) = &mut self.source_type_registration.owned_parameter_result_site {
-            site.protocol = scheme.receiver_results.iter().find(|condition| site.matches(condition))
-                .map(|condition| condition.protocol.clone());
-        }
+        self.resolve_owned_parameter_site(func, &scheme)?;
         for site in self.source_type_registration.captured_result_sites.values_mut() {
             site.declared_protocol = scheme.receiver_results.iter().find(|condition|
                 condition.binding == crate::context::ReceiverResultBinding::Parameter(site.parameter) && condition.method == site.method)
@@ -17165,6 +17170,13 @@ impl TypeChecker {
                 Some(Type::Function { params, .. }) if params.len() == args.len() => Some(params.as_slice()),
                 _ => None,
             };
+            if kind == Some(crate::core_metadata::ReceiverKind::SelfMut)
+                && let Some((owner, selected)) = tc.type_registry.callable_declaration(span).cloned()
+                && verum_ast::source_signature::needs_checked_parameter_writes(&selected)
+                && let Some(target) = &call_target
+            {
+                tc.check_forwarded_consuming_result(&owner, &selected, target, true, span)?;
+            }
             let precise_origins = tc.returned_call_value_origins(span, args, Some(receiver), true);
             let preserves_input_payloads = tc.type_registry.constructed_value(span).is_some()
                 || precise_origins.is_some();
@@ -22924,7 +22936,20 @@ impl TypeChecker {
                 .protocol_checker
                 .read()
                 .lookup_all_protocol_methods(&receiver_ty, &method_name_text);
-            if let Ok(candidates) = all_methods_result {
+            let qualified_name = format!("{}.{}", type_name, method_name);
+            // A signature-only protocol candidate has no selected method body or
+            // imported input obligations. Use the declaring scheme when one exists.
+            let slot: Text = format!("$static${method_name}").into();
+            let declared = self.inherent_methods.read().get(&Text::from(type_name.as_str()))
+                .and_then(|methods| methods.get(&slot)).cloned();
+            let declared = declared.or_else(|| self.lookup_static_or_load_from_metadata(&qualified_name));
+            let checked_static = declared.as_ref().is_some_and(|scheme| {
+                scheme.receiver_kind == Some(crate::core_metadata::ReceiverKind::None)
+                    && scheme.impl_self_type.is_some()
+                    && scheme.callable_source.as_ref().is_some_and(|(_, source)|
+                        verum_ast::source_signature::needs_checked_consumed_results(source))
+            });
+            if !checked_static && let Ok(candidates) = all_methods_result {
                 if candidates.len() == 1 {
                     // Single candidate - use directly (common fast path)
                     let method_ty = &candidates[0];
@@ -23016,8 +23041,7 @@ impl TypeChecker {
             }
 
             // Also check for variant constructors like Maybe<Int>.Some(42)
-            let qualified_name = format!("{}.{}", type_name, method_name);
-            if let Some(scheme) = self.lookup_static_or_load_from_metadata(&qualified_name) {
+            if let Some(scheme) = declared {
                 self.check_value_declaration_visibility(&scheme, span)?;
                 let instance = scheme.try_instantiate()
                     .map_err(|message| TypeError::UniverseBinding { message, span })?;

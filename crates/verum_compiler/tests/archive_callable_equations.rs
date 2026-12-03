@@ -3,6 +3,8 @@
 mod scoped_poll_results;
 #[path = "fixtures/static_parameter_results.rs"]
 mod static_parameter_results;
+#[path = "fixtures/implementation_parameter_results.rs"]
+mod implementation_parameter_results;
 
 use verum_ast::Module;
 use verum_common::{List, Shared, Text};

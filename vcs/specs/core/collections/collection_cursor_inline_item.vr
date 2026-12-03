@@ -1,0 +1,25 @@
+// @test: typecheck-fail
+// @level: L2
+// @tags: collections, iterator, ownership
+// @expected-error: E312
+
+module collection_cursor_inline_item;
+mount core.base.iterator.{Extend, Iterator};
+mount core.base.maybe.Maybe;
+mount core.collections.deque.Deque;
+
+type Inline is { value: Int, seen: Bool };
+implement Iterator for Inline {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> {
+        if self.seen { return Maybe.None; }
+        self.seen = true;
+        Maybe.Some(&self.value)
+    }
+}
+
+fn collect() -> Deque<&Int> {
+    let mut queue: Deque<&Int> = Deque.new();
+    queue.extend(Inline { value: 73, seen: false });
+    queue
+}

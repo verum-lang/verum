@@ -34,7 +34,8 @@ mod source_signature_wire;
 // Schema 16 records results that must outlive a mapper's ordinary argument.
 // Schema 17 records the selected borrowed methods of owned function parameters.
 // Schema 19 distinguishes checked inherent static inputs from older headers.
-pub const CORE_METADATA_VERSION: u32 = 19;
+// Schema 20 records the selected protocol implementation’s owned input obligations.
+pub const CORE_METADATA_VERSION: u32 = 20;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";
@@ -143,9 +144,11 @@ pub fn validate_source_callable_owners(metadata: &CoreMetadata) -> Result<(), Te
         let declaration = source.declaration()?;
         let inherent = matches!(declaration.kind, verum_ast::decl::ImplKind::Inherent(_));
         for item in declaration.items {
-            if inherent && let verum_ast::decl::ImplItemKind::Function(method) = &item.kind
-                && verum_ast::source_signature::needs_checked_consumed_results(method)
-                && verum_ast::source_signature::checked_static_borrowed_parameter_results(method).is_none()
+            if let verum_ast::decl::ImplItemKind::Function(method) = &item.kind
+                && (verum_ast::source_signature::needs_checked_consumed_results(method)
+                    || verum_ast::source_signature::needs_checked_parameter_writes(method))
+                && if inherent && !method.is_method() { verum_ast::source_signature::checked_static_borrowed_parameter_results(method).is_none() }
+                   else { verum_ast::source_signature::checked_implementation_parameter_results(method).is_none() }
             {
                 return Err(format!("{} lacks checked static borrowed parameter-result evidence; rebuild its declaring source", method.name.name).into());
             }

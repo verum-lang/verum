@@ -3070,9 +3070,9 @@ implement<T> IntoIterator for List<T> {
 // =============================================================================
 
 implement<T> FromIterator<T> for List<T> {
-    fn from_iter<I: Iterator<Item = T>>(iter: I) -> List<T> {
+    fn from_iter<I: Iterator<Item = T>>(mut iter: I) -> List<T> {
         let mut list = List.new();
-        for item in iter {
+        while let Maybe.Some(item) = iter.next() {
             list.push(item);
         }
         list

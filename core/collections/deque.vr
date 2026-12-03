@@ -1956,8 +1956,8 @@ implement<T> FromIterator<T> for Deque<T> {
 }
 
 implement<T> Extend<T> for Deque<T> {
-    fn extend<I: Iterator<Item = T>>(&mut self, iter: I) {
-        for v in iter {
+    fn extend<I: Iterator<Item = T>>(&mut self, mut iter: I) {
+        while let Maybe.Some(v) = iter.next() {
             self.push_back(v);
         }
     }

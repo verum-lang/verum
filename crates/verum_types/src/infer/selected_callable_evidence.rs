@@ -1061,15 +1061,16 @@ impl TypeChecker {
         owner: &Text,
         declaration: &Shared<FunctionDecl>,
         signature: &Type,
-        inherent_static: bool,
+        static_member: bool,
         site: Span,
     ) -> crate::Result<()> {
         if self.source_type_registration.checking_callable_evidence {
-            return self.check_discovered_consumption(owner, declaration, signature, inherent_static, site);
+            return self.check_discovered_consumption(owner, declaration, signature, static_member, site);
         }
         let signature = self.unifier.apply(signature);
         let Type::Function { params, return_type, .. } = &signature else { return Ok(()) };
-        if !self.carries_stored_loan(return_type) { return Ok(()) }
+        let writes_input_results = verum_ast::source_signature::needs_checked_parameter_writes(declaration);
+        if !writes_input_results && !self.carries_stored_loan(return_type) { return Ok(()) }
         let mut arguments = params.clone();
         let mut positions: List<_> = (0..params.len()).map(u16::try_from)
             .collect::<std::result::Result<_,_>>().map_err(|_|TypeError::OtherWithCodeSpanned {
@@ -1079,7 +1080,7 @@ impl TypeChecker {
         let mut remaining = MAX_SOURCE_CALL_STEPS;
         let mut visited = Set::new();
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
-        if inherent_static {
+        if static_member {
             let checked = self.checked_applied_source_signature(&owner, &declaration, true, &graph, &mut remaining, site)?;
             return self.check_static_input_results(&checked, params, site);
         }

@@ -585,6 +585,8 @@ pub struct ProtocolMethod {
 pub struct ProtocolMethodScope {
     /// The source signature accounts for a consumed receiver and its value operands.
     pub checks_consumed_result: bool,
+    /// An implementation of this static member can impose obligations on its owned arguments.
+    pub checks_implementation_inputs: bool,
     /// Body-free requirements of an inherited consuming method in its declaration.
     pub consumed_results: Option<List<verum_ast::ty::ConsumedResultCondition>>,
     /// Requirements on the declared method's ordinary mapper operands.

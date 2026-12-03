@@ -270,6 +270,9 @@ pub struct TypeScheme {
     pub(crate) callable_source: Option<(Text, Shared<verum_ast::FunctionDecl>)>,
     /// A directly declared receiver method takes precedence over protocol entries in the dispatch cache.
     pub(crate) declared_inherent: bool,
+    /// The lexical protocol implementation that supplied this callable. Its
+    /// declaring module is retained by `callable_source`.
+    pub(crate) protocol_implementation: Option<Span>,
     /// Writes through the declared mutable receiver, in this callable's own body.
     pub(crate) receiver_writes: List<(Span, OverwriteProjection)>,
     /// Conditional overwrites of named arguments forwarded by this source function.
@@ -691,6 +694,7 @@ impl TypeScheme {
             universe_params: List::new(),
             callable_source: None,
             declared_inherent: false,
+            protocol_implementation: None,
             receiver_writes: List::new(),
             forwarded_overwrites: List::new(),
             value_declaration: None,

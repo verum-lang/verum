@@ -1,0 +1,63 @@
+// @test: run
+// @level: L2
+// @tags: collections, iterator, ownership
+
+module collection_cursor_builders;
+mount core.base.iterator.{Extend, FromIterator, Iterator};
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.collections.deque.Deque;
+mount core.collections.heap.BinaryHeap;
+
+type Numbers is { index: Int };
+implement Iterator for Numbers {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        let value = match self.index { 0 => 12, 1 => 40, 2 => 21, _ => return Maybe.None };
+        self.index += 1;
+        Maybe.Some(value)
+    }
+    fn fold<B, F: fn(B, Self.Item) -> B>(self, seed: B, step: F) -> B { seed }
+}
+
+type Once is { value: &Int, seen: Bool };
+implement Iterator for Once {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> {
+        if self.seen { return Maybe.None; }
+        self.seen = true;
+        Maybe.Some(self.value)
+    }
+}
+
+fn collect_one(value: &Int) -> Deque<&Int> {
+    Deque<&Int>.from_iter(Once { value, seen: false })
+}
+
+fn probe_queue() -> Int {
+    let second = 73;
+    let mut queue = collect_one(&second);
+    match queue.pop_front() { Maybe.Some(item) => *item, Maybe.None => 0 }
+}
+
+fn probe_heap() -> Int {
+    let mut heap = BinaryHeap<Int>.from_iter(Numbers { index: 0 });
+    heap.extend(Numbers { index: 2 });
+    match heap.try_extend(Numbers { index: 1 }) { Result.Ok(_) => (), _ => return 0 }
+    let a = heap.pop();
+    let b = heap.pop();
+    let c = heap.pop();
+    let d = heap.pop();
+    let e = heap.pop();
+    let f = heap.pop();
+    match (a, b, c, d, e, f, heap.pop()) {
+        (Maybe.Some(40), Maybe.Some(40), Maybe.Some(21), Maybe.Some(21),
+         Maybe.Some(21), Maybe.Some(12), Maybe.None) => 73,
+        _ => 0,
+    }
+}
+
+fn main() {
+    assert_eq(probe_queue(), 73);
+    assert_eq(probe_heap(), 73);
+}

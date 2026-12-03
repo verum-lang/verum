@@ -905,8 +905,8 @@ implement<T: Ord> FromIterator<T> for BinaryHeap<T> {
 }
 
 implement<T: Ord> Extend<T> for BinaryHeap<T> {
-    fn extend<I: Iterator<Item = T>>(&mut self, iter: I) {
-        for v in iter {
+    fn extend<I: Iterator<Item = T>>(&mut self, mut iter: I) {
+        while let Maybe.Some(v) = iter.next() {
             self.push(v);
         }
     }
@@ -931,8 +931,8 @@ implement<T: Ord> BinaryHeap<T> {
     /// pushed before the failure stay in the heap (consistent with
     /// `List.try_push` semantics — partial success is observable but
     /// the heap invariant is preserved).
-    public fn try_extend<I: Iterator<Item = T>>(&mut self, iter: I) -> Result<Unit, AllocError> {
-        for v in iter {
+    public fn try_extend<I: Iterator<Item = T>>(&mut self, mut iter: I) -> Result<Unit, AllocError> {
+        while let Maybe.Some(v) = iter.next() {
             self.try_push(v)?;
         }
         Result.Ok(())

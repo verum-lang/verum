@@ -600,6 +600,18 @@ impl TypeChecker {
     ) -> Option<crate::context::TypeScheme> {
         if let Some(owner) = Self::metadata_function_owner(fd, metadata) {
             let key = Self::metadata_declaring_key(owner);
+            if fd.source_signature.as_ref().is_some_and(|source| !source.is_method()
+                && verum_ast::source_signature::checked_implementation_parameter_results(source).is_some())
+            {
+                self.register_stdlib_impls_for_target(&key);
+                let method = fd.name.as_str().rsplit('.').next().unwrap_or(fd.name.as_str());
+                let slot: Text = format!("$static${method}").into();
+                let methods = self.inherent_methods.read();
+                return methods.get(&key).and_then(|methods| methods.get(&slot))
+                    .filter(|scheme| scheme.callable_source.as_ref().is_some_and(|(_, declaration)|
+                        Some(&**declaration) == fd.source_signature.as_ref()))
+                    .cloned();
+            }
             if metadata.inherent_implementations.contains_key(&key) {
                 self.register_inherent_methods_from_metadata(&key, owner, metadata);
                 let method = fd.name.as_str().rsplit('.').next().unwrap_or(fd.name.as_str());

@@ -284,7 +284,7 @@ impl TypeChecker {
         function: &FunctionDecl,
     ) -> Option<crate::infer::source_type_registration::ReceiverResultForwarder> {
         use crate::infer::source_type_registration::ReceiverResultForwarder;
-        if (self.in_impl_block && !(self.in_inherent_impl && Self::is_static_result_forwarder(function)))
+        if (self.in_impl_block && !Self::is_static_result_forwarder(function))
             || function.generics.is_empty() {
             return None;
         }

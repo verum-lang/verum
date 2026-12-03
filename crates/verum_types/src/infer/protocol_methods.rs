@@ -135,6 +135,15 @@ impl TypeChecker {
         }
         self.check_static_call_arguments(operands, params)?;
         let result = self.unifier.apply(return_type);
+        if selected.method.scope.as_ref().is_some_and(|scope| scope.checks_implementation_inputs)
+            && self.carries_stored_loan(&result)
+        {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E312".into(),
+                msg: format!("cannot verify input obligations of the unselected static implementation of {method} on {ty}").into(),
+                span,
+            });
+        }
         let signature = self.unifier.apply(&signature);
         let _ = self.type_registry.register_bound_member_target(span, signature, &selected.method, None, None);
         Ok(Some(super::InferResult::method(result, Some(crate::core_metadata::ReceiverKind::None))))
@@ -160,6 +169,7 @@ impl TypeChecker {
         let mut scope = ProtocolMethodScope {
             borrowed_callback_results,
             checks_consumed_result: verum_ast::source_signature::needs_checked_consumed_default(method),
+            checks_implementation_inputs: verum_ast::source_signature::needs_checked_consumed_results(method),
             consumed_results: verum_ast::source_signature::checked_consumed_results(method).map(List::from),
             requires_unsafe: method.is_unsafe,
             is_generator: method.is_generator,
@@ -265,7 +275,10 @@ impl TypeChecker {
                         // against the selected implementation at a consuming call.
                         continue;
                     }
-                    if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_)) {
+                    // Implementation input conditions are applied from the selected
+                    // declaration, with its own method parameters in scope.
+                    if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ImplementationParameterResults(_)
+                        | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_)) {
                         continue;
                     }
                     if let verum_ast::ty::WherePredicateKind::ConsumedApplications(requirements) = &predicate.kind {

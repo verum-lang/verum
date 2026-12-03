@@ -5595,6 +5595,7 @@ impl TypeChecker {
                                 // CRITICAL: Also register STATIC protocol methods like From<T>.from(value)
                                 // Register method-level generic type parameters
                                 let mut method_type_param_names = List::new();
+                                let mut method_protocol_bounds = Map::new();
                                 let mut method_type_var_bounds: Map<TypeVar, List<Type>> =
                                     Map::new();
                                 for generic_param in &func.generics {
@@ -5620,6 +5621,16 @@ impl TypeChecker {
                                     }
                                 }
 
+                                // The method's full telescope is available here, including bounds
+                                // whose associated equations mention a later type parameter.
+                                for parameter in &func.generics {
+                                    let verum_ast::ty::GenericParamKind::Type { name, bounds, .. } = &parameter.kind else { continue };
+                                    let Some(Type::Var(variable)) = self.ctx.lookup_type(name.as_str()).cloned() else { continue };
+                                    let protocols = self.convert_type_bounds_for_receiver(bounds, Some(&Type::Var(variable)))?;
+                                    if !protocols.is_empty() {
+                                        method_protocol_bounds.insert(variable, protocols);
+                                    }
+                                }
                                 // Build method parameter types (all params - no self for static)
                                 let param_types: Result<List<Type>> = func
                                     .params
@@ -5706,6 +5717,11 @@ impl TypeChecker {
                                 if std::env::var("VERUM_TRACE_METHOD_LOOKUP").is_ok() { eprintln!("[implvc-set] site=decls.rs:5802 count={}", impl_vars_in_for_type.len()); }
 
                                 // Add type bounds for closure type inference
+                                let (method_clauses, method_equalities) =
+                                    self.collect_where_clause_bounds(func, &mut method_protocol_bounds, &mut method_type_var_bounds)?;
+                                method_scheme.var_protocol_bounds = method_protocol_bounds;
+                                method_scheme.where_clauses.extend(method_clauses);
+                                method_scheme.type_equalities.extend(method_equalities);
                                 if !method_type_var_bounds.is_empty() {
                                     method_scheme =
                                         method_scheme.with_type_bounds(method_type_var_bounds);
@@ -5715,6 +5731,9 @@ impl TypeChecker {
                                 );
 
                                 // Clean up method-level generic type parameters
+                                method_scheme.receiver_results.extend(self.borrowed_parameter_requirements(func, &method_scheme)?);
+                                method_scheme.static_result_forwarder = verum_ast::source_signature::needs_checked_consumed_results(func);
+                                method_scheme.protocol_implementation = Some(impl_decl.span);
                                 for param_name in method_type_param_names {
                                     self.ctx.remove_type(&param_name);
                                 }

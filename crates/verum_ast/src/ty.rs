@@ -1467,6 +1467,10 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
 
     /// An inherent static member checked the borrowed operations on its own by-value type parameters.
     StaticBorrowedParameterResults(List<ReceiverResultCondition>),
+
+    /// The chosen protocol implementation checks these borrowed members of
+    /// its own by-value inputs before their results can leave the call.
+    ImplementationParameterResults(List<ReceiverResultCondition>),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

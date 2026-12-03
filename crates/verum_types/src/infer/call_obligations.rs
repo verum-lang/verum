@@ -57,8 +57,8 @@ impl TypeChecker {
 
     pub(super) fn may_forward_callable_inputs(&self, call: Span, callee: Span) -> bool {
         self.pending_value_obligations.iter().any(|entry| (entry.span == call || entry.span == callee)
-            && entry.forwarded_result.as_ref().is_some_and(|(_, source, _, inherent_static)|
-                !*inherent_static && (verum_ast::source_signature::needs_checked_callable_results(source)
+            && entry.forwarded_result.as_ref().is_some_and(|(_, source, _, static_member)|
+                !*static_member && (verum_ast::source_signature::needs_checked_callable_results(source)
                     || !verum_ast::source_signature::borrowed_callback_parameters(source).is_empty())))
     }
 
@@ -270,8 +270,8 @@ impl TypeChecker {
             if obligation
                 .forwarded_result
                 .as_ref()
-                .is_some_and(|(source_owner, source, _, inherent_static)| {
-                    !*inherent_static && source_owner == owner
+                .is_some_and(|(source_owner, source, _, static_member)| {
+                    !*static_member && source_owner == owner
                         && source.span == function.span
                         && source.name == function.name
                 })
@@ -424,8 +424,8 @@ impl TypeChecker {
                 for condition in &obligation.callable_results {
                     self.prove_callable_result(condition, obligation.span)?;
                 }
-                if let Some((owner, function, signature, inherent_static)) = &obligation.forwarded_result {
-                    self.check_forwarded_consuming_result(owner, function, signature, *inherent_static, obligation.span)?;
+                if let Some((owner, function, signature, static_member)) = &obligation.forwarded_result {
+                    self.check_forwarded_consuming_result(owner, function, signature, *static_member, obligation.span)?;
                 }
                 for application in &obligation.nominal_applications {
                     let arguments: List<_> = application.arguments.iter()
