@@ -395,17 +395,45 @@ implement MemSegment {
     /// Check if segment is abandoned
     @inline
     public fn is_abandoned(&self) -> Bool {
-        atomic_load_u64(&self.thread_id, ORDERING_ACQUIRE) == 0
+        self.owner_thread() == 0
     }
 
-    /// Abandon this segment (set thread_id to 0)
-    public fn abandon(&mut self) {
+    pub(in core.mem) fn owner_thread(&self) -> UInt64 {
+        atomic_load_u64(&self.thread_id, ORDERING_ACQUIRE)
+    }
+
+    pub(in core.mem) fn is_huge(&self) -> Bool { self.kind == SEGMENT_HUGE }
+
+    pub(in core.mem) fn starts_page(&self, index: Int) -> Bool {
+        index > 0 && index < SLICES_PER_SEGMENT && self.slices[index].is_span_start()
+    }
+
+    /// Resolve a data slice to the page whose recorded span actually covers it.
+    pub(in core.mem) fn page_start(&self, index: Int) -> Maybe<Int> {
+        if index <= 0 || index >= SLICES_PER_SEGMENT { return Maybe.None; }
+        let mut start = index;
+        while start > 0 && self.slices[start].state == SLICE_SPAN_CONTINUE {
+            start = start - 1;
+        }
+        if self.starts_page(start) && index - start < self.slices[start].span_count as Int {
+            Maybe.Some(start)
+        } else {
+            Maybe.None
+        }
+    }
+
+    pub(in core.mem) fn tracking(&self) -> (UInt32, UInt16) {
+        (self.base_generation, self.epoch)
+    }
+
+    /// Publish the abandoned state under the segment list lock.
+    fn abandon(&mut self) {
         atomic_store_u64(&mut self.thread_id, 0, ORDERING_RELEASE);
         self.abandoned_visits = 1;
     }
 
     /// Try to claim this segment for a thread
-    public fn try_claim(&mut self, new_thread_id: UInt64) -> Bool {
+    fn try_claim(&mut self, new_thread_id: UInt64) -> Bool {
         let result = atomic_compare_exchange_u64(
             &mut self.thread_id,
             0,  // expected: abandoned
@@ -583,8 +611,11 @@ public fn segment_alloc(thread_id: UInt64) -> Result<&mut MemSegment, SegmentErr
     if let Maybe.Some(seg) = try_reclaim_abandoned(thread_id) {
         return Result.Ok(seg);
     }
+    new_segment(thread_id, SEGMENT_NORMAL)
+}
 
-    // Allocate new segment via mmap
+/// Allocate a fresh mapping of the requested kind before publishing it.
+pub(in core.mem) fn new_segment(thread_id: UInt64, kind: UInt8) -> Result<&mut MemSegment, SegmentError> {
     let ptr = os_alloc_segment()?;
 
     // Belt-and-braces: ptr_to_segment(user_ptr) recovers the
@@ -607,7 +638,7 @@ public fn segment_alloc(thread_id: UInt64) -> Result<&mut MemSegment, SegmentErr
     segment.thread_id = thread_id;
     segment.used_slices = 1;  // Slice 0 is header
     segment.abandoned_slices = 0;
-    segment.kind = SEGMENT_NORMAL;
+    segment.kind = kind;
     segment.flags = 0;
     segment.abandoned_visits = 0;
 
@@ -679,9 +710,6 @@ public fn segment_abandon(segment: &mut MemSegment) {
     // Execute any pending purges first
     segment.execute_purge();
 
-    // Mark as abandoned
-    segment.abandon();
-
     // Add to abandoned list
     lock_segments();
     unsafe {
@@ -703,12 +731,49 @@ public fn segment_abandon(segment: &mut MemSegment) {
         }
         ABANDONED_SEGMENTS = segment as *mut MemSegment;
         ABANDONED_COUNT = ABANDONED_COUNT + 1;
+        segment.abandon();
     }
     unlock_segments();
 }
 
-/// Try to reclaim an abandoned segment
-fn try_reclaim_abandoned(thread_id: UInt64) -> Maybe<&mut MemSegment> {
+/// The caller holds SEGMENT_LOCK and obtained address from the abandoned list.
+fn claim_list_member(address: *mut MemSegment, thread_id: UInt64) -> Bool {
+    unsafe {
+        if thread_id == 0 || !(*address).try_claim(thread_id) { return false; }
+        let previous = (*address).prev;
+        let next = (*address).next;
+        if (previous as Int) != 0 { (*previous).next = next; }
+        else { ABANDONED_SEGMENTS = next; }
+        if (next as Int) != 0 { (*next).prev = previous; }
+        ABANDONED_COUNT = ABANDONED_COUNT - 1;
+        (*address).next = ALL_SEGMENTS;
+        (*address).prev = 0 as *mut MemSegment;
+        if (ALL_SEGMENTS as Int) != 0 { (*ALL_SEGMENTS).prev = address; }
+        ALL_SEGMENTS = address;
+        true
+    }
+}
+
+/// Claim the particular abandoned mapping containing a block being freed.
+pub(in core.mem) fn claim_abandoned_segment(wanted: *mut MemSegment, thread_id: UInt64) -> Bool {
+    lock_segments();
+    let mut claimed = false;
+    unsafe {
+        let mut current = ABANDONED_SEGMENTS;
+        while (current as Int) != 0 {
+            if (current as Int) == (wanted as Int) {
+                claimed = claim_list_member(current, thread_id);
+                break;
+            }
+            current = (*current).next;
+        }
+    }
+    unlock_segments();
+    claimed
+}
+
+/// Try to reclaim a slab segment for allocations in its new owning heap.
+pub(in core.mem) fn try_reclaim_abandoned(thread_id: UInt64) -> Maybe<&mut MemSegment> {
     lock_segments();
 
     unsafe {
@@ -716,37 +781,17 @@ fn try_reclaim_abandoned(thread_id: UInt64) -> Maybe<&mut MemSegment> {
         let mut visit_count = 0;
 
         while (current as Int) != 0 && visit_count < MAX_RECLAIM_PER_OP {
-            let segment = current as &mut MemSegment;
-            current = segment.next;
+            let candidate = current;
+            current = (*candidate).next;
             visit_count = visit_count + 1;
 
-            // Try to claim
-            if segment.try_claim(thread_id) {
-                // Remove from abandoned list
-                if (segment.prev as Int) != 0 {
-                    (*segment.prev).next = segment.next;
-                } else {
-                    ABANDONED_SEGMENTS = segment.next;
-                }
-                if (segment.next as Int) != 0 {
-                    (*segment.next).prev = segment.prev;
-                }
-                ABANDONED_COUNT = ABANDONED_COUNT - 1;
-
-                // Add back to main list
-                segment.next = ALL_SEGMENTS;
-                segment.prev = 0 as *mut MemSegment;
-                if (ALL_SEGMENTS as Int) != 0 {
-                    (*ALL_SEGMENTS).prev = segment as *mut MemSegment;
-                }
-                ALL_SEGMENTS = segment as *mut MemSegment;
-
+            if (*candidate).kind == SEGMENT_NORMAL && claim_list_member(candidate, thread_id) {
                 unlock_segments();
-                return Maybe.Some(segment);
+                return Maybe.Some(candidate as &mut MemSegment);
             }
 
             // Increment visit count
-            segment.abandoned_visits = segment.abandoned_visits + 1;
+            (*candidate).abandoned_visits = (*candidate).abandoned_visits + 1;
         }
     }
 
@@ -757,9 +802,12 @@ fn try_reclaim_abandoned(thread_id: UInt64) -> Maybe<&mut MemSegment> {
 /// Get segment from pointer (uses alignment to find segment start)
 @inline
 public fn ptr_to_segment(ptr: &unsafe Byte) -> &MemSegment {
-    let addr = ptr as Int;
-    let segment_addr = addr & !(SEGMENT_SIZE - 1);
-    segment_addr as &MemSegment
+    unsafe { &*mapped_segment(ptr) }
+}
+
+/// Recover a mapped header address; callers establish ownership before mutation.
+pub(in core.mem) fn mapped_segment(ptr: &unsafe Byte) -> *mut MemSegment {
+    ((ptr as Int) & !(SEGMENT_SIZE - 1)) as *mut MemSegment
 }
 
 // =============================================================================

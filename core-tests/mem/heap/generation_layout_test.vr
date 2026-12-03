@@ -1,0 +1,58 @@
+module core.mem.generation_layout_test;
+mount core.mem.heap.HeapPageHeader;
+mount core.mem.segment.MemSegment;
+mount core.mem.size_class.{PAGE_HEADER_SIZE, bin_to_size, blocks_per_page, page_size_for_bin};
+mount core.intrinsics.atomic.{atomic_store_u8, ORDERING_RELEASE};
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.{mmap_ffi, mprotect, munmap, PROT_NONE, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANON};
+
+@cfg(target_os = "macos")
+fn check_mapped_class(bin: Int) {
+    let span = page_size_for_bin(bin);
+    let slice_bytes = 65536;
+    let total = slice_bytes + span + slice_bytes;
+    let base = unsafe { mmap_ffi(0, total, (PROT_READ | PROT_WRITE) as Int32,
+        (MAP_PRIVATE | MAP_ANON) as Int32, -1_i32, 0) };
+    assert(base != -1);
+    let page_base = base + slice_bytes;
+    assert(unsafe { mprotect(page_base + span, slice_bytes, PROT_NONE as Int32) } == 0);
+    let page = page_base as *mut HeapPageHeader;
+    let count = blocks_per_page(bin);
+    let last = count - 1;
+    let table = page_base + PAGE_HEADER_SIZE + count * bin_to_size(bin);
+    unsafe {
+        HeapPageHeader.init(page, base as *mut MemSegment, 1, bin);
+        assert(HeapPageHeader.slot_generation(page, 0) == 0_u32);
+        assert(HeapPageHeader.slot_generation(page, last) == 0_u32);
+        atomic_store_u8((table + last) as *mut UInt8, 73_u8, ORDERING_RELEASE);
+        assert(HeapPageHeader.slot_generation(page, last) == 73_u32);
+        if last > 0 { assert(HeapPageHeader.slot_generation(page, 0) == 0_u32); }
+
+        let first = HeapPageHeader.alloc_block(page).unwrap();
+        assert((first as Int) == page_base + PAGE_HEADER_SIZE);
+        assert(HeapPageHeader.block_index(page, first as &unsafe Byte) == 0);
+        assert(HeapPageHeader.block_index(page, ((first as Int) + 1) as &unsafe Byte) == -1);
+        if count > 1 {
+            let second = HeapPageHeader.alloc_block(page).unwrap();
+            assert((second as Int) == (first as Int) + bin_to_size(bin));
+            HeapPageHeader.free_block_local(page, first as &unsafe Byte);
+            assert((HeapPageHeader.alloc_block(page).unwrap() as Int) == (first as Int));
+            assert(HeapPageHeader.slot_generation(page, 0) == 1_u32);
+        } else {
+            assert(HeapPageHeader.alloc_block(page) is Maybe.None);
+            HeapPageHeader.free_block_xthread(page, first as &unsafe Byte);
+            assert((HeapPageHeader.alloc_block(page).unwrap() as Int) == (first as Int));
+            assert(HeapPageHeader.slot_generation(page, 0) == 74_u32);
+        }
+    }
+    assert(unsafe { munmap(base, total) } == 0);
+}
+
+@cfg(target_os = "macos")
+@test
+fn mapped_generation_bytes_fit_small_medium_and_large_pages() {
+    check_mapped_class(0);
+    check_mapped_class(47);
+    check_mapped_class(51);
+    check_mapped_class(72);
+}

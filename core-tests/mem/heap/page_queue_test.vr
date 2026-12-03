@@ -1,0 +1,50 @@
+module core.mem.page_queue_test;
+mount core.mem.heap.{HeapPageHeader, PageQueue};
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.{mmap_ffi, munmap, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANON};
+
+@cfg(target_os = "macos")
+fn front_address(queue: &PageQueue) -> Int {
+    match queue.peek() {
+        Maybe.Some(page) => page as Int,
+        Maybe.None => 0,
+    }
+}
+
+@cfg(target_os = "macos")
+@test
+fn intrusive_queue_preserves_membership_and_order() {
+    let bytes = 16384;
+    let base = unsafe { mmap_ffi(0, bytes, (PROT_READ | PROT_WRITE) as Int32,
+        (MAP_PRIVATE | MAP_ANON) as Int32, -1_i32, 0) };
+    assert(base != -1);
+    // Anonymous mappings supply zeroed, detached headers at stable addresses.
+    let a = base as *mut HeapPageHeader;
+    let b = (base + 4096) as *mut HeapPageHeader;
+    let c = (base + 8192) as *mut HeapPageHeader;
+    let d = (base + 12288) as *mut HeapPageHeader;
+    let mut pages = PageQueue.empty();
+    let mut other = PageQueue.empty();
+    assert(pages.is_empty());
+    assert(front_address(&pages) == 0);
+    unsafe {
+        pages.push_front(b);
+        pages.push_front(a);
+        pages.push_back(c);
+        other.push_back(d);
+        assert(!other.remove(b));
+        assert(!pages.remove(d));
+        assert(front_address(&other) == (d as Int));
+        assert(pages.remove(b));
+        assert(!pages.remove(b));
+        assert(pages.remove(c));
+        pages.push_back(b);
+        assert(front_address(&pages) == (a as Int));
+        assert(pages.remove(a));
+        assert(front_address(&pages) == (b as Int));
+        assert(pages.remove(b));
+        assert(other.remove(d));
+    }
+    assert(pages.is_empty() && other.is_empty());
+    assert(unsafe { munmap(base, bytes) } == 0);
+}

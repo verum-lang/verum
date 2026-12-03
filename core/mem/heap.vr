@@ -57,14 +57,14 @@
 module core.mem.heap;
 mount super.segment.{
     MemSegment, SegmentError, SEGMENT_SIZE, SLICE_SIZE, SLICES_PER_SEGMENT,
-    segment_alloc, segment_free, segment_abandon, ptr_to_segment,
+    new_segment, segment_free, segment_abandon, mapped_segment,
+    try_reclaim_abandoned, claim_abandoned_segment,
     heap_segment_next, replace_heap_segment_next, unlink_heap_segment,
-    SMALL_PAGE_SIZE, MEDIUM_PAGE_SIZE,
     SEGMENT_NORMAL, SEGMENT_HUGE,
 };
 mount super.size_class.{
     BIN_COUNT, BIN_HUGE, BIN_FULL, QUEUE_COUNT,
-    SIZE_CLASSES, SMALL_SIZE_MAX, MEDIUM_SIZE_MAX,
+    SIZE_CLASSES,
     size_to_bin, bin_to_size, slices_for_bin, blocks_per_page, PageKind, page_kind_for_bin,
     // PAGE_HEADER_SIZE lives in size_class.vr — the lowest module that
     // needs to know about the heap page-header byte budget for the
@@ -74,15 +74,8 @@ mount super.size_class.{
     PAGE_HEADER_SIZE,
 };
 mount super.epoch.{GLOBAL_EPOCH};
-mount super.capability.{CAP_READ, CAP_WRITE, CAP_OWNED};
 
-// `random_bytes` is the CROSS-PLATFORM entry point — it owns the
-// per-platform split internally (core/sys/common.vr, one @cfg arm each)
-// — so its mount must not be platform-gated. It was, under the
-// `@cfg(target_os = "linux")` below, and on macOS the name was simply
-// never bound: `init_encoding_keys` called an unbound `random_bytes`
-// and the free-list pointer encoding kept its two compile-time
-// constants (T0807).
+// Each target supplies the entropy for the process-wide free-list key here.
 mount sys.common.{random_bytes};
 
 // Platform-specific operations.
@@ -103,13 +96,10 @@ mount sys.darwin.tls.{get_tid_fast};
 mount sys.windows.tls.{get_tid_fast};
 
 // Import intrinsics as functions (from submodules directly for reliable resolution)
-mount core.intrinsics.memory.{
-    ptr_offset, ptr_read, ptr_write,
-    slice_from_raw_parts_mut, memset,
-};
+mount core.intrinsics.memory.{ptr_read, ptr_write};
 mount core.intrinsics.runtime.mem_raw.{memset_addr};
 mount core.intrinsics.atomic.{
-    atomic_load_u8, atomic_store_u8, atomic_fetch_add_u8,
+    atomic_load_u8, atomic_fetch_add_u8,
     atomic_load_u64, atomic_exchange_u64, atomic_compare_exchange_u64,
     ORDERING_RELAXED, ORDERING_ACQUIRE, ORDERING_RELEASE, ORDERING_ACQ_REL,
 };
@@ -133,10 +123,10 @@ public const DIRECT_LOOKUP_SIZE: Int = 129;
 public const PAGE_FLAG_IN_FULL_QUEUE: UInt16 = 0x0001;
 public const PAGE_FLAG_HAS_ALIGNED: UInt16 = 0x0002;
 public const PAGE_FLAG_ZERO_INIT: UInt16 = 0x0004;
+const PAGE_FLAG_QUEUED: UInt16 = 0x0008;
 
-/// Pointer encoding seed (randomized at init for security)
-static mut ENCODE_KEY1: UInt64 = 0x5A5A5A5A5A5A5A5A;
-static mut ENCODE_KEY2: UInt64 = 0xA5A5A5A5A5A5A5A5;
+/// A zero value allows a later initialization to retry the OS entropy source.
+static mut ENCODE_KEY: UInt64 = 0;
 
 // =============================================================================
 // Page Header
@@ -162,8 +152,8 @@ public type HeapPageHeader is {
     /// Block size in bytes
     block_size: UInt32,
 
-    /// Reserved
-    _pad0: UInt64,
+    /// Fixed for the lifetime of this page, including across thread ownership changes.
+    link_key: UInt64,
 
     // =========================================================================
     // Block Management (32 bytes)
@@ -189,13 +179,13 @@ public type HeapPageHeader is {
     // =========================================================================
 
     /// Next page in queue
-    next: &unsafe HeapPageHeader,
+    next: *mut HeapPageHeader,
 
     /// Previous page in queue
-    prev: &unsafe HeapPageHeader,
+    prev: *mut HeapPageHeader,
 
-    /// Parent segment
-    segment: &MemSegment,
+    /// Mapped segment which owns this page and its slices.
+    segment: *mut MemSegment,
 
     /// Starting slice index in segment
     slice_index: UInt32,
@@ -216,281 +206,194 @@ public type HeapPageHeader is {
     /// Reserved
     _pad1: UInt16,
 
-    /// Pointer to slot generation deltas array
-    /// Each byte is a delta from base_generation (wraps at 256)
-    slot_generations: &unsafe [UInt8],
-
     /// Reserved
     _pad2: [UInt64; 2],
 };
 
 
 implement HeapPageHeader {
-    /// Initialize a page header for a given size class
-    public fn init(
-        &mut self,
-        segment: &MemSegment,
+    /// Initialize a writable span in its owning segment. The caller supplies
+    /// the first slice of a live mapping reserved for this size class.
+    public unsafe fn init(
+        page: *mut HeapPageHeader,
+        segment: *mut MemSegment,
         slice_index: Int,
         bin: Int,
     ) {
         let slices = slices_for_bin(bin);
         let block_size = bin_to_size(bin);
-        let page_size = slices * SLICE_SIZE;
-        let usable = page_size - PAGE_HEADER_SIZE;
-        let capacity = usable / block_size;
+        let capacity = blocks_per_page(bin);
 
-        self.bin = bin as UInt8;
-        self.kind = match page_kind_for_bin(bin) {
-            PageKind.Small => 0,
-            PageKind.Medium => 1,
-            PageKind.Large => 2,
-            PageKind.Huge => 3,
-        };
-        self.flags = 0;
-        self.block_size = block_size as UInt32;
-
-        self.capacity = capacity as UInt32;
-        self.used = 0;
-        self.free = 0;
-        self.local_free = 0;
-        self.xthread_free = 0;
-
-        self.next = 0 as &unsafe HeapPageHeader;
-        self.prev = 0 as &unsafe HeapPageHeader;
-        self.segment = segment;
-        self.slice_index = slice_index as UInt32;
-        self.slice_count = slices as UInt32;
-
-        let epoch_u64: UInt64 = unsafe { GLOBAL_EPOCH.current_epoch() };
-        let epoch: UInt16 = epoch_u64 as UInt16;
-        self.base_generation = 0;
-        self.epoch = epoch;
-
-        // Allocate slot generation tracking
-        // Store in the page memory after blocks (we'll compute offset)
-        let gen_offset = PAGE_HEADER_SIZE + capacity * block_size;
-        let base_ptr = self as &unsafe Byte;
-        self.slot_generations = unsafe {
-            let ptr = ptr_offset(base_ptr, gen_offset);
-            slice_from_raw_parts_mut(ptr as &unsafe UInt8, capacity)
-        };
-
-        // Initialize slot generations to 0
-        for i in 0..capacity {
-            self.slot_generations[i] = 0;
-        }
-
-        // Build initial free list
-        self.build_free_list();
-    }
-
-    /// Build the free list for all blocks
-    fn build_free_list(&mut self) {
-        let capacity = self.capacity as Int;
-        if capacity == 0 {
-            return;
-        }
-
-        // Build linked list from last to first
-        let mut prev_encoded: UInt64 = 0;  // Null terminator
-
-        for i in (0..capacity).rev() {
-            let block_ptr = self.block_ptr(i);
-            let encoded = encode_ptr(block_ptr as UInt64);
-
-            // Store previous encoded pointer in this block
-            unsafe {
-                ptr_write(block_ptr as &mut UInt64, prev_encoded);
-            }
-
-            prev_encoded = encoded;
-        }
-
-        // Free list starts at first block
-        self.free = prev_encoded;
-    }
-
-    /// Get pointer to a block by index
-    @inline
-    public fn block_ptr(&self, index: Int) -> &unsafe Byte {
-        let base = self as &unsafe Byte;
-        let offset = PAGE_HEADER_SIZE + index * self.block_size as Int;
-        unsafe { ptr_offset(base, offset) }
-    }
-
-    /// Get block index from pointer
-    @inline
-    public fn block_index(&self, ptr: &unsafe Byte) -> Int {
-        let base = self as &unsafe Byte;
-        let offset = (ptr as Int) - (base as Int) - PAGE_HEADER_SIZE;
-        offset / self.block_size as Int
-    }
-
-    /// Allocate a block from the free list (fast path)
-    @inline
-    public fn alloc_block(&mut self) -> Maybe<&unsafe Byte> {
-        // Try free list first
-        if self.free != 0 {
-            let ptr = decode_ptr(self.free);
-            let next = unsafe { ptr_read(ptr as &UInt64) };
-            self.free = next;
-            self.used = self.used + 1;
-            return Maybe.Some(ptr as &unsafe Byte);
-        }
-
-        // Try local_free list
-        if self.local_free != 0 {
-            let ptr = decode_ptr(self.local_free);
-            let next = unsafe { ptr_read(ptr as &UInt64) };
-            self.local_free = next;
-            self.used = self.used + 1;
-            return Maybe.Some(ptr as &unsafe Byte);
-        }
-
-        // Try to collect xthread_free
-        self.collect_xthread_frees();
-
-        // Retry free list
-        if self.free != 0 {
-            let ptr = decode_ptr(self.free);
-            let next = unsafe { ptr_read(ptr as &UInt64) };
-            self.free = next;
-            self.used = self.used + 1;
-            return Maybe.Some(ptr as &unsafe Byte);
-        }
-
-        Maybe.None  // Page is full
-    }
-
-    /// Free a block to the local free list (same thread)
-    @inline
-    public fn free_block_local(&mut self, ptr: &unsafe Byte) {
-        let index = self.block_index(ptr);
-
-        // Increment slot generation (CBGR invalidation)
-        let old_gen = self.slot_generations[index];
-        self.slot_generations[index] = ((old_gen as Int + 1) % 256) as UInt8;
-
-        // Push to free list
-        let encoded = encode_ptr(ptr as UInt64);
         unsafe {
-            ptr_write(ptr as &mut UInt64, self.free);
-        }
-        self.free = encoded;
-        self.used = self.used - 1;
-    }
+            (*page).bin = bin as UInt8;
+            (*page).kind = match page_kind_for_bin(bin) {
+                PageKind.Small => 0,
+                PageKind.Medium => 1,
+                PageKind.Large => 2,
+                PageKind.Huge => 3,
+            };
+            (*page).flags = 0;
+            (*page).block_size = block_size as UInt32;
+            (*page).capacity = capacity as UInt32;
+            (*page).used = 0;
+            let key = atomic_load_u64(&ENCODE_KEY as *const UInt64, ORDERING_ACQUIRE);
+            (*page).link_key = key;
+            (*page).local_free = 0;
+            (*page).xthread_free = 0;
+            (*page).next = 0 as *mut HeapPageHeader;
+            (*page).prev = 0 as *mut HeapPageHeader;
+            (*page).segment = segment;
+            (*page).slice_index = slice_index as UInt32;
+            (*page).slice_count = slices as UInt32;
+            (*page).base_generation = 0;
+            (*page).epoch = GLOBAL_EPOCH.current_epoch() as UInt16;
 
-    /// Free a block from another thread (atomic)
-    ///
-
-    /// SOUNDNESS: the slot-generation increment must be a single
-    /// atomic RMW (fetch_add), not a load-then-store. The previous
-    /// implementation read old_gen, computed new_gen, then stored —
-    /// which races concurrent xthread frees on the same slot and
-    /// silently LOSES generation increments. A lost increment is a
-    /// CBGR soundness violation: a stale ThinRef whose slot
-    /// generation matches the lost-increment value would pass
-    /// validation even though the slot has been logically retired.
-    /// Concurrent frees on the same slot are a double-free bug, but
-    /// silently absorbing them defeats CBGR's whole purpose of
-    /// detecting use-after-free. fetch_add gives a totally-ordered
-    /// sequence and lets a downstream dedup pass surface the
-    /// duplicate xthread_free push.
-    ///
-
-    /// `fetch_add` on UInt8 wraps mod 256 by intrinsic semantics, so
-    /// the explicit `% 256` is no longer needed.
-    public fn free_block_xthread(&mut self, ptr: &unsafe Byte) {
-        let index = self.block_index(ptr);
-
-        // Increment slot generation atomically.
-        let gen_ptr = &mut self.slot_generations[index];
-        let _old_gen = atomic_fetch_add_u8(gen_ptr as *mut UInt8, 1, ORDERING_ACQ_REL);
-
-        // Push to xthread_free list atomically
-        let encoded = encode_ptr(ptr as UInt64);
-        loop {
-            let old_head = atomic_load_u64(&mut self.xthread_free, ORDERING_ACQUIRE);
-            unsafe {
-                ptr_write(ptr as &mut UInt64, old_head);
+            if capacity > 0 {
+                memset_addr(HeapPageHeader.generation_address(page, 0), 0, capacity);
             }
 
-            let result = atomic_compare_exchange_u64(
-                &mut self.xthread_free,
-                old_head,
-                encoded,
-                ORDERING_ACQ_REL,
-                ORDERING_ACQUIRE
-            );
-
-            if result.1 {
-                break;  // Success
+            let mut head: UInt64 = 0;
+            let mut index = capacity;
+            while index > 0 {
+                index = index - 1;
+                let block = HeapPageHeader.block_ptr(page, index);
+                ptr_write<UInt64>(block as *mut UInt64, head);
+                head = encode_ptr(block as UInt64, key);
             }
-            // Retry on contention
+            (*page).free = head;
         }
     }
 
-    /// Collect cross-thread frees into local free list
-    fn collect_xthread_frees(&mut self) {
-        // Atomically swap xthread_free to local
-        let xfree = atomic_exchange_u64(&mut self.xthread_free, 0, ORDERING_ACQ_REL);
+    /// The caller owns a mapped, initialized page and a valid block index.
+    @inline
+    public unsafe fn block_ptr(page: *mut HeapPageHeader, index: Int) -> *mut Byte {
+        let size = unsafe { (*page).block_size } as Int;
+        ((page as Int) + PAGE_HEADER_SIZE + index * size) as *mut Byte
+    }
 
-        if xfree == 0 {
-            return;
-        }
+    /// Return the slot of an exact block start, or -1 outside the block area.
+    @inline
+    public unsafe fn block_index(page: *const HeapPageHeader, ptr: &unsafe Byte) -> Int {
+        let size = unsafe { (*page).block_size } as Int;
+        let capacity = unsafe { (*page).capacity } as Int;
+        let offset = (ptr as Int) - (page as Int) - PAGE_HEADER_SIZE;
+        if size <= 0 || offset < 0 || offset >= capacity * size || offset % size != 0 { return -1; }
+        offset / size
+    }
 
-        // Prepend xthread_free list to free list
-        // Find end of xthread list
-        let mut current = xfree;
-        let mut count = 0;
-
-        while current != 0 {
-            let ptr = decode_ptr(current);
-            let next = unsafe { ptr_read(ptr as &UInt64) };
-
-            if next == 0 {
-                // End of xthread list - link to current free list
-                unsafe {
-                    ptr_write(ptr as &mut UInt64, self.free);
+    /// The owning thread holds a live writable page.
+    @inline
+    public unsafe fn alloc_block(page: *mut HeapPageHeader) -> Maybe<*mut Byte> {
+        unsafe {
+            if (*page).free == 0 {
+                if (*page).local_free != 0 {
+                    (*page).free = (*page).local_free;
+                    (*page).local_free = 0;
+                } else {
+                    HeapPageHeader.collect_xthread_frees(page);
                 }
-                break;
             }
+            let head = (*page).free;
+            if head == 0 { return Maybe.None; }
+            let address = decode_ptr(head, (*page).link_key);
+            (*page).free = ptr_read<UInt64>(address as *const UInt64);
+            (*page).used = (*page).used + 1;
+            Maybe.Some(address as *mut Byte)
+        }
+    }
 
-            current = next;
-            count = count + 1;
+    /// Return a live block on its owning thread.
+    @inline
+    public unsafe fn free_block_local(page: *mut HeapPageHeader, ptr: &unsafe Byte) {
+        unsafe {
+            let index = HeapPageHeader.block_index(page, ptr);
+            let cell = HeapPageHeader.generation_address(page, index) as *mut UInt8;
+            atomic_fetch_add_u8(cell, 1, ORDERING_RELAXED);
+            ptr_write<UInt64>(ptr as *mut UInt64, (*page).free);
+            (*page).free = encode_ptr(ptr as UInt64, (*page).link_key);
+            (*page).used = (*page).used - 1;
+        }
+    }
 
-            // Safety: limit iterations
-            if count > self.capacity as Int {
-                break;
+    /// A remote thread returns a live block. Its generation changes before
+    /// publishing the link; only its owner changes the live count.
+    public unsafe fn free_block_xthread(page: *mut HeapPageHeader, ptr: &unsafe Byte) {
+        unsafe {
+            let index = HeapPageHeader.block_index(page, ptr);
+            let cell = HeapPageHeader.generation_address(page, index) as *mut UInt8;
+            atomic_fetch_add_u8(cell, 1, ORDERING_ACQ_REL);
+            let encoded = encode_ptr(ptr as UInt64, (*page).link_key);
+            let head = &mut (*page).xthread_free as *mut UInt64;
+            loop {
+                let previous = atomic_load_u64(head, ORDERING_ACQUIRE);
+                ptr_write<UInt64>(ptr as *mut UInt64, previous);
+                let result = atomic_compare_exchange_u64(head, previous, encoded,
+                    ORDERING_ACQ_REL, ORDERING_ACQUIRE);
+                if result.1 { break; }
             }
         }
-
-        self.free = xfree;
     }
 
-    /// Check if page is full
-    @inline
-    public fn is_full(&self) -> Bool {
-        self.used >= self.capacity
+    /// The owner detaches the published list before returning its blocks to use.
+    unsafe fn collect_xthread_frees(page: *mut HeapPageHeader) {
+        unsafe {
+            let first = HeapPageHeader.detach_xthread_frees(page);
+            if first == 0 { return; }
+            let mut current = first;
+            let mut count: UInt32 = 0;
+            loop {
+                assert(count < (*page).used);
+                count = count + 1;
+                let ptr = decode_ptr(current, (*page).link_key) as *mut UInt64;
+                let next = ptr_read<UInt64>(ptr);
+                if next == 0 {
+                    ptr_write<UInt64>(ptr, (*page).free);
+                    break;
+                }
+                current = next;
+            }
+            (*page).free = first;
+            (*page).used = (*page).used - count;
+        }
     }
 
-    /// Check if page is empty
     @inline
-    public fn is_empty(&self) -> Bool {
-        self.used == 0
+    unsafe fn detach_xthread_frees(page: *mut HeapPageHeader) -> UInt64 {
+        unsafe {
+            atomic_exchange_u64(&mut (*page).xthread_free as *mut UInt64, 0, ORDERING_ACQ_REL)
+        }
+    }
+
+    @inline
+    public unsafe fn is_full(page: *const HeapPageHeader) -> Bool {
+        unsafe { (*page).used >= (*page).capacity }
+    }
+
+    @inline
+    public unsafe fn is_empty(page: *const HeapPageHeader) -> Bool {
+        unsafe { (*page).used == 0 }
     }
 
     /// Get current generation for a slot
     @inline
-    public fn slot_generation(&self, index: Int) -> UInt32 {
-        let delta = self.slot_generations[index] as UInt32;
-        self.base_generation + delta
+    public unsafe fn slot_generation(page: *const HeapPageHeader, index: Int) -> UInt32 {
+        let cell = HeapPageHeader.generation_address(page, index) as *const UInt8;
+        let delta = atomic_load_u8(cell, ORDERING_ACQUIRE) as UInt32;
+        unsafe { (*page).base_generation + delta }
+    }
+
+    @inline
+    fn generation_address(page: *const HeapPageHeader, index: Int) -> Int {
+        let capacity = unsafe { (*page).capacity } as Int;
+        let size = unsafe { (*page).block_size } as Int;
+        assert(index >= 0 && index < capacity);
+        (page as Int) + PAGE_HEADER_SIZE + capacity * size + index
     }
 
     /// Validate reference generation
     @inline
-    public fn validate_generation(&self, index: Int, expected_gen: UInt32) -> Bool {
-        self.slot_generation(index) == expected_gen
+    public unsafe fn validate_generation(page: *const HeapPageHeader, index: Int, expected_gen: UInt32) -> Bool {
+        unsafe { HeapPageHeader.slot_generation(page, index) } == expected_gen
     }
 }
 
@@ -501,9 +404,9 @@ implement HeapPageHeader {
 /// Doubly-linked list of pages for a size class
 public type PageQueue is {
     /// First page (non-full)
-    first: &unsafe HeapPageHeader,
+    first: *mut HeapPageHeader,
     /// Last page (for FIFO ordering)
-    last: &unsafe HeapPageHeader,
+    last: *mut HeapPageHeader,
     /// Block size for this queue
     block_size: UInt32,
     /// Number of pages in queue
@@ -515,8 +418,8 @@ implement PageQueue {
     @inline
     public fn empty() -> PageQueue {
         PageQueue {
-            first: 0 as &unsafe HeapPageHeader,
-            last: 0 as &unsafe HeapPageHeader,
+            first: 0 as *mut HeapPageHeader,
+            last: 0 as *mut HeapPageHeader,
             block_size: 0,
             count: 0,
         }
@@ -528,60 +431,83 @@ implement PageQueue {
         (self.first as Int) == 0
     }
 
-    /// Push a page to the front (for recently used pages)
-    public fn push_front(&mut self, page: &mut HeapPageHeader) {
-        page.prev = 0 as &unsafe HeapPageHeader;
-        page.next = self.first;
-
-        if (self.first as Int) != 0 {
-            unsafe { (self.first as &mut HeapPageHeader).prev = page as &unsafe HeapPageHeader; }
-        } else {
-            self.last = page as &unsafe HeapPageHeader;
+    /// Link a recently used page. The caller owns the queue exclusively and
+    /// keeps every linked header at its mapped address until removal.
+    public unsafe fn push_front(&mut self, address: *mut HeapPageHeader) {
+        unsafe {
+            assert(((*address).flags & PAGE_FLAG_QUEUED) == 0);
+            (*address).prev = 0 as *mut HeapPageHeader;
+            (*address).next = self.first;
+            (*address).flags = (*address).flags | PAGE_FLAG_QUEUED;
         }
-
-        self.first = page as &unsafe HeapPageHeader;
+        if (self.first as Int) != 0 {
+            unsafe { (*self.first).prev = address; }
+        } else {
+            self.last = address;
+        }
+        self.first = address;
         self.count = self.count + 1;
     }
 
-    /// Push a page to the back
-    public fn push_back(&mut self, page: &mut HeapPageHeader) {
-        page.next = 0 as &unsafe HeapPageHeader;
-        page.prev = self.last;
-
+    /// Link a page at the tail under the same ownership contract as push_front.
+    public unsafe fn push_back(&mut self, address: *mut HeapPageHeader) {
+        unsafe {
+            assert(((*address).flags & PAGE_FLAG_QUEUED) == 0);
+            (*address).next = 0 as *mut HeapPageHeader;
+            (*address).prev = self.last;
+            (*address).flags = (*address).flags | PAGE_FLAG_QUEUED;
+        }
         if (self.last as Int) != 0 {
-            unsafe { (self.last as &mut HeapPageHeader).next = page as &unsafe HeapPageHeader; }
+            unsafe { (*self.last).next = address; }
         } else {
-            self.first = page as &unsafe HeapPageHeader;
+            self.first = address;
         }
-
-        self.last = page as &unsafe HeapPageHeader;
+        self.last = address;
         self.count = self.count + 1;
     }
 
-    /// Remove a page from the queue
-    public fn remove(&mut self, page: &mut HeapPageHeader) {
-        if (page.prev as Int) != 0 {
-            unsafe { (page.prev as &mut HeapPageHeader).next = page.next; }
+    /// Unlink a member of this live, exclusively owned queue. A page from
+    /// another queue leaves both queues intact.
+    public unsafe fn remove(&mut self, address: *mut HeapPageHeader) -> Bool {
+        if (address as Int) == 0 { return false; }
+        if (self.last as Int) != (address as Int) {
+            let mut current = self.first;
+            let mut remaining = self.count;
+            while remaining != 0 && (current as Int) != (address as Int) {
+                if (current as Int) == 0 { return false; }
+                current = unsafe { (*current).next };
+                remaining = remaining - 1;
+            }
+            if (current as Int) != (address as Int) { return false; }
+        }
+        let previous = unsafe { (*address).prev };
+        let successor = unsafe { (*address).next };
+        if (previous as Int) != 0 {
+            unsafe { (*previous).next = successor; }
         } else {
-            self.first = page.next;
+            self.first = successor;
         }
 
-        if (page.next as Int) != 0 {
-            unsafe { (page.next as &mut HeapPageHeader).prev = page.prev; }
+        if (successor as Int) != 0 {
+            unsafe { (*successor).prev = previous; }
         } else {
-            self.last = page.prev;
+            self.last = previous;
         }
 
-        page.prev = 0 as &unsafe HeapPageHeader;
-        page.next = 0 as &unsafe HeapPageHeader;
+        unsafe {
+            (*address).prev = 0 as *mut HeapPageHeader;
+            (*address).next = 0 as *mut HeapPageHeader;
+            (*address).flags = (*address).flags & !PAGE_FLAG_QUEUED;
+        }
         self.count = self.count - 1;
+        true
     }
 
-    /// Get first page (for allocation)
+    /// Return the mapped address of the front page. The queue retains the page.
     @inline
-    public fn peek(&self) -> Maybe<&mut HeapPageHeader> {
+    public fn peek(&self) -> Maybe<*mut HeapPageHeader> {
         if (self.first as Int) != 0 {
-            Maybe.Some(self.first as &mut HeapPageHeader)
+            Maybe.Some(self.first)
         } else {
             Maybe.None
         }
@@ -647,7 +573,7 @@ public type LocalHeap is {
 
     /// Direct page lookup for small sizes (word count → page)
     /// Enables O(1) allocation for sizes ≤ 1024 bytes
-    pages_direct: [&unsafe HeapPageHeader; 129],
+    pages_direct: [*mut HeapPageHeader; 129],
 
     // =========================================================================
     // Page Queues (75 queues × 24 bytes = 1800 bytes)
@@ -684,7 +610,7 @@ implement LocalHeap {
     public fn new(thread_id: UInt64) -> LocalHeap {
         let mut heap = LocalHeap {
             thread_id: thread_id,
-            pages_direct: [0 as &unsafe HeapPageHeader; 129],
+            pages_direct: [0 as *mut HeapPageHeader; 129],
             pages: [PageQueue.empty(); 75],
             segments: 0 as *mut MemSegment,
             thread_delayed_free: 0,
@@ -703,6 +629,7 @@ implement LocalHeap {
     /// Fast path allocation for small sizes (~7-15 instructions)
     @inline
     public fn alloc_fast(&mut self, size: Int) -> Maybe<&unsafe Byte> {
+        if size <= 0 || size > (DIRECT_LOOKUP_SIZE - 1) * 8 { return Maybe.None; }
         // Convert to word count
         let wsize = (size + 7) / 8;
 
@@ -710,18 +637,7 @@ implement LocalHeap {
         if wsize < DIRECT_LOOKUP_SIZE {
             let page_ptr = self.pages_direct[wsize];
             if (page_ptr as Int) != 0 {
-                let page = page_ptr as &mut HeapPageHeader;
-
-                // Try to allocate from this page
-                if let Maybe.Some(block) = page.alloc_block() {
-                    self.stats.alloc_count = self.stats.alloc_count + 1;
-                    self.stats.bytes_allocated = self.stats.bytes_allocated + page.block_size as UInt64;
-                    self.stats.live_count = self.stats.live_count + 1;
-                    self.stats.live_bytes = self.stats.live_bytes + page.block_size as UInt64;
-                    return Maybe.Some(block);
-                }
-
-                // Page is full - need slow path
+                return self.allocate_from_page(page_ptr);
             }
         }
 
@@ -731,30 +647,32 @@ implement LocalHeap {
 
     /// Generic allocation (slow path)
     public fn alloc_generic(&mut self, size: Int) -> Result<&unsafe Byte, HeapError> {
+        if size <= 0 { return Result.Err(HeapError.InvalidSize { size: size }); }
         let bin = size_to_bin(size);
 
         if bin >= BIN_HUGE {
             return self.alloc_huge(size);
         }
 
-        // Find or create a page with free blocks
         let page = self.find_or_create_page(bin)?;
+        self.allocate_from_page(page).ok_or(HeapError.PageExhausted)
+    }
 
-        // Allocate from page
-        let block = page.alloc_block().ok_or(HeapError.PageExhausted)?;
-
-        // Update stats
-        self.stats.alloc_count = self.stats.alloc_count + 1;
-        self.stats.bytes_allocated = self.stats.bytes_allocated + page.block_size as UInt64;
-        self.stats.live_count = self.stats.live_count + 1;
-        self.stats.live_bytes = self.stats.live_bytes + page.block_size as UInt64;
-
-        // Check if page became full
-        if page.is_full() {
-            self.move_to_full_queue(page);
+    /// Both lookup paths transfer a newly full page out of its size-class queue.
+    @inline
+    fn allocate_from_page(&mut self, address: *mut HeapPageHeader) -> Maybe<&unsafe Byte> {
+        if let Maybe.Some(block) = unsafe { HeapPageHeader.alloc_block(address) } {
+            let size = unsafe { (*address).block_size } as UInt64;
+            self.stats.alloc_count = self.stats.alloc_count + 1;
+            self.stats.bytes_allocated = self.stats.bytes_allocated + size;
+            self.stats.live_count = self.stats.live_count + 1;
+            self.stats.live_bytes = self.stats.live_bytes + size;
+            if unsafe { HeapPageHeader.is_full(address) } {
+                self.move_to_full_queue(address);
+            }
+            return Maybe.Some(block as &unsafe Byte);
         }
-
-        Result.Ok(block)
+        Maybe.None
     }
 
     /// Combined fast + slow path allocation
@@ -778,36 +696,27 @@ implement LocalHeap {
     }
 
     /// Find a page with free blocks or create a new one
-    fn find_or_create_page(&mut self, bin: Int) -> Result<&mut HeapPageHeader, HeapError> {
-        let pq = &mut self.pages[bin];
-
-        // Check existing pages
-        if let Maybe.Some(page) = pq.peek() {
-            if !page.is_full() {
-                return Result.Ok(page);
-            }
+    fn find_or_create_page(&mut self, bin: Int) -> Result<*mut HeapPageHeader, HeapError> {
+        let address = self.pages[bin].first;
+        if (address as Int) != 0 && !unsafe { HeapPageHeader.is_full(address) } {
+            return Result.Ok(address);
         }
-
-        // Need a new page
         self.create_page(bin)
     }
 
     /// Create a new page for a size class
-    fn create_page(&mut self, bin: Int) -> Result<&mut HeapPageHeader, HeapError> {
+    fn create_page(&mut self, bin: Int) -> Result<*mut HeapPageHeader, HeapError> {
         let slices_needed = slices_for_bin(bin);
 
         // Find or create a segment with enough space
-        let (segment, slice_index) = self.find_segment_space(slices_needed)?;
+        let (segment, slice_index) = self.find_segment_space(slices_needed, bin)?;
 
         // Get page pointer (page header is at slice start)
-        let page_ptr = segment.slice_ptr(slice_index) as &mut HeapPageHeader;
-
-        // Initialize page
-        page_ptr.init(segment, slice_index, bin);
-
-        // Add to page queue
-        let pq = &mut self.pages[bin];
-        pq.push_front(page_ptr);
+        let page_ptr = unsafe { (*segment).slice_ptr(slice_index) } as *mut HeapPageHeader;
+        unsafe {
+            HeapPageHeader.init(page_ptr, segment, slice_index, bin);
+            self.pages[bin].push_front(page_ptr);
+        }
         self.stats.pages_in_use = self.stats.pages_in_use + 1;
 
         // Update direct lookup array
@@ -817,7 +726,7 @@ implement LocalHeap {
     }
 
     /// Update pages_direct array for a bin
-    fn update_direct_lookup(&mut self, bin: Int, page: &mut HeapPageHeader) {
+    fn update_direct_lookup(&mut self, bin: Int, page: *mut HeapPageHeader) {
         if bin >= BIN_COUNT {
             return;
         }
@@ -834,27 +743,34 @@ implement LocalHeap {
         // Update all word sizes that map to this bin
         for wsize in min_wsize..=max_wsize {
             if wsize < DIRECT_LOOKUP_SIZE {
-                self.pages_direct[wsize] = page as &unsafe HeapPageHeader;
+                self.pages_direct[wsize] = page;
             }
         }
     }
 
     /// Find segment space for slices
-    fn find_segment_space(&mut self, slices_needed: Int) -> Result<(&mut MemSegment, Int), HeapError> {
+    fn find_segment_space(&mut self, slices_needed: Int, bin: Int) -> Result<(*mut MemSegment, Int), HeapError> {
         // First, try existing segments
         let mut seg_ptr = self.segments;
         while (seg_ptr as Int) != 0 {
-            let segment = seg_ptr as &mut MemSegment;
-
-            if let Maybe.Some(slice_idx) = segment.alloc_slices(slices_needed, 0) {
-                return Result.Ok((segment, slice_idx));
+            if !unsafe { (*seg_ptr).is_huge() } {
+                if let Maybe.Some(slice_idx) = unsafe { (*seg_ptr).alloc_slices(slices_needed, bin) } {
+                    return Result.Ok((seg_ptr, slice_idx));
+                }
             }
 
             seg_ptr = heap_segment_next(seg_ptr);
         }
 
-        // Need a new segment
-        let segment = segment_alloc(self.thread_id)?;
+        // Register live pages in the new owning heap before allocating more slices.
+        if let Maybe.Some(reclaimed) = try_reclaim_abandoned(self.thread_id) {
+            let address = reclaimed as *mut MemSegment;
+            self.reclaim_segment(reclaimed);
+            if let Maybe.Some(slice_idx) = unsafe { (*address).alloc_slices(slices_needed, bin) } {
+                return Result.Ok((address, slice_idx));
+            }
+        }
+        let segment = new_segment(self.thread_id, SEGMENT_NORMAL)?;
 
         // Add to our segment list
         let mapped = segment as *mut MemSegment;
@@ -863,29 +779,29 @@ implement LocalHeap {
         self.stats.segments_owned = self.stats.segments_owned + 1;
 
         // Allocate slices from new segment
-        let slice_idx = segment.alloc_slices(slices_needed, 0)
+        let slice_idx = segment.alloc_slices(slices_needed, bin)
             .ok_or(HeapError.OutOfMemory)?;
 
-        Result.Ok((segment, slice_idx))
+        Result.Ok((mapped, slice_idx))
     }
 
     /// Move a full page to the full queue
-    fn move_to_full_queue(&mut self, page: &mut HeapPageHeader) {
-        let bin = page.bin as Int;
+    fn move_to_full_queue(&mut self, page: *mut HeapPageHeader) {
+        let bin = unsafe { (*page).bin } as Int;
 
         // Remove from current queue
-        self.pages[bin].remove(page);
+        assert(unsafe { self.pages[bin].remove(page) });
 
         // Add to full queue
-        page.flags = page.flags | PAGE_FLAG_IN_FULL_QUEUE;
-        self.pages[BIN_FULL].push_back(page);
+        unsafe { (*page).flags = (*page).flags | PAGE_FLAG_IN_FULL_QUEUE; }
+        unsafe { self.pages[BIN_FULL].push_back(page); }
 
         // Clear from direct lookup
         self.clear_direct_lookup_if_matches(bin, page);
     }
 
     /// Clear direct lookup if it points to this page
-    fn clear_direct_lookup_if_matches(&mut self, bin: Int, page: &HeapPageHeader) {
+    fn clear_direct_lookup_if_matches(&mut self, bin: Int, page: *mut HeapPageHeader) {
         if bin >= BIN_COUNT {
             return;
         }
@@ -897,35 +813,17 @@ implement LocalHeap {
             if wsize < DIRECT_LOOKUP_SIZE {
                 if (self.pages_direct[wsize] as Int) == (page as Int) {
                     // Find another page for this size
-                    if let Maybe.Some(other) = self.pages[bin].peek() {
-                        self.pages_direct[wsize] = other as &unsafe HeapPageHeader;
-                    } else {
-                        self.pages_direct[wsize] = 0 as &unsafe HeapPageHeader;
-                    }
+                    self.pages_direct[wsize] = self.pages[bin].first;
                 }
             }
         }
     }
 
-    /// Allocate huge object (dedicated segment)
-    ///
-
-    /// Marks the segment with `SEGMENT_HUGE` so the
-    /// corresponding `free()` path can dispatch to the
-    /// huge-free branch (which releases the entire segment)
-    /// rather than treating slice 1 as a `HeapPageHeader` —
-    /// the latter would silently corrupt the user data when
-    /// page metadata is read out of arbitrary user bytes.
-    /// Earlier revisions had the `kind` setter commented out,
-    /// which was the root cause of the missing-huge-free
-    /// dispatch defect.
+    /// Reserve a fresh, dedicated segment. An abandoned segment can still hold
+    /// live user blocks and cannot back a new huge allocation.
     fn alloc_huge(&mut self, size: Int) -> Result<&unsafe Byte, HeapError> {
-        // For huge allocations, we need direct mmap
-        // The segment system handles this via segment_alloc
-        let segment = segment_alloc(self.thread_id)?;
-
-        // Mark as huge segment so free() dispatches correctly.
-        segment.kind = SEGMENT_HUGE;
+        if size > SEGMENT_SIZE - SLICE_SIZE { return Result.Err(HeapError.OutOfMemory); }
+        let segment = new_segment(self.thread_id, SEGMENT_HUGE)?;
 
         // Add to segment list
         let mapped = segment as *mut MemSegment;
@@ -1005,47 +903,42 @@ implement LocalHeap {
     /// `segment.kind = SEGMENT_HUGE`, which was previously
     /// commented out — both fixes ship together.)
     public fn free(&mut self, ptr: &unsafe Byte) -> Result<(), HeapError> {
-        let segment = ptr_to_segment(ptr);
+        let address = mapped_segment(ptr);
 
         // Huge segments fast-path: single-allocation segment,
         // release the whole thing.
-        if segment.kind == SEGMENT_HUGE {
-            return self.free_huge(segment as &mut MemSegment);
+        if unsafe { (*address).is_huge() } {
+            let first = unsafe { (*address).slice_ptr(1) };
+            if (ptr as Int) != (first as Int) { return Result.Err(HeapError.InvalidPointer); }
+            return self.free_huge(unsafe { &mut *address });
         }
 
-        let owner_tid = atomic_load_u64(&segment.thread_id, ORDERING_ACQUIRE);
+        let (page, _) = slab_location(address, ptr)?;
+        let owner_tid = unsafe { (*address).owner_thread() };
 
         if owner_tid == self.thread_id {
             // Fast path: same thread
-            self.free_local(ptr, segment)
+            self.free_local(ptr, page)
         } else if owner_tid == 0 {
             // Abandoned segment - try to reclaim
-            if segment.try_claim(self.thread_id) {
-                self.reclaim_segment(segment as &mut MemSegment);
-                self.free_local(ptr, segment)
+            if claim_abandoned_segment(address, self.thread_id) {
+                self.reclaim_segment(unsafe { &mut *address });
+                self.free_local(ptr, page)
             } else {
-                self.free_xthread(ptr, segment)
+                self.free_xthread(ptr, page)
             }
         } else {
             // Cross-thread free
-            self.free_xthread(ptr, segment)
+            self.free_xthread(ptr, page)
         }
     }
 
     /// Free local (same thread)
-    fn free_local(&mut self, ptr: &unsafe Byte, segment: &MemSegment) -> Result<(), HeapError> {
-        let slice_idx = segment.slice_index(ptr);
-        let page = segment.slice_ptr(slice_idx) as &mut HeapPageHeader;
-
-        // Verify it's a valid page
-        if page.bin as Int >= QUEUE_COUNT {
-            return Result.Err(HeapError.InvalidPointer);
-        }
-
-        let block_size = page.block_size as UInt64;
+    fn free_local(&mut self, ptr: &unsafe Byte, page: *mut HeapPageHeader) -> Result<(), HeapError> {
+        let block_size = unsafe { (*page).block_size } as UInt64;
 
         // Free the block
-        page.free_block_local(ptr);
+        unsafe { HeapPageHeader.free_block_local(page, ptr); }
 
         // Update stats
         self.stats.dealloc_count = self.stats.dealloc_count + 1;
@@ -1054,12 +947,12 @@ implement LocalHeap {
         self.stats.live_bytes = self.stats.live_bytes - block_size;
 
         // Check if page was full and now has space
-        if (page.flags & PAGE_FLAG_IN_FULL_QUEUE) != 0 && !page.is_full() {
+        if (unsafe { (*page).flags } & PAGE_FLAG_IN_FULL_QUEUE) != 0 && !unsafe { HeapPageHeader.is_full(page) } {
             self.move_from_full_queue(page);
         }
 
         // Check if page is empty and can be released
-        if page.is_empty() {
+        if unsafe { HeapPageHeader.is_empty(page) } {
             self.release_page(page)?;
         }
 
@@ -1090,14 +983,11 @@ implement LocalHeap {
     /// thread free. Adding `bytes_freed` restores the
     /// dealloc-count↔bytes-freed symmetry that the same-thread
     /// path already maintains.
-    fn free_xthread(&mut self, ptr: &unsafe Byte, segment: &MemSegment) -> Result<(), HeapError> {
-        let slice_idx = segment.slice_index(ptr);
-        let page = segment.slice_ptr(slice_idx) as &mut HeapPageHeader;
-
-        let block_size = page.block_size as UInt64;
+    fn free_xthread(&mut self, ptr: &unsafe Byte, page: *mut HeapPageHeader) -> Result<(), HeapError> {
+        let block_size = unsafe { (*page).block_size } as UInt64;
 
         // Free via atomic xthread list
-        page.free_block_xthread(ptr);
+        unsafe { HeapPageHeader.free_block_xthread(page, ptr); }
 
         // Update freeing-thread stats — see contract doc above
         // for why owning-thread live_* counters are not touched.
@@ -1108,36 +998,37 @@ implement LocalHeap {
     }
 
     /// Move page from full queue back to size class queue
-    fn move_from_full_queue(&mut self, page: &mut HeapPageHeader) {
+    fn move_from_full_queue(&mut self, page: *mut HeapPageHeader) {
         // Remove from full queue
-        self.pages[BIN_FULL].remove(page);
-        page.flags = page.flags & !PAGE_FLAG_IN_FULL_QUEUE;
+        assert(unsafe { self.pages[BIN_FULL].remove(page) });
+        unsafe { (*page).flags = (*page).flags & !PAGE_FLAG_IN_FULL_QUEUE; }
 
         // Add back to size class queue
-        let bin = page.bin as Int;
-        self.pages[bin].push_front(page);
+        let bin = unsafe { (*page).bin } as Int;
+        unsafe { self.pages[bin].push_front(page); }
 
         // Update direct lookup
         self.update_direct_lookup(bin, page);
     }
 
     /// Release an empty page
-    fn release_page(&mut self, page: &mut HeapPageHeader) -> Result<(), HeapError> {
-        let bin = page.bin as Int;
+    fn release_page(&mut self, page: *mut HeapPageHeader) -> Result<(), HeapError> {
+        let bin = unsafe { (*page).bin } as Int;
 
         // Remove from queue
-        if (page.flags & PAGE_FLAG_IN_FULL_QUEUE) != 0 {
-            self.pages[BIN_FULL].remove(page);
-        } else {
-            self.pages[bin].remove(page);
+        let queue = if (unsafe { (*page).flags } & PAGE_FLAG_IN_FULL_QUEUE) != 0 { BIN_FULL } else { bin };
+        if !unsafe { self.pages[queue].remove(page) } {
+            return Result.Err(HeapError.InvalidPointer);
         }
 
         // Clear direct lookup
         self.clear_direct_lookup_if_matches(bin, page);
 
         // Free slices back to segment
-        let segment = page.segment as &mut MemSegment;
-        segment.free_slices(page.slice_index as Int);
+        let slice_index = unsafe { (*page).slice_index } as Int;
+        let parent = unsafe { (*page).segment };
+        let segment = unsafe { &mut *parent };
+        segment.free_slices(slice_index);
 
         self.stats.pages_in_use = self.stats.pages_in_use - 1;
 
@@ -1172,20 +1063,20 @@ implement LocalHeap {
         // Process pages in the segment
         // (Pages with live blocks will be added to appropriate queues)
         for i in 1..SLICES_PER_SEGMENT {
-            if segment.slices[i].is_span_start() {
-                let page = segment.slice_ptr(i) as &mut HeapPageHeader;
+            if segment.starts_page(i) {
+                let page = segment.slice_ptr(i) as *mut HeapPageHeader;
 
                 // Collect any cross-thread frees
-                page.collect_xthread_frees();
+                unsafe { HeapPageHeader.collect_xthread_frees(page) };
 
                 // Add to appropriate queue if not empty
-                if !page.is_empty() {
-                    let bin = page.bin as Int;
-                    if page.is_full() {
-                        self.pages[BIN_FULL].push_back(page);
-                        page.flags = page.flags | PAGE_FLAG_IN_FULL_QUEUE;
+                if !unsafe { HeapPageHeader.is_empty(page) } {
+                    let bin = unsafe { (*page).bin } as Int;
+                    if unsafe { HeapPageHeader.is_full(page) } {
+                        unsafe { self.pages[BIN_FULL].push_back(page); }
+                        unsafe { (*page).flags = (*page).flags | PAGE_FLAG_IN_FULL_QUEUE; }
                     } else {
-                        self.pages[bin].push_front(page);
+                        unsafe { self.pages[bin].push_front(page); }
                         self.update_direct_lookup(bin, page);
                     }
                     self.stats.pages_in_use = self.stats.pages_in_use + 1;
@@ -1197,19 +1088,34 @@ implement LocalHeap {
     /// Process all cross-thread frees (periodic maintenance)
     public fn collect_all_xthread_frees(&mut self) {
         for bin in 0..QUEUE_COUNT {
-            let pq = &self.pages[bin];
-            let mut page_ptr = pq.first;
-
+            let mut page_ptr = self.pages[bin].first;
             while (page_ptr as Int) != 0 {
-                let page = page_ptr as &mut HeapPageHeader;
-                page.collect_xthread_frees();
-                page_ptr = page.next;
+                let successor = unsafe { (*page_ptr).next };
+                unsafe { HeapPageHeader.collect_xthread_frees(page_ptr); }
+                if bin == BIN_FULL && !unsafe { HeapPageHeader.is_full(page_ptr) } {
+                    self.move_from_full_queue(page_ptr);
+                }
+                page_ptr = successor;
             }
         }
     }
 
     /// Abandon all segments (called on thread exit)
     public fn abandon_all(&mut self) {
+        // A different thread can reclaim a segment as soon as it is published.
+        // Detach all links, including links between segments, before publication.
+        for bin in 0..QUEUE_COUNT {
+            let queue = &mut self.pages[bin];
+            while !queue.is_empty() {
+                let front = queue.first;
+                unsafe {
+                    assert(queue.remove(front));
+                    (*front).flags = (*front).flags & !PAGE_FLAG_IN_FULL_QUEUE;
+                }
+            }
+        }
+        self.pages_direct = [0 as *mut HeapPageHeader; 129];
+        self.stats.pages_in_use = 0;
         while (self.segments as Int) != 0 {
             let current = self.segments;
             self.segments = replace_heap_segment_next(current, 0 as *mut MemSegment);
@@ -1223,62 +1129,39 @@ implement LocalHeap {
 // Pointer Encoding/Decoding (Security)
 // =============================================================================
 
-/// Encode a pointer for storage in free list
-/// Uses XOR with random keys to prevent heap spray attacks
+/// Permute nonzero links while reserving zero for the end of every list.
 @inline
-fn encode_ptr(ptr: UInt64) -> UInt64 {
-    unsafe {
-        ptr ^ ENCODE_KEY1 ^ ((ptr >> 16) ^ ENCODE_KEY2)
-    }
+fn encode_ptr(ptr: UInt64, key: UInt64) -> UInt64 {
+    if ptr == 0 { return 0; }
+    let mixed = ptr ^ (ptr >> 16);
+    if mixed == key { key } else { mixed ^ key }
 }
 
-/// Decode an encoded pointer
 @inline
-fn decode_ptr(encoded: UInt64) -> UInt64 {
-    unsafe {
-        // Inverse of encode: XOR is self-inverse
-        let partial = encoded ^ ENCODE_KEY1;
-        partial ^ ((partial >> 16) ^ ENCODE_KEY2)
-    }
+fn decode_ptr(encoded: UInt64, key: UInt64) -> UInt64 {
+    if encoded == 0 { return 0; }
+    let mixed = if encoded == key { key } else { encoded ^ key };
+    let partial = mixed ^ (mixed >> 16);
+    partial ^ (partial >> 32)
 }
 
-/// Initialize encoding keys with random values
+/// Install the first available process key. Each initialized page owns its
+/// selected key, so retrying the entropy source cannot invalidate existing links.
 public fn init_encoding_keys() {
-    // ONE seeding path, not three (T0807).  Each `@cfg` arm called a
-    // different platform primitive directly — `getrandom` on Linux,
-    // `arc4random_buf` on macOS, `RtlGenRandom` on Windows — so the
-    // free-list pointer encoding was seeded by three implementations
-    // that had to agree and never were checked against each other.
-    // The macOS arm did not even resolve: `arc4random_buf` lives in an
-    // `@ffi extern` block, which the stdlib bake does not carry into
-    // the module surface (T1085), so `verum check core/mem/heap.vr`
-    // reported `unbound variable: sys.darwin.libsystem.arc4random_buf`
-    // and the keys kept their compile-time constants on this platform.
-    //
-    // `core.sys.common.random_bytes` already owns the per-platform
-    // split, one arm each, behind a `Result`.  Asking it means the
-    // encoding is seeded the same way everywhere and a failure is
-    // visible rather than silent.
-    let mut buf: [Byte; 16] = [0_u8; 16];
-    match random_bytes(&mut buf[..]) {
-        Result.Ok(()) => {
-            let mut k1: UInt64 = 0;
-            let mut k2: UInt64 = 0;
-            let mut i: Int = 0;
-            while i < 8 {
-                k1 = (k1 << 8) | (buf[i] as UInt64);
-                k2 = (k2 << 8) | (buf[i + 8] as UInt64);
-                i = i + 1;
-            }
-            unsafe {
-                ENCODE_KEY1 = k1;
-                ENCODE_KEY2 = k2;
-            }
+    if unsafe { atomic_load_u64(&ENCODE_KEY as *const UInt64, ORDERING_ACQUIRE) } != 0 { return; }
+    let mut bytes: [Byte; 8] = [0_u8; 8];
+    if let Result.Ok(()) = random_bytes(&mut bytes[..]) {
+        let mut key: UInt64 = 0;
+        let mut index = 0;
+        while index < 8 {
+            key = (key << 8) | (bytes[index] as UInt64);
+            index = index + 1;
         }
-        Result.Err(_) => {
-            // Leave the compile-time constants in place.  This is the
-            // pre-existing behaviour on every platform where the arm
-            // failed; making it explicit rather than implicit.
+        if key != 0 {
+            unsafe {
+                atomic_compare_exchange_u64(&mut ENCODE_KEY as *mut UInt64, 0, key,
+                    ORDERING_ACQ_REL, ORDERING_ACQUIRE);
+            }
         }
     }
 }
@@ -1364,19 +1247,21 @@ implement Eq for HeapError {}
 @thread_local
 static mut CURRENT_HEAP: Maybe<LocalHeap> = Maybe.None;
 
-/// Get the current thread's heap
+/// Borrow the heap on this thread. The caller must end all earlier loans
+/// before borrowing again and release this loan before shutting the heap down.
 @inline
-public fn get_heap() -> &mut LocalHeap {
-    unsafe {
-        match CURRENT_HEAP {
-            Maybe.Some(ref mut heap) => heap,
-            Maybe.None => {
-                // Initialize heap for this thread
-                let tid = get_current_thread_id();
-                CURRENT_HEAP = Maybe.Some(LocalHeap.new(tid));
-                CURRENT_HEAP.as_mut().unwrap()
-            }
-        }
+public unsafe fn get_heap() -> &mut LocalHeap {
+    unsafe { borrow_thread_heap(&mut CURRENT_HEAP) }
+}
+
+fn borrow_thread_heap(slot: &mut Maybe<LocalHeap>) -> &mut LocalHeap {
+    if *slot is Maybe.None {
+        init_encoding_keys();
+        *slot = Maybe.Some(LocalHeap.new(get_current_thread_id()));
+    }
+    match slot {
+        Maybe.Some(ref mut heap) => heap,
+        Maybe.None => unreachable(),
     }
 }
 
@@ -1400,13 +1285,7 @@ fn get_current_thread_id() -> UInt64 {
 
 /// Initialize the thread-local heap explicitly
 public fn init_thread_heap() -> Result<(), HeapError> {
-    init_encoding_keys();
-
-    let tid = get_current_thread_id();
-    unsafe {
-        CURRENT_HEAP = Maybe.Some(LocalHeap.new(tid));
-    }
-
+    unsafe { get_heap(); }
     Result.Ok(())
 }
 
@@ -1424,6 +1303,30 @@ public fn shutdown_thread_heap() {
 // Public Allocation API
 // =============================================================================
 
+/// Resolve an exact slab block before reading or writing its page.
+fn slab_location(mapping: *mut MemSegment, ptr: &unsafe Byte) -> Result<(*mut HeapPageHeader, Int), HeapError> {
+    let segment = unsafe { &*mapping };
+    let start = segment.page_start(segment.slice_index(ptr)).ok_or(HeapError.InvalidPointer)?;
+    let page = segment.slice_ptr(start) as *mut HeapPageHeader;
+    let index = unsafe { HeapPageHeader.block_index(page, ptr) };
+    if index < 0 || unsafe { (*page).bin } as Int >= BIN_COUNT {
+        return Result.Err(HeapError.InvalidPointer);
+    }
+    Result.Ok((page, index))
+}
+
+/// Dedicated mappings carry generation and epoch in the segment itself.
+fn allocation_tracking(ptr: &unsafe Byte) -> Result<(UInt32, UInt16), HeapError> {
+    let address = mapped_segment(ptr);
+    if unsafe { (*address).is_huge() } {
+        let first = unsafe { (*address).slice_ptr(1) };
+        if (ptr as Int) != (first as Int) { return Result.Err(HeapError.InvalidPointer); }
+        return Result.Ok(unsafe { (*address).tracking() });
+    }
+    let (page, index) = slab_location(address, ptr)?;
+    unsafe { Result.Ok((HeapPageHeader.slot_generation(page, index), (*page).epoch)) }
+}
+
 /// Allocate memory with CBGR tracking
 /// Returns (pointer, generation, epoch) or error
 @inline
@@ -1432,18 +1335,10 @@ public fn heap_alloc(size: Int) -> Result<(&unsafe Byte, UInt32, UInt16), HeapEr
         return Result.Err(HeapError.InvalidSize { size: size });
     }
 
-    let heap = get_heap();
+    let heap = unsafe { get_heap() };
     let ptr = heap.alloc(size)?;
 
-    // Get CBGR info
-    let segment = ptr_to_segment(ptr);
-    let slice_idx = segment.slice_index(ptr);
-    let page = segment.slice_ptr(slice_idx) as &HeapPageHeader;
-    let block_idx = page.block_index(ptr);
-
-    let generation = page.slot_generation(block_idx);
-    let epoch = page.epoch;
-
+    let (generation, epoch) = allocation_tracking(ptr)?;
     Result.Ok((ptr, generation, epoch))
 }
 
@@ -1454,18 +1349,10 @@ public fn heap_alloc_zeroed(size: Int) -> Result<(&unsafe Byte, UInt32, UInt16),
         return Result.Err(HeapError.InvalidSize { size: size });
     }
 
-    let heap = get_heap();
+    let heap = unsafe { get_heap() };
     let ptr = heap.alloc_zeroed(size)?;
 
-    // Get CBGR info
-    let segment = ptr_to_segment(ptr);
-    let slice_idx = segment.slice_index(ptr);
-    let page = segment.slice_ptr(slice_idx) as &HeapPageHeader;
-    let block_idx = page.block_index(ptr);
-
-    let generation = page.slot_generation(block_idx);
-    let epoch = page.epoch;
-
+    let (generation, epoch) = allocation_tracking(ptr)?;
     Result.Ok((ptr, generation, epoch))
 }
 
@@ -1476,7 +1363,7 @@ public fn heap_free(ptr: &unsafe Byte) -> Result<(), HeapError> {
         return Result.Err(HeapError.InvalidPointer);
     }
 
-    let heap = get_heap();
+    let heap = unsafe { get_heap() };
     heap.free(ptr)
 }
 
@@ -1491,25 +1378,17 @@ public fn heap_free_validated(
         return Result.Err(HeapError.InvalidPointer);
     }
 
-    // Validate generation and epoch
-    let segment = ptr_to_segment(ptr);
-    let slice_idx = segment.slice_index(ptr);
-    let page = segment.slice_ptr(slice_idx) as &HeapPageHeader;
-    let block_idx = page.block_index(ptr);
-
-    let current_gen = page.slot_generation(block_idx);
-    let current_epoch = page.epoch;
-
+    let (current_gen, current_epoch) = allocation_tracking(ptr)?;
     if current_gen != expected_gen || current_epoch != expected_epoch {
         return Result.Err(HeapError.UseAfterFree);
     }
 
-    let heap = get_heap();
+    let heap = unsafe { get_heap() };
     heap.free(ptr)
 }
 
 /// Get heap statistics for current thread
 public fn get_heap_stats() -> HeapStats {
-    let heap = get_heap();
+    let heap = unsafe { get_heap() };
     heap.stats
 }
