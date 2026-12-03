@@ -1,0 +1,65 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, future, ownership
+// @description: A poll through a sibling Context field returns the updated future on Pending.
+
+module app.owned_future_resumption;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, noop_waker};
+
+type Step<F, T> is Waiting(F) | Finished(T);
+
+type Driver is protocol {
+    type Output;
+    fn poll_inner(&mut self) -> Poll<Self.Output>;
+    fn step(mut self) -> Step<Self, Self.Output> {
+        match self.poll_inner() {
+            Poll.Pending => Step.Waiting(self),
+            Poll.Ready(value) => Step.Finished(value),
+        }
+    }
+};
+
+type Task<F> is { future: F, cx: Context };
+implement<F: Future> Driver for Task<F> {
+    type Output = F.Output;
+    fn poll_inner(&mut self) -> Poll<F.Output> { self.future.poll(&mut self.cx) }
+}
+
+fn poll_once<F: Future>(future: F, cx: &mut Context) -> Step<F, F.Output> {
+    let task = Task { future, cx: Context.from_waker(cx.waker()) };
+    match task.step() {
+        Step.Waiting(task) => Step.Waiting(task.future),
+        Step.Finished(value) => Step.Finished(value),
+    }
+}
+
+type Number is { pending: Bool, value: Int };
+implement Future for Number {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        if self.pending {
+            self.pending = false;
+            Poll.Pending
+        } else {
+            Poll.Ready(self.value)
+        }
+    }
+}
+
+fn probe_two_polls() -> Int {
+    let waker = noop_waker();
+    let mut first = Context.from_waker(&waker);
+    let mut second = Context.from_waker(&waker);
+    match poll_once(Number { pending: true, value: 73 }, &mut first) {
+        Step.Waiting(number) => match poll_once(number, &mut second) {
+            Step.Finished(value) => value,
+            Step.Waiting(_) => 2,
+        },
+        Step.Finished(_) => 1,
+    }
+}
+
+fn main() { assert_eq(probe_two_polls(), 73); }

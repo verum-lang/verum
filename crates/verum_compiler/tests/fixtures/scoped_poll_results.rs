@@ -1,6 +1,54 @@
 use super::*;
 
 #[test]
+fn a_forwarded_poll_checks_the_field_written_before_pending() {
+    let declarations = r#"
+        module archive.equalities;
+        type Clock is { value:Int };
+        type Outcome<T> is Pending | Done(T);
+        type Step<F> is Waiting(F) | Finished(Int);
+        type Work is protocol { fn poll(&mut self, clock:&mut Clock)->Outcome<Int>; };
+        type Driver is protocol {
+            fn poll_inner(&mut self)->Outcome<Int>;
+            fn step(mut self)->Step<Self> {
+                match self.poll_inner() {
+                    Outcome.Pending=>Step.Waiting(self), Outcome.Done(n)=>Step.Finished(n),
+                }
+            }
+        };
+        type Task<F> is { work:F, clock:Clock };
+        implement<F:Work> Driver for Task<F> {
+            fn poll_inner(&mut self)->Outcome<Int> {self.work.poll(&mut self.clock)}
+        }
+        type Counter is { pending:Bool, saved:&Clock };
+    "#;
+    for (write, accepted) in [("self.pending=false", true), ("self.saved=clock", false)] {
+        let client = format!(r#"
+            implement Work for Counter {{
+                fn poll(&mut self, clock:&mut Clock)->Outcome<Int> {{
+                    if self.pending {{ {write}; Outcome.Pending }} else {{ Outcome.Done(73) }}
+                }}
+            }}
+            fn inspect(outside:&Clock)->&Clock {{
+                let task=Task{{work:Counter{{pending:true,saved:outside}},clock:Clock{{value:32}}}};
+                match task.step() {{
+                    Step.Waiting(next)=>next.work.saved, Step.Finished(_)=>outside,
+                }}
+            }}
+        "#);
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.register_primitives();
+        checker.set_current_module_path(OWNER);
+        let failures = errors(&mut checker, &format!("{declarations}\n{client}"));
+        if accepted {
+            assert!(failures.is_empty(), "{write}: {failures:#?}");
+        } else {
+            assert!(failures.iter().any(|e| e.starts_with("E312 ")), "{write}: {failures:#?}");
+        }
+    }
+}
+
+#[test]
 fn borrowed_poll_operand_survives_independent_publication() {
     let provider = r#"
         module archive.equalities;

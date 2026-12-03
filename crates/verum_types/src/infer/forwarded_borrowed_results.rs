@@ -228,7 +228,11 @@ impl TypeChecker {
             {
                 return None;
             }
-            let body = crate::infer::returned_values::returned_value(&checker, function)?;
+            let body = if inputs.is_empty() {
+                crate::infer::returned_values::returned_value(&checker, function)
+            } else {
+                crate::infer::returned_values::borrowed_operand_body(&checker, function)
+            }?;
             *remaining = remaining.checked_sub(body.nodes.len())?;
             if !body.locals.is_empty() {
                 return None;

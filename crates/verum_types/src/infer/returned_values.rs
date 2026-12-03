@@ -1946,8 +1946,11 @@ impl TypeChecker {
     ) -> Option<Option<Text>> {
         use ReturnedValueNode as Node;
         if !body.locals.is_empty()
-            || (!body.writes.is_empty()
-                && (kind != crate::core_metadata::ReceiverKind::SelfMut || !parameters.is_empty()))
+            || (!body.writes.is_empty() && kind != crate::core_metadata::ReceiverKind::SelfMut)
+            || (!parameters.is_empty()
+                && body.writes.iter().any(|write| {
+                    !matches!(body.nodes.get(write.input), Some(Node::Receiver))
+                }))
             || body.nodes.len() > MAX_RETURNED_VALUE_STEPS
         {
             return None;
