@@ -1410,12 +1410,17 @@ impl<'a> Validator<'a> {
             }
             Instruction::CallClosure { dst, closure, args } | Instruction::CallClosureTyped { dst, closure, args, .. } => {
                 if let Instruction::CallClosureTyped { type_ref, .. } = instr {
-                    self.validate_type_ref(type_ref, 0);
+                    self.validate_function_operand(type_ref, func);
+                    let signature_supported = if self.module.header.version_minor >= crate::format::WITNESSED_CALLABLE_SIGNATURE_VERSION {
+                        crate::mono::witnessed_signature(type_ref)
+                    } else {
+                        crate::mono::closed_signature(type_ref)
+                    };
                     if self.module.header.version_minor < crate::format::TYPED_CALLABLE_VERSION
-                        || !crate::mono::closed_signature(type_ref)
+                        || !signature_supported
                         || !matches!(type_ref, TypeRef::Function { params, .. } if params.len() == usize::from(args.count)) {
                         self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start,
-                            reason: "typed closure call requires VBC 2.77 and a closed signature of the declared arity".into() });
+                            reason: "typed closure call requires VBC 2.77 and a closed signature of the declared arity, or VBC 2.98 and caller-declared witnesses".into() });
                     }
                 }
                 self.check_reg(*dst, max_reg, &func_name);

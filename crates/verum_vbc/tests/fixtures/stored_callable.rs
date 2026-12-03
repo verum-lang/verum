@@ -111,6 +111,11 @@ pub fn wire(module: &VbcModule) -> VbcModule {
     verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()
 }
 
+pub fn generic_field_program() -> VbcModule {
+    let ast = Parser::new(include_str!("generic_callable_field.vr")).parse_module().unwrap();
+    VbcCodegen::with_config(CodegenConfig::new("stored")).compile_module(&ast).unwrap()
+}
+
 #[derive(Clone, Copy, Debug)]
 pub enum NestedFormation {
     Valid,

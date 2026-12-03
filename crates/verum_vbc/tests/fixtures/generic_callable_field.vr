@@ -1,0 +1,18 @@
+module stored;
+
+type Callback<I, O> is { run: fn(I) -> O };
+
+fn invoke<I, O>(callback: Callback<I, O>, value: I) -> O {
+    (callback.run)(value)
+}
+
+fn positive(n: Int) -> Bool { n > 0 }
+
+fn main() -> Int {
+    let predicate: Callback<Int, Bool> = Callback { run: positive };
+    if invoke(predicate, 3) {
+        let shift = 7;
+        let add: Callback<Int, Int> = Callback { run: move |n: Int| n + shift };
+        invoke(add, 66)
+    } else { 2 }
+}

@@ -8,6 +8,11 @@ mod fixture;
 mod source_image;
 
 #[test]
+fn a_generic_record_field_calls_its_actual_specialized_producer() {
+    source_image::run_module(fixture::wire(&fixture::generic_field_program()), |_| {});
+}
+
+#[test]
 fn changing_and_mismatched_stored_callables_execute_their_declared_contract() {
     use fixture::{Change, program, wire};
     for (change, accepted) in [

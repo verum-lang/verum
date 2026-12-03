@@ -7,34 +7,51 @@ use crate::instruction::Instruction;
 use crate::module::{FunctionDescriptor, FunctionId, VbcModule};
 use crate::types::TypeRef;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Parameters {
+    Monomorphic,
+    LocallyBound,
+    CallerScope,
+}
+
 // An associated projection is still a deferred type, even when its base is
 // concrete. Rank-2 binders need their own substitution scope (T1521).
 pub(crate) fn concrete(ty: &TypeRef) -> bool {
-    closed(ty, crate::associated_types::WitnessUse::Signature, false)
+    admits_term(ty, crate::associated_types::WitnessUse::Signature, Parameters::Monomorphic)
 }
 
 /// A signature can quantify its own parameters. Such a binder does not
 /// provide a monomorphic specialization for the implementation of its body.
 pub(crate) fn closed_signature(ty: &TypeRef) -> bool {
-    closed(ty, crate::associated_types::WitnessUse::Signature, true)
+    admits_term(ty, crate::associated_types::WitnessUse::Signature, Parameters::LocallyBound)
+}
+
+/// A typed call in a generic body can refer to the caller's lexical parameters.
+/// The bytecode validator checks their IDs against that function's declaration.
+pub(crate) fn witnessed_signature(ty: &TypeRef) -> bool {
+    admits_term(ty, crate::associated_types::WitnessUse::Signature, Parameters::CallerScope)
 }
 
 /// Storage can own a polymorphic callable. Its local binders are part of
 /// the value's declaration, while free parameters still require witnesses.
 pub(crate) fn closed_storage(ty: &TypeRef) -> bool {
-    closed(ty, crate::associated_types::WitnessUse::Storage, true)
+    admits_term(ty, crate::associated_types::WitnessUse::Storage, Parameters::LocallyBound)
 }
 
-fn closed(ty: &TypeRef, scope: crate::associated_types::WitnessUse, accepts_quantifiers: bool) -> bool {
+fn admits_term(
+    ty: &TypeRef,
+    scope: crate::associated_types::WitnessUse,
+    parameters: Parameters,
+) -> bool {
     let mut pending = verum_common::List::from_iter([(ty, 0u32, 0usize, scope)]);
     let mut remaining = crate::types::MAX_TYPE_REF_NODES - 1;
     while let Some((ty, binders, depth, scope)) = pending.pop() {
         if depth >= crate::types::MAX_TYPE_REF_DEPTH { return false; }
         let child_binders = match ty {
-            TypeRef::Generic(id) if u32::from(id.0) >= binders => return false,
+            TypeRef::Generic(id) if parameters != Parameters::CallerScope && u32::from(id.0) >= binders => return false,
             TypeRef::AssociatedProjection { .. }
             | TypeRef::RecordFieldProjection { .. } => return false,
-            TypeRef::Rank2Function { type_param_count, .. } if accepts_quantifiers =>
+            TypeRef::Rank2Function { type_param_count, .. } if parameters != Parameters::Monomorphic =>
                 binders + u32::from(*type_param_count),
             TypeRef::Rank2Function { .. } => return false,
             TypeRef::Dynamic(_) => binders + 1,

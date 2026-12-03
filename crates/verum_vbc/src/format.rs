@@ -195,7 +195,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.94 conditionally releases an environment-free function from its owning Heap slot.
 /// VBC 2.96 checks forwarded consuming methods with ordinary operands.
 /// VBC 2.97 preserves the whole applied receiver of a consuming result obligation.
-pub const VERSION_MINOR: u16 = 97;
+/// VBC 2.98 instantiates the declared signature of an indirect call in its caller's frame.
+pub const VERSION_MINOR: u16 = 98;
+pub const WITNESSED_CALLABLE_SIGNATURE_VERSION: u16 = 98;
 pub const SOURCE_CONSUMED_APPLICATIONS_VERSION: u16 = 97;
 pub const SOURCE_CONSUMED_CALL_ARGUMENTS_VERSION: u16 = 96;
 pub const SOURCE_CONSUMED_RESULTS_VERSION: u16 = 95;

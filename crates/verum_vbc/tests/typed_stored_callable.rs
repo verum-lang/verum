@@ -55,6 +55,50 @@ fn old_calls_still_run_and_new_contracts_require_their_version_and_arity() {
 }
 
 #[test]
+fn generic_field_calls_check_the_current_producer_in_the_callers_scope() {
+    use verum_vbc::{Instruction, TypeRef, types::TypeParamId};
+    use verum_vbc::bytecode::encode_instructions_with_fixup;
+    use verum_vbc::validate::validate_module;
+
+    let original = fixture::generic_field_program();
+    for image in [wire(&original), original.clone()] {
+        assert_eq!(run(image).unwrap(), 73);
+    }
+
+    let mut previous = original.clone();
+    previous.header.version_minor = 97;
+    assert!(validate_module(&previous).unwrap_err().to_string().contains("VBC 2.98"));
+
+    for undeclared in [false, true] {
+        let mut image = original.clone();
+        let id = image.find_function_by_name("stored.invoke").unwrap();
+        let function = &mut image.functions[id.0 as usize];
+        let body = function.instructions.as_mut().unwrap();
+        let signature = body.iter_mut().find_map(|op| match op {
+            Instruction::CallClosureTyped { type_ref, .. } => Some(type_ref),
+            _ => None,
+        }).expect("the generic field carries its declared signature");
+        let TypeRef::Function { params, return_type, .. } = signature else { panic!("callable field") };
+        assert_eq!(params.as_slice(), &[TypeRef::Generic(function.type_params[0].id)]);
+        assert_eq!(**return_type, TypeRef::Generic(function.type_params[1].id));
+        **return_type = if undeclared { TypeRef::Generic(TypeParamId(31)) } else { params[0].clone() };
+
+        let mut bytes = Default::default();
+        encode_instructions_with_fixup(body, &mut bytes);
+        function.bytecode_offset = image.bytecode.len() as u32;
+        function.bytecode_length = bytes.len() as u32;
+        image.bytecode.extend_from_slice(&bytes);
+        if undeclared {
+            let error = validate_module(&image).unwrap_err();
+            assert!(format!("{error:?}").contains("InvalidTypeParamId(31)"), "{error:?}");
+        } else {
+            let error = run(wire(&image)).unwrap_err();
+            assert!(error.contains("does not match the parameter signature"), "{error}");
+        }
+    }
+}
+
+#[test]
 fn records_copy_only_live_owning_callable_formations() {
     use fixture::NestedFormation::*;
     for change in [Valid, WrongInput, WrongOutput, Unissued, Borrowed] {

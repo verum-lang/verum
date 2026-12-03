@@ -11140,9 +11140,9 @@ impl VbcCodegen {
         let result = self.ctx.alloc_temp();
 
         let arguments = crate::instruction::RegRange::new(args_start, args.len() as u8);
-        let closed = signature.filter(|ty| matches!(ty, crate::TypeRef::Function { params, .. } if params.len() == args.len())
-            && crate::mono::closed_signature(ty));
-        self.ctx.emit(match closed {
+        let declared = signature.filter(|ty| matches!(ty, crate::TypeRef::Function { params, .. } if params.len() == args.len())
+            && crate::mono::witnessed_signature(ty));
+        self.ctx.emit(match declared {
             Some(type_ref) => Instruction::CallClosureTyped { dst: result, closure: func_reg, args: arguments, type_ref },
             None => Instruction::CallClosure { dst: result, closure: func_reg, args: arguments },
         });
