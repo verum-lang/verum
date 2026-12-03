@@ -662,6 +662,75 @@ fn selected_borrowed_results_of_owned_parameters_reach_independent_importers() {
 }
 
 #[test]
+fn returned_pair_checks_the_selected_member_of_its_owned_input() {
+    use verum_ast::source_signature::checked_borrowed_parameter_results;
+    use verum_ast::ty::ReceiverResultCondition;
+    let api = r#"
+        module archive.equalities;
+        public type Duplicate is protocol { fn duplicate(&self)->Self; };
+        public fn pair<T:Duplicate>(input:T)->(T,T) {
+            let other=input.duplicate(); (other,input)
+        }
+        public fn reversed<T:Duplicate>(input:T)->(T,T) {
+            let other=input.duplicate(); (input,other)
+        }
+        public fn direct<T:Duplicate>(input:T)->(T,T) {(input.duplicate(),input)}
+    "#;
+    let mut ast = parse(api);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, api);
+    assert!(failures.is_empty() && !checker.diagnostics().iter().any(|entry| entry.is_error()),
+        "{failures:?} {:?}", checker.diagnostics());
+    checker.commit_resolved_call_targets(&mut ast);
+    let condition = ReceiverResultCondition {
+        parameter: 0, protocol: "archive.equalities.Duplicate".into(), method: "duplicate".into(),
+    };
+    for interface_only in [true, false] {
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface_only { codegen.collect_declaration_interface(&[&ast]) }
+            else { codegen.compile_module(&ast) }.unwrap();
+        let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let reopened = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+        let metadata = publish(&reopened).unwrap();
+        let clients = r#"
+            module caller;
+            mount archive.equalities.{Duplicate,pair,reversed,direct};
+            type Number is {n:Int};
+            implement Duplicate for Number {
+                fn duplicate(&self)->Self {Number{n:self.n}}
+            }
+            type Outside is {n:Int, item:&Int};
+            implement Duplicate for Outside {
+                fn duplicate(&self)->Self {Outside{n:self.n,item:self.item}}
+            }
+            type Inside is {n:Int, item:&Int};
+            implement Duplicate for Inside {
+                fn duplicate(&self)->Self {Inside{n:self.n,item:&self.n}}
+            }
+        "#;
+        for name in ["pair", "reversed", "direct"] {
+            let header = metadata.functions.get(&format!("{OWNER}.{name}").into()).unwrap()
+                .source_signature.as_ref().unwrap();
+            assert_eq!(checked_borrowed_parameter_results(header), Some(std::slice::from_ref(&condition)));
+            for eager in [true, false] {
+                for (valid, caller) in [
+                    (true, format!("fn numeric()->(Number,Number) {{{name}(Number{{n:73}})}}")),
+                    (true, format!("fn external(n:&Int)->(Outside,Outside) {{{name}(Outside{{n:4,item:n}})}}")),
+                    (false, format!("fn short()->(Outside,Outside) {{let n=73;{name}(Outside{{n:4,item:&n}})}}")),
+                    (false, format!("fn tied(n:&Int)->(Inside,Inside) {{{name}(Inside{{n:4,item:n}})}}")),
+                ] {
+                    let failures = consumer_errors(&metadata, &format!("{clients}{caller}"), eager);
+                    if valid { assert!(failures.is_empty(), "{caller}: {failures:?}"); }
+                    else { assert!(failures.iter().any(|error| error.starts_with("E312 ")), "{caller}: {failures:?}"); }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn borrowed_parameter_obligations_hold_before_and_after_a_forwarding_declaration() {
     let prelude = r#"
         module archive.equalities;

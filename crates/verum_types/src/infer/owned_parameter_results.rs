@@ -1,7 +1,7 @@
 //! A borrowed member of a by-value parameter may return an earlier loan
 //! carried by that parameter. Its selected implementation must establish this
 //! before a caller is allowed to outlive the parameter's storage.
-use super::{TypeChecker, callable_properties::forwarded_parameter_index};
+use super::{TypeChecker, callable_properties::{MAX_SOURCE_CALL_STEPS, forwarded_parameter_index}};
 use crate::{
     Result, Type, TypeError,
     context::{ReceiverResultBinding, ReceiverResultRequirement, TypeScheme},
@@ -10,7 +10,7 @@ use crate::{
     type_registry::BoundMember,
 };
 use verum_ast::{
-    Expr, ExprKind, FunctionDecl, FunctionParamKind, PatternKind, Span, TypeKind,
+    Expr, ExprKind, FunctionBody, FunctionDecl, FunctionParamKind, PatternKind, Span, StmtKind, TypeKind,
     source_signature::{checked_borrowed_parameter_results, needs_checked_consumed_results},
     ty::{
         ConsumedResultCondition, ConsumedResultSubject, GenericParamKind, ReceiverResultCondition,
@@ -29,6 +29,57 @@ pub(super) struct OwnedParameterResultSite {
     pub(super) protocol: Option<Text>,
 }
 
+/// Find the selected call whose value is transferred to the caller. A tuple
+/// may transfer that result alongside the original inputs, in either order.
+/// Other work in the body and repeated uses of the result require their own
+/// derivation. The checked method and its concrete receiver are resolved below.
+fn returned_parameter_method(function: &FunctionDecl) -> Option<&Expr> {
+    let (tail, local) = match function.body.as_ref()? {
+        FunctionBody::Expr(value) => (value, None),
+        FunctionBody::Block(block) => {
+            let local = match block.stmts.as_slice() {
+                [] => None,
+                [statement] if statement.attributes.is_empty() => {
+                    let StmtKind::Let { pattern, value: Some(value), .. } = &statement.kind else {
+                        return None;
+                    };
+                    let PatternKind::Ident { name, by_ref: false, mutable: false, subpattern: None } =
+                        &pattern.kind else { return None };
+                    Some((&name.name, value))
+                }
+                _ => return None,
+            };
+            (block.expr.as_deref()?, local)
+        }
+    };
+    let tail = super::write_places::unparen(tail);
+    let slots = match &tail.kind {
+        ExprKind::Tuple(items) => items.as_slice(),
+        _ => std::slice::from_ref(tail),
+    };
+    if slots.len().checked_mul(function.params.len().max(1))? > MAX_SOURCE_CALL_STEPS {
+        return None;
+    }
+    let mut selected = None;
+    for slot in slots {
+        let value = super::write_places::unparen(slot);
+        let result = match (&value.kind, local) {
+            (ExprKind::MethodCall { .. }, None) => value,
+            (ExprKind::Path(path), Some((binding, initializer)))
+                if path.as_ident().is_some_and(|name| &name.name == binding) =>
+            {
+                super::write_places::unparen(initializer)
+            }
+            _ if forwarded_parameter_index(function, value).is_some() => continue,
+            _ => return None,
+        };
+        if selected.replace(result).is_some() {
+            return None;
+        }
+    }
+    selected
+}
+
 impl OwnedParameterResultSite {
     pub(super) fn for_function(function: &FunctionDecl) -> Option<Self> {
         if !needs_checked_consumed_results(function)
@@ -36,7 +87,7 @@ impl OwnedParameterResultSite {
         {
             return None;
         }
-        let call = TypeChecker::source_forwarding_expression(function)?;
+        let call = returned_parameter_method(function)?;
         let ExprKind::MethodCall {
             receiver,
             method,
