@@ -1,0 +1,57 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: database, pool, mysql, postgres
+// @description: Preserve the adapter error at startup and on repeated connection attempts.
+// @expected-exit: 0
+module vendor_pool_open_errors;
+
+mount core.base.result.Result;
+mount core.database.common.error.{AdapterId, AdapterSpecific, DbError};
+mount core.database.common.pool_impl.PoolConfig;
+mount core.database.mysql.config.MysqlConfig;
+mount core.database.mysql.pool.MysqlPool;
+mount core.database.postgres.config.PgConfig;
+mount core.database.postgres.pool.PgPool;
+
+fn invalid_port<T>(result: Result<T, DbError>, adapter: AdapterId) -> Bool {
+    match result {
+        Result.Err(DbError.Adapter(detail)) => {
+            detail == AdapterSpecific.new(adapter, "CONNECT_FAILED", "Port out of range: -1", false)
+        }
+        _ => false,
+    }
+}
+
+fn probe_mysql() -> Int {
+    let warm = PoolConfig.default(AdapterId.AdMysql).with_min(1).with_max(1);
+    let first = MysqlConfig.new("127.0.0.1", -1, "test", "", "test");
+    if !invalid_port(MysqlPool.launch(first, warm), AdapterId.AdMysql) { return 0; }
+
+    let lazy = PoolConfig.default(AdapterId.AdMysql).with_min(0).with_max(1);
+    let next = MysqlConfig.new("127.0.0.1", -1, "test", "", "test");
+    let pool = MysqlPool.launch(next, lazy).unwrap();
+    if !invalid_port(pool.acquire(), AdapterId.AdMysql) { return 0; }
+    if !invalid_port(pool.acquire(), AdapterId.AdMysql) { return 0; }
+    let stats = pool.stats();
+    if stats.total_errors == 2 && stats.in_use == 0 && stats.total_acquired == 0 { 1 } else { 0 }
+}
+
+fn probe_postgres() -> Int {
+    let warm = PoolConfig.default(AdapterId.AdPostgres).with_min(1).with_max(1);
+    let first = PgConfig.new("127.0.0.1", -1, "test", "", "test");
+    if !invalid_port(PgPool.launch(first, warm), AdapterId.AdPostgres) { return 0; }
+
+    let lazy = PoolConfig.default(AdapterId.AdPostgres).with_min(0).with_max(1);
+    let next = PgConfig.new("127.0.0.1", -1, "test", "", "test");
+    let pool = PgPool.launch(next, lazy).unwrap();
+    if !invalid_port(pool.acquire(), AdapterId.AdPostgres) { return 0; }
+    if !invalid_port(pool.acquire(), AdapterId.AdPostgres) { return 0; }
+    let stats = pool.stats();
+    if stats.total_errors == 2 && stats.in_use == 0 && stats.total_acquired == 0 { 1 } else { 0 }
+}
+
+fn main() {
+    assert_eq(probe_mysql(), 1);
+    assert_eq(probe_postgres(), 1);
+}

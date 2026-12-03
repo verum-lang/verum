@@ -1,0 +1,51 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, pool, capabilities, ownership
+// @description: Preopen a read-only database, discard it, and obtain a fresh database in the configured mode.
+// @expected-exit: 0
+module sqlite_pool_open_modes;
+
+mount core.base.result.Result;
+mount core.database.common.error.{AdapterId, DbError, PoolErrorKind};
+mount core.database.common.pool_impl.PoolConfig;
+mount core.database.sqlite.pool.SqlitePool;
+mount core.database.sqlite.adapter.SqliteConfig;
+mount core.database.sqlite.native.l6_session.connection.ConnectionMode;
+
+fn reopened_readonly(pool: &SqlitePool) -> Result<Bool, DbError> {
+    let initial = pool.stats();
+    if initial.idle != 1 || initial.total_acquired != 0 { return Result.Ok(false); }
+
+    let first = pool.acquire()?;
+    let first_id = first.id();
+    let first_readonly = first.conn_ref().mode() is ConnectionMode.CmRead;
+    first.release_discard("replace");
+
+    let next = pool.acquire()?;
+    let replaced = next.id() != first_id;
+    let next_readonly = next.conn_ref().mode() is ConnectionMode.CmRead;
+    next.release_healthy();
+    let final_stats = pool.stats();
+    Result.Ok(first_readonly && replaced && next_readonly && final_stats.total_acquired == 2
+        && final_stats.total_arena_resets == 1 && final_stats.in_use == 0 && final_stats.idle == 1)
+}
+
+fn probe_readonly() -> Int {
+    let options = PoolConfig.default(AdapterId.AdSqlite).with_min(1).with_max(1);
+    let pool = SqlitePool.launch(SqliteConfig.in_memory_readonly(), options).unwrap();
+    if reopened_readonly(&pool).unwrap() { 1 } else { 0 }
+}
+
+fn probe_invalid_limits() -> Int {
+    let options = PoolConfig.default(AdapterId.AdSqlite).with_max(0);
+    match SqlitePool.launch(SqliteConfig.in_memory_admin(), options) {
+        Result.Err(DbError.PoolFailure { kind: PoolErrorKind.PekConfigInvalid(_) }) => 1,
+        _ => 0,
+    }
+}
+
+fn main() {
+    assert_eq(probe_readonly(), 1);
+    assert_eq(probe_invalid_limits(), 1);
+}

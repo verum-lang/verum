@@ -101,6 +101,11 @@ public type SqliteConfig is {
     foreign_keys: Bool,
 }
 
+public(in core.database.sqlite) type SqliteOpenRequest is {
+    target: SqliteTarget,
+    capability: SqliteCapability,
+};
+
 implement SqliteConfig {
     /// In-memory readwrite — common case.
     public fn in_memory_readwrite() -> SqliteConfig {
@@ -130,6 +135,15 @@ implement SqliteConfig {
 
     public fn target_label(&self) -> Text { self.target.label() }
     public fn adapter_id(&self) -> AdapterId { AdSqlite }
+
+    public(in core.database.sqlite) fn open_request(&self) -> SqliteOpenRequest {
+        let target = match &self.target {
+            StMemory => StMemory,
+            StSharedMemory(name) => StSharedMemory(name.clone()),
+            StFile(path) => StFile(path.clone()),
+        };
+        SqliteOpenRequest { target, capability: self.capability.clone() }
+    }
 }
 
 // -----------------------------------------------------------------------------
@@ -148,33 +162,25 @@ implement SqliteAdapter {
 
     public fn adapter_id() -> AdapterId { AdSqlite }
 
-    /// Connect — in-memory targets are fully wired through loom's L7
-    /// open_memory_db. PosixVfs (T17) is in place at L0, but loom's
-    /// L1 `pager_open_memory()` and L6 `open_memory()` are
-    /// hardcoded-to-memory. Plumbing PosixVfs through L1 → L6 → L7
-    /// is the next iteration (T19a: parameterise pager / session /
-    /// facade over `VfsProtocol`); until that lands the file-backed
-    /// branch returns a typed error rather than silently degrading
-    /// to in-memory.
+    /// Open an independent in-memory database or a file through the native pager.
+    /// Named shared-memory targets return the adapter's unsupported-mode error.
     public fn connect(cfg: &SqliteConfig) -> Result<SqliteConnection, DbError> {
-        match cfg.target {
-            StMemory => SqliteConnection.open_in_memory(cfg.capability.clone()),
-            StSharedMemory(_) => {
-                Result.Err(DbError.Adapter(core.database.common.error.AdapterSpecific.new(
-                    AdSqlite,
-                    "UNSUPPORTED".clone(),
-                    "shared-memory mode pending multi-conn pager actor (sqlite-native.md §8.3)"
-                        .clone(),
-                    false,
-                )))
-            }
-            StFile(ref path) => {
-                // Closed in T20: loom L1/L6/L7 now parameterise over
-                // PagerBackend{Memory,File} — PosixVfs feeds the L1
-                // pager directly. The capability marker carries the
-                // file's open mode through to pager_open_file.
-                SqliteConnection.open_path_with(path, cfg.capability.clone())
-            }
+        connect_request(cfg.open_request())
+    }
+}
+
+public(in core.database.sqlite) fn connect_request(request: SqliteOpenRequest) -> Result<SqliteConnection, DbError> {
+    match request.target {
+        StMemory => SqliteConnection.open_in_memory(request.capability),
+        StSharedMemory(_) => {
+            Result.Err(DbError.Adapter(core.database.common.error.AdapterSpecific.new(
+                AdSqlite,
+                "UNSUPPORTED".clone(),
+                "shared-memory mode pending multi-conn pager actor (sqlite-native.md §8.3)"
+                    .clone(),
+                false,
+            )))
         }
+        StFile(path) => SqliteConnection.open_owned_path(path, request.capability),
     }
 }

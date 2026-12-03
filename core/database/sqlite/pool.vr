@@ -1,23 +1,16 @@
 // =============================================================================
-// core/database/sqlite/pool.vr — SqlitePool: ConnectionPool<SqliteConnection>
+// core/database/sqlite/pool.vr — SqlitePool
 // =============================================================================
 // Layer: 3 (Database — sqlite façade)
 // Spec: database spec §4.3
 //
 
-// Thin vendor binding over `core.database.common.pool_impl.ConnectionPool<C>`.
-// Holds a `SqliteConfig` clone plus the generic pool; `acquire` returns a
-// `PooledConnection<SqliteConnection>` whose `release_healthy` /
-// `release_discard` decide recycling vs reopen.
+// The pool owns its SqliteConfig. A healthy release keeps the connection and
+// its contents. Discarding a connection permits the next checkout to open another.
 //
 
-// SQLite-specific quirk: in-memory databases (`StMemory`) cannot be
-// genuinely shared across pool members — each new connection brings up a
-// fresh process-private DB. The pool surface still works (each acquire
-// hands out a connection to its own DB), but applications that *need*
-// sharing must use `StSharedMemory(name)` once shared-cache support
-// lands. We surface the trap in the doc comment but don't artificially
-// reject the configuration.
+// Each StMemory connection has its own database. The adapter reports an
+// unsupported-mode error for named shared-memory targets.
 // =============================================================================
 
 @arch_module(
@@ -30,25 +23,25 @@
 module core.database.sqlite.pool;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
+mount core.collections.list.List;
+mount core.database.common.arena.SpindleArena;
 mount core.database.common.error.{DbError, AdapterId};
 mount core.database.common.pool_impl.{
-    ConnectionPool, PoolConfig, PooledConnection, PoolStatsSnapshot,
-    ReleaseKind, Healthy, Discard,
+    ConfiguredPool, ConnectionSource, PoolSlot, PoolConfig, PooledConnection, PoolStatsSnapshot,
 };
 mount core.database.sqlite.connection.SqliteConnection;
-mount core.database.sqlite.adapter.{SqliteConfig, SqliteAdapter};
+mount core.database.sqlite.adapter.{SqliteConfig, SqliteAdapter, connect_request};
 
 // -----------------------------------------------------------------------------
 // SqlitePool — bound generic.
 // -----------------------------------------------------------------------------
 
 public type SqlitePool is {
-    inner: ConnectionPool<SqliteConnection>,
-    config: SqliteConfig,
+    inner: ConfiguredPool<SqliteConnection, SqliteConfig>,
 }
 
-implement SqliteConfig {
-    fn open_for_pool(&self) -> Result<SqliteConnection, DbError> {
+implement ConnectionSource<SqliteConnection> for SqliteConfig {
+    fn open_connection(&self) -> Result<SqliteConnection, DbError> {
         SqliteAdapter.connect(self)
     }
 }
@@ -60,10 +53,17 @@ implement SqlitePool {
         sqlite_cfg: SqliteConfig,
         pool_cfg: PoolConfig,
     ) -> Result<SqlitePool, DbError> {
-        match ConnectionPool.launch(pool_cfg, sqlite_cfg.open_for_pool) {
-            Result.Ok(p)  => Result.Ok(SqlitePool { inner: p, config: sqlite_cfg }),
-            Result.Err(e) => Result.Err(e),
+        let target = pool_cfg.warm_count()?;
+        let mut idle: List<PoolSlot<SqliteConnection>> = List.new();
+        while idle.len() < target {
+            let id = idle.len() + 1;
+            idle.push(PoolSlot {
+                conn: connect_request(sqlite_cfg.open_request())?,
+                arena: SpindleArena.new_connection(id),
+            });
         }
+        let inner: ConfiguredPool<SqliteConnection, SqliteConfig> = ConfiguredPool.new(pool_cfg, sqlite_cfg, idle);
+        Result.Ok(SqlitePool { inner })
     }
 
     public fn acquire(&self) -> Result<PooledConnection<SqliteConnection>, DbError> {
@@ -76,5 +76,5 @@ implement SqlitePool {
 
     public fn stats(&self) -> PoolStatsSnapshot { self.inner.stats() }
 
-    public fn config(&self) -> &SqliteConfig { &self.config }
+    public fn config(&self) -> &SqliteConfig { self.inner.configuration() }
 }

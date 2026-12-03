@@ -1,11 +1,11 @@
 // =============================================================================
-// core/database/mysql/pool.vr — MysqlPool: ConnectionPool<MysqlConnection>
+// core/database/mysql/pool.vr — MysqlPool
 // =============================================================================
 // Layer: 3 (Database — mysql adapter)
 // Spec: database spec §4.3
 //
 
-// Thin vendor binding over `core.database.common.pool_impl.ConnectionPool<C>`.
+// The pool owns the connection settings used for initial and replacement connections.
 // =============================================================================
 
 @arch_module(
@@ -18,32 +18,39 @@
 module core.database.mysql.pool;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
+mount core.collections.list.List;
+mount core.database.common.arena.SpindleArena;
 mount core.database.common.error.{DbError, AdapterId};
 mount core.database.common.pool_impl.{
-    ConnectionPool, PoolConfig, PooledConnection, PoolStatsSnapshot,
-    ReleaseKind, Healthy, Discard,
+    ConfiguredPool, ConnectionSource, PoolSlot, PoolConfig, PooledConnection, PoolStatsSnapshot,
 };
 mount core.database.mysql.connection.MysqlConnection;
 mount core.database.mysql.config.MysqlConfig;
 mount core.database.mysql.connection.connect as mysql_connect;
 
 public type MysqlPool is {
-    inner: ConnectionPool<MysqlConnection>,
-    config: MysqlConfig,
+    inner: ConfiguredPool<MysqlConnection, MysqlConfig>,
 }
 
-implement MysqlConfig {
-    fn open_for_pool(&self) -> Result<MysqlConnection, DbError> {
+implement ConnectionSource<MysqlConnection> for MysqlConfig {
+    fn open_connection(&self) -> Result<MysqlConnection, DbError> {
         mysql_connect(self)
     }
 }
 
 implement MysqlPool {
     public fn launch(mysql_cfg: MysqlConfig, pool_cfg: PoolConfig) -> Result<MysqlPool, DbError> {
-        match ConnectionPool.launch(pool_cfg, mysql_cfg.open_for_pool) {
-            Result.Ok(p)  => Result.Ok(MysqlPool { inner: p, config: mysql_cfg }),
-            Result.Err(e) => Result.Err(e),
+        let target = pool_cfg.warm_count()?;
+        let mut idle: List<PoolSlot<MysqlConnection>> = List.new();
+        while idle.len() < target {
+            let id = idle.len() + 1;
+            idle.push(PoolSlot {
+                conn: mysql_connect(&mysql_cfg)?,
+                arena: SpindleArena.new_connection(id),
+            });
         }
+        let inner: ConfiguredPool<MysqlConnection, MysqlConfig> = ConfiguredPool.new(pool_cfg, mysql_cfg, idle);
+        Result.Ok(MysqlPool { inner })
     }
 
     public fn acquire(&self) -> Result<PooledConnection<MysqlConnection>, DbError> {
@@ -56,5 +63,5 @@ implement MysqlPool {
 
     public fn stats(&self) -> PoolStatsSnapshot { self.inner.stats() }
 
-    public fn config(&self) -> &MysqlConfig { &self.config }
+    public fn config(&self) -> &MysqlConfig { self.inner.configuration() }
 }

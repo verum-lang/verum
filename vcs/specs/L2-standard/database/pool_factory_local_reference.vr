@@ -1,0 +1,18 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: database, pool, callback, ownership
+// @expected-error: E312
+// @expected-error-count: 1
+module pool_factory_local_reference;
+
+mount core.base.result.Result;
+mount core.database.common.pool_impl.{PoolConfig, ConnectionPool};
+mount core.database.common.error.{AdapterId, DbError};
+
+fn invalid() -> Result<ConnectionPool<&Int>, DbError> {
+    let value = 41;
+    let loan = &value;
+    let options = PoolConfig.default(AdapterId.AdMysql).with_min(0);
+    ConnectionPool.launch(options, move || Result.Ok(loan))
+}

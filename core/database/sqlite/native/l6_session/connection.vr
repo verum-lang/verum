@@ -245,12 +245,16 @@ public fn open_admin_memory() -> Result<SqliteNativeConnection, ConnectionError>
 /// Open a file-backed connection. The capability mode determines
 /// whether the underlying pager opens read-only or read/write/create.
 public fn open_file(path: &Text, mode: ConnectionMode) -> Result<SqliteNativeConnection, ConnectionError> {
+    open_file_owned(path.clone(), mode)
+}
+
+public(in core.database.sqlite) fn open_file_owned(path: Text, mode: ConnectionMode) -> Result<SqliteNativeConnection, ConnectionError> {
     let pager = match mode {
-        CmRead => match pager_open_file_ro(path) {
+        CmRead => match pager_open_file_ro(&path) {
             Result.Ok(p)  => p,
             Result.Err(_) => { return Result.Err(ConnectionError.IoFailure("pager_open_file_ro failed".clone())); }
         },
-        CmWrite | CmAdmin => match pager_open_file_rwc(path) {
+        CmWrite | CmAdmin => match pager_open_file_rwc(&path) {
             Result.Ok(p)  => p,
             Result.Err(_) => { return Result.Err(ConnectionError.IoFailure("pager_open_file_rwc failed".clone())); }
         },
@@ -261,7 +265,7 @@ public fn open_file(path: &Text, mode: ConnectionMode) -> Result<SqliteNativeCon
         identity: Shared.new(0),
         schema: schema_cache_new(),
         tx: tx_state_autocommit(),
-        path: path.clone(),
+        path,
         next_root_page: 2,
         table_store: connection_rows(),
         registry: registry_new(),

@@ -6,11 +6,10 @@
 // =============================================================================
 //
 
-// Generic connection pool implementation parameterised over a
-// connection type `C` and a factory closure that produces fresh
-// connections on demand. Per-vendor `SqlitePool` / `PgPool` /
-// `MysqlPool` are thin wrappers that pin `C` and inject the
-// vendor-specific factory.
+// ConnectionPool uses a caller-supplied synchronous factory. The SQLite,
+// PostgreSQL and MySQL pools keep their concrete adapter configuration and
+// use it to open new connections. All four use the same reservation and
+// release operations.
 //
 
 // Internals:
@@ -100,7 +99,16 @@ public type ReleaseKind is
 // -----------------------------------------------------------------------------
 
 /// The arena stays with its connection throughout parking and checkout.
-type affine PoolSlot<C> is { conn: C, arena: SpindleArena };
+public(in core.database) type affine PoolSlot<C> is {
+    public(in core.database) conn: C,
+    public(in core.database) arena: SpindleArena,
+};
+
+implement<C> PoolSlot<C> {
+    public(in core.database) fn new(connection: C, id: Int) -> PoolSlot<C> {
+        PoolSlot { conn: connection, arena: SpindleArena.new_connection(id) }
+    }
+}
 
 type Reservation<C> is Parked(PoolSlot<C>, Int) | Open(Int);
 
@@ -126,12 +134,29 @@ type PoolInner<C> is {
 // ConnectionPool
 // -----------------------------------------------------------------------------
 
+/// A stored user factory must satisfy the synchronous function contract.
 public type ConnectionPool<C> is {
+    connections: ConfiguredPool<C, CallbackSource<C>>,
+};
+
+/// Adapters retain their configuration as the concrete source of each new connection.
+public(in core.database) type ConnectionSource<C> is protocol {
+    fn open_connection(&self) -> Result<C, DbError>;
+};
+
+type CallbackSource<C> is { factory: fn() -> Result<C, DbError> };
+
+implement<C> ConnectionSource<C> for CallbackSource<C> {
+    fn open_connection(&self) -> Result<C, DbError> { (self.factory)() }
+}
+
+public(in core.database) type ConfiguredPool<C, S> is {
+    source: S,
+    state: PoolState<C>,
+};
+
+type PoolState<C> is {
     config: PoolConfig,
-    /// Factory closure boxed into a function-pointer-like value. The
-    /// pool re-invokes this whenever it needs to build a fresh
-    /// connection. Errors propagate verbatim.
-    factory: fn() -> Result<C, DbError>,
     inner: Mutex<PoolInner<C>>,
     /// Acquirer wakeup primitive. Every `release_healthy` /
     /// `release_discard` notifies one waiter; `drain` notifies all.
@@ -149,32 +174,46 @@ public type ConnectionPool<C> is {
 }
 
 implement<C> ConnectionPool<C> {
-    /// Construct + warm — pre-opens `min_connections` upfront. If any
-    /// of the eager connects fails we return that error and drop the
-    /// already-open ones (caller can retry with a smaller min).
     public fn launch<F: fn() -> Result<C, DbError>>(
-        config: PoolConfig,
-        factory: F,
+        config: PoolConfig, factory: F,
     ) -> Result<ConnectionPool<C>, DbError> {
-        if config.max_connections < 1 {
+        let target = config.warm_count()?;
+        let mut idle: List<PoolSlot<C>> = List.new();
+        while idle.len() < target {
+            let id = idle.len() + 1;
+            idle.push(PoolSlot { conn: factory()?, arena: SpindleArena.new_connection(id) });
+        }
+        let source: CallbackSource<C> = CallbackSource { factory };
+        Result.Ok(ConnectionPool { connections: ConfiguredPool.new(config, source, idle) })
+    }
+
+    public fn acquire(&self) -> Result<PooledConnection<C>, DbError> { self.connections.acquire() }
+    public fn drain(&self, deadline_ms: Int) -> Result<(), DbError> { self.connections.drain(deadline_ms) }
+    public fn stats(&self) -> PoolStatsSnapshot { self.connections.stats() }
+    /// The pool arena lasts across checkouts. Hold its mutex while allocating or taking a snapshot.
+    public fn pool_arena(&self) -> &Mutex<SpindleArena> { &self.connections.state.pool_arena }
+}
+
+implement PoolConfig {
+    public(in core.database) fn warm_count(&self) -> Result<Int, DbError> {
+        if self.max_connections < 1 {
             return Result.Err(DbError.PoolFailure {
                 kind: PoolErrorKind.PekConfigInvalid("max_connections < 1".clone()),
             });
         }
-        if config.min_connections < 0 || config.min_connections > config.max_connections {
+        if self.min_connections < 0 || self.min_connections > self.max_connections {
             return Result.Err(DbError.PoolFailure {
                 kind: PoolErrorKind.PekConfigInvalid("min_connections out of range".clone()),
             });
         }
-        let mut idle: List<PoolSlot<C>> = List.new();
-        let mut i: Int = 0;
-        while i < config.min_connections {
-            idle.push(PoolSlot {
-                conn: factory()?,
-                arena: SpindleArena.new_connection(i + 1),
-            });
-            i = i + 1;
-        }
+        Result.Ok(self.min_connections)
+    }
+}
+
+implement<C, S: ConnectionSource<C>> ConfiguredPool<C, S> {
+    public(in core.database) fn new(
+        config: PoolConfig, source: S, idle: List<PoolSlot<C>>,
+    ) -> ConfiguredPool<C, S> {
         let inner = PoolInner {
             idle: idle,
             outstanding: 0,
@@ -186,13 +225,21 @@ implement<C> ConnectionPool<C> {
             total_errors: 0,
             total_arena_resets: 0,
         };
-        Result.Ok(ConnectionPool {
+        let state: PoolState<C> = PoolState {
             config: config,
-            factory: factory,
             inner: Mutex.new(inner),
             cond: Condvar.new(),
             pool_arena: Mutex.new(SpindleArena.new_pool()),
-        })
+        };
+        ConfiguredPool { source, state }
+    }
+
+    public(in core.database) fn configuration(&self) -> &S { &self.source }
+
+    public(in core.database) fn stats(&self) -> PoolStatsSnapshot { self.state.stats() }
+
+    public(in core.database) fn drain(&self, deadline_ms: Int) -> Result<(), DbError> {
+        self.state.drain(deadline_ms)
     }
 
     /// Acquire one connection. Reuses an idle one when available;
@@ -207,14 +254,20 @@ implement<C> ConnectionPool<C> {
     ///   * `drain` also notifies waiters; it has no shutdown-state flag.
     ///     The caller must prevent new acquisitions during drain.
     ///
-    public fn acquire(&self) -> Result<PooledConnection<C>, DbError> {
-        let (slot, id) = match self.reserve()? {
+    public(in core.database) fn acquire(&self) -> Result<PooledConnection<C>, DbError> {
+        let (slot, id) = match self.state.reserve()? {
             Reservation.Parked(slot, id) => (slot, id),
-            Reservation.Open(id) => (self.complete_reservation(id)?, id),
+            Reservation.Open(id) => (self.state.complete_reservation(self.open_slot(id))?, id),
         };
-        Result.Ok(PooledConnection { slot, pool: self, id })
+        Result.Ok(PooledConnection { slot, pool: &self.state, id })
     }
 
+    fn open_slot(&self, id: Int) -> Result<PoolSlot<C>, DbError> {
+        Result.Ok(PoolSlot.new(self.source.open_connection()?, id))
+    }
+}
+
+implement<C> PoolState<C> {
     /// Reserve capacity and assign the checkout identity under one lock.
     /// The guard is gone by the time the caller invokes the connection factory.
     fn reserve(&self) -> Result<Reservation<C>, DbError> {
@@ -255,16 +308,8 @@ implement<C> ConnectionPool<C> {
         }
     }
 
-    fn open_slot(&self, id: Int) -> Result<PoolSlot<C>, DbError> {
-        Result.Ok(PoolSlot {
-            conn: (self.factory)()?,
-            arena: SpindleArena.new_connection(id),
-        })
-    }
-
-    /// Commit or roll back exactly one reservation after running the factory outside the lock.
-    fn complete_reservation(&self, id: Int) -> Result<PoolSlot<C>, DbError> {
-        let opened = self.open_slot(id);
+    /// Finish one reservation after the opener has run outside the state lock.
+    fn complete_reservation(&self, opened: Result<PoolSlot<C>, DbError>) -> Result<PoolSlot<C>, DbError> {
         let succeeded = opened.is_ok();
         {
             let mut state = match self.inner.lock() {
@@ -339,16 +384,6 @@ implement<C> ConnectionPool<C> {
         self.cond.notify_one();
     }
 
-    /// Read-only handle to the pool arena. The `Mutex` guards
-    /// concurrent `alloc_bytes` / `snapshot` calls (callers register
-    /// schema-snap entries, prepared statement metadata, etc).
-    /// Long-lived references obtained through this lock MUST honour
-    /// the pool's own lifetime — they outlive every checkout but die
-    /// with the pool itself.
-    public fn pool_arena(&self) -> &Mutex<SpindleArena> {
-        &self.pool_arena
-    }
-
     /// Caller must stop new acquisitions before draining; this type has no
     /// shutdown-state flag. Wait for outstanding checkouts until the deadline,
     /// explicitly destroy the arenas of every remaining idle slot. There is
@@ -358,7 +393,7 @@ implement<C> ConnectionPool<C> {
     /// Parks on the same condvar as acquire and rechecks outstanding under
     /// the lock after notification. notify_all wakes waiters, but does not
     /// itself tell an acquirer to reject work or establish shutdown state.
-    public fn drain(&self, deadline_ms: Int) -> Result<(), DbError> {
+    fn drain(&self, deadline_ms: Int) -> Result<(), DbError> {
         // Wake waiters to re-evaluate their ordinary conditions. The caller
         // must prevent new acquisitions; this notification sets no shutdown flag.
         self.cond.notify_all();
@@ -391,7 +426,7 @@ implement<C> ConnectionPool<C> {
 
     /// Snapshot the pool under its lock. An outstanding factory reservation
     /// counts as in use. A poisoned lock returns a snapshot of all zeros.
-    public fn stats(&self) -> PoolStatsSnapshot {
+    fn stats(&self) -> PoolStatsSnapshot {
         let guard = match self.inner.lock() {
             Result.Ok(g)  => g,
             Result.Err(_) => {
@@ -438,7 +473,7 @@ implement<C> ConnectionPool<C> {
 /// explicitly, including on error paths.
 public type affine PooledConnection<C> is {
     slot: PoolSlot<C>,
-    pool: &ConnectionPool<C>,
+    pool: &PoolState<C>,
     id: Int,
 }
 

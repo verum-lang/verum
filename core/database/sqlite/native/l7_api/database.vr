@@ -49,12 +49,13 @@ mount core.database.sqlite.native.l5_sql.{
     parse_one,
 };
 mount core.database.sqlite.native.l6_session.schema_cache.{index_meta_from_create, implicit_indexes};
+mount core.database.sqlite.native.l6_session.connection.open_file_owned;
 mount core.database.sqlite.native.l5_sql.compile.compile_parsed_with_schema;
 mount core.database.sqlite.native.l6_session.statement.prepared_program;
 mount core.database.sqlite.native.l6_session.{
     SqliteNativeConnection, ConnectionMode, ConnectionError, TxMode,
     PreparedStatement, StmtError, IndexMeta,
-    open_memory, open_file, prepare_with_schema,
+    open_memory, prepare_with_schema,
     mode_can_write, mode_can_ddl,
     table_meta_from_create,
     seed_cursors_from_connection, writeback_cursors_to_connection,
@@ -343,7 +344,11 @@ public fn open_admin() -> Result<Database, SqliteApiDbError> {
 /// is responsible for any URI parsing (the `file:` URI handler is a
 /// separate `core.database.sqlite.native.uri` task).
 public fn open_path(path: &Text, mode: ConnectionMode) -> Result<Database, SqliteApiDbError> {
-    match open_file(path, mode) {
+    open_path_owned(path.clone(), mode)
+}
+
+public(in core.database.sqlite) fn open_path_owned(path: Text, mode: ConnectionMode) -> Result<Database, SqliteApiDbError> {
+    match open_file_owned(path, mode) {
         Result.Ok(c)  => Result.Ok(Database.from_connection(c)),
         Result.Err(e) => Result.Err(db_error_from_conn(e)),
     }
