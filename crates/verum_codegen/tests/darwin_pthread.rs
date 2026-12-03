@@ -30,3 +30,11 @@ fn captured_workers_are_refused_before_pthread_creation() {
         include_str!("../../verum_vbc/tests/fixtures/darwin_pthread_refusal.vr"),
     );
 }
+
+#[test]
+fn an_owned_empty_closure_returns_its_worker_argument() {
+    run(
+        include_str!("../../verum_vbc/tests/fixtures/darwin_pthread.symbols"),
+        include_str!("../../verum_vbc/tests/fixtures/darwin_pthread_empty_closure.vr"),
+    );
+}

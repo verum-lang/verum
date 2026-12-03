@@ -1,0 +1,14 @@
+module darwin_empty_worker;
+mount core.sys.darwin.thread.{DarwinThread, DarwinThreadFn, DarwinThreadError};
+fn probe_empty() -> Int {
+    let identity: DarwinThreadFn = fn(arg: &unsafe Byte) -> &unsafe Byte { arg };
+    let mut handle = match DarwinThread.spawn(identity, 73 as &unsafe Byte) {
+        Result.Ok(thread) => thread,
+        Result.Err(DarwinThreadError.CapturedCallback) => return 1,
+        Result.Err(_) => return 2,
+    };
+    let outcome = match handle.join() { Result.Ok(value) => value as Int, Result.Err(_) => return 3 };
+    if outcome != 73 || !handle.is_finished() { return 4; }
+    match handle.join() { Result.Err(DarwinThreadError.AlreadyJoined) => 73, _ => 5 }
+}
+fn main() -> Int { probe_empty() }

@@ -31,6 +31,11 @@ fn pthread_spawn_checks_the_environment_before_requesting_a_native_thread() {
             "darwin_worker.probe_native",
             true,
         ),
+        (
+            include_str!("fixtures/darwin_pthread_empty_closure.vr"),
+            "darwin_empty_worker.probe_empty",
+            true,
+        ),
     ] {
         for image in images(symbols, client) {
             let id = image.find_function_by_name(entry).unwrap();
