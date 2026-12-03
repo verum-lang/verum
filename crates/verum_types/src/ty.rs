@@ -121,6 +121,9 @@ pub enum NeutralHead {
     Place(RecordReceiver),
     Constant(IndexConstant),
     Method { protocol: Text, method: Text },
+    /// The concrete callable at a source site. Its first operand is the call
+    /// signature and the remaining operands are the owned environment slots.
+    Callable { owner: Text, site: Span },
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -3070,6 +3073,9 @@ impl fmt::Display for TypeDisplay<'_> {
                     NeutralHead::Parameter { owner, slot } => write!(f, "{owner}[{slot}]"),
                     NeutralHead::Place(place) => write!(f, "{place}"),
                     NeutralHead::Constant(value) => write!(f, "{}", value.0),
+                    NeutralHead::Callable { owner, site } => {
+                        write!(f, "the callable at {owner} byte {}", site.start)
+                    }
                     NeutralHead::Method { protocol, method } => {
                         write!(f, "{protocol}.{method}(")?;
                         for (index, operand) in term.operands.iter().enumerate() {

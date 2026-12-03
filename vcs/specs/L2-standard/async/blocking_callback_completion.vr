@@ -1,0 +1,74 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, worker, send, cancellation
+// @description: Blocking callbacks transfer owned data and publish a value, cancellation or panic.
+
+module application.blocking_callbacks;
+mount core.async.executor.AsyncRuntime;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.task.{JoinError, JoinHandle, spawn_blocking};
+mount core.async.waker.{Context, noop_waker};
+mount core.intrinsics.control.panic_impl;
+mount core.sync.Send;
+
+type Input is { n: Int };
+implement Send for Input {}
+fn plain() -> Int { 73 }
+fn fail() -> Int { panic_impl("worker failed", "callback.vr", 12, 4); -10 }
+
+type Driver is { mode: Int, handle: Maybe<JoinHandle<Int>> };
+implement Send for Driver {}
+implement Future for Driver {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if self.handle.is_none() {
+            let handle = match self.mode {
+                0 => spawn_blocking(plain),
+                1 => {
+                    let input = Input { n: 74 };
+                    core.async.executor.spawn_blocking(move || { input.n + 3 })
+                }
+                2 => spawn_blocking(fail),
+                _ => spawn_blocking(|| { 82 }),
+            };
+            if self.mode == 3 { handle.cancel(); handle.cancel(); }
+            self.handle = Maybe.Some(handle);
+        }
+        match &mut self.handle {
+            Maybe.Some(handle) => match handle.poll(cx) {
+                Poll.Ready(Result.Ok(value)) => Poll.Ready(value),
+                Poll.Ready(Result.Err(JoinError.Panicked)) => Poll.Ready(-1),
+                Poll.Ready(Result.Err(JoinError.Cancelled)) => Poll.Ready(-2),
+                Poll.Pending => Poll.Pending,
+            },
+            Maybe.None => Poll.Ready(-3),
+        }
+    }
+}
+fn drive(mode: Int) -> Int {
+    let rt = AsyncRuntime.new();
+    let mut result = rt.spawn(Driver { mode, handle: Maybe.None });
+    let wake = noop_waker();
+    let mut cx = Context.from_waker(&wake);
+    for _ in range(0, 16) {
+        rt.run_until_idle();
+        match result.poll(&mut cx) {
+            Poll.Ready(Result.Ok(value)) => { return value; }
+            Poll.Ready(Result.Err(_)) => { return -4; }
+            Poll.Pending => {}
+        }
+    }
+    -5
+}
+fn probe_named() -> Int { if drive(0) == 73 { 1 } else { 0 } }
+fn probe_owned() -> Int { if drive(1) == 77 { 1 } else { 0 } }
+fn probe_panicked() -> Int { if drive(2) == -1 { 1 } else { 0 } }
+fn probe_cancelled() -> Int { if drive(3) == -2 { 1 } else { 0 } }
+fn main() {
+    assert_eq(probe_named(), 1);
+    assert_eq(probe_owned(), 1);
+    assert_eq(probe_panicked(), 1);
+    assert_eq(probe_cancelled(), 1);
+}

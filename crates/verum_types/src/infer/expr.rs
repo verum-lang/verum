@@ -7814,7 +7814,7 @@ impl TypeChecker {
             _ => None,
         };
         let previous = std::mem::replace(&mut self.source_type_registration.unwind_callback, once);
-        let arguments = self.check_function_call_arguments(args, params, &prepared.callee_name);
+        let arguments = self.check_function_call_arguments(args, params, &prepared);
         self.source_type_registration.unwind_callback = previous;
         arguments?;
         self.finish_function_call(expr, prepared)
@@ -7824,9 +7824,19 @@ impl TypeChecker {
         &mut self,
         args: &List<Expr>,
         params: &List<Type>,
-        callee_name: &Maybe<Text>,
+        prepared: &PreparedCall,
     ) -> Result<()> {
         self.with_call_argument_context(|checker| {
+            if let ([argument], [Type::Var(parameter)]) = (args.as_slice(), params.as_slice())
+                && let Type::Function { return_type, .. } = &prepared.callable
+                && !return_type.free_vars().contains(parameter)
+                && let Some(bounds) = prepared.type_bounds.get(parameter)
+                && let [contract @ Type::Function { .. }] = bounds.as_slice()
+                && let Some(protocols) = prepared.protocol_bounds.get(parameter)
+                && checker.check_concrete_callable_input(*parameter, argument, contract, protocols)?
+            {
+                return Ok(());
+            }
             // ============================================================
             // Dependent refinement substitution (Phase A.5 activation)
             // ============================================================
@@ -7857,7 +7867,7 @@ impl TypeChecker {
 
             // Guarded by `callee_name.is_some()` so closures and
             // anonymous function values don't pay the lookup cost.
-            let dep_param_names: List<Text> = callee_name
+            let dep_param_names: List<Text> = prepared.callee_name
                 .as_ref()
                 .and_then(|name| checker.function_param_names.get(name).cloned())
                 .unwrap_or_default();

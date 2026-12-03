@@ -36,6 +36,6 @@ intrinsics/runtime/mem_raw.vr memset_addr memcpy_addr __load_byte __store_byte
 mem/header.vr HEADER_SIZE AllocationHeader GEN_OFFSET EPOCH_CAPS_OFFSET
 base/primitives.vr Hash@Int.hash Hash@Int.hash_value PartialEq@Int.eq Int.rotate_left Int.wrapping_mul Int.checked_add Int.MAX Int.min
 intrinsics/bitwise.vr rotl shl ashr lshr
-runtime/pool.vr poll_workers ThreadPool ThreadPool.global_dispatch __pool_global_dispatch_raw
+runtime/pool.vr poll_workers dispatch_async_worker ThreadPool ThreadPool.global_dispatch __pool_global_dispatch_raw
 intrinsics/runtime/time.vr monotonic_nanos sleep_ns
 async/executor.vr AsyncRuntime.submit register_protocol_await protocol_await_waker service_protocol_await ready_queue_size take_ready_task

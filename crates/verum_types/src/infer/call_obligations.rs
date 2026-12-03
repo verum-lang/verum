@@ -8,6 +8,9 @@ use crate::{Result, TypeError};
 use verum_ast::Span;
 use verum_common::{List, Map, Text, ToText};
 
+#[path = "concrete_callable_inputs.rs"]
+mod concrete_callable_inputs;
+
 pub(super) struct PendingValueObligation {
     /// Exact fresh slots of this selected declaration instantiation.
     inference_variables: List<TypeVar>,
@@ -561,6 +564,9 @@ impl TypeChecker {
     ) -> Result<()> {
         for (type_var, bounds) in protocol_bounds {
             let resolved_ty = self.unifier.apply(&Type::Var(*type_var));
+            if self.concrete_callable_proves_bounds(&resolved_ty, bounds, span)? {
+                continue;
+            }
             let variables = resolved_ty.free_vars();
             let universal_receiver = !variables.is_empty()
                 && variables.iter().all(|variable| self.unifier.is_rigid(*variable));
@@ -788,6 +794,16 @@ impl TypeChecker {
         let actual = self.normalize_type(&actual);
         let bound = self.resolve_assoc_projections_deep(&bound);
         let bound = self.normalize_type(&bound);
+        // Invocation uses the concrete environment's callable signature. Its
+        // other type constraints still refer to the distinct environment.
+        let actual = match (&actual, &bound) {
+            (Type::Neutral(term), Type::Function { .. })
+                if matches!(term.head, crate::ty::NeutralHead::Callable { .. }) =>
+            {
+                term.operands.first().cloned().unwrap_or(actual)
+            }
+            _ => actual,
+        };
         if let (
             Type::Function {
                 params: actual_params,

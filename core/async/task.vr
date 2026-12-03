@@ -24,7 +24,7 @@ mount super.waker.*;
 mount super.future.*;
 // `spawn_blocking` routes through the dedicated blocking thread
 // pool. Its observer parks on the task completion cell.
-mount core.runtime.pool.{ThreadPool, dispatch_async_worker};
+mount core.runtime.pool.dispatch_async_worker;
 mount core.base.memory.{Heap, Shared, drop, replace};
 mount core.collections.list.List;
 mount super.executor.{AsyncRuntime, current_runtime, drive_worker_future};
@@ -468,15 +468,15 @@ implement<J: Send, T: Send> BlockingArg<J, T> {
         (handle, allocation.into_raw() as Int)
     }
 
-    fn dispatch(job: J, entry: fn(Int)) -> JoinHandle<T> {
+    fn dispatch(job: J, entry: async fn(Int)) -> JoinHandle<T> {
         let (handle, address) = BlockingArg<J, T>.prepare(job);
-        ThreadPool.global_dispatch(entry, address);
+        dispatch_async_worker(entry, address);
         handle
     }
 }
 
 implement<F: fn() -> T, T> BlockingArg<F, T> {
-    fn execute(address: Int) {
+    async fn execute(address: Int) {
         let BlockingArg { task, job } = unsafe {
             Heap.from_raw(address as &unsafe mut BlockingArg<F, T>)
         }.into_inner();
@@ -489,7 +489,7 @@ implement<F: fn() -> T, T> BlockingArg<F, T> {
 }
 
 implement<J: BlockingJob<T>, T> BlockingArg<J, T> {
-    fn execute_job(address: Int) {
+    async fn execute_job(address: Int) {
         let BlockingArg { task, job } = unsafe {
             Heap.from_raw(address as &unsafe mut BlockingArg<J, T>)
         }.into_inner();
@@ -517,11 +517,11 @@ async fn execute_worker_future<F: Future>(address: Int) {
 
 // Submit blocking work after the runtime has admitted its observing future.
 public fn spawn_blocking<F: fn() -> T + Send, T: Send>(f: F) -> JoinHandle<T> {
-    BlockingArg<F, T>.dispatch(f, BlockingArg<F, T>.execute)
+    BlockingArg<F, T>.dispatch(f, async |address: Int| { BlockingArg<F, T>.execute(address); })
 }
 
 public(in core) fn spawn_blocking_job<J: BlockingJob<T> + Send, T: Send>(job: J) -> JoinHandle<T> {
-    BlockingArg<J, T>.dispatch(job, |address: Int| { BlockingArg<J, T>.execute_job(address); })
+    BlockingArg<J, T>.dispatch(job, async |address: Int| { BlockingArg<J, T>.execute_job(address); })
 }
 
 // Poll a transferable future on a blocking worker with its own runtime.

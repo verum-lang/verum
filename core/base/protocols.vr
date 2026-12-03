@@ -1265,6 +1265,7 @@ public type Sized is protocol {};
 // =============================================================================
 
 /// Marker protocol for types that can be safely transferred across threads.
+@auto
 public type Send is protocol {};
 
 /// Marker protocol for types whose references can be shared across threads.

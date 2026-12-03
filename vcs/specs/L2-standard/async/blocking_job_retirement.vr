@@ -1,0 +1,79 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, worker, drop
+// @description: An affine job is destroyed exactly once after success, cancellation or panic.
+
+module core.async.blocking_job_client;
+mount core.async.executor.AsyncRuntime;
+mount core.intrinsics.control.panic_impl;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.task.{BlockingJob, JoinError, JoinHandle, spawn_blocking_job};
+mount core.async.waker.{Context, noop_waker};
+mount core.sync.{AtomicInt, MemoryOrdering, Send};
+
+static RETIRED: AtomicInt = AtomicInt.new(0);
+type affine Job is { input: Int };
+implement Send for Job {}
+implement Drop for Job {
+    fn drop(&mut self) { let _ = RETIRED.fetch_add(1, MemoryOrdering.SeqCst); }
+}
+fn run(job: Job) -> Int {
+    if job.input < 0 { panic_impl("negative input", "worker.vr", 41, 5); }
+
+    job.input + 3
+}
+implement BlockingJob<Int> for Job {
+    pure fn entry() -> &fn(Job) -> Int { &run }
+}
+type Driver is { mode: Int, handle: Maybe<JoinHandle<Int>> };
+implement Send for Driver {}
+implement Future for Driver {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if self.handle.is_none() {
+            let input = if self.mode == 1 { -7 } else { 70 };
+            let handle = spawn_blocking_job<Job, Int>(Job { input });
+            if self.mode == 2 { handle.cancel(); handle.cancel(); }
+            self.handle = Maybe.Some(handle);
+        }
+        match &mut self.handle {
+            Maybe.Some(handle) => match handle.poll(cx) {
+                Poll.Ready(Result.Ok(value)) => Poll.Ready(value),
+                Poll.Ready(Result.Err(JoinError.Panicked)) => Poll.Ready(-1),
+                Poll.Ready(Result.Err(JoinError.Cancelled)) => Poll.Ready(-2),
+                Poll.Pending => Poll.Pending,
+            },
+            Maybe.None => Poll.Ready(-3),
+        }
+    }
+}
+fn drive(mode: Int, expected: Int) -> Int {
+    RETIRED.store(0, MemoryOrdering.SeqCst);
+    let rt = AsyncRuntime.new();
+    let mut result = rt.spawn(Driver { mode, handle: Maybe.None });
+    let wake = noop_waker();
+    let mut cx = Context.from_waker(&wake);
+    let mut observed = -99;
+    for _ in range(0, 16) {
+        rt.run_until_idle();
+        if observed == -99 {
+            match result.poll(&mut cx) {
+                Poll.Ready(Result.Ok(n)) => { observed = n; }
+                Poll.Ready(Result.Err(_)) => { return -4; }
+                Poll.Pending => {}
+            }
+        }
+    }
+    if expected == observed && RETIRED.load(MemoryOrdering.SeqCst) == 1 { 1 } else { 0 }
+}
+fn probe_value() -> Int { drive(0, 73) }
+fn probe_failure() -> Int { drive(1, -1) }
+fn probe_cancel() -> Int { drive(2, -2) }
+
+fn main() {
+    assert_eq(probe_value(), 1);
+    assert_eq(probe_failure(), 1);
+    assert_eq(probe_cancel(), 1);
+}
