@@ -651,6 +651,29 @@ impl TypeChecker {
         }
     }
 
+    /// Reading a shared reference from an owned record copies the stored loan.
+    /// A borrow of the slot itself still depends on the record's lifetime.
+    fn returns_stored_reference_field(&mut self, value: &Expr, result: &Type) -> bool {
+        let ExprKind::Field { expr: owner, field } = &value.kind else { return false };
+        if !matches!(&unparen(owner).kind, ExprKind::Path(_)) || self.deref_adjustments.contains_key(&value.span) {
+            return false;
+        }
+        let Some((mut place, owner_ty)) = self.call_input_place(owner) else { return false };
+        if !matches!(self.reference_mode(&owner_ty, owner.span), Ok(None)) || !place.fields.is_empty() {
+            return false;
+        }
+        let Some(declared) = self.lookup_field_type(&self.record_conversion_head(&owner_ty), &field.name) else { return false };
+        place.fields.push(field.name.clone());
+        if !self.types_equivalent(result, &declared)
+            || !matches!(self.is_shared_reference_head(&declared, value.span), Ok(true))
+            || self.ctx.env.unverified_payload_write(&place).is_some()
+            || !self.complete_slot_value_origins(value)
+        {
+            return false;
+        }
+        matches!(self.projected_value_origins(value), ProjectionOrigins::Known(origins) if !origins.is_empty())
+    }
+
     pub(super) fn check_return_value_loans(
         &mut self,
         expr: &Expr,
@@ -666,7 +689,9 @@ impl TypeChecker {
             && self.type_registry.consumes_receiver(value.span)
             && self.evaluated_value_origins.get(&value.span)
                 .is_some_and(|access| access.complete && access.origins.is_some());
-        if self.reference_mode(ty, span)?.is_some() && !complete_consumed_result {
+        if self.reference_mode(ty, span)?.is_some() && !complete_consumed_result
+            && !self.returns_stored_reference_field(value, ty)
+        {
             self.check_return_lifetime(expr, span)?;
         }
         if self.collects_returned_loan_inputs() {
@@ -2882,6 +2907,39 @@ impl TypeChecker {
             return Ok(false);
         };
         self.retain_slot_payload_at(destination, value, element, span)
+    }
+
+    pub(super) fn retain_field_inputs(
+        &mut self,
+        owner: &Expr,
+        args: &[Expr],
+        params: &[Type],
+        transfers: &[(Text, usize)],
+        span: verum_ast::Span,
+    ) -> crate::Result<bool> {
+        let Some(Type::Reference { mutable: true, inner }) = self.type_registry.declared_receiver(span) else {
+            return Ok(false);
+        };
+        if args.len() != params.len() || args.iter().zip(params).any(|(arg, param)| {
+            !matches!(param, Type::Reference { mutable: false, .. })
+                || self.deref_adjustments.contains_key(&arg.span)
+                || !self.type_registry.lookup_expr(arg.span)
+                    .is_some_and(|ty| self.types_equivalent(ty, param))
+        }) || transfers.iter().any(|(field, index)| {
+            params.get(*index).zip(self.lookup_field_type(inner, field))
+                .is_none_or(|(param, ty)| !self.types_equivalent(param, &ty))
+        }) {
+            return Ok(false);
+        }
+        let Some(place) = self.reference_result_origin(owner)
+            .or_else(|| self.call_input_place(owner).map(|p| p.0))
+        else { return Ok(false) };
+        for (field, index) in transfers {
+            let mut slot = place.clone();
+            slot.fields.push(field.clone());
+            self.retain_slot_payload_at(slot, &args[*index], &params[*index], span)?;
+        }
+        Ok(true)
     }
 
     fn retain_slot_payload_at(

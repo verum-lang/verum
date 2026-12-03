@@ -164,6 +164,55 @@ fn mutating_receiver_cannot_hide_a_shorter_lived_argument() {
 }
 
 #[test]
+fn shared_field_setters_retain_each_actual_input_in_the_destination() {
+    let setter = "type Slots is { first:&Int, second:&Int };
+        implement Slots {
+            fn install(&mut self, right:&Int, left:&Int) { self.first=left; self.second=right; }
+        }";
+    let good = format!("{setter}
+        fn preserve(x:&Int,y:&Int)->Slots {{
+            let mut s=Slots{{first:x,second:x}}; s.install(y,x); s
+        }}");
+    let found = module_errors("setter_ok", &good);
+    assert!(found.is_empty(), "{found:?}");
+
+    let short = format!("{setter}
+        fn escape(x:&Int)->Slots {{
+            let mut s=Slots{{first:x,second:x}}; {{ let local=73; s.install(x,&local); }} s
+        }}");
+    let found = module_errors("setter_short", &short);
+    assert!(found.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{found:?}");
+}
+
+#[test]
+fn returning_an_inline_reference_field_tracks_its_referent() {
+    let slots = "type Slots is { first:&Int, second:&Int };
+        implement Slots { fn replace_first(&mut self, x:&Int) { self.first=x; } }";
+    for (name, field) in [("stored", "first"), ("other", "second")] {
+        let source = format!("{slots} fn pick(x:&Int,y:&Int)->&Int {{
+            let mut s=Slots{{first:x,second:x}}; s.replace_first(y); s.{field}
+        }}");
+        let errors = module_errors(name, &source);
+        assert!(errors.is_empty(), "{name}: {errors:?}");
+    }
+    let sibling = format!("{slots} fn pick(x:&Int)->&Int {{
+        let local=73; let mut s=Slots{{first:x,second:x}}; s.replace_first(&local); s.second
+    }}");
+    let errors = module_errors("sibling", &sibling);
+    assert!(errors.is_empty(), "{errors:?}");
+    let local = format!("{slots} fn pick(x:&Int)->&Int {{
+        let local=73; let s=Slots{{first:&local,second:x}}; s.first
+    }}");
+    let errors = module_errors("local", &local);
+    assert!(errors.iter().any(|e| e.contains("local") && e.contains("does not live long enough")), "{errors:?}");
+    let slot_address = format!("{slots} type Loan is &Int; fn address(x:&Int)->&Loan {{
+        let s=Slots{{first:x,second:x}}; &s.first
+    }}");
+    let errors = module_errors("address", &slot_address);
+    assert!(errors.iter().any(|e| e.contains("does not live long enough")), "{errors:?}");
+}
+
+#[test]
 fn changed_function_value_does_not_keep_the_previous_write_plan() {
     let found = errors(
         "fn update(cell:&mut Cell,source:&Int) { cell.value=73; } fn replace(cell:&mut Cell,source:&Int) { cell.pointer=source; }",

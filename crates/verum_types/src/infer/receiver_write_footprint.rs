@@ -7,7 +7,7 @@ mod reborrow;
 use super::*;
 use verum_ast::expr::{ArrayExpr, ConditionKind, UnOp};
 use verum_ast::pattern::VariantPatternData;
-use verum_ast::{Block, FunctionBody, PathSegment, StmtKind, TypeDeclBody};
+use verum_ast::{Block, FunctionBody, PathSegment, StmtKind, TypeDeclBody, TypeKind};
 
 fn is_receiver(value: &Expr) -> bool {
     matches!(&value.kind, ExprKind::Path(path) if matches!(path.segments.as_slice(), [PathSegment::SelfValue]))
@@ -159,7 +159,44 @@ struct PreparedReceiver {
 
 pub(in crate::infer) enum ReceiverLoanWrites {
     Fields(List<Text>),
+    ArgumentFields(List<(Text, usize)>),
     StoreElement,
+}
+
+/// A checked setter can transfer the caller's actual shared references into
+/// named fields. Keep source order so repeated writes to one slot stay ordered.
+fn direct_field_inputs(declaration: &FunctionDecl, writes: &[Text], remaining: &mut usize) -> Option<List<(Text, usize)>> {
+    let FunctionBody::Block(body) = declaration.body.as_ref()? else { return None };
+    let (receiver, inputs) = declaration.params.split_first()?;
+    if !matches!(receiver.kind, verum_ast::FunctionParamKind::SelfRefMut)
+        || !receiver.attributes.is_empty() || body.expr.is_some() || body.stmts.is_empty()
+    {
+        return None;
+    }
+    *remaining = remaining.checked_sub(inputs.len())?.checked_sub(body.stmts.len())?;
+    let mut positions = Map::new();
+    for (index, input) in inputs.iter().enumerate() {
+        let verum_ast::FunctionParamKind::Regular { pattern, ty, default_value: None } = &input.kind
+            else { return None };
+        let PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None } = &pattern.kind
+            else { return None };
+        if !input.attributes.is_empty() || !matches!(ty.kind, TypeKind::Reference { mutable: false, .. })
+            || positions.insert(name.name.clone(), index).is_some()
+        {
+            return None;
+        }
+    }
+    let writable: Set<_> = writes.iter().collect();
+    let mut transfers = List::new();
+    for stmt in &body.stmts {
+        let StmtKind::Expr { expr, .. } = &stmt.kind else { return None };
+        let ExprKind::Binary { op: verum_ast::BinOp::Assign, left, right } = &expr.kind else { return None };
+        let ExprKind::Field { expr: target, field } = &left.kind else { return None };
+        let ExprKind::Path(path) = &right.kind else { return None };
+        if !stmt.attributes.is_empty() || !is_receiver(target) || !writable.contains_borrowed(&field.name) { return None; }
+        transfers.push((field.name.clone(), *positions.get(&path.as_ident()?.name)?));
+    }
+    Some(transfers)
 }
 
 impl TypeChecker {
@@ -264,6 +301,7 @@ impl PreparedReceiver {
             Leave { source: SourceFunction, inside_field: bool },
         }
         let root = source.identity();
+        let root_source = source.clone();
         let mut pending = List::from_single(Visit::Enter {
             source,
             operation,
@@ -422,6 +460,10 @@ impl PreparedReceiver {
             writes
                 .is_empty()
                 .then_some(ReceiverLoanWrites::StoreElement)
+        } else if !writes.is_empty()
+            && let Some(transfers) = direct_field_inputs(root_source.declaration(), &writes, &mut remaining)
+        {
+            Some(ReceiverLoanWrites::ArgumentFields(transfers))
         } else {
             Some(ReceiverLoanWrites::Fields(writes))
         }

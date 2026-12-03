@@ -17249,6 +17249,8 @@ impl TypeChecker {
                             tc.retain_element_cleanup_writes(input, element)?;
                         }
                         tc.retain_slot_payload(receiver, input, element, span)?
+                    } else if let (Some(ReceiverLoanWrites::ArgumentFields(transfers)), Some(params)) = (&writes, parameters) {
+                        tc.retain_field_inputs(receiver, args, params, transfers, span)?
                     } else { false };
                     if !stored {
                         // A proven transfer still needs a known destination at
