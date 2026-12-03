@@ -1,0 +1,27 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: protocols, references, mutation
+module selected_view;
+type Slot<T> is { value: T };
+type Model is protocol {
+    fn reset(&mut self);
+    fn slot(&mut self) -> Slot<&mut Int>;
+};
+type Counter is { value: Int };
+implement Model for Counter {
+    fn reset(&mut self) { self.value = 72; }
+    fn slot(&mut self) -> Slot<&mut Int> { Slot { value: &mut self.value } }
+}
+fn apply<M: Model>(model: &mut M) -> Int {
+    model.reset();
+    let access = model.slot();
+    *access.value += 1;
+    *access.value
+}
+fn probe_selected_view() -> Int {
+    let mut counter = Counter { value: 0 };
+    apply(&mut counter)
+}
+fn main() -> Int { if probe_selected_view() == 73 { 0 } else { 1 } }

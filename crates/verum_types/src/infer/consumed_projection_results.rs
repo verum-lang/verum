@@ -20,7 +20,7 @@ impl TypeChecker {
         protocol: &Text,
         method: &Text,
         site: Span,
-        local: Option<&Text>,
+        observation: Option<(&Text, &RecordReceiver, Span)>,
     ) -> bool {
         let Some((function, output)) = self.source_type_registration.consumed_mutation_scope else {
             return false;
@@ -50,9 +50,20 @@ impl TypeChecker {
             return false;
         };
         let owner = self.path_to_string(&owner.protocol);
+        // Reading a possibly overwritten payload is part of this proof only
+        // when the selected receiver is the declaring protocol's projection.
+        let local = match observation {
+            Some((name, slot, read_span)) => {
+                if !self.check_payload_origin_observation(slot, read_span) {
+                    return false;
+                }
+                Some(name.clone())
+            }
+            None => None,
+        };
         self.source_type_registration
             .projected_result_rechecks
-            .insert(site, local.cloned());
+            .insert(site, local);
         if self.source_type_registration.consumed_default_scope != Some((function, output)) {
             return false;
         }
@@ -83,15 +94,13 @@ impl TypeChecker {
         };
         let name = &path.as_ident()?.name;
         let slot = self.ctx.env.record_source(name, false)?;
-        if !self.check_payload_origin_observation(&slot, receiver.span)
-            || !self.conditional_projected_result(
-                &selected.receiver,
-                &selected.protocol,
-                &selected.name,
-                site,
-                Some(name),
-            )
-        {
+        if !self.conditional_projected_result(
+            &selected.receiver,
+            &selected.protocol,
+            &selected.name,
+            site,
+            Some((name, &slot, receiver.span)),
+        ) {
             return None;
         }
         let mut origins = self.ctx.env.reference_candidates(name);
