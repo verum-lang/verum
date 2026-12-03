@@ -1614,7 +1614,7 @@ fn execute_pool_operation(
                 1
             };
             let function = operand(state, index);
-            let (_, captures) = super::super::synchronous_callable(state, function)?;
+            let (entry, captures) = super::super::synchronous_callable(state, function)?;
             if captures != 0 {
                 return Err(InterpreterError::Panic {
                     message: PoolOperation::CAPTURE_REFUSAL.into(),
@@ -1622,6 +1622,22 @@ fn execute_pool_operation(
             }
             let argument = operand(state, index + 1);
             integer(argument)?;
+            if op == PoolOperation::GlobalDispatch {
+                let witnesses = state.closure_generic_witnesses(function, entry)?;
+                let call = crate::interpreter::state::SpawnCall { witnesses, ..Default::default() };
+                let task = state.tasks.spawn_function(entry, vec![argument], Vec::new(), call);
+                state.blocking_pools.dispatch(task);
+                // A short entry completes during submission. A yielding entry
+                // keeps its VBC frames in this interpreter until the next turn.
+                // Nested workers enqueue their children for the outer scheduler.
+                if state.executing_task.is_none() {
+                    let first = state.tasks.next_ready().expect("newly queued pool callback");
+                    debug_assert_eq!(first, task);
+                    super::super::task_turn::run_one_turn(state, first)?;
+                    state.blocking_pools.check_dispatch()?;
+                }
+                return Ok(Value::unit());
+            }
             let result = super::super::call_closure_sync(state, function, &[argument])?;
             if op.is_dispatch() {
                 return if result.is_unit() {
@@ -1714,7 +1730,7 @@ fn try_dispatch_intrinsic_named(
             return Ok(Some(v));
         }
     }
-    match name {
+    let result = match name {
         // ================================================================
         // F64 Square Root
         // ================================================================
@@ -3308,7 +3324,9 @@ fn try_dispatch_intrinsic_named(
             }
             Ok(None)
         }
-    }
+    };
+    state.blocking_pools.check_dispatch()?;
+    result
 }
 
 /// Fallback dispatch for qualified function names: extracts the last segment

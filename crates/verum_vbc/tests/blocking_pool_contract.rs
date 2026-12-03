@@ -281,3 +281,63 @@ fn dispatch_preserves_callback_signature_and_capture_refusals() {
     assert!(matches!(execute(compiled(&[&wrong_result])),
         Err(InterpreterError::InvalidBytecode { message, .. }) if message.contains("incompatible worker pool signature")));
 }
+
+#[test]
+fn global_dispatch_keeps_a_suspended_owner_in_its_original_vm() {
+    let (protocols, pool) = standard_pool();
+    let app = parse(r#"
+        module app;
+        mount core.runtime.pool.ThreadPool;
+        mount core.base.protocols.Drop;
+        static mut TOTAL: Int = 0;
+        static mut DROPS: Int = 0;
+        type affine Ticket is { delta: Int };
+        implement Drop for Ticket {
+            fn drop(&mut self) { unsafe { DROPS += 1; } }
+        }
+        async fn checkpoint() -> Int { 0 }
+        fn record(n: Int) {
+            let ticket = Ticket { delta: n + 1 };
+            unsafe { TOTAL = n; }
+            let _ = checkpoint().await;
+            unsafe { TOTAL += ticket.delta; }
+        }
+        fn read() -> Int { unsafe { TOTAL * 10 + DROPS } }
+        fn start() -> Int { ThreadPool.global_dispatch(record, 36); read() }
+        fn resume() -> Int { let _ = checkpoint().await; read() }
+    "#);
+    let image = std::sync::Arc::new(compiled(&[&protocols, &pool, &app]));
+    let start = image.find_function_by_name("app.start").unwrap();
+    let resume = image.find_function_by_name("app.resume").unwrap();
+    let read = image.find_function_by_name("app.read").unwrap();
+    let mut first = Interpreter::try_new_validated(image.clone()).unwrap();
+    let mut second = Interpreter::try_new_validated(image).unwrap();
+    first.run_global_ctors().unwrap();
+    second.run_global_ctors().unwrap();
+    assert_eq!(first.execute_function(start).unwrap().try_as_i64(), Some(360));
+    assert_eq!(second.execute_function(resume).unwrap().try_as_i64(), Some(0));
+    assert_eq!(first.execute_function(resume).unwrap().try_as_i64(), Some(731));
+    assert_eq!(first.execute_function(resume).unwrap().try_as_i64(), Some(731));
+    assert_eq!(second.execute_function(read).unwrap().try_as_i64(), Some(0));
+}
+
+#[test]
+fn a_detached_global_callback_reports_a_panic_after_suspension() {
+    let (protocols, pool) = standard_pool();
+    let app = parse(r#"
+        module app;
+        mount core.runtime.pool.ThreadPool;
+        async fn checkpoint() -> Int { 0 }
+        fn fail(n: Int) {
+            let _ = checkpoint().await;
+            if n == 73 { panic("worker failed after yielding"); }
+        }
+        fn probe() -> Int {
+            ThreadPool.global_dispatch(fail, 73);
+            let _ = checkpoint().await;
+            0
+        }
+    "#);
+    let error = execute(compiled(&[&protocols, &pool, &app])).unwrap_err();
+    assert!(error.to_string().contains("worker failed after yielding"), "{error}");
+}

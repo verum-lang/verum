@@ -177,6 +177,19 @@ pub(in crate::interpreter) fn run_one_turn(
         state.tasks.requeue(id, waiting_for);
         return Ok(());
     }
+    if state.blocking_pools.finish_dispatch(id) {
+        state.tasks.retire_pool_job(id);
+        // A detached callback has no receipt. Surface an uncaught fault at
+        // the driving scheduler, including when a socket wait took this turn.
+        match result {
+            Ok(value) if value.is_unit() => {}
+            Ok(_) => state.blocking_pools.report_dispatch_error(InterpreterError::TypeMismatch {
+                expected: "Unit", got: "non-unit", operation: "blocking pool dispatch callback",
+            }),
+            Err(error) => state.blocking_pools.report_dispatch_error(error),
+        }
+        return Ok(());
+    }
     match result {
         Ok(value) => {
             state.tasks.complete(id, value);
@@ -233,5 +246,6 @@ pub(super) fn wait_for_task(state: &mut InterpreterState, id: TaskId) -> Interpr
         {
             return Err(error);
         }
+        state.blocking_pools.check_dispatch()?;
     }
 }

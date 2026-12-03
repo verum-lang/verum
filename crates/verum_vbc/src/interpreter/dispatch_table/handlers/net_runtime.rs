@@ -969,6 +969,11 @@ fn coop_wait(
                 state.coop_pump_depth += 1;
                 let _pumped = pump_one_ready_task(state);
                 state.coop_pump_depth -= 1;
+                if state.blocking_pools.has_dispatch_error() {
+                    // The intrinsic boundary forwards the worker's original
+                    // error before publishing any socket result to its caller.
+                    return -1;
+                }
                 // Loop continues; deadline check at the top exits
                 // when the user-requested total timeout elapses.
             }
@@ -977,7 +982,7 @@ fn coop_wait(
     }
 }
 
-/// Run ONE ready pending task to completion.  Returns true if a
+/// Run one turn of a ready task. Returns true if a
 /// task was actually pumped, false if the queue is empty.
 ///
 /// **Why one-at-a-time:** we want to MAXIMIZE responsiveness back

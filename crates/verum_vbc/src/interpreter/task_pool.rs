@@ -1,8 +1,7 @@
-//! Eager blocking workers in the interpreter. Each VM owns its local pools
-//! and completed jobs. Reset drops outstanding owners and results, and a
-//! collected handle is never reissued inside that VM.
+//! Each interpreter owns its pool handles, completed results, and detached
+//! global callbacks. A detached callback can retain its activation at a yield.
 
-use super::{InterpreterError, InterpreterResult};
+use super::{InterpreterError, InterpreterResult, state::TaskId};
 use verum_common::{Map, Set};
 
 #[derive(Default)]
@@ -10,6 +9,8 @@ pub(super) struct TaskPools {
     next_handle: i64,
     owners: Set<i64>,
     completed: Map<i64, i64>,
+    dispatched: Set<TaskId>,
+    dispatch_error: Option<InterpreterError>,
 }
 
 impl TaskPools {
@@ -59,8 +60,33 @@ impl TaskPools {
             })
     }
 
+    pub(super) fn dispatch(&mut self, task: TaskId) {
+        self.dispatched.insert(task);
+    }
+
+    pub(super) fn finish_dispatch(&mut self, task: TaskId) -> bool {
+        self.dispatched.remove(&task)
+    }
+
+    pub(super) fn report_dispatch_error(&mut self, error: InterpreterError) {
+        self.dispatch_error.get_or_insert(error);
+    }
+
+    pub(super) fn has_dispatch_error(&self) -> bool {
+        self.dispatch_error.is_some()
+    }
+
+    pub(super) fn check_dispatch(&mut self) -> InterpreterResult<()> {
+        match self.dispatch_error.take() {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.owners.clear();
         self.completed.clear();
+        self.dispatched.clear();
+        self.dispatch_error = None;
     }
 }

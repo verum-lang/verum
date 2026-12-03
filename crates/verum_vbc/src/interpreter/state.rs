@@ -1797,6 +1797,12 @@ impl TaskQueue {
         self.tasks.get_mut(&id)
     }
 
+    /// A fire-and-forget pool callback has no guest-visible task handle.
+    pub(super) fn retire_pool_job(&mut self, id: TaskId) {
+        self.tasks.remove(&id);
+        self.wake_observers(id);
+    }
+
     /// Marks a task as completed with a result.
     pub fn complete(&mut self, id: TaskId, result: Value) {
         if let Some(task) = self.tasks.get_mut(&id) {

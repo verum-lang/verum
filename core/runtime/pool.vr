@@ -1,4 +1,5 @@
-//! Blocking tasks and completion handles. The interpreter executes work eagerly.
+//! Blocking tasks and completion handles. Global detached callbacks can
+//! suspend and resume on the interpreter's task queue.
 //! Native workers share a bounded queue on supported targets.
 
 @arch_module(

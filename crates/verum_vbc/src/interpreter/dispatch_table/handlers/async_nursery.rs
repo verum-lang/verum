@@ -147,6 +147,7 @@ pub(in super::super) fn handle_async_yield(state: &mut InterpreterState) -> Inte
         state.coop_pump_depth += 1;
         super::net_runtime::pump_one_ready_task(state);
         state.coop_pump_depth -= 1;
+        state.blocking_pools.check_dispatch()?;
     }
     Ok(DispatchResult::Continue)
 }
@@ -279,6 +280,7 @@ pub(in super::super) fn handle_select(
                 return Err(InterpreterError::TaskFailed { task_id: missing });
             };
             if let Err(error @ InterpreterError::InstructionLimitExceeded { .. }) = super::super::task_turn::run_one_turn(state, next) { return Err(error); }
+            state.blocking_pools.check_dispatch()?;
         }
     }
 
