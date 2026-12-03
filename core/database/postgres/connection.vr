@@ -1527,22 +1527,30 @@ implement PgConnection {
             Maybe.None    => {}
         }
         loop {
+            match self.try_read_wire_message()? {
+                Maybe.Some(BmNotification(n)) => {
+                    if let Maybe.Some(dispatcher) = &self.dispatcher {
+                        dispatcher.dispatch(&n);
+                    }
+                    self.notifications.push(n);
+                }
+                other => { return Result.Ok(other); }
+            }
+        }
+    }
+
+    // Read one frame, including an out-of-band NotificationResponse. The
+    // listener must regain control between frames even on a busy connection.
+    public(in core.database.postgres) fn try_read_wire_message(&mut self)
+        -> Result<Maybe<BackendMessage>, DbError>
+    {
+        loop {
             match try_parse_tagged(self.recv.as_slice()) {
                 Result.Ok(Maybe.Some(outcome)) => {
                     let (frame, consumed) = outcome.into_parts();
                     drop_front(&mut self.recv, consumed);
                     let msg = decode_one(frame, &self.last_formats)?;
-                    match msg {
-                        BmNotification(n) => {
-                            match &self.dispatcher {
-                                Maybe.Some(d) => { d.dispatch(&n); }
-                                Maybe.None    => {}
-                            }
-                            self.notifications.push(n);
-                            continue;
-                        }
-                        _ => { return Result.Ok(Maybe.Some(msg)); }
-                    }
+                    return Result.Ok(Maybe.Some(msg));
                 }
                 Result.Ok(Maybe.None) => {}
                 Result.Err(_) => {

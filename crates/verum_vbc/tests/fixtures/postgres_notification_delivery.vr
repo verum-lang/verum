@@ -1,0 +1,34 @@
+mount core.database.postgres.config.{PgConfig, PgTlsMode};
+mount core.database.postgres.connection.connect;
+mount core.database.postgres.notify.Notification;
+mount core.async.channel.{Receiver, TryRecvError, bounded_channel, oneshot};
+mount core.async.waker.{Context, noop_waker};
+mount core.async.poll.Poll;
+mount core.async.future.Future;
+
+fn worker_wire_client(port: Int, disconnected: Bool) -> Int {
+    let cfg = PgConfig.new("127.0.0.1", port, "worker", "", "worker").with_tls(PgTlsMode.PtmDisable);
+    let conn = match connect(&cfg) { Result.Ok(conn) => conn, Result.Err(_) => return -1 };
+    let (cmd, work) = bounded_channel<ListenerCommand>(5);
+    if disconnected {
+        drop(cmd);
+        run_actor(conn, work);
+        return 73;
+    }
+    let (a, mut a_rx) = bounded_channel<Notification>(3);
+    let (b, mut b_rx) = bounded_channel<Notification>(2);
+    if cmd.try_send(LcSubscribe { channel: "job_a", tx: a }) is Result.Err(_) { return -2; }
+    if cmd.try_send(LcSubscribe { channel: "job_b", tx: b }) is Result.Err(_) { return -3; }
+    let (ack, mut result) = oneshot<Result<(), DbError>>();
+    if cmd.try_send(LcListen { channel: "job_a", ack }) is Result.Err(_) { return -4; }
+    run_actor(conn, work);
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    if !(result.poll(&mut cx) is Poll.Ready(Result.Ok(Result.Ok(())))) { return -5; }
+    let a_events = a_rx.recv_batch(4);
+    let b_events = b_rx.recv_batch(4);
+    if a_events.len() != 2 || b_events.len() != 1 { return -6; }
+    if !a_events[0].is_self_emitted(41) || !a_events[1].is_self_emitted(73) { return -7; }
+    if !b_events[0].is_self_emitted(42) { return -8; }
+    73
+}

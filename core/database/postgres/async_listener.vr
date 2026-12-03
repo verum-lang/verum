@@ -6,11 +6,6 @@
 //       §6.1.8 (async surface).
 // =============================================================================
 //
-// Sync PG ships NotifyDispatcher with channel-keyed routing. Async
-// surface is 0% — event-driven apps that want async-stream
-// subscription to PG NOTIFY channels currently spawn_blocking by
-// hand and poll conn.take_notifications.
-//
 // Architecture — dedicated listener actor:
 //
 //   The listener owns its OWN PgConnection (NOT shared with the
@@ -22,12 +17,9 @@
 //   The actor's main loop:
 //     1. Drain pending control commands (Listen/Unlisten/Subscribe/
 //        Shutdown) via try_recv on a bounded mpsc.
-//     2. try_read_replication_message with short timeout
-//        (DEFAULT_RECV_TIMEOUT_MS = 1_000ms) — yields when no
-//        notifications arrive so control commands stay
-//        responsive.
-//     3. On BmNotification: walk the subscriber registry
-//        + send via matching channel-keyed mpsc Senders.
+//     2. Forward notifications buffered during command replies.
+//     3. Read one frame with DEFAULT_RECV_TIMEOUT_MS and send its
+//        notification to the subscribers for that channel.
 //     4. Loop.
 //
 // V0 surface:
@@ -70,7 +62,7 @@ mount core.database.postgres.wire.backend.{
     NotificationResponse,
 };
 mount core.async.channel.{
-    Sender, Receiver, OneshotSender,
+    Sender, Receiver, OneshotSender, TryRecvError,
     bounded_channel, oneshot,
 };
 mount core.async.task.{spawn_blocking, JoinHandle};
@@ -274,12 +266,22 @@ fn run_actor(
                     let _ = ack.send(r);
                     return;
                 }
-                Result.Err(_) => { break; }
+                Result.Err(TryRecvError.Disconnected) => {
+                    let _ = conn.close();
+                    return;
+                }
+                Result.Err(TryRecvError.Empty) => { break; }
             }
         }
 
-        // Try to read one wire message within the recv timeout.
-        match conn.try_read_replication_message() {
+        // LISTEN and UNLISTEN may have read notifications while waiting for
+        // their own replies. Deliver those before reading another frame.
+        if conn.has_notifications() {
+            for response in conn.take_notifications() {
+                dispatch(&subscribers, &Notification.from_wire(&response));
+            }
+        }
+        match conn.try_read_wire_message() {
             Result.Ok(Maybe.Some(msg)) => {
                 match msg {
                     BmNotification(n) => {
