@@ -216,3 +216,19 @@ fn a_lifted_inline_export_resolves_only_to_its_public_source_declaration() {
         );
     }
 }
+
+#[test]
+fn rejected_import_stops_bodies_before_scope_can_supply_partial_declarations() {
+    let source = "mount absent.owner.Token; fn use_token(x: Token) -> Int { x.id }";
+    let module = VerumParser::new()
+        .parse_module_str(source, FileId::new(1))
+        .unwrap();
+    let mut checker =
+        TypeChecker::with_shared_registry(SharedModuleRegistry::from_registry(registry(&[])));
+    checker.set_current_module_path("consumer");
+    checker.register_builtins();
+    let mut visited = false;
+    let errors = checker.with_prepared_module(&module, |_| visited = true);
+    assert!(!errors.is_empty(), "the absent owner must be reported");
+    assert!(!visited, "body checks must wait for valid declarations");
+}

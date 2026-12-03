@@ -19,18 +19,27 @@ impl TypeChecker {
     /// verification: callers must also report recovered and deferred diagnostics.
     #[must_use]
     pub fn prepare_module_declarations(&mut self, module: &Module) -> List<TypeError> {
+        self.with_prepared_module(module, |_| {})
+    }
+
+    /// Run body checks inside the same selected lexical snapshot that supplied their declarations.
+    /// The callback runs only after every declaration pass succeeds.
+    #[must_use]
+    pub fn with_prepared_module(&mut self, module: &Module, bodies: impl FnOnce(&mut Self)) -> List<TypeError> {
         self.seed_module_properties(&module.items);
         self.prepare_checked_count_file(module);
         self.register_declared_meta_macros(module);
         let parent = self.current_module_path().clone();
         let mut errors = self.prepare_module_imports(module, parent.as_str());
-        errors.extend(self.with_module_declarations(module, |checker| {
-            let mut errors = checker.prepare_module_types_in_source_scope(module);
+        self.with_module_declarations(module, |checker| {
+            errors.extend(checker.prepare_module_types_in_source_scope(module));
             errors.extend(checker.prepare_module_values_in_source_scope(module));
             checker.source_type_registration.prepared_source = checker
                 .source_type_registration.local_declarations.last().cloned();
-            errors
-        }));
+            if errors.is_empty() {
+                bodies(checker);
+            }
+        });
         errors
     }
 

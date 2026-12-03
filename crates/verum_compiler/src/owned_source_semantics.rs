@@ -246,34 +246,33 @@ pub(crate) fn check_source_types(
 
     // Retain the file header: it also owns attributes such as the prelude
     // opt-out. It names this scope and is not itself a nested module to check.
-    let mut body = module.clone();
+    let mut body = std::borrow::Cow::Borrowed(module);
     // A minimal source graph may have no standard library. When it does,
     // use its actual prelude and the shared opt-out/idempotence policy.
     // Written mounts still undergo ordinary resolution, including failures.
-    if verum_ast::prelude::implicit_prelude_path(&body)
+    if verum_ast::prelude::implicit_prelude_path(module)
         .is_some_and(|path| registry.read().get_by_path(path).is_some())
     {
-        verum_ast::prelude::inject_implicit_prelude_mount(&mut body);
+        verum_ast::prelude::inject_implicit_prelude_mount(body.to_mut());
     }
     let header = body.file_header_index();
-    let mut errors: List<_> = checker.prepare_module_declarations(&body).iter().map(&render).collect();
-    if errors.is_empty() {
-        checker.with_module_declarations(&body, |checker| {
-            for (index, item) in body.items.iter().enumerate() {
-                if Some(index) == header { continue; }
-                if let Err(error) = checker.check_item(item) {
-                    errors.push(render(&error));
-                    // A named function restores its body scope on every exit.
-                    // Other declarations can leave partial module-level bindings.
-                    if !matches!(&item.kind, ItemKind::Function(_))
-                        || checker.check_analysis_control().is_err()
-                    {
-                        break;
-                    }
+    let mut errors = List::new();
+    let declarations = checker.with_prepared_module(&body, |checker| {
+        for (index, item) in body.items.iter().enumerate() {
+            if Some(index) == header { continue; }
+            if let Err(error) = checker.check_item(item) {
+                errors.push(render(&error));
+                // A named function restores its body scope on every exit.
+                // Other declarations can leave partial module-level bindings.
+                if !matches!(&item.kind, ItemKind::Function(_))
+                    || checker.check_analysis_control().is_err()
+                {
+                    break;
                 }
             }
-        });
-    }
+        }
+    });
+    errors.extend(declarations.iter().map(&render));
     errors.extend(checker.take_deferred_errors().iter().map(&render));
     errors.extend(checker.diagnostic_sources().iter().map(render));
     if errors.is_empty() {

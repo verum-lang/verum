@@ -1405,11 +1405,11 @@ impl TypeChecker {
         checker.set_current_module_path(owner.clone());
         checker.set_module_registry(graph.clone());
         checker.register_stdlib_types_for_module(source);
-        let mut module = source.clone();
-        if verum_ast::prelude::implicit_prelude_path(&module)
+        let mut module = std::borrow::Cow::Borrowed(source);
+        if verum_ast::prelude::implicit_prelude_path(source)
             .is_some_and(|path| graph.read().get_by_path(path).is_some())
         {
-            verum_ast::prelude::inject_implicit_prelude_mount(&mut module);
+            verum_ast::prelude::inject_implicit_prelude_mount(module.to_mut());
         }
         if !checker.prepare_module_declarations(&module).is_empty()
             || !checker.take_deferred_errors().is_empty()
@@ -1421,7 +1421,10 @@ impl TypeChecker {
         {
             return None;
         }
-        checker.enter_module_declarations(&module);
+        // Preparation retained the exact target-filtered lexical module and its mounts.
+        // Its item identities must also be the ones used while checking the selected body.
+        let prepared = checker.source_type_registration.prepared_source.as_ref()?.clone();
+        checker.source_type_registration.local_declarations.push(prepared);
         Some(checker)
     }
 
