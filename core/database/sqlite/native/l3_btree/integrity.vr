@@ -36,8 +36,7 @@ module core.database.sqlite.native.l3_btree.integrity;
 mount collections.{List, Map};
 mount base.{Maybe, Result};
 mount core.database.sqlite.native.l3_btree.page_layout.{
-    PageKind, PageHeader, parse_page_header, parse_cell_pointer_array,
-    page_kind_is_interior,
+    PageLayoutError, parse_page_header, parse_cell_pointer_array, page_kind_header_size,
 };
 
 // -----------------------------------------------------------------------------
@@ -49,6 +48,9 @@ mount core.database.sqlite.native.l3_btree.page_layout.{
 public type Violation is
       UnknownPageKind(page_no: Int, raw: Byte)
     | ShortPage(page_no: Int)
+    | InvalidPageGeometry(page_no: Int)
+    | UnsupportedReservedSpace(page_no: Int, bytes: Int)
+    | InvalidCell(page_no: Int)
     | CellsOutOfOrder(page_no: Int)
     | PagesAtDifferentDepth(a: Int, b: Int)
     | OverflowCycle(page_no: Int)
@@ -80,6 +82,17 @@ public fn integrity_is_ok(report: &BtreeIntegrityReport) -> Bool {
 // Single-page check
 // -----------------------------------------------------------------------------
 
+fn layout_violation(page_no: Int, error: PageLayoutError) -> Violation {
+    match error {
+        PageLayoutError.ShortBuffer => Violation.ShortPage(page_no),
+        PageLayoutError.BadKind(raw) => Violation.UnknownPageKind(page_no, raw),
+        PageLayoutError.BadCellCount(_, _) => Violation.ShortPage(page_no),
+        PageLayoutError.InvalidPageGeometry => Violation.InvalidPageGeometry(page_no),
+        PageLayoutError.UnsupportedReservedSpace(bytes) => Violation.UnsupportedReservedSpace(page_no, bytes),
+        PageLayoutError.InvalidCell => Violation.InvalidCell(page_no),
+    }
+}
+
 /// Check a single page in isolation (no tree-wide invariants). Returns
 /// the list of violations found on this page alone.
 public fn check_page(
@@ -92,12 +105,7 @@ public fn check_page(
     let header = match parse_page_header(page_bytes, page_start) {
         Result.Ok(h) => h,
         Result.Err(e) => {
-            // Translate the layout error into a violation tag.
-            match e {
-                ShortBuffer => out.push(ShortPage(page_no)),
-                BadKind(raw) => out.push(UnknownPageKind(page_no, raw)),
-                BadCellCount(_, _) => out.push(ShortPage(page_no)),
-            }
+            out.push(layout_violation(page_no, e));
             return out;
         }
     };
@@ -105,26 +113,20 @@ public fn check_page(
     // Cell-pointer sanity — pointers must fit in the page.
     match parse_cell_pointer_array(page_bytes, page_start, &header) {
         Result.Ok(arr) => {
-            // Array entries should be strictly decreasing (SQLite lays
-            // cell content from the page bottom upward; the pointer
-            // array mirrors this). This is not strictly required by
-            // the file format spec but is the canonical ordering.
-            let mut last: Int = 2147483647;
-            let mut i: Int = 0;
+            let first = header.content_start();
+            let pointer_end = page_start + page_kind_header_size(header.kind()) + 2 * arr.len();
+            let mut i = 0;
             while i < arr.len() {
-                let off = arr[i];
-                if off >= last {
-                    // Not a hard invariant — SQLite does permit
-                    // reordered cells post-insertion. We skip flagging
-                    // it here to avoid false positives; tools like
-                    // `dbstat` should drive the stricter check.
-                    let _ = off;
+                let offset = arr[i];
+                // Cell pointers are in key order. Their physical offsets can increase or decrease.
+                if first < pointer_end || offset < first || offset >= page_bytes.len() {
+                    out.push(Violation.InvalidCell(page_no));
+                    break;
                 }
-                last = off;
-                i = i + 1;
+                i += 1;
             }
         }
-        Result.Err(_) => out.push(ShortPage(page_no)),
+        Result.Err(error) => out.push(layout_violation(page_no, error)),
     }
 
     out

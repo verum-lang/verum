@@ -251,6 +251,7 @@ fn write_u32_be(buf: &mut List<Byte>, v: UInt32) {
 public fn parse_page_header(buf: &[Byte], start: Int)
     -> Result<PageHeader, PageLayoutError>
 {
+    if start < 0 { return Result.Err(PageLayoutError.InvalidPageGeometry); }
     if buf.len() - start < PAGE_HEADER_SIZE_LEAF {
         return Result.Err(PageLayoutError.ShortBuffer);
     }
@@ -326,10 +327,12 @@ public fn parse_cell_pointer_array(
     page_start: Int,
     header: &PageHeader,
 ) -> Result<List<Int>, PageLayoutError> {
+    if page_start < 0 { return Result.Err(PageLayoutError.InvalidPageGeometry); }
     let hdr_size = page_kind_header_size(header.kind);
+    if buf.len() - page_start < hdr_size { return Result.Err(PageLayoutError.ShortBuffer); }
     let arr_start = page_start + hdr_size;
     let n = header.cell_count as Int;
-    if arr_start + n * 2 > buf.len() {
+    if n > (buf.len() - arr_start) / 2 {
         return Result.Err(PageLayoutError.ShortBuffer);
     }
     let mut out: List<Int> = List.new();

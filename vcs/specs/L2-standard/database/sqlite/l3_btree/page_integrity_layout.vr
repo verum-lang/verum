@@ -1,0 +1,27 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+module page_integrity_layout;
+mount core.database.sqlite.native.l3_btree.integrity.{check_page, Violation};
+fn probe_layout() -> Int {
+    let good: [Byte; 8] = [13,0,0,0,0,0,0,0];
+    let bad: [Byte; 8] = [37,0,0,0,0,0,0,0];
+    let truncated: [Byte; 8] = [13,0,0,0,1,0,32,0];
+    let invalid_ptr: [Byte; 13] = [13,0,0,0,1,0,12,0,0,2,0,0,0];
+    let ascending: [Byte; 16] = [13,0,0,0,2,0,12,0,0,12,0,14,0,0,0,0];
+    let descending: [Byte; 16] = [13,0,0,0,2,0,12,0,0,14,0,12,0,0,0,0];
+    let mut invalid = check_page(31,&invalid_ptr[..],0);
+    if !(invalid.pop() is Maybe.Some(Violation.InvalidCell(31))) { return 7; }
+    if !check_page(41,&ascending[..],0).is_empty() || !check_page(43,&descending[..],0).is_empty() { return 8; }
+    if !check_page(1,&good[..],0).is_empty() { return 1; }
+    let mut bad_kind = check_page(5,&bad[..],0);
+    let mut negative = check_page(17,&good[..],-1);
+    let mut short = check_page(19,&truncated[..],0);
+    let mut past = check_page(23,&good[..],Int.MAX);
+    if !(bad_kind.pop() is Maybe.Some(Violation.UnknownPageKind(5,37))) { return 2; }
+    if !(negative.pop() is Maybe.Some(Violation.InvalidPageGeometry(17))) { return 3; }
+    if !(short.pop() is Maybe.Some(Violation.ShortPage(19))) { return 4; }
+    if past.pop() is Maybe.Some(Violation.ShortPage(23)) { 73 } else { 5 }
+}
+fn main() -> Int { if probe_layout() == 73 { 0 } else { 1 } }
