@@ -349,14 +349,7 @@ impl TypeChecker {
     ) -> Result<()> {
         if let Some(ty) = method_receiver {
             self.check_write_through_reference(ty, true, place.span)?;
-            if let Some(adjustment) = self.deref_adjustments.get(&place.span).copied() {
-                let mut receiver = self.unwrap_reference_type(ty).clone();
-                for _ in 0..adjustment.hops {
-                    let Some(target) = self.find_deref_target_type(&receiver, place.span)? else { break };
-                    self.require_mutable_deref(&receiver, place.span)?;
-                    receiver = self.unwrap_reference_type(&target).clone();
-                }
-            }
+            self.check_write_deref_adjustment(ty, place.span)?;
         }
         let tracks_indices = self
             .ctx
@@ -386,6 +379,9 @@ impl TypeChecker {
             }
             let crossed_reference = self.check_write_through_reference(&ty, auto_deref, operand.span)?;
             replaces_referent |= crossed_reference || !auto_deref;
+            if auto_deref {
+                self.check_write_deref_adjustment(&ty, operand.span)?;
+            }
             if let ExprKind::Index { index, .. } = &step.kind {
                 let key = self.observed_operand_type(index).map_or_else(|| self.place_operand_type(index), Ok)?;
                 self.require_mutable_index(&ty, &key, step.span)?;
@@ -634,6 +630,30 @@ impl TypeChecker {
             && self.find_deref_target_type(&receiver, span)?.is_some()
         {
             self.require_mutable_deref(&receiver, span)?;
+        }
+        Ok(())
+    }
+
+    /// The field or index may have been resolved before the call selected an
+    /// exclusive receiver. Use the same projection path for the emitted borrow.
+    fn check_write_deref_adjustment(&mut self, ty: &Type, span: Span) -> Result<()> {
+        let Some(adjustment) = self.deref_adjustments.get(&span).copied() else { return Ok(()) };
+        let mut current = ty.clone();
+        for _ in 0..adjustment.hops {
+            self.check_write_through_reference(&current, true, span)?;
+            let receiver = self.unwrap_reference_type(&current).clone();
+            self.require_mutable_deref(&receiver, span)?;
+            current = self.find_deref_target_type(&receiver, span)?.ok_or_else(|| {
+                TypeError::OtherWithCodeSpanned {
+                    code: "E409".into(),
+                    msg: format!("cannot resolve the mutable dereference target of {receiver}").into(),
+                    span,
+                }
+            })?;
+        }
+        self.check_write_through_reference(&current, true, span)?;
+        if let Some(projection) = self.deref_adjustments.get_mut(&span) {
+            projection.mutable = true;
         }
         Ok(())
     }

@@ -982,16 +982,20 @@ fn source_deref_uses_the_declared_target_and_requires_mutable_evidence_for_write
             public fn readonly() -> Guard<Text,Bool> { Guard { tag: "read", value: true } }
             public fn writable() -> Guard<Int,Bool> { Guard { tag: 1, value: false } }
             public type Payload is { public bit: Bool };
+            implement Payload { public fn set(&mut self, bit: Bool) { self.bit = bit; } }
+            public type Storage is { public cell: Payload };
             public fn shared_field() -> Guard<Text,Payload> { Guard { tag: "r", value: Payload { bit: true } } }
             public fn mutable_field() -> Guard<Int,Payload> { Guard { tag: 0, value: Payload { bit: true } } }
+            public fn shared_cell() -> Guard<Text,Storage> { Guard { tag: "r", value: Storage { cell: Payload { bit: true } } } }
+            public fn mutable_cell() -> Guard<Int,Storage> { Guard { tag: 0, value: Storage { cell: Payload { bit: true } } } }
             public type Other<T> is { value: T };
             implement<T> ForeignDeref for Other<T> { type Target = T; }
             public fn other() -> Other<Bool> { Other { value: false } }
         "#),
     ];
-    let header = "mount demo.locks.{readonly,writable,shared_field,mutable_field,other};";
+    let header = "mount demo.locks.{readonly,writable,shared_field,mutable_field,shared_cell,mutable_cell,other};";
     let accepted = check(
-        &format!("{header} fn read()->Bool {{ *readonly() }} fn write()->Bool {{ let mut g=writable(); *g=true; *g }} fn field() {{ let mut p=mutable_field(); p.bit=false; }}"),
+        &format!("{header} fn read()->Bool {{ *readonly() }} fn write()->Bool {{ let mut g=writable(); *g=true; *g }} fn field() {{ let mut p=mutable_field(); p.bit=false; }} fn call() {{ let mut g=mutable_cell(); g.cell.set(false); }}"),
         &modules,
     );
     assert!(accepted.is_empty(), "{accepted:?}");
@@ -1000,6 +1004,7 @@ fn source_deref_uses_the_declared_target_and_requires_mutable_evidence_for_write
         ("fn sibling()->Bool { *other() }", "Cannot dereference"),
         ("fn wrong() { let mut g=readonly(); *g=true; }", "DerefMut"),
         ("fn field() { let mut p=shared_field(); p.bit=false; }", "DerefMut"),
+        ("fn call() { let mut g=shared_cell(); g.cell.set(false); }", "DerefMut"),
     ] {
         let errors = check(&format!("{header} {body}"), &modules);
         assert!(errors.iter().any(|error| error.contains(reason)), "{body}: {errors:?}");

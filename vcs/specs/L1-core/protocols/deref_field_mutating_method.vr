@@ -1,0 +1,41 @@
+// @test: run-interpreter
+// @level: L1
+// @tier: 0
+// @tags: protocols, references, generics
+// @description: An exclusive method on a projected field changes the protected value, and a shared method reads it.
+
+module selected_generic_projection;
+mount core.base.protocols.{Deref, DerefMut};
+type Counter is { amount: Int };
+implement Counter {
+    fn add(&mut self, n: Int) { self.amount = self.amount + n; }
+    fn current(&self) -> Int { self.amount }
+}
+type Bucket<T> is { idle: Counter, source: T };
+type Guard<T> is { protected: T, marker: Int };
+implement<T> Deref for Guard<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.protected }
+}
+implement<T> DerefMut for Guard<T> {
+    fn deref_mut(&mut self) -> &mut T { &mut self.protected }
+}
+fn observed<T>(guard: &Guard<Bucket<T>>) -> Int { guard.idle.current() }
+fn change<T>(payload: T) -> Int {
+    let mut locked: Guard<Bucket<T>> = Guard { protected: Bucket { idle: Counter { amount: 3 }, source: payload }, marker: 19 };
+    locked.idle.add(7);
+    if observed(&locked) == 10 && locked.marker == 19 { 1 } else { 2 }
+}
+fn change_nested<T>(payload: T) -> Int {
+    let bucket = Bucket { idle: Counter { amount: 4 }, source: payload };
+    let inner = Guard { protected: bucket, marker: 13 };
+    let mut outer: Guard<Guard<Bucket<T>>> = Guard { protected: inner, marker: 29 };
+    outer.idle.add(5);
+    if outer.idle.current() == 9 && outer.marker == 29 && outer.protected.marker == 13 { 1 } else { 2 }
+}
+fn probe_projected_field() -> Int { change(5) }
+fn probe_nested_field() -> Int { change_nested("separate payload") }
+fn main() {
+    assert_eq(probe_projected_field(), 1);
+    assert_eq(probe_nested_field(), 1);
+}

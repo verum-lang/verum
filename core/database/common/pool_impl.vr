@@ -386,9 +386,8 @@ implement<C> ConnectionPool<C> {
         }
     }
 
-    /// Snapshot — total / idle / in_use / waiting / total_acquired /
-    /// total_timeouts / total_errors / total_arena_resets.
-    /// Useful for metrics emit (`db.pool.*`).
+    /// Snapshot the pool under its lock. An outstanding factory reservation
+    /// counts as in use. A poisoned lock returns a snapshot of all zeros.
     public fn stats(&self) -> PoolStatsSnapshot {
         let guard = match self.inner.lock() {
             Result.Ok(g)  => g,
@@ -466,14 +465,12 @@ implement<C> PooledConnection<C> {
 // -----------------------------------------------------------------------------
 
 public type PoolStatsSnapshot is {
-    total: Int,
-    idle: Int,
-    in_use: Int,
-    total_acquired: Int,
-    total_timeouts: Int,
-    total_errors: Int,
-    /// Cumulative arena generation-bumps (one per healthy release).
-    /// Equals total successful checkout cycles in steady state. Feeds
-    /// `db.pool.arena.reset_total` per spec §7.6.
-    total_arena_resets: Int,
+    public total: Int,
+    public idle: Int,
+    public in_use: Int,
+    public total_acquired: Int,
+    public total_timeouts: Int,
+    public total_errors: Int,
+    /// One arena generation bump per healthy release to the idle queue.
+    public total_arena_resets: Int,
 }

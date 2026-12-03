@@ -22,9 +22,18 @@ fn observe_checkout() -> Int {
     };
     assert(second.id() != initial_id);
     let value: Int = *second.conn_ref();
-    second.release_discard("test finished".clone());
+    second.release_discard("replace this connection".clone());
+    let third = match pool.acquire() {
+        Result.Ok(h) => h,
+        Result.Err(_) => return -4,
+    };
+    assert(*third.conn_ref() == 41);
+    third.release_healthy();
+    let stats = pool.stats();
+    assert(stats.total == 1 && stats.idle == 1 && stats.in_use == 0);
+    assert(stats.total_acquired == 3 && stats.total_arena_resets == 2);
     match pool.drain(1000) {
         Result.Ok(_) => value,
-        Result.Err(_) => -4,
+        Result.Err(_) => -5,
     }
 }

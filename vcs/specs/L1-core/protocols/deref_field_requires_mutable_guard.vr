@@ -1,0 +1,22 @@
+// @test: typecheck-fail
+// @level: L1
+// @tier: 0
+// @tags: protocols, references, generics
+// @description: A read-only user projection cannot lend one of the protected fields for an exclusive method.
+// @expected-error: E409
+
+module read_only_guard_field;
+mount core.base.protocols.Deref;
+type Counter is { amount: Int };
+implement Counter {
+    fn add(&mut self, increment: Int) { self.amount = self.amount + increment; }
+}
+type Bucket<T> is { counter: Counter, value: T };
+type ReadGuard<T> is { protected: T };
+implement<T> Deref for ReadGuard<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.protected }
+}
+fn change<T>(mut guard: ReadGuard<Bucket<T>>) {
+    guard.counter.add(7);
+}
