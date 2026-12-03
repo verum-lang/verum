@@ -75,27 +75,8 @@ mount super.size_class.{
 };
 mount super.epoch.{GLOBAL_EPOCH};
 
-// Each target supplies the entropy for the process-wide free-list key here.
-mount sys.common.{random_bytes};
+mount sys.common.{get_thread_id, random_bytes};
 
-// Platform-specific operations.
-//
-// EACH ONE NEEDS ITS OWN @cfg. The attribute covers exactly the
-// declaration that follows it, never a run of them — see
-// grammar/verum.ebnf §2.20.6a. Written as one @cfg over both mounts,
-// the second stayed unconditional and collided with the macOS mount
-// three lines down: `error<E602>: ambiguous name: 'get_tid_fast' is
-// imported from multiple modules`.
-@cfg(target_os = "linux")
-mount sys.linux.tls.{get_tid_fast};
-
-@cfg(target_os = "macos")
-mount sys.darwin.tls.{get_tid_fast};
-
-@cfg(target_os = "windows")
-mount sys.windows.tls.{get_tid_fast};
-
-// Import intrinsics as functions (from submodules directly for reliable resolution)
 mount core.intrinsics.memory.{ptr_read, ptr_write};
 mount core.intrinsics.runtime.mem_raw.{memset_addr};
 mount core.intrinsics.atomic.{
@@ -1174,6 +1155,7 @@ public fn init_encoding_keys() {
 public type HeapError is
     | OutOfMemory
     | PageExhausted
+    | ThreadIdUnavailable
     | InvalidPointer
     | InvalidSize { size: Int }
     | InvalidAlignment { alignment: Int }
@@ -1186,6 +1168,7 @@ implement HeapError {
         match self {
             OutOfMemory => "out of memory",
             PageExhausted => "page exhausted",
+            ThreadIdUnavailable => "current thread has no OS identifier",
             InvalidPointer => "invalid pointer",
             InvalidSize { size } => f"invalid size: {size}",
             InvalidAlignment { alignment } => f"invalid alignment: {alignment}",
@@ -1213,6 +1196,7 @@ implement Debug for HeapError {
         match self {
             OutOfMemory                       => f.write_str("OutOfMemory"),
             PageExhausted                     => f.write_str("PageExhausted"),
+            ThreadIdUnavailable               => f.write_str("ThreadIdUnavailable"),
             InvalidPointer                    => f.write_str("InvalidPointer"),
             InvalidSize { size }              => f.write_str(f"InvalidSize {{ size: {size} }}".as_str()),
             InvalidAlignment { alignment }    => f.write_str(f"InvalidAlignment {{ alignment: {alignment} }}".as_str()),
@@ -1227,6 +1211,7 @@ implement PartialEq for HeapError {
         match (self, other) {
             (OutOfMemory,                       OutOfMemory)                       => true,
             (PageExhausted,                     PageExhausted)                     => true,
+            (ThreadIdUnavailable, ThreadIdUnavailable) => true,
             (InvalidPointer,                    InvalidPointer)                    => true,
             (InvalidSize { size: a },           InvalidSize { size: b })           => a == b,
             (InvalidAlignment { alignment: a }, InvalidAlignment { alignment: b }) => a == b,
@@ -1250,42 +1235,26 @@ static mut CURRENT_HEAP: Maybe<LocalHeap> = Maybe.None;
 /// Borrow the heap on this thread. The caller must end all earlier loans
 /// before borrowing again and release this loan before shutting the heap down.
 @inline
-public unsafe fn get_heap() -> &mut LocalHeap {
+public unsafe fn get_heap() -> Result<&mut LocalHeap, HeapError> {
     unsafe { borrow_thread_heap(&mut CURRENT_HEAP) }
 }
 
-fn borrow_thread_heap(slot: &mut Maybe<LocalHeap>) -> &mut LocalHeap {
+fn borrow_thread_heap(slot: &mut Maybe<LocalHeap>) -> Result<&mut LocalHeap, HeapError> {
     if *slot is Maybe.None {
+        let tid = get_thread_id();
+        if tid == 0 { return Result.Err(HeapError.ThreadIdUnavailable); }
         init_encoding_keys();
-        *slot = Maybe.Some(LocalHeap.new(get_current_thread_id()));
+        *slot = Maybe.Some(LocalHeap.new(tid));
     }
     match slot {
-        Maybe.Some(ref mut heap) => heap,
+        Maybe.Some(ref mut heap) => Result.Ok(heap),
         Maybe.None => unreachable(),
     }
 }
 
-/// Get current thread ID
-@inline
-fn get_current_thread_id() -> UInt64 {
-    @cfg(target_os = "linux") {
-        return get_tid_fast().unwrap_or(0) as UInt64;
-    }
-
-    @cfg(target_os = "macos") {
-        return get_tid_fast().unwrap_or(0) as UInt64;
-    }
-
-    @cfg(target_os = "windows") {
-        return get_tid_fast().unwrap_or(0) as UInt64;
-    }
-
-    0 as UInt64
-}
-
 /// Initialize the thread-local heap explicitly
 public fn init_thread_heap() -> Result<(), HeapError> {
-    unsafe { get_heap(); }
+    unsafe { get_heap()?; }
     Result.Ok(())
 }
 
@@ -1335,7 +1304,7 @@ public fn heap_alloc(size: Int) -> Result<(&unsafe Byte, UInt32, UInt16), HeapEr
         return Result.Err(HeapError.InvalidSize { size: size });
     }
 
-    let heap = unsafe { get_heap() };
+    let heap = unsafe { get_heap() }?;
     let ptr = heap.alloc(size)?;
 
     let (generation, epoch) = allocation_tracking(ptr)?;
@@ -1349,7 +1318,7 @@ public fn heap_alloc_zeroed(size: Int) -> Result<(&unsafe Byte, UInt32, UInt16),
         return Result.Err(HeapError.InvalidSize { size: size });
     }
 
-    let heap = unsafe { get_heap() };
+    let heap = unsafe { get_heap() }?;
     let ptr = heap.alloc_zeroed(size)?;
 
     let (generation, epoch) = allocation_tracking(ptr)?;
@@ -1363,7 +1332,7 @@ public fn heap_free(ptr: &unsafe Byte) -> Result<(), HeapError> {
         return Result.Err(HeapError.InvalidPointer);
     }
 
-    let heap = unsafe { get_heap() };
+    let heap = unsafe { get_heap() }?;
     heap.free(ptr)
 }
 
@@ -1383,12 +1352,16 @@ public fn heap_free_validated(
         return Result.Err(HeapError.UseAfterFree);
     }
 
-    let heap = unsafe { get_heap() };
+    let heap = unsafe { get_heap() }?;
     heap.free(ptr)
 }
 
-/// Get heap statistics for current thread
+/// Observe the current thread without creating an allocator or obtaining an exclusive loan.
 public fn get_heap_stats() -> HeapStats {
-    let heap = unsafe { get_heap() };
-    heap.stats
+    unsafe {
+        match &CURRENT_HEAP {
+            Maybe.Some(heap) => heap.stats,
+            Maybe.None => HeapStats.new(),
+        }
+    }
 }

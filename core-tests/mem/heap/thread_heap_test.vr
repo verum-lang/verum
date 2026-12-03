@@ -1,0 +1,22 @@
+module core.mem.thread_heap_test;
+
+mount core.mem.heap.{LocalHeap, get_heap, get_heap_stats, init_thread_heap};
+
+fn current_heap_address() -> Int {
+    match unsafe { get_heap() } {
+        Result.Ok(heap) => (heap as *mut LocalHeap) as Int,
+        Result.Err(_) => 0,
+    }
+}
+
+@test
+fn current_thread_heap_has_stable_storage() {
+    let before = get_heap_stats();
+    assert(init_thread_heap().is_ok());
+    let first = current_heap_address();
+    assert(first != 0);
+    assert(init_thread_heap().is_ok());
+    assert(first == current_heap_address());
+    let after = get_heap_stats();
+    assert(after.segments_owned == before.segments_owned);
+}
