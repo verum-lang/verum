@@ -69,6 +69,8 @@ mount core.async.async_iterator.{AsyncIterator};
 mount core.async.cancellation.{CancellationToken, CancellationError};
 mount core.net.addr.{Ipv4Addr, Ipv6Addr, SocketAddr, SocketAddrV4, SocketAddrV6};
 mount core.net.resolve.ToSocketAddrs;
+mount core.base.memory.Shared;
+mount core.sync.mutex.Mutex;
 mount core.net.readiness.AsyncIoReady;
 mount core.time.instant.Instant;
 mount core.intrinsics.runtime.os.__io_wait_writable_raw;
@@ -226,6 +228,70 @@ public type affine TcpStream is {
     fd: FileDesc,
     peer_addr: SocketAddr,
 };
+
+// The cancellation request may arrive before the reader connects. Only the
+// lease can install and retire the duplicate. The other end can stop reads.
+type ReadInterruptState is AwaitingSocket | Attached(TcpStream) | CancelledBeforeAttach | Retired;
+public(in core) type affine TcpReadLease is { state: Shared<Mutex<ReadInterruptState>> };
+public(in core) type affine TcpReadInterrupt is { state: Shared<Mutex<ReadInterruptState>> };
+
+public(in core) fn read_interrupt_pair() -> (TcpReadLease, TcpReadInterrupt) {
+    let state: Shared<Mutex<ReadInterruptState>> = Shared.new(Mutex.new(AwaitingSocket));
+    (TcpReadLease { state: state.clone() }, TcpReadInterrupt { state })
+}
+
+fn stop_socket_read(socket: &TcpStream) -> Result<(), IoError> {
+    match socket.shutdown(Shutdown.Read) {
+        Result.Err(error) if error.kind() == IoErrorKind.NotConnected => Result.Ok(()),
+        result => result,
+    }
+}
+
+implement TcpReadLease {
+    public(in core) fn interrupted(&self) -> Bool {
+        let state = self.state.get().lock_recover();
+        match &*state { CancelledBeforeAttach | Retired => true, _ => false }
+    }
+
+    public(in core) fn attach(&self, stream: &TcpStream) -> Result<(), IoError> {
+        let mut state = self.state.get().lock_recover();
+        match &*state {
+            AwaitingSocket => {
+                let duplicate = stream.try_clone()?;
+                *state = Attached(duplicate);
+                Result.Ok(())
+            }
+            CancelledBeforeAttach => {
+                let duplicate = stream.try_clone()?;
+                stop_socket_read(&duplicate)?;
+                *state = Retired;
+                Result.Ok(())
+            }
+            Attached(_) | Retired => Result.Err(IoError.Other("receive cancellation already used")),
+        }
+    }
+}
+
+implement TcpReadInterrupt {
+    public(in core) fn interrupt(&self) -> Result<(), IoError> {
+        let mut state = self.state.get().lock_recover();
+        let next = match &*state {
+            AwaitingSocket => CancelledBeforeAttach,
+            Attached(socket) => { stop_socket_read(socket)?; Retired }
+            CancelledBeforeAttach | Retired => { return Result.Ok(()); }
+        };
+        *state = next;
+        Result.Ok(())
+    }
+}
+
+implement Drop for TcpReadInterrupt {
+    fn drop(&mut self) { let _ = self.interrupt(); }
+}
+
+implement Drop for TcpReadLease {
+    fn drop(&mut self) { drop(self.state.get().replace_recover(Retired)); }
+}
 
 implement TcpStream {
     /// Create a TCP connection to the specified address.

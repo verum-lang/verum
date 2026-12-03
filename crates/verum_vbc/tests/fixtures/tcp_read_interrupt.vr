@@ -1,0 +1,42 @@
+fn stream_from_fd(fd: Int) -> TcpStream {
+    TcpStream { fd: FileDesc.from_raw(fd), peer_addr: SocketAddr.new_v4(Ipv4Addr.localhost(), 5432) }
+}
+
+fn exercise_read_half(fd: Int, cancel_first: Bool) -> Int {
+    let mut stream = stream_from_fd(fd);
+    let (lease, cancel) = read_interrupt_pair();
+    if cancel_first && cancel.interrupt().is_err() { return -1; }
+    if lease.attach(&stream).is_err() { return -2; }
+    if cancel.interrupt().is_err() || cancel.interrupt().is_err() { return -3; }
+    if !lease.interrupted() { return -4; }
+    if lease.attach(&stream).is_ok() { return -5; }
+    let byte = [73_u8];
+    if !(stream.write(&byte[..]) is Result.Ok(1)) { return -6; }
+    drop(lease);
+    if cancel.interrupt().is_err() { return -7; }
+    73
+}
+
+static mut retired_socket_number: Int = -1;
+
+fn retire_read_lease(fd: Int) -> TcpReadInterrupt {
+    let stream = stream_from_fd(fd);
+    let (lease, cancel) = read_interrupt_pair();
+    lease.attach(&stream).unwrap();
+    {
+        let state = lease.state.get().lock_recover();
+        if let Attached(duplicate) = &*state {
+            unsafe { retired_socket_number = duplicate.fd.as_raw(); }
+        }
+    }
+    drop(lease);
+    drop(stream);
+    cancel
+}
+
+fn retired_number() -> Int { unsafe { retired_socket_number } }
+
+fn stop_after_retirement(cancel: TcpReadInterrupt) -> Int {
+    if cancel.interrupt().is_err() || cancel.interrupt().is_err() { return -1; }
+    73
+}
