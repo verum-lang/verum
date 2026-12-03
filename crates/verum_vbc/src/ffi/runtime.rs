@@ -24,6 +24,13 @@ use super::trampolines::{CallbackHandler, TrampolineId, TrampolineRegistry};
 use crate::module::{FfiSymbolId, VbcModule};
 use crate::value::Value;
 
+/// A checked reference to a managed record or a native allocation already in C layout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RecordArgument {
+    Shared,
+    Native,
+}
+
 /// Error type for FFI operations.
 #[derive(Debug)]
 #[allow(missing_docs)]
@@ -808,12 +815,37 @@ impl FfiRuntime {
     /// The caller must ensure:
     /// - Arguments match the function signature
     /// - Any pointers in arguments point to valid memory
+    /// - Non-null aggregate arguments refer to live Verum objects and their backing storage.
     pub unsafe fn call_module_ffi_c_with_writeback_v2(
         &mut self,
         module: &VbcModule,
         symbol_id: FfiSymbolId,
         args: &[Value],
         source_reg_map: &std::collections::HashMap<u8, u16>,
+        ret_value: &mut Value,
+    ) -> Result<Vec<(u16, Value)>, FfiError> {
+        // SAFETY: this entry accepts live managed record objects from its caller.
+        unsafe {
+            self.call_with_record_arguments(
+                module, symbol_id, args, source_reg_map, &verum_common::Map::new(), ret_value,
+            )
+        }
+    }
+
+    /// The caller validates shared references and identifies native addresses
+    /// while the interpreter's heap and register frame are available.
+    ///
+    /// # Safety
+    ///
+    /// Each native record must cover the declared C object for the duration
+    /// of the call. Other aggregate arguments must own live Verum storage.
+    pub(crate) unsafe fn call_with_record_arguments(
+        &mut self,
+        module: &VbcModule,
+        symbol_id: FfiSymbolId,
+        args: &[Value],
+        source_reg_map: &std::collections::HashMap<u8, u16>,
+        records: &verum_common::Map<usize, RecordArgument>,
         ret_value: &mut Value,
     ) -> Result<Vec<(u16, Value)>, FfiError> {
         // First, ensure the symbol is resolved
@@ -1002,8 +1034,8 @@ impl FfiRuntime {
                 // and pass a pointer to that buffer
                 if let Some(layout) = module.ffi_layouts.get(*layout_idx as usize) {
                     let obj_ptr = record_argument(*arg, true)?;
-                    if obj_ptr.is_null() {
-                        raw_args.push(0);
+                    if obj_ptr.is_null() || records.get(&i) == Some(&RecordArgument::Native) {
+                        raw_args.push(obj_ptr as usize as u64);
                         continue;
                     }
                     let mut struct_buffer = NativeRecord::new(layout.size, layout.align)?;
@@ -1017,9 +1049,9 @@ impl FfiRuntime {
                         )?
                     };
 
-                    // Track for write-back: (layout_idx, obj_ptr, buffer_idx)
-                    // We write back for ALL struct pointer args since we don't know mutability at runtime
-                    struct_ptr_writebacks.push((*layout_idx, obj_ptr, struct_arg_buffers.len()));
+                    if records.get(&i) != Some(&RecordArgument::Shared) {
+                        struct_ptr_writebacks.push((*layout_idx, obj_ptr, struct_arg_buffers.len()));
+                    }
 
                     // For struct pointers, we push the POINTER to the buffer into raw_args,
                     // then arg_ptrs[i] = &raw_args[i] is a pointer to a pointer,

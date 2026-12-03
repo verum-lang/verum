@@ -1,0 +1,39 @@
+module foreign_pair;
+
+@repr(C) type Pair is { first: UInt64, second: UInt64 };
+extern "C" {
+    @ffi_name("bcmp")
+    fn compare_pair(left: &Pair, right: *const Byte, size: USize) -> Int32;
+    @ffi_name("bcmp")
+    fn compare_pointer(left: *const Pair, right: *const Byte, size: USize) -> Int32;
+    fn mmap(address: *mut Byte, size: USize, prot: Int32, flags: Int32, descriptor: Int32, offset: Int64) -> *mut Byte;
+    fn munmap(address: *mut Byte, size: USize) -> Int32;
+}
+
+fn forwarded(input: &Pair, expected: *const Byte) -> Bool {
+    unsafe { compare_pair(input, expected, 16) } == 0
+}
+
+fn probe_pair() -> Int {
+    let region = unsafe { mmap(0 as *mut Byte, 4096, 3_i32, 0x1002_i32, -1_i32, 0_i64) };
+    if region as Int == -1 { return 1; }
+    let mapped = region as *mut Pair;
+    unsafe { (*mapped).first = 19_u64; (*mapped).second = 73_u64; }
+    let code = check_inputs(mapped, region as *const Byte);
+    if unsafe { munmap(region, 4096) } != 0 { return 2; }
+    code
+}
+
+fn check_inputs(mapped: *mut Pair, expected: *const Byte) -> Int {
+    let owned = Pair { first: 19_u64, second: 73_u64 };
+    let other = Pair { first: 19_u64, second: 91_u64 };
+    if unsafe { compare_pointer(mapped as *const Pair, expected, 16) } != 0 { return 3; }
+    if unsafe { compare_pair(&owned, expected, 16) } != 0 { return 4; }
+    if unsafe { compare_pair(&other, expected, 16) } == 0 { return 5; }
+    if !forwarded(&owned, expected) || forwarded(&other, expected) { return 6; }
+    let borrowed = unsafe { &*mapped };
+    if !forwarded(borrowed, expected) { return 7; }
+    73
+}
+
+fn main() -> Int { probe_pair() }

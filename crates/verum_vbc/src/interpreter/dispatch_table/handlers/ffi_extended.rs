@@ -18,6 +18,42 @@ use crate::types::StringId;
 use crate::types::TypeId;
 use crate::value::Value;
 
+/// Managed records contain VM value slots. An unsafe native pointer already
+/// addresses C storage and never authorizes reading a Verum allocation header.
+#[cfg(feature = "ffi")]
+fn record_arguments(
+    state: &InterpreterState,
+    symbol: FfiSymbolId,
+    args: &mut [Value],
+) -> InterpreterResult<verum_common::Map<usize, crate::ffi::runtime::RecordArgument>> {
+    use super::cbgr_helpers::{is_cbgr_ref, is_cbgr_ref_mutable, read_live_reference};
+    use crate::{ffi::runtime::RecordArgument, module::CType, value::Capabilities};
+
+    let mut records = verum_common::Map::new();
+    let Some(symbol) = state.module.get_ffi_symbol(symbol) else { return Ok(records) };
+    for (index, (arg, ty)) in args.iter_mut().zip(&symbol.signature.param_types).enumerate() {
+        if *ty != CType::StructPtr { continue; }
+        let projection = state.heap.projection_capabilities(*arg)?;
+        let shared = (is_cbgr_ref(arg) && !is_cbgr_ref_mutable(*arg))
+            || projection.is_some_and(|caps| !caps.has(Capabilities::WRITE));
+        if shared || projection.is_some() {
+            *arg = read_live_reference(state, *arg)?;
+        }
+        if !arg.is_regular_ptr() { continue; }
+        let address = arg.as_ptr::<u8>();
+        if state.heap.contains(address.cast()) {
+            if shared { records.insert(index, RecordArgument::Shared); }
+        } else if super::cbgr::bridge_extent_room(state, address as usize).is_some() {
+            return Err(InterpreterError::InvalidOperand {
+                message: "FFI record has no declared C layout for this bridge allocation".into(),
+            });
+        } else {
+            records.insert(index, RecordArgument::Native);
+        }
+    }
+    Ok(records)
+}
+
 /// Convert a returned C record in declaration order. The native buffer is
 /// reclaimed before allocating on the VM heap so a failed allocation releases it.
 #[cfg(feature = "ffi")]
@@ -1086,6 +1122,7 @@ fn ffi_extended_body(
 
                 // Load module libraries if not yet loaded
                 let module = state.module.clone();
+                let records = record_arguments(state, symbol_id, &mut args)?;
 
                 // Set up callback handler for re-entrant calls from C
                 // Must be done before getting ffi_runtime to avoid double borrow
@@ -1114,17 +1151,18 @@ fn ffi_extended_body(
 
                 // Call the FFI function
                 let mut ret_value = Value::nil();
-                // SAFETY: `call_module_ffi_c_with_writeback_v2` invokes a
+                // SAFETY: `call_with_record_arguments` invokes a
                 // native symbol resolved from `module`'s library list; the
                 // caller trusts that the declared C signature matches the
                 // underlying symbol. `args` and `source_reg_map` reference
                 // live register slots for the duration of the call.
                 let writebacks = unsafe {
-                    ffi_runtime.call_module_ffi_c_with_writeback_v2(
+                    ffi_runtime.call_with_record_arguments(
                         &module,
                         symbol_id,
                         &args,
                         &source_reg_map,
+                        &records,
                         &mut ret_value,
                     )
                 }
@@ -1440,6 +1478,7 @@ fn ffi_extended_body(
             {
                 let symbol_id = FfiSymbolId(symbol_idx);
                 let module = state.module.clone();
+                let records = record_arguments(state, symbol_id, &mut args)?;
 
                 state.setup_callback_handler();
 
@@ -1453,11 +1492,12 @@ fn ffi_extended_body(
                 // branch routes all non-C calling conventions through the
                 // same FFI runtime entrypoint with identical contract.
                 let writebacks = unsafe {
-                    ffi_runtime.call_module_ffi_c_with_writeback_v2(
+                    ffi_runtime.call_with_record_arguments(
                         &module,
                         symbol_id,
                         &args,
                         &source_reg_map,
+                        &records,
                         &mut ret_value,
                     )
                 }
@@ -1622,6 +1662,7 @@ fn ffi_extended_body(
             {
                 let symbol_id = FfiSymbolId(symbol_idx);
                 let module = state.module.clone();
+                let records = record_arguments(state, symbol_id, &mut args)?;
 
                 state.setup_callback_handler();
 
@@ -1633,11 +1674,12 @@ fn ffi_extended_body(
                 let mut ret_value = Value::nil();
                 // SAFETY: See CallFfiC — same FFI runtime, same contract.
                 let writebacks = unsafe {
-                    ffi_runtime.call_module_ffi_c_with_writeback_v2(
+                    ffi_runtime.call_with_record_arguments(
                         &module,
                         symbol_id,
                         &args,
                         &source_reg_map,
+                        &records,
                         &mut ret_value,
                     )
                 }
