@@ -211,23 +211,29 @@ pub(super) fn extract_indices_from_register(state: &InterpreterState, reg: Reg) 
     TensorIntegerSequence::Indices.read(state, reg)
 }
 
+/// A tensor's numeric operand accepts integer values and both IEEE float encodings.
+pub(super) fn tensor_numeric_value(value: Value) -> Option<f64> {
+    if let Some(number) = value.try_as_f64() {
+        return Some(number);
+    }
+    if !value.is_int() {
+        return None;
+    }
+    let bits = value.as_i128_raw();
+    Some(if value.boxed_i128_is_signed() { (bits as i128) as f64 } else { bits as f64 })
+}
+
 /// A scalar also represents a one-element numeric operand.
 pub(super) fn extract_f64_list_from_register(
     state: &InterpreterState,
     reg: Reg,
 ) -> InterpreterResult<List<f64>> {
     let value = super::cbgr_helpers::read_live_reference(state, state.get_reg(reg))?;
-    let numeric = |element: Value| {
-        if element.is_float() {
-            Ok(element.as_f64())
-        } else if element.is_int() {
-            Ok(element.as_i128_raw() as f64)
-        } else {
-            Err(InterpreterError::InvalidOperand { message: "tensor data requires numeric elements".into() })
-        }
-    };
-    if value.is_float() || value.is_int() {
-        return Ok(List::from_iter([numeric(value)?]));
+    let numeric = |element| tensor_numeric_value(element).ok_or_else(|| {
+        InterpreterError::InvalidOperand { message: "tensor data requires numeric elements".into() }
+    });
+    if let Some(scalar) = tensor_numeric_value(value) {
+        return Ok(List::from_iter([scalar]));
     }
     read_tensor_sequence(state, value, "expected a live numeric tensor sequence", check_tensor_sequence_length::<f64>, numeric)
 }

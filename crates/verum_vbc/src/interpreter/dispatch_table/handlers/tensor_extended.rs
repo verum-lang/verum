@@ -222,13 +222,10 @@ fn tensor_extended_body(
 
             let shape = extract_shape_from_register(state, shape_reg)?;
             let fill_raw = state.get_reg(value_reg);
-            let fill_val = if fill_raw.is_float() {
-                fill_raw.as_f64()
-            } else {
-                fill_raw.try_as_i64().ok_or_else(|| InterpreterError::InvalidOperand {
+            let fill_val = super::bytecode_io::tensor_numeric_value(fill_raw)
+                .ok_or_else(|| InterpreterError::InvalidOperand {
                     message: "tensor fill requires a scalar value".into(),
-                })? as f64
-            };
+                })?;
             let dtype = scalar_dtype(state.get_reg(dtype_reg))?;
             let tensor = TensorHandle::full(&shape, dtype, fill_val).ok_or_else(|| {
                 InterpreterError::InvalidOperand { message: "filled tensor shape or allocation is unsupported".into() }
@@ -518,11 +515,10 @@ fn tensor_extended_body(
 
             let index = state.get_reg(index_reg).as_i64() as usize;
             let value_raw = state.get_reg(value_reg);
-            let value = if value_raw.is_float() {
-                value_raw.as_f64()
-            } else {
-                value_raw.as_i64() as f64
-            };
+            let value = super::bytecode_io::tensor_numeric_value(value_raw)
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "tensor element write requires a scalar value".into(),
+                })?;
             let src_val = state.get_reg(src_reg);
             let src_ptr = tensor_handle_ptr(src_val);
 

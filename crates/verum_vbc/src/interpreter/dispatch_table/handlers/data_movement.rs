@@ -320,8 +320,8 @@ pub(in super::super) fn handle_cvt_tof(
     let src = read_reg(state)?;
     let val = state.get_reg(src);
 
-    let float_val = if val.is_float() {
-        val.as_f64()
+    let float_val = if let Some(number) = val.try_as_f64() {
+        number
     } else if val.is_int() {
         val.as_i64() as f64
     } else if val.is_bool() {
