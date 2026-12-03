@@ -1,7 +1,7 @@
 database/common/error.vr DbError AdapterId AdapterSpecific AdapterSpecific.new AdapterSpecific.code SqlState ConnectionErrorKind DecodeFault EncodeFault TimeoutPhase PoolErrorKind AuthErrorKind
 database/common/actor.vr ShutdownFailure ShutdownFailure.operation finish_shutdown
 database/postgres/notify.vr Notification Notification.from_wire Notification.is_self_emitted
-database/postgres/async_listener.vr ListenerCommand AsyncPgListener AsyncPgListener.clone AsyncPgListener.close actor_dropped dispatch
+database/postgres/async_listener.vr ListenerCommand AsyncPgListener AsyncPgListener.clone AsyncPgListener.listen AsyncPgListener.unlisten AsyncPgListener.subscribe AsyncPgListener.close DEFAULT_SUBSCRIBER_CAPACITY actor_dropped dispatch
 database/postgres/wire/backend.vr NotificationResponse NotificationResponse.process_id NotificationResponse.channel NotificationResponse.payload BackendDecodeError parse_notification_response
 database/common/types.vr WireReader WireReadError WireReader.new WireReader.read_i32_be WireReader.read_u32_be WireReader.read_cstr WireReader.need WireReader.remaining
 collections/mod.vr List

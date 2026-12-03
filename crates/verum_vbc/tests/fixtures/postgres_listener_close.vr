@@ -56,6 +56,12 @@ async fn probe_listener_disconnected() -> Int {
     let listener = AsyncPgListener { cmd_tx: tx, join: worker };
     let other = listener.clone();
     drop(rx);
+    if !closed_listener(listener.listen(&"job_a").await) { return -5; }
+    if !closed_listener(other.unlisten(&"job_a").await) { return -6; }
+    match listener.subscribe(&"job_a", 1).await {
+        Result.Err(DbError.Adapter(error)) if *error.code() == "LISTENER_ACTOR_CLOSED" => {}
+        _ => { return -7; }
+    }
     if !closed_listener(listener.close().await) { return -2; }
     if !closed_listener(other.close().await) { return -3; }
     if !delivers_to_each_matching_subscriber() { return -4; }

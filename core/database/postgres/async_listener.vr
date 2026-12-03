@@ -111,7 +111,8 @@ implement AsyncPgListener {
     /// command went through.
     public async fn listen(&self, channel: &Text) -> Result<(), DbError> {
         let (rs, rr) = oneshot<Result<(), DbError>>();
-        match self.cmd_tx.send_async(LcListen {
+        let commands: &Sender<ListenerCommand> = &self.cmd_tx;
+        match commands.send_async(LcListen {
             channel: channel.clone(),
             ack: rs,
         }).await {
@@ -126,7 +127,8 @@ implement AsyncPgListener {
 
     public async fn unlisten(&self, channel: &Text) -> Result<(), DbError> {
         let (rs, rr) = oneshot<Result<(), DbError>>();
-        match self.cmd_tx.send_async(LcUnlisten {
+        let commands: &Sender<ListenerCommand> = &self.cmd_tx;
+        match commands.send_async(LcUnlisten {
             channel: channel.clone(),
             ack: rs,
         }).await {
@@ -156,7 +158,8 @@ implement AsyncPgListener {
     ) -> Result<Receiver<Notification>, DbError> {
         let cap = if capacity < 1 { DEFAULT_SUBSCRIBER_CAPACITY } else { capacity };
         let (tx, rx) = bounded_channel<Notification>(cap);
-        match self.cmd_tx.send_async(LcSubscribe {
+        let commands: &Sender<ListenerCommand> = &self.cmd_tx;
+        match commands.send_async(LcSubscribe {
             channel: channel.clone(),
             tx: tx,
         }).await {
@@ -168,7 +171,8 @@ implement AsyncPgListener {
     public async fn close(&self) -> Result<(), DbError> {
         let worker = self.join;
         let (rs, rr) = oneshot<Result<(), DbError>>();
-        match self.cmd_tx.send_async(LcShutdown { ack: rs }).await {
+        let commands: &Sender<ListenerCommand> = &self.cmd_tx;
+        match commands.send_async(LcShutdown { ack: rs }).await {
             Result.Ok(()) => {}
             Result.Err(_) => { return Result.Err(actor_dropped("close")); }
         }
