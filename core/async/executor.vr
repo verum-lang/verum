@@ -80,8 +80,8 @@ mount core.intrinsics.runtime.time.{monotonic_nanos, sleep_ns};
 mount core.sync.{Mutex, MutexGuard, Condvar, AtomicInt, AtomicBool, MemoryOrdering, Send};
 
 mount core.sys.io_engine.{
-    IOEngine, CompletionOp, CompletionResult, EngineDuration,
-    create_io_engine, DEFAULT_SQ_ENTRIES, WAKE_TOKEN,
+    IOEngine, PlatformIoEngine, CompletionOp, CompletionResult, EngineDuration,
+    create_platform_io_engine, DEFAULT_SQ_ENTRIES, WAKE_TOKEN,
     EngineIoError, POLLIN, POLLOUT,
 };
 
@@ -408,6 +408,21 @@ implement<F: Future> JoinedTask<F> {
     fn poll(&mut self, cx: &mut Context) -> Poll<()> {
         drive_joined<F>(&mut self.future, &self.task, cx)
     }
+}
+
+implement<F: Future> Future for JoinedTask<F> {
+    type Output = ();
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> {
+        drive_joined<F>(&mut self.future, &self.task, cx)
+    }
+}
+
+public(in super) fn drive_worker_future<F: Future>(future: F, task: Shared<Task<F.Output>>) {
+    let config = AsyncRuntimeConfig.default().worker_threads(0).unwrap();
+    let runtime = AsyncRuntime.with_config(config);
+    let active = runtime.enter_main();
+    runtime.drive_main(JoinedTask { future: Maybe.Some(future), task });
 }
 
 // Each poll callback has exclusive access to the allocation produced by
@@ -820,6 +835,17 @@ implement Drop for RuntimeScope {
     }
 }
 
+type IoEngineScope is { previous: Maybe<&unsafe Byte> };
+
+implement Drop for IoEngineScope {
+    fn drop(&mut self) {
+        match self.previous {
+            Maybe.Some(pointer) => ctx_set(SLOT_IO_ENGINE, pointer),
+            Maybe.None => ctx_clear(SLOT_IO_ENGINE),
+        }
+    }
+}
+
 /// Read the calling thread's worker id, or `Maybe.None` if not
 /// running inside a worker. Used by `spawn` to dispatch the
 /// affinity decision: inside a worker → push to local deque,
@@ -1088,8 +1114,6 @@ public type AsyncRuntime is {
     io_results: [CompletionResult; 64],
     /// Number of valid I/O results
     io_result_count: Int,
-    /// Raw pointer to owned IOEngine (platform-specific type)
-    io_engine_ptr: Int,
     /// Total number of executor ticks (event loop iterations)
     tick_count: AtomicInt,
     /// Total number of task polls performed
@@ -1280,7 +1304,6 @@ implement AsyncRuntime {
             // `CompletionResult.zeroed()`, not `@zero<...>()` — T1352.
             io_results: [CompletionResult.zeroed(); 64],
             io_result_count: 0,
-            io_engine_ptr: 0,
             tick_count: AtomicInt.new(0),
             total_polls: AtomicInt.new(0),
             total_completions: AtomicInt.new(0),
@@ -1925,12 +1948,7 @@ implement AsyncRuntime {
     /// }
     /// ```
     public fn block_on<F: Future>(&self, future: F) -> F.Output {
-        if self.running.swap(true, MemoryOrdering.AcqRel) {
-            panic("AsyncRuntime already running - cannot nest block_on");
-        }
-
-        let active = RuntimeScope.enter(self);
-
+        let active = self.enter_main();
         // Phase 1B (#325): start the worker pool if the manifest
         // configured `async_worker_threads > 0`. The call is
         // idempotent and gracefully falls back to single-threaded
@@ -1940,20 +1958,33 @@ implement AsyncRuntime {
         // workers are parallel POLLERS of the same shared queues,
         // not a replacement for the main-thread loop.
         let _spawned = self.start_worker_pool();
+        self.drive_main(future)
+    }
 
-        // Keep the concrete engine owner alive until the context slot is cleared.
+    fn enter_main(&self) -> RuntimeScope {
+        if self.running.swap(true, MemoryOrdering.AcqRel) {
+            panic("AsyncRuntime already running - cannot nest block_on");
+        }
+        RuntimeScope.enter(self)
+    }
+
+    fn drive_main<F: Future>(&self, future: F) -> F.Output {
+        // The engine stays in this slot for the full loop. Restore the
+        // enclosing context before this owner leaves scope.
         let mut engine_owner = if self.config.enable_io {
-            match create_io_engine(self.config.io_sq_entries) {
-                Result.Ok(engine) => Maybe.Some(Heap.new(engine)),
+            match create_platform_io_engine(self.config.io_sq_entries) {
+                Result.Ok(engine) => Maybe.Some(engine),
                 Result.Err(_) => Maybe.None,
             }
         } else {
             Maybe.None
         };
-        if let Maybe.Some(owner) = &mut engine_owner {
-            let raw = owner.as_mut() as &unsafe mut Byte;
-            self.io_engine_ptr = raw as Int;
+        let io_scope = IoEngineScope { previous: ctx_get(SLOT_IO_ENGINE) };
+        if let Maybe.Some(engine) = &mut engine_owner {
+            let raw = engine as &unsafe mut Byte;
             ctx_set(SLOT_IO_ENGINE, raw);
+        } else {
+            ctx_clear(SLOT_IO_ENGINE);
         }
 
         // Create task state with result storage
@@ -1999,7 +2030,7 @@ implement AsyncRuntime {
 
                     // If we have I/O enabled, wait for events
                     if self.config.enable_io {
-                        self.wait_for_events();
+                        self.wait_for_events(&mut engine_owner);
                     } else {
                         // No I/O - just yield CPU briefly
                         spin_hint();
@@ -2014,11 +2045,7 @@ implement AsyncRuntime {
             }
         }
 
-        // Clean up IOEngine
-        if self.io_engine_ptr != 0 {
-            ctx_clear(SLOT_IO_ENGINE);
-            self.io_engine_ptr = 0;
-        }
+        drop(io_scope);
 
         self.running.store(false, MemoryOrdering.Release);
 
@@ -2106,12 +2133,7 @@ implement AsyncRuntime {
 
     /// Uses the IOEngine wait() if available for event-driven wakeups,
     /// otherwise falls back to a brief OS sleep to avoid busy-waiting.
-    /// The platform-specific concrete-type cast is delegated to
-    /// `engine_wait_active` (per-target @cfg-gated helper) so the
-    /// type checker only sees the active platform's driver type —
-    /// previously 3 inline @cfg blocks each named a different
-    /// concrete driver, which forced the type checker to resolve
-    /// `IoDriver` even when targeting macOS where it doesn't exist.
+    /// The owner thread supplies its active platform driver for this wait.
     ///
     /// **Phase 3 (#279) main-thread invariant**: `wait_for_events`
     /// must be called ONLY from the runtime-owning thread (i.e.
@@ -2124,13 +2146,13 @@ implement AsyncRuntime {
     /// poller. `current_worker_id()` is `Maybe.None` only on the
     /// main thread, so a worker accidentally hitting this entry
     /// point would `panic` here.
-    fn wait_for_events(&self) {
+    fn wait_for_events(&self, active: &mut Maybe<PlatformIoEngine>) {
         // Phase 3 (#279) — debug-time main-thread guard.
         if let Maybe.Some(wid) = current_worker_id() {
             panic(f"wait_for_events called from worker thread {wid} — IOEngine is main-thread-only");
         }
-        if self.io_engine_ptr != 0 {
-            let zero_cr = CompletionResult { user_data: 0, result: 0, flags: 0 };
+        if let Maybe.Some(engine) = active {
+            let zero_cr = CompletionResult.zeroed();
             let mut results: [CompletionResult; 64] = [zero_cr; 64];
             // Compute the wait timeout: with a pending timer, park
             // for at most `time_until_next_timer` so the IOEngine
@@ -2160,7 +2182,7 @@ implement AsyncRuntime {
                 Maybe.None => Maybe.Some(EngineDuration.from_millis(1)),
             };
 
-            match engine_wait_active(self.io_engine_ptr, &mut results, timeout) {
+            match engine.wait(&mut results[..], 0, timeout) {
                 Result.Ok(count) => {
                     // Process completions — wake tasks whose I/O completed.
                     // Compare in UInt64 space — WAKE_TOKEN is
@@ -2169,7 +2191,7 @@ implement AsyncRuntime {
                     // the sentinel before narrowing.
                     let mut i = 0;
                     while i < count {
-                        let user_data = results[i].user_data;
+                        let user_data = results[i].user_data();
                         if user_data > 0_u64 && user_data != WAKE_TOKEN {
                             self.wake_task(user_data as Int);
                         }
@@ -2783,63 +2805,6 @@ fn worker_main(runtime_ptr: &unsafe Byte, worker_id: Int) {
         CURRENT_WORKER_ID = 0;
         WORKER_RUNTIME = 0 as &unsafe Byte;
     }
-}
-
-// =============================================================================
-// Platform-specific IOEngine wait dispatch
-// =============================================================================
-//
-
-// `wait_for_events` previously embedded three near-identical inline
-// `@cfg(target_os)` blocks, each casting the io_engine_ptr to that
-// platform's concrete IOEngine implementation (KqueueDriver on
-// macOS, IoDriver on Linux/Windows) and calling .wait(). The type
-// checker resolved every block on every host — so a macOS check
-// would fail with "type not found: IoDriver" because the linux
-// branch's mount + cast were still on the resolution path.
-//
-
-// The fix is to define one fn per target where the @cfg gates the
-// entire definition (signature + body). Verum then sees only the
-// active platform's helper at type-check time; the call site
-// (`wait_for_events`) is uniform.
-//
-
-// All three return a uniform `Result<Int, EngineIoError>` — Ok
-// carries the completion count, Err falls through to brief_sleep
-// in the caller.
-
-@cfg(target_os = "macos")
-fn engine_wait_active(
-    io_engine_ptr: Int,
-    results: &mut [CompletionResult; 64],
-    timeout: Maybe<EngineDuration>,
-) -> Result<Int, EngineIoError> {
-    mount sys.darwin.io.{KqueueDriver};
-    let engine = io_engine_ptr as &mut KqueueDriver;
-    engine.wait(results, 0, timeout)
-}
-
-@cfg(target_os = "linux")
-fn engine_wait_active(
-    io_engine_ptr: Int,
-    results: &mut [CompletionResult; 64],
-    timeout: Maybe<EngineDuration>,
-) -> Result<Int, EngineIoError> {
-    mount sys.linux.io.{IoDriver};
-    let engine = io_engine_ptr as &mut IoDriver;
-    engine.wait(results, 0, timeout)
-}
-
-@cfg(target_os = "windows")
-fn engine_wait_active(
-    io_engine_ptr: Int,
-    results: &mut [CompletionResult; 64],
-    timeout: Maybe<EngineDuration>,
-) -> Result<Int, EngineIoError> {
-    mount sys.windows.io.{IoDriver};
-    let engine = io_engine_ptr as &mut IoDriver;
-    engine.wait(results, 0, timeout)
 }
 
 implement<F: Future> ExecutorTimeout<F> {

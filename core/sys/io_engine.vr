@@ -828,6 +828,13 @@ public type IOEngine is protocol {
 // Platform-Specific Driver Selection
 // =============================================================================
 
+@cfg(target_os = "linux")
+public(in core) type PlatformIoEngine is core.sys.linux.io.LinuxIoDriver;
+@cfg(target_os = "macos")
+public(in core) type PlatformIoEngine is core.sys.darwin.io.KqueueDriver;
+@cfg(target_os = "windows")
+public(in core) type PlatformIoEngine is core.sys.windows.io.IocpDriver;
+
 /// Create the best available IOEngine for the current platform.
 ///
 
@@ -835,8 +842,26 @@ public type IOEngine is protocol {
 /// On older Linux, returns epoll driver wrapped in completion semantics.
 /// On Darwin, returns kqueue driver.
 /// On Windows, returns IOCP driver.
-@cfg(target_os = "linux")
+@cfg(any(target_os = "linux", target_os = "macos"))
 public fn create_io_engine(sq_entries: UInt32) -> Result<some E: IOEngine, EngineIoError> {
+    match create_platform_io_engine(sq_entries) {
+        Result.Ok(engine) => Result.Ok(engine),
+        Result.Err(error) => Result.Err(error),
+    }
+}
+
+@cfg(target_os = "windows")
+public fn create_io_engine(num_concurrent: UInt32) -> Result<some E: IOEngine, EngineIoError> {
+    match create_platform_io_engine(num_concurrent) {
+        Result.Ok(engine) => Result.Ok(engine),
+        Result.Err(error) => Result.Err(error),
+    }
+}
+
+// The executor owns the concrete driver while its thread-local slot is installed.
+@cfg(target_os = "linux")
+public(in core) fn create_platform_io_engine(sq_entries: UInt32)
+    -> Result<PlatformIoEngine, EngineIoError> {
     mount core.sys.linux.io.{create_io_driver_with_depth, convert_error};
     match create_io_driver_with_depth(sq_entries) {
         Result.Ok(driver) => Result.Ok(driver),
@@ -845,14 +870,16 @@ public fn create_io_engine(sq_entries: UInt32) -> Result<some E: IOEngine, Engin
 }
 
 @cfg(target_os = "macos")
-public fn create_io_engine(sq_entries: UInt32) -> Result<some E: IOEngine, EngineIoError> {
+public(in core) fn create_platform_io_engine(sq_entries: UInt32)
+    -> Result<PlatformIoEngine, EngineIoError> {
     mount sys.darwin.io.{KqueueDriver, convert_error};
 
     KqueueDriver.new().map_err(convert_error)
 }
 
 @cfg(target_os = "windows")
-public fn create_io_engine(num_concurrent: UInt32) -> Result<some E: IOEngine, EngineIoError> {
+public(in core) fn create_platform_io_engine(num_concurrent: UInt32)
+    -> Result<PlatformIoEngine, EngineIoError> {
     mount sys.windows.io.{IocpDriver, convert_error};
 
     IocpDriver.new_with_concurrency(num_concurrent).map_err(convert_error)

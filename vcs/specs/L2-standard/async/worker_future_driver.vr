@@ -1,0 +1,78 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, worker, wake
+// @description: A worker polls a pending future and runs a transferred operation inside its own runtime.
+
+module core.async.worker_contract_client;
+mount core.async.executor.{AsyncRuntime, current_runtime};
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.task.{JoinHandle, WorkerOperation, spawn_worker_operation, spawn_worker_future, yield_now};
+mount core.async.waker.Context;
+mount core.sync.Send;
+
+type Work is { value: Int };
+implement Send for Work {}
+implement WorkerOperation for Work {
+    type Output = Int;
+    async fn run(self) -> Int {
+        if current_runtime().is_none() { return -1; }
+        yield_now().await;
+        self.value + 3
+    }
+}
+
+type TwoPolls is { polled: Bool };
+implement Send for TwoPolls {}
+implement Future for TwoPolls {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if current_runtime().is_none() { return Poll.Ready(-2); }
+        if self.polled { return Poll.Ready(73); }
+        self.polled = true;
+        cx.waker().wake_by_ref();
+        Poll.Pending
+    }
+}
+
+type Driver is { operation: Bool, handle: Maybe<JoinHandle<Int>> };
+implement Future for Driver {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if self.handle.is_none() {
+            let handle = if self.operation { spawn_worker_operation(Work { value: 70 }) }
+                         else { spawn_worker_future<TwoPolls>(TwoPolls { polled: false }) };
+            self.handle = Maybe.Some(handle);
+        }
+        match &mut self.handle {
+            Maybe.Some(handle) => match handle.poll(cx) {
+                Poll.Ready(Result.Ok(value)) => Poll.Ready(value),
+                Poll.Ready(Result.Err(_)) => Poll.Ready(-3),
+                Poll.Pending => Poll.Pending,
+            },
+            Maybe.None => Poll.Ready(-4),
+        }
+    }
+}
+implement Send for Driver {}
+fn drive(operation: Bool) -> Int {
+    let rt = AsyncRuntime.new();
+    let mut result = rt.spawn(Driver { operation, handle: Maybe.None });
+    let waker = core.async.waker.noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    let mut attempts = 0;
+    while attempts < 3000 {
+        rt.run_until_idle();
+        match result.poll(&mut cx) {
+            Poll.Ready(Result.Ok(value)) => { return value; }
+            Poll.Ready(Result.Err(_)) => { return -7; }
+            Poll.Pending => { core.sys.time_ops.sleep_ms(1); }
+        }
+        attempts = attempts + 1;
+    }
+    -8
+}
+fn probe_direct_future() -> Int { if drive(false) == 73 { 1 } else { 0 } }
+fn probe_async_operation() -> Int { if drive(true) == 73 { 1 } else { 0 } }
+fn main() { assert_eq(probe_direct_future(), 1); assert_eq(probe_async_operation(), 1); }

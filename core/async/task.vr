@@ -27,7 +27,7 @@ mount super.future.*;
 mount core.runtime.pool.{ThreadPool};
 mount core.base.memory.{Heap, Shared, drop, replace};
 mount core.collections.list.List;
-mount super.executor.{AsyncRuntime, current_runtime};
+mount super.executor.{AsyncRuntime, current_runtime, drive_worker_future};
 // Mounted rather than inherited: §4ter — the prelude carries only what
 // the LANGUAGE requires, and this is library API.
 mount core.sync.{Mutex, MutexGuard, AtomicInt, MemoryOrdering, Send};
@@ -438,6 +438,24 @@ public(in core) type BlockingJob<T> is protocol {
     pure fn entry() -> &fn(Self) -> T;
 };
 
+public(in core) type WorkerOperation is protocol {
+    type Output;
+    async fn run(self) -> Self.Output;
+};
+
+type WorkerStart<J> is { input: Maybe<J> };
+
+implement<J: Send> Send for WorkerStart<J> {}
+
+implement<J: WorkerOperation> Future for WorkerStart<J> {
+    type Output = J.Output;
+
+    fn poll(&mut self, _cx: &mut Context) -> Poll<J.Output> {
+        let job = self.input.take().expect("worker operation polled after completion");
+        Poll.Ready(job.run())
+    }
+}
+
 type BlockingArg<J, T> is { task: Shared<Task<T>>, job: J };
 
 implement<J: Send, T: Send> BlockingArg<J, T> {
@@ -481,6 +499,17 @@ implement<J: BlockingJob<T>, T> BlockingArg<J, T> {
     }
 }
 
+fn execute_worker_future<F: Future>(address: Int) {
+    let BlockingArg { task, job } = unsafe {
+        Heap.from_raw(address as &unsafe mut BlockingArg<F, F.Output>)
+    }.into_inner();
+    try {
+        drive_worker_future<F>(job, task.clone());
+    } recover |_| {
+        task.fail(JoinError.Panicked);
+    };
+}
+
 // Submit blocking work after the runtime has admitted its observing future.
 public fn spawn_blocking<F: fn() -> T + Send, T: Send>(f: F) -> JoinHandle<T> {
     BlockingArg<F, T>.dispatch(f, BlockingArg<F, T>.execute)
@@ -488,6 +517,20 @@ public fn spawn_blocking<F: fn() -> T + Send, T: Send>(f: F) -> JoinHandle<T> {
 
 public(in core) fn spawn_blocking_job<J: BlockingJob<T> + Send, T: Send>(job: J) -> JoinHandle<T> {
     BlockingArg<J, T>.dispatch(job, |address: Int| { BlockingArg<J, T>.execute_job(address); })
+}
+
+// Poll a transferable future on a blocking worker with its own runtime.
+// I/O and timers registered during polling belong to this worker.
+public(in core) fn spawn_worker_future<F: Future + Send>(work: F) -> JoinHandle<F.Output>
+where F.Output: Send
+{
+    BlockingArg<F, F.Output>.dispatch(work, |address: Int| { execute_worker_future<F>(address); })
+}
+
+public(in core) fn spawn_worker_operation<J: WorkerOperation + Send>(job: J) -> JoinHandle<J.Output>
+where J.Output: Send
+{
+    spawn_worker_future<WorkerStart<J>>(WorkerStart { input: Maybe.Some(job) })
 }
 
 // Spawn a future as a detached task (fire-and-forget).

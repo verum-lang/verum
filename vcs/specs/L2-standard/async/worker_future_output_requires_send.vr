@@ -1,0 +1,26 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, worker, send
+// @expected-error: E405
+// @description: A reusable worker entry cannot publish a shared unsynchronized cell.
+
+module core.async.worker_output_requires_send;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.task.spawn_worker_future;
+mount core.async.waker.Context;
+mount core.base.cell.RefCell;
+mount core.base.memory.Shared;
+mount core.sync.Send;
+
+type MakeCell is {};
+implement Send for MakeCell {}
+implement Future for MakeCell {
+    type Output = Shared<RefCell<Int>>;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Shared<RefCell<Int>>> {
+        Poll.Ready(Shared.new(RefCell.new(9)))
+    }
+}
+
+fn main() { let _ = spawn_worker_future(MakeCell {}); }

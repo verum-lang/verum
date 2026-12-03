@@ -51,21 +51,16 @@ mount collections.List;
 mount core.database.common.error.{
     DbError, AdapterId, AdPostgres, AdapterSpecific,
 };
-mount core.database.postgres.connection.{
-    PgConnection, PgConnState, PcsReady,
-};
+mount core.database.postgres.connection.PgConnection;
 mount core.database.postgres.config.PgConfig;
 mount core.database.postgres.notify.Notification;
-mount core.database.postgres.wire.backend.{
-    BackendMessage,
-    BmNotification,
-    NotificationResponse,
-};
+mount core.database.postgres.wire.backend.BmNotification;
 mount core.async.channel.{
     Sender, Receiver, OneshotSender, TryRecvError,
     bounded_channel, oneshot,
 };
-mount core.async.task.{spawn_blocking, JoinHandle};
+mount core.async.task.{WorkerOperation, JoinHandle, spawn_worker_operation};
+mount core.sync.Send;
 
 // =============================================================================
 // Tunables
@@ -193,34 +188,53 @@ implement AsyncPgListener {
 public async fn connect_listener_async(
     cfg: PgConfig,
 ) -> Result<AsyncPgListener, DbError> {
-    let conn_jh: JoinHandle<Result<PgConnection, DbError>> =
-        spawn_blocking(move || -> Result<PgConnection, DbError> {
-        core.database.postgres.connection.connect(&cfg)
-    });
-    let mut conn: PgConnection = match conn_jh.await {
-        Result.Ok(r)  => r?,
-        Result.Err(_) => { return Result.Err(actor_dropped("connect: blocking-pool join")); }
-    };
-
-    // Set the recv timeout so the actor's read loop can poll for
-    // control commands between wire reads.
-    let _ = conn.set_recv_timeout_ms(Maybe.Some(DEFAULT_RECV_TIMEOUT_MS));
-
     let (cmd_tx, cmd_rx) = bounded_channel<ListenerCommand>(16);
-
-    let join = spawn_blocking(move || -> () {
-        run_actor(conn, cmd_rx);
-    });
-
-    Result.Ok(AsyncPgListener {
-        cmd_tx: cmd_tx,
-        join: join,
-    })
+    let (ready, startup) = oneshot<Result<(), DbError>>();
+    let job = ListenerJob { cfg, cmd_rx, ready };
+    let join = spawn_worker_operation(job);
+    match startup.await {
+        Result.Ok(Result.Ok(())) => Result.Ok(AsyncPgListener { cmd_tx, join }),
+        Result.Ok(Result.Err(error)) => Result.Err(error),
+        Result.Err(_) => Result.Err(actor_dropped("connect: blocking-pool join")),
+    }
 }
 
 // =============================================================================
 // Actor body
 // =============================================================================
+
+type affine ListenerJob is {
+    cfg: PgConfig,
+    cmd_rx: Receiver<ListenerCommand>,
+    ready: OneshotSender<Result<(), DbError>>,
+};
+
+implement Send for ListenerJob {}
+implement WorkerOperation for ListenerJob {
+    type Output = ();
+    async fn run(self) -> () { start_listener(self) }
+}
+
+fn start_listener(job: ListenerJob) {
+    let ListenerJob { cfg, cmd_rx, ready } = job;
+    let mut conn = match core.database.postgres.connection.connect(&cfg) {
+        Result.Ok(conn) => conn,
+        Result.Err(error) => { let _ = ready.send(Result.Err(error)); return; }
+    };
+    match conn.set_recv_timeout_ms(Maybe.Some(DEFAULT_RECV_TIMEOUT_MS)) {
+        Result.Ok(()) => {}
+        Result.Err(error) => {
+            let _ = conn.close();
+            let _ = ready.send(Result.Err(error));
+            return;
+        }
+    }
+    if ready.send(Result.Ok(())) is Result.Err(_) {
+        let _ = conn.close();
+        return;
+    }
+    run_actor(conn, cmd_rx);
+}
 
 // Each subscription owns its sender. Multiple subscriptions for one channel
 // receive the notification independently. A full sender only drops its copy.
