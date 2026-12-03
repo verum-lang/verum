@@ -259,7 +259,8 @@ impl TypeChecker {
             .flatten()
             {
                 for predicate in &clause.predicates {
-                    if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ConsumedResults(_)) {
+                    if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ConsumedResults(_)
+                        | verum_ast::ty::WherePredicateKind::ConsumedReceiverResults(_)) {
                         // Retained in the declaration scope above and discharged
                         // against the selected implementation at a consuming call.
                         continue;

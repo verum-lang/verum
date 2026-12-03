@@ -11,7 +11,7 @@ pub fn checked_consumed_results(function: &FunctionDecl) -> Option<&[ConsumedRes
         .iter()
         .flat_map(|clause| &clause.predicates)
         .find_map(|predicate| match &predicate.kind {
-            WherePredicateKind::ConsumedResults(conditions) => Some(conditions.as_slice()),
+            WherePredicateKind::ConsumedResults(conditions) | WherePredicateKind::ConsumedReceiverResults(conditions) => Some(conditions.as_slice()),
             _ => None,
         })
 }
@@ -148,27 +148,37 @@ pub fn set_checked_consumed_results(
     let mut conditions = List::from(conditions);
     conditions.sort();
     conditions.dedup();
+    let kind = if needs_checked_consumed_default(function) {
+        WherePredicateKind::ConsumedReceiverResults(conditions)
+    } else {
+        WherePredicateKind::ConsumedResults(conditions)
+    };
     let clause = function
         .generic_where_clause
         .get_or_insert_with(|| WhereClause::empty(span));
     if let Some(predicate) = clause
         .predicates
         .iter_mut()
-        .find(|predicate| matches!(predicate.kind, WherePredicateKind::ConsumedResults(_)))
+        .find(|predicate| matches!(predicate.kind, WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_)))
     {
-        predicate.kind = WherePredicateKind::ConsumedResults(conditions);
+        predicate.kind = kind;
     } else {
         clause.predicates.push(WherePredicate {
-            kind: WherePredicateKind::ConsumedResults(conditions),
+            kind,
             span,
         });
     }
 }
 
-pub(super) fn valid(function: &FunctionDecl, conditions: &[ConsumedResultCondition]) -> bool {
+pub(super) fn valid(function: &FunctionDecl, conditions: &[ConsumedResultCondition], checked_projections: bool) -> bool {
     conditions.windows(2).all(|pair| pair[0] < pair[1])
         && conditions.iter().all(|condition| {
             let subject = match condition.subject {
+                ConsumedResultSubject::ReceiverProjection { ref owner, ref member } => {
+                    checked_projections && needs_checked_consumed_default(function)
+                        && owner.contains(".") && owner.as_str().split('.').all(|segment| !segment.is_empty())
+                        && !member.is_empty() && !member.contains(".")
+                }
                 ConsumedResultSubject::Receiver => {
                     function.params.first().is_some_and(|parameter| {
                         matches!(

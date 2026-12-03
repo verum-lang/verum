@@ -52,7 +52,7 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::SOURCE_BORROWED_PARAMETER_RESULTS_VERSION {
+    if minor >= crate::format::SOURCE_CONSUMED_RECEIVER_RESULTS_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
@@ -88,9 +88,14 @@ fn check_constraint_version(
             "consuming-result conditions require VBC 2.95; rebuild from source".into(),
         ));
     }
-    if features.borrowed_parameter_results {
+    if minor < crate::format::SOURCE_BORROWED_PARAMETER_RESULTS_VERSION && features.borrowed_parameter_results {
         return Err(VbcError::Deserialization(
             "borrowed parameter-result requirements require VBC 2.101; rebuild from source".into(),
+        ));
+    }
+    if features.consumed_receiver_results {
+        return Err(VbcError::Deserialization(
+            "projected receiver-result conditions require VBC 2.102; rebuild from source".into(),
         ));
     }
     if minor < crate::format::SOURCE_CONSTRAINT_CLASSIFICATION_VERSION

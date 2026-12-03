@@ -1461,6 +1461,9 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     /// A selected borrowed method of an owned type parameter must return
     /// previously held loans or owned data and preserve the receiver's loans.
     BorrowedParameterResults(List<ReceiverResultCondition>),
+
+    /// A consuming method checked the loans of its receiver and ordinary associated members.
+    ConsumedReceiverResults(List<ConsumedResultCondition>),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children
@@ -1509,6 +1512,8 @@ pub enum ConsumedResultSubject {
     Parameter(u16),
     /// Forwarding a selected consuming method with ordinary operands.
     ParameterCall { parameter: u16, arguments: u16 },
+    /// The selected borrowed operation acts on an ordinary associated type of the receiver.
+    ReceiverProjection { owner: Text, member: Text },
 }
 
 impl ConsumedResultSubject {
@@ -1519,7 +1524,7 @@ impl ConsumedResultSubject {
 
     pub fn parameter_call(&self) -> Option<(u16, u16)> {
         match *self {
-            Self::Receiver => None,
+            Self::Receiver | Self::ReceiverProjection { .. } => None,
             Self::Parameter(parameter) => Some((parameter, 0)),
             Self::ParameterCall { parameter, arguments } => Some((parameter, arguments)),
         }

@@ -293,6 +293,9 @@ impl TypeChecker {
             );
             return Ok(());
         }
+        if self.conditional_projected_result(subject, &requirement.protocol, &requirement.method, site, None) {
+            return Ok(());
+        }
         if self.protocol_dispatch_type_is_known(subject) {
             let condition = ConsumedResultCondition {
                 subject: ConsumedResultSubject::Receiver,

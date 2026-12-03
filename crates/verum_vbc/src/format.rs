@@ -200,7 +200,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// borrowed argument separately from loans in that mapper's environment.
 /// VBC 2.100 computes RFC 7748 X25519 from fixed octet operands.
 /// VBC 2.101 carries the selected borrowed methods whose results an owned parameter supplies.
-pub const VERSION_MINOR: u16 = 101;
+/// VBC 2.102 records selected result requirements on an associated member of a consumed receiver.
+pub const VERSION_MINOR: u16 = 102;
+pub const SOURCE_CONSUMED_RECEIVER_RESULTS_VERSION: u16 = 102;
 pub const SOURCE_BORROWED_PARAMETER_RESULTS_VERSION: u16 = 101;
 pub const X25519_SCALAR_MULT_VERSION: u16 = 100;
 pub const SOURCE_BORROWED_CALLBACK_RESULTS_VERSION: u16 = 99;

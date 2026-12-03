@@ -10,9 +10,12 @@ use verum_ast::{
 };
 use verum_common::{List, Set, Shared, Text};
 
+#[path = "consumed_projection_results.rs"]
+mod projected;
+
 enum ReceiverRequirement {
-    Check(ConsumedResultCondition),
-    Finish((Text, Text)),
+    Check { enclosing: Text, condition: ConsumedResultCondition },
+    Finish((ConsumedResultSubject, Text, Text)),
 }
 
 impl TypeChecker {
@@ -149,13 +152,13 @@ impl TypeChecker {
         let mut pending: List<_> = conditions
             .iter()
             .cloned()
-            .map(ReceiverRequirement::Check)
+            .map(|condition| ReceiverRequirement::Check { enclosing: protocol.clone(), condition })
             .collect();
         let mut active = Set::new();
         let mut completed = Set::new();
         while let Some(visit) = pending.pop() {
-            let condition = match visit {
-                ReceiverRequirement::Check(condition) => condition,
+            let (enclosing, condition) = match visit {
+                ReceiverRequirement::Check { enclosing, condition } => (enclosing, condition),
                 ReceiverRequirement::Finish(key) => {
                     active.remove(&key);
                     completed.insert(key);
@@ -165,10 +168,16 @@ impl TypeChecker {
             remaining = remaining
                 .checked_sub(1)
                 .ok_or_else(|| unavailable("too many result requirements"))?;
-            if condition.subject != ConsumedResultSubject::Receiver {
-                return Err(unavailable("the requirement names another receiver"));
-            }
-            let key = (condition.protocol.clone(), condition.method.clone());
+            let projected;
+            let receiver = match &condition.subject {
+                ConsumedResultSubject::Receiver => receiver,
+                ConsumedResultSubject::ReceiverProjection { owner, member } => {
+                    projected = self.select_consumed_projection(receiver, &enclosing, owner, member, site)?;
+                    &projected
+                }
+                _ => return Err(unavailable("the requirement names another receiver")),
+            };
+            let key = (condition.subject.clone(), condition.protocol.clone(), condition.method.clone());
             if completed.contains(&key) {
                 continue;
             }
@@ -233,6 +242,9 @@ impl TypeChecker {
                 return Err(unavailable(
                     "the required member is not a checked synchronous method",
                 ));
+            }
+            if matches!(condition.subject, ConsumedResultSubject::ReceiverProjection { .. }) && !kind.meta().is_borrowed {
+                return Err(unavailable("the projected member must borrow its receiver"));
             }
             if kind == ReceiverKind::SelfValue {
                 if !method.has_default
@@ -319,7 +331,9 @@ impl TypeChecker {
                 }
                 active.insert(key.clone());
                 pending.push(ReceiverRequirement::Finish(key));
-                pending.extend(nested.into_iter().map(ReceiverRequirement::Check));
+                pending.extend(nested.into_iter().map(|next| ReceiverRequirement::Check {
+                    enclosing: condition.protocol.clone(), condition: next,
+                }));
                 continue;
             }
             if !kind.meta().is_borrowed || !params.is_empty() || !method.type_param_names.is_empty()

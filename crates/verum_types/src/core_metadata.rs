@@ -33,7 +33,7 @@ mod source_signature_wire;
 // Schema 15 retains consuming result obligations at calls with value arguments.
 // Schema 16 records results that must outlive a mapper's ordinary argument.
 // Schema 17 records the selected borrowed methods of owned function parameters.
-pub const CORE_METADATA_VERSION: u32 = 17;
+pub const CORE_METADATA_VERSION: u32 = 18;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";

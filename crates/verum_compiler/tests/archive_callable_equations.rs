@@ -731,6 +731,121 @@ fn returned_pair_checks_the_selected_member_of_its_owned_input() {
 }
 
 #[test]
+fn a_consuming_default_checks_its_own_associated_items_borrowed_member() {
+    use verum_ast::decl::ProtocolItemKind;
+    use verum_ast::source_signature::checked_consumed_results;
+    use verum_ast::ty::{ConsumedResultSubject, WherePredicateKind};
+    use verum_ast::{FunctionDecl, TypeDeclBody};
+    fn pair(module: &mut VbcModule) -> &mut FunctionDecl {
+        let declaration = module.types.iter_mut().filter_map(|ty| ty.source_declaration.as_mut())
+            .find(|ty| ty.name.as_str() == "Source").unwrap();
+        let TypeDeclBody::Protocol(body) = &mut declaration.body else { unreachable!() };
+        body.items.iter_mut().find_map(|item| match &mut item.kind {
+            ProtocolItemKind::Function { decl, .. } if decl.name.as_str() == "pair" => Some(decl),
+            _ => None,
+        }).unwrap()
+    }
+    let api = r#"
+        module archive.equalities;
+        public type Duplicate is protocol {fn duplicate(&self)->Self;};
+        public type Foreign is protocol {type Element;};
+        public type Source is protocol {
+            type Element;
+            fn current(&mut self)->Self.Element;
+            fn pair(mut self)->(Self.Element,Self.Element) where Self.Element:Duplicate {
+                let element=self.current(); let other=element.duplicate(); (other,element)
+            }
+        };
+    "#;
+    let mut ast = parse(api);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, api);
+    assert!(failures.is_empty(), "{failures:?}");
+    checker.commit_resolved_call_targets(&mut ast);
+    let clients = r#"
+        module caller;
+        mount archive.equalities.{Duplicate,Source,Foreign};
+        type Number is {n:Int};
+        implement Duplicate for Number {fn duplicate(&self)->Self {Number{n:self.n}}}
+        type Cell is {inline:Int,prior:&Int};
+        type Numbers is {n:Int};
+        implement Source for Numbers {
+            type Element=Number; fn current(&mut self)->Number {Number{n:self.n}}
+        }
+        type Cells is {prior:&Int};
+        implement Source for Cells {
+            type Element=Cell; fn current(&mut self)->Cell {Cell{inline:4,prior:self.prior}}
+        }
+        implement Foreign for Cells {type Element=Number;}
+    "#;
+    let external = "implement Duplicate for Cell {fn duplicate(&self)->Self {Cell{inline:self.inline,prior:self.prior}}}";
+    let inline = "implement Duplicate for Cell {fn duplicate(&self)->Self {Cell{inline:self.inline,prior:&self.inline}}}";
+    let kept = "fn kept(n:&Int)->(Cell,Cell) {(Cells{prior:n}).pair()}";
+    for interface_only in [true, false] {
+        let mut emitter = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let mut module = if interface_only { emitter.collect_declaration_interface(&[&ast]) }
+            else { emitter.compile_module(&ast) }.unwrap();
+        let conditions = checked_consumed_results(pair(&mut module)).unwrap();
+        assert!(conditions.iter().any(|entry| matches!(&entry.subject, ConsumedResultSubject::ReceiverProjection { owner, member }
+            if owner.as_str() == "archive.equalities.Source" && member.as_str() == "Element")
+            && entry.protocol.as_str() == "archive.equalities.Duplicate" && entry.method.as_str() == "duplicate"));
+        let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let metadata = publish(&verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap()).unwrap();
+        bytes[6..8].copy_from_slice(&101u16.to_le_bytes());
+        assert!(verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap_err().to_string().contains("2.102"));
+
+        // A 2.101 executable may carry the former method evidence, which
+        // covered the receiver itself but could not describe its projections.
+        let legacy_header = |header: &mut FunctionDecl| {
+            let Some(clause) = &mut header.generic_where_clause else { return };
+            for predicate in &mut clause.predicates {
+                if let WherePredicateKind::ConsumedReceiverResults(conditions) = &predicate.kind {
+                    predicate.kind = WherePredicateKind::ConsumedResults(conditions.iter()
+                        .filter(|condition| !matches!(condition.subject, ConsumedResultSubject::ReceiverProjection { .. }))
+                        .cloned().collect());
+                }
+            }
+        };
+        let mut previous = module.clone();
+        legacy_header(pair(&mut previous));
+        for header in previous.functions.iter_mut().filter_map(|entry| entry.source_signature.as_mut()) {
+            legacy_header(header);
+        }
+        let mut old_bytes = verum_vbc::serialize::serialize_module(&previous).unwrap();
+        old_bytes[6..8].copy_from_slice(&101u16.to_le_bytes());
+        let previous = verum_vbc::deserialize::deserialize_module_validated(&old_bytes).unwrap();
+        assert!(publish(&previous).unwrap_err().contains("projected receiver-result"));
+        for eager in [true, false] {
+            for (valid, implementation, invocation) in [
+                (true, external, "fn count()->(Number,Number) {(Numbers{n:73}).pair()}"),
+                (true, external, kept),
+                (false, inline, kept),
+                (false, external, "fn short()->(Cell,Cell) {let n=73;(Cells{prior:&n}).pair()}"),
+            ] {
+                let failures = consumer_errors(&metadata, &format!("{clients}{implementation}{invocation}"), eager);
+                if valid { assert!(failures.is_empty(), "{invocation}: {failures:?}"); }
+                else { assert!(failures.iter().any(|entry| entry.starts_with("E312 ")), "{invocation}: {failures:?}"); }
+            }
+        }
+        for predicate in &mut pair(&mut module).generic_where_clause.as_mut().unwrap().predicates {
+            if let WherePredicateKind::ConsumedReceiverResults(conditions) = &mut predicate.kind {
+                for condition in conditions {
+                    if let ConsumedResultSubject::ReceiverProjection { owner, .. } = &mut condition.subject {
+                        *owner = "archive.equalities.Foreign".into();
+                    }
+                }
+            }
+        }
+        if let Ok(changed) = publish(&module) {
+            let failures = consumer_errors(&changed, &format!("{clients}{inline}{kept}"), true);
+            assert!(failures.iter().any(|entry| entry.starts_with("E312 ")), "{failures:?}");
+        }
+    }
+}
+
+#[test]
 fn borrowed_parameter_obligations_hold_before_and_after_a_forwarding_declaration() {
     let prelude = r#"
         module archive.equalities;
@@ -769,6 +884,13 @@ fn before_applied_consumption(module: &VbcModule) -> (VbcModule, List<Text>, Lis
         };
         assert!(facts.is_empty());
         assert!(verum_ast::source_signature::checked_borrowed_parameter_results(function).is_none_or(|facts| facts.is_empty()));
+        for predicate in &mut function.generic_where_clause.as_mut().unwrap().predicates {
+            use verum_ast::ty::{ConsumedResultSubject, WherePredicateKind};
+            if let WherePredicateKind::ConsumedReceiverResults(conditions) = &predicate.kind {
+                assert!(conditions.iter().all(|entry| !matches!(entry.subject, ConsumedResultSubject::ReceiverProjection { .. })));
+                predicate.kind = WherePredicateKind::ConsumedResults(conditions.clone());
+            }
+        }
         function.generic_where_clause.as_mut().unwrap().predicates.retain(|predicate| {
             !matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ConsumedApplications(_)
                 | verum_ast::ty::WherePredicateKind::BorrowedParameterResults(_))
@@ -881,6 +1003,7 @@ fn an_imported_consuming_default_checks_the_actual_borrowed_member() {
                         !matches!(
                             predicate.kind,
                             verum_ast::ty::WherePredicateKind::ConsumedResults(_)
+                                | verum_ast::ty::WherePredicateKind::ConsumedReceiverResults(_)
                         )
                     });
             }

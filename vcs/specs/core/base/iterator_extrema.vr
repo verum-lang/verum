@@ -6,7 +6,7 @@ module iterator_extrema;
 mount core.base.iterator.Iterator;
 mount core.base.maybe.Maybe;
 mount core.base.ordering.Ordering;
-mount core.base.protocols.{Eq, Ord, PartialEq};
+mount core.base.protocols.{Clone, Eq, Ord, PartialEq};
 
 type Reading is { key: Int, serial: Int };
 type Readings is { index: Int, length: Int };
@@ -17,6 +17,10 @@ fn compare_keys(left: Int, right: Int) -> Ordering {
     if left < right { Ordering.Less }
     else if left > right { Ordering.Greater }
     else { Ordering.Equal }
+}
+
+implement Clone for Reading {
+    fn clone(&self) -> Self { Reading { key: self.key, serial: self.serial } }
 }
 
 implement PartialEq for Reading {
@@ -83,7 +87,20 @@ fn probe_comparison_counts() -> Int {
     }
 }
 
+fn probe_both_extrema() -> Int {
+    let empty = Readings { index: 0, length: 0 }.min_max();
+    let single = Readings { index: 0, length: 1 }.min_max();
+    let tied = Readings { index: 0, length: 5 }.min_max();
+    match (empty, single, tied) {
+        (Maybe.None, Maybe.Some((a, b)), Maybe.Some((low, high))) => {
+            if a.serial == 0 && b.serial == 0 && low.serial == 1 && high.serial == 2 {73} else {0}
+        }
+        _ => 0,
+    }
+}
+
 fn main() {
+    assert_eq(probe_both_extrema(), 73);
     assert_eq(probe_first_extrema(), 73);
     assert_eq(probe_empty_and_singleton(), 73);
     assert_eq(probe_comparison_counts(), 73);

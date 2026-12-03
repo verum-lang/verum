@@ -54,6 +54,7 @@ pub struct SourceConstraintFeatures {
     pub consumed_applications: bool,
     pub borrowed_callback_results: bool,
     pub borrowed_parameter_results: bool,
+    pub consumed_receiver_results: bool,
 }
 
 pub fn signature_constraint_features(function: &FunctionDecl) -> Result<SourceConstraintFeatures> {
@@ -352,6 +353,9 @@ pub fn validate_published_source_type_declaration(declaration: &crate::TypeDecl)
                     "consumed-result"
                 } else if checked_consumed_applications(decl).is_none() {
                     "mutating consumed-receiver"
+                } else if !decl.generic_where_clause.iter().flat_map(|clause| &clause.predicates)
+                    .any(|predicate| matches!(predicate.kind, WherePredicateKind::ConsumedReceiverResults(_))) {
+                    "projected receiver-result"
                 } else {
                     continue;
                 };
@@ -575,6 +579,7 @@ struct SignatureScan {
     uses_consumed_applications: bool,
     uses_borrowed_callback_results: bool,
     uses_borrowed_parameter_results: bool,
+    uses_consumed_receiver_results: bool,
     uses_refinements: bool,
     universe_in_rank_two: bool,
     rank_two_depth: usize,
@@ -596,6 +601,7 @@ impl SignatureScan {
             consumed_applications: self.uses_consumed_applications,
             borrowed_callback_results: self.uses_borrowed_callback_results,
             borrowed_parameter_results: self.uses_borrowed_parameter_results,
+            consumed_receiver_results: self.uses_consumed_receiver_results,
         }
     }
 
@@ -614,6 +620,7 @@ impl SignatureScan {
             uses_consumed_applications: false,
             uses_borrowed_callback_results: false,
             uses_borrowed_parameter_results: false,
+            uses_consumed_receiver_results: false,
             uses_refinements: false,
             universe_in_rank_two: false,
             rank_two_depth: 0,
@@ -864,7 +871,7 @@ impl Visitor for SignatureScan {
             WherePredicateKind::BorrowedCallbackResults(_) => {
                 self.fail("a borrowed callback result belongs to a function's generic where clause");
             }
-            WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedParameterResults(_) => {
+            WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedParameterResults(_) => {
                 self.fail("a consuming-result requirement belongs to a function's generic where clause");
             }
         }
@@ -1009,12 +1016,14 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate callable-result requirement in the function telescope");
                     }
                     saw_callable_results = true;
-                } else if let WherePredicateKind::ConsumedResults(conditions) = &predicate.kind {
+                } else if let WherePredicateKind::ConsumedResults(conditions) | WherePredicateKind::ConsumedReceiverResults(conditions) = &predicate.kind {
+                    let checked_projections = matches!(predicate.kind, WherePredicateKind::ConsumedReceiverResults(_));
+                    self.uses_consumed_receiver_results |= checked_projections;
                     self.uses_consumed_result = true;
                     self.uses_consumed_call_arguments |= function.is_method() && function.params.len() > 1
                         || conditions.iter().any(|condition| matches!(condition.subject,
                             crate::ty::ConsumedResultSubject::ParameterCall { .. }));
-                    if self.validate && (saw_consumed_results || !consumed_results::valid(function, conditions)) {
+                    if self.validate && (saw_consumed_results || (checked_projections && !needs_checked_consumed_default(function)) || !consumed_results::valid(function, conditions, checked_projections)) {
                         self.fail("invalid or duplicate consuming-result requirement in the function telescope");
                     }
                     saw_consumed_results = true;

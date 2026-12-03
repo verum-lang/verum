@@ -17240,6 +17240,7 @@ impl TypeChecker {
                 let member = selected_member.as_ref()?;
                 if args.is_empty() && tc.carries_stored_loan(&result.ty) {
                     tc.owned_parameter_payload(receiver, member, span)
+                        .or_else(|| tc.projected_member_payload(receiver, member, span))
                         .or_else(|| tc.consumed_receiver_payload(receiver, member))
                 } else {
                     None
