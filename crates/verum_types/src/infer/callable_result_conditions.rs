@@ -70,6 +70,30 @@ fn plain_result(ty: &verum_ast::Type) -> Option<&Text> {
     Some(&path.as_ident()?.name)
 }
 
+/// A caller can discharge a product result only when its premises cover
+/// every leaf of the callable's declared result, including repeated binders.
+fn covers_result_product(result: &Type, expected: &Set<crate::ty::TypeVar>) -> bool {
+    let mut found = Set::new();
+    let mut types = List::from_single(result);
+    let mut remaining = MAX_SOURCE_CALL_STEPS;
+    while let Some(part) = types.pop() {
+        let Some(left) = remaining.checked_sub(1) else {
+            return false;
+        };
+        remaining = left;
+        match part {
+            Type::Tuple(parts) if parts.len().saturating_add(types.len()) <= remaining => {
+                types.extend(parts)
+            }
+            Type::Var(variable) if expected.contains(variable) => {
+                found.insert(*variable);
+            }
+            _ => return false,
+        }
+    }
+    &found == expected
+}
+
 impl CaptureResultSites {
     pub(super) fn for_function(function: &FunctionDecl) -> Self {
         if function
@@ -167,6 +191,7 @@ impl CaptureResultSites {
         remaining: &mut usize,
     ) -> bool {
         let mut locals = Map::new();
+        let mut product_results = Map::new();
         let mut local_names = Set::new();
         let mut initializers = List::new();
         let mut arguments = Map::new();
@@ -215,6 +240,11 @@ impl CaptureResultSites {
                     let Some(local) = binding(part) else {
                         return true;
                     };
+                    if matches!(pattern.kind, PatternKind::Tuple(_))
+                        && matches!(unparen(value).kind, ExprKind::Call { .. })
+                    {
+                        product_results.insert(local.clone(), value);
+                    }
                     if inputs.contains_key(local)
                         || arguments.contains_key(local)
                         || !local_names.insert(local.clone())
@@ -242,7 +272,9 @@ impl CaptureResultSites {
             };
             *remaining = left;
             let mut value = unparen(value);
-            if let Some(initializer) = name(value).and_then(|n| locals.get(n)) {
+            if let Some(initializer) = name(value)
+                .and_then(|n| locals.get(n).or_else(|| product_results.get(n)))
+            {
                 value = unparen(initializer)
             }
             if let (ExprKind::Tuple(values), TypeKind::Tuple(parts)) = (&value.kind, &result.kind) {
@@ -266,12 +298,16 @@ impl CaptureResultSites {
             {
                 continue;
             }
+            let Some(left) = remaining.checked_sub(args.len()) else {
+                return false;
+            };
+            *remaining = left;
             let forwarded = args
                 .iter()
                 .all(|arg| name(arg).is_some_and(|n| arguments.contains_key(n)));
-            // The input witness describes the whole callback result. It
-            // cannot identify the argument borrowed by a component of a
-            // returned tuple, so those components each require owned storage.
+            // A direct scalar can name its captured input. Destructured
+            // leaves that name the same call share that input, subject to
+            // checking the entire declared result before accepting the proof.
             let source = direct
                 .filter(|_| forwarded && plain_result(result).is_some())
                 .map(|input| CallableResultInput {
@@ -309,9 +345,10 @@ impl CaptureResultSites {
             if required.is_empty() {
                 continue;
             }
-            if self.calls.insert(value.span, required).is_some() {
-                return false;
-            }
+            // Escaping components of one call can occupy different leaves of
+            // the returned product. The checked call still requires a condition
+            // for every rigid leaf of its actual result before publishing one.
+            self.calls.entry(value.span).or_default().extend(required);
             used_again.extend(
                 args.iter()
                     .filter_map(|arg| name(arg))
@@ -447,6 +484,11 @@ impl TypeChecker {
         if !verum_ast::source_signature::needs_checked_callable_results(function) {
             return Ok(List::new());
         }
+        let invalid = || TypeError::OtherWithCodeSpanned {
+            code: "E312".into(),
+            msg: "invalid captured callable result in this declaration's telescope".into(),
+            span: function.span,
+        };
         let mut conditions = Set::new();
         if let Some(header) = verum_ast::source_signature::checked_callable_results(function) {
             conditions.extend(header.iter().cloned());
@@ -458,68 +500,111 @@ impl TypeChecker {
                     .iter()
                     .cloned(),
             );
-            // A forward reference sees the same conservative premises as the
-            // body. Only a completely checked declaration publishes a header.
+        }
+        let checked_sources: Set<_> = conditions.iter().filter_map(|c| c.source.clone()).collect();
+        if function.body.is_some() {
             conditions.extend(
                 CaptureResultSites::for_function(function)
                     .conditions()
                     .cloned(),
             );
         }
+        let mut sources: Map<CallableResultInput, Set<crate::ty::TypeVar>> = Map::new();
         let mut required = List::new();
         for condition in conditions {
-            let invalid = || TypeError::OtherWithCodeSpanned {
-                code: "E312".into(),
-                msg: "invalid captured callable result in this declaration's telescope".into(),
-                span: function.span,
-            };
             let Some(GenericParamKind::Type { name, .. }) = function
                 .generics
                 .get(usize::from(condition.parameter))
-                .map(|p| &p.kind)
+                .map(|parameter| &parameter.kind)
             else {
                 return Err(invalid());
             };
-            let subject = self
-                .ctx
-                .lookup_type(name.as_str())
-                .filter(|ty| matches!(ty, Type::Var(_)))
-                .cloned()
-                .ok_or_else(invalid)?;
+            let Some(Type::Var(variable)) = self.ctx.lookup_type(name.as_str()) else {
+                return Err(invalid());
+            };
             if let Some(source) = &condition.source {
-                let Type::Function { params, .. } = &scheme.ty else {
-                    return Err(invalid());
-                };
-                let mut field = params
-                    .get(usize::from(source.input))
-                    .cloned()
-                    .ok_or_else(invalid)?;
-                for component in &source.fields {
-                    field = self
-                        .lookup_field_type(&field, component)
-                        .ok_or_else(invalid)?;
-                }
-                let signature = match &field {
-                    Type::Var(variable) => {
-                        self.unifier.rigid_fn_bound_ref(*variable).or_else(|| {
-                            scheme
-                                .var_type_bounds
-                                .get(variable)?
-                                .iter()
-                                .find(|ty| matches!(ty, Type::Function { .. }))
-                        })
-                    }
-                    ty => Some(ty),
-                };
-                if !matches!(signature, Some(Type::Function { return_type, contexts, .. })
-                    if self.types_equivalent(return_type,&subject) && contexts.as_ref().is_none_or(|cs|cs.is_empty()))
-                {
-                    return Err(invalid());
-                }
+                sources.entry(source.clone()).or_default().insert(*variable);
             }
-            required.push(crate::context::CallableResultRequirement { condition, subject });
+            required.push(crate::context::CallableResultRequirement {
+                condition,
+                subject: Type::Var(*variable),
+            });
+        }
+        let mut unproven = Set::new();
+        for (source, leaves) in sources {
+            if !self.callable_result_source_covers(scheme, &source, &leaves, function.span) {
+                if checked_sources.contains(&source) {
+                    return Err(invalid());
+                }
+                // During forward registration, a projection may return only
+                // part of the call. Until the checked body supplies a complete
+                // witness, only owned results discharge this premise.
+                unproven.insert(source);
+            }
+        }
+        for requirement in &mut required {
+            if requirement
+                .condition
+                .source
+                .as_ref()
+                .is_some_and(|s| unproven.contains(s))
+            {
+                requirement.condition.source = None;
+            }
         }
         Ok(required)
+    }
+
+    fn callable_result_source_covers(
+        &self,
+        scheme: &crate::context::TypeScheme,
+        source: &CallableResultInput,
+        leaves: &Set<crate::ty::TypeVar>,
+        span: Span,
+    ) -> bool {
+        let Type::Function { params, .. } = &scheme.ty else {
+            return false;
+        };
+        let Some(mut field) = params.get(usize::from(source.input)).cloned() else {
+            return false;
+        };
+        for component in &source.fields {
+            let Some(nested) = self.lookup_field_type(&field, component) else {
+                return false;
+            };
+            field = nested;
+        }
+        let signature = match &field {
+            Type::Var(variable) => self.unifier.rigid_fn_bound_ref(*variable).or_else(|| {
+                scheme
+                    .var_type_bounds
+                    .get(variable)?
+                    .iter()
+                    .find(|ty| matches!(ty, Type::Function { .. }))
+            }),
+            ty => Some(ty),
+        };
+        let Some(Type::Function {
+            return_type,
+            contexts,
+            ..
+        }) = signature
+        else {
+            return false;
+        };
+        if contexts.as_ref().is_some_and(|cs| !cs.is_empty()) {
+            return false;
+        }
+        if leaves.len() == 1
+            && leaves
+                .iter()
+                .any(|v| self.types_equivalent(return_type, &Type::Var(*v)))
+        {
+            return true;
+        }
+        self.unifier
+            .try_apply(return_type, span)
+            .is_ok_and(|result| covers_result_product(&result, leaves))
     }
 
     /// Proofs here belong to the value supplied at this expression. An
@@ -783,28 +868,10 @@ impl TypeChecker {
             }
             expected.insert(*variable);
         }
-        let mut found = Set::new();
         let Ok(resolved) = self.unifier.try_apply(result, span) else {
             return false;
         };
-        let mut types = List::from_single(&resolved);
-        let mut remaining = MAX_SOURCE_CALL_STEPS;
-        while let Some(part) = types.pop() {
-            let Some(left) = remaining.checked_sub(1) else {
-                return false;
-            };
-            remaining = left;
-            match part {
-                Type::Tuple(parts) if parts.len().saturating_add(types.len()) <= remaining => {
-                    types.extend(parts)
-                }
-                Type::Var(variable) if expected.contains(variable) => {
-                    found.insert(*variable);
-                }
-                _ => return false,
-            }
-        }
-        if found != expected {
+        if !covers_result_product(&resolved, &expected) {
             return false;
         }
         let Some(first) = sites.first() else {

@@ -318,6 +318,55 @@ fn a_factory_checks_duplicate_on_the_owned_input_of_its_returned_function() {
 }
 
 #[test]
+fn a_reordered_callback_product_keeps_its_source_and_both_lifetime_requirements() {
+    use verum_ast::source_signature::checked_callable_results;
+
+    let source = r#"
+        module archive.equalities;
+        public fn reorder<L,R>(next:async fn(Int)->(L,R))->async fn(Int)->((Int,R),L) {
+            move |seed:Int| -> ((Int,R),L) {
+                let (left,right)=next(seed);
+                ((17,right),left)
+            }
+        }
+    "#;
+    let mut ast = parse(source);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let diagnostics = errors(&mut checker, source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    checker.commit_resolved_call_targets(&mut ast);
+    for interface in [true, false] {
+        let mut producer = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface {
+            producer.collect_declaration_interface(&[&ast])
+        } else {
+            producer.compile_module(&ast)
+        }.unwrap();
+        let metadata = publish(&module).unwrap();
+        let signature = metadata.functions.get(&format!("{OWNER}.reorder").into())
+            .and_then(|item| item.source_signature.as_ref()).unwrap();
+        let conditions = checked_callable_results(signature).unwrap();
+        assert_eq!(conditions.iter().map(|c| c.parameter).collect::<List<_>>().as_slice(), &[0, 1]);
+        assert!(conditions.iter().all(|c| c.source.as_ref().is_some_and(|s| s.input == 0 && s.fields.is_empty())));
+        for eager in [false, true] {
+            for (left, right, allowed) in [("Int", "Int", true), ("Int", "&Int", false), ("&Int", "Int", false)] {
+                let client = format!("mount archive.equalities.reorder;
+                    fn read(f:async fn(Int)->({left},{right})) ->async fn(Int)->((Int,{right}),{left}) {{reorder(f)}}");
+                let errors = consumer_errors(&metadata, &client, eager);
+                if allowed {
+                    assert!(errors.is_empty(), "interface={interface} eager={eager}: {errors:?}");
+                } else {
+                    assert!(errors.iter().any(|e| e.starts_with("E312") && e.contains("captured storage")),
+                        "interface={interface} eager={eager}: {errors:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_composed_transition_requires_each_component_in_the_reopened_archive() {
     use verum_ast::source_signature::checked_callable_results;
 
