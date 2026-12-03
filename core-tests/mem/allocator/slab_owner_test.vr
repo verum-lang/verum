@@ -1,0 +1,95 @@
+module slab_owner_test;
+
+mount core.base.result.Result;
+mount core.intrinsics.runtime.mem_raw.{load_byte, store_byte};
+mount core.mem.allocator.{AllocatorLocalHeap, mapped_slab_pages};
+
+fn reserve(heap: &mut AllocatorLocalHeap, size: Int, align: Int) -> (Int, UInt32) {
+    match heap.alloc(size, align) {
+        Result.Ok((ptr, generation, _)) => (ptr as Int, generation),
+        Result.Err(_) => (0, 0_u32),
+    }
+}
+
+fn slab_owner_control() -> Int {
+    let mut heap = AllocatorLocalHeap.new(42_u32);
+    let other = AllocatorLocalHeap.new(43_u32);
+    let global_pages = mapped_slab_pages();
+    if reserve(&mut heap, -1, 8).0 != 0 || reserve(&mut heap, 5, 3).0 != 0 { return 1; }
+    let first = reserve(&mut heap, 43, 32);
+    let second = reserve(&mut heap, 50, 32);
+    if first.0 == 0 || first.0 % 32 != 0 || second.0 != first.0 + 64 { return 2; }
+    store_byte(first.0 + 42, 23);
+    store_byte(second.0 + 49, 50);
+    let before = heap.stats();
+    if before.alloc_count != 2 || before.bytes_allocated != 93 || before.pages_in_use != 1 { return 3; }
+    if other.stats().alloc_count != 0 || mapped_slab_pages() < global_pages + 1 { return 4; }
+    if heap.release_empty_pages() != Result.Ok(0) { return 11; }
+    if unsafe { heap.dealloc((first.0 + 1) as &unsafe Byte) } is Result.Ok(_) { return 5; }
+    if unsafe { heap.dealloc(first.0 as &unsafe Byte) } is Result.Err(_) { return 6; }
+    let reused = reserve(&mut heap, 43, 32);
+    if reused.0 != first.0 || reused.1 == first.1 { return 7; }
+    store_byte(reused.0 + 42, 23);
+    let value = load_byte(reused.0 + 42) + load_byte(second.0 + 49);
+    if unsafe { heap.dealloc(reused.0 as &unsafe Byte) } is Result.Err(_) { return 8; }
+    if unsafe { heap.dealloc(second.0 as &unsafe Byte) } is Result.Err(_) { return 9; }
+    if heap.stats().dealloc_count != 3 { return 10; }
+    if heap.release_empty_pages() != Result.Ok(1) || heap.release_empty_pages() != Result.Ok(0) { return 12; }
+    if heap.stats().pages_in_use != 0 || mapped_slab_pages() != global_pages { return 13; }
+    value
+}
+
+fn direct_mapping_control() -> Int {
+    let mut heap = AllocatorLocalHeap.new(42_u32);
+    let large = reserve(&mut heap, 8195, 256);
+    if large.0 == 0 || large.0 % 256 != 0 || large.1 == 0 { return 1; }
+    store_byte(large.0, 17);
+    store_byte(large.0 + 8194, 56);
+    if unsafe { heap.dealloc((large.0 + 8) as &unsafe Byte) } is Result.Ok(_) { return 2; }
+    let value = load_byte(large.0) + load_byte(large.0 + 8194);
+    if unsafe { heap.dealloc(large.0 as &unsafe Byte) } is Result.Err(_) { return 3; }
+    let after = heap.stats();
+    if after.alloc_count != 1 || after.dealloc_count != 1 || after.large_alloc_count != 1
+        || after.bytes_allocated != 8195 || after.pages_in_use != 0 { return 4; }
+    value
+}
+
+fn older_pages_control() -> Int {
+    let mut owner = AllocatorLocalHeap.new(42_u32);
+    let mut remote = AllocatorLocalHeap.new(43_u32);
+    let mut addresses: [Int; 62] = [0; 62];
+    for index in 0..62 {
+        let block = reserve(&mut owner, 2048, 64);
+        if block.0 == 0 { return 1; }
+        addresses[index] = block.0;
+    }
+    if owner.stats().pages_in_use != 2 { return 2; }
+    let old = addresses[3];
+    if unsafe { remote.dealloc(old as &unsafe Byte) } is Result.Err(_) { return 3; }
+    let reused = reserve(&mut owner, 2048, 64);
+    if reused.0 != old || owner.stats().pages_in_use != 2 { return 4; }
+    store_byte(reused.0 + 2047, 73);
+    let result = load_byte(reused.0 + 2047);
+    for index in 0..61 {
+        if unsafe { owner.dealloc(addresses[index] as &unsafe Byte) } is Result.Err(_) { return 5; }
+    }
+    if owner.release_empty_pages() != Result.Ok(1) || owner.stats().pages_in_use != 1 { return 6; }
+    if unsafe { remote.dealloc(addresses[61] as &unsafe Byte) } is Result.Err(_) { return 7; }
+    if owner.release_empty_pages() != Result.Ok(1) || owner.stats().pages_in_use != 0 { return 8; }
+    result
+}
+
+@test
+fn remote_returns_reuse_older_pages_and_release_only_empty_mappings() {
+    assert_eq(older_pages_control(), 73);
+}
+
+@test
+fn slab_slots_reuse_their_mapping_and_update_the_owning_heap() {
+    assert_eq(slab_owner_control(), 73);
+}
+
+@test
+fn direct_mappings_honor_the_user_alignment_and_release_their_base() {
+    assert_eq(direct_mapping_control(), 73);
+}

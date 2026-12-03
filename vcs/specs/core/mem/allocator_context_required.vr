@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @level: L1
+// @tier: all
+// @expected-error: E613 "AllocationContext"
+
+mount core.mem.allocator.AllocationContext;
+
+fn consume() -> Int using [AllocationContext] {
+    if AllocationContext.alloc(8, 8).is_err() { return 1; }
+    73
+}
+
+fn main() -> Int { consume() }

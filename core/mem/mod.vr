@@ -143,11 +143,7 @@ public mount .allocator.{
     // Memory layout
     Layout, align_up, align_down,
     // Allocator protocols
-    Alloc, Allocator, GlobalAllocator, get_allocator,
-    // Context-aware allocation (V-LLSI integration)
-    set_context_allocator, clear_context_allocator,
-    ctx_alloc, ctx_alloc_zeroed, ctx_dealloc, ctx_realloc,
-    CONTEXT_SLOT_ALLOCATOR,
+    Alloc, Allocator, GlobalAllocator, AllocationContext, AllocationProvider,
     // Specialized allocators (for runtime configurations)
     // `StackAllocator` used to be listed here and never resolved:
     // `allocator.vr` declares `MemStackAllocator`, and the const-generic
@@ -156,7 +152,7 @@ public mount .allocator.{
     // there. (T1296)
     TieredAllocator, SimpleAllocator, MemStackAllocator,
     // Statistics
-    AllocStats, get_alloc_stats, get_global_alloc_stats,
+    AllocatorLocalHeap, AllocStats, mapped_slab_pages,
 };
 
 /// Generational arena allocator (O(1) mass invalidation).

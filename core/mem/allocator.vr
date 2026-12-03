@@ -1,59 +1,12 @@
-// =============================================================================
-// mem/allocator.vr - CBGR-Aware Memory Allocator
-// =============================================================================
-// Layer: 0 (Core)
-// Dependencies: sys/{platform}/mem, sys/common, mem/header, mem/capability
-// =============================================================================
+// CBGR allocation and explicit slab heaps.
 //
-
-// This module implements a high-performance, CBGR-integrated memory allocator
-// without libc dependencies. It uses direct syscalls via the sys/ layer.
+// cbgr_alloc and its family dispatch to VBC intrinsics. The allocation has an
+// inline CBGR header. AllocationContext routes requests to the supplied allocator.
 //
-
-// # Architecture
-//
-
-// ```
-// ┌────────────────────────────────────────────────────────────────────┐
-// │ LAYER 3: User API │
-// │ cbgr_alloc<T>() -> Result<ThinRef<T>, AllocError> │
-// │ cbgr_dealloc(ref: ThinRef<T>) │
-// └──────────────────────────────────────────────────────────────────┬─┘
-//  │
-// ┌──────────────────────────────────────────────────────────────────▼─┐
-// │ LAYER 2: Thread-Local Heap (no locks on fast path) │
-// │ AllocatorLocalHeap { pages: [PagePtr; SIZE_CLASSES], cache, stats } │
-// └──────────────────────────────────────────────────────────────────┬─┘
-//  │
-// ┌──────────────────────────────────────────────────────────────────▼─┐
-// │ LAYER 1: Page Manager (64KB pages, slab allocation) │
-// │ AllocPageHeader { generation, epoch, slots[], free_list } │
-// └──────────────────────────────────────────────────────────────────┬─┘
-//  │
-// ┌──────────────────────────────────────────────────────────────────▼─┐
-// │ LAYER 0: OS Backend (mmap/VirtualAlloc) │
-// │ 2MB chunks aligned to huge pages │
-// └────────────────────────────────────────────────────────────────────┘
-// ```
-//
-
-// # Dual-Mode CBGR
-//
-
-// - **Small Objects (≤2KB)**: Page-level generation with per-slot delta
-// - **Large Objects (>2KB)**: Inline 32-byte AllocationHeader
-//
-
-// # Performance Targets
-//
-
-// - Alloc fast path: ~20ns (thread-local, no locks)
-// - Dealloc fast path: ~15ns (same thread)
-// - CBGR validation: ~5ns (page-level mode)
-//
-
-// Spec: new-arch-spec.md §6
-// =============================================================================
+// An AllocatorLocalHeap separately manages aligned OS mappings. Each small
+// size class has a chain of 64 KiB pages with a free list and per-slot
+// generation deltas. Large blocks use a direct mapping and an inline header.
+// The owner drains remotely returned slots and may release empty pages.
 
 @arch_module(
     exposes: [Capability.Write(ResourceTag.Memory("heap"))],
@@ -68,31 +21,29 @@ mount super.capability.{CAP_READ, CAP_WRITE, CAP_OWNED};
 mount super.epoch.{GLOBAL_EPOCH};
 
 // Import intrinsics as functions
-mount core.intrinsics.runtime.cbgr.{cbgr_deallocate};
-mount core.intrinsics.{
-    ptr_read, ptr_write, ptr_offset, ptr_offset_mut,
-    slice_from_raw_parts, slice_from_raw_parts_mut,
-    atomic_load_u32, atomic_load_i32,
-    atomic_store_u32, atomic_exchange_i32,
-    atomic_compare_exchange_u32, atomic_compare_exchange_i32,
-    spin_hint, memset, memcpy,
-    ORDERING_RELAXED, ORDERING_ACQUIRE, ORDERING_RELEASE,
+mount core.intrinsics.runtime.cbgr.{cbgr_deallocate, cbgr_new_generation};
+mount core.intrinsics.memory.{ptr_read, ptr_write, ptr_offset, ptr_offset_mut, slice_from_raw_parts, slice_from_raw_parts_mut};
+mount core.intrinsics.atomic.{
+    atomic_load_u32, atomic_load_i32, atomic_load_u64, atomic_fetch_add_u64, atomic_fetch_sub_u64,
+    atomic_exchange_i32, atomic_compare_exchange_i32,
+    ORDERING_RELAXED, ORDERING_ACQUIRE, ORDERING_ACQ_REL,
 };
 
 // Platform-specific memory operations
 @cfg(target_os = "linux")
-mount sys.linux.mem.{mmap, munmap, mprotect, madvise, PROT_READ, PROT_WRITE, PROT_NONE, MAP_PRIVATE, MAP_ANONYMOUS, MAP_HUGETLB, MADV_HUGEPAGE};
+mount core.sys.linux.syscall.{mmap_flags, munmap};
+@cfg(target_os = "linux")
+mount core.sys.linux.mem.{madvise, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANONYMOUS, MADV_HUGEPAGE};
 
 @cfg(target_os = "macos")
-mount sys.darwin.libsystem.{mmap_ffi as mmap, munmap, mprotect, madvise, PROT_READ, PROT_WRITE, PROT_NONE, MAP_PRIVATE, MAP_ANON, MADV_HUGEPAGE};
+mount sys.darwin.libsystem.{mmap_ffi, munmap, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANON};
 
 @cfg(target_os = "windows")
 mount sys.windows.kernel32.{VirtualAlloc, VirtualFree};
 
 @cfg(target_os = "windows")
-mount sys.windows.ntdll.{MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, MEM_LARGE_PAGES, PAGE_READWRITE, PAGE_NOACCESS};
+mount sys.windows.ntdll.{MEM_COMMIT, MEM_RESERVE, MEM_RELEASE, PAGE_READWRITE};
 
-mount sys.common.OSError;
 mount core.sync.atomic.{AtomicInt, MemoryOrdering};
 mount core.intrinsics.runtime.mem_raw.{memcpy_addr, memset_addr};
 
@@ -486,7 +437,7 @@ public fn size_class_to_size(class_idx: Int) -> Int {
 /// Calculate slots per page for a size class.
 @inline
 fn slots_per_page(class_idx: Int) -> Int {
-    let slot_size = SIZE_CLASSES[class_idx];
+    let slot_size = size_class_to_size(class_idx);
     let header_size = AllocPageHeader.SIZE;
     let usable = PAGE_SIZE - header_size;
     // Account for slot metadata (1 byte per slot)
@@ -535,11 +486,11 @@ public type AllocPageHeader is {
     /// Remote free list head (for cross-thread deallocation)
     remote_free_head: Int32,
 
-    /// Next page in linked list
-    next_page: &unsafe AllocPageHeader,
+    /// Next mapping owned by the same heap and size class.
+    next_page: *mut AllocPageHeader,
 
-    /// Previous page in linked list
-    prev_page: &unsafe AllocPageHeader,
+    /// Reserved pointer-sized field in the page header.
+    reserved_link: UInt64,
 
     /// Reserved for alignment (pad to 64 bytes)
     reserved: [UInt32; 4],
@@ -553,50 +504,36 @@ implement AllocPageHeader {
     /// Size constant for compile-time use
     public const SIZE: Int = 64;
 
-    /// Set next page pointer
-    public fn set_next(&mut self, next: &unsafe AllocPageHeader) {
-        self.next_page = next;
+    /// Initialize one writable PAGE_SIZE mapping for a valid size class.
+    public unsafe fn init(page: *mut AllocPageHeader, size_class: Int, thread_id: UInt32, epoch: UInt16) {
+        let slots = slots_per_page(size_class);
+        unsafe {
+            memset_addr(page as Int, 0, PAGE_HEADER_SIZE + slots);
+            (*page).size_class = size_class as UInt16;
+            (*page).slot_count = slots as UInt16;
+            (*page).generation = GEN_INITIAL;
+            (*page).epoch = epoch;
+            (*page).thread_id = thread_id;
+            (*page).remote_free_head = -1;
+            let mut next = -1_i16;
+            let mut index = slots;
+            while index > 0 {
+                index -= 1;
+                ptr_write<Int16>(AllocPageHeader.slot_ptr(page, index) as *mut Int16, next);
+                next = index as Int16;
+            }
+            (*page).free_list_head = next;
+        }
     }
 
-    /// Initialize a new page header
-    public fn init(
-        &mut self,
-        size_class: Int,
-        thread_id: UInt32,
-        epoch: UInt16,
-    ) {
-        let slots = slots_per_page(size_class);
-
-        self.size_class = size_class as UInt16;
-        self.slot_count = slots as UInt16;
-        self.used_count = 0;
-        self.free_list_head = 0;  // First free slot is 0
-        self.generation = GEN_INITIAL;
-        self.epoch = epoch;
-        self.flags = 0;
-        self.thread_id = thread_id;
-        self.remote_free_head = -1;
-        self.next_page = 0 as &unsafe AllocPageHeader;
-        self.prev_page = 0 as &unsafe AllocPageHeader;
-        self.reserved = [0, 0, 0, 0];
-
-        // Initialize free list: each slot points to next
-        let metadata = self.slot_metadata_mut();
-        for i in 0..(slots - 1) {
-            // Store next free index in the slot data
-            // Slot metadata byte: generation delta (starts at 0)
-            metadata[i] = 0;
+    /// Return the allocated address and scalar identity, all owned by the mapping.
+    unsafe fn take_mapped_slot(page: *mut AllocPageHeader) -> Maybe<(*mut Byte, UInt32, UInt16)> {
+        match unsafe { AllocPageHeader.alloc_slot(page) } {
+            Maybe.Some((index, generation)) => unsafe {
+                Maybe.Some((AllocPageHeader.slot_ptr(page, index), generation, (*page).epoch))
+            },
+            Maybe.None => Maybe.None,
         }
-        metadata[slots - 1] = 0;  // Last slot
-
-        // Initialize free list pointers in slot data
-        for i in 0..(slots - 1) {
-            let slot_ptr = self.slot_ptr(i) as &mut Int16;
-            unsafe { ptr_write(slot_ptr, (i + 1) as Int16) };
-        }
-        // Last slot has -1 (no next)
-        let last_slot = self.slot_ptr(slots - 1) as &mut Int16;
-        unsafe { ptr_write(last_slot, -1 as Int16) };
     }
 
     /// Borrow the slot metadata bytes immediately following the page header.
@@ -619,139 +556,99 @@ implement AllocPageHeader {
         }
     }
 
-    /// Calculate offset to slot data area
-    @inline
-    fn slot_data_offset(&self) -> Int {
-        // Header + metadata (aligned to 64 bytes)
-        let metadata_size = self.slot_count as Int;
-        let aligned_metadata = (metadata_size + 63) & !63;
-        PAGE_HEADER_SIZE + aligned_metadata
+    /// Address of a slot within a live page mapping. The index must be in bounds.
+    public unsafe fn slot_ptr(page: *const AllocPageHeader, index: Int) -> *mut Byte {
+        let count = unsafe { (*page).slot_count as Int };
+        let class_idx = unsafe { (*page).size_class as Int };
+        let start = (page as Int) + PAGE_HEADER_SIZE + align_up(count, 64);
+        (start + index * size_class_to_size(class_idx)) as *mut Byte
     }
 
-    /// Get pointer to a specific slot's data
-    @inline
-    public fn slot_ptr(&self, index: Int) -> &unsafe Byte {
-        let base = self as &unsafe Byte;
-        let data_offset = self.slot_data_offset();
-        let slot_size = SIZE_CLASSES[self.size_class as Int];
-        let offset = data_offset + index * slot_size;
-        unsafe { ptr_offset(base, offset) }
+    /// Return a slot index only for the exact start of a block in this mapping.
+    public unsafe fn slot_index_from_ptr(page: *const AllocPageHeader, ptr: *const Byte) -> Int {
+        let start = unsafe { AllocPageHeader.slot_ptr(page, 0) };
+        let offset = (ptr as Int) - (start as Int);
+        let size = size_class_to_size(unsafe { (*page).size_class as Int });
+        if offset < 0 || size <= 0 || offset % size != 0 { return -1; }
+        let index = offset / size;
+        if index < unsafe { (*page).slot_count as Int } { index } else { -1 }
     }
 
-    /// Get slot index from a user pointer
-    @inline
-    public fn slot_index_from_ptr(&self, ptr: &unsafe Byte) -> Int {
-        let base = self as &unsafe Byte;
-        let data_offset = self.slot_data_offset();
-        let data_start = unsafe { ptr_offset(base, data_offset) };
-        let offset = (ptr as Int) - (data_start as Int);
-        let slot_size = SIZE_CLASSES[self.size_class as Int];
-        offset / slot_size
-    }
-
-    /// Allocate a slot from this page.
-    /// Returns (slot_index, generation) or Maybe.None if page is full.
-    @inline
-    public fn alloc_slot(&mut self) -> Maybe<(Int, UInt32)> {
-        if self.free_list_head < 0 {
-            return Maybe.None;
+    /// Remove one slot from the owning thread's free list.
+    public unsafe fn alloc_slot(page: *mut AllocPageHeader) -> Maybe<(Int, UInt32)> {
+        unsafe {
+            let index = (*page).free_list_head as Int;
+            if index < 0 { return Maybe.None; }
+            let slot = AllocPageHeader.slot_ptr(page, index);
+            (*page).free_list_head = ptr_read<Int16>(slot as *const Int16);
+            (*page).used_count = (*page).used_count + 1;
+            let delta = ptr_read<UInt8>(((page as Int) + PAGE_HEADER_SIZE + index) as *const UInt8);
+            Maybe.Some((index, (*page).generation + delta as UInt32))
         }
-
-        let index = self.free_list_head as Int;
-
-        // Pop from free list
-        let slot_data = self.slot_ptr(index) as &Int16;
-        let next_free = unsafe { ptr_read(slot_data) };
-        self.free_list_head = next_free;
-        self.used_count = self.used_count + 1;
-
-        // Calculate full generation
-        let page_gen = atomic_load_u32(&self.generation, ORDERING_ACQUIRE);
-        let metadata = self.slot_metadata();
-        let slot_delta = metadata[index] as UInt32;
-        let full_gen = page_gen + slot_delta;
-
-        Maybe.Some((index, full_gen))
     }
 
-    /// Deallocate a slot in this page.
-    /// Increments slot generation delta (CBGR invalidation).
-    @inline
-    public fn dealloc_slot(&mut self, index: Int) {
-        let metadata = self.slot_metadata_mut();
-
-        // INCREMENT SLOT GENERATION - this is the key CBGR operation!
-        // Wraps at 256, but combined with page generation provides full range
-        metadata[index] = ((metadata[index] as Int + 1) % 256) as UInt8;
-
-        // Push to free list
-        let slot_data = self.slot_ptr(index) as &mut Int16;
-        unsafe { ptr_write(slot_data, self.free_list_head) };
-        self.free_list_head = index as Int16;
-        self.used_count = self.used_count - 1;
+    /// Return a live slot to its owner. The caller must own the slot and the page's free list.
+    public unsafe fn dealloc_slot(page: *mut AllocPageHeader, index: Int) {
+        unsafe {
+            let metadata = ((page as Int) + PAGE_HEADER_SIZE + index) as *mut UInt8;
+            let delta = ptr_read<UInt8>(metadata) as Int;
+            ptr_write<UInt8>(metadata, ((delta + 1) % 256) as UInt8);
+            let slot = AllocPageHeader.slot_ptr(page, index);
+            ptr_write<Int16>(slot as *mut Int16, (*page).free_list_head);
+            (*page).free_list_head = index as Int16;
+            (*page).used_count = (*page).used_count - 1;
+        }
     }
 
-    /// Add to remote free list (cross-thread deallocation).
-    /// Uses atomic CAS for thread safety.
-    public fn add_to_remote_free(&mut self, index: Int) {
-        loop {
-            let old_head = atomic_load_i32(&mut self.remote_free_head, ORDERING_ACQUIRE);
-
-            // Store old head in slot data
-            let slot_data = self.slot_ptr(index) as &mut Int32;
-            unsafe { ptr_write(slot_data, old_head) };
-
-            // CAS to update remote_free_head
-            let result = atomic_compare_exchange_i32(
-                &mut self.remote_free_head,
-                old_head,
-                index as Int32,
-                ORDERING_ACQ_REL,
-                ORDERING_ACQUIRE
-            );
-
-            if result.1 {
-                break;  // Success
+    /// Publish a live slot to its owner. Only this freeing thread may write the slot.
+    public unsafe fn add_to_remote_free(page: *mut AllocPageHeader, index: Int) {
+        unsafe {
+            let link = AllocPageHeader.slot_ptr(page, index) as *mut Int32;
+            let head = &mut (*page).remote_free_head as *mut Int32;
+            loop {
+                let previous = atomic_load_i32(head, ORDERING_ACQUIRE);
+                ptr_write<Int32>(link, previous);
+                let result = atomic_compare_exchange_i32(head, previous, index as Int32,
+                    ORDERING_ACQ_REL, ORDERING_ACQUIRE);
+                if result.1 { return; }
             }
-            // Retry on failure
         }
     }
 
-    /// Process remote free list (called by owning thread).
-    public fn process_remote_frees(&mut self) {
-        // Atomically swap remote list to local processing
-        let head = atomic_exchange_i32(&mut self.remote_free_head, -1, ORDERING_ACQ_REL);
-
-        let mut current = head;
-        while current >= 0 {
-            let slot_data = self.slot_ptr(current as Int) as &Int32;
-            let next = unsafe { ptr_read(slot_data) };
-
-            self.dealloc_slot(current as Int);
-            current = next;
+    /// Detach the list published by other threads and return its slots to the owner.
+    public unsafe fn process_remote_frees(page: *mut AllocPageHeader) {
+        unsafe {
+            let mut index = AllocPageHeader.detach_remote_frees(page);
+            while index >= 0 {
+                assert(index as Int < (*page).slot_count as Int);
+                let link = AllocPageHeader.slot_ptr(page, index as Int) as *const Int32;
+                let next = ptr_read<Int32>(link);
+                AllocPageHeader.dealloc_slot(page, index as Int);
+                index = next;
+            }
         }
     }
 
-    /// Check if page is empty (can be released).
-    @inline
-    public fn is_empty(&self) -> Bool {
-        self.used_count == 0
+    unsafe fn detach_remote_frees(page: *mut AllocPageHeader) -> Int32 {
+        unsafe { atomic_exchange_i32(&mut (*page).remote_free_head as *mut Int32, -1_i32, ORDERING_ACQ_REL) }
     }
 
-    /// Check if page is full.
-    @inline
-    public fn is_full(&self) -> Bool {
-        self.free_list_head < 0
+    /// Only the page owner may inspect its local list and number of live slots.
+    public unsafe fn is_empty(page: *const AllocPageHeader) -> Bool {
+        unsafe { (*page).used_count == 0 }
     }
 
-    /// Validate a reference against this page.
-    @inline
-    public fn validate_reference(&self, slot_index: Int, expected_gen: UInt32) -> Bool {
-        let page_gen = atomic_load_u32(&self.generation, ORDERING_ACQUIRE);
-        let metadata = self.slot_metadata();
-        let slot_delta = metadata[slot_index] as UInt32;
-        let actual_gen = page_gen + slot_delta;
-        expected_gen == actual_gen
+    public unsafe fn is_full(page: *const AllocPageHeader) -> Bool {
+        unsafe { (*page).free_list_head < 0 }
+    }
+
+    /// Check the generation of an in-bounds slot in a live mapped page.
+    public unsafe fn validate_reference(page: *const AllocPageHeader, index: Int, expected_gen: UInt32) -> Bool {
+        unsafe {
+            if index < 0 || index >= (*page).slot_count as Int { return false; }
+            let delta = ptr_read<UInt8>(((page as Int) + PAGE_HEADER_SIZE + index) as *const UInt8);
+            (*page).generation + delta as UInt32 == expected_gen
+        }
     }
 }
 
@@ -773,9 +670,17 @@ public type LargeAllocHeader is {
     requested_size: Int,
 };
 
+const LARGE_HEADER_SIZE: Int = 64;
+
 implement LargeAllocHeader {
-    public const SIZE: Int = 64;  // 32 (header) + 16 (sizes) + 16 (padding)
+    public const SIZE: Int = LARGE_HEADER_SIZE;
 }
+
+// The final eight bytes of either 64-byte header identify the payload and mapping.
+const PAGE_USER_OFFSET: Int = 56;
+const PAGE_TAG_OFFSET: Int = 60;
+const SLAB_PAGE_TAG: UInt32 = 0x534C4142_u32;
+const LARGE_PAGE_TAG: UInt32 = 0x4C415247_u32;
 
 // =============================================================================
 // Thread-Local Heap
@@ -783,8 +688,9 @@ implement LargeAllocHeader {
 
 /// Thread-local heap structure for fast allocation.
 public type AllocatorLocalHeap is {
-    /// Active page for each size class
-    pages: [&mut AllocPageHeader; 11],
+    /// Head of the owned mappings for each size class.
+    pages: [*mut AllocPageHeader; 11],
+    page_count: Int,
 
     /// Thread ID
     thread_id: UInt32,
@@ -808,7 +714,8 @@ implement AllocatorLocalHeap {
     /// Create a new thread-local heap.
     public fn new(thread_id: UInt32) -> AllocatorLocalHeap {
         AllocatorLocalHeap {
-            pages: [0 as &mut AllocPageHeader; 11],
+            pages: [0 as *mut AllocPageHeader; 11],
+            page_count: 0,
             thread_id: thread_id,
             alloc_count: 0,
             dealloc_count: 0,
@@ -820,106 +727,101 @@ implement AllocatorLocalHeap {
     /// Allocate memory of given size and alignment.
     @inline
     public fn alloc(&mut self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
-        // Check for large allocation
-        let class_idx = match size_class_index(size) {
+        if size <= 0 || size > 0xFFFF_FFFF { return Result.Err(AllocError.InvalidSize { size }); }
+        if align <= 0 || align > 4096 || (align & (align - 1)) != 0 {
+            return Result.Err(AllocError.InvalidAlignment { alignment: align });
+        }
+        if align > 64 { return self.alloc_large(size, align); }
+        let class_idx = match size_class_index(align_up(size, align)) {
             Maybe.Some(idx) => idx,
             Maybe.None => return self.alloc_large(size, align),
         };
 
-        // Try to allocate from current page
-        let page = self.pages[class_idx];
-        if (page as Int) != 0 {
-            if let Maybe.Some((slot_idx, gen)) = page.alloc_slot() {
-                let ptr = page.slot_ptr(slot_idx);
-                let epoch = page.epoch;
-                self.alloc_count = self.alloc_count + 1;
-                self.bytes_allocated = self.bytes_allocated + SIZE_CLASSES[class_idx] as UInt64;
-                return Result.Ok((ptr, gen, epoch));
-            }
-        }
-
-        // Need a new page
-        self.alloc_slow_path(class_idx)
+        let head = self.pages[class_idx];
+        let page = if (head as Int) != 0 && unsafe { !AllocPageHeader.is_full(head) } {
+            head
+        } else {
+            self.available_page(class_idx)?
+        };
+        let (ptr, gen, epoch) = unsafe { AllocPageHeader.take_mapped_slot(page) }
+            .ok_or(AllocError.PageExhausted)?;
+        self.alloc_count += 1;
+        self.bytes_allocated += size as UInt64;
+        Result.Ok((ptr as &unsafe Byte, gen, epoch))
     }
 
-    /// Slow path: allocate a new page.
+    /// Reuse slots returned to older pages before obtaining another mapping.
     @cold
-    fn alloc_slow_path(&mut self, class_idx: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
-        // Request new page from global manager
-        let new_page = request_new_page(class_idx, self.thread_id)?;
-
-        self.pages[class_idx] = new_page;
-
-        let (slot_idx, gen) = new_page.alloc_slot().ok_or(AllocError.PageExhausted)?;
-        let ptr = new_page.slot_ptr(slot_idx);
-        let epoch = new_page.epoch;
-
-        self.alloc_count = self.alloc_count + 1;
-        self.bytes_allocated = self.bytes_allocated + SIZE_CLASSES[class_idx] as UInt64;
-
-        Result.Ok((ptr, gen, epoch))
+    fn available_page(&mut self, class_idx: Int) -> Result<*mut AllocPageHeader, AllocError> {
+        let head = self.pages[class_idx];
+        let mut current = head;
+        while (current as Int) != 0 {
+            unsafe {
+                AllocPageHeader.process_remote_frees(current);
+                if !AllocPageHeader.is_full(current) { return Result.Ok(current); }
+                current = (*current).next_page;
+            }
+        }
+        let page = request_new_page(class_idx, self.thread_id)?;
+        unsafe { (*page).next_page = head; }
+        self.pages[class_idx] = page;
+        self.page_count += 1;
+        Result.Ok(page)
     }
 
     /// Large allocation via direct mmap.
     fn alloc_large(&mut self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
-        // Calculate total size with header
-        let total_size = LargeAllocHeader.SIZE + size;
-        let aligned_size = (total_size + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
-
-        // Allocate via mmap
-        let ptr = os_mmap(aligned_size)?;
-
-        // Write header
-        let header = ptr as &mut LargeAllocHeader;
+        let offset = align_up(LARGE_HEADER_SIZE, align);
+        let aligned_size = align_up(offset + size, PAGE_SIZE);
+        let gen = cbgr_new_generation() as UInt32;
         let epoch = GLOBAL_EPOCH.current_epoch() as UInt16;
-        let gen = GLOBAL_EPOCH.increment_epoch() as UInt32;
+        let ptr = os_mmap(aligned_size)?;
+        let base = ptr as Int;
+        let header = base as *mut LargeAllocHeader;
+        unsafe {
+            AllocationHeader.init_large_at(base as *mut AllocationHeader, size as UInt32,
+                align as UInt16, gen, epoch, CAP_OWNED);
+            (*header).mapped_size = aligned_size;
+            (*header).requested_size = size;
+            ptr_write<UInt32>((base + PAGE_USER_OFFSET) as *mut UInt32, offset as UInt32);
+            ptr_write<UInt32>((base + PAGE_TAG_OFFSET) as *mut UInt32, LARGE_PAGE_TAG);
+        }
+        let user_ptr = (base + offset) as &unsafe Byte;
 
-        header.header = AllocationHeader.new(
-            size as UInt32,
-            align as UInt32,
-            0,  // type_id
-            CAP_OWNED,
-        );
-        header.header.store_generation(gen);
-        header.header.store_epoch(epoch);
-        header.mapped_size = aligned_size;
-        header.requested_size = size;
-
-        // User pointer is after header
-        let user_ptr = unsafe { ptr_offset(ptr, LargeAllocHeader.SIZE) };
-
-        self.large_alloc_count = self.large_alloc_count + 1;
-        self.bytes_allocated = self.bytes_allocated + aligned_size as UInt64;
+        self.alloc_count += 1;
+        self.large_alloc_count += 1;
+        self.bytes_allocated += size as UInt64;
 
         Result.Ok((user_ptr, gen, epoch))
     }
 
-    /// Deallocate memory by pointer.
-    public fn dealloc(&mut self, ptr: &unsafe Byte) -> Result<(), AllocError> {
-        // Determine if this is a large or small allocation
-        let page_base = ((ptr as Int) & !(PAGE_SIZE - 1)) as &AllocPageHeader;
-
-        // Check if it's a valid page (has our signature in flags or is large alloc)
+    /// Release a live allocation from this slab allocator family. Its mapping must remain readable.
+    public unsafe fn dealloc(&mut self, ptr: &unsafe Byte) -> Result<(), AllocError> {
+        if (ptr as Int) == 0 { return Result.Err(AllocError.InvalidPointer); }
+        let base = (ptr as Int) & !(PAGE_SIZE - 1);
         unsafe {
-            if is_slab_page(page_base) {
-                self.dealloc_small(ptr, page_base as &mut AllocPageHeader)
-            } else {
-                self.dealloc_large(ptr)
+            let tag = ptr_read<UInt32>((base + PAGE_TAG_OFFSET) as *const UInt32);
+            if tag == SLAB_PAGE_TAG { return self.dealloc_small(ptr, base as *mut AllocPageHeader); }
+            if tag == LARGE_PAGE_TAG {
+                let offset = ptr_read<UInt32>((base + PAGE_USER_OFFSET) as *const UInt32);
+                if (ptr as Int) == base + offset as Int { return self.dealloc_large(base); }
             }
         }
+        Result.Err(AllocError.InvalidPointer)
     }
 
     /// Deallocate small object.
-    fn dealloc_small(&mut self, ptr: &unsafe Byte, page: &mut AllocPageHeader) -> Result<(), AllocError> {
-        let slot_idx = page.slot_index_from_ptr(ptr);
+    unsafe fn dealloc_small(&mut self, ptr: &unsafe Byte, page: *mut AllocPageHeader) -> Result<(), AllocError> {
+        let slot_idx = unsafe { AllocPageHeader.slot_index_from_ptr(page, ptr as *const Byte) };
+        if slot_idx < 0 { return Result.Err(AllocError.InvalidPointer); }
 
         // Check if same thread owns the page
-        if page.thread_id == self.thread_id {
+        if unsafe { (*page).thread_id } == self.thread_id {
             // Fast path: same thread
-            page.dealloc_slot(slot_idx);
+            unsafe { AllocPageHeader.dealloc_slot(page, slot_idx); }
         } else {
             // Slow path: remote free
-            page.add_to_remote_free(slot_idx);
+            unsafe { AllocPageHeader.add_to_remote_free(page, slot_idx); }
         }
 
         self.dealloc_count = self.dealloc_count + 1;
@@ -927,29 +829,56 @@ implement AllocatorLocalHeap {
     }
 
     /// Deallocate large object.
-    fn dealloc_large(&mut self, ptr: &unsafe Byte) -> Result<(), AllocError> {
-        // Header is before user data
-        let header_ptr = unsafe { ptr_offset(ptr, -LargeAllocHeader.SIZE) };
-        let header = header_ptr as &LargeAllocHeader;
+    fn dealloc_large(&mut self, address: Int) -> Result<(), AllocError> {
+        let header = address as *mut LargeAllocHeader;
+        let mapped_size = unsafe { (*header).mapped_size };
 
-        // Increment generation before freeing (CBGR invalidation)
-        header.header.increment_generation();
-
-        // Unmap the memory
-        os_munmap(header_ptr, header.mapped_size)?;
+        // A later mapping at this address obtains a fresh generation.
+        // Leave the live header untouched if the OS refuses the unmap.
+        os_munmap(address as &unsafe Byte, mapped_size)?;
 
         self.dealloc_count = self.dealloc_count + 1;
         Result.Ok(())
     }
 
-    /// Process remote frees for all pages.
+    /// Collect returns from other threads across every owned page.
     public fn process_remote_frees(&mut self) {
         for i in 0..SIZE_CLASS_COUNT {
-            let page = self.pages[i];
-            if (page as Int) != 0 {
-                page.process_remote_frees();
+            let mut page = self.pages[i];
+            while (page as Int) != 0 {
+                unsafe {
+                    AllocPageHeader.process_remote_frees(page);
+                    page = (*page).next_page;
+                }
             }
         }
+    }
+
+    /// Release empty slab mappings. Live pages stay available for allocation.
+    public fn release_empty_pages(&mut self) -> Result<Int, AllocError> {
+        let mut released = 0;
+        for i in 0..SIZE_CLASS_COUNT {
+            let mut previous = 0 as *mut AllocPageHeader;
+            let mut page = self.pages[i];
+            while (page as Int) != 0 {
+                unsafe {
+                    let next = (*page).next_page;
+                    AllocPageHeader.process_remote_frees(page);
+                    if AllocPageHeader.is_empty(page) {
+                        os_munmap(page as &unsafe Byte, PAGE_SIZE)?;
+                        if (previous as Int) == 0 { self.pages[i] = next; }
+                        else { (*previous).next_page = next; }
+                        self.page_count -= 1;
+                        atomic_fetch_sub_u64(&mut MAPPED_SLAB_PAGES as *mut UInt64, 1_u64, ORDERING_RELAXED);
+                        released += 1;
+                    } else {
+                        previous = page;
+                    }
+                    page = next;
+                }
+            }
+        }
+        Result.Ok(released)
     }
 }
 
@@ -957,254 +886,99 @@ implement AllocatorLocalHeap {
 // Global State
 // =============================================================================
 
-/// Page pool for size class
-type PagePool is {
-    /// Free pages list
-    free_pages: &mut AllocPageHeader,
-    /// Full pages list
-    full_pages: &mut AllocPageHeader,
-    /// Partial pages list
-    partial_pages: &mut AllocPageHeader,
-    /// Total pages allocated
-    total_pages: Int,
-};
-
-/// Global page manager (protected by spinlock)
-static mut GLOBAL_PAGE_POOLS: [PagePool; 11] = [
-    PagePool { free_pages: 0 as &mut AllocPageHeader, full_pages: 0 as &mut AllocPageHeader, partial_pages: 0 as &mut AllocPageHeader, total_pages: 0 };
-    11
-];
-
-/// Global spinlock for page manager
-static mut PAGE_MANAGER_LOCK: UInt32 = 0;
-
-/// Acquire page manager lock
-@inline
-fn lock_page_manager() {
-    loop {
-        let expected = 0;
-        let result = atomic_compare_exchange_u32(
-            unsafe { &PAGE_MANAGER_LOCK as *mut UInt32 },
-            expected,
-            1,
-            ORDERING_ACQUIRE,
-            ORDERING_RELAXED
-        );
-        if result.1 {
-            break;
-        }
-        // Spin
-        spin_hint();
-    }
-}
-
-/// Release page manager lock
-@inline
-fn unlock_page_manager() {
-    atomic_store_u32(unsafe { &PAGE_MANAGER_LOCK as *mut UInt32 }, 0, ORDERING_RELEASE);
-}
+/// Current number of mapped slab pages across all allocator instances.
+static mut MAPPED_SLAB_PAGES: UInt64 = 0;
 
 /// Request a new page for a size class
-fn request_new_page(class_idx: Int, thread_id: UInt32) -> Result<&mut AllocPageHeader, AllocError> {
-    lock_page_manager();
-
-    let pool = unsafe { &mut GLOBAL_PAGE_POOLS[class_idx] };
-
-    // Try to get from free pages first
-    let page = if (pool.free_pages as Int) != 0 {
-        let page = pool.free_pages;
-        pool.free_pages = page.next_page as &mut AllocPageHeader;
-        page
-    } else {
-        // Allocate new page via mmap
-        let ptr = os_mmap(PAGE_SIZE)?;
-        pool.total_pages = pool.total_pages + 1;
-        ptr as &mut AllocPageHeader
-    };
-
-    // Initialize the page
+fn request_new_page(class_idx: Int, thread_id: UInt32) -> Result<*mut AllocPageHeader, AllocError> {
+    let address = os_mmap(PAGE_SIZE)?;
+    let page = address as *mut AllocPageHeader;
     let epoch = GLOBAL_EPOCH.current_epoch() as UInt16;
-    page.init(class_idx, thread_id, epoch);
-
-    unlock_page_manager();
-
+    unsafe {
+        AllocPageHeader.init(page, class_idx, thread_id, epoch);
+        ptr_write<UInt32>(((page as Int) + PAGE_TAG_OFFSET) as *mut UInt32, SLAB_PAGE_TAG);
+    }
+    unsafe { atomic_fetch_add_u64(&mut MAPPED_SLAB_PAGES as *mut UInt64, 1_u64, ORDERING_RELAXED); }
     Result.Ok(page)
-}
-
-/// Return a page to the global pool
-fn return_page(page: &mut AllocPageHeader) {
-    lock_page_manager();
-
-    let class_idx = page.size_class as Int;
-    let pool = unsafe { &mut GLOBAL_PAGE_POOLS[class_idx] };
-
-    // Add to free pages list - set next_page field via page's set method
-    page.set_next(pool.free_pages as &unsafe AllocPageHeader);
-    pool.free_pages = page;
-
-    unlock_page_manager();
-}
-
-/// Check if a page base is a slab page (vs large allocation)
-@inline
-unsafe fn is_slab_page(page_base: &AllocPageHeader) -> Bool {
-    // Check if it looks like a valid AllocPageHeader
-    // Size class should be in valid range
-    page_base.size_class < SIZE_CLASS_COUNT as UInt16 &&
-    page_base.slot_count > 0 &&
-    page_base.slot_count <= MAX_SLOTS_PER_PAGE as UInt16
 }
 
 // =============================================================================
 // OS Memory Operations
 // =============================================================================
 
-/// Allocate memory via mmap/VirtualAlloc
+/// Obtain a mapping aligned to the slab size so masking a live block recovers its page.
 fn os_mmap(size: Int) -> Result<&unsafe Byte, AllocError> {
-    @cfg(target_os = "linux") {
-        // Try with huge pages first
-        let result = mmap(
-            0 as &unsafe Byte,
-            size,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS | MAP_HUGETLB,
-            -1,
-            0
-        );
-
-        if (result as Int) != -1 {
-            return Result.Ok(result);
+    @cfg(any(target_os = "linux", target_os = "macos")) {
+        let reservation = size.checked_add(PAGE_SIZE).ok_or(AllocError.CapacityOverflow { requested: size })?;
+        let raw = os_map_pages(reservation)?;
+        let base = raw as Int;
+        let aligned = align_up(base, PAGE_SIZE);
+        let prefix = aligned - base;
+        let suffix = reservation - prefix - size;
+        if prefix > 0 {
+            if let Result.Err(error) = os_munmap(raw, prefix) {
+                os_munmap(raw, reservation);
+                return Result.Err(error);
+            }
         }
-
-        // Fall back to regular pages
-        let result = mmap(
-            0 as &unsafe Byte,
-            size,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS,
-            -1,
-            0
-        );
-
-        if (result as Int) == -1 {
-            return Result.Err(AllocError.MmapFailed { code: sys.linux.tls.get_errno() });
+        if suffix > 0 {
+            if let Result.Err(error) = os_munmap((aligned + size) as &unsafe Byte, suffix) {
+                os_munmap(aligned as &unsafe Byte, size + suffix);
+                return Result.Err(error);
+            }
         }
-
-        // Advise kernel about huge pages
-        madvise(result, size, MADV_HUGEPAGE);
-
-        return Result.Ok(result);
+        return Result.Ok(aligned as &unsafe Byte);
     }
-
-    @cfg(target_os = "macos") {
-        let result = mmap(
-            0 as &unsafe Byte,
-            size,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANON,
-            -1,
-            0
-        );
-
-        if (result as Int) == -1 {
-            return Result.Err(AllocError.MmapFailed { code: sys.darwin.libsystem.errno() });
-        }
-
-        return Result.Ok(result);
-    }
-
     @cfg(target_os = "windows") {
-        let result = VirtualAlloc(
-            0 as &unsafe Byte,
-            size,
-            MEM_COMMIT | MEM_RESERVE,
-            PAGE_READWRITE
-        );
-
-        if (result as Int) == 0 {
+        let address = VirtualAlloc(0 as &unsafe Byte, size, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+        if (address as Int) == 0 {
             return Result.Err(AllocError.MmapFailed { code: sys.windows.kernel32.GetLastError() as Int });
         }
-
-        return Result.Ok(result);
+        return Result.Ok(address);
     }
-
-    // No @cfg block matched: this build targets an OS we don't have
-    // a kernel-page allocator for. Surface as a typed error so the
-    // caller can fall back to a different allocator strategy or
-    // refuse the operation explicitly — better than panicking from
-    // inside the allocator hot path.
     Result.Err(AllocError.UnsupportedOs { op: "mmap" })
 }
 
-/// Deallocate memory via munmap/VirtualFree
+@cfg(target_os = "linux")
+fn os_map_pages(size: Int) -> Result<&unsafe Byte, AllocError> {
+    let flags = MAP_PRIVATE | MAP_ANONYMOUS;
+    match mmap_flags(0, size, PROT_READ | PROT_WRITE, flags, -1, 0) {
+        Result.Ok(address) => {
+            madvise(address, size as USize, MADV_HUGEPAGE);
+            Result.Ok(address)
+        }
+        Result.Err(error) => Result.Err(AllocError.MmapFailed { code: error.code }),
+    }
+}
+
+@cfg(target_os = "macos")
+fn os_map_pages(size: Int) -> Result<&unsafe Byte, AllocError> {
+    let address = unsafe { mmap_ffi(0, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0) };
+    if address == -1 { return Result.Err(AllocError.MmapFailed { code: sys.darwin.libsystem.errno() }); }
+    Result.Ok(address as &unsafe Byte)
+}
+
+/// Release precisely the selected mapping or the indicated POSIX subrange.
 fn os_munmap(ptr: &unsafe Byte, size: Int) -> Result<(), AllocError> {
     @cfg(target_os = "linux") {
-        let result = munmap(ptr, size);
-        if result != 0 {
-            return Result.Err(AllocError.MunmapFailed { code: sys.linux.tls.get_errno() });
-        }
-        return Result.Ok(());
+        return match munmap(ptr, size) {
+            Result.Ok(()) => Result.Ok(()),
+            Result.Err(error) => Result.Err(AllocError.MunmapFailed { code: error.code }),
+        };
     }
-
     @cfg(target_os = "macos") {
-        let result = munmap(ptr, size);
-        if result != 0 {
+        if unsafe { munmap(ptr as Int, size) } != 0 {
             return Result.Err(AllocError.MunmapFailed { code: sys.darwin.libsystem.errno() });
         }
         return Result.Ok(());
     }
-
     @cfg(target_os = "windows") {
-        let result = VirtualFree(ptr, 0, MEM_RELEASE);
-        if !result {
+        if !VirtualFree(ptr, 0, MEM_RELEASE) {
             return Result.Err(AllocError.MunmapFailed { code: sys.windows.kernel32.GetLastError() as Int });
         }
         return Result.Ok(());
     }
-
-    // See [`os_mmap`] above — typed error rather than `unreachable()`
-    // for forward compatibility with new target OSes.
     Result.Err(AllocError.UnsupportedOs { op: "munmap" })
-}
-
-// =============================================================================
-// Thread-Local Storage
-// =============================================================================
-
-/// Thread-local heap storage
-@thread_local
-static mut LOCAL_HEAP: Maybe<AllocatorLocalHeap> = Maybe.None;
-
-/// Get or create the thread-local heap
-@inline
-fn get_local_heap() -> &mut AllocatorLocalHeap {
-    unsafe {
-        match LOCAL_HEAP {
-            Maybe.Some(ref mut heap) => heap,
-            Maybe.None => {
-                // Get thread ID from TLS
-                let tid = get_thread_id();
-                LOCAL_HEAP = Maybe.Some(AllocatorLocalHeap.new(tid));
-                LOCAL_HEAP.as_mut().unwrap()
-            }
-        }
-    }
-}
-
-/// Get current thread ID
-@inline
-fn get_thread_id() -> UInt32 {
-    @cfg(target_os = "linux") {
-        return sys.linux.tls.get_tid_fast();
-    }
-
-    @cfg(target_os = "macos") {
-        return sys.darwin.tls.get_tid_fast().unwrap_or(0) as UInt32;
-    }
-
-    @cfg(target_os = "windows") {
-        return sys.windows.tls.get_tid_fast().unwrap_or(0);
-    }
 }
 
 // =============================================================================
@@ -1284,7 +1058,7 @@ public fn cbgr_realloc(
     old_size: Int,
     new_size: Int,
     align: Int,
-) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
     match cbgr_alloc(new_size, align) {
         Result.Ok(new_result) => {
             let new_ptr = new_result.0;
@@ -1311,22 +1085,10 @@ public fn cbgr_realloc(
     }
 }
 
-/// Get allocation header from user pointer (for CBGR validation).
+/// Read the live inline header of a block from `cbgr_alloc` or `cbgr_realloc`.
 @inline
-public fn get_header_from_ptr(ptr: &unsafe Byte) -> &AllocationHeader {
-    let page_base = ((ptr as Int) & !(PAGE_SIZE - 1)) as &AllocPageHeader;
-
-    unsafe {
-        if is_slab_page(page_base) {
-            // Small allocation - synthesize header info from page
-            // This is a bit of a hack - we return a reference to the page header
-            // which has compatible generation/epoch fields at the same offsets
-            page_base as &AllocationHeader
-        } else {
-            // Large allocation - header is before user data
-            AllocationHeader.from_user_ptr(ptr)
-        }
-    }
+public unsafe fn get_header_from_ptr(ptr: &unsafe Byte) -> &AllocationHeader {
+    unsafe { AllocationHeader.from_user_ptr(ptr) }
 }
 
 // =============================================================================
@@ -1342,39 +1104,13 @@ public fn get_header_from_ptr(ptr: &unsafe Byte) -> &AllocationHeader {
 // Spec: new-arch-spec.md Appendix F.3
 // =============================================================================
 
-/// Context slot ID for the allocator.
-/// Reserved in the compiler's context slot allocation.
-public const CONTEXT_SLOT_ALLOCATOR: UInt8 = 1;
-
-/// Allocator protocol for context-based allocation.
-///
-
-/// Custom allocators implement this protocol and can be provided
-/// via the context system using `provide`.
-///
-
-/// # Example
-///
-
-/// ```verum
-/// type ArenaAllocator implements Allocator {
-///  fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
-///  // Arena allocation logic
-///  }
-///  // ...
-/// }
-///
-
-/// provide ArenaAllocator.new() as Allocator {
-///  // All allocations in this scope use the arena
-/// }
-/// ```
+/// Operations supplied by an allocator instance.
 public type Allocator is protocol {
     /// Allocate memory with CBGR tracking.
-    fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError>;
+    fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError>;
 
     /// Allocate zeroed memory with CBGR tracking.
-    fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError>;
+    fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError>;
 
     /// Deallocate memory.
     fn dealloc(&self, ptr: &unsafe Byte) -> Result<(), AllocError>;
@@ -1386,7 +1122,7 @@ public type Allocator is protocol {
         old_size: Int,
         new_size: Int,
         align: Int,
-    ) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError>;
+    ) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError>;
 };
 
 /// Global allocator wrapper that implements the Allocator protocol.
@@ -1395,12 +1131,12 @@ public type GlobalAllocator is ();
 
 implement Allocator for GlobalAllocator {
     @inline
-    fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+    fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
         cbgr_alloc(size, align)
     }
 
     @inline
-    fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+    fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
         cbgr_alloc_zeroed(size, align)
     }
 
@@ -1415,81 +1151,50 @@ implement Allocator for GlobalAllocator {
         old_size: Int,
         new_size: Int,
         align: Int,
-    ) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+    ) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
         cbgr_realloc(ptr, old_size, new_size, align)
     }
 }
 
-/// Global allocator singleton.
-static GLOBAL_ALLOCATOR: GlobalAllocator = GlobalAllocator;
+/// Allocation operations available to a lexical scope. Addresses remain valid
+/// until their allocator releases or resets the storage.
+public context AllocationContext {
+    fn alloc(size: Int, align: Int) -> Result<(*mut Byte, UInt32, UInt16), AllocError>;
+    fn alloc_zeroed(size: Int, align: Int) -> Result<(*mut Byte, UInt32, UInt16), AllocError>;
+    fn dealloc(ptr: *mut Byte) -> Result<(), AllocError>;
+    fn realloc(ptr: *mut Byte, old_size: Int, new_size: Int, align: Int)
+        -> Result<(*mut Byte, UInt32, UInt16), AllocError>;
+}
 
-/// Get the current allocator from context, or fall back to global.
-///
+/// Borrow an allocator for the duration of a `provide AllocationContext` scope.
+public type AllocationProvider is { allocator: &dyn Allocator };
 
-/// This is the main entry point for context-aware allocation.
-/// When a custom allocator is provided via `provide`, it will be used.
-/// Otherwise, the global CBGR allocator is used.
-@inline
-public fn get_allocator() -> &dyn Allocator {
-    // Try to get allocator from context
-    match sys.common.ctx_get(CONTEXT_SLOT_ALLOCATOR) {
-        Maybe.Some(ptr) => unsafe { ptr as &dyn Allocator },
-        Maybe.None => &GLOBAL_ALLOCATOR as &dyn Allocator,
+implement AllocationProvider {
+    public fn new(allocator: &dyn Allocator) -> AllocationProvider { AllocationProvider { allocator } }
+}
+
+fn allocation_address(block: Result<(&unsafe mut Byte, UInt32, UInt16), AllocError>)
+    -> Result<(*mut Byte, UInt32, UInt16), AllocError> {
+    match block {
+        Result.Ok((ptr, generation, epoch)) => Result.Ok((ptr as *mut Byte, generation, epoch)),
+        Result.Err(error) => Result.Err(error),
     }
 }
 
-/// Set a custom allocator in the context.
-///
-
-/// # Safety
-///
-
-/// The allocator must remain valid for the duration of the context scope.
-@inline
-public fn set_context_allocator(allocator: &dyn Allocator) {
-    sys.common.ctx_set(CONTEXT_SLOT_ALLOCATOR, allocator as &unsafe Byte);
-}
-
-/// Clear the custom allocator from context (revert to global).
-@inline
-public fn clear_context_allocator() {
-    sys.common.ctx_clear(CONTEXT_SLOT_ALLOCATOR);
-}
-
-// =============================================================================
-// Context-Aware Allocation Functions
-// =============================================================================
-
-/// Allocate using the context allocator (or global if none provided).
-///
-
-/// This is the recommended way to allocate when you want to respect
-/// context-provided allocators.
-@inline
-public fn ctx_alloc(size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
-    get_allocator().alloc(size, align)
-}
-
-/// Allocate zeroed memory using the context allocator.
-@inline
-public fn ctx_alloc_zeroed(size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
-    get_allocator().alloc_zeroed(size, align)
-}
-
-/// Deallocate using the context allocator.
-@inline
-public fn ctx_dealloc(ptr: &unsafe Byte) -> Result<(), AllocError> {
-    get_allocator().dealloc(ptr)
-}
-
-/// Reallocate using the context allocator.
-public fn ctx_realloc(
-    ptr: &unsafe Byte,
-    old_size: Int,
-    new_size: Int,
-    align: Int,
-) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
-    get_allocator().realloc(ptr, old_size, new_size, align)
+implement AllocationProvider {
+    public fn alloc(&self, size: Int, align: Int) -> Result<(*mut Byte, UInt32, UInt16), AllocError> {
+        allocation_address(self.allocator.alloc(size, align))
+    }
+    public fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(*mut Byte, UInt32, UInt16), AllocError> {
+        allocation_address(self.allocator.alloc_zeroed(size, align))
+    }
+    public fn dealloc(&self, ptr: *mut Byte) -> Result<(), AllocError> {
+        self.allocator.dealloc(ptr as &unsafe Byte)
+    }
+    public fn realloc(&self, ptr: *mut Byte, old_size: Int, new_size: Int, align: Int)
+        -> Result<(*mut Byte, UInt32, UInt16), AllocError> {
+        allocation_address(self.allocator.realloc(ptr as &unsafe Byte, old_size, new_size, align))
+    }
 }
 
 // =============================================================================
@@ -1504,112 +1209,54 @@ public type AllocStats is {
     public dealloc_count: UInt64,
     /// Large allocations (direct mmap).
     public large_alloc_count: UInt64,
-    /// Total bytes currently allocated.
+    /// Cumulative payload bytes requested from this slab heap.
     public bytes_allocated: UInt64,
-    /// Total pages in use.
+    /// Number of slab pages currently mapped by this heap.
     public pages_in_use: Int,
 };
 
-/// Get statistics for the current thread's allocator.
-public fn get_alloc_stats() -> AllocStats {
-    let heap = get_local_heap();
-
-    // Count pages in use
-    let mut pages = 0;
-    for i in 0..SIZE_CLASS_COUNT {
-        if (heap.pages[i] as Int) != 0 {
-            pages += 1;
+implement AllocatorLocalHeap {
+    /// Read the counters of this slab heap. Taking a snapshot performs no allocation.
+    public fn stats(&self) -> AllocStats {
+        AllocStats {
+            alloc_count: self.alloc_count,
+            dealloc_count: self.dealloc_count,
+            large_alloc_count: self.large_alloc_count,
+            bytes_allocated: self.bytes_allocated,
+            pages_in_use: self.page_count,
         }
-    }
-
-    AllocStats {
-        alloc_count: heap.alloc_count,
-        dealloc_count: heap.dealloc_count,
-        large_alloc_count: heap.large_alloc_count,
-        bytes_allocated: heap.bytes_allocated,
-        pages_in_use: pages,
     }
 }
 
-/// Get global allocator statistics (aggregated across all threads).
-public fn get_global_alloc_stats() -> AllocStats {
-    lock_page_manager();
-
-    let mut total_pages = 0;
-    for i in 0..SIZE_CLASS_COUNT {
-        total_pages += unsafe { GLOBAL_PAGE_POOLS[i].total_pages };
-    }
-
-    unlock_page_manager();
-
-    // Note: alloc counts are per-thread, so we only report pages here
-    AllocStats {
-        alloc_count: 0,  // Would need global counter
-        dealloc_count: 0,
-        large_alloc_count: 0,
-        bytes_allocated: 0,
-        pages_in_use: total_pages,
-    }
+/// Number of slab pages mapped by the allocator's page manager across threads.
+public fn mapped_slab_pages() -> Int {
+    unsafe { atomic_load_u64(&MAPPED_SLAB_PAGES as *const UInt64, ORDERING_RELAXED) as Int }
 }
 
 // =============================================================================
 // Specialized Allocator Types
 // =============================================================================
 
-/// Tiered allocator with thread-local caching and size class optimization.
-///
-
-/// This is the default high-performance allocator. It uses the CBGR-integrated
-/// allocation system which operates in three tiers:
-///
-
-/// 1. **Thread-local fast path** (~20ns): Small allocations (≤2KB) are served
-///  from thread-local `AllocatorLocalHeap` with no locking. Size-class-based slabs
-///  minimize fragmentation.
-///
-
-/// 2. **Page manager** (~100ns): When thread-local caches are exhausted,
-///  new 64KB pages are carved from pre-allocated 2MB chunks with CBGR
-///  metadata (generation counters, epoch capabilities).
-///
-
-/// 3. **OS backend** (~1μs): Large allocations (>2KB) use direct mmap/
-///  VirtualAlloc with inline allocation headers.
-///
-
-/// This allocator delegates to the global CBGR allocation infrastructure,
-/// which provides the tiered behavior automatically.
+/// Stateless implementation of Allocator backed by the global CBGR intrinsics.
 public type TieredAllocator is ();
 
 implement TieredAllocator {
-    /// Initialize the tiered allocator.
-    ///
-
-    /// The underlying AllocatorLocalHeap and page infrastructure is initialized
-    /// lazily on first allocation per thread.
     public fn init() -> Result<TieredAllocator, AllocError> {
         Result.Ok(TieredAllocator())
     }
 
-    /// Shutdown the allocator and release thread-local caches.
-    ///
-
-    /// After shutdown, any outstanding allocations remain valid but new
-    /// allocations through this allocator will fail.
-    public fn shutdown(&self) {
-        // Thread-local caches are cleaned up when threads exit.
-        // Global pages are reclaimed during process shutdown.
-    }
+    /// The provider owns no separate pages or caches.
+    public fn shutdown(&self) {}
 }
 
 implement Allocator for TieredAllocator {
     @inline
-    fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+    fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
         cbgr_alloc(size, align)
     }
 
     @inline
-    fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+    fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
         cbgr_alloc_zeroed(size, align)
     }
 
@@ -1624,7 +1271,7 @@ implement Allocator for TieredAllocator {
         old_size: Int,
         new_size: Int,
         align: Int,
-    ) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+    ) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
         cbgr_realloc(ptr, old_size, new_size, align)
     }
 }
@@ -1680,7 +1327,7 @@ implement SimpleAllocator {
 }
 
 implement Allocator for SimpleAllocator {
-    fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+    fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
         let result = cbgr_alloc(size, align);
         if result is Result.Ok(_) {
             self.active_allocs.fetch_add(1, MemoryOrdering.Relaxed);
@@ -1689,7 +1336,7 @@ implement Allocator for SimpleAllocator {
         result
     }
 
-    fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+    fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
         let result = cbgr_alloc_zeroed(size, align);
         if result is Result.Ok(_) {
             self.active_allocs.fetch_add(1, MemoryOrdering.Relaxed);
@@ -1712,7 +1359,7 @@ implement Allocator for SimpleAllocator {
         old_size: Int,
         new_size: Int,
         align: Int,
-    ) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+    ) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
         let result = cbgr_realloc(ptr, old_size, new_size, align);
         if result is Result.Ok(_) {
             self.total_bytes.fetch_add(new_size - old_size, MemoryOrdering.Relaxed);
@@ -1849,7 +1496,7 @@ implement MemStackAllocator {
 }
 
 implement Allocator for MemStackAllocator {
-    fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+    fn alloc(&self, size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
         if size <= 0 { return Result.Err(AllocError.InvalidSize { size: size }); }
         if align <= 0 || (align & (align - 1)) != 0 {
             return Result.Err(AllocError.InvalidAlignment { alignment: align });
@@ -1867,12 +1514,12 @@ implement Allocator for MemStackAllocator {
             if self.offset.compare_exchange(previous, end, MemoryOrdering.Relaxed, MemoryOrdering.Relaxed) is Result.Ok(_) {
                 self.alloc_count.fetch_add(1, MemoryOrdering.Relaxed);
                 self.peak_usage.fetch_max(end, MemoryOrdering.Relaxed);
-                return Result.Ok(((address + padding) as &unsafe Byte, 0_u32, 0_u16));
+                return Result.Ok(((address + padding) as &unsafe mut Byte, 0_u32, 0_u16));
             }
         }
     }
 
-    fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+    fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
         let result = self.alloc(size, align);
         match result {
             Result.Ok((ptr, gen, caps)) => {
@@ -1897,7 +1544,7 @@ implement Allocator for MemStackAllocator {
         old_size: Int,
         new_size: Int,
         align: Int,
-    ) -> Result<(&unsafe Byte, UInt32, UInt16), AllocError> {
+    ) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError> {
         // For bump allocators, realloc allocates new space and copies.
         // The old space is "leaked" (reclaimed on reset).
         let result = self.alloc(new_size, align);

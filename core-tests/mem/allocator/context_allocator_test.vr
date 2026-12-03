@@ -1,0 +1,48 @@
+module context_allocator_test;
+
+mount core.base.result.Result;
+mount core.intrinsics.runtime.mem_raw.{load_byte, store_byte};
+mount core.mem.allocator.{
+    AllocationContext, AllocationProvider, Allocator, AllocError, GlobalAllocator, MemStackAllocator,
+};
+
+fn write_in_context(size: Int) -> Int using [AllocationContext] {
+    let first = match AllocationContext.alloc_zeroed(size, 8) {
+        Result.Ok((ptr, _, _)) => ptr,
+        Result.Err(AllocError.OutOfMemory { requested }) => return -requested,
+        Result.Err(_) => return -1,
+    };
+    if load_byte(first as Int + size - 1) != 0 { return 1; }
+    store_byte(first as Int + size - 1, 73);
+    let resized = match AllocationContext.realloc(first, size, size + 8, 8) {
+        Result.Ok((ptr, _, _)) => ptr, Result.Err(_) => return 2,
+    };
+    let last = load_byte(resized as Int + size - 1);
+    if AllocationContext.dealloc(resized) is Result.Err(_) { return 3; }
+    last
+}
+
+fn check_small_provider(arena: &MemStackAllocator) -> Int {
+    provide AllocationContext = AllocationProvider.new(arena as &dyn Allocator);
+    if write_in_context(256) != -256 { return 6; }
+    write_in_context(16)
+}
+
+fn nested_provider_control() -> Int {
+    let global: GlobalAllocator = GlobalAllocator;
+    provide AllocationContext = AllocationProvider.new(&global as &dyn Allocator);
+    let outer = write_in_context(256);
+    if outer != 73 { return outer; }
+    let mut arena = match MemStackAllocator.init(96) {
+        Result.Ok(value) => value, Result.Err(_) => return 5,
+    };
+    let inner = check_small_provider(&arena);
+    arena.shutdown();
+    if inner != 73 { return inner; }
+    write_in_context(256)
+}
+
+@test
+fn enclosing_allocator_is_restored_after_a_nested_provider() {
+    assert_eq(nested_provider_control(), 73);
+}

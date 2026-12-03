@@ -285,6 +285,24 @@ public type AllocationHeader is {
 };
 
 implement AllocationHeader {
+    /// Initialize the scalar fields of a newly mapped, exclusively owned large allocation.
+    public(in core.mem) unsafe fn init_large_at(
+        header: *mut AllocationHeader, size: UInt32, alignment: UInt16,
+        generation: UInt32, epoch: UInt16, capabilities: UInt16,
+    ) {
+        unsafe {
+            (*header).size = size;
+            (*header).alignment = alignment;
+            (*header).base_offset = 0;
+            (*header).generation = generation;
+            (*header).epoch_and_caps = ((capabilities as UInt32) << 16) | epoch as UInt32;
+            (*header).type_id = 0;
+            (*header).flags = FLAG_LARGE;
+            (*header).ref_count = 1;
+            (*header).total = 0;
+        }
+    }
+
     /// Create a new allocation header.
     public fn new(
         size: UInt32,
