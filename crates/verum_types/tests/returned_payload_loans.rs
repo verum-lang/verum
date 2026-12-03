@@ -459,6 +459,49 @@ fn a_typed_exchange_returns_the_previous_slots_contents() {
     }
 }
 
+const EXCHANGING_CELL: &str = r#"
+        type Cell<T> is Vacant | Occupied(T);
+        fn exchange<T>(slot:&mut T, replacement:T)->T { @intrinsic("replace",slot,replacement) }
+        implement<T> Cell<T> {
+            fn take(&mut self)->Cell<T> { exchange(self,Cell.Vacant) }
+        }
+    "#;
+
+#[test]
+fn moving_a_slots_contents_back_does_not_keep_its_address_borrowed() {
+    for (params, ty) in [("<T>", "T"), ("", "&Int"), ("", "Int")] {
+        for operation in ["slot.take()", "exchange(slot,Cell.Vacant)"] {
+            let program = format!("{EXCHANGING_CELL} fn restore{params}(slot:&mut Cell<{ty}>) {{
+                let original={operation}; *slot=original;
+            }}");
+            let errors = imported_diagnostics([("consumer", program.into())]);
+            assert!(errors.is_empty(), "{params} {ty} {operation}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn moving_an_input_payload_preserves_its_source_and_exclusive_ownership() {
+    let transfer = "fn transfer(src:&mut Cell<&Int>,dst:&mut Cell<&Int>) { *dst=src.take(); }";
+    let good = imported_diagnostics([("consumer",format!("{EXCHANGING_CELL} {transfer}").into())]);
+    assert!(good.is_empty(), "{good:?}");
+    for (program, reason) in [
+        ("fn read()->Cell<&Int> { let small=17; let mut src=Cell.Occupied(&small); src.take() }",
+            "does not live long enough"),
+        ("fn set(dst:&mut Cell<&Int>) { let small=17; let _=exchange(dst,Cell.Occupied(&small)); }",
+            "does not live long enough"),
+        ("fn set(dst:&mut Cell<&Int>) { let small=17; let mut src=Cell.Occupied(&small); transfer(&mut src,dst); }",
+            "does not live long enough"),
+        ("fn set(src:&mut Cell<&mut Int>, dst:&mut Cell<&mut Int>) { let old=src.take(); *src=old; *dst=old; }",
+            "used after move"),
+        ("type Label is { number:Int }; implement Label { fn take(&mut self)->Cell<&Int> { Cell.Occupied(&self.number) } }
+          fn read(mut label:Label)->Cell<&Int> { label.take() }", "does not live long enough"),
+    ] {
+        let errors = imported_diagnostics([("consumer", format!("{EXCHANGING_CELL} {transfer} {program}").into())]);
+        assert!(errors.iter().any(|error| error.contains(reason)), "{program}: {errors:?}");
+    }
+}
+
 #[test]
 fn an_exchanging_signature_cannot_return_a_local_storage_address() {
     let errors = diagnostics(

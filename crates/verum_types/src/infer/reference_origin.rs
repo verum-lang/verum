@@ -801,9 +801,9 @@ impl TypeChecker {
             self.aggregate_origins(value, ty)
         };
         origins.into_iter().map(|origin| {
-            let name = self.ctx.env.record_storage_name(origin.binding)?;
+            let (name, binding) = self.ctx.env.loan_input_source(origin.binding)?;
             let parameter = self.ctx.env.record_source(&name, true)?;
-            (parameter.binding == origin.binding && self.current_function_params.contains(&name))
+            (parameter.binding == binding && self.current_function_params.contains(&name))
                 .then_some(name)
         }).collect()
     }
@@ -1463,7 +1463,7 @@ impl TypeChecker {
             && let Some((place, _)) = self.call_input_place(receiver)
             && self.ctx.env.storage_has_payload_origins(place.binding)
             && self.checked_receiver_exchange_result(span)
-            && let Some(origins) = self.ctx.env.referent_value_origins(&place)
+            && let Some(origins) = self.ctx.env.exchanged_value_origins(&place)
         {
             self.record_owned_value_origins(span, Some(origins), true);
             return Ok(());
@@ -2869,8 +2869,13 @@ impl TypeChecker {
         let Some((destination, element, replacement)) = self.exchanged_slot(span, args, params, result) else {
             return Ok(None);
         };
-        let Some(old) = self.ctx.env.referent_value_origins(&destination) else { return Ok(None) };
         // Capture the old contents before retaining any loan in the new value.
+        let old = if self.carries_stored_loan(&element) {
+            let Some(origins) = self.ctx.env.exchanged_value_origins(&destination) else { return Ok(None) };
+            origins
+        } else {
+            List::new()
+        };
         self.record_owned_value_origins(span, Some(old), true);
         let accounted_for = match replacement.and_then(|index| args.get(index)) {
             Some(value) => self.retain_slot_payload_at(destination, value, &element, span)?,

@@ -1438,6 +1438,9 @@ impl<'a> IndirectWriteBounds<'a> {
 #[derive(Clone, Debug)]
 pub(crate) enum ReferenceOrigin {
     Parameter(Span),
+    /// A lifetime bound for the old contents of an exclusively borrowed input.
+    /// It identifies the source parameter without denoting its slot address.
+    InputPayload(u64),
     Exact(crate::ty::RecordReceiver),
     /// The address lies inside this storage. A dynamic element index gives a
     /// lifetime bound, but cannot identify a field for writes or type witnesses.
@@ -1463,6 +1466,7 @@ pub(crate) type RecordFieldOrigins = Map<Text, List<crate::ty::RecordReceiver>>;
 #[derive(Clone, Copy)]
 enum StoredRead {
     Referent,
+    Exchanged(u64),
     CollectionElement,
     InlineField,
 }
@@ -2093,7 +2097,7 @@ impl TypeEnv {
         if reference {
             match place.reference.as_ref()? {
                 ReferenceOrigin::Exact(source) => return Some(source.clone()),
-                ReferenceOrigin::Interior(_) | ReferenceOrigin::RawAddress(_) | ReferenceOrigin::Candidates(_) | ReferenceOrigin::BorrowBounds(_) | ReferenceOrigin::OwnedPayload(_)
+                ReferenceOrigin::InputPayload(_) | ReferenceOrigin::Interior(_) | ReferenceOrigin::RawAddress(_) | ReferenceOrigin::Candidates(_) | ReferenceOrigin::BorrowBounds(_) | ReferenceOrigin::OwnedPayload(_)
                 | ReferenceOrigin::OwnedRecord { .. } => return None,
                 ReferenceOrigin::Parameter(_) => {}
             }
@@ -2342,6 +2346,46 @@ impl TypeEnv {
         self.stored_value_origins(source, StoredRead::Referent)
     }
 
+    /// A typed exchange transfers the previous value. Its pre-existing loans
+    /// originate in the caller, but they do not borrow the input slot itself.
+    /// Keep a distinct lifetime bound for this input and all loans inserted
+    /// since it arrived. A projected slot may still depend on sibling storage.
+    pub(crate) fn exchanged_value_origins(
+        &mut self, source: &crate::ty::RecordReceiver,
+    ) -> Option<List<crate::ty::RecordReceiver>> {
+        let mut scope = self;
+        loop {
+            let input = scope.record_places.values().find(|place| place.id == Some(source.binding))
+                .map(|place| (matches!(place.reference, Some(ReferenceOrigin::Parameter(_))), place.loan_region));
+            if let Some((is_input, region)) = input {
+                if !is_input || !source.fields.is_empty() {
+                    return scope.referent_value_origins(source);
+                }
+                let key = format!("<input payload {}>", source.binding).into();
+                let payload = scope.record_places.entry(key).or_insert_with(|| RecordPlace {
+                    loan_region: region,
+                    reference: Some(ReferenceOrigin::InputPayload(source.binding)),
+                    ..Default::default()
+                });
+                let read = StoredRead::Exchanged(payload.identity()?);
+                return scope.stored_value_origins(source, read);
+            }
+            scope = scope.parent.as_deref_mut()?;
+        }
+    }
+
+    /// Attribute a returned payload loan to the original input when a checked
+    /// body determines which caller arguments can reach the result.
+    pub(crate) fn loan_input_source(&self, binding: u64) -> Option<(Text, u64)> {
+        let scopes = std::iter::successors(Some(self), |env| env.parent.as_deref());
+        let (name, place) = scopes.flat_map(|env| env.record_places.iter())
+            .find(|(_, place)| place.id == Some(binding))?;
+        match place.reference {
+            Some(ReferenceOrigin::InputPayload(input)) => Some((self.record_storage_name(input)?, input)),
+            _ => Some((name.clone(), binding)),
+        }
+    }
+
     /// An incoming collection's pre-existing elements belong to the caller.
     /// Moving an element borrows no local storage in the callee. Loans added
     /// by this activation still travel with that element.
@@ -2380,10 +2424,14 @@ impl TypeEnv {
                     Some(ReferenceOrigin::Parameter(_)) => match read {
                         StoredRead::CollectionElement => List::new(),
                         StoredRead::Referent => List::from_single(source.clone()),
+                        StoredRead::Exchanged(binding) => List::from_single(crate::ty::RecordReceiver {
+                            binding, fields: List::new(),
+                        }),
                         StoredRead::InlineField => List::from_single(crate::ty::RecordReceiver {
                             binding: source.binding, fields: List::new(),
                         }),
                     },
+                    Some(ReferenceOrigin::InputPayload(_)) => return None,
                     Some(ReferenceOrigin::RawAddress(_)) | None => List::new(),
                 };
                 for origin in &place.inserted_origins {
@@ -2411,7 +2459,7 @@ impl TypeEnv {
                 .find(|(_, place)| place.id == Some(id))
             {
                 return (!returning
-                    || !matches!(place.reference, Some(ReferenceOrigin::Parameter(_))))
+                    || !matches!(place.reference, Some(ReferenceOrigin::Parameter(_) | ReferenceOrigin::InputPayload(_))))
                 .then(|| if scope.expression_temporaries.contains(&id) { "<temporary value>".into() } else { name.clone() });
             }
             if !returning {

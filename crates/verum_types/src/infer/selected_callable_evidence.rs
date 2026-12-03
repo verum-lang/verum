@@ -259,15 +259,21 @@ impl TypeChecker {
             || !matches!(parameter.kind, verum_ast::FunctionParamKind::SelfRefMut)
         { return false; }
         let Some(verum_ast::FunctionBody::Block(block)) = declaration.body.as_ref() else { return false; };
-        let Some(Expr { kind: ExprKind::Match { expr: subject, arms }, .. }) = block.expr.as_deref() else { return false; };
+        let Some(tail) = block.expr.as_deref() else { return false; };
+        let (subject, arms) = match &tail.kind {
+            ExprKind::Match { expr, arms } => (expr.as_ref(), arms.as_slice()),
+            ExprKind::Call { .. } if block.stmts.is_empty() => (tail, &[][..]),
+            _ => return false,
+        };
         let ExprKind::Call { args, .. } = &subject.kind else { return false; };
+        if args.len() != 2 { return false; }
+        let Some(receiver) = args.iter().position(|argument| matches!(&argument.kind, ExprKind::Path(path)
+            if matches!(path.segments.as_slice(), [verum_ast::PathSegment::SelfValue]))) else { return false; };
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
         let mut remaining = MAX_SOURCE_CALL_STEPS;
         let Some(checker) = self.checked_projection_owner(call, &graph, &mut remaining, false) else { return false; };
         let Some((slot, Some(replacement))) = checker.exchange_parameters(subject.span) else { return false; };
-        args.get(slot).is_some_and(|argument| matches!(&argument.kind, ExprKind::Path(path)
-            if matches!(path.segments.as_slice(), [verum_ast::PathSegment::SelfValue])))
-            && args.get(replacement).is_some_and(|value|
+        slot == receiver && args.get(replacement).is_some_and(|value|
                 crate::infer::returned_values::exchange_transfers_values(&checker, &block.stmts, value, arms))
     }
 

@@ -1,0 +1,76 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: maybe, ownership, drop
+// @description: Taking and restoring an optional value preserves its original referent or owner.
+
+module app.slot_payload_return;
+mount core.base.memory.{drop, replace};
+mount core.sync.{AtomicInt, MemoryOrdering};
+
+static RETIRED: AtomicInt = AtomicInt.new(0);
+
+type affine Resource is { amount: Int };
+implement Drop for Resource {
+    fn drop(&mut self) { let _ = RETIRED.fetch_add(1, MemoryOrdering.SeqCst); }
+}
+
+fn restore<T>(slot: &mut Maybe<T>) {
+    let previous = slot.take();
+    *slot = previous;
+}
+
+fn restore_by_exchange<T>(slot: &mut Maybe<T>) {
+    let previous = replace(slot, Maybe.None);
+    *slot = previous;
+}
+
+fn restore_and_recover<T>(slot: &mut Maybe<T>) -> Maybe<T> {
+    let previous = slot.take();
+    *slot = previous;
+    slot.take()
+}
+
+fn probe_external_references() -> Int {
+    let first = 41;
+    let second = 32;
+    let mut left = Maybe.Some(&first);
+    let mut right = Maybe.Some(&second);
+    let one = restore_and_recover(&mut left);
+    let two = restore_and_recover(&mut right);
+    match (one, two) {
+        (Maybe.Some(x), Maybe.Some(y)) => *x + *y,
+        _ => -1,
+    }
+}
+
+fn probe_owned_value() -> Int {
+    let before = RETIRED.load(MemoryOrdering.SeqCst);
+    let mut slot = Maybe.Some(Resource { amount: 73 });
+    restore(&mut slot);
+    restore_by_exchange(&mut slot);
+    if RETIRED.load(MemoryOrdering.SeqCst) != before { return -1; }
+    let result = match &slot {
+        Maybe.Some(ref resource) => resource.amount,
+        Maybe.None => -2,
+    };
+    drop(slot);
+    if RETIRED.load(MemoryOrdering.SeqCst) == before + 1 { result } else { -3 }
+}
+
+fn probe_empty() -> Int {
+    let mut slot: Maybe<Resource> = Maybe.None;
+    let before = RETIRED.load(MemoryOrdering.SeqCst);
+    restore(&mut slot);
+    restore_by_exchange(&mut slot);
+    match slot {
+        Maybe.None if RETIRED.load(MemoryOrdering.SeqCst) == before => 73,
+        _ => -1,
+    }
+}
+
+fn main() {
+    assert_eq(probe_external_references(), 73);
+    assert_eq(probe_owned_value(), 73);
+    assert_eq(probe_empty(), 73);
+}
