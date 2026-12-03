@@ -461,6 +461,12 @@ implement DynTensor<USize> {
 }
 
 implement DynTensor<Float> {
+    public(in core.math) fn sample_nucleus(&self, p: Float) -> U32 {
+        assert(self.numel() > 0, "nucleus sampling needs at least one logit");
+        assert(p >= 0.0 && p <= 1.0, "nucleus probability must be between zero and one");
+        @vbc(SAMPLE_TOP_P, self.data.storage, p)
+    }
+
     /// Store integral quantization codes in signed bytes while retaining their shape.
     public(in core.math) fn to_i8(&self) -> DynTensor<I8> {
         let storage: TensorStorage = @vbc(TENSOR_CAST, self.data.storage, core.intrinsics.tensor.DTYPE_I8);

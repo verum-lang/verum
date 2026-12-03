@@ -1,0 +1,22 @@
+// @test: run-interpreter
+// @expected-exit: 0
+// @tier: 0
+// @level: L2
+// @tags: math, tensor, sampling
+
+module agent_nucleus_sampling;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.DynTensor;
+mount core.math.agent.sample_top_p;
+fn probe_sampling() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let logits: List<Float> = [-50.0, -50.0, 50.0, -50.0];
+    let scores = DynTensor<Float>.from_slice(logits.as_slice(), &[1, 4]);
+    assert(sample_top_p(&scores, 0.9) == 2, "highest logit occupies the third storage element");
+    assert(sample_top_p(&scores, 0.0) == 2, "zero mass selects the most likely token");
+    let other: List<Float> = [-20.0, 20.0];
+    let next = DynTensor<Float>.from_slice(other.as_slice(), &[2]);
+    assert(sample_top_p(&next, 0.5) == 1, "sampling must use this allocation");
+    73
+}
+fn main() -> Int { if probe_sampling() == 73 { 0 } else { 1 } }

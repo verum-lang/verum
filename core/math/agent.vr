@@ -986,7 +986,7 @@ public fn paged_attention(
 
 // Sample tokens using top-p (nucleus) sampling
 public fn sample_top_p(logits: &DynTensor<Float>, p: Float) -> U32 {
-    @vbc(SAMPLE_TOP_P, logits, p)
+    logits.sample_nucleus(p)
 }
 
 // Sample tokens using temperature
