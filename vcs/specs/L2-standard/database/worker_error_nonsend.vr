@@ -1,0 +1,18 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: database, send, result
+// @expected-error: E405
+// @description: A result carrying a shared, unsynchronized cell cannot cross a worker boundary.
+
+module database_worker_error_nonsend;
+mount core.base.cell.RefCell;
+mount core.base.memory.Shared;
+mount core.sync.Send;
+
+fn handoff<T: Send>(value: T) -> T { value }
+
+fn reject(local: Shared<RefCell<Int>>) {
+    let response: Result<(), Shared<RefCell<Int>>> = Result.Err(local);
+    let _ = handoff(response);
+}

@@ -1,0 +1,16 @@
+// @test: typecheck-pass
+// @tier: 0
+// @level: L2
+// @tags: database, send, result
+// @description: A worker can hand its owned database error back to the caller.
+
+module database_worker_error_send;
+mount core.database.common.error.DbError;
+mount core.sync.Send;
+
+fn handoff<T: Send>(value: T) -> T { value }
+
+fn main() -> Int {
+    let response: Result<(), DbError> = Result.Err(DbError.Cancelled);
+    if handoff(response) is Result.Err(DbError.Cancelled) { 0 } else { 1 }
+}

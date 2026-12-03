@@ -30,6 +30,7 @@ module core.database.common.error;
 
 mount base.{Result, Ok, Err, Text, Maybe, None, Some};
 mount core.io.{IoError, IoErrorKind};
+mount core.sync.Send;
 
 // -----------------------------------------------------------------------------
 // AdapterId — which vendor produced the error / wire frame.
@@ -280,6 +281,9 @@ public type DbError is
     | PoolFailure     { public kind: PoolErrorKind }
     | AuthFailed      { public kind: AuthErrorKind }
     | Adapter(AdapterSpecific);
+
+// Database errors carry owned text, scalar diagnostic data and adapter tags.
+implement Send for DbError {}
 
 implement DbError {
     public(in core.database) fn from_connect_io(error: IoError, host: &Text, adapter: AdapterId) -> DbError {
