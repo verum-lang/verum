@@ -2125,16 +2125,15 @@ implement AsyncRuntime {
         let mut polled_workers = false;
         loop {
             self.drain_expired_timers(turn_started);
-            if self.queues_nonempty() {
-                total_completed += self.process_ready_tasks();
-            } else if polled_workers {
-                break;
-            } else {
+            if !self.queues_nonempty() {
+                if polled_workers { break; }
                 // A worker can wake a parked task. A persistent worker gets
                 // one turn per call so it cannot keep this executor busy.
                 polled_workers = true;
                 poll_workers();
+                if !self.queues_nonempty() { break; }
             }
+            total_completed += self.process_ready_tasks();
         }
         total_completed
     }
