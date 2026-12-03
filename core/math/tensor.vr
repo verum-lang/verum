@@ -460,6 +460,25 @@ implement DynTensor<USize> {
     }
 }
 
+implement DynTensor<Float> {
+    /// Store integral quantization codes in signed bytes while retaining their shape.
+    public(in core.math) fn to_i8(&self) -> DynTensor<I8> {
+        let storage: TensorStorage = @vbc(TENSOR_CAST, self.data.storage, core.intrinsics.tensor.DTYPE_I8);
+        from_storage<I8>(storage, self.device())
+    }
+
+    public(in core.math) fn quantized_matmul(
+        &self, weight: &DynTensor<I8>, scale: &DynTensor<Float>, zero_point: &DynTensor<I8>,
+    ) -> DynTensor<Float> {
+        let device = self.device();
+        assert(device == weight.device() && device == scale.device() && device == zero_point.device(),
+            "quantized matrix operands require the same device");
+        let storage: TensorStorage = @vbc(QUANTIZED_MATMUL,
+            self.data.storage, weight.data.storage, scale.data.storage, zero_point.data.storage);
+        from_storage<Float>(storage, device)
+    }
+}
+
 implement<T: RealField> DynTensor<T> {
     // ---------------------------------------------------------------------
     // Static constructors — mirror the module-level `zeros`/`ones`/`full`
@@ -892,8 +911,10 @@ public fn rand_uniform<T: RealField>(shape: &[USize], low: T, high: T) -> DynTen
     using [Random, ComputeDevice]
     where high > low
 {
-    let r = rand<T>(shape);
-    add(&mul(&r, &full_like(&r, high - low)), &full_like(&r, low))
+    let samples: DynTensor<T> = rand<T>(shape);
+    let width: T = high - low;
+    let scaled: DynTensor<T> = mul_scalar(&samples, width);
+    add_scalar(&scaled, low)
 }
 
 // Create random integer tensor

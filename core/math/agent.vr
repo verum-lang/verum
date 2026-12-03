@@ -23,7 +23,7 @@
 
 // - Flash Attention: O(n) memory instead of O(n²)
 // - PagedAttention: Up to 4x memory efficiency for serving
-// - INT8/INT4 Quantization: 2-4x memory reduction
+// - Per-output-channel 4-bit and 8-bit codes stored in signed bytes
 //
 
 // Spec: math-spec.md §45-48
@@ -42,6 +42,7 @@ mount core.math.tensor.{
     reshape, flatten, unsqueeze, squeeze, transpose, clip,
     sum_axis, mean_axis, min_axis, max_axis, norm_axis,
     div_scalar, index_select, tensor_abs, tensor_dot, tensor_max,
+    eq, full_like, maximum, minimum, tensor_round, zeros_like,
 };
 mount core.collections.deque.Deque;
 mount core.base.memory.replace;
@@ -874,19 +875,19 @@ public type QuantizedLinear is {
 implement QuantizedLinear {
     // Quantize from float linear layer
     public fn from_float(src: &Linear, bits: USize) -> Self {
-        let valid = (bits == 4) || (bits == 8);
-        assert(valid, "only 4-bit and 8-bit quantization supported");
-
-        let weight = src.weight();
+        let parameters = src.parameters();
+        let weight = parameters[0];
         let (quantized, scale, zero_point) = quantize_per_channel(weight, bits);
+        let bias = if parameters.len() == 2 { Maybe.Some((*parameters[1]).clone()) }
+            else { Maybe.None };
 
         QuantizedLinear {
             weight: quantized,
             scale,
             zero_point,
-            bias: src.bias().cloned(),
-            in_features: src.in_features(),
-            out_features: src.out_features(),
+            bias,
+            in_features: weight.dim(1),
+            out_features: weight.dim(0),
         }
     }
 }
@@ -894,7 +895,7 @@ implement QuantizedLinear {
 implement Module<DynTensor<Float>, DynTensor<Float>> for QuantizedLinear {
     fn forward(&self, input: DynTensor<Float>) -> DynTensor<Float> {
         // Dequantize-multiply-accumulate in optimized kernel
-        let mut output = quantized_matmul(&input, &self.weight, &self.scale, &self.zero_point);
+        let mut output = input.quantized_matmul(&self.weight, &self.scale, &self.zero_point);
 
         if let Maybe.Some(bias) = &self.bias {
             output = add(&output, bias);
@@ -918,29 +919,22 @@ public fn quantize_per_channel(
     t: &DynTensor<Float>,
     bits: USize,
 ) -> (DynTensor<I8>, DynTensor<Float>, DynTensor<I8>) {
-    let shift = bits - 1;
-    let qmin = -((1 << shift) as Float);
-    let qmax = (((1 << shift) - 1) as Float);
-
-    // Compute scale and zero point per output channel
-    let min_val = min_axis(t, -1);
-    let max_val = max_axis(t, -1);
-
-    let range = sub(&max_val, &min_val);
-    let scale = div(&range, &full_like(&range, qmax - qmin));
-    let zero_point_f = sub(&full_like(&min_val, qmin), &div(&min_val, &scale));
-    let zero_point_clamped = clip(&zero_point_f, qmin, qmax);
-    let zero_point: DynTensor<I8> = zero_point_clamped.cast();
-
-    // Quantize
-    let scaled = div(t, &unsqueeze(&scale, -1));
-    let zp_unsqueezed = unsqueeze(&zero_point, -1);
-    let zp_float: DynTensor<Float> = zp_unsqueezed.cast();
-    let shifted = add(&scaled, &zp_float);
-    let shifted_clamped = clip(&shifted, qmin, qmax);
-    let quantized: DynTensor<I8> = shifted_clamped.cast();
-
-    (quantized, scale, zero_point)
+    assert(bits == 4 || bits == 8, "only 4-bit and 8-bit quantization supported");
+    assert(t.rank() == 2 && t.dim(0) > 0 && t.dim(1) > 0, "quantization needs a nonempty weight matrix");
+    let qmin = if bits == 4 { -8.0 } else { -128.0 };
+    let qmax = if bits == 4 { 7.0 } else { 127.0 };
+    let low = min_axis(t, -1);
+    let zero = zeros_like(&low);
+    let lower = minimum(&low, &zero);
+    let upper = maximum(&max_axis(t, -1), &zero);
+    let interval = div_scalar(&sub(&upper, &lower), qmax - qmin);
+    // An all-zero channel represents zero exactly with a unit scale.
+    let scale = add(&interval, &eq(&interval, &zero).cast<Float>());
+    let offset = sub(&full_like(&lower, qmin), &div(&lower, &scale));
+    let zero_point = clip(&tensor_round(&offset), qmin, qmax);
+    let rounded = tensor_round(&div(t, &scale.unsqueeze(-1)));
+    let codes = clip(&add(&rounded, &zero_point.unsqueeze(-1)), qmin, qmax);
+    (codes.to_i8(), scale, zero_point.to_i8())
 }
 
 // =============================================================================

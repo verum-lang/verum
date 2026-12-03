@@ -161,7 +161,7 @@ implement Parameter {
     // Create zero-initialized parameter with given shape
     public fn new(shape: &[USize]) -> Self using [ComputeDevice] {
         Parameter {
-            data: zeros(shape),
+            data: zeros<Float>(shape),
             grad: Maybe.None,
             requires_grad: true,
         }
@@ -183,7 +183,7 @@ implement Parameter {
     // Variance = 2 / fan_in
     public fn kaiming_uniform(&mut self, fan_in: USize) using [Random, ComputeDevice] {
         assert(fan_in > 0, "Kaiming initialization requires a positive input fan");
-        let bound = sqrt(6.0 / (fan_in as Float));
+        let bound: Float = sqrt(6.0 / (fan_in as Float));
         self.data = rand_uniform<Float>(self.data.shape(), -bound, bound);
     }
 
@@ -269,13 +269,13 @@ implement Linear {
     public fn new(in_features: USize, out_features: USize, use_bias: Bool) -> Self
         using [Random, ComputeDevice]
     {
-        let mut weight = Parameter.new(&[out_features, in_features]);
+        let mut weight: Parameter = Parameter.new(&[out_features, in_features]);
         weight.kaiming_uniform(in_features);
 
-        let bias = if use_bias {
-            let mut b = Parameter.new(&[out_features]);
-            let bound = 1.0 / sqrt(in_features as Float);
-            b.data = rand_uniform(&[out_features], -bound, bound);
+        let bias: Maybe<Parameter> = if use_bias {
+            let mut b: Parameter = Parameter.new(&[out_features]);
+            let bound: Float = 1.0 / sqrt(in_features as Float);
+            b.data = rand_uniform<Float>(&[out_features], -bound, bound);
             Maybe.Some(b)
         } else {
             Maybe.None
