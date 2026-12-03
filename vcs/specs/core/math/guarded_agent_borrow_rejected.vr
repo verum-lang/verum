@@ -7,7 +7,7 @@
 module dangling_agent_request;
 mount core.base.result.Result;
 mount core.math.agent.Agent;
-mount core.math.internal.Value;
+mount core.encoding.json.JsonValue;
 
 type InvalidAgent is { borrowed: &Text };
 
@@ -16,6 +16,6 @@ implement Agent for InvalidAgent {
         self.borrowed = &observation;
         ""
     }
-    fn act(&mut self, action: Text) -> Result<Value, Error> { Result.Ok(0_u64) }
+    fn act(&mut self, action: Text) -> Result<JsonValue, Error> { Result.Ok(JsonValue.JsonInt(0)) }
     fn reset(&mut self) {}
 }

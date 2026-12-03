@@ -1,0 +1,40 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @tags: math, agent, tools, ownership
+module borrowed_tool_escape;
+mount core.math.agent.{LLMAgent, LlmTokenizer, Tool};
+mount core.math.tensor.DynTensor;
+mount core.math.nn.Module;
+mount core.encoding.json.JsonValue;
+mount core.collections.map.Map;
+
+type EmptyModel is ();
+implement Module<DynTensor<USize>, DynTensor<Float>> for EmptyModel {
+    fn forward(&self, input: DynTensor<USize>) -> DynTensor<Float> { panic("not called") }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+implement LlmTokenizer for EmptyModel {
+    fn encode(&self, input: &Text) -> List<U32> { [] }
+    fn decode(&self, input: &[U32]) -> Text { "" }
+    fn vocab_size(&self) -> USize { 0 }
+}
+
+type BorrowingTool is { label: &Text };
+implement Tool for BorrowingTool {
+    fn name(&self) -> Text { "borrowed" }
+    fn description(&self) -> Text { "" }
+    fn execute(&self, args: &Map<Text, JsonValue>) -> Result<JsonValue, Error> {
+        Result.Ok(JsonValue.JsonInt(self.label.len()))
+    }
+}
+
+fn escape() -> LLMAgent<EmptyModel, EmptyModel> {
+    let source: Text = "local";
+    let observer = BorrowingTool { label: &source };
+    let model: EmptyModel = EmptyModel;
+    let codec: EmptyModel = EmptyModel;
+    LLMAgent.new(model, codec, "tools").with_tool(observer)
+}

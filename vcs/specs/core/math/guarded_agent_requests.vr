@@ -6,7 +6,7 @@
 module guarded_owned_requests;
 mount core.base.result.Result;
 mount core.math.agent.Agent;
-mount core.math.internal.Value;
+mount core.encoding.json.JsonValue;
 mount core.math.guardrails.{GuardedAgent, Guardrail, GuardrailResult, GuardrailChain, LengthGuardrail};
 
 type Journal is { observation: Text, action: Text };
@@ -16,9 +16,9 @@ implement Agent for Journal {
         self.observation = observation;
         "seen"
     }
-    fn act(&mut self, action: Text) -> Result<Value, Error> {
+    fn act(&mut self, action: Text) -> Result<JsonValue, Error> {
         self.action = action;
-        Result.Ok(1_u64)
+        Result.Ok(JsonValue.JsonInt(1))
     }
     fn reset(&mut self) { self.observation = ""; self.action = ""; }
 }
@@ -36,7 +36,8 @@ fn probe_agent_retains_requests() -> Int {
     if wrapped.think("éclair") != "seen" { return 0; }
     match wrapped.act("second") {
         Result.Err(_) => return 0,
-        Result.Ok(value) => if value != 1_u64 { return 0; },
+        Result.Ok(JsonValue.JsonInt(value)) => if value != 1 { return 0; },
+        Result.Ok(_) => return 0,
     }
     let saved = wrapped.inner();
     if saved.observation != "écl" || saved.action != "sec" { return 0; }

@@ -27,7 +27,7 @@
 module core.math.guardrails;
 mount core.math.nn.Module;
 mount core.math.agent.Agent;
-mount core.math.internal.Value;
+mount core.encoding.json.JsonValue;
 mount core.sync.mutex.{Mutex};
 mount core.text.regex.{Regex};
 
@@ -676,7 +676,7 @@ implement<A: Agent, I: Guardrail, O: Guardrail> Agent for GuardedAgent<A, I, O> 
         }
     }
 
-    fn act(&mut self, action: Text) -> Result<Value, Error> {
+    fn act(&mut self, action: Text) -> Result<JsonValue, Error> {
         // Actions bypass output guardrails but check input
         let safe_action = match self.input_guardrails.check_input(&action) {
             GuardrailResult.Pass => action,

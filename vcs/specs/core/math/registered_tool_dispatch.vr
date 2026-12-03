@@ -1,0 +1,189 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, agent, tools, json
+module action_client;
+mount core.math.agent.{Agent, LLMAgent, LlmTokenizer, ReActAgent, Tool};
+mount core.math.tensor.DynTensor;
+mount core.math.nn.Module;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.encoding.json.JsonValue;
+mount core.collections.map.Map;
+
+static mut calls: Int = 0;
+static mut released: Int = 0;
+
+type Score is ();
+implement Tool for Score {
+    fn name(&self) -> Text { "score" }
+    fn description(&self) -> Text { "Add a count to a label's character count" }
+    fn execute(&self, args: &Map<Text, JsonValue>) -> Result<JsonValue, Error> {
+        unsafe { calls += 1; }
+        let label = match args.get("label") {
+            Maybe.Some(JsonValue.JsonString(text)) => text,
+            _ => return Result.Err(Error.new("label must be text")),
+        };
+        let count = match args.get("count") {
+            Maybe.Some(JsonValue.JsonInt(n)) if n >= 0 => n,
+            _ => return Result.Err(Error.new("count must be a nonnegative integer")),
+        };
+        Result.Ok(JsonValue.JsonInt(label.char_count() + count))
+    }
+}
+
+type ScriptModel is ();
+implement Module<DynTensor<USize>, DynTensor<Float>> for ScriptModel {
+    fn forward(&self, input: DynTensor<USize>) -> DynTensor<Float> {
+        provide ComputeDevice = CPUDevice;
+        let ids = input.to_indices();
+        let mut scores: List<Float> = List.new();
+        for i in 0..ids.len() {
+            let next: USize = match ids[i] { 0 => 3, 1 => 4, 5 => 6, 7 => 8, _ => 2 };
+            for k in (0 as USize)..(9 as USize) { scores.push(if k == next { 45.0 } else { -45.0 }); }
+        }
+        DynTensor<Float>.from_slice(scores.as_slice(), &[1, input.dim(1), 9])
+    }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+
+type ActionTokenizer is ();
+implement LlmTokenizer for ActionTokenizer {
+    fn encode(&self, prompt: &Text) -> List<U32> {
+        if prompt.contains("<|user|>\nObservation: 10\n<|end|>") {
+            assert(prompt.contains("<|tool|>\n10\n<|end|>"), "tool result missing from history");
+            return [1_u32];
+        }
+        if prompt.contains("<|user|>\nError:") { return [5_u32]; }
+        if prompt.contains("<|user|>\nstop\n") { return [7_u32]; }
+        return [0_u32];
+    }
+    fn decode(&self, tokens: &[U32]) -> Text {
+        assert(tokens.len() == 1, "script must reach EOS after one token");
+        match tokens[0] {
+            3 => "Action: score(label=\"é,к\", count=7)\nnext line",
+            4 => "Final Answer: computed",
+            6 => "Final Answer: observed error",
+            _ => "No action this turn",
+        }
+    }
+    fn vocab_size(&self) -> USize { 9 }
+}
+
+fn run_direct(input: Text) -> Result<JsonValue, Error> {
+    let model: ScriptModel = ScriptModel;
+    let tokenizer: ActionTokenizer = ActionTokenizer;
+    let score: Score = Score;
+    let mut agent = LLMAgent.new(model, tokenizer, "tools").with_tool(score);
+    agent.act(input)
+}
+
+fn probe_tool_values() -> Int {
+    unsafe { calls = 0; }
+    match run_direct("score(label=\"é,к\", count=7)") {
+        Result.Ok(JsonValue.JsonInt(n)) => assert(n == 10),
+        _ => panic("named arguments did not reach the tool"),
+    }
+    match run_direct("{\"name\":\"score\",\"arguments\":{\"count\":3,\"label\":\"x\"}}") {
+        Result.Ok(JsonValue.JsonInt(n)) => assert(n == 4),
+        _ => panic("JSON arguments did not reach the tool"),
+    }
+    assert(run_direct("missing()") is Result.Err(_));
+    assert(run_direct("score(count=7,count=8)") is Result.Err(_));
+    assert(run_direct("score(label=\"unfinished)") is Result.Err(_));
+    assert(unsafe { calls } == 2);
+    assert(run_direct("score(label=\"ok\",count=-2)") is Result.Err(_));
+    assert(unsafe { calls } == 3);
+    73
+}
+
+fn probe_react() -> Int {
+    unsafe { calls = 0; }
+    let compute: Text = "compute";
+    let stop: Text = "stop";
+    let agent_model: ScriptModel = ScriptModel;
+    let agent_tokenizer: ActionTokenizer = ActionTokenizer;
+    let agent = ReActAgent.new(agent_model, agent_tokenizer).with_max_iterations(2);
+    let scorer: Score = Score;
+    let mut agent = agent.with_tool(scorer);
+    match agent.run(&compute) {
+        Result.Ok(answer) => assert(answer == "computed"),
+        Result.Err(_) => panic("ReAct failed after executing its tool"),
+    }
+    assert(unsafe { calls } == 1);
+    let missing_model: ScriptModel = ScriptModel;
+    let missing_tokenizer: ActionTokenizer = ActionTokenizer;
+    let mut missing = ReActAgent.new(missing_model, missing_tokenizer).with_max_iterations(2);
+    match missing.run(&compute) {
+        Result.Ok(answer) => assert(answer == "observed error"),
+        Result.Err(_) => panic("tool error did not reach the model"),
+    }
+    let bounded_model: ScriptModel = ScriptModel;
+    let bounded_tokenizer: ActionTokenizer = ActionTokenizer;
+    let mut bounded = ReActAgent.new(bounded_model, bounded_tokenizer).with_max_iterations(1);
+    assert(bounded.run(&stop) is Result.Err(_));
+    assert(unsafe { calls } == 1);
+    73
+}
+
+type affine Scaled is { amount: Int };
+implement Drop for Scaled {
+    fn drop(&mut self) { unsafe { released = released * 10 + self.amount; } }
+}
+implement Tool for Scaled {
+    fn name(&self) -> Text { "value" }
+    fn description(&self) -> Text { "Return the configured number" }
+    fn execute(&self, _args: &Map<Text, JsonValue>) -> Result<JsonValue, Error> {
+        Result.Ok(JsonValue.JsonInt(self.amount))
+    }
+}
+
+fn replace_temporary() -> Int {
+    let model: ScriptModel = ScriptModel;
+    let tokenizer: ActionTokenizer = ActionTokenizer;
+    let mut agent = LLMAgent.new(model, tokenizer, "tools")
+        .with_tool(Scaled { amount: 3 })
+        .with_tool(Scaled { amount: 7 });
+    assert(unsafe { released } == 3, "unique replacement must release the first tool");
+    match agent.act("value()") {
+        Result.Ok(JsonValue.JsonInt(value)) => value,
+        _ => panic("missing replacement tool"),
+    }
+}
+
+fn probe_unique_tool_replacement() -> Int {
+    unsafe { released = 0; }
+    assert(replace_temporary() == 7, "replacement returned the wrong value");
+    assert(unsafe { released } == 37, "last owner did not release its tool exactly once");
+    73
+}
+
+fn keep_first_agent() {
+    let model: ScriptModel = ScriptModel;
+    let tokenizer: ActionTokenizer = ActionTokenizer;
+    let mut first = LLMAgent.new(model, tokenizer, "tools").with_tool(Scaled { amount: 3 });
+    let mut second = first.with_tool(Scaled { amount: 7 });
+    assert(unsafe { released } == 0, "live first agent lost its registered tool");
+    match first.act("value()") {
+        Result.Ok(JsonValue.JsonInt(value)) => assert(value == 3),
+        _ => panic("original tool missing from live first agent"),
+    };
+    match second.act("value()") {
+        Result.Ok(JsonValue.JsonInt(value)) => assert(value == 7),
+        _ => panic("replacement missing from second agent"),
+    };
+}
+
+fn probe_distinct_owners() -> Int {
+    unsafe { released = 0; }
+    keep_first_agent();
+    let trace = unsafe { released };
+    assert(trace == 73 || trace == 37, "each tool must be released exactly once");
+    73
+}
+
+fn main() -> Int {
+    if probe_tool_values() == 73 && probe_react() == 73 &&
+        probe_unique_tool_replacement() == 73 && probe_distinct_owners() == 73 { 0 } else { 1 }
+}
