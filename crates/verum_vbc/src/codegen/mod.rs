@@ -15736,11 +15736,12 @@ impl VbcCodegen {
                     let field_name = field.name.name.to_string();
                     // Use full type resolution to preserve generic parameters.
                     // Check if field type is a generic type parameter (e.g., `first: A`).
-                    let lower_field = |preserve_refs| field_scope.elaborate(&generic_param_map, |scope, values| {
+                    let receiver = self.impl_self_type_ref(&generic_param_map);
+                    let lower_field = |preserve_refs| field_scope.elaborate(&generic_param_map, receiver.as_ref(), |scope, values| {
                         self.resolve_type_ref_in_scope(&field.ty, scope, preserve_refs, None,
                             &mut |count| self.const_eval_i64(count).ok().flatten()
                                 .and_then(|value| u64::try_from(value).ok()),
-                            self.impl_self_type_ref(&generic_param_map).as_ref(), values, &[])
+                            receiver.as_ref(), values, &[])
                     });
                     let field_type_ref = lower_field(false)?;
                     let declaration_type = formal_parameters::field_declaration_type(lower_field(true)?, &type_desc.type_params);
@@ -17420,7 +17421,7 @@ impl VbcCodegen {
         substitution: &source_substitution::SourceTypeSubstitution,
     ) -> CodegenResult<TypeRef> {
         let self_type = self.impl_self_type_ref(generic_param_map);
-        substitution.elaborate(generic_param_map, |scope, values| {
+        substitution.elaborate(generic_param_map, self_type.as_ref(), |scope, values| {
             self.resolve_type_ref_in_scope(ty, scope, preserve_refs, declaration_scope, array_count, self_type.as_ref(), values, &[])
         }).map_err(|mut error| {
             if error.context.is_none() {

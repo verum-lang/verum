@@ -469,17 +469,30 @@ impl VbcCodegen {
             substitution.insert(name.name.to_string(), witness(actual));
         }
         let generics = function.generics.clone();
-        let generic_where = function.generic_where_clause.clone();
+        let mut generic_where = function.generic_where_clause.clone();
+        // A checked result-origin receipt constrains the selected method's
+        // returned loans. The source interface retains it for its consumers.
+        // Only the type-argument proof below excludes that separate receipt.
+        if verum_ast::source_signature::checked_consumed_results(function).is_some() {
+            verum_ast::source_signature::validate_published_source_signature(function, true)
+                .map_err(|error| invalid(error, span))?;
+            if let Some(clause) = &mut generic_where {
+                clause.predicates.retain(|predicate| !matches!(predicate.kind, WherePredicateKind::ConsumedResults(_)));
+            }
+        }
         let meta_where = function.meta_where_clause.clone();
         let assumptions = self.current_implementation_premises();
         let receiver = witness(crate::receiver_methods::pointee(receiver));
         let required = self.with_protocol_source_scope(Some(owner), substitution, Some(receiver), |cg| {
             cg.generic_premises(&generics, generic_where.iter().chain(meta_where.iter()), &Default::default())
         })?;
-        if required.impossible || required.unknown.is_some()
-            || !required.callables.iter().all(|bound| callable_is_proven(bound, &assumptions.callables))
-            || !self.prove_implementation_goals(required.goals, &assumptions, span, &mut ImplementationPreparation::default())?
-        {
+        if let Some(reason) = required.unknown {
+            return Err(invalid(format!("method arguments do not establish the declared protocol requirements ({reason})"), span));
+        }
+        if required.callables.iter().any(|bound| !callable_is_proven(bound, &assumptions.callables)) {
+            return Err(invalid("method arguments do not establish the declared protocol requirements: the callback signature differs from the caller's bound", span));
+        }
+        if required.impossible || !self.prove_implementation_goals(required.goals, &assumptions, span, &mut ImplementationPreparation::default())? {
             return Err(invalid("method arguments do not establish the declared protocol requirements", span));
         }
         Ok(())

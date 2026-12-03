@@ -526,9 +526,10 @@ impl VbcCodegen {
         declaration: &DeclarationTypeScope<'_>,
         count: &mut dyn FnMut(&verum_ast::Expr) -> Option<u64>,
     ) -> super::CodegenResult<TypeRef> {
-        declaration.substitution.elaborate(scope, |scope, values| {
+        let receiver = declaration.receiver.map(|receiver| &receiver.ty);
+        declaration.substitution.elaborate(scope, receiver, |scope, values| {
             self.resolve_type_ref_in_scope(ast, scope, true, Some(declaration.owner), count,
-                declaration.receiver.map(|receiver| &receiver.ty), values, &[])
+                receiver, values, &[])
         })
     }
 

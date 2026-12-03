@@ -24,6 +24,47 @@ implement<T> Sink<T> {
 "#;
 
 #[test]
+fn callback_projection_keeps_the_receiver_binder_across_method_substitution() {
+    let source = r#"
+        type Source is protocol {
+            type Item;
+            fn item(&self) -> Self.Item;
+            fn apply<B, F: fn(B, Self.Item) -> B>(&self, initial: B, step: F) -> B {
+                step(initial, self.item())
+            }
+        };
+        type Meter is { value: Int };
+        implement Source for Meter {
+            type Item = Int;
+            fn item(&self) -> Int { self.value }
+        }
+        fn add(acc: Int, item: Int) -> Int { acc + item }
+        fn aggregate<I: Source, B, F: fn(B, I.Item) -> B>(input: &I, initial: B, step: F) -> B {
+            input.apply(initial, step)
+        }
+        fn probe() -> Int { aggregate(&Meter { value: 3 }, 70, add) }
+    "#;
+    for bootstrap in [false, true] {
+        let parsed = Parser::new(source).parse_module().unwrap();
+        let module = lower(&parsed, bootstrap).unwrap();
+        let wire = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+        for module in [module, wire] {
+            let entry = module.find_function_by_name("forwarding.probe").unwrap();
+            let mut vm = Interpreter::try_new_validated(Arc::new(module)).unwrap();
+            assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+        }
+
+        // A callback accepting the accumulator twice cannot promise to accept
+        // the selected item of every source. The concrete call uses Int for
+        // both, so judging only that instantiation would miss the error.
+        let wrong = source.replace("fn(B, I.Item) -> B", "fn(B, B) -> B");
+        let parsed = Parser::new(&wrong).parse_module().unwrap();
+        let error = lower(&parsed, bootstrap).unwrap_err();
+        assert!(error.to_string().contains("method arguments do not establish"), "{error}");
+    }
+}
+
+#[test]
 fn protocol_instance_methods_bind_the_receivers_and_methods_own_arguments() {
     let source = r#"
         type Label is protocol { fn number(&self) -> Int; };

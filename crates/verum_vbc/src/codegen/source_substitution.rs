@@ -122,6 +122,7 @@ impl SourceTypeSubstitution {
     pub(super) fn elaborate(
         &self,
         scope: &HashMap<String, u16>,
+        receiver: Option<&TypeRef>,
         lower: impl FnOnce(&HashMap<String, u16>, &SourceValueScope) -> CodegenResult<TypeRef>,
     ) -> CodegenResult<TypeRef> {
         if self.bindings.is_empty() {
@@ -131,9 +132,14 @@ impl SourceTypeSubstitution {
         // This conservative superset prevents private indices from occurring in
         // a replacement; none can survive a simultaneous substitution.
         let mut reserved: BTreeSet<u16> = scope.values().copied().collect();
+        // Self is supplied directly in the caller's binder space. A private
+        // index for a method parameter must never capture an index in Self.
+        if let Some(receiver) = receiver {
+            reserve_indices(receiver, &mut reserved)?;
+        }
         for binding in self.bindings.values() {
             if let Some(witness) = binding.witness() {
-                reserve_indices(&witness.ty, &mut reserved);
+                reserve_indices(&witness.ty, &mut reserved)?;
             }
         }
         let mut scope = scope.clone();
@@ -276,73 +282,34 @@ fn invalid(message: &str, span: verum_ast::Span) -> CodegenError {
     )
 }
 
-fn reserve_indices(ty: &TypeRef, reserved: &mut BTreeSet<u16>) {
-    match ty {
-        TypeRef::Generic(id) => {
+fn reserve_indices(ty: &TypeRef, reserved: &mut BTreeSet<u16>) -> CodegenResult<()> {
+    let mut pending = verum_common::List::from_single(ty);
+    let mut remaining = crate::types::MAX_TYPE_REF_NODES;
+    while let Some(current) = pending.pop() {
+        remaining -= 1;
+        if let TypeRef::Generic(id) = current {
             reserved.insert(id.0);
         }
-        TypeRef::Instantiated { args, .. } | TypeRef::Tuple(args) => {
-            for arg in args {
-                reserve_indices(arg, reserved);
+        let mut exceeded = false;
+        current.for_each_child(|child| {
+            if pending.len() < remaining {
+                pending.push(child);
+            } else {
+                exceeded = true;
             }
+        });
+        if exceeded {
+            return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                "source type substitution exceeds the VBC type node limit".into(),
+            )));
         }
-        TypeRef::Function {
-            params,
-            return_type,
-            ..
-        }
-        | TypeRef::Rank2Function {
-            params,
-            return_type,
-            ..
-        } => {
-            for parameter in params {
-                reserve_indices(parameter, reserved);
-            }
-            reserve_indices(return_type, reserved);
-        }
-        TypeRef::Reference { inner, .. }
-        | TypeRef::Slice(inner)
-        | TypeRef::Array { element: inner, .. } => reserve_indices(inner, reserved),
-        TypeRef::AssociatedProjection { base, qualifier, args, .. } => {
-            reserve_indices(base, reserved);
-            for argument in args { reserve_indices(argument, reserved); }
-            if let Some(application) = qualifier {
-                for argument in &application.args { reserve_indices(argument, reserved); }
-            }
-        },
-        TypeRef::Dynamic(object) => {
-            for ty in object.types() { reserve_indices(ty, reserved); }
-        }
-        TypeRef::Concrete(_) | TypeRef::ConstValue(_) | TypeRef::ConstSequence(_) | TypeRef::RecordFieldProjection { .. } => {}
     }
+    Ok(())
 }
 
 #[cfg(test)]
-mod record_projection_tests {
-    use super::*;
-    use crate::types::TypeId;
-
-    #[test]
-    fn record_projection_does_not_reserve_generic_indices() {
-        let mut reserved = BTreeSet::new();
-        reserve_indices(
-            &TypeRef::Tuple(vec![
-                TypeRef::RecordFieldProjection {
-                    owner: TypeId(7),
-                    ordinal: 0,
-                },
-                TypeRef::RecordFieldProjection {
-                    owner: TypeId(2048),
-                    ordinal: u32::MAX,
-                },
-                TypeRef::Generic(TypeParamId(3)),
-            ]),
-            &mut reserved,
-        );
-        assert_eq!(reserved, BTreeSet::from([3]));
-    }
-}
+#[path = "../../tests/codegen/source_substitution_indices.rs"]
+mod substitution_indices_tests;
 
 #[cfg(test)]
 mod scalar_scope_tests {

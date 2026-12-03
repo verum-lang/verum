@@ -90,7 +90,7 @@ impl VbcCodegen {
                         }
                     };
                     let carrier =
-                        substitution.elaborate(&Default::default(), |parameters, values| {
+                        substitution.elaborate(&Default::default(), None, |parameters, values| {
                             self.resolve_type_ref_in_scope(
                                 ty,
                                 parameters,

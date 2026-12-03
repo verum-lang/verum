@@ -207,7 +207,7 @@ impl VbcCodegen {
                     complete &= value.is_some();
                     value
                 };
-                let argument = substitution.elaborate(&Default::default(), |scope, values| {
+                let argument = substitution.elaborate(&Default::default(), receiver, |scope, values| {
                     self.resolve_type_ref_in_scope(
                         default,
                         scope,
