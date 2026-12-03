@@ -583,6 +583,8 @@ pub struct ProtocolMethod {
 /// Source method variables are owned by their declaration, not inferred from use.
 #[derive(Debug, Clone, Default)]
 pub struct ProtocolMethodScope {
+    /// The source signature accounts for a consumed receiver and its value operands.
+    pub checks_consumed_result: bool,
     /// Body-free requirements of an inherited consuming method in its declaration.
     pub consumed_results: Option<List<verum_ast::ty::ConsumedResultCondition>>,
     pub term_owner: Option<Text>,

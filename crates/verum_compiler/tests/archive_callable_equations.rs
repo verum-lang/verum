@@ -531,6 +531,9 @@ fn an_imported_consuming_default_checks_the_actual_borrowed_member() {
         }
         let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
         verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        bytes[6..8].copy_from_slice(&95u16.to_le_bytes());
+        verum_vbc::deserialize::deserialize_module_validated(&bytes)
+            .expect("an ordinary zero-argument consuming default remains a 2.95 header");
         bytes[6..8].copy_from_slice(&94u16.to_le_bytes());
         assert!(
             verum_vbc::deserialize::deserialize_module(&bytes)
@@ -593,6 +596,150 @@ fn an_imported_consuming_default_checks_the_actual_borrowed_member() {
             "interface={interface}: {mismatches:#?}"
         );
     }
+}
+
+#[test]
+fn consuming_methods_with_value_arguments_keep_the_loans_of_the_item_accumulator_and_callback() {
+    use verum_ast::source_signature::checked_consumed_results;
+    use verum_ast::ty::{ConsumedResultCondition, ConsumedResultSubject};
+
+    let api = r#"
+        module archive.equalities;
+        public type Packet<T> is Empty | Value(T);
+        public type Feed is protocol {
+            type Item;
+            fn read(&mut self)->Packet<Self.Item>;
+            fn combine<B,F:fn(B,Self.Item)->B>(mut self,initial:B,step:F)->B {
+                let mut acc=initial;
+                while let Packet.Value(item)=self.read() { acc=step(acc,item); }
+                acc
+            }
+        };
+        public fn consume<P:Feed,B,F:fn(B,P.Item)->B>(input:P,initial:B,step:F)->B {
+            input.combine(initial,step)
+        }
+        public fn relay<P:Feed,B,F:fn(B,P.Item)->B>(input:P,initial:B,step:F)->B {
+            consume(input,initial,step)
+        }
+    "#;
+    let mut ast = parse(api);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, api);
+    assert!(failures.is_empty(), "declaring module: {failures:?}");
+    checker.commit_resolved_call_targets(&mut ast);
+    let implementations = r#"
+        mount archive.equalities.{Feed,Packet,consume,relay};
+        type Stored is {item:&Int, seen:Bool};
+        implement Feed for Stored {
+            type Item=&Int;
+            fn read(&mut self)->Packet<&Int> {
+                if self.seen {return Packet.Empty;}
+                self.seen=true;
+                Packet.Value(self.item)
+            }
+        }
+        type Inline is {item:Int};
+        implement Feed for Inline {
+            type Item=&Int;
+            fn read(&mut self)->Packet<&Int> {Packet.Value(&self.item)}
+        }
+        type Maker is {slot:Int};
+        implement Maker {
+            fn Value(&self, external:&Int)->Packet<&Int> { Packet.Value(&self.slot) }
+        }
+        type Shadow is {maker:Maker, external:&Int};
+        implement Feed for Shadow {
+            type Item=&Int;
+            fn read(&mut self)->Packet<&Int> {
+                let Packet=&self.maker;
+                Packet.Value(self.external)
+            }
+        }
+        type Override is {item:Int};
+        implement Feed for Override {
+            type Item=&Int;
+            fn read(&mut self)->Packet<&Int> {Packet.Value(&self.item)}
+            fn combine<B,F:fn(B,Self.Item)->B>(self,initial:B,step:F)->B {initial}
+        }
+        fn older(a:&Int,b:&Int)->&Int {a}
+        fn newer(a:&Int,b:&Int)->&Int {b}
+    "#;
+    let mut mismatches = List::new();
+    for interface in [true, false] {
+        let mut code = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface {
+            code.collect_declaration_interface(&[&ast])
+        } else {
+            code.compile_module(&ast)
+        }.expect("a checked producer for the declaring module");
+        let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        bytes[6..8].copy_from_slice(&95u16.to_le_bytes());
+        assert!(verum_vbc::deserialize::deserialize_module(&bytes).unwrap_err().to_string().contains("2.96"));
+        let metadata = publish(&module).expect("independently reopened producer and sidecar");
+        let wanted = ConsumedResultCondition {
+            subject: ConsumedResultSubject::ParameterCall {parameter:0, arguments:2},
+            protocol: "archive.equalities.Feed".into(),
+            method: "combine".into(),
+        };
+        for name in ["consume", "relay"] {
+            let header = metadata.functions.get(&format!("{OWNER}.{name}").into())
+                .and_then(|entry| entry.source_signature.as_ref()).unwrap();
+            assert_eq!(checked_consumed_results(header), Some(std::slice::from_ref(&wanted)), "{name}");
+            let mut malformed = header.clone();
+            let mut invalid = wanted.clone();
+            invalid.subject = ConsumedResultSubject::ParameterCall {parameter:0, arguments:0};
+            verum_ast::source_signature::set_checked_consumed_results(&mut malformed, &[invalid]);
+            assert!(verum_ast::source_signature::validate_published_source_signature(&malformed, false).is_err());
+        }
+        let mut wrong_arity = metadata.clone();
+        let signature = wrong_arity.functions.get_mut(&Text::from("archive.equalities.consume")).unwrap()
+            .source_signature.as_mut().unwrap();
+        let mut wrong = wanted.clone();
+        wrong.subject = ConsumedResultSubject::ParameterCall {parameter:0, arguments:1};
+        verum_ast::source_signature::set_checked_consumed_results(signature, &[wrong]);
+        let client = format!("{implementations} fn sample(a:&Int,b:&Int)->&Int {{consume(Stored{{item:b,seen:false}},a,newer)}}");
+        let refused = consumer_errors(&wrong_arity, &client, false);
+        if !refused.iter().any(|error| error.starts_with("E312 ")
+            && error.contains("wrong value-argument count (header 1, declaration 2)"))
+        {
+            mismatches.push(format!("interface={interface} wrong arity at the selected method: {refused:?}"));
+        }
+        for eager in [false, true] {
+            for operation in ["first.combine(INIT,STEP)", "consume(first,INIT,STEP)", "relay(first,INIT,STEP)"] {
+                for (owned, initial, step, accepted) in [
+                    ("Stored{item:b,seen:false}", "a", "older", true),
+                    ("Stored{item:b,seen:false}", "a", "newer", true),
+                    ("Stored{item:b,seen:false}", "a", "|x,y| c", true),
+                    ("Override{item:9}", "a", "newer", true),
+                    ("Override{item:9}", "&local", "older", false),
+                    ("Stored{item:&local,seen:false}", "a", "newer", false),
+                    ("Stored{item:b,seen:false}", "&local", "older", false),
+                    ("Stored{item:b,seen:false}", "a", "|x,y| &local", false),
+                    ("Stored{item:b,seen:false}", "a", "move |x,y| short", false),
+                    ("Inline{item:9}", "a", "newer", false),
+                    ("Shadow{maker:Maker{slot:9},external:b}", "a", "newer", false),
+                ] {
+                    let call = operation.replace("INIT", initial).replace("STEP", step);
+                    let client = format!("{implementations} fn sample(a:&Int,b:&Int,c:&Int)->&Int {{let local=9; let short=&local; let first={owned}; {call}}}");
+                    let failures = consumer_errors(&metadata, &client, eager);
+                    let matched = if accepted { failures.is_empty() }
+                        else { failures.iter().any(|error| error.starts_with("E312 ")) };
+                    if !matched {
+                        mismatches.push(format!("interface={interface} eager={eager} {owned} {call}: {failures:?}"));
+                    }
+                }
+            }
+            let ignored = format!("{implementations} fn sample(a:&Int)->&Int {{let local=9; let short=&local; let first=Override{{item:7}}; first.combine(a,move |x,y| short)}}");
+            let failures = consumer_errors(&metadata, &ignored, eager);
+            if !failures.is_empty() {
+                mismatches.push(format!("interface={interface} eager={eager} ignored override callback: {failures:?}"));
+            }
+        }
+    }
+    assert!(mismatches.is_empty(), "{}", mismatches.as_slice().join("\n"));
 }
 
 #[test]

@@ -80,7 +80,7 @@ impl TypeChecker {
     ) -> Option<CallObligation> {
         use verum_ast::FunctionParamKind;
         let target = self.type_registry.callable_declaration(span)?;
-        let source = self.selected_callable_source_in(span, &target.0, &target.1, matcher)?;
+        let source = self.selected_callable_source_in(span, &target.0, &target.1, matcher, None)?;
         let Type::Function {
             params,
             return_type,
@@ -1141,7 +1141,8 @@ impl TypeChecker {
             return Ok(false);
         }
         let Type::Function { return_type, .. } = signature else { return Ok(false) };
-        if !self.carries_stored_loan(return_type) { return Ok(false) }
+        let output = self.resolve_method_output_projections(return_type, receiver, path);
+        if !self.carries_stored_loan(&output) { return Ok(true) }
         let (body, selected_impl, conditions, protocol_name) = {
             let protocols = self.protocol_checker.read();
             let Some(protocol) = protocols.lookup_protocol(path) else { return Ok(false) };
@@ -1149,7 +1150,7 @@ impl TypeChecker {
             if !method.has_default || method.receiver_kind() != Some(ReceiverKind::SelfValue) || method.is_async
                 || !method.context_requirements.is_empty() || method.scope.as_ref().is_none_or(|scope|
                     scope.requires_unsafe || scope.is_generator || scope.is_variadic || scope.extern_abi.is_some())
-                || !method.type_param_names.is_empty() || !matches!(&method.ty, Type::Function {params, ..} if params.is_empty())
+                || !method.scope.as_ref().is_some_and(|scope| scope.checks_consumed_result)
                 || !protocol.source_parameters.as_ref().is_some_and(|parameters| parameters.is_empty())
             { return Ok(false) }
             if matches!(receiver, Type::DynProtocol { .. } | Type::Exists { .. }) {
@@ -1161,15 +1162,25 @@ impl TypeChecker {
             }
             let implementation = protocols.find_impl_for_instantiation(receiver, path, &[])
                 .and_then(|(implementation, _)| protocols.source_member_for_implementation(implementation, name));
-            if matches!(implementation, Some((_, _, Some(_)))) { return Ok(false) }
             (self.protocol_default_source(protocol, name), implementation,
                 method.scope.as_ref().and_then(|scope| scope.consumed_results.clone()), protocol.name.clone())
         };
+        if let Some((owner, block, Some(index))) = &selected_impl {
+            let Some(verum_ast::decl::ImplItemKind::Function(function)) = block.items.get(*index).map(|item| &item.kind)
+            else { return Ok(false) };
+            if function.params.len() == 1 {
+                let mut scheme = crate::TypeScheme::mono(signature.clone());
+                scheme.receiver_kind = Some(ReceiverKind::SelfValue);
+                scheme.callable_source = Some((owner.clone(), Shared::new(function.clone())));
+                return Ok(self.consumed_source_field_result(&scheme, receiver, &output, site));
+            }
+            return self.checked_consuming_parameter_return(owner, block, function);
+        }
         let (Some((owner, selected, declaration)), Some((implementation_owner, selected_impl, None))) = (body, selected_impl) else {
             self.check_inherited_result_conditions(receiver, &protocol_name, name, conditions.as_deref(), site)?;
             return Ok(true);
         };
-        if declaration.params.len() != 1 || !declaration.generics.is_empty() { return Ok(false) }
+        if !verum_ast::source_signature::needs_checked_consumed_default(&declaration) { return Ok(false) }
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
         if graph.read().get_by_path(&implementation_owner).is_none()
             && let Some(local) = self.callable_source_module(&implementation_owner)
@@ -1198,7 +1209,12 @@ impl TypeChecker {
                     && implementation == selected_impl && member.is_none());
             if !same_implementation { return Err(unavailable()) }
         }
-        checker.check_concrete_protocol_default(&protocol, &declaration, receiver)?;
+        // A method-generic default was checked for every value operand. Its
+        // universal judgement and the selected receiver premises can be reused
+        // without assigning a fresh, unrelated type to its local accumulator.
+        if declaration.params.len() == 1 {
+            checker.check_concrete_protocol_default(&protocol, &declaration, receiver)?;
+        }
         // The default body can carry a borrowed result into a record beside
         // the moved receiver. Its concrete return type alone cannot detect
         // a clone that took the address of an inline field. Discharge the
@@ -1223,6 +1239,48 @@ impl TypeChecker {
         }
         if checker.diagnostics().iter().any(|diagnostic| diagnostic.is_error()) { return Err(unavailable()) }
         Ok(true)
+    }
+
+    pub(in crate::infer) fn selected_consuming_parameter_return(
+        &self, scheme: &crate::TypeScheme, receiver: &Type, site: Span,
+    ) -> crate::Result<bool> {
+        let Some((owner, method)) = &scheme.callable_source else { return Ok(false) };
+        if scheme.receiver_kind != Some(crate::core_metadata::ReceiverKind::SelfValue)
+            || Self::consuming_returned_parameter(method).is_none()
+        { return Ok(false) }
+        let Some(selected) = self.selected_callable_source_in(site, owner, method, None, Some(receiver)) else { return Ok(false) };
+        let Some(ItemKind::Impl(block)) = selected.source.module().items.get(selected.item).map(|item| &item.kind)
+        else { return Ok(false) };
+        self.checked_consuming_parameter_return(owner, block, method)
+    }
+
+    pub(in crate::infer) fn consuming_returned_parameter(method: &FunctionDecl) -> Option<usize> {
+        if !super::callable_properties::has_explicit_source_semantics(method)
+            || !verum_ast::source_signature::needs_checked_consumed_default(method)
+        { return None; }
+        let value = Self::source_forwarding_expression(method)?;
+        forwarded_parameter_index(method, value)?.checked_sub(1)
+    }
+
+    /// A consuming override can forward an ordinary value parameter even when
+    /// another member would borrow the receiver. Its selected body owns that
+    /// fact; the inherited default supplies no evidence about this case.
+    pub(in crate::infer) fn checked_consuming_parameter_return(
+        &self, owner: &Text, implementation: &verum_ast::decl::ImplDecl, method: &FunctionDecl,
+    ) -> crate::Result<bool> {
+        if self.source_type_registration.checking_callable_evidence
+            || Self::consuming_returned_parameter(method).is_none()
+        { return Ok(false); }
+        let Some(source) = self.callable_source_module(owner) else { return Ok(false) };
+        if source.module().items.len().saturating_add(implementation.items.len()) > MAX_SOURCE_CALL_STEPS {
+            return Ok(false);
+        }
+        let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        let Some(mut checker) = self.prepare_callable_evidence(owner, source.module(), &graph) else { return Ok(false) };
+        checker.check_selected_impl_member(implementation, method)?;
+        Ok(checker.take_deferred_errors().is_empty()
+            && checker.diagnostic_sources().is_empty()
+            && !checker.diagnostics().iter().any(|diagnostic| diagnostic.is_error()))
     }
 
     /// Check a selected method in its declaring module. Its body can
@@ -1336,7 +1394,7 @@ impl TypeChecker {
         owner: &Text,
         selected: &FunctionDecl,
     ) -> Option<SourceFunction> {
-        self.selected_callable_source_in(span, owner, selected, None)
+        self.selected_callable_source_in(span, owner, selected, None, None)
     }
 
     fn selected_callable_source_in(
@@ -1345,6 +1403,7 @@ impl TypeChecker {
         owner: &Text,
         selected: &FunctionDecl,
         matcher: Option<&crate::unify::Unifier>,
+        consumed_receiver: Option<&Type>,
     ) -> Option<SourceFunction> {
         use verum_ast::decl::{ImplItemKind, ImplKind};
         let source = self.callable_source_module(owner)?;
@@ -1374,7 +1433,7 @@ impl TypeChecker {
                             && self.cfg_evaluator.should_include(&entry.attributes)
                         {
                             if !matches!(implementation.kind, ImplKind::Inherent(_))
-                                && !self.selected_protocol_implementation(span, owner, implementation, &function.name.name, matcher)
+                                && !self.selected_protocol_implementation(span, owner, implementation, &function.name.name, matcher, consumed_receiver)
                             {
                                 return None;
                             }
@@ -1409,11 +1468,16 @@ impl TypeChecker {
         source: &verum_ast::decl::ImplDecl,
         method: &Text,
         matcher: Option<&crate::unify::Unifier>,
+        consumed_receiver: Option<&Type>,
     ) -> bool {
-        let Some(Type::Reference { inner, .. }) = self.type_registry.declared_receiver(span) else {
+        let actual = if let Some(owned) = consumed_receiver {
+            owned
+        } else if let Some(Type::Reference { inner, .. }) = self.type_registry.declared_receiver(span) {
+            inner
+        } else {
             return false;
         };
-        let receiver = self.unifier.apply(inner);
+        let receiver = self.unifier.apply(actual);
         let receiver = match matcher {
             Some(matcher) => matcher.apply(&receiver),
             None => receiver,

@@ -38,6 +38,7 @@ pub struct SourceConstraintFeatures {
     pub receiver_results: bool,
     pub callable_results: bool,
     pub consumed_results: bool,
+    pub consumed_call_arguments: bool,
 }
 
 pub fn signature_constraint_features(function: &FunctionDecl) -> Result<SourceConstraintFeatures> {
@@ -524,6 +525,7 @@ struct SignatureScan {
     uses_receiver_result: bool,
     uses_callable_result: bool,
     uses_consumed_result: bool,
+    uses_consumed_call_arguments: bool,
     uses_refinements: bool,
     universe_in_rank_two: bool,
     rank_two_depth: usize,
@@ -541,6 +543,7 @@ impl SignatureScan {
             receiver_results: self.uses_receiver_result,
             callable_results: self.uses_callable_result,
             consumed_results: self.uses_consumed_result,
+            consumed_call_arguments: self.uses_consumed_call_arguments,
         }
     }
 
@@ -555,6 +558,7 @@ impl SignatureScan {
             uses_receiver_result: false,
             uses_callable_result: false,
             uses_consumed_result: false,
+            uses_consumed_call_arguments: false,
             uses_refinements: false,
             universe_in_rank_two: false,
             rank_two_depth: 0,
@@ -946,6 +950,9 @@ impl Visitor for SignatureScan {
                     saw_callable_results = true;
                 } else if let WherePredicateKind::ConsumedResults(conditions) = &predicate.kind {
                     self.uses_consumed_result = true;
+                    self.uses_consumed_call_arguments |= function.is_method() && function.params.len() > 1
+                        || conditions.iter().any(|condition| matches!(condition.subject,
+                            crate::ty::ConsumedResultSubject::ParameterCall { .. }));
                     if self.validate && (saw_consumed_results || !consumed_results::valid(function, conditions)) {
                         self.fail("invalid or duplicate consuming-result requirement in the function telescope");
                     }

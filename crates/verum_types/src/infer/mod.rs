@@ -520,8 +520,8 @@ pub struct InferResult {
     /// The declaration selected by this particular resolution. Distinct
     /// instantiations and macro expansions can share an expression span.
     bound_member: Option<crate::type_registry::BoundMember>,
-    /// The concrete zero-argument default has discharged its published
-    /// requirements and can forward only the consumed receiver's payload.
+    /// The selected consuming body has been checked against its declared
+    /// requirements. Its result can retain the payload of its value operands.
     verified_consumed_payload: bool,
     /// Inferred or checked type
     pub ty: Type,

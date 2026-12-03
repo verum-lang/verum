@@ -5784,13 +5784,13 @@ impl TypeChecker {
                                     &mut method_scheme, &impl_where_clauses, &type_param_fn_bounds,
                                 );
 
-                                defaults.push((method_name.clone(), method_scheme));
+                                defaults.push((method_name.clone(), method_scheme, proto_method.scope.as_ref().is_some_and(|scope| scope.checks_consumed_result)));
                             }
                         }
                     }
 
-                    for (name, scheme) in defaults {
-                        self.register_inherited_method(&type_name_str.as_str().into(), &name, scheme);
+                    for (name, scheme, checks_consumed_result) in defaults {
+                        self.register_inherited_method(&type_name_str.as_str().into(), &name, scheme, checks_consumed_result);
                     }
 
                     // ═══════════════════════════════════════════════════════════════

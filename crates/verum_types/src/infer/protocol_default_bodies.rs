@@ -67,12 +67,21 @@ impl TypeChecker {
             let consuming = parameters.is_empty() && verum_ast::source_signature::needs_checked_consumed_default(function);
             let previous = checker.source_type_registration.consumed_default_scope.take();
             let diagnostics = (checker.diagnostics.len(), checker.deferred_soundness_errors.len());
+            let source_errors = checker.diagnostic_sources.len();
             let mut result = checker.check_function(function);
             if consuming {
                 if let Some(output) = &function.return_type
                     && matches!(&result, Err(TypeError::DanglingReference {var, ..}) if var.as_str() == "self")
-                    && diagnostics == (checker.diagnostics.len(), checker.deferred_soundness_errors.len())
+                    && diagnostics.1 == checker.deferred_soundness_errors.len()
+                    && checker.diagnostics.len() - diagnostics.0 == checker.diagnostic_sources.len() - source_errors
+                    && checker.diagnostic_sources.iter().skip(source_errors)
+                        .all(|error| matches!(error, TypeError::UnverifiedPayloadLoan { .. }))
                 {
+                    // A callback write may have used the same unproved borrowed
+                    // item. Re-evaluate those writes with its conditional origin.
+                    // Other diagnostics cannot enter this retry.
+                    checker.diagnostic_sources.truncate(source_errors);
+                    checker.diagnostics.truncate(diagnostics.0);
                     // Reuse the declaring Self binder. These are two judgements
                     // on the same body and their selected call facts must agree.
                     checker.source_type_registration.consumed_default_scope = Some((function.span, output.span));

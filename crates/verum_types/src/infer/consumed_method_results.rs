@@ -66,18 +66,18 @@ impl TypeChecker {
         conditions: Option<&[ConsumedResultCondition]>,
         site: Span,
     ) -> crate::Result<()> {
-        let unavailable = || {
+        let unavailable = |reason: &str| {
             TypeError::OtherWithCodeSpanned { code: "E312".into(),
-            msg: format!("cannot establish that {protocol}.{name} for {receiver} returns without borrowing the consumed receiver").into(), span: site }
+            msg: format!("cannot establish that {protocol}.{name} for {receiver} returns without borrowing the consumed receiver ({reason})").into(), span: site }
         };
-        let conditions = conditions.ok_or_else(unavailable)?;
+        let conditions = conditions.ok_or_else(|| unavailable("no checked declaration"))?;
         let graph = Shared::new(parking_lot::RwLock::new(
             self.module_registry.read().clone(),
         ));
         let mut remaining = MAX_SOURCE_CALL_STEPS;
         for condition in conditions {
             if condition.subject != ConsumedResultSubject::Receiver {
-                return Err(unavailable());
+                return Err(unavailable("the requirement names another receiver"));
             }
             let bound =
                 crate::protocol::ProtocolBound::simple(Self::text_to_path(&condition.protocol));
@@ -94,7 +94,7 @@ impl TypeChecker {
                 .find_impl_for_instantiation(receiver, &bound.protocol, &[])
                 .is_none()
             {
-                return Err(unavailable());
+                return Err(unavailable("the receiver has no selected implementation"));
             }
             let declarations = self.applied_protocol_methods_in_hierarchy(
                 &condition.protocol,
@@ -104,14 +104,14 @@ impl TypeChecker {
                 site,
             )?;
             let [selected] = declarations.as_slice() else {
-                return Err(unavailable());
+                return Err(unavailable("the required member is ambiguous"));
             };
             if selected.owner != condition.protocol || !selected.arguments.is_empty() {
-                return Err(unavailable());
+                return Err(unavailable("the required protocol owner differs"));
             }
             let method = &selected.method;
             let Some(kind) = method.receiver_kind() else {
-                return Err(unavailable());
+                return Err(unavailable("the required member has no receiver"));
             };
             let Type::Function {
                 params,
@@ -120,7 +120,7 @@ impl TypeChecker {
                 ..
             } = &method.ty
             else {
-                return Err(unavailable());
+                return Err(unavailable("the required member has no function signature"));
             };
             if !kind.meta().is_borrowed
                 || method.is_async
@@ -137,7 +137,7 @@ impl TypeChecker {
                         || scope.extern_abi.is_some()
                 })
             {
-                return Err(unavailable());
+                return Err(unavailable("the required member is not a synchronous borrow without ordinary arguments"));
             }
             let output =
                 self.resolve_method_output_projections(return_type, receiver, &bound.protocol);
@@ -153,7 +153,7 @@ impl TypeChecker {
                     &graph,
                     &mut remaining,
                 )
-                .ok_or_else(unavailable)?;
+                .ok_or_else(|| unavailable("the selected borrowed member has no checked structural result"))?;
             if !self.borrowed_method_returns_payload(
                 &body,
                 receiver,
@@ -161,7 +161,7 @@ impl TypeChecker {
                 kind == ReceiverKind::SelfMut,
                 site,
             ) {
-                return Err(unavailable());
+                return Err(unavailable("the selected borrowed member can return a loan of its storage"));
             }
         }
         Ok(())
@@ -174,6 +174,7 @@ impl TypeChecker {
         member: &crate::type_registry::BoundMember,
         span: Span,
         result: &Type,
+        argument_count: usize,
     ) -> crate::Result<()> {
         if member.kind != ReceiverKind::SelfValue
             || !member.arguments.is_empty()
@@ -190,7 +191,7 @@ impl TypeChecker {
                 return Ok(());
             };
             if !method.has_default
-                || !method.type_param_names.is_empty()
+                || !method.scope.as_ref().is_some_and(|scope| scope.checks_consumed_result)
                 || method.is_async
                 || !method.context_requirements.is_empty()
                 || method.scope.as_ref().is_none_or(|scope| {
@@ -203,7 +204,7 @@ impl TypeChecker {
                     .source_parameters
                     .as_ref()
                     .is_some_and(|parameters| parameters.is_empty())
-                || !matches!(&method.ty, Type::Function{params,..} if params.is_empty())
+                || !matches!(&method.ty, Type::Function{params,..} if params.len() == argument_count)
             {
                 return Ok(());
             }
@@ -271,11 +272,12 @@ impl TypeChecker {
             && let Some(forwarder) = &self.source_type_registration.receiver_result_forwarder
             && forwarder.call == span
             && let Some(parameter) = forwarder.parameters.get(&binder)
+            && let Ok(arguments) = u16::try_from(argument_count)
         {
             self.type_registry.retain_consumed_result_condition(
                 forwarder.function,
                 ConsumedResultCondition {
-                    subject: ConsumedResultSubject::Parameter(*parameter),
+                    subject: ConsumedResultSubject::parameter(*parameter, arguments),
                     protocol: member.protocol.clone(),
                     method: member.name.clone(),
                 },

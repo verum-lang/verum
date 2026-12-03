@@ -1458,6 +1458,23 @@ pub enum ConsumedResultSubject {
     Receiver,
     /// A generic input whose selected consuming method carries this obligation.
     Parameter(u16),
+    /// Forwarding a selected consuming method with ordinary operands.
+    ParameterCall { parameter: u16, arguments: u16 },
+}
+
+impl ConsumedResultSubject {
+    pub fn parameter(parameter: u16, arguments: u16) -> Self {
+        if arguments == 0 { Self::Parameter(parameter) }
+        else { Self::ParameterCall { parameter, arguments } }
+    }
+
+    pub fn parameter_call(&self) -> Option<(u16, u16)> {
+        match *self {
+            Self::Receiver => None,
+            Self::Parameter(parameter) => Some((parameter, 0)),
+            Self::ParameterCall { parameter, arguments } => Some((parameter, arguments)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]

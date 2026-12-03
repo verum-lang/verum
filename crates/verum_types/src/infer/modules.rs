@@ -5759,7 +5759,7 @@ impl TypeChecker {
                                     &mut scheme, &where_clauses, &type_param_fn_bounds,
                                 );
                                 methods.insert(name.clone(), scheme.ty.clone());
-                                defaults.push((name.clone(), scheme));
+                                defaults.push((name.clone(), scheme, method.scope.as_ref().is_some_and(|scope| scope.checks_consumed_result)));
                             }
                         }
                     }
@@ -5800,8 +5800,8 @@ impl TypeChecker {
                             checker.register_inherent_method_guarded(method_owner.clone(), name, scheme, true);
                         }
                     }
-                    for (name, scheme) in defaults {
-                        checker.register_inherited_method(&method_owner, &name, scheme);
+                    for (name, scheme, checks_consumed_result) in defaults {
+                        checker.register_inherited_method(&method_owner, &name, scheme, checks_consumed_result);
                     }
                     Ok(())
                 });
@@ -17195,9 +17195,9 @@ impl TypeChecker {
             }
             tc.type_registry.record_receiver_kind(span, kind);
             if let Some(selected) = &selected_member
-                && kind == Some(crate::core_metadata::ReceiverKind::SelfValue) && args.is_empty()
+                && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
             {
-                tc.check_bound_consuming_result(selected, span, &result.ty)?;
+                tc.check_bound_consuming_result(selected, span, &result.ty, args.len())?;
             }
             let consumed_parameter = precise_origins.is_none()
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
@@ -17210,13 +17210,12 @@ impl TypeChecker {
             });
             if let Some(origins) = conditional {
                 tc.record_owned_value_origins(span, Some(origins), true);
-            } else if result.verified_consumed_payload && args.is_empty()
+            } else if result.verified_consumed_payload
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
-                && borrowed_deref_target.is_none() && tc.observed_known_owned_payload(receiver)
+                && borrowed_deref_target.is_none()
                 && tc.carries_stored_loan(&result.ty)
+                && let Some(origins) = tc.verified_consuming_operand_origins(receiver, args, &result.ty, span)
             {
-                let mut origins = List::new();
-                tc.collect_evaluated_operand_origins(receiver, &mut origins);
                 tc.record_owned_value_origins(span, Some(origins), true);
             } else if !consumed_parameter {
                 // A selected static call has no runtime receiver. Its type
@@ -18575,7 +18574,8 @@ impl TypeChecker {
                                 }
                                 let verified_consumed_payload = self.consumed_source_field_result(
                                     &source_scheme, recv_ty, &final_return_type, span,
-                                );
+                                ) || (self.carries_stored_loan(&final_return_type)
+                                    && self.selected_consuming_parameter_return(&source_scheme, recv_ty, span)?);
                                 return Ok(Some(InferResult { verified_consumed_payload,
                                     ..InferResult::method(final_return_type, receiver_kind) }));
                             }
@@ -20360,10 +20360,12 @@ impl TypeChecker {
             // return value or write footprint cannot be summarized.
             scheme.returned_value = self.with_source_signature_scope(&owner, |checker|
                 super::returned_values::returned_value(checker, source));
-            scheme.callable_source = Some((owner, Shared::new(source.clone())));
+            scheme.callable_source = Some((owner.clone(), Shared::new(source.clone())));
             if let Type::Function { return_type, .. } = method_ty {
                 let result = self.resolve_method_output_projections(return_type, &resolved_ty, protocol_path);
-                verified_consumed_payload = self.consumed_source_field_result(&scheme, &resolved_ty, &result, span);
+                verified_consumed_payload = self.consumed_source_field_result(&scheme, &resolved_ty, &result, span)
+                    || (kind == crate::core_metadata::ReceiverKind::SelfValue && self.carries_stored_loan(&result)
+                        && self.checked_consuming_parameter_return(&owner, &implementation, source)?);
             }
             self.type_registry.register_declared_method_target(span, method_ty.clone(), resolved_ty.clone(), &scheme);
         } else {

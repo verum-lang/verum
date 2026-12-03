@@ -431,7 +431,36 @@ pub(super) fn is_empty_source_variant(checker: &TypeChecker, value: &Expr, ty: &
 }
 
 fn declared_tuple_variant_owner(checker: &TypeChecker, path: &str, name: &Text, count: usize) -> Option<Text> {
-    let (declaration, owner) = checker.declaring_source_type_declaration(path)?;
+    let local = checker.declaring_source_type_declaration(path);
+    let (declaration, key) = match &local {
+        Some((declaration, owner)) => (
+            &**declaration,
+            TypeChecker::source_type_declaration_key(owner, &declaration.name.name),
+        ),
+        None => {
+            // A reopened archive can supply the type behind a named mount.
+            // Its precise declaration still owns the cases and their arities.
+            let (_, key) = checker.lookup_type_mount_scoped_with_key(path, "")?;
+            let descriptor = TypeChecker::metadata_type_with_declaring_key(
+                checker.core_metadata.as_ref()?, &key,
+            )?;
+            if !descriptor.is_public { return None; }
+            let Some(declaration) = descriptor.source_declaration.as_ref() else {
+                // Ordinary sums publish their cases and payload shapes directly.
+                // The selected method's checked return type supplies the types
+                // of their fields when the result tree is verified.
+                use crate::core_metadata::{TypeDescriptorKind, VariantPayload};
+                let TypeDescriptorKind::Variant { cases } = &descriptor.kind else { return None; };
+                let case = cases.iter().find(|case| &case.name == name)?;
+                return match &case.payload {
+                    None if count == 0 => Some(key),
+                    Some(VariantPayload::Tuple(fields)) if fields.len() == count => Some(key),
+                    _ => None,
+                };
+            };
+            (declaration, key)
+        }
+    };
     let TypeDeclBody::Variant(variants) = &declaration.body else { return None; };
     let variant = variants.iter().find(|variant| variant.name.name == *name)?;
     if !variant.generic_params.is_empty() || variant.where_clause.is_some()
@@ -444,7 +473,7 @@ fn declared_tuple_variant_owner(checker: &TypeChecker, path: &str, name: &Text, 
         Some(verum_ast::decl::VariantData::Tuple(fields)) if fields.len() == count => (),
         _ => return None,
     }
-    Some(TypeChecker::source_type_declaration_key(&owner, &declaration.name.name))
+    Some(key)
 }
 
 /// After an exchange, successful arms may repackage values moved out of the
@@ -1708,7 +1737,7 @@ impl TypeChecker {
                 | Type::CheckedReference { mutable: false, .. })
         { return false; }
         let Some((owner, source)) = &scheme.callable_source else { return false };
-        if !verum_ast::source_signature::needs_checked_consumed_default(source) { return false; }
+        if source.params.len() != 1 || !verum_ast::source_signature::needs_checked_consumed_default(source) { return false; }
         let Some(body) = self.with_source_signature_scope(owner, |checker|
             returned_source_body(checker, source)) else { return false };
         if !body.writes.is_empty() || !body.locals.is_empty() { return false; }

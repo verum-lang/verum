@@ -1051,6 +1051,48 @@ impl TypeChecker {
             !self.carries_stored_loan(&ty) || self.observed_known_owned_payload(value))
     }
 
+    /// Once the selected consuming body has been proved, its result may carry
+    /// the moved receiver's payload and any of its evaluated value operands.
+    /// A named function has no capture storage; a closure keeps its real loans.
+    pub(super) fn verified_consuming_operand_origins(
+        &mut self, receiver: &Expr, arguments: &[Expr], result: &Type, site: verum_ast::Span,
+    ) -> Option<List<RecordReceiver>> {
+        // A selected override can forward a single whole parameter. The
+        // other operands are consumed normally, without lending their slots.
+        if let Some((_, method)) = self.type_registry.callable_declaration(site)
+            && let Some(input) = Self::consuming_returned_parameter(method).and_then(|index| arguments.get(index))
+            && !self.deref_adjustments.contains_key(&input.span)
+            && self.operand_has_complete_payload(input)
+        {
+            let mut origins = List::new();
+            self.collect_evaluated_operand_origins(input, &mut origins);
+            return Some(origins);
+        }
+        let ty = self.observed_operand_type(receiver)?;
+        let mut origins = if self.carries_stored_loan(&ty) {
+            if !self.observed_known_owned_payload(receiver) { return None; }
+            self.observed_operand_origins(receiver)?
+        } else {
+            List::new()
+        };
+        for argument in arguments {
+            if self.deref_adjustments.contains_key(&argument.span) { return None; }
+            if !self.operand_has_complete_payload(argument)
+                && !self.callable_has_closed_environment(argument)
+            {
+                // During the call, a closure that only reads an immutable
+                // captured reference returns that referent. Its slot cannot
+                // itself supply the shared reference returned by this method.
+                if self.reference_mode(result, argument.span).ok()? != Some(false) { return None; }
+                let referent = self.single_shared_reference_read(argument)?;
+                if !self.check_payload_origin_observation(&referent, argument.span) { return None; }
+                if !origins.contains(&referent) { origins.push(referent); }
+            }
+            self.collect_evaluated_operand_origins(argument, &mut origins);
+        }
+        Some(origins)
+    }
+
     /// Consuming a rigid parameter cannot lend the slot that held it. A method
     /// accepting additional values of that same parameter may return payload
     /// loans from any of them, including the receiver, in any combination.
@@ -1221,8 +1263,13 @@ impl TypeChecker {
     }
 
     pub(super) fn single_copied_reference_origin(&mut self, value: &Expr) -> Option<RecordReceiver> {
+        if !matches!(&unparen(value).kind, ExprKind::Closure {move_: true, ..}) { return None; }
+        self.single_shared_reference_read(value)
+    }
+
+    fn single_shared_reference_read(&mut self, value: &Expr) -> Option<RecordReceiver> {
         let value = unparen(value);
-        let ExprKind::Closure { move_: true, async_: false, contexts, params, body, .. } = &value.kind else {
+        let ExprKind::Closure { async_: false, contexts, params, body, .. } = &value.kind else {
             return None;
         };
         if !contexts.is_empty() { return None; }

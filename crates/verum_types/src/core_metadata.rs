@@ -30,8 +30,8 @@ mod source_signature_wire;
 // Schema 12 carries inferred obligations on results of bound receiver methods.
 // A legacy body-free header cannot establish that its obligation set is empty.
 // Schema 13 preserves callable-result storage conditions across independent imports.
-// Schema 14 retains result obligations on a consuming protocol receiver.
-pub const CORE_METADATA_VERSION: u32 = 14;
+// Schema 15 retains consuming result obligations at calls with value arguments.
+pub const CORE_METADATA_VERSION: u32 = 15;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";

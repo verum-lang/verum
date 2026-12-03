@@ -292,8 +292,9 @@ impl TypeChecker {
             ExprKind::Call {func, args, ..} if matches!(func.kind, ExprKind::Path(_))
                 && args.len() <= MAX_SOURCE_CALL_STEPS
                 && args.iter().all(|arg| forwarded_parameter_index(function, arg).is_some()) => func.span,
-            ExprKind::MethodCall {receiver, args, ..} if args.is_empty()
-                && forwarded_parameter_index(function, receiver).is_some() => receiver.span,
+            ExprKind::MethodCall {receiver, args, ..} if args.len() <= MAX_SOURCE_CALL_STEPS
+                && forwarded_parameter_index(function, receiver).is_some()
+                && args.iter().all(|argument| forwarded_parameter_index(function, argument).is_some()) => receiver.span,
             _ => return None,
         };
         let mut parameters = Map::new();
@@ -442,7 +443,7 @@ impl TypeChecker {
                         condition.parameter,
                         &condition.method,
                         Some(&condition.protocol),
-                        false,
+                        None::<u16>,
                     )
                 })
                 .collect();
@@ -451,14 +452,14 @@ impl TypeChecker {
                 if !selections.iter().any(|(slot, name, owner, consuming)| {
                     *slot == condition.parameter
                         && *name == &condition.method
-                        && !consuming
+                        && consuming.is_none()
                         && *owner == Some(&condition.protocol)
                 }) {
                     selections.push((
                         condition.parameter,
                         &condition.method,
                         Some(&condition.protocol),
-                        false,
+                        None::<u16>,
                     ));
                 }
             }
@@ -467,21 +468,21 @@ impl TypeChecker {
         for site in candidates.values() {
             if !selections
                 .iter()
-                .any(|(slot, name, _, consuming)| *slot == site.parameter && *name == &site.method && !consuming)
+                .any(|(slot, name, _, consuming)| *slot == site.parameter && *name == &site.method && consuming.is_none())
             {
-                selections.push((site.parameter, &site.method, None, false));
+                selections.push((site.parameter, &site.method, None, None));
             }
         }
         // A source wrapper can already inherit a discovered premise while
         // its callee is being checked. Only completed bodies publish headers.
         let inferred = function.body.as_ref().map(|_| self.type_registry.inferred_consumed_results(function.span));
         for condition in verum_ast::source_signature::checked_consumed_results(function).into_iter().chain(inferred).flatten() {
-            if let verum_ast::ty::ConsumedResultSubject::Parameter(index) = condition.subject {
-                let selected = (index, &condition.method, Some(&condition.protocol), true);
+            if let Some((index, arguments)) = condition.subject.parameter_call() {
+                let selected = (index, &condition.method, Some(&condition.protocol), Some(arguments));
                 if !selections.contains(&selected) { selections.push(selected); }
             }
         }
-        for (parameter_index, method_name, required_protocol, consuming) in selections {
+        for (parameter_index, method_name, required_protocol, consuming_arguments) in selections {
             let invalid = |reason: &str| TypeError::OtherWithCodeSpanned {
                 code: "E312".into(),
                 msg: format!("invalid receiver-result requirement for {method_name}: {reason}")
@@ -548,13 +549,24 @@ impl TypeChecker {
             let Some((protocol, method)) = found.into_iter().next() else {
                 unreachable!()
             };
+            let consuming = consuming_arguments.is_some();
             let selected_mode = if consuming { ReceiverKind::SelfValue } else { ReceiverKind::SelfRef };
+            if let Some(arguments) = consuming_arguments
+                && let Type::Function { params, .. } = &method.ty
+                && params.len() != usize::from(arguments)
+            {
+                return Err(invalid(&format!(
+                    "wrong value-argument count (header {arguments}, declaration {})",
+                    params.len(),
+                )));
+            }
             if method.receiver_kind() != Some(selected_mode) || (consuming && !method.has_default)
                 || method.is_async
-                || !method.type_param_names.is_empty()
+                || (!method.type_param_names.is_empty() && !consuming)
+                || (consuming && !method.scope.as_ref().is_some_and(|scope| scope.checks_consumed_result))
                 || !method.context_requirements.is_empty()
                 || !matches!(method.ty, Type::Function { ref params, ref return_type, .. }
-                    if params.is_empty() && (consuming || **return_type == actual))
+                    if consuming || (params.is_empty() && **return_type == actual))
             {
                 if required_protocol.is_none() {
                     continue;
@@ -580,7 +592,7 @@ impl TypeChecker {
                 .cloned()
                 .filter(|_| named_inputs.next().is_none());
             requirements.push(ReceiverResultRequirement {
-                consuming,
+                consuming_arguments,
                 parameter: parameter_index,
                 subject: actual,
                 protocol,
@@ -608,9 +620,9 @@ impl TypeChecker {
                 .is_some()
             && let Some(parameter) = forwarder.parameters.get(variable)
         {
-            if requirement.consuming {
+            if let Some(arguments) = requirement.consuming_arguments {
                 self.type_registry.retain_consumed_result_condition(forwarder.function, verum_ast::ty::ConsumedResultCondition {
-                    subject: verum_ast::ty::ConsumedResultSubject::Parameter(*parameter), protocol: requirement.protocol.clone(),
+                    subject: verum_ast::ty::ConsumedResultSubject::parameter(*parameter, arguments), protocol: requirement.protocol.clone(),
                     method: requirement.method.clone() });
             } else {
                 self.type_registry.retain_receiver_result_condition(
@@ -625,15 +637,21 @@ impl TypeChecker {
             return Ok(());
         }
         if self.protocol_dispatch_type_is_known(&subject) {
-            if requirement.consuming {
+            if let Some(arguments) = requirement.consuming_arguments {
                 let methods = self.applied_protocol_methods_in_hierarchy(&requirement.protocol, &[],
                     super::protocol_methods::ProtocolMethodReceiver::Call(&subject), &requirement.method, site)?;
-                if let [member] = methods.as_slice() && member.owner == requirement.protocol {
-                    return self.check_consumed_default_result(&subject, &Self::text_to_path(&requirement.protocol),
-                        &requirement.method, &member.method.ty, site).map(|_| ());
+                if let [member] = methods.as_slice()
+                    && member.owner == requirement.protocol
+                    && member.method.receiver_kind() == Some(ReceiverKind::SelfValue)
+                    && matches!(&member.method.ty, Type::Function { params, .. } if params.len() == usize::from(arguments))
+                {
+                    if self.check_consumed_default_result(&subject, &Self::text_to_path(&requirement.protocol),
+                        &requirement.method, &member.method.ty, site)? {
+                        return Ok(());
+                    }
                 }
                 return Err(TypeError::OtherWithCodeSpanned {code:"E312".into(),
-                    msg:format!("missing selected consuming default {}.{}", requirement.protocol, requirement.method).into(), span:site});
+                    msg:format!("cannot select consuming default {}.{} with {arguments} value arguments", requirement.protocol, requirement.method).into(), span:site});
             }
             // The declaration above established that the selected result is Self.
             if !self.carries_stored_loan(&subject) {

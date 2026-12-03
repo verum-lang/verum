@@ -1,0 +1,68 @@
+// @test: run
+// @level: L2
+// @tags: iterator, ownership
+
+module iterator_fold_result_origin;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+
+type CountDown is { remaining: Int };
+implement Iterator for CountDown {
+    type Item = Int;
+
+    fn next(&mut self) -> Maybe<Int> {
+        if self.remaining == 0 { return Maybe.None; }
+        self.remaining -= 1;
+        Maybe.Some(self.remaining)
+    }
+}
+
+type OneItem is { item: &Int, emitted: Bool };
+implement Iterator for OneItem {
+    type Item = &Int;
+
+    fn next(&mut self) -> Maybe<&Int> {
+        if self.emitted { return Maybe.None; }
+        self.emitted = true;
+        Maybe.Some(self.item)
+    }
+}
+
+fn add(acc: Int, item: Int) -> Int { acc + item }
+fn keep(acc: &Int, item: &Int) -> &Int { acc }
+fn latest(acc: &Int, item: &Int) -> &Int { item }
+
+fn from_item(initial: &Int, item: &Int) -> &Int {
+    OneItem { item: item, emitted: false }.fold(initial, latest)
+}
+
+fn from_capture(initial: &Int, item: &Int, other: &Int) -> &Int {
+    OneItem { item: item, emitted: false }.fold(initial, |acc, current| other)
+}
+
+fn aggregate<I: Iterator, B, F: fn(B, I.Item) -> B>(cursor: I, initial: B, step: F) -> B {
+    cursor.fold(initial, step)
+}
+
+fn relay<I: Iterator, B, F: fn(B, I.Item) -> B>(cursor: I, initial: B, step: F) -> B {
+    aggregate(cursor, initial, step)
+}
+
+fn through_capture(initial: &Int, item: &Int, other: &Int) -> &Int {
+    let cursor = OneItem { item: item, emitted: false };
+    relay(cursor, initial, |prior: &Int, element: &Int| other)
+}
+
+fn probe_fold() -> Int {
+    assert_eq(CountDown { remaining: 0 }.fold(10, add), 10);
+    assert_eq(CountDown { remaining: 4 }.fold(10, add), 16);
+    let first = 19;
+    let item = 54;
+    let other = 73;
+    assert_eq(*OneItem { item: &item, emitted: false }.fold(&first, keep), 19);
+    assert_eq(*from_item(&first, &item), 54);
+    assert_eq(*from_capture(&first, &item, &other), 73);
+    *through_capture(&first, &item, &other)
+}
+
+fn main() { assert_eq(probe_fold(), 73); }

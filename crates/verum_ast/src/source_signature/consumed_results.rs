@@ -28,10 +28,25 @@ pub fn needs_checked_consumed_results(function: &FunctionDecl) -> bool {
 }
 
 pub fn needs_checked_consumed_default(function: &FunctionDecl) -> bool {
-    matches!(function.params.as_slice(), [parameter] if matches!(parameter.kind,
-        FunctionParamKind::SelfValue | FunctionParamKind::SelfValueMut))
-        && function.generics.is_empty()
-        && !function.is_async
+    let Some((receiver, arguments)) = function.params.split_first() else { return false };
+    if !matches!(receiver.kind, FunctionParamKind::SelfValue | FunctionParamKind::SelfValueMut) {
+        return false;
+    }
+    // A generic value operand has the same lifetime boundary as a move into
+    // an ordinary function. Any loan it carries is still tracked at the call.
+    let values = if arguments.is_empty() {
+        function.generics.is_empty()
+    } else {
+        function.generics.iter().all(|binder| matches!(binder.kind, GenericParamKind::Type { .. }))
+            && arguments.iter().all(|parameter| {
+                let FunctionParamKind::Regular { ty, default_value: None, .. } = &parameter.kind else { return false };
+                let crate::TypeKind::Path(path) = &ty.kind else { return false };
+                parameter.attributes.is_empty() && path.as_ident().is_some_and(|argument|
+                    function.generics.iter().any(|binder| matches!(&binder.kind,
+                        GenericParamKind::Type { name, .. } if name.name == argument.name)))
+            })
+    };
+    values && !function.is_async
         && !function.is_unsafe
         && !function.is_generator
         && !function.is_variadic
@@ -88,7 +103,8 @@ pub(super) fn valid(function: &FunctionDecl, conditions: &[ConsumedResultConditi
                         )
                     })
                 }
-                ConsumedResultSubject::Parameter(index) => function
+                ConsumedResultSubject::ParameterCall { arguments: 0, .. } => false,
+                ConsumedResultSubject::Parameter(index) | ConsumedResultSubject::ParameterCall { parameter: index, .. } => function
                     .generics
                     .get(usize::from(index))
                     .is_some_and(|parameter| {

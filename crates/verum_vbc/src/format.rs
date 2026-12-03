@@ -193,8 +193,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.92 uses declared scalar types to read and write fields in external records.
 /// VBC 2.93 carries the storage conditions for a reusable callable result.
 /// VBC 2.94 conditionally releases an environment-free function from its owning Heap slot.
-/// VBC 2.95 retains the required result origins of a consuming protocol method.
-pub const VERSION_MINOR: u16 = 95;
+/// VBC 2.96 checks forwarded consuming methods with ordinary operands.
+pub const VERSION_MINOR: u16 = 96;
+pub const SOURCE_CONSUMED_CALL_ARGUMENTS_VERSION: u16 = 96;
 pub const SOURCE_CONSUMED_RESULTS_VERSION: u16 = 95;
 pub const HEAP_SLOT_CALLABLE_RELEASE_VERSION: u16 = 94;
 pub const SOURCE_CALLABLE_RESULTS_VERSION: u16 = 93;

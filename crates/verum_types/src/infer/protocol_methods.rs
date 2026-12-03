@@ -149,6 +149,7 @@ impl TypeChecker {
     ) -> Result<ProtocolMethod> {
         let mut frame = indexmap::IndexMap::new();
         let mut scope = ProtocolMethodScope {
+            checks_consumed_result: verum_ast::source_signature::needs_checked_consumed_default(method),
             consumed_results: verum_ast::source_signature::checked_consumed_results(method).map(List::from),
             requires_unsafe: method.is_unsafe,
             is_generator: method.is_generator,

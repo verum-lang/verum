@@ -168,13 +168,14 @@ impl TypeChecker {
         owner: &Text,
         name: &Text,
         scheme: crate::context::TypeScheme,
+        checks_consumed_result: bool,
     ) {
         // A cached inherent entry does not identify the declaring protocol.
         // A consuming default that may transfer a loan must select that
         // declaration and discharge its borrowed-member conditions.
         let needs_consumed_origin = scheme.receiver_kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
             && matches!(&scheme.ty, Type::Function { params, return_type, .. }
-                if params.is_empty() && self.carries_stored_loan(return_type));
+                if (params.is_empty() || checks_consumed_result) && self.carries_stored_loan(return_type));
         if needs_consumed_origin || self.has_associated_projection(&scheme.ty) || scheme.var_type_bounds.values()
             .flatten().any(|bound| self.has_associated_projection(bound))
         {
