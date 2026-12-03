@@ -59,7 +59,7 @@ mount core.sys.darwin.libsystem.{
 
 @cfg(target_os = "windows")
 mount core.sys.windows.kernel32.{
-    write as sys_write,
+    write_descriptor as sys_write,
 };
 
 // =============================================================================

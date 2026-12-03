@@ -25,6 +25,8 @@ module core.sys.windows.kernel32;
 // =============================================================================
 
 mount super.ntstatus.NtStatus;
+mount core.sys.common.{FileDesc, OSError};
+mount core.collections.slice.*;
 mount super.ntdll.{Handle, LargeInteger, IoStatusBlock};
 
 // Re-export memory protection and allocation constants from ntdll for convenience
@@ -199,17 +201,21 @@ implement SecurityAttributes {
 // Kernel32 API Functions
 // =============================================================================
 
-/// Get the last error code
-@extern("kernel32.dll")
-public fn GetLastError() -> UInt32;
+@ffi("kernel32.dll")
+extern "system" {
+    /// Get the last error code
+    public fn GetLastError() -> UInt32;
+}
 
 /// Set the last error code
 @extern("kernel32.dll")
 public fn SetLastError(error_code: UInt32);
 
-/// Get a standard handle
-@extern("kernel32.dll")
-public fn GetStdHandle(std_handle: UInt32) -> Handle;
+@ffi("kernel32.dll")
+extern "system" {
+    /// Get a standard handle
+    public fn GetStdHandle(std_handle: UInt32) -> Handle;
+}
 
 /// Set a standard handle
 @extern("kernel32.dll")
@@ -312,16 +318,18 @@ public const FILE_ACTION_RENAMED_NEW_NAME: UInt32 = 0x00000005;
 // file is now `Int32`; caller sites in core/sys/common.vr +
 // core/term/raw/wincon.vr migrated from `if !ok` to `if ok == 0`.
 
-/// Read from a file. C: `BOOL ReadFile(HANDLE, LPVOID, DWORD, LPDWORD,
-/// LPOVERLAPPED);` — BOOL is `int`; non-zero return means success.
-@extern("kernel32.dll")
-public fn ReadFile(
-    file: Handle,
-    buffer: &unsafe mut Byte,
-    number_of_bytes_to_read: UInt32,
-    number_of_bytes_read: &mut UInt32,
-    overlapped: &unsafe mut Overlapped,
-) -> Int32;
+@ffi("kernel32.dll")
+extern "system" {
+    /// Read from a file. C: `BOOL ReadFile(HANDLE, LPVOID, DWORD, LPDWORD,
+    /// LPOVERLAPPED);` — BOOL is `int`; non-zero return means success.
+    public fn ReadFile(
+        file: Handle,
+        buffer: &unsafe mut Byte,
+        number_of_bytes_to_read: UInt32,
+        number_of_bytes_read: &mut UInt32,
+        overlapped: &unsafe mut Overlapped,
+    ) -> Int32;
+}
 
 /// Inspect an anonymous or named pipe without consuming data.
 @extern("kernel32.dll")
@@ -353,16 +361,18 @@ public fn SetEndOfFile(file: Handle) -> Int32;
 @extern("kernel32.dll")
 public fn GetFileAttributesW(file_name: &unsafe UInt16) -> UInt32;
 
-/// Write to a file. C: `BOOL WriteFile(HANDLE, LPCVOID, DWORD, LPDWORD,
-/// LPOVERLAPPED);` — same BOOL convention as `ReadFile`.
-@extern("kernel32.dll")
-public fn WriteFile(
-    file: Handle,
-    buffer: &unsafe Byte,
-    number_of_bytes_to_write: UInt32,
-    number_of_bytes_written: &mut UInt32,
-    overlapped: &unsafe mut Overlapped,
-) -> Int32;
+@ffi("kernel32.dll")
+extern "system" {
+    /// Write to a file. C: `BOOL WriteFile(HANDLE, LPCVOID, DWORD, LPDWORD,
+    /// LPOVERLAPPED);` — same BOOL convention as `ReadFile`.
+    public fn WriteFile(
+        file: Handle,
+        buffer: &unsafe Byte,
+        number_of_bytes_to_write: UInt32,
+        number_of_bytes_written: &mut UInt32,
+        overlapped: &unsafe mut Overlapped,
+    ) -> Int32;
+}
 
 /// Get overlapped result
 @extern("kernel32.dll")
@@ -1077,6 +1087,75 @@ public fn get_stdin() -> Handle {
 /// Get standard error handle
 public fn get_stderr() -> Handle {
     GetStdHandle(STD_ERROR_HANDLE)
+}
+
+/// Resolve standard stream numbers and keep existing file handles intact.
+pub(in core) fn descriptor_handle(fd: FileDesc) -> Handle {
+    match fd.as_raw() {
+        0 => get_stdin(),
+        1 => get_stdout(),
+        2 => get_stderr(),
+        raw => Handle(raw),
+    }
+}
+
+/// The kernel fills packed bytes. A Verum slice can have a wider element stride.
+pub(in core) fn read_descriptor(fd: FileDesc, bytes: &mut [Byte]) -> Result<Int, OSError> {
+    let mut packed: [Byte; 1024] = [0_u8; 1024];
+    read_descriptor_into(fd, bytes, &mut packed[..])
+}
+
+fn read_descriptor_into(fd: FileDesc, bytes: &mut [Byte], packed: &mut [Byte]) -> Result<Int, OSError> {
+    if bytes.is_empty() { return Result.Ok(0); }
+    let count = bytes.len().min(packed.len());
+    let mut used = 0_u32;
+    let ok = ReadFile(descriptor_handle(fd), packed.as_mut_ptr(),
+        count as UInt32, &mut used, 0 as &unsafe mut Overlapped);
+    if ok == 0 {
+        let error = GetLastError();
+        if error == ERROR_BROKEN_PIPE || error == ERROR_HANDLE_EOF { return Result.Ok(0); }
+        return Result.Err(OSError.from_code(error as Int));
+    }
+    if used as Int > count { return Result.Err(OSError.from_code(ERROR_INVALID_DATA as Int)); }
+    let mut i = 0;
+    while i < used as Int { bytes[i] = packed[i]; i += 1; }
+    Result.Ok(used as Int)
+}
+
+/// Submit a contiguous buffer up to the Win32 DWORD limit.
+pub(in core) fn write_packed_descriptor(handle: Handle, bytes: &[Byte]) -> Result<Int, OSError> {
+    let mut used = 0_u32;
+    let count = bytes.len().min(0xffff_ffff);
+    let ok = WriteFile(handle, bytes.as_ptr(), count as UInt32, &mut used,
+        0 as &unsafe mut Overlapped);
+    if ok == 0 { return Result.Err(OSError.from_code(GetLastError() as Int)); }
+    if used as Int > count { return Result.Err(OSError.from_code(ERROR_INVALID_DATA as Int)); }
+    Result.Ok(used as Int)
+}
+
+pub(in core) fn write_descriptor(fd: FileDesc, bytes: &[Byte]) -> Result<Int, OSError> {
+    let mut packed: [Byte; 1024] = [0_u8; 1024];
+    write_descriptor_from(fd, bytes, &mut packed[..])
+}
+
+fn write_descriptor_from(fd: FileDesc, bytes: &[Byte], packed: &mut [Byte]) -> Result<Int, OSError> {
+    if bytes.is_empty() { return Result.Ok(0); }
+    let handle = descriptor_handle(fd);
+    let mut written = 0;
+    while written < bytes.len() {
+        let count = (bytes.len() - written).min(packed.len());
+        let mut i = 0;
+        while i < count { packed[i] = bytes[written + i]; i += 1; }
+        match write_packed_descriptor(handle, &packed[..count]) {
+            Result.Ok(0) => break,
+            Result.Ok(n) => { written += n; },
+            Result.Err(error) => {
+                if written == 0 { return Result.Err(error); }
+                break;
+            },
+        }
+    }
+    Result.Ok(written)
 }
 
 /// Allocate memory with VirtualAlloc

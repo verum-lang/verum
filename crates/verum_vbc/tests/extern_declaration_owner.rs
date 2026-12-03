@@ -206,6 +206,71 @@ fn qualified_extern_mounts_preserve_visibility_and_foreign_linkage() {
 }
 
 #[test]
+fn windows_standard_streams_import_the_kernel_functions() {
+    use verum_ast::ItemKind;
+    use verum_ast::cfg::TargetConfig;
+    use verum_vbc::module::{CallingConvention, FfiPlatform};
+
+    let functions = [
+        ("GetStdHandle", 1),
+        ("GetLastError", 0),
+        ("ReadFile", 5),
+        ("WriteFile", 5),
+    ];
+    let mut kernel = Parser::new(include_str!("../../../core/sys/windows/kernel32.vr"))
+        .parse_module()
+        .unwrap();
+    kernel.items.retain_mut(|item| match &mut item.kind {
+        ItemKind::ExternBlock(block) => {
+            block
+                .functions
+                .retain(|f| functions.iter().any(|(name, _)| *name == f.name.as_str()));
+            !block.functions.is_empty()
+        }
+        ItemKind::Type(decl) => decl.name.as_str() == "Overlapped",
+        ItemKind::Mount(mount) => verum_ast::mount_paths::mount_paths(&mount.tree)
+            .any(|import| import.path.last_segment_name() == "Handle"),
+        ItemKind::Module(_) => true,
+        _ => false,
+    });
+    let mut ntdll = Parser::new(include_str!("../../../core/sys/windows/ntdll.vr"))
+        .parse_module()
+        .unwrap();
+    ntdll.items.retain(|item| match &item.kind {
+        ItemKind::Module(_) => true,
+        ItemKind::Type(decl) => matches!(
+            decl.name.as_str(),
+            "Handle" | "IoStatusBlock" | "LargeInteger"
+        ),
+        _ => false,
+    });
+    let config =
+        CodegenConfig::new("core").with_target(TargetConfig::for_target("x86_64-pc-windows-msvc"));
+    let mut codegen = VbcCodegen::with_config(config);
+    let files = [&ntdll, &kernel];
+    codegen.collect_unit_declarations(&files).unwrap();
+    codegen.resolve_pending_imports();
+    codegen
+        .compile_unit_items(&files, ItemFailurePolicy::Strict)
+        .unwrap();
+    let source = codegen.finalize_module_from_state().unwrap();
+    let wire =
+        verum_vbc::deserialize::deserialize_module_validated(&serialize_module(&source).unwrap())
+            .unwrap();
+    for image in [&source, &wire] {
+        for (name, arity) in functions {
+            let id = image.find_ffi_symbol(name).expect(name);
+            let symbol = image.get_ffi_symbol(id).unwrap();
+            let library = &image.ffi_libraries[usize::try_from(symbol.library_idx).unwrap()];
+            assert_eq!(image.get_string(library.name), Some("kernel32.dll"));
+            assert_eq!(library.platform, FfiPlatform::Windows);
+            assert_eq!(symbol.convention, CallingConvention::C);
+            assert_eq!(symbol.signature.param_types.len(), arity);
+        }
+    }
+}
+
+#[test]
 fn the_selected_target_owns_the_system_calling_convention() {
     use verum_ast::cfg::TargetConfig;
     use verum_vbc::module::CallingConvention::{C, Stdcall};

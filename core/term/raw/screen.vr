@@ -88,7 +88,7 @@ fn read_window_size(fd: FileDesc, bytes: &mut [Byte]) -> IoResult<()> {
 /// Get terminal size on Windows via Console API.
 @cfg(target_os = "windows")
 public fn get_terminal_size(fd: FileDesc) -> IoResult<TerminalSize> {
-    match core.sys.windows.kernel32.console_window_cells(core.term.raw.terminal_handle(fd)) {
+    match core.sys.windows.kernel32.console_window_cells(core.sys.windows.kernel32.descriptor_handle(fd)) {
         Result.Ok((columns, rows)) => Result.Ok(TerminalSize {
             columns, rows, pixel_width: Maybe.None, pixel_height: Maybe.None,
         }),

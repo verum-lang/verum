@@ -183,7 +183,7 @@ public(in core.term) fn read_with_timeout(fd: FileDesc, buf: &mut [Byte], timeou
     mount core.sys.windows.kernel32.{GetLastError, WaitForSingleObject, WAIT_FAILED, WAIT_OBJECT_0, WAIT_TIMEOUT};
     let ms = timeout_millis(timeout);
     let wait = if ms < 0 { 0xffffffff_u32 } else { ms.min(4294967294) as UInt32 };
-    let status = WaitForSingleObject(terminal_handle(fd), wait);
+    let status = WaitForSingleObject(core.sys.windows.kernel32.descriptor_handle(fd), wait);
     if status == WAIT_TIMEOUT { return Result.Ok(Maybe.None); }
     if status == WAIT_FAILED { return Result.Err(StreamError.from_raw_os_error(GetLastError() as Int)); }
     if status != WAIT_OBJECT_0 { return Result.Err(StreamError.Other("unexpected terminal wait result")); }
@@ -219,30 +219,13 @@ public fn blocking_read(fd: FileDesc, buf: &mut [Byte]) -> IoResult<Int> {
     }
 }
 
-/// Read from the supplied handle into a packed buffer.
+/// Read from the synchronous Windows descriptor.
 @cfg(target_os = "windows")
 public fn blocking_read(fd: FileDesc, buf: &mut [Byte]) -> IoResult<Int> {
-    mount core.sys.windows.kernel32.{ReadFile, GetLastError, Overlapped};
-    if buf.len() == 0 { return Result.Ok(0); }
-    let mut packed: [Byte; 1024] = [0_u8; 1024];
-    let count = buf.len().min(packed.len());
-    let mut used: UInt32 = 0;
-    let ok = ReadFile(terminal_handle(fd), (&mut packed[..count]).as_mut_ptr(), count as UInt32, &mut used, 0 as &unsafe mut Overlapped);
-    if ok == 0 { return Result.Err(StreamError.from_raw_os_error(GetLastError() as Int)); }
-    if used as Int > count { return Result.Err(StreamError.Other("invalid terminal read count")); }
-    let mut i = 0;
-    while i < used as Int { buf[i] = packed[i]; i += 1; }
-    Result.Ok(used as Int)
-}
-
-@cfg(target_os = "windows")
-public(in core.term.raw) fn terminal_handle(fd: FileDesc) -> core.sys.windows.ntdll.Handle {
-    mount core.sys.windows.kernel32.{GetStdHandle, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE};
-    match fd.as_raw() {
-        0 => GetStdHandle(STD_INPUT_HANDLE),
-        1 => GetStdHandle(STD_OUTPUT_HANDLE),
-        2 => GetStdHandle(STD_ERROR_HANDLE),
-        raw => core.sys.windows.ntdll.Handle(raw),
+    mount core.sys.windows.kernel32.read_descriptor;
+    match read_descriptor(fd, buf) {
+        Result.Ok(n) => Result.Ok(n),
+        Result.Err(error) => Result.Err(StreamError.from_os(error)),
     }
 }
 
@@ -256,11 +239,11 @@ fn write_packed(fd: FileDesc, bytes: &[Byte]) -> IoResult<Int> {
 
 @cfg(target_os = "windows")
 fn write_packed(fd: FileDesc, bytes: &[Byte]) -> IoResult<Int> {
-    mount core.sys.windows.kernel32.{WriteFile, GetLastError, Overlapped};
-    let mut used: UInt32 = 0;
-    let ok = WriteFile(terminal_handle(fd), bytes.as_ptr(), bytes.len() as UInt32, &mut used, 0 as &unsafe mut Overlapped);
-    if ok == 0 { return Result.Err(StreamError.from_raw_os_error(GetLastError() as Int)); }
-    Result.Ok(used as Int)
+    mount core.sys.windows.kernel32.{descriptor_handle, write_packed_descriptor};
+    match write_packed_descriptor(descriptor_handle(fd), bytes) {
+        Result.Ok(n) => Result.Ok(n),
+        Result.Err(error) => Result.Err(StreamError.from_os(error)),
+    }
 }
 
 /// Read one terminal reply within 100 ms. Reading through its terminator leaves
