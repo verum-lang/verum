@@ -1,0 +1,74 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, future, cancellation, drop
+// @description: A pending future is retired exactly once on readiness or cancellation.
+
+module app.future_retirement;
+mount core.async.executor.AsyncRuntime;
+mount core.async.future.{Future, ready};
+mount core.async.poll.Poll;
+mount core.async.task.JoinError;
+mount core.async.waker.{Context, noop_waker};
+mount core.sync.{AtomicInt, MemoryOrdering, Send};
+
+static RETIRED: AtomicInt = AtomicInt.new(0);
+
+type affine Child is { started: Bool, completes: Bool };
+implement Send for Child {}
+implement Drop for Child {
+    fn drop(&mut self) { let _ = RETIRED.fetch_add(1, MemoryOrdering.SeqCst); }
+}
+implement Future for Child {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if self.completes {
+            if self.started { return Poll.Ready(73); }
+            self.started = true;
+            cx.waker().wake_by_ref();
+        }
+        Poll.Pending
+    }
+}
+
+async fn probe_await_value() -> Int { ready(73).await }
+
+fn finish_child(cancel: Bool) -> Int {
+    let before = RETIRED.load(MemoryOrdering.SeqCst);
+    let runtime = AsyncRuntime.new();
+    let mut handle = runtime.spawn(Child { started: false, completes: !cancel });
+    let wake = noop_waker();
+    let mut cx = Context.from_waker(&wake);
+    if handle.is_finished() || RETIRED.load(MemoryOrdering.SeqCst) != before {
+        return -1;
+    }
+    if cancel {
+        if runtime.run_until_idle() != 0 || runtime.total_polls() != 1
+            || handle.is_finished() || RETIRED.load(MemoryOrdering.SeqCst) != before {
+            return -5;
+        }
+        handle.cancel();
+        handle.cancel();
+    }
+    if runtime.run_until_idle() != 1 || runtime.total_polls() != 2 || !handle.is_finished() {
+        return -2;
+    }
+    let result = match handle.poll(&mut cx) {
+        Poll.Ready(Result.Ok(value)) if !cancel => value,
+        Poll.Ready(Result.Err(JoinError.Cancelled)) if cancel => 73,
+        _ => -3,
+    };
+    if runtime.run_until_idle() != 0 || runtime.task_count() != 0
+        || RETIRED.load(MemoryOrdering.SeqCst) != before + 1 {
+        return -4;
+    }
+    result
+}
+
+fn probe_pending_value() -> Int { finish_child(false) }
+fn probe_cancel() -> Int { finish_child(true) }
+async fn main() {
+    assert_eq(probe_await_value().await, 73);
+    assert_eq(probe_pending_value(), 73);
+    assert_eq(probe_cancel(), 73);
+}
