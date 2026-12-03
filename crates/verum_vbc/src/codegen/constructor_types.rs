@@ -508,9 +508,20 @@ impl VbcCodegen {
         let Some(actual @ (TypeRef::Generic(_) | TypeRef::Function { .. })) = actual else { return Ok(()) };
         let Some(expected @ TypeRef::Function { .. }) = expected else { return Ok(()) };
         let supplied = self.storage_operand(expected, actual);
-        if self.body_declaration_type(supplied).is_some_and(|actual|
-            self.body_declaration_type(expected).as_ref() == Some(&actual)) {
-            return Ok(());
+        if let (Some(expected), Some(mut actual)) =
+            (self.body_declaration_type(expected), self.body_declaration_type(supplied))
+        {
+            // An async-capable slot accepts a synchronous producer. Its
+            // parameter types, return type, contexts and generic binders
+            // must still match the instantiated field exactly.
+            if let (TypeRef::Function { is_async: true, .. }, TypeRef::Function { is_async, .. }) =
+                (&expected, &mut actual)
+            {
+                *is_async = true;
+            }
+            if actual == expected {
+                return Ok(());
+            }
         }
         Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
             format!("callable stored in field `{}` does not satisfy its declared signature", field.as_str())), field.span))

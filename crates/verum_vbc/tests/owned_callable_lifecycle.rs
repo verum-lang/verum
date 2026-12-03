@@ -54,6 +54,40 @@ fn check(source: &str) {
 }
 
 #[test]
+fn async_capable_fields_keep_named_and_captured_synchronous_producers() {
+    check(r#"
+        type Slot<A, B> is { call: async fn(A) -> B };
+        fn successor(value: Int) -> Int { value + 1 }
+        fn probe() -> Int {
+            let named: Slot<Int, Int> = Slot { call: successor };
+            let offset = 12;
+            let captured: Slot<Int, Int> = Slot { call: move |value: Int| -> Int { value + offset } };
+            (named.call)(20) + (captured.call)(40)
+        }
+    "#);
+}
+
+#[test]
+fn field_allowances_preserve_direction_and_generic_binders() {
+    for (field, supplied) in [
+        ("fn(A) -> B", "async fn(A) -> B"),
+        ("async fn(A) -> B", "fn(B) -> A"),
+        ("async fn(A) -> B", "fn(A) -> A"),
+        ("async fn(A) -> B", "fn(B) -> B"),
+    ] {
+        let source = format!(
+            "type Slot<A, B> is {{ call: {field} }};\n\
+             fn build<A, B>(source: {supplied}) -> Slot<A, B> {{ Slot {{ call: source }} }}"
+        );
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let error = VbcCodegen::with_config(CodegenConfig::new("field_allowances"))
+            .compile_module(&ast)
+            .expect_err("the producer cannot fulfill the field contract");
+        assert!(error.to_string().contains("callable"), "{supplied} -> {field}: {error}");
+    }
+}
+
+#[test]
 fn escaped_capture_survives_its_source_owner_and_shared_handles_drop_once() {
     check(r#"
         fn probe() -> Int {
