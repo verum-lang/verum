@@ -6765,39 +6765,7 @@ impl VbcCodegen {
                 && self.ctx.is_required_context(&head)
             {
                 let ctx_name = self.ctx.resolve_context_alias(&head);
-                let ctx_type_id = self.context_operand(&ctx_name)?;
-                let ctx_value_reg = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::CtxGet {
-                    dst: ctx_value_reg,
-                    ctx_type: ctx_type_id,
-                });
-                // Compile arguments into a contiguous block.
-                let mut arg_regs: Vec<Reg> = Vec::with_capacity(args.len());
-                for a in args.iter() {
-                    let r = self
-                        .compile_expr(a)?
-                        .or_internal("context call arg has no value")?;
-                    arg_regs.push(r);
-                }
-                let args_start = if !arg_regs.is_empty() {
-                    let first = self.ctx.registers.alloc_fresh();
-                    for _ in 1..arg_regs.len() {
-                        self.ctx.registers.alloc_fresh();
-                    }
-                    for (i, &src) in arg_regs.iter().enumerate() {
-                        let dst = Reg(first.0 + i as u16);
-                        if src != dst {
-                            self.ctx.emit(Instruction::Mov { dst, src });
-                        }
-                    }
-                    first
-                } else {
-                    Reg(0)
-                };
-                let result = self.ctx.alloc_temp();
-                self.emit_context_member(&ctx_name, &method, result, ctx_value_reg,
-                    crate::instruction::RegRange { start: args_start, count: args.len() as u8 })?;
-                self.ctx.free_temp(ctx_value_reg);
+                let result = self.compile_context_member_call(&ctx_name, &method, args)?;
                 return Ok(Some(result));
             }
         }
@@ -13401,56 +13369,8 @@ impl VbcCodegen {
             && let PathSegment::Name(ref ctx_ident) = path.segments[0]
             && self.ctx.is_required_context(&ctx_ident.name)
         {
-            // Context method call: Logger.method(args) or db.method(args)
-            // Resolve alias (db → Database) then emit CtxGet + CallM.
             let ctx_name = self.ctx.resolve_context_alias(&ctx_ident.name);
-            let ctx_type_id = self.context_operand(&ctx_name)?;
-
-            // Get the context value from the context stack
-            let ctx_value_reg = self.ctx.alloc_temp();
-            self.ctx.emit(Instruction::CtxGet {
-                dst: ctx_value_reg,
-                ctx_type: ctx_type_id,
-            });
-
-            // Compile arguments into consecutive registers
-            let args_start = if !args.is_empty() {
-                let first = self.ctx.alloc_temp();
-                let first_val = self
-                    .compile_expr(&args[0])?
-                    .or_internal("context method arg has no value")?;
-                self.ctx.emit(Instruction::Mov {
-                    dst: first,
-                    src: first_val,
-                });
-                if first_val != first {
-                    self.ctx.free_temp(first_val);
-                }
-
-                for arg in args.iter().skip(1) {
-                    let arg_reg = self.ctx.alloc_temp();
-                    let arg_val = self
-                        .compile_expr(arg)?
-                        .or_internal("context method arg has no value")?;
-                    self.ctx.emit(Instruction::Mov {
-                        dst: arg_reg,
-                        src: arg_val,
-                    });
-                    if arg_val != arg_reg {
-                        self.ctx.free_temp(arg_val);
-                    }
-                }
-                first
-            } else {
-                Reg(0)
-            };
-
-            let result = self.ctx.alloc_temp();
-            self.emit_context_member(&ctx_name, &method.name, result, ctx_value_reg,
-                crate::instruction::RegRange { start: args_start, count: args.len() as u8 })?;
-
-            self.ctx.free_temp(ctx_value_reg);
-
+            let result = self.compile_context_member_call(&ctx_name, &method.name, args)?;
             return Ok(Some(result));
         }
 

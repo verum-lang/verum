@@ -1,3 +1,4 @@
+use super::error::CodegenOptionExt;
 use super::{CodegenError, CodegenErrorKind, CodegenResult, VbcCodegen};
 use crate::instruction::{Instruction, Reg, RegRange};
 use crate::module::FunctionId;
@@ -187,7 +188,41 @@ impl VbcCodegen {
         })
     }
 
-    pub(super) fn emit_context_member(
+    pub(super) fn compile_context_member_call(
+        &mut self,
+        owner: &str,
+        member: &str,
+        arguments: &[verum_ast::Expr],
+    ) -> CodegenResult<Reg> {
+        let count = u8::try_from(arguments.len())
+            .map_err(|_| CodegenError::internal("context call exceeds the bytecode argument limit"))?;
+        let ctx_type = self.context_operand(owner)?;
+        let receiver = self.ctx.alloc_temp();
+        self.ctx.emit(Instruction::CtxGet { dst: receiver, ctx_type });
+
+        // Each argument can allocate or recycle temporaries while evaluating.
+        // Reserve the entire encoded range before evaluating the first one.
+        let start = if count == 0 { Reg(0) } else { self.ctx.registers.alloc_fresh() };
+        for _ in 1..count {
+            self.ctx.registers.alloc_fresh();
+        }
+        let range = RegRange::new(start, count);
+        for (dst, argument) in range.iter().zip(arguments) {
+            let src = self.compile_expr(argument)?.or_internal("context method argument has no value")?;
+            self.ctx.emit(Instruction::Mov { dst, src });
+            self.ctx.free_temp(src);
+        }
+
+        let result = self.ctx.alloc_temp();
+        self.emit_context_member(owner, member, result, receiver, range)?;
+        self.ctx.free_temp(receiver);
+        for register in range.iter() {
+            self.ctx.free_temp(register);
+        }
+        Ok(result)
+    }
+
+    fn emit_context_member(
         &mut self,
         name: &str,
         member: &str,

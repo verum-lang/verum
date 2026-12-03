@@ -89,6 +89,33 @@ fn generic_call_arguments_use_the_declared_result_of_each_context() {
 }
 
 #[test]
+fn computed_context_arguments_retain_their_positions() {
+    let image = compile_contexts(
+        "context Digits { fn pack(a: Int, b: Int, c: Int, d: Int) -> Int; }
+         type Decimal is ();
+         implement Decimal {
+             fn pack(&self, a: Int, b: Int, c: Int, d: Int) -> Int { a*1000 + b*100 + c*10 + d }
+         }
+         fn inc(value: Int) -> Int { value + 1 }
+         fn compose(x: Int) -> Int using [Digits] {
+             let first = Digits.pack(inc(x), inc(inc(x)), x + 3, x + 4);
+             let second = Digits.pack(x + 4, x + 3, inc(inc(x)), inc(x));
+             first * 10000 + second
+         }
+         fn probe() -> Int { provide Digits = Decimal; compose(0) }",
+        true,
+    );
+    let wire = verum_vbc::deserialize::deserialize_module_validated(
+        &verum_vbc::serialize::serialize_module(&image).unwrap()
+    ).unwrap();
+    for module in [image, wire] {
+        let entry = module.find_function_by_name("demo.contexts.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(12_344_321));
+    }
+}
+
+#[test]
 fn structural_methods_follow_the_active_provision_before_and_after_serialization() {
     let image = nested_contexts(true);
     let bytes = verum_vbc::serialize::serialize_module(&image).unwrap();
