@@ -436,7 +436,7 @@ implement Database {
     }
 
     /// Generated SQL can transfer its text directly into the compiled program.
-    public(in core.database.sqlite.native) fn execute_owned(&mut self, sql: Text) -> Result<(), SqliteApiDbError> {
+    public(in core.database.sqlite) fn execute_owned(&mut self, sql: Text) -> Result<(), SqliteApiDbError> {
         self.execute_sql(sql, false)
     }
 
@@ -702,7 +702,6 @@ implement Database {
     /// what `tx` recorded at begin time (savepoint left dangling).
     public fn commit_tx(&mut self, tx: SqliteTransaction) -> Result<(), SqliteApiDbError> {
         let started = tx.started_at_depth();
-        let _ = tx;     // affine consume — no further use of `tx` is possible.
         let now = self.conn.tx_depth();
         if now != started + 1 {
             // The user opened a savepoint and forgot to release it before
@@ -722,7 +721,6 @@ implement Database {
     /// depth — rollback is a recovery path, so we issue the ROLLBACK
     /// regardless.
     public fn rollback_tx(&mut self, tx: SqliteTransaction) -> Result<(), SqliteApiDbError> {
-        let _ = tx;
         match self.conn.rollback_tx() {
             Result.Ok(_)  => Result.Ok(()),
             Result.Err(e) => Result.Err(db_error_from_conn(e)),

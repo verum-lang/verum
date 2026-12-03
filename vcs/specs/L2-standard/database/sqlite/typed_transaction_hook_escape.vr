@@ -1,0 +1,26 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, pool, ownership
+// @description: A SQLite transaction cannot retain a commit hook borrowing a local variable.
+// @expected-error: E312
+// @expected-error-count: 2
+
+module sqlite_typed_local_hook;
+mount core.base.memory.Heap;
+mount core.database.sqlite.{SqliteTxScope, SqlitePool, CommitHook};
+mount core.database.sqlite.native.ext.hooks.CommitDecision;
+type ObserveNumber is { number: &Int };
+implement CommitHook for ObserveNumber {
+    fn on_commit(&mut self) -> CommitDecision {
+        if *self.number > 0 { CommitDecision.CdAllow } else { CommitDecision.CdAbort("negative") }
+    }
+}
+fn local_monitor(mut tx: SqliteTxScope<SqlitePool>) -> SqliteTxScope<SqlitePool> {
+    {
+        let local = 41;
+        let hook: Heap<dyn CommitHook> = Heap.new(ObserveNumber { number: &local });
+        tx.tx_conn_mut().set_commit_hook(hook);
+    }
+    tx
+}

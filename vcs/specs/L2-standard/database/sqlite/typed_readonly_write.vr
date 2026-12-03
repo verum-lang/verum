@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, pool, ownership
+// @description: The read-only database capability does not supply the SQLite write protocol.
+// @expected-error: E400
+
+module sqlite_typed_needs_write;
+mount core.database.common.capability.DbRead;
+mount core.database.common.db_handle.Database;
+mount core.database.sqlite.{SqlitePool, SqliteWriteDatabase};
+fn save(db: &Database<SqlitePool, DbRead>) {
+    let _ = db.execute_simple(&"INSERT INTO note VALUES (41)");
+}

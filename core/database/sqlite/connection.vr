@@ -262,7 +262,11 @@ implement SqliteConnection {
     /// the future `execute_with` overload once parameter binding is
     /// wired through the public surface.
     public fn execute(&mut self, sql: &Text) -> Result<(), DbError> {
-        match self.inner.execute(sql) {
+        self.execute_owned(sql.clone())
+    }
+
+    public(in core.database.sqlite) fn execute_owned(&mut self, sql: Text) -> Result<(), DbError> {
+        match self.inner.execute_owned(sql) {
             Result.Ok(_)   => Result.Ok(()),
             Result.Err(e)  => Result.Err(dberr_from_loom(e)),
         }

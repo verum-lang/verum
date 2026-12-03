@@ -1,0 +1,61 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: sqlite, pool, capabilities, transactions
+// @description: Read a stored integer through a typed single-connection pool and finish both transaction paths.
+// @expected-exit: 0
+module sqlite_typed_checkout_client;
+
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.database.common.capability.DbAdmin;
+mount core.database.common.db_handle.Database;
+mount core.database.common.error.{AdapterId, DbError};
+mount core.database.common.pool_impl.PoolConfig;
+mount core.database.sqlite.adapter.SqliteConfig;
+mount core.database.sqlite.connection.SqliteValue;
+mount core.database.sqlite.{
+    SqlitePool, SqlitePoolMetrics, SqliteReadDatabase, SqliteSchemaDatabase,
+    SqliteTransactions, SqliteWriteDatabase, sqlite_admin_database_from_pool,
+};
+
+fn one_integer(mut rows: List<List<SqliteValue>>, expected: Int) -> Bool {
+    if rows.len() != 1 { return false; }
+    let mut row = rows.remove(0);
+    if row.len() != 1 { return false; }
+    match row.remove(0) {
+        SqliteValue.SvInt(number) => number == expected,
+        _ => false,
+    }
+}
+
+fn check_statements(db: &Database<SqlitePool, DbAdmin>) -> Result<Int, DbError> {
+    db.execute_ddl(&"CREATE TABLE sample (n INTEGER)")?;
+    db.execute_simple(&"INSERT INTO sample VALUES (41)")?;
+    if !one_integer(db.query_rows(&"SELECT n FROM sample")?, 41) { return Result.Ok(2); }
+
+    let cancelled = db.begin_immediate()?;
+    cancelled.rollback()?;
+    let committed = db.begin_immediate()?;
+    committed.commit()?;
+
+    if !one_integer(db.query_rows(&"SELECT n FROM sample")?, 41) { return Result.Ok(3); }
+    let absent = db.query_rows(&"SELECT n FROM sample WHERE n=53")?;
+    if !absent.is_empty() { return Result.Ok(4); }
+    let stats = db.pool_stats();
+    if stats.in_use != 0 || stats.idle != 1 || stats.total_acquired != 7
+        || stats.total_arena_resets != 7 { return Result.Ok(5); }
+    Result.Ok(1)
+}
+
+fn probe_typed_sql() -> Int {
+    let config = PoolConfig.default(AdapterId.AdSqlite).with_min(0).with_max(1);
+    let pool = match SqlitePool.launch(SqliteConfig.in_memory_admin(), config) {
+        Result.Ok(opened) => opened,
+        Result.Err(_) => return 6,
+    };
+    let database = sqlite_admin_database_from_pool(pool);
+    match check_statements(&database) { Result.Ok(value) => value, Result.Err(_) => 7 }
+}
+
+fn main() { assert_eq(probe_typed_sql(), 1); }

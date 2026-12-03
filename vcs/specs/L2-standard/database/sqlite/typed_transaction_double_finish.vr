@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: sqlite, pool, ownership
+// @description: A checked out SQLite transaction can be committed or rolled back once.
+// @expected-error: E310
+
+module sqlite_typed_double_finish;
+mount core.database.sqlite.{SqliteTxScope, SqlitePool};
+fn close_twice(tx: SqliteTxScope<SqlitePool>) {
+    let _ = tx.rollback();
+    let _ = tx.commit();
+}

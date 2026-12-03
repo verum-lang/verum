@@ -138,30 +138,92 @@ implement<C: CanRead> SqliteReadDatabase for Database<SqlitePool, C> {
     }
 }
 
+// Own the checkout until a terminal operation has an outcome. A panic or
+// early exit leaves the discard disposition in place. The operation owns
+// its inputs and has no access to the release decision.
+type affine PendingSqliteCheckout is {
+    handle: Maybe<PooledConnection<SqliteConnection>>,
+    disposition: ReleaseKind,
+};
+
+type TransactionEnd is Commit | Rollback;
+
+implement PendingSqliteCheckout {
+    fn new(handle: PooledConnection<SqliteConnection>) -> PendingSqliteCheckout {
+        PendingSqliteCheckout {
+            handle: Maybe.Some(handle),
+            disposition: ReleaseKind.Discard("SQLite operation interrupted"),
+        }
+    }
+}
+
+implement Drop for PendingSqliteCheckout {
+    fn drop(&mut self) {
+        if let Maybe.Some(handle) = self.handle.take() {
+            match &self.disposition {
+                ReleaseKind.Healthy => handle.release_healthy(),
+                ReleaseKind.Discard(reason) => handle.release_discard(reason.clone()),
+            }
+        }
+    }
+}
+
+fn checkout_disposition(result: &Result<(), DbError>) -> ReleaseKind {
+    match result {
+        Result.Ok(_) => ReleaseKind.Healthy,
+        Result.Err(cause) => {
+            let error: &DbError = cause;
+            ReleaseKind.Discard(error.message())
+        }
+    }
+}
+
+fn execute_checkout(handle: PooledConnection<SqliteConnection>, sql: Text) -> Result<(), DbError> {
+    let mut pending = PendingSqliteCheckout.new(handle);
+    let result: Result<(), DbError> = match pending.handle.as_mut() {
+        Maybe.Some(lease) => lease.conn_mut().execute_owned(sql),
+        Maybe.None => panic("SQLite checkout missing before its statement"),
+    };
+    pending.disposition = checkout_disposition(&result);
+    result
+}
+
+fn end_checkout(handle: PooledConnection<SqliteConnection>, tx: Transaction, end: TransactionEnd) -> Result<(), DbError> {
+    let mut pending = PendingSqliteCheckout.new(handle);
+    let result: Result<(), DbError> = match pending.handle.as_mut() {
+        Maybe.Some(lease) => match end {
+            TransactionEnd.Commit => lease.conn_mut().commit_tx(tx),
+            TransactionEnd.Rollback => lease.conn_mut().rollback_tx(tx),
+        },
+        Maybe.None => {
+            panic("SQLite checkout missing before finishing its transaction")
+        }
+    };
+    pending.disposition = checkout_disposition(&result);
+    result
+}
+
 // -----------------------------------------------------------------------------
 // Write-bound surface — DbReadWriteTx / DbAdmin / DbUnsafe.
 // -----------------------------------------------------------------------------
 
-implement<C: CanWrite> Database<SqlitePool, C> {
+/// SQL writes on a handle with the write capability.
+public type SqliteWriteDatabase is protocol {
+    fn execute_simple(&self, sql: &Text) -> Result<(), DbError>;
+};
+
+implement<C: CanWrite> SqliteWriteDatabase for Database<SqlitePool, C> {
     /// Run an INSERT / UPDATE / DELETE — acquire, execute, release.
     /// Returns `()` on success; SQLite's untyped `execute` does
     /// not surface affected-row counts at this layer (callers that
     /// need them use the loom `Database.changes()` accessor via
     /// `SqliteConnection.inner_mut`).
     public fn execute_simple(&self, sql: &Text) -> Result<(), DbError> {
-        let mut handle: PooledConnection<SqliteConnection> = match self.adapter_pool().acquire() {
+        let handle: PooledConnection<SqliteConnection> = match self.adapter_pool().acquire() {
             Result.Ok(h)  => h,
             Result.Err(e) => return Result.Err(e),
         };
-        let result = handle.conn_mut().execute(sql);
-        match &result {
-            Result.Ok(_)  => handle.release_healthy(),
-            Result.Err(cause) => {
-                let error: &DbError = cause;
-                handle.release_discard(error.message());
-            }
-        }
-        result
+        execute_checkout(handle, sql.clone())
     }
 }
 
@@ -181,7 +243,14 @@ implement<C: CanWrite> Database<SqlitePool, C> {
 //                  writer for the duration; most aggressive.
 // -----------------------------------------------------------------------------
 
-implement<C: CanTx> Database<SqlitePool, C> {
+/// Transactions on a handle with the transaction capability.
+public type SqliteTransactions is protocol {
+    fn begin(&self) -> Result<SqliteTxScope<SqlitePool>, DbError>;
+    fn begin_immediate(&self) -> Result<SqliteTxScope<SqlitePool>, DbError>;
+    fn begin_exclusive(&self) -> Result<SqliteTxScope<SqlitePool>, DbError>;
+};
+
+implement<C: CanTx> SqliteTransactions for Database<SqlitePool, C> {
     /// Open a DEFERRED transaction (no lock until first write).
     /// The default for query-heavy paths that may or may not
     /// write.
@@ -191,7 +260,7 @@ implement<C: CanTx> Database<SqlitePool, C> {
             Result.Err(e) => return Result.Err(e),
         };
         match handle.conn_mut().begin_tx() {
-            Result.Ok(tx) => Result.Ok(SqliteTxScope { tx: Maybe.Some(tx), handle: handle }),
+            Result.Ok(tx) => Result.Ok(started_transaction(tx, handle)),
             Result.Err(e) => {
                 handle.release_discard(e.message());
                 Result.Err(e)
@@ -208,7 +277,7 @@ implement<C: CanTx> Database<SqlitePool, C> {
             Result.Err(e) => return Result.Err(e),
         };
         match handle.conn_mut().begin_tx_immediate() {
-            Result.Ok(tx) => Result.Ok(SqliteTxScope { tx: Maybe.Some(tx), handle: handle }),
+            Result.Ok(tx) => Result.Ok(started_transaction(tx, handle)),
             Result.Err(e) => {
                 handle.release_discard(e.message());
                 Result.Err(e)
@@ -225,7 +294,7 @@ implement<C: CanTx> Database<SqlitePool, C> {
             Result.Err(e) => return Result.Err(e),
         };
         match handle.conn_mut().begin_tx_exclusive() {
-            Result.Ok(tx) => Result.Ok(SqliteTxScope { tx: Maybe.Some(tx), handle: handle }),
+            Result.Ok(tx) => Result.Ok(started_transaction(tx, handle)),
             Result.Err(e) => {
                 handle.release_discard(e.message());
                 Result.Err(e)
@@ -241,7 +310,7 @@ implement<C: CanTx> Database<SqlitePool, C> {
 /// Active-transaction handle for the SQLite façade. Holds:
 ///   * `tx: Maybe<Transaction>` — loom-engine token; consumed by
 ///     `commit_tx` / `rollback_tx` on the underlying connection.
-///   * `handle: PooledConnection<SqliteConnection>` — checkout
+///   * `handle: Maybe<PooledConnection<SqliteConnection>>` — checkout
 ///     that keeps the connection alive for the duration.
 ///
 /// Affine permits at most one consuming use. Callers must use `commit` or
@@ -249,16 +318,16 @@ implement<C: CanTx> Database<SqlitePool, C> {
 /// a forgotten call is not rejected merely because the wrapper is affine.
 /// Implicit cleanup on early return, panic or cancellation is not established.
 ///
-/// Internal note on the `Maybe<Transaction>` shape: SQLite's
-/// `commit_tx` consumes the Transaction value. We hold it in a
-/// `Maybe` so the affine consume can `take()` it before passing
-/// to `commit_tx`. After `take`, the inner is None — but the
-/// affine wrapper itself is consumed in the same expression, so
-/// no observation of `Maybe.None` is possible from outside.
+/// The terminal operation takes ownership of both the transaction
+/// and its checkout before returning the checkout to the pool.
 public type affine SqliteTxScope<P> is {
     tx: Maybe<Transaction>,
-    handle: PooledConnection<SqliteConnection>,
+    handle: Maybe<PooledConnection<SqliteConnection>>,
 };
+
+fn started_transaction(tx: Transaction, handle: PooledConnection<SqliteConnection>) -> SqliteTxScope<SqlitePool> {
+    SqliteTxScope { tx: Maybe.Some(tx), handle: Maybe.Some(handle) }
+}
 
 implement SqliteTxScope<SqlitePool> {
     /// Borrow the underlying SqliteConnection mutably during the
@@ -266,37 +335,34 @@ implement SqliteTxScope<SqlitePool> {
     /// `tx_conn_mut().query_all(sql)` etc. The transaction is
     /// implicit on the connection until `commit` / `rollback`.
     public fn tx_conn_mut(&mut self) -> &mut SqliteConnection {
-        self.handle.conn_mut()
+        match self.handle.as_mut() {
+            Maybe.Some(lease) => lease.conn_mut(),
+            Maybe.None => panic("SQLite transaction checkout has been consumed"),
+        }
     }
 
     /// COMMIT and release the pool checkout. Healthy release on
     /// commit success; discard on commit failure (the connection's
     /// state may be ambiguous).
-    public fn commit(mut self) -> Result<(), DbError> {
-        let tx = match self.tx.take() {
-            Maybe.Some(t) => t,
-            Maybe.None    => return Result.Err(tx_already_consumed()),
-        };
-        let result = self.handle.conn_mut().commit_tx(tx);
-        match &result {
-            Result.Ok(_)  => self.handle.release_healthy(),
-            Result.Err(e) => self.handle.release_discard(e.message()),
-        }
-        result
+    public fn commit(self) -> Result<(), DbError> {
+        self.finish(TransactionEnd.Commit)
     }
 
     /// ROLLBACK and release. Symmetric to `commit`.
-    public fn rollback(mut self) -> Result<(), DbError> {
+    public fn rollback(self) -> Result<(), DbError> {
+        self.finish(TransactionEnd.Rollback)
+    }
+
+    fn finish(mut self, end: TransactionEnd) -> Result<(), DbError> {
         let tx = match self.tx.take() {
-            Maybe.Some(t) => t,
-            Maybe.None    => return Result.Err(tx_already_consumed()),
+            Maybe.Some(transaction) => transaction,
+            Maybe.None => return Result.Err(tx_already_consumed()),
         };
-        let result = self.handle.conn_mut().rollback_tx(tx);
-        match &result {
-            Result.Ok(_)  => self.handle.release_healthy(),
-            Result.Err(e) => self.handle.release_discard(e.message()),
-        }
-        result
+        let handle = match self.handle.take() {
+            Maybe.Some(lease) => lease,
+            Maybe.None => return Result.Err(tx_already_consumed()),
+        };
+        end_checkout(handle, tx, end)
     }
 }
 
@@ -313,23 +379,23 @@ fn tx_already_consumed() -> DbError {
 // DDL-bound surface — DbAdmin / DbUnsafe only.
 // -----------------------------------------------------------------------------
 
-implement<C: CanDdl> Database<SqlitePool, C> {
+/// Schema updates on a handle with the DDL capability.
+public type SqliteSchemaDatabase is protocol {
+    fn execute_ddl(&self, sql: &Text) -> Result<(), DbError>;
+};
+
+implement<C: CanDdl> SqliteSchemaDatabase for Database<SqlitePool, C> {
     /// Run a DDL statement (CREATE / ALTER / DROP / TRUNCATE / VACUUM /
     /// REINDEX / writable_schema PRAGMA). Wraps `execute_simple` but
     /// tightens the capability bound — `Database<SqlitePool, DbReadWriteTx>`
     /// cannot accidentally drop a table because `CanDdl` is not in
     /// scope on it.
     public fn execute_ddl(&self, sql: &Text) -> Result<(), DbError> {
-        let mut handle: PooledConnection<SqliteConnection> = match self.adapter_pool().acquire() {
+        let handle: PooledConnection<SqliteConnection> = match self.adapter_pool().acquire() {
             Result.Ok(h)  => h,
             Result.Err(e) => return Result.Err(e),
         };
-        let result = handle.conn_mut().execute(sql);
-        match &result {
-            Result.Ok(_)  => handle.release_healthy(),
-            Result.Err(e) => handle.release_discard(e.message()),
-        }
-        result
+        execute_checkout(handle, sql.clone())
     }
 }
 
@@ -337,22 +403,22 @@ implement<C: CanDdl> Database<SqlitePool, C> {
 // Unsafe-bound surface — DbUnsafe only.
 // -----------------------------------------------------------------------------
 
-implement<C: CanUnsafe> Database<SqlitePool, C> {
+/// Unrestricted SQL on a handle with the unsafe capability.
+public type SqliteRawDatabase is protocol {
+    fn execute_raw_unsafe(&self, sql: &Text) -> Result<(), DbError>;
+};
+
+implement<C: CanUnsafe> SqliteRawDatabase for Database<SqlitePool, C> {
     /// Run an arbitrary SQL string. Capability bound restricts to
     /// `Database<SqlitePool, DbUnsafe>`; combined with the
     /// `@unsafe` + `@audit(reason)` annotations the spec §8.9
     /// requires at the call site, every invocation is auditable.
     public fn execute_raw_unsafe(&self, sql: &Text) -> Result<(), DbError> {
-        let mut handle: PooledConnection<SqliteConnection> = match self.adapter_pool().acquire() {
+        let handle: PooledConnection<SqliteConnection> = match self.adapter_pool().acquire() {
             Result.Ok(h)  => h,
             Result.Err(e) => return Result.Err(e),
         };
-        let result = handle.conn_mut().execute(sql);
-        match &result {
-            Result.Ok(_)  => handle.release_healthy(),
-            Result.Err(e) => handle.release_discard(e.message()),
-        }
-        result
+        execute_checkout(handle, sql.clone())
     }
 }
 
@@ -360,7 +426,12 @@ implement<C: CanUnsafe> Database<SqlitePool, C> {
 // Universal helpers — accessible regardless of capability.
 // -----------------------------------------------------------------------------
 
-implement<C: Capability> Database<SqlitePool, C> {
+/// Pool statistics for a SQLite database handle.
+public type SqlitePoolMetrics is protocol {
+    fn pool_stats(&self) -> PoolStatsSnapshot;
+};
+
+implement<C: Capability> SqlitePoolMetrics for Database<SqlitePool, C> {
     /// Snapshot the underlying pool's metrics — for emission to
     /// the observability layer.
     public fn pool_stats(&self) -> PoolStatsSnapshot {
