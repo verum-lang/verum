@@ -42,18 +42,25 @@ impl VbcModule {
 pub fn validate_callable_contract(provided: &TypeRef, expected: &TypeRef) -> Result<(), Text> {
     // The shared bounded traversal rejects unresolved witnesses and limits
     // structural depth before leaf equality or this explicit work list runs.
-    if !crate::mono::is_concrete_type(provided) || !crate::mono::is_concrete_type(expected) {
+    if !crate::mono::closed_signature(provided) || !crate::mono::closed_signature(expected) {
         return Err("callable ownership has an unresolved semantic signature".into());
     }
-    if !matches!((expected, provided), (TypeRef::Function { .. }, TypeRef::Function { .. })) {
+    if !matches!((expected, provided),
+        (TypeRef::Function { .. }, TypeRef::Function { .. })
+        | (TypeRef::Rank2Function { .. }, TypeRef::Rank2Function { .. })) {
         return Err("callable ownership requires a declared function contract".into());
     }
     let mismatch = || Text::from("callable ownership producer does not match the parameter signature");
     let mut pending = List::from_iter([(expected, provided)]);
     while let Some((expected, provided)) = pending.pop() {
         match (expected, provided) {
+            (TypeRef::Rank2Function { type_param_count: required, .. },
+             TypeRef::Rank2Function { type_param_count: supplied, .. })
+                if required != supplied || *required == 0 => return Err(mismatch()),
             (TypeRef::Function { is_async: permits_async, params: ep, return_type: er, contexts: ec },
-             TypeRef::Function { is_async: uses_async, params: pp, return_type: pr, contexts: pc }) => {
+             TypeRef::Function { is_async: uses_async, params: pp, return_type: pr, contexts: pc })
+            | (TypeRef::Rank2Function { is_async: permits_async, params: ep, return_type: er, contexts: ec, .. },
+               TypeRef::Rank2Function { is_async: uses_async, params: pp, return_type: pr, contexts: pc, .. }) => {
                 if (*uses_async && !*permits_async) || ep.len() != pp.len() || ec != pc {
                     return Err(mismatch());
                 }
@@ -99,7 +106,7 @@ impl VbcModule {
     /// Resolve plain aliases in both closed signatures using this declaration table.
     pub fn validate_callable_contract(&self, provided: &TypeRef, expected: &TypeRef) -> Result<(), Text> {
         let normalize = |ty: &TypeRef| -> Result<TypeRef, Text> {
-            if !crate::mono::is_concrete_type(ty) {
+            if !crate::mono::closed_signature(ty) {
                 return Err("callable ownership has an unresolved semantic signature".into());
             }
             let mut result = ty.clone();

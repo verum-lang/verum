@@ -67,6 +67,43 @@ fn nested_callable_parameters_and_results_have_opposite_variance() {
 }
 
 #[test]
+fn locally_quantified_callables_keep_the_declared_binders_and_variance() {
+    use verum_vbc::types::TypeParamId;
+    let variable = |index| TypeRef::Generic(TypeParamId(index));
+    let family = |count, argument, result| TypeRef::Rank2Function {
+        is_async: false,
+        type_param_count: count,
+        params: vec![argument],
+        return_type: Box::new(result),
+        contexts: Default::default(),
+    };
+    let module = verum_vbc::module::VbcModule::new("quantifiers".into());
+    let identity = family(1, variable(0), variable(0));
+    let accept = |provided: &TypeRef, expected: &TypeRef| {
+        module.validate_callable_contract(provided, expected).is_ok()
+    };
+    assert!(accept(&identity, &identity));
+    for other in [
+        scalar(false),
+        family(2, variable(0), variable(0)),
+        family(1, variable(0), TypeRef::Concrete(TypeId::INT)),
+        family(1, variable(0), variable(1)),
+    ] {
+        assert!(!accept(&other, &identity));
+        assert!(!accept(&identity, &other));
+    }
+
+    // Inside the two binders, 0 names the inner type and 1 the outer.
+    let nested = family(1, variable(0), family(1, variable(0), variable(1)));
+    assert!(accept(&nested, &nested));
+    assert!(!accept(&nested, &family(1, variable(0), identity)));
+    let accepts_sync = family(1, function(false, variable(0), variable(0)), variable(0));
+    let accepts_async = family(1, function(true, variable(0), variable(0)), variable(0));
+    assert!(accept(&accepts_async, &accepts_sync));
+    assert!(!accept(&accepts_sync, &accepts_async));
+}
+
+#[test]
 fn nominal_context_and_reference_components_remain_invariant() {
     use verum_vbc::types::{CbgrTier, ContextRef, Mutability};
     let reference = |inner| TypeRef::Reference {
