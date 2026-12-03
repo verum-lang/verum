@@ -743,6 +743,12 @@ fn an_imported_consuming_default_checks_the_actual_borrowed_member() {
                 fn read(&mut self)->&Int {self.n += 1; self.item}}
             type Lender is {item:Int};
             implement Feed for Lender {type Item=&Int; fn read(&mut self)->&Int {&self.item}}
+            type SliceMeter is {values:&[Int], index:Int};
+            implement Feed for SliceMeter {type Item=&Int;
+                fn read(&mut self)->&Int {let i=self.index; self.index+=1; &self.values[i]}}
+            type FixedMeter is {values:[Int;2]};
+            implement Feed for FixedMeter {type Item=&Int;
+                fn read(&mut self)->&Int {&self.values[0]}}
             type Override is {item:Int, saved:&Int};
             implement Feed for Override {type Item=&Int;
                 fn read(&mut self)->&Int {&self.item}
@@ -759,6 +765,9 @@ fn an_imported_consuming_default_checks_the_actual_borrowed_member() {
                 for (setup, returns, valid) in [
                     ("let first=Counter{n:72};", "Int", true),
                     ("let first=Stored{item:outside,n:4};", "&Int", true),
+                    ("let first=SliceMeter{values:items,index:0};", "&Int", true),
+                    ("let short=[3,7]; let first=SliceMeter{values:&short[..],index:0};", "&Int", false),
+                    ("let first=FixedMeter{values:[3,7]};", "&Int", false),
                     ("let first=Override{item:9,saved:outside};", "&Int", true),
                     ("let local=9; let first=Override{item:9,saved:&local};", "&Int", false),
                     ("let first=Lender{item:9};", "&Int", false),
@@ -769,7 +778,7 @@ fn an_imported_consuming_default_checks_the_actual_borrowed_member() {
                     ),
                 ] {
                     let client = format!(
-                        "{implementations} fn sample(outside:&Int)->{returns} {{ {setup} {operation} }}"
+                        "{implementations} fn sample(outside:&Int,items:&[Int])->{returns} {{ {setup} {operation} }}"
                     );
                     let failures = consumer_errors(&metadata, &client, eager);
                     let matches = if valid {

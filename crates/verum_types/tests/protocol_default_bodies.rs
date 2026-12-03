@@ -403,6 +403,49 @@ fn a_consuming_default_can_return_an_element_owned_outside_its_producer() {
 }
 
 #[test]
+fn a_consuming_default_retains_only_the_external_backing_of_an_indexed_item() {
+    let api = r#"
+        type Packet<T> is Empty | Value(T);
+        type Samples is protocol {
+            type Item;
+            fn take_one(&mut self) -> Packet<Self.Item>;
+            fn final_item(mut self) -> Packet<Self.Item> {
+                let mut selected: Packet<Self.Item> = Packet.Empty;
+                while let Packet.Value(item) = self.take_one() { selected = Packet.Value(item); }
+                selected
+            }
+        };
+        fn finish<S:Samples>(source:S) -> Packet<S.Item> { source.final_item() }
+    "#;
+    let cursor = |storage: &str, item: &str| format!(r#"
+        type Window is {{ data: {storage}, remaining: Int }};
+        implement Samples for Window {{
+            type Item = {item};
+            fn take_one(&mut self) -> Packet<{item}> {{
+                if self.remaining == 0 {{ return Packet.Empty; }}
+                self.remaining -= 1;
+                Packet.Value(&self.data[self.remaining])
+            }}
+        }}"#);
+
+    let shared = cursor("&[Int]", "&Int");
+    accepted(&format!("{api}{shared} fn read(data:&[Int])->Packet<&Int> {{
+        finish(Window {{data:data, remaining:1}})
+    }}"));
+    for (model, caller) in [
+        (shared, "fn expired()->Packet<&Int> { let local=[13, 17];
+            finish(Window {data:&local[..], remaining:2}) }"),
+        (cursor("[Int; 2]", "&Int"), "fn expired()->Packet<&Int> {
+            finish(Window {data:[13,17], remaining:2}) }"),
+        (cursor("&[&Int]", "&&Int"), "fn expired()->Packet<&&Int> {
+            let local=13; let cells=[&local]; finish(Window {data:&cells[..], remaining:1}) }"),
+    ] {
+        let errors = check(&mut checker(), &format!("{api}{model}{caller}"));
+        assert!(errors.iter().any(|e| e.contains("DanglingReference") || e.contains("E312")), "{errors:?}");
+    }
+}
+
+#[test]
 fn static_self_members_follow_applied_protocol_bounds() {
     accepted("type Seed is protocol { fn seed()->Int; fn value(self)->Int { Self.seed() } };");
     let parents = "type Origin<T> is protocol { fn initial(input:T)->T; };

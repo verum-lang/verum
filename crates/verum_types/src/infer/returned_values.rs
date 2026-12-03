@@ -1876,6 +1876,14 @@ impl TypeChecker {
                 Node::Record {fields, ..} => fields.iter().all(|(_, part)| known(part)),
                 Node::Tuple(parts) | Node::Variant {fields:parts, ..} => parts.iter().all(known),
                 Node::Choice {arms, ..} => arms.iter().all(known),
+                // Reborrowing an element keeps the backing storage of the
+                // checked slice or array reference. An element containing a
+                // loan also needs evidence for the referent stored in it.
+                Node::BorrowedIndex { source, mutable: false, .. } => known(source)
+                    && matches!(facts.nodes.get(*source),
+                        Some(Type::Reference { mutable: false, inner }
+                            | Type::CheckedReference { mutable: false, inner })
+                        if inner.sequence_domain().is_some_and(|(item, _)| !self.carries_stored_loan(item))),
                 _ => false,
             };
             outside.push(independent);
