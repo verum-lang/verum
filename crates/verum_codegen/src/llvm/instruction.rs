@@ -11142,6 +11142,18 @@ fn field_address_or_value<'ctx>(
         .or_llvm_err()
 }
 
+/// Mutable memory operations need the selected field cell even when the
+/// ordinary register carries its already-loaded value for read consumers.
+fn reference_slot_operand<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>, reg: u16,
+) -> Result<BasicValueEnum<'ctx>> {
+    let value = ctx.get_register(reg)?;
+    if value.is_struct_value() {
+        return Ok(value);
+    }
+    field_address_or_value(ctx, reg, value, "reference_slot")
+}
+
 /// Precompute the finite set of registers that can carry field provenance.
 /// Runtime sidecars, rather than linear SSA facts, preserve branch selections.
 pub(super) fn prepare_field_reference_slots(
@@ -27113,8 +27125,8 @@ fn lower_mem_extended<'ctx>(
         0x04 => {
             let a_reg = read_reg_varlen(operands, &mut pos)?;
             let b_reg = read_reg_varlen(operands, &mut pos)?;
-            let a = ctx.get_register(a_reg)?;
-            let b = ctx.get_register(b_reg)?;
+            let a = reference_slot_operand(ctx, a_reg)?;
+            let b = reference_slot_operand(ctx, b_reg)?;
             let a_value = load_managed_ref(ctx, a, "swap_a")?;
             let b_value = load_managed_ref(ctx, b, "swap_b")?;
             let (a_pointer, a_width) = managed_ref_storage(ctx, a)?;
@@ -27129,7 +27141,7 @@ fn lower_mem_extended<'ctx>(
             let dst = read_reg_varlen(operands, &mut pos)?;
             let ptr_reg = read_reg_varlen(operands, &mut pos)?;
             let new_val_reg = read_reg_varlen(operands, &mut pos)?;
-            let ptr = ctx.get_register(ptr_reg)?;
+            let ptr = reference_slot_operand(ctx, ptr_reg)?;
             let new_val = ctx.get_register(new_val_reg)?;
             if !ptr.is_struct_value() && new_val.is_int_value()
                 && new_val.into_int_value().get_type().get_bit_width() == 64

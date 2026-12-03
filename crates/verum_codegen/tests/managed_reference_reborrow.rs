@@ -4,6 +4,24 @@
 mod source_image;
 
 #[test]
+fn exchanging_projected_values_preserves_the_field_cells_and_their_neighbors() {
+    source_image::run(r#"
+        type Parcel is { marker: Int };
+        type Slots is { guard: Int, left: Parcel, right: Parcel };
+        fn main() -> Int {
+            let mut slots = Slots { guard: 43, left: Parcel { marker: 19 }, right: Parcel { marker: 31 } };
+            let old: Parcel = @intrinsic("replace", &mut slots.left, Parcel { marker: 23 });
+            if old.marker != 19 || slots.left.marker != 23 || slots.right.marker != 31 { return 1; }
+            @intrinsic("swap", &mut slots.left, &mut slots.right);
+            if slots.guard != 43 || slots.left.marker != 31 || slots.right.marker != 23 { return 2; }
+            let previous: Int = @intrinsic("replace", &mut slots.guard, 73);
+            if previous != 43 { return 3; }
+            slots.guard
+        }
+    "#);
+}
+
+#[test]
 fn a_borrowed_literal_reaches_native_code_with_its_declared_elements() {
     source_image::run(r#"
         fn last(arcs: &[UInt32]) -> UInt32 { arcs[arcs.len() - 1] }
