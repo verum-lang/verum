@@ -611,7 +611,7 @@ impl PrettyPrinter {
         // Inferred receiver obligations are stored in the checked interface.
         // Source formatting reproduces only authored predicates.
         let mut source = where_clause.predicates.iter().filter(|predicate|
-            !matches!(predicate.kind, WherePredicateKind::ReceiverResults(_) | WherePredicateKind::CallableResults(_) | WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_))).peekable();
+            !matches!(predicate.kind, WherePredicateKind::ReceiverResults(_) | WherePredicateKind::CallableResults(_) | WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) | WherePredicateKind::ForwardedBorrowedCall(_))).peekable();
         if source.peek().is_none() {
             return;
         }
@@ -652,7 +652,16 @@ impl PrettyPrinter {
                 self.write("ensures ");
                 self.format_expr(postcondition);
             }
-            WherePredicateKind::ReceiverResults(_) | WherePredicateKind::CallableResults(_) | WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) => {}
+            WherePredicateKind::ReceiverResults(_)
+            | WherePredicateKind::CallableResults(_)
+            | WherePredicateKind::ConsumedResults(_)
+            | WherePredicateKind::ConsumedReceiverResults(_)
+            | WherePredicateKind::ConsumedApplications(_)
+            | WherePredicateKind::BorrowedCallbackResults(_)
+            | WherePredicateKind::BorrowedParameterResults(_)
+            | WherePredicateKind::StaticBorrowedParameterResults(_)
+            | WherePredicateKind::ImplementationParameterResults(_)
+            | WherePredicateKind::ForwardedBorrowedCall(_) => {}
         }
     }
 

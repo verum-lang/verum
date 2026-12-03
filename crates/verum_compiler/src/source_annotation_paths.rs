@@ -638,7 +638,16 @@ impl Visitor for Paths {
             }),
             WherePredicateKind::Meta { constraint } => self.visit_expr(constraint),
             // The checker has already selected the declaring protocol.
-            WherePredicateKind::ReceiverResults(_) | WherePredicateKind::CallableResults(_) | WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) => {},
+            WherePredicateKind::ReceiverResults(_)
+            | WherePredicateKind::CallableResults(_)
+            | WherePredicateKind::ConsumedResults(_)
+            | WherePredicateKind::ConsumedReceiverResults(_)
+            | WherePredicateKind::ConsumedApplications(_)
+            | WherePredicateKind::BorrowedCallbackResults(_)
+            | WherePredicateKind::BorrowedParameterResults(_)
+            | WherePredicateKind::StaticBorrowedParameterResults(_)
+            | WherePredicateKind::ImplementationParameterResults(_)
+            | WherePredicateKind::ForwardedBorrowedCall(_) => {}
         }
     }
     fn visit_block(&mut self, block: &Block) {

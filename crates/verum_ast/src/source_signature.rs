@@ -19,6 +19,11 @@ pub use borrowed_parameter_results::{
     checked_borrowed_parameter_results, checked_static_borrowed_parameter_results, checked_implementation_parameter_results, needs_checked_parameter_writes,
     set_checked_borrowed_parameter_results, set_checked_static_borrowed_parameter_results, set_checked_implementation_parameter_results,
 };
+mod forwarded_borrow;
+pub use forwarded_borrow::{
+    BorrowedCallField, ForwardedBorrowedCall, checked_forwarded_borrowed_call,
+    set_checked_forwarded_borrowed_call,
+};
 mod consumed_results;
 pub use consumed_applications::{checked_consumed_applications, set_checked_consumed_applications};
 pub use consumed_results::{
@@ -59,6 +64,7 @@ pub struct SourceConstraintFeatures {
     pub borrowed_parameter_results: bool,
     pub static_borrowed_parameter_results: bool,
     pub implementation_parameter_results: bool,
+    pub forwarded_borrowed_call: bool,
     pub consumed_receiver_results: bool,
 }
 
@@ -492,7 +498,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
     if !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
         && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_borrowed_parameter_results
-        && !needs.uses_static_borrowed_parameter_results && !needs.uses_implementation_parameter_results
+        && !needs.uses_static_borrowed_parameter_results && !needs.uses_implementation_parameter_results && !needs.uses_forwarded_borrowed_call
     {
         return Ok(None);
     }
@@ -568,6 +574,9 @@ fn supported(scan: &SignatureScan, is_method: bool) -> Result<()> {
     if is_method && scan.uses_borrowed_parameter_results {
         return Err("borrowed parameter-result requirements belong to free function declarations".into());
     }
+    if !is_method && scan.uses_forwarded_borrowed_call {
+        return Err("a forwarded borrowed call needs a declaring protocol implementation".into());
+    }
     if !is_method && (scan.uses_static_borrowed_parameter_results || scan.uses_implementation_parameter_results) {
         return Err("static borrowed parameter-result requirements need a declaring implementation".into());
     }
@@ -590,6 +599,7 @@ struct SignatureScan {
     uses_borrowed_parameter_results: bool,
     uses_static_borrowed_parameter_results: bool,
     uses_implementation_parameter_results: bool,
+    uses_forwarded_borrowed_call: bool,
     uses_consumed_receiver_results: bool,
     uses_refinements: bool,
     universe_in_rank_two: bool,
@@ -614,6 +624,7 @@ impl SignatureScan {
             borrowed_parameter_results: self.uses_borrowed_parameter_results,
             static_borrowed_parameter_results: self.uses_static_borrowed_parameter_results,
             implementation_parameter_results: self.uses_implementation_parameter_results,
+            forwarded_borrowed_call: self.uses_forwarded_borrowed_call,
             consumed_receiver_results: self.uses_consumed_receiver_results,
         }
     }
@@ -635,6 +646,7 @@ impl SignatureScan {
             uses_borrowed_parameter_results: false,
             uses_static_borrowed_parameter_results: false,
             uses_implementation_parameter_results: false,
+            uses_forwarded_borrowed_call: false,
             uses_consumed_receiver_results: false,
             uses_refinements: false,
             universe_in_rank_two: false,
@@ -883,6 +895,9 @@ impl Visitor for SignatureScan {
             WherePredicateKind::CallableResults(_) => {
                 self.fail("a callable-result requirement belongs to a function's generic where clause");
             }
+            WherePredicateKind::ForwardedBorrowedCall(_) => {
+                self.fail("a forwarded borrowed call belongs to the method's generic where clause");
+            }
             WherePredicateKind::BorrowedCallbackResults(_) => {
                 self.fail("a borrowed callback result belongs to a function's generic where clause");
             }
@@ -1003,6 +1018,7 @@ impl Visitor for SignatureScan {
             let mut saw_consumed_applications = false;
             let mut saw_borrowed_callback_results = false;
             let mut saw_borrowed_parameter_results = false;
+            let mut saw_forwarded_borrowed_call = false;
             for predicate in &clause.predicates {
                 if let WherePredicateKind::ReceiverResults(requirements) = &predicate.kind {
                     self.uses_receiver_result = true;
@@ -1048,6 +1064,16 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate applied consuming receiver in a function declaration");
                     }
                     saw_consumed_applications = true;
+                } else if let WherePredicateKind::ForwardedBorrowedCall(call) = &predicate.kind {
+                    self.uses_forwarded_borrowed_call = true;
+                    if self.validate
+                        && (self.nominal_depth != 0
+                            || saw_forwarded_borrowed_call
+                            || !forwarded_borrow::valid(function, call))
+                    {
+                        self.fail("invalid or duplicate forwarded borrowed call on a selected implementation method");
+                    }
+                    saw_forwarded_borrowed_call = true;
                 } else if let WherePredicateKind::BorrowedParameterResults(conditions)
                     | WherePredicateKind::StaticBorrowedParameterResults(conditions)
                     | WherePredicateKind::ImplementationParameterResults(conditions) = &predicate.kind {
@@ -1635,7 +1661,13 @@ fn scan_source_associated_implementation(
                 }
                 let nominal_depth = scan.nominal_depth;
                 let inherent = matches!(declaration.kind, ImplKind::Inherent(_));
-                let selected = checked_implementation_parameter_results(function).is_some();
+                let forwarded = checked_forwarded_borrowed_call(function).is_some();
+                if inherent && forwarded {
+                    return Err(
+                        "a forwarded borrowed call needs a selected protocol implementation".into(),
+                    );
+                }
+                let selected = checked_implementation_parameter_results(function).is_some() || forwarded;
                 if selected && inherent && !needs_checked_parameter_writes(function) || !inherent && checked_static_borrowed_parameter_results(function).is_some() {
                     return Err("borrowed parameter-result requirement belongs to a different implementation".into());
                 }

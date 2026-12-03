@@ -139,9 +139,29 @@ pub struct TypeRegistry {
     borrowed_parameter_results: Map<Span, List<verum_ast::ty::ReceiverResultCondition>>,
     borrowed_callback_results: Map<Span, List<verum_ast::source_signature::BorrowedCallbackResult>>,
     checked_borrowed_callback_bodies: Set<Span>,
+    forwarded_borrowed_calls: Map<Span, verum_ast::source_signature::ForwardedBorrowedCall>,
 }
 
 impl TypeRegistry {
+    pub(crate) fn set_forwarded_borrowed_call(
+        &mut self,
+        method: Span,
+        forwarder: Option<verum_ast::source_signature::ForwardedBorrowedCall>,
+    ) {
+        if let Some(forwarder) = forwarder {
+            self.forwarded_borrowed_calls.insert(method, forwarder);
+        } else {
+            self.forwarded_borrowed_calls.remove(&method);
+        }
+    }
+
+    pub(crate) fn forwarded_borrowed_call(
+        &self,
+        method: Span,
+    ) -> Option<&verum_ast::source_signature::ForwardedBorrowedCall> {
+        self.forwarded_borrowed_calls.get(&method)
+    }
+
     pub(crate) fn retain_borrowed_callback_result(&mut self, function: Span, condition: verum_ast::source_signature::BorrowedCallbackResult) {
         let conditions = self.borrowed_callback_results.entry(function).or_default();
         if !conditions.contains(&condition) { conditions.push(condition); }

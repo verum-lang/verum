@@ -1471,6 +1471,10 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     /// The chosen protocol implementation checks these borrowed members of
     /// its own by-value inputs before their results can leave the call.
     ImplementationParameterResults(List<ReceiverResultCondition>),
+
+    /// The selected implementation forwards its borrowed receiver to a protocol
+    /// method on a field, borrowing any operands from distinct sibling fields.
+    ForwardedBorrowedCall(crate::source_signature::ForwardedBorrowedCall),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

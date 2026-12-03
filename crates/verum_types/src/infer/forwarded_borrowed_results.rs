@@ -207,9 +207,6 @@ impl TypeChecker {
                     catalogue.find_impl_for_instantiation(&current, &bound.protocol, &[])?;
                 catalogue.method_source_for_implementation(implementation, &name)?
             };
-            let source = self.callable_source_module(&owner)?;
-            *remaining = remaining
-                .checked_sub(source.module().items.len().checked_add(block.items.len())?)?;
             let verum_ast::decl::ImplItemKind::Function(function) = &block.items.get(index)?.kind
             else {
                 return None;
@@ -220,102 +217,69 @@ impl TypeChecker {
             {
                 return None;
             }
-            let mut checker = self.prepare_callable_evidence(&owner, source.module(), &graph)?;
-            checker.check_selected_impl_member(&block, function).ok()?;
-            if !checker.take_deferred_errors().is_empty()
-                || !checker.diagnostic_sources().is_empty()
-                || checker.diagnostics().iter().any(|d| d.is_error())
-            {
-                return None;
-            }
-            let body = if inputs.is_empty() {
-                crate::infer::returned_values::returned_value(&checker, function)
+            *remaining = remaining.checked_sub(block.items.len())?;
+            let forwarder = if function.body.is_none() {
+                // This member belongs to the exact selected implementation. An
+                // older declaration cannot describe which inline field is lent.
+                verum_ast::source_signature::checked_forwarded_borrowed_call(function)?.clone()
             } else {
-                crate::infer::returned_values::borrowed_operand_body(&checker, function)
-            }?;
-            *remaining = remaining.checked_sub(body.nodes.len())?;
-            if !body.locals.is_empty() {
-                return None;
-            }
-            let Some(Node::SelectedCall {
-                span,
-                receiver: Some(origin),
-                arguments,
-            }) = body.nodes.get(body.result)
-            else {
-                let selected =
-                    self.selected_borrowed_leaf(&body, &current, mode, &inputs, &result, site)?;
-                if let Some(leaf) = selected {
-                    path.push(leaf);
-                } else {
-                    path.clear();
-                }
-                return Some(path);
-            };
-            // Every evaluated operation must be accounted for. A hidden call
-            // could write a reference into the receiver before the returned call.
-            if !body.writes.is_empty() || !body.nodes.iter().enumerate().all(|(index, node)| {
-                index == body.result
-                    || matches!(
-                        node,
-                        Node::Receiver
-                            | Node::Parameter(_)
-                            | Node::Field { .. }
-                            | Node::BorrowedField { .. }
-                    )
-            }) {
-                return None;
-            }
-            let member = checker.type_registry.bound_member(*span)?;
-            if !member.arguments.is_empty() || !member.kind.meta().is_borrowed {
-                return None;
-            }
-            let Node::Field {
-                source: root,
-                name: field,
-            } = body.nodes.get(*origin)?
-            else {
-                return None;
-            };
-            if !matches!(body.nodes.get(*root), Some(Node::Receiver)) {
-                return None;
-            }
-            let next = self.lookup_field_type(&current, field)?;
-            if self.reference_mode(&next, site).ok()?.is_some() {
-                return None;
-            }
-            let mut borrowed = Set::from_iter([field.clone()]);
-            let mut next_inputs = List::new();
-            for input in arguments {
-                let Node::BorrowedField {
-                    input,
-                    fields,
-                    mutable,
-                } = body.nodes.get(*input)?
-                else {
-                    return None;
-                };
-                let [field] = fields.as_slice() else {
-                    return None;
-                };
-                if !matches!(body.nodes.get(*input), Some(Node::Receiver))
-                    || !borrowed.insert(field.clone())
-                    || *mutable && mode != ReceiverKind::SelfMut
+                let source = self.callable_source_module(&owner)?;
+                *remaining = remaining.checked_sub(source.module().items.len())?;
+                let mut checker =
+                    self.prepare_callable_evidence(&owner, source.module(), &graph)?;
+                checker.check_selected_impl_member(&block, function).ok()?;
+                if !checker.take_deferred_errors().is_empty()
+                    || !checker.diagnostic_sources().is_empty()
+                    || checker.diagnostics().iter().any(|d| d.is_error())
                 {
                     return None;
                 }
-                let field_ty = self.lookup_field_type(&current, field)?;
-                if self.reference_mode(&field_ty, site).ok()?.is_some() {
+                let body = if inputs.is_empty() {
+                    crate::infer::returned_values::returned_value(&checker, function)
+                } else {
+                    crate::infer::returned_values::borrowed_operand_body(&checker, function)
+                }?;
+                *remaining = remaining.checked_sub(body.nodes.len())?;
+                if !matches!(body.nodes.get(body.result), Some(Node::SelectedCall { .. })) {
+                    if let Some(leaf) =
+                        self.selected_borrowed_leaf(&body, &current, mode, &inputs, &result, site)?
+                    {
+                        path.push(leaf);
+                    } else {
+                        path.clear();
+                    }
+                    return Some(path);
+                }
+                checker.forwarded_borrowed_call(&body)?
+            };
+            *remaining = remaining.checked_sub(forwarder.arguments.len())?;
+            if forwarder.mutable_receiver && mode != ReceiverKind::SelfMut {
+                return None;
+            }
+            let next = self.lookup_field_type(&current, &forwarder.receiver_field)?;
+            if self.reference_mode(&next, site).ok()?.is_some() {
+                return None;
+            }
+            let mut next_inputs = List::new();
+            for operand in &forwarder.arguments {
+                let field_ty = self.lookup_field_type(&current, &operand.field)?;
+                if operand.mutable && mode != ReceiverKind::SelfMut
+                    || self.reference_mode(&field_ty, site).ok()?.is_some()
+                {
                     return None;
                 }
-                next_inputs.push(Type::reference(*mutable, field_ty));
+                next_inputs.push(Type::reference(operand.mutable, field_ty));
             }
-            path.push(field.clone());
+            path.push(forwarder.receiver_field);
             current = next;
             inputs = next_inputs;
-            protocol = member.protocol.clone();
-            name = member.name.clone();
-            mode = member.kind;
+            protocol = forwarder.protocol;
+            name = forwarder.member;
+            mode = if forwarder.mutable_receiver {
+                ReceiverKind::SelfMut
+            } else {
+                ReceiverKind::SelfRef
+            };
         }
     }
 }

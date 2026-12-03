@@ -35,7 +35,8 @@ mod source_signature_wire;
 // Schema 17 records the selected borrowed methods of owned function parameters.
 // Schema 19 distinguishes checked inherent static inputs from older headers.
 // Schema 20 records the selected protocol implementation’s owned input obligations.
-pub const CORE_METADATA_VERSION: u32 = 20;
+// Schema 21 preserves checked field projections of selected implementation calls.
+pub const CORE_METADATA_VERSION: u32 = 21;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";
@@ -109,6 +110,11 @@ fn validate_metadata_descriptors(metadata: &CoreMetadata) -> Result<(), Text> {
     NominalSourceOwners::default().admit(metadata)?;
     for descriptor in metadata.functions.values() {
         if let Some(signature) = &descriptor.source_signature {
+            if descriptor.parent_type.is_none()
+                && verum_ast::source_signature::checked_forwarded_borrowed_call(signature).is_some()
+            {
+                return Err("a forwarded borrowed call has no declaring implementation".into());
+            }
             verum_ast::source_signature::validate_published_source_signature(signature, descriptor.parent_type.is_some())?;
             if signature.name.name.as_str() != descriptor.name.as_str().rsplit('.').next().unwrap_or("")
                 || signature.params.len() != descriptor.params.len()

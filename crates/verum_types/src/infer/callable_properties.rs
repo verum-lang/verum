@@ -349,6 +349,8 @@ fn source_call_path(expression: &Expr) -> Option<verum_ast::Path> {
 
 #[path = "selected_callable_evidence.rs"]
 mod selected_callable_evidence;
+#[path = "borrowed_call_fields.rs"]
+mod borrowed_call_fields;
 #[path = "forwarded_borrowed_results.rs"]
 mod forwarded_borrowed_results;
 #[path = "applied_source_queue.rs"]
@@ -598,6 +600,11 @@ impl TypeChecker {
             }
         }
         if matches!(implementation.kind, verum_ast::decl::ImplKind::Protocol { .. }) {
+            if declaration.body.is_some() {
+                let forwarder = self.checked_field_forwarder(declaration);
+                self.type_registry
+                    .set_forwarded_borrowed_call(declaration.span, forwarder);
+            }
             self.protocol_checker.write().refine_source_method_contract(
                 &owner, implementation, declaration, checked,
             )?;

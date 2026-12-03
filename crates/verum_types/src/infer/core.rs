@@ -462,6 +462,15 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
             ItemKind::Impl(impl_decl) => {
                 for impl_item in impl_decl.items.iter_mut() {
                     if let verum_ast::decl::ImplItemKind::Function(func) = &mut impl_item.kind {
+                        if matches!(impl_decl.kind, verum_ast::decl::ImplKind::Protocol { .. })
+                            && let Some((registry, _)) = table.inferred
+                            && let Some(forwarder) = registry.forwarded_borrowed_call(func.span)
+                        {
+                            verum_ast::source_signature::set_checked_forwarded_borrowed_call(
+                                func,
+                                forwarder.clone(),
+                            );
+                        }
                         if (verum_ast::source_signature::needs_checked_consumed_results(func)
                             || verum_ast::source_signature::needs_checked_parameter_writes(func))
                             && let Some((registry, _)) = table.inferred

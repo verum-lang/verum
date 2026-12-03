@@ -281,6 +281,14 @@ impl TypeChecker {
                         | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_)) {
                         continue;
                     }
+                    // A field-forwarding summary is consumed only after selecting this
+                    // implementation on the concrete receiver and checking its field types.
+                    if matches!(
+                        predicate.kind,
+                        verum_ast::ty::WherePredicateKind::ForwardedBorrowedCall(_)
+                    ) {
+                        continue;
+                    }
                     if let verum_ast::ty::WherePredicateKind::ConsumedApplications(requirements) = &predicate.kind {
                         // Only the empty attestation on a checked consuming default
                         // belongs to a method. Its receiver conditions are in scope.

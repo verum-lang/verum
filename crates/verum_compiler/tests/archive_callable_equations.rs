@@ -1906,6 +1906,48 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
         checker.diagnostics()
     );
     checker.commit_resolved_call_targets(&mut ast);
+    let method = ast
+        .items
+        .iter()
+        .find_map(|item| {
+            let ItemKind::Impl(block) = &item.kind else {
+                return None;
+            };
+            block.items.iter().find_map(|it| match &it.kind {
+                verum_ast::decl::ImplItemKind::Function(m) if m.name.as_str() == "read_inner" => {
+                    Some(m)
+                }
+                _ => None,
+            })
+        })
+        .unwrap();
+    use verum_ast::source_signature::{
+        BorrowedCallField, ForwardedBorrowedCall, checked_forwarded_borrowed_call,
+    };
+    let proof =
+        checked_forwarded_borrowed_call(method).expect("a checked call on the worker field");
+    assert_eq!(
+        proof,
+        &ForwardedBorrowedCall {
+            receiver_field: "work".into(),
+            mutable_receiver: true,
+            protocol: "archive.equalities.Work".into(),
+            member: "read".into(),
+            arguments: List::from_single(BorrowedCallField {
+                field: "clock".into(),
+                mutable: true
+            }),
+        }
+    );
+    for (field, protocol) in [("work", "archive.equalities.Work"), ("clock", "Work")] {
+        let mut candidate =
+            verum_ast::source_signature::capture_source_signature(method, true).unwrap();
+        let mut invalid = proof.clone();
+        invalid.arguments[0].field = field.into();
+        invalid.protocol = protocol.into();
+        verum_ast::source_signature::set_checked_forwarded_borrowed_call(&mut candidate, invalid);
+        assert!(verum_ast::source_signature::validate_source_signature(&candidate, true).is_err());
+    }
     let condition = ConsumedApplicationCondition {
         receiver: List::from_iter([
             Part::Parameter(0),
@@ -1991,7 +2033,84 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
             generator.compile_module(&ast)
         }
         .unwrap();
-        let metadata = publish(&body).unwrap();
+        let wire = verum_vbc::serialize::serialize_module(&body).expect("checked program");
+        let mut previous = wire.clone();
+        let previous_minor = verum_vbc::format::FORWARDED_BORROWED_CALL_VERSION - 1;
+        previous[6..8].copy_from_slice(&previous_minor.to_le_bytes());
+        assert!(
+            verum_vbc::deserialize::deserialize_module_validated(&previous)
+                .unwrap_err()
+                .to_string()
+                .contains("2.105"),
+            "the previous format cannot carry the projection"
+        );
+        let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+        let metadata = publish(&decoded).unwrap();
+        if !interface {
+            let client = r#"
+                module archive.client;
+                mount archive.equalities.{MaybeValue,Completion,Tick,Work,consume};
+                type Worker is { outside: &Int };
+                implement Work for Worker {
+                    fn read(&mut self, _clock: &mut Tick) -> MaybeValue<Int> { MaybeValue.Pending }
+                }
+                fn recover(outside: &Int) -> &Int {
+                    match consume(Worker { outside }) {
+                        Completion.Waiting(worker) => worker.outside,
+                        Completion.Finished(_) => panic("expected pending"),
+                    }
+                }
+                fn main() -> Int {
+                    let first = 41;
+                    let second = 32;
+                    *recover(&first) + *recover(&second)
+                }
+            "#;
+            let mut consumer = parse(client);
+            let mut checker = TypeChecker::new_with_core(Shared::new(metadata.clone()).into_arc());
+            checker.register_primitives();
+            let mut registry = verum_modules::ModuleRegistry::new();
+            registry.register(verum_modules::ModuleInfo::new(
+                verum_modules::ModuleId::new(0),
+                verum_modules::ModulePath::from_str(OWNER),
+                parse(""),
+                verum_ast::FileId::new(0),
+                Text::new(),
+            ));
+            checker.set_module_registry_direct(registry);
+            checker.set_current_module_path("archive.client");
+            checker.register_stdlib_types_for_module(&consumer);
+            let failed = errors(&mut checker, client);
+            assert!(
+                failed.is_empty() && checker.diagnostics().iter().all(|d| !d.is_error()),
+                "ordinary imported program: {failed:#?} {:?}",
+                checker.diagnostics()
+            );
+            checker.commit_resolved_call_targets(&mut consumer);
+            let mut output = VbcCodegen::with_config(CodegenConfig::new("archive.client"));
+            output.import_functions(&generator.export_functions());
+            output
+                .import_bootstrap_nominal_dependencies(&[&consumer], &[&decoded])
+                .unwrap();
+            output.import_archive_module_types(&decoded);
+            let relocation = decoded.functions.iter().map(|f| (f.id.0, f.id)).collect();
+            output.merge_archive_function_bodies(&decoded, &relocation);
+            output.collect_unit_declarations(&[&consumer]).unwrap();
+            output
+                .compile_unit_items(&[&consumer], verum_vbc::codegen::ItemFailurePolicy::Strict)
+                .unwrap();
+            let linked = output.finalize_module_from_state().unwrap();
+            let program = verum_vbc::serialize::serialize_module(&linked).unwrap();
+            let restored = verum_vbc::deserialize::deserialize_module_validated(&program).unwrap();
+            for image in [linked, restored] {
+                let entry = image.find_function_by_name("archive.client.main").unwrap();
+                let mut vm =
+                    verum_vbc::interpreter::Interpreter::try_new_validated(image.into()).unwrap();
+                vm.run_global_ctors().unwrap();
+                assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+            }
+        }
+
         let mut unchecked_default = body.clone();
         let driver = unchecked_default
             .types
@@ -2056,10 +2175,7 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
             Some(std::slice::from_ref(&condition))
         );
         for eager in [false, true] {
-            // The archive lacks an implementation-body summary for a worker
-            // that keeps an existing reference unchanged across a forwarding
-            // call. That case is checked above in the declaring source.
-            for (accepts, client) in [(true, scalar), (false, writing)] {
+            for (accepts, client) in [(true, scalar), (true, retained), (false, writing)] {
                 let imports = "mount archive.equalities.{MaybeValue,Completion,Tick,Work,consume};";
                 let failures = consumer_errors(&metadata, &format!("{imports}\n{client}"), eager);
                 if accepts {
@@ -2185,6 +2301,28 @@ fn a_consuming_application_checks_an_associated_output_across_a_declaration_inte
             );
             let rejected = format!(
                 "{prefix} implement Work for Selected {{type Value=&Int; fn read(&mut self, clock:&mut Tick)->MaybeValue<&Int> {{MaybeValue.Ready(&self.value)}} }} fn escape()->&Int {{ match consume(Selected{{value:73}}) {{Completion.Finished(n)=>n,_=>panic(\"pending\"),}} }}"
+            );
+            let retained = r#"
+                mount archive.equalities.{MaybeValue,Completion,Tick,Work,consume};
+                type Selected is { outside:&Int };
+                implement Work for Selected {
+                    type Value=&Int;
+                    fn read(&mut self, clock:&mut Tick)->MaybeValue<&Int> {MaybeValue.Ready(self.outside)}
+                }
+                fn inspect(outside:&Int)->&Int {match consume(Selected{outside}) {
+                    Completion.Finished(number)=>number, _=>panic("waiting"),
+                }}
+            "#;
+            let from_clock = rejected.replace("&self.value", "&clock.step");
+            let stored_errors = consumer_errors(&metadata, retained, eager);
+            assert!(
+                stored_errors.is_empty(),
+                "eager={eager} external referent: {stored_errors:?}"
+            );
+            let clock_errors = consumer_errors(&metadata, &from_clock, eager);
+            assert!(
+                clock_errors.iter().any(|e| e.starts_with("E312 ")),
+                "eager={eager} temporary clock: {clock_errors:?}"
             );
             let good = consumer_errors(&metadata, &allowed, eager);
             let bad = consumer_errors(&metadata, &rejected, eager);
