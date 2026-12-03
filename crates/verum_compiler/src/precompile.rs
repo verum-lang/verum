@@ -3307,6 +3307,9 @@ fn inject_declared_module_free_fn_keys(
                     if let Some(conditions) = verum_ast::source_signature::checked_callable_results(signature) {
                         verum_ast::source_signature::set_checked_callable_results(&mut source_signature, conditions);
                     }
+                    if let Some(conditions) = verum_ast::source_signature::checked_borrowed_callback_results(signature) {
+                        verum_ast::source_signature::set_checked_borrowed_callback_results(&mut source_signature, conditions);
+                    }
                     if let Some(conditions) = verum_ast::source_signature::checked_consumed_results(signature) {
                         verum_ast::source_signature::set_checked_consumed_results(&mut source_signature, conditions);
                     }

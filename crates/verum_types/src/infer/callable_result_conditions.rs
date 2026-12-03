@@ -434,14 +434,19 @@ impl TypeChecker {
     ) -> Option<CallableResultForwarder> {
         if self.in_impl_block
             || !verum_ast::source_signature::needs_checked_callable_results(function)
+                && verum_ast::source_signature::borrowed_callback_parameters(function).is_empty()
         {
             return None;
         }
         let value = Self::source_forwarding_expression(function)?;
-        let ExprKind::Call { func, args, .. } = &value.kind else {
-            return None;
+        let (callee, args) = match &value.kind {
+            ExprKind::Call { func, args, .. } if matches!(unparen(func).kind, ExprKind::Path(_)) => (func.span, args),
+            ExprKind::MethodCall { receiver, method, args, .. }
+                if !function.is_method() && !verum_ast::source_signature::borrowed_callback_parameters(function).is_empty()
+                    && super::callable_properties::forwarded_parameter_index(function, receiver).is_some() => (method.span, args),
+            _ => return None,
         };
-        if !matches!(unparen(func).kind, ExprKind::Path(_)) || args.len() > MAX_SOURCE_CALL_STEPS {
+        if args.len() > MAX_SOURCE_CALL_STEPS {
             return None;
         }
         let inputs = args
@@ -470,7 +475,7 @@ impl TypeChecker {
         Some(CallableResultForwarder {
             function: function.span,
             call: value.span,
-            callee: func.span,
+            callee,
             inputs,
             binders,
         })
@@ -481,8 +486,9 @@ impl TypeChecker {
         function: &FunctionDecl,
         scheme: &crate::context::TypeScheme,
     ) -> crate::Result<List<crate::context::CallableResultRequirement>> {
+        let borrowed = self.signature_borrowed_callback_results(function)?;
         if !verum_ast::source_signature::needs_checked_callable_results(function) {
-            return Ok(List::new());
+            return Ok(borrowed);
         }
         let invalid = || TypeError::OtherWithCodeSpanned {
             code: "E312".into(),
@@ -528,6 +534,7 @@ impl TypeChecker {
             required.push(crate::context::CallableResultRequirement {
                 condition,
                 subject: Type::Var(*variable),
+                borrowed_argument: None,
             });
         }
         let mut unproven = Set::new();
@@ -552,6 +559,7 @@ impl TypeChecker {
                 requirement.condition.source = None;
             }
         }
+        required.extend(borrowed);
         Ok(required)
     }
 
@@ -702,20 +710,28 @@ impl TypeChecker {
     pub(super) fn observe_independent_call_inputs(
         &mut self,
         call: Span,
-        operation: &Expr,
+        operation: Span,
         args: &[Expr],
     ) {
-        let required = self.required_callable_inputs(call, operation.span);
-        let forwarding = self.may_forward_callable_inputs(call, operation.span);
+        let required = self.required_callable_inputs(call, operation);
+        let forwarding = self.may_forward_callable_inputs(call, operation);
         if required.is_empty() && !forwarding {
             return;
         }
         let mut observed = Set::new();
+        let mut payloads = Set::new();
         for (index, argument) in args.iter().enumerate() {
             let Ok(input) = u16::try_from(index) else {
                 break;
             };
             if forwarding || required.iter().any(|source| source.input == input) {
+                if let Some(signature) = self.observed_operand_type(argument)
+                    .or_else(|| self.type_registry.lookup_expr(argument.span).cloned())
+                {
+                    for slot in self.callback_payload_inputs(argument, &signature) {
+                        payloads.insert((input, slot));
+                    }
+                }
                 for fields in self.independent_callable_fields(argument) {
                     let selection = CallableResultInput { input, fields };
                     if forwarding || required.contains(&selection) {
@@ -724,7 +740,10 @@ impl TypeChecker {
                 }
             }
         }
-        for site in [call, operation.span] {
+        for site in [call, operation] {
+            self.source_type_registration.payload_callback_inputs.entry(site)
+                .and_modify(|previous| previous.retain(|p| payloads.contains(p)))
+                .or_insert_with(|| payloads.clone());
             self.source_type_registration
                 .independent_callable_inputs
                 .entry(site)
@@ -743,21 +762,24 @@ impl TypeChecker {
             && (!self.carries_stored_loan(&subject)
                 || !self.may_store_writable_reference(&subject)
                     && requirement.condition.source.as_ref().is_some_and(|source| {
-                        self.source_type_registration
-                            .independent_callable_inputs
-                            .get(&site)
-                            .is_some_and(|inputs| inputs.contains(source))
+                        if let Some(argument) = requirement.borrowed_argument {
+                            source.fields.is_empty() && self.source_type_registration.payload_callback_inputs
+                                .get(&site).is_some_and(|inputs| inputs.contains(&(source.input, argument)))
+                        } else {
+                            self.source_type_registration.independent_callable_inputs
+                                .get(&site).is_some_and(|inputs| inputs.contains(source))
+                        }
                     }))
         {
             return Ok(());
         }
         if let Some(forwarder) = &self.source_type_registration.callable_result_forwarder
             && (site == forwarder.callee || site == forwarder.call)
-            && self
+            && (self
                 .type_registry
                 .callable_declaration(forwarder.callee)
                 .or_else(|| self.type_registry.callable_declaration(forwarder.call))
-                .is_some()
+                .is_some() || requirement.borrowed_argument.is_some() && self.type_registry.bound_member(forwarder.call).is_some())
             && let Type::Var(variable) = &subject
             && let Some(&parameter) = forwarder.binders.get(variable)
         {
@@ -773,11 +795,21 @@ impl TypeChecker {
                             span: site,
                         })?;
             }
-            self.type_registry.retain_callable_result(
-                forwarder.function,
-                CallableResultCondition { parameter, source },
-            );
+            if let Some(argument) = requirement.borrowed_argument {
+                let Some(input) = source.filter(|input| input.fields.is_empty()) else {
+                    return Err(TypeError::OtherWithCodeSpanned { code: "E312".into(),
+                        msg: "missing the ordinary input of a forwarded mapper".into(), span: site });
+                };
+                self.type_registry.retain_borrowed_callback_result(forwarder.function,
+                    verum_ast::source_signature::BorrowedCallbackResult { result_parameter: parameter, callback: input.input, argument });
+            } else {
+                self.type_registry.retain_callable_result(forwarder.function, CallableResultCondition { parameter, source });
+            }
             return Ok(());
+        }
+        if let Some(argument) = requirement.borrowed_argument {
+            return Err(TypeError::OtherWithCodeSpanned { code: "E312".into(), msg: format!(
+                "cannot establish that the mapper's {subject} result outlives the storage of its borrowed argument {}", usize::from(argument) + 1).into(), span: site });
         }
         Err(TypeError::OtherWithCodeSpanned { code:"E312".into(),msg:format!(
             "cannot establish that the reusable callable's {subject} result is independent of its captured storage").into(),span:site })

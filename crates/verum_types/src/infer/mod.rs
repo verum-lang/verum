@@ -45,6 +45,7 @@ mod dependent_methods;
 mod reference_origin;
 mod bound_callable_loans;
 mod callable_result_conditions;
+mod borrowed_callback_results;
 mod returned_values;
 mod stored_loans;
 mod write_places;

@@ -146,9 +146,19 @@ impl TypeChecker {
         constraints: &ProtocolConstraints,
         method: &FunctionDecl,
         has_default: bool,
+        default_body: Option<&verum_ast::FunctionBody>,
     ) -> Result<ProtocolMethod> {
         let mut frame = indexmap::IndexMap::new();
+        let borrowed_callback_results = if let Some(header) = verum_ast::source_signature::checked_borrowed_callback_results(method) {
+            List::from(header)
+        } else if let Some(body) = method.body.as_ref().or(default_body) {
+            super::borrowed_callback_results::BorrowedCallbackSites::for_body(method, Some(body)).conditions().collect()
+        } else {
+            // An abstract method does not identify a particular implementation.
+            verum_ast::source_signature::borrowed_callback_parameters(method)
+        };
         let mut scope = ProtocolMethodScope {
+            borrowed_callback_results,
             checks_consumed_result: verum_ast::source_signature::needs_checked_consumed_default(method),
             consumed_results: verum_ast::source_signature::checked_consumed_results(method).map(List::from),
             requires_unsafe: method.is_unsafe,
@@ -252,6 +262,9 @@ impl TypeChecker {
                     if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ConsumedResults(_)) {
                         // Retained in the declaration scope above and discharged
                         // against the selected implementation at a consuming call.
+                        continue;
+                    }
+                    if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_)) {
                         continue;
                     }
                     if let verum_ast::ty::WherePredicateKind::ConsumedApplications(requirements) = &predicate.kind {
@@ -387,6 +400,10 @@ impl TypeChecker {
             }
         }
         if let Some(scope) = applied.scope {
+            if let Type::Function { return_type, .. } = &scheme.ty {
+                scheme.callable_results.extend(scope.borrowed_callback_results.iter().map(|condition|
+                    super::borrowed_callback_results::mapper_requirement(*condition, return_type.as_ref().clone())));
+            }
             scheme.var_protocol_bounds = scope.protocol_bounds;
             scheme.where_clauses = scope.where_clauses;
             scheme.type_equalities = scope.type_equalities;

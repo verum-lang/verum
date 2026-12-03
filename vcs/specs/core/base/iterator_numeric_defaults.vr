@@ -22,6 +22,7 @@ implement Iterator for Countdown {
 }
 
 fn add_items(total: Int, item: Int) -> Int { total + item }
+fn next_value(item: &Int) -> Int { *item + 1 }
 
 fn probe_numeric_defaults() -> Int {
     let folded = Countdown { remaining: 4 }.fold(19, add_items);
@@ -35,4 +36,18 @@ fn probe_numeric_defaults() -> Int {
     }
 }
 
-fn main() { assert_eq(probe_numeric_defaults(), 73); }
+fn probe_mapped_defaults() -> Int {
+    let sum: Int = Countdown { remaining: 4 }.sum_by(next_value);
+    let product: Int = Countdown { remaining: 4 }.product_by(next_value);
+    let empty_sum: Int = Countdown { remaining: 0 }.sum_by(next_value);
+    let empty_product: Int = Countdown { remaining: 0 }.product_by(next_value);
+    match (sum, product, empty_sum, empty_product) {
+        (14, 120, 0, 1) => 73,
+        _ => 0,
+    }
+}
+
+fn main() {
+    assert_eq(probe_numeric_defaults(), 73);
+    assert_eq(probe_mapped_defaults(), 73);
+}

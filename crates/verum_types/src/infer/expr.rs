@@ -8027,7 +8027,7 @@ impl TypeChecker {
                 }
             }
         }
-        self.observe_independent_call_inputs(expr.span, func, args);
+        self.observe_independent_call_inputs(expr.span, func.span, args);
         let known_writes = if self.check_declared_raw_store(expr.span, args, &params, &resolved_return)? {
             true
         } else if let Some((owner, layout)) = self.declared_storage_layout_operand(expr.span, args, &params, &resolved_return) {

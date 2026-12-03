@@ -423,6 +423,11 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
             }
             ItemKind::Function(func) => {
                 if let Some((registry, _)) = table.inferred
+                    && let Some(conditions) = registry.checked_borrowed_callback_results(func.span)
+                {
+                    verum_ast::source_signature::set_checked_borrowed_callback_results(func, conditions);
+                }
+                if let Some((registry, _)) = table.inferred
                     && let Some(conditions) = registry.checked_consumed_applications(func.span)
                 {
                     verum_ast::source_signature::set_checked_consumed_applications(func, conditions);
@@ -448,10 +453,15 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
             }
             ItemKind::Impl(impl_decl) => {
                 for impl_item in impl_decl.items.iter_mut() {
-                    if let verum_ast::decl::ImplItemKind::Function(func) = &mut impl_item.kind
-                        && let Maybe::Some(body) = &mut func.body
-                    {
-                        commit_resolved_in_function_body(body, table);
+                    if let verum_ast::decl::ImplItemKind::Function(func) = &mut impl_item.kind {
+                        if let Some((registry, _)) = table.inferred
+                            && let Some(conditions) = registry.checked_borrowed_callback_results(func.span)
+                        {
+                            verum_ast::source_signature::set_checked_borrowed_callback_results(func, conditions);
+                        }
+                        if let Some(body) = &mut func.body {
+                            commit_resolved_in_function_body(body, table);
+                        }
                     }
                 }
             }
@@ -476,6 +486,11 @@ fn commit_resolved_in_protocol_items(
 ) {
     for item in items {
         if let verum_ast::decl::ProtocolItemKind::Function { decl, default_impl } = &mut item.kind {
+            if let Some((registry, _)) = table.inferred
+                && let Some(conditions) = registry.checked_borrowed_callback_results(decl.span)
+            {
+                verum_ast::source_signature::set_checked_borrowed_callback_results(decl, conditions);
+            }
             if let Some((registry, _)) = table.inferred
                 && let Some(conditions) = registry.consumed_result_conditions(decl.span)
             {

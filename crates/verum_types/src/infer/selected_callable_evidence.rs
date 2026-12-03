@@ -1086,7 +1086,8 @@ impl TypeChecker {
                     site,
                 )?;
             }
-            if verum_ast::source_signature::checked_callable_results(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
+            if verum_ast::source_signature::checked_callable_results(&declaration).is_some_and(|conditions| !conditions.is_empty())
+                || verum_ast::source_signature::checked_borrowed_callback_results(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
                 let checked = self.scheme_from_source_function(&declaration, owner.as_str())?;
                 self.check_forwarded_callable_results(&checked, &arguments, &positions, site)?;
             }
@@ -1099,14 +1100,15 @@ impl TypeChecker {
             let Some(expression) = Self::source_forwarding_expression(&declaration) else { break };
             let captures = super::captured_result_conditions::captured_result_calls(&declaration);
             let captured_call = crate::infer::callable_result_conditions::CaptureResultSites::for_function(&declaration).has_sites();
-            if (!captured_call && captures.is_empty() && !matches!(expression.kind, ExprKind::MethodCall { .. } | ExprKind::Call { .. }))
+            let borrowed_call = super::borrowed_callback_results::BorrowedCallbackSites::for_function(&declaration).conditions().next().is_some();
+            if (!captured_call && !borrowed_call && captures.is_empty() && !matches!(expression.kind, ExprKind::MethodCall { .. } | ExprKind::Call { .. }))
                 || !visited.insert((owner.clone(), declaration.span))
             { break }
             let Some(source) = self.callable_source_module(&owner) else { break };
             let Some(next) = remaining.checked_sub(source.module().items.len().saturating_add(1)) else { break };
             remaining = next;
             let Some(mut checker) = self.prepare_callable_evidence(&owner, source.module(), &graph) else { break };
-            if captured_call {
+            if captured_call || borrowed_call {
                 let checked = checker.scheme_from_source_function(&declaration, owner.as_str())?;
                 self.check_forwarded_callable_results(&checked, &arguments, &positions, site)?;
                 if captures.is_empty() { break; }

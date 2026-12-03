@@ -501,14 +501,22 @@ public type Iterator is protocol {
     /// ```verum
     /// let total_age = people.iter().sum_by(|p| p.age);
     /// ```
-    fn sum_by<B: Add<Output = B> + Zero, F: fn(&Self.Item) -> B>(self, f: F) -> B {
-        self.fold(B.zero(), |acc, item| acc + f(&item))
+    fn sum_by<B: Add<Output = B> + Zero, F: fn(&Self.Item) -> B>(mut self, f: F) -> B {
+        let mut total: B = B.zero();
+        while let Maybe.Some(item) = self.next() {
+            total = total + f(&item);
+        }
+        total
     }
 
     /// Multiply elements by extracting a numeric key from each item.
     /// Equivalent to `.map(f).product()` but reads more naturally.
-    fn product_by<B: Mul<Output = B> + One, F: fn(&Self.Item) -> B>(self, f: F) -> B {
-        self.fold(B.one(), |acc, item| acc * f(&item))
+    fn product_by<B: Mul<Output = B> + One, F: fn(&Self.Item) -> B>(mut self, f: F) -> B {
+        let mut total: B = B.one();
+        while let Maybe.Some(item) = self.next() {
+            total = total * f(&item);
+        }
+        total
     }
 
     // =========================================================================

@@ -196,7 +196,10 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.96 checks forwarded consuming methods with ordinary operands.
 /// VBC 2.97 preserves the whole applied receiver of a consuming result obligation.
 /// VBC 2.98 instantiates the declared signature of an indirect call in its caller's frame.
-pub const VERSION_MINOR: u16 = 98;
+/// VBC 2.99 retains the checked lifetime obligation of a mapper's ordinary
+/// borrowed argument separately from loans in that mapper's environment.
+pub const VERSION_MINOR: u16 = 99;
+pub const SOURCE_BORROWED_CALLBACK_RESULTS_VERSION: u16 = 99;
 pub const WITNESSED_CALLABLE_SIGNATURE_VERSION: u16 = 98;
 pub const SOURCE_CONSUMED_APPLICATIONS_VERSION: u16 = 97;
 pub const SOURCE_CONSUMED_CALL_ARGUMENTS_VERSION: u16 = 96;

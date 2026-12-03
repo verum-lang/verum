@@ -424,6 +424,19 @@ impl TypeChecker {
             let root = self.ctx.env.record_storage_name(origin.binding)
                 .ok_or(crate::TypeError::UnknownRecordOrigin { span })?;
             if self.ctx.env.storage_loan_region(origin.binding).is_some_and(|source| source > region) {
+                if let Some((_, output)) = self.source_type_registration.consumed_mutation_scope
+                    && self.current_function_return_span == Some(output)
+                    && self.closure_return_depth().is_none()
+                    && let Some(receiver) = self.ctx.env.record_source("self", false)
+                    && self.ctx.env.referent_value_origins(origin).is_some_and(|origins| {
+                        origins.iter().any(|source| source.binding == receiver.binding)
+                    })
+                {
+                    // This local may contain a borrow of the consuming receiver.
+                    // Its scope error still stands unless a second check of the
+                    // entire default can prove the selected member's obligation.
+                    self.source_type_registration.consumed_receiver_reborrows.insert(span);
+                }
                 return Err(crate::TypeError::DanglingReference {
                     var: root, ref_span: span, drop_span: None,
                 });
@@ -1471,7 +1484,9 @@ impl TypeChecker {
         let payload_inputs = callable.and_then(|operation| {
             let signature = self.observed_operand_type(operation)
                 .or_else(|| self.type_registry.lookup_expr(operation.span).cloned())?;
-            Some(self.callback_payload_inputs(operation, &signature))
+            let mut inputs = self.callback_payload_inputs(operation, &signature);
+            inputs.extend(self.conditional_mapper_inputs(span, operation, result));
+            Some(inputs)
         }).unwrap_or_default();
         let mut found = List::new();
         let mut returned_parameters = None;

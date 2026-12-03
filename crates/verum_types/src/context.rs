@@ -426,6 +426,9 @@ impl ReceiverResultRequirement {
 pub(crate) struct CallableResultRequirement {
     pub condition: verum_ast::ty::CallableResultCondition,
     pub subject: Type,
+    /// An ordinary argument of the callable, as distinct from the callable's
+    /// captured storage. The source interface checks their ordinals separately.
+    pub borrowed_argument: Option<u16>,
 }
 
 impl CallableResultRequirement {
@@ -433,6 +436,7 @@ impl CallableResultRequirement {
         Ok(Self {
             subject: self.subject.try_apply_subst(substitution)?,
             condition: self.condition.clone(),
+            borrowed_argument: self.borrowed_argument,
         })
     }
 }

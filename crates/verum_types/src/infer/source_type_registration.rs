@@ -27,8 +27,11 @@ pub(crate) struct SourceTypeRegistration {
     /// Function and output spans of the owning protocol default under its selected-method assumptions.
     pub(super) consumed_default_scope: Option<(verum_ast::Span, verum_ast::Span)>,
     pub(super) consumed_mutation_scope: Option<(verum_ast::Span, verum_ast::Span)>,
+    pub(super) consumed_receiver_reborrows: verum_common::Set<verum_ast::Span>,
     pub(super) captured_result_sites: Map<verum_ast::Span, CapturedResultSite>,
     pub(super) captured_callable_sites: super::callable_result_conditions::CaptureResultSites,
+    pub(super) borrowed_callback_sites: super::borrowed_callback_results::BorrowedCallbackSites,
+    pub(super) payload_callback_inputs: Map<verum_ast::Span, verum_common::Set<(u16, u16)>>,
     pub(super) independent_callable_inputs:
         Map<verum_ast::Span, verum_common::Set<verum_ast::ty::CallableResultInput>>,
     pub(super) callable_result_forwarder:

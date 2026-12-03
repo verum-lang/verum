@@ -55,7 +55,8 @@ impl TypeChecker {
     pub(super) fn may_forward_callable_inputs(&self, call: Span, callee: Span) -> bool {
         self.pending_value_obligations.iter().any(|entry| (entry.span == call || entry.span == callee)
             && entry.forwarded_result.as_ref().is_some_and(|(_, source, _)|
-                verum_ast::source_signature::needs_checked_callable_results(source)))
+                verum_ast::source_signature::needs_checked_callable_results(source)
+                    || !verum_ast::source_signature::borrowed_callback_parameters(source).is_empty()))
     }
 
     /// The signature and its premises form one declaration-owned object.

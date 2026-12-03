@@ -196,6 +196,7 @@ impl TypeChecker {
                         constraints,
                         decl,
                         decl.body.is_some() || default_impl.is_some() || declared_default_methods.contains(&decl.name.name),
+                        default_impl.as_ref(),
                     )?;
                     if self.source_type_registration.headers.last_mut().unwrap().methods
                         .insert(decl.name.name.clone(), method).is_some() {

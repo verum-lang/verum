@@ -9422,6 +9422,8 @@ impl TypeChecker {
                         let callable_sites = std::mem::replace(&mut checker.source_type_registration.captured_callable_sites,
                             super::callable_result_conditions::CaptureResultSites::for_function(func));
                         let callable_forwarder = checker.source_type_registration.callable_result_forwarder.take();
+                        let borrowed_sites = std::mem::replace(&mut checker.source_type_registration.borrowed_callback_sites,
+                            super::borrowed_callback_results::BorrowedCallbackSites::for_function(func));
                         let forwarder = checker.source_type_registration.receiver_result_forwarder.take();
                         let applied = checker.source_type_registration.applied_consumption.take();
                         let result = checker.check_function_inner(func);
@@ -9430,6 +9432,7 @@ impl TypeChecker {
                         checker.source_type_registration.captured_result_sites = sites;
                         checker.source_type_registration.captured_callable_sites = callable_sites;
                         checker.source_type_registration.callable_result_forwarder = callable_forwarder;
+                        checker.source_type_registration.borrowed_callback_sites = borrowed_sites;
                         checker.source_type_registration.body_terms = terms;
                         checker.source_type_registration.unsafe_function_body = previous;
                         checker.source_type_registration.referent_overwrites = previous_overwrites;
@@ -9451,6 +9454,9 @@ impl TypeChecker {
             }
             if verum_ast::source_signature::needs_checked_callable_results(func) {
                 self.type_registry.complete_callable_result_check(func.span, complete);
+            }
+            if !verum_ast::source_signature::borrowed_callback_parameters(func).is_empty() {
+                self.type_registry.complete_borrowed_callback_check(func.span, complete);
             }
             if verum_ast::source_signature::needs_checked_consumed_results(func) {
                 self.type_registry.complete_consumed_result_check(func.span, complete);
@@ -17141,6 +17147,9 @@ impl TypeChecker {
             // An erased receiver or a fallback signature supplies no read-only authority.
             let kind = result.receiver_kind.take();
             let selected_member = result.bound_member.take();
+            if !args.is_empty() {
+                tc.observe_independent_call_inputs(span, span, args);
+            }
             let borrow = kind.filter(|kind| kind.meta().is_borrowed)
                 .map(|kind| (receiver, kind.meta().allows_mutation, receiver_type.as_ref()));
             let call_target = tc.type_registry.lookup_call_target(span).cloned();

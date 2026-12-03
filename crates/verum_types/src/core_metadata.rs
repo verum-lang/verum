@@ -31,7 +31,8 @@ mod source_signature_wire;
 // A legacy body-free header cannot establish that its obligation set is empty.
 // Schema 13 preserves callable-result storage conditions across independent imports.
 // Schema 15 retains consuming result obligations at calls with value arguments.
-pub const CORE_METADATA_VERSION: u32 = 15;
+// Schema 16 records results that must outlive a mapper's ordinary argument.
+pub const CORE_METADATA_VERSION: u32 = 16;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";

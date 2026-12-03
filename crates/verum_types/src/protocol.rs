@@ -587,6 +587,8 @@ pub struct ProtocolMethodScope {
     pub checks_consumed_result: bool,
     /// Body-free requirements of an inherited consuming method in its declaration.
     pub consumed_results: Option<List<verum_ast::ty::ConsumedResultCondition>>,
+    /// Requirements on the declared method's ordinary mapper operands.
+    pub borrowed_callback_results: List<verum_ast::source_signature::BorrowedCallbackResult>,
     pub term_owner: Option<Text>,
     /// An unsafe source member may impose obligations on its caller.
     pub requires_unsafe: bool,

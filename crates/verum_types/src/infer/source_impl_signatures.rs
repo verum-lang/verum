@@ -194,6 +194,7 @@ impl TypeChecker {
                     &ProtocolConstraints::Unknown,
                     function,
                     true,
+                    None,
                 )?;
                 let actual =
                     self.applied_protocol_method(&actual, &[], &Type::Var(self_markers[1]))?;
@@ -242,6 +243,14 @@ impl TypeChecker {
             .scope
             .as_ref()
             .ok_or_else(|| invalid(span, "implementation method has no owned local telescope"))?;
+        if actual_scope.borrowed_callback_results.iter().any(|condition| {
+            !expected_scope.borrowed_callback_results.contains(condition)
+        }) {
+            return Err(invalid(span, format!(
+                "implementation of protocol method `{}` adds a borrowed callback result requirement",
+                expected.name
+            )));
+        }
         if actual_scope.requires_unsafe && !expected_scope.requires_unsafe {
             return Err(invalid(span, format!(
                 "implementation of safe protocol method `{}` cannot require unsafe access",

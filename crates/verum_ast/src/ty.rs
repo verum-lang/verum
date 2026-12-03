@@ -1453,6 +1453,10 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     /// Consuming calls on nominal applications of this declaration's binders.
     /// A checked empty packet is distinct from a legacy, unexamined body.
     ConsumedApplications(List<ConsumedApplicationCondition>),
+
+    /// An actual mapper must return independently of the borrowed argument's
+    /// own storage. References previously stored in that argument may survive.
+    BorrowedCallbackResults(List<crate::source_signature::BorrowedCallbackResult>),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

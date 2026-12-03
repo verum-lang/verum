@@ -477,6 +477,100 @@ fn consumer_errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<T
     failures
 }
 
+#[test]
+fn borrowed_mapper_arguments_survive_independent_publication_and_forwarding() {
+    use verum_ast::ItemKind;
+    use verum_ast::source_signature::{
+        BorrowedCallbackResult, checked_borrowed_callback_results,
+        set_checked_borrowed_callback_results, validate_published_source_signature,
+    };
+    let source = r#"
+        module archive.equalities;
+        public fn apply<X,R,F:fn(&X)->R>(item:X, map:F)->R { map(&item) }
+        public fn forward<X,R,F:fn(&X)->R>(map:F, item:X)->R { apply(item, map) }
+    "#;
+    let mut ast = parse(source);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, source);
+    assert!(failures.is_empty(), "{failures:?}");
+    let unchecked = VbcCodegen::with_config(CodegenConfig::new(OWNER))
+        .collect_declaration_interface(&[&ast]).unwrap();
+    assert!(publish(&unchecked).is_err());
+    checker.commit_resolved_call_targets(&mut ast);
+    for item in &ast.items {
+        let ItemKind::Function(function) = &item.kind else { continue; };
+        let slot = if function.name.as_str() == "apply" { 1 } else { 0 };
+        let expected = BorrowedCallbackResult { result_parameter: 1, callback: slot, argument: 0 };
+        assert_eq!(checked_borrowed_callback_results(function), Some(std::slice::from_ref(&expected)));
+        let mut malformed = function.clone();
+        set_checked_borrowed_callback_results(&mut malformed, &[BorrowedCallbackResult { argument: 1, ..expected }]);
+        assert!(validate_published_source_signature(&malformed, false).is_err());
+    }
+    for interface in [true, false] {
+        let mut producer = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface {
+            producer.collect_declaration_interface(&[&ast])
+        } else {
+            producer.compile_module(&ast)
+        }.unwrap();
+        for mut bytes in [verum_vbc::serialize::serialize_module(&module).unwrap(),
+            verum_vbc::serialize::serialize_archive_member(&module).unwrap()] {
+            verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+            let old = verum_vbc::format::SOURCE_BORROWED_CALLBACK_RESULTS_VERSION - 1;
+            bytes[6..8].copy_from_slice(&old.to_le_bytes());
+            assert!(verum_vbc::deserialize::deserialize_module(&bytes).unwrap_err().to_string().contains("borrowed callback input"));
+        }
+        let metadata = publish(&module).expect("reopen the archive and decode its checked sidecar");
+        for eager in [false, true] {
+            for name in ["apply", "forward"] {
+                for (mapper, legal) in [("prior", true), ("project", false)] {
+                    let arguments = if name == "apply" { format!("input,{mapper}") } else { format!("{mapper},input") };
+                    let client = format!("mount archive.equalities.{name};
+                        type Input is {{ value:Int, prior:&Int }};
+                        fn prior(input:&Input)->&Int {{input.prior}}
+                        fn project(input:&Input)->&Int {{&input.value}}
+                        fn use_it(external:&Int)->&Int {{let input=Input{{value:42,prior:external}}; {name}({arguments})}}");
+                    let diagnostics = consumer_errors(&metadata, &client, eager);
+                    if legal {
+                        assert!(diagnostics.is_empty(), "{name}, eager={eager}: {diagnostics:?}");
+                    } else {
+                        assert!(diagnostics.iter().any(|d| d.starts_with("E312 ")), "{name}, eager={eager}: {diagnostics:?}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_mapper_override_cannot_require_a_stronger_argument_lifetime_than_its_default() {
+    let prefix = r#"
+        module archive.equalities;
+        type Factory is protocol {
+            fn choose<X,R,F:fn(&X)->R>(self, item:X, fallback:R, map:F)->R { fallback }
+        };
+        type Product is {};
+    "#;
+    for (result, legal) in [("fallback", true), ("map(&item)", false)] {
+        let source = format!("{prefix}
+            implement Factory for Product {{
+                fn choose<X,R,F:fn(&X)->R>(self, item:X, fallback:R, map:F)->R {{ {result} }}
+            }}");
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.register_primitives();
+        checker.set_current_module_path(OWNER);
+        let diagnostics = errors(&mut checker, &source);
+        if legal {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        } else {
+            assert!(diagnostics.iter().any(|error| error.contains("adds a borrowed callback result requirement")),
+                "{diagnostics:?}");
+        }
+    }
+}
+
 /// Reconstruct an older producer from a fixture whose applied-receiver
 /// tables are all empty. Earlier versions had no field for these facts.
 fn before_applied_consumption(module: &VbcModule) -> (VbcModule, List<Text>, List<Text>) {

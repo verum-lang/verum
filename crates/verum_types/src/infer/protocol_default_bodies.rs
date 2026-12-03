@@ -76,12 +76,17 @@ impl TypeChecker {
                 &mut checker.source_type_registration.consumed_mutation_scope,
                 mutating,
             );
+            let previous_reborrows =
+                std::mem::take(&mut checker.source_type_registration.consumed_receiver_reborrows);
             let diagnostics = (checker.diagnostics.len(), checker.deferred_soundness_errors.len());
             let source_errors = checker.diagnostic_sources.len();
             let mut result = checker.check_function(function);
             if consuming {
                 let receiver_origin = |error: &TypeError| match error {
-                    TypeError::DanglingReference { var, .. } => var.as_str() == "self",
+                    TypeError::DanglingReference { var, ref_span, .. } => {
+                        var.as_str() == "self"
+                            || checker.source_type_registration.consumed_receiver_reborrows.contains(ref_span)
+                    }
                     TypeError::OtherWithCodeSpanned { code, span, .. } if code.as_str() == "E312" => {
                         checker.type_registry.bound_member(*span).is_some_and(|member|
                             member.kind == crate::core_metadata::ReceiverKind::SelfValue
@@ -119,6 +124,7 @@ impl TypeChecker {
                     && !checker.diagnostics.iter().skip(diagnostics.0).any(|entry| entry.is_error()));
             }
             checker.source_type_registration.consumed_mutation_scope = previous_mutation;
+            checker.source_type_registration.consumed_receiver_reborrows = previous_reborrows;
             checker.source_type_registration.consumed_default_scope = previous;
             result.map(|_| arguments)
         })

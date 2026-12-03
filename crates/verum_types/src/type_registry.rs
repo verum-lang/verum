@@ -136,9 +136,34 @@ pub struct TypeRegistry {
     consumed_result_conditions: Map<Span, List<verum_ast::ty::ConsumedResultCondition>>,
     checked_consumed_result_bodies: Set<Span>,
     consumed_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
+    borrowed_callback_results: Map<Span, List<verum_ast::source_signature::BorrowedCallbackResult>>,
+    checked_borrowed_callback_bodies: Set<Span>,
 }
 
 impl TypeRegistry {
+    pub(crate) fn retain_borrowed_callback_result(&mut self, function: Span, condition: verum_ast::source_signature::BorrowedCallbackResult) {
+        let conditions = self.borrowed_callback_results.entry(function).or_default();
+        if !conditions.contains(&condition) { conditions.push(condition); }
+    }
+
+    pub(crate) fn inferred_borrowed_callback_results(&self, function: Span) -> &[verum_ast::source_signature::BorrowedCallbackResult] {
+        self.borrowed_callback_results.get(&function).map_or(&[], List::as_slice)
+    }
+
+    pub(crate) fn complete_borrowed_callback_check(&mut self, function: Span, complete: bool) {
+        if complete {
+            self.checked_borrowed_callback_bodies.insert(function);
+        } else {
+            self.checked_borrowed_callback_bodies.remove(&function);
+            self.borrowed_callback_results.remove(&function);
+        }
+    }
+
+    pub(crate) fn checked_borrowed_callback_results(&self, function: Span) -> Option<&[verum_ast::source_signature::BorrowedCallbackResult]> {
+        self.checked_borrowed_callback_bodies.contains(&function)
+            .then(|| self.inferred_borrowed_callback_results(function))
+    }
+
     pub(crate) fn retain_consumed_application(
         &mut self,
         function: Span,
