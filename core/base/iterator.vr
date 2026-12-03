@@ -3629,6 +3629,14 @@ public type Transducer<A, B> is {
     transform: fn<R>(Reducer<B, R>) -> Reducer<A, R>,
 };
 
+implement<A, B> Transducer<A, B> {
+    /// Apply this transformation to one downstream reducer.
+    pub(in core) fn apply<R>(self, downstream: Reducer<B, R>) -> Reducer<A, R> {
+        let transform: fn(Reducer<B, R>) -> Reducer<A, R> = self.transform;
+        transform(downstream)
+    }
+}
+
 /// Transducer factory functions and composition.
 public module Transducer {
     /// Create a mapping transducer.
