@@ -1201,6 +1201,13 @@ fn moving_a_pattern_payload_preserves_its_known_origins() {
     let maybe = declaration(include_str!("../../../core/base/maybe.vr"), "Maybe");
     let imports = "mount core.collections.list.List; mount core.base.maybe.Maybe;";
     for (caller, expected) in [
+        ("fn append<T>(mut out:List<T>, pair:(Int,T))->List<T> {let (_,value)=pair;out.push(value);out}", None),
+        ("fn append<T>(mut out:List<T>, pair:(Int,(T,Bool)))->List<T> {let (_, (pair,_))=pair;out.push(pair);out}", None),
+        ("fn append<T>(mut out:List<T>, f:fn()->(Int,T))->List<T> {let (_,value)=f();out.push(value);out}", Some("cannot establish the lifetime")),
+        ("fn append(mut out:List<&Int>)->List<&Int> {let local=37;let pair=(1,&local);let (_,value)=pair;out.push(value);out}", Some("local")),
+        ("fn append(mut out:List<&Int>, pair:(Int,Int))->List<&Int> {let (_,ref value)=pair;out.push(value);out}", Some("cannot establish the lifetime")),
+        ("type Entry<T> is {value:T, number:Int}; fn append<T>(mut out:List<T>, entry:Entry<T>)->List<T> {let Entry{value,..}=entry;out.push(value);out}", None),
+        ("type Entry<T> is {value:T, number:Int}; fn append(mut out:List<&Int>)->List<&Int> {let x=17;let entry=Entry{value:&x, number:1};let Entry{value,..}=entry;out.push(value);out}", Some("x")),
         ("fn append<T>(mut out:List<T>, entry:Maybe<T>)->List<T> {match entry {Maybe.Some(value)=>out.push(value),Maybe.None=>{},} out}", None),
         ("fn append<T>(mut out:List<T>, value:Maybe<T>)->List<T> {if let Maybe.Some(value)=value {out.push(value);} out}", None),
         ("fn append<T>(mut out:List<T>, entries:Maybe<(T,Int)>)->List<T> {if let Maybe.Some((value,_))=entries {out.push(value);} out}", None),

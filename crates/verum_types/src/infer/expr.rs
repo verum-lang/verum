@@ -5684,26 +5684,12 @@ impl TypeChecker {
                 self.ctx.env.set_reference_origin(&name,
                     crate::context::ReferenceOrigin::Candidates(origins.into_boxed_slice()));
             }
-            if complete_payload || !sources.is_empty() {
-                for (name, ty) in &bindings {
-                    if self.carries_stored_loan(ty) && !ref_bindings.iter().any(|binding| &binding.name == name) {
-                        let origin = if complete_payload && self.reference_mode(ty, pattern.span)?.is_none() {
-                            // Moving a component out of a known owned payload
-                            // cannot introduce a loan from this match arm.
-                            crate::context::ReferenceOrigin::OwnedPayload(sources.into())
-                        } else if !sources.is_empty() {
-                            crate::context::ReferenceOrigin::Candidates(sources.into())
-                        } else {
-                            continue;
-                        };
-                        // Borrowed patterns project the scrutinee's existing
-                        // loan. Only owned aggregates need new retained loans.
-                        if scrutinee_ty.reference_parts().is_none() {
-                            for source in sources { self.retain_origin(source, None, pattern.span)?; }
-                        }
-                        self.ctx.env.set_reference_origin(name, origin);
-                    }
+            let moved = self.moved_pattern_origins(&bindings, &ref_bindings, complete_payload, sources, pattern.span)?;
+            for (name, origin) in moved {
+                if scrutinee_ty.reference_parts().is_none() {
+                    for source in sources { self.retain_origin(source, None, pattern.span)?; }
                 }
+                self.ctx.env.set_reference_origin(&name, origin);
             }
             Ok(())
         })();

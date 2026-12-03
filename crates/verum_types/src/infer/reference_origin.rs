@@ -558,6 +558,52 @@ impl TypeChecker {
         Ok(())
     }
 
+    /// Capture the initializer before any destructured name can shadow it.
+    pub(super) fn destructured_let_origins(
+        &mut self, pattern: &verum_ast::Pattern, value: &Expr, ty: &Type,
+    ) -> crate::Result<List<(Text, ReferenceOrigin)>> {
+        if !matches!(pattern.kind, verum_ast::PatternKind::Tuple(_) | verum_ast::PatternKind::Record { .. })
+            || !self.carries_stored_loan(ty)
+            || self.reference_mode(ty, value.span)?.is_some()
+        {
+            return Ok(List::new());
+        }
+        let bindings = self.collect_pattern_bindings(pattern, ty)?;
+        let (_, borrowed) = self.match_pattern_use(pattern, &bindings);
+        let sources = self.aggregate_origins(value, ty);
+        let complete = self.complete_slot_value_origins(value);
+        let moved = self.moved_pattern_origins(&bindings, &borrowed, complete, &sources, pattern.span)?;
+        if !moved.is_empty() {
+            self.check_temporary_binding(&sources, value.span)?;
+            for source in &sources { self.retain_origin(source, None, value.span)?; }
+        }
+        Ok(moved)
+    }
+
+    /// A moved component can carry the aggregate's existing loans. An explicit
+    /// ref pattern borrows its storage and is handled by the place-borrow rules.
+    pub(super) fn moved_pattern_origins(
+        &mut self, bindings: &[(Text, Type)], borrowed: &[super::patterns::PatternBorrow],
+        complete: bool, sources: &[RecordReceiver], span: verum_ast::Span,
+    ) -> crate::Result<List<(Text, ReferenceOrigin)>> {
+        let mut moved = List::new();
+        if !complete && sources.is_empty() { return Ok(moved); }
+        for (name, ty) in bindings {
+            if !self.carries_stored_loan(ty) || borrowed.iter().any(|entry| &entry.name == name) {
+                continue;
+            }
+            let origin = if complete && self.reference_mode(ty, span)?.is_none() {
+                ReferenceOrigin::OwnedPayload(sources.into())
+            } else if !sources.is_empty() {
+                ReferenceOrigin::Candidates(sources.into())
+            } else {
+                continue;
+            };
+            moved.push((name.clone(), origin));
+        }
+        Ok(moved)
+    }
+
     pub(super) fn bind_aggregate_result(
         &mut self,
         value: &Expr,

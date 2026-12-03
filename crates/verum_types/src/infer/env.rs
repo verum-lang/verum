@@ -9866,7 +9866,11 @@ impl TypeChecker {
                             self.bind_aggregate_result(val, &scheme.ty)?
                         }
                     } else { None };
+                    let moved = self.destructured_let_origins(pattern, val, &scheme.ty)?;
                     self.bind_pattern_scheme(pattern, scheme.clone())?;
+                    for (name, origin) in moved {
+                        self.ctx.env.set_reference_origin(&name, origin);
+                    }
                     if let (Some(origin), verum_ast::PatternKind::Ident { name, .. }) = (origin, &pattern.kind) {
                         self.ctx.env.set_reference_origin(&name.name, origin);
                     }
