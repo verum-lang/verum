@@ -1,6 +1,5 @@
 #!/usr/bin/env python3
-"""Every `@intrinsic("verum.…")` key declared in `core/` that nothing in
-`crates/` implements, frozen as a SET rather than a count.
+"""Check the set of namespaced stdlib intrinsic declarations absent from VBC.
 
 WHAT IS BEING FROZEN, and why it is not a bug list.  A body
 `@intrinsic("name", args)` whose key has no registry entry is handled
@@ -20,11 +19,8 @@ AND MEMBERSHIP of the declared-but-unimplemented surface, so it cannot grow
 without a decision, and so that implementing one shows up as a deliberate
 edit rather than as silence.
 
-MEASURED 2026-09-10 (T1368): 273 of the 274 distinct `verum.*` keys in
-`core/` have no implementing string anywhere in `crates/`.  Only
-`verum.process.exit` does.  Thirty-one families, largest first: crypto 43,
-libm_deterministic 42, tls 17, quic 17, compress 17, p256 12, k8s 12,
-spiffe 11, bpf 11, h3 10.
+The VBC registry supplies the identities used for dispatch. Tests and error
+messages can name an unregistered operation to assert its failure.
 
 WHY THIS IS NOT ONLY A SCAFFOLDING QUESTION.  `net/quic` and `net/tls`
 carry their status in `core-tests/INVENTORY.md` ("@ignore'd — backend not
@@ -58,7 +54,7 @@ import sys
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
 CORE = REPO / "core"
-CRATES = REPO / "crates"
+REGISTRY = REPO / "crates" / "verum_vbc" / "src" / "intrinsics" / "registry.rs"
 ROSTER = pathlib.Path(__file__).resolve().parent / "intrinsic_keys_unimplemented.txt"
 
 KEY_RE = re.compile(r'@intrinsic\(\s*"(verum\.[A-Za-z0-9_.]+)"')
@@ -75,23 +71,29 @@ def declared_keys(root: pathlib.Path) -> set[str]:
     return keys
 
 
-def implemented_keys(keys: set[str], root: pathlib.Path) -> set[str]:
-    """Keys that appear as a QUOTED STRING anywhere under `crates/`.
-
-    Read the corpus ONCE.  Asking `grep` per key over 2400 files is the same
-    answer at 274x the cost, and a gate slow enough to skip is a gate that
-    gets skipped.
-    """
-    corpus: list[str] = []
-    for p in sorted(root.rglob("*.rs")):
-        if "target" in p.parts:
-            continue
-        try:
-            corpus.append(p.read_text(encoding="utf-8", errors="replace"))
-        except OSError:
-            continue
-    blob = "\n".join(corpus)
-    return {k for k in keys if f'"{k}"' in blob}
+def registered_names(source: str) -> set[str]:
+    """Read the identity field of each entry used to build the VBC registry."""
+    table = re.search(
+        r"^static\s+ALL_INTRINSICS\s*:\s*&\[Intrinsic\]\s*=\s*&\[(.*?)^\];",
+        source, re.MULTILINE | re.DOTALL,
+    )
+    if table is None:
+        raise ValueError("could not locate the VBC intrinsic table")
+    constants = dict(re.findall(
+        r'^\s*(?:pub(?:\([^)]*\))?\s+)?const\s+(\w+)\s*:\s*&str\s*=\s*"([^"]+)"\s*;',
+        source, re.MULTILINE,
+    ))
+    entries = re.split(r"^\s*Intrinsic\s*\{", table[1], flags=re.MULTILINE)[1:]
+    names = set()
+    for entry in entries:
+        field = re.search(r'^\s*name\s*:\s*(?:"([^"]+)"|(\w+))\s*,', entry, re.MULTILINE)
+        name = (field[1] or constants.get(field[2])) if field else None
+        if not name or name in names:
+            raise ValueError("missing, unresolved or duplicate name in the VBC intrinsic table")
+        names.add(name)
+    if not names:
+        raise ValueError("the VBC intrinsic table is empty")
+    return names
 
 
 def load_roster() -> set[str] | None:
@@ -108,8 +110,7 @@ def write_roster(keys: set[str]) -> None:
     header = (
         "# Declared-but-unimplemented `verum.*` intrinsic keys (T1368).\n"
         "# Regenerate with: python3 scripts/ci/check_intrinsic_keys_implemented.py --write\n"
-        "# A key LEAVES this list when something in crates/ implements it — that is\n"
-        "# progress, and deleting the line is the deliberate act that records it.\n"
+        "# A key leaves this list when VBC registers it or the declaration is removed.\n"
         "# A key JOINS it when core/ declares a new @intrinsic nothing backs.\n"
         "#\n"
         "# THERE IS A SECOND EXIT, and it was taken on 2026-09-12 (A111): the\n"
@@ -145,7 +146,23 @@ def self_test() -> int:
     if KEY_RE.findall('@intrinsic("add", a, b)'):
         print("[FAIL] self-test: a bare (non-`verum.`) key must not be collected")
         return 2
-    print("  [ok] extractor self-test: 2 cases")
+    registry = '''
+const QUERY: &str = "verum.real.query";
+static ALL_INTRINSICS: &[Intrinsic] = &[
+    Intrinsic {
+        name: QUERY,
+        doc: "verum.missing",
+    },
+    Intrinsic {
+        name: "verum.real.exit",
+    },
+];
+fn diagnostic() { lookup("verum.missing"); }
+'''
+    if registered_names(registry) != {"verum.real.query", "verum.real.exit"}:
+        print("[FAIL] registry identities differ from the declared entries")
+        return 2
+    print("  [ok] source declarations and registry identities")
     return 0
 
 
@@ -162,8 +179,8 @@ def main() -> int:
     if rc:
         return rc
 
-    if not CORE.is_dir() or not CRATES.is_dir():
-        print("[FAIL] core/ or crates/ not found — refusing to judge.")
+    if not CORE.is_dir() or not REGISTRY.is_file():
+        print("[FAIL] the standard library or VBC registry is missing.")
         return 2
 
     declared = declared_keys(CORE)
@@ -172,7 +189,11 @@ def main() -> int:
               "scan did not run, and an empty scan would pass this gate "
               "vacuously.")
         return 2
-    implemented = implemented_keys(declared, CRATES)
+    try:
+        implemented = declared & registered_names(REGISTRY.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as error:
+        print(f"[FAIL] {error}")
+        return 2
     unimplemented = declared - implemented
 
     if args.write:
@@ -191,7 +212,7 @@ def main() -> int:
     gone = sorted(roster - unimplemented)
 
     print(f"intrinsic keys: {len(declared)} declared in core/, "
-          f"{len(implemented)} implemented in crates/, "
+          f"{len(implemented)} registered in VBC, "
           f"{len(unimplemented)} not")
 
     if not added and not gone:

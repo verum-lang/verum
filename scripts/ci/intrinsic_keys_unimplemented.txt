@@ -1,7 +1,6 @@
 # Declared-but-unimplemented `verum.*` intrinsic keys (T1368).
 # Regenerate with: python3 scripts/ci/check_intrinsic_keys_implemented.py --write
-# A key LEAVES this list when something in crates/ implements it — that is
-# progress, and deleting the line is the deliberate act that records it.
+# A key leaves this list when VBC registers it or the declaration is removed.
 # A key JOINS it when core/ declares a new @intrinsic nothing backs.
 #
 # THERE IS A SECOND EXIT, and it was taken on 2026-09-12 (A111): the
@@ -38,9 +37,7 @@ verum.bpf.map_update
 verum.compress.brotli_decode
 verum.compress.brotli_encode
 verum.compress.brotli_encode_windowed
-verum.compress.deflate_decode
 verum.compress.deflate_encode
-verum.compress.gzip_decode
 verum.compress.gzip_encode
 verum.compress.lz4_decode
 verum.compress.lz4_decode_raw
@@ -84,8 +81,6 @@ verum.crypto.bls12_381_pairing
 verum.crypto.bls12_381_pk_validate
 verum.crypto.bls12_381_pop_prove
 verum.crypto.bls12_381_pop_verify
-verum.crypto.bls12_381_scalar_decode
-verum.crypto.bls12_381_scalar_random
 verum.crypto.bls12_381_sign
 verum.crypto.bls12_381_sk_to_pk
 verum.crypto.bls12_381_threshold_combine
@@ -108,7 +103,6 @@ verum.crypto.halo2_verify
 verum.crypto.halo2_verify_batch
 verum.crypto.random_bytes
 verum.crypto.stark_air_digest
-verum.crypto.stark_air_validate_exprs
 verum.crypto.stark_prove
 verum.crypto.stark_verify
 verum.crypto.stark_verify_batch
@@ -135,8 +129,6 @@ verum.hash.xxh64_fast
 verum.http2.hpack_huffman_decode
 verum.http2.hpack_huffman_encode
 verum.http2.hpack_huffman_encoded_length
-verum.io.poll_read
-verum.io.write_fd
 verum.io.write_stderr
 verum.k8s.close
 verum.k8s.connect
@@ -203,7 +195,6 @@ verum.p256.ecdsa_sign_random
 verum.p256.ecdsa_sign_rfc6979
 verum.p256.ecdsa_verify
 verum.p256.ecdsa_verify_prehashed
-verum.p256.keygen
 verum.p256.private_key_from_bytes
 verum.p256.public_key
 verum.p256.public_key_from_bytes
@@ -245,10 +236,6 @@ verum.quic.stream_reset
 verum.quic.stream_stop_sending
 verum.quic.stream_write
 verum.rng.fill_secure
-verum.rsa.verify_pkcs1_v15
-verum.rsa.verify_pkcs1_v15_prehashed
-verum.rsa.verify_pss
-verum.rsa.verify_pss_prehashed
 verum.spiffe.fetch_jwt_svid
 verum.spiffe.fetch_x509_svid
 verum.spiffe.jwt_bundles_stream
