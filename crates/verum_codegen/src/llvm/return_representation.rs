@@ -253,6 +253,8 @@ pub(super) struct BodyFacts {
     pub parameter_uses: List<u8>,
     /// One VBC dispatch site may emit native callees with different receiver demands.
     pub call_inputs: SelectedArguments<bool>,
+    /// Only this argument received the unpublished temporary shared borrow.
+    private_foreign_spills: Map<usize, (u32, usize)>,
     /// Physical word passed to a selected formal that needs both the owning
     /// place and its current object. An absent fact is an unknown carrier.
     receiving_cells: SelectedArguments<mixed_inputs::Incoming>,
@@ -267,6 +269,7 @@ impl BodyFacts {
             headerless_fields: Map::new(),
             parameter_uses: List::new(),
             call_inputs: Map::new(),
+            private_foreign_spills: Map::new(),
             receiving_cells: Map::new(),
             may_write: true,
         }
@@ -726,6 +729,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             if let Some(usage) = parameter_uses.get_mut(usize::from(reg.0)) { *usage |= 4; }
         }
         let mut call_inputs: SelectedArguments<bool> = Map::new();
+        let mut private_foreign_spills = Map::new();
         let mut receiving_cells: SelectedArguments<mixed_inputs::Incoming> = Map::new();
         let mut may_write = false;
         let sites: Map<usize, List<ReferenceSiteKind>> = self
@@ -777,6 +781,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 }
             }
             call_inputs.remove(&pc);
+            private_foreign_spills.remove(&pc);
             receiving_cells.remove(&pc);
             let mut edges: List<(usize, State)> = List::new();
             if let Some(&handler) = readonly_recoveries.get(&pc) {
@@ -1322,6 +1327,15 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 I::Call { dst, args, .. } | I::CallG { dst, args, .. } | I::CallM { dst, args, .. } => {
                     let result = if let Some((id, receipt)) = calls.get(&pc) {
                         let callee = self.emitted_body(*id);
+                        if callee.parameter_uses.contains(&foreign_records::C_RECORD_INPUT)
+                            && receipt.arguments.len() == usize::from(args.count)
+                            && let Some(index) = private_spill_argument(
+                                instructions, pc, &branch_targets, &sites, args.iter().map(Some),
+                            )
+                            && callee.parameter_uses.get(index) == Some(&foreign_records::C_RECORD_INPUT)
+                        {
+                            private_foreign_spills.insert(pc, (*id, index));
+                        }
                         let private_spill = if callee.may_write && callee.parameter_uses.contains(&1) {
                             private_spill_argument(instructions, pc, &branch_targets, &sites,
                                 receipt.arguments.iter().map(|arg| arg.carrier_register()))
@@ -1683,8 +1697,12 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     markers.iter().any(|marker| matches!(marker, ReferenceSiteKind::ForeignCallResult(_)))) => {
                     let markers = &sites[&pc];
                     for marker in markers {
-                        if let ReferenceSiteKind::ForeignInput(reg) = *marker {
-                            use_input(Reg(reg), 8, &state);
+                        match *marker {
+                            ReferenceSiteKind::ForeignInput(reg) => use_input(Reg(reg), 8, &state),
+                            ReferenceSiteKind::ForeignRecordInput { register, .. } =>
+                                use_input(Reg(register), foreign_records::C_RECORD_INPUT, &state),
+                            ReferenceSiteKind::ForeignWriteback(reg) => use_input(Reg(reg), 8, &state),
+                            _ => {}
                         }
                     }
                     // Foreign code may write through an earlier escape or a global. Keep
@@ -1818,6 +1836,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
             headerless_fields,
             parameter_uses,
             call_inputs,
+            private_foreign_spills,
             receiving_cells,
             may_write,
         }
@@ -1825,6 +1844,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
 }
 
 mod mixed_inputs;
+mod foreign_records;
 
 /// Compute the complete edit plan before changing any sealed body. Each load
 /// is a use-local view; original registers and cell addresses remain untouched.
@@ -1854,6 +1874,7 @@ pub(super) fn apply<'ctx>(
     for &id in &ids {
         if !analysis.cache.contains_key(&id) { analysis.emitted_body(id); }
     }
+    let foreign_operands = foreign_records::plan(&sites, &calls, &analysis.cache);
     let mut refined = Map::new();
     for (id, cells) in mixed_inputs::resolve(&calls, &analysis.cache) {
         if let Some(fd) = analysis.declaration(id)
@@ -1937,6 +1958,7 @@ pub(super) fn apply<'ctx>(
             }
         }
     }
+    foreign_records::apply(context, foreign_operands)?;
     for (gep, offset) in field_offsets {
         if !gep.set_operand(1, context.i64_type().const_int(offset, false)) {
             return Err(LlvmLoweringError::internal("validated record offset disappeared"));

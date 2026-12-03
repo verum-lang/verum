@@ -1,0 +1,7 @@
+base/protocols.vr Drop
+base/result.vr Result Result<T,E>.is_err
+intrinsics/runtime/cbgr.vr cbgr_deallocate
+mem/allocator.vr AllocError cbgr_alloc_zeroed cbgr_dealloc
+sys/darwin/thread.vr DarwinThreadError DarwinMutex DarwinMutex.new DarwinMutex.lock DarwinMutex.try_lock DarwinMutex.unlock Drop@DarwinMutex.drop DarwinCondvar DarwinCondvar.new DarwinCondvar.wait_timeout Drop@DarwinCondvar.drop
+sys/darwin/libsystem.vr PthreadMutex PthreadMutexAttr PthreadCond PthreadCondAttr DarwinTimespec pthread_mutex_init pthread_mutex_lock pthread_mutex_trylock pthread_mutex_unlock pthread_mutex_destroy pthread_cond_init pthread_cond_timedwait pthread_cond_destroy clock_gettime_ffi CLOCK_REALTIME CLOCK_MONOTONIC errno __error
+sys/darwin/errno.vr ENOMEM EINVAL ETIMEDOUT

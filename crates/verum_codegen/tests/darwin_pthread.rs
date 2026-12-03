@@ -38,3 +38,19 @@ fn an_owned_empty_closure_returns_its_worker_argument() {
         include_str!("../../verum_vbc/tests/fixtures/darwin_pthread_empty_closure.vr"),
     );
 }
+
+#[test]
+fn pthread_timed_wait_observes_the_deadline_and_returns_with_the_mutex_locked() {
+    run(
+        include_str!("../../verum_vbc/tests/fixtures/darwin_condition_timeout.symbols"),
+        include_str!("../../verum_vbc/tests/fixtures/darwin_condition_timeout.vr"),
+    );
+}
+
+#[test]
+fn foreign_record_arguments_preserve_both_native_and_managed_addresses() {
+    run(
+        "base/result.vr Result",
+        include_str!("../../verum_vbc/tests/fixtures/foreign_record_inputs.vr"),
+    );
+}

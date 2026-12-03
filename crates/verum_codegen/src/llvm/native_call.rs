@@ -129,6 +129,10 @@ pub(crate) enum ReferenceSiteKind {
     ScalarReferenceLoad(u16),
     /// Actual operands and source registers replaced by a fixed-arity foreign call.
     ForeignInput(u16),
+    /// The anchored allocation is the header of this concrete record.
+    RecordAllocation { fields: u32 },
+    /// The word before C-ABI coercion and the exact operand of the selected call.
+    ForeignRecordInput { register: u16, index: u8, fields: u32 },
     ForeignWriteback(u16),
     /// Emitted last so a truncated receipt never describes a complete call.
     ForeignCallResult(u16),

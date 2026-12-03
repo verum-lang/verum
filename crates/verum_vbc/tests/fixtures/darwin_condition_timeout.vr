@@ -1,0 +1,34 @@
+module darwin_condition_client;
+mount core.sys.darwin.thread.{DarwinCondvar, DarwinMutex, DarwinThreadError};
+mount core.sys.darwin.libsystem.{CLOCK_MONOTONIC, DarwinTimespec, clock_gettime_ffi};
+
+fn monotonic_nanos() -> Int {
+    let mut stamp = DarwinTimespec { tv_sec: 0, tv_nsec: 0 };
+    if unsafe { clock_gettime_ffi(CLOCK_MONOTONIC as Int32, &mut stamp) } != 0 { return -1; }
+    stamp.tv_sec * 1_000_000_000 + stamp.tv_nsec
+}
+
+fn probe_timeout() -> Int {
+    let mut mutex = match DarwinMutex.new() { Result.Ok(value) => value, _ => return 1 };
+    let mut condition = match DarwinCondvar.new() { Result.Ok(value) => value, _ => return 2 };
+    if mutex.lock().is_err() { return 3; }
+    match condition.wait_timeout(&mut mutex, -1) {
+        Result.Err(DarwinThreadError.CondWaitFailed { .. }) => {},
+        _ => return 4,
+    }
+    if mutex.try_lock() { return 5; }
+    let before = monotonic_nanos();
+    if before < 0 { return 9; }
+    match condition.wait_timeout(&mut mutex, 8) {
+        Result.Ok(false) => {},
+        _ => return 6,
+    }
+    if monotonic_nanos() - before < 4_000_000 { return 10; }
+    if mutex.try_lock() { return 7; }
+    mutex.unlock();
+    if !mutex.try_lock() { return 8; }
+    mutex.unlock();
+    73
+}
+
+fn main() -> Int { probe_timeout() }

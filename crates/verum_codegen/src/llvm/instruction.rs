@@ -4222,6 +4222,10 @@ fn lower_instruction_impl<'ctx>(
                 }
 
                 ctx.set_register(dst.0, obj_ptr.into());
+                ctx.record_reference_site_at(
+                    super::native_call::ReferenceSiteKind::RecordAllocation { fields: *field_count },
+                    obj_ptr.as_instruction_value(),
+                );
                 // CLONE-AOT-ALIAS-1: the size mark goes AFTER
                 // `set_register`, which clears it — as its own comment
                 // says: "allocation-size marks are re-set by the
@@ -4320,6 +4324,10 @@ fn lower_instruction_impl<'ctx>(
                         .or_llvm_err()?;
                 }
                 ctx.set_register(dst.0, obj_ptr.into());
+                ctx.record_reference_site_at(
+                    super::native_call::ReferenceSiteKind::RecordAllocation { fields: field_count },
+                    obj_ptr.as_instruction_value(),
+                );
                 // Track heap allocation for drop protocol cleanup on return
                 ctx.mark_heap_alloc_register(dst.0);
             }
@@ -34094,6 +34102,7 @@ fn lower_ffi_extended<'ctx>(
             let mut args: Vec<BasicMetadataValueEnum> = Vec::with_capacity(arg_count);
             // (register to copy into, stack slot the callee was given)
             let mut pending_writebacks = Vec::new();
+            let mut record_inputs = verum_common::Map::new();
             let expected_param_types: Vec<_> = llvm_fn.get_type().get_param_types();
             for i in 0..arg_count {
                 let arg_reg = arg_regs[i];
@@ -34225,6 +34234,17 @@ fn lower_ffi_extended<'ctx>(
                     .iter()
                     .find(|(idx, _)| *idx as usize == i)
                     .map(|(_, src)| *src);
+                if writeback_reg.is_none()
+                    && coerced.is_pointer_value()
+                    && ffi_symbol.signature.param_types.get(i) == Some(&CType::StructPtr)
+                    && let Some(index) = ffi_symbol.signature.param_layout_indices.get(i).copied().flatten()
+                    && let Some(layout) = vbc_module.ffi_layouts.get(index as usize)
+                    && layout.fields.len().checked_mul(8) == Some(layout.size as usize)
+                    && let Some(word) = arg_val.as_instruction_value()
+                {
+                    // Field widths and offsets passed the slot-compatibility check above.
+                    record_inputs.insert(i, (layout.size / 8, word));
+                }
                 // T1404 — A `&mut <struct>` ARGUMENT POINTS AT THE HEADER.
                 //
                 // The register holds a pointer to a Verum OBJECT: 24 bytes of
@@ -34425,16 +34445,28 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
                 })
             {
                 use super::native_call::ReferenceSiteKind as Site;
+                use verum_llvm::values::AsValueRef;
                 let transferred = ffi_symbol.ownership == verum_vbc::module::FfiOwnership::TransferTo;
-                for &arg in &arg_regs {
-                    ctx.record_reference_site(Site::ForeignInput(arg));
+                for (i, &arg) in arg_regs.iter().enumerate() {
+                    if let Some(&(fields, word)) = record_inputs.get(&i) {
+                        ctx.record_reference_site_at(
+                            Site::ForeignRecordInput { register: arg, index: i as u8, fields },
+                            Some(word),
+                        );
+                    } else {
+                        ctx.record_reference_site(Site::ForeignInput(arg));
+                    }
                     if transferred { ctx.record_reference_site(Site::ForeignWriteback(arg)); }
                 }
                 for &(_, src) in &mut_ref_pairs {
                     ctx.record_reference_site(Site::ForeignInput(src));
                     ctx.record_reference_site(Site::ForeignWriteback(src));
                 }
-                ctx.record_reference_site(Site::ForeignCallResult(ret_reg));
+                ctx.record_reference_site_at(
+                    Site::ForeignCallResult(ret_reg),
+                    // SAFETY: this LLVM value is the call emitted above.
+                    Some(unsafe { verum_llvm::values::InstructionValue::new(call_site.as_value_ref()) }),
+                );
             }
             Ok(())
         }
@@ -44086,13 +44118,16 @@ fn lower_ref<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, src: Reg) -> R
                     let alloca = ctx.builder()
                         .build_alloca(ctx.types().i64_type(), "ref_prim")
                         .or_llvm_err()?;
-                    ctx.builder().build_store(alloca, bits).or_llvm_err()?;
+                    let initialization = ctx.builder().build_store(alloca, bits).or_llvm_err()?;
                     let address = ctx.builder()
                         .build_ptr_to_int(alloca, ctx.types().i64_type(), "ref_prim_ptr")
                         .or_llvm_err()?;
                     ctx.set_register(dst.0, address.into());
                     if bits.get_type().get_bit_width() == 64 {
-                        ctx.record_reference_site(super::native_call::ReferenceSiteKind::FreshSharedSpill(dst.0));
+                        ctx.record_reference_site_at(
+                            super::native_call::ReferenceSiteKind::FreshSharedSpill(dst.0),
+                            Some(initialization),
+                        );
                     }
                     ctx.mark_ref_param_register(dst.0);
                 } else {
