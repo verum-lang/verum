@@ -1,0 +1,50 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+module device_pointer_offsets;
+mount core.base.memory.{try_alloc, dealloc};
+mount core.base.result.Result;
+mount core.intrinsics.memory.{ptr_read, ptr_write, ptr_offset};
+mount core.math.gpu.DevicePtr;
+
+fn probe_stride() -> Int {
+    let storage = match try_alloc(16, 8) {
+        Result.Ok(ptr) => ptr,
+        Result.Err(_) => return 1,
+    };
+    let byte_base = storage as *mut UInt8;
+    let word_base = storage as *mut UInt16;
+    let address = byte_base as Int;
+    let bytes: DevicePtr<UInt8> = DevicePtr(byte_base);
+    let words: DevicePtr<UInt16> = DevicePtr(word_base);
+    let old = words.as_ptr() as Int;
+    let byte_pointer = unsafe { bytes.add(3) }.as_ptr();
+    let word_pointer = unsafe { words.add(3) }.as_ptr();
+    let one_past = unsafe { words.add(8) };
+    let same = unsafe { words.add(0) };
+    let correct = old == address && bytes.as_ptr() as Int == address
+        && byte_pointer as Int == address + 3 && word_pointer as Int == address + 6
+        && one_past.as_ptr() as Int == address + 16 && same.as_ptr() as Int == address
+        && words.as_ptr() as Int == old;
+    let mut result = 2;
+    if correct {
+        unsafe {
+            ptr_write<UInt8>(byte_base, 17 as UInt8);
+            ptr_write<UInt8>(byte_pointer, 167 as UInt8);
+            ptr_write<UInt16>(word_pointer, 17767 as UInt16);
+            let first = ptr_read<UInt8>(byte_base as *const UInt8);
+            let byte = ptr_read<UInt8>(ptr_offset<UInt8>(byte_base as *const UInt8, 3));
+            let word = ptr_read<UInt16>(ptr_offset<UInt16>(word_base as *const UInt16, 3));
+            if first == (17 as UInt8) && byte == (167 as UInt8) && word == (17767 as UInt16) {
+                result = 73;
+            }
+        };
+    }
+    dealloc(storage, 16, 8);
+    result
+}
+
+fn main() -> Int {
+    if probe_stride() == 73 { 0 } else { 1 }
+}

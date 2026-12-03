@@ -884,9 +884,14 @@ implement<T> DevicePtr<T> {
         self.0 == (0 as *mut T)
     }
 
-    // Offset pointer by element count
-    public fn add(&self, count: USize) -> Self {
-        DevicePtr(unsafe { self.0.add(count) })
+    /// Advance by `count` elements within the same device allocation.
+    ///
+    /// # Safety
+    /// The new position must be within the allocation or one past its end,
+    /// and the byte distance must fit in an ISize.
+    public unsafe fn add(&self, count: USize) -> Self {
+        let address: *mut T = self.as_ptr();
+        DevicePtr(core.intrinsics.memory.ptr_offset_mut(address, count as ISize))
     }
 
     // Get raw pointer

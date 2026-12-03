@@ -5145,6 +5145,13 @@ impl VbcCodegen {
         Ok(dst)
     }
 
+    fn raw_pointer_borrow_passthrough(&self, operand: &Expr, register: Reg) -> bool {
+        self.ctx.is_raw_pointer(register)
+            && !self.projection_operand_declaration(operand).as_ref()
+                .and_then(|ty| self.projection_storage_descriptor(ty))
+                .is_some_and(|(descriptor, _)| descriptor.is_transparent_wrapper)
+    }
+
     fn compile_unary(&mut self, op: UnOp, inner: &Expr) -> CodegenResult<Option<Reg>> {
         if matches!(op, UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut | UnOp::RefUnsafe | UnOp::RefUnsafeMut)
             && let Some(slot) = self.declared_static_place(inner)
@@ -6190,7 +6197,9 @@ impl VbcCodegen {
                 // where parser precedence makes &arr[idx] as *const T parse as
                 // &(arr[idx] as *const T)), skip CBGR ref creation — the pointer is
                 // already the desired result.
-                if self.ctx.is_raw_pointer(inner_reg) {
+                // A nominal wrapper can store the same pointer bits. Its
+                // borrowed methods receive the address of the wrapper's slot.
+                if self.raw_pointer_borrow_passthrough(inner, inner_reg) {
                     self.ctx.free_temp(dest);
                     return Ok(Some(inner_reg));
                 }
@@ -6211,7 +6220,7 @@ impl VbcCodegen {
             }
             UnOp::RefMut => {
                 // Same raw pointer passthrough as Ref (see above)
-                if self.ctx.is_raw_pointer(inner_reg) {
+                if self.raw_pointer_borrow_passthrough(inner, inner_reg) {
                     self.ctx.free_temp(dest);
                     return Ok(Some(inner_reg));
                 }
@@ -13606,10 +13615,17 @@ impl VbcCodegen {
             .then(|| self.declared_expression_result(array_receiver, None, 0, 0))
             .flatten()
             .and_then(|ty| self.scoped_callable_type_name(&ty, Some(&self.ctx.current_generic_param_ids)));
-        let receiver_declaration = field_declaration.map(String::from)
+        let receiver_storage = self.projection_operand_declaration(array_receiver);
+        let declared_layout = receiver_storage.as_ref()
+            .and_then(|ty| self.projection_storage_descriptor(ty));
+        let wrapper_name = receiver_storage.as_ref()
+            .filter(|_| declared_layout.is_some_and(|(layout, _)| layout.is_transparent_wrapper))
+            .and_then(|ty| self.scoped_callable_type_name(ty, Some(&self.ctx.current_generic_param_ids)));
+        let receiver_declaration = wrapper_name.or(field_declaration).map(String::from)
             .or_else(|| self.extract_expr_type_name(receiver));
-        let transparent = receiver_declaration.as_deref()
-            .is_some_and(|owner| self.transparent_inner_type_name(owner).is_some());
+        let transparent = declared_layout.map(|(layout, _)| layout.is_transparent_wrapper)
+            .unwrap_or_else(|| receiver_declaration.as_deref()
+                .is_some_and(|owner| self.transparent_inner_type_name(owner).is_some()));
         let projected_place = matches!(&array_receiver.kind, ExprKind::Field { .. })
             || matches!(&array_receiver.kind, ExprKind::Index { expr: base, index }
             if !matches!(index.kind, ExprKind::Range { .. })
@@ -13631,7 +13647,7 @@ impl VbcCodegen {
         {
             let mutable = selected.takes_self_mut_ref;
             let access = if mutable { crate::types::Mutability::Mutable } else { crate::types::Mutability::Immutable };
-            let declaration = self.projection_operand_declaration(array_receiver);
+            let declaration = receiver_storage;
             let (borrowed, target) = if let Some(crate::types::TypeRef::Reference { mutability, tier, .. }) = &declaration {
                 // A stored reference already identifies the receiver storage.
                 // Borrowing its field slot would introduce an extra reference
@@ -25258,6 +25274,21 @@ impl VbcCodegen {
         self.ctx.newtype_inner_type.get(base).cloned()
     }
 
+    /// A shared or exclusive managed borrow addresses its nominal storage.
+    /// An unsafe pointer still denotes the pointer value itself.
+    fn projection_storage_descriptor(
+        &self,
+        ty: &crate::types::TypeRef,
+    ) -> Option<(&crate::types::TypeDescriptor, bool)> {
+        let (owner, borrowed) = match ty {
+            crate::types::TypeRef::Reference { inner, tier: CbgrTier::Tier0 | CbgrTier::Tier1, .. } => {
+                (inner.as_ref(), true)
+            }
+            ty => (ty, false),
+        };
+        Some((self.type_by_id(owner.base_type_id()?)?, borrowed))
+    }
+
     fn compile_tuple_index(&mut self, base: &Expr, index: u32) -> CodegenResult<Option<Reg>> {
         if std::env::var("VERUM_TRACE_TUPLE_IDX").is_ok() {
             let inferred = self.infer_expr_type_name(base);
@@ -25268,31 +25299,20 @@ impl VbcCodegen {
                 inferred.as_ref().is_some_and(|t| self.ctx.newtype_names.contains(t)),
             );
         }
-        // Newtype .0 access: the value IS the single field, emit Mov.
-        // e.g. `let fd = FileDesc(42); fd.0` → just copy the register.
-        //
-        // UNLESS THE BASE IS A REFERENCE (T1438). The identity `Mov` is
-        // right because a transparent wrapper's register holds the inner
-        // value; a `&NT` register holds a reference to it, and the same
-        // `Mov` then hands back the ADDRESS. `infer_expr_type_name`
-        // erases the `&`, so both spellings answer "NT" and took this
-        // branch: measured, `fn f(p: &NT) -> Int { p.0 }` returned
-        // 6134571104 at Tier 1 where Tier 0 returned 42, and core/ has
-        // 493 parameters spelled `&<wrapper>` across 77 files.
-        //
-        // A reference gets a `Deref` first, which is right at BOTH tiers
-        // for the same reason the `Mov` was right for the value: Tier 0's
-        // `Ref` encodes a register reference (`encode_cbgr_ref`) and Tier
-        // 1's emits an alloca and its address, and `Deref` reads through
-        // either. Anything that is not a simple named binding keeps the
-        // old behaviour — this narrows the branch, it does not widen it.
-        if index == 0
-            && let Some(type_name) = self.infer_expr_type_name(base)
-            && self.transparent_inner_type_name(&type_name).is_some()
+        // A transparent wrapper carries its field directly. For a managed
+        // borrow, load the field through the reference to the wrapper. The
+        // declared storage distinguishes the two even when the field is
+        // itself a pointer and a display hint has erased the wrapper.
+        let storage = (index == 0).then(|| self.projection_operand_declaration(base)).flatten();
+        let declared_layout = storage.as_ref().and_then(|ty| self.projection_storage_descriptor(ty));
+        if index == 0 && declared_layout.map(|(layout, _)| layout.is_transparent_wrapper)
+            .unwrap_or_else(|| self.infer_expr_type_name(base)
+                .is_some_and(|name| self.transparent_inner_type_name(&name).is_some()))
         {
-            let base_is_ref = matches!(self.projection_operand_declaration(base),
-                Some(crate::types::TypeRef::Reference { tier: CbgrTier::Tier0, .. }))
-                || Self::expr_ident_name(base).is_some_and(|n| self.ctx.reference_bound_vars.contains(&n));
+            let base_is_ref = declared_layout.map(|(_, borrowed)| borrowed).unwrap_or_else(|| {
+                matches!(storage, Some(crate::types::TypeRef::Reference { tier: CbgrTier::Tier0, .. }))
+                    || Self::expr_ident_name(base).is_some_and(|n| self.ctx.reference_bound_vars.contains(&n))
+            });
             let base_reg = self
                 .compile_expr(base)?
                 .or_internal("tuple base has no value")?;
