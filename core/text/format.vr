@@ -340,7 +340,7 @@ implement<A: Debug, B: Debug, C: Debug> Debug for (A, B, C) {
 implement<T: Debug> Debug for [T] {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
         f.write_char('[')?;
-        for (i, item) in self.iter().enumerate() {
+        for (i, item) in self.iter_enumerate() {
             if i > 0 {
                 f.write_str(", ")?;
             }

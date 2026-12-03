@@ -145,7 +145,7 @@ public fn select<T: Clone>(prompt: &Text, options: &[(Text, T)]) -> T {
         panic("select called with empty options");
     }
     println(prompt);
-    for (i, (label, _)) in options.iter().enumerate() {
+    for (i, (label, _)) in options.iter_enumerate() {
         println(&f"  [{i + 1}] {label}");
     }
     loop {
@@ -162,7 +162,7 @@ public fn select<T: Clone>(prompt: &Text, options: &[(Text, T)]) -> T {
 /// Empty selection is allowed.
 public fn multi_select(prompt: &Text, options: &[Text]) -> List<Int> {
     println(prompt);
-    for (i, label) in options.iter().enumerate() {
+    for (i, label) in options.iter_enumerate() {
         println(&f"  [{i + 1}] {label}");
     }
     let raw = input(&"Choices (comma-separated, empty for none): ");
