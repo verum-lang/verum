@@ -1,0 +1,77 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+module shell_watch_job_lifecycle;
+
+mount core.async.executor.AsyncRuntime;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, noop_waker};
+mount core.io.fs.{create_dir, current_dir, remove_dir, set_current_dir, temp_dir};
+mount core.io.path.Path;
+mount core.shell.result.ShellError;
+mount core.shell.watch.{WatchEvent, WatchFilter, WatchHandle, watch_with};
+mount core.sync.Send;
+mount core.time.duration.Duration;
+mount core.time.instant.Instant;
+
+async fn observe_then_cancel() -> Bool {
+    let handle = match watch_with("observed", Duration.from_millis(5), WatchFilter.default().with_initial(true)).await {
+        Result.Ok(value) => value,
+        Result.Err(_) => return false,
+    };
+    let WatchHandle { job, receiver } = handle;
+    let mut events = receiver;
+    if job.is_finished() { return false; }
+    match events.recv_fut().await {
+        Maybe.Some(WatchEvent.Created { path }) => {
+            if path.as_path().file_name() != Maybe.Some("observed") { return false; }
+        }
+        _ => return false,
+    }
+    match job.kill().await {
+        Result.Err(ShellError.Cancelled { command, reason }) => command == "watch(observed)" && reason == "watcher stopped",
+        _ => false,
+    }
+}
+
+type Observe is {};
+implement Send for Observe {}
+implement Future for Observe {
+    type Output = Bool;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Bool> { Poll.Ready(observe_then_cancel()) }
+}
+
+fn drive() -> Bool {
+    let runtime = AsyncRuntime.new();
+    let mut completion = runtime.spawn(Observe {});
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    loop {
+        runtime.run_until_idle();
+        match completion.poll(&mut cx) {
+            Poll.Ready(Result.Ok(value)) => return value,
+            Poll.Ready(Result.Err(_)) => return false,
+            Poll.Pending => core.sys.time_ops.sleep_ms(1),
+        }
+    }
+}
+
+fn probe_watch_job() -> Int {
+    let previous = current_dir().expect("get current directory");
+    let stamp = Instant.now().as_nanos();
+    let root = temp_dir().as_path().join(&Path.from_str(&f"verum-shell-watch-{stamp}"));
+    let directory = root.as_path();
+    create_dir(&directory).expect("create isolated watch directory");
+    set_current_dir(&directory).expect("enter watch directory");
+    let entry = Path.from_str("observed");
+    create_dir(&entry).expect("create watched entry");
+    let observed = drive();
+    remove_dir(&entry).expect("remove watched entry");
+    set_current_dir(&previous.as_path()).expect("restore current directory");
+    remove_dir(&directory).expect("remove watch directory");
+    if observed { 1 } else { 0 }
+}
+
+fn main() { assert(probe_watch_job() == 1); }
