@@ -169,12 +169,10 @@ implement<C> ConnectionPool<C> {
         let mut idle: List<PoolSlot<C>> = List.new();
         let mut i: Int = 0;
         while i < config.min_connections {
-            match factory() {
-                Result.Ok(c)  => {
-                    idle.push(PoolSlot { conn: c, arena: SpindleArena.new_connection(i + 1) });
-                }
-                Result.Err(e) => { return Result.Err(e); }
-            }
+            idle.push(PoolSlot {
+                conn: factory()?,
+                arena: SpindleArena.new_connection(i + 1),
+            });
             i = i + 1;
         }
         let inner = PoolInner {
@@ -212,7 +210,7 @@ implement<C> ConnectionPool<C> {
     public fn acquire(&self) -> Result<PooledConnection<C>, DbError> {
         let (slot, id) = match self.reserve()? {
             Reservation.Parked(slot, id) => (slot, id),
-            Reservation.Open(id) => (self.complete_reservation(id, (self.factory)())?, id),
+            Reservation.Open(id) => (self.complete_reservation(id)?, id),
         };
         Result.Ok(PooledConnection { slot, pool: self, id })
     }
@@ -257,28 +255,33 @@ implement<C> ConnectionPool<C> {
         }
     }
 
-    /// Commit or roll back exactly one reservation after the factory completes.
-    fn complete_reservation(&self, id: Int, opened: Result<C, DbError>) -> Result<PoolSlot<C>, DbError> {
+    fn open_slot(&self, id: Int) -> Result<PoolSlot<C>, DbError> {
+        Result.Ok(PoolSlot {
+            conn: (self.factory)()?,
+            arena: SpindleArena.new_connection(id),
+        })
+    }
+
+    /// Commit or roll back exactly one reservation after running the factory outside the lock.
+    fn complete_reservation(&self, id: Int) -> Result<PoolSlot<C>, DbError> {
+        let opened = self.open_slot(id);
+        let succeeded = opened.is_ok();
         {
             let mut state = match self.inner.lock() {
                 Result.Ok(state) => state,
                 Result.Err(_) => return Result.Err(self.poisoned_err()),
             };
-            match &opened {
-                Result.Ok(_) => { state.total_acquired = state.total_acquired + 1; }
-                Result.Err(_) => {
-                    state.outstanding = state.outstanding - 1;
-                    state.total_errors = state.total_errors + 1;
-                }
+            if succeeded {
+                state.total_acquired = state.total_acquired + 1;
+            } else {
+                state.outstanding = state.outstanding - 1;
+                state.total_errors = state.total_errors + 1;
             }
         }
-        match opened {
-            Result.Ok(conn) => Result.Ok(PoolSlot { conn, arena: SpindleArena.new_connection(id) }),
-            Result.Err(error) => {
-                self.cond.notify_one();
-                Result.Err(error)
-            }
+        if !succeeded {
+            self.cond.notify_one();
         }
+        opened
     }
 
     /// Explicit release route. With the lock acquired, Healthy resets and

@@ -1,0 +1,57 @@
+mount core.base.result.Result;
+mount core.database.common.pool_impl.{ConnectionPool, PoolConfig};
+mount core.database.common.error.{AdapterId, DbError, PoolErrorKind};
+
+type affine UniqueConnection is { value: Int };
+
+fn open_session() -> Result<UniqueConnection, DbError> { Result.Ok(UniqueConnection { value: 41 }) }
+fn unavailable() -> Result<UniqueConnection, DbError> {
+    Result.Err(DbError.PoolFailure { kind: PoolErrorKind.PekHealthCheckFailed })
+}
+fn checkout_round_trip(min_connections: Int) -> Int {
+    let cfg = PoolConfig.default(AdapterId.AdSqlite).with_min(min_connections).with_max(1);
+    let pool: ConnectionPool<UniqueConnection> = match ConnectionPool.launch(cfg, open_session) {
+        Result.Ok(opened) => opened,
+        Result.Err(_) => return 2,
+    };
+    let mut lease = match pool.acquire() { Result.Ok(got) => got, Result.Err(_) => return 3 };
+    if lease.conn_ref().value != 41 { return 4; }
+    lease.conn_mut().value = 73;
+    lease.release_healthy();
+    let parked = match pool.acquire() { Result.Ok(got) => got, Result.Err(_) => return 5 };
+    if parked.conn_ref().value != 73 { return 6; }
+    parked.release_discard("replace session");
+    let new_lease = match pool.acquire() { Result.Ok(got) => got, Result.Err(_) => return 7 };
+    if new_lease.conn_ref().value != 41 { return 8; }
+    new_lease.release_healthy();
+    let stats = pool.stats();
+    if stats.total_acquired != 3 || stats.total_arena_resets != 2 || stats.in_use != 0 || stats.idle != 1 { return 9; }
+    1
+}
+fn probe_cold() -> Int { checkout_round_trip(0) }
+fn probe_warm() -> Int { checkout_round_trip(1) }
+fn probe_repeated_factory_error() -> Int {
+    let cfg = PoolConfig.default(AdapterId.AdSqlite).with_min(0).with_max(1);
+    let pool: ConnectionPool<UniqueConnection> = match ConnectionPool.launch(cfg, unavailable) {
+        Result.Ok(opened) => opened,
+        Result.Err(_) => return 10,
+    };
+    let mut round = 0;
+    while round < 2 {
+        match pool.acquire() {
+            Result.Err(DbError.PoolFailure { kind: PoolErrorKind.PekHealthCheckFailed }) => {}
+            _ => return 11,
+        }
+        round = round + 1;
+    }
+    let stats = pool.stats();
+    if stats.total_errors != 2 || stats.total_acquired != 0 || stats.in_use != 0 || stats.idle != 0 { return 12; }
+    1
+}
+fn observe_affine_checkouts() -> Int {
+    let cold = probe_cold();
+    if cold != 1 { return cold; }
+    let warm = probe_warm();
+    if warm != 1 { return warm; }
+    probe_repeated_factory_error()
+}

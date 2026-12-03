@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: database, ownership
+// @expected-error: E310
+// @expected-error-count: 1
+
+module affine_pool_client_duplicate;
+type affine Session is { value: Int };
+fn keep_both(session: Session) -> (Session, Session) {
+    (session, session)
+}
+fn main() {}
