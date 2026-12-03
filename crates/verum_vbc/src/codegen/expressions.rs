@@ -37159,6 +37159,13 @@ impl VbcCodegen {
             }
         }
 
+        if let Some(bits) = intrinsic.signed_observed_bits() {
+            let word = (intrinsic.return_count == 2).then(|| self.ctx.alloc_temp());
+            for instruction in crate::intrinsics::expand::signed_observed_result(dest, bits, word) {
+                self.ctx.emit(instruction);
+            }
+            if let Some(register) = word { self.ctx.free_temp(register); }
+        }
         Ok(())
     }
 

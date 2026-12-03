@@ -399,6 +399,9 @@ pub enum IntrinsicHint {
     Generic,
     /// Returns multiple values (tuple).
     MultiReturn,
+    /// The observed atomic word is signed. Its width comes from the operation.
+    /// For compare-exchange this applies to the first element of the result.
+    SignedAtomicResult,
     /// Allocates memory.
     Alloc,
     /// Has side effects (writes, I/O, etc.).
@@ -1933,6 +1936,16 @@ impl Intrinsic {
             CodegenStrategy::DirectOpcode(op) => Some(*op),
             CodegenStrategy::OpcodeWithMode(op, _) => Some(*op),
             CodegenStrategy::OpcodeWithSize(op, _) => Some(*op),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn signed_observed_bits(&self) -> Option<u8> {
+        if !self.hints.contains(&IntrinsicHint::SignedAtomicResult) { return None; }
+        match self.strategy {
+            CodegenStrategy::OpcodeWithSize(Opcode::AtomicLoad | Opcode::AtomicCas, size)
+            | CodegenStrategy::InlineSequenceWithWidth(InlineSequenceId::AtomicExchange, size)
+                if matches!(size, 1 | 2 | 4) => Some(size * 8),
             _ => None,
         }
     }
@@ -3623,7 +3636,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
     Intrinsic {
         name: "atomic_load_i32",
         category: IntrinsicCategory::Atomic,
-        hints: &[IntrinsicHint::MemoryEffect, IntrinsicHint::Inline],
+        hints: &[IntrinsicHint::MemoryEffect, IntrinsicHint::Inline, IntrinsicHint::SignedAtomicResult],
         param_count: 2, // ptr, ordering
         return_count: 1,
         strategy: CodegenStrategy::OpcodeWithSize(Opcode::AtomicLoad, 4),
@@ -3647,6 +3660,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
             IntrinsicHint::MemoryEffect,
             IntrinsicHint::Inline,
             IntrinsicHint::MultiReturn,
+            IntrinsicHint::SignedAtomicResult,
         ],
         param_count: 5, // ptr, expected, desired, success_ordering, failure_ordering
         return_count: 2,
@@ -3689,6 +3703,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
             IntrinsicHint::MemoryEffect,
             IntrinsicHint::Inline,
             IntrinsicHint::MultiReturn,
+            IntrinsicHint::SignedAtomicResult,
         ],
         param_count: 5,
         return_count: 2,
@@ -3768,7 +3783,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
     Intrinsic {
         name: "atomic_exchange_i32",
         category: IntrinsicCategory::Atomic,
-        hints: &[IntrinsicHint::MemoryEffect, IntrinsicHint::Inline],
+        hints: &[IntrinsicHint::MemoryEffect, IntrinsicHint::Inline, IntrinsicHint::SignedAtomicResult],
         param_count: 3,
         return_count: 1,
         strategy: CodegenStrategy::InlineSequenceWithWidth(InlineSequenceId::AtomicExchange, 4),

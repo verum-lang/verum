@@ -1,0 +1,29 @@
+module core.sync.tests.signed_observations;
+
+mount core.intrinsics.atomic.{
+    atomic_load_i32, atomic_exchange_i32, atomic_cas_i32, atomic_compare_exchange_i32,
+    atomic_load_u32, ORDERING_SEQ_CST,
+};
+
+static mut SIGNED_WORD: Int32 = -1;
+static mut UNSIGNED_WORD: UInt32 = 0xFFFF_FFFF_u32;
+
+fn signed_observation_control() -> Int {
+    let order = ORDERING_SEQ_CST;
+    let minimum: Int32 = -2147483647_i32 - 1_i32;
+    if atomic_load_i32(&SIGNED_WORD, order) != -1 { return 1; }
+    if atomic_exchange_i32(&mut SIGNED_WORD, minimum, order) != -1 { return 2; }
+    let (observed, changed) = atomic_cas_i32(&mut SIGNED_WORD, -7, 42, order, order);
+    if changed || observed != minimum { return 3; }
+    let (original, swapped) = atomic_compare_exchange_i32(&mut SIGNED_WORD, minimum, 73, order, order);
+    if !swapped || original != minimum { return 4; }
+    if atomic_load_u32(&UNSIGNED_WORD, order) as Int != 4294967295 { return 5; }
+    atomic_exchange_i32(&mut SIGNED_WORD, -1, order) as Int
+}
+
+@test
+fn negative_observations_preserve_the_old_value_and_compare_exchange_flag() {
+    assert_eq(signed_observation_control(), 73);
+}
+
+fn main() -> Int { signed_observation_control() }

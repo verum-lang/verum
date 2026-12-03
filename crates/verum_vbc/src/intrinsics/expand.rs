@@ -76,6 +76,23 @@ fn extended_operands(dest: Reg, args: &[Reg]) -> Vec<u8> {
     operands
 }
 
+pub(crate) fn sign_extend_integer(value: Reg, bits: u8) -> Instruction {
+    let mut operands = extended_operands(value, &[value]);
+    operands.extend([bits, 64]);
+    Instruction::ArithExtended { sub_op: ArithSubOpcode::SextI.to_byte(), operands }
+}
+
+/// A compare-exchange owns a fresh (observed, success) tuple. Normalize just
+/// its observed field so both result shapes retain the declared signed value.
+pub(crate) fn signed_observed_result(dest: Reg, bits: u8, tuple_word: Option<Reg>) -> List<Instruction> {
+    let Some(word) = tuple_word else { return List::from_single(sign_extend_integer(dest, bits)); };
+    List::from_iter([
+        Instruction::GetF { dst: word, obj: dest, field_idx: 0 },
+        sign_extend_integer(word, bits),
+        Instruction::SetF { obj: dest, field_idx: 0, value: word },
+    ])
+}
+
 /// The same issued word operands reach direct calls and first-class wrappers.
 pub(crate) fn x25519_instruction(dest: Reg, words: &[Reg]) -> Option<Instruction> {
     (words.len() == crate::encoding::X25519_INPUT_WORDS).then(|| Instruction::MemExtended {
@@ -191,6 +208,10 @@ pub fn expand_intrinsic_wrapper(intr: &Intrinsic) -> Option<WrapperBody> {
         return None;
     }
 
+    if let Some(bits) = intr.signed_observed_bits() {
+        let word = (intr.return_count == 2).then(|| e.alloc_temp());
+        for instruction in signed_observed_result(dest, bits, word) { e.emit(instruction); }
+    }
     e.emit(Instruction::Ret { value: dest });
     Some(WrapperBody {
         register_count: e.next_reg,

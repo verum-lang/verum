@@ -13,6 +13,12 @@ pub fn fields() -> verum_vbc::VbcModule {
     ))
 }
 
+pub fn signed_observations() -> verum_vbc::VbcModule {
+    module_for(include_str!(
+        "../../../../core-tests/sync/atomic/signed_observation_test.vr"
+    ))
+}
+
 fn module_for(client: &str) -> verum_vbc::VbcModule {
     use verum_ast::FileId;
     use verum_common::List;
@@ -25,7 +31,7 @@ fn module_for(client: &str) -> verum_vbc::VbcModule {
         ("base/result.vr", "Result"),
         (
             "intrinsics/atomic.vr",
-            "ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_load_u64 atomic_store_u64 atomic_cas_u64 atomic_fetch_add_u64 atomic_fetch_or_u64 atomic_load_u32 atomic_store_u32 atomic_cas_u32 atomic_fetch_add_u32",
+            "ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_load_u64 atomic_store_u64 atomic_cas_u64 atomic_fetch_add_u64 atomic_fetch_or_u64 atomic_load_u32 atomic_store_u32 atomic_cas_u32 atomic_fetch_add_u32 atomic_load_i32 atomic_exchange_i32 atomic_cas_i32 atomic_compare_exchange_i32",
         ),
         (
             "sync/atomic.vr",

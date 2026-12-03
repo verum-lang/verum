@@ -226,6 +226,69 @@ const SIGNED_SHORT: u64 = 5;
 const SIGNED_INT: u64 = 6;
 const SINGLE_FLOAT: u64 = 7;
 
+/// Resolve an atomic operand to the integer cell it addresses. Raw addresses
+/// and ordinary word slots keep their native pointer, including its low bits.
+pub(super) fn integer_address<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    reference: IntValue<'ctx>,
+    bytes: u8,
+) -> Result<IntValue<'ctx>> {
+    let (address, format) = decode(ctx, reference)?;
+    let word = ctx.types().i64_type();
+    let builder = ctx.builder();
+    let matches = |expected| {
+        builder
+            .build_int_compare(
+                IntPredicate::EQ,
+                format,
+                word.const_int(expected, false),
+                "integer_cell_format",
+            )
+            .or_llvm_err()
+    };
+    let raw = matches(8)?;
+    let valid = match bytes {
+        1 | 2 | 4 => {
+            let signed = match bytes {
+                1 => SIGNED_BYTE,
+                2 => SIGNED_SHORT,
+                _ => SIGNED_INT,
+            };
+            let narrow = builder
+                .build_or(
+                    matches(u64::from(bytes))?,
+                    matches(signed)?,
+                    "integer_cell_width",
+                )
+                .or_llvm_err()?;
+            builder
+                .build_or(raw, narrow, "integer_cell_valid")
+                .or_llvm_err()?
+        }
+        8 => raw,
+        _ => {
+            return Err(super::error::LlvmLoweringError::internal(format!(
+                "invalid atomic width {bytes}"
+            )));
+        }
+    };
+    let llvm = ctx.llvm_context();
+    let accepted = llvm.append_basic_block(ctx.function(), "atomic_address");
+    let refused = llvm.append_basic_block(ctx.function(), "invalid_atomic_reference");
+    builder
+        .build_conditional_branch(valid, accepted, refused)
+        .or_llvm_err()?;
+    builder.position_at_end(refused);
+    super::instruction::emit_runtime_abort(
+        ctx,
+        "integer width or type does not match the projected element",
+        "atomic_cell_type",
+    )?;
+    builder.build_unreachable().or_llvm_err()?;
+    builder.position_at_end(accepted);
+    Ok(address)
+}
+
 pub(super) fn scalar_format(kind: verum_vbc::module::CType, bytes: u8) -> u64 {
     use verum_vbc::module::CType;
     match kind {

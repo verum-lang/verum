@@ -1,7 +1,7 @@
 //! Declared element meaning, independent of the producer's physical storage.
 use super::VbcCodegen;
 use crate::encoding::encode_reg;
-use crate::instruction::{ArithSubOpcode, Instruction, MemSubOpcode, Reg};
+use crate::instruction::{Instruction, MemSubOpcode, Reg};
 use crate::types::{TypeId, TypeKind, TypeRef};
 use verum_common::{List, Maybe, Set};
 
@@ -184,14 +184,7 @@ impl VbcCodegen {
     /// this is also idempotent for already signed boxed List elements.
     pub(super) fn emit_signed_array_element(&mut self, value: Reg, bits: Maybe<u8>) {
         let Some(bits) = bits else { return };
-        let mut operands = List::with_capacity(6).into();
-        encode_reg(value, &mut operands);
-        encode_reg(value, &mut operands);
-        operands.extend([bits, 64]);
-        self.ctx.emit(Instruction::ArithExtended {
-            sub_op: ArithSubOpcode::SextI.to_byte(),
-            operands,
-        });
+        self.ctx.emit(crate::intrinsics::expand::sign_extend_integer(value, bits));
     }
 }
 

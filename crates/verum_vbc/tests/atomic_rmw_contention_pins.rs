@@ -174,6 +174,20 @@ fn managed_atomic_words_agree_with_their_exclusive_field_references() {
     }
 }
 
+#[test]
+#[cfg(feature = "codegen")]
+fn signed_atomic_results_agree_before_and_after_serialization() {
+    let source = atomic_word::signed_observations();
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [source, wire] {
+        let main = image.find_function_by_name("core.sync.tests.signed_observations.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(main).unwrap().as_i64(), 73);
+    }
+}
+
 /// Run `THREADS` workers, each performing `ITERS` copies of the module's
 /// RMW, and collect every returned old value.
 fn contend(module: Arc<VbcModule>) -> Vec<i64> {
