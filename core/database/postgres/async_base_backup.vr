@@ -98,9 +98,9 @@ public const DEFAULT_EVENT_CAPACITY: Int = 64;
 // =============================================================================
 
 public type BackupStreamEvent is
-      BseTsChunk { ts_idx: Int, bytes: List<Byte> }
-    | BseTsEnd { ts_idx: Int }
-    | BseManifestChunk { bytes: List<Byte> }
+      BseTsChunk { public ts_idx: Int, public bytes: List<Byte> }
+    | BseTsEnd { public ts_idx: Int }
+    | BseManifestChunk { public bytes: List<Byte> }
     | BseManifestEnd
     | BseFinished
     | BseFailed(DbError);
@@ -136,7 +136,8 @@ implement AsyncBaseBackupSession {
     /// BseFinished or BseFailed (or `Maybe.None` when the channel is
     /// drained) subsequent calls keep returning `Maybe.None`.
     public async fn next_event(&self) -> Maybe<BackupStreamEvent> {
-        self.inner.get().event_rx.recv().await
+        let receiver: &SerializedReceiver<BackupStreamEvent> = &self.inner.get().event_rx;
+        receiver.recv().await
     }
 
     /// Drain unread events and return the worker's final result to every caller.

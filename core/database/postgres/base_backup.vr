@@ -183,13 +183,13 @@ fn is_no_manifest(m: &BaseBackupManifest) -> Bool {
 
 public type BackupTablespace is {
     /// Tablespace OID; 0 for the default tablespace.
-    oid: Int,
+    public oid: Int,
     /// File-system path on the source server (NULL → default
     /// tablespace, surfaced as empty Text).
-    location: Text,
+    public location: Text,
     /// Estimated size in 1024-byte blocks. Server's pre-flight
     /// estimate; the actual tar stream may differ.
-    size_kb: Int,
+    public size_kb: Int,
 };
 
 // =============================================================================

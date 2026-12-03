@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E202
+// @expected-error-count: 1
+// @tags: database, postgres, backup, visibility
+// @description: The backup cursor keeps its worker channel and socket interrupt private.
+
+module postgres_backup_private_handle;
+mount core.database.postgres.async_base_backup.AsyncBaseBackupSession;
+
+fn reject(session: &AsyncBaseBackupSession) {
+    let _ = &session.inner;
+}

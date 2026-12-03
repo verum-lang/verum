@@ -1,0 +1,28 @@
+// @test: run
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: database, postgres, backup
+// @description: Backup consumers can read tablespace metadata and the bytes in each event.
+
+module postgres_backup_payload;
+mount core.database.postgres.async_base_backup.BackupStreamEvent;
+mount core.database.postgres.base_backup.BackupTablespace;
+
+fn consume(row: &BackupTablespace, event: BackupStreamEvent) -> Bool {
+    if row.oid != 901 || row.location != "/archive" || row.size_kb != 29 { return false; }
+    match event {
+        BackupStreamEvent.BseTsChunk { ts_idx, bytes } => {
+            ts_idx == 1 && bytes.len() == 3 && bytes[0] == 12 && bytes[1] == 34 && bytes[2] == 73
+        }
+        _ => false,
+    }
+}
+
+fn probe_backup_payload() -> Int {
+    let row = BackupTablespace { oid: 901, location: "/archive", size_kb: 29 };
+    let event = BackupStreamEvent.BseTsChunk { ts_idx: 1, bytes: [12, 34, 73] };
+    if consume(&row, event) { 73 } else { 0 }
+}
+
+fn main() { assert_eq(probe_backup_payload(), 73); }
