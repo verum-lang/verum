@@ -254,10 +254,14 @@ impl Heap {
         Ok(Some((data, header.size as usize / encoding.width(), encoding)))
     }
 
-    /// Recheck the owner before reading a packed range issued by this heap.
     pub(crate) fn readable_slice_access(&self, slice: FatRef) -> InterpreterResult<Capabilities> {
+        self.slice_access(slice, Capabilities::READ)
+    }
+
+    /// Check the requested rights against the live owner of an issued array view.
+    pub(crate) fn slice_access(&self, slice: FatRef, required: u16) -> InterpreterResult<Capabilities> {
         let access = if slice.offset == 0 { slice.capabilities() } else { self.array_slice_owner(slice)?.2 };
-        require(access, Capabilities::READ)?;
+        require(access, required)?;
         Ok(access)
     }
 

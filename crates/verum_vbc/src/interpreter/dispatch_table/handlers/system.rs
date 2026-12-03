@@ -144,12 +144,12 @@ pub(in super::super) fn handle_atomic_load(
 /// A declared record field stores a Value. Static, native and raw allocation
 /// cells store machine words, including words whose bits resemble Value tags.
 #[derive(Clone, Copy)]
-enum AtomicWordStorage {
+pub(super) enum IntegerWordStorage {
     ValueField,
     MachineWord,
 }
 
-impl AtomicWordStorage {
+impl IntegerWordStorage {
     fn at(state: &InterpreterState, address: usize) -> Self {
         if state.heap.is_exposed_value_field(address) {
             Self::ValueField
@@ -158,7 +158,7 @@ impl AtomicWordStorage {
         }
     }
 
-    fn decode(self, bits: u64) -> InterpreterResult<i64> {
+    pub(super) fn decode(self, bits: u64) -> InterpreterResult<i64> {
         match self {
             Self::MachineWord => Ok(bits as i64),
             Self::ValueField => {
@@ -167,7 +167,7 @@ impl AtomicWordStorage {
                     .ok_or(InterpreterError::TypeMismatch {
                         expected: "64-bit integer",
                         got: "non-integer record field",
-                        operation: "atomic word access",
+                        operation: "integer word access",
                     })
             }
         }
@@ -180,7 +180,7 @@ impl AtomicWordStorage {
         }
     }
 
-    fn encode_operand(self, operand: Value, integer: i64) -> u64 {
+    pub(super) fn encode_operand(self, operand: Value, integer: i64) -> u64 {
         match self {
             Self::MachineWord => integer as u64,
             Self::ValueField if operand.is_inline_int() || operand.is_boxed_int() => operand.bits(),
@@ -189,36 +189,36 @@ impl AtomicWordStorage {
     }
 }
 
-/// Resolve the VBC pointer carrier before selecting an atomic representation.
+/// Resolve native bytes or an initialized VM slot from the reference that owns them.
 /// A projection ticket names a live VM slot. Only raw addresses already
 /// identify native storage. The returned pointer is used by this instruction
 /// before allocating, invoking a callback, or changing the register file.
-fn atomic_cell(
+pub(super) fn integer_cell(
     state: &mut InterpreterState,
     reference: Value,
     size: u8,
     required: u16,
-) -> InterpreterResult<(usize, AtomicWordStorage)> {
+) -> InterpreterResult<(usize, IntegerWordStorage)> {
     use super::cbgr_helpers::{live_register_slot, require_reference_capability};
     use crate::interpreter::heap::ProjectionEncoding;
 
     if !matches!(size, 1 | 2 | 4 | 8) {
         return Err(InterpreterError::InvalidOperand {
-            message: format!("invalid atomic size: {size}"),
+            message: format!("invalid integer cell width: {size}"),
         });
     }
     let (address, storage) =
         if let Some((pointer, encoding)) = state.heap.projection_storage(reference, required)? {
             let storage = match encoding {
-                ProjectionEncoding::Value => AtomicWordStorage::ValueField,
+                ProjectionEncoding::Value => IntegerWordStorage::ValueField,
                 _ if encoding.width() == usize::from(size)
                     && encoding.packed_type().is_some_and(|id| id.is_integer()) =>
                 {
-                    AtomicWordStorage::MachineWord
+                    IntegerWordStorage::MachineWord
                 }
                 _ => {
                     return Err(InterpreterError::InvalidOperand {
-                        message: "atomic width or type does not match the projected element".into(),
+                        message: "integer width or type does not match the projected element".into(),
                     });
                 }
             };
@@ -228,14 +228,27 @@ fn atomic_cell(
             if let Some((ptr, kind, bytes)) = state.registers.exposed_scalar(index) {
                 if bytes != size || matches!(kind, crate::module::CType::F32 | crate::module::CType::F64) {
                     return Err(InterpreterError::InvalidOperand {
-                        message: "atomic width or type differs from the addressed scalar".into(),
+                        message: "integer width or type differs from the addressed scalar".into(),
                     });
                 }
-                (ptr as usize, AtomicWordStorage::MachineWord)
+                (ptr as usize, IntegerWordStorage::MachineWord)
             } else {
                 let slot = state.registers.live_slot_mut(index).ok_or(InterpreterError::NullPointer)?;
-                (std::ptr::from_mut(slot) as usize, AtomicWordStorage::ValueField)
+                (std::ptr::from_mut(slot) as usize, IntegerWordStorage::ValueField)
             }
+        } else if let Some(slice) = reference.try_as_fat_ref() {
+            state.heap.slice_access(slice, required)?;
+            if slice.is_empty() {
+                return Err(InterpreterError::IndexOutOfBounds { index: 0, length: 0 });
+            }
+            let storage = match slice.reserved {
+                0 if size == 8 => IntegerWordStorage::ValueField,
+                width @ (1 | 2 | 4 | 8) if width == u32::from(size) => IntegerWordStorage::MachineWord,
+                _ => return Err(InterpreterError::InvalidOperand {
+                    message: "integer width or type differs from the slice element".into(),
+                }),
+            };
+            (slice.ptr() as usize, storage)
         } else if reference.is_thin_ref() {
             let snapshot = state.heap.thin_ref(reference)?;
             let address = snapshot.ptr as usize;
@@ -250,10 +263,10 @@ fn atomic_cell(
                 .is_none_or(|room| room < usize::from(size))
             {
                 return Err(InterpreterError::InvalidOperand {
-                    message: "atomic access exceeds its live allocation".into(),
+                    message: "integer access exceeds its live allocation".into(),
                 });
             }
-            (address, AtomicWordStorage::MachineWord)
+            (address, IntegerWordStorage::MachineWord)
         } else {
             let address = if reference.is_regular_ptr() {
                 reference.as_ptr::<u8>() as usize
@@ -263,22 +276,32 @@ fn atomic_cell(
                 reference
                     .try_as_i64()
                     .ok_or(InterpreterError::TypeMismatch {
-                        expected: "atomic cell address",
+                        expected: "integer cell address",
                         got: "non-address",
-                        operation: "atomic access",
+                        operation: "integer cell access",
                     })? as usize
             };
-            (address, AtomicWordStorage::at(state, address))
+            (address, IntegerWordStorage::at(state, address))
         };
     if address < 0x1000 {
         return Err(InterpreterError::NullPointer);
     }
+    Ok((address, storage))
+}
+
+fn atomic_cell(
+    state: &mut InterpreterState,
+    reference: Value,
+    size: u8,
+    required: u16,
+) -> InterpreterResult<(usize, IntegerWordStorage)> {
+    let (address, storage) = integer_cell(state, reference, size, required)?;
     if !address.is_multiple_of(usize::from(size)) {
         return Err(InterpreterError::InvalidOperand {
             message: format!("misaligned atomic access: ptr=0x{address:x}, size={size}"),
         });
     }
-    if matches!(storage, AtomicWordStorage::ValueField) && size < 8 {
+    if matches!(storage, IntegerWordStorage::ValueField) && size < 8 {
         // Narrow integer cells use their numeric payload. The remaining bytes
         // carry the immutable inline-integer tag. Read only the disjoint tag.
         let tag_offset = if cfg!(target_endian = "little") { 6 } else { 0 };

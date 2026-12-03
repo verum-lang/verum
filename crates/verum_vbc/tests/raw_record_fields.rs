@@ -580,3 +580,92 @@ fn raw_field_references_expire_when_the_allocation_is_freed() {
         );
     }
 }
+
+#[test]
+fn raw_integer_words_follow_their_storage_through_source_and_wire() {
+    use verum_vbc::deserialize::deserialize_module_validated;
+
+    let source = r#"module pointer_words;
+        type Pair is { before: Int, word: Int, after: Int };
+        fn read_word(p: *const Int) -> Int { unsafe { *p } }
+        fn write_word(p: *mut Int, value: Int) { unsafe { *p = value; } }
+        fn increment(p: *mut UInt64) { unsafe { *p += 1_u64; } }
+        fn managed(value: Int) -> Int {
+            let mut item = Pair { before: -31, word: 0, after: 67 };
+            let ptr = &mut item.word as *mut Int;
+            write_word(ptr, value);
+            if item.word != value || item.before != -31 || item.after != 67 { return 1; }
+            read_word(ptr)
+        }
+        fn local(value: Int) -> Int {
+            let mut item = 11;
+            let ptr = &mut item as *mut Int;
+            write_word(ptr, value);
+            if item != value { return 2; }
+            read_word(ptr)
+        }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    let module = VbcCodegen::new().compile_module(&ast).unwrap();
+    let restored = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for image in [module, restored] {
+        let [read, write, increment, managed, local] =
+            ["read_word", "write_word", "increment", "managed", "local"]
+                .map(|name| image.find_function_by_name(&format!("pointer_words.{name}")).unwrap());
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        for integer in [73, -317, 0x7ff9_0000_0000_0029, i64::MIN + 1] {
+            let value = Value::from_i64(integer);
+            let mut bytes = [0xa5; 16];
+            bytes[3..11].copy_from_slice(&integer.to_ne_bytes());
+            let raw = Value::from_ptr(bytes[3..].as_mut_ptr());
+            assert_eq!(vm.execute_function_with_args(read, &[raw]).unwrap().try_as_i64(), Some(integer));
+            bytes[3..11].fill(0);
+            vm.execute_function_with_args(write, &[raw, value]).unwrap();
+            assert_eq!(&bytes[3..11], &integer.to_ne_bytes());
+            vm.execute_function_with_args(increment, &[raw]).unwrap();
+            assert_eq!(&bytes[3..11], &integer.wrapping_add(1).to_ne_bytes());
+            assert_eq!(bytes[..3], [0xa5; 3]);
+            assert_eq!(bytes[11..], [0xa5; 5]);
+            for entry in [managed, local] {
+                assert_eq!(vm.execute_function_with_args(entry, &[value]).unwrap().try_as_i64(), Some(integer));
+            }
+        }
+        // A slice carrier can identify packed integers or initialized Value slots.
+        use verum_vbc::value::{Capabilities, FatRef};
+        let payload = 0x7ff8_0000_0000_0031_i64;
+        let mut bytes = payload.to_ne_bytes();
+        let mut slice = FatRef::slice(bytes.as_mut_ptr(), 0, 0, Capabilities::READ_ONLY, 1);
+        slice.reserved = 8;
+        let readonly = Value::from_fat_ref(slice);
+        assert_eq!(vm.execute_function_with_args(read, &[readonly]).unwrap().try_as_i64(), Some(payload));
+        assert!(vm.execute_function_with_args(write, &[readonly, Value::from_i64(5)]).is_err());
+        assert_eq!(bytes, payload.to_ne_bytes());
+        slice.metadata = 0;
+        assert!(vm.execute_function_with_args(read, &[Value::from_fat_ref(slice)]).is_err());
+        slice.metadata = 1;
+        slice.reserved = 0x88;
+        assert!(vm.execute_function_with_args(read, &[Value::from_fat_ref(slice)]).is_err());
+        let mut slot = Value::from_i64(13);
+        let view = FatRef::slice(std::ptr::from_mut(&mut slot).cast(), 0, 0, Capabilities::MUT_EXCLUSIVE, 1);
+        let address = Value::from_fat_ref(view);
+        vm.execute_function_with_args(write, &[address, Value::from_i64(payload)]).unwrap();
+        assert_eq!(slot.try_as_i64(), Some(payload));
+        assert_eq!(vm.execute_function_with_args(read, &[address]).unwrap().try_as_i64(), Some(payload));
+        assert!(vm.execute_function_with_args(read, &[Value::nil()]).is_err());
+    }
+}
+
+#[path = "fixtures/raw_integer_word.rs"]
+mod raw_integer_word;
+
+#[test]
+fn public_word_operations_preserve_all_bits_in_native_memory() {
+    let source = raw_integer_word::module();
+    let bytes = serialize_module(&source).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for module in [source, wire] {
+        let entry = module.find_function_by_name("core.intrinsics.tests.integer_words.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+}

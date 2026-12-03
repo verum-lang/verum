@@ -4561,11 +4561,12 @@ impl VbcCodegen {
 
                 let final_ref_reg = inner_ref_reg.unwrap_or(ref_reg);
 
-                let narrow_native = inner_ref_reg.is_none()
+                let declared_native_scalar = inner_ref_reg.is_none()
                     && matches!(destination_declaration.as_ref(), Some(crate::types::TypeRef::Concrete(id))
-                        if crate::module::CType::narrow_scalar(*id).is_some())
+                        if crate::module::CType::narrow_scalar(*id).is_some()
+                            || matches!(*id, crate::types::TypeId::I64 | crate::types::TypeId::U64))
                     && self.declared_native_referent(ref_expr);
-                if self.ctx.is_raw_pointer(final_ref_reg) || narrow_native {
+                if self.ctx.is_raw_pointer(final_ref_reg) || declared_native_scalar {
                     self.emit_raw_referent_store(final_ref_reg, value_reg, destination_declaration.as_ref());
                 } else {
                     // For Tier 0, validate before write
@@ -5029,7 +5030,7 @@ impl VbcCodegen {
                     || self.declared_native_referent(ref_expr);
                 let narrow_load = match destination.as_ref() {
                     Some(crate::types::TypeRef::Concrete(id)) =>
-                        Self::narrow_scalar_load(current_val, ref_reg, *id, native_pointer),
+                        Self::declared_scalar_load(current_val, ref_reg, *id, native_pointer),
                     _ => None,
                 };
                 if let Some(load) = narrow_load {
@@ -6345,7 +6346,7 @@ impl VbcCodegen {
                 if let Some(crate::types::TypeRef::Reference { inner: pointee, tier, .. }) = &reference {
                     self.emit_declared_reference_load(dest, inner_reg, pointee, *tier);
                 } else if let Some(load) = hinted_scalar.and_then(|(id, native_pointer)|
-                    Self::narrow_scalar_load(dest, inner_reg, id, native_pointer))
+                    Self::declared_scalar_load(dest, inner_reg, id, native_pointer))
                 {
                     self.ctx.emit(load);
                 } else if let Some(borrow) = reference.as_ref().and_then(|ty| self.heap_borrow_projection(ty, false)) {
@@ -6354,7 +6355,7 @@ impl VbcCodegen {
                         _ => None,
                     });
                     let reference = self.emit_projection_method(inner_reg, borrow, None);
-                    self.ctx.emit(scalar.and_then(|id| Self::narrow_scalar_load(dest, reference, id, false))
+                    self.ctx.emit(scalar.and_then(|id| Self::declared_scalar_load(dest, reference, id, false))
                         .unwrap_or(Instruction::Deref { dst: dest, ref_reg: reference }));
                     self.ctx.free_temp(reference);
                 } else if let Some(deref_qualified) = inner_type
@@ -33420,14 +33421,30 @@ impl VbcCodegen {
         self.ctx.emit(Instruction::RefLocal { dst, src });
     }
 
-    /// Load a narrow pointee through its declared storage representation.
-    /// Register references use value slots; native addresses use the scalar width.
-    fn narrow_scalar_load(
+    fn integer_word_access(dst: Reg, address: Reg, value: Option<Reg>) -> Instruction {
+        use crate::instruction::MemSubOpcode;
+        let mut operands = Vec::with_capacity(6);
+        Self::write_reg(&mut operands, dst.0);
+        Self::write_reg(&mut operands, address.0);
+        let operation = if let Some(value) = value {
+            Self::write_reg(&mut operands, value.0);
+            MemSubOpcode::RawStoreI64
+        } else {
+            MemSubOpcode::RawLoadI64
+        };
+        Instruction::MemExtended { sub_op: operation as u8, operands }
+    }
+
+    /// Select a scalar load using the declared pointee and reference carrier.
+    fn declared_scalar_load(
         dst: Reg, address: Reg, pointee: crate::types::TypeId, native_pointer: bool,
     ) -> Option<Instruction> {
         use crate::instruction::MemSubOpcode;
         if !native_pointer && matches!(pointee, crate::types::TypeId::I128 | crate::types::TypeId::U128) {
             return Some(Instruction::DerefWideRef { dst, reference: address });
+        }
+        if native_pointer && matches!(pointee, crate::types::TypeId::I64 | crate::types::TypeId::U64) {
+            return Some(Self::integer_word_access(dst, address, None));
         }
         let (storage, width) = crate::module::CType::narrow_scalar(pointee)?;
         let mut operands = Vec::with_capacity(5);
@@ -33449,7 +33466,7 @@ impl VbcCodegen {
         &mut self, dst: Reg, source: Reg, pointee: &crate::types::TypeRef, tier: CbgrTier,
     ) {
         if let crate::types::TypeRef::Concrete(id) = pointee
-            && let Some(load) = Self::narrow_scalar_load(dst, source, *id, tier == CbgrTier::Tier2)
+            && let Some(load) = Self::declared_scalar_load(dst, source, *id, tier == CbgrTier::Tier2)
         {
             self.ctx.emit(load);
         } else {
@@ -33465,6 +33482,14 @@ impl VbcCodegen {
     fn emit_raw_referent_store(
         &mut self, address: Reg, value: Reg, declaration: Option<&crate::types::TypeRef>,
     ) {
+        if matches!(declaration, Some(crate::types::TypeRef::Concrete(id))
+            if matches!(*id, crate::types::TypeId::I64 | crate::types::TypeId::U64))
+        {
+            let unused = self.ctx.alloc_temp();
+            self.ctx.emit(Self::integer_word_access(unused, address, Some(value)));
+            self.ctx.free_temp(unused);
+            return;
+        }
         let width = match declaration {
             Some(crate::types::TypeRef::Concrete(id)) =>
                 crate::module::CType::narrow_scalar(*id).map(|(_, width)| width).unwrap_or(8),
@@ -36871,10 +36896,10 @@ impl VbcCodegen {
         if let Some(format) = crate::type_layout::query_with(
             pointee, LayoutProperty::PackedArrayFormat, |id| self.type_by_id(id),
         ) {
-            if !matches!(format, 1 | 2 | 4 | 0x84) {
+            if !matches!(format, 1 | 2 | 4 | 8 | 0x84) {
                 return Ok(false);
             }
-            self.emit_narrow_raw_access(dst, address, value, pointee, format as u8);
+            self.emit_packed_raw_access(dst, address, value, pointee, format as u8);
         } else {
             let format = self.ctx.alloc_temp();
             let candidate = self.ctx.alloc_temp();
@@ -36883,12 +36908,12 @@ impl VbcCodegen {
                 dst: format, type_ref: pointee.clone(), property: LayoutProperty::PackedArrayFormat,
             });
             let ready = self.ctx.new_label("raw_access_done");
-            for packed in [1u8, 2, 4, 0x84] {
+            for packed in [1u8, 2, 4, 8, 0x84] {
                 let next = self.ctx.new_label("raw_access_next_format");
                 self.ctx.emit(Instruction::LoadI { dst: candidate, value: i64::from(packed) });
                 self.ctx.emit(Instruction::CmpI { op: CompareOp::Eq, dst: matched, a: format, b: candidate });
                 self.ctx.emit_forward_jump(&next, |offset| Instruction::JmpNot { cond: matched, offset });
-                self.emit_narrow_raw_access(dst, address, value, pointee, packed);
+                self.emit_packed_raw_access(dst, address, value, pointee, packed);
                 self.ctx.emit_forward_jump(&ready, |offset| Instruction::Jmp { offset });
                 self.ctx.define_label(&next);
             }
@@ -36901,11 +36926,15 @@ impl VbcCodegen {
         Ok(true)
     }
 
-    fn emit_narrow_raw_access(
+    fn emit_packed_raw_access(
         &mut self, dst: Reg, address: Reg, value: Option<Reg>,
         pointee: &crate::types::TypeRef, format: u8,
     ) {
         use crate::instruction::{ArithSubOpcode, LayoutProperty, MemSubOpcode};
+        if format == 8 {
+            self.ctx.emit(Self::integer_word_access(dst, address, value));
+            return;
+        }
         let float = format == 0x84;
         let width = format & 0x7f;
         let mem = |op: MemSubOpcode, first: Reg, second: Reg| {

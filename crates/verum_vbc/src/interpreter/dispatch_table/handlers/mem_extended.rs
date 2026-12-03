@@ -1619,30 +1619,29 @@ unsafe {
             state.set_reg(dst, Value::from_i64(0));
             Ok(DispatchResult::Continue)
         }
-        0x24 => {
+        0x24 | 0x25 => {
+            use crate::value::Capabilities;
+
             let dst = read_reg(state)?;
-            let addr_reg = read_reg(state)?;
-            let addr = state.get_reg(addr_reg).as_integer_compatible();
-            let v = if addr > 0 {
-                // SAFETY: as above.
-                unsafe { *(addr as *const i64) }
+            let address = read_reg(state)?;
+            let reference = state.get_reg(address);
+            if sub_op == 0x24 {
+                let (address, storage) = super::system::integer_cell(state, reference, 8, Capabilities::READ)?;
+                // SAFETY: the resolved place covers a word. Unsafe native callers supply readable storage.
+                let bits = unsafe { (address as *const u64).read_unaligned() };
+                state.set_reg(dst, Value::from_i64(storage.decode(bits)?));
             } else {
-                0
-            };
-            state.set_reg(dst, Value::from_i64(v));
-            Ok(DispatchResult::Continue)
-        }
-        0x25 => {
-            let dst = read_reg(state)?;
-            let addr_reg = read_reg(state)?;
-            let val_reg = read_reg(state)?;
-            let addr = state.get_reg(addr_reg).as_integer_compatible();
-            let v = state.get_reg(val_reg).as_integer_compatible();
-            if addr > 0 {
-                // SAFETY: as above.
-                unsafe { *(addr as *mut i64) = v };
+                let value = read_reg(state)?;
+                let operand = state.get_reg(value);
+                let integer = operand.try_as_i64().ok_or(InterpreterError::TypeMismatch {
+                    expected: "64-bit integer", got: "non-integer value", operation: "integer word store",
+                })?;
+                let (address, storage) = super::system::integer_cell(state, reference, 8, Capabilities::WRITE)?;
+                let bits = storage.encode_operand(operand, integer);
+                // SAFETY: managed places grant write access. Unsafe native callers supply writable storage.
+                unsafe { (address as *mut u64).write_unaligned(bits) };
+                state.set_reg(dst, Value::from_i64(0));
             }
-            state.set_reg(dst, Value::from_i64(0));
             Ok(DispatchResult::Continue)
         }
 

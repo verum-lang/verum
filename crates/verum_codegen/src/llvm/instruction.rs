@@ -27871,11 +27871,12 @@ fn lower_mem_extended<'ctx>(
                         .build_int_s_extend(v, i64_ty, "raw_load_i32_s")
                         .or_llvm_err()?
                 }
-                _ => ctx
-                    .builder()
-                    .build_load(i64_ty, p, "raw_load_i64")
-                    .or_llvm_err()?
-                    .into_int_value(),
+                _ => {
+                    let load = ctx.builder().build_load(i64_ty, p, "raw_load_i64").or_llvm_err()?;
+                    load.as_instruction_value().or_internal("word load has no instruction")?.set_alignment(1)
+                        .map_err(|error| LlvmLoweringError::internal(error.to_string()))?;
+                    load.into_int_value()
+                }
             };
             ctx.set_register(dst, out.into());
             Ok(())
@@ -27915,7 +27916,8 @@ fn lower_mem_extended<'ctx>(
                     ctx.builder().build_store(p, v).or_llvm_err()?;
                 }
                 _ => {
-                    ctx.builder().build_store(p, value).or_llvm_err()?;
+                    ctx.builder().build_store(p, value).or_llvm_err()?.set_alignment(1)
+                        .map_err(|error| LlvmLoweringError::internal(error.to_string()))?;
                 }
             }
             let i64_ty = ctx.types().i64_type();

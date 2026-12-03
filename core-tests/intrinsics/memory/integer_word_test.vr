@@ -1,0 +1,33 @@
+module core.intrinsics.tests.integer_words;
+
+mount core.intrinsics.memory.{ptr_offset_mut, ptr_read, ptr_write};
+mount core.intrinsics.platform.target_is_little_endian;
+
+@test
+fn integer_words_preserve_their_bytes() {
+    let allocation = unsafe { @intrinsic("alloc", 16, 8) };
+    let halves = allocation as *mut UInt32;
+    let words = allocation as *mut UInt64;
+    let low: ISize = if target_is_little_endian() { 0 } else { 1 };
+    let high: ISize = 1 - low;
+    let expected = 0x7ff8000000000031_u64;
+    unsafe {
+        ptr_write<UInt64>(ptr_offset_mut<UInt64>(words, 1), 87_u64);
+        ptr_write<UInt32>(ptr_offset_mut<UInt32>(halves, low), 49_u32);
+        ptr_write<UInt32>(ptr_offset_mut<UInt32>(halves, high), 0x7ff80000_u32);
+        assert_eq(ptr_read<UInt64>(words), expected);
+        assert_eq(*words, expected);
+        ptr_write<UInt64>(words, 0x8000000000000017_u64);
+        assert_eq(ptr_read<UInt32>(ptr_offset_mut<UInt32>(halves, low)), 23_u32);
+        assert_eq(ptr_read<UInt32>(ptr_offset_mut<UInt32>(halves, high)), 0x80000000_u32);
+        *words += 2_u64;
+        assert_eq(ptr_read<UInt64>(words), 0x8000000000000019_u64);
+        assert_eq(ptr_read<UInt64>(ptr_offset_mut<UInt64>(words, 1)), 87_u64);
+        @intrinsic("dealloc", allocation, 16, 8);
+    }
+}
+
+fn main() -> Int {
+    integer_words_preserve_their_bytes();
+    73
+}
