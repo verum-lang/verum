@@ -266,11 +266,13 @@ public type MemSegment is {
     // Linking (16 bytes)
     // =========================================================================
 
-    /// Next segment in global list
-    next: &unsafe MemSegment,
+    /// Intrusive links are nullable OS addresses, protected by SEGMENT_LOCK.
+    /// A mapped segment has a stable address until unlink and release.
+    /// Next segment in the global list
+    next: *mut MemSegment,
 
-    /// Previous segment in global list
-    prev: &unsafe MemSegment,
+    /// Previous segment in the global list
+    prev: *mut MemSegment,
 
     // =========================================================================
     // Slice Info Array (4096 bytes = 512 * 8)
@@ -278,10 +280,51 @@ public type MemSegment is {
 
     /// Per-slice information
     slices: [SliceInfo; 512],
+
+    /// Next segment owned by the same thread-local heap.
+    /// The global and abandoned lists use their own links under SEGMENT_LOCK.
+    heap_next: *mut MemSegment,
 };
 
 /// Public alias — short canonical name.
 public type Segment is MemSegment;
+
+/// Read the owning heap's link while its mapped header is live.
+pub(in core.mem) fn heap_segment_next(segment: *mut MemSegment) -> *mut MemSegment {
+    unsafe { (*segment).heap_next }
+}
+
+/// Replace the heap link and return the former successor.
+pub(in core.mem) fn replace_heap_segment_next(
+    segment: *mut MemSegment, successor: *mut MemSegment
+) -> *mut MemSegment {
+    unsafe {
+        let old = (*segment).heap_next;
+        (*segment).heap_next = successor;
+        old
+    }
+}
+
+/// Remove a segment only if it belongs to this heap's chain.
+pub(in core.mem) fn unlink_heap_segment(
+    head: *mut MemSegment, wanted: *mut MemSegment
+) -> Maybe<*mut MemSegment> {
+    let mut previous: *mut MemSegment = 0 as *mut MemSegment;
+    let mut current = head;
+    while (current as Int) != 0 {
+        if (current as Int) == (wanted as Int) {
+            let successor = replace_heap_segment_next(current, 0 as *mut MemSegment);
+            if (previous as Int) == 0 {
+                return Maybe.Some(successor);
+            }
+            replace_heap_segment_next(previous, successor);
+            return Maybe.Some(head);
+        }
+        previous = current;
+        current = heap_segment_next(current);
+    }
+    Maybe.None
+}
 
 /// MemSegment kinds
 public const SEGMENT_NORMAL: UInt8 = 0;
@@ -289,7 +332,7 @@ public const SEGMENT_HUGE: UInt8 = 1;
 
 implement MemSegment {
     /// Header size (fits in first slice)
-    public const HEADER_SIZE: Int = 4352;  // 64 + 32 + 128 + 16 + 16 + 4096
+    public const HEADER_SIZE: Int = 4352;  // Entire header rounded to its declared 64-byte alignment.
 
     /// Get pointer to slice data
     @inline
@@ -499,12 +542,12 @@ implement MemSegment {
 // =============================================================================
 
 /// Global segment list for tracking all segments
-static mut ALL_SEGMENTS: &unsafe MemSegment = 0 as &unsafe MemSegment;
+static mut ALL_SEGMENTS: *mut MemSegment = 0 as *mut MemSegment;
 static mut SEGMENT_COUNT: UInt32 = 0;
 static mut SEGMENT_LOCK: UInt32 = 0;
 
 /// Abandoned segments list
-static mut ABANDONED_SEGMENTS: &unsafe MemSegment = 0 as &unsafe MemSegment;
+static mut ABANDONED_SEGMENTS: *mut MemSegment = 0 as *mut MemSegment;
 static mut ABANDONED_COUNT: UInt32 = 0;
 
 /// Lock the segment manager
@@ -554,7 +597,8 @@ public fn segment_alloc(thread_id: UInt64) -> Result<&mut MemSegment, SegmentErr
         panic("MemSegment OS-allocation returned a non-SEGMENT_ALIGN-aligned address — ptr_to_segment recovery contract violated");
     }
 
-    let segment = ptr as &mut MemSegment;
+    let raw_segment: *mut MemSegment = ptr as *mut MemSegment;
+    let segment = unsafe { &mut *raw_segment };
 
     // Initialize segment
     segment.thread_id = thread_id;
@@ -580,8 +624,10 @@ public fn segment_alloc(thread_id: UInt64) -> Result<&mut MemSegment, SegmentErr
 
     segment.purge_expire = 0;
     segment.last_access = get_monotonic_time();
-    segment.next = 0 as &unsafe MemSegment;
-    segment.prev = 0 as &unsafe MemSegment;
+    segment.next = 0 as *mut MemSegment;
+    segment.prev = 0 as *mut MemSegment;
+
+    segment.heap_next = 0 as *mut MemSegment;
 
     // Initialize slice info
     segment.slices[0] = SliceInfo.span_start(1, 0);  // Header uses slice 0
@@ -594,14 +640,14 @@ public fn segment_alloc(thread_id: UInt64) -> Result<&mut MemSegment, SegmentErr
     unsafe {
         segment.next = ALL_SEGMENTS;
         if (ALL_SEGMENTS as Int) != 0 {
-            (ALL_SEGMENTS as &mut MemSegment).prev = segment as &unsafe MemSegment;
+            (*ALL_SEGMENTS).prev = segment as *mut MemSegment;
         }
-        ALL_SEGMENTS = segment as &unsafe MemSegment;
+        ALL_SEGMENTS = segment as *mut MemSegment;
         SEGMENT_COUNT = SEGMENT_COUNT + 1;
     }
     unlock_segments();
 
-    Result.Ok(segment)
+    Result.Ok(ptr as &mut MemSegment)
 }
 
 /// Free a segment (return to OS)
@@ -610,12 +656,12 @@ public fn segment_free(segment: &mut MemSegment) {
     lock_segments();
     unsafe {
         if (segment.prev as Int) != 0 {
-            (segment.prev as &mut MemSegment).next = segment.next;
+            (*segment.prev).next = segment.next;
         } else {
             ALL_SEGMENTS = segment.next;
         }
         if (segment.next as Int) != 0 {
-            (segment.next as &mut MemSegment).prev = segment.prev;
+            (*segment.next).prev = segment.prev;
         }
         SEGMENT_COUNT = SEGMENT_COUNT - 1;
     }
@@ -638,21 +684,21 @@ public fn segment_abandon(segment: &mut MemSegment) {
     unsafe {
         // Remove from main list
         if (segment.prev as Int) != 0 {
-            (segment.prev as &mut MemSegment).next = segment.next;
+            (*segment.prev).next = segment.next;
         } else {
             ALL_SEGMENTS = segment.next;
         }
         if (segment.next as Int) != 0 {
-            (segment.next as &mut MemSegment).prev = segment.prev;
+            (*segment.next).prev = segment.prev;
         }
 
         // Add to abandoned list
         segment.next = ABANDONED_SEGMENTS;
-        segment.prev = 0 as &unsafe MemSegment;
+        segment.prev = 0 as *mut MemSegment;
         if (ABANDONED_SEGMENTS as Int) != 0 {
-            (ABANDONED_SEGMENTS as &mut MemSegment).prev = segment as &unsafe MemSegment;
+            (*ABANDONED_SEGMENTS).prev = segment as *mut MemSegment;
         }
-        ABANDONED_SEGMENTS = segment as &unsafe MemSegment;
+        ABANDONED_SEGMENTS = segment as *mut MemSegment;
         ABANDONED_COUNT = ABANDONED_COUNT + 1;
     }
     unlock_segments();
@@ -675,22 +721,22 @@ fn try_reclaim_abandoned(thread_id: UInt64) -> Maybe<&mut MemSegment> {
             if segment.try_claim(thread_id) {
                 // Remove from abandoned list
                 if (segment.prev as Int) != 0 {
-                    (segment.prev as &mut MemSegment).next = segment.next;
+                    (*segment.prev).next = segment.next;
                 } else {
                     ABANDONED_SEGMENTS = segment.next;
                 }
                 if (segment.next as Int) != 0 {
-                    (segment.next as &mut MemSegment).prev = segment.prev;
+                    (*segment.next).prev = segment.prev;
                 }
                 ABANDONED_COUNT = ABANDONED_COUNT - 1;
 
                 // Add back to main list
                 segment.next = ALL_SEGMENTS;
-                segment.prev = 0 as &unsafe MemSegment;
+                segment.prev = 0 as *mut MemSegment;
                 if (ALL_SEGMENTS as Int) != 0 {
-                    (ALL_SEGMENTS as &mut MemSegment).prev = segment as &unsafe MemSegment;
+                    (*ALL_SEGMENTS).prev = segment as *mut MemSegment;
                 }
-                ALL_SEGMENTS = segment as &unsafe MemSegment;
+                ALL_SEGMENTS = segment as *mut MemSegment;
 
                 unlock_segments();
                 return Maybe.Some(segment);

@@ -382,6 +382,8 @@ fn mapped_segment_header_has_its_declared_alignment() {
             (header.fields[12].offset, header.fields[13].offset),
             (56, 120)
         );
+        assert_eq!((header.fields[16].offset, header.fields[17].offset), (200, 208));
+        assert_eq!(header.fields[19].offset, 4312);
         let slices = &header.fields[18];
         assert_eq!((slices.offset, slices.size), (216, 4096));
     }

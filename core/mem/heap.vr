@@ -58,6 +58,7 @@ module core.mem.heap;
 mount super.segment.{
     MemSegment, SegmentError, SEGMENT_SIZE, SLICE_SIZE, SLICES_PER_SEGMENT,
     segment_alloc, segment_free, segment_abandon, ptr_to_segment,
+    heap_segment_next, replace_heap_segment_next, unlink_heap_segment,
     SMALL_PAGE_SIZE, MEDIUM_PAGE_SIZE,
     SEGMENT_NORMAL, SEGMENT_HUGE,
 };
@@ -663,7 +664,7 @@ public type LocalHeap is {
     // =========================================================================
 
     /// First owned segment
-    segments: &unsafe MemSegment,
+    segments: *mut MemSegment,
 
     /// Cross-thread delayed free list
     thread_delayed_free: UInt64,
@@ -685,7 +686,7 @@ implement LocalHeap {
             thread_id: thread_id,
             pages_direct: [0 as &unsafe HeapPageHeader; 129],
             pages: [PageQueue.empty(); 75],
-            segments: 0 as &unsafe MemSegment,
+            segments: 0 as *mut MemSegment,
             thread_delayed_free: 0,
             cached_epoch: GLOBAL_EPOCH.current_epoch() as UInt64,
             stats: HeapStats.new(),
@@ -849,15 +850,16 @@ implement LocalHeap {
                 return Result.Ok((segment, slice_idx));
             }
 
-            seg_ptr = segment.next;
+            seg_ptr = heap_segment_next(seg_ptr);
         }
 
         // Need a new segment
         let segment = segment_alloc(self.thread_id)?;
 
         // Add to our segment list
-        segment.next = self.segments;
-        self.segments = segment as &unsafe MemSegment;
+        let mapped = segment as *mut MemSegment;
+        replace_heap_segment_next(mapped, self.segments);
+        self.segments = mapped;
         self.stats.segments_owned = self.stats.segments_owned + 1;
 
         // Allocate slices from new segment
@@ -926,8 +928,9 @@ implement LocalHeap {
         segment.kind = SEGMENT_HUGE;
 
         // Add to segment list
-        segment.next = self.segments;
-        self.segments = segment as &unsafe MemSegment;
+        let mapped = segment as *mut MemSegment;
+        replace_heap_segment_next(mapped, self.segments);
+        self.segments = mapped;
         self.stats.segments_owned = self.stats.segments_owned + 1;
 
         // User data starts after segment header
@@ -950,27 +953,9 @@ implement LocalHeap {
     /// past the header; freeing the segment frees them all
     /// at once.
     fn free_huge(&mut self, segment: &mut MemSegment) -> Result<(), HeapError> {
-        // Unlink from this heap's segment list.
-        // Note: a more efficient implementation would maintain
-        // a doubly-linked segment list; for now we walk the
-        // singly-linked list. Huge segments are rare so the
-        // O(N) unlink is acceptable.
-        let mut prev: &unsafe mut MemSegment = 0 as &unsafe mut MemSegment;
-        let mut cur = self.segments as &unsafe mut MemSegment;
-        while (cur as Int) != 0 {
-            if (cur as Int) == (segment as Int) {
-                if (prev as Int) == 0 {
-                    self.segments = unsafe { (*cur).next };
-                } else {
-                    unsafe { (*prev).next = (*cur).next; }
-                }
-                break;
-            }
-            prev = cur;
-            cur = unsafe { (*cur).next as &unsafe mut MemSegment };
-        }
-        if (cur as Int) == 0 {
-            return Result.Err(HeapError.InvalidPointer);
+        match unlink_heap_segment(self.segments, segment as *mut MemSegment) {
+            Maybe.Some(head) => self.segments = head,
+            Maybe.None => return Result.Err(HeapError.InvalidPointer),
         }
 
         // Huge segments occupy a full SEGMENT_SIZE
@@ -1075,7 +1060,7 @@ implement LocalHeap {
 
         // Check if page is empty and can be released
         if page.is_empty() {
-            self.release_page(page);
+            self.release_page(page)?;
         }
 
         Result.Ok(())
@@ -1137,7 +1122,7 @@ implement LocalHeap {
     }
 
     /// Release an empty page
-    fn release_page(&mut self, page: &mut HeapPageHeader) {
+    fn release_page(&mut self, page: &mut HeapPageHeader) -> Result<(), HeapError> {
         let bin = page.bin as Int;
 
         // Remove from queue
@@ -1158,41 +1143,30 @@ implement LocalHeap {
 
         // Check if segment is empty
         if segment.is_empty() {
-            self.release_segment(segment);
+            self.release_segment(segment)?;
         }
+        Result.Ok(())
     }
 
     /// Release an empty segment
-    fn release_segment(&mut self, segment: &mut MemSegment) {
-        // Remove from our segment list
-        // This requires finding the previous segment
-        let mut prev: &unsafe MemSegment = 0 as &unsafe MemSegment;
-        let mut curr = self.segments;
-
-        while (curr as Int) != 0 {
-            if (curr as Int) == (segment as Int) {
-                if (prev as Int) != 0 {
-                    unsafe { (prev as &mut MemSegment).next = segment.next; }
-                } else {
-                    self.segments = segment.next;
-                }
-                break;
-            }
-            prev = curr;
-            curr = unsafe { (curr as &MemSegment).next };
+    fn release_segment(&mut self, segment: &mut MemSegment) -> Result<(), HeapError> {
+        match unlink_heap_segment(self.segments, segment as *mut MemSegment) {
+            Maybe.Some(head) => self.segments = head,
+            Maybe.None => return Result.Err(HeapError.InvalidPointer),
         }
-
         self.stats.segments_owned = self.stats.segments_owned - 1;
 
         // Return to global pool
         segment_free(segment);
+        Result.Ok(())
     }
 
     /// Reclaim an abandoned segment
     fn reclaim_segment(&mut self, segment: &mut MemSegment) {
         // Add to our segment list
-        segment.next = self.segments;
-        self.segments = segment as &unsafe MemSegment;
+        let mapped = segment as *mut MemSegment;
+        replace_heap_segment_next(mapped, self.segments);
+        self.segments = mapped;
         self.stats.segments_owned = self.stats.segments_owned + 1;
 
         // Process pages in the segment
@@ -1236,17 +1210,11 @@ implement LocalHeap {
 
     /// Abandon all segments (called on thread exit)
     public fn abandon_all(&mut self) {
-        let mut seg_ptr = self.segments;
-
-        while (seg_ptr as Int) != 0 {
-            let segment = seg_ptr as &mut MemSegment;
-            let next = segment.next;
-
-            segment_abandon(segment);
-            seg_ptr = next;
+        while (self.segments as Int) != 0 {
+            let current = self.segments;
+            self.segments = replace_heap_segment_next(current, 0 as *mut MemSegment);
+            segment_abandon(unsafe { &mut *current });
         }
-
-        self.segments = 0 as &unsafe MemSegment;
         self.stats.segments_owned = 0;
     }
 }

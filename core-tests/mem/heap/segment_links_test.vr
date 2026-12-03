@@ -1,0 +1,60 @@
+module core.mem.heap_links_test;
+mount core.mem.segment.{MemSegment, heap_segment_next, replace_heap_segment_next, unlink_heap_segment};
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.{mmap_ffi, munmap, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANON};
+
+// These words overlap the declared global next and previous pointers. Reading
+// them independently detects a store to the wrong field in the heap helpers.
+@cfg(target_os = "macos")
+@repr(C)
+type LinkWord is { installed: Int };
+
+@cfg(target_os = "macos")
+@test
+fn heap_segments_preserve_other_heap_and_global_links() {
+    let count = 32768;
+    let base = unsafe { mmap_ffi(0, count, (PROT_READ | PROT_WRITE) as Int32,
+        (MAP_PRIVATE | MAP_ANON) as Int32, -1_i32, 0) };
+    assert(base != -1);
+    let a = base as *mut MemSegment;
+    let x = (base + 8192) as *mut MemSegment;
+    let b = (base + 16384) as *mut MemSegment;
+    let c = (base + 24576) as *mut MemSegment;
+    let nil = 0 as *mut MemSegment;
+    // The global links occupy offsets 200 and 208 before the slice descriptors.
+    let first_next = (base + 200) as *mut LinkWord;
+    let second_previous = (base + 8192 + 208) as *mut LinkWord;
+    unsafe {
+        (*first_next).installed = x as Int;
+        (*second_previous).installed = a as Int;
+    }
+    let before_first = unsafe { (*first_next).installed == (x as Int) };
+    let before_second = unsafe { (*second_previous).installed == (a as Int) };
+    replace_heap_segment_next(a, nil);
+    replace_heap_segment_next(x, nil);
+    replace_heap_segment_next(b, a);
+    replace_heap_segment_next(c, b);
+    let absent = unlink_heap_segment(c, x) is Maybe.None;
+    let middle = match unlink_heap_segment(c, b) {
+        Maybe.Some(head) => (head as Int) == (c as Int),
+        Maybe.None => false,
+    };
+    let neighbors = (heap_segment_next(c) as Int) == (a as Int)
+        && (heap_segment_next(b) as Int) == 0 && (heap_segment_next(x) as Int) == 0;
+    let head_ok = match unlink_heap_segment(c, c) {
+        Maybe.Some(head) => (head as Int) == (a as Int),
+        Maybe.None => false,
+    };
+    let last = match unlink_heap_segment(a, a) {
+        Maybe.Some(head) => (head as Int) == 0,
+        Maybe.None => false,
+    };
+    let global_intact = unsafe { (*first_next).installed == (x as Int) && (*second_previous).installed == (a as Int) };
+    let released = unsafe { munmap(base, count) };
+    assert(released == 0);
+    assert(before_first && before_second);
+    assert(absent);
+    assert(middle && neighbors);
+    assert(head_ok && last);
+    assert(global_intact);
+}
