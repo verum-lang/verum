@@ -155,3 +155,80 @@ fn mutating_implementation_checks_the_cursor_even_when_it_returns_unit() {
         }
     }
 }
+
+#[test]
+fn mutating_calls_distinguish_implementation_bounds_from_method_input_bounds() {
+    let provider = r#"
+        module archive.equalities;
+        public type Measured is protocol { fn measure(&self)->Int; };
+        public type Bucket<T> is { value:T, kept:Int };
+        implement<T> Bucket<T> {
+            public fn new(value:T)->Bucket<T> { Bucket { value, kept:0 } }
+            public fn set_after(&mut self, value:T, depth:Int) where T:Measured {
+                if depth > 0 { self.set_after(value, depth - 1); }
+                else { self.kept = value.measure(); }
+            }
+            public fn accept<F:fn(Int)->Bool>(&mut self, pred:F) {
+                if pred(self.kept) { self.kept = self.kept + 1; }
+            }
+            public fn total(&self)->Int { self.kept }
+        }
+    "#;
+    let mut ast = parse(provider);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, provider);
+    assert!(failures.is_empty(), "{failures:?}");
+    checker.commit_resolved_call_targets(&mut ast);
+    let image = VbcCodegen::with_config(CodegenConfig::new(OWNER))
+        .collect_declaration_interface(&[&ast]).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&image).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let metadata = publish(&decoded).unwrap();
+    let client = r#"
+        module archive.client;
+        mount archive.equalities.{Bucket, Measured};
+        type Number is { value:Int };
+        implement Measured for Number { fn measure(&self)->Int { self.value } }
+        fn run()->Int {
+            let mut first:Bucket<Number> = Bucket.new(Number{value:0});
+            first.set_after(Number{value:72}, 2);
+            first.accept(|n| n == 72);
+            first.total()
+        }
+    "#;
+    for eager in [false, true] {
+        let failures = consumer_errors(&metadata, client, eager);
+        assert!(failures.is_empty(), "eager={eager}: {failures:?}");
+    }
+}
+
+#[test]
+fn callback_and_implementation_bounds_cannot_publish_a_local_reference() {
+    let callback = r#"
+        module archive.equalities;
+        type Shelf is { item:&Int };
+        implement Shelf {
+            fn install<F:fn(Int)->Bool>(&mut self, pred:F) {
+                let element = 72;
+                if pred(element) { self.item = &element; }
+            }
+        }
+    "#;
+    let implementation = r#"
+        module archive.equalities;
+        type Source is protocol { fn read(&self)->&Int; };
+        type Shelf<G> is { current:G, item:&Int };
+        implement<G> Shelf<G> {
+            fn install(&mut self, incoming:G) where G:Source { self.item = incoming.read(); }
+        }
+    "#;
+    for (source, binding) in [(callback, "element"), (implementation, "incoming")] {
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.register_primitives();
+        checker.set_current_module_path(OWNER);
+        let failures = errors(&mut checker, source);
+        assert!(failures.iter().any(|e| e.starts_with("E312 ") && e.contains(binding)), "{failures:?}");
+    }
+}

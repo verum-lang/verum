@@ -16,7 +16,41 @@ use verum_ast::{
         ConsumedResultCondition, ConsumedResultSubject, GenericParamKind, ReceiverResultCondition,
     },
 };
-use verum_common::{List, Map, Text};
+use verum_common::{List, Map, Set, Text};
+
+/// A borrowed-member condition names a method-local type parameter and one
+/// of its positive protocol bounds. A callable bound describes invocation.
+fn mutable_input_binders(function: &FunctionDecl) -> Set<&str> {
+    use verum_ast::ty::{TypeBound, TypeBoundKind, WherePredicateKind};
+    let has_protocol = |bounds: &[TypeBound]| bounds.iter().any(|bound| {
+        matches!(&bound.kind, TypeBoundKind::Protocol(_) | TypeBoundKind::GenericProtocol(_))
+    });
+    let constraints: Set<_> = function.generic_where_clause.iter()
+        .flat_map(|clause| &clause.predicates)
+        .filter_map(|predicate| {
+            let WherePredicateKind::Type { ty, bounds } = &predicate.kind else { return None };
+            let TypeKind::Path(path) = &ty.kind else { return None };
+            has_protocol(bounds).then_some(path.as_ident()?.as_str())
+        }).collect();
+    let inputs: Set<_> = function.params.iter().filter_map(|parameter| {
+        let FunctionParamKind::Regular { ty, .. } = &parameter.kind else { return None };
+        let TypeKind::Path(path) = &ty.kind else { return None };
+        path.as_ident().map(|name| name.as_str())
+    }).collect();
+    function.generics.iter().filter_map(|generic| {
+        let GenericParamKind::Type { name, bounds, .. } = &generic.kind else { return None };
+        (inputs.contains(&name.as_str())
+            && (has_protocol(bounds) || constraints.contains(&name.as_str()))).then_some(name.as_str())
+    }).collect()
+}
+
+pub(super) fn needs_mutable_input_check(function: &FunctionDecl) -> bool {
+    verum_ast::source_signature::needs_checked_parameter_writes(function)
+        && (function.body.is_none()
+            || verum_ast::source_signature::checked_implementation_parameter_results(function)
+                .is_some_and(|conditions| !conditions.is_empty())
+            || !mutable_input_binders(function).is_empty())
+}
 
 /// A checked caller may itself require the selected operation of a method-level
 /// type parameter. Only by-value formals in this declaration own such a precondition.
@@ -195,11 +229,15 @@ impl TypeChecker {
         if !(needs_checked_consumed_results(function) || verum_ast::source_signature::needs_checked_parameter_writes(function))
             || function.is_async || function.is_unsafe || function.is_generator || function.is_variadic
         { return None; }
-        let owned: verum_common::Set<_> = function.params.iter().filter_map(|input| {
-            let FunctionParamKind::Regular { ty, .. } = &input.kind else { return None };
-            let TypeKind::Path(path) = &ty.kind else { return None };
-            Some(path.as_ident()?.as_str())
-        }).collect();
+        let owned: Set<_> = if function.is_method() {
+            mutable_input_binders(function)
+        } else {
+            function.params.iter().filter_map(|input| {
+                let FunctionParamKind::Regular { ty, .. } = &input.kind else { return None };
+                let TypeKind::Path(path) = &ty.kind else { return None };
+                Some(path.as_ident()?.as_str())
+            }).collect()
+        };
         let parameters: Map<_, _> = function.generics.iter().enumerate().filter_map(|(index, binder)| {
             let GenericParamKind::Type { name, .. } = &binder.kind else { return None };
             if !owned.contains(&name.as_str()) { return None; }

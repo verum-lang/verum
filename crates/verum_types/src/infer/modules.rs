@@ -17172,7 +17172,7 @@ impl TypeChecker {
             };
             if kind == Some(crate::core_metadata::ReceiverKind::SelfMut)
                 && let Some((owner, selected)) = tc.type_registry.callable_declaration(span).cloned()
-                && verum_ast::source_signature::needs_checked_parameter_writes(&selected)
+                && super::owned_parameter_results::needs_mutable_input_check(&selected)
                 && let Some(target) = &call_target
             {
                 tc.check_forwarded_consuming_result(&owner, &selected, target, true, span)?;
