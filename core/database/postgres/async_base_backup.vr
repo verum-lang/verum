@@ -173,17 +173,18 @@ public async fn connect_and_start_async(
     let (lease, interrupt) = read_interrupt_pair();
     let job = BackupJob { cfg, opts, event_tx, ready, lease };
     let join = spawn_worker_operation(job);
-    let tablespaces = match startup.await {
-        Result.Ok(result) => result?,
-        Result.Err(_) => { return Result.Err(actor_dropped("init: blocking-pool join")); }
-    };
-
-    let shared = BackupShared {
-        tablespaces: tablespaces, interrupt,
-        event_rx: SerializedReceiver.new(event_rx),
-        completion: StreamCompletion.new(join),
-    };
-    Result.Ok(AsyncBaseBackupSession { inner: Shared.new(shared) })
+    match startup.await {
+        Result.Ok(Result.Ok(tablespaces)) => {
+            let shared = BackupShared {
+                tablespaces, interrupt,
+                event_rx: SerializedReceiver.new(event_rx),
+                completion: StreamCompletion.new(join),
+            };
+            Result.Ok(AsyncBaseBackupSession { inner: Shared.new(shared) })
+        }
+        Result.Ok(Result.Err(error)) => Result.Err(error),
+        Result.Err(_) => Result.Err(actor_dropped("init: blocking-pool join")),
+    }
 }
 
 // =============================================================================
