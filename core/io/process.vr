@@ -706,11 +706,7 @@ fn spawn_child(cmd: &Command) -> Result<Child, Text> {
     let capture_stderr = cmd.stderr_cfg is Piped;
 
     // Inheritable security attributes for pipe ends passed to child
-    let sa = SecurityAttributes {
-        length: 24 as UInt32,  // sizeof(SECURITY_ATTRIBUTES) on x64
-        security_descriptor: 0 as &unsafe Byte,
-        inherit_handle: true,
-    };
+    let sa = SecurityAttributes.with_inheritance(true);
 
     // Create stdout pipe if needed
     let mut stdout_read = Handle.NULL;

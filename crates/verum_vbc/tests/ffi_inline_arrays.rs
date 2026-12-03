@@ -185,3 +185,84 @@ fn invalid_array_extents_are_compile_errors() {
         );
     }
 }
+#[test]
+fn windows_pipe_attributes_marshal_the_declared_length_and_inheritance() {
+    use verum_ast::{ItemKind, cfg::TargetConfig, decl::ImplKind, pretty::format_type};
+    use verum_vbc::{
+        codegen::CodegenConfig, deserialize::deserialize_module_validated, value::Value,
+    };
+
+    let mut source = Parser::new(include_str!("../../../core/sys/windows/kernel32.vr"))
+        .parse_module()
+        .unwrap();
+    source.items.retain(|item| match &item.kind {
+        ItemKind::Module(module) => module.items.is_none(),
+        ItemKind::Type(declaration) => declaration.name.as_str() == "SecurityAttributes",
+        ItemKind::Impl(block) => matches!(&block.kind, ImplKind::Inherent(ty)
+            if format_type(ty).as_str() == "SecurityAttributes"),
+        _ => false,
+    });
+    let config =
+        CodegenConfig::new("").with_target(TargetConfig::for_target("x86_64-pc-windows-msvc"));
+    let image = VbcCodegen::with_config(config)
+        .compile_module(&source)
+        .unwrap();
+    let wire =
+        deserialize_module_validated(&verum_vbc::serialize::serialize_module(&image).unwrap())
+            .unwrap();
+    for image in [image, wire] {
+        let image = Arc::new(image);
+        let layout = image
+            .ffi_layouts
+            .iter()
+            .find(|layout| {
+                image
+                    .strings
+                    .get(layout.name)
+                    .is_some_and(|s| s.rsplit('.').next() == Some("SecurityAttributes"))
+            })
+            .expect("SECURITY_ATTRIBUTES has a declared C layout");
+        assert_eq!((layout.size, layout.align), (24, 8));
+        let offsets: verum_common::List<_> =
+            layout.fields.iter().map(|field| field.offset).collect();
+        assert_eq!(offsets.as_slice(), &[0, 8, 16]);
+        for (method, arguments, inherited) in [
+            ("default", &[][..], 0),
+            ("with_inheritance", &[Value::from_bool(false)][..], 0),
+            ("with_inheritance", &[Value::from_bool(true)][..], 1),
+        ] {
+            let suffix = format!("SecurityAttributes.{method}");
+            let entry = image
+                .functions
+                .iter()
+                .find(|function| {
+                    image
+                        .get_string(function.name)
+                        .is_some_and(|name| name.ends_with(&suffix))
+                })
+                .expect("declared attributes constructor")
+                .id;
+            let mut interpreter = Interpreter::try_new_validated(image.clone()).unwrap();
+            let record = interpreter
+                .execute_function_with_args(entry, arguments)
+                .unwrap();
+            assert!(
+                record.is_ptr()
+                    && !record.is_nil()
+                    && interpreter.state.heap.contains(record.as_ptr())
+            );
+            let mut bytes = [0u8; 24];
+            // SAFETY: the live interpreter owns this record and the buffer spans its verified layout.
+            unsafe {
+                marshal_verum_struct_to_c(layout, &image.ffi_layouts, record.as_ptr(), &mut bytes)
+            }
+            .unwrap();
+            assert_eq!(u32::from_ne_bytes(bytes[..4].try_into().unwrap()), 24);
+            assert_eq!(u64::from_ne_bytes(bytes[8..16].try_into().unwrap()), 0);
+            assert_eq!(
+                i32::from_ne_bytes(bytes[16..20].try_into().unwrap()),
+                inherited
+            );
+        }
+    }
+}

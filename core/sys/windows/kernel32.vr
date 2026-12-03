@@ -172,21 +172,26 @@ implement Overlapped {
 // Security Attributes
 // =============================================================================
 
-/// Security attributes structure
+/// Layout of SECURITY_ATTRIBUTES at the Windows ABI boundary.
+@repr(C)
 public type SecurityAttributes is {
     length: UInt32,
-    security_descriptor: &unsafe Byte,
+    security_descriptor: *mut Byte,
     inherit_handle: Int32,
 };
 
 implement SecurityAttributes {
-    /// Create default security attributes
-    public fn default() -> SecurityAttributes {
+    pub(in core) fn with_inheritance(inherit: Bool) -> SecurityAttributes {
         SecurityAttributes {
-            length: 24,  // sizeof on x64
-            security_descriptor: 0 as &unsafe Byte,
-            inherit_handle: false,
+            length: SecurityAttributes.size as UInt32,
+            security_descriptor: 0 as *mut Byte,
+            inherit_handle: if inherit { 1_i32 } else { 0_i32 },
         }
+    }
+
+    /// Create security attributes for a non-inheritable handle.
+    public fn default() -> SecurityAttributes {
+        SecurityAttributes.with_inheritance(false)
     }
 }
 
