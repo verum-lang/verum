@@ -523,44 +523,7 @@ fn ml_extended_body(
             Ok(DispatchResult::Continue)
         }
 
-        Some(MlSubOpcode::QuantizedMatmul) => {
-            let dst = read_reg(state)?;
-            let input_reg = read_reg(state)?;
-            let weight_reg = read_reg(state)?;
-            let scale_reg = read_reg(state)?;
-            let zero_point_reg = read_reg(state)?;
-
-            let input_val = state.get_reg(input_reg);
-            let input_ptr = tensor_handle_ptr(input_val);
-            let weight_val = state.get_reg(weight_reg);
-            let weight_ptr = tensor_handle_ptr(weight_val);
-            let scale_val = state.get_reg(scale_reg);
-            let scale_ptr = tensor_handle_ptr(scale_val);
-            let zp_val = state.get_reg(zero_point_reg);
-            let zp_ptr = tensor_handle_ptr(zp_val);
-
-            if !input_ptr.is_null()
-                && !weight_ptr.is_null()
-                && !scale_ptr.is_null()
-                && !zp_ptr.is_null()
-            {
-                let input = unsafe { &*input_ptr };
-                let weight = unsafe { &*weight_ptr };
-                let scale = unsafe { &*scale_ptr };
-                let zp = unsafe { &*zp_ptr };
-                if let Some(result) =
-                    super::super::super::kernel::dispatch_quantized_matmul(input, weight, scale, zp)
-                {
-                    let carrier = alloc_tensor_value(state, result)?;
-                    state.set_reg(dst, carrier);
-                } else {
-                    state.set_reg(dst, Value::nil());
-                }
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
-            Ok(DispatchResult::Continue)
-        }
+        Some(MlSubOpcode::QuantizedMatmul) => super::tensor_extended::quantized_matmul_operands(state),
 
         Some(MlSubOpcode::GenerateRequestId) => {
             let dst = read_reg(state)?;

@@ -2887,9 +2887,9 @@ pub fn tensor_cast(src: &TensorHandle, dst_dtype: DType) -> Option<TensorHandle>
 
     let supported = matches!(
         (src.dtype, dst_dtype),
-        (DType::F32, DType::F64 | DType::I32)
-            | (DType::F64, DType::F32 | DType::I32 | DType::I64)
-            | (DType::I32 | DType::Bool, DType::F32 | DType::F64)
+        (DType::F32, DType::F64 | DType::I32 | DType::I8)
+            | (DType::F64, DType::F32 | DType::I32 | DType::I64 | DType::I8)
+            | (DType::I8 | DType::I32 | DType::Bool, DType::F32 | DType::F64)
             | (DType::I64 | DType::U64, DType::F64)
     );
     if !supported {

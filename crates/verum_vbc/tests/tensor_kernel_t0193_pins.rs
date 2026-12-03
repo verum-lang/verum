@@ -16,6 +16,37 @@ fn tensor_from(vals: &[f64], shape: &[usize]) -> TensorHandle {
 }
 
 #[test]
+fn quantized_rows_use_each_channels_scale_and_zero_in_logical_order() {
+    use verum_vbc::interpreter::kernel::dispatch_quantized_matmul;
+    use verum_vbc::interpreter::tensor::{TensorFlags, tensor_cast};
+    let columns = tensor_from(&[-8.0, -8.0, -3.0, -8.0, 7.0, 7.0], &[3, 2]);
+    let mut weights = tensor_cast(&columns, DType::I8).unwrap();
+    weights.shape[..2].copy_from_slice(&[2, 3]);
+    weights.strides[..2].copy_from_slice(&[1, 2]);
+    weights.flags.remove(TensorFlags::CONTIGUOUS);
+    let factors = tensor_from(&[0.2, 0.2], &[2]);
+    let zeros = tensor_cast(&tensor_from(&[-3.0, -8.0], &[2]), DType::I8).unwrap();
+    let rows = tensor_from(&[2.0, 3.0, 4.0, -1.0, 0.0, 0.5], &[1, 2, 3]);
+    for dtype in [DType::F32, DType::F64] {
+        let input = tensor_cast(&rows, dtype).unwrap();
+        let scale = tensor_cast(&factors, dtype).unwrap();
+        let result = dispatch_quantized_matmul(&input, &weights, &scale, &zeros).unwrap();
+        assert_eq!(&result.shape[..3], &[1, 2, 2]);
+        assert_eq!(result.dtype, dtype);
+        for (index, expected) in [6.0, 12.0, 2.0, 1.5].into_iter().enumerate() {
+            assert!((result.get_element_f64(index).unwrap() - expected).abs() < 1e-6);
+        }
+    }
+    let wrong = tensor_from(&[0.2, 0.2], &[2, 1]);
+    assert!(dispatch_quantized_matmul(&rows, &weights, &wrong, &zeros).is_none());
+    let empty = TensorHandle::zeros(&[3, 0], DType::F64).unwrap();
+    let empty_weights = TensorHandle::zeros(&[2, 0], DType::I8).unwrap();
+    let result = dispatch_quantized_matmul(&empty, &empty_weights, &factors, &zeros).unwrap();
+    assert_eq!(&result.shape[..2], &[3, 2]);
+    assert_eq!(result.get_element_f64(5), Some(0.0));
+}
+
+#[test]
 fn det_of_diagonal_is_product() {
     let d = tensor_from(&[2.0, 0.0, 0.0, 3.0], &[2, 2]);
     assert_eq!(tensor_det(&d), Some(6.0));

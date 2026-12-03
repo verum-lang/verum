@@ -120,7 +120,7 @@ fn tensor_extended_body(
         dispatch_nansum, dispatch_norm, dispatch_p2p_recv, dispatch_p2p_send,
         dispatch_paged_attention, dispatch_parse_function_calls, dispatch_parse_tool_call,
         dispatch_pmap_all_gather, dispatch_pmap_pmax, dispatch_pmap_pmean, dispatch_pmap_psum,
-        dispatch_pmap_transform, dispatch_qr, dispatch_quantized_matmul, dispatch_random_float_01,
+        dispatch_pmap_transform, dispatch_qr, dispatch_random_float_01,
         dispatch_rank, dispatch_rdma_check_valid, dispatch_rdma_create_ref, dispatch_rdma_fetch,
         dispatch_rdma_write, dispatch_reduce_scatter, dispatch_regex_captures, dispatch_regex_find,
         dispatch_regex_find_all, dispatch_regex_is_match, dispatch_regex_replace,
@@ -2189,43 +2189,7 @@ fn tensor_extended_body(
             Ok(DispatchResult::Continue)
         }
 
-        Some(TensorSubOpcode::QuantizedMatmul) => {
-            let dst = read_reg(state)?;
-            let input_reg = read_reg(state)?;
-            let weight_reg = read_reg(state)?;
-            let scale_reg = read_reg(state)?;
-            let zero_point_reg = read_reg(state)?;
-
-            let input_val = state.get_reg(input_reg);
-            let weight_val = state.get_reg(weight_reg);
-            let scale_val = state.get_reg(scale_reg);
-            let zp_val = state.get_reg(zero_point_reg);
-
-            let input_ptr = tensor_handle_ptr(input_val);
-            let weight_ptr = tensor_handle_ptr(weight_val);
-            let scale_ptr = tensor_handle_ptr(scale_val);
-            let zp_ptr = tensor_handle_ptr(zp_val);
-
-            if !input_ptr.is_null()
-                && !weight_ptr.is_null()
-                && !scale_ptr.is_null()
-                && !zp_ptr.is_null()
-            {
-                let input = unsafe { &*input_ptr };
-                let weight = unsafe { &*weight_ptr };
-                let scale = unsafe { &*scale_ptr };
-                let zp = unsafe { &*zp_ptr };
-                if let Some(result) = dispatch_quantized_matmul(input, weight, scale, zp) {
-                    let carrier = alloc_tensor_value(state, result)?;
-                    state.set_reg(dst, carrier);
-                } else {
-                    state.set_reg(dst, Value::nil());
-                }
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
-            Ok(DispatchResult::Continue)
-        }
+        Some(TensorSubOpcode::QuantizedMatmul) => quantized_matmul_operands(state),
 
         Some(TensorSubOpcode::TensorNorm) => {
             let dst = read_reg(state)?;
@@ -4630,6 +4594,29 @@ fn tensor_extended_body(
 // arm needs lives in a register. These helpers read them with the
 // NaN-box-tolerant conversions the FromArgs arms already used
 // inline, so re-shaped arms stay small.
+
+/// Both wire encodings consume four live tensor owners in the same order.
+pub(super) fn quantized_matmul_operands(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    use crate::interpreter::{heap::Object, kernel::dispatch_quantized_matmul, tensor::TensorHandle};
+    let dst = read_reg(state)?;
+    let operand = |state: &mut InterpreterState| -> InterpreterResult<Object> {
+        let reg = read_reg(state)?;
+        let value = super::cbgr_helpers::read_live_reference(state, state.get_reg(reg))?;
+        state.heap.tensor_owner(value)
+    };
+    let owners = [operand(state)?, operand(state)?, operand(state)?, operand(state)?];
+    let [input, weight, scale, zero_point] = owners.each_ref().map(|owner| {
+        // SAFETY: tensor_owner checks the live managed allocation and its kernel-issued payload.
+        unsafe { &*owner.data_ptr().cast::<TensorHandle>() }
+    });
+    let result = dispatch_quantized_matmul(input, weight, scale, zero_point)
+        .ok_or_else(|| InterpreterError::InvalidOperand {
+            message: "incompatible quantized matrix dimensions or element types".into(),
+        })?;
+    let carrier = alloc_tensor_value(state, result)?;
+    state.set_reg(dst, carrier);
+    Ok(DispatchResult::Continue)
+}
 
 fn scalar_dtype(value: Value) -> InterpreterResult<crate::interpreter::tensor::DType> {
     value.try_as_i64()

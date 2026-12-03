@@ -2229,86 +2229,39 @@ pub fn dispatch_quantized_matmul(
     scale: &TensorHandle,
     zero_point: &TensorHandle,
 ) -> Option<TensorHandle> {
-    // Validate dtypes
-    if input.dtype != DType::F32 {
-        return None;
-    }
-    if weight.dtype != DType::I8 {
-        return None;
-    }
-    if scale.dtype != DType::F32 || zero_point.dtype != DType::I8 {
-        return None;
-    }
-
-    // Get shapes
-    let input_shape = &input.shape[..input.ndim as usize];
-    let weight_shape = &weight.shape[..weight.ndim as usize];
-
-    if weight.ndim != 2 || input.ndim < 1 {
-        return None;
-    }
-
-    let out_features = weight_shape[0];
-    let in_features = weight_shape[1];
-
-    // Validate scale and zero_point shapes
-    if scale.numel != out_features || zero_point.numel != out_features {
-        return None;
-    }
-
-    // Get last dimension of input
-    let input_in_features = input_shape[input.ndim as usize - 1];
-    if input_in_features != in_features {
-        return None;
-    }
-
-    // Calculate batch dimensions
-    let batch_size: usize = input.numel / in_features;
-
-    // Create output shape: replace last dim with out_features
-    let mut out_shape: Vec<usize> = input_shape[..input.ndim as usize - 1].to_vec();
-    out_shape.push(out_features);
-
-    let mut output = TensorHandle::zeros(&out_shape, DType::F32)?;
-
-    let input_ptr = input.data_ptr_f32();
-    let weight_ptr = weight.data_ptr_i8();
-    let scale_ptr = scale.data_ptr_f32();
-    let zp_ptr = zero_point.data_ptr_i8();
-    let out_ptr = output.data_ptr_f32_mut();
-
-    if input_ptr.is_null()
-        || weight_ptr.is_null()
-        || scale_ptr.is_null()
-        || zp_ptr.is_null()
-        || out_ptr.is_null()
+    if !matches!(input.dtype, DType::F32 | DType::F64)
+        || scale.dtype != input.dtype || weight.dtype != DType::I8 || zero_point.dtype != DType::I8
+        || weight.ndim != 2 || scale.ndim != 1 || zero_point.ndim != 1
     {
         return None;
     }
-
-    unsafe {
-        // For each batch element
-        for b in 0..batch_size {
-            let in_offset = b * in_features;
-            let out_offset = b * out_features;
-
-            // For each output feature
-            for o in 0..out_features {
-                let s = *scale_ptr.add(o);
-                let zp = *zp_ptr.add(o) as i32;
-
-                // Dot product with dequantization
-                // output[b, o] = sum_i(input[b, i] * (weight[o, i] - zp) * scale)
-                let mut acc = 0.0f32;
-
-                for i in 0..in_features {
-                    let w_i8 = *weight_ptr.add(o * in_features + i) as i32;
-                    let w_dequant = ((w_i8 - zp) as f32) * s;
-                    acc += *input_ptr.add(in_offset + i) * w_dequant;
-                }
-
-                *out_ptr.add(out_offset + o) = acc;
+    let input_shape = input.shape.get(..usize::from(input.ndim))?;
+    let (&width, prefix) = input_shape.split_last()?;
+    let channels = weight.shape[0];
+    let rows = prefix.iter().try_fold(1usize, |count, &dim| count.checked_mul(dim))?;
+    if weight.shape[1] != width || scale.shape[0] != channels || zero_point.shape[0] != channels
+        || input.numel != rows.checked_mul(width)? || weight.numel != channels.checked_mul(width)?
+        || scale.numel != channels || zero_point.numel != channels
+    {
+        return None;
+    }
+    let mut shape = input.shape;
+    shape[prefix.len()] = channels;
+    let mut output = TensorHandle::zeros(&shape[..input_shape.len()], input.dtype)?;
+    for row in 0..rows {
+        for channel in 0..channels {
+            let factor = scale.get_element_f64(channel)?;
+            let zero = zero_point.get_element_f64(channel)?;
+            let mut sum = 0.0;
+            for k in 0..width {
+                let x = input.get_element_f64(row * width + k)?;
+                let code = weight.get_element_f64(channel * width + k)? - zero;
+                sum = match input.dtype {
+                    DType::F32 => f64::from(sum as f32 + x as f32 * (code as f32 * factor as f32)),
+                    _ => sum + x * (code * factor),
+                };
             }
+            if !output.set_element_f64(row * channels + channel, sum) { return None; }
         }
     }
 
