@@ -9,10 +9,8 @@
 // internal model). The sync `PgConnection` stays canonical and
 // unchanged; an async wrapper is layered on top via:
 //
-//   1. A `spawn_blocking` task that takes ownership of one
-//      `PgConnection` and runs a blocking request loop. Blocking
-//      I/O on the dedicated blocking-pool thread is correct
-//      (`spawn_blocking`'s pool exists exactly for this).
+//   1. A worker operation opens one PgConnection and retains it for
+//      all requests. Empty mailboxes and full output channels yield.
 //
 //   2. A bounded mpsc channel of `PgRequest` enum values from the
 //      caller(s) into the actor.
@@ -82,7 +80,8 @@ mount core.async.channel.{
     Sender, Receiver, OneshotSender, OneshotReceiver,
     bounded_channel, oneshot,
 };
-mount core.async.task.{spawn_blocking, JoinHandle};
+mount core.async.task.{spawn_worker_operation, JoinHandle, WorkerOperation};
+mount core.sync.Send;
 
 // =============================================================================
 // Request / response ADTs
@@ -257,8 +256,7 @@ implement AsyncPgConnection {
     /// Issue a CancelRequest packet to the server asking it to
     /// abort the current query on this connection. Opens a
     /// FRESH TCP socket (CancelRequest spec — must NOT reuse
-    /// the busy session socket); fires from a spawn_blocking
-    /// task so it never round-trips through the actor.
+    /// the busy session socket). A separate worker sends the request.
     ///
     /// Best-effort — server may have already finished the query
     /// (returns Ok in that case; the cancel was a no-op).
@@ -288,14 +286,9 @@ implement AsyncPgConnection {
                 )));
             }
         };
-        let host = self.cancel_host.clone();
-        let port = self.cancel_port;
-        let pid = key.0;
-        let secret = key.1;
-        let jh = spawn_blocking(move || -> Result<(), DbError> {
-            core.database.postgres.connection.cancel_running_query_at(
-                &host, port, pid, secret, bind_local,
-            )
+        let jh = spawn_worker_operation(PgCancel {
+            host: self.cancel_host.clone(), port: self.cancel_port,
+            process_id: key.0, secret_key: key.1, bind_local,
         });
         match jh.await {
             Result.Ok(r)  => r,
@@ -343,7 +336,8 @@ implement AsyncPgConnection {
         -> Result<PgSimpleQueryResult, DbError>
     {
         let (rs, rr) = oneshot<Result<PgSimpleQueryResult, DbError>>();
-        match self.tx.send_async(ReqSimpleQuery {
+        let requests: &Sender<PgRequest> = &self.tx;
+        match requests.send_async(ReqSimpleQuery {
             sql: sql.clone(),
             reply: rs,
         }).await {
@@ -360,7 +354,8 @@ implement AsyncPgConnection {
     /// `command_tag` from CommandComplete.
     public async fn execute(&self, sql: &Text) -> Result<Text, DbError> {
         let (rs, rr) = oneshot<Result<Text, DbError>>();
-        match self.tx.send_async(ReqExecute {
+        let requests: &Sender<PgRequest> = &self.tx;
+        match requests.send_async(ReqExecute {
             sql: sql.clone(),
             reply: rs,
         }).await {
@@ -377,7 +372,8 @@ implement AsyncPgConnection {
     /// the actor and reports the round-trip success.
     public async fn ping(&self) -> Result<(), DbError> {
         let (rs, rr) = oneshot<Result<(), DbError>>();
-        match self.tx.send_async(ReqPing { reply: rs }).await {
+        let requests: &Sender<PgRequest> = &self.tx;
+        match requests.send_async(ReqPing { reply: rs }).await {
             Result.Ok(())  => {}
             Result.Err(_)  => { return Result.Err(actor_dropped("ping")); }
         }
@@ -395,7 +391,8 @@ implement AsyncPgConnection {
         -> Result<AsyncPgPreparedStatement, DbError>
     {
         let (rs, rr) = oneshot<Result<PgPreparedStatement, DbError>>();
-        match self.tx.send_async(ReqPrepare {
+        let requests: &Sender<PgRequest> = &self.tx;
+        match requests.send_async(ReqPrepare {
             sql: sql.clone(),
             reply: rs,
         }).await {
@@ -418,7 +415,8 @@ implement AsyncPgConnection {
         params: List<Maybe<List<Byte>>>,
     ) -> Result<PgSimpleQueryResult, DbError> {
         let (rs, rr) = oneshot<Result<PgSimpleQueryResult, DbError>>();
-        match self.tx.send_async(ReqExecutePrepared {
+        let requests: &Sender<PgRequest> = &self.tx;
+        match requests.send_async(ReqExecutePrepared {
             stmt: stmt.inner.clone(),
             params: params,
             reply: rs,
@@ -450,7 +448,8 @@ implement AsyncPgConnection {
         bindings: &Shared<List<Maybe<core.database.postgres.wire.typed.TypedValue>>>,
     ) -> Result<core.database.postgres.connection.PgTypedQueryResult, DbError> {
         let (rs, rr) = oneshot<Result<core.database.postgres.connection.PgTypedQueryResult, DbError>>();
-        match self.tx.send_async(ReqExecutePreparedTyped {
+        let requests: &Sender<PgRequest> = &self.tx;
+        match requests.send_async(ReqExecutePreparedTyped {
             stmt: stmt.inner.clone(),
             typed_params: bindings.clone(),
             reply: rs,
@@ -469,7 +468,8 @@ implement AsyncPgConnection {
         -> Result<(), DbError>
     {
         let (rs, rr) = oneshot<Result<(), DbError>>();
-        match self.tx.send_async(ReqClosePrepared {
+        let requests: &Sender<PgRequest> = &self.tx;
+        match requests.send_async(ReqClosePrepared {
             stmt: stmt.inner,
             reply: rs,
         }).await {
@@ -489,7 +489,8 @@ implement AsyncPgConnection {
     public async fn close(&self) -> Result<(), DbError> {
         let worker = self.join;
         let (rs, rr) = oneshot<Result<(), DbError>>();
-        match self.tx.send_async(ReqShutdown { reply: rs }).await {
+        let requests: &Sender<PgRequest> = &self.tx;
+        match requests.send_async(ReqShutdown { reply: rs }).await {
             Result.Ok(())  => {}
             Result.Err(_)  => { return Result.Err(actor_dropped("close")); }
         }
@@ -504,8 +505,7 @@ implement AsyncPgConnection {
 // Constructor — connect + spawn actor
 // =============================================================================
 
-/// Establish a sync `PgConnection`, hand it to a `spawn_blocking`
-/// actor task, return the caller-side handle.
+/// Start the worker and return the handle after the server completes startup.
 ///
 /// `mailbox_capacity` bounds how many requests can sit in-flight
 /// before `simple_query`/`execute` start to backpressure the
@@ -515,47 +515,76 @@ public async fn connect(
     cfg: &PgConfig,
     mailbox_capacity: Int,
 ) -> Result<AsyncPgConnection, DbError> {
-    // Connection setup is itself a sync call; offload to a
-    // blocking pool thread so the caller doesn't block.
-    let cfg_owned: PgConfig = *cfg;
-    let conn_jh = spawn_blocking(move || -> Result<PgConnection, DbError> {
-        core.database.postgres.connection.connect(&cfg_owned)
-    });
-    let conn: PgConnection = match conn_jh.await {
-        Result.Ok(r)  => r?,
-        Result.Err(_) => { return Result.Err(actor_dropped("connect: blocking-pool join")); }
-    };
-
-    // Snapshot connect endpoint + BackendKeyData BEFORE handing
-    // the conn to the actor — once the actor owns it, we can no
-    // longer read from the sync handle.
     let cancel_host = cfg.host.clone();
     let cancel_port = cfg.port;
-    let backend_key = conn.backend_key();
-
     let cap = if mailbox_capacity < 1 { 1 } else { mailbox_capacity };
     let (tx, rx) = bounded_channel<PgRequest>(cap);
-
-    let join = spawn_blocking(move || -> () {
-        run_actor(conn, rx);
-    });
-
-    Result.Ok(AsyncPgConnection {
-        tx: tx,
-        join: join,
-        cancel_host: cancel_host,
-        cancel_port: cancel_port,
-        backend_key: backend_key,
-    })
+    let (started, confirmation) = oneshot<Result<Maybe<(Int, Int)>, DbError>>();
+    let job = PgActor { cfg: *cfg, rx, started };
+    let join: JoinHandle<()> = spawn_worker_operation(job);
+    match confirmation.await {
+        Result.Ok(Result.Ok(backend_key)) => Result.Ok(AsyncPgConnection {
+            tx, join, cancel_host, cancel_port, backend_key,
+        }),
+        Result.Ok(Result.Err(error)) => Result.Err(error),
+        Result.Err(_) => Result.Err(actor_dropped("connect: blocking-pool join")),
+    }
 }
 
 // =============================================================================
-// Actor body — sync loop on the blocking pool
+// Actor body
 // =============================================================================
 
-/// Owns the `PgConnection` for its lifetime. Pulls requests from
-/// the mailbox synchronously (futex-block per `Receiver.recv`),
-/// dispatches one at a time, sends the response back. Exits on
+type affine PgCancel is {
+    host: Text, port: Int, process_id: Int, secret_key: Int, bind_local: Maybe<SocketAddr>,
+};
+
+// SocketAddr owns its address octets or segments, port and IPv6 scope.
+implement Send for PgCancel {}
+
+implement WorkerOperation for PgCancel {
+    type Output = Result<(), DbError>;
+
+    async fn run(self) -> Result<(), DbError> {
+        let PgCancel { host, port, process_id, secret_key, bind_local } = self;
+        core.database.postgres.connection.cancel_running_query_at(&host, port, process_id, secret_key, bind_local)
+    }
+}
+
+type affine PgActor is {
+    cfg: PgConfig,
+    rx: Receiver<PgRequest>,
+    started: OneshotSender<Result<Maybe<(Int, Int)>, DbError>>,
+};
+
+// Only connect constructs this job. Both channels are fresh and empty at
+// handoff. The worker exclusively owns the receiver and the startup sender.
+implement Send for PgActor where PgConfig: Send {}
+
+implement WorkerOperation for PgActor {
+    type Output = ();
+    async fn run(self) -> () { start_actor(self).await }
+}
+
+async fn start_actor(job: PgActor) {
+    let PgActor { cfg, rx, started } = job;
+    let conn: PgConnection = match core.database.postgres.connection.connect(&cfg) {
+        Result.Ok(connection) => connection,
+        Result.Err(error) => {
+            let _ = started.send(Result.Err(error));
+            return;
+        }
+    };
+    let delivered: Result<(), Result<Maybe<(Int, Int)>, DbError>> = started.send(Result.Ok(conn.backend_key()));
+    if delivered.is_err() {
+        let _ = conn.close();
+        return;
+    }
+    run_actor(conn, rx).await;
+}
+
+/// Owns the `PgConnection` for its lifetime. Awaits mailbox requests,
+/// dispatches one at a time and sends the response back. Exits on
 /// `ReqShutdown` or when the mailbox drops (every `Sender` gone).
 ///
 /// Carries an actor-local `PgStmtCache` (default cap 128) so
@@ -563,10 +592,10 @@ public async fn connect(
 /// same `PgPreparedStatement` handle and avoids the wire round-
 /// trip + server-side slot allocation. Eviction (LRU) issues
 /// `Close S name` on the wire so server-side state stays bounded.
-fn run_actor(mut conn: PgConnection, mut rx: Receiver<PgRequest>) {
+async fn run_actor(mut conn: PgConnection, mut rx: Receiver<PgRequest>) {
     let mut cache = PgStmtCache.new();
     loop {
-        match rx.recv() {
+        match rx.recv_fut().await {
             Maybe.None => {
                 // Every sender dropped — shut down. Best-effort
                 // drain of cached statements before disposing the
@@ -577,7 +606,8 @@ fn run_actor(mut conn: PgConnection, mut rx: Receiver<PgRequest>) {
                     let _ = conn.close_prepared(&drained[k]);
                     k = k + 1;
                 }
-                break;
+                let _ = conn.close();
+                return;
             }
             Maybe.Some(ReqSimpleQuery { sql, reply }) => {
                 let r = conn.simple_query(&sql);
@@ -640,10 +670,10 @@ fn run_actor(mut conn: PgConnection, mut rx: Receiver<PgRequest>) {
                 let _ = reply.send(r);
             }
             Maybe.Some(ReqCopyInOpen { sql, chunk_rx, ack }) => {
-                run_copy_in_subloop(&mut conn, &sql, chunk_rx, ack);
+                run_copy_in_subloop(&mut conn, &sql, chunk_rx, ack).await;
             }
             Maybe.Some(ReqCopyOutOpen { sql, chunk_tx, ack }) => {
-                run_copy_out_subloop(&mut conn, &sql, chunk_tx, ack);
+                run_copy_out_subloop(&mut conn, &sql, chunk_tx, ack).await;
             }
             Maybe.Some(ReqPrepare { sql, reply }) => {
 
@@ -709,7 +739,7 @@ fn run_actor(mut conn: PgConnection, mut rx: Receiver<PgRequest>) {
 // COPY IN sub-loop
 // =============================================================================
 
-fn run_copy_in_subloop(
+async fn run_copy_in_subloop(
     conn: &mut PgConnection,
     sql: &Text,
     mut chunk_rx: Receiver<CopyInChunk>,
@@ -724,7 +754,7 @@ fn run_copy_in_subloop(
     }
 
     loop {
-        match chunk_rx.recv() {
+        match chunk_rx.recv_fut().await {
             Maybe.None => {
                 // Channel closed without an explicit Done/Cancel —
                 // writer dropped. Best-effort cancel on the wire.
@@ -759,7 +789,7 @@ fn run_copy_in_subloop(
 // COPY OUT sub-loop
 // =============================================================================
 
-fn run_copy_out_subloop(
+async fn run_copy_out_subloop(
     conn: &mut PgConnection,
     sql: &Text,
     chunk_tx: Sender<core.database.postgres.async_copy.CopyOutEvent>,
@@ -776,22 +806,16 @@ fn run_copy_out_subloop(
     loop {
         match conn.read_copy_out_chunk() {
             Result.Ok(Maybe.Some(bytes)) => {
-                let _ = chunk_tx.send(
-                    CopyOutEvent.CoeBytes(bytes),
-                );
+                let _ = chunk_tx.send_async(CopyOutEvent.CoeBytes(bytes)).await;
             }
             Result.Ok(Maybe.None) => {
                 // CopyDone observed — drain to RFQ for the row count.
                 let r = conn.finish_copy_out_session();
-                let _ = chunk_tx.send(
-                    CopyOutEvent.CoeDone(r),
-                );
+                let _ = chunk_tx.send_async(CopyOutEvent.CoeDone(r)).await;
                 return;
             }
             Result.Err(e) => {
-                let _ = chunk_tx.send(
-                    CopyOutEvent.CoeDone(Result.Err(e)),
-                );
+                let _ = chunk_tx.send_async(CopyOutEvent.CoeDone(Result.Err(e))).await;
                 return;
             }
         }

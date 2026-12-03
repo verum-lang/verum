@@ -7,13 +7,12 @@
 //
 // Mirror of `core/database/postgres/async_connection.vr` against
 // the MySQL wire. Same actor-per-connection pattern: each
-// `MysqlConnection` runs on a dedicated `spawn_blocking` task; the
+// `MysqlConnection` is opened and used by one worker operation; the
 // caller-side `AsyncMysqlConnection` is an mpsc Sender + actor
 // JoinHandle.
 //
-// Sync MysqlConnection canonical / unchanged. All blocking I/O
-// stays on the dedicated blocking-pool thread; the async executor
-// is never blocked.
+// The worker awaits mailbox requests and sends their results back through
+// oneshots. The public handle is published after the server handshake.
 //
 // V0 surface — covers the canonical operations used by every
 // AsyncMysqlDatabase consumer:
@@ -66,7 +65,8 @@ mount core.async.channel.{
     Sender, Receiver, OneshotSender,
     bounded_channel, oneshot,
 };
-mount core.async.task.{spawn_blocking, JoinHandle};
+mount core.async.task.{spawn_worker_operation, JoinHandle, WorkerOperation};
+mount core.sync.Send;
 
 // =============================================================================
 // Request enum
@@ -212,8 +212,7 @@ implement AsyncMysqlConnection {
     /// connection. Best-effort — server may have already
     /// finished the query.
     ///
-    /// Bypasses the actor entirely: spawn_blocking opens a fresh
-    /// sync MysqlConnection using the cached cfg, sends the
+    /// A separate worker opens a fresh MysqlConnection using the cached cfg, sends the
     /// KILL command, closes. The actor's connection stays
     /// blocked on its current read, but the server-side query
     /// terminates with ER_QUERY_INTERRUPTED so the actor's
@@ -247,21 +246,8 @@ implement AsyncMysqlConnection {
     }
 
     async fn fire_kill(&self, full_session: Bool) -> Result<(), DbError> {
-        let cfg: MysqlConfig = self.cancel_cfg;
-        let conn_id = self.connection_id;
-        let jh = spawn_blocking(move || -> Result<(), DbError> {
-            let mut side = core.database.mysql.connection.connect(&cfg)?;
-            let sql = if full_session {
-                f"KILL {conn_id}"
-            } else {
-                f"KILL QUERY {conn_id}"
-            };
-            let r = side.simple_query(&sql);
-            let _ = side.close();
-            match r {
-                Result.Ok(_)  => Result.Ok(()),
-                Result.Err(e) => Result.Err(e),
-            }
+        let jh = spawn_worker_operation(MysqlCancel {
+            cfg: self.cancel_cfg, conn_id: self.connection_id, full_session,
         });
         match jh.await {
             Result.Ok(r)  => r,
@@ -295,7 +281,8 @@ implement AsyncMysqlConnection {
         -> Result<MySimpleQueryResult, DbError>
     {
         let (rs, rr) = oneshot<Result<MySimpleQueryResult, DbError>>();
-        match self.tx.send_async(MyReqSimpleQuery {
+        let requests: &Sender<MysqlRequest> = &self.tx;
+        match requests.send_async(MyReqSimpleQuery {
             sql: sql.clone(),
             reply: rs,
         }).await {
@@ -310,7 +297,8 @@ implement AsyncMysqlConnection {
 
     public async fn execute(&self, sql: &Text) -> Result<Int, DbError> {
         let (rs, rr) = oneshot<Result<Int, DbError>>();
-        match self.tx.send_async(MyReqExecute {
+        let requests: &Sender<MysqlRequest> = &self.tx;
+        match requests.send_async(MyReqExecute {
             sql: sql.clone(),
             reply: rs,
         }).await {
@@ -331,7 +319,8 @@ implement AsyncMysqlConnection {
         -> Result<List<MySimpleQueryResult>, DbError>
     {
         let (rs, rr) = oneshot<Result<List<MySimpleQueryResult>, DbError>>();
-        match self.tx.send_async(MyReqMultiQuery {
+        let requests: &Sender<MysqlRequest> = &self.tx;
+        match requests.send_async(MyReqMultiQuery {
             sql: sql.clone(),
             reply: rs,
         }).await {
@@ -346,7 +335,8 @@ implement AsyncMysqlConnection {
 
     public async fn ping(&self) -> Result<(), DbError> {
         let (rs, rr) = oneshot<Result<(), DbError>>();
-        match self.tx.send_async(MyReqPing { reply: rs }).await {
+        let requests: &Sender<MysqlRequest> = &self.tx;
+        match requests.send_async(MyReqPing { reply: rs }).await {
             Result.Ok(()) => {}
             Result.Err(_) => { return Result.Err(actor_dropped("ping")); }
         }
@@ -359,7 +349,8 @@ implement AsyncMysqlConnection {
     public async fn close(&self) -> Result<(), DbError> {
         let worker = self.join;
         let (rs, rr) = oneshot<Result<(), DbError>>();
-        match self.tx.send_async(MyReqShutdown { reply: rs }).await {
+        let requests: &Sender<MysqlRequest> = &self.tx;
+        match requests.send_async(MyReqShutdown { reply: rs }).await {
             Result.Ok(()) => {}
             Result.Err(_) => { return Result.Err(actor_dropped("close")); }
         }
@@ -377,7 +368,8 @@ implement AsyncMysqlConnection {
         -> Result<AsyncMysqlPreparedStatement, DbError>
     {
         let (rs, rr) = oneshot<Result<MysqlPreparedStatement, DbError>>();
-        match self.tx.send_async(MyReqPrepare {
+        let requests: &Sender<MysqlRequest> = &self.tx;
+        match requests.send_async(MyReqPrepare {
             sql: sql.clone(),
             reply: rs,
         }).await {
@@ -408,7 +400,8 @@ implement AsyncMysqlConnection {
         bindings: &Shared<List<StmtParam>>,
     ) -> Result<MysqlPreparedResult, DbError> {
         let (rs, rr) = oneshot<Result<MysqlPreparedResult, DbError>>();
-        match self.tx.send_async(MyReqExecutePrepared {
+        let requests: &Sender<MysqlRequest> = &self.tx;
+        match requests.send_async(MyReqExecutePrepared {
             stmt: stmt.inner.clone(),
             params: bindings.clone(),
             reply: rs,
@@ -427,7 +420,8 @@ implement AsyncMysqlConnection {
         -> Result<(), DbError>
     {
         let (rs, rr) = oneshot<Result<(), DbError>>();
-        match self.tx.send_async(MyReqClosePrepared {
+        let requests: &Sender<MysqlRequest> = &self.tx;
+        match requests.send_async(MyReqClosePrepared {
             stmt: stmt.inner,
             reply: rs,
         }).await {
@@ -472,40 +466,73 @@ public async fn connect(
     cfg: &MysqlConfig,
     mailbox_capacity: Int,
 ) -> Result<AsyncMysqlConnection, DbError> {
-    let cfg_owned: MysqlConfig = *cfg;
     let cancel_cfg: MysqlConfig = *cfg;
-    let conn_jh: JoinHandle<Result<MysqlConnection, DbError>> =
-        spawn_blocking(move || -> Result<MysqlConnection, DbError> {
-        core.database.mysql.connection.connect(&cfg_owned)
-    });
-    let conn: MysqlConnection = match conn_jh.await {
-        Result.Ok(r)  => r?,
-        Result.Err(_) => { return Result.Err(actor_dropped("connect: blocking-pool join")); }
-    };
-
-    // Snapshot connection_id BEFORE handing the conn to the
-    // actor — once the actor owns it, we can no longer read
-    // from the sync handle.
-    let connection_id = conn.connection_id();
-
     let cap = if mailbox_capacity < 1 { 1 } else { mailbox_capacity };
     let (tx, rx) = bounded_channel<MysqlRequest>(cap);
-
-    let join = spawn_blocking(move || -> () {
-        run_actor(conn, rx);
-    });
-
-    Result.Ok(AsyncMysqlConnection {
-        tx: tx,
-        join: join,
-        connection_id: connection_id,
-        cancel_cfg: cancel_cfg,
-    })
+    let (started, confirmation) = oneshot<Result<Int, DbError>>();
+    let job = MysqlActor { cfg: *cfg, rx, started };
+    let join: JoinHandle<()> = spawn_worker_operation(job);
+    match confirmation.await {
+        Result.Ok(Result.Ok(connection_id)) => Result.Ok(AsyncMysqlConnection {
+            tx, join, connection_id, cancel_cfg,
+        }),
+        Result.Ok(Result.Err(error)) => Result.Err(error),
+        Result.Err(_) => Result.Err(actor_dropped("connect: blocking-pool join")),
+    }
 }
 
 // =============================================================================
 // Actor body
 // =============================================================================
+
+type affine MysqlCancel is { cfg: MysqlConfig, conn_id: Int, full_session: Bool };
+
+implement Send for MysqlCancel where MysqlConfig: Send {}
+
+implement WorkerOperation for MysqlCancel {
+    type Output = Result<(), DbError>;
+
+    async fn run(self) -> Result<(), DbError> {
+        let MysqlCancel { cfg, conn_id, full_session } = self;
+        let mut side = core.database.mysql.connection.connect(&cfg)?;
+        let sql = if full_session { f"KILL {conn_id}" } else { f"KILL QUERY {conn_id}" };
+        let result = side.simple_query(&sql);
+        let _ = side.close();
+        match result { Result.Ok(_) => Result.Ok(()), Result.Err(error) => Result.Err(error) }
+    }
+}
+
+type affine MysqlActor is {
+    cfg: MysqlConfig,
+    rx: Receiver<MysqlRequest>,
+    started: OneshotSender<Result<Int, DbError>>,
+};
+
+// Only connect constructs this job. Both channels are fresh and empty at
+// handoff. The worker exclusively owns the receiver and the startup sender.
+implement Send for MysqlActor where MysqlConfig: Send {}
+
+implement WorkerOperation for MysqlActor {
+    type Output = ();
+    async fn run(self) -> () { start_actor(self).await }
+}
+
+async fn start_actor(job: MysqlActor) {
+    let MysqlActor { cfg, rx, started } = job;
+    let conn: MysqlConnection = match core.database.mysql.connection.connect(&cfg) {
+        Result.Ok(connection) => connection,
+        Result.Err(error) => {
+            let _ = started.send(Result.Err(error));
+            return;
+        }
+    };
+    let delivered: Result<(), Result<Int, DbError>> = started.send(Result.Ok(conn.connection_id()));
+    if delivered.is_err() {
+        let _ = conn.close();
+        return;
+    }
+    run_actor(conn, rx).await;
+}
 
 /// Owns the `MysqlConnection` for its lifetime. Carries an actor-
 /// local `MysqlStmtCache` (default cap 128) so `MyReqPrepare`
@@ -514,10 +541,10 @@ public async fn connect(
 /// COM_STMT_PREPARE / statement_id allocation. Eviction (LRU)
 /// issues `COM_STMT_CLOSE` so server-side state stays bounded.
 /// Mirrors the PG actor cache shipped at 9330582e.
-fn run_actor(mut conn: MysqlConnection, mut rx: Receiver<MysqlRequest>) {
+async fn run_actor(mut conn: MysqlConnection, mut rx: Receiver<MysqlRequest>) {
     let mut cache = MysqlStmtCache.new();
     loop {
-        match rx.recv() {
+        match rx.recv_fut().await {
             Maybe.None => {
                 // Every sender dropped — drain the cache + close
                 // each cached statement on the wire before disposing
@@ -528,7 +555,8 @@ fn run_actor(mut conn: MysqlConnection, mut rx: Receiver<MysqlRequest>) {
                     let _ = conn.close_prepared(&drained[k]);
                     k = k + 1;
                 }
-                break;
+                let _ = conn.close();
+                return;
             }
             Maybe.Some(MyReqSimpleQuery { sql, reply }) => {
                 let r = conn.simple_query(&sql);
@@ -589,7 +617,7 @@ fn run_actor(mut conn: MysqlConnection, mut rx: Receiver<MysqlRequest>) {
                 let _ = reply.send(r);
             }
             Maybe.Some(MyReqLoadDataLocalOpen { sql, chunk_rx, ack }) => {
-                run_load_data_subloop(&mut conn, &sql, chunk_rx, ack);
+                run_load_data_subloop(&mut conn, &sql, chunk_rx, ack).await;
             }
             Maybe.Some(MyReqPrepare { sql, reply }) => {
 
@@ -645,7 +673,7 @@ fn run_actor(mut conn: MysqlConnection, mut rx: Receiver<MysqlRequest>) {
 // LOAD DATA LOCAL INFILE sub-loop
 // =============================================================================
 
-fn run_load_data_subloop(
+async fn run_load_data_subloop(
     conn: &mut MysqlConnection,
     sql: &Text,
     mut chunk_rx: Receiver<LoadDataChunk>,
@@ -660,7 +688,7 @@ fn run_load_data_subloop(
     }
 
     loop {
-        match chunk_rx.recv() {
+        match chunk_rx.recv_fut().await {
             Maybe.None => {
                 // Writer dropped without explicit Done/Cancel —
                 // best-effort cancel on the wire.

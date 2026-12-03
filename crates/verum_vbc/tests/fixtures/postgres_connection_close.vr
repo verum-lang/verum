@@ -12,6 +12,10 @@ async fn probe_connection_shutdown() -> Int {
     if !closed_actor(connection.close().await) || !closed_actor(other.close().await) { return -3; }
     if !closed_actor(other.ping().await) { return -4; }
     if !(other.prepare(&"SELECT 1").await is Result.Err(DbError.Adapter(_))) { return -5; }
+    match other.execute(&"UPDATE inventory SET available = 7").await {
+        Result.Err(DbError.Adapter(error)) if *error.code() == "ACTOR_CLOSED" => {}
+        _ => { return -6; }
+    }
     73
 }
 

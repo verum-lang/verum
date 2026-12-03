@@ -3,7 +3,7 @@ base/protocols.vr From From@T.from Default
 collections/list.vr Clone@List<T>.clone List<T>.as_ptr
 base/ops.vr ControlFlow Never Try FromResidual Index Index#index IndexMut IndexMut#index_mut
 base/primitives.vr PartialEq@Bool.eq Clone@Byte.clone Clone@Int.clone Char.encode_utf8
-database/common/error.vr ConstraintKind ErrorCategory ViolationDetection ConstraintViolation AdapterSpecific.message AdapterSpecific.matches_code SqlState.parse SqlState.code SqlState.is_retryable DbError.is_retryable PartialEq@AdapterId.eq SqlState.class
+database/common/error.vr ConstraintKind ErrorCategory ViolationDetection ConstraintViolation AdapterSpecific.message AdapterSpecific.matches_code SQLSTATE_INTERNAL_ERROR SqlState.parse SqlState.code SqlState.is_retryable DbError.is_retryable PartialEq@AdapterId.eq SqlState.class
 text/text.vr Text.eq PartialEq@Text.eq Text.as_bytes Text.as_str Text.push Text.push_byte Text.grow
 intrinsics/runtime/text.vr text_eq char_encode_utf8
 database/mysql/async_connection.vr AsyncMysqlConnection.close_prepared AsyncMysqlConnection.execute_prepared_request AsyncMysqlPreparedStatement.inner
@@ -18,4 +18,4 @@ collections/slice.vr [T].len [T].to_list [T].as_ptr
 base/mod.vr Text
 intrinsics/memory.vr slice_len slice_as_ptr
 database/common/query.vr sql_fingerprint matches_sql
-hash/fast/fnv.vr fnv1a_64 FNV_OFFSET_64 FNV_PRIME_64
+hash/fast/fnv.vr fnv1a_64 FNV_OFFSET_64 FNV_PRIME_64 Fnv1a64 Fnv1a64.new Fnv1a64.update Fnv1a64.finalize
