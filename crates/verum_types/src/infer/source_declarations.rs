@@ -409,6 +409,45 @@ impl TypeChecker {
     }
 
     /// A source module may privately mount an archive-only declaration in a public signature.
+    fn visit_declaring_type_mounts(
+        &self,
+        name: &str,
+        mut visit: impl FnMut(ModulePath, MountTargetKind, bool),
+    ) {
+        let owner = ModulePath::from_str(self.current_module_path.as_str());
+        self.with_declaring_source_items(&self.current_module_path, |items| {
+            for item in items {
+                if let verum_ast::ItemKind::Mount(mount) = &item.kind
+                    && self.cfg_evaluator.should_include_item(item)
+                {
+                    source_mount_targets(mount, &owner, name, |path, kind| {
+                        visit(path, kind, mount.span.is_empty());
+                    });
+                }
+            }
+        });
+    }
+
+    /// A named mount identifies a declaration even when the archive has not
+    /// loaded a type template for that name. Keep aliases and re-exports tied
+    /// to the item selected by the mount in this source file.
+    pub(super) fn archive_type_key_in_scope(&self, name: &str) -> Option<Text> {
+        let mut targets = Set::new();
+        self.visit_declaring_type_mounts(name, |path, kind, _| {
+            if matches!(kind, MountTargetKind::Named) { targets.insert(path); }
+        });
+        let mut targets = targets.into_iter();
+        let Some(target) = targets.next() else {
+            return self.lookup_type_mount_scoped_with_key(name, "").map(|(_, key)| key);
+        };
+        if targets.next().is_some() { return None; }
+        let path = target.to_string();
+        let (module, leaf) = path.rsplit_once('.')?;
+        let (declared, owner) = self.reexport_source_module_for(module, leaf)
+            .unwrap_or_else(|| (leaf.into(), module.into()));
+        Some(format!("{owner}.{declared}").into())
+    }
+
     fn source_mounted_archive_type(
         &mut self,
         head: &str,
@@ -418,42 +457,33 @@ impl TypeChecker {
         let Some(metadata) = self.core_metadata.as_ref() else {
             return Ok(None);
         };
-        let owner = ModulePath::from_str(self.current_module_path.as_str());
         let mut targets = Set::new();
         let mut explicit_globs = Vec::new();
         let mut implicit_globs = Vec::new();
-        self.with_declaring_source_items(&self.current_module_path, |items| {
-            for item in items {
-                if let verum_ast::ItemKind::Mount(mount) = &item.kind
-                    && self.cfg_evaluator.should_include_item(item)
+        self.visit_declaring_type_mounts(head, |path, kind, implicit| match kind {
+            MountTargetKind::Named => {
+                targets.insert(path);
+            }
+            MountTargetKind::Glob if tail.is_empty() => {
+                let module = path.to_string();
+                let (leaf, declared_owner) = self
+                    .reexport_source_module_for(&module, head)
+                    .unwrap_or_else(|| (head.into(), module.into()));
+                let key: Text = format!("{declared_owner}.{leaf}").into();
+                if Self::metadata_type_with_declaring_key(metadata, &key)
+                    .is_some_and(|descriptor| descriptor.is_public)
                 {
-                    source_mount_targets(mount, &owner, head, |path, kind| match kind {
-                        MountTargetKind::Named => {
-                            targets.insert(path);
-                        }
-                        MountTargetKind::Glob if tail.is_empty() => {
-                            let module = path.to_string();
-                            let (leaf, declared_owner) = self
-                                .reexport_source_module_for(&module, head)
-                                .unwrap_or_else(|| (head.into(), module.into()));
-                            let key: Text = format!("{declared_owner}.{leaf}").into();
-                            if Self::metadata_type_with_declaring_key(metadata, &key)
-                                .is_some_and(|descriptor| descriptor.is_public)
-                            {
-                                // The language injector prepends a synthetic prelude mount.
-                                // User-written mounts have priority, independent of source order.
-                                let globs = if mount.span.is_empty() {
-                                    &mut implicit_globs
-                                } else {
-                                    &mut explicit_globs
-                                };
-                                globs.push((leaf, declared_owner, path));
-                            }
-                        }
-                        MountTargetKind::Glob => {}
-                    });
+                    // The language injector prepends a synthetic prelude mount.
+                    // User-written mounts have priority, independent of source order.
+                    let globs = if implicit {
+                        &mut implicit_globs
+                    } else {
+                        &mut explicit_globs
+                    };
+                    globs.push((leaf, declared_owner, path));
                 }
             }
+            MountTargetKind::Glob => {}
         });
         let mut paths = targets.into_iter();
         let Some(path) = paths.next() else {

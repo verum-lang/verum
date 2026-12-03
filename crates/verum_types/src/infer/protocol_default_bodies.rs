@@ -70,8 +70,17 @@ impl TypeChecker {
             let source_errors = checker.diagnostic_sources.len();
             let mut result = checker.check_function(function);
             if consuming {
+                let needs_receiver = match &result {
+                    Err(TypeError::DanglingReference { var, .. }) => var.as_str() == "self",
+                    Err(TypeError::OtherWithCodeSpanned { code, span, .. }) if code.as_str() == "E312" => {
+                        checker.type_registry.bound_member(*span).is_some_and(|member|
+                            member.kind == crate::core_metadata::ReceiverKind::SelfValue
+                                && checker.current_self_type.as_ref() == Some(&member.receiver))
+                    }
+                    _ => false,
+                };
                 if let Some(output) = &function.return_type
-                    && matches!(&result, Err(TypeError::DanglingReference {var, ..}) if var.as_str() == "self")
+                    && needs_receiver
                     && diagnostics.1 == checker.deferred_soundness_errors.len()
                     && checker.diagnostics.len() - diagnostics.0 == checker.diagnostic_sources.len() - source_errors
                     && checker.diagnostic_sources.iter().skip(source_errors)

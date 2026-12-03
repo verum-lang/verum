@@ -1056,6 +1056,7 @@ impl TypeChecker {
     /// A named function has no capture storage; a closure keeps its real loans.
     pub(super) fn verified_consuming_operand_origins(
         &mut self, receiver: &Expr, arguments: &[Expr], result: &Type, site: verum_ast::Span,
+        conditional_self: Option<List<RecordReceiver>>,
     ) -> Option<List<RecordReceiver>> {
         // A selected override can forward a single whole parameter. The
         // other operands are consumed normally, without lending their slots.
@@ -1069,7 +1070,9 @@ impl TypeChecker {
             return Some(origins);
         }
         let ty = self.observed_operand_type(receiver)?;
-        let mut origins = if self.carries_stored_loan(&ty) {
+        let mut origins = if let Some(payload) = conditional_self {
+            payload
+        } else if self.carries_stored_loan(&ty) {
             if !self.observed_known_owned_payload(receiver) { return None; }
             self.observed_operand_origins(receiver)?
         } else {

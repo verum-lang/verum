@@ -1,0 +1,58 @@
+// @test: run
+// @level: L2
+// @tags: iterator, ownership
+
+module iterator_reduce_result_origin;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+
+type OneItem is { item: &Int, emitted: Bool };
+implement Iterator for OneItem {
+    type Item = &Int;
+
+    fn next(&mut self) -> Maybe<&Int> {
+        if self.emitted { return Maybe.None; }
+        self.emitted = true;
+        Maybe.Some(self.item)
+    }
+}
+
+type CustomFold is { remaining: Int };
+implement Iterator for CustomFold {
+    type Item = Int;
+
+    fn next(&mut self) -> Maybe<Int> {
+        if self.remaining == 0 { return Maybe.None; }
+        self.remaining -= 1;
+        Maybe.Some(self.remaining)
+    }
+
+    fn fold<B, F: fn(B, Self.Item) -> B>(self, initial: B, step: F) -> B {
+        step(initial, 40)
+    }
+}
+
+fn add(left: Int, right: Int) -> Int { left + right }
+fn latest(left: &Int, right: &Int) -> &Int { right }
+
+fn reduce_item(item: &Int) -> Maybe<&Int> {
+    let cursor = OneItem { item: item, emitted: false };
+    cursor.reduce(latest)
+}
+
+fn probe_reduce() -> Int {
+    let empty = CustomFold { remaining: 0 }.reduce(add);
+    assert(empty is Maybe.None);
+    let reduced = CustomFold { remaining: 4 }.reduce(add);
+    match reduced {
+        Maybe.Some(value) => assert_eq(value, 43),
+        Maybe.None => panic("expected a first item"),
+    }
+    let outside = 73;
+    match reduce_item(&outside) {
+        Maybe.Some(item) => *item,
+        Maybe.None => 0,
+    }
+}
+
+fn main() { assert_eq(probe_reduce(), 73); }

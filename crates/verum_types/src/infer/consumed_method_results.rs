@@ -8,14 +8,21 @@ use verum_ast::{
     Expr, ExprKind, PathSegment, Span,
     ty::{ConsumedResultCondition, ConsumedResultSubject},
 };
-use verum_common::{List, Shared, Text};
+use verum_common::{List, Set, Shared, Text};
+
+enum ReceiverRequirement {
+    Check(ConsumedResultCondition),
+    Finish((Text, Text)),
+}
 
 impl TypeChecker {
-    pub(in crate::infer) fn consumed_receiver_payload(
+    /// Only the lexical receiver of this very consuming default can defer one
+    /// of its member requirements to the implementation selected by its caller.
+    fn conditional_self_receiver(
         &mut self,
         receiver: &Expr,
         selected: &crate::type_registry::BoundMember,
-    ) -> Option<List<RecordReceiver>> {
+    ) -> Option<Span> {
         let (function, output) = self.source_type_registration.consumed_default_scope?;
         if self.current_function_return_span != Some(output)
             || self.closure_return_depth().is_some()
@@ -35,24 +42,40 @@ impl TypeChecker {
         };
         if !self.unifier.is_rigid(*binder)
             || !self.types_equivalent(&selected.receiver, &Type::Var(*binder))
-            || !selected.kind.meta().is_borrowed
             || !selected.arguments.is_empty()
         {
             return None;
         }
+        Some(function)
+    }
+
+    pub(in crate::infer) fn consumed_receiver_payload(
+        &mut self,
+        receiver: &Expr,
+        selected: &crate::type_registry::BoundMember,
+    ) -> Option<List<RecordReceiver>> {
+        if !selected.kind.meta().is_borrowed {
+            return None;
+        }
+        let function = self.conditional_self_receiver(receiver, selected)?;
         let condition = ConsumedResultCondition {
             subject: ConsumedResultSubject::Receiver,
             protocol: selected.protocol.clone(),
             method: selected.name.clone(),
         };
+        let origins = self.lexical_self_payload(receiver)?;
+        self.type_registry
+            .retain_consumed_result_condition(function, condition);
+        Some(origins)
+    }
+
+    fn lexical_self_payload(&mut self, receiver: &Expr) -> Option<List<RecordReceiver>> {
         let place = self.ctx.env.record_source("self", false)?;
         if !self.check_payload_origin_observation(&place, receiver.span) {
             return None;
         }
         let mut origins = self.ctx.env.reference_candidates("self");
         origins.retain(|origin| origin != &place);
-        self.type_registry
-            .retain_consumed_result_condition(function, condition);
         Some(origins)
     }
 
@@ -75,9 +98,37 @@ impl TypeChecker {
             self.module_registry.read().clone(),
         ));
         let mut remaining = MAX_SOURCE_CALL_STEPS;
-        for condition in conditions {
+        if conditions.len() > remaining {
+            return Err(unavailable("too many result requirements"));
+        }
+        let mut pending: List<_> = conditions
+            .iter()
+            .cloned()
+            .map(ReceiverRequirement::Check)
+            .collect();
+        let mut active = Set::new();
+        let mut completed = Set::new();
+        while let Some(visit) = pending.pop() {
+            let condition = match visit {
+                ReceiverRequirement::Check(condition) => condition,
+                ReceiverRequirement::Finish(key) => {
+                    active.remove(&key);
+                    completed.insert(key);
+                    continue;
+                }
+            };
+            remaining = remaining
+                .checked_sub(1)
+                .ok_or_else(|| unavailable("too many result requirements"))?;
             if condition.subject != ConsumedResultSubject::Receiver {
                 return Err(unavailable("the requirement names another receiver"));
+            }
+            let key = (condition.protocol.clone(), condition.method.clone());
+            if completed.contains(&key) {
+                continue;
+            }
+            if active.contains(&key) {
+                return Err(unavailable("cyclic consuming method requirements"));
             }
             let bound =
                 crate::protocol::ProtocolBound::simple(Self::text_to_path(&condition.protocol));
@@ -122,11 +173,8 @@ impl TypeChecker {
             else {
                 return Err(unavailable("the required member has no function signature"));
             };
-            if !kind.meta().is_borrowed
-                || method.is_async
-                || !method.type_param_names.is_empty()
+            if method.is_async
                 || !method.context_requirements.is_empty()
-                || !params.is_empty()
                 || contexts
                     .as_ref()
                     .is_some_and(|contexts| !contexts.is_empty())
@@ -137,11 +185,112 @@ impl TypeChecker {
                         || scope.extern_abi.is_some()
                 })
             {
-                return Err(unavailable("the required member is not a synchronous borrow without ordinary arguments"));
+                return Err(unavailable(
+                    "the required member is not a checked synchronous method",
+                ));
+            }
+            if kind == ReceiverKind::SelfValue {
+                if !method.has_default
+                    || !method
+                        .scope
+                        .as_ref()
+                        .is_some_and(|scope| scope.checks_consumed_result)
+                {
+                    return Err(unavailable(
+                        "the consuming method has no checked default declaration",
+                    ));
+                }
+                let implementation = {
+                    let protocols = self.protocol_checker.read();
+                    protocols
+                        .find_impl_for_instantiation(receiver, &bound.protocol, &[])
+                        .and_then(|(implementation, _)| {
+                            protocols
+                                .source_member_for_implementation(implementation, &condition.method)
+                        })
+                }
+                .ok_or_else(|| unavailable("the consuming implementation is unresolved"))?;
+                if let (owner, block, Some(index)) = &implementation {
+                    let Some(verum_ast::decl::ImplItemKind::Function(selected)) =
+                        block.items.get(*index).map(|item| &item.kind)
+                    else {
+                        return Err(unavailable("the consuming override has no source"));
+                    };
+                    if !self.check_consuming_parameter_body(owner, block, selected)? {
+                        return Err(unavailable(
+                            "the consuming override has no checked result origin",
+                        ));
+                    }
+                    completed.insert(key);
+                    continue;
+                }
+                let nested = if let Some(conditions) = method
+                    .scope
+                    .as_ref()
+                    .and_then(|scope| scope.consumed_results.as_ref())
+                {
+                    conditions.clone()
+                } else {
+                    let protocol = self
+                        .protocol_checker
+                        .read()
+                        .lookup_protocol(&bound.protocol)
+                        .cloned()
+                        .ok_or_else(|| {
+                            unavailable("the consuming protocol declaration is missing")
+                        })?;
+                    let (owner, source, declaration) = self
+                        .protocol_default_source(&protocol, &condition.method)
+                        .ok_or_else(|| {
+                            unavailable("the consuming method has no published conditions or body")
+                        })?;
+                    if let Some(known) = self
+                        .type_registry
+                        .consumed_result_conditions(declaration.span)
+                    {
+                        List::from(known)
+                    } else {
+                        let mut checker = self
+                            .prepare_callable_evidence(&owner, source.source.module(), &graph)
+                            .ok_or_else(|| {
+                                unavailable(
+                                    "cannot check the declaring module of the consuming method",
+                                )
+                            })?;
+                        checker.check_selected_protocol_default(&protocol, &[], &declaration)?;
+                        checker
+                            .type_registry
+                            .consumed_result_conditions(declaration.span)
+                            .map(List::from)
+                            .ok_or_else(|| {
+                                unavailable(
+                                    "the consuming method did not establish its result origins",
+                                )
+                            })?
+                    }
+                };
+                if nested.len() > remaining.saturating_sub(pending.len()) {
+                    return Err(unavailable("too many result requirements"));
+                }
+                active.insert(key.clone());
+                pending.push(ReceiverRequirement::Finish(key));
+                pending.extend(nested.into_iter().map(ReceiverRequirement::Check));
+                continue;
+            }
+            if !kind.meta().is_borrowed || !params.is_empty() || !method.type_param_names.is_empty()
+            {
+                return Err(unavailable(
+                    "the required borrow has ordinary inputs or local type parameters",
+                ));
             }
             let output =
                 self.resolve_method_output_projections(return_type, receiver, &bound.protocol);
-            if !self.carries_stored_loan(&output) {
+            // The default can subsequently consume this receiver. Its mutable
+            // member must preserve the stored loans even when specialization
+            // makes the member's own result a scalar.
+            let checks_write = kind == ReceiverKind::SelfMut && self.carries_stored_loan(receiver);
+            if !checks_write && !self.carries_stored_loan(&output) {
+                completed.insert(key);
                 continue;
             }
             let body = self
@@ -153,7 +302,9 @@ impl TypeChecker {
                     &graph,
                     &mut remaining,
                 )
-                .ok_or_else(|| unavailable("the selected borrowed member has no checked structural result"))?;
+                .ok_or_else(|| {
+                    unavailable("the selected borrowed member has no checked structural result")
+                })?;
             if !self.borrowed_method_returns_payload(
                 &body,
                 receiver,
@@ -161,8 +312,11 @@ impl TypeChecker {
                 kind == ReceiverKind::SelfMut,
                 site,
             ) {
-                return Err(unavailable("the selected borrowed member can return a loan of its storage"));
+                return Err(unavailable(
+                    "the selected borrowed member can return a loan of its storage",
+                ));
             }
+            completed.insert(key);
         }
         Ok(())
     }
@@ -172,23 +326,25 @@ impl TypeChecker {
     pub(in crate::infer) fn check_bound_consuming_result(
         &mut self,
         member: &crate::type_registry::BoundMember,
+        receiver: &Expr,
         span: Span,
         result: &Type,
         argument_count: usize,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<Option<List<RecordReceiver>>> {
         if member.kind != ReceiverKind::SelfValue
             || !member.arguments.is_empty()
             || !self.carries_stored_loan(result)
         {
-            return Ok(());
+            return Ok(None);
         }
+        let conditional = self.conditional_self_receiver(receiver, member);
         let body = {
             let protocols = self.protocol_checker.read();
             let Some(protocol) = protocols.get_protocol_definition(&member.protocol) else {
-                return Ok(());
+                return Ok(None);
             };
             let Some(method) = protocol.methods.get(&member.name) else {
-                return Ok(());
+                return Ok(None);
             };
             if !method.has_default
                 || !method.scope.as_ref().is_some_and(|scope| scope.checks_consumed_result)
@@ -206,21 +362,30 @@ impl TypeChecker {
                     .is_some_and(|parameters| parameters.is_empty())
                 || !matches!(&method.ty, Type::Function{params,..} if params.len() == argument_count)
             {
-                return Ok(());
+                return Ok(None);
+            }
+            if let Some(function) = conditional {
+                self.type_registry.retain_consumed_result_condition(function, ConsumedResultCondition {
+                    subject: ConsumedResultSubject::Receiver,
+                    protocol: member.protocol.clone(),
+                    method: member.name.clone(),
+                });
+                drop(protocols);
+                return Ok(self.lexical_self_payload(receiver));
             }
             match method
                 .scope
                 .as_ref()
                 .and_then(|scope| scope.consumed_results.as_deref())
             {
-                Some([]) => return Ok(()),
+                Some([]) => return Ok(None),
                 Some(_) => None,
                 None => self.protocol_default_source(protocol, &member.name),
             }
         };
         if let Some((owner, selected, declaration)) = body {
             if !verum_ast::source_signature::needs_checked_consumed_default(&declaration) {
-                return Ok(());
+                return Ok(None);
             }
             if self
                 .type_registry
@@ -265,7 +430,7 @@ impl TypeChecker {
                 .consumed_result_conditions(declaration.span)
                 .is_some_and(<[_]>::is_empty)
             {
-                return Ok(());
+                return Ok(None);
             }
         }
         if let Type::Var(binder) = member.receiver
@@ -282,7 +447,7 @@ impl TypeChecker {
                     method: member.name.clone(),
                 },
             );
-            return Ok(());
+            return Ok(None);
         }
         Err(TypeError::OtherWithCodeSpanned {
             code: "E312".into(),

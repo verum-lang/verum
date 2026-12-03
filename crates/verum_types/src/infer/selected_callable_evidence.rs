@@ -1268,9 +1268,16 @@ impl TypeChecker {
     pub(in crate::infer) fn checked_consuming_parameter_return(
         &self, owner: &Text, implementation: &verum_ast::decl::ImplDecl, method: &FunctionDecl,
     ) -> crate::Result<bool> {
-        if self.source_type_registration.checking_callable_evidence
-            || Self::consuming_returned_parameter(method).is_none()
-        { return Ok(false); }
+        if self.source_type_registration.checking_callable_evidence { return Ok(false); }
+        self.check_consuming_parameter_body(owner, implementation, method)
+    }
+
+    pub(in crate::infer) fn check_consuming_parameter_body(
+        &self, owner: &Text, implementation: &verum_ast::decl::ImplDecl, method: &FunctionDecl,
+    ) -> crate::Result<bool> {
+        // This proof admits only an immediate return of one named parameter.
+        // Rechecking it cannot open another method through its return expression.
+        if Self::consuming_returned_parameter(method).is_none() { return Ok(false); }
         let Some(source) = self.callable_source_module(owner) else { return Ok(false) };
         if source.module().items.len().saturating_add(implementation.items.len()) > MAX_SOURCE_CALL_STEPS {
             return Ok(false);

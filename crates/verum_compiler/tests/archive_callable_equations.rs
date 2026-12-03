@@ -743,6 +743,95 @@ fn consuming_methods_with_value_arguments_keep_the_loans_of_the_item_accumulator
 }
 
 #[test]
+fn a_nested_consuming_default_checks_each_selected_implementation() {
+    let api = r#"
+        module archive.equalities;
+        public type Part<T> is End | Item(T);
+        public type StreamItems is protocol {
+            type Item;
+            fn read(&mut self)->Part<Self.Item>;
+            fn combine<B,F:fn(B,Self.Item)->B>(mut self,initial:B,step:F)->B {
+                let mut acc=initial;
+                while let Part.Item(value)=self.read() { acc=step(acc,value); }
+                acc
+            }
+            fn remaining<F:fn(Self.Item,Self.Item)->Self.Item>(mut self,step:F)->Part<Self.Item> {
+                match self.read() {
+                    Part.End => Part.End,
+                    Part.Item(first) => Part.Item(self.combine(first,step)),
+                }
+            }
+        };
+    "#;
+    let mut ast = parse(api);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, api);
+    assert!(failures.is_empty(), "declaring protocol: {failures:?}");
+    checker.commit_resolved_call_targets(&mut ast);
+
+    for interface in [true, false] {
+        let mut code = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface {
+            code.collect_declaration_interface(&[&ast])
+        } else {
+            code.compile_module(&ast)
+        }.expect("checked declaration and executable producers");
+        let metadata = publish(&module).expect("independent import of the two consuming defaults");
+        let part = metadata.types.get(&Text::from("archive.equalities.Part"))
+            .expect("the independent archive publishes the result carrier");
+        assert!(part.is_public);
+        let verum_types::core_metadata::TypeDescriptorKind::Variant { cases } = &part.kind else {
+            panic!("the published carrier must retain its variant declarations");
+        };
+        assert!(cases.iter().any(|case| case.name.as_str() == "Item"));
+        let declaration = metadata.types.get(&Text::from("archive.equalities.StreamItems"))
+            .and_then(|entry| entry.source_declaration.as_ref()).unwrap();
+        let verum_ast::TypeDeclBody::Protocol(protocol) = &declaration.body else { unreachable!() };
+        let remaining = protocol.items.iter().find_map(|item| match &item.kind {
+            verum_ast::decl::ProtocolItemKind::Function { decl, .. }
+                if decl.name.as_str() == "remaining" => Some(decl),
+            _ => None,
+        }).unwrap();
+        let requirements = verum_ast::source_signature::checked_consumed_results(remaining).unwrap();
+        assert_eq!(requirements.iter().map(|condition| condition.method.as_str()).collect::<List<_>>().as_slice(),
+            ["combine", "read"]);
+        for eager in [false, true] {
+            for (write, field, body, valid) in [
+                ("", "self.external", "", true),
+                ("self.value += 1;", "self.external", "", true),
+                ("self.value += 1;", "self.external", "fn combine<B,F:fn(B,Self.Item)->B>(self,init:B,step:F)->B {init}", true),
+                ("", "&self.value", "", false),
+                ("", "&self.value", "fn combine<B,F:fn(B,Self.Item)->B>(self,init:B,step:F)->B {init}", false),
+                ("self.external = &self.value;", "self.external", "", false),
+            ] {
+                let client = format!(r#"
+                    mount archive.equalities.{{StreamItems,Part}};
+                    type Input is {{external:&Int,value:Int}};
+                    implement StreamItems for Input {{type Item=&Int;
+                        fn read(&mut self)->Part<&Int> {{ {write} Part.Item({field}) }}
+                        {body}
+                    }}
+                    fn last_input(a:&Int,b:&Int)->&Int {{b}}
+                    fn result(external:&Int)->Part<&Int> {{
+                        let input=Input{{external:external,value:31}};
+                        input.remaining(last_input)
+                    }}
+                "#);
+                let failures = consumer_errors(&metadata, &client, eager);
+                if valid {
+                    assert!(failures.is_empty(), "{field} {body}, eager={eager}: {failures:?}");
+                } else {
+                    assert!(failures.iter().any(|error| error.starts_with("E312 ")),
+                        "{field} {body}, eager={eager}: {failures:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn a_consuming_default_checks_a_borrowed_method_from_its_own_where_clause() {
     let api = r#"
         module archive.equalities;

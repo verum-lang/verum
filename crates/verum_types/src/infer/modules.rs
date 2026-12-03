@@ -17194,11 +17194,11 @@ impl TypeChecker {
                 }
             }
             tc.type_registry.record_receiver_kind(span, kind);
-            if let Some(selected) = &selected_member
+            let consumed_self = if let Some(selected) = &selected_member
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
             {
-                tc.check_bound_consuming_result(selected, span, &result.ty, args.len())?;
-            }
+                tc.check_bound_consuming_result(selected, receiver, span, &result.ty, args.len())?
+            } else { None };
             let consumed_parameter = precise_origins.is_none()
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
                 && borrowed_deref_target.is_none()
@@ -17208,13 +17208,20 @@ impl TypeChecker {
                     tc.consumed_receiver_payload(receiver, member)
                 } else { None }
             });
+            // The selected borrowed-result proof also rejects writes through
+            // a loan and replacements of every loan-bearing receiver field.
+            // A later operation may still use the payload that preceded this
+            // particular call. Earlier unverified writes remain recorded.
+            let preserves_conditional_self = conditional.is_some()
+                && kind == Some(crate::core_metadata::ReceiverKind::SelfMut)
+                && borrowed_deref_target.is_none();
             if let Some(origins) = conditional {
                 tc.record_owned_value_origins(span, Some(origins), true);
-            } else if result.verified_consumed_payload
+            } else if (result.verified_consumed_payload || consumed_self.is_some())
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
                 && borrowed_deref_target.is_none()
                 && tc.carries_stored_loan(&result.ty)
-                && let Some(origins) = tc.verified_consuming_operand_origins(receiver, args, &result.ty, span)
+                && let Some(origins) = tc.verified_consuming_operand_origins(receiver, args, &result.ty, span, consumed_self)
             {
                 tc.record_owned_value_origins(span, Some(origins), true);
             } else if !consumed_parameter {
@@ -17226,7 +17233,7 @@ impl TypeChecker {
                     span, &result.ty, args, parameters, None, result_receiver, precise_origins,
                 )?;
             }
-            if !preserves_input_payloads {
+            if !preserves_input_payloads && !preserves_conditional_self {
                 let appended = borrowed_deref_target.is_none()
                     && kind.is_some_and(|kind| kind.meta().is_borrowed && kind.meta().allows_mutation)
                     && tc.retain_runtime_append(span, receiver, method, args)?;

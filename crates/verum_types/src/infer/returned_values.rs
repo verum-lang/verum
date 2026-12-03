@@ -440,10 +440,9 @@ fn declared_tuple_variant_owner(checker: &TypeChecker, path: &str, name: &Text, 
         None => {
             // A reopened archive can supply the type behind a named mount.
             // Its precise declaration still owns the cases and their arities.
-            let (_, key) = checker.lookup_type_mount_scoped_with_key(path, "")?;
-            let descriptor = TypeChecker::metadata_type_with_declaring_key(
-                checker.core_metadata.as_ref()?, &key,
-            )?;
+            let metadata = checker.core_metadata.as_ref()?;
+            let key = checker.archive_type_key_in_scope(path)?;
+            let descriptor = TypeChecker::metadata_type_with_declaring_key(metadata, &key)?;
             if !descriptor.is_public { return None; }
             let Some(declaration) = descriptor.source_declaration.as_ref() else {
                 // Ordinary sums publish their cases and payload shapes directly.
