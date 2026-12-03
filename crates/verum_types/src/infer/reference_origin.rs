@@ -607,6 +607,10 @@ impl TypeChecker {
             }
             let origin = if complete && self.reference_mode(ty, span)?.is_none() {
                 ReferenceOrigin::OwnedPayload(sources.into())
+            } else if complete && self.is_shared_reference_head(ty, span)? {
+                // Moving a stored shared reference keeps its lifetime bounds.
+                // The aggregate does not identify which address it contains.
+                ReferenceOrigin::BorrowBounds(sources.into())
             } else if !sources.is_empty() {
                 ReferenceOrigin::Candidates(sources.into())
             } else {
