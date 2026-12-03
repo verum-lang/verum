@@ -2311,6 +2311,7 @@ impl TypeChecker {
             field: Option<String>,
             mutable: bool,
             span: verum_ast::Span,
+            split_half: Option<(u64, u64)>,
         }
         fn overlaps(a: Option<&str>, b: Option<&str>) -> bool {
             match (a, b) {
@@ -2385,12 +2386,14 @@ impl TypeChecker {
                     storage.push(place);
                 }
             }
+            let split_half = self.split_slice_operand(arg, ty, observed.as_ref());
             let earlier = loans.len();
             for (root, field) in storage {
                 if let Some(other) = loans[..earlier].iter().find(|loan| {
                     loan.root == root
                         && (mutable || loan.mutable)
                         && overlaps(field.as_deref(), loan.field.as_deref())
+                        && !split_half.is_some_and(|(own, sibling)| loan.split_half == Some((sibling, own)))
                 }) {
                     return Err(crate::TypeError::BorrowConflict {
                         var: root,
@@ -2405,6 +2408,7 @@ impl TypeChecker {
                     field,
                     mutable,
                     span: arg.span,
+                    split_half,
                 });
             }
         }

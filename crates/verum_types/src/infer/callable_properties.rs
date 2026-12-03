@@ -6,6 +6,7 @@ use verum_ast::{FunctionDecl, ItemKind, Pattern, PatternKind};
 use verum_vbc::intrinsics::{lookup_intrinsic, registry::IntrinsicCallBound};
 
 use super::atomic_access::AtomicAccess;
+mod split_slices;
 
 pub(super) fn intrinsic_operation_name(surface: &str, args: &[Expr]) -> Option<Text> {
     match (surface, &args.first()?.kind) {

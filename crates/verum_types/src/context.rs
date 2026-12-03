@@ -1494,6 +1494,8 @@ struct RecordPlace {
     copied_callable: bool,
     projection: Option<Span>,
     reference: Option<ReferenceOrigin>,
+    /// Binding identity of the other half of the same exclusive slice split.
+    split_sibling: Option<u64>,
     /// Origins inserted after construction into a proved owned storage slot.
     /// The existing binding still owns its original incoming loan identity.
     inserted_origins: List<crate::ty::RecordReceiver>,
@@ -1506,6 +1508,7 @@ impl RecordPlace {
     /// A store into a reference slot can replace the reference itself.
     /// Its previous referent remains a candidate on paths that skip the store.
     fn may_replace_reference(&mut self) {
+        self.split_sibling = None;
         if let Some(ReferenceOrigin::Exact(origin) | ReferenceOrigin::Interior(origin)) = &self.reference {
             self.reference = Some(ReferenceOrigin::Candidates(Box::new([origin.clone()])));
         } else if let Some(ReferenceOrigin::BorrowBounds(origins)) = &self.reference {
@@ -1895,6 +1898,20 @@ impl TypeEnv {
 
     pub(crate) fn set_reference_origin(&mut self, name: &str, source: ReferenceOrigin) {
         self.record_places.entry(name.into()).or_default().reference = Some(source);
+    }
+
+    pub(crate) fn pair_split_slices(&mut self, left: &Text, right: &Text) {
+        let Some(a) = self.record_places.get_mut(left).and_then(RecordPlace::identity) else { return };
+        let Some(b) = self.record_places.get_mut(right).and_then(RecordPlace::identity) else { return };
+        if a != b {
+            self.record_places.get_mut(left).unwrap().split_sibling = Some(b);
+            self.record_places.get_mut(right).unwrap().split_sibling = Some(a);
+        }
+    }
+
+    pub(crate) fn split_slice_identity(&mut self, name: &Text) -> Option<(u64, u64)> {
+        let place = self.local_record_place(name)?;
+        Some((place.id?, place.split_sibling?))
     }
 
     pub(crate) fn raw_address_origins(&mut self, name: &str) -> Option<List<crate::ty::RecordReceiver>> {

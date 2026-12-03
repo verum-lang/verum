@@ -9874,6 +9874,7 @@ impl TypeChecker {
                     for (name, origin) in moved {
                         self.ctx.env.set_reference_origin(&name, origin);
                     }
+                    self.record_split_slice_bindings(pattern, val, &scheme.ty);
                     if let (Some(origin), verum_ast::PatternKind::Ident { name, .. }) = (origin, &pattern.kind) {
                         self.ctx.env.set_reference_origin(&name.name, origin);
                     }
