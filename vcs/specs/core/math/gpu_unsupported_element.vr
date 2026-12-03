@@ -1,0 +1,14 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: GPU transfer requires a primitive numeric element
+// @tags: gpu, cpu
+module gpu_unsupported_element;
+mount core.math.gpu.{DeviceId, GPUBuffer, to_device};
+fn probe_unsupported() -> Int {
+    let flags: [Bool; 2] = [false, true];
+    let unusable: GPUBuffer<Bool> = to_device(&flags[..], DeviceId.cpu());
+    unusable.size_bytes() as Int
+}
+
+fn main() -> Int { probe_unsupported() }

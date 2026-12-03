@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @expected-error-count: 1
+// @tags: gpu, borrow-check
+module gpu_stored_borrow;
+mount core.base.protocols.Send;
+mount core.collections.list.List;
+mount core.math.gpu.{DeviceId, parallel_devices};
+
+type Reading is (Int);
+implement Send for Reading {}
+type Borrowed is { reading: &Reading };
+implement Send for Borrowed {}
+fn retain_reading(id: DeviceId, input: &Reading) -> Borrowed { Borrowed { reading: input } }
+fn escape(ids: &[DeviceId]) -> List<Borrowed> {
+    let input: [Reading; 1] = [Reading(2)];
+    parallel_devices(ids, &input[..], retain_reading)
+}

@@ -1,0 +1,31 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: gpu, cpu
+module registry_publication;
+mount core.base.maybe.Maybe;
+mount core.math.gpu.{DeviceId, DeviceRegistry, DeviceSelector, get_registry, select_device};
+
+fn probe_registry() -> Int {
+    let first = get_registry();
+    let count = first.device_count();
+    if count == 0 { return 1; }
+    let again = get_registry();
+    if (first as *const DeviceRegistry as Int) != (again as *const DeviceRegistry as Int) { return 2; }
+    if again.device_count() != count { return 3; }
+    match first.get_device(DeviceId.cpu()) {
+        Maybe.Some(info) => match info.as_cpu() {
+            Maybe.Some(cpu) => if cpu.logical_processors() == 0 { return 4; },
+            Maybe.None => return 5,
+        },
+        Maybe.None => return 6,
+    };
+    if select_device(DeviceSelector.ByIndex(count + 1)).is_some() { return 7; }
+    match select_device(DeviceSelector.ByIndex(0)) {
+        Maybe.Some((id, info)) => if id.is_cpu() && info.is_cpu() { 73 } else { 8 },
+        Maybe.None => 9,
+    }
+}
+
+fn main() -> Int { if probe_registry() == 73 { 0 } else { 1 } }

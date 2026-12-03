@@ -23,7 +23,7 @@
 // ┌─────────────────────────────────────────────────────────────────────────┐
 // │ Memory Management │
 // ├─────────────────────────────────────────────────────────────────────────┤
-// │ GPUBuffer<T>: Device memory with CBGR tracking │
+// │ GPUBuffer<T>: Owned device memory │
 // │ MemorySpace: Host | HostPinned | Global | Shared | Local | Unified │
 // │ Transfers: to_device() | to_host() | memcpy() | prefetch() │
 // └─────────────────────────────────────────────────────────────────────────┘
@@ -89,6 +89,12 @@ module core.math.gpu;
 
 mount core.text.text.Text;
 mount core.sync.once.OnceLock;
+mount core.sync.mutex.Mutex;
+mount core.base.result.Result;
+mount core.base.memory.{alloc, dealloc};
+mount core.intrinsics.conversion.{f32_from_bits, f64_from_bits};
+mount core.intrinsics.memory.{ptr_offset, ptr_offset_mut, ptr_read, ptr_write};
+mount core.intrinsics.platform.target_is_little_endian;
 mount core.base.maybe.{Maybe, Some, None};
 mount core.collections.list.{List};
 mount core.base.protocols.{Ord, Eq, Drop};
@@ -543,7 +549,7 @@ implement DeviceRegistry {
         registry.devices.push((DeviceId.cpu(), DeviceInfo.Cpu(CpuInfo.detect())));
 
         // Platform-specific GPU detection
-        @cfg(target_os = "macos") {
+        @cfg(all(target_os = "macos", feature = "metal")) {
             registry.detect_metal();
         }
         @cfg(feature = "cuda") {
@@ -562,7 +568,7 @@ implement DeviceRegistry {
     }
 
     // Detect Metal devices (macOS/iOS)
-    @cfg(target_os = "macos")
+    @cfg(all(target_os = "macos", feature = "metal"))
     fn detect_metal(&mut self) {
         @vbc(GPU_ENUMERATE_METAL, |index, name, memory, cores| {
             let info = GpuInfo {
@@ -764,11 +770,23 @@ implement DeviceRegistry {
 // Global singleton (lazy-initialized on first access)
 static REGISTRY: OnceLock<DeviceRegistry> = OnceLock.new();
 
-fn discover_registry() -> DeviceRegistry { DeviceRegistry.init() }
+// A failed discovery poisons subsequent attempts, including callers already
+// waiting for this lock. The OnceLock publishes the completed snapshot.
+static DISCOVERY_STARTED: Mutex<Bool> = Mutex.new(false);
 
-// Get global device registry
 public fn get_registry() -> &'static DeviceRegistry {
-    REGISTRY.get_or_init(discover_registry)
+    if let Some(registry) = REGISTRY.get() { return registry; }
+    let mut started = DISCOVERY_STARTED.lock_recover();
+    if let Some(registry) = REGISTRY.get() { return registry; }
+    if *started { panic("device discovery panicked"); }
+    *started = true;
+    let value = DeviceRegistry.init();
+    let published = REGISTRY.try_get_or_set(value);
+    drop(started);
+    match published {
+        Result.Ok(registry) => registry,
+        Result.Err(_) => panic("device registry already published"),
+    }
 }
 
 // Get default device for tensor operations
@@ -814,13 +832,24 @@ public fn set_device(device: DeviceId) {
     @vbc(GPU_SET_DEVICE, device.raw())
 }
 
-// Execute function with specific device context
-public fn with_device<T>(device: DeviceId, f: fn() -> T) -> T {
-    let old = current_device();
+type affine DeviceScope is { previous: DeviceId };
+
+// Dropping the scope restores the device that was active on entry.
+fn enter_device(device: DeviceId) -> DeviceScope {
+    let scope = DeviceScope { previous: current_device() };
     set_device(device);
-    let result = f();
-    set_device(old);
-    result
+    scope
+}
+
+implement Drop for DeviceScope {
+    fn drop(&mut self) { set_device(self.previous); }
+}
+
+public fn with_device<T>(device: DeviceId, f: fn() -> T) -> T {
+    let scope = enter_device(device);
+    let value = f();
+    drop(scope);
+    value
 }
 
 // =============================================================================
@@ -904,13 +933,13 @@ implement<T> DevicePtr<T> {
 // GPU Buffer
 // =============================================================================
 
-// GPU buffer with CBGR tracking
+// Owned device allocation
 public type GPUBuffer<T> is {
     ptr: DevicePtr<T>,
     size: USize,            // Number of elements
     space: MemorySpace,
     device: DeviceId,
-    generation: U64,        // CBGR generation counter
+    generation: U64,        // Allocation identifier
 };
 
 // IntCoercible (core.base.coercion) — GPUBuffer indexing / size
@@ -926,16 +955,13 @@ implement<T> GPUBuffer<T> {
 
     // Allocate buffer in specific memory space
     public fn allocate_in(size: USize, space: MemorySpace, device: DeviceId) -> Self {
-        with_device(device, || {
-            let ptr: DevicePtr<T> = @vbc(GPU_MALLOC, size * T.size, space);
-            GPUBuffer {
-                ptr,
-                size,
-                space,
-                device,
-                generation: @vbc(CBGR_NEW_GENERATION),
-            }
-        })
+        let scope = enter_device(device);
+        let ptr: DevicePtr<T> = @vbc(GPU_MALLOC, size * T.size, space);
+        let buffer: GPUBuffer<T> = GPUBuffer {
+            ptr, size, space, device, generation: @vbc(CBGR_NEW_GENERATION),
+        };
+        drop(scope);
+        buffer
     }
 
     // Allocate unified memory accessible from CPU and GPU
@@ -960,16 +986,8 @@ implement<T> GPUBuffer<T> {
         self.size * T.size
     }
 
-    // Free buffer memory
-    public fn free(self) {
-        if !self.ptr.is_null() {
-            let old = current_device();
-            set_device(self.device);
-            @vbc(GPU_FREE, self.ptr);
-            set_device(old);
-            @vbc(CBGR_INVALIDATE, self.generation);
-        }
-    }
+    // Consuming the buffer runs its destructor once.
+    public fn free(self) { drop(self); }
 }
 
 implement<T> Drop for GPUBuffer<T> {
@@ -979,7 +997,6 @@ implement<T> Drop for GPUBuffer<T> {
             set_device(self.device);
             @vbc(GPU_FREE, self.ptr);
             set_device(old);
-            @vbc(CBGR_INVALIDATE, self.generation);
         }
     }
 }
@@ -1018,21 +1035,115 @@ public type TransferDirection is
 // Memory Transfer Functions
 // =============================================================================
 
-// Transfer host data to device buffer
-public fn to_device<T: Copy>(host_data: &[T], device: DeviceId) -> GPUBuffer<T> {
-    with_device(device, || {
-        let buffer = GPUBuffer.allocate(host_data.len(), device);
-        @vbc(GPU_MEMCPY_H2D, buffer.ptr, host_data.as_ptr(), host_data.len() * T.size);
-        buffer
-    })
+// Host and device use a packed numeric representation at this boundary.
+// A List may use wider VM slots for those same values.
+type affine HostTransfer is { data: &unsafe Byte, bytes: Int };
+
+implement Drop for HostTransfer {
+    fn drop(&mut self) { dealloc(self.data, self.bytes, 8); }
 }
 
-// Transfer device buffer to host
+fn numeric_transfer_bytes<T>(count: USize) -> Int {
+    assert(T.id == Int8.id || T.id == UInt8.id || T.id == Int16.id || T.id == UInt16.id
+        || T.id == Int32.id || T.id == UInt32.id || T.id == Int64.id || T.id == UInt64.id
+        || T.id == Int.id || T.id == ISize.id || T.id == USize.id
+        || T.id == Float32.id || T.id == Float.id, "GPU transfer requires a primitive numeric element");
+    let stride: Int = T.stride;
+    assert(stride > 0 && count <= (Int.MAX / stride) as USize, "GPU transfer size overflow");
+    (count as Int) * stride
+}
+
+fn transfer_word<T: Copy>(value: T) -> UInt64 {
+    // The checked identity selects the registered operation for this exact
+    // carrier, preserving every floating bit including the NaN payload.
+    if T.id == Float32.id {
+        let bits: UInt32 = @intrinsic("f32_to_bits", value);
+        return bits as UInt64;
+    }
+    if T.id == Float.id {
+        let bits: UInt64 = @intrinsic("f64_to_bits", value);
+        return bits;
+    }
+    value as UInt64
+}
+
+fn transfer_value<T: Copy>(bits: UInt64) -> T {
+    if T.id == Float32.id { return f32_from_bits(bits as UInt32) as T; }
+    if T.id == Float.id { return f64_from_bits(bits) as T; }
+    bits as T
+}
+
+unsafe fn write_transfer_word(address: *mut Byte, width: Int, bits: UInt64) {
+    if width == 1 { ptr_write<UInt8>(address, bits as UInt8); }
+    else if width == 2 { ptr_write<UInt16>(address as *mut UInt16, bits as UInt16); }
+    else if width == 4 { ptr_write<UInt32>(address as *mut UInt32, bits as UInt32); }
+    else {
+        // A packed word can have the same bits as a managed VM slot. Access
+        // its two physical halves in target byte order.
+        let halves = address as *mut UInt32;
+        let low: ISize = if target_is_little_endian() { 0 } else { 1 };
+        ptr_write<UInt32>(ptr_offset_mut<UInt32>(halves, low), bits as UInt32);
+        ptr_write<UInt32>(ptr_offset_mut<UInt32>(halves, 1 - low), (bits >> 32) as UInt32);
+    }
+}
+
+unsafe fn read_transfer_word(address: *const Byte, width: Int) -> UInt64 {
+    if width == 1 { return ptr_read<UInt8>(address) as UInt64; }
+    if width == 2 { return ptr_read<UInt16>(address as *const UInt16) as UInt64; }
+    if width == 4 { return ptr_read<UInt32>(address as *const UInt32) as UInt64; }
+    let halves = address as *const UInt32;
+    let low: ISize = if target_is_little_endian() { 0 } else { 1 };
+    let lo = ptr_read<UInt32>(ptr_offset<UInt32>(halves, low)) as UInt64;
+    let hi = ptr_read<UInt32>(ptr_offset<UInt32>(halves, 1 - low)) as UInt64;
+    (hi << 32) | lo
+}
+
+// Transfer host data to device buffer.
+public fn to_device<T: Copy>(host_data: &[T], device: DeviceId) -> GPUBuffer<T> {
+    let count = host_data.len() as USize;
+    let bytes = numeric_transfer_bytes<T>(count);
+    let scope = enter_device(device);
+    let buffer: GPUBuffer<T> = GPUBuffer.allocate(count, device);
+    if bytes > 0 {
+        assert(buffer.is_valid(), "GPU buffer allocation failed");
+        let staging = HostTransfer { data: alloc(bytes, 8), bytes };
+        let destination = staging.data as *mut Byte;
+        let mut i: Int = 0;
+        while i < count as Int {
+            // SAFETY: the element type has a packed numeric representation and i is in bounds.
+            let bits = transfer_word<T>(host_data[i]);
+            let address = unsafe { ptr_offset_mut<Byte>(destination, (i * T.stride) as ISize) };
+            unsafe { write_transfer_word(address, T.stride, bits); };
+            i = i + 1;
+        }
+        @vbc(GPU_MEMCPY_H2D, buffer.ptr.as_ptr(), destination, bytes);
+    }
+    drop(scope);
+    buffer
+}
+
+// Transfer device buffer to host.
 public fn to_host<T: Copy + Default>(device_data: &GPUBuffer<T>) -> List<T> {
-    let mut host_data: List<T> = List.with_capacity(device_data.size);
-    host_data.resize(device_data.size, T.default());
-    @vbc(GPU_MEMCPY_D2H, host_data.as_mut_ptr(), device_data.ptr, device_data.size * T.size);
-    host_data
+    let count = device_data.size;
+    let bytes = numeric_transfer_bytes<T>(count);
+    let mut result: List<T> = List.with_capacity(count as Int);
+    if bytes == 0 { return result; }
+    assert(device_data.is_valid(), "GPU buffer is invalid");
+    let staging = HostTransfer { data: alloc(bytes, 8), bytes };
+    let scope = enter_device(device_data.device);
+    let destination = staging.data as *mut Byte;
+    @vbc(GPU_MEMCPY_D2H, destination, device_data.ptr.as_ptr(), bytes);
+    drop(scope);
+    let incoming = staging.data as *const Byte;
+    let mut i: Int = 0;
+    while i < count as Int {
+        // SAFETY: the completed transfer initialized all packed numeric elements.
+        let address = unsafe { ptr_offset<Byte>(incoming, (i * T.stride) as ISize) };
+        let bits = unsafe { read_transfer_word(address, T.stride) };
+        result.push(transfer_value<T>(bits));
+        i = i + 1;
+    }
+    result
 }
 
 // Synchronous device-to-device copy
@@ -1207,12 +1318,10 @@ implement GpuStream {
 
     // Create new stream on specific device
     public fn on_device(device: DeviceId) -> Self {
-        with_device(device, || {
-            GpuStream {
-                handle: @vbc(GPU_STREAM_CREATE),
-                device,
-            }
-        })
+        let scope = enter_device(device);
+        let stream = GpuStream { handle: @vbc(GPU_STREAM_CREATE), device };
+        drop(scope);
+        stream
     }
 
     // Create stream with priority (-1 = high, 0 = default)
@@ -1254,9 +1363,9 @@ public fn device_synchronize() {
 public fn all_device_synchronize() {
     for (id, _) in get_registry().devices.iter() {
         if id.is_gpu() {
-            with_device(*id, || {
-                @vbc(GPU_SYNC_ALL)
-            });
+            let scope = enter_device(*id);
+            @vbc(GPU_SYNC_ALL);
+            drop(scope);
         }
     }
 }
@@ -1456,36 +1565,42 @@ public fn capture_graph<T>(f: fn() -> T) -> (CudaGraph, T) {
 
 // Enable peer access between GPUs
 public fn enable_peer_access(from: DeviceId, to: DeviceId) -> Bool {
-    with_device(from, || {
-        @vbc(GPU_ENABLE_PEER, to.raw())
-    })
+    let scope = enter_device(from);
+    let result = @vbc(GPU_ENABLE_PEER, to.raw());
+    drop(scope);
+    result
 }
 
 // Disable peer access between GPUs
 public fn disable_peer_access(from: DeviceId, to: DeviceId) {
-    with_device(from, || {
-        @vbc(GPU_DISABLE_PEER, to.raw())
-    })
+    let scope = enter_device(from);
+    @vbc(GPU_DISABLE_PEER, to.raw());
+    drop(scope);
 }
 
 // Check if peer access is possible
 public fn can_access_peer(from: DeviceId, to: DeviceId) -> Bool {
-    with_device(from, || {
-        @vbc(GPU_CAN_PEER, to.raw())
-    })
+    let scope = enter_device(from);
+    let result = @vbc(GPU_CAN_PEER, to.raw());
+    drop(scope);
+    result
 }
 
 // Parallel execution across multiple devices
-public fn parallel_devices<T: Send, R: Send>(
+public fn parallel_devices<T: Send, R: Send, F: fn(DeviceId, &T) -> R>(
     device_ids: &[DeviceId],
     data: &[T],
-    f: fn(DeviceId, &T) -> R,
+    f: F,
 ) -> List<R> {
+    assert(data.len() >= device_ids.len(), "parallel_devices requires one input per device");
     let mut results: List<R> = List.with_capacity(device_ids.len());
     for i in 0..device_ids.len() {
         let device_id = device_ids[i];
         let item = &data[i];
-        results.push(with_device(device_id, || f(device_id, item)));
+        let scope = enter_device(device_id);
+        let value = f(device_id, item);
+        drop(scope);
+        results.push(value);
     }
     results
 }
@@ -1508,7 +1623,10 @@ public fn get_memory_info() -> MemoryInfo {
 
 // Get memory info for specific device
 public fn get_memory_info_device(device: DeviceId) -> MemoryInfo {
-    with_device(device, || get_memory_info())
+    let scope = enter_device(device);
+    let info = get_memory_info();
+    drop(scope);
+    info
 }
 
 // =============================================================================
@@ -1523,7 +1641,9 @@ public fn device_reset() {
 
 // Reset specific device
 public fn device_reset_device(device: DeviceId) {
-    with_device(device, || device_reset())
+    let scope = enter_device(device);
+    device_reset();
+    drop(scope);
 }
 
 // =============================================================================

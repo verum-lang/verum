@@ -1,0 +1,24 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: parallel_devices requires one input per device
+// @tags: gpu, bounds
+module gpu_mapping_length;
+mount core.base.protocols.Send;
+mount core.collections.list.List;
+mount core.math.gpu.{DeviceId, parallel_devices};
+
+type Reading is (Int);
+implement Send for Reading {}
+fn unexpected_call(id: DeviceId, input: &Reading) -> Reading {
+    // The supplied element is two, so evaluating this callback also fails.
+    Reading(1 / (input.0 - 2))
+}
+fn probe_short_input() -> Int {
+    let device = DeviceId.cpu();
+    let ids: [DeviceId; 2] = [device, device];
+    let input: [Reading; 1] = [Reading(2)];
+    let result: List<Reading> = parallel_devices<Reading, Reading>(&ids[..], &input[..], unexpected_call);
+    result.len()
+}
+fn main() -> Int { probe_short_input() }

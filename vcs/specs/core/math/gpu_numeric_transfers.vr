@@ -1,0 +1,58 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: gpu, cpu
+module gpu_numeric_storage;
+mount core.intrinsics.conversion.{f32_to_bits, f32_from_bits, f64_to_bits, f64_from_bits};
+mount core.math.gpu.{DeviceId, GPUBuffer, current_device, to_device, to_host};
+
+fn probe_buffer() -> Int {
+    let original = current_device();
+    let bytes: [UInt8; 3] = [17, 167, 251];
+    let words: [UInt16; 3] = [17767, 256, 65531];
+    let wide_input: [UInt64; 2] = [9007199254740993, 9007199254740995];
+    let byte_buffer: GPUBuffer<UInt8> = to_device(&bytes[..], DeviceId.cpu());
+    let word_buffer: GPUBuffer<UInt16> = to_device(&words[..], DeviceId.cpu());
+    let wide_buffer: GPUBuffer<UInt64> = to_device(&wide_input[..], DeviceId.cpu());
+    if !(byte_buffer.is_valid() && word_buffer.is_valid() && wide_buffer.is_valid()) { return 1; }
+    if byte_buffer.size_bytes() != 3 || word_buffer.size_bytes() != 6 || wide_buffer.size_bytes() != 16 { return 2; }
+    if current_device() != original { return 3; }
+    let bytes_back = to_host(&byte_buffer);
+    let words_back = to_host(&word_buffer);
+    let wide_back = to_host(&wide_buffer);
+    if bytes_back.len() != 3 || words_back.len() != 3 || wide_back.len() != 2 { return 4; }
+    if bytes_back[0] != bytes[0] || bytes_back[1] != bytes[1] || bytes_back[2] != bytes[2] { return 5; }
+    if words_back[0] != words[0] || words_back[1] != words[1] || words_back[2] != words[2] { return 6; }
+    if wide_back[0] != wide_input[0] || wide_back[1] != wide_input[1] { return 7; }
+    byte_buffer.free();
+    word_buffer.free();
+    wide_buffer.free();
+    if current_device() == original { 73 } else { 8 }
+}
+
+fn probe_signed() -> Int {
+    let device = DeviceId.cpu();
+    let signed: [Int16; 3] = [-7, -32768, 32767];
+    let singles: [Float32; 3] = [
+        f32_from_bits(0x3fc00000), f32_from_bits(0x80000000), f32_from_bits(0x7fc12345),
+    ];
+    let doubles: [Float; 2] = [f64_from_bits(0x8000000000000000), f64_from_bits(0x7ff8000000000031)];
+    let integer_buffer: GPUBuffer<Int16> = to_device(&signed[..], device);
+    let single_buffer: GPUBuffer<Float32> = to_device(&singles[..], device);
+    let double_buffer: GPUBuffer<Float> = to_device(&doubles[..], device);
+    let empty: GPUBuffer<UInt16> = to_device(&[0 as UInt16][0..0], device);
+    let integers_back = to_host(&integer_buffer);
+    let singles_back = to_host(&single_buffer);
+    let doubles_back = to_host(&double_buffer);
+    if integers_back.len() != 3 || singles_back.len() != 3 || doubles_back.len() != 2 || !to_host(&empty).is_empty() { return 1; }
+    if integers_back[0] != signed[0] || integers_back[1] != signed[1] || integers_back[2] != signed[2] { return 2; }
+    if f32_to_bits(singles_back[0]) != f32_to_bits(singles[0]) || f32_to_bits(singles_back[1]) != f32_to_bits(singles[1]) { return 3; }
+    if f32_to_bits(singles_back[2]) != f32_to_bits(singles[2]) { return 4; }
+    if f64_to_bits(doubles_back[0]) != f64_to_bits(doubles[0]) || f64_to_bits(doubles_back[1]) != f64_to_bits(doubles[1]) { return 5; }
+    73
+}
+
+fn main() -> Int {
+    if probe_buffer() == 73 && probe_signed() == 73 { 0 } else { 1 }
+}

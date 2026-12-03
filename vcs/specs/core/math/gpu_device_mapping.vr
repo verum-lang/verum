@@ -1,0 +1,22 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: gpu, cpu
+module gpu_device_mapping;
+mount core.base.protocols.Send;
+mount core.math.gpu.{DeviceId, current_device, parallel_devices};
+
+type Reading is (Int);
+implement Send for Reading {}
+fn double_reading(id: DeviceId, input: &Reading) -> Reading { Reading(input.0 * 2) }
+fn probe_mapping() -> Int {
+    let device = DeviceId.cpu();
+    let ids: [DeviceId; 2] = [device, device];
+    let input: [Reading; 2] = [Reading(3), Reading(17)];
+    let output = parallel_devices(&ids[..], &input[..], double_reading);
+    if output.len() != 2 || output[0].0 != 6 || output[1].0 != 34 { return 1; }
+    if current_device() == device { 73 } else { 2 }
+}
+
+fn main() -> Int { if probe_mapping() == 73 { 0 } else { 1 } }
