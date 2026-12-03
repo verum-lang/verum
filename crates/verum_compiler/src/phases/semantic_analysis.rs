@@ -291,6 +291,7 @@ impl SemanticAnalysisPhase {
                     module = owner.as_str(), source = path.as_str(),
                     worker = std::thread::current().name().unwrap_or("caller"),
                 ).entered();
+                let started = tracing::enabled!(tracing::Level::DEBUG).then(std::time::Instant::now);
                 tracing::debug!("checking source declarations");
                 let mut checker = self.configured_checker();
                 let diagnostics = crate::owned_source_semantics::check_source_types(
@@ -304,6 +305,13 @@ impl SemanticAnalysisPhase {
                     // exact source that passed. Lowering must not rediscover a
                     // different operation after this checker has been dropped.
                     checker.commit_resolved_call_targets(module);
+                }
+                if let Some(started) = started {
+                    tracing::debug!(
+                        elapsed_us = started.elapsed().as_micros(),
+                        errors = diagnostics.len(),
+                        "completed source admission"
+                    );
                 }
                 SourceCheckOutcome { diagnostics, metrics: checker.metrics }
             })

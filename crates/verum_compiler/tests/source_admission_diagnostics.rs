@@ -1,5 +1,15 @@
 use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
 
+fn admission_trace(path: &std::path::Path, num_threads: usize) -> tracing::Dispatch {
+    let level = if num_threads == 1 { tracing::Level::INFO } else { tracing::Level::DEBUG };
+    tracing::Dispatch::new(tracing_subscriber::fmt()
+        .without_time()
+        .with_ansi(false)
+        .with_max_level(level)
+        .with_writer(std::sync::Mutex::new(std::fs::File::create(path).unwrap()))
+        .finish())
+}
+
 #[test]
 fn a_failed_method_preserves_independent_sibling_diagnostics() {
     let root = tempfile::tempdir().unwrap();
@@ -63,9 +73,28 @@ public fn leaked() -> Int { only_first }
     let output = root.path().join("runtime.vbca");
     let mut serial = None;
     for num_threads in [1, 2, 4] {
+        let trace_path = root.path().join("admission.log");
+        let trace_dispatch = admission_trace(&trace_path, num_threads);
         let mut session = Session::new(CompilerOptions { input: core.join("mod.vr"), num_threads, ..Default::default() });
-        let error = CompilationPipeline::new_core(&mut session, CoreConfig::new(&core).with_output(&output))
-            .compile_core().expect_err("invalid source was admitted").to_string();
+        let error = tracing::dispatcher::with_default(&trace_dispatch, || {
+            CompilationPipeline::new_core(&mut session, CoreConfig::new(&core).with_output(&output))
+                .compile_core().expect_err("invalid source was admitted").to_string()
+        });
+        let trace = std::fs::read_to_string(trace_path).unwrap();
+        let completions: verum_common::List<_> = trace.lines()
+            .filter(|line| line.contains("completed source admission")).collect();
+        if num_threads > 1 {
+            assert_eq!(completions.len(), 4, "{trace}");
+            for (owner, errors) in [("core", 0), ("core.valid", 0), ("core.first", 3), ("core.second", 1)] {
+                let event = completions.iter().find(|line| line.contains(&format!("module=\"{owner}\"")))
+                    .unwrap_or_else(|| panic!("missing completed admission of {owner}: {trace}"));
+                let fields = |name| event.split_whitespace().find_map(|field| field.strip_prefix(name));
+                assert!(fields("elapsed_us=").unwrap().parse::<u128>().is_ok(), "{event}");
+                assert_eq!(fields("errors=").unwrap().parse::<usize>().unwrap(), errors, "{event}");
+            }
+        } else {
+            assert!(completions.is_empty(), "{trace}");
+        }
         assert!(!output.exists(), "failed admission published bytecode");
         assert!(error.contains("core.first") && error.contains("core.second"), "{error}");
         let rendered = session.format_diagnostics();
@@ -109,8 +138,10 @@ fn parallel_admission_preserves_lexical_owners_and_cross_module_calls() {
     for num_threads in [1, 2, 4] {
         let output = root.path().join(format!("runtime-{num_threads}.vbca"));
         let mut session = Session::new(CompilerOptions { input: core.join("mod.vr"), num_threads, ..Default::default() });
-        let result = CompilationPipeline::new_core(&mut session, CoreConfig::new(&core).with_output(&output))
-            .compile_core().unwrap_or_else(|error| panic!("{error}\n{}", session.format_diagnostics()));
+        let trace_dispatch = admission_trace(&root.path().join("admission.log"), num_threads);
+        let result = tracing::dispatcher::with_default(&trace_dispatch, || {
+            CompilationPipeline::new_core(&mut session, CoreConfig::new(&core).with_output(&output)).compile_core()
+        }).unwrap_or_else(|error| panic!("{error}\n{}", session.format_diagnostics()));
         assert!(result.errors.is_empty(), "{:?}", result.errors);
         assert_eq!(session.error_count(), 0);
         assert!(output.exists());
