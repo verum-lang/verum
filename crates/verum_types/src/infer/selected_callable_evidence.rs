@@ -1184,7 +1184,8 @@ impl TypeChecker {
         }
         let Type::Function { return_type, .. } = signature else { return Ok(false) };
         let output = self.resolve_method_output_projections(return_type, receiver, path);
-        if !self.carries_stored_loan(&output) { return Ok(true) }
+        let closed_output = !self.carries_stored_loan(&output);
+        if closed_output && !self.carries_stored_loan(receiver) { return Ok(true) }
         let (body, selected_impl, conditions, protocol_name) = {
             let protocols = self.protocol_checker.read();
             let Some(protocol) = protocols.lookup_protocol(path) else { return Ok(false) };
@@ -1262,7 +1263,7 @@ impl TypeChecker {
         // A method-generic default was checked for every value operand. Its
         // universal judgement and the selected receiver premises can be reused
         // without assigning a fresh, unrelated type to its local accumulator.
-        if declaration.params.len() == 1 {
+        if declaration.params.len() == 1 && !closed_output {
             checker.check_concrete_protocol_default(&protocol, &declaration, receiver)?;
         }
         // The default body can carry a borrowed result into a record beside

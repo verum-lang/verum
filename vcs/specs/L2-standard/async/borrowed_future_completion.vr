@@ -1,0 +1,35 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, future, ownership
+// @description: A self-driving future returns its caller's value after Pending.
+
+module app.borrowed_future_completion;
+mount core.async.future.{Future, FutureExt};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type Cursor is { pending: Bool, source: &Int };
+implement Future for Cursor {
+    type Output = &Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<&Int> {
+        if self.pending {
+            self.pending = false;
+            Poll.Pending
+        } else {
+            Poll.Ready(self.source)
+        }
+    }
+}
+
+fn finish(source: &Int) -> &Int {
+    Cursor { pending: true, source }.block()
+}
+
+fn probe_value() -> Int {
+    let first = 41;
+    let second = 32;
+    *finish(&first) + *finish(&second)
+}
+
+fn main() { assert_eq(probe_value(), 73); }

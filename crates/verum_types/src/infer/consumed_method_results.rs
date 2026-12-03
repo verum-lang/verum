@@ -72,10 +72,18 @@ impl TypeChecker {
         receiver: &Expr,
         member: &crate::type_registry::BoundMember,
         result: &Type,
+        borrowed_inputs: bool,
     ) {
         let Some(scope) = self.source_type_registration.consumed_mutation_scope else {
             return;
         };
+        if borrowed_inputs && member.kind == ReceiverKind::SelfMut
+            && self.lexical_consumed_receiver(receiver, member, scope).is_some()
+        {
+            // A conservative first pass can report the local operand at the
+            // receiver write, before it observes the result of this same call.
+            self.source_type_registration.consumed_receiver_reborrows.insert(receiver.span);
+        }
         if member.kind != ReceiverKind::SelfMut
             || self.carries_stored_loan(result)
             || self
@@ -117,7 +125,10 @@ impl TypeChecker {
         Some(origins)
     }
 
-    fn lexical_self_payload(&mut self, receiver: &Expr) -> Option<List<RecordReceiver>> {
+    pub(in crate::infer) fn lexical_self_payload(&mut self, receiver: &Expr) -> Option<List<RecordReceiver>> {
+        let ExprKind::Path(path) = &receiver.kind else { return None };
+        if !matches!(path.segments.as_slice(), [PathSegment::SelfValue])
+            && !path.as_ident().is_some_and(|name| name.as_str() == "self") { return None }
         let place = self.ctx.env.record_source("self", false)?;
         if !self.check_payload_origin_observation(&place, receiver.span) {
             return None;
@@ -336,10 +347,11 @@ impl TypeChecker {
                 }));
                 continue;
             }
-            if !kind.meta().is_borrowed || !params.is_empty() || !method.type_param_names.is_empty()
+            if !kind.meta().is_borrowed || !method.type_param_names.is_empty()
+                || params.iter().any(|operand| !matches!(operand, Type::Reference { .. } | Type::CheckedReference { .. }))
             {
                 return Err(unavailable(
-                    "the required borrow has ordinary inputs or local type parameters",
+                    "the required method has owned inputs or local type parameters",
                 ));
             }
             let output =
@@ -348,16 +360,16 @@ impl TypeChecker {
             // member must preserve the stored loans even when specialization
             // makes the member's own result a scalar.
             let checks_write = kind == ReceiverKind::SelfMut && self.carries_stored_loan(receiver);
-            if !checks_write && !self.carries_stored_loan(&output) {
+            if params.is_empty() && !checks_write && !self.carries_stored_loan(&output) {
                 completed.insert(key);
                 continue;
             }
             let body = self.checked_borrowed_method_result(receiver, &condition.protocol, &condition.method,
-                kind, &graph, &mut remaining);
+                kind, params.len(), &graph, &mut remaining);
             let valid = body.as_ref().is_some_and(|body| self.borrowed_method_returns_payload(
-                body, receiver, &output, kind == ReceiverKind::SelfMut, site));
-            if !valid && self.borrowed_member_field_result(receiver, &condition.protocol,
-                &condition.method, kind, &output, site, &mut remaining).is_none() {
+                body, receiver, params, &output, kind == ReceiverKind::SelfMut, site));
+            if !valid && (!params.is_empty() || self.borrowed_member_field_result(receiver, &condition.protocol,
+                &condition.method, kind, &output, site, &mut remaining).is_none()) {
                 return Err(unavailable("the selected borrowed member can return a loan of its storage"));
             }
             completed.insert(key);

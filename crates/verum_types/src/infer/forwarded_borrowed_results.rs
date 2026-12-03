@@ -14,6 +14,7 @@ impl TypeChecker {
         kind: Option<ReceiverKind>,
         output: &Type,
         bound: Option<&crate::type_registry::BoundMember>,
+        operands: &[Type],
     ) -> Option<List<RecordReceiver>> {
         let kind = kind?;
         if !kind.meta().is_borrowed || !self.carries_stored_loan(output) {
@@ -81,6 +82,14 @@ impl TypeChecker {
             (protocol, method.name.name.clone())
         };
         let mut budget = super::MAX_SOURCE_CALL_STEPS;
+        if !operands.is_empty() {
+            let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+            let body = self.checked_borrowed_method_result(&subject, &protocol, &member,
+                kind, operands.len(), &graph, &mut budget)?;
+            if !self.borrowed_method_returns_payload(&body, &subject, operands, output,
+                kind == ReceiverKind::SelfMut, span) { return None; }
+            return self.lexical_self_payload(expression);
+        }
         let fields = self.borrowed_member_field_result(
             &subject,
             &protocol,

@@ -131,6 +131,18 @@ pub(super) fn returned_value(
 }
 
 fn returned_source_body(checker: &TypeChecker, function: &FunctionDecl) -> Option<ReturnedValue> {
+    returned_body_with_conditional_writes(checker, function, false)
+}
+
+/// The selected borrowed-method proof checks every possible destination before
+/// admitting a result. Conditional writes are possible writes in that proof.
+pub(super) fn borrowed_operand_body(checker: &TypeChecker, function: &FunctionDecl) -> Option<Shared<ReturnedValue>> {
+    returned_body_with_conditional_writes(checker, function, true).map(Shared::new)
+}
+
+fn returned_body_with_conditional_writes(
+    checker: &TypeChecker, function: &FunctionDecl, allow_conditional_writes: bool,
+) -> Option<ReturnedValue> {
     if !super::callable_properties::has_explicit_source_semantics(function) {
         return None;
     }
@@ -211,6 +223,29 @@ fn returned_source_body(checker: &TypeChecker, function: &FunctionDecl) -> Optio
     append_statements(checker, statements, control, &mut bindings, &mut nodes, &mut locals, &mut writes)?;
     let value = value.filter(|_| control.is_none());
     let mut result = match value {
+        Some(value) if allow_conditional_writes
+            && let ExprKind::If { condition, then_branch, else_branch: Some(other) } = &unparen(value).kind
+            && (!then_branch.stmts.is_empty() || matches!(&unparen(other).kind, ExprKind::Block(branch) if !branch.stmts.is_empty())) =>
+        {
+            // Every arm contributes its possible writes, even when it returns
+            // a value without references. A later call can observe those writes.
+            let [verum_ast::expr::ConditionKind::Expr(test)] = condition.conditions.as_slice() else { return None };
+            let condition = append_expression(checker, test, &bindings, &mut nodes)?;
+            let mut arm = |block: &verum_ast::Block| {
+                let mut scope = bindings.clone();
+                append_statements(checker, &block.stmts, None, &mut scope, &mut nodes, &mut locals, &mut writes)?;
+                append_expression(checker, block.expr.as_deref()?, &scope, &mut nodes)
+            };
+            let left = arm(then_branch)?;
+            let right = if let ExprKind::Block(block) = &unparen(other).kind {
+                arm(block)?
+            } else {
+                append_expression(checker, other, &bindings, &mut nodes)?
+            };
+            if nodes.len() >= MAX_RETURNED_VALUE_STEPS { return None; }
+            nodes.push(ReturnedValueNode::Choice { condition, arms: [left, right] });
+            nodes.len() - 1
+        }
         Some(value) => append_expression(checker, value, &bindings, &mut nodes)?,
         None => {
             let index = nodes.len();
@@ -1818,7 +1853,7 @@ impl TypeChecker {
     pub(super) fn receiver_result_only_uses_payloads(
         &mut self, body: &ReturnedValue, subject: &Type, output: &Type, span: verum_ast::Span,
     ) -> bool {
-        self.borrowed_method_returns_payload(body, subject, output, false, span)
+        self.borrowed_method_returns_payload(body, subject, &[], output, false, span)
     }
 
     /// Reading a shared reference from a field copies its referent. The
@@ -1843,13 +1878,22 @@ impl TypeChecker {
     }
 
     pub(super) fn borrowed_method_returns_payload(
-        &mut self, body: &ReturnedValue, subject: &Type, output: &Type, mutable: bool, span: verum_ast::Span,
+        &mut self, body: &ReturnedValue, subject: &Type, operands: &[Type], output: &Type, mutable: bool, span: verum_ast::Span,
     ) -> bool {
         if !mutable && !body.writes.is_empty() { return false; }
         let receiver = Type::Reference { mutable, inner: Box::new(subject.clone()) };
-        let Some(facts) = self.returned_body_types(body, &[], Some(&receiver), Some(output), span)
+        let Some(facts) = self.returned_body_types(body, operands, Some(&receiver), Some(output), span)
             else { return false; };
         if facts.writes_through_borrow || facts.writes.iter().any(|field| self.carries_stored_loan(field)) {
+            return false;
+        }
+        // Retiring a local or replacing a field can invoke user code. The
+        // borrowed operands must stay scoped even when the result is a scalar.
+        if !operands.is_empty()
+            && (facts.writes.iter().any(|field| !self.return_value_has_trivial_cleanup(field))
+                || body.locals.iter().any(|index| facts.nodes.get(*index)
+                    .is_none_or(|ty| !self.return_value_has_trivial_cleanup(ty))))
+        {
             return false;
         }
         self.result_uses_payloads(body, &facts, None)

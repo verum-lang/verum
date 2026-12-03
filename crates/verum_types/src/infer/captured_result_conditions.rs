@@ -879,11 +879,11 @@ impl TypeChecker {
         graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
         remaining: &mut usize,
     ) -> Option<Shared<ReturnedValue>> {
-        self.checked_borrowed_method_result(actual, protocol, name, ReceiverKind::SelfRef, graph, remaining)
+        self.checked_borrowed_method_result(actual, protocol, name, ReceiverKind::SelfRef, 0, graph, remaining)
     }
 
     pub(in crate::infer) fn checked_borrowed_method_result(
-        &self, actual: &Type, protocol: &Text, name: &Text, kind: ReceiverKind,
+        &self, actual: &Type, protocol: &Text, name: &Text, kind: ReceiverKind, arity: usize,
         graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>, remaining: &mut usize,
     ) -> Option<Shared<ReturnedValue>> {
         let (owner, block, index) = {
@@ -902,7 +902,7 @@ impl TypeChecker {
             return None;
         };
         if !method.generics.is_empty()
-            || method.params.len() != 1
+            || method.params.len() != arity.checked_add(1)?
             || !matches!((kind, &method.params[0].kind), (ReceiverKind::SelfRef, FunctionParamKind::SelfRef)
                 | (ReceiverKind::SelfMut, FunctionParamKind::SelfRefMut))
         {
@@ -916,6 +916,10 @@ impl TypeChecker {
         {
             return None;
         }
-        crate::infer::returned_values::returned_value(&checker, method)
+        if arity == 0 {
+            super::returned_values::returned_value(&checker, method)
+        } else {
+            super::returned_values::borrowed_operand_body(&checker, method)
+        }
     }
 }

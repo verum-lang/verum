@@ -1,4 +1,7 @@
 //! A current sidecar must not turn absent archive call obligations into none.
+#[path = "fixtures/scoped_poll_results.rs"]
+mod scoped_poll_results;
+
 use verum_ast::Module;
 use verum_common::{List, Shared, Text};
 use verum_compiler::archive_metadata::archive_to_core_metadata;

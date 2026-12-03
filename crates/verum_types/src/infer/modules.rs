@@ -17216,8 +17216,12 @@ impl TypeChecker {
                 }
             }
             tc.type_registry.record_receiver_kind(span, kind);
-            if args.is_empty() && let Some(member) = &selected_member {
-                tc.retain_mutating_consumed_receiver(receiver, member, &result.ty);
+            let borrowed_inputs = !args.is_empty() && parameters.is_some_and(|params| {
+                params.len() == args.len() && params.iter().all(|operand|
+                    matches!(operand, Type::Reference { .. } | Type::CheckedReference { .. }))
+            });
+            if (args.is_empty() || borrowed_inputs) && let Some(member) = &selected_member {
+                tc.retain_mutating_consumed_receiver(receiver, member, &result.ty, borrowed_inputs);
             }
             let consumed_self = if let Some(selected) = &selected_member
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
@@ -17229,10 +17233,10 @@ impl TypeChecker {
                 && borrowed_deref_target.is_none()
                 && tc.observe_consumed_parameter_result(span, receiver, args, &result.ty);
             let selected_field = if tc.source_type_registration.concrete_consuming_result
-                && args.is_empty()
+                && (args.is_empty() || borrowed_inputs)
                 && borrowed_deref_target.is_none()
             {
-                tc.selected_borrowed_field_at_call(span, receiver, kind, &result.ty, selected_member.as_ref())
+                tc.selected_borrowed_field_at_call(span, receiver, kind, &result.ty, selected_member.as_ref(), parameters.unwrap_or(&[]))
             } else {
                 None
             };
@@ -17242,6 +17246,8 @@ impl TypeChecker {
                     tc.owned_parameter_payload(receiver, member, span)
                         .or_else(|| tc.projected_member_payload(receiver, member, span))
                         .or_else(|| tc.consumed_receiver_payload(receiver, member))
+                } else if borrowed_inputs && tc.carries_stored_loan(&result.ty) {
+                    tc.consumed_receiver_payload(receiver, member)
                 } else {
                     None
                 }
@@ -17270,6 +17276,9 @@ impl TypeChecker {
                 tc.observe_call_result_origins(
                     span, &result.ty, args, parameters, None, result_receiver, precise_origins,
                 )?;
+            }
+            if preserves_conditional_self && borrowed_inputs {
+                tc.retain_possible_call_writes(args, parameters, None, None)?;
             }
             if !preserves_input_payloads && !preserves_conditional_self {
                 let appended = borrowed_deref_target.is_none()
