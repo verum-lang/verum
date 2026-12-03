@@ -15,7 +15,8 @@ mount core.time.instant.Instant;
 mount core.base.protocols.Clone;
 mount core.async.channel.{Sender, Receiver, bounded};
 mount core.async.cancellation.{CancellationToken, CancellationTokenSource};
-mount core.async.task.{spawn};
+mount core.async.task.{WorkerOperation, spawn_worker_operation, yield_now};
+mount core.sync.Send;
 mount core.async.timer.{sleep};
 mount core.io.path.PathBuf;
 mount core.io.fs.metadata as fs_metadata;
@@ -122,7 +123,7 @@ implement WatchHandle {
     /// closed (scanner exited / cancelled) or when the closure returns false.
     pub async fn for_each(&mut self, f: fn(&WatchEvent) -> Bool) {
         loop {
-            match self.receiver.recv().await {
+            match self.receiver.recv_fut().await {
                 Maybe.None => return,
                 Maybe.Some(ev) => if !f(&ev) { return; },
             }
@@ -162,24 +163,42 @@ pub async fn watch_native(pattern: &Text)
     };
 
     let (tx, rx): (Sender<WatchEvent>, Receiver<WatchEvent>) = bounded(64);
-    let cancel = CancellationTokenSource.new();
-    let token = cancel.token();
+    let (cancel, token) = CancellationTokenSource.with_observer();
     let command = f"watch_native({pattern})";
-    let task_command = command.clone();
-    let task = spawn(async move {
-        let mut watcher: FsWatcher = match FsWatcher.new() {
-            Result.Ok(opened) => opened,
-            Result.Err(reason) => return Result.Err(ShellError.SpawnFailed { command: task_command, reason }),
-        };
-        let outcome = send_native_events(&mut watcher, &initial, &token, &tx, &task_command).await;
-        drop(watcher);
-        outcome
+    let task = spawn_worker_operation(NativeWatch {
+        initial, token, tx, command: command.clone(),
     });
 
     Result.Ok(WatchHandle {
         receiver: rx,
         job: JobHandle.from_task(task, cancel, command),
     })
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+type affine NativeWatch is {
+    initial: List<PathBuf>, token: CancellationToken, tx: Sender<WatchEvent>, command: Text,
+};
+
+// Only watch_native constructs this job, with a new event channel and cancellation source.
+// The worker opens, registers, and closes its own OS watcher.
+@cfg(any(target_os = "linux", target_os = "macos"))
+implement Send for NativeWatch {}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+implement WorkerOperation for NativeWatch {
+    type Output = Result<ShellResult, ShellError>;
+
+    async fn run(self) -> Result<ShellResult, ShellError> {
+        let NativeWatch { initial, token, tx, command } = self;
+        let mut watcher: FsWatcher = match FsWatcher.new() {
+            Result.Ok(opened) => opened,
+            Result.Err(reason) => return Result.Err(ShellError.SpawnFailed { command, reason }),
+        };
+        let outcome = send_native_events(&mut watcher, &initial, &token, &tx, &command).await;
+        drop(watcher);
+        outcome
+    }
 }
 
 @cfg(not(any(target_os = "linux", target_os = "macos")))
@@ -195,7 +214,9 @@ async fn send_native_events(watcher: &mut FsWatcher, initial: &List<PathBuf>,
             return Result.Err(ShellError.SpawnFailed { command: command.clone(), reason });
         }
     }
-    while !token.is_cancelled() && !tx.is_closed() {
+    loop {
+        yield_now().await;
+        if token.is_cancelled() || tx.is_closed() { break; }
         let events = match watcher.wait(500) {
             Result.Ok(batch) => batch,
             Result.Err(reason) => return Result.Err(ShellError.SpawnFailed { command: command.clone(), reason }),
@@ -257,13 +278,34 @@ pub async fn watch_with(
     };
     let initial = scan(&base, &primary, &compiled)?;
     let (tx, rx): (Sender<WatchEvent>, Receiver<WatchEvent>) = bounded(64);
-    let cancel = CancellationTokenSource.new();
-    let token = cancel.token();
-    let pattern_owned = pattern.clone();
-    let task = spawn(async move {
+    let (cancel, token) = CancellationTokenSource.with_observer();
+    let command = f"watch({pattern})";
+    let task = spawn_worker_operation(PollWatch {
+        base, primary, compiled, initial, interval, debounce: filter.debounce,
+        publish_initial: !filter.skip_initial, token, tx, command: command.clone(),
+    });
+
+    Result.Ok(WatchHandle { receiver: rx, job: JobHandle.from_task(task, cancel, command) })
+}
+
+type affine PollWatch is {
+    base: PathBuf, primary: GlobPattern, compiled: Maybe<GlobPattern>,
+    initial: List<(PathBuf, Int)>, interval: Duration, debounce: Duration, publish_initial: Bool,
+    token: CancellationToken, tx: Sender<WatchEvent>, command: Text,
+};
+
+// The worker owns its patterns and snapshots. Its fresh cancellation state and
+// bounded sender are shared only with the returned handle.
+implement Send for PollWatch {}
+
+implement WorkerOperation for PollWatch {
+    type Output = Result<ShellResult, ShellError>;
+
+    async fn run(self) -> Result<ShellResult, ShellError> {
+        let PollWatch { base, primary, compiled, initial, interval, debounce, publish_initial, token, tx, command } = self;
         let clock = Instant.now();
         let mut state = PollState { published: initial, first_change: Maybe.None };
-        if !filter.skip_initial {
+        if publish_initial {
             for (p, _) in state.published.iter() {
                 if tx.send_cancellable(WatchEvent.Created { path: p.clone() }, &token).await.is_err() { break; }
             }
@@ -273,7 +315,7 @@ pub async fn watch_with(
                 _ = sleep(interval).await => {
                     let next = scan(&base, &primary, &compiled)?;
                     let elapsed = Instant.now().saturating_duration_since(clock).as_nanos();
-                    let events = state.observe(next, elapsed, filter.debounce.as_nanos());
+                    let events = state.observe(next, elapsed, debounce.as_nanos());
                     for event in events.into_iter() {
                         if tx.send_cancellable(event, &token).await.is_err() { break; }
                     }
@@ -281,13 +323,8 @@ pub async fn watch_with(
                 _ = token.cancelled().await => break,
             }
         }
-        Result.Err(ShellError.Cancelled { command: f"watch({pattern_owned})", reason: "watcher stopped" })
-    });
-
-    Result.Ok(WatchHandle {
-        receiver: rx,
-        job: JobHandle.from_task(task, cancel, f"watch({pattern})"),
-    })
+        Result.Err(ShellError.Cancelled { command, reason: "watcher stopped" })
+    }
 }
 
 // =============================================================================

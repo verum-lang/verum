@@ -678,6 +678,12 @@ implement CancellationTokenSource {
         CancellationTokenSource { token: CancellationToken.new() }
     }
 
+    /// Create a source and an independently owned observer of the same fresh flag.
+    public(in core) fn with_observer() -> (CancellationTokenSource, CancellationToken) {
+        let (owner, observer) = CancellationToken.new_pair();
+        (CancellationTokenSource { token: owner }, observer)
+    }
+
     /// Create a Source linked to a parent — when the parent token fires,
     /// this source's token fires with `ParentCancelled`.
     /// This source can still be cancelled independently.

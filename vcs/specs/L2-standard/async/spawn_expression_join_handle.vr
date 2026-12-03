@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E400
+// @expected-error-count: 1
+module spawn_expression_join_handle;
+
+mount core.async.task.JoinHandle;
+
+fn as_join_handle() -> JoinHandle<Int> {
+    spawn(async { 73 })
+}
