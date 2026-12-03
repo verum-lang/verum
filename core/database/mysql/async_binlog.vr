@@ -123,7 +123,8 @@ implement AsyncMysqlBinlogStream {
     ///   * Maybe.Some(MbaClosed) — clean shutdown observed.
     ///   * Maybe.None — channel closed unexpectedly.
     public async fn next_event(&self) -> Maybe<MysqlBinlogActorEvent> {
-        self.inner.get().events.recv().await
+        let receiver: &SerializedReceiver<MysqlBinlogActorEvent> = &self.inner.get().events;
+        receiver.recv().await
     }
 
     /// Convenience — flattens MbaEvent into Maybe.Some(ev),
@@ -177,15 +178,16 @@ public async fn connect_binlog_async(
     let job = BinlogJob { mysql_cfg, binlog_cfg, cmd_rx, event_tx, ready, lease };
     let join = spawn_worker_operation(job);
     match startup.await {
-        Result.Ok(result) => result?,
-        Result.Err(_) => { return Result.Err(actor_dropped("connect: blocking-pool join")); }
+        Result.Ok(Result.Ok(())) => {
+            let state = BinlogShared {
+                shutdown: cmd_tx, interrupt, events: SerializedReceiver.new(event_rx),
+                completion: StreamCompletion.new(join),
+            };
+            Result.Ok(AsyncMysqlBinlogStream { inner: Shared.new(state) })
+        }
+        Result.Ok(Result.Err(error)) => Result.Err(error),
+        Result.Err(_) => Result.Err(actor_dropped("connect: blocking-pool join")),
     }
-
-    let state = BinlogShared {
-        shutdown: cmd_tx, interrupt, events: SerializedReceiver.new(event_rx),
-        completion: StreamCompletion.new(join),
-    };
-    Result.Ok(AsyncMysqlBinlogStream { inner: Shared.new(state) })
 }
 
 // =============================================================================

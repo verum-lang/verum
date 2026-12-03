@@ -613,9 +613,8 @@ implement BinlogStream {
     /// Tear down the binlog connection. Closes the underlying
     /// wire — binlog conns are not reusable.
     public fn close(self) -> Result<(), DbError> {
-        let mut s = self;
-        s.streaming = false;
-        s.conn.close()
+        let BinlogStream { conn, .. } = self;
+        conn.close()
     }
 }
 
@@ -894,7 +893,7 @@ fn decode_gtid_body(buf: &[Byte]) -> Result<GtidEventBody, DbError> {
     };
     let trailer_off: Int = 25;
     let trailer_len: Int = (buf.len() as Int) - trailer_off;
-    let trailer = if trailer_len > 0 {
+    let trailer: List<Byte> = if trailer_len > 0 {
         match read_bytes(buf, trailer_off, trailer_len) {
             Result.Ok(b)  => b,
             Result.Err(_) => List.new(),

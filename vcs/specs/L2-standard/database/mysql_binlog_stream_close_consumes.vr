@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E310
+// @expected-error-count: 1
+// @tags: database, mysql, binlog, ownership
+// @description: Closing the replication stream consumes the connection.
+
+module mysql_binlog_stream_close_consumes;
+mount core.database.mysql.binlog.BinlogStream;
+
+fn reject(stream: BinlogStream) {
+    let _ = stream.close();
+    let _ = stream.close();
+}
