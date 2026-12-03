@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: database, capability
+// @expected-error: E405
+// @expected-error-count: 1
+
+module database_marker_readonly_rights;
+mount core.database.common.db_handle.Database;
+mount core.database.common.capability.{DbRead, CanWrite};
+fn needs_write<C: CanWrite>(db: &Database<Int, C>) -> Bool { true }
+fn refuse_write(db: &Database<Int, DbRead>) -> Bool { needs_write(db) }
+
+fn main() {}

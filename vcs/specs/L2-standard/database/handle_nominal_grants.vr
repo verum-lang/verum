@@ -1,0 +1,54 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: database, capability
+// @expected-exit: 0
+
+module database_marker_client;
+mount core.base.memory.Shared;
+mount core.database.common.db_handle.Database;
+mount core.database.common.capability.{CapabilitySet, DbAdmin, DbCopy, DbNotify, DbRead, DbReadWriteTx, DbReplication, CAP_READ, CAP_WRITE, CAP_TX, CAP_ADMIN, CAP_REPL, CAP_NOTIFY, CAP_COPY, CAP_UNSAFE};
+
+fn exact_flags(grant: &CapabilitySet, expected: Int) -> Bool {
+    let mut bit: Int = CAP_READ;
+    while bit <= CAP_UNSAFE {
+        if grant.has(bit) != ((expected & bit) != 0) { return false; }
+        bit = bit << 1;
+    }
+    true
+}
+
+fn probe_admin_delegation() -> Int {
+    let admin: Database<Int, DbAdmin> = Database.from_admin_pool(Shared.new(17));
+    if !exact_flags(admin.capabilities(), CAP_READ | CAP_WRITE | CAP_TX | CAP_ADMIN) { return 2; }
+    let writer: Database<Int, DbReadWriteTx> = admin.into_readwrite();
+    if !exact_flags(writer.capabilities(), CAP_READ | CAP_WRITE | CAP_TX) { return 3; }
+    let reader: Database<Int, DbRead> = writer.into_readonly();
+    if !exact_flags(reader.capabilities(), CAP_READ) { return 4; }
+    let other: Database<Int, DbAdmin> = Database.from_admin_pool(Shared.new(19));
+    let copy: Database<Int, DbCopy> = other.into_copy();
+    if !exact_flags(copy.capabilities(), CAP_READ | CAP_WRITE | CAP_COPY) { return 5; }
+    let narrow: Database<Int, DbRead> = copy.into_readonly();
+    if !exact_flags(narrow.capabilities(), CAP_READ) { return 6; }
+    let direct: Database<Int, DbAdmin> = Database.from_admin_pool(Shared.new(21));
+    let plain: Database<Int, DbRead> = direct.into_readonly();
+    if !exact_flags(plain.capabilities(), CAP_READ) { return 7; }
+    1
+}
+
+fn probe_direct_grants() -> Int {
+    let read: Database<Int, DbRead> = Database.from_readonly_pool(Shared.new(23));
+    let write: Database<Int, DbReadWriteTx> = Database.from_pool(Shared.new(29));
+    let replicate: Database<Int, DbReplication> = Database.from_replication_pool(Shared.new(31));
+    let notify: Database<Int, DbNotify> = Database.from_notify_pool(Shared.new(37));
+    if !exact_flags(read.capabilities(), CAP_READ) { return 8; }
+    if !exact_flags(write.capabilities(), CAP_READ | CAP_WRITE | CAP_TX) { return 9; }
+    if !exact_flags(replicate.capabilities(), CAP_READ | CAP_REPL) { return 10; }
+    if !exact_flags(notify.capabilities(), CAP_READ | CAP_NOTIFY) { return 11; }
+    1
+}
+
+fn main() {
+    assert_eq(probe_admin_delegation(), 1);
+    assert_eq(probe_direct_grants(), 1);
+}

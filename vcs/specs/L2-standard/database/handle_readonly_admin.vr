@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: database, capability
+// @expected-error: E400
+// @expected-error-count: 1
+
+module database_marker_forbidden_promotion;
+mount core.database.common.db_handle.Database;
+mount core.database.common.capability.{DbRead, DbAdmin};
+fn promote(readonly: Database<Int, DbRead>) -> Database<Int, DbAdmin> { readonly }
+
+fn main() {}

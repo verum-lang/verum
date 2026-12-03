@@ -43,7 +43,7 @@ module core.database.common.db_handle;
 mount base.Text;
 mount base.memory.Shared;
 mount core.database.common.capability.{
-    Capability, CapabilitySet, DbRead, DbReadWriteTx, DbAdmin,
+    CanRead, CanWrite, Capability, CapabilitySet, DbRead, DbReadWriteTx, DbAdmin,
     DbReplication, DbNotify, DbCopy,
 };
 
@@ -79,7 +79,7 @@ implement<P> Database<P, DbReadWriteTx> {
         Database {
             pool: pool,
             caps: CapabilitySet.read_write_tx(),
-            _phantom: (),
+            _phantom: DbReadWriteTx(),
         }
     }
 }
@@ -91,7 +91,7 @@ implement<P> Database<P, DbAdmin> {
         Database {
             pool: pool,
             caps: CapabilitySet.admin(),
-            _phantom: (),
+            _phantom: DbAdmin(),
         }
     }
 }
@@ -102,7 +102,7 @@ implement<P> Database<P, DbNotify> {
         Database {
             pool: pool,
             caps: CapabilitySet.for_marker<DbNotify>(),
-            _phantom: (),
+            _phantom: DbNotify(),
         }
     }
 }
@@ -114,7 +114,7 @@ implement<P> Database<P, DbReplication> {
         Database {
             pool: pool,
             caps: CapabilitySet.replication(),
-            _phantom: (),
+            _phantom: DbReplication(),
         }
     }
 }
@@ -126,7 +126,7 @@ implement<P> Database<P, DbRead> {
         Database {
             pool: pool,
             caps: CapabilitySet.read_only(),
-            _phantom: (),
+            _phantom: DbRead(),
         }
     }
 }
@@ -171,34 +171,18 @@ implement<P> Database<P, DbAdmin> {
         Database {
             pool: self.pool,
             caps: CapabilitySet.read_write_tx(),
-            _phantom: (),
-        }
-    }
-    public fn into_readonly(self) -> Database<P, DbRead> {
-        Database {
-            pool: self.pool,
-            caps: CapabilitySet.read_only(),
-            _phantom: (),
+            _phantom: DbReadWriteTx(),
         }
     }
 }
 
-implement<P> Database<P, DbReadWriteTx> {
+implement<P, C: CanRead + CanWrite> Database<P, C> {
+    /// Delegate the same pool with read access only.
     public fn into_readonly(self) -> Database<P, DbRead> {
         Database {
             pool: self.pool,
             caps: CapabilitySet.read_only(),
-            _phantom: (),
-        }
-    }
-}
-
-implement<P> Database<P, DbCopy> {
-    public fn into_readonly(self) -> Database<P, DbRead> {
-        Database {
-            pool: self.pool,
-            caps: CapabilitySet.read_only(),
-            _phantom: (),
+            _phantom: DbRead(),
         }
     }
 }
@@ -217,7 +201,7 @@ implement<P> Database<P, DbAdmin> {
         Database {
             pool: self.pool,
             caps: CapabilitySet.for_marker<DbCopy>(),
-            _phantom: (),
+            _phantom: DbCopy(),
         }
     }
 }
