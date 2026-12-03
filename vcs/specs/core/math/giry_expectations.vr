@@ -1,0 +1,112 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, giry, expectation
+module giry_measure_client;
+mount core.math.analysis.MeasurableSpace;
+mount core.math.constants.NonNegative;
+mount core.math.giry.{SigmaAlgebra, MeasuredSpace, ProbabilityMeasure, Giry, RadonNikodym,
+    MarkovKernel, giry_unit, giry_bind, giry_bind_preserves_measure, giry_map, kl_divergence, markov_identity, markov_compose};
+
+type TwoPoints is { first: Float, second: Float, first_weight: Float, second_weight: Float };
+fn subset(id: Int) -> Bool { id >= 0 && id < 4 }
+implement MeasurableSpace for TwoPoints {
+    fn is_measurable(&self, id: Int) -> Bool { subset(id) }
+    fn empty_measurable(&self) -> Bool { subset(0) }
+    fn complement_measurable(&self, id: Int) -> Bool { !subset(id) || subset(3 - id) }
+    fn countable_union_measurable(&self, sets: &List<Int>) -> Bool {
+        let mut union: Int = 0;
+        for i in 0..sets.len() {
+            if !subset(sets[i]) { return false; }
+            union = union | sets[i];
+        }
+        subset(union)
+    }
+}
+implement MeasuredSpace for TwoPoints {
+    fn sigma_algebra(&self) -> SigmaAlgebra { SigmaAlgebra.new(2, subset) }
+    fn carrier(&self) -> Int { 2 }
+    fn sigma_algebra_coherent(&self, id: Int) -> Bool { self.sigma_algebra().contains(id) == subset(id) }
+    fn integrate_reference(&self, observable: &async fn(Float) -> Float) -> Float {
+        self.first_weight * observable(self.first) + self.second_weight * observable(self.second)
+    }
+}
+
+fn support(a: Float, b: Float) -> Shared<TwoPoints> {
+    Shared.new(TwoPoints { first: a, second: b, first_weight: 2.0, second_weight: 1.0 })
+}
+fn density_p(x: Float) -> NonNegative { if x == 0.0 { 0.125 } else { 0.75 } }
+fn density_q(x: Float) -> NonNegative { if x == 0.0 { 0.25 } else { 0.5 } }
+fn density_singleton(x: Float) -> NonNegative { if x == 0.0 { 0.5 } else { 0.0 } }
+fn identity(x: Float) -> Float { x }
+fn null_observable(x: Float) -> Float { if x == 1.0 { Float.infinity() } else { 3.0 } }
+fn square(x: Float) -> Float { x * x }
+fn shift(x: Float) -> Float { 2.0 * x + 1.0 }
+fn close(a: Float, b: Float) -> Bool { (a - b).abs() < 1.0e-12 }
+
+fn probe_kl() -> Int {
+    let domain = support(0.0, 1.0);
+    let p: ProbabilityMeasure<TwoPoints> = ProbabilityMeasure.new(density_p, domain.clone());
+    let q: ProbabilityMeasure<TwoPoints> = ProbabilityMeasure.new(density_q, domain.clone());
+    let singleton: ProbabilityMeasure<TwoPoints> = ProbabilityMeasure.new(density_singleton, domain.clone());
+    let other_singleton: ProbabilityMeasure<TwoPoints> = ProbabilityMeasure.new(density_singleton, domain);
+    assert(p.unit_integral() && close(p.expect(&identity), 0.75));
+    assert(close(kl_divergence(&p, &q), 0.13081203594113697));
+    assert(close(kl_divergence(&q, &p), 0.14384103622589042));
+    assert(kl_divergence(&p, &singleton) == Float.infinity());
+    assert(kl_divergence(&singleton, &singleton) == 0.0 && singleton.expect(&null_observable) == 3.0);
+    let common_null: RadonNikodym<TwoPoints> = RadonNikodym.new(singleton, other_singleton);
+    assert(common_null.eval(1.0) == 0.0 && common_null.eval(0.0) == 1.0);
+    let derivative: RadonNikodym<TwoPoints> = RadonNikodym.new(q, p);
+    assert(derivative.eval(0.0) == 0.5 && derivative.eval(1.0) == 1.5);
+    73
+}
+
+fn probe_pushforward_and_bind() -> Int {
+    let domain = support(0.0, 1.0);
+    let shifted = support(1.0, 3.0);
+    let doubled = support(0.0, 2.0);
+    let p: ProbabilityMeasure<TwoPoints> = ProbabilityMeasure.new(density_p, domain.clone());
+    let mapped: Giry<TwoPoints> = giry_map(p.into_giry(), shift, shifted);
+    assert(mapped.expect(&identity) == 2.5 && mapped.expect(&square) == 7.0);
+    let kernel: MarkovKernel<TwoPoints, TwoPoints> = MarkovKernel.new(domain.clone(), doubled, double_step);
+    let dirac: Giry<TwoPoints> = giry_unit(domain, 1.0);
+    let bound: Giry<TwoPoints> = giry_bind(dirac, kernel);
+    assert(bound.expect(&identity) == 2.0 && bound.expect(&square) == 4.0);
+    73
+}
+
+fn random_step(x: Float, observable: &async fn(Float) -> Float) -> Float {
+    0.25 * observable(x) + 0.75 * observable(1.0 - x)
+}
+fn double_step(x: Float, observable: &async fn(Float) -> Float) -> Float { observable(2.0 * x) }
+fn twice_mass(x: Float, observable: &async fn(Float) -> Float) -> Float { 2.0 * observable(x) }
+fn probe_markov() -> Int {
+    let domain = support(0.0, 1.0);
+    let target = support(0.0, 2.0);
+    let id: MarkovKernel<TwoPoints, TwoPoints> = markov_identity(domain.clone());
+    assert(id.expect(1.0, &square) == 1.0);
+    let first: MarkovKernel<TwoPoints, TwoPoints> = MarkovKernel.new(domain.clone(), domain.clone(), random_step);
+    let second: MarkovKernel<TwoPoints, TwoPoints> = MarkovKernel.new(domain, target, double_step);
+    let composed: MarkovKernel<TwoPoints, TwoPoints> = markov_compose(first, second);
+    assert(composed.expect(0.0, &identity) == 1.5 && composed.expect(0.0, &square) == 3.0);
+    assert(composed.expect(1.0, &identity) == 0.5 && composed.expect(1.0, &square) == 1.0);
+    73
+}
+fn probe_dirac_and_identity_law() -> Int {
+    let domain: Shared<TwoPoints> = support(0.0, 1.0);
+    let atom: Giry<TwoPoints> = giry_unit(support(0.25, 0.75), 0.25);
+    assert(atom.expect(&square) == 0.0625);
+    let p: ProbabilityMeasure<TwoPoints> = ProbabilityMeasure.new(density_p, domain.clone());
+    let invalid: MarkovKernel<TwoPoints, TwoPoints> = MarkovKernel.new(domain.clone(), domain.clone(), twice_mass);
+    let id: MarkovKernel<TwoPoints, TwoPoints> = markov_identity(domain);
+    let source: Giry<TwoPoints> = p.into_giry();
+    assert(giry_bind_preserves_measure(&source, &id));
+    assert(!giry_bind_preserves_measure(&source, &invalid));
+    let bound: Giry<TwoPoints> = giry_bind(source, id);
+    assert(bound.expect(&square) == 0.75 && bound.expect(&identity) == 0.75);
+    73
+}
+
+fn main() -> Int { if probe_kl() + probe_pushforward_and_bind() + probe_markov() + probe_dirac_and_identity_law() == 292 { 0 } else { 1 } }

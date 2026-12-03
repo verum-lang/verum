@@ -1,0 +1,47 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: dominated measure assigns mass to a base-null set
+// @tags: math, giry, expectation
+module giry_singular_derivative;
+mount core.math.analysis.MeasurableSpace;
+mount core.math.constants.NonNegative;
+mount core.math.giry.{SigmaAlgebra, MeasuredSpace, ProbabilityMeasure, RadonNikodym};
+
+type TwoPoints is { first: Float, second: Float, first_weight: Float, second_weight: Float };
+fn subset(id: Int) -> Bool { id >= 0 && id < 4 }
+implement MeasurableSpace for TwoPoints {
+    fn is_measurable(&self, id: Int) -> Bool { subset(id) }
+    fn empty_measurable(&self) -> Bool { subset(0) }
+    fn complement_measurable(&self, id: Int) -> Bool { !subset(id) || subset(3 - id) }
+    fn countable_union_measurable(&self, sets: &List<Int>) -> Bool {
+        let mut union: Int = 0;
+        for i in 0..sets.len() {
+            if !subset(sets[i]) { return false; }
+            union = union | sets[i];
+        }
+        subset(union)
+    }
+}
+implement MeasuredSpace for TwoPoints {
+    fn sigma_algebra(&self) -> SigmaAlgebra { SigmaAlgebra.new(2, subset) }
+    fn carrier(&self) -> Int { 2 }
+    fn sigma_algebra_coherent(&self, id: Int) -> Bool { self.sigma_algebra().contains(id) == subset(id) }
+    fn integrate_reference(&self, observable: &async fn(Float) -> Float) -> Float {
+        self.first_weight * observable(self.first) + self.second_weight * observable(self.second)
+    }
+}
+
+fn support(a: Float, b: Float) -> Shared<TwoPoints> {
+    Shared.new(TwoPoints { first: a, second: b, first_weight: 2.0, second_weight: 1.0 })
+}
+fn at_first(x: Float) -> NonNegative { if x == 0.0 { 0.5 } else { 0.0 } }
+fn at_second(x: Float) -> NonNegative { if x == 1.0 { 1.0 } else { 0.0 } }
+fn probe_singular() -> Int {
+    let domain: Shared<TwoPoints> = support(0.0, 1.0);
+    let base: ProbabilityMeasure<TwoPoints> = ProbabilityMeasure.new(at_first, domain.clone());
+    let dominated: ProbabilityMeasure<TwoPoints> = ProbabilityMeasure.new(at_second, domain);
+    let derivative: RadonNikodym<TwoPoints> = RadonNikodym.new(base, dominated);
+    if derivative.eval(1.0) == 0.0 { 0 } else { 1 }
+}
+fn main() -> Int { probe_singular() }

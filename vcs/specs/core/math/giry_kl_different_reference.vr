@@ -1,0 +1,41 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: densities use different reference measures
+// @tags: math, giry, expectation
+module giry_kl_different_reference;
+mount core.math.analysis.MeasurableSpace;
+mount core.math.constants.NonNegative;
+mount core.math.giry.{SigmaAlgebra, MeasuredSpace, ProbabilityMeasure, kl_divergence};
+
+type Point is ();
+fn measurable(id: Int) -> Bool { id == 0 || id == 1 }
+implement MeasurableSpace for Point {
+    fn is_measurable(&self, id: Int) -> Bool { measurable(id) }
+    fn empty_measurable(&self) -> Bool { measurable(0) }
+    fn complement_measurable(&self, id: Int) -> Bool { !measurable(id) || measurable(1 - id) }
+    fn countable_union_measurable(&self, sets: &List<Int>) -> Bool {
+        let mut union: Int = 0;
+        for i in 0..sets.len() {
+            if !measurable(sets[i]) { return false; }
+            union = union | sets[i];
+        }
+        measurable(union)
+    }
+}
+implement MeasuredSpace for Point {
+    fn sigma_algebra(&self) -> SigmaAlgebra { SigmaAlgebra.new(1, measurable) }
+    fn carrier(&self) -> Int { 1 }
+    fn sigma_algebra_coherent(&self, id: Int) -> Bool { self.sigma_algebra().contains(id) == measurable(id) }
+    fn integrate_reference(&self, observable: &async fn(Float) -> Float) -> Float { observable(0.0) }
+}
+
+fn density(_x: Float) -> NonNegative { 1.0 }
+fn probe_reference() -> Int {
+    let a: Point = Point;
+    let b: Point = Point;
+    let p: ProbabilityMeasure<Point> = ProbabilityMeasure.new(density, Shared.new(a));
+    let q: ProbabilityMeasure<Point> = ProbabilityMeasure.new(density, Shared.new(b));
+    if kl_divergence(&p, &q) == 0.0 { 0 } else { 1 }
+}
+fn main() -> Int { probe_reference() }

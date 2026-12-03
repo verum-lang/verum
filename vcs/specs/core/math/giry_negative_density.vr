@@ -1,0 +1,44 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: refinement violation: return value of `invalid_density`
+// @tags: math, giry, expectation
+module giry_negative_density;
+mount core.math.analysis.MeasurableSpace;
+mount core.math.constants.NonNegative;
+mount core.math.giry.{SigmaAlgebra, MeasuredSpace, ProbabilityMeasure};
+
+type TwoPoints is { first: Float, second: Float, first_weight: Float, second_weight: Float };
+fn subset(id: Int) -> Bool { id >= 0 && id < 4 }
+implement MeasurableSpace for TwoPoints {
+    fn is_measurable(&self, id: Int) -> Bool { subset(id) }
+    fn empty_measurable(&self) -> Bool { subset(0) }
+    fn complement_measurable(&self, id: Int) -> Bool { !subset(id) || subset(3 - id) }
+    fn countable_union_measurable(&self, sets: &List<Int>) -> Bool {
+        let mut union: Int = 0;
+        for i in 0..sets.len() {
+            if !subset(sets[i]) { return false; }
+            union = union | sets[i];
+        }
+        subset(union)
+    }
+}
+implement MeasuredSpace for TwoPoints {
+    fn sigma_algebra(&self) -> SigmaAlgebra { SigmaAlgebra.new(2, subset) }
+    fn carrier(&self) -> Int { 2 }
+    fn sigma_algebra_coherent(&self, id: Int) -> Bool { self.sigma_algebra().contains(id) == subset(id) }
+    fn integrate_reference(&self, observable: &async fn(Float) -> Float) -> Float {
+        self.first_weight * observable(self.first) + self.second_weight * observable(self.second)
+    }
+}
+
+fn support(a: Float, b: Float) -> Shared<TwoPoints> {
+    Shared.new(TwoPoints { first: a, second: b, first_weight: 0.5, second_weight: 0.5 })
+}
+fn invalid_density(x: Float) -> NonNegative { 4.0 * x - 1.0 }
+fn probe_negative() -> Int {
+    let domain: Shared<TwoPoints> = support(0.0, 1.0);
+    let measure: ProbabilityMeasure<TwoPoints> = ProbabilityMeasure.new(invalid_density, domain);
+    if measure.unit_integral() { 1 } else { 0 }
+}
+fn main() -> Int { probe_negative() }
