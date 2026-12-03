@@ -32,7 +32,8 @@ mod source_signature_wire;
 // Schema 13 preserves callable-result storage conditions across independent imports.
 // Schema 15 retains consuming result obligations at calls with value arguments.
 // Schema 16 records results that must outlive a mapper's ordinary argument.
-pub const CORE_METADATA_VERSION: u32 = 16;
+// Schema 17 records the selected borrowed methods of owned function parameters.
+pub const CORE_METADATA_VERSION: u32 = 17;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";

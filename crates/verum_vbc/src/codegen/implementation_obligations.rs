@@ -479,7 +479,7 @@ impl VbcCodegen {
             if let Some(clause) = &mut generic_where {
                 clause.predicates.retain(|predicate| !matches!(
                     predicate.kind,
-                    WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedCallbackResults(_)
+                    WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::BorrowedParameterResults(_)
                 ));
             }
         }

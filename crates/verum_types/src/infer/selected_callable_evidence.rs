@@ -1073,10 +1073,20 @@ impl TypeChecker {
         let mut visited = Set::new();
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
         loop {
+            if declaration.body.is_none()
+                && verum_ast::source_signature::needs_checked_consumed_results(&declaration)
+                && verum_ast::source_signature::checked_borrowed_parameter_results(&declaration).is_none()
+            {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: "E312".into(),
+                    msg: "the imported function lacks checked borrowed parameter-result evidence; rebuild from its declaring source".into(),
+                    span: site,
+                });
+            }
             if declaration.body.is_some()
                 && verum_ast::source_signature::needs_checked_consumed_results(&declaration)
-                && verum_ast::source_signature::checked_consumed_applications(&declaration)
-                    .is_none()
+                && (verum_ast::source_signature::checked_consumed_applications(&declaration).is_none()
+                    || verum_ast::source_signature::checked_borrowed_parameter_results(&declaration).is_none())
             {
                 declaration = self.checked_applied_source_signature(
                     &owner,
@@ -1092,6 +1102,7 @@ impl TypeChecker {
                 self.check_forwarded_callable_results(&checked, &arguments, &positions, site)?;
             }
             if verum_ast::source_signature::checked_receiver_results(&declaration).is_some_and(|conditions| !conditions.is_empty())
+                || verum_ast::source_signature::checked_borrowed_parameter_results(&declaration).is_some_and(|conditions| !conditions.is_empty())
                 || verum_ast::source_signature::checked_consumed_results(&declaration).is_some_and(|conditions| !conditions.is_empty())
                 || verum_ast::source_signature::checked_consumed_applications(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
                 let checked = self.scheme_from_source_function(&declaration, owner.as_str())?;

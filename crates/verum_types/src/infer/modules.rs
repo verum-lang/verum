@@ -9424,6 +9424,8 @@ impl TypeChecker {
                         let callable_forwarder = checker.source_type_registration.callable_result_forwarder.take();
                         let borrowed_sites = std::mem::replace(&mut checker.source_type_registration.borrowed_callback_sites,
                             super::borrowed_callback_results::BorrowedCallbackSites::for_function(func));
+                        let owned_site = (!checker.in_impl_block).then(|| super::owned_parameter_results::OwnedParameterResultSite::for_function(func)).flatten();
+                        let owned_site = std::mem::replace(&mut checker.source_type_registration.owned_parameter_result_site, owned_site);
                         let forwarder = checker.source_type_registration.receiver_result_forwarder.take();
                         let applied = checker.source_type_registration.applied_consumption.take();
                         let result = checker.check_function_inner(func);
@@ -9433,6 +9435,7 @@ impl TypeChecker {
                         checker.source_type_registration.captured_callable_sites = callable_sites;
                         checker.source_type_registration.callable_result_forwarder = callable_forwarder;
                         checker.source_type_registration.borrowed_callback_sites = borrowed_sites;
+                        checker.source_type_registration.owned_parameter_result_site = owned_site;
                         checker.source_type_registration.body_terms = terms;
                         checker.source_type_registration.unsafe_function_body = previous;
                         checker.source_type_registration.referent_overwrites = previous_overwrites;
@@ -9883,6 +9886,10 @@ impl TypeChecker {
         self.source_type_registration.callable_result_forwarder = self.callable_result_forwarder(func);
         self.source_type_registration.receiver_result_forwarder = self.receiver_result_forwarder(func);
         self.source_type_registration.applied_consumption = self.applied_consumption_scope(func);
+        if let Some(site) = &mut self.source_type_registration.owned_parameter_result_site {
+            site.protocol = scheme.receiver_results.iter().find(|condition| site.matches(condition))
+                .map(|condition| condition.protocol.clone());
+        }
         for site in self.source_type_registration.captured_result_sites.values_mut() {
             site.declared_protocol = scheme.receiver_results.iter().find(|condition|
                 condition.binding == crate::context::ReceiverResultBinding::Parameter(site.parameter) && condition.method == site.method)
@@ -17232,7 +17239,8 @@ impl TypeChecker {
             let conditional = selected_field.or_else(|| {
                 let member = selected_member.as_ref()?;
                 if args.is_empty() && tc.carries_stored_loan(&result.ty) {
-                    tc.consumed_receiver_payload(receiver, member)
+                    tc.owned_parameter_payload(receiver, member, span)
+                        .or_else(|| tc.consumed_receiver_payload(receiver, member))
                 } else {
                     None
                 }

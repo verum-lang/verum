@@ -99,6 +99,7 @@ impl TypeChecker {
             }
             known.header.clone()
         } else if verum_ast::source_signature::checked_consumed_applications(declaration).is_some()
+            && verum_ast::source_signature::checked_borrowed_parameter_results(declaration).is_some()
         {
             declaration.clone()
         } else {
@@ -155,7 +156,7 @@ impl TypeChecker {
         site: Span,
     ) -> crate::Result<verum_common::Shared<FunctionDecl>> {
         use verum_ast::source_signature::{
-            checked_consumed_applications, needs_checked_consumed_results,
+            checked_borrowed_parameter_results, checked_consumed_applications, needs_checked_consumed_results,
             set_checked_consumed_applications, set_checked_consumed_results,
         };
         let invalid_at = |message| invalid(site, message);
@@ -183,7 +184,8 @@ impl TypeChecker {
             if !recheck && !active.insert(key.clone()) {
                 return Err(invalid_at("cyclic unverified consuming declarations"));
             }
-            if checked_consumed_applications(&entry.source).is_some()
+            if (checked_consumed_applications(&entry.source).is_some()
+                && checked_borrowed_parameter_results(&entry.source).is_some())
                 || !needs_checked_consumed_results(&entry.source)
             {
                 active.remove(&key);
@@ -258,6 +260,9 @@ impl TypeChecker {
                     })?;
             set_checked_consumed_results(&mut function, ordinary);
             set_checked_consumed_applications(&mut function, applied);
+            verum_ast::source_signature::set_checked_borrowed_parameter_results(
+                &mut function, checker.type_registry.inferred_borrowed_parameter_results(entry.source.span),
+            );
             active.remove(&key);
             known.insert(
                 key,

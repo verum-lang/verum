@@ -20,6 +20,7 @@ pub(super) struct ReceiverResultForwarder {
     pub call: verum_ast::Span,
     pub callee: verum_ast::Span,
     pub parameters: Map<crate::ty::TypeVar, u16>,
+    pub owned_parameters: verum_common::Set<crate::ty::TypeVar>,
 }
 
 #[derive(Debug, Default)]
@@ -31,6 +32,7 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) captured_result_sites: Map<verum_ast::Span, CapturedResultSite>,
     pub(super) captured_callable_sites: super::callable_result_conditions::CaptureResultSites,
     pub(super) borrowed_callback_sites: super::borrowed_callback_results::BorrowedCallbackSites,
+    pub(super) owned_parameter_result_site: Option<super::owned_parameter_results::OwnedParameterResultSite>,
     pub(super) payload_callback_inputs: Map<verum_ast::Span, verum_common::Set<(u16, u16)>>,
     pub(super) independent_callable_inputs:
         Map<verum_ast::Span, verum_common::Set<verum_ast::ty::CallableResultInput>>,

@@ -402,6 +402,7 @@ pub struct TypeEquality {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ReceiverResultBinding {
     Parameter(u16),
+    BorrowedParameter(u16),
     Application(List<verum_ast::ty::ConsumedApplicationPart>),
 }
 

@@ -1457,6 +1457,10 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     /// An actual mapper must return independently of the borrowed argument's
     /// own storage. References previously stored in that argument may survive.
     BorrowedCallbackResults(List<crate::source_signature::BorrowedCallbackResult>),
+
+    /// A selected borrowed method of an owned type parameter must return
+    /// previously held loans or owned data and preserve the receiver's loans.
+    BorrowedParameterResults(List<ReceiverResultCondition>),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

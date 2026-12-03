@@ -136,6 +136,7 @@ pub struct TypeRegistry {
     consumed_result_conditions: Map<Span, List<verum_ast::ty::ConsumedResultCondition>>,
     checked_consumed_result_bodies: Set<Span>,
     consumed_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
+    borrowed_parameter_results: Map<Span, List<verum_ast::ty::ReceiverResultCondition>>,
     borrowed_callback_results: Map<Span, List<verum_ast::source_signature::BorrowedCallbackResult>>,
     checked_borrowed_callback_bodies: Set<Span>,
 }
@@ -209,6 +210,15 @@ impl TypeRegistry {
         self.consumed_result_conditions.get(&function).map_or(&[], List::as_slice)
     }
 
+    pub(crate) fn retain_borrowed_parameter_result(&mut self, function: Span, condition: verum_ast::ty::ReceiverResultCondition) {
+        let conditions = self.borrowed_parameter_results.entry(function).or_default();
+        if !conditions.contains(&condition) { conditions.push(condition); }
+    }
+
+    pub(crate) fn inferred_borrowed_parameter_results(&self, function: Span) -> &[verum_ast::ty::ReceiverResultCondition] {
+        self.borrowed_parameter_results.get(&function).map_or(&[], List::as_slice)
+    }
+
     pub(crate) fn complete_consumed_result_check(&mut self, function: Span, complete: bool) {
         if complete {
             self.checked_consumed_result_bodies.insert(function);
@@ -216,6 +226,7 @@ impl TypeRegistry {
             self.checked_consumed_result_bodies.remove(&function);
             self.consumed_result_conditions.remove(&function);
             self.consumed_applications.remove(&function);
+            self.borrowed_parameter_results.remove(&function);
         }
     }
 

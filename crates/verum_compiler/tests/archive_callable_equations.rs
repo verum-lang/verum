@@ -571,6 +571,126 @@ fn a_mapper_override_cannot_require_a_stronger_argument_lifetime_than_its_defaul
     }
 }
 
+#[test]
+fn selected_borrowed_results_of_owned_parameters_reach_independent_importers() {
+    use verum_ast::source_signature::{
+        checked_borrowed_parameter_results, set_checked_borrowed_parameter_results,
+        validate_published_source_signature,
+    };
+    use verum_ast::ty::{ReceiverResultCondition, WherePredicateKind};
+    let api = r#"
+        module archive.equalities;
+        public type Feed is protocol { type Item; fn read(&mut self)->Self.Item; };
+        public fn relay<F:Feed>(source:F)->F.Item {pull(source)}
+        public fn pull<F:Feed>(mut source:F)->F.Item {source.read()}
+        public fn keep<F:Feed>(source:F)->F {source}
+    "#;
+    let mut ast = parse(api);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, api);
+    assert!(failures.is_empty() && !checker.diagnostics().iter().any(|entry| entry.is_error()), "{failures:?} {:?}", checker.diagnostics());
+    checker.commit_resolved_call_targets(&mut ast);
+    let condition = ReceiverResultCondition { parameter: 0, protocol: "archive.equalities.Feed".into(), method: "read".into() };
+    for interface in [true, false] {
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface { codegen.collect_declaration_interface(&[&ast]) } else { codegen.compile_module(&ast) }.unwrap();
+        let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let reopened = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+        let metadata = publish(&reopened).expect("independent archive and sidecar");
+        for name in ["pull", "relay", "keep"] {
+            let header = metadata.functions.get(&format!("{OWNER}.{name}").into()).and_then(|entry| entry.source_signature.as_ref()).unwrap();
+            let expected = if name == "keep" { &[][..] } else { std::slice::from_ref(&condition) };
+            assert_eq!(checked_borrowed_parameter_results(header), Some(expected), "{name}");
+            let mut invalid = header.clone();
+            set_checked_borrowed_parameter_results(&mut invalid, &[ReceiverResultCondition { parameter: 1, ..condition.clone() }]);
+            assert!(validate_published_source_signature(&invalid, false).is_err());
+        }
+        let mut wrong_minor = wire;
+        wrong_minor[6..8].copy_from_slice(&100u16.to_le_bytes());
+        assert!(verum_vbc::deserialize::deserialize_module_validated(&wrong_minor).unwrap_err().to_string().contains("2.101"));
+
+        let mut prior = reopened;
+        for function in &mut prior.functions {
+            if let Some(clause) = function.source_signature.as_mut().and_then(|header| header.generic_where_clause.as_mut()) {
+                clause.predicates.retain(|predicate| !matches!(predicate.kind, WherePredicateKind::BorrowedParameterResults(_)));
+            }
+        }
+        let mut legacy = verum_vbc::serialize::serialize_module(&prior).unwrap();
+        legacy[6..8].copy_from_slice(&100u16.to_le_bytes());
+        let executable = verum_vbc::deserialize::deserialize_module_validated(&legacy).unwrap();
+        assert!(publish(&executable).unwrap_err().contains("borrowed parameter-result"));
+
+        let clients = r#"
+            mount archive.equalities.{Feed,pull,relay};
+            type Outside is { value:&Int, seen:Bool };
+            implement Feed for Outside { type Item=&Int; fn read(&mut self)->&Int {self.seen=true;self.value} }
+            type Counter is { value:Int };
+            implement Feed for Counter { type Item=Int; fn read(&mut self)->Int {self.value+=1;self.value} }
+            type Inline is { value:Int };
+            implement Feed for Inline { type Item=&Int; fn read(&mut self)->&Int {&self.value} }
+            type MutableInline is { value:Int };
+            implement Feed for MutableInline { type Item=&mut Int; fn read(&mut self)->&mut Int {&mut self.value} }
+        "#;
+        let mut wrong_member = metadata.clone();
+        let wrong_header = wrong_member.functions.get_mut(&Text::from("archive.equalities.pull"))
+            .and_then(|entry| entry.source_signature.as_mut()).unwrap();
+        set_checked_borrowed_parameter_results(wrong_header, &[ReceiverResultCondition {
+            protocol: "archive.equalities.Other".into(), ..condition.clone()
+        }]);
+        for eager in [false, true] {
+            let failures = consumer_errors(&wrong_member, &format!("{clients} fn outside(n:&Int)->&Int {{pull(Outside{{value:n,seen:false}})}}"), eager);
+            assert!(failures.iter().any(|error| error.starts_with("E312 ")), "unselected declaration eager={eager}: {failures:?}");
+            for name in ["pull", "relay"] {
+                for (valid, consumer) in [
+                    (true, format!("fn numeric()->Int {{{name}(Counter{{value:72}})}}")),
+                    (true, format!("fn outside(n:&Int)->&Int {{{name}(Outside{{value:n,seen:false}})}}")),
+                    (true, format!("fn saved(n:&Int)->&Int {{let read={name};read(Outside{{value:n,seen:false}})}}")),
+                    (false, format!("fn local()->&Int {{let n=73;{name}(Outside{{value:&n,seen:false}})}}")),
+                    (false, format!("fn inline_value()->&Int {{{name}(Inline{{value:73}})}}")),
+                    (false, format!("fn inline_mut()->&mut Int {{{name}(MutableInline{{value:73}})}}")),
+                    (false, format!("fn erased()->&Int {{let read={name};read(Inline{{value:73}})}}")),
+                ] {
+                    let failures = consumer_errors(&metadata, &format!("{clients}{consumer}"), eager);
+                    if valid { assert!(failures.is_empty(), "{consumer} eager={eager}: {failures:?}"); }
+                    else { assert!(failures.iter().any(|error| error.starts_with("E312 ")), "{consumer} eager={eager}: {failures:?}"); }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn borrowed_parameter_obligations_hold_before_and_after_a_forwarding_declaration() {
+    let prelude = r#"
+        module archive.equalities;
+        public type Feed is protocol { type Item; fn read(&mut self)->Self.Item; };
+        type Outside is { value:&Int };
+        implement Feed for Outside { type Item=&Int; fn read(&mut self)->&Int {self.value} }
+        type Inline is { value:Int };
+        implement Feed for Inline { type Item=&Int; fn read(&mut self)->&Int {&self.value} }
+    "#;
+    let generic = r#"
+        fn relay<F:Feed>(input:F)->F.Item {pull(input)}
+        fn pull<F:Feed>(mut input:F)->F.Item {input.read()}
+    "#;
+    for (valid, caller) in [
+        (true, "fn observed(n:&Int)->&Int {relay(Outside{value:n})}"),
+        (false, "fn escaping()->&Int {relay(Inline{value:73})}"),
+        (false, "fn escaping()->&Int {let short=73;relay(Outside{value:&short})}"),
+    ] {
+        for source in [format!("{prelude}{caller}{generic}"), format!("{prelude}{generic}{caller}")] {
+            let mut checker = TypeChecker::with_minimal_context();
+            checker.register_primitives();
+            checker.set_current_module_path(OWNER);
+            let failures = errors(&mut checker, &source);
+            if valid { assert!(failures.is_empty() && !checker.diagnostics().iter().any(|entry| entry.is_error()), "{caller}: {failures:?} {:?}", checker.diagnostics()); }
+            else { assert!(failures.iter().any(|entry| entry.starts_with("E312 ")), "{caller}: {failures:?} {:?}", checker.diagnostics()); }
+        }
+    }
+}
+
 /// Reconstruct an older producer from a fixture whose applied-receiver
 /// tables are all empty. Earlier versions had no field for these facts.
 fn before_applied_consumption(module: &VbcModule) -> (VbcModule, List<Text>, List<Text>) {
@@ -579,8 +699,10 @@ fn before_applied_consumption(module: &VbcModule) -> (VbcModule, List<Text>, Lis
             return false;
         };
         assert!(facts.is_empty());
+        assert!(verum_ast::source_signature::checked_borrowed_parameter_results(function).is_none_or(|facts| facts.is_empty()));
         function.generic_where_clause.as_mut().unwrap().predicates.retain(|predicate| {
-            !matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ConsumedApplications(_))
+            !matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ConsumedApplications(_)
+                | verum_ast::ty::WherePredicateKind::BorrowedParameterResults(_))
         });
         true
     }

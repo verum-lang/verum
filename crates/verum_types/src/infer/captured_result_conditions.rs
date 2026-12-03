@@ -305,11 +305,18 @@ impl TypeChecker {
                 parameters.insert(*variable, u16::try_from(index).ok()?);
             }
         }
+        let owned_parameters = function.params.iter().filter_map(|input| {
+            let FunctionParamKind::Regular { ty, .. } = &input.kind else { return None };
+            let verum_ast::TypeKind::Path(path) = &ty.kind else { return None };
+            let Type::Var(binder) = self.ctx.lookup_type(path.as_ident()?.as_str())? else { return None };
+            parameters.contains_key(binder).then_some(*binder)
+        }).collect();
         (!parameters.is_empty()).then_some(ReceiverResultForwarder {
             function: function.span,
             call: call.span,
             callee,
             parameters,
+            owned_parameters,
         })
     }
 
@@ -427,6 +434,35 @@ impl TypeChecker {
         Some(origins)
     }
 
+    pub(in crate::infer) fn selected_result_method(
+        &self, scheme: &crate::context::TypeScheme, subject: crate::ty::TypeVar, name: &Text,
+        required_protocol: Option<&Text>, span: Span,
+    ) -> crate::Result<Option<(Text, crate::protocol::ProtocolMethod)>> {
+        let actual = Type::Var(subject);
+        let mut found = Map::new();
+        for bound in scheme.var_protocol_bounds.get(&subject).into_iter().flatten().filter(|bound| !bound.is_negative) {
+            let owner = self.path_to_string(&bound.protocol);
+            let methods = self.applied_protocol_methods_in_hierarchy(
+                &owner, &bound.args, super::protocol_methods::ProtocolMethodReceiver::Call(&actual), name, span,
+            );
+            let methods = match methods {
+                Ok(methods) => methods,
+                Err(_) if required_protocol.is_none() => continue,
+                Err(error) => return Err(error),
+            };
+            for selected in methods {
+                // Source selection names an explicit bound. A published condition
+                // names the qualified owner, including a member inherited from it.
+                if selected.arguments.is_empty() && required_protocol.map_or_else(
+                    || selected.owner == owner, |required| required == &selected.owner,
+                ) {
+                    found.insert(selected.owner, selected.method);
+                }
+            }
+        }
+        Ok(if found.len() == 1 { found.into_iter().next() } else { None })
+    }
+
     pub(in crate::infer) fn signature_receiver_results(
         &self,
         function: &FunctionDecl,
@@ -434,6 +470,7 @@ impl TypeChecker {
     ) -> crate::Result<List<crate::context::ReceiverResultRequirement>> {
         use crate::context::ReceiverResultRequirement;
         let mut requirements = self.applied_receiver_requirements(function)?;
+        requirements.extend(self.borrowed_parameter_requirements(function, scheme)?);
         let mut selections: List<_> =
             verum_ast::source_signature::checked_receiver_results(function)
                 .unwrap_or_default()
@@ -502,52 +539,11 @@ impl TypeChecker {
                 ));
             };
             let actual = Type::Var(*subject);
-            let mut found: Map<Text, _> = Map::new();
-            for bound in scheme
-                .var_protocol_bounds
-                .get(subject)
-                .into_iter()
-                .flatten()
-            {
-                if bound.is_negative {
-                    continue;
-                }
-                let owner = self.path_to_string(&bound.protocol);
-                let methods = self.applied_protocol_methods_in_hierarchy(
-                    &owner,
-                    &bound.args,
-                    super::protocol_methods::ProtocolMethodReceiver::Call(&actual),
-                    method_name,
-                    function.span,
-                );
-                let methods = match methods {
-                    Ok(methods) => methods,
-                    Err(_) if required_protocol.is_none() => continue,
-                    Err(error) => return Err(error),
-                };
-                for selected in methods {
-                    // Raw declarations may introduce a premise on an explicitly
-                    // bound protocol. An imported receipt names its exact owner.
-                    if selected.arguments.is_empty()
-                        && required_protocol.map_or_else(
-                            || selected.owner == owner,
-                            |required| required == &selected.owner,
-                        )
-                    {
-                        found.insert(selected.owner, selected.method);
-                    }
-                }
-            }
-            if found.len() != 1 {
-                if required_protocol.is_none() {
-                    continue;
-                }
-                return Err(invalid(
-                    "the selected method does not belong to a unique declared protocol bound",
-                ));
-            }
-            let Some((protocol, method)) = found.into_iter().next() else {
-                unreachable!()
+            let Some((protocol, method)) = self.selected_result_method(
+                scheme, *subject, method_name, required_protocol, function.span,
+            )? else {
+                if required_protocol.is_none() { continue; }
+                return Err(invalid("the selected method does not belong to a unique declared protocol bound"));
             };
             let consuming = consuming_arguments.is_some();
             let selected_mode = if consuming { ReceiverKind::SelfValue } else { ReceiverKind::SelfRef };
@@ -609,6 +605,9 @@ impl TypeChecker {
         site: Span,
     ) -> crate::Result<()> {
         let subject = self.unifier.try_apply(&requirement.subject, site)?;
+        if matches!(requirement.binding, crate::context::ReceiverResultBinding::BorrowedParameter(_)) {
+            return self.prove_borrowed_parameter_result(requirement, &subject, site);
+        }
         if let crate::context::ReceiverResultBinding::Application(parts) = &requirement.binding
             && let Some(metadata) = self.core_metadata.clone()
         {
