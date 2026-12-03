@@ -1,0 +1,16 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+module optional_cookie;
+
+mount core.net.http.{Cookie, SameSite};
+fn probe_cookie() -> Int {
+    let absent = Cookie.new("sid", "42").clone();
+    let lax = Cookie.new("sid", "42").with_same_site(SameSite.Lax).clone();
+    let strict = Cookie.new("sid", "42").with_same_site(SameSite.Strict).clone();
+    let none = Cookie.new("sid", "42").with_same_site(SameSite.None).clone();
+    if absent.to_set_cookie_header() == "sid=42" && lax.to_set_cookie_header() == "sid=42; SameSite=Lax" && strict.to_set_cookie_header() == "sid=42; SameSite=Strict" && none.to_set_cookie_header() == "sid=42; SameSite=None" {73} else {1}
+}
+
+fn main() -> Int { if probe_cookie() == 73 { 0 } else { 1 } }

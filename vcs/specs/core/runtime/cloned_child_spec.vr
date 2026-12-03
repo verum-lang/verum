@@ -1,0 +1,16 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+module optional_spec;
+
+mount core.runtime.supervisor.{ChildSpec, SupervisorRestartStrategy};
+fn probe_spec() -> Int {
+    let missing: Maybe<ChildSpec> = Maybe.None;
+    if missing.clone().is_some() {return 1;}
+    let entry: Maybe<ChildSpec> = Maybe.Some(ChildSpec.temporary("standby").with_shutdown_timeout_ms(23).with_priority(50));
+    let copied: Maybe<ChildSpec> = entry.clone();
+    if copied.is_some() && entry.is_some() {73} else {1}
+}
+
+fn main() -> Int { if probe_spec() == 73 { 0 } else { 1 } }

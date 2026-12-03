@@ -175,6 +175,7 @@ implement SupervisionStrategy {
 // =============================================================================
 
 /// Restart strategy for individual children (Erlang-style)
+@derive(Clone)
 @repr(UInt8)
 public type SupervisorRestartStrategy is
     /// Always restart on any exit (service workers, critical processes)
@@ -304,6 +305,7 @@ implement ChildStatus {
 ///
 
 /// Spec: 20-error-handling.md §3.1 (Core Type Definitions)
+@derive(Clone)
 public type ChildSpec is {
     /// Human-readable identifier for this child
     name: Text,

@@ -1055,6 +1055,7 @@ public type Cookie is {
 /// may share a bare name with `Maybe.None` as long as uses are qualified,
 /// and callers write `SameSite.None`. The suffix was an unnecessary
 /// workaround and it leaked onto the wire.
+@derive(Clone)
 public type SameSite is
     | Strict
     | Lax
