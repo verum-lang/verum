@@ -1187,8 +1187,7 @@ implement<T> ManuallyDrop<T> {
 
     /// Get the inner value, consuming the wrapper.
     public fn into_inner(self) -> T {
-        let value = unsafe { ptr_read(&self.value as &unsafe T) };
-        forget(self);
+        let ManuallyDrop { value } = self;
         value
     }
 
@@ -1318,8 +1317,7 @@ implement<T> MaybeUninit<T> {
 
     /// The caller must ensure the memory has been properly initialized.
     public unsafe fn assume_init(self) -> T {
-        let value = ptr_read(&self.value as &unsafe T);
-        forget(self);
+        let MaybeUninit { value } = self;
         value
     }
 

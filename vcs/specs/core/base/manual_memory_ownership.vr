@@ -1,0 +1,42 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+module wrapper_moves;
+mount core.base.memory.{ManuallyDrop, MaybeUninit, drop};
+mount core.base.protocols.Drop;
+
+static mut DROPPED: Int = 0;
+type affine Parcel is { marker: Int };
+implement Drop for Parcel {
+    fn drop(&mut self) { unsafe { DROPPED = DROPPED + self.marker; } }
+}
+
+fn probe_manual() -> Int {
+    unsafe { DROPPED = 0; }
+    let wrapped = ManuallyDrop.new(Parcel { marker: 19 });
+    let payload: Parcel = wrapped.into_inner();
+    if payload.marker != 19 || unsafe { DROPPED } != 0 { return 1; }
+    drop(payload);
+    if unsafe { DROPPED } == 19 { 73 } else { 2 }
+}
+
+fn probe_initialized() -> Int {
+    unsafe { DROPPED = 0; }
+    let wrapped = MaybeUninit.new(Parcel { marker: 23 });
+    let payload: Parcel = unsafe { wrapped.assume_init() };
+    if payload.marker != 23 || unsafe { DROPPED } != 0 { return 3; }
+    drop(payload);
+    if unsafe { DROPPED } == 23 { 73 } else { 4 }
+}
+
+fn read_external(value: &Int) -> &Int { ManuallyDrop.new(value).into_inner() }
+
+fn probe_borrowed() -> Int {
+    let n = 41;
+    if *read_external(&n) == 41 { 73 } else { 5 }
+}
+
+fn main() -> Int {
+    if probe_manual() == 73 && probe_initialized() == 73 && probe_borrowed() == 73 { 0 } else { 1 }
+}
