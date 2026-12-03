@@ -57,8 +57,8 @@ mount super.tensor.{tensor_pow, tensor_exp, tensor_log, tensor_sqrt, tensor_sin,
 fn exp<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_exp(x) }
 fn log<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_log(x) }
 fn tanh<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_tanh(x) }
-mount super.tensor.{matmul, transpose, softmax, sum_axis, mean_axis, var_axis, normalize_axis};
-mount super.tensor.{arange, cat, from_list, randn, rand_uniform, index_select, scatter, unsqueeze, gather, mean, log_softmax};
+mount super.tensor.{matmul, transpose, sum_axis, mean_axis, var_axis, normalize_axis};
+mount super.tensor.{arange, cat, from_list, randn, rand_uniform, index_select, scatter, unsqueeze, gather, mean};
 mount super.autodiff.{Differentiable, grad, value_and_grad, checkpoint};
 mount super.linalg.{Vector, Matrix};
 mount super.algebra.RealField;
@@ -831,23 +831,12 @@ public fn sigmoid(x: &DynTensor<Float>) -> DynTensor<Float> {
 
 // Softmax along axis (numerically stable)
 public fn softmax_axis(x: &DynTensor<Float>, axis: ISize) -> DynTensor<Float> {
-    let max_val = max_axis(x, axis);
-    let max_expanded = unsqueeze(&max_val, normalize_axis(axis, x.rank()));
-    let shifted = sub(x, &max_expanded);
-    let exp_shifted = exp(&shifted);
-    let sum_exp = sum_axis(&exp_shifted, axis);
-    let sum_expanded = unsqueeze(&sum_exp, normalize_axis(axis, x.rank()));
-    div(&exp_shifted, &sum_expanded)
+    super.tensor.softmax(x, axis)
 }
 
 // Log-softmax (more numerically stable for cross-entropy)
 public fn log_softmax(x: &DynTensor<Float>, axis: ISize) -> DynTensor<Float> {
-    let max_val = max_axis(x, axis);
-    let max_expanded = unsqueeze(&max_val, normalize_axis(axis, x.rank()));
-    let shifted = sub(x, &max_expanded);
-    let log_sum_exp = log(&sum_axis(&exp(&shifted), axis));
-    let lse_expanded = unsqueeze(&log_sum_exp, normalize_axis(axis, x.rank()));
-    sub(&shifted, &lse_expanded)
+    super.tensor.log_softmax(x, axis)
 }
 
 // Softplus: log(1 + e^x)
@@ -1708,11 +1697,6 @@ fn reshape_for_broadcast(x: &DynTensor<Float>, target_shape: &[USize], axis: USi
         }
     }
     x.reshape(shape.as_slice())
-}
-
-// Max along axis
-fn max_axis(x: &DynTensor<Float>, axis: ISize) -> DynTensor<Float> {
-    @vbc(TENSOR_REDUCE, x, ReduceOp.Max, Maybe.Some(normalize_axis(axis, x.rank())))
 }
 
 // Gather values along axis

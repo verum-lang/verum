@@ -1,0 +1,41 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, classification
+
+module classifier_class_losses;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.nn.{cross_entropy_loss, log_softmax, softmax_axis};
+mount core.math.tensor.{DynTensor, from_list, full};
+fn probe_loss() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let values: [Float; 4] = [1000.0, 1001.0, 1000.0, 999.0];
+    let scores = from_list<Float>(&values[..], &[2, 2]);
+    let ids = DynTensor<USize>.from_indices(&[1, 0], &[2]);
+    let reversed = DynTensor<USize>.from_indices(&[0, 1], &[2]);
+    let loss = cross_entropy_loss(&scores, &ids);
+    let other = cross_entropy_loss(&scores, &reversed);
+    assert(loss > 0.3132616875 && loss < 0.3132616876);
+    assert(other > 1.3132616875 && other < 1.3132616876);
+    73
+}
+fn probe_softmax_axis() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let scores = full<Float>(&[1, 2], 0.0);
+    let p = softmax_axis(&scores, 1);
+    assert(p.get(&[0, 0]) == 0.5);
+    73
+}
+fn probe_log_softmax() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let scores = full<Float>(&[1, 2], 0.0);
+    let p = log_softmax(&scores, -1);
+    let first = p.get(&[0, 1]);
+    assert(first < -0.6931 && first > -0.6932);
+    73
+}
+
+fn main() -> Int {
+    if probe_loss() + probe_log_softmax() + probe_softmax_axis() == 219 { 0 } else { 1 }
+}
