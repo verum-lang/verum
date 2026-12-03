@@ -100,6 +100,11 @@ public type CryptoChunk is {
 };
 
 implement CryptoChunk {
+    /// Own the CRYPTO bytes at this offset in the indicated packet number space.
+    public fn new(space: PnSpaceKind, offset: UInt64, data: List<Byte>) -> CryptoChunk {
+        CryptoChunk { space, offset, data }
+    }
+
     pub(in core.net.quic) fn location(&self) -> (PnSpaceKind, UInt64) { (self.space, self.offset) }
     pub(in core.net.quic) fn bytes(&self) -> &[Byte] { self.data.as_slice() }
     pub(in core.net.quic) fn into_parts(self) -> (PnSpaceKind, UInt64, List<Byte>) {
@@ -191,11 +196,7 @@ fn dispatch_one(
         },
 
         QuicFrame.CryptoFrame { offset, data } => {
-            out.crypto_chunks.push(CryptoChunk {
-                space: space,
-                offset: *offset,
-                data: data.clone(),
-            });
+            out.crypto_chunks.push(CryptoChunk.new(space, *offset, data.clone()));
         },
 
         QuicFrame.StreamFrame { stream_id, offset, data, fin } => {

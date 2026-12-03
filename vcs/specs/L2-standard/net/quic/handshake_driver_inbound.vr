@@ -1,0 +1,43 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: quic, tls13, crypto, levels
+// @expected-exit: 0
+
+module application_quic_inbound;
+
+mount core.collections.list.List;
+mount core.net.quic.connection_sm.dispatch.CryptoChunk;
+mount core.net.quic.connection_sm.handshake_driver.HandshakeDriver;
+mount core.net.quic.recovery.PnSpaceKind;
+mount core.net.tls13.cipher_suite.CipherSuite;
+mount core.net.tls13.error.TlsError;
+mount core.net.tls13.handshake.client_sm.{ClientSm, Tls13ClientConfig};
+mount core.net.tls13.named_group.NamedGroup;
+mount core.net.tls13.sig_scheme.SignatureScheme;
+mount core.security.x509.TrustStore;
+
+fn probe_external_stream_boundary() -> Int {
+    let config = match Tls13ClientConfig.new("quic.example", TrustStore.empty(), [37_u8; 32],
+            [NamedGroup.X25519], [CipherSuite.TlsAes128GcmSha256], [SignatureScheme.Ed25519Scheme], []) {
+        Result.Ok(value) => value, Result.Err(_) => return 2,
+    };
+    let mut driver = HandshakeDriver.client(ClientSm.new(config));
+    receive_handshake_prefix(&mut driver)
+}
+
+fn receive_handshake_prefix(driver: &mut HandshakeDriver) -> Int {
+    // Finished belongs to the Handshake space. A partial header has no effect.
+    let tail = CryptoChunk.new(PnSpaceKind.Initial, 2_u64, [0_u8, 0_u8]);
+    if driver.receive_crypto_chunk(tail).is_err() || driver.handshake_complete() { return 11; }
+    let head = CryptoChunk.new(PnSpaceKind.Initial, 0_u64, [20_u8, 0_u8]);
+    if !(driver.receive_crypto_chunk(head) is Result.Err(TlsError.UnexpectedMessage)) { return 12; }
+    if driver.completion().is_some() || !driver.take_outbound().is_empty() { return 13; }
+    let prefix = CryptoChunk.new(PnSpaceKind.Handshake, 0_u64, [20_u8, 0_u8, 0_u8, 32_u8]);
+    if driver.receive_crypto_chunk(prefix).is_err() || driver.handshake_complete() { return 14; }
+    let suffix = CryptoChunk.new(PnSpaceKind.Handshake, 4_u64, List.from_slice(&[0_u8; 32][..]));
+    let wrong_state = driver.receive_crypto_chunk(suffix);
+    if wrong_state is Result.Err(TlsError.UnexpectedMessage) && driver.completion().is_none() { 1 } else { 15 }
+}
+
+public fn main() -> Int { if probe_external_stream_boundary() == 1 { 0 } else { 1 } }

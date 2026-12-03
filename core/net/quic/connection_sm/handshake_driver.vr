@@ -264,7 +264,8 @@ implement HandshakeDriver {
         self.advance_crypto(space)
     }
 
-    pub(in core.net.quic) fn receive_crypto_chunk(&mut self, chunk: CryptoChunk) -> Result<(), TlsError> {
+    /// Transfer a received CRYPTO fragment to this connection's reassembly buffer.
+    public fn receive_crypto_chunk(&mut self, chunk: CryptoChunk) -> Result<(), TlsError> {
         let (space, offset, bytes) = chunk.into_parts();
         self.stream_for(space).insert_owned(offset, bytes)?;
         self.advance_crypto(space)
