@@ -1,14 +1,17 @@
 # `core.sys.darwin.tls` — implementation audit
 
-## Status: **partial** (constant + error-type surface complete; live TLS deferred)
+## Status — partial
 
 * This module ships the macOS TLS bootstrap + V-LLSI context system
   implementation, including the per-thread TCB allocator.
 * Conformance suite covers: the four TLS constants, the native guard-page size and the eight
   variants of SysTlsError. A program calling guard_page_size() on arm64
   macOS returned the page size reported by libSystem.
-* Live TLS exercises (`init_main_thread_tls`, `ctx_get/set`, etc.)
-  require an initialized TCB — VCS specs domain.
+* On macOS, `create_thread_tls` publishes the calling pthread's mapping. The
+  source and restored VBC and the native executable check its address, the cached
+  kernel thread ID, duplicate initialization, and two successive cleanups.
+  [Interpreter test](../../../../crates/verum_vbc/tests/darwin_tls_id.rs) and
+  [native test](../../../../crates/verum_codegen/tests/darwin_tls_id.rs).
 
 ## Action items landed
 
@@ -31,7 +34,7 @@
 
 | # | Defect / gap | Notes |
 |---|---|---|
-| 1 | Live `init_main_thread_tls` round-trip | Native execution reaches registration of the pthread destructor. |
+| 1 | Runtime startup through `init_main_thread_tls` | Exercise creation and cleanup through the runtime bootstrap entry. |
 | 2 | `ctx_push` / `ctx_pop` stack overflow + underflow | Needs controlled context-stack fixture. |
-| 3 | `pthread_key_create` / `pthread_setspecific` integration | Native registration requires a C-callable adapter for the Verum destructor. |
+| 3 | Automatic pthread exit cleanup | Exercise a pthread exiting with a live TCB after registering the Verum destructor. |
 | 4 | TCB invariant scanning | Needs initialized thread + corruption injection. |

@@ -1,11 +1,16 @@
 # `core.sys.darwin.thread` — implementation audit
 
-## Status: **partial** (error-type + ONCE_* surface complete; live thread spawn deferred)
+## Status — partial
 
-* DarwinThreadError 10-variant + Eq/Display/Debug pinned.
+* The module tests cover construction and equality of representative thread errors.
 * ONCE_INIT / ONCE_RUNNING / ONCE_COMPLETE lifecycle constants pinned.
-* Live `spawn` + `current_thread` + `Mutex`/`Condvar`/`SpinLock`/`Once`
-  primitives need a real-thread fixture — VCS specs domain.
+* On macOS, a named worker receives an opaque argument, reads its own kernel thread
+  ID from TLS and returns the argument through `pthread_join`. A second join
+  reports `AlreadyJoined`. A captured callback reports `CapturedCallback` before
+  creation. [Native pthread tests](../../../../crates/verum_codegen/tests/darwin_pthread.rs)
+* The source and restored VBC exercise separate mutexes, a condition timeout and once
+  initialization after an unwind. They also check that the interpreter reports its
+  isolated-thread boundary for an eligible worker. [Interpreter tests](../../../../crates/verum_vbc/tests/darwin_pthread.rs)
 
 ## Action items landed
 
@@ -23,6 +28,6 @@
 
 | # | Defect / gap | Notes |
 |---|---|---|
-| 1 | Live thread.spawn round-trip | Needs real thread; VCS specs domain. |
-| 2 | Mutex/Condvar/SpinLock primitives | Live exercise needs concurrent contexts. |
+| 1 | Concurrent lock and condition wakeup | Needs two native threads that contend on the same live object. |
+| 2 | DarwinSpinLock contention | Needs a native concurrent caller. |
 | 3 | __ulock_wait / __ulock_wake (Darwin futex equivalent) | Requires controlled wakeup test harness. |
