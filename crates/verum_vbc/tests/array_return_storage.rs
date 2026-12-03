@@ -75,6 +75,24 @@ fn source_and_decoded_bodies_keep_same_signature_different_storage() {
 }
 
 #[test]
+fn only_a_new_producer_after_an_opaque_call_proves_return_storage() {
+    use verum_vbc::instruction::{Instruction, Reg, RegRange};
+
+    let call = Instruction::Call {
+        dst: Reg(1),
+        func_id: 17,
+        args: RegRange { start: Reg(0), count: 1 },
+    };
+    let create = Instruction::NewList { dst: Reg(0), capacity_hint: 2 };
+    let ret = Instruction::Ret { value: Reg(0) };
+    assert_eq!(
+        straight_line_array_return(&[call.clone(), create.clone(), ret.clone()]),
+        Some(ArrayResultFact::List)
+    );
+    assert_eq!(straight_line_array_return(&[create, call, ret]), None);
+}
+
+#[test]
 fn inferred_and_annotated_calls_do_not_guess_storage_from_the_signature() {
     use verum_vbc::instruction::{Instruction, MemSubOpcode};
     for callee_first in [true, false] {

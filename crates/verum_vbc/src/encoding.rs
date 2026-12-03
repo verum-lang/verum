@@ -287,6 +287,23 @@ pub fn decode_reg(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
     }
 }
 
+/// Eight little-endian 32-bit words each for the scalar and u-coordinate.
+pub const X25519_INPUT_WORDS: usize = 16;
+
+pub fn decode_x25519_operands(data: &[u8], cursor: &mut usize) -> VbcResult<(Reg, [Reg; X25519_INPUT_WORDS])> {
+    let dest = decode_reg(data, cursor)?;
+    let mut words = [Reg(0); X25519_INPUT_WORDS];
+    for word in &mut words {
+        *word = decode_reg(data, cursor)?;
+    }
+    if *cursor != data.len() || dest.0 > Reg::MAX || words.iter().any(|reg| reg.0 > Reg::MAX) {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: *cursor, reason: "X25519 requires a destination and sixteen word registers".into(),
+        });
+    }
+    Ok((dest, words))
+}
+
 /// Decode the complete operand envelope shared by positional and named record
 /// projections. Their selector follows two independently sized registers.
 pub fn decode_record_field_projection(

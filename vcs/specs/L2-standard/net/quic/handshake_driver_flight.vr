@@ -1,0 +1,106 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: quic, tls13, crypto, client-hello
+// @expected-exit: 0
+
+module application_quic_flight;
+
+mount core.collections.list.List;
+mount core.encoding.varint.quic_decode;
+mount core.net.quic.connection_sm.dispatch.CryptoChunk;
+mount core.net.quic.connection_sm.handshake_driver.HandshakeDriver;
+mount core.net.quic.frame.encode_frame;
+mount core.net.quic.recovery.PnSpaceKind;
+mount core.net.tls13.cipher_suite.CipherSuite;
+mount core.net.tls13.error.TlsError;
+mount core.net.tls13.handshake.client_sm.{ClientSm, Tls13ClientConfig};
+mount core.net.tls13.named_group.NamedGroup;
+mount core.net.tls13.sig_scheme.SignatureScheme;
+mount core.security.x509.TrustStore;
+
+fn network_word(bytes: &[Byte], offset: Int) -> Int {
+    ((bytes[offset] as Int) << 8) | (bytes[offset + 1] as Int)
+}
+
+fn has_x25519_share(bytes: &[Byte], hello: Int) -> Bool {
+    let end = bytes.len();
+    let mut at = hello + 38;
+    if at >= end { return false; }
+    at += 1 + (bytes[at] as Int);
+    if at + 2 > end { return false; }
+    let suites = network_word(bytes, at);
+    at += 2 + suites;
+    if at >= end { return false; }
+    at += 1 + (bytes[at] as Int);
+    if at + 2 > end || at + 2 + network_word(bytes, at) != end { return false; }
+    at += 2;
+    let mut found = false;
+    while at < end {
+        if at + 4 > end { return false; }
+        let kind = network_word(bytes, at);
+        let size = network_word(bytes, at + 2);
+        at += 4;
+        if at + size > end { return false; }
+        if kind == 51 {
+            if found || size != 38 || network_word(bytes, at) != 36
+                || network_word(bytes, at + 2) != 29 || network_word(bytes, at + 4) != 32 {
+                return false;
+            }
+            let mut bits: Byte = 0;
+            let mut i = 0;
+            while i < 32 {
+                bits = bits | bytes[at + 6 + i];
+                i += 1;
+            }
+            if bits == 0 { return false; }
+            found = true;
+        }
+        at += size;
+    }
+    found
+}
+
+fn probe_public_client_flight() -> Int {
+    let config = match Tls13ClientConfig.new("quic.example", TrustStore.empty(), [3_u8, 10_u8, 17_u8, 24_u8, 31_u8, 38_u8, 45_u8, 52_u8, 59_u8, 66_u8, 73_u8, 80_u8, 87_u8, 94_u8, 101_u8, 108_u8, 115_u8, 122_u8, 129_u8, 136_u8, 143_u8, 150_u8, 157_u8, 164_u8, 171_u8, 178_u8, 185_u8, 192_u8, 199_u8, 206_u8, 213_u8, 220_u8],
+            [NamedGroup.X25519], [CipherSuite.TlsAes128GcmSha256], [SignatureScheme.Ed25519Scheme], []) {
+        Result.Ok(value) => value, Result.Err(_) => return 2,
+    };
+    let mut driver = HandshakeDriver.client(ClientSm.new(config));
+    drive_client(&mut driver)
+}
+
+fn drive_client(driver: &mut HandshakeDriver) -> Int {
+    if driver.start_client().is_err() { return 3; }
+    let mut frames = driver.take_outbound();
+    if frames.len() != 1 || !driver.take_outbound().is_empty() { return 4; }
+    let (space, frame) = frames.remove(0);
+    if !(space is PnSpaceKind.Initial) { return 5; }
+    let mut encoded: List<Byte> = [];
+    let count = encode_frame(&frame, &mut encoded);
+    if count != encoded.len() || count < 43 || encoded[0] != 6 || encoded[1] != 0 { return 6; }
+    let (length, pos) = match quic_decode(encoded.as_slice(), 2) {
+        Result.Ok(value) => value, Result.Err(_) => return 7,
+    };
+    if length != ((encoded.len() - pos) as UInt64) || length < 38_u64 { return 8; }
+    let body = ((encoded[pos + 1] as Int) << 16) + ((encoded[pos + 2] as Int) << 8)
+             + (encoded[pos + 3] as Int);
+    if encoded[pos] != 1 || body + 4 != (length as Int)
+        || encoded[pos + 4] != 3 || encoded[pos + 5] != 3 { return 9; }
+    let mut i = 0;
+    while i < 32 {
+        if encoded[pos + 6 + i] != ((7 * i + 3) as Byte) { return 10; }
+        i += 1;
+    }
+    if !has_x25519_share(encoded.as_slice(), pos) { return 14; }
+
+    // Finished belongs to the Handshake space. A partial header has no effect.
+    let tail = CryptoChunk.new(PnSpaceKind.Initial, 2_u64, [0_u8, 0_u8]);
+    if driver.receive_crypto_chunk(tail).is_err() || driver.handshake_complete() { return 11; }
+    let head = CryptoChunk.new(PnSpaceKind.Initial, 0_u64, [20_u8, 0_u8]);
+    if !(driver.receive_crypto_chunk(head) is Result.Err(TlsError.UnexpectedMessage)) { return 12; }
+    if driver.completion().is_some() || !driver.take_outbound().is_empty() { return 13; }
+    1
+}
+
+public fn main() -> Int { if probe_public_client_flight() == 1 { 0 } else { 1 } }

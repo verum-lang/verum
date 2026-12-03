@@ -960,6 +960,22 @@ impl<'a> Validator<'a> {
                     });
                 }
             }
+            Instruction::MemExtended { sub_op, operands }
+                if *sub_op == crate::instruction::MemSubOpcode::X25519ScalarMult.to_byte() =>
+            {
+                if self.module.header.version_minor < crate::format::X25519_SCALAR_MULT_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "X25519 scalar multiplication requires VBC 2.100".into(),
+                    });
+                }
+                match crate::encoding::decode_x25519_operands(operands, &mut 0) {
+                    Ok((dst, words)) => {
+                        self.check_reg(dst, max_reg, &func_name);
+                        for reg in words { self.check_reg(reg, max_reg, &func_name); }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
             Instruction::TextExtended { sub_op, operands }
                 if *sub_op == crate::instruction::TextSubOpcode::TryZeroOwned.to_byte() =>
             {

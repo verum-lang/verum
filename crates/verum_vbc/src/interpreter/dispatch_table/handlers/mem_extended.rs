@@ -255,6 +255,28 @@ fn mem_extended_body(
         0x0B => super::list_storage::resize(state),
         0x52 => super::list_storage::empty_like(state),
         0x53 => super::deque_storage::resize(state),
+        0x54 => {
+            if state.module.header.version_minor < crate::format::X25519_SCALAR_MULT_VERSION {
+                return Err(InterpreterError::InvalidOperand { message: "X25519 requires VBC 2.100".into() });
+            }
+            let (dst, words) = read_operand(state, crate::encoding::decode_x25519_operands)?;
+            let octets = |input: &[crate::instruction::Reg]| -> InterpreterResult<[u8; 32]> {
+                let mut out = [0; 32];
+                for (bytes, word) in out.chunks_exact_mut(4).zip(input) {
+                    let value = state.get_reg(*word).try_as_i64().ok_or(InterpreterError::TypeMismatch {
+                        expected: "UInt32 word", got: "non-integer", operation: "X25519ScalarMult",
+                    })? as u32;
+                    bytes.copy_from_slice(&value.to_le_bytes());
+                }
+                Ok(out)
+            };
+            let (scalar, point) = words.split_at(8);
+            let scalar = octets(scalar)?;
+            let point = curve25519_dalek::montgomery::MontgomeryPoint(octets(point)?);
+            let result = super::heap_helpers::alloc_byte_array(state, &point.mul_clamped(scalar).to_bytes())?;
+            state.set_reg(dst, result);
+            Ok(DispatchResult::Continue)
+        }
         0x28 => super::cbgr::handle_deref(state),
         0x26 | 0x27 | 0x29 | 0x2A | 0x2C => {
             let dst = read_reg(state)?;

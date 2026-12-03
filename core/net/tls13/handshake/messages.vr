@@ -280,8 +280,7 @@ fn begin_handshake(kind: UInt8, out: &mut List<Byte>) -> TlsVectorPrefix {
 
 fn encode_client_hello(ch: &ClientHello, out: &mut List<Byte>) -> Result<(), CodecError> {
     put_u16(out, ch.legacy_version.to_u16());
-    let mut i: Int = 0;
-    while i < 32 { out.push(ch.random[i]); i = i + 1; }
+    put_bytes(out, &ch.random[..]);
     put_opaque_u8(out, ch.legacy_session_id.as_slice())?;
     let suites = TlsVectorPrefix.u16(out);
     let mut j: Int = 0;
@@ -296,8 +295,7 @@ fn encode_client_hello(ch: &ClientHello, out: &mut List<Byte>) -> Result<(), Cod
 
 fn encode_server_hello(sh: &ServerHello, out: &mut List<Byte>) -> Result<(), CodecError> {
     put_u16(out, sh.legacy_version.to_u16());
-    let mut i: Int = 0;
-    while i < 32 { out.push(sh.random[i]); i = i + 1; }
+    put_bytes(out, &sh.random[..]);
     put_opaque_u8(out, sh.legacy_session_id_echo.as_slice())?;
     put_u16(out, sh.cipher_suite.to_u16());
     put_u8(out, sh.legacy_compression_method);

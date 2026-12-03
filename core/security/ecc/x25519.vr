@@ -32,7 +32,7 @@
 //
 
 // Key generation draws bytes from the operating system and applies the RFC 7748 clamp.
-// Public-key derivation and ECDH require the separate scalar multiplication operation.
+// Public-key derivation and ECDH use the RFC 7748 scalar multiplication operation.
 //
 // # Sizes (RFC 7748 §5)
 //
@@ -154,9 +154,7 @@ implement X25519 {
     public fn public_key(sk: &X25519SecretKey) -> X25519PublicKey {
         // sk is already clamped by construction (generate_secret_key
         // or secret_key_from_bytes). Scalar-mult against 9 basepoint.
-        let mut out: [Byte; 32] = [0; 32];
-        scalar_mult(sk, &BASE_POINT, &mut out);
-        out
+        scalar_mult(&sk[..], &BASE_POINT[..])
     }
 
     /// Compute a shared secret = X25519(sk, peer_pk). Rejects
@@ -165,8 +163,7 @@ implement X25519 {
         sk: &X25519SecretKey,
         peer_pk: &X25519PublicKey,
     ) -> Result<X25519SharedSecret, X25519Error> {
-        let mut out: [Byte; 32] = [0; 32];
-        scalar_mult(sk, peer_pk, &mut out);
+        let out = scalar_mult(&sk[..], &peer_pk[..]);
         if is_all_zero(&out) {
             Result.Err(X25519Error.AllZeroOutput)
         } else {
@@ -201,22 +198,32 @@ fn clamp_scalar(k: &mut [Byte; 32]) {
 // =============================================================================
 //
 
-// `scalar_mult(k, u, out)` computes X25519(k, u) and writes the 32-byte
-// u-coordinate of the resulting point into `out` (little-endian).
-//
-
-fn scalar_mult(
-    scalar: &[Byte; 32],
-    u: &[Byte; 32],
-    out: &mut [Byte; 32],
-) {
-    let result: [Byte; 32] = @intrinsic("verum.x25519.scalar_mult", scalar, u);
-    let mut i = 0;
-    while i < 32 {
-        out[i] = result[i];
-        i = i + 1;
-    }
+fn input_word(bytes: &[Byte], offset: Int) -> UInt32 {
+    (bytes[offset] as UInt32)
+        | ((bytes[offset + 1] as UInt32) << 8_u32)
+        | ((bytes[offset + 2] as UInt32) << 16_u32)
+        | ((bytes[offset + 3] as UInt32) << 24_u32)
 }
+
+fn scalar_mult(scalar: &[Byte], point: &[Byte]) -> [Byte; 32] {
+    assert(scalar.len() == 32);
+    assert(point.len() == 32);
+    multiply_words(
+        input_word(scalar, 0),  input_word(scalar, 4),  input_word(scalar, 8),  input_word(scalar, 12),
+        input_word(scalar, 16), input_word(scalar, 20), input_word(scalar, 24), input_word(scalar, 28),
+        input_word(point, 0),   input_word(point, 4),   input_word(point, 8),   input_word(point, 12),
+        input_word(point, 16),  input_word(point, 20),  input_word(point, 24),  input_word(point, 28),
+    )
+}
+
+/// Little-endian words of the RFC 7748 scalar and u-coordinate.
+@intrinsic("verum.x25519.scalar_mult")
+fn multiply_words(
+    s0: UInt32, s1: UInt32, s2: UInt32, s3: UInt32,
+    s4: UInt32, s5: UInt32, s6: UInt32, s7: UInt32,
+    u0: UInt32, u1: UInt32, u2: UInt32, u3: UInt32,
+    u4: UInt32, u5: UInt32, u6: UInt32, u7: UInt32,
+) -> [Byte; 32];
 
 fn is_all_zero(v: &[Byte; 32]) -> Bool {
     let mut acc: Byte = 0;

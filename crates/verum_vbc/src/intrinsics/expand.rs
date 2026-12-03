@@ -76,6 +76,14 @@ fn extended_operands(dest: Reg, args: &[Reg]) -> Vec<u8> {
     operands
 }
 
+/// The same issued word operands reach direct calls and first-class wrappers.
+pub(crate) fn x25519_instruction(dest: Reg, words: &[Reg]) -> Option<Instruction> {
+    (words.len() == crate::encoding::X25519_INPUT_WORDS).then(|| Instruction::MemExtended {
+        sub_op: crate::instruction::MemSubOpcode::X25519ScalarMult.to_byte(),
+        operands: extended_operands(dest, words),
+    })
+}
+
 /// Encode system-call registers identically in inline and first-class calls.
 pub(crate) fn system_register_instruction(
     op: crate::instruction::SysSubOpcode, dst: Reg, args: &[Reg],
@@ -129,6 +137,10 @@ pub fn expand_intrinsic_wrapper(intr: &Intrinsic) -> Option<WrapperBody> {
     let emitted = match &intr.strategy {
         CodegenStrategy::IntegerConstant(value) => {
             e.emit(Instruction::LoadI { dst: dest, value: *value });
+            true
+        }
+        CodegenStrategy::X25519ScalarMult => {
+            e.emit(x25519_instruction(dest, &args)?);
             true
         }
         CodegenStrategy::SystemRegisters(op) => {

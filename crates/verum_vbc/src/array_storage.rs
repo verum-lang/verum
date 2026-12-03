@@ -177,6 +177,13 @@ impl ArrayResultFacts {
                 };
                 self.record_selected_result(destination, ArrayResultFact::IndexTensor);
             }
+            I::MemExtended { sub_op, operands } if *sub_op == MemSubOpcode::X25519ScalarMult.to_byte() => {
+                let Ok((dst, _)) = crate::encoding::decode_x25519_operands(operands, &mut 0) else {
+                    self.clear();
+                    return false;
+                };
+                self.record_selected_result(dst, ArrayResultFact::Packed { width: 1, float: false, count: 32 });
+            }
             I::MemExtended { sub_op, operands } => {
                 let Some(layout) = crate::encoding::PackedArrayLayout::for_subopcode(*sub_op) else {
                     self.clear();
@@ -302,8 +309,9 @@ fn scalar_register_pair(operands: &[u8]) -> Option<(Reg, &[u8])> {
 /// body is selected. Declarations, stubs and signatures supply no storage fact.
 ///
 /// Only a linear successful path supplies a summary. A structured handler that
-/// drops locals and rethrows has no return edge. Other branches, recovery,
-/// calls, suspension and unknown instructions provide no body-wide proof.
+/// drops locals and rethrows has no return edge. A returning call invalidates
+/// earlier facts. A later fresh allocation can establish its own geometry.
+/// Other branches, recovery, suspension and unknown instructions have no summary.
 pub fn straight_line_array_return(instructions: &[Instruction]) -> Maybe<ArrayResultFact> {
     let mut facts = ArrayResultFacts::default();
     let mut result = None;
@@ -346,6 +354,9 @@ pub fn straight_line_array_return(instructions: &[Instruction]) -> Maybe<ArrayRe
                 };
             }
             Instruction::RetV => return None,
+            Instruction::Call { .. } | Instruction::CallG { .. } | Instruction::CallM { .. } => {
+                facts.clear();
+            }
             _ if !facts.observe(instruction) => return None,
             _ => {}
         }

@@ -721,6 +721,7 @@ pub struct VbcToLlvmLowering<'ctx> {
     /// Function map (VBC function ID → LLVM function).
     functions: HashMap<u32, FunctionValue<'ctx>>,
     signal_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
+    x25519_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
     retained_counters: std::cell::OnceCell<super::retained_counter::EmittedCounters<'ctx>>,
     callable_entries: std::cell::RefCell<super::callable_entries::CallableEntries<'ctx>>,
     native_calls: super::native_call::NativeCallAuthority<'ctx>,
@@ -980,6 +981,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             config,
             functions: HashMap::new(),
             signal_runtime: Default::default(),
+            x25519_runtime: Default::default(),
             retained_counters: Default::default(),
             callable_entries: Default::default(),
             native_calls: super::native_call::NativeCallAuthority::default(),
@@ -2811,6 +2813,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             func_name,
         );
         ctx.signal_runtime = Some(&self.signal_runtime);
+        ctx.x25519_runtime = Some(&self.x25519_runtime);
         ctx.callable_entries = Some(&self.callable_entries);
         ctx.retained_counters = Some(super::retained_counter::RetainedCounters::for_lowering(&self.module, &self.retained_counters));
         ctx.typed_copy_limits = self.config.typed_copy_limits;

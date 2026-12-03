@@ -297,7 +297,6 @@ verum.vrf.public_key
 verum.vrf.verify
 verum.weft.catch_panic
 verum.weft.next.call
-verum.x25519.scalar_mult
 verum.xds.ack
 verum.xds.close
 verum.xds.connect

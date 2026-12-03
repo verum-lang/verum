@@ -5,6 +5,7 @@
 
 use verum_llvm::module::Module;
 mod ffi_callback;
+mod x25519;
 mod structural_context;
 use verum_llvm::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
 use verum_llvm::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue};
@@ -26976,6 +26977,7 @@ fn lower_mem_extended<'ctx>(
         // through to `verum_cbgr_allocate_aligned`, never discarded:
         // discarding it while accepting it at the `.vr` surface is the
         // exact defect class T0844 closed for `cbgr_alloc`.
+        op if op == MemSubOpcode::X25519ScalarMult.to_byte() => x25519::lower(ctx, operands),
         0x00 => {
             // Alloc: operands = [dst, size, align]
             let dst = read_reg_varlen(operands, &mut pos)?;

@@ -304,6 +304,8 @@ pub enum IntrinsicHint {
 #[derive(Debug, Clone)]
 #[allow(missing_docs)]
 pub enum CodegenStrategy {
+    /// RFC 7748 over the little-endian UInt32 words of the scalar and u-coordinate.
+    X25519ScalarMult,
     /// Permission-checked Linux signal operation with a fixed (Int) -> Int ABI.
     LinuxSignal(crate::signal_watch::SignalWatchOp),
     /// A system operation with a destination followed by its source registers.
@@ -1449,6 +1451,7 @@ pub enum StorageLayoutOp {
 /// Exact argument and result types of system operations callable through VBC declarations.
 #[derive(Copy, Clone)]
 pub enum OpcodeType {
+    ByteArray32,
     Scalar(crate::types::TypeId),
     MutableText,
     ByteSlice,
@@ -1469,6 +1472,8 @@ impl OpcodeType {
     ) -> bool {
         use crate::types::{CbgrTier, Mutability, TypeId, TypeRef};
         match (self, result) {
+            (Self::ByteArray32, Some(TypeRef::Array { element, length: 32 })) =>
+                **element == TypeRef::Concrete(TypeId::BYTE),
             (Self::Scalar(id), Some(TypeRef::Concrete(actual))) => *actual == id,
             (Self::MutableText, Some(TypeRef::Reference {
                 inner, mutability: Mutability::Mutable, tier: CbgrTier::Tier0,
@@ -1489,6 +1494,7 @@ impl OpcodeType {
 
     fn name(self) -> &'static str {
         match self {
+            Self::ByteArray32 => "[Byte; 32]",
             Self::Scalar(id) => id.well_known_name().expect("fixed scalar has a source name"),
             Self::MutableText => "&mut Text",
             Self::ByteSlice => "&[Byte]",
@@ -1506,6 +1512,8 @@ impl Intrinsic {
         use OpcodeType::{ByteList, ByteSlice, RawBytePointer, Scalar};
         const INT: OpcodeType = Scalar(TypeId::INT);
         match self.strategy {
+            CodegenStrategy::X25519ScalarMult =>
+                Some((&[Scalar(TypeId::U32); crate::encoding::X25519_INPUT_WORDS], OpcodeType::ByteArray32)),
             CodegenStrategy::IntegerConstant(_) => Some((&[], INT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotGet | SysSubOpcode::ContextSlotClear) =>
                 Some((&[INT], INT)),
@@ -1676,6 +1684,7 @@ impl Intrinsic {
             )
             // These word operations cannot enter a user method. Wide values
             // may need a fresh scalar box in the interpreter.
+            | CodegenStrategy::X25519ScalarMult
             | CodegenStrategy::DirectOpcode(Opcode::Shl | Opcode::Shr | Opcode::Ushr)
             | CodegenStrategy::InlineSequence(InlineSequenceId::RotateLeft)
             // Reading the stored length never visits the buffer. A full-width
@@ -6911,8 +6920,18 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         doc: "Sleep for a Duration",
     },
     // =========================================================================
-    // Random Number Generation Intrinsics
+    // Key agreement and random number generation
     // =========================================================================
+    Intrinsic {
+        name: "verum.x25519.scalar_mult",
+        category: IntrinsicCategory::Arithmetic,
+        hints: &[IntrinsicHint::Pure],
+        param_count: 16,
+        return_count: 1,
+        strategy: CodegenStrategy::X25519ScalarMult,
+        mlir_op: None,
+        doc: "RFC 7748 X25519 on little-endian 32-byte inputs",
+    },
     Intrinsic {
         name: "random_u64",
         category: IntrinsicCategory::Platform,

@@ -116,6 +116,10 @@ impl Operands {
                 }
                 Overwrite(*dst)
             }
+            I::MemExtended { sub_op, operands } if *sub_op == MemSubOpcode::X25519ScalarMult.to_byte() => {
+                let (dst, _) = verum_vbc::encoding::decode_x25519_operands(operands, &mut 0).ok()?;
+                Allocate(dst)
+            }
             I::MemExtended { sub_op, operands } => {
                 let array = PackedArrayLayout::for_subopcode(*sub_op)?
                     .decode(operands, &mut 0)

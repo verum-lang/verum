@@ -4937,6 +4937,7 @@ dependencies = [
  "blake3",
  "block",
  "criterion",
+ "curve25519-dalek",
  "dashmap 6.2.1",
  "foreign-types-shared 0.3.1",
  "indexmap",

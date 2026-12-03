@@ -156,6 +156,10 @@ impl PrivatePackedArrays {
                 self.assign(*dst, None);
             }
             I::Assert { .. } | I::Nop => {}
+            I::MemExtended { sub_op, operands } if *sub_op == MemSubOpcode::X25519ScalarMult.to_byte() => {
+                let Ok((dst, _)) = verum_vbc::encoding::decode_x25519_operands(operands, &mut 0) else { return false };
+                self.assign(dst, facts.get(dst).map(|fact| (self.instruction, fact)));
+            }
             I::MemExtended { sub_op, operands } => {
                 let Some(layout) = verum_vbc::encoding::PackedArrayLayout::for_subopcode(*sub_op) else {
                     return false;
@@ -221,7 +225,7 @@ impl ArrayStorage {
         });
         let has_packed_producer = body.iter().any(|op| matches!(op,
             Instruction::MemExtended { sub_op, .. } if matches!(MemSubOpcode::from_byte(*sub_op),
-                Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray))));
+                Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray | MemSubOpcode::X25519ScalarMult))));
         Self {
             private_packed: (body.len() <= 1024 && has_packed_producer
                 && super::vbc_lowering::has_linear_fallthrough(body))
@@ -320,7 +324,7 @@ impl ArrayStorage {
         if let Instruction::MemExtended { sub_op, operands } = instruction
             && matches!(
                 MemSubOpcode::from_byte(*sub_op),
-                Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray)
+                Some(MemSubOpcode::NewByteArray | MemSubOpcode::NewTypedArray | MemSubOpcode::X25519ScalarMult)
             )
         {
             let mut cursor = 0;

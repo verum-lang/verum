@@ -5042,6 +5042,8 @@ pub enum MemSubOpcode {
     DequeStorageSlice = 0x50,
     /// Project a contiguous writable span (dst, owner, physical start, length).
     DequeStorageSliceMut = 0x51,
+    /// X25519: dst receives [Byte; 32] from eight scalar and eight coordinate words.
+    X25519ScalarMult = 0x54,
     /// Make an empty List from a validated owner's encoding and initialized length (dst, owner).
     ListStorageEmptyLike = 0x52,
     /// Resize the ring and place its first live element at zero (dst, owner, capacity).
@@ -5178,6 +5180,7 @@ impl MemSubOpcode {
             0x51 => Some(Self::DequeStorageSliceMut),
             0x52 => Some(Self::ListStorageEmptyLike),
             0x53 => Some(Self::DequeStorageResize),
+            0x54 => Some(Self::X25519ScalarMult),
             0x10 => Some(Self::DerefRaw),
             0x11 => Some(Self::DerefMutRaw),
             0x12 => Some(Self::DerefRawPtr),

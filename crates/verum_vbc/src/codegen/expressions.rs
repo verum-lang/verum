@@ -5103,7 +5103,19 @@ impl VbcCodegen {
         let PathSegment::Name(ident) = &path.segments[0] else {
             return None;
         };
-        self.ctx.fixed_array_count(&ident.name)
+        self.ctx.fixed_array_count(&ident.name).or_else(|| {
+            // A returned array may have either physical representation. Its
+            // declared extent supplies the omitted range end in both cases.
+            let binding = self.ctx.lookup_var(&ident.name)?;
+            let declared = self.ctx.registers.value_uses.captured_declaration(binding)?;
+            let declared = self.expand_declared_alias(declared)?;
+            let (_, crate::types::ArrayExtent::Known(count)) = declared.fixed_array_parts()? else {
+                return None;
+            };
+            // Older declarations also use zero for an unresolved extent.
+            let count = i64::try_from(count).ok()?;
+            usize::try_from(count).ok().filter(|&extent| extent > 0)
+        })
     }
 
     fn reborrow_managed_place(
@@ -37040,6 +37052,11 @@ impl VbcCodegen {
         }
 
         match &intrinsic.strategy {
+            CodegenStrategy::X25519ScalarMult => {
+                let op = crate::intrinsics::expand::x25519_instruction(dest, args)
+                    .ok_or_else(|| CodegenError::unsupported_expr("X25519 requires sixteen UInt32 words"))?;
+                self.ctx.emit(op);
+            }
             CodegenStrategy::SystemRegisters(op) => {
                 self.ctx.emit(crate::intrinsics::expand::system_register_instruction(*op, dest, args));
             }
