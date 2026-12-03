@@ -266,6 +266,11 @@ impl TargetConfig {
             _ => ("unknown", "unknown", "unknown", ""),
         };
 
+        let arch = match arch {
+            "i386" | "i486" | "i586" | "i686" => "x86",
+            other => other,
+        };
+
         let family = match os {
             "linux" | "macos" | "darwin" | "freebsd" | "openbsd" | "netbsd" | "dragonfly"
             | "illumos" | "solaris" | "ios" | "android" => "unix",

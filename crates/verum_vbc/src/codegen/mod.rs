@@ -13468,7 +13468,7 @@ impl VbcCodegen {
             let memory_effects = Self::map_ast_memory_effects(&ffi_func.memory_effects);
             let ownership = Self::map_ast_ownership(&ffi_func.ownership);
             let convention =
-                Self::map_ast_calling_convention(&ffi_func.signature.calling_convention);
+                self.map_ast_calling_convention(&ffi_func.signature.calling_convention);
             let symbol_id = FfiSymbolId(self.ffi_symbols.len() as u32);
             self.ffi_symbols.push(FfiSymbol {
                 name: StringId(0),
@@ -13575,8 +13575,17 @@ impl VbcCodegen {
         }
     }
 
+    fn system_calling_convention(&self) -> FfiCallingConvention {
+        let target = &self.config.target_config;
+        if target.target_family == "windows" && target.target_arch == "x86" {
+            FfiCallingConvention::Stdcall
+        } else {
+            FfiCallingConvention::C
+        }
+    }
+
     /// Map AST calling convention to VBC calling convention.
-    fn map_ast_calling_convention(cc: &AstCallingConvention) -> FfiCallingConvention {
+    fn map_ast_calling_convention(&self, cc: &AstCallingConvention) -> FfiCallingConvention {
         match cc {
             AstCallingConvention::C => FfiCallingConvention::C,
             AstCallingConvention::StdCall => FfiCallingConvention::Stdcall,
@@ -13584,17 +13593,7 @@ impl VbcCodegen {
             AstCallingConvention::SysV64 => FfiCallingConvention::SysV64,
             AstCallingConvention::Interrupt => FfiCallingConvention::C, // No direct VBC equivalent
             AstCallingConvention::Naked => FfiCallingConvention::C,     // No direct VBC equivalent
-            AstCallingConvention::System => {
-                // System = stdcall on Windows, C elsewhere
-                #[cfg(target_os = "windows")]
-                {
-                    FfiCallingConvention::Stdcall
-                }
-                #[cfg(not(target_os = "windows"))]
-                {
-                    FfiCallingConvention::C
-                }
-            }
+            AstCallingConvention::System => self.system_calling_convention(),
         }
     }
 
@@ -13603,6 +13602,7 @@ impl VbcCodegen {
     /// `extern_abi` is a freeform string like `"C"`, `"stdcall"`, `"system"`.
     /// Absent means C ABI (the default for extern blocks).
     fn extern_abi_to_convention(
+        &self,
         abi: &verum_common::Maybe<verum_common::Text>,
     ) -> FfiCallingConvention {
         match abi {
@@ -13611,16 +13611,7 @@ impl VbcCodegen {
                 "stdcall" | "Stdcall" | "StdCall" => FfiCallingConvention::Stdcall,
                 "fastcall" | "FastCall" => FfiCallingConvention::Fastcall,
                 "sysv64" | "SysV64" => FfiCallingConvention::SysV64,
-                "system" | "System" => {
-                    #[cfg(target_os = "windows")]
-                    {
-                        FfiCallingConvention::Stdcall
-                    }
-                    #[cfg(not(target_os = "windows"))]
-                    {
-                        FfiCallingConvention::C
-                    }
-                }
+                "system" | "System" => self.system_calling_convention(),
                 _ => FfiCallingConvention::C,
             },
             verum_common::Maybe::None => FfiCallingConvention::C,
@@ -13740,7 +13731,7 @@ impl VbcCodegen {
             let signature = self.create_ffi_signature(func);
             // FunctionDecl uses extern_abi (e.g., "C", "stdcall") — map to convention.
             // Defaults to C calling convention for extern blocks.
-            let convention = Self::extern_abi_to_convention(&func.extern_abi);
+            let convention = self.extern_abi_to_convention(&func.extern_abi);
 
             // Create FFI symbol entry
             let symbol_id = FfiSymbolId(self.ffi_symbols.len() as u32);
@@ -14397,7 +14388,7 @@ impl VbcCodegen {
 
         // Create FFI signature from function parameters and return type
         let signature = self.create_ffi_signature(func);
-        let convention = Self::extern_abi_to_convention(&func.extern_abi);
+        let convention = self.extern_abi_to_convention(&func.extern_abi);
 
         // Create FFI symbol entry
         let symbol_id = FfiSymbolId(self.ffi_symbols.len() as u32);

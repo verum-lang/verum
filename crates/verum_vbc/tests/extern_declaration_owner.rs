@@ -204,3 +204,52 @@ fn qualified_extern_mounts_preserve_visibility_and_foreign_linkage() {
         "{denied}"
     );
 }
+
+#[test]
+fn the_selected_target_owns_the_system_calling_convention() {
+    use verum_ast::cfg::TargetConfig;
+    use verum_vbc::module::CallingConvention::{C, Stdcall};
+
+    let source = r#"
+        extern "system" { fn platform_call(value: UInt32) -> Int32; }
+        extern "C" { fn c_call(value: UInt32) -> Int32; }
+        ffi Boundary {
+            @extern("C", calling_convention = "system")
+            fn boundary_call(value: UInt32) -> Int32;
+        }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    for (triple, arch, width, expected) in [
+        ("i686-pc-windows-msvc", "x86", "32", Stdcall),
+        ("x86_64-pc-windows-msvc", "x86_64", "64", C),
+        ("aarch64-pc-windows-msvc", "aarch64", "64", C),
+        ("i686-unknown-linux-gnu", "x86", "32", C),
+        ("aarch64-apple-darwin", "aarch64", "64", C),
+    ] {
+        let target = TargetConfig::for_target(triple);
+        assert_eq!(target.target_arch.as_str(), arch);
+        assert_eq!(target.target_pointer_width.as_str(), width);
+        let config = CodegenConfig::new("owner").with_target(target);
+        let module = VbcCodegen::with_config(config)
+            .compile_module(&ast)
+            .unwrap();
+        let restored = verum_vbc::deserialize::deserialize_module_validated(
+            &serialize_module(&module).unwrap(),
+        )
+        .unwrap();
+        for image in [&module, &restored] {
+            for (name, convention) in [
+                ("platform_call", expected),
+                ("boundary_call", expected),
+                ("c_call", C),
+            ] {
+                let symbol = image
+                    .ffi_symbols
+                    .iter()
+                    .find(|symbol| image.get_string(symbol.name) == Some(name))
+                    .unwrap();
+                assert_eq!(symbol.convention, convention, "{triple} {name}");
+            }
+        }
+    }
+}
