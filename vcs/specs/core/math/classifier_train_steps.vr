@@ -1,0 +1,100 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, classifier, optimizer, tensor
+
+module classifier_train_steps;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.simple.{Batch, DataLoader, SimpleTensor, train};
+mount core.math.nn.{Module, Trainable, Parameter, Parameterized, RMSNorm};
+mount core.math.tensor.{DynTensor, add, argmax, full, sum_axis};
+
+type BatchCursor is { next_batch: Maybe<Batch> };
+implement Iterator for BatchCursor {
+    type Item = Batch;
+    fn next(&mut self) -> Maybe<Batch> { self.next_batch.take() }
+}
+type Rows is { features: SimpleTensor, labels: DynTensor<USize>, has_batch: Bool };
+implement DataLoader for Rows {
+    type Batches = BatchCursor;
+    fn iter(&self) -> BatchCursor {
+        let next_batch = if self.has_batch {
+            Maybe.Some(Batch.new(self.features, self.labels))
+        } else { Maybe.None };
+        BatchCursor { next_batch }
+    }
+    fn len(&self) -> USize { if self.has_batch { 1 } else { 0 } }
+}
+
+type BiasClassifier is { storage: RMSNorm, order: Int, first_gradient: Float };
+implement Module<SimpleTensor, SimpleTensor> for BiasClassifier {
+    fn forward(&self, input: SimpleTensor) -> SimpleTensor {
+        let weights = self.storage.parameters();
+        add(&input, weights[0])
+    }
+    fn parameters(&self) -> List<&SimpleTensor> { self.storage.parameters() }
+    fn parameters_mut(&mut self) -> List<&mut SimpleTensor> { self.storage.parameters_mut() }
+}
+implement Parameterized for BiasClassifier {
+    fn params(&self) -> List<&Parameter> { self.storage.params() }
+    fn params_mut(&mut self) -> List<&mut Parameter> {
+        self.order = self.order * 10 + 3;
+        self.storage.params_mut()
+    }
+}
+implement Trainable<SimpleTensor, SimpleTensor> for BiasClassifier {
+    fn zero_grad(&mut self) {
+        self.order = self.order * 10 + 1;
+        let mut slots = self.storage.params_mut();
+        let parameter = slots.pop().expect("bias parameter");
+        parameter.zero_grad();
+    }
+    fn backward(&mut self, gradient: SimpleTensor) -> SimpleTensor {
+        self.order = self.order * 10 + 2;
+        self.first_gradient = gradient.get(&[0, 0]);
+        let mut slots = self.storage.params_mut();
+        let parameter = slots.pop().expect("bias parameter");
+        parameter.accumulate_grad(&sum_axis(&gradient, 0));
+        gradient
+    }
+}
+
+fn train_epochs(label: USize, epochs: USize) -> (Float, Float, Float, Int) {
+    provide ComputeDevice = CPUDevice;
+    let input = full<Float>(&[1, 2], 0.0);
+    let labels = DynTensor<USize>.from_indices(&[label], &[1]);
+    let data = Rows { features: input, labels, has_batch: true };
+    let mut model = BiasClassifier { storage: RMSNorm.new(2), order: 0, first_gradient: 0.0 };
+    train(&mut model, &data, epochs);
+    let scores = model.forward(full<Float>(&[1, 2], 0.0));
+    assert(argmax(&scores) == label, "the updated classifier must predict the supplied class");
+    (scores.get(&[0, 0]), scores.get(&[0, 1]), model.first_gradient, model.order)
+}
+fn probe_gradient_and_step() -> Int {
+    let (a, b, d, trace) = train_epochs(1, 1);
+    assert(trace == 123 && d == 0.5, "backward must receive softmax minus the observed label");
+    assert((a - 0.99899000002).abs() < 1.0e-10 && (b - 1.00098999998).abs() < 1.0e-10,
+           "AdamW must change both class scores");
+    let (c, e, reverse, other_trace) = train_epochs(0, 1);
+    assert(other_trace == 123 && reverse == -0.5 && c == b && e == a);
+    73
+}
+fn probe_previous_moments() -> Int {
+    let (a, b, d, trace) = train_epochs(1, 2);
+    assert(trace == 123123 && (d - 0.4995000001766666).abs() < 1.0e-10);
+    assert((a - 0.9979800363438323).abs() < 1.0e-10);
+    assert((b - 1.001979963856168).abs() < 1.0e-10);
+    73
+}
+fn probe_empty_epoch() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let input = full<Float>(&[1, 2], 0.0);
+    let labels = DynTensor<USize>.from_indices(&[0], &[1]);
+    let data = Rows { features: input, labels, has_batch: false };
+    let mut model = BiasClassifier { storage: RMSNorm.new(2), order: 0, first_gradient: 0.0 };
+    train(&mut model, &data, 2);
+    assert(model.order == 0 && model.storage.parameters()[0].get(&[1]) == 1.0);
+    73
+}
+fn main() -> Int { if probe_gradient_and_step() + probe_previous_moments() + probe_empty_epoch() == 219 { 0 } else { 1 } }

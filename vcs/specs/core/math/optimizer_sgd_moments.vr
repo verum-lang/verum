@@ -1,0 +1,41 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, optimizer
+
+module optimizer_sgd_moments;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.nn.{Module, Optimizer, Parameterized, RMSNorm, SGD};
+mount core.math.tensor.{DynTensor, from_list};
+
+fn record_gradient(model: &mut RMSNorm, grad: &DynTensor<Float>) {
+    let mut parameters = model.params_mut();
+    let parameter = parameters.pop().expect("expected the RMSNorm weight");
+    parameter.zero_grad();
+    parameter.accumulate_grad(grad);
+}
+
+fn update(model: &mut RMSNorm, optimizer: &mut SGD, grad: &DynTensor<Float>) {
+    record_gradient(model, grad);
+    let mut slots = model.params_mut();
+    optimizer.step(&mut slots);
+}
+
+fn probe_momentum() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let values: [Float; 2] = [1.0, -1.0];
+    let grad = from_list<Float>(&values[..], &[2]);
+    let mut bias = RMSNorm.new(2);
+    let mut optimizer = SGD.new(0.1, 0.5, 0.1);
+    update(&mut bias, &mut optimizer, &grad);
+    let first = bias.parameters()[0].get(&[0]);
+    assert((first - 0.89).abs() < 1.0e-10);
+    update(&mut bias, &mut optimizer, &grad);
+    let weights = bias.parameters();
+    assert((weights[0].get(&[0]) - 0.7261).abs() < 1.0e-10);
+    assert((weights[0].get(&[1]) - 1.2241).abs() < 1.0e-10);
+    73
+}
+
+fn main() -> Int { if probe_momentum() == 73 { 0 } else { 1 } }

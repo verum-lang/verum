@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E405
+// @expected-error-count: 1
+// @tags: math, classifier, optimizer
+
+module classifier_forward_only;
+mount core.math.nn.RMSNorm;
+mount core.math.simple.{DataLoader, train};
+
+fn train_without_backward<D: DataLoader>(model: &mut RMSNorm, batches: &D) {
+    train(model, batches, 1);
+}

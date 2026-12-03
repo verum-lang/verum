@@ -18,7 +18,7 @@
 
 // The module system uses protocols for composability:
 // - Module<In, Out>: Core forward pass interface
-// - Trainable: Adds backward pass and optimizer support
+// - Trainable: Computes and clears gradients for an optimizer
 // - Serializable: Checkpoint save/load
 //
 
@@ -125,9 +125,6 @@ public type Trainable<In, Out> is protocol extends Module<In, Out> {
 
     // Zero all gradients
     fn zero_grad(&mut self);
-
-    // Apply optimizer step
-    fn step<O: Optimizer>(&mut self, optimizer: &mut O);
 };
 
 // Serializable module (checkpoint support)
@@ -653,7 +650,7 @@ public type RMSNorm is {
 implement RMSNorm {
     public fn new(dim: USize) -> Self using [ComputeDevice] {
         RMSNorm {
-            weight: Parameter.from_tensor(ones(&[dim])),
+            weight: Parameter.from_tensor(ones<Float>(&[dim])),
             eps: 1e-5,
         }
     }
@@ -1299,10 +1296,10 @@ implement SGD {
     }
 }
 
-fn accumulate_moment(previous: Maybe<&DynTensor<Float>>, factor: Float,
+fn accumulate_moment(previous: Maybe<DynTensor<Float>>, factor: Float,
                      increment: DynTensor<Float>) -> DynTensor<Float> {
     match previous {
-        Maybe.Some(value) => add(&mul(&full_like(value, factor), value), &increment),
+        Maybe.Some(value) => add(&mul(&full_like(&value, factor), &value), &increment),
         Maybe.None => increment,
     }
 }
@@ -1321,7 +1318,7 @@ implement Optimizer for SGD {
                 };
 
                 // Apply momentum
-                let velocity = accumulate_moment(self.velocities.get(&i), self.momentum, grad);
+                let velocity = accumulate_moment(self.velocities.get(i), self.momentum, grad);
                 let update = mul(&full_like(&velocity, self.lr), &velocity);
                 p.data = sub(&p.data, &update);
                 self.velocities.insert(i, velocity);
@@ -1385,8 +1382,8 @@ implement AdamW {
         if let Maybe.Some(grad) = parameter.grad.as_ref() {
             let first_increment = mul(&full_like(grad, 1.0 - self.beta1), grad);
             let second_increment = mul(&full_like(grad, 1.0 - self.beta2), &mul(grad, grad));
-            let m = accumulate_moment(self.m.get(&index), self.beta1, first_increment);
-            let v = accumulate_moment(self.v.get(&index), self.beta2, second_increment);
+            let m = accumulate_moment(self.m.get(index), self.beta1, first_increment);
+            let v = accumulate_moment(self.v.get(index), self.beta2, second_increment);
             let m_hat = div(&m, &full_like(&m, bias_correction1));
             let v_hat = div(&v, &full_like(&v, bias_correction2));
 

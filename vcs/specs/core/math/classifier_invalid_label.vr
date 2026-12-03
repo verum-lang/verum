@@ -1,0 +1,19 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: class index out of bounds
+// @tags: math, classifier, bounds
+
+module classifier_invalid_label;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.nn.cross_entropy_loss;
+mount core.math.tensor.{DynTensor, full};
+
+fn probe_class_outside_scores() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let scores = full<Float>(&[1, 2], 0.0);
+    let labels = DynTensor<USize>.from_indices(&[2], &[1]);
+    cross_entropy_loss(&scores, &labels) as Int
+}
+
+fn main() -> Int { probe_class_outside_scores() }
