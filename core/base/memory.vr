@@ -1866,7 +1866,8 @@ public fn try_realloc(
 ) -> Result<&unsafe Byte, AllocError> {
     if new_size == 0 {
         dealloc(ptr, old_size, align);
-        return Result.Ok(null_ptr<Byte>());
+        let empty: &unsafe Byte = null_ptr<Byte>();
+        return Result.Ok(empty);
     }
 
     // Try CBGR-aware realloc first — preserves generation tracking.
