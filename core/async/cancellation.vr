@@ -447,16 +447,18 @@ public type CancellationToken is {
     inner: Shared<CancellationFlag>,
 };
 
+implement Clone for CancellationToken {
+    /// Clone — O(1), lock-free (refcount bump). All clones share one flag.
+    fn clone(&self) -> CancellationToken {
+        CancellationToken { inner: self.inner.clone() }
+    }
+}
+
 implement CancellationToken {
     /// Create a fresh, non-cancelled token. Equivalent to
     /// `CancellationTokenSource.new().token()` when you won't need the Source.
     public fn new() -> CancellationToken {
         CancellationToken { inner: Shared.new(CancellationFlag.new()) }
-    }
-
-    /// Clone — O(1), lock-free (refcount bump). All clones share one flag.
-    public fn clone(&self) -> CancellationToken {
-        CancellationToken { inner: self.inner.clone() }
     }
 
     /// Quick synchronous check.

@@ -1,0 +1,21 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+module optional_token;
+
+mount core.async.cancellation.{CancellationToken};
+fn probe_token() -> Int {
+    let owner = CancellationToken.new();
+    let other = CancellationToken.new();
+    let missing: Maybe<CancellationToken> = Maybe.None;
+    if missing.clone().is_some() {return 1;}
+    let entry: Maybe<CancellationToken> = Maybe.Some(owner.clone());
+    let copied: Maybe<CancellationToken> = entry.clone();
+    let alias = copied.unwrap();
+    if owner.is_cancelled() || alias.is_cancelled() {return 2;}
+    alias.cancel();
+    if owner.is_cancelled() && !other.is_cancelled() {73} else {3}
+}
+
+fn main() -> Int { if probe_token() == 73 { 0 } else { 1 } }
