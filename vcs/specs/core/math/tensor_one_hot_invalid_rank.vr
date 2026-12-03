@@ -1,0 +1,15 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: one-hot labels must be a vector
+// @tags: math, tensor, classification, shape
+
+module tensor_one_hot_invalid_rank;
+mount core.math.tensor.{DynTensor, one_hot};
+
+fn probe_rank() -> Int {
+    let matrix = DynTensor<USize>.from_indices(&[0, 1], &[1, 2]);
+    let labels: DynTensor<Float> = one_hot(&matrix, 2);
+    labels.numel() as Int
+}
+fn main() -> Int { probe_rank() }

@@ -9,7 +9,7 @@
 //! returned the wrong value.
 
 use verum_vbc::dtype::DType;
-use verum_vbc::interpreter::tensor::{TensorFlags, TensorHandle, tensor_concat, tensor_stack};
+use verum_vbc::interpreter::tensor::{TensorFlags, TensorHandle, tensor_concat, tensor_one_hot, tensor_stack};
 
 /// Contiguous row-major base tensor filled with `vals`.
 fn tensor_from(vals: &[f64], shape: &[usize]) -> TensorHandle {
@@ -52,6 +52,28 @@ fn view_over(
 
 fn read_all(t: &TensorHandle) -> Vec<f64> {
     (0..t.numel).map(|i| t.get_element_f64(i).unwrap()).collect()
+}
+
+#[test]
+fn one_hot_reads_signed_and_unsigned_labels_in_view_order() {
+    for dtype in [DType::I32, DType::I64, DType::U64] {
+        let mut labels = TensorHandle::zeros(&[5], dtype).unwrap();
+        for (index, label) in [5.0, 0.0, 5.0, 2.0, 5.0].into_iter().enumerate() {
+            assert!(labels.set_element_f64(index, label));
+        }
+        let reversed = view_over(&labels, &[2], &[-2], 3, false);
+        for output in [DType::F32, DType::F64] {
+            let encoded = tensor_one_hot(&reversed, 3, output).unwrap();
+            assert_eq!(encoded.dtype, output);
+            assert_eq!(&encoded.shape[..2], &[2, 3]);
+            assert_eq!(read_all(&encoded), [0., 0., 1., 1., 0., 0.]);
+        }
+        assert!(tensor_one_hot(&labels, 3, DType::F64).is_none());
+    }
+
+    let mut negative = TensorHandle::zeros(&[1], DType::I32).unwrap();
+    assert!(negative.set_element_f64(0, -1.0));
+    assert!(tensor_one_hot(&negative, 2, DType::F32).is_none());
 }
 
 #[test]

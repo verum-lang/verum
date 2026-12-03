@@ -3860,26 +3860,24 @@ fn tensor_extended_body(
         }
 
         Some(TensorSubOpcode::OneHot) => {
-            // Registry wire (T0193): tensor_one_hot(indices,
-            // num_classes) — class count arrives in a register.
             let dst = read_reg(state)?;
             let indices_reg = read_reg(state)?;
-            let num_classes = read_operand_i64(state)?.max(0) as usize;
-            let idx_val = state.get_reg(indices_reg);
-            let idx_ptr = tensor_handle_ptr(idx_val);
-            if !idx_ptr.is_null() {
-                let idx_handle = unsafe { &*idx_ptr };
-                if let Some(result) =
-                    super::super::super::tensor::tensor_one_hot(idx_handle, num_classes)
-                {
-                    let carrier = alloc_tensor_value(state, result)?;
-                    state.set_reg(dst, carrier);
-                } else {
-                    state.set_reg(dst, Value::nil());
-                }
-            } else {
-                state.set_reg(dst, Value::nil());
-            }
+            let classes = read_reg(state)?;
+            let dtype = read_reg(state)?;
+            let dtype = scalar_dtype(state.get_reg(dtype))?;
+            let num_classes = state.get_reg(classes).try_as_i64()
+                .and_then(|n| usize::try_from(n).ok());
+            let value = super::cbgr_helpers::read_live_reference(state, state.get_reg(indices_reg))?;
+            let owner = state.heap.tensor_owner(value)?;
+            // SAFETY: tensor_owner checks the live managed allocation and its kernel-issued payload.
+            let indices = unsafe { &*owner.data_ptr().cast::<TensorHandle>() };
+            let result = num_classes.and_then(|n| {
+                super::super::super::tensor::tensor_one_hot(indices, n, dtype)
+            }).ok_or_else(|| InterpreterError::InvalidOperand {
+                message: "one-hot encoding requires a vector of valid class indices and a supported output shape".into(),
+            })?;
+            let carrier = alloc_tensor_value(state, result)?;
+            state.set_reg(dst, carrier);
             Ok(DispatchResult::Continue)
         }
 

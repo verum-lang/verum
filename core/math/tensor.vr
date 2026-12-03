@@ -2887,9 +2887,16 @@ public fn nonzero<T: RealField>(x: &DynTensor<T>) -> DynTensor<USize> {
     @vbc(TENSOR_NONZERO, x.data)
 }
 
-// One-hot encoding
+/// Encode each class label as a row with one unit entry and a column per class.
 public fn one_hot<T: RealField>(indices: &DynTensor<USize>, num_classes: USize) -> DynTensor<T> {
-    @vbc(TENSOR_ONE_HOT, indices.data, num_classes, dtype_of<T>())
+    assert(indices.rank() == 1, "one-hot labels must be a vector");
+    assert(num_classes > 0, "one-hot encoding requires at least one class");
+    for row in 0..indices.numel() {
+        assert(indices.class_index(row) < num_classes, "class index out of bounds");
+    }
+    let dtype = real_dtype_tag(dtype_of<T>());
+    let storage: TensorStorage = @vbc(TENSOR_ONE_HOT, indices.data.storage, num_classes, dtype);
+    from_storage<T>(storage, indices.device())
 }
 
 // =============================================================================

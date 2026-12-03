@@ -1,0 +1,15 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: class index out of bounds
+// @tags: math, tensor, classification, bounds
+
+module tensor_one_hot_invalid_class;
+mount core.math.tensor.{DynTensor, one_hot};
+
+fn probe_class() -> Int {
+    let indices = DynTensor<USize>.from_indices(&[0, 9007199254740993], &[2]);
+    let labels: DynTensor<Float> = one_hot(&indices, 3);
+    labels.numel() as Int
+}
+fn main() -> Int { probe_class() }

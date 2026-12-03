@@ -5291,55 +5291,23 @@ pub fn tensor_nonzero(src: &TensorHandle) -> Option<TensorHandle> {
 /// indices: 1D tensor of integer indices [batch_size]
 /// num_classes: number of classes (output dimension)
 /// Returns: 2D tensor of shape [batch_size, num_classes]
-pub fn tensor_one_hot(indices: &TensorHandle, num_classes: usize) -> Option<TensorHandle> {
-    if indices.ndim != 1 {
-        return None;
-    }
-
-    if !indices.dtype.is_integer() {
+pub fn tensor_one_hot(indices: &TensorHandle, num_classes: usize, dtype: DType) -> Option<TensorHandle> {
+    if indices.ndim != 1 || !indices.dtype.is_integer() || num_classes == 0 {
         return None;
     }
 
     let batch_size = indices.shape[0];
-    let mut output = TensorHandle::zeros(&[batch_size, num_classes], DType::F32)?;
-    let out_ptr = output.data_ptr_f32_mut();
-
-    if out_ptr.is_null() {
-        return None;
-    }
-
-    match indices.dtype {
-        DType::I32 => {
-            let idx_ptr = indices.data_ptr_i32();
-            if idx_ptr.is_null() {
-                return None;
-            }
-            unsafe {
-                for i in 0..batch_size {
-                    let idx = *idx_ptr.add(i) as usize;
-                    if idx < num_classes {
-                        *out_ptr.add(i * num_classes + idx) = 1.0;
-                    }
-                }
-            }
+    let mut output = TensorHandle::zeros(&[batch_size, num_classes], dtype)?;
+    for row in 0..batch_size {
+        let label = match indices.dtype {
+            DType::I64 | DType::U64 => usize::try_from(indices.index_value(row)?).ok()?,
+            // Every smaller integer dtype is represented exactly by the scalar reader.
+            _ => usize::try_from(indices.get_element_f64(row)? as i64).ok()?,
+        };
+        if label >= num_classes || !output.set_element_f64(row * num_classes + label, 1.0) {
+            return None;
         }
-        DType::I64 => {
-            let idx_ptr = indices.data_ptr_i64();
-            if idx_ptr.is_null() {
-                return None;
-            }
-            unsafe {
-                for i in 0..batch_size {
-                    let idx = *idx_ptr.add(i) as usize;
-                    if idx < num_classes {
-                        *out_ptr.add(i * num_classes + idx) = 1.0;
-                    }
-                }
-            }
-        }
-        _ => return None,
     }
-
     Some(output)
 }
 
@@ -6854,7 +6822,7 @@ mod tests {
             *ptr.add(2) = 1;
         }
 
-        let result = tensor_one_hot(&indices, 4).unwrap();
+        let result = tensor_one_hot(&indices, 4, DType::F32).unwrap();
         assert_eq!(result.shape[0], 3);
         assert_eq!(result.shape[1], 4);
         assert_eq!(result.dtype, DType::F32);

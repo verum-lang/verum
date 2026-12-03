@@ -349,7 +349,7 @@ public fn tensor_scatter(t: Int, dim: Int, indices: Int, src: Int) -> Int { @int
 public fn tensor_nonzero(t: Int) -> Int { @intrinsic("TENSOR_NONZERO", t) }
 
 /// One-hot encoding
-public fn tensor_one_hot(indices: Int, num_classes: Int) -> Int { @intrinsic("TENSOR_ONE_HOT", indices, num_classes) }
+public fn tensor_one_hot(indices: Int, num_classes: Int) -> Int { @intrinsic("TENSOR_ONE_HOT", indices, num_classes, DTYPE_F32) }
 
 /// Fast Fourier Transform (forward; interleaved re/im output)
 public fn tensor_fft(t: Int) -> Int { @intrinsic("TENSOR_FFT", t) }

@@ -1,0 +1,38 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, classification
+
+module tensor_one_hot;
+mount core.math.tensor.{Device, DType, DynTensor, one_hot};
+
+fn probe_labels() -> Int {
+    let samples: [USize; 4] = [8, 2, 0, 1];
+    let indices = DynTensor<USize>.from_indices(&samples[1..4], &[3]);
+    let labels: DynTensor<Float32> = one_hot(&indices, 3);
+    assert(labels.rank() == 2 && labels.dim(0) == 3 && labels.dim(1) == 3);
+    assert(labels.dtype() is DType.F32 && labels.device() is Device.CPU);
+    for row in 0..3 {
+        for column in 0..3 {
+            let expected: Float = if samples[row + 1] == column as USize { 1.0 } else { 0.0 };
+            assert(labels.get(&[row as USize, column as USize]) as Float == expected);
+        }
+    }
+    let double: DynTensor<Float> = one_hot(&indices, 4);
+    assert(double.dtype() is DType.F64 && double.dim(1) == 4);
+    assert(double.get(&[0, 2]) == 1.0 && double.get(&[0, 3]) == 0.0);
+    73
+}
+
+fn probe_empty_labels() -> Int {
+    let indices = DynTensor<USize>.from_indices(&[], &[0]);
+    let labels: DynTensor<Float> = one_hot(&indices, 2);
+    assert(labels.numel() == 0 && labels.rank() == 2);
+    assert(labels.dim(0) == 0 && labels.dim(1) == 2 && labels.dtype() is DType.F64);
+    73
+}
+
+fn main() -> Int {
+    if probe_labels() == 73 && probe_empty_labels() == 73 { 0 } else { 1 }
+}

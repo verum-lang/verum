@@ -1,0 +1,15 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: one-hot encoding requires at least one class
+// @tags: math, tensor, classification, bounds
+
+module tensor_one_hot_zero_classes;
+mount core.math.tensor.{DynTensor, one_hot};
+
+fn probe_classes() -> Int {
+    let empty = DynTensor<USize>.from_indices(&[], &[0]);
+    let labels: DynTensor<Float> = one_hot(&empty, 0);
+    labels.numel() as Int
+}
+fn main() -> Int { probe_classes() }
