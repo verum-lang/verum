@@ -37,6 +37,25 @@ fn probe_borrowed() -> Int {
     if *read_external(&n) == 41 { 73 } else { 5 }
 }
 
+fn probe_unopened() -> Int {
+    unsafe { DROPPED = 0; }
+    {
+        let manual = ManuallyDrop.new(Parcel { marker: 19 });
+    }
+    let after_manual = unsafe { DROPPED };
+    {
+        let initialized = MaybeUninit.new(Parcel { marker: 23 });
+    }
+    if after_manual == 0 && unsafe { DROPPED } == 0 { 73 } else { after_manual + unsafe { DROPPED } }
+}
+
+type Ordinary is { payload: Parcel };
+fn probe_ordinary() -> Int {
+    unsafe { DROPPED = 0; }
+    { let wrapper = Ordinary { payload: Parcel { marker: 29 } }; }
+    if unsafe { DROPPED } == 29 { 73 } else { 6 }
+}
+
 fn main() -> Int {
-    if probe_manual() == 73 && probe_initialized() == 73 && probe_borrowed() == 73 { 0 } else { 1 }
+    if probe_manual() == 73 && probe_initialized() == 73 && probe_borrowed() == 73 && probe_unopened() == 73 && probe_ordinary() == 73 { 0 } else { 1 }
 }

@@ -1213,7 +1213,10 @@ implement<T> DerefMut for ManuallyDrop<T> {
     fn deref_mut(&mut self) -> &mut T { &mut self.value }
 }
 
-// No Drop implementation - that's the point!
+// Retiring this wrapper leaves its payload under manual control.
+implement<T> Drop for ManuallyDrop<T> {
+    fn drop(&mut self) {}
+}
 
 implement<T: Clone> Clone for ManuallyDrop<T> {
     fn clone(&self) -> ManuallyDrop<T> {
@@ -1354,7 +1357,10 @@ implement<T> MaybeUninit<T> {
     }
 }
 
-// No Drop - dropping uninitialized memory is UB
+// Retiring this wrapper leaves its payload under manual control.
+implement<T> Drop for MaybeUninit<T> {
+    fn drop(&mut self) {}
+}
 
 // =============================================================================
 // Cow<T> - Clone on Write
