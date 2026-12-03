@@ -448,9 +448,26 @@ impl ProtocolChecker {
                     continue;
                 }
                 let required = bound.try_apply_subst(matcher.get_substitution()).ok()?;
-                let equations = self.associated_premise_equations(
+                let mut equations = self.associated_premise_equations(
                     &actual_subject, &required, &name, environment.protocols,
                 ).ok()?;
+                let value = required.associated_types.get(&name)?;
+                if equations.is_empty()
+                    && value.free_vars().iter().any(|variable| fresh_type_holes.contains(variable))
+                    && actual_subject.free_vars().is_empty()
+                    && !actual_subject.has_value_inference()
+                    && required.args.iter().all(|arg| arg.free_vars().is_empty() && !arg.has_value_inference())
+                {
+                    // This binder occurs in an equality, outside the implementation head.
+                    // Only the selected declaration can fix it for a concrete receiver.
+                    let owner = super::ProtocolBound::positive(required.protocol.clone(), required.args.clone());
+                    let application = self.resolve_owned_associated_family_in(
+                        &actual_subject, &owner, &name, &[], environment.nested_equality().ok()?,
+                    ).ok()?;
+                    if let Some(application) = application {
+                        equations.push((value.clone(), application.result));
+                    }
+                }
                 if equations.is_empty() {
                     blocked.push((subject, bound, name));
                     continue;

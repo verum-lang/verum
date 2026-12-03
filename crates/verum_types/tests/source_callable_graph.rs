@@ -1131,3 +1131,38 @@ fn shared_owned_fields_register_every_reachable_destructor() {
         );
     }
 }
+
+#[test]
+fn a_mounted_implementation_can_determine_its_element_from_a_concrete_member() {
+    let provider = r#"
+        public type Wrapped<T> is Empty | Full(T);
+        public type Supply is protocol { type Produced; };
+        public type Other is protocol { type Produced; };
+        public type Read is protocol { type Element; fn convert(&self, x:Self.Element)->Self.Element; };
+        public type Layer<S> is { cargo:S };
+        implement<T,S:Supply<Produced=Wrapped<(T,Int)>>> Read for Layer<S> {
+            type Element=T;
+            fn convert(&self,x:T)->T { x }
+        }
+    "#;
+    for (bindings, accepted) in [
+        ("implement Supply for Token { type Produced=Wrapped<(Int,Int)>; }", true),
+        ("implement Supply for Token { type Produced=Wrapped<(Bool,Int)>; }", false),
+        ("implement Supply for Token { type Produced=Wrapped<(Int,Bool)>; }", false),
+        ("implement Other for Token { type Produced=Wrapped<(Int,Int)>; }", false),
+    ] {
+        let client = format!(r#"
+            mount provider.{{Wrapped,Supply,Other,Read,Layer}};
+            type Token is ();
+            {bindings}
+            fn check(value:&Layer<Token>)->Int {{ value.convert(73) }}
+        "#);
+        let (checker, errors) = check_callback_client(registry(&[("provider",provider),("client",&client)]));
+        let diagnostics: verum_common::List<_> = errors.iter()
+            .chain(checker.diagnostic_sources())
+            .map(verum_types::TypeError::to_diagnostic)
+            .chain(checker.diagnostics().iter().filter(|diagnostic| diagnostic.is_error()).cloned())
+            .collect();
+        assert_eq!(diagnostics.is_empty(), accepted, "{bindings}: {diagnostics:?}");
+    }
+}
