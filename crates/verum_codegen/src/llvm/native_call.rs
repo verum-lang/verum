@@ -127,6 +127,11 @@ pub(crate) enum ReferenceSiteKind {
     /// The native word and the proposed narrow load from that same VBC use.
     ScalarReferenceWord(u16),
     ScalarReferenceLoad(u16),
+    /// Actual operands and source registers replaced by a fixed-arity foreign call.
+    ForeignInput(u16),
+    ForeignWriteback(u16),
+    /// Emitted last so a truncated receipt never describes a complete call.
+    ForeignCallResult(u16),
     PassthroughOutput {
         register: u16,
         source: u16,

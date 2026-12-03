@@ -1,0 +1,54 @@
+module foreign_record_client;
+mount core.base.result.Result;
+
+extern "C" {
+    fn getpid() -> Int32;
+    fn pthread_threadid_np(thread: *mut Byte, id: &mut UInt64) -> Int32;
+    fn bzero(address: *mut Byte, size: USize);
+}
+
+type affine Resource is { token: Int, counter: Int, completed: Bool };
+
+implement Resource {
+    fn read(&self) -> Int { self.token }
+    fn update(&mut self, value: Int) -> Int {
+        let token = self.token;
+        if unsafe { getpid() } == 0 { return 0; }
+        self.counter = value;
+        self.completed = true;
+        token
+    }
+    fn state(&self) -> Int { if self.completed { self.counter } else { 0 } }
+}
+
+fn open() -> Result<Resource, Int> {
+    Result.Ok(Resource { token: 47, counter: 1, completed: false })
+}
+
+fn probe_record() -> Int {
+    let mut resource = match open() { Result.Ok(item) => item, Result.Err(_) => return 1 };
+    if resource.read() != 47 { return 2; }
+    if resource.update(73) != 47 { return 3; }
+    resource.state()
+}
+
+fn clear_word(word: *mut UInt64) {
+    unsafe { bzero(word as *mut Byte, UInt64.size as USize); }
+}
+
+fn probe_alias() -> Int {
+    let mut first: UInt64 = 0;
+    let mut second: UInt64 = 0;
+    if unsafe { pthread_threadid_np(0 as *mut Byte, &mut first) } != 0 { return 4; }
+    if unsafe { pthread_threadid_np(0 as *mut Byte, &mut second) } != 0 { return 5; }
+    if first == 0 || first != second { return 6; }
+    clear_word(&mut first as *mut UInt64);
+    if first != 0 || second == 0 { return 7; }
+    73
+}
+
+fn main() -> Int {
+    let record = probe_record();
+    if record != 73 { return record; }
+    probe_alias()
+}

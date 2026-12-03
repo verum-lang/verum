@@ -1679,6 +1679,41 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 // before this check would validate a different word.
                 I::ChkRef { ref_reg } => use_input(*ref_reg, 2, &state),
                 I::Nop | I::LocalStorage { .. } | I::SetCallWitness { .. } | I::BindMethodReceiver { .. } | I::BindProtocolReceiver { .. } => {}
+                I::FfiExtended { .. } if sites.get(&pc).is_some_and(|markers|
+                    markers.iter().any(|marker| matches!(marker, ReferenceSiteKind::ForeignCallResult(_)))) => {
+                    let markers = &sites[&pc];
+                    for marker in markers {
+                        if let ReferenceSiteKind::ForeignInput(reg) = *marker {
+                            use_input(Reg(reg), 8, &state);
+                        }
+                    }
+                    // Foreign code may write through an earlier escape or a global. Keep
+                    // only argument origins so later uses of untouched register words
+                    // still contribute to the calling convention. Forget every layout.
+                    may_write = true;
+                    state = State {
+                        parameter_origins: std::mem::take(&mut state.parameter_origins),
+                        ..State::default()
+                    };
+                    for marker in markers {
+                        if let ReferenceSiteKind::ForeignWriteback(reg) | ReferenceSiteKind::ForeignCallResult(reg) = *marker {
+                            state.parameter_origins.remove(&reg);
+                        }
+                    }
+                }
+                I::FfiExtended { sub_op, .. } if matches!(
+                    verum_vbc::instruction::SystemSubOpcode::from_byte(*sub_op),
+                    Some(verum_vbc::instruction::SystemSubOpcode::MarshalToC | verum_vbc::instruction::SystemSubOpcode::MarshalFromC)
+                ) && sites.get(&pc).is_some_and(|markers|
+                    markers.iter().any(|marker| matches!(marker, ReferenceSiteKind::PassthroughOutput { .. }))) => {
+                    for marker in &sites[&pc] {
+                        if let ReferenceSiteKind::PassthroughOutput { register, source } = *marker {
+                            write = Some((Reg(register), state.raw(Reg(source))));
+                            written_cell = state.cells.get(&source).copied();
+                            written_origin = state.parameter_origins.get(&source).cloned();
+                        }
+                    }
+                }
                 I::FfiExtended { sub_op, operands }
                     if *sub_op == verum_vbc::instruction::SystemSubOpcode::StructFieldAddr as u8 =>
                 {

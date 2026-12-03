@@ -427,3 +427,32 @@ fn release_effects_kill_future_storage_projections_not_saved_words() {
         );
     });
 }
+
+#[test]
+fn a_foreign_write_invalidates_subsequent_aggregate_projections() {
+    let mut source = Text::from(SOURCE);
+    source.push_str(
+        r#"
+        extern "C" { fn bzero(address: *mut Byte, size: USize); }
+        fn clear_then_project(p: Parcel<&Cell>, address: *mut Byte, size: USize) -> &Cell {
+            unsafe { bzero(address, size); }
+            project(p)
+        }
+        fn after_foreign_write(p: &Parcel<Cell>, address: *mut Byte, size: USize) -> Int {
+            let wrapped = borrow_payload(p);
+            clear_then_project(wrapped, address, size).value
+        }
+    "#,
+    );
+    with_source_ir(&source, |_, ir| {
+        let body = ir
+            .split("@after_foreign_write(")
+            .nth(1)
+            .unwrap()
+            .split("\n}")
+            .next()
+            .unwrap();
+        assert!(body.contains("@clear_then_project("), "{body}");
+        assert!(!body.contains("reference_value_load"), "{body}");
+    });
+}

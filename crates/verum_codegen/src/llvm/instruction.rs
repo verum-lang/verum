@@ -33990,6 +33990,7 @@ fn lower_ffi_extended<'ctx>(
             // observable, and no way to tell from a green run which was
             // repaired. The trace below makes the trailer OBSERVABLE, which
             // is what the next session needs and what no lever offers today.
+            let writeback_count = operands.get(op_pos).copied();
             let mut_ref_pairs: Vec<(u8, u16)> = {
                 let mut v = Vec::new();
                 if op_pos < operands.len() {
@@ -34088,8 +34089,6 @@ fn lower_ffi_extended<'ctx>(
                 };
                 (ft, f)
             };
-            let _ = fn_type; // reserved for diagnostics; primary path uses llvm_fn.get_type()
-
             // Gather arguments from registers, coercing VBC i64 values to match
             // the declared FFI function parameter types (ptr, i8, i16, i32, etc.)
             let mut args: Vec<BasicMetadataValueEnum> = Vec::with_capacity(arg_count);
@@ -34411,6 +34410,32 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
                 }
             }
 
+            // Only a complete, fixed native call identifies every machine argument.
+            // The callee can still mutate arbitrary reachable storage.
+            let mut seen = [false; 256];
+            if !ffi_symbol.signature.is_variadic
+                && !fn_type.is_var_arg()
+                && fn_type == llvm_fn.get_type()
+                && expected_param_types.len() == arg_count
+                && ffi_symbol.signature.param_types.len() == arg_count
+                && op_pos == operands.len()
+                && writeback_count.map(usize::from) == Some(mut_ref_pairs.len())
+                && mut_ref_pairs.iter().all(|&(index, _)| {
+                    usize::from(index) < arg_count && !std::mem::replace(&mut seen[usize::from(index)], true)
+                })
+            {
+                use super::native_call::ReferenceSiteKind as Site;
+                let transferred = ffi_symbol.ownership == verum_vbc::module::FfiOwnership::TransferTo;
+                for &arg in &arg_regs {
+                    ctx.record_reference_site(Site::ForeignInput(arg));
+                    if transferred { ctx.record_reference_site(Site::ForeignWriteback(arg)); }
+                }
+                for &(_, src) in &mut_ref_pairs {
+                    ctx.record_reference_site(Site::ForeignInput(src));
+                    ctx.record_reference_site(Site::ForeignWriteback(src));
+                }
+                ctx.record_reference_site(Site::ForeignCallResult(ret_reg));
+            }
             Ok(())
         }
 
@@ -34844,6 +34869,10 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
             }
             let src_val = ctx.get_register(src_reg)?;
             ctx.set_register(dst_reg, src_val);
+            ctx.record_reference_site(super::native_call::ReferenceSiteKind::PassthroughOutput {
+                register: dst_reg,
+                source: src_reg,
+            });
             Ok(())
         }
 
