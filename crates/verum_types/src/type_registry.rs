@@ -133,9 +133,36 @@ pub struct TypeRegistry {
     checked_receiver_result_bodies: Set<Span>,
     callable_result_conditions: Map<Span, List<verum_ast::ty::CallableResultCondition>>,
     checked_callable_result_bodies: Set<Span>,
+    consumed_result_conditions: Map<Span, List<verum_ast::ty::ConsumedResultCondition>>,
+    checked_consumed_result_bodies: Set<Span>,
 }
 
 impl TypeRegistry {
+    pub(crate) fn retain_consumed_result_condition(&mut self, function: Span, condition: verum_ast::ty::ConsumedResultCondition) {
+        let conditions = self.consumed_result_conditions.entry(function).or_default();
+        if !conditions.contains(&condition) {
+            conditions.push(condition);
+        }
+    }
+
+    pub(crate) fn consumed_result_conditions(&self, function: Span) -> Option<&[verum_ast::ty::ConsumedResultCondition]> {
+        self.checked_consumed_result_bodies.contains(&function)
+            .then(|| self.inferred_consumed_results(function))
+    }
+
+    pub(crate) fn inferred_consumed_results(&self, function: Span) -> &[verum_ast::ty::ConsumedResultCondition] {
+        self.consumed_result_conditions.get(&function).map_or(&[], List::as_slice)
+    }
+
+    pub(crate) fn complete_consumed_result_check(&mut self, function: Span, complete: bool) {
+        if complete {
+            self.checked_consumed_result_bodies.insert(function);
+        } else {
+            self.checked_consumed_result_bodies.remove(&function);
+            self.consumed_result_conditions.remove(&function);
+        }
+    }
+
     pub(crate) fn retain_receiver_result_condition(&mut self, function: Span, condition: verum_ast::ty::ReceiverResultCondition) {
         let conditions = self.receiver_result_conditions.entry(function).or_default();
         if !conditions.contains(&condition) { conditions.push(condition); }
@@ -270,7 +297,7 @@ impl TypeRegistry {
         method: &crate::protocol::ProtocolMethod,
         owner: Option<&Type>,
         bound_member: Option<BoundMember>,
-    ) {
+    ) -> Option<BoundMember> {
         use crate::core_metadata::ReceiverKind;
         let safe_inputs = method.context_requirements.is_empty()
             && method.scope.as_ref().is_some_and(|scope| {
@@ -286,8 +313,10 @@ impl TypeRegistry {
         };
         let receiver = owner.filter(|_| safe_inputs && !method.is_async && kind == Some(ReceiverKind::SelfRef))
             .map(|owner| Type::Reference { mutable: false, inner: Box::new(owner.clone()) });
-        self.record_call_target(span, ty, None, explicit_inputs, receiver, None, None, None,
-            bound_member.filter(|_| safe_inputs && !method.is_async));
+        let selected = bound_member.filter(|_| safe_inputs && !method.is_async
+            && method.scope.as_ref().is_some_and(|scope| !scope.is_generator));
+        self.record_call_target(span, ty, None, explicit_inputs, receiver, None, None, None, selected.clone());
+        selected
     }
 
     /// A selected source receiver is separate from the explicit argument list.

@@ -1071,7 +1071,8 @@ impl TypeChecker {
                 let checked = self.scheme_from_source_function(&declaration, owner.as_str())?;
                 self.check_forwarded_callable_results(&checked, &arguments, &positions, site)?;
             }
-            if verum_ast::source_signature::checked_receiver_results(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
+            if verum_ast::source_signature::checked_receiver_results(&declaration).is_some_and(|conditions| !conditions.is_empty())
+                || verum_ast::source_signature::checked_consumed_results(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
                 let checked = self.scheme_from_source_function(&declaration, owner.as_str())?;
                 self.check_forwarded_receiver_requirements(&checked, &arguments, return_type, site)?;
             }
@@ -1133,32 +1134,42 @@ impl TypeChecker {
     /// method. Check that implementation in the default's lexical environment.
     pub(in crate::infer) fn check_consumed_default_result(
         &mut self, receiver: &Type, path: &verum_ast::Path, name: &Text, signature: &Type, site: Span,
-    ) -> crate::Result<()> {
+    ) -> crate::Result<bool> {
         use crate::core_metadata::ReceiverKind;
         if self.source_type_registration.checking_callable_evidence
-            || matches!(receiver, Type::DynProtocol { .. } | Type::Exists { .. })
             || !self.protocol_dispatch_type_is_known(receiver) {
-            return Ok(());
+            return Ok(false);
         }
-        let Type::Function { return_type, .. } = signature else { return Ok(()) };
-        if !self.carries_stored_loan(return_type) { return Ok(()) }
-        let (owner, selected, declaration, implementation_owner, selected_impl, protocol_name) = {
+        let Type::Function { return_type, .. } = signature else { return Ok(false) };
+        if !self.carries_stored_loan(return_type) { return Ok(false) }
+        let (body, selected_impl, conditions, protocol_name) = {
             let protocols = self.protocol_checker.read();
-            let Some(protocol) = protocols.lookup_protocol(path) else { return Ok(()) };
-            let Some(method) = protocol.methods.get(name) else { return Ok(()) };
-            if !method.has_default || method.receiver_kind() != Some(ReceiverKind::SelfValue)
+            let Some(protocol) = protocols.lookup_protocol(path) else { return Ok(false) };
+            let Some(method) = protocol.methods.get(name) else { return Ok(false) };
+            if !method.has_default || method.receiver_kind() != Some(ReceiverKind::SelfValue) || method.is_async
+                || !method.context_requirements.is_empty() || method.scope.as_ref().is_none_or(|scope|
+                    scope.requires_unsafe || scope.is_generator || scope.is_variadic || scope.extern_abi.is_some())
+                || !method.type_param_names.is_empty() || !matches!(&method.ty, Type::Function {params, ..} if params.is_empty())
                 || !protocol.source_parameters.as_ref().is_some_and(|parameters| parameters.is_empty())
-            { return Ok(()) }
-            let Some((implementation, _)) = protocols.find_impl_for_instantiation(receiver, path, &[]) else {
-                return Ok(());
-            };
-            let Some((implementation_owner, selected_impl, None)) = protocols.source_member_for_implementation(implementation, name)
-                else { return Ok(()) };
-            let Some((owner, selected, declaration)) = self.protocol_default_source(protocol, name)
-                else { return Ok(()) };
-            (owner, selected, declaration, implementation_owner, selected_impl, protocol.name.clone())
+            { return Ok(false) }
+            if matches!(receiver, Type::DynProtocol { .. } | Type::Exists { .. }) {
+                return Err(crate::TypeError::OtherWithCodeSpanned {
+                    code: "E312".into(),
+                    msg: format!("cannot select the implementation of {}.{name} for {receiver}", protocol.name).into(),
+                    span: site,
+                });
+            }
+            let implementation = protocols.find_impl_for_instantiation(receiver, path, &[])
+                .and_then(|(implementation, _)| protocols.source_member_for_implementation(implementation, name));
+            if matches!(implementation, Some((_, _, Some(_)))) { return Ok(false) }
+            (self.protocol_default_source(protocol, name), implementation,
+                method.scope.as_ref().and_then(|scope| scope.consumed_results.clone()), protocol.name.clone())
         };
-        if declaration.params.len() != 1 || !declaration.generics.is_empty() { return Ok(()) }
+        let (Some((owner, selected, declaration)), Some((implementation_owner, selected_impl, None))) = (body, selected_impl) else {
+            self.check_inherited_result_conditions(receiver, &protocol_name, name, conditions.as_deref(), site)?;
+            return Ok(true);
+        };
+        if declaration.params.len() != 1 || !declaration.generics.is_empty() { return Ok(false) }
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
         if graph.read().get_by_path(&implementation_owner).is_none()
             && let Some(local) = self.callable_source_module(&implementation_owner)
@@ -1188,6 +1199,22 @@ impl TypeChecker {
             if !same_implementation { return Err(unavailable()) }
         }
         checker.check_concrete_protocol_default(&protocol, &declaration, receiver)?;
+        // The default body can carry a borrowed result into a record beside
+        // the moved receiver. Its concrete return type alone cannot detect
+        // a clone that took the address of an inline field. Discharge the
+        // same declaration-owned premises used by a body-free importer.
+        if verum_ast::source_signature::needs_checked_consumed_default(&declaration) {
+            let conditions = if let Some(known) = conditions {
+                known
+            } else if let Some(known) = self.type_registry.consumed_result_conditions(declaration.span) {
+                List::from(known)
+            } else {
+                checker.check_selected_protocol_default(&protocol, &[], &declaration)?;
+                checker.type_registry.consumed_result_conditions(declaration.span)
+                    .map(List::from).ok_or_else(unavailable)?
+            };
+            checker.check_inherited_result_conditions(receiver, &protocol_name, name, Some(&conditions), site)?;
+        }
         if let Some(error) = checker.take_deferred_errors().into_iter().next() { return Err(error) }
         if let Some(error) = checker.diagnostic_sources().first() {
             return Err(crate::TypeError::OtherWithCodeSpanned {
@@ -1195,7 +1222,7 @@ impl TypeChecker {
             });
         }
         if checker.diagnostics().iter().any(|diagnostic| diagnostic.is_error()) { return Err(unavailable()) }
-        Ok(())
+        Ok(true)
     }
 
     /// Check a selected method in its declaring module. Its body can

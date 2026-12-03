@@ -1,0 +1,22 @@
+// @test: typecheck-fail
+// @level: L2
+// @tags: iterator, ownership
+// @expected-error: E312
+
+module iterator_cycle_borrowing_clone;
+mount core.base.iterator.{CycleIter, Iterator};
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Clone;
+
+type Cursor is { item: &Int, remaining: Int };
+implement Clone for Cursor {
+    fn clone(&self) -> Self { Cursor { item: &self.remaining, remaining: self.remaining } }
+}
+implement Iterator for Cursor {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> { Maybe.None }
+}
+
+fn escape(outside: &Int) -> CycleIter<Cursor> {
+    Cursor { item: outside, remaining: 17 }.cycle()
+}

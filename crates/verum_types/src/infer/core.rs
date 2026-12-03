@@ -169,9 +169,13 @@ impl TypeChecker {
         name: &Text,
         scheme: crate::context::TypeScheme,
     ) {
-        // An inherent cache entry has no declaring protocol. Projections in
-        // the signature or callback contracts require that owner at the call.
-        if self.has_associated_projection(&scheme.ty) || scheme.var_type_bounds.values()
+        // A cached inherent entry does not identify the declaring protocol.
+        // A consuming default that may transfer a loan must select that
+        // declaration and discharge its borrowed-member conditions.
+        let needs_consumed_origin = scheme.receiver_kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
+            && matches!(&scheme.ty, Type::Function { params, return_type, .. }
+                if params.is_empty() && self.carries_stored_loan(return_type));
+        if needs_consumed_origin || self.has_associated_projection(&scheme.ty) || scheme.var_type_bounds.values()
             .flatten().any(|bound| self.has_associated_projection(bound))
         {
             return;
@@ -421,6 +425,11 @@ fn commit_resolved_in_items(
             }
             ItemKind::Function(func) => {
                 if let Some((registry, _)) = table.inferred
+                    && let Some(conditions) = registry.consumed_result_conditions(func.span)
+                {
+                    verum_ast::source_signature::set_checked_consumed_results(func, conditions);
+                }
+                if let Some((registry, _)) = table.inferred
                     && let Some(conditions) = registry.checked_callable_results(func.span)
                 {
                     verum_ast::source_signature::set_checked_callable_results(func, conditions);
@@ -464,6 +473,11 @@ fn commit_resolved_in_protocol_items(
 ) {
     for item in items {
         if let verum_ast::decl::ProtocolItemKind::Function { decl, default_impl } = &mut item.kind {
+            if let Some((registry, _)) = table.inferred
+                && let Some(conditions) = registry.consumed_result_conditions(decl.span)
+            {
+                verum_ast::source_signature::set_checked_consumed_results(decl, conditions);
+            }
             for body in decl.body.iter_mut().chain(default_impl.iter_mut()) {
                 commit_resolved_in_function_body(body, table);
             }

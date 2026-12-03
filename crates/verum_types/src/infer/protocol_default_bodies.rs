@@ -64,8 +64,26 @@ impl TypeChecker {
     ) -> Result<List<Type>> {
         self.with_protocol_body_environment(parameters, function, |checker| {
             let arguments = checker.install_protocol_body_owner(protocol, parameters, function, None)?;
-            checker.check_function(function)?;
-            Ok(arguments)
+            let consuming = parameters.is_empty() && verum_ast::source_signature::needs_checked_consumed_default(function);
+            let previous = checker.source_type_registration.consumed_default_scope.take();
+            let diagnostics = (checker.diagnostics.len(), checker.deferred_soundness_errors.len());
+            let mut result = checker.check_function(function);
+            if consuming {
+                if let Some(output) = &function.return_type
+                    && matches!(&result, Err(TypeError::DanglingReference {var, ..}) if var.as_str() == "self")
+                    && diagnostics == (checker.diagnostics.len(), checker.deferred_soundness_errors.len())
+                {
+                    // Reuse the declaring Self binder. These are two judgements
+                    // on the same body and their selected call facts must agree.
+                    checker.source_type_registration.consumed_default_scope = Some((function.span, output.span));
+                    result = checker.check_function(function);
+                }
+                checker.type_registry.complete_consumed_result_check(function.span, result.is_ok()
+                    && diagnostics.1 == checker.deferred_soundness_errors.len()
+                    && !checker.diagnostics.iter().skip(diagnostics.0).any(|entry| entry.is_error()));
+            }
+            checker.source_type_registration.consumed_default_scope = previous;
+            result.map(|_| arguments)
         })
     }
 

@@ -120,6 +120,17 @@ pub(super) fn returned_value(
     checker: &TypeChecker,
     function: &FunctionDecl,
 ) -> Option<Shared<ReturnedValue>> {
+    let body = returned_source_body(checker, function)?;
+    // A whole receiver transfers its destruction obligation to the caller.
+    // Moving a field out requires a proof about the remaining fields.
+    if function.params.first().is_some_and(|parameter| matches!(parameter.kind,
+        FunctionParamKind::SelfValue | FunctionParamKind::SelfValueMut)) && !body.forwards_receiver() {
+        return None;
+    }
+    Some(Shared::new(body))
+}
+
+fn returned_source_body(checker: &TypeChecker, function: &FunctionDecl) -> Option<ReturnedValue> {
     if !super::callable_properties::has_explicit_source_semantics(function) {
         return None;
     }
@@ -213,19 +224,7 @@ pub(super) fn returned_value(
         nodes.push(ReturnedValueNode::Choice { condition, arms: [early, result] });
         result = joined;
     }
-    let body = ReturnedValue {
-        nodes,
-        result,
-        locals,
-        writes,
-    };
-    // A whole receiver transfers its destruction obligation to the caller.
-    // Moving a field out requires a proof about the remaining fields.
-    if function.params.first().is_some_and(|parameter| matches!(parameter.kind,
-        FunctionParamKind::SelfValue | FunctionParamKind::SelfValueMut)) && !body.forwards_receiver() {
-        return None;
-    }
-    Some(Shared::new(body))
+    Some(ReturnedValue { nodes, result, locals, writes })
 }
 
 fn guarded_return(statement: &verum_ast::Stmt) -> Option<(&Expr, &Expr)> {
@@ -1696,11 +1695,41 @@ impl TypeChecker {
     pub(super) fn receiver_result_only_uses_payloads(
         &mut self, body: &ReturnedValue, subject: &Type, output: &Type, span: verum_ast::Span,
     ) -> bool {
+        self.borrowed_method_returns_payload(body, subject, output, false, span)
+    }
+
+    /// Reading a shared reference from a field copies its referent. The
+    /// consuming receiver still owns cleanup of all of its fields.
+    pub(in crate::infer) fn consumed_source_field_result(
+        &mut self, scheme: &crate::TypeScheme, receiver: &Type, result: &Type, site: verum_ast::Span,
+    ) -> bool {
+        if scheme.receiver_kind != Some(crate::core_metadata::ReceiverKind::SelfValue)
+            || !matches!(result, Type::Reference { mutable: false, .. }
+                | Type::CheckedReference { mutable: false, .. })
+        { return false; }
+        let Some((owner, source)) = &scheme.callable_source else { return false };
+        if !verum_ast::source_signature::needs_checked_consumed_default(source) { return false; }
+        let Some(body) = self.with_source_signature_scope(owner, |checker|
+            returned_source_body(checker, source)) else { return false };
+        if !body.writes.is_empty() || !body.locals.is_empty() { return false; }
+        let Some(ReturnedValueNode::Field { source, .. }) = body.nodes.get(body.result) else {
+            return false;
+        };
+        matches!(body.nodes.get(*source), Some(ReturnedValueNode::Receiver))
+            && self.returned_body_types(&body, &[], Some(receiver), Some(result), site).is_some()
+    }
+
+    pub(super) fn borrowed_method_returns_payload(
+        &mut self, body: &ReturnedValue, subject: &Type, output: &Type, mutable: bool, span: verum_ast::Span,
+    ) -> bool {
         use ReturnedValueNode as Node;
-        if !body.writes.is_empty() { return false; }
-        let receiver = Type::Reference { mutable: false, inner: Box::new(subject.clone()) };
+        if !mutable && !body.writes.is_empty() { return false; }
+        let receiver = Type::Reference { mutable, inner: Box::new(subject.clone()) };
         let Some(facts) = self.returned_body_types(body, &[], Some(&receiver), Some(output), span)
             else { return false; };
+        if facts.writes_through_borrow || facts.writes.iter().any(|field| self.carries_stored_loan(field)) {
+            return false;
+        }
         let mut outside: List<bool> = List::new();
         for (index, node) in body.nodes.iter().enumerate() {
             let Some(ty) = facts.nodes.get(index) else { return false; };

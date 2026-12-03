@@ -51,7 +51,7 @@ impl Visitor for WhereClauseCounter {
             WherePredicateKind::Meta { .. } => self.meta_constraints += 1,
             WherePredicateKind::Value { .. } => self.value_constraints += 1,
             WherePredicateKind::Ensures { .. } => self.postconditions += 1,
-            WherePredicateKind::ReceiverResults(_) | WherePredicateKind::CallableResults(_) => self.type_constraints += 1,
+            WherePredicateKind::ReceiverResults(_) | WherePredicateKind::CallableResults(_) | WherePredicateKind::ConsumedResults(_) => self.type_constraints += 1,
         }
 
         // Continue walking to visit expressions

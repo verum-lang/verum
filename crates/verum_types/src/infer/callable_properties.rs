@@ -350,6 +350,8 @@ fn source_call_path(expression: &Expr) -> Option<verum_ast::Path> {
 mod selected_callable_evidence;
 #[path = "captured_result_conditions.rs"]
 mod captured_result_conditions;
+#[path = "consumed_method_results.rs"]
+mod consumed_method_results;
 #[path = "callable_cleanup.rs"]
 mod callable_cleanup;
 use callable_cleanup::ScopeCleanup;

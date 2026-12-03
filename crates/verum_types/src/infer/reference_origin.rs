@@ -658,7 +658,15 @@ impl TypeChecker {
         span: verum_ast::Span,
     ) -> crate::Result<()> {
         self.check_aggregate_escape(expr, ty, true)?;
-        if self.reference_mode(ty, span)?.is_some() {
+        // A consumed method can return a reference which was already in the
+        // receiver. Its complete observed origins were checked above, including
+        // any short-lived storage. Otherwise keep the lexical receiver bound.
+        let value = unparen(expr);
+        let complete_consumed_result = matches!(value.kind, ExprKind::MethodCall { .. })
+            && self.type_registry.consumes_receiver(value.span)
+            && self.evaluated_value_origins.get(&value.span)
+                .is_some_and(|access| access.complete && access.origins.is_some());
+        if self.reference_mode(ty, span)?.is_some() && !complete_consumed_result {
             self.check_return_lifetime(expr, span)?;
         }
         if self.collects_returned_loan_inputs() {

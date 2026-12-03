@@ -517,6 +517,12 @@ pub struct InferResult {
     /// Only present until the method-call boundary has checked the selected
     /// receiver against the actual place after evaluating the arguments.
     receiver_kind: Option<crate::core_metadata::ReceiverKind>,
+    /// The declaration selected by this particular resolution. Distinct
+    /// instantiations and macro expansions can share an expression span.
+    bound_member: Option<crate::type_registry::BoundMember>,
+    /// The concrete zero-argument default has discharged its published
+    /// requirements and can forward only the consumed receiver's payload.
+    verified_consumed_payload: bool,
     /// Inferred or checked type
     pub ty: Type,
     /// Any verification conditions generated
@@ -529,6 +535,8 @@ impl InferResult {
             ty,
             vcs: List::new(),
             receiver_kind: None,
+            bound_member: None,
+            verified_consumed_payload: false,
         }
     }
 
@@ -536,8 +544,13 @@ impl InferResult {
         Self { receiver_kind, ..Self::new(ty) }
     }
 
+    fn with_bound_member(mut self, member: Option<crate::type_registry::BoundMember>) -> Self {
+        self.bound_member = member;
+        self
+    }
+
     pub fn with_vcs(ty: Type, vcs: List<crate::refinement::VerificationCondition>) -> Self {
-        Self { ty, vcs, receiver_kind: None }
+        Self { vcs, ..Self::new(ty) }
     }
 }
 

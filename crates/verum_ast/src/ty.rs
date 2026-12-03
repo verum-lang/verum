@@ -1447,6 +1447,24 @@ pub enum WherePredicateKind {
     /// Requirements inferred from invoking a value captured by a returned
     /// closure. They belong to the declaration's checked source interface.
     CallableResults(List<CallableResultCondition>),
+
+    /// Methods whose selected result must survive consumption of its receiver.
+    ConsumedResults(List<ConsumedResultCondition>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
+pub enum ConsumedResultSubject {
+    /// The receiver borrowed inside a consuming protocol default.
+    Receiver,
+    /// A generic input whose selected consuming method carries this obligation.
+    Parameter(u16),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
+pub struct ConsumedResultCondition {
+    pub subject: ConsumedResultSubject,
+    pub protocol: Text,
+    pub method: Text,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]

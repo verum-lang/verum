@@ -136,7 +136,7 @@ impl TypeChecker {
         self.check_static_call_arguments(operands, params)?;
         let result = self.unifier.apply(return_type);
         let signature = self.unifier.apply(&signature);
-        self.type_registry.register_bound_member_target(span, signature, &selected.method, None, None);
+        let _ = self.type_registry.register_bound_member_target(span, signature, &selected.method, None, None);
         Ok(Some(super::InferResult::method(result, Some(crate::core_metadata::ReceiverKind::None))))
     }
 
@@ -149,6 +149,7 @@ impl TypeChecker {
     ) -> Result<ProtocolMethod> {
         let mut frame = indexmap::IndexMap::new();
         let mut scope = ProtocolMethodScope {
+            consumed_results: verum_ast::source_signature::checked_consumed_results(method).map(List::from),
             requires_unsafe: method.is_unsafe,
             is_generator: method.is_generator,
             extern_abi: method.extern_abi.clone(),
@@ -247,6 +248,11 @@ impl TypeChecker {
             .flatten()
             {
                 for predicate in &clause.predicates {
+                    if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ConsumedResults(_)) {
+                        // Retained in the declaration scope above and discharged
+                        // against the selected implementation at a consuming call.
+                        continue;
+                    }
                     let verum_ast::ty::WherePredicateKind::Type { ty, bounds } = &predicate.kind
                     else {
                         return Err(invalid(
@@ -574,6 +580,13 @@ impl TypeChecker {
         method_name: &Text,
         span: Span,
     ) -> Result<Option<ProtocolMethod>> {
+        Ok(self.unique_applied_protocol_method(protocol_name, arguments, receiver, method_name, span)?
+            .map(|selected| selected.method))
+    }
+
+    pub(super) fn unique_applied_protocol_method(
+        &self, protocol_name: &Text, arguments: &[Type], receiver: &Type, method_name: &Text, span: Span,
+    ) -> Result<Option<AppliedProtocolMethod>> {
         let methods = self.applied_protocol_methods_in_hierarchy(
             protocol_name,
             arguments,
@@ -587,7 +600,7 @@ impl TypeChecker {
                 "protocol method has competing inherited declaration owners",
             ));
         }
-        Ok(methods.into_iter().next().map(|selected| selected.method))
+        Ok(methods.into_iter().next())
     }
 
     pub(super) fn has_associated_projection(&self, ty: &Type) -> bool {

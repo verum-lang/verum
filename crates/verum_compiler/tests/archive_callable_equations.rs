@@ -425,6 +425,266 @@ fn consumer_errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<T
 }
 
 #[test]
+fn an_imported_consuming_default_checks_the_actual_borrowed_member() {
+    use verum_ast::source_signature::checked_consumed_results;
+    use verum_ast::ty::{ConsumedResultCondition, ConsumedResultSubject};
+
+    let source = r#"
+        module archive.equalities;
+        public type Feed is protocol {
+            type Item;
+            fn read(&mut self)->Self.Item;
+            fn finish(mut self)->Self.Item {self.read()}
+        };
+        public fn finish_feed<R:Feed>(input:R)->R.Item {input.finish()}
+        public fn relay<R:Feed>(input:R)->R.Item {finish_feed(input)}
+    "#;
+    let mut ast = parse(source);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, source);
+    assert!(
+        failures.is_empty() && !checker.diagnostics().iter().any(|entry| entry.is_error()),
+        "{failures:?} {:?}",
+        checker.diagnostics()
+    );
+    checker.commit_resolved_call_targets(&mut ast);
+    let condition = |subject, method: &str| ConsumedResultCondition {
+        subject,
+        protocol: "archive.equalities.Feed".into(),
+        method: method.into(),
+    };
+    for interface in [true, false] {
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface {
+            codegen.collect_declaration_interface(&[&ast])
+        } else {
+            codegen.compile_module(&ast)
+        }
+        .unwrap();
+        let metadata = publish(&module).expect("declaration and validated archive member");
+        let declaration = metadata
+            .types
+            .get(&Text::from("archive.equalities.Feed"))
+            .unwrap()
+            .source_declaration
+            .as_ref()
+            .unwrap();
+        let verum_ast::TypeDeclBody::Protocol(body) = &declaration.body else {
+            unreachable!()
+        };
+        let finish = body
+            .items
+            .iter()
+            .find_map(|item| match &item.kind {
+                verum_ast::decl::ProtocolItemKind::Function { decl, .. }
+                    if decl.name.as_str() == "finish" =>
+                {
+                    Some(decl)
+                }
+                _ => None,
+            })
+            .unwrap();
+        assert_eq!(
+            checked_consumed_results(finish),
+            Some([condition(ConsumedResultSubject::Receiver, "read")].as_slice())
+        );
+        let mut missing = declaration.clone();
+        let verum_ast::TypeDeclBody::Protocol(protocol) = &mut missing.body else {
+            unreachable!()
+        };
+        for item in &mut protocol.items {
+            if let verum_ast::decl::ProtocolItemKind::Function { decl, .. } = &mut item.kind
+                && decl.name.as_str() == "finish"
+            {
+                decl.generic_where_clause
+                    .as_mut()
+                    .unwrap()
+                    .predicates
+                    .retain(|predicate| {
+                        !matches!(
+                            predicate.kind,
+                            verum_ast::ty::WherePredicateKind::ConsumedResults(_)
+                        )
+                    });
+            }
+        }
+        verum_ast::source_signature::validate_source_type_declaration(&missing)
+            .expect("legacy executable header");
+        assert!(
+            verum_ast::source_signature::validate_published_source_type_declaration(&missing)
+                .unwrap_err()
+                .contains("rebuild")
+        );
+        for name in ["finish_feed", "relay"] {
+            let header = metadata
+                .functions
+                .get(&format!("{OWNER}.{name}").into())
+                .and_then(|entry| entry.source_signature.as_ref())
+                .unwrap();
+            assert_eq!(
+                checked_consumed_results(header),
+                Some([condition(ConsumedResultSubject::Parameter(0), "finish")].as_slice()),
+                "{name}"
+            );
+        }
+        let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        bytes[6..8].copy_from_slice(&94u16.to_le_bytes());
+        assert!(
+            verum_vbc::deserialize::deserialize_module(&bytes)
+                .unwrap_err()
+                .to_string()
+                .contains("2.95")
+        );
+        let implementations = r#"
+            mount archive.equalities.{Feed,finish_feed,relay};
+            type Counter is {n:Int};
+            implement Feed for Counter {type Item=Int;
+                fn read(&mut self)->Int { self.n += 1; self.n }}
+            type Stored is {item:&Int,n:Int};
+            implement Feed for Stored {type Item=&Int;
+                fn read(&mut self)->&Int {self.n += 1; self.item}}
+            type Lender is {item:Int};
+            implement Feed for Lender {type Item=&Int; fn read(&mut self)->&Int {&self.item}}
+            type Override is {item:Int, saved:&Int};
+            implement Feed for Override {type Item=&Int;
+                fn read(&mut self)->&Int {&self.item}
+                fn finish(self)->&Int {self.saved}}
+        "#;
+        let mut mismatches = List::new();
+        for eager in [false, true] {
+            for operation in [
+                "first.finish()",
+                "finish_feed(first)",
+                "relay(first)",
+                "{let f=relay; f(first)}",
+            ] {
+                for (setup, returns, valid) in [
+                    ("let first=Counter{n:72};", "Int", true),
+                    ("let first=Stored{item:outside,n:4};", "&Int", true),
+                    ("let first=Override{item:9,saved:outside};", "&Int", true),
+                    ("let local=9; let first=Override{item:9,saved:&local};", "&Int", false),
+                    ("let first=Lender{item:9};", "&Int", false),
+                    (
+                        "let local=9; let first=Stored{item:&local,n:0};",
+                        "&Int",
+                        false,
+                    ),
+                ] {
+                    let client = format!(
+                        "{implementations} fn sample(outside:&Int)->{returns} {{ {setup} {operation} }}"
+                    );
+                    let failures = consumer_errors(&metadata, &client, eager);
+                    let matches = if valid {
+                        failures.is_empty()
+                    } else {
+                        failures.iter().any(|error| error.starts_with("E312 "))
+                    };
+                    if !matches {
+                        mismatches.push(format!("eager={eager} {setup} {operation}: {failures:?}"));
+                    }
+                }
+            }
+        }
+        assert!(
+            mismatches.is_empty(),
+            "interface={interface}: {mismatches:#?}"
+        );
+    }
+}
+
+#[test]
+fn a_consuming_default_checks_a_borrowed_method_from_its_own_where_clause() {
+    let api = r#"
+        module archive.equalities;
+        public type Twin<T> is { first:T, second:T };
+        public type Duplicate is protocol { fn duplicate(&self)->Self; };
+        public type Paired is protocol {
+            fn pair(self)->Twin<Self> where Self:Duplicate {
+                Twin { first:self.duplicate(), second:self }
+            }
+        };
+        public fn pairs<P:Paired + Duplicate>(input:P)->Twin<P> {input.pair()}
+    "#;
+    let mut ast = parse(api);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, api);
+    assert!(
+        failures.is_empty() && !checker.diagnostics().iter().any(|entry| entry.is_error()),
+        "provider: {failures:?} {:?}",
+        checker.diagnostics()
+    );
+    checker.commit_resolved_call_targets(&mut ast);
+    for interface in [true, false] {
+        let mut code = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let module = if interface {
+            code.collect_declaration_interface(&[&ast])
+        } else {
+            code.compile_module(&ast)
+        }
+        .expect("real model with two protocols");
+        let metadata = publish(&module).expect("checked consuming default");
+        let source = metadata
+            .types
+            .get(&Text::from("archive.equalities.Paired"))
+            .and_then(|entry| entry.source_declaration.as_ref())
+            .expect("Paired protocol");
+        let verum_ast::TypeDeclBody::Protocol(protocol) = &source.body else {
+            unreachable!()
+        };
+        let verum_ast::decl::ProtocolItemKind::Function { decl, .. } = &protocol.items[0].kind
+        else {
+            unreachable!()
+        };
+        assert!(
+            verum_ast::source_signature::checked_consumed_results(decl).is_some_and(|conditions| {
+                conditions.iter().any(|required| {
+                    required.protocol.as_str() == "archive.equalities.Duplicate"
+                        && required.method.as_str() == "duplicate"
+                })
+            }),
+            "pair header: {:?}",
+            decl.generic_where_clause
+        );
+        for eager in [false, true] {
+            for operation in ["first.pair()", "pairs(first)"] {
+                for (duplicate, accepted) in [("self.outside", true), ("&self.value", false)] {
+                    let client = format!(
+                        r#"
+                        mount archive.equalities.{{Twin,Duplicate,Paired,pairs}};
+                        type Cursor is {{ outside:&Int,value:Int }};
+                        implement Paired for Cursor {{}}
+                        implement Duplicate for Cursor {{
+                            fn duplicate(&self)->Self {{
+                                Cursor {{ outside:{duplicate}, value:self.value }}
+                            }}
+                        }}
+                        fn make(outside:&Int)->Twin<Cursor> {{
+                            let first=Cursor {{outside:outside,value:19}};
+                            {operation}
+                        }}
+                    "#
+                    );
+                    let failures = consumer_errors(&metadata, &client, eager);
+                    if accepted {
+                        assert!(failures.is_empty(), "{operation} {failures:?}");
+                    } else {
+                        assert!(
+                            failures.iter().any(|error| error.starts_with("E312 ")),
+                            "{operation} must reject the inline field borrowed by duplicate: {failures:?}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn actual_archive_and_sidecar_keep_generic_and_projected_call_obligations() {
     for interface in [false, true] {
         let module = produce(SOURCE, interface);

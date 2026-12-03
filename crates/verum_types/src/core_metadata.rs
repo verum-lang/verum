@@ -30,7 +30,8 @@ mod source_signature_wire;
 // Schema 12 carries inferred obligations on results of bound receiver methods.
 // A legacy body-free header cannot establish that its obligation set is empty.
 // Schema 13 preserves callable-result storage conditions across independent imports.
-pub const CORE_METADATA_VERSION: u32 = 13;
+// Schema 14 retains result obligations on a consuming protocol receiver.
+pub const CORE_METADATA_VERSION: u32 = 14;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";
@@ -243,7 +244,7 @@ impl NominalSourceOwners {
             }
             let receipt = if let Some(declaration) = &descriptor.source_declaration {
                 // Bound programmatically constructed ASTs before equality too.
-                verum_ast::source_signature::validate_source_type_declaration(declaration)?;
+                verum_ast::source_signature::validate_published_source_type_declaration(declaration)?;
                 if declaration.name.name.as_str() != descriptor.name.as_str().rsplit('.').next().unwrap_or("") {
                     return Err("source declaration does not belong to its metadata type descriptor".into());
                 }

@@ -9447,6 +9447,9 @@ impl TypeChecker {
             if verum_ast::source_signature::needs_checked_callable_results(func) {
                 self.type_registry.complete_callable_result_check(func.span, complete);
             }
+            if verum_ast::source_signature::needs_checked_consumed_results(func) {
+                self.type_registry.complete_consumed_result_check(func.span, complete);
+            }
         }
         result.map(Some)
     }
@@ -17131,6 +17134,7 @@ impl TypeChecker {
             // dependent witness on this place even if none was live on entry.
             // An erased receiver or a fallback signature supplies no read-only authority.
             let kind = result.receiver_kind.take();
+            let selected_member = result.bound_member.take();
             let borrow = kind.filter(|kind| kind.meta().is_borrowed)
                 .map(|kind| (receiver, kind.meta().allows_mutation, receiver_type.as_ref()));
             let call_target = tc.type_registry.lookup_call_target(span).cloned();
@@ -17190,11 +17194,31 @@ impl TypeChecker {
                 }
             }
             tc.type_registry.record_receiver_kind(span, kind);
+            if let Some(selected) = &selected_member
+                && kind == Some(crate::core_metadata::ReceiverKind::SelfValue) && args.is_empty()
+            {
+                tc.check_bound_consuming_result(selected, span, &result.ty)?;
+            }
             let consumed_parameter = precise_origins.is_none()
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
                 && borrowed_deref_target.is_none()
                 && tc.observe_consumed_parameter_result(span, receiver, args, &result.ty);
-            if !consumed_parameter {
+            let conditional = selected_member.as_ref().and_then(|member| {
+                if args.is_empty() && tc.carries_stored_loan(&result.ty) {
+                    tc.consumed_receiver_payload(receiver, member)
+                } else { None }
+            });
+            if let Some(origins) = conditional {
+                tc.record_owned_value_origins(span, Some(origins), true);
+            } else if result.verified_consumed_payload && args.is_empty()
+                && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
+                && borrowed_deref_target.is_none() && tc.observed_known_owned_payload(receiver)
+                && tc.carries_stored_loan(&result.ty)
+            {
+                let mut origins = List::new();
+                tc.collect_evaluated_operand_origins(receiver, &mut origins);
+                tc.record_owned_value_origins(span, Some(origins), true);
+            } else if !consumed_parameter {
                 // A selected static call has no runtime receiver. Its type
                 // qualifier cannot lend a temporary to the result.
                 let result_receiver = tc.type_registry.explicit_input_target(span).is_none()
@@ -17254,6 +17278,22 @@ impl TypeChecker {
         self.ctx.env.incoming_referent_parameter(source.binding)
     }
 
+    fn register_selected_protocol_member(
+        &mut self, span: Span, signature: &Type, method: &crate::protocol::ProtocolMethod,
+        protocol: &Text, arguments: &[Type], receiver: &Type, expression: &Expr,
+    ) -> Option<crate::type_registry::BoundMember> {
+        let selected = method.receiver_kind().map(|kind| crate::type_registry::BoundMember {
+            protocol: protocol.clone(),
+            arguments: arguments.iter().map(|argument| self.unifier.apply(argument)).collect(),
+            receiver: self.unifier.apply(receiver),
+            name: method.name.clone(),
+            kind,
+            parameter: self.incoming_protocol_parameter(expression),
+        });
+        self.type_registry.register_bound_member_target(span, self.unifier.apply(signature),
+            method, Some(receiver), selected)
+    }
+
     fn resolve_method_from_bounds(
         &mut self,
         receiver: &Type,
@@ -17304,17 +17344,9 @@ impl TypeChecker {
         }
         let result = self.unifier.apply(return_type);
         let kind = selected.method.receiver_kind();
-        let member = kind.map(|kind| crate::type_registry::BoundMember {
-            protocol: selected.owner.clone(),
-            arguments: selected.arguments.iter().map(|arg| self.unifier.apply(arg)).collect(),
-            receiver: self.unifier.apply(receiver),
-            name: selected.method.name.clone(),
-            kind,
-            parameter: self.incoming_protocol_parameter(object),
-        });
-        self.type_registry.register_bound_member_target(span, self.unifier.apply(&signature),
-            &selected.method, Some(receiver), member);
-        Ok(Some(InferResult::method(result, kind)))
+        let member = self.register_selected_protocol_member(span, &signature, &selected.method,
+            &selected.owner, &selected.arguments, receiver, object);
+        Ok(Some(InferResult::method(result, kind).with_bound_member(member)))
     }
 
     fn resolve_method_call(
@@ -18539,7 +18571,11 @@ impl TypeChecker {
                                     let qualified = format!("{type_name_text}.{method_name_text}");
                                     self.record_resolved_static_call(span, qualified, &source_scheme);
                                 }
-                                return Ok(Some(InferResult::method(final_return_type, receiver_kind)));
+                                let verified_consumed_payload = self.consumed_source_field_result(
+                                    &source_scheme, recv_ty, &final_return_type, span,
+                                );
+                                return Ok(Some(InferResult { verified_consumed_payload,
+                                    ..InferResult::method(final_return_type, receiver_kind) }));
                             }
                             // signature_mismatch: fall through to protocol/fallback paths
                             if crate::ctor_trace_enabled() {
@@ -19402,9 +19438,10 @@ impl TypeChecker {
                             // Look up the method in the protocol definition AND its superprotocols.
                             // When Hashable extends Eq + Hash, calling hash() on T: Hashable
                             // must find hash() in the Hash superprotocol.
-                            if let Some(declaration) = self.applied_protocol_method_in_hierarchy(
+                            if let Some(selected) = self.unique_applied_protocol_method(
                                 &protocol_key, &bound.args, &recv_ty, &method_name_text, span,
                             )? {
+                                let declaration = &selected.method;
                                 let receiver_kind = declaration.receiver_kind();
                                 // Found the method in a bounding protocol!
                                 // Defer the actual protocol check until the type is resolved
@@ -19415,10 +19452,10 @@ impl TypeChecker {
                                 });
 
                                 let instantiated_method_ty = self.instantiate_bounded_protocol_method(
-                                    &declaration, &recv_ty, bound, &bounds, type_args, receiver, args, span,
+                                    declaration, &recv_ty, bound, &bounds, type_args, receiver, args, span,
                                 )?;
-                                self.type_registry.register_bound_member_target(span, instantiated_method_ty.clone(),
-                                    &declaration, Some(&recv_ty), None);
+                                let member = self.register_selected_protocol_member(span, &instantiated_method_ty,
+                                    declaration, &selected.owner, &selected.arguments, &recv_ty, receiver);
 
                                 // Check arguments against parameter types
                                 if let Type::Function {
@@ -19477,7 +19514,7 @@ impl TypeChecker {
                                     }
 
                                     let resolved_return = self.unifier.apply(return_type);
-                                    return Ok(InferResult::method(resolved_return, receiver_kind));
+                                    return Ok(InferResult::method(resolved_return, receiver_kind).with_bound_member(member));
                                 }
                             }
                         }
@@ -20298,9 +20335,13 @@ impl TypeChecker {
 
         // Step 5: Extract the unique method signature
         let (protocol_path, method_ty, instance) = &candidates[0];
+        let selected_kind = instance.as_ref().and_then(|candidate| candidate.receiver_kind)
+            .or(inherited_kind).or_else(|| self.protocol_checker.read()
+                .lookup_protocol(protocol_path)?.methods.get(&method_name)?.receiver_kind());
+        let mut verified_consumed_payload = false;
         if let Some((owner, implementation, index)) = source_method
             && let verum_ast::decl::ImplItemKind::Function(source) = &implementation.items[index].kind
-            && let Some(kind) = instance.as_ref().and_then(|candidate| candidate.receiver_kind).or(inherited_kind)
+            && let Some(kind) = selected_kind
             && kind == crate::core_metadata::ReceiverKind::from_declaration(source)
         {
             if (selected_by_operands || inherited_kind.is_some()) && let Some(receiver_name) = self.get_exact_type_name(&resolved_ty)
@@ -20318,9 +20359,15 @@ impl TypeChecker {
             scheme.returned_value = self.with_source_signature_scope(&owner, |checker|
                 super::returned_values::returned_value(checker, source));
             scheme.callable_source = Some((owner, Shared::new(source.clone())));
+            if let Type::Function { return_type, .. } = method_ty {
+                let result = self.resolve_method_output_projections(return_type, &resolved_ty, protocol_path);
+                verified_consumed_payload = self.consumed_source_field_result(&scheme, &resolved_ty, &result, span);
+            }
             self.type_registry.register_declared_method_target(span, method_ty.clone(), resolved_ty.clone(), &scheme);
         } else {
-            self.check_consumed_default_result(&resolved_ty, protocol_path, &method_name, method_ty, span)?;
+            verified_consumed_payload = self.check_consumed_default_result(
+                &resolved_ty, protocol_path, &method_name, method_ty, span,
+            )?;
             self.type_registry.register_call_target(span, method_ty.clone());
         }
         if let Some(instance) = instance {
@@ -20439,7 +20486,10 @@ impl TypeChecker {
                         resolved_return
                     );
                 }
-                Ok(InferResult::method(resolved_return, instance.as_ref().and_then(|i| i.receiver_kind)))
+                Ok(InferResult {
+                    verified_consumed_payload,
+                    ..InferResult::method(resolved_return, selected_kind)
+                })
             }
             _ => {
                 // Method type is not a function - this shouldn't happen
@@ -21144,8 +21194,8 @@ impl TypeChecker {
                                     let method_ty = self.instantiate_bounded_protocol_method(
                                         &applied, &subject, bound, &receiver_bounds, type_args, object, args, span,
                                     )?;
-                                    self.type_registry.register_bound_member_target(span, method_ty.clone(), &applied,
-                                        Some(&subject), None);
+                                    let member = self.register_selected_protocol_member(span, &method_ty, &applied,
+                                        &protocol.name, &bound.args, &subject, object);
 
                                     // Type check arguments against method signature
                                     if let Type::Function {
@@ -21175,7 +21225,7 @@ impl TypeChecker {
                                         let resolved_return = self.unifier.apply(return_type);
                                         let resolved_return = self.resolve_assoc_projections_deep(&resolved_return);
                                         let receiver_kind = method.receiver_kind();
-                                        return Ok(Some(InferResult::method(resolved_return, receiver_kind)));
+                                        return Ok(Some(InferResult::method(resolved_return, receiver_kind).with_bound_member(member)));
                                     }
                                 }
                             }
@@ -21778,17 +21828,9 @@ impl TypeChecker {
 
                             let resolved_return = self.unifier.apply(return_type);
                             let kind = proto_method.receiver_kind();
-                            let member = kind.map(|kind| crate::type_registry::BoundMember {
-                                protocol: protocol.name.clone(),
-                                arguments: owner_arguments.iter().map(|ty| self.unifier.apply(ty)).collect(),
-                                receiver: protocol_lookup_ty.clone(),
-                                name: proto_method.name.clone(),
-                                kind,
-                                parameter: self.incoming_protocol_parameter(object),
-                            });
-                            self.type_registry.register_bound_member_target(span, self.unifier.apply(&method_ty),
-                                proto_method, Some(&protocol_lookup_ty), member);
-                            return Ok(Some(InferResult::method(resolved_return, kind)));
+                            let member = self.register_selected_protocol_member(span, &method_ty, proto_method,
+                                &protocol.name, owner_arguments, &protocol_lookup_ty, object);
+                            return Ok(Some(InferResult::method(resolved_return, kind).with_bound_member(member)));
                         }
                     }
                 }

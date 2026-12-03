@@ -357,6 +357,52 @@ fn consuming_a_producer_cannot_return_an_item_borrowed_from_its_storage() {
 }
 
 #[test]
+fn a_consuming_default_can_return_an_element_owned_outside_its_producer() {
+    let api = r#"
+        type Packet<T> is Empty | Value(T);
+        type Readings is protocol {
+            type Sample;
+            fn read(&mut self) -> Packet<Self.Sample>;
+            fn finish(mut self) -> Packet<Self.Sample> {
+                let mut saved: Packet<Self.Sample> = Packet.Empty;
+                while let Packet.Value(item) = self.read() {
+                    saved = Packet.Value(item);
+                }
+                saved
+            }
+        };
+        type Meter is { value: &Int, remaining: Int };
+        implement Readings for Meter {
+            type Sample = &Int;
+            fn read(&mut self) -> Packet<&Int> {
+                if self.remaining == 0 { return Packet.Empty; }
+                self.remaining -= 1;
+                Packet.Value(self.value)
+            }
+        }
+        fn finish_sample<R:Readings>(source:R)->Packet<R.Sample> {source.finish()}
+    "#;
+    accepted(&format!(
+        "{api} fn retained(number:&Int)->Packet<&Int> {{
+            finish_sample(Meter {{value:number,remaining:2}})
+        }}"
+    ));
+    let errors = check(
+        &mut checker(),
+        &format!(
+            "{api} fn expired()->Packet<&Int> {{
+                let local=17;
+                finish_sample(Meter {{value:&local,remaining:2}})
+            }}"
+        ),
+    );
+    assert!(
+        errors.iter().any(|e| e.contains("DanglingReference") && e.contains("local")),
+        "{errors:?}"
+    );
+}
+
+#[test]
 fn static_self_members_follow_applied_protocol_bounds() {
     accepted("type Seed is protocol { fn seed()->Int; fn value(self)->Int { Self.seed() } };");
     let parents = "type Origin<T> is protocol { fn initial(input:T)->T; };

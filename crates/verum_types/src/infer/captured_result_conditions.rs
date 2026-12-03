@@ -288,18 +288,14 @@ impl TypeChecker {
             return None;
         }
         let call = Self::source_forwarding_expression(function)?;
-        let ExprKind::Call { func, args, .. } = &call.kind else {
-            return None;
+        let callee = match &call.kind {
+            ExprKind::Call {func, args, ..} if matches!(func.kind, ExprKind::Path(_))
+                && args.len() <= MAX_SOURCE_CALL_STEPS
+                && args.iter().all(|arg| forwarded_parameter_index(function, arg).is_some()) => func.span,
+            ExprKind::MethodCall {receiver, args, ..} if args.is_empty()
+                && forwarded_parameter_index(function, receiver).is_some() => receiver.span,
+            _ => return None,
         };
-        if !matches!(func.kind, ExprKind::Path(_)) || args.len() > MAX_SOURCE_CALL_STEPS {
-            return None;
-        }
-        if args
-            .iter()
-            .any(|arg| forwarded_parameter_index(function, arg).is_none())
-        {
-            return None;
-        }
         let mut parameters = Map::new();
         for (index, parameter) in function.generics.iter().enumerate() {
             if let verum_ast::ty::GenericParamKind::Type { name, .. } = &parameter.kind
@@ -311,7 +307,7 @@ impl TypeChecker {
         (!parameters.is_empty()).then_some(ReceiverResultForwarder {
             function: function.span,
             call: call.span,
-            callee: func.span,
+            callee,
             parameters,
         })
     }
@@ -446,20 +442,23 @@ impl TypeChecker {
                         condition.parameter,
                         &condition.method,
                         Some(&condition.protocol),
+                        false,
                     )
                 })
                 .collect();
         if function.body.is_some() {
             for condition in self.type_registry.receiver_result_conditions(function.span) {
-                if !selections.iter().any(|(slot, name, owner)| {
+                if !selections.iter().any(|(slot, name, owner, consuming)| {
                     *slot == condition.parameter
                         && *name == &condition.method
+                        && !consuming
                         && *owner == Some(&condition.protocol)
                 }) {
                     selections.push((
                         condition.parameter,
                         &condition.method,
                         Some(&condition.protocol),
+                        false,
                     ));
                 }
             }
@@ -468,12 +467,21 @@ impl TypeChecker {
         for site in candidates.values() {
             if !selections
                 .iter()
-                .any(|(slot, name, _)| *slot == site.parameter && *name == &site.method)
+                .any(|(slot, name, _, consuming)| *slot == site.parameter && *name == &site.method && !consuming)
             {
-                selections.push((site.parameter, &site.method, None));
+                selections.push((site.parameter, &site.method, None, false));
             }
         }
-        for (parameter_index, method_name, required_protocol) in selections {
+        // A source wrapper can already inherit a discovered premise while
+        // its callee is being checked. Only completed bodies publish headers.
+        let inferred = function.body.as_ref().map(|_| self.type_registry.inferred_consumed_results(function.span));
+        for condition in verum_ast::source_signature::checked_consumed_results(function).into_iter().chain(inferred).flatten() {
+            if let verum_ast::ty::ConsumedResultSubject::Parameter(index) = condition.subject {
+                let selected = (index, &condition.method, Some(&condition.protocol), true);
+                if !selections.contains(&selected) { selections.push(selected); }
+            }
+        }
+        for (parameter_index, method_name, required_protocol, consuming) in selections {
             let invalid = |reason: &str| TypeError::OtherWithCodeSpanned {
                 code: "E312".into(),
                 msg: format!("invalid receiver-result requirement for {method_name}: {reason}")
@@ -540,18 +548,19 @@ impl TypeChecker {
             let Some((protocol, method)) = found.into_iter().next() else {
                 unreachable!()
             };
-            if method.receiver_kind() != Some(ReceiverKind::SelfRef)
+            let selected_mode = if consuming { ReceiverKind::SelfValue } else { ReceiverKind::SelfRef };
+            if method.receiver_kind() != Some(selected_mode) || (consuming && !method.has_default)
                 || method.is_async
                 || !method.type_param_names.is_empty()
                 || !method.context_requirements.is_empty()
                 || !matches!(method.ty, Type::Function { ref params, ref return_type, .. }
-                    if params.is_empty() && **return_type == actual)
+                    if params.is_empty() && (consuming || **return_type == actual))
             {
                 if required_protocol.is_none() {
                     continue;
                 }
                 return Err(invalid(
-                    "the selected method must take only &self and return Self",
+                    "the selected method does not satisfy its declared receiver and result contract",
                 ));
             }
             let mut named_inputs = function.params.iter().filter_map(|input| {
@@ -571,6 +580,7 @@ impl TypeChecker {
                 .cloned()
                 .filter(|_| named_inputs.next().is_none());
             requirements.push(ReceiverResultRequirement {
+                consuming,
                 parameter: parameter_index,
                 subject: actual,
                 protocol,
@@ -598,17 +608,33 @@ impl TypeChecker {
                 .is_some()
             && let Some(parameter) = forwarder.parameters.get(variable)
         {
-            self.type_registry.retain_receiver_result_condition(
+            if requirement.consuming {
+                self.type_registry.retain_consumed_result_condition(forwarder.function, verum_ast::ty::ConsumedResultCondition {
+                    subject: verum_ast::ty::ConsumedResultSubject::Parameter(*parameter), protocol: requirement.protocol.clone(),
+                    method: requirement.method.clone() });
+            } else {
+                self.type_registry.retain_receiver_result_condition(
                 forwarder.function,
                 verum_ast::ty::ReceiverResultCondition {
                     parameter: *parameter,
                     protocol: requirement.protocol.clone(),
                     method: requirement.method.clone(),
                 },
-            );
+                );
+            }
             return Ok(());
         }
         if self.protocol_dispatch_type_is_known(&subject) {
+            if requirement.consuming {
+                let methods = self.applied_protocol_methods_in_hierarchy(&requirement.protocol, &[],
+                    super::protocol_methods::ProtocolMethodReceiver::Call(&subject), &requirement.method, site)?;
+                if let [member] = methods.as_slice() && member.owner == requirement.protocol {
+                    return self.check_consumed_default_result(&subject, &Self::text_to_path(&requirement.protocol),
+                        &requirement.method, &member.method.ty, site).map(|_| ());
+                }
+                return Err(TypeError::OtherWithCodeSpanned {code:"E312".into(),
+                    msg:format!("missing selected consuming default {}.{}", requirement.protocol, requirement.method).into(), span:site});
+            }
             // The declaration above established that the selected result is Self.
             if !self.carries_stored_loan(&subject) {
                 return Ok(());
@@ -785,6 +811,13 @@ impl TypeChecker {
         graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
         remaining: &mut usize,
     ) -> Option<Shared<ReturnedValue>> {
+        self.checked_borrowed_method_result(actual, protocol, name, ReceiverKind::SelfRef, graph, remaining)
+    }
+
+    pub(in crate::infer) fn checked_borrowed_method_result(
+        &self, actual: &Type, protocol: &Text, name: &Text, kind: ReceiverKind,
+        graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>, remaining: &mut usize,
+    ) -> Option<Shared<ReturnedValue>> {
         let (owner, block, index) = {
             let protocols = self.protocol_checker.read();
             let (implementation, _) = protocols.find_impl_for_instantiation(
@@ -802,7 +835,8 @@ impl TypeChecker {
         };
         if !method.generics.is_empty()
             || method.params.len() != 1
-            || !matches!(method.params[0].kind, FunctionParamKind::SelfRef)
+            || !matches!((kind, &method.params[0].kind), (ReceiverKind::SelfRef, FunctionParamKind::SelfRef)
+                | (ReceiverKind::SelfMut, FunctionParamKind::SelfRefMut))
         {
             return None;
         }

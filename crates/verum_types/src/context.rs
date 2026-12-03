@@ -395,6 +395,8 @@ pub struct TypeEquality {
 /// the same substitution as the function's parameter and result types.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ReceiverResultRequirement {
+    /// The caller selects an inherited consuming default on this subject.
+    pub consuming: bool,
     pub parameter: u16,
     pub subject: Type,
     pub protocol: Text,

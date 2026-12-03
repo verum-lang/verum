@@ -8,6 +8,8 @@ mod semantic_identity;
 pub use semantic_identity::semantically_equal_signatures;
 mod callable_results;
 pub use callable_results::{checked_callable_results, needs_checked_callable_results, set_checked_callable_results};
+mod consumed_results;
+pub use consumed_results::{checked_consumed_results, needs_checked_consumed_default, needs_checked_consumed_results, set_checked_consumed_results};
 
 use crate::decl::{FunctionDecl, FunctionParamKind};
 use crate::ty::{
@@ -35,6 +37,7 @@ pub struct SourceConstraintFeatures {
     pub classified_predicates: bool,
     pub receiver_results: bool,
     pub callable_results: bool,
+    pub consumed_results: bool,
 }
 
 pub fn signature_constraint_features(function: &FunctionDecl) -> Result<SourceConstraintFeatures> {
@@ -76,6 +79,9 @@ pub fn validate_published_source_signature(function: &FunctionDecl, is_method: b
     }
     if !is_method && needs_checked_callable_results(function) && checked_callable_results(function).is_none() {
         return Err(format!("{} lacks checked callable-result evidence; rebuild from its declaring source", function.name.name).into());
+    }
+    if !is_method && needs_checked_consumed_results(function) && checked_consumed_results(function).is_none() {
+        return Err(format!("{} lacks checked consumed-result evidence; rebuild from its declaring source", function.name.name).into());
     }
     Ok(())
 }
@@ -293,6 +299,26 @@ pub fn validate_source_type_declaration(declaration: &crate::TypeDecl) -> Result
         .map_err(|message| type_declaration_error(declaration, message))
 }
 
+/// A checked library must distinguish an unconditional default from a missing
+/// result contract. Older executable modules can still be decoded on their own.
+pub fn validate_published_source_type_declaration(declaration: &crate::TypeDecl) -> Result<()> {
+    validate_source_type_declaration(declaration)?;
+    if declaration.generics.is_empty()
+        && let crate::TypeDeclBody::Protocol(body) | crate::TypeDeclBody::Coinductive(body) = &declaration.body
+    {
+        for item in &body.items {
+            if let crate::decl::ProtocolItemKind::Function { decl, .. } = &item.kind
+                && body.declared_default_methods.contains(&decl.name.name)
+                && needs_checked_consumed_default(decl) && checked_consumed_results(decl).is_none()
+            {
+                return Err(format!("{}.{} lacks checked consumed-result evidence; rebuild from its declaring source",
+                    declaration.name.name, decl.name.name).into());
+            }
+        }
+    }
+    Ok(())
+}
+
 fn validate_type_declaration(
     declaration: &crate::TypeDecl,
     allow_source_bodies: bool,
@@ -412,7 +438,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
                 if bounds.iter().any(|bound| matches!(bound.kind, crate::ty::TypeBoundKind::Equality(_))))));
     if !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
-        && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result
+        && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result
     {
         return Ok(None);
     }
@@ -497,6 +523,7 @@ struct SignatureScan {
     requires_constraint_classification: bool,
     uses_receiver_result: bool,
     uses_callable_result: bool,
+    uses_consumed_result: bool,
     uses_refinements: bool,
     universe_in_rank_two: bool,
     rank_two_depth: usize,
@@ -513,6 +540,7 @@ impl SignatureScan {
             classified_predicates: self.requires_constraint_classification,
             receiver_results: self.uses_receiver_result,
             callable_results: self.uses_callable_result,
+            consumed_results: self.uses_consumed_result,
         }
     }
 
@@ -526,6 +554,7 @@ impl SignatureScan {
             requires_constraint_classification: false,
             uses_receiver_result: false,
             uses_callable_result: false,
+            uses_consumed_result: false,
             uses_refinements: false,
             universe_in_rank_two: false,
             rank_two_depth: 0,
@@ -773,6 +802,9 @@ impl Visitor for SignatureScan {
             WherePredicateKind::CallableResults(_) => {
                 self.fail("a callable-result requirement belongs to a function's generic where clause");
             }
+            WherePredicateKind::ConsumedResults(_) => {
+                self.fail("a consuming-result requirement belongs to a function's generic where clause");
+            }
         }
     }
     fn visit_type_decl(&mut self, declaration: &crate::TypeDecl) {
@@ -883,6 +915,7 @@ impl Visitor for SignatureScan {
         if let Some(clause) = &function.generic_where_clause {
             let mut saw_receiver_results = false;
             let mut saw_callable_results = false;
+            let mut saw_consumed_results = false;
             for predicate in &clause.predicates {
                 if let WherePredicateKind::ReceiverResults(requirements) = &predicate.kind {
                     self.uses_receiver_result = true;
@@ -911,6 +944,12 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate callable-result requirement in the function telescope");
                     }
                     saw_callable_results = true;
+                } else if let WherePredicateKind::ConsumedResults(conditions) = &predicate.kind {
+                    self.uses_consumed_result = true;
+                    if self.validate && (saw_consumed_results || !consumed_results::valid(function, conditions)) {
+                        self.fail("invalid or duplicate consuming-result requirement in the function telescope");
+                    }
+                    saw_consumed_results = true;
                 } else {
                     self.requires_constraint_classification |=
                         matches!(predicate.kind, WherePredicateKind::Value { .. });

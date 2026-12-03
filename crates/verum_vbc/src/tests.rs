@@ -171,6 +171,7 @@ fn test_roundtrip_type_descriptor() {
         is_transparent_wrapper: false,
         declared_layout: None,
         source_declaration: None,
+        structural_context_methods: None,
         blanket_implementations: Default::default(),
         source_inherent_implementations: Default::default(),
     };
@@ -242,6 +243,7 @@ fn test_roundtrip_sum_type() {
         is_transparent_wrapper: false,
         declared_layout: None,
         source_declaration: None,
+        structural_context_methods: None,
         blanket_implementations: Default::default(),
         source_inherent_implementations: Default::default(),
     };
@@ -773,6 +775,7 @@ fn test_roundtrip_all_type_kinds() {
             is_transparent_wrapper: false,
         declared_layout: None,
         source_declaration: None,
+        structural_context_methods: None,
         blanket_implementations: Default::default(),
         source_inherent_implementations: Default::default(),
         });
@@ -816,6 +819,7 @@ fn test_roundtrip_all_visibility_levels() {
             is_transparent_wrapper: false,
         declared_layout: None,
         source_declaration: None,
+        structural_context_methods: None,
         blanket_implementations: Default::default(),
         source_inherent_implementations: Default::default(),
         });
@@ -1000,6 +1004,7 @@ fn test_roundtrip_empty_and_full_variants() {
         is_transparent_wrapper: false,
         declared_layout: None,
         source_declaration: None,
+        structural_context_methods: None,
         blanket_implementations: Default::default(),
         source_inherent_implementations: Default::default(),
     });

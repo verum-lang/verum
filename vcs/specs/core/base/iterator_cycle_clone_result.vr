@@ -1,0 +1,38 @@
+// @test: run
+// @level: L2
+// @tags: iterator, ownership
+
+module iterator_cycle_clone_result;
+mount core.base.iterator.{CycleIter, Iterator};
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Clone;
+
+static mut copied: Int = 0;
+type Counter is { remaining: Int };
+
+implement Clone for Counter {
+    fn clone(&self) -> Self {
+        unsafe { copied = copied + self.remaining; }
+        Counter { remaining: self.remaining }
+    }
+}
+
+implement Iterator for Counter {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        if self.remaining == 0 { return Maybe.None; }
+        self.remaining -= 1;
+        Maybe.Some(self.remaining)
+    }
+}
+
+fn start(cursor: Counter) -> CycleIter<Counter> { cursor.cycle() }
+
+fn probe_construction() -> Int {
+    let before = unsafe { copied };
+    let first = start(Counter { remaining: 19 });
+    let second = start(Counter { remaining: 54 });
+    unsafe { copied - before }
+}
+
+fn main() { assert_eq(probe_construction(), 73); }
