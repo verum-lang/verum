@@ -2320,6 +2320,45 @@ fn callback_writes_keep_only_accounted_for_incoming_shared_loans() {
 }
 
 #[test]
+fn a_callback_preserves_the_observed_loans_of_an_associated_value_operand() {
+    let declarations = "
+        type Family is protocol { type Item; };
+        type Marker is { value:Int };
+        implement Family for Marker { type Item=&Int; }
+        type Packet<T> is Empty | Value(T);
+        fn apply<P:Family,B,F:fn(B,P.Item)->B>(
+            marker:P, initial:B, item:Packet<P.Item>, step:F, active:Bool
+        )->B {
+            let mut acc=initial;
+            if active { if let Packet.Value(x)=item { acc=step(acc,x); } }
+            acc
+        }
+        fn keep(a:&Int,b:&Int)->&Int {a}
+        fn take(a:&Int,b:&Int)->&Int {b}
+    ";
+    for (client, failure) in [
+        ("fn select(a:&Int,b:&Int,flag:Bool)->&Int {
+            apply(Marker{value:0},a,Packet.Value(b),take,flag) }", None),
+        ("fn captured(a:&Int,b:&Int,c:&Int)->&Int {
+            apply(Marker{value:0},a,Packet.Value(b),|x,y| c,true) }", None),
+        ("fn invalid(a:&Int)->&Int {let local=9;
+            apply(Marker{value:0},&local,Packet.Value(a),keep,false) }", Some("local")),
+        ("fn invalid(a:&Int)->&Int {let local=9;
+            apply(Marker{value:0},a,Packet.Value(&local),take,true) }", Some("local")),
+        ("fn invalid(a:&Int)->&Int {let local=9;
+            apply(Marker{value:0},a,Packet.Value(a),|x,y| &local,true) }", Some("local")),
+        ("fn erased<P:Family,B>(marker:P,initial:B,item:P.Item,step:fn(B,P.Item)->B,flag:Bool)->B {
+            let mut acc=initial; if flag {acc=step(acc,item);} acc }", Some("cannot establish")),
+    ] {
+        let errors = module_errors("family", &format!("{declarations} {client}"));
+        match failure {
+            None => assert!(errors.is_empty(), "{client}: {errors:?}"),
+            Some(reason) => assert!(errors.iter().any(|error| error.contains(reason)), "{client}: {errors:?}"),
+        }
+    }
+}
+
+#[test]
 fn a_checked_method_can_replace_a_field_with_its_own_borrowed_payload() {
     let types = "
         type Slot<T> is Empty | Full(T);

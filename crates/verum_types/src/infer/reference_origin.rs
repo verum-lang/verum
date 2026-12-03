@@ -1444,24 +1444,30 @@ impl TypeChecker {
                     }
                 }
                 scalar if self.forwarding_scalar(&scalar) => {}
-                ty @ Type::Var(_) => {
+                ty => {
                     for bound in self.owned_generic_bounds(argument, &ty)? {
                         if !origins.contains(&bound) { origins.push(bound); }
                     }
                 }
-                _ => return None,
             }
         }
         origins.iter().all(|origin| self.ctx.env.is_incoming_referent(origin.binding)).then_some(origins)
     }
 
     fn owned_generic_bounds(&mut self, input: &Expr, declared: &Type) -> Option<List<RecordReceiver>> {
-        let Type::Var(variable) = self.unifier.apply(declared) else { return None; };
-        if !self.unifier.is_rigid(variable)
-            || !matches!(self.observed_operand_type(input), Some(Type::Var(actual)) if actual == variable)
+        let declared = self.unifier.apply(declared);
+        if !self.rigid_owned_input(&declared)
+            || self.observed_operand_type(input).as_ref() != Some(&declared)
             || !self.operand_has_complete_payload(input)
         { return None; }
         self.observed_operand_origins(input)
+    }
+
+    /// An associated item of a rigid receiver is an abstract value in its own
+    /// right. Selecting it as a by-value input carries its observed payload.
+    fn rigid_owned_input(&self, ty: &Type) -> bool {
+        let binder = ty.ordinary_projection().map_or(ty, |(receiver, _)| receiver);
+        matches!(binder, Type::Var(variable) if self.unifier.is_rigid(*variable))
     }
 
     /// A selected safe method with no other borrow-carrying input can lend
@@ -3092,7 +3098,7 @@ impl TypeChecker {
                         && let Some((source, _)) = self.call_input_place(argument)
                     {
                         if let Some(bounds) = shared_bounds && mode.is_none()
-                            && matches!(head, Type::Var(var) if self.unifier.is_rigid(var))
+                            && self.rigid_owned_input(&head)
                             && self.ctx.env.storage_has_payload_origins(source.binding)
                         {
                             // A write through the owned input can add only the
