@@ -94,6 +94,10 @@ pub enum PoolOperation {
     Dispatch,
     /// Schedule work that owns its completion on the global pool.
     GlobalDispatch,
+    /// Run an async entry on a dedicated worker that owns its suspended frame.
+    GlobalDispatchAsync,
+    /// Give an outstanding cooperative worker one scheduler turn.
+    PollWorkers,
     /// Collect one result.
     Await,
     /// Shut down a local pool.
@@ -109,9 +113,9 @@ impl PoolOperation {
     pub const CAPTURE_REFUSAL: &'static str = "blocking pool callback captures have no transferable owner";
 
     /// Operations with runtime bodies emitted by the target.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 9] = [
         Self::Create, Self::Submit, Self::GlobalSubmit, Self::Dispatch, Self::GlobalDispatch,
-        Self::Await, Self::Destroy,
+        Self::GlobalDispatchAsync, Self::PollWorkers, Self::Await, Self::Destroy,
     ];
 
     /// Canonical identity recorded in a source or archive declaration.
@@ -122,6 +126,8 @@ impl PoolOperation {
             Self::GlobalSubmit => "pool_global_submit",
             Self::Dispatch => "pool_dispatch",
             Self::GlobalDispatch => "pool_global_dispatch",
+            Self::GlobalDispatchAsync => "pool_global_dispatch_async",
+            Self::PollWorkers => "pool_poll_workers",
             Self::Await => "pool_await",
             Self::Destroy => "pool_destroy",
         }
@@ -131,19 +137,20 @@ impl PoolOperation {
     pub const fn parameter_count(self) -> u8 {
         match self {
             Self::Submit | Self::Dispatch => 3,
-            Self::GlobalSubmit | Self::GlobalDispatch => 2,
+            Self::GlobalSubmit | Self::GlobalDispatch | Self::GlobalDispatchAsync => 2,
+            Self::PollWorkers => 0,
             _ => 1,
         }
     }
 
     /// The callback itself publishes completion; the pool keeps no result.
     pub const fn is_dispatch(self) -> bool {
-        matches!(self, Self::Dispatch | Self::GlobalDispatch)
+        matches!(self, Self::Dispatch | Self::GlobalDispatch | Self::GlobalDispatchAsync)
     }
 
     /// A global submission omits the local pool operand.
     pub const fn is_global_submission(self) -> bool {
-        matches!(self, Self::GlobalSubmit | Self::GlobalDispatch)
+        matches!(self, Self::GlobalSubmit | Self::GlobalDispatch | Self::GlobalDispatchAsync)
     }
 
     const fn entry(self) -> Intrinsic {
@@ -152,7 +159,7 @@ impl PoolOperation {
             category: IntrinsicCategory::Async,
             hints: &[IntrinsicHint::SideEffect],
             param_count: self.parameter_count(),
-            return_count: if self.is_dispatch() || matches!(self, Self::Destroy) { 0 } else { 1 },
+            return_count: if self.is_dispatch() || matches!(self, Self::Destroy | Self::PollWorkers) { 0 } else { 1 },
             strategy: CodegenStrategy::BlockingPool(self),
             mlir_op: None,
             doc: "Operate on a blocking worker pool or its completion handle",
@@ -167,16 +174,18 @@ impl PoolOperation {
         let callback_result = if self.is_dispatch() { &unit } else { &int };
         let param = |index: usize| declaration.params.get(index).map(|p| &p.type_ref);
         let callback = |ty: Option<&TypeRef>| matches!(ty,
-            Some(TypeRef::Function { is_async: false, params, return_type, contexts })
-            if matches!(params.as_slice(), [arg] if arg == &int) && return_type.as_ref() == callback_result && contexts.is_empty());
-        let returns = if self.is_dispatch() || self == Self::Destroy { &unit } else { &int };
+            Some(TypeRef::Function { is_async, params, return_type, contexts })
+            if *is_async == (self == Self::GlobalDispatchAsync)
+                && matches!(params.as_slice(), [arg] if arg == &int) && return_type.as_ref() == callback_result && contexts.is_empty());
+        let returns = if self.is_dispatch() || matches!(self, Self::Destroy | Self::PollWorkers) { &unit } else { &int };
         !declaration.is_generic && declaration.contexts.is_empty()
             && &declaration.return_type == returns
             && declaration.params.len() == usize::from(self.parameter_count())
             && match self {
+                Self::PollWorkers => true,
                 Self::Create | Self::Await | Self::Destroy => param(0) == Some(&int),
                 Self::Submit | Self::Dispatch => param(0) == Some(&int) && callback(param(1)) && param(2) == Some(&int),
-                Self::GlobalSubmit | Self::GlobalDispatch => callback(param(0)) && param(1) == Some(&int),
+                Self::GlobalSubmit | Self::GlobalDispatch | Self::GlobalDispatchAsync => callback(param(0)) && param(1) == Some(&int),
             }
     }
 }
@@ -6502,6 +6511,8 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
     PoolOperation::GlobalSubmit.entry(),
     PoolOperation::Dispatch.entry(),
     PoolOperation::GlobalDispatch.entry(),
+    PoolOperation::GlobalDispatchAsync.entry(),
+    PoolOperation::PollWorkers.entry(),
     PoolOperation::Await.entry(),
     PoolOperation::Destroy.entry(),
     // =========================================================================

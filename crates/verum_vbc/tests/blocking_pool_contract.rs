@@ -283,11 +283,11 @@ fn dispatch_preserves_callback_signature_and_capture_refusals() {
 }
 
 #[test]
-fn global_dispatch_keeps_a_suspended_owner_in_its_original_vm() {
+fn async_dispatch_keeps_a_suspended_owner_in_its_original_vm() {
     let (protocols, pool) = standard_pool();
     let app = parse(r#"
-        module app;
-        mount core.runtime.pool.ThreadPool;
+        module core.runtime.pool_contracts;
+        mount core.runtime.pool.{dispatch_async_worker, poll_workers};
         mount core.base.protocols.Drop;
         static mut TOTAL: Int = 0;
         static mut DROPS: Int = 0;
@@ -296,26 +296,27 @@ fn global_dispatch_keeps_a_suspended_owner_in_its_original_vm() {
             fn drop(&mut self) { unsafe { DROPS += 1; } }
         }
         async fn checkpoint() -> Int { 0 }
-        fn record(n: Int) {
+        async fn record(n: Int) {
             let ticket = Ticket { delta: n + 1 };
             unsafe { TOTAL = n; }
             let _ = checkpoint().await;
             unsafe { TOTAL += ticket.delta; }
         }
         fn read() -> Int { unsafe { TOTAL * 10 + DROPS } }
-        fn start() -> Int { ThreadPool.global_dispatch(record, 36); read() }
-        fn resume() -> Int { let _ = checkpoint().await; read() }
+        fn start() -> Int { dispatch_async_worker(record, 36); read() }
+        fn resume() -> Int { poll_workers(); read() }
     "#);
     let image = std::sync::Arc::new(compiled(&[&protocols, &pool, &app]));
-    let start = image.find_function_by_name("app.start").unwrap();
-    let resume = image.find_function_by_name("app.resume").unwrap();
-    let read = image.find_function_by_name("app.read").unwrap();
+    let start = image.find_function_by_name("core.runtime.pool_contracts.start").unwrap();
+    let resume = image.find_function_by_name("core.runtime.pool_contracts.resume").unwrap();
+    let read = image.find_function_by_name("core.runtime.pool_contracts.read").unwrap();
     let mut first = Interpreter::try_new_validated(image.clone()).unwrap();
     let mut second = Interpreter::try_new_validated(image).unwrap();
     first.run_global_ctors().unwrap();
     second.run_global_ctors().unwrap();
-    assert_eq!(first.execute_function(start).unwrap().try_as_i64(), Some(360));
+    assert_eq!(first.execute_function(start).unwrap().try_as_i64(), Some(0));
     assert_eq!(second.execute_function(resume).unwrap().try_as_i64(), Some(0));
+    assert_eq!(first.execute_function(resume).unwrap().try_as_i64(), Some(360));
     assert_eq!(first.execute_function(resume).unwrap().try_as_i64(), Some(731));
     assert_eq!(first.execute_function(resume).unwrap().try_as_i64(), Some(731));
     assert_eq!(second.execute_function(read).unwrap().try_as_i64(), Some(0));
@@ -326,18 +327,51 @@ fn a_detached_global_callback_reports_a_panic_after_suspension() {
     let (protocols, pool) = standard_pool();
     let app = parse(r#"
         module app;
-        mount core.runtime.pool.ThreadPool;
+        @intrinsic("pool_global_dispatch_async") fn dispatch_async_worker(entry: async fn(Int), packet: Int);
         async fn checkpoint() -> Int { 0 }
-        fn fail(n: Int) {
+        async fn fail(n: Int) {
             let _ = checkpoint().await;
             if n == 73 { panic("worker failed after yielding"); }
         }
         fn probe() -> Int {
-            ThreadPool.global_dispatch(fail, 73);
+            dispatch_async_worker(fail, 73);
+            let _ = checkpoint().await;
             let _ = checkpoint().await;
             0
         }
     "#);
     let error = execute(compiled(&[&protocols, &pool, &app])).unwrap_err();
     assert!(error.to_string().contains("worker failed after yielding"), "{error}");
+}
+
+#[test]
+fn pool_dispatch_validates_the_async_entry_signature_and_rejects_borrowed_captures() {
+    for (name, signature) in [
+        ("pool_global_dispatch", "async fn(Int)"),
+        ("pool_global_dispatch_async", "fn(Int)"),
+        ("pool_global_dispatch_async", "async fn(Bool)"),
+        ("pool_global_dispatch_async", "async fn(Int) -> Int"),
+    ] {
+        let app = parse(&format!(r#"
+            module app;
+            @intrinsic("{name}") fn submit(entry: {signature}, address: Int);
+            fn probe() -> Int {{ submit(0, 0); 73 }}
+        "#));
+        assert!(matches!(execute(compiled(&[&app])),
+            Err(InterpreterError::InvalidBytecode { message, .. }) if message.contains("incompatible worker pool signature")),
+            "{name} accepted {signature}");
+    }
+    let (protocols, pool) = standard_pool();
+    let app = parse(r#"
+        module app;
+        @intrinsic("pool_global_dispatch_async") fn dispatch_async_worker(entry: async fn(Int), packet: Int);
+        fn probe() -> Int {
+            let mut observed = 0;
+            let reference = &mut observed;
+            dispatch_async_worker(async |n: Int| { *reference = n; }, 73);
+            observed
+        }
+    "#);
+    assert!(matches!(execute(compiled(&[&protocols, &pool, &app])),
+        Err(InterpreterError::Panic { message }) if message == verum_vbc::intrinsics::registry::PoolOperation::CAPTURE_REFUSAL));
 }

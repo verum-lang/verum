@@ -62,12 +62,12 @@ fn drive(operation: Bool) -> Int {
     let waker = core.async.waker.noop_waker();
     let mut cx = Context.from_waker(&waker);
     let mut attempts = 0;
-    while attempts < 3000 {
+    while attempts < 16 {
         rt.run_until_idle();
         match result.poll(&mut cx) {
             Poll.Ready(Result.Ok(value)) => { return value; }
             Poll.Ready(Result.Err(_)) => { return -7; }
-            Poll.Pending => { core.sys.time_ops.sleep_ms(1); }
+            Poll.Pending => {}
         }
         attempts = attempts + 1;
     }

@@ -68,6 +68,10 @@ impl TaskPools {
         self.dispatched.remove(&task)
     }
 
+    pub(super) fn has_dispatched(&self) -> bool {
+        !self.dispatched.is_empty()
+    }
+
     pub(super) fn report_dispatch_error(&mut self, error: InterpreterError) {
         self.dispatch_error.get_or_insert(error);
     }

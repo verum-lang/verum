@@ -10604,6 +10604,19 @@ impl<'ctx> PlatformIR<'ctx> {
         self.emit_pool_global(module, intrinsics)?;
         self.emit_pool_submissions(module)?;
 
+        // Native workers make progress on their own OS threads. Polling the
+        // interpreter's cooperative queue therefore has no native work to do.
+        let poll = verum_vbc::intrinsics::lookup_intrinsic("pool_poll_workers")
+            .or_internal("missing worker poll intrinsic")?.intrinsic;
+        let poll_abi = self.context.void_type().fn_type(&[], false);
+        let poll_body = self.get_or_declare_fn(module, "verum_pool_poll_workers", poll_abi);
+        if poll_body.count_basic_blocks() == 0 {
+            let builder = self.context.create_builder();
+            builder.position_at_end(self.context.append_basic_block(poll_body, "entry"));
+            builder.build_return(None).or_llvm_err()?;
+        }
+        intrinsics.register(poll, poll_body, poll_abi)?;
+
         // The current native worker uses Darwin's system threading ABI.
         // A target with no equivalent implementation cannot claim the operation.
         if !target_is_darwin(module) {
@@ -10611,6 +10624,7 @@ impl<'ctx> PlatformIR<'ctx> {
         }
         let word = self.context.i64_type();
         for op in verum_vbc::intrinsics::registry::PoolOperation::ALL {
+            if op == verum_vbc::intrinsics::registry::PoolOperation::PollWorkers { continue; }
             let entry = verum_vbc::intrinsics::lookup_intrinsic(op.name())
                 .or_internal("missing registered pool operation")?.intrinsic;
             let symbol = format!("verum_{}", entry.name);
@@ -11996,7 +12010,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let global = module.get_function("verum_pool_global").or_missing_fn("verum_pool_global")?;
         let enqueue = module.get_function("verum_pool_enqueue").or_missing_fn("verum_pool_enqueue")?;
         let builder = ctx.create_builder();
-        for op in [PoolOperation::Submit, PoolOperation::GlobalSubmit, PoolOperation::Dispatch, PoolOperation::GlobalDispatch] {
+        for op in [PoolOperation::Submit, PoolOperation::GlobalSubmit, PoolOperation::Dispatch, PoolOperation::GlobalDispatch, PoolOperation::GlobalDispatchAsync] {
             let params = [word.into(); 3];
             let params = &params[..usize::from(op.parameter_count())];
             let abi = if op.is_dispatch() { ctx.void_type().fn_type(params, false) } else { word.fn_type(params, false) };

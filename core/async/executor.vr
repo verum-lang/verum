@@ -60,6 +60,7 @@ mount core.intrinsics.platform.{spin_hint};
 // that triggers the graceful single-threaded fallback (Hazard 4
 // — Tier 0 interpreter mode + any platform / resource failure).
 mount core.runtime.thread.{Thread, ThreadBuilder, ThreadJoinHandle, ThreadError};
+mount core.runtime.pool.poll_workers;
 
 // =============================================================================
 // Native System Layer Imports (V-LLSI)
@@ -2008,6 +2009,7 @@ implement AsyncRuntime {
         // Tasks yield at .await points. The executor never preempts a task
         // mid-execution -- cooperation is required for fairness.
         loop {
+            poll_workers();
             drive_owner_tasks();
             // Increment tick counter
             self.tick_count.fetch_add(1, MemoryOrdering.Relaxed);
@@ -2120,10 +2122,19 @@ implement AsyncRuntime {
         let active = RuntimeScope.enter(self);
         let turn_started = monotonic_nanos();
         let mut total_completed = 0;
+        let mut polled_workers = false;
         loop {
             self.drain_expired_timers(turn_started);
-            if !self.queues_nonempty() { break; }
-            total_completed = total_completed + self.process_ready_tasks();
+            if self.queues_nonempty() {
+                total_completed += self.process_ready_tasks();
+            } else if polled_workers {
+                break;
+            } else {
+                // A worker can wake a parked task. A persistent worker gets
+                // one turn per call so it cannot keep this executor busy.
+                polled_workers = true;
+                poll_workers();
+            }
         }
         total_completed
     }
@@ -2300,6 +2311,7 @@ public fn block_on<F: Future>(future: F) -> F.Output {
     let mut fut = future;
 
     loop {
+        poll_workers();
         drive_owner_tasks();
         match fut.poll(&mut cx) {
             Poll.Ready(res) => return res,

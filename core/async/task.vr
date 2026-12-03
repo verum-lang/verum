@@ -24,7 +24,7 @@ mount super.waker.*;
 mount super.future.*;
 // `spawn_blocking` routes through the dedicated blocking thread
 // pool. Its observer parks on the task completion cell.
-mount core.runtime.pool.{ThreadPool};
+mount core.runtime.pool.{ThreadPool, dispatch_async_worker};
 mount core.base.memory.{Heap, Shared, drop, replace};
 mount core.collections.list.List;
 mount super.executor.{AsyncRuntime, current_runtime, drive_worker_future};
@@ -459,13 +459,18 @@ implement<J: WorkerOperation> Future for WorkerStart<J> {
 type BlockingArg<J, T> is { task: Shared<Task<T>>, job: J };
 
 implement<J: Send, T: Send> BlockingArg<J, T> {
-    fn dispatch(job: J, entry: fn(Int)) -> JoinHandle<T> {
+    fn prepare(job: J) -> (JoinHandle<T>, Int) {
         let runtime = active_runtime();
         let task: Shared<Task<T>> = Shared.new(Task.new(TaskId.new(), noop_waker()));
         let observer: BlockingFuture<T> = BlockingFuture { task: task.clone() };
         let handle: JoinHandle<T> = runtime.spawn(observer);
         let allocation: Heap<BlockingArg<J, T>> = Heap.new(BlockingArg { task, job });
-        ThreadPool.global_dispatch(entry, allocation.into_raw() as Int);
+        (handle, allocation.into_raw() as Int)
+    }
+
+    fn dispatch(job: J, entry: fn(Int)) -> JoinHandle<T> {
+        let (handle, address) = BlockingArg<J, T>.prepare(job);
+        ThreadPool.global_dispatch(entry, address);
         handle
     }
 }
@@ -499,7 +504,7 @@ implement<J: BlockingJob<T>, T> BlockingArg<J, T> {
     }
 }
 
-fn execute_worker_future<F: Future>(address: Int) {
+async fn execute_worker_future<F: Future>(address: Int) {
     let BlockingArg { task, job } = unsafe {
         Heap.from_raw(address as &unsafe mut BlockingArg<F, F.Output>)
     }.into_inner();
@@ -524,7 +529,9 @@ public(in core) fn spawn_blocking_job<J: BlockingJob<T> + Send, T: Send>(job: J)
 public(in core) fn spawn_worker_future<F: Future + Send>(work: F) -> JoinHandle<F.Output>
 where F.Output: Send
 {
-    BlockingArg<F, F.Output>.dispatch(work, |address: Int| { execute_worker_future<F>(address); })
+    let (handle, address) = BlockingArg<F, F.Output>.prepare(work);
+    dispatch_async_worker(async |packet: Int| { execute_worker_future<F>(packet); }, address);
+    handle
 }
 
 public(in core) fn spawn_worker_operation<J: WorkerOperation + Send>(job: J) -> JoinHandle<J.Output>

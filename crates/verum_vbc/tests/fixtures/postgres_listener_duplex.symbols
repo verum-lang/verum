@@ -33,3 +33,4 @@ sys/io_engine.vr BytesTransferred CompletionOp CompletionResult.bytes_transferre
 sys/mod.vr FileDesc OSError
 sys/time_ops.vr sleep_ms
 text/text.vr Add@Text.add Drop@Text.drop Eq@Text Ord@Text.cmp ParseError PartialOrd@Text.partial_cmp
+runtime/pool.vr dispatch_async_worker

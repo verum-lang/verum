@@ -536,6 +536,35 @@ mod native {
     }
 
     #[test]
+    fn async_worker_resumes_and_publishes_its_result_after_submission() {
+        let _serial = NATIVE.lock().unwrap();
+        let child = run_pool_program(r#"
+            module app;
+            @intrinsic("pool_global_dispatch_async") fn enqueue(entry: async fn(Int), packet: Int);
+            @intrinsic("pool_poll_workers") fn poll_workers();
+            fn read(p: *const Int64) -> Int64 { @intrinsic("atomic_load_i64", p, 1 as UInt8) }
+            fn write(p: *mut Int64, value: Int64) { @intrinsic("atomic_store_i64", p, value, 2 as UInt8); }
+            static mut RELEASE: Int64 = 0;
+            static mut DONE: Int64 = 0;
+            async fn add_one(value: Int) -> Int { value + 1 }
+            async fn work(packet: Int) {
+                unsafe { while read(&RELEASE as *const Int64) == 0 {} }
+                let result = add_one(packet).await;
+                unsafe { write(&mut DONE as *mut Int64, result as Int64); }
+            }
+            fn probe() -> Int {
+                enqueue(work, 72);
+                unsafe {
+                    write(&mut RELEASE as *mut Int64, 1);
+                    while read(&DONE as *const Int64) == 0 { poll_workers(); }
+                    read(&DONE as *const Int64) as Int
+                }
+            }
+        "#);
+        assert_eq!(child.status.code(), Some(73), "{}", String::from_utf8_lossy(&child.stderr));
+    }
+
+    #[test]
     fn dispatch_refuses_an_indirect_borrowed_capture() {
         let _serial = NATIVE.lock().unwrap();
         let child = run_pool_program(r#"

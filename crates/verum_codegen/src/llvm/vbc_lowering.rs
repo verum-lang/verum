@@ -1791,6 +1791,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     || name == "verum_pool_global_submit"
                     || name == "verum_pool_dispatch"
                     || name == "verum_pool_global_dispatch"
+                    || name == "verum_pool_global_dispatch_async"
+                    || name == "verum_pool_poll_workers"
                     || name == "verum_async_accept"
                     || name == "verum_async_read"
                     || name == "verum_async_write"

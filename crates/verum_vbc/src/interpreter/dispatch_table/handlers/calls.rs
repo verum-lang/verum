@@ -1608,7 +1608,20 @@ fn execute_pool_operation(
             Ok(Value::unit())
         }
         PoolOperation::Await => state.blocking_pools.take(integer(operand(state, 0))?).map(Value::from_i64),
-        PoolOperation::Submit | PoolOperation::GlobalSubmit | PoolOperation::Dispatch | PoolOperation::GlobalDispatch => {
+        PoolOperation::PollWorkers => {
+            // A worker already owns the scheduler turn. The host can run the
+            // oldest ready task, including a sibling that a worker awaits.
+            if state.executing_task.is_none() && state.blocking_pools.has_dispatched()
+                && let Some(next) = state.tasks.steal_ready()
+                && let Err(error @ InterpreterError::InstructionLimitExceeded { .. }) =
+                    super::super::task_turn::run_one_turn(state, next)
+            {
+                return Err(error);
+            }
+            state.blocking_pools.check_dispatch()?;
+            Ok(Value::unit())
+        }
+        PoolOperation::Submit | PoolOperation::GlobalSubmit | PoolOperation::Dispatch | PoolOperation::GlobalDispatch | PoolOperation::GlobalDispatchAsync => {
             let index = if op.is_global_submission() { 0 } else {
                 state.blocking_pools.require(integer(operand(state, 0))?)?;
                 1
@@ -1622,15 +1635,14 @@ fn execute_pool_operation(
             }
             let argument = operand(state, index + 1);
             integer(argument)?;
-            if op == PoolOperation::GlobalDispatch {
+            if matches!(op, PoolOperation::GlobalDispatch | PoolOperation::GlobalDispatchAsync) {
                 let witnesses = state.closure_generic_witnesses(function, entry)?;
                 let call = crate::interpreter::state::SpawnCall { witnesses, ..Default::default() };
                 let task = state.tasks.spawn_function(entry, vec![argument], Vec::new(), call);
                 state.blocking_pools.dispatch(task);
-                // A short entry completes during submission. A yielding entry
-                // keeps its VBC frames in this interpreter until the next turn.
-                // Nested workers enqueue their children for the outer scheduler.
-                if state.executing_task.is_none() {
+                // A synchronous global entry gets its first turn during host
+                // submission. The async submitter receives its handle first.
+                if op == PoolOperation::GlobalDispatch && state.executing_task.is_none() {
                     let first = state.tasks.next_ready().expect("newly queued pool callback");
                     debug_assert_eq!(first, task);
                     super::super::task_turn::run_one_turn(state, first)?;
