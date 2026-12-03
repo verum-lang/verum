@@ -450,17 +450,14 @@ public fn mmap(
     fd: FileDesc,
     offset: Int
 ) -> Result<&unsafe Byte, OSError> {
-    let result = unsafe {
-        syscall_raw(
-            SYS_MMAP,
-            addr,
-            len,
-            prot.to_unix_flags(),
-            flags.to_unix_flags(),
-            fd.as_raw(),
-            offset
-        )
-    };
+    mmap_flags(addr, len, prot.to_unix_flags(), flags.to_unix_flags(), fd.as_raw(), offset)
+}
+
+/// Map with the exact protection and flag bits required by Linux-specific callers.
+pub(in core) fn mmap_flags(
+    addr: Int, len: Int, prot: Int, flags: Int, fd: Int, offset: Int
+) -> Result<&unsafe Byte, OSError> {
+    let result = unsafe { syscall_raw(SYS_MMAP, addr, len, prot, flags, fd, offset) };
     // MAP_FAILED is typically -1, but syscall returns -errno
     if result < 0 && result > -4096 {
         Result.Err(OSError.from_code(-result as Int))

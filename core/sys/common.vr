@@ -379,19 +379,19 @@ implement IntCoercible for MemProt {}
 
 implement MemProt {
     /// No access.
-    const NONE: MemProt = MemProt { read: false, write: false, exec: false };
+    public const NONE: MemProt = MemProt { read: false, write: false, exec: false };
 
     /// Read-only.
-    const READ: MemProt = MemProt { read: true, write: false, exec: false };
+    public const READ: MemProt = MemProt { read: true, write: false, exec: false };
 
     /// Read-write.
-    const READ_WRITE: MemProt = MemProt { read: true, write: true, exec: false };
+    public const READ_WRITE: MemProt = MemProt { read: true, write: true, exec: false };
 
     /// Read-execute.
-    const READ_EXEC: MemProt = MemProt { read: true, write: false, exec: true };
+    public const READ_EXEC: MemProt = MemProt { read: true, write: false, exec: true };
 
     /// Read-write-execute.
-    const READ_WRITE_EXEC: MemProt = MemProt { read: true, write: true, exec: true };
+    public const READ_WRITE_EXEC: MemProt = MemProt { read: true, write: true, exec: true };
 
     /// Convert to Unix PROT_* flags.
     pub(in core.sys) fn to_unix_flags(&self) -> Int {
@@ -453,7 +453,7 @@ implement IntCoercible for MapFlags {}
 
 implement MapFlags {
     /// Private anonymous mapping (typical for allocations).
-    const PRIVATE_ANON: MapFlags = MapFlags {
+    public const PRIVATE_ANON: MapFlags = MapFlags {
         shared: false,
         is_private: true,
         anonymous: true,
@@ -461,7 +461,7 @@ implement MapFlags {
     };
 
     /// Shared mapping (for IPC).
-    const SHARED: MapFlags = MapFlags {
+    public const SHARED: MapFlags = MapFlags {
         shared: true,
         is_private: false,
         anonymous: false,
@@ -551,22 +551,13 @@ public fn os_alloc(size: Int, alignment: Int) -> Maybe<&unsafe Byte> {
 
     @cfg(target_os = "linux")
     {
-        let ptr = super.linux.syscall.mmap(
-            0 as &unsafe Byte,  // Let OS choose address
-            aligned_size,
-            3,   // PROT_READ | PROT_WRITE
-            0x22, // MAP_PRIVATE | MAP_ANONYMOUS
-            -1,  // No file
-            0,   // No offset
+        let result = super.linux.syscall.mmap(
+            0, aligned_size, MemProt.READ_WRITE, MapFlags.PRIVATE_ANON, FileDesc(-1), 0
         );
-
-        if ptr as Int == -1 {
-            return Maybe.None;
-        }
-
-        // Align pointer if needed
-        let aligned_ptr = align_pointer(ptr, alignment);
-        return Maybe.Some(aligned_ptr);
+        return match result {
+            Result.Ok(ptr) => Maybe.Some(align_pointer(ptr, alignment)),
+            Result.Err(_) => Maybe.None,
+        };
     }
 
     @cfg(target_os = "macos")

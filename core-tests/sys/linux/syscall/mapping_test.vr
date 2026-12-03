@@ -1,0 +1,45 @@
+module core.sys.linux.syscall_mapping_test;
+
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{mmap, munmap};
+@cfg(target_os = "linux")
+mount core.sys.common.{FileDesc, MapFlags, MemProt};
+
+@cfg(target_os = "linux")
+fn probe_mapping() -> Int {
+    let bad = mmap(0, 0, MemProt.READ_WRITE, MapFlags.PRIVATE_ANON, FileDesc.INVALID, 0);
+    match bad {
+        Result.Err(error) => if error.code != 22 { return 1; },
+        Result.Ok(_) => return 2,
+    };
+
+    // 64 KiB is a multiple of the page size on both supported Linux architectures.
+    let part = 65536;
+    let address = match mmap(0, part * 3, MemProt.READ_WRITE, MapFlags.PRIVATE_ANON, FileDesc.INVALID, 0) {
+        Result.Err(_) => return 3,
+        Result.Ok(address) => address,
+    };
+    let middle = ((address as Int) + part) as &unsafe Byte;
+    let tail = ((address as Int) + part * 2) as &unsafe Byte;
+    if let Result.Err(_) = munmap(address, part) {
+        munmap(address, part * 3);
+        return 4;
+    }
+    if let Result.Err(_) = munmap(tail, part) {
+        munmap(middle, part * 2);
+        return 5;
+    }
+    let item = middle as *mut Byte;
+    unsafe { *item = 73_u8; }
+    let value = unsafe { *item };
+    match munmap(middle, part) {
+        Result.Ok(_) => value as Int,
+        Result.Err(_) => 6,
+    }
+}
+
+@cfg(target_os = "linux")
+@test
+fn mapping_reports_kernel_errno_and_preserves_the_middle_range() {
+    assert_eq(probe_mapping(), 73);
+}

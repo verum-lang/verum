@@ -65,7 +65,10 @@ fn popcnt_u64(x: UInt64) -> UInt64 { core.intrinsics.bitwise.popcnt_u64(x) as UI
 
 // Platform-specific memory operations
 @cfg(target_os = "linux")
-mount sys.linux.mem.{mmap, munmap, mprotect, madvise, PROT_READ, PROT_WRITE, PROT_NONE, MAP_PRIVATE, MAP_ANONYMOUS, MAP_NORESERVE, MADV_DONTNEED, MADV_HUGEPAGE};
+mount core.sys.linux.syscall.{mmap_flags, munmap};
+
+@cfg(target_os = "linux")
+mount core.sys.linux.mem.{mprotect, madvise, PROT_READ, PROT_WRITE, PROT_NONE, MAP_PRIVATE, MAP_ANONYMOUS, MAP_NORESERVE, MADV_DONTNEED, MADV_HUGEPAGE};
 
 @cfg(target_os = "macos")
 mount sys.darwin.libsystem.{mmap_ffi as mmap, munmap, mprotect, madvise, PROT_READ, PROT_WRITE, PROT_NONE, MAP_PRIVATE, MAP_ANON, MADV_FREE};
@@ -858,18 +861,11 @@ fn os_alloc_segment() -> Result<&unsafe Byte, SegmentError> {
     @cfg(target_os = "linux") {
         // Reserve 2× to guarantee an aligned sub-region exists.
         let oversize = SEGMENT_SIZE * 2;
-        let raw = mmap(
-            0 as &unsafe Byte,
-            oversize,
-            PROT_READ | PROT_WRITE,
-            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE,
-            -1,
-            0
-        );
-
-        if (raw as Int) == -1 {
-            return Result.Err(SegmentError.MmapFailed { code: sys.linux.tls.get_errno() });
-        }
+        let raw = match mmap_flags(0, oversize, PROT_READ | PROT_WRITE,
+            MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0) {
+            Result.Ok(address) => address,
+            Result.Err(error) => return Result.Err(SegmentError.MmapFailed { code: error.code }),
+        };
 
         // Trim to the SEGMENT_SIZE-aligned sub-region.
         let raw_addr = raw as Int;
@@ -878,10 +874,18 @@ fn os_alloc_segment() -> Result<&unsafe Byte, SegmentError> {
         let tail_trim = oversize - SEGMENT_SIZE - head_trim;
 
         if head_trim > 0 {
-            munmap(raw, head_trim);
+            if let Result.Err(error) = munmap(raw, head_trim) {
+                munmap(raw, oversize);
+                return Result.Err(SegmentError.MunmapFailed { code: error.code });
+            }
         }
         if tail_trim > 0 {
-            munmap((aligned_addr + SEGMENT_SIZE) as &unsafe Byte, tail_trim);
+            let tail = (aligned_addr + SEGMENT_SIZE) as &unsafe Byte;
+            if let Result.Err(error) = munmap(tail, tail_trim) {
+                // A successfully trimmed prefix is outside the remaining reservation.
+                munmap(aligned_addr as &unsafe Byte, SEGMENT_SIZE + tail_trim);
+                return Result.Err(SegmentError.MunmapFailed { code: error.code });
+            }
         }
 
         let aligned = aligned_addr as &unsafe Byte;

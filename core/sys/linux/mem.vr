@@ -31,10 +31,9 @@ module core.sys.linux.mem;
 // =============================================================================
 
 mount sys.common.{OSError, MemProt, MapFlags};
-mount sys.linux.syscall.{
-    syscall_raw,
-    SYS_MMAP, SYS_MUNMAP, SYS_MPROTECT, SYS_MREMAP, SYS_MADVISE,
-    SYS_MSYNC, SYS_MINCORE, SYS_MEMFD_CREATE,
+mount core.sys.linux.syscall.syscall_raw;
+mount core.sys.linux.arch.{
+    SYS_MPROTECT, SYS_MREMAP, SYS_MADVISE, SYS_MSYNC, SYS_MINCORE, SYS_MEMFD_CREATE,
 };
 
 // Re-export mmap/munmap from syscall for convenience
