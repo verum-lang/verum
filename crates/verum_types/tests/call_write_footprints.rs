@@ -871,6 +871,56 @@ fn list_with_push() -> Text {
 }
 
 #[test]
+fn a_cursor_can_update_its_position_and_append_a_previously_stored_reference() {
+    let list = list_with_push();
+    let maybe = declaration(include_str!("../../../core/base/maybe.vr"), "Maybe");
+    let protocol = r#"
+        mount core.collections.list.List;
+        mount core.base.maybe.Maybe;
+        public type Feed is protocol {
+            type Item;
+            fn next(&mut self) -> Maybe<Self.Item>;
+            fn gather(mut self) -> List<Self.Item> {
+                let mut values: List<Self.Item> = [];
+                while let Maybe.Some(item) = self.next() { values.push(item); }
+                values
+            }
+        };
+    "#;
+    for (field, init, selected, expected) in [
+        ("&Int", "outside", "self.item", None),
+        ("&Int", "&local", "self.item", Some("local")),
+        ("Int", "9", "&self.item", Some("self")),
+    ] {
+        let client = format!(r#"
+            type Cursor is {{ item:{field}, seen:Bool }};
+            implement Feed for Cursor {{
+                type Item = &Int;
+                fn next(&mut self) -> Maybe<&Int> {{
+                    if self.seen {{ return Maybe.None; }}
+                    self.seen = true;
+                    Maybe.Some({selected})
+                }}
+            }}
+            fn collect(outside:&Int) -> List<&Int> {{
+                let local = 8;
+                Cursor {{ item:{init}, seen:false }}.gather()
+            }}
+        "#);
+        let found = registered_errors([
+            ("core.collections.list", list.clone()),
+            ("core.base.maybe", maybe.into()),
+            ("consumer", format!("{protocol}\n{client}").into()),
+        ]);
+        if let Some(expected) = expected {
+            assert!(found.iter().any(|e| e.contains(expected)), "{found:?}");
+        } else {
+            assert!(found.is_empty(), "{found:?}");
+        }
+    }
+}
+
+#[test]
 fn advancing_a_cursor_can_return_an_owned_buffer_and_keep_its_shared_input() {
     let result = declaration(include_str!("../../../core/base/result.vr"), "Result");
     let provider = r#"

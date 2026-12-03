@@ -221,7 +221,7 @@ impl TypeChecker {
             }
             let body = crate::infer::returned_values::returned_value(&checker, function)?;
             *remaining = remaining.checked_sub(body.nodes.len())?;
-            if !body.locals.is_empty() || !body.writes.is_empty() {
+            if !body.locals.is_empty() {
                 return None;
             }
             let Some(Node::SelectedCall {
@@ -241,7 +241,7 @@ impl TypeChecker {
             };
             // Every evaluated operation must be accounted for. A hidden call
             // could write a reference into the receiver before the returned call.
-            if !body.nodes.iter().enumerate().all(|(index, node)| {
+            if !body.writes.is_empty() || !body.nodes.iter().enumerate().all(|(index, node)| {
                 index == body.result
                     || matches!(
                         node,

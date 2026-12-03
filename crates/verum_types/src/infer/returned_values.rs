@@ -1901,8 +1901,9 @@ impl TypeChecker {
         span: verum_ast::Span,
     ) -> Option<Option<Text>> {
         use ReturnedValueNode as Node;
-        if !body.writes.is_empty()
-            || !body.locals.is_empty()
+        if !body.locals.is_empty()
+            || (!body.writes.is_empty()
+                && (kind != crate::core_metadata::ReceiverKind::SelfMut || !parameters.is_empty()))
             || body.nodes.len() > MAX_RETURNED_VALUE_STEPS
         {
             return None;
@@ -1913,8 +1914,13 @@ impl TypeChecker {
         );
         let facts =
             self.returned_body_types(body, parameters, Some(&declared), Some(output), span)?;
+        // A cursor may update its position before returning a stored reference.
+        // Only direct writes to fields with no loans or observable cleanup
+        // preserve the field contents used by the caller.
         if facts.writes_through_borrow
-            || !facts.writes.is_empty()
+            || facts.writes.iter().any(|field| {
+                self.carries_stored_loan(field) || !self.return_value_has_trivial_cleanup(field)
+            })
             || body
                 .nodes
                 .iter()
