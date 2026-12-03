@@ -43,25 +43,21 @@ mount core.base.memory.drop;
 
 /// provide Database = db.get();
 /// ```
-public type Provider<T> is {
-    factory: fn() -> T,
-    cached: Maybe<T>,
-};
+public type Provider<T> is { storage: ProviderStorage<T> };
+
+type ProviderStorage<T> is
+    | Supplied { value: T, resolved: Bool }
+    | Deferred { factory: fn() -> T, cached: Maybe<T> };
 
 implement<T: Clone> Provider<T> {
     /// Create a new provider with the given factory function.
     public fn new(factory: fn() -> T) -> Self {
-        // Qualify `Maybe.None` (task #17/#39 workaround). Bare `Maybe.None`
-        // pre-fix resolved to the wrong sibling-variant (e.g.
-        // `Backend.None` instead of `Maybe.None`), constructing a
-        // record with a corrupted `cached` field. Subsequent
-        // `is_none()` / pattern-match dispatch mis-fires.
-        Provider { factory: factory, cached: Maybe.None }
+        Provider { storage: ProviderStorage.Deferred { factory: factory, cached: Maybe.None } }
     }
 
     /// Create an already-resolved provider with a concrete value.
     public fn of(value: T) -> Self {
-        Provider { factory: fn() -> T { panic("Provider.of: already resolved") }, cached: Maybe.Some(value) }
+        Provider { storage: ProviderStorage.Supplied { value: value, resolved: true } }
     }
 
     /// Return an owned copy of the cached value, invoking the factory on first access.
@@ -71,17 +67,27 @@ implement<T: Clone> Provider<T> {
 
     /// Borrow the cached value. The factory runs only when the cache is empty.
     public fn get_ref(&mut self) -> &T {
-        self.cached.get_or_insert_with(self.factory)
+        match &mut self.storage {
+            ProviderStorage.Supplied { value, resolved } => { *resolved = true; &*value },
+            ProviderStorage.Deferred { factory, cached } => cached.get_or_insert_with(*factory),
+        }
     }
 
     /// Returns true if the provider has already produced a value.
     public fn is_resolved(&self) -> Bool {
-        self.cached.is_some()
+        match &self.storage {
+            ProviderStorage.Supplied { resolved, .. } => *resolved,
+            ProviderStorage.Deferred { cached, .. } => cached.is_some(),
+        }
     }
 
-    /// Release the cached value so the next access invokes the factory again.
+    /// Mark the provider unresolved. Its next read reuses a supplied value
+    /// or invokes the factory again.
     public fn reset(&mut self) {
-        drop(self.cached.take());
+        match &mut self.storage {
+            ProviderStorage.Supplied { resolved, .. } => { *resolved = false; },
+            ProviderStorage.Deferred { cached, .. } => { drop(cached.take()); },
+        }
     }
 
     /// Functor map: resolve this provider and apply `f`, returning a new

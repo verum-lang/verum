@@ -113,16 +113,14 @@ fn property_reset_then_get_yields_same_value() {
 }
 
 @test
-fn property_get_after_of_does_not_run_factory() {
-    // `Provider.of(v)` constructs a resolved provider with a
-    // never-invoked panic factory. `get()` returns v WITHOUT
-    // calling the factory. The success of the next assertion
-    // proves the factory wasn't called (else the panic in `of`'s
-    // factory would fire).
+fn property_supplied_value_survives_reset() {
     let mut p = Provider.of(99);
     assert(p.is_resolved());
-    let v = p.get();
-    assert_eq(v, 99);
+    assert_eq(p.get(), 99);
+    p.reset();
+    assert(!p.is_resolved());
+    assert_eq(*p.get_ref(), 99);
+    assert(p.is_resolved());
 }
 
 // =============================================================================

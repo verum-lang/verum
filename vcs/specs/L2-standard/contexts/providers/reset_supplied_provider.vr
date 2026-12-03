@@ -1,0 +1,32 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+module reset_supplied_provider;
+mount core.context.provider.Provider;
+static mut CALLS: Int = 0;
+fn next_value() -> Int { unsafe { CALLS = CALLS + 1; CALLS * 10 } }
+fn check_value(p: &mut Provider<Int>) -> Int {
+    if !p.is_resolved() || p.get() != 43 { return 0; }
+    p.reset();
+    if p.is_resolved() { return 0; }
+    { let held: &Int = p.get_ref(); if *held != 43 { return 0; } }
+    if !p.is_resolved() { return 0; }
+    p.get()
+}
+fn check_factory(p: &mut Provider<Int>) -> Int {
+    if p.is_resolved() { return 0; }
+    let first = p.get();
+    if !p.is_resolved() || first != 10 || p.get() != first { return 0; }
+    p.reset();
+    if p.is_resolved() { return 0; }
+    let next = p.get();
+    if next == 20 && unsafe { CALLS } == 2 { first + next } else { 0 }
+}
+fn probe_supplied_reset() -> Int {
+    unsafe { CALLS = 0; }
+    let mut supplied: Provider<Int> = Provider.of(43);
+    let mut deferred: Provider<Int> = Provider.new(next_value);
+    check_value(&mut supplied) + check_factory(&mut deferred)
+}
+fn main() -> Int { if probe_supplied_reset() == 73 { 0 } else { 1 } }
