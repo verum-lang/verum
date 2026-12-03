@@ -1,0 +1,28 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: tensor ranks must match
+// @tags: math, tensor, gradients, checkpoint
+
+module checkpoint_seed_shape;
+mount core.math.advanced.{CheckpointSegment, checkpoint};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, full};
+
+type Identity is ();
+implement CheckpointSegment<Float> for Identity {
+    fn forward(&self, inputs: &[DynTensor<Float>]) -> DynTensor<Float> { inputs[0].clone() }
+    fn pullback(&self, inputs: &[DynTensor<Float>], output: &DynTensor<Float>,
+                seed: &DynTensor<Float>) -> List<DynTensor<Float>> {
+        List.of(seed.clone())
+    }
+}
+fn probe_invalid() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let segment: Identity = Identity;
+    let input = full<Float>(&[2], 4.0);
+    let tape = checkpoint(segment, List.of(input));
+    let result = tape.pullback(full<Float>(&[1, 2], 1.0));
+    0
+}
+fn main() -> Int { probe_invalid() }

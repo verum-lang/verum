@@ -52,9 +52,9 @@ module core.math.advanced;
 mount core.intrinsics.memory.list_storage_stride;
 mount super.tensor.{
     DynTensor, Tensor, DType, Device, Layout, TensorHandle,
-    zeros, ones, full, matmul, div_scalar,
+    zeros, ones, full, matmul, div_scalar, require_same_shape,
 };
-mount super.autodiff.{GradientTape, GradientScope, checkpoint, stop_gradient, with_no_grad};
+mount super.autodiff.{GradientTape, GradientScope, stop_gradient};
 mount super.gpu.{
     ComputeDevice, GPUBackend, GPUKernel, LaunchConfig, Dim3,
     GpuStream, GpuEvent, CudaGraph,
@@ -467,89 +467,109 @@ public type RoundingMode is
 // Gradient Checkpointing
 // =============================================================================
 
-// Apply gradient checkpointing to a function segment
-//
+// A segment supplies its forward value and the adjoint of that same computation.
+// The adjoint receives the replayed output and returns one gradient per input.
+public type CheckpointSegment<T: RealField> is protocol {
+    fn forward(&self, inputs: &[DynTensor<T>]) -> DynTensor<T>;
+    fn pullback(&self, inputs: &[DynTensor<T>], output: &DynTensor<T>,
+                seed: &DynTensor<T>) -> List<DynTensor<T>>;
+};
 
-// Trades compute for memory: recomputes activations during backward pass
-// instead of storing them.
-//
+// A reverse-mode tape owns its layers, initial tensors and block boundaries.
+public type GradientCheckpoint<T: RealField, S: CheckpointSegment<T>> is {
+    primal: DynTensor<T>,
+    inputs: List<DynTensor<T>>,
+    layers: List<S>,
+    boundaries: List<DynTensor<T>>,
+    interval: Int,
+};
 
-// # Parameters
-// - `segment`: Function to checkpoint
-// - `inputs`: Input tensors
-//
-
-// # Returns
-// Output tensor (forward pass computed, backward will recompute)
-//
-
-// # Example
-// ```verum
-// // Checkpoint transformer layers to reduce memory
-// fn checkpointed_layer(x: &Tensor) -> Tensor {
-//  checkpoint(
-//  |inputs| self_attention(&inputs[0]),
-//  &[x],
-//  )
-// }
-// ```
-public fn checkpoint<T, F>(
-    segment: F,
-    inputs: &[&DynTensor<T>],
-) -> DynTensor<T>
-    using [GradientTape]
-where
-    F: fn(&[&DynTensor<T>]) -> DynTensor<T>,
-    T: RealField,
-{
-    // Forward: compute without saving intermediate activations
-    let output = with_no_grad(|| segment(inputs));
-
-    // Register custom backward that recomputes
-    @vbc(GRAD_REGISTER_BACKWARD, output, |grad_output| {
-        // Recompute forward to get activations
-        let (_, grads) = @vbc(GRAD_RECORD, || segment(inputs));
-        grads.iter().zip(inputs.iter()).for_each(|(g, input)| {
-            input.accumulate_grad(&g.mul(&grad_output));
-        });
-    });
-
-    output
+fn require_cotangent<T: RealField>(value: &DynTensor<T>, gradient: &DynTensor<T>) {
+    assert(value.device() == gradient.device(), "checkpoint gradient device must match");
+    require_same_shape(value, gradient);
 }
 
-// Optimal checkpoint placement for sequential models
-//
-
-// Uses sqrt(n) checkpointing strategy for memory-optimal training.
-//
-
-// # Parameters
-// - `layers`: List of layer functions
-// - `input`: Initial input tensor
-//
-
-// # Returns
-// Final output with optimal checkpointing
-public fn optimal_checkpoint<T: RealField, F: fn(&DynTensor<T>) -> DynTensor<T>>(
-    layers: &[F],
-    input: &DynTensor<T>,
-) -> DynTensor<T>
-    using [GradientTape]
-{
-    let n = layers.len();
-    let checkpoint_interval = (n as Float).sqrt().ceil() as USize;
-
-    let mut x = input.clone();
-    for i in 0..n {
-        let lyr = &layers[i];
-        if i % checkpoint_interval == 0 && i > 0 {
-            // Checkpoint at regular intervals
-            x = checkpoint(|inputs| (*lyr)(&inputs[0]), &[&x]);
-        } else {
-            x = (*lyr)(&x);
-        }
+fn record_segments<T: RealField, S: CheckpointSegment<T>>(
+    layers: List<S>, inputs: List<DynTensor<T>>, interval: Int,
+) -> GradientCheckpoint<T, S> {
+    let count = layers.len();
+    let mut boundaries: List<DynTensor<T>> = List.new();
+    let mut current: DynTensor<T> = if count == 0 {
+        assert(inputs.len() == 1, "an empty checkpoint sequence takes one input");
+        inputs[0].clone()
+    } else {
+        layers[0].forward(inputs.as_slice())
+    };
+    for i in 1..count {
+        if i % interval == 0 { boundaries.push(current.clone()); }
+        let args: [DynTensor<T>; 1] = [current];
+        current = layers[i].forward(&args[..]);
     }
-    x
+    GradientCheckpoint { primal: current, inputs, layers, boundaries, interval }
+}
+
+// Run a segment once and save the inputs that will be needed during backward.
+public fn checkpoint<T: RealField, S: CheckpointSegment<T>>(
+    segment: S, inputs: List<DynTensor<T>>,
+) -> GradientCheckpoint<T, S> {
+    record_segments(List.of(segment), inputs, 1)
+}
+
+// Keep one activation per block of roughly sqrt(layer count) unary layers.
+public fn optimal_checkpoint<T: RealField, S: CheckpointSegment<T>>(
+    layers: List<S>, input: DynTensor<T>,
+) -> GradientCheckpoint<T, S> {
+    let count = layers.len();
+    let interval: Int = if count == 0 { 1 } else { (count as Float).sqrt().ceil() as Int };
+    record_segments(layers, List.of(input), interval)
+}
+
+implement<T: RealField, S: CheckpointSegment<T>> GradientCheckpoint<T, S> {
+    public fn value(&self) -> &DynTensor<T> { &self.primal }
+
+    // Borrow the original inputs, a saved boundary, or the preceding replayed output.
+    fn block_inputs(&self, start: Int, layer: Int,
+                    replay: &List<DynTensor<T>>) -> &[DynTensor<T>] {
+        if layer == 0 { return self.inputs.as_slice(); }
+        if layer == start {
+            let previous = start / self.interval - 1;
+            return &self.boundaries.as_slice()[previous..previous + 1];
+        }
+        let previous = layer - start - 1;
+        &replay.as_slice()[previous..previous + 1]
+    }
+
+    // Recompute each block during backward, freeing its intermediates before the previous block.
+    public fn pullback(&self, seed: DynTensor<T>) -> List<DynTensor<T>> {
+        require_cotangent(&self.primal, &seed);
+        let mut end = self.layers.len();
+        if end == 0 { return List.of(seed); }
+        let mut upstream = seed;
+        while end > 0 {
+            let start: Int = (end - 1) / self.interval * self.interval;
+            let mut replay: List<DynTensor<T>> = List.with_capacity(end - start);
+            for layer in start..end {
+                let output = self.layers[layer].forward(self.block_inputs(start, layer, &replay));
+                replay.push(output);
+            }
+            let mut layer = end;
+            while layer > start {
+                layer -= 1;
+                let output = &replay[layer - start];
+                require_cotangent(output, &upstream);
+                let inputs = self.block_inputs(start, layer, &replay);
+                let mut result = self.layers[layer].pullback(inputs, output, &upstream);
+                assert(result.len() == inputs.len(), "checkpoint gradient count must match inputs");
+                for i in 0..result.len() { require_cotangent(&inputs[i], &result[i]); }
+                if layer == 0 { return result; }
+                let next: DynTensor<T> = result.pop().expect("unary checkpoint requires one gradient");
+                upstream = next;
+            }
+            end = start;
+        }
+        // A nonempty tape always returns the gradients of its first segment.
+        unreachable()
+    }
 }
 
 // =============================================================================

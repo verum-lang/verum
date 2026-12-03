@@ -1,0 +1,106 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, gradients, checkpoint
+
+module checkpoint_segments;
+mount core.math.advanced.{CheckpointSegment, checkpoint, optimal_checkpoint};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, add, add_scalar, full, mul, mul_scalar};
+
+type ProductPlusInput is ();
+static mut product_forwards: Int = 0;
+
+implement CheckpointSegment<Float> for ProductPlusInput {
+    fn forward(&self, inputs: &[DynTensor<Float>]) -> DynTensor<Float> {
+        unsafe { product_forwards += 1; }
+        add(&mul(&inputs[0], &inputs[1]), &inputs[0])
+    }
+    fn pullback(&self, inputs: &[DynTensor<Float>], output: &DynTensor<Float>,
+                seed: &DynTensor<Float>) -> List<DynTensor<Float>> {
+        assert(output.item() == 8.0, "backward must receive recomputed primal");
+        let mut grads: List<DynTensor<Float>> = List.of(mul(seed, &add_scalar(&inputs[1], 1.0)));
+        grads.push(mul(seed, &inputs[0]));
+        grads
+    }
+}
+
+fn probe_multiple_inputs() -> Int {
+    provide ComputeDevice = CPUDevice;
+    unsafe { product_forwards = 0; }
+    let mut inputs: List<DynTensor<Float>> = List.of(full<Float>(&[1], 2.0));
+    inputs.push(full<Float>(&[1], 3.0));
+    let segment: ProductPlusInput = ProductPlusInput;
+    let tape = checkpoint(segment, inputs);
+    assert(tape.value().item() == 8.0 && unsafe { product_forwards } == 1, "initial forward");
+    let a = tape.pullback(full<Float>(&[1], 2.0));
+    assert(a.len() == 2 && a[0].item() == 8.0 && a[1].item() == 4.0, "seed two");
+    assert(unsafe { product_forwards } == 2, "one replay");
+    let b = tape.pullback(full<Float>(&[1], 3.0));
+    assert(b.len() == 2 && b[0].item() == 12.0 && b[1].item() == 6.0, "seed three");
+    assert(unsafe { product_forwards } == 3 && tape.value().item() == 8.0, "repeatable backward");
+    73
+}
+
+type Layer is { step: Int };
+static mut forward_order: Int = 0;
+static mut reverse_order: Int = 0;
+
+implement CheckpointSegment<Float> for Layer {
+    fn forward(&self, inputs: &[DynTensor<Float>]) -> DynTensor<Float> {
+        unsafe { forward_order = forward_order * 10 + self.step; }
+        match self.step {
+            2 => mul_scalar(&inputs[0], 3.0),
+            3 => add_scalar(&inputs[0], 1.0),
+            _ => mul(&inputs[0], &inputs[0]),
+        }
+    }
+    fn pullback(&self, inputs: &[DynTensor<Float>], output: &DynTensor<Float>,
+                seed: &DynTensor<Float>) -> List<DynTensor<Float>> {
+        unsafe { reverse_order = reverse_order * 10 + self.step; }
+        let grad = match self.step {
+            2 => mul_scalar(seed, 3.0),
+            3 => seed.clone(),
+            _ => mul(&mul_scalar(&inputs[0], 2.0), seed),
+        };
+        List.of(grad)
+    }
+}
+
+fn probe_checkpoint_blocks() -> Int {
+    provide ComputeDevice = CPUDevice;
+    unsafe { forward_order = 0; reverse_order = 0; }
+    let mut layers: List<Layer> = List.new();
+    for step in 1..5 { layers.push(Layer { step }); }
+    let x = full<Float>(&[1], 2.0);
+    let square = mul(&x, &x);
+    let last = add_scalar(&mul_scalar(&square, 3.0), 1.0);
+    let direct = mul(&last, &last);
+    let seed = full<Float>(&[1], -2.0);
+    let outer = mul(&mul_scalar(&last, 2.0), &seed);
+    let direct_gradient = mul(&mul_scalar(&x, 2.0), &mul_scalar(&outer, 3.0));
+    let tape = optimal_checkpoint(layers, x);
+    assert(tape.value().item() == 169.0 && unsafe { forward_order } == 1234, "four initial layers");
+    unsafe { forward_order = 0; }
+    let grads = tape.pullback(seed);
+    assert(grads.len() == 1 && grads[0].item() == -624.0, "reverse chain rule");
+    assert(tape.value().item() == direct.item() && grads[0].item() == direct_gradient.item());
+    assert(unsafe { reverse_order } == 4321 && unsafe { forward_order } == 3412, "two reverse blocks");
+    73
+}
+
+fn probe_empty_sequence() -> Int {
+    provide ComputeDevice = CPUDevice;
+    unsafe { forward_order = 0; reverse_order = 0; }
+    let layers: List<Layer> = List.new();
+    let tape = optimal_checkpoint(layers, full<Float>(&[1], -5.0));
+    let grads = tape.pullback(full<Float>(&[1], -3.0));
+    assert(tape.value().item() == -5.0 && grads.len() == 1 && grads[0].item() == -3.0);
+    assert(unsafe { forward_order } == 0 && unsafe { reverse_order } == 0);
+    73
+}
+
+fn main() -> Int {
+    if probe_multiple_inputs() + probe_checkpoint_blocks() + probe_empty_sequence() == 219 { 0 } else { 1 }
+}

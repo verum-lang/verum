@@ -1260,7 +1260,7 @@ public fn cosine_similarity_loss<T: RealField>(
 // Classification metrics (#74 Tier B)
 // =============================================================================
 
-fn require_same_shape<A, B>(a: &DynTensor<A>, b: &DynTensor<B>) {
+public(in core.math) fn require_same_shape<A, B>(a: &DynTensor<A>, b: &DynTensor<B>) {
     assert(a.rank() == b.rank(), "tensor ranks must match");
     for axis in 0..a.rank() {
         assert(a.dim(axis) == b.dim(axis), "tensor shapes must match");

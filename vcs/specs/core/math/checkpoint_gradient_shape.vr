@@ -1,0 +1,31 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: tensor shapes must match
+// @tags: math, tensor, gradients, checkpoint
+
+module checkpoint_gradient_shape;
+mount core.math.advanced.{CheckpointSegment, checkpoint};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, full};
+
+type SwappedGradient is ();
+implement CheckpointSegment<Float> for SwappedGradient {
+    fn forward(&self, inputs: &[DynTensor<Float>]) -> DynTensor<Float> { inputs[0].clone() }
+    fn pullback(&self, inputs: &[DynTensor<Float>], output: &DynTensor<Float>,
+                seed: &DynTensor<Float>) -> List<DynTensor<Float>> {
+        let mut grads: List<DynTensor<Float>> = List.of(inputs[1].clone());
+        grads.push(inputs[0].clone());
+        grads
+    }
+}
+fn probe_invalid() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let segment: SwappedGradient = SwappedGradient;
+    let mut inputs: List<DynTensor<Float>> = List.of(full<Float>(&[2], 4.0));
+    inputs.push(full<Float>(&[3], 8.0));
+    let tape = checkpoint(segment, inputs);
+    let result = tape.pullback(full<Float>(&[2], 1.0));
+    0
+}
+fn main() -> Int { probe_invalid() }
