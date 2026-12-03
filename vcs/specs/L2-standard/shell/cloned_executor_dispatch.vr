@@ -1,0 +1,34 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+module cloned_executor_dispatch;
+mount core.async.cancellation.CancellationToken;
+mount core.shell.executor.Executor;
+mount core.shell.result.ShellError;
+
+async fn probe_plain_child() -> Int {
+    let base = Executor.new();
+    let child = base.clone();
+    let cmd = "exit 23";
+    match child.sh(&cmd).await {
+        Ok(result) => if result.code() == 23 && result.stderr() == "" { 73 } else { 1 },
+        Err(_) => 2,
+    }
+}
+
+async fn probe_inherited_cancellation() -> Int {
+    let flag = CancellationToken.new();
+    flag.cancel();
+    let configured = Executor.new().with_cancel(flag);
+    let child = configured.clone();
+    let cmd = "exit 19";
+    match child.sh(&cmd).await {
+        Err(ShellError.Cancelled { .. }) => 73,
+        _ => 3,
+    }
+}
+
+async fn main() -> Int {
+    if probe_plain_child().await == 73 && probe_inherited_cancellation().await == 73 { 0 } else { 1 }
+}
