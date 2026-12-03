@@ -9801,7 +9801,7 @@ impl TypeChecker {
                                 if ty.is_some() {
                                     self.monomorphic_source_alias(&scheme, &resolved_ty, val.span)
                                 } else {
-                                    (scheme.callable_source.is_some() || !scheme.vars.is_empty()
+                                    (scheme.callable_source.is_some() || scheme.returned_value.is_some() || !scheme.vars.is_empty()
                                         || !scheme.universe_parameters().is_empty()).then_some(scheme)
                                 }
                             })
@@ -9850,6 +9850,9 @@ impl TypeChecker {
                     scheme.lending_callable_fields = self.lending_callable_fields(val);
                     if !is_mutable_binding {
                         scheme.independent_callable_fields = self.independent_callable_fields(val);
+                        if let Some(body) = self.closed_closure_returned_value(val) {
+                            scheme.returned_value = Some(Shared::new(body));
+                        }
                     }
                     // Resolve an alias while its initializer's lexical bindings
                     // are still visible (the new pattern may shadow one).

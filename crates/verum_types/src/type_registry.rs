@@ -269,7 +269,11 @@ impl TypeRegistry {
     ) {
         // Unknown metadata, host calls, context providers and receiver values
         // cannot prove that the explicitly passed values are the only inputs.
-        let explicit_inputs = scheme.callable_source.as_ref().is_some_and(|(_, source)| {
+        let explicit_inputs = scheme.callable_source.as_ref().map_or_else(|| {
+            // A local signature carries a return derivation only when its
+            // immutable initializer was a closure over its own parameters.
+            scheme.returned_value.is_some()
+        }, |(_, source)| {
             crate::core_metadata::ReceiverKind::from_declaration(source)
                 == crate::core_metadata::ReceiverKind::None
                 && source.contexts.is_empty()

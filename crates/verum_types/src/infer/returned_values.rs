@@ -1016,6 +1016,12 @@ impl TypeChecker {
                     &parameter.kind, FunctionParamKind::Regular { .. }
                 ));
         }
+        self.closed_closure_returned_value(value).is_some()
+    }
+
+    /// An exact closure with no captures can use the same return derivation as
+    /// a named function. A selected call may introduce additional inputs.
+    pub(super) fn closed_closure_returned_value(&self, value: &Expr) -> Option<ReturnedValue> {
         let ExprKind::Closure {
             params,
             body,
@@ -1024,10 +1030,10 @@ impl TypeChecker {
             ..
         } = &unparen(value).kind
         else {
-            return false;
+            return None;
         };
-        if *async_ || !contexts.is_empty() {
-            return false;
+        if *async_ || !contexts.is_empty() || params.len() > MAX_RETURNED_VALUE_STEPS {
+            return None;
         }
         let mut bindings = Map::new();
         let mut nodes = List::new();
@@ -1039,17 +1045,18 @@ impl TypeChecker {
                 ..
             } = &parameter.pattern.kind
             else {
-                return false;
+                return None;
             };
             if bindings.insert(name.name.clone(), nodes.len()).is_some() {
-                return false;
+                return None;
             }
             nodes.push(ReturnedValueNode::Parameter(index));
         }
-        append_expression(self, body, &bindings, &mut nodes).is_some()
-            // A selected callable contract is not evidence about a closure's
-            // environment. The capture consumer keeps its original boundary.
-            && !nodes.iter().any(|node| matches!(node, ReturnedValueNode::SelectedCall { .. }))
+        let result = append_expression(self, body, &bindings, &mut nodes)?;
+        if nodes.iter().any(|node| matches!(node, ReturnedValueNode::SelectedCall { .. })) {
+            return None;
+        }
+        Some(ReturnedValue { nodes, result, locals: List::new(), writes: List::new() })
     }
 
     pub(super) fn returned_value_origins(

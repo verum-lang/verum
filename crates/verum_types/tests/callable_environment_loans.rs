@@ -104,6 +104,38 @@ fn a_named_source_function_preserves_a_live_shared_capture() {
 }
 
 #[test]
+fn an_immutable_closure_can_copy_the_reference_stored_in_its_argument() {
+    let errors = diagnostics("fn preserve(outside:&Int)->Payload {
+        let value=Payload{ptr:outside,marker:3};
+        let pick=|p:&Payload| Payload{ptr:p.ptr,marker:p.marker};
+        let project=pick;
+        project(&value)
+    }");
+    assert!(errors.is_empty(), "{errors:?}");
+}
+
+#[test]
+fn an_immutable_closure_cannot_lend_a_short_arguments_inline_field() {
+    let errors = diagnostics("fn invalid(outside:&Int)->Payload {
+        let value=Payload{ptr:outside,marker:3};
+        let pick=|p:&Payload| Payload{ptr:&p.marker,marker:p.marker};
+        pick(&value)
+    }");
+    assert!(errors.iter().any(|error| error.contains("does not live long enough")), "{errors:?}");
+}
+
+#[test]
+fn a_reassigned_closure_does_not_keep_its_initial_result_proof() {
+    let errors = diagnostics("fn invalid(outside:&Int)->Payload {
+        let value=Payload{ptr:outside,marker:3};
+        let mut pick:fn(&Payload)->Payload=|p:&Payload| Payload{ptr:p.ptr,marker:p.marker};
+        pick=|p:&Payload| Payload{ptr:&p.marker,marker:p.marker};
+        pick(&value)
+    }");
+    assert!(errors.iter().any(|error| error.contains("does not live long enough")), "{errors:?}");
+}
+
+#[test]
 fn a_real_borrow_still_cannot_escape_after_a_closed_function_argument() {
     rejected("fn receive()->Payload {let local=3; let loan=&local;
         let read:fn()->Int=|| *loan; execute(closed);
