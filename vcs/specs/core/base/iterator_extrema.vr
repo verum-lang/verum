@@ -1,0 +1,90 @@
+// @test: run
+// @level: L2
+// @tags: iterator, ordering
+
+module iterator_extrema;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{Eq, Ord, PartialEq};
+
+type Reading is { key: Int, serial: Int };
+type Readings is { index: Int, length: Int };
+static mut KEY_CALLS: Int = 0;
+static mut COMPARISONS: Int = 0;
+
+fn compare_keys(left: Int, right: Int) -> Ordering {
+    if left < right { Ordering.Less }
+    else if left > right { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+implement PartialEq for Reading {
+    fn eq(&self, other: &Self) -> Bool { self.key == other.key }
+}
+implement Eq for Reading {}
+implement Ord for Reading {
+    fn cmp(&self, other: &Self) -> Ordering { compare_keys(self.key, other.key) }
+}
+
+implement Iterator for Readings {
+    type Item = Reading;
+    fn next(&mut self) -> Maybe<Reading> {
+        if self.index >= self.length { return Maybe.None; }
+        let serial = self.index;
+        self.index += 1;
+        let key = match serial { 0 => 2, 1 => 1, 2 => 4, 3 => 1, _ => 4 };
+        Maybe.Some(Reading { key: key, serial: serial })
+    }
+}
+
+fn descending(left: &Reading, right: &Reading) -> Ordering {
+    unsafe { COMPARISONS += 1; }
+    compare_keys(right.key, left.key)
+}
+
+fn reverse_key(item: &Reading) -> Int {
+    unsafe { KEY_CALLS += 1; }
+    10 - item.key
+}
+fn serial_of(result: Maybe<Reading>) -> Int {
+    match result { Maybe.Some(item) => item.serial, Maybe.None => -1 }
+}
+
+fn probe_first_extrema() -> Int {
+    let lowest = serial_of(Readings { index: 0, length: 5 }.min());
+    let highest = serial_of(Readings { index: 0, length: 5 }.max());
+    let low_key = serial_of(Readings { index: 0, length: 5 }.min_by_key(reverse_key));
+    let high_key = serial_of(Readings { index: 0, length: 5 }.max_by_key(reverse_key));
+    let low_cmp = serial_of(Readings { index: 0, length: 5 }.min_by(descending));
+    let high_cmp = serial_of(Readings { index: 0, length: 5 }.max_by(descending));
+    match (lowest, highest, low_key, high_key, low_cmp, high_cmp) {
+        (1, 2, 2, 1, 2, 1) => 73,
+        _ => 0,
+    }
+}
+
+fn probe_empty_and_singleton() -> Int {
+    let low = serial_of(Readings { index: 0, length: 0 }.min());
+    let high = serial_of(Readings { index: 0, length: 0 }.max_by_key(reverse_key));
+    let single = serial_of(Readings { index: 0, length: 1 }.min_by(descending));
+    match (low, high, single) { (-1, -1, 0) => 73, _ => 0 }
+}
+
+fn probe_comparison_counts() -> Int {
+    unsafe { KEY_CALLS = 0; COMPARISONS = 0; }
+    let high = serial_of(Readings { index: 0, length: 5 }.max_by_key(reverse_key));
+    let low = serial_of(Readings { index: 0, length: 5 }.min_by(descending));
+    let _ = Readings { index: 0, length: 1 }.min_by_key(reverse_key);
+    let _ = Readings { index: 0, length: 0 }.max_by(descending);
+    match (high, low, unsafe { KEY_CALLS }, unsafe { COMPARISONS }) {
+        (1, 2, 8, 4) => 73,
+        _ => 0,
+    }
+}
+
+fn main() {
+    assert_eq(probe_first_extrema(), 73);
+    assert_eq(probe_empty_and_singleton(), 73);
+    assert_eq(probe_comparison_counts(), 73);
+}

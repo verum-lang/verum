@@ -524,31 +524,57 @@ public type Iterator is protocol {
     // =========================================================================
 
     /// Find maximum element.
-    fn max(self) -> Maybe<Self.Item>
+    fn max(mut self) -> Maybe<Self.Item>
     where Self.Item: Ord {
-        self.reduce(|a, b| if a >= b { a } else { b })
+        let mut selected: Maybe<Self.Item> = Maybe.None;
+        while let Maybe.Some(item) = self.next() {
+            let replace = match &selected {
+                Maybe.Some(previous) => item.gt(previous),
+                Maybe.None => true,
+            };
+            if replace { selected = Maybe.Some(item); }
+        }
+        selected
     }
 
     /// Find minimum element.
-    fn min(self) -> Maybe<Self.Item>
+    fn min(mut self) -> Maybe<Self.Item>
     where Self.Item: Ord {
-        self.reduce(|a, b| if a <= b { a } else { b })
+        let mut selected: Maybe<Self.Item> = Maybe.None;
+        while let Maybe.Some(item) = self.next() {
+            let replace = match &selected {
+                Maybe.Some(previous) => item.lt(previous),
+                Maybe.None => true,
+            };
+            if replace { selected = Maybe.Some(item); }
+        }
+        selected
     }
 
     /// Find maximum by key function.
     fn max_by_key<B: Ord, F: fn(&Self.Item) -> B>(mut self, f: F) -> Maybe<Self.Item> {
-        let first = self.next()?;
-        Maybe.Some(self.fold(first, |max_item, item| {
-            if f(&item) > f(&max_item) { item } else { max_item }
-        }))
+        let mut selected: Maybe<Self.Item> = Maybe.None;
+        while let Maybe.Some(item) = self.next() {
+            let replace = match &selected {
+                Maybe.Some(previous) => f(&item) > f(previous),
+                Maybe.None => true,
+            };
+            if replace { selected = Maybe.Some(item); }
+        }
+        selected
     }
 
     /// Find minimum by key function.
     fn min_by_key<B: Ord, F: fn(&Self.Item) -> B>(mut self, f: F) -> Maybe<Self.Item> {
-        let first = self.next()?;
-        Maybe.Some(self.fold(first, |min_item, item| {
-            if f(&item) < f(&min_item) { item } else { min_item }
-        }))
+        let mut selected: Maybe<Self.Item> = Maybe.None;
+        while let Maybe.Some(item) = self.next() {
+            let replace = match &selected {
+                Maybe.Some(previous) => f(&item) < f(previous),
+                Maybe.None => true,
+            };
+            if replace { selected = Maybe.Some(item); }
+        }
+        selected
     }
 
     /// Find maximum by comparator function.
@@ -560,24 +586,28 @@ public type Iterator is protocol {
     // collision, so bare `Greater` / `Less` resolution is
     // first-wins arbitrary across modules).
     fn max_by<F: fn(&Self.Item, &Self.Item) -> Ordering>(mut self, cmp: F) -> Maybe<Self.Item> {
-        let first = self.next()?;
-        Maybe.Some(self.fold(first, |max_item, item| {
-            match cmp(&item, &max_item) {
-                Ordering.Greater => item,
-                _ => max_item,
-            }
-        }))
+        let mut selected: Maybe<Self.Item> = Maybe.None;
+        while let Maybe.Some(item) = self.next() {
+            let replace = match &selected {
+                Maybe.Some(previous) => cmp(&item, previous) is Ordering.Greater,
+                Maybe.None => true,
+            };
+            if replace { selected = Maybe.Some(item); }
+        }
+        selected
     }
 
     /// Find minimum by comparator function.
     fn min_by<F: fn(&Self.Item, &Self.Item) -> Ordering>(mut self, cmp: F) -> Maybe<Self.Item> {
-        let first = self.next()?;
-        Maybe.Some(self.fold(first, |min_item, item| {
-            match cmp(&item, &min_item) {
-                Ordering.Less => item,
-                _ => min_item,
-            }
-        }))
+        let mut selected: Maybe<Self.Item> = Maybe.None;
+        while let Maybe.Some(item) = self.next() {
+            let replace = match &selected {
+                Maybe.Some(previous) => cmp(&item, previous) is Ordering.Less,
+                Maybe.None => true,
+            };
+            if replace { selected = Maybe.Some(item); }
+        }
+        selected
     }
 
     /// Find both minimum and maximum in a single pass.
