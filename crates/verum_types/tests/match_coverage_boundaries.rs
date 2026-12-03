@@ -163,3 +163,35 @@ fn refined_matches_keep_their_declared_domain_in_both_directions() {
         );
     }
 }
+
+#[test]
+fn nested_variant_coverage_follows_each_tuple_field() {
+    let definitions = "type Side<T> is Hit(T) | Miss; type Step<T> is Yield(T) | End;";
+    for checking in [true, false] {
+        let ty = "value:Step<(Side<Int>,Side<Bool>)>";
+        let all = "match value { Step.End => 1, Step.Yield((Side.Miss, _)) => 2,
+            Step.Yield((Side.Hit(_), Side.Miss)) => 3,
+            Step.Yield((Side.Hit(_), Side.Hit(_))) => 4 }";
+        let found = errors(definitions, ty, all, checking);
+        assert!(found.is_empty(), "{found:?}");
+        let guarded = "match value { Step.End => 1, Step.Yield((Side.Miss, _)) => 2,
+            Step.Yield((Side.Hit(_), Side.Miss)) => 3,
+            Step.Yield((Side.Hit(_), Side.Hit(_))) if false => 4 }";
+        let found = errors(definitions, ty, guarded, checking);
+        assert!(
+            found
+                .iter()
+                .any(|e| e.contains("coverage is not established")),
+            "{found:?}"
+        );
+        let missing = "match value { Step.End => 1, Step.Yield((Side.Miss, _)) => 2,
+            Step.Yield((Side.Hit(_), Side.Miss)) => 3 }";
+        let found = errors(definitions, ty, missing, checking);
+        assert!(
+            found
+                .iter()
+                .any(|e| e.contains("E0601") && e.contains("Yield")),
+            "{found:?}"
+        );
+    }
+}

@@ -618,6 +618,13 @@ impl TypeChecker {
                 .collect::<Result<_>>()?;
             return Ok(Type::Variant(deep));
         }
+        if let Type::Tuple(elements) = &expanded {
+            let fields = elements
+                .iter()
+                .map(|field| self.expand_scrut_deep(field, depth - 1))
+                .collect::<Result<List<_>>>()?;
+            return Ok(Type::Tuple(fields));
+        }
         Ok(expanded)
     }
 
