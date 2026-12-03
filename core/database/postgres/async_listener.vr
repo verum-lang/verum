@@ -59,7 +59,7 @@ mount core.async.channel.{
     Sender, Receiver, OneshotSender, TryRecvError,
     bounded_channel, oneshot,
 };
-mount core.async.task.{WorkerOperation, JoinHandle, spawn_worker_operation};
+mount core.async.task.{WorkerOperation, JoinHandle, spawn_worker_operation, yield_now};
 mount core.sync.Send;
 
 // =============================================================================
@@ -219,7 +219,7 @@ implement WorkerOperation for ListenerJob {
     async fn run(self) -> () { start_listener(self) }
 }
 
-fn start_listener(job: ListenerJob) {
+async fn start_listener(job: ListenerJob) {
     let ListenerJob { cfg, cmd_rx, ready } = job;
     let mut conn = match core.database.postgres.connection.connect(&cfg) {
         Result.Ok(conn) => conn,
@@ -250,13 +250,15 @@ fn dispatch(subscribers: &List<(Text, Sender<Notification>)>, notif: &Notificati
     }
 }
 
-fn run_actor(
+async fn run_actor(
     mut conn: PgConnection,
     mut cmd_rx: Receiver<ListenerCommand>,
 ) {
     let mut subscribers: List<(Text, Sender<Notification>)> = List.new();
 
     loop {
+        // The client can enqueue its next command before this turn waits on the socket.
+        yield_now().await;
         // Drain pending control commands.
         loop {
             match cmd_rx.try_recv() {

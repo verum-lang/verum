@@ -1,0 +1,70 @@
+mount core.async.channel.TryRecvError;
+mount core.async.waker.{Context, noop_waker};
+mount core.database.postgres.config.{PgConfig, PgTlsMode};
+mount core.database.postgres.async_listener.connect_listener_async;
+
+async fn listener_request(port: Int, disconnect: Bool) -> Int {
+    let cfg = PgConfig.new("127.0.0.1", port, "worker", "", "worker").with_tls(PgTlsMode.PtmDisable);
+    let listener = match connect_listener_async(cfg).await {
+        Result.Ok(listener) => listener,
+        Result.Err(_) => { return -1; }
+    };
+    if disconnect { return 73; }
+
+    let mut slow = match listener.subscribe(&"job_a", 1).await {
+        Result.Ok(messages) => messages,
+        Result.Err(_) => { return -2; }
+    };
+    let mut fast = match listener.subscribe(&"job_a", 4).await {
+        Result.Ok(messages) => messages,
+        Result.Err(_) => { return -3; }
+    };
+    if !listener.listen(&"job_a").await.is_ok() { return -4; }
+    for pid in [41, 42, 73] {
+        match fast.recv_fut().await {
+            Maybe.Some(notification) => {
+                if notification.sender_pid != pid || notification.channel != "job_a" { return -5; }
+                if pid == 73 && notification.payload != "live-73" { return -6; }
+            }
+            Maybe.None => { return -7; }
+        }
+    }
+    match slow.try_recv() {
+        Result.Ok(notification) => { if notification.sender_pid != 41 { return -8; } }
+        Result.Err(_) => { return -9; }
+    }
+    if !(slow.try_recv() is Result.Err(TryRecvError.Empty)) { return -10; }
+    if !listener.unlisten(&"job_a").await.is_ok() { return -11; }
+    if !listener.close().await.is_ok() { return -12; }
+    73
+}
+
+type ListenerClient is { port: Int, disconnect: Bool };
+implement Send for ListenerClient {}
+implement Future for ListenerClient {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        Poll.Ready(listener_request(self.port, self.disconnect))
+    }
+}
+
+async fn listener_checkpoint() {}
+
+fn worker_duplex(port: Int, disconnect: Bool) -> Int {
+    let runtime = AsyncRuntime.new();
+    let mut client = runtime.spawn(ListenerClient { port, disconnect });
+    let waker = noop_waker();
+    let mut ctx = Context.from_waker(&waker);
+    for turn in 0..1000 {
+        runtime.run_until_idle();
+        match client.poll(&mut ctx) {
+            Poll.Ready(Result.Ok(value)) => {
+                listener_checkpoint().await;
+                return value;
+            }
+            Poll.Ready(Result.Err(_)) => { return -13; }
+            Poll.Pending => { listener_checkpoint().await; }
+        }
+    }
+    -14
+}

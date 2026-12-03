@@ -106,13 +106,13 @@ mount core.database.postgres.wire.backend.NotificationResponse;
 /// carries its channel name for diagnostics / metrics labels).
 public type Notification is {
     /// Channel name, exactly as the producer passed it to `NOTIFY`.
-    public(in core.database.postgres) channel: Text,
+    public channel: Text,
     /// Payload string. Empty when the producer omitted it.
-    payload: Text,
+    public payload: Text,
     /// Postgres backend pid that emitted the notification — useful
     /// for filtering self-emitted events ("don't react to my own
     /// NOTIFY") and for distributed-trace correlation.
-    sender_pid: Int,
+    public sender_pid: Int,
     /// Wall-clock at the moment the dispatcher received the
     /// frame. Monotonic; useful for staleness checks when the
     /// dispatcher backpressures.
