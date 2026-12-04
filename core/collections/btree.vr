@@ -206,28 +206,10 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn remove(&mut self, key: &K) -> Maybe<V>
     where K: Clone, V: Clone
     {
-        if self.root.is_none() {
-            return Maybe.None;
+        match self.remove_entry(key) {
+            Maybe.Some((stored, value)) => { drop(stored); Maybe.Some(value) },
+            Maybe.None => Maybe.None,
         }
-
-        let res = match &mut self.root {
-            Maybe.Some(root_ref) => self.remove_from_node(root_ref, key),
-            Maybe.None           => Maybe.None,
-        };
-
-        // If root became empty && has a child, make child the new root
-        if let Maybe.Some(ref mut root) = self.root {
-            if root.keys.is_empty() && !root.children.is_empty() {
-                self.root = Maybe.Some(root.children.remove(0));
-            } else if root.keys.is_empty() {
-                self.root = Maybe.None;
-            }
-        }
-
-        if res.is_some() {
-            self.len = self.len - 1;
-        }
-        res
     }
 
     /// Gets the first key-value pair in the map.
@@ -256,34 +238,14 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn pop_first(&mut self) -> Maybe<(K, V)>
     where K: Clone
     {
-        match self.first_key_value() {
-            Maybe.None => Maybe.None,
-            Maybe.Some(pair) => {
-                let key = pair.0.clone();
-                let value = self.remove(&key);
-                match value {
-                    Maybe.None => Maybe.None,
-                    Maybe.Some(v) => Maybe.Some((key, v)),
-                }
-            }
-        }
+        self.pop_edge(true)
     }
 
     /// Removes and returns the last (maximum) key-value pair.
     public fn pop_last(&mut self) -> Maybe<(K, V)>
     where K: Clone
     {
-        match self.last_key_value() {
-            Maybe.None => Maybe.None,
-            Maybe.Some(pair) => {
-                let key = pair.0.clone();
-                let value = self.remove(&key);
-                match value {
-                    Maybe.None => Maybe.None,
-                    Maybe.Some(v) => Maybe.Some((key, v)),
-                }
-            }
-        }
+        self.pop_edge(false)
     }
 
     /// Returns an iterator over the map's key-value pairs in sorted order.
@@ -402,11 +364,15 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn remove_entry(&mut self, key: &K) -> Maybe<(K, V)>
     where K: Clone, V: Clone
     {
-        let key_clone = key.clone();
-        match self.remove(key) {
-            Maybe.None => Maybe.None,
-            Maybe.Some(v) => Maybe.Some((key_clone, v)),
+        if self.len == 0 { return Maybe.None; }
+        if self.len == 1 {
+            let (_, found) = BTreeNode<K, V>.position(self.root.as_ref().expect("BTreeMap root").as_ref(), key);
+            if !found { return Maybe.None; }
+            return self.take_only_entry();
         }
+        let prior: Maybe<(K, V)> = BTreeNode<K, V>.remove_root(self.root.as_mut().expect("BTreeMap root"), key);
+        if prior.is_some() { self.len = self.len - 1; }
+        prior
     }
 
     /// Retains only the elements specified by the predicate.
@@ -583,232 +549,21 @@ implement<K: Ord, V> BTreeMap<K, V> {
         self.search_node_mut(&mut node.children[i], key)
     }
 
-    fn remove_from_node(&mut self, node: &mut Heap<BTreeNode<K, V>>, key: &K) -> Maybe<V>
-    where K: Clone, V: Clone
-    {
-        // Find position of key
-        let mut i = 0;
-        let keys_len = node.keys.len();
-        while i < keys_len {
-            if *key > node.keys[i] {
-                i = i + 1;
-            } else {
-                break;
-            }
-        }
-
-        let key_found = if i < keys_len {
-            *key == node.keys[i]
-        } else {
-            false
-        };
-
-        let is_leaf = node.is_leaf;
-
-        // Key is in this node
-        if key_found {
-            if is_leaf {
-                // Simple case: remove from leaf
-                node.keys.remove(i);
-                return Maybe.Some(node.values.remove(i));
-            } else {
-                // Internal node: replace with predecessor || successor
-                return self.remove_from_internal(node, i);
-            }
-        }
-
-        // Key not in this node
-        if is_leaf {
-            return Maybe.None;
-        }
-
-        // Ensure child has enough keys
-        let child_is_min = node.children[i].keys.len() == MIN_KEYS;
-        if child_is_min {
-            self.fill_child(node, i);
-        }
-
-        // Recurse (index might have changed after fill)
-        let children_len = node.children.len();
-        if i >= children_len {
-            self.remove_from_node(&mut node.children[i - 1], key)
-        } else {
-            self.remove_from_node(&mut node.children[i], key)
-        }
+    fn take_only_entry(&mut self) -> Maybe<(K, V)> {
+        let mut single: Heap<BTreeNode<K, V>> = self.root.take().expect("BTreeMap root");
+        self.len = 0;
+        let root = single.as_mut();
+        let key = root.keys.remove(0);
+        let value = root.values.remove(0);
+        Maybe.Some((key, value))
     }
 
-    fn remove_from_internal(&mut self, node: &mut Heap<BTreeNode<K, V>>, idx: Int) -> Maybe<V>
-    where K: Clone, V: Clone
-    {
-        let key = node.keys[idx].clone();
-
-        // If predecessor child has enough keys, replace with predecessor
-        if node.children[idx].keys.len() >= B {
-            let (pred_key, pred_value) = self.get_predecessor(&mut node.children[idx]);
-            node.keys[idx] = pred_key;
-            let old_value = replace(&mut node.values[idx], pred_value);
-            self.remove_from_node(&mut node.children[idx], &node.keys[idx]);
-            return Maybe.Some(old_value);
-        }
-
-        // If successor child has enough keys, replace with successor
-        if node.children[idx + 1].keys.len() >= B {
-            let (succ_key, succ_value) = self.get_successor(&mut node.children[idx + 1]);
-            node.keys[idx] = succ_key;
-            let old_value = replace(&mut node.values[idx], succ_value);
-            self.remove_from_node(&mut node.children[idx + 1], &node.keys[idx]);
-            return Maybe.Some(old_value);
-        }
-
-        // Merge children && delete from merged node
-        self.merge_children(node, idx);
-        self.remove_from_node(&mut node.children[idx], &key)
-    }
-
-    fn get_predecessor(&self, node: &mut Heap<BTreeNode<K, V>>) -> (K, V)
-    where K: Clone, V: Clone
-    {
-        if node.is_leaf {
-            let last_idx = node.keys.len() - 1;
-            (node.keys[last_idx].clone(), node.values[last_idx].clone())
-        } else {
-            let last_idx = node.children.len() - 1;
-            self.get_predecessor(&mut node.children[last_idx])
-        }
-    }
-
-    fn get_successor(&self, node: &mut Heap<BTreeNode<K, V>>) -> (K, V)
-    where K: Clone, V: Clone
-    {
-        if node.is_leaf {
-            (node.keys[0].clone(), node.values[0].clone())
-        } else {
-            self.get_successor(&mut node.children[0])
-        }
-    }
-
-    fn fill_child(&mut self, node: &mut Heap<BTreeNode<K, V>>, idx: Int)
-    where K: Clone, V: Clone
-    {
-        // Try borrowing from left sibling
-        if idx > 0 && node.children[idx - 1].keys.len() >= B {
-            self.borrow_from_prev(node, idx);
-        }
-        // Try borrowing from right sibling
-        else if idx < node.children.len() - 1 && node.children[idx + 1].keys.len() >= B {
-            self.borrow_from_next(node, idx);
-        }
-        // Merge with sibling
-        else {
-            if idx < node.children.len() - 1 {
-                self.merge_children(node, idx);
-            } else {
-                self.merge_children(node, idx - 1);
-            }
-        }
-    }
-
-    fn borrow_from_prev(&mut self, node: &mut Heap<BTreeNode<K, V>>, idx: Int)
-    where K: Clone, V: Clone
-    {
-        // Get parent key to move to child
-        let parent_key = node.keys[idx - 1].clone();
-        let parent_value = node.values[idx - 1].clone();
-
-        // Get data from sibling first (releases borrow after scope)
-        let sibling_is_leaf = node.children[idx - 1].is_leaf;
-        let (sibling_key, sibling_value, maybe_sibling_child) = {
-            let sibling = &mut node.children[idx - 1];
-            let last_key_idx = sibling.keys.len() - 1;
-            let key = sibling.keys.remove(last_key_idx);
-            let value = sibling.values.remove(last_key_idx);
-            let child = if !sibling_is_leaf {
-                let last_child_idx = sibling.children.len() - 1;
-                Maybe.Some(sibling.children.remove(last_child_idx))
-            } else {
-                Maybe.None
-            };
-            (key, value, child)
-        };
-
-        // Update parent
-        node.keys[idx - 1] = sibling_key;
-        node.values[idx - 1] = sibling_value;
-
-        // Update child
-        {
-            let child = &mut node.children[idx];
-            child.keys.insert(0, parent_key);
-            child.values.insert(0, parent_value);
-            if let Maybe.Some(c) = maybe_sibling_child {
-                child.children.insert(0, c);
-            }
-        }
-    }
-
-    fn borrow_from_next(&mut self, node: &mut Heap<BTreeNode<K, V>>, idx: Int)
-    where K: Clone, V: Clone
-    {
-        // Get parent key to move to child
-        let parent_key = node.keys[idx].clone();
-        let parent_value = node.values[idx].clone();
-
-        // Get data from sibling first (releases borrow after scope)
-        let sibling_is_leaf = node.children[idx + 1].is_leaf;
-        let (sibling_key, sibling_value, maybe_sibling_child) = {
-            let sibling = &mut node.children[idx + 1];
-            let key = sibling.keys.remove(0);
-            let value = sibling.values.remove(0);
-            let child = if !sibling_is_leaf {
-                Maybe.Some(sibling.children.remove(0))
-            } else {
-                Maybe.None
-            };
-            (key, value, child)
-        };
-
-        // Update parent
-        node.keys[idx] = sibling_key;
-        node.values[idx] = sibling_value;
-
-        // Update child
-        {
-            let child = &mut node.children[idx];
-            child.keys.push(parent_key);
-            child.values.push(parent_value);
-            if let Maybe.Some(c) = maybe_sibling_child {
-                child.children.push(c);
-            }
-        }
-    }
-
-    fn merge_children(&mut self, node: &mut Heap<BTreeNode<K, V>>, idx: Int) {
-        // Remove sibling and parent key/value first (before borrowing child)
-        let sibling = node.children.remove(idx + 1);
-        let parent_key = node.keys.remove(idx);
-        let parent_value = node.values.remove(idx);
-
-        // Now we can safely borrow child
-        let child = &mut node.children[idx];
-
-        // Move key from parent to child
-        child.keys.push(parent_key);
-        child.values.push(parent_value);
-
-        // Move all keys/values from sibling
-        for key in sibling.keys {
-            child.keys.push(key);
-        }
-        for value in sibling.values {
-            child.values.push(value);
-        }
-
-        // Move children if internal
-        if !child.is_leaf {
-            for c in sibling.children {
-                child.children.push(c);
-            }
-        }
+    fn pop_edge(&mut self, first: Bool) -> Maybe<(K, V)> {
+        if self.len == 0 { return Maybe.None; }
+        if self.len == 1 { return self.take_only_entry(); }
+        let entry: (K, V) = BTreeNode<K, V>.pop_root(self.root.as_mut().expect("BTreeMap root"), first);
+        self.len = self.len - 1;
+        Maybe.Some(entry)
     }
 
     fn find_min(&self, node: &Heap<BTreeNode<K, V>>) -> Maybe<(&K, &V)> {
@@ -1296,6 +1051,134 @@ implement<K: Ord, V> BTreeNode<K, V> {
             return prior;
         }
         let prior: Maybe<V> = BTreeNode<K, V>.insert_node(root.as_mut(), key, value);
+        prior
+    }
+
+    fn shrink_root(root: &mut Heap<BTreeNode<K, V>>) {
+        if root.keys.is_empty() && !root.is_leaf {
+            let child: Heap<BTreeNode<K, V>> = {
+                let parent = root.as_mut();
+                parent.children.remove(0)
+            };
+            drop(replace(root, child));
+        }
+    }
+
+    fn remove_root(root: &mut Heap<BTreeNode<K, V>>, key: &K) -> Maybe<(K, V)> {
+        let prior: Maybe<(K, V)> = BTreeNode<K, V>.remove_key(root.as_mut(), key);
+        BTreeNode<K, V>.shrink_root(root);
+        prior
+    }
+
+    fn pop_root(root: &mut Heap<BTreeNode<K, V>>, first: Bool) -> (K, V) {
+        let prior: (K, V) = BTreeNode<K, V>.take_edge(root.as_mut(), first);
+        BTreeNode<K, V>.shrink_root(root);
+        prior
+    }
+
+    /// Remove the separator and move its right sibling into the left child.
+    fn merge_at(parent: &mut BTreeNode<K, V>, at: Int) {
+        let mut sibling: Heap<BTreeNode<K, V>> = parent.children.remove(at + 1);
+        let key = parent.keys.remove(at);
+        let value = parent.values.remove(at);
+        let left = parent.children[at].as_mut();
+        left.keys.push(key);
+        left.values.push(value);
+        let right = sibling.as_mut();
+        while !right.keys.is_empty() {
+            let next_key = right.keys.remove(0);
+            let next_value = right.values.remove(0);
+            left.keys.push(next_key);
+            left.values.push(next_value);
+        }
+        while !right.children.is_empty() {
+            let child = right.children.remove(0);
+            left.children.push(child);
+        }
+    }
+
+    /// Transfer one edge entry from a sibling through the parent separator.
+    fn rotate(parent: &mut BTreeNode<K, V>, at: Int, from_left: Bool) {
+        let other = if from_left { at - 1 } else { at + 1 };
+        let separator = if from_left { at - 1 } else { at };
+        let mut donor: Heap<BTreeNode<K, V>> = parent.children.remove(other);
+        let (key, value, edge) = {
+            let source = donor.as_mut();
+            let i = if from_left { source.keys.len() - 1 } else { 0 };
+            let key = source.keys.remove(i);
+            let value = source.values.remove(i);
+            let edge: Maybe<Heap<BTreeNode<K, V>>> = if source.is_leaf {
+                Maybe.None
+            } else {
+                let j = if from_left { source.children.len() - 1 } else { 0 };
+                Maybe.Some(source.children.remove(j))
+            };
+            (key, value, edge)
+        };
+        parent.children.insert(other, donor);
+        let lower = parent.keys.remove(separator);
+        let entry = parent.values.remove(separator);
+        parent.keys.insert(separator, key);
+        parent.values.insert(separator, value);
+        let child = parent.children[at].as_mut();
+        let i = if from_left { 0 } else { child.keys.len() };
+        child.keys.insert(i, lower);
+        child.values.insert(i, entry);
+        if edge.is_some() {
+            let j = if from_left { 0 } else { child.children.len() };
+            child.children.insert(j, edge.unwrap());
+        }
+    }
+
+    fn repair_child(parent: &mut BTreeNode<K, V>, at: Int) {
+        if parent.children[at].keys.len() >= MIN_KEYS { return; }
+        if at > 0 && parent.children[at - 1].keys.len() > MIN_KEYS {
+            BTreeNode<K, V>.rotate(parent, at, true);
+        } else if at + 1 < parent.children.len() && parent.children[at + 1].keys.len() > MIN_KEYS {
+            BTreeNode<K, V>.rotate(parent, at, false);
+        } else {
+            let separator = if at > 0 { at - 1 } else { 0 };
+            BTreeNode<K, V>.merge_at(parent, separator);
+        }
+    }
+
+    fn take_child_edge(children: &mut List<Heap<BTreeNode<K, V>>>, at: Int, first: Bool) -> (K, V) {
+        let prior: (K, V) = BTreeNode<K, V>.take_edge(children[at].as_mut(), first);
+        prior
+    }
+
+    fn take_edge(node: &mut BTreeNode<K, V>, first: Bool) -> (K, V) {
+        if node.is_leaf {
+            let i = if first { 0 } else { node.keys.len() - 1 };
+            let key = node.keys.remove(i);
+            let value = node.values.remove(i);
+            return (key, value);
+        }
+        let i = if first { 0 } else { node.children.len() - 1 };
+        let prior: (K, V) = BTreeNode<K, V>.take_edge(node.children[i].as_mut(), first);
+        BTreeNode<K, V>.repair_child(node, i);
+        prior
+    }
+
+    fn remove_key(node: &mut BTreeNode<K, V>, key: &K) -> Maybe<(K, V)> {
+        let (at, found) = BTreeNode<K, V>.position(node, key);
+        if found {
+            if node.is_leaf {
+                let prior_key = node.keys.remove(at);
+                let prior_value = node.values.remove(at);
+                return Maybe.Some((prior_key, prior_value));
+            }
+            let prior_key = node.keys.remove(at);
+            let prior_value = node.values.remove(at);
+            let (replacement, entry) = BTreeNode<K, V>.take_child_edge(&mut node.children, at, false);
+            node.keys.insert(at, replacement);
+            node.values.insert(at, entry);
+            BTreeNode<K, V>.repair_child(node, at);
+            return Maybe.Some((prior_key, prior_value));
+        }
+        if node.is_leaf { return Maybe.None; }
+        let prior: Maybe<(K, V)> = BTreeNode<K, V>.remove_key(node.children[at].as_mut(), key);
+        if prior.is_some() { BTreeNode<K, V>.repair_child(node, at); }
         prior
     }
 

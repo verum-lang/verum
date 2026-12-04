@@ -1,0 +1,99 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, btree, ordering
+// @expected-exit: 0
+
+module btree_ordered_removal;
+mount core.collections.btree.BTreeMap;
+mount core.base.protocols.{Clone, Eq, Ord, PartialEq};
+mount core.base.ordering.Ordering;
+
+type Key is { order: Int, serial: Int };
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Self) -> Bool { self.order == other.order }
+}
+
+implement Eq for Key {}
+
+implement Clone for Key {
+    fn clone(&self) -> Self { Key { order: self.order, serial: self.serial } }
+}
+
+implement Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.order > other.order { Ordering.Less }
+        else if self.order < other.order { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+}
+
+fn probe_original_key() -> Int {
+    let mut tree: BTreeMap<Key, Int> = BTreeMap.new();
+    let mut i = 0;
+    while i < 90 { tree.insert(Key { order: i, serial: i + 2000 }, i + 600); i = i + 1; }
+    i = 0;
+    while i < 90 {
+        let k = (37 * i) % 90;
+        let query = Key { order: k, serial: -1 };
+        match tree.remove_entry(&query) {
+            Maybe.Some((actual, value)) => if actual.order != k || actual.serial != k + 2000 || value != k + 600 { return 2; },
+            Maybe.None => return 3,
+        }
+        i = i + 1;
+    }
+    if tree.len() == 0 { 73 } else { 4 }
+}
+
+fn probe_deletion() -> Int {
+    let mut entries: BTreeMap<Int, Int> = BTreeMap.new();
+    if entries.remove(&0).is_some() { return 1; }
+    let mut i = 0;
+    while i < 137 { entries.insert(i, i + 700); i = i + 1; }
+    if entries.remove(&(-1)).is_some() { return 2; }
+    let mut step = 0;
+    while step < 137 {
+        let key = (step * 53) % 137;
+        match entries.remove(&key) {
+            Maybe.Some(prior) => if prior != key + 700 { return 3; },
+            Maybe.None => return 4,
+        }
+        if entries.len() != 136 - step || entries.remove(&key).is_some() { return 5; }
+        if step % 19 == 0 {
+            let mut j = 0;
+            while j < 137 {
+                let other = (j * 53) % 137;
+                match entries.get(&other) {
+                    Maybe.Some(value) => if j <= step || value != other + 700 { return 6; },
+                    Maybe.None => if j > step { return 7; },
+                }
+                j = j + 1;
+            }
+        }
+        step = step + 1;
+    }
+    if entries.get(&3).is_some() { return 8; }
+    entries.insert(11, 73);
+    entries.get(&11).expect("reinserted")
+}
+
+fn probe_edges() -> Int {
+    let mut entries: BTreeMap<Int, Int> = BTreeMap.new();
+    if entries.pop_first().is_some() || entries.pop_last().is_some() { return 1; }
+    let mut i = 0;
+    while i < 137 { let key = (i * 53) % 137; entries.insert(key, 500 + key); i = i + 1; }
+    i = 0;
+    while i < 68 {
+        let (left, first) = entries.pop_first().expect("minimum");
+        let (right, last) = entries.pop_last().expect("maximum");
+        if left != i || right != 136 - i || first != 500 + left || last != 500 + right { return 2; }
+        i = i + 1;
+    }
+    let (middle, value) = entries.pop_last().expect("middle");
+    if middle == 68 && value == 568 && entries.is_empty() && entries.pop_first().is_none() { 73 } else { 3 }
+}
+
+fn main() -> Int {
+    if probe_deletion() == 73 && probe_edges() == 73 && probe_original_key() == 73 { 0 } else { 1 }
+}
