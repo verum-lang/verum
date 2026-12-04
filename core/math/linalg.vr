@@ -1058,39 +1058,53 @@ fn substitute_ordered<T: Field>(
     coefficients: List<T>, order: List<Int>, n: Int, b: &Vector<T>, factors: TriangularFactors,
 ) -> Vector<T> {
     assert(b.len == n, "dimension mismatch");
-    let mut forward: List<T> = List.with_capacity(n);
-    for i in 0..n {
-        let row: Int = order[i];
-        let mut sum = b.data[row];
-        for j in 0..i {
-            let coefficient = coefficients[i * n + j];
-            sum = sum - coefficient * forward[j];
+    let rhs: List<T> = [b.data[i] for i in 0..n];
+    let substitution = Substitution { coefficients: coefficients, order: order, size: n, kind: factors };
+    let solution = substitution.solve_columns(rhs, 1);
+    Vector.from_list(solution)
+}
+
+// Own the factor entries and the pivot permutation for all right-hand sides in one solve.
+type Substitution<T> is {
+    coefficients: List<T>,
+    order: List<Int>,
+    size: Int,
+    kind: TriangularFactors,
+};
+
+implement<T: Field> Substitution<T> {
+    fn solve_columns(self, rhs: List<T>, width: Int) -> List<T> {
+        let n: Int = self.size;
+        let coefficients = self.coefficients;
+        let order = self.order;
+        let factors = self.kind;
+        let mut forward: List<T> = List.with_capacity(rhs.len());
+        for i in 0..n {
+            let row: Int = order[i];
+            for column in 0..width {
+                let mut sum = rhs[row * width + column];
+                for j in 0..i { sum = sum - coefficients[i * n + j] * forward[j * width + column]; }
+                if factors is TriangularFactors.Cholesky { sum = sum / coefficients[i * n + i]; }
+                forward.insert(i * width + column, sum);
+            }
         }
-        if factors is TriangularFactors.Cholesky {
+        let mut backward: List<T> = List.with_capacity(rhs.len());
+        for step in 0..n {
+            let i = n - 1 - step;
             let diagonal = coefficients[i * n + i];
-            sum = sum / diagonal;
+            assert(!diagonal.is_zero(), "singular matrix");
+            for column in 0..width {
+                let mut sum = forward[i * width + column];
+                for j in (i + 1)..n {
+                    let offset = if factors is TriangularFactors.Cholesky { j * n + i } else { i * n + j };
+                    sum = sum - coefficients[offset] * backward[(n - 1 - j) * width + column];
+                }
+                backward.insert(step * width + column, sum / diagonal);
+            }
         }
-        forward.insert(i, sum);
+        let solution: List<T> = [backward[(n - 1 - i) * width + c] for i in 0..n for c in 0..width];
+        solution
     }
-    let mut backward: List<T> = List.with_capacity(n);
-    for step in 0..n {
-        let i = n - 1 - step;
-        let mut sum = forward.remove(i);
-        for j in (i + 1)..n {
-            let offset = if factors is TriangularFactors.Cholesky { j * n + i } else { i * n + j };
-            let coefficient = coefficients[offset];
-            sum = sum - coefficient * backward[n - 1 - j];
-        }
-        let diagonal = coefficients[i * n + i];
-        assert(!diagonal.is_zero(), "singular matrix");
-        let solution = sum / diagonal;
-        backward.insert(step, solution);
-    }
-    for i in 0..n {
-        let value = backward.remove(n - 1 - i);
-        forward.insert(i, value);
-    }
-    Vector.from_list(forward)
 }
 
 // Determinant via LU decomposition
@@ -1259,101 +1273,95 @@ implement<T> EigenDecomposition<T> {
     public fn into_eigenpairs(self) -> (Vector<T>, Matrix<T>) { (self.values, self.vectors) }
 }
 
-// Power iteration to find dominant eigenvalue/eigenvector
-public fn power_iteration<T: RealField>(
-    a: &Matrix<T>,
-    max_iter: Int,
-    tol: T,
-) -> (T, Vector<T>) {
-    let n = a.rows;
-    assert(a.rows == a.cols, "matrix must be square");
-
-    // Start with random-ish vector
-    let mut v = Vector.filled(n, T.one());
-    let norm = v.norm_l2();
-    scal(T.one() / norm, &mut v);
-
-    let mut eigenvalue = T.zero();
-
-    for _ in 0..max_iter {
-        // w = A*v
-        let w = a.matvec(&v);
-
-        // Rayleigh quotient: λ = vᵀAv / vᵀv = vᵀw
-        let new_eigenvalue = v.dot(&w);
-
-        // Check convergence
-        let diff = (new_eigenvalue - eigenvalue).abs();
-        if diff < tol {
-            eigenvalue = new_eigenvalue;
-            break;
-        }
-        eigenvalue = new_eigenvalue;
-
-        // Normalize
-        let w_norm = w.norm_l2();
-        if w_norm < T.epsilon() {
-            break;
-        }
-        v = w;
-        scal(T.one() / w_norm, &mut v);
-    }
-
-    (eigenvalue, v)
+fn normalize_iteration<T: RealField>(entries: List<T>) -> List<T> {
+    let n: Int = entries.len();
+    let mut length = T.zero();
+    for i in 0..n { length = length.hypot(entries[i]); }
+    assert(!length.is_zero(), "zero vector cannot be normalized");
+    let normalized: List<T> = [entries[i] / length for i in 0..n];
+    normalized
 }
 
-// Inverse iteration to find eigenvector for given eigenvalue estimate
-public fn inverse_iteration<T: RealField>(
-    a: &Matrix<T>,
-    sigma: T,
-    max_iter: Int,
-    tol: T,
-) -> Vector<T> {
-    let n = a.rows;
-    assert(a.rows == a.cols, "matrix must be square");
+fn iteration_start<T: RealField>(n: Int) -> List<T> {
+    assert(n > 0, "eigenvector iteration requires a nonempty matrix");
+    let entries: List<T> = [T.one() for _ in 0..n];
+    normalize_iteration(entries)
+}
 
-    // Form A - σI
-    let mut shifted = a.clone();
+fn power_step<T: RealField>(a: &Matrix<T>, entries: List<T>, tol: T, final_step: Bool) -> (T, List<T>, Bool) {
+    let n: Int = entries.len();
+    let mut product: List<T> = List.with_capacity(n);
     for i in 0..n {
-        shifted.set(i, i, shifted.get(i, i) - sigma);
+        let mut sum = T.zero();
+        for j in 0..n {
+            let coefficient = a.data[i * n + j];
+            let previous = sum;
+            sum = coefficient.mul_add(entries[j], previous);
+        }
+        product.insert(i, sum);
     }
+    let mut quotient = T.zero();
+    for i in 0..n { quotient = quotient + entries[i] * product[i]; }
+    let mut residual = T.zero();
+    for i in 0..n { residual = residual.hypot(product[i] - quotient * entries[i]); }
+    if final_step || !real_greater(&residual, &tol) { return (quotient, entries, true); }
+    let next = normalize_iteration(product);
+    (quotient, next, false)
+}
 
-    // LU decompose shifted matrix
-    let decomp = lu(&shifted);
+/// Start from the normalized all-ones vector and stop on the Euclidean eigenpair residual.
+public fn power_iteration<T: RealField>(a: &Matrix<T>, max_iter: Int, tol: T) -> (T, Vector<T>) {
+    assert(a.rows == a.cols, "matrix must be square");
+    assert(max_iter >= 0 && !real_greater(&T.zero(), &tol), "invalid iteration limit or tolerance");
+    let mut entries = iteration_start<T>(a.rows);
+    let mut value = T.zero();
+    for step in 0..max_iter {
+        let previous = entries;
+        let (eigenvalue, next, finished) = power_step(a, previous, tol, step + 1 == max_iter);
+        value = eigenvalue;
+        entries = next;
+        if finished { break; }
+    }
+    (value, Vector.from_list(entries))
+}
 
-    // Start with unit vector
-    let mut v = Vector.filled(n, T.one());
-    let norm = v.norm_l2();
-    scal(T.one() / norm, &mut v);
+fn shifted_step<T: RealField>(coefficients: List<T>, order: List<Int>, entries: List<T>, tol: T) -> (List<T>, Bool) {
+    let n: Int = entries.len();
+    let rhs: List<T> = [entries[i] for i in 0..n];
+    let substitution = Substitution { coefficients: coefficients, order: order, size: n, kind: TriangularFactors.LU };
+    let solution = substitution.solve_columns(rhs, 1);
+    let next = normalize_iteration(solution);
+    let mut difference = T.zero();
+    let mut opposite = T.zero();
+    for i in 0..n {
+        difference = difference.hypot(next[i] - entries[i]);
+        opposite = opposite.hypot(next[i] + entries[i]);
+    }
+    let converged = !real_greater(&difference, &tol) || !real_greater(&opposite, &tol);
+    (next, converged)
+}
 
+/// Reuse one factorization of A - sigma I. Both orientations of an eigenvector are equivalent.
+public fn inverse_iteration<T: RealField>(a: &Matrix<T>, sigma: T, max_iter: Int, tol: T) -> Vector<T> {
+    let n: Int = a.rows;
+    assert(n == a.cols, "matrix must be square");
+    assert(max_iter >= 0 && !real_greater(&T.zero(), &tol), "invalid iteration limit or tolerance");
+    let values: List<T> = [
+        if i == j { a.data[i * n + j] - sigma } else { a.data[i * n + j] }
+        for i in 0..n for j in 0..n
+    ];
+    let shifted: Matrix<T> = Matrix.from_data(values, n, n);
+    let factor = lu<T, T>(&shifted);
+    let mut entries = iteration_start<T>(n);
     for _ in 0..max_iter {
-        // Solve (A - σI)w = v
-        let w = lu_solve(&decomp, &v);
-
-        // Normalize
-        let w_norm = w.norm_l2();
-        if w_norm < T.epsilon() {
-            break;
-        }
-
-        // Check convergence
-        let mut diff = T.zero();
-        for i in 0..n {
-            let d = (w.get(i) / w_norm - v.get(i)).abs();
-            if d > diff {
-                diff = d;
-            }
-        }
-
-        v = w;
-        scal(T.one() / w_norm, &mut v);
-
-        if diff < tol {
-            break;
-        }
+        let coefficients: List<T> = [factor.lu.data[i] for i in 0..factor.lu.data.len()];
+        let order: List<Int> = [factor.pivots[i] for i in 0..n];
+        let previous = entries;
+        let (next, converged) = shifted_step(coefficients, order, previous, tol);
+        entries = next;
+        if converged { break; }
     }
-
-    v
+    Vector.from_list(entries)
 }
 
 // =============================================================================
@@ -1362,28 +1370,16 @@ public fn inverse_iteration<T: RealField>(
 
 // Matrix inverse via LU decomposition
 public fn inverse<T: Field + Normed<R>, R: RealField>(a: &Matrix<T>) -> Maybe<Matrix<T>> {
-    let n = a.rows;
-    assert(a.rows == a.cols, "matrix must be square");
-
-    let decomp = lu(a);
-
-    // Check if singular (any zero diagonal in U)
+    let n: Int = a.rows;
+    assert(n == a.cols, "matrix must be square");
+    let factor = lu<T, R>(a);
     for i in 0..n {
-        if decomp.lu.get(i, i).abs() < R.epsilon() {
-            return Maybe.None;
-        }
+        if factor.lu.data[i * n + i].is_zero() { return Maybe.None; }
     }
-
-    // Solve A*X = I column by column
-    let mut inv = Matrix.zeros(n, n);
-    for j in 0..n {
-        let mut e_j = Vector.zeros(n);
-        e_j.set(j, T.one());
-        let col = lu_solve(&decomp, &e_j);
-        inv.set_col(j, &col);
-    }
-
-    Maybe.Some(inv)
+    let identity: List<T> = [if i == j { T.one() } else { T.zero() } for i in 0..n for j in 0..n];
+    let substitution = Substitution { coefficients: factor.lu.data, order: factor.pivots, size: n, kind: TriangularFactors.LU };
+    let data = substitution.solve_columns(identity, n);
+    Maybe.Some(Matrix.from_data(data, n, n))
 }
 
 // Solve linear system Ax = b

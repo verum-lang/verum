@@ -1,0 +1,12 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: singular matrix
+// @tags: math, linalg, eigenvalues
+module external.singular_shift;
+mount core.math.linalg.{Matrix, inverse_iteration};
+fn probe_eigenvalue_as_shift() -> Int {
+    let a = Matrix.from_data([1.0, 0.0, 0.0, 3.0], 2, 2);
+    inverse_iteration<Float>(&a, 1.0, 4, 1e-10).len()
+}
+fn main() -> Int { probe_eigenvalue_as_shift() }

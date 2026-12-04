@@ -1,0 +1,50 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, linalg, inverse, eigenvalues
+module external.matrix_iteration;
+mount core.math.linalg.{Matrix, inverse, power_iteration, inverse_iteration};
+
+fn near(a: Float, b: Float) -> Bool { (a - b).abs() < 1e-10 }
+
+fn probe_both_inverse_products() -> Int {
+    let a = Matrix.from_data([1.0, 2.0, 3.0, 5.0], 2, 2);
+    let maybe = inverse<Float,Float>(&a);
+    match maybe {
+        Maybe.None => return 1,
+        Maybe.Some(inv) => {
+            for i in 0..2 {
+                for j in 0..2 {
+                    let mut left = 0.0;
+                    let mut right = 0.0;
+                    for k in 0..2 {
+                        left = left + a.get(i, k) * inv.get(k, j);
+                        right = right + inv.get(i, k) * a.get(k, j);
+                    }
+                    let expected = if i == j { 1.0 } else { 0.0 };
+                    if !near(left, expected) || !near(right, expected) { return 2; }
+                }
+            }
+        },
+    }
+    let tiny = Matrix.from_data([1e-20], 1, 1);
+    let scaled = inverse<Float,Float>(&tiny).unwrap();
+    if !near(scaled.get(0, 0) * 1e-20, 1.0) { return 3; }
+    let singular = Matrix.from_data([1.0, 2.0, 2.0, 4.0], 2, 2);
+    if inverse<Float,Float>(&singular).is_none() { 73 } else { 4 }
+}
+
+fn probe_dominant_and_shifted_eigenvectors() -> Int {
+    // The initial all-ones vector has zero Rayleigh quotient and a nonzero residual.
+    let a = Matrix.from_data([0.0, 1.0, 1.0, -2.0], 2, 2);
+    let (value, v) = power_iteration<Float>(&a, 64, 1e-12);
+    if !near(value, -2.414213562373095) { return 1; }
+    if !near(v.get(1), value * v.get(0)) || !near(v.get(0) - 2.0 * v.get(1), value * v.get(1)) { return 2; }
+    if !near(v.get(0) * v.get(0) + v.get(1) * v.get(1), 1.0) { return 3; }
+    let diagonal = Matrix.from_data([-4.0, 0.0, 0.0, 2.0], 2, 2);
+    let nearest = inverse_iteration<Float>(&diagonal, 2.25, 32, 1e-12);
+    if near(nearest.get(0), 0.0) && near(nearest.get(1).abs(), 1.0) { 73 } else { 4 }
+}
+
+fn main() -> Int { assert(probe_both_inverse_products() == 73); assert(probe_dominant_and_shifted_eigenvectors() == 73); 0 }
