@@ -1490,7 +1490,7 @@ implement AsyncRuntime {
         }
 
         let mut wait_ns = WORKER_PARK_TIMEOUT_NS;
-        if owner_has_tasks() {
+        if owner_has_tasks() || core.async.cancellation.next_owner_deadline().is_some() {
             if let Maybe.Some(deadline) = self.next_timer_deadline() {
                 let now = monotonic_nanos();
                 if deadline <= now { wait_ns = 0; }
@@ -2234,7 +2234,7 @@ implement AsyncRuntime {
         (*queue).register(deadline_ns, waker);
     }
 
-    /// Peek the earliest pending timer deadline, if any.
+    /// Peek the earliest shared wake or cancellation deadline on this thread.
     ///
 
     /// Used by the event loop to size the IOEngine wait timeout —
@@ -2242,8 +2242,18 @@ implement AsyncRuntime {
     /// queued, `Maybe.None` otherwise (in which case the loop falls back
     /// to the default `enable_io ? 1ms : brief_sleep_100us`).
     public fn next_timer_deadline(&self) -> Maybe<UInt64> {
-        let queue = self.timer_queue.lock().unwrap_or_else(|p| p.into_inner());
-        (*queue).next_deadline()
+        let shared: Maybe<UInt64> = {
+            let queue = self.timer_queue.lock().unwrap_or_else(|p| p.into_inner());
+            (*queue).next_deadline()
+        };
+        let local: Maybe<UInt64> = core.async.cancellation.next_owner_deadline();
+        if let Maybe.Some(first) = shared {
+            if let Maybe.Some(second) = local {
+                if second < first { return Maybe.Some(second); }
+            }
+            return Maybe.Some(first);
+        }
+        local
     }
 
     /// Drain all timer entries whose deadline has passed and wake
@@ -2268,7 +2278,7 @@ implement AsyncRuntime {
             // Invoke it after releasing the queue and bound one drain to count.
             match &due { Maybe.Some(entry) => entry.waker.wake_by_ref(), Maybe.None => break }
         }
-        drive_owner_tasks();
+        drive_owner_tasks_at(now_ns);
     }
 
     /// Wake a task by ID (called by waker).
@@ -2623,6 +2633,12 @@ public(in super) fn spawn_on_owner<F: Future>(future: F) {
 }
 
 fn drive_owner_tasks() {
+    if !owner_has_tasks() && core.async.cancellation.next_owner_deadline().is_none() { return; }
+    drive_owner_tasks_at(monotonic_nanos());
+}
+
+fn drive_owner_tasks_at(now_ns: UInt64) {
+    core.async.cancellation.service_owner_deadlines(now_ns);
     if !owner_has_tasks() { return; }
     let mut owner = LocalExecutor.new();
     unsafe {
@@ -2751,7 +2767,7 @@ fn worker_main(runtime_ptr: &unsafe Byte, worker_id: Int) {
         // Timer notifications may arrive on other workers. Poll each local
         // future only on this owner, including while its deque stays busy.
         loop {
-            if owner_has_tasks() {
+            if owner_has_tasks() || core.async.cancellation.next_owner_deadline().is_some() {
                 runtime.drain_expired_timers(monotonic_nanos());
             }
             let task_opt = runtime.pop_local_task(worker_id);

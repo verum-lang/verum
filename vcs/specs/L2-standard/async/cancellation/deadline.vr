@@ -6,6 +6,7 @@
 
 mount core.async.cancellation.{CancellationToken, CancelReason, CancelScope};
 mount core.async.executor.AsyncRuntime;
+mount core.async.waker.noop_waker;
 mount core.intrinsics.runtime.time.{monotonic_nanos, sleep_ns};
 mount core.time.duration.Duration;
 mount core.time.instant.Instant;
@@ -13,9 +14,45 @@ mount core.time.instant.Instant;
 @thread_local
 static mut OWNER_MARKER: Int = 0;
 static mut CALLBACK_ORDER: Int = 0;
+static mut TIMER_ORDER: Int = 0;
 
 fn first_callback() { CALLBACK_ORDER = CALLBACK_ORDER * 10 + OWNER_MARKER; }
 fn second_callback() { CALLBACK_ORDER = CALLBACK_ORDER * 10 + 2; }
+
+fn first_timer() { TIMER_ORDER = TIMER_ORDER * 10 + 1; }
+fn equal_timer() { TIMER_ORDER = TIMER_ORDER * 10 + 2; }
+fn later_timer() { TIMER_ORDER = TIMER_ORDER * 10 + 3; }
+
+fn check_deadline_order() {
+    let runtime = AsyncRuntime.new();
+    let early: UInt64 = monotonic_nanos() + 500_000_000;
+    let late: UInt64 = early + 10_000_000;
+    let last = CancellationToken.with_deadline(Instant.from_nanos(late as Int));
+    let first = CancellationToken.with_deadline(Instant.from_nanos(early as Int));
+    let equal = CancellationToken.with_deadline(Instant.from_nanos(early as Int));
+    let last_guard = last.register(later_timer);
+    let first_guard = first.register(first_timer);
+    let equal_guard = equal.register(equal_timer);
+
+    runtime.register_timer(late + 1, noop_waker());
+    match runtime.next_timer_deadline() {
+        Maybe.Some(deadline) => assert(deadline == early),
+        Maybe.None => panic("missing cancellation timer"),
+    }
+    runtime.register_timer(early - 1, noop_waker());
+    match runtime.next_timer_deadline() {
+        Maybe.Some(deadline) => assert(deadline == early - 1),
+        Maybe.None => panic("missing wake timer"),
+    }
+    let now = monotonic_nanos();
+    if now < late + 1 { sleep_ns(late + 1 - now); }
+    runtime.run_until_idle();
+    assert(TIMER_ORDER == 123);
+    assert(runtime.next_timer_deadline().is_none());
+    drop(equal_guard);
+    drop(first_guard);
+    drop(last_guard);
+}
 
 fn main() {
     let runtime = AsyncRuntime.new();
@@ -48,4 +85,5 @@ fn main() {
     let scope = CancelScope.with_timeout(Duration.from_millis(0));
     scope.dismiss();
     assert(scope.token().reason() is Maybe.Some(CancelReason.Timeout { .. }));
+    check_deadline_order();
 }

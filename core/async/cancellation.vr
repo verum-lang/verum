@@ -91,7 +91,6 @@ mount core.collections.list.List;
 mount super.poll.{Poll};
 mount super.waker.{Waker, Context};
 mount super.future.{Future};
-mount super.timer.{SleepUntil, sleep_until};
 mount core.time.{Duration, Instant};
 
 // -----------------------------------------------------------------------------
@@ -544,7 +543,7 @@ implement CancellationToken {
     }
 
     /// Convenience: create a token that auto-cancels after `duration`.
-    /// The timer is driven by the current runtime via `core.async.timer`.
+    /// The executor on the registering thread drives the deadline.
     public fn with_timeout(duration: Duration) -> CancellationToken {
         CancellationToken.with_deadline(Instant.now() + duration)
     }
@@ -560,9 +559,7 @@ implement CancellationToken {
         if Instant.now() >= deadline {
             scheduled.cancel_with(CancelReason.Timeout { deadline });
         } else {
-            core.async.executor.spawn_on_owner(DeadlineCancellation {
-                timer: sleep_until(deadline), deadline, token: scheduled,
-            });
+            schedule_timeout(deadline, scheduled);
         }
         token
     }
@@ -575,19 +572,56 @@ implement CancellationToken {
     }
 }
 
-type DeadlineCancellation is { timer: SleepUntil, deadline: Instant, token: CancellationToken };
+type OwnerDeadline is { deadline_ns: UInt64, token: CancellationToken };
 
-implement Future for DeadlineCancellation {
-    type Output = ();
+@thread_local
+static mut OWNER_DEADLINES: List<OwnerDeadline> = List.new();
 
-    fn poll(&mut self, cx: &mut Context) -> Poll<()> {
-        match self.timer.poll(cx) {
-            Poll.Pending => Poll.Pending,
-            Poll.Ready(()) => {
-                self.token.cancel_with(CancelReason.Timeout { deadline: self.deadline });
-                Poll.Ready(())
-            },
+// Keep the earliest deadline last. Equal deadlines fire in registration order.
+fn schedule_timeout(deadline: Instant, token: CancellationToken) {
+    let deadline_ns = deadline.as_nanos() as UInt64;
+    unsafe {
+        let mut index = OWNER_DEADLINES.len();
+        while index > 0 && OWNER_DEADLINES[index - 1].deadline_ns <= deadline_ns {
+            index -= 1;
         }
+        OWNER_DEADLINES.insert(index, OwnerDeadline { deadline_ns, token });
+    }
+}
+
+public(in super) fn next_owner_deadline() -> Maybe<UInt64> {
+    unsafe {
+        let count = OWNER_DEADLINES.len();
+        if count == 0 { return Maybe.None; }
+        Maybe.Some(OWNER_DEADLINES[count - 1].deadline_ns)
+    }
+}
+
+fn take_owner_timer(now_ns: UInt64) -> Maybe<OwnerDeadline> {
+    unsafe {
+        let count = OWNER_DEADLINES.len();
+        if count > 0 && OWNER_DEADLINES[count - 1].deadline_ns <= now_ns {
+            OWNER_DEADLINES.pop()
+        } else {
+            Maybe.None
+        }
+    }
+}
+
+public(in super) fn service_owner_deadlines(now_ns: UInt64) {
+    // Bound a turn by the initial queue length. Remove each token before its
+    // callbacks run because a callback can register a timer or drive this queue.
+    let count = unsafe { OWNER_DEADLINES.len() };
+    let mut fired = 0;
+    while fired < count {
+        match take_owner_timer(now_ns) {
+            Maybe.Some(timer) => {
+                let deadline = Instant.from_nanos(timer.deadline_ns as Int);
+                timer.token.cancel_with(CancelReason.Timeout { deadline });
+            },
+            Maybe.None => return,
+        };
+        fired += 1;
     }
 }
 
