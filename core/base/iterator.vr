@@ -21,6 +21,7 @@
 )
 module core.base.iterator;
 mount core.base.coercion.{IntCoercible, Indexable, RangeLike};
+mount core.base.protocols.Ord;
 public type MappedIter<I, F> is { iter: I, f: F };
 
 /// Filter iterator adapter (forward declaration).
@@ -651,10 +652,10 @@ public type Iterator is protocol {
                 let mut current_max = val;
                 while let Maybe.Some(item) = self.next() {
                     let key = f(&item);
-                    if key < min_key {
+                    if key.cmp(&min_key) is Ordering.Less {
                         min_key = key;
                         current_min = item.clone();
-                    } else if key > max_key {
+                    } else if key.cmp(&max_key) is Ordering.Greater {
                         max_key = key;
                         current_max = item;
                     }

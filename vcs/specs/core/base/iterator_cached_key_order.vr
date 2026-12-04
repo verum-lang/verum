@@ -1,0 +1,110 @@
+// @test: run
+// @level: L2
+// @tags: iterator, ordering
+
+module iterator_cached_key_order;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{Clone, Eq, Ord, PartialEq};
+
+type Reading is { serial: Int, score: Int };
+type Readings is { position: Int };
+type Key is { score: &Int };
+type OwnedKey is { score: Int };
+static LOW: Int = 1;
+static HIGH: Int = 7;
+static mut KEY_CALLS: Int = 0;
+
+implement Clone for Reading {
+    fn clone(&self) -> Self { Reading { serial: self.serial, score: self.score } }
+}
+
+implement Iterator for Readings {
+    type Item = Reading;
+    fn next(&mut self) -> Maybe<Reading> {
+        let index = self.position;
+        if index == 3 { return Maybe.None; }
+        self.position += 1;
+        let score = if index == 1 { 7 } else { 1 };
+        Maybe.Some(Reading { serial: index, score })
+    }
+}
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Self) -> Bool { *self.score == *other.score }
+}
+implement Eq for Key {}
+implement Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering {
+        descending(*self.score, *other.score)
+    }
+}
+
+implement PartialEq for OwnedKey {
+    fn eq(&self, other: &Self) -> Bool { self.score == other.score }
+}
+implement Eq for OwnedKey {}
+implement Ord for OwnedKey {
+    fn cmp(&self, other: &Self) -> Ordering { descending(self.score, other.score) }
+}
+
+fn descending(left: Int, right: Int) -> Ordering {
+    if left > right { Ordering.Less }
+    else if left < right { Ordering.Greater }
+    else { Ordering.Equal }
+}
+
+fn same_key(reading: &Reading) -> Key {
+    unsafe { KEY_CALLS += 1; }
+    Key { score: &LOW }
+}
+
+fn descending_key(reading: &Reading) -> Key {
+    unsafe { KEY_CALLS += 1; }
+    if reading.score == 7 { Key { score: &HIGH } } else { Key { score: &LOW } }
+}
+
+fn owned_key(reading: &Reading) -> OwnedKey { OwnedKey { score: reading.score } }
+fn numeric_key(reading: &Reading) -> Int { reading.score }
+
+fn probe_equal_keys() -> Int {
+    unsafe { KEY_CALLS = 0; }
+    match (Readings { position: 0 }).min_max_by_key(same_key) {
+        Maybe.Some((low, high)) => {
+            if low.serial == 0 && high.serial == 0 && unsafe { KEY_CALLS == 4 } { 73 } else { 0 }
+        }
+        Maybe.None => 0,
+    }
+}
+
+fn probe_descending_keys() -> Int {
+    unsafe { KEY_CALLS = 0; }
+    match (Readings { position: 0 }).min_max_by_key(descending_key) {
+        Maybe.Some((low, high)) => {
+            if low.serial == 1 && high.serial == 0 && unsafe { KEY_CALLS == 4 } { 73 } else { 0 }
+        }
+        Maybe.None => 0,
+    }
+}
+
+fn probe_owned_keys() -> Int {
+    match (Readings { position: 0 }).min_max_by_key(owned_key) {
+        Maybe.Some((low, high)) => if low.serial == 1 && high.serial == 0 { 73 } else { 0 },
+        Maybe.None => 0,
+    }
+}
+
+fn probe_numeric_keys() -> Int {
+    match (Readings { position: 0 }).min_max_by_key(numeric_key) {
+        Maybe.Some((low, high)) => if low.serial == 0 && high.serial == 1 { 73 } else { 0 },
+        Maybe.None => 0,
+    }
+}
+
+fn main() {
+    assert_eq(probe_equal_keys(), 73);
+    assert_eq(probe_descending_keys(), 73);
+    assert_eq(probe_owned_keys(), 73);
+    assert_eq(probe_numeric_keys(), 73);
+}
