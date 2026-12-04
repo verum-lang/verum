@@ -622,6 +622,15 @@ impl TypeChecker {
         }
         let mut operation = ReceiverOperation::Ordinary;
         for parameter in &params {
+            // A mutable output slice may lend its storage to the receiver.
+            // The body walk below records such assignments. Its scalar
+            // elements cannot themselves retain another reference.
+            if let Type::Reference { mutable: true, inner } = parameter
+                && let Type::Slice { element } = inner.as_ref()
+                && self.forwarding_scalar(element)
+            {
+                continue;
+            }
             let value = match parameter {
                 Type::Reference {
                     inner,

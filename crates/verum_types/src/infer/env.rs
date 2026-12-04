@@ -12069,6 +12069,17 @@ with .to_float() or .to_int() (at {:?})",
         }
     }
 
+    /// Record the operands used by the selected operation. Its result may only
+    /// describe a comparison (Bool) or a write (Unit).
+    pub(super) fn observe_binary_operands(&mut self, span: Span, left: &Type, right: Option<&Type>) {
+        if self.source_type_registration.checking_callable_evidence && !span.is_empty() {
+            let scalar = right.is_some_and(|right| [left, right].into_iter().all(|ty|
+                self.place_reference_head(ty, span).is_ok_and(|base| self.forwarding_scalar(&base))));
+            self.source_type_registration.scalar_binary_operands.entry(span)
+                .and_modify(|prior| *prior &= scalar).or_insert(scalar);
+        }
+    }
+
     fn infer_compound_write(
         &mut self,
         left: &Expr,
@@ -12077,23 +12088,18 @@ with .to_float() or .to_int() (at {:?})",
         span: Span,
     ) -> Result<InferResult> {
         let left_ty = self.synth_expr(left)?.ty.into_storage_type();
-        match &left_ty {
-            Type::Int | Type::Float | Type::Var(_) => {
-                let right_ty = self.synth_expr(right)?.ty;
-                self.unifier.unify(&right_ty, &left_ty, span)?;
-            }
-            Type::Text if op == BinOp::AddAssign => {
-                let right_ty = self.synth_expr(right)?.ty;
-                self.unifier.unify(&right_ty, &left_ty, span)?;
-            }
-            _ => {
-                // Contextual checking admits literals at a concrete numeric width.
-                if self.check_expr(right, &left_ty).is_err() {
-                    let right_ty = self.synth_expr(right)?.ty;
-                    self.unifier.unify(&right_ty, &left_ty, span)?;
-                }
-            }
-        }
+        let infer_right = matches!(left_ty, Type::Int | Type::Float | Type::Var(_))
+            || (left_ty == Type::Text && op == BinOp::AddAssign);
+        // Contextual checking admits literals at a concrete numeric width.
+        // Only a synthesized operand supplies its independent type as evidence.
+        let right_ty = if infer_right || self.check_expr(right, &left_ty).is_err() {
+            let ty = self.synth_expr(right)?.ty;
+            self.unifier.unify(&ty, &left_ty, span)?;
+            Some(ty)
+        } else {
+            None
+        };
+        self.observe_binary_operands(span, &left_ty, right_ty.as_ref());
         Ok(InferResult::new(Type::unit()))
     }
 

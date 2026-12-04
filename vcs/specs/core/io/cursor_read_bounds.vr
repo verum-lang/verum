@@ -1,0 +1,59 @@
+// @test: run
+// @level: L1
+// @tier: all
+// @expected-exit: 0
+module app.cursor_bounds;
+
+mount core.io.buffer.BufferCursor;
+mount core.io.protocols.{Read, BufRead, IoErrorKind};
+
+fn inspect(cursor: &mut BufferCursor<List<Byte>>) -> Int {
+    match cursor.fill_buf() {
+        Result.Ok(bytes) => if bytes.len() == 0 { 0 } else { bytes.len() * 100 + bytes[0] as Int },
+        Result.Err(error) => if error.kind() is IoErrorKind.InvalidInput { -1 } else { -2 },
+    }
+}
+
+fn probe_owned() -> Int {
+    let data: List<Byte> = [31 as Byte, 42 as Byte];
+    let mut cursor: BufferCursor<List<Byte>> = BufferCursor.new(data);
+    let mut output: [Byte; 2] = [9 as Byte; 2];
+    cursor.set_position(5);
+    assert(cursor.read(&mut output[..]) is Result.Ok(0));
+    assert(cursor.position() == 5 && output[0] == 9);
+    assert(inspect(&mut cursor) == 0);
+    cursor.consume(1);
+    assert(cursor.position() == 5);
+    cursor.set_position(0);
+    assert(inspect(&mut cursor) == 231);
+    cursor.consume(1);
+    assert(cursor.read(&mut output[..]) is Result.Ok(1));
+    assert(output[0] == 42 && output[1] == 9 && cursor.position() == 2);
+    assert(cursor.read(&mut output[..]) is Result.Ok(0));
+    cursor.set_position(-1);
+    assert(inspect(&mut cursor) == -1);
+    73
+}
+
+fn probe_borrowed() -> Int {
+    let data: [Byte; 2] = [31 as Byte, 42 as Byte];
+    let mut cursor: BufferCursor<&[Byte]> = BufferCursor.new(&data[..]);
+    let mut output: [Byte; 2] = [9 as Byte; 2];
+    cursor.set_position(7);
+    assert(cursor.read(&mut output[..]) is Result.Ok(0));
+    assert(cursor.position() == 7 && output[1] == 9);
+    cursor.set_position(-1);
+    match cursor.read(&mut output[..]) {
+        Result.Err(error) => assert(error.kind() is IoErrorKind.InvalidInput),
+        Result.Ok(_) => return 1,
+    }
+    cursor.set_position(0);
+    assert(cursor.read(&mut output[..]) is Result.Ok(2));
+    assert(cursor.read(&mut output[..]) is Result.Ok(0));
+    (output[0] as Int) + (output[1] as Int)
+}
+
+fn main() {
+    assert_eq(probe_owned(), 73);
+    assert_eq(probe_borrowed(), 73);
+}

@@ -78,6 +78,32 @@ fn nested_scalar_write_preserves_sibling_payloads() {
 }
 
 #[test]
+fn scalar_output_slices_keep_only_the_receiver_fields_the_method_actually_writes() {
+    let declarations = "type Cursor is { source:&[Byte], offset:Int };
+        fn transfer(input:&[Byte], at:Int, output:&mut [Byte])->Int {
+            output[0] = input[at]; 1
+        }
+        implement Cursor {
+            fn read(&mut self, output:&mut [Byte])->Int {
+                let count = transfer(self.source, self.offset, output);
+                self.offset += count; count
+            }
+            fn remember(&mut self, output:&mut [Byte]) { self.source = &output[..]; }
+        }";
+    let success = registered_errors([("consumer", format!("{declarations}
+        fn twice(mut cursor:Cursor, out:&mut [Byte])->Int {{
+            cursor.read(out); cursor.read(out); cursor.offset
+        }}").into())]);
+    assert!(success.is_empty(), "{success:?}");
+    let escaping = registered_errors([("consumer", format!("{declarations}
+        fn escaped(mut cursor:Cursor)->Cursor {{
+            let mut short:[Byte;1]=[0 as Byte;1]; cursor.remember(&mut short[..]); cursor
+        }}").into())]);
+    assert!(escaping.iter().any(|message| message.contains("does not live long enough")
+        || message.contains("cannot establish the lifetime")), "{escaping:?}");
+}
+
+#[test]
 fn exclusive_method_on_a_closed_field_preserves_an_external_sibling() {
     let found = errors(
         "type Count is { value:Int };
