@@ -1,0 +1,71 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, ordering
+module public_iterator_ordering;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.ordering.Ordering;
+
+type Sequence is { position: Int, limit: Int };
+static mut OBSERVATIONS: Int = 0;
+
+implement Iterator for Sequence {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        let i = self.position;
+        if i >= self.limit { return Maybe.None; }
+        if i >= 3 { panic("ordering requested an item after it had its answer"); }
+        self.position += 1;
+        Maybe.Some(if i == 0 { 1 } else if i == 1 { 3 } else { 2 })
+    }
+}
+
+fn compare(left: &Int, right: &Int) -> Ordering {
+    unsafe { OBSERVATIONS = OBSERVATIONS * 100 + 10 * *left + *right; }
+    if *left > *right { Ordering.Greater }
+    else if *left < *right { Ordering.Less } else { Ordering.Equal }
+}
+
+fn key(item: &Int) -> Int {
+    unsafe { OBSERVATIONS = OBSERVATIONS * 10 + *item; }
+    *item
+}
+
+fn member(item: &Int) -> Bool {
+    unsafe { OBSERVATIONS = OBSERVATIONS * 10 + *item; }
+    *item != 3
+}
+
+fn probe_sorted() -> Int {
+    let empty = (Sequence { position: 0, limit: 0 }).is_sorted();
+    let prefix = (Sequence { position: 0, limit: 2 }).is_sorted();
+    let full = (Sequence { position: 0, limit: 4 }).is_sorted();
+    if empty && prefix && !full { 73 } else { 1 }
+}
+
+fn probe_comparator() -> Int {
+    unsafe { OBSERVATIONS = 0; }
+    let ordered = (Sequence { position: 0, limit: 4 }).is_sorted_by(compare);
+    if !ordered && unsafe { OBSERVATIONS == 1332 } { 73 } else { 1 }
+}
+
+fn probe_keys() -> Int {
+    unsafe { OBSERVATIONS = 0; }
+    let ordered = (Sequence { position: 0, limit: 4 }).is_sorted_by_key(key);
+    if !ordered && unsafe { OBSERVATIONS == 1332 } { 73 } else { 1 }
+}
+
+fn probe_partitioned() -> Int {
+    unsafe { OBSERVATIONS = 0; }
+    let grouped = (Sequence { position: 0, limit: 4 }).is_partitioned(member);
+    if !grouped && unsafe { OBSERVATIONS == 132 } { 73 } else { 1 }
+}
+
+fn main() {
+    assert_eq(probe_sorted(), 73);
+    assert_eq(probe_comparator(), 73);
+    assert_eq(probe_keys(), 73);
+    assert_eq(probe_partitioned(), 73);
+}
