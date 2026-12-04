@@ -55,8 +55,8 @@ implement Principal {
 /// Match `id` against a SPIFFE URI with `*` segment wildcards. `*` is
 /// per-segment (never crosses `/`), matching the k8s-style glob.
 fn spiffe_pattern_matches(id: &Text, pattern: &Text) -> Bool {
-    let id_parts: List<Text> = id.split("/").collect();
-    let pat_parts: List<Text> = pattern.split("/").collect();
+    let id_parts = id.split("/");
+    let pat_parts = pattern.split("/");
     if id_parts.len() != pat_parts.len() { return false; }
     let mut i: Int = 0;
     while i < pat_parts.len() {

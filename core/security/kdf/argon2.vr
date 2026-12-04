@@ -277,7 +277,7 @@ fn encode_phc(params: &Argon2idParams, salt: &[Byte], tag: &[Byte]) -> Text {
 }
 
 fn parse_phc(phc: &Text) -> Result<ParsedPhc, PasswordHashError> {
-    let parts: List<Text> = phc.split_char('$').filter(|s| !s.is_empty()).collect();
+    let parts = phc.split_char('$').filter(|s| !s.is_empty());
     if parts.len() != 5 { return Result.Err(PasswordHashError.MalformedHash); }
     if parts[0].as_str() != "argon2id" {
         return Result.Err(PasswordHashError.UnsupportedBackend(parts[0].clone()));
