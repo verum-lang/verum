@@ -435,6 +435,39 @@ fn check_callback_client(graph: ModuleRegistry) -> (TypeChecker, verum_common::L
     (checker, errors)
 }
 
+#[test]
+fn consuming_calls_share_verified_lexical_preparation_and_preserve_rejection() {
+    let client = "mount provider.{Parcel, route}; fn relay<T>(p: Parcel<T>) -> Parcel<T> { route(p) }";
+    for (labels, depth, broken, should_pass) in [
+        (330, 7, false, true),
+        (330, 7, true, false),
+        (4097, 1, false, false),
+    ] {
+        let mut provider = Text::from("public type Parcel<T> is { value: T };\n");
+        for index in 0..labels {
+            provider.push_str(&format!("const LABEL{index}: Int = {index};\n"));
+        }
+        let leaf = if broken { "false" } else { "p" };
+        provider.push_str(&format!("fn step0<T>(p: Parcel<T>) -> Parcel<T> {{ {leaf} }}\n"));
+        for index in 1..=depth {
+            let previous = index - 1;
+            provider.push_str(&format!(
+                "fn step{index}<T>(p: Parcel<T>) -> Parcel<T> {{ step{previous}(p) }}\n"
+            ));
+        }
+        provider.push_str(&format!("public fn route<T>(p: Parcel<T>) -> Parcel<T> {{ step{depth}(p) }}"));
+        let (checker, errors) = check_callback_client(registry(&[("provider", &provider), ("client", client)]));
+        let diagnostics: verum_common::List<_> = errors.iter().chain(checker.diagnostic_sources())
+            .map(verum_types::TypeError::to_diagnostic)
+            .chain(checker.diagnostics().iter().filter(|d| d.is_error()).cloned())
+            .collect();
+        assert_eq!(diagnostics.is_empty(), should_pass, "depth {depth}, broken {broken}: {diagnostics:?}");
+        let exhausted = diagnostics.iter()
+            .any(|d| d.message().contains("too many pending consuming declarations"));
+        assert_eq!(exhausted, labels > 4096, "depth {depth}, broken {broken}: {diagnostics:?}");
+    }
+}
+
 fn assert_callback_check(graph: ModuleRegistry, accepts: bool, case: &str) {
     let (checker, errors) = check_callback_client(graph);
     let errors: verum_common::List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();

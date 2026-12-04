@@ -79,6 +79,32 @@ pub(super) fn same_consuming_declaration(
     })
 }
 
+struct PreparedConsumptionScope {
+    owner: Text,
+    lexical: super::CallableSource,
+    registry: verum_modules::ModuleRegistry,
+    checker: verum_common::Heap<TypeChecker>,
+    checked: List<Span>,
+}
+
+impl PreparedConsumptionScope {
+    fn accepts(
+        &self,
+        entry: &CheckedConsumptionSource,
+        lexical: &super::CallableSource,
+        graph: &verum_modules::ModuleRegistry,
+    ) -> bool {
+        !entry.static_member
+            && entry.default_owner.is_none()
+            && self.owner == entry.owner
+            && std::ptr::eq(self.lexical.module(), lexical.module())
+            && self.registry.shares_read_context(graph)
+            && self.checked.iter().all(|span| {
+                *span != entry.source.span && !span.overlaps(entry.source.span)
+            })
+    }
+}
+
 impl TypeChecker {
     pub(in crate::infer) fn check_discovered_consumption(
         &mut self,
@@ -348,6 +374,7 @@ impl TypeChecker {
             false,
         ));
         let mut active = verum_common::Set::new();
+        let mut prepared: Option<PreparedConsumptionScope> = None;
         while let Some((entry, recheck)) = pending.pop() {
             let key = (entry.owner.clone(), entry.source.span);
             if let Some(prior) = known.get(&key) {
@@ -387,13 +414,31 @@ impl TypeChecker {
                 invalid_at("the declaring source of a consuming function is unavailable")
             })?;
             *budget = budget
-                .checked_sub(lexical.module().items.len().max(1) + 1)
+                .checked_sub(1)
                 .ok_or_else(|| invalid_at("too many pending consuming declarations"))?;
-            let mut checker = self
-                .prepare_callable_evidence(&entry.owner, lexical.module(), graph)
-                .ok_or_else(|| {
-                    invalid_at("cannot prepare the declaring module of a consuming function")
-                })?;
+            let mut scope = if let Some(scope) = prepared.take()
+                && scope.accepts(&entry, &lexical, &graph.read())
+            {
+                scope
+            } else {
+                *budget = budget
+                    .checked_sub(lexical.module().items.len().max(1))
+                    .ok_or_else(|| invalid_at("too many pending consuming declarations"))?;
+                let registry = graph.read().clone();
+                let checker = self
+                    .prepare_callable_evidence(&entry.owner, lexical.module(), graph)
+                    .ok_or_else(|| {
+                        invalid_at("cannot prepare the declaring module of a consuming function")
+                    })?;
+                PreparedConsumptionScope {
+                    owner: entry.owner.clone(),
+                    lexical: lexical.clone(),
+                    registry,
+                    checker: verum_common::Heap::new(checker),
+                    checked: List::new(),
+                }
+            };
+            let checker = &mut scope.checker;
             checker.source_type_registration.consume_discovery = Some(ConsumptionDiscovery {
                 known: std::mem::take(&mut known),
                 unresolved: List::new(),
@@ -509,6 +554,12 @@ impl TypeChecker {
                 verum_ast::source_signature::set_checked_awaited_parameter_results(
                     &mut function, awaited, checker.type_registry.awaited_applications(entry.source.span),
                 );
+            }
+            // Only a fully verified body may contribute a reusable lexical
+            // scope. A deferred or rejected body leaves speculative facts.
+            if !entry.static_member && entry.default_owner.is_none() {
+                scope.checked.push(entry.source.span);
+                prepared = Some(scope);
             }
             active.remove(&key);
             known.insert(
