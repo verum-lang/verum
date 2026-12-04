@@ -13,10 +13,10 @@
 //
 // =============================================================================
 
+mount core.intrinsics.runtime.cbgr.cbgr_allocate;
 mount core.mem.hazard.{
-    HazardDomain, ThreadRecord, ThreadHazardRecord, RetiredNode,
     HazardGuard, HazardStats,
-    GLOBAL_HAZARD_DOMAIN,  // Note: THREAD_HAZARD_RECORD is not public
+    GLOBAL_HAZARD_DOMAIN,
     HAZARD_POINTERS_PER_THREAD, RETIRED_THRESHOLD, MAX_THREADS,
     acquire_hazard, retire_hazard, force_reclaim_all, hazard_stats,
     cleanup_thread_hazards,
@@ -45,187 +45,25 @@ fn test_max_threads() {
 }
 
 // =============================================================================
-// ThreadRecord Structure Tests
+// Registration and reclamation through the public domain
 // =============================================================================
 
 @test
-fn test_thread_record_size() {
-    // ThreadRecord should be cache-line sized (64 bytes)
-    let size = ThreadRecord.size;
-    assert_eq(size, 64);
+fn registration_and_cleanup_update_the_thread_count() {
+    cleanup_thread_hazards();
+    let before = hazard_stats().thread_count;
+    let guard = acquire_hazard(64 as &unsafe Byte);
+    assert_eq(hazard_stats().thread_count, before + 1);
+    guard.release();
+    cleanup_thread_hazards();
+    assert_eq(hazard_stats().thread_count, before);
 }
 
 @test
-fn test_thread_record_alignment() {
-    // Must be 64-byte aligned to avoid false sharing
-    let align = ThreadRecord.align;
-    assert_eq(align, 64);
-}
-
-@test
-fn test_thread_record_hazards_array_size() {
-    // Hazards array should have HAZARD_POINTERS_PER_THREAD elements
-    let record = ThreadRecord {
-        hazards: [0 as &unsafe Byte; 8],
-        next: 0 as &unsafe ThreadRecord,
-        active: true,
-        tid: 0,
-        _padding: [0 as UInt32; 9],
-    };
-
-    assert_eq(record.hazards.len(), 8);
-}
-
-@test
-fn test_thread_record_initial_state() {
-    let record = ThreadRecord {
-        hazards: [0 as &unsafe Byte; 8],
-        next: 0 as &unsafe ThreadRecord,
-        active: false,
-        tid: 42,
-        _padding: [0 as UInt32; 9],
-    };
-
-    // All hazard slots should be null initially
-    for i in 0..8 {
-        assert_eq(record.hazards[i] as Int, 0);
-    }
-    assert_eq(record.next as Int, 0);
-    assert(!record.active);
-    assert_eq(record.tid, 42);
-}
-
-// =============================================================================
-// HazardDomain Tests
-// =============================================================================
-
-@test
-fn test_hazard_domain_initial_state() {
-    let domain = HazardDomain {
-        head: 0 as &unsafe ThreadRecord,
-        thread_count: 0,
-        epoch: 0,
-    };
-
-    assert_eq(domain.head as Int, 0);
-    assert_eq(domain.thread_count, 0);
-    assert_eq(domain.epoch, 0);
-}
-
-@test
-fn test_hazard_domain_current_epoch() {
-    let domain = HazardDomain {
-        head: 0 as &unsafe ThreadRecord,
-        thread_count: 0,
-        epoch: 100,
-    };
-
-    assert_eq(domain.current_epoch(), 100);
-}
-
-@test
-fn test_hazard_domain_advance_epoch() {
-    let mut domain = HazardDomain {
-        head: 0 as &unsafe ThreadRecord,
-        thread_count: 0,
-        epoch: 0,
-    };
-
-    let old = domain.advance_epoch();
-    assert_eq(old, 0);
-    assert_eq(domain.current_epoch(), 1);
-
-    let old2 = domain.advance_epoch();
-    assert_eq(old2, 1);
-    assert_eq(domain.current_epoch(), 2);
-}
-
-@test
-fn test_hazard_domain_scan_empty() {
-    let domain = HazardDomain {
-        head: 0 as &unsafe ThreadRecord,
-        thread_count: 0,
-        epoch: 0,
-    };
-
-    let protected = domain.scan_hazards();
-    assert_eq(protected.len(), 0);
-}
-
-// =============================================================================
-// ThreadHazardRecord Tests
-// =============================================================================
-
-@test
-fn test_thread_hazard_record_initial_state() {
-    let record = ThreadHazardRecord {
-        record: None,
-        next_slot: 0,
-        retired: List.new(),
-    };
-
-    assert(record.record.is_none());
-    assert_eq(record.next_slot, 0);
-    assert_eq(record.retired.len(), 0);
-}
-
-@test
-fn test_thread_hazard_record_next_slot_increments() {
-    // Simulating acquire behavior
-    let mut record = ThreadHazardRecord {
-        record: None,
-        next_slot: 0,
-        retired: List.new(),
-    };
-
-    // Simulate slot allocation
-    let slot0 = record.next_slot;
-    record.next_slot += 1;
-    assert_eq(slot0, 0);
-    assert_eq(record.next_slot, 1);
-
-    let slot1 = record.next_slot;
-    record.next_slot += 1;
-    assert_eq(slot1, 1);
-    assert_eq(record.next_slot, 2);
-}
-
-// =============================================================================
-// RetiredNode Tests
-// =============================================================================
-
-@test
-fn test_retired_node_construction() {
-    let node = RetiredNode {
-        ptr: 0x1000 as &unsafe Byte,
-        size: 128,
-        epoch: 5,
-    };
-
-    assert_eq(node.ptr as Int, 0x1000);
-    assert_eq(node.size, 128);
-    assert_eq(node.epoch, 5);
-}
-
-@test
-fn test_retired_node_list() {
-    let mut retired: List<RetiredNode> = List.new();
-
-    retired.push(RetiredNode {
-        ptr: 0x1000 as &unsafe Byte,
-        size: 64,
-        epoch: 1,
-    });
-
-    retired.push(RetiredNode {
-        ptr: 0x2000 as &unsafe Byte,
-        size: 128,
-        epoch: 2,
-    });
-
-    assert_eq(retired.len(), 2);
-    assert_eq(retired[0].ptr as Int, 0x1000);
-    assert_eq(retired[1].ptr as Int, 0x2000);
+fn epoch_reads_follow_the_value_returned_by_advance() {
+    let before = GLOBAL_HAZARD_DOMAIN.current_epoch();
+    assert_eq(GLOBAL_HAZARD_DOMAIN.advance_epoch(), before);
+    assert_eq(GLOBAL_HAZARD_DOMAIN.current_epoch(), before + 1);
 }
 
 // =============================================================================
@@ -234,21 +72,15 @@ fn test_retired_node_list() {
 
 @test
 fn test_hazard_guard_construction() {
-    let guard = HazardGuard {
-        slot: 0,
-        ptr: 0x1000 as &unsafe Byte,
-    };
+    let guard = acquire_hazard(0x1000 as &unsafe Byte);
 
-    assert_eq(guard.slot, 0);
+    assert(guard.is_protecting(0x1000 as &unsafe Byte));
     assert_eq(guard.ptr() as Int, 0x1000);
 }
 
 @test
 fn test_hazard_guard_ptr_accessor() {
-    let guard = HazardGuard {
-        slot: 3,
-        ptr: 0xDEAD_BEEF as &unsafe Byte,
-    };
+    let guard = acquire_hazard(0xDEAD_BEEF as &unsafe Byte);
 
     let ptr = guard.ptr();
     assert_eq(ptr as Int, 0xDEAD_BEEF);
@@ -256,44 +88,27 @@ fn test_hazard_guard_ptr_accessor() {
 
 @test
 fn test_hazard_guard_is_protecting_true() {
-    let guard = HazardGuard {
-        slot: 0,
-        ptr: 0x1000 as &unsafe Byte,
-    };
+    let guard = acquire_hazard(0x1000 as &unsafe Byte);
 
     assert(guard.is_protecting(0x1000 as &unsafe Byte));
 }
 
 @test
 fn test_hazard_guard_is_protecting_false() {
-    let guard = HazardGuard {
-        slot: 0,
-        ptr: 0x1000 as &unsafe Byte,
-    };
+    let guard = acquire_hazard(0x1000 as &unsafe Byte);
 
     assert(!guard.is_protecting(0x2000 as &unsafe Byte));
 }
 
 @test
 fn test_hazard_guard_multiple_slots() {
-    let guard0 = HazardGuard {
-        slot: 0,
-        ptr: 0x1000 as &unsafe Byte,
-    };
+    let guard0 = acquire_hazard(0x1000 as &unsafe Byte);
 
-    let guard1 = HazardGuard {
-        slot: 1,
-        ptr: 0x2000 as &unsafe Byte,
-    };
+    let guard1 = acquire_hazard(0x2000 as &unsafe Byte);
 
-    let guard2 = HazardGuard {
-        slot: 2,
-        ptr: 0x3000 as &unsafe Byte,
-    };
+    let guard2 = acquire_hazard(0x3000 as &unsafe Byte);
 
-    assert_eq(guard0.slot, 0);
-    assert_eq(guard1.slot, 1);
-    assert_eq(guard2.slot, 2);
+    assert(hazard_stats().protected_count >= 3);
 
     assert(guard0.is_protecting(0x1000 as &unsafe Byte));
     assert(!guard0.is_protecting(0x2000 as &unsafe Byte));
@@ -544,13 +359,15 @@ fn test_retirement_before_scan() {
     // Test that retired nodes are tracked
     let stats_before = hazard_stats();
 
-    // Retire a pointer (in real code, this would be a real allocation)
-    // We can't actually call retire_hazard without a real allocation,
-    // but we can verify the system is in a consistent state
-    let stats_after = hazard_stats();
-
-    // System should remain consistent
-    assert(stats_after.retired_count >= 0);
+    let ptr = unsafe { cbgr_allocate(24, 8) } as &unsafe Byte;
+    assert(ptr as Int != 0);
+    let guard = acquire_hazard(ptr);
+    unsafe { retire_hazard(ptr, 24); }
+    force_reclaim_all();
+    assert_eq(hazard_stats().retired_count, stats_before.retired_count + 1);
+    guard.release();
+    force_reclaim_all();
+    assert_eq(hazard_stats().retired_count, stats_before.retired_count);
 }
 
 // =============================================================================
@@ -603,7 +420,7 @@ fn test_thread_local_record_lazy_init() {
 fn test_hazard_guard_different_addresses() {
     let addr1: Int = 0x0000_1000;
     let addr2: Int = 0x0000_2000;
-    let addr3: Int = 0xFFFF_FFFF_FFFF_0000;  // High address
+    let addr3: UInt64 = 0xFFFF_FFFF_FFFF_0000_u64;  // High address
 
     let guard1 = acquire_hazard(addr1 as &unsafe Byte);
     let guard2 = acquire_hazard(addr2 as &unsafe Byte);
@@ -611,7 +428,7 @@ fn test_hazard_guard_different_addresses() {
 
     assert_eq(guard1.ptr() as Int, addr1);
     assert_eq(guard2.ptr() as Int, addr2);
-    assert_eq(guard3.ptr() as Int, addr3);
+    assert_eq(guard3.ptr() as UInt64, addr3);
 }
 
 @test
@@ -658,8 +475,8 @@ fn test_same_pointer_multiple_guards() {
     assert(guard1.is_protecting(ptr));
     assert(guard2.is_protecting(ptr));
 
-    // Different slots
-    assert(guard1.slot != guard2.slot);
+    guard1.release();
+    assert(guard2.is_protecting(ptr));
 }
 
 @test
@@ -720,16 +537,13 @@ fn test_acquire_release_pattern() {
 }
 
 @test
-fn test_lifo_slot_reuse() {
-    // Slots should be reused in LIFO order for cache locality
+fn test_slot_reuse_after_scope_exit() {
     let ptr = 0x1000 as &unsafe Byte;
 
     // Acquire and release multiple times
     for i in 0..10 {
         let guard = acquire_hazard(ptr);
-        // If slot reuse works, guard.slot should be consistent
-        // (always reusing slot 0 if nothing else is active)
-        // Note: actual slot value depends on implementation state
+        assert(guard.is_protecting(ptr));
     }
 }
 
@@ -803,10 +617,11 @@ fn test_multiple_retire_threshold_cycles() {
 // =============================================================================
 
 @test
-fn test_hazard_guard_slot_nonnegative() {
+fn test_hazard_guard_publishes_the_address() {
     let ptr = 0x3000 as &unsafe Byte;
     let guard = acquire_hazard(ptr);
-    assert(guard.slot >= 0);
+    assert(hazard_stats().protected_count >= 1);
+    assert(guard.is_protecting(ptr));
 }
 
 @test

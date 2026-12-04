@@ -1,0 +1,46 @@
+// @test: run
+// @tier: 1
+// @level: L2
+// @expected-exit: 73
+// @description: Retirement on a second OS thread preserves a published allocation until its last guard drops.
+
+module hazard_remote_retirement;
+mount core.intrinsics.runtime.cbgr.cbgr_allocate;
+mount core.intrinsics.runtime.mem_raw.{load_byte, store_byte};
+mount core.mem.hazard.{acquire_hazard, cleanup_thread_hazards, force_reclaim_all, hazard_stats, retire_hazard};
+mount core.sys.common.get_thread_id;
+
+async fn retire_on_worker(data: Int, parent: UInt64) -> Int {
+    let worker = get_thread_id();
+    if worker == 0 || worker == parent { return 14; }
+    let own = acquire_hazard(64 as &unsafe Byte);
+    let joined = hazard_stats();
+    if joined.thread_count != 2 || joined.protected_count != 2 { return 11; }
+    unsafe { retire_hazard(data as &unsafe Byte, 32); }
+    force_reclaim_all();
+    let pending = hazard_stats();
+    if pending.retired_count != 1 || pending.protected_count != 2 { return 12; }
+    own.release();
+    cleanup_thread_hazards();
+    let after = hazard_stats();
+    if after.thread_count != 1 || after.protected_count != 1 || after.retired_count != 1 { return 13; }
+    73
+}
+
+async fn main() -> Int {
+    let address = unsafe { cbgr_allocate(32, 8) };
+    if address == 0 { return 1; }
+    let keep = acquire_hazard(address as &unsafe Byte);
+    store_byte(address + 31, 73);
+    let parent = get_thread_id();
+    if parent == 0 { return 6; }
+    let task = spawn retire_on_worker(address, parent);
+    let returned = task.await;
+    if returned != 73 { return returned; }
+    let live = load_byte(keep.ptr() as Int + 31);
+    keep.release();
+    cleanup_thread_hazards();
+    let after = hazard_stats();
+    if after.retired_count != 0 || after.thread_count != 0 || after.protected_count != 0 { return 5; }
+    live
+}

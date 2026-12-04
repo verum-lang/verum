@@ -1,0 +1,85 @@
+module guard_lifetime_test;
+
+mount core.intrinsics.runtime.cbgr.cbgr_allocate;
+mount core.intrinsics.runtime.mem_raw.{load_byte, store_byte};
+mount core.mem.hazard.{
+    GLOBAL_HAZARD_DOMAIN, acquire_hazard, cleanup_thread_hazards,
+    force_reclaim_all, hazard_stats, retire_hazard,
+};
+
+fn overlapping_guards() -> Int {
+    let ptr = unsafe { cbgr_allocate(33, 8) } as &unsafe Byte;
+    if ptr as Int == 0 { return 1; }
+    store_byte(ptr as Int + 32, 73);
+    let first = acquire_hazard(ptr);
+    let last = acquire_hazard(ptr);
+    if !first.is_protecting(ptr) || last.ptr() as Int != ptr as Int { return 2; }
+    unsafe { retire_hazard(ptr, 33); }
+    first.release();
+    force_reclaim_all();
+    let pending = hazard_stats();
+    if pending.protected_count != 1 || pending.retired_count != 1 { return 3; }
+    let byte = load_byte(last.ptr() as Int + 32);
+    last.release();
+    force_reclaim_all();
+    let after = hazard_stats();
+    if after.protected_count != 0 || after.retired_count != 0 { return 4; }
+    cleanup_thread_hazards();
+    byte
+}
+
+fn reuse_after_out_of_order_release() -> Int {
+    let a = acquire_hazard(16 as &unsafe Byte);
+    let b = acquire_hazard(32 as &unsafe Byte);
+    let c = acquire_hazard(48 as &unsafe Byte);
+    let d = acquire_hazard(64 as &unsafe Byte);
+    let e = acquire_hazard(80 as &unsafe Byte);
+    let f = acquire_hazard(96 as &unsafe Byte);
+    let g = acquire_hazard(112 as &unsafe Byte);
+    let h = acquire_hazard(128 as &unsafe Byte);
+    if hazard_stats().protected_count != 8 { return 1; }
+    c.release();
+    for index in 1..13 {
+        let replacement = acquire_hazard((256 + index * 16) as &unsafe Byte);
+        if hazard_stats().protected_count != 8 { return 2; }
+        replacement.release();
+    }
+    if !h.is_protecting(128 as &unsafe Byte) || hazard_stats().protected_count != 7 { return 3; }
+    a.release(); b.release(); d.release(); e.release(); f.release(); g.release(); h.release();
+    cleanup_thread_hazards();
+    if hazard_stats().protected_count != 0 { return 4; }
+    73
+}
+
+fn cleanup_with_a_live_guard() -> Int {
+    let ptr = unsafe { cbgr_allocate(16, 8) } as &unsafe Byte;
+    if ptr as Int == 0 { return 1; }
+    let old = acquire_hazard(ptr);
+    unsafe { retire_hazard(ptr, 16); }
+    cleanup_thread_hazards();
+    let detached = hazard_stats();
+    if detached.thread_count != 0 || detached.protected_count != 1 || detached.retired_count != 1 {
+        return 2;
+    }
+    {
+        let fresh = acquire_hazard(32 as &unsafe Byte);
+        if hazard_stats().protected_count != 2 || !fresh.is_protecting(32 as &unsafe Byte) { return 3; }
+    }
+    if hazard_stats().protected_count != 1 { return 4; }
+    old.release();
+    cleanup_thread_hazards();
+    let after = hazard_stats();
+    if after.retired_count != 0 || after.thread_count != 0 || after.protected_count != 0 { return 5; }
+    let epoch = GLOBAL_HAZARD_DOMAIN.advance_epoch();
+    if GLOBAL_HAZARD_DOMAIN.current_epoch() != epoch + 1 { return 6; }
+    73
+}
+
+@test
+fn retirement_waits_for_the_last_guard() { assert_eq(overlapping_guards(), 73); }
+
+@test
+fn eight_slots_allow_out_of_order_reuse() { assert_eq(reuse_after_out_of_order_release(), 73); }
+
+@test
+fn cleanup_preserves_live_guards() { assert_eq(cleanup_with_a_live_guard(), 73); }

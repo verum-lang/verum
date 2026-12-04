@@ -1,643 +1,235 @@
-// =============================================================================
-// mem/hazard.vr - Hazard Pointer System for CBGR Race Protection
-// =============================================================================
-// Layer: 0 (Core)
-// Dependencies: sys/common
-// =============================================================================
-//
-
-// This module implements a lock-free hazard pointer system that prevents the
-// race condition between CBGR validation and dereference.
-//
-
-// # Problem Statement
-//
-
-// Without hazard pointers, this race condition exists:
-//
-
-// ```
-// Thread 1 Thread 2
-// -------- --------
-// validate() - OK
-//  deallocate(ptr)
-// deref(ptr) - UAF!
-// ```
-//
-
-// # Solution
-//
-
-// Hazard pointers prevent deallocation while references are in use:
-//
-
-// ```
-// Thread 1 Thread 2
-// -------- --------
-// acquire_hazard(ptr)
-// validate() - OK
-//  deallocate(ptr) - DEFERRED
-// deref(ptr) - OK
-// release_hazard(ptr)
-//  retire_reclaim(ptr) - OK
-// ```
-//
-
-// # Performance
-//
-
-// - Acquire hazard: ~5-10ns (thread-local fast path)
-// - Release hazard: ~3-5ns (thread-local operation)
-// - Retirement scan: ~100-500ns (amortized, batched)
-//
-
-// # Implementation
-//
-
-// Each thread has a fixed-size array of hazard pointer slots. When a thread
-// needs to protect a pointer:
-// 1. Store the pointer in an available slot (atomic store with Release)
-// 2. Perform validation and access
-// 3. Clear the slot (atomic store with Release)
-//
-
-// Deallocation checks all threads' hazard arrays before reclaiming memory.
-//
-
-// Spec: new-arch-spec.md §6.4
-// =============================================================================
-
-// Import intrinsics as functions
-
+// Hazard pointers for explicitly retired CBGR allocations.
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
     stratum: MsfsStratum.LCls,
     lifecycle: Lifecycle.Definition
 )
 module core.mem.hazard;
-mount core.intrinsics.{
-    atomic_load_ptr, atomic_store_ptr, atomic_cmpxchg_ptr,
-    atomic_fetch_add_int, atomic_load_int,
+
+mount core.intrinsics.atomic.{
+    ORDERING_ACQUIRE, ORDERING_ACQ_REL, ORDERING_RELAXED, ORDERING_SEQ_CST,
+    atomic_cas_u64, atomic_exchange_u64, atomic_fetch_add_u64,
+    atomic_fetch_and_u64, atomic_fetch_or_u64, atomic_fetch_sub_u64,
+    atomic_load_u64, atomic_store_u64,
 };
-mount core.intrinsics.atomic.{ORDERING_RELAXED, ORDERING_ACQUIRE, ORDERING_RELEASE, ORDERING_ACQ_REL, ORDERING_SEQ_CST};
+mount core.intrinsics.runtime.cbgr.{cbgr_allocate, cbgr_deallocate};
+mount core.intrinsics.runtime.mem_raw.memzero;
+mount core.sys.common.{os_alloc, os_free};
 
-// =============================================================================
-// Constants
-// =============================================================================
-
-/// Maximum number of hazard pointers per thread.
-/// Limits nesting depth of validated accesses.
 public const HAZARD_POINTERS_PER_THREAD: Int = 8;
-
-/// Threshold for triggering reclamation scan.
-/// Higher values amortize scan cost but use more memory.
 public const RETIRED_THRESHOLD: Int = 64;
-
-/// Maximum number of threads supported.
-/// Limits total memory used for hazard pointer arrays.
 public const MAX_THREADS: Int = 256;
 
-// =============================================================================
-// Hazard Domain
-// =============================================================================
+// A row contains one atomic state word followed by eight atomic addresses.
+// Rows start on separate cache lines. Zero state makes a row available.
+const WORD_BYTES: Int = 8;
+const ROW_BYTES: Int = ((HAZARD_POINTERS_PER_THREAD + 1) * WORD_BYTES + 63) / 64 * 64;
+const TABLE_BYTES: Int = MAX_THREADS * ROW_BYTES;
+const REGISTERED: UInt64 = 1_u64 << HAZARD_POINTERS_PER_THREAD;
 
-/// Global hazard pointer domain.
-///
-
-/// This structure manages all thread records and coordinates reclamation.
-public type HazardDomain is {
-    /// Head of the thread record linked list (atomic).
-    head: &unsafe ThreadRecord,
-
-    /// Number of registered threads (atomic).
-    thread_count: Int,
-
-    /// Global epoch for coordination (atomic).
-    epoch: Int,
-};
-
-/// Thread record in the global linked list.
-///
-
-/// Each thread that uses hazard pointers gets one of these.
-@repr(C, align(64))  // Cache-line aligned to avoid false sharing
-public type ThreadRecord is {
-    /// Hazard pointer slots for this thread (atomic).
-    hazards: [*const Byte; 8],  // HAZARD_POINTERS_PER_THREAD
-
-    /// Next thread record in linked list (atomic).
-    next: &unsafe ThreadRecord,
-
-    /// Active flag (for cleanup, atomic).
-    active: Bool,
-
-    /// Thread ID for debugging.
-    tid: UInt32,
-
-    /// Padding to fill cache line.
-    _padding: [UInt32; 9],
-};
-
-/// Thread-local hazard record manager.
-///
-
-/// This structure tracks thread-local state including slot usage and
-/// retired nodes waiting for reclamation.
-public type ThreadHazardRecord is {
-    /// Pointer to this thread's record in global list.
-    record: Maybe<&mut ThreadRecord>,
-
-    /// Next available hazard slot index.
-    next_slot: Int,
-
-    /// Retired nodes waiting for reclamation.
-    retired: List<RetiredNode>,
-};
-
-/// Retired node waiting for reclamation.
-public type RetiredNode is {
-    /// Pointer to the retired allocation.
-    ptr: &unsafe Byte,
-
-    /// Size of the allocation (for deallocation).
-    size: Int,
-
-    /// Epoch when retired (for debugging).
-    epoch: Int,
-};
-
-// =============================================================================
-// Global State
-// =============================================================================
-
-/// Global hazard domain instance.
-public static mut GLOBAL_HAZARD_DOMAIN: HazardDomain = HazardDomain {
-    head: 0 as &unsafe ThreadRecord,
-    thread_count: 0,
-    epoch: 0,
-};
-
-/// Thread-local hazard record.
-/// Each thread gets its own manager for O(1) local operations.
+static mut TABLE: UInt64 = 0;
+static mut RETIRED_HEAD: UInt64 = 0;
+static mut RETIRED_COUNT: UInt64 = 0;
+static mut DOMAIN_EPOCH: UInt64 = 0;
 @thread_local
-static mut THREAD_HAZARD_RECORD: ThreadHazardRecord = ThreadHazardRecord {
-    record: Maybe.None,
-    next_slot: 0,
-    retired: List.new(),
-};
+static mut THREAD_ROW: Int = 0;
 
-// =============================================================================
-// Hazard Domain Implementation
-// =============================================================================
+/// Handle to the process-wide hazard domain.
+public type HazardDomain is {};
+public const GLOBAL_HAZARD_DOMAIN: HazardDomain = HazardDomain {};
 
 implement HazardDomain {
-    /// Register a new thread with the hazard domain.
-    ///
-
-    /// Allocates a ThreadRecord and adds it to the global list.
-    /// Called lazily on first hazard acquisition.
-    fn register_thread(&mut self) -> &mut ThreadRecord {
-        // Allocate new thread record
-        let record_ptr = unsafe {
-            let size = ThreadRecord.size;
-            let ptr = sys.common.os_alloc(size, 64)?;
-            ptr as &mut ThreadRecord
-        };
-
-        // Initialize record
-        let record = record_ptr;
-        for i in 0..HAZARD_POINTERS_PER_THREAD {
-            record.hazards[i] = 0 as *const Byte;
-        }
-        record.next = 0 as &unsafe ThreadRecord;
-        record.active = true;
-        record.tid = sys.common.get_thread_id() as UInt32;
-
-        // Add to linked list (lock-free prepend)
-        loop {
-            let head = atomic_load_ptr(&self.head, ORDERING_ACQUIRE);
-            atomic_store_ptr(&record.next, head, ORDERING_RELAXED);
-
-            let result = atomic_cmpxchg_ptr(
-                &self.head,
-                head,
-                record_ptr as &unsafe ThreadRecord,
-                ORDERING_RELEASE,
-                ORDERING_ACQUIRE
-            );
-
-            if result.success {
-                break;
-            }
-        }
-
-        atomic_fetch_add_int(&self.thread_count, 1, ORDERING_RELAXED);
-
-        record
+    public fn advance_epoch(&self) -> Int {
+        unsafe { atomic_fetch_add_u64(&mut DOMAIN_EPOCH as *mut UInt64, 1, ORDERING_ACQ_REL) as Int }
     }
 
-    /// Scan all hazard pointers to find protected addresses.
-    ///
-
-    /// Returns a sorted list of all currently protected pointers.
-    /// Used during reclamation to determine which retired nodes are safe.
-    ///
-    /// Empty-state early-return: when no threads have registered yet
-    /// (`thread_count == 0` and `head` is null), returns an empty list
-    /// without touching `List.with_capacity(0)` / the empty-list `sort`+
-    /// `dedup` pair.  Pre-fix this path null-derefed at pc=120 in the
-    /// empty-capacity list-manipulation sequence on every fresh process
-    /// that invoked `force_reclaim_all()` before any thread registered.
-    /// Pinned by `core-tests/mem/hazard/test_force_reclaim_all_returns_unit`.
-    fn scan_hazards(&self) -> List<&unsafe Byte> {
-        let thread_count = atomic_load_int(&self.thread_count, ORDERING_RELAXED);
-        if thread_count == 0 {
-            // No registered threads → nothing protected.  Skip the
-            // List.with_capacity(0) + sort/dedup that triggered the
-            // null-deref in the original code.
-            return List.new();
-        }
-        let capacity = thread_count * HAZARD_POINTERS_PER_THREAD;
-        let mut protected = List.with_capacity(capacity);
-
-        // Walk the thread record list
-        let mut current = atomic_load_ptr(&self.head, ORDERING_ACQUIRE);
-
-        while current as Int != 0 {
-            let record = unsafe { &*current };
-
-            // Scan all hazard slots in this thread's record
-            for i in 0..HAZARD_POINTERS_PER_THREAD {
-                let hp = atomic_load_ptr(&record.hazards[i] as *const *const Byte, ORDERING_ACQUIRE);
-                if hp as Int != 0 {
-                    protected.push(hp);
-                }
-            }
-
-            current = atomic_load_ptr(&record.next, ORDERING_ACQUIRE);
-        }
-
-        // Sort for binary search during reclamation
-        protected.sort();
-        protected.dedup();
-        protected
-    }
-
-    /// Advance global epoch.
-    public fn advance_epoch(&mut self) -> Int {
-        atomic_fetch_add_int(&self.epoch, 1, ORDERING_ACQ_REL)
-    }
-
-    /// Get current global epoch.
     public fn current_epoch(&self) -> Int {
-        atomic_load_int(&self.epoch, ORDERING_ACQUIRE)
+        unsafe { atomic_load_u64(&DOMAIN_EPOCH as *const UInt64, ORDERING_ACQUIRE) as Int }
     }
 }
 
-// =============================================================================
-// Thread Hazard Record Implementation
-// =============================================================================
-
-implement ThreadHazardRecord {
-    /// Get or create the thread record.
-    fn get_record(&mut self) -> &mut ThreadRecord {
-        match self.record {
-            Maybe.Some(record) => record,
-            Maybe.None => {
-                let record = unsafe { GLOBAL_HAZARD_DOMAIN.register_thread() };
-                self.record = Maybe.Some(record);
-                record
-            }
-        }
-    }
-
-    /// Acquire a hazard pointer for an address.
-    ///
-
-    /// Returns a guard that automatically releases when dropped.
-    ///
-
-    /// Slot exhaustion contract: the per-thread slot array is
-    /// fixed at `HAZARD_POINTERS_PER_THREAD` (currently 8). The
-    /// previous implementation guarded slot allocation with
-    /// `@debug_assert`, which is a no-op in release builds —
-    /// allocating a 9th hazard pointer would silently write
-    /// `record.hazards[8]` out-of-bounds, corrupting the next
-    /// field of the ThreadRecord (or whatever the allocator
-    /// laid adjacent to the array). Since hazard pointers are
-    /// the substrate every CBGR `try_deref` rests on, a silent
-    /// OOB write here propagates as far-removed runtime
-    /// corruption that's effectively impossible to bisect.
-    /// Promoted to a hard `panic` so production deployments
-    /// fail loudly at the actual exhaustion site.
-    ///
-
-    /// Release order contract: this acquire path uses the
-    /// per-thread slot array as a LIFO stack — `release()` only
-    /// reclaims the top slot. Out-of-order release (acquire A,
-    /// acquire B, release A while B is still alive) leaks slot
-    /// A until both are released. The doc on `release()`
-    /// elaborates; the typical `try_deref` usage is fully
-    /// stack-disciplined so the limitation rarely matters in
-    /// practice.
-    fn acquire(&mut self, ptr: &unsafe Byte) -> HazardGuard {
-        let record = self.get_record();
-
-        // Find available slot. Hard-panic on exhaustion — see
-        // the function-level doc for the rationale (silent OOB
-        // would corrupt the ThreadRecord's adjacent fields).
-        let slot = self.next_slot;
-        if slot >= HAZARD_POINTERS_PER_THREAD {
-            panic("Hazard pointer slots exhausted (nested validation > 8 deep) — increase HAZARD_POINTERS_PER_THREAD or reduce nested try_deref depth");
-        }
-
-        // Store pointer with Release ordering (makes it visible to scanners)
-        atomic_store_ptr(&mut record.hazards[slot] as *mut *const Byte, ptr as *const Byte, ORDERING_RELEASE);
-
-        self.next_slot += 1;
-
-        HazardGuard {
-            slot: slot,
-            ptr: ptr,
-        }
-    }
-
-    /// Release a hazard pointer.
-    ///
-
-    /// LIFO contract: `next_slot` is only decremented when the
-    /// released slot is the top of the stack
-    /// (`slot + 1 == next_slot`). Out-of-order release leaves
-    /// the slot logically allocated until the topmost guard
-    /// also releases — at which point the gap collapses
-    /// upward. Concrete consequence: holding two guards and
-    /// dropping them out of acquisition order leaks one slot
-    /// for the duration the older guard is held.
-    ///
-
-    /// Mitigation: the `try_deref` usage pattern that drives
-    /// every production hazard acquisition is stack-disciplined
-    /// (guard is the LAST live binding in its scope), so the
-    /// LIFO invariant holds at every reachable call site.
-    /// Callers that hold multiple guards and need out-of-order
-    /// release should structure them as nested scopes instead.
-    fn release(&mut self, slot: Int) {
-        match self.record {
-            Maybe.Some(record) => {
-                // Clear the slot — pointer goes to 0 so a
-                // concurrent scanner sees the slot as inactive.
-                atomic_store_ptr(
-                    &mut record.hazards[slot] as *mut *const Byte,
-                    0 as *const Byte,
-                    ORDERING_RELEASE
-                );
-
-                // LIFO slot reuse — only collapse if this is
-                // the top of the stack. Non-top releases are
-                // benign (just temporarily under-utilise the
-                // slot pool until the LIFO chain catches up).
-                if slot + 1 == self.next_slot {
-                    self.next_slot = slot;
-                }
-            }
-            Maybe.None => {}  // No record = nothing to release
-        }
-    }
-
-    /// Retire a pointer for later reclamation.
-    ///
-
-    /// The pointer is not immediately freed. Instead, it's added to a
-    /// retirement list and will be reclaimed when no hazard pointers
-    /// reference it.
-    fn retire(&mut self, ptr: &unsafe Byte, size: Int) {
-        let epoch = unsafe { GLOBAL_HAZARD_DOMAIN.current_epoch() };
-
-        self.retired.push(RetiredNode {
-            ptr: ptr,
-            size: size,
-            epoch: epoch,
-        });
-
-        // Trigger reclamation if threshold exceeded
-        if self.retired.len() >= RETIRED_THRESHOLD {
-            self.reclaim();
-        }
-    }
-
-    /// Attempt to reclaim retired nodes.
-    ///
-
-    /// Scans all hazard pointers and frees any retired nodes that are
-    /// not currently protected.
-    fn reclaim(&mut self) {
-        // Scan all hazard pointers
-        let protected = unsafe { GLOBAL_HAZARD_DOMAIN.scan_hazards() };
-
-        // Partition retired nodes into reclaimable and still-protected
-        let mut still_retired = List.with_capacity(self.retired.len());
-
-        for node in self.retired.drain(0, self.retired.len()) {
-            // Binary search in sorted protected list
-            if !protected.binary_search(&node.ptr).is_found() {
-                // Not protected, safe to reclaim
-                unsafe {
-                    sys.common.os_free(node.ptr, node.size);
-                }
-            } else {
-                // Still protected, keep in retired list
-                still_retired.push(node);
-            }
-        }
-
-        self.retired = still_retired;
-    }
+fn current_table() -> Int {
+    unsafe { atomic_load_u64(&TABLE as *const UInt64, ORDERING_SEQ_CST) as Int }
 }
 
-// =============================================================================
-// Hazard Guard (RAII)
-// =============================================================================
+fn ensure_table() -> Int {
+    let current = current_table();
+    if current != 0 { return current; }
+    let fresh = match os_alloc(TABLE_BYTES, 64) {
+        Maybe.Some(memory) => memory,
+        Maybe.None => panic("Cannot allocate the hazard pointer table"),
+    };
+    memzero(fresh as Int, TABLE_BYTES);
+    let (actual, installed) = unsafe {
+        atomic_cas_u64(&mut TABLE as *mut UInt64, 0, fresh as UInt64, ORDERING_SEQ_CST, ORDERING_SEQ_CST)
+    };
+    if installed { return fresh as Int; }
+    unsafe { os_free(fresh, TABLE_BYTES); }
+    actual as Int
+}
 
-/// RAII guard for a hazard pointer.
-///
+fn register_thread() -> Int {
+    let current = unsafe { THREAD_ROW };
+    if current != 0 { return current; }
+    let table = ensure_table();
+    for index in 0..MAX_THREADS {
+        let row = table + index * ROW_BYTES;
+        let (_, claimed) = atomic_cas_u64(row as *mut UInt64, 0, REGISTERED, ORDERING_SEQ_CST, ORDERING_SEQ_CST);
+        if claimed {
+            unsafe { THREAD_ROW = row; }
+            return row;
+        }
+    }
+    panic("Hazard pointer thread registrations exhausted")
+}
 
-/// Automatically releases the hazard pointer when dropped.
-/// This ensures hazard pointers are properly released even on early returns
-/// or panics.
-public type HazardGuard is {
-    /// Slot index in the thread's hazard array.
+fn slot_address(row: Int, slot: Int) -> Int {
+    row + (slot + 1) * WORD_BYTES
+}
+
+/// One publication. The row stays reserved until this guard releases its slot.
+public type affine HazardGuard is {
+    row: Int,
     slot: Int,
-
-    /// Protected pointer (for debugging).
-    ptr: &unsafe Byte,
+    address: Int,
 };
 
 implement HazardGuard {
-    /// Get the protected pointer.
-    @inline
-    public fn ptr(&self) -> &unsafe Byte {
-        self.ptr
+    public fn ptr(&self) -> &unsafe Byte { self.address as &unsafe Byte }
+
+    public fn is_protecting(&self, ptr: &unsafe Byte) -> Bool {
+        self.address == ptr as Int
     }
 
-    /// Check if this guard is protecting the given pointer.
-    @inline
-    public fn is_protecting(&self, ptr: &unsafe Byte) -> Bool {
-        self.ptr as Int == ptr as Int
-    }
+    public fn release(self) { drop(self); }
 }
 
 implement Drop for HazardGuard {
     fn drop(&mut self) {
-        unsafe {
-            THREAD_HAZARD_RECORD.release(self.slot);
+        let row = self.row;
+        if row == 0 { return; }
+        self.row = 0;
+        atomic_store_u64(slot_address(row, self.slot) as *mut UInt64, 0, ORDERING_SEQ_CST);
+        atomic_fetch_and_u64(row as *mut UInt64, !(1_u64 << self.slot), ORDERING_SEQ_CST);
+    }
+}
+
+/// Publish the address before rechecking the shared source that supplied it.
+/// Keep the returned guard alive while accessing the allocation.
+public fn acquire_hazard(ptr: &unsafe Byte) -> HazardGuard {
+    let row = register_thread();
+    let used = atomic_load_u64(row as *const UInt64, ORDERING_SEQ_CST);
+    for slot in 0..HAZARD_POINTERS_PER_THREAD {
+        let bit = 1_u64 << slot;
+        if (used & bit) == 0 {
+            // Only the registered thread acquires slots in this row. Drops can
+            // clear other bits concurrently, including after thread cleanup.
+            atomic_fetch_or_u64(row as *mut UInt64, bit, ORDERING_SEQ_CST);
+            atomic_store_u64(slot_address(row, slot) as *mut UInt64, ptr as UInt64, ORDERING_SEQ_CST);
+            return HazardGuard { row: row, slot: slot, address: ptr as Int };
+        }
+    }
+    panic("Hazard pointer slots exhausted")
+}
+
+fn scan_hazards() -> (List<Int>, Int) {
+    let mut protected: List<Int> = List.new();
+    let mut registered: Int = 0;
+    let table = current_table();
+    if table != 0 {
+        for index in 0..MAX_THREADS {
+            let row = table + index * ROW_BYTES;
+            let state = atomic_load_u64(row as *const UInt64, ORDERING_SEQ_CST);
+            if state == 0 { continue; }
+            if (state & REGISTERED) != 0 { registered += 1; }
+            for slot in 0..HAZARD_POINTERS_PER_THREAD {
+                let address = atomic_load_u64(slot_address(row, slot) as *const UInt64, ORDERING_SEQ_CST) as Int;
+                if address != 0 && !protected.contains(&address) { protected.push(address); }
+            }
+        }
+    }
+    (protected, registered)
+}
+
+// Only the owner of a detached chain writes its links. Publishing a node
+// transfers it to the process-wide retirement list.
+@repr(C)
+type RetiredNode is { next: UInt64, address: UInt64 };
+
+fn enqueue(node: *mut RetiredNode) {
+    loop {
+        let head = unsafe { atomic_load_u64(&RETIRED_HEAD as *const UInt64, ORDERING_ACQUIRE) };
+        let (_, added) = unsafe {
+            (*node).next = head;
+            atomic_cas_u64(&mut RETIRED_HEAD as *mut UInt64, head, node as UInt64, ORDERING_ACQ_REL, ORDERING_ACQUIRE)
+        };
+        if added { return; }
+    }
+}
+
+/// Transfer a removed CBGR allocation to the domain. The caller must own
+/// the block returned by cbgr_alloc or cbgr_allocate, pass its original size,
+/// and retire it exactly once after removing it from shared publication.
+public unsafe fn retire_hazard(ptr: &unsafe Byte, size: Int) {
+    if ptr as Int == 0 || size <= 0 { panic("Cannot retire an empty CBGR allocation"); }
+    let address = cbgr_allocate(RetiredNode.size, WORD_BYTES);
+    if address == 0 { panic("Cannot allocate a hazard retirement record"); }
+    let node = address as *mut RetiredNode;
+    unsafe { (*node).address = ptr as UInt64; }
+    let previous = unsafe { atomic_fetch_add_u64(&mut RETIRED_COUNT as *mut UInt64, 1, ORDERING_RELAXED) };
+    enqueue(node);
+    if previous + 1 >= RETIRED_THRESHOLD as UInt64 { force_reclaim_all(); }
+}
+
+/// Scan one batch from all threads. A concurrent retire joins the next batch.
+public fn force_reclaim_all() {
+    let mut head = unsafe { atomic_exchange_u64(&mut RETIRED_HEAD as *mut UInt64, 0, ORDERING_ACQ_REL) };
+    if head == 0 { return; }
+    let (protected, _) = scan_hazards();
+    while head != 0 {
+        let node = head as *mut RetiredNode;
+        head = unsafe { (*node).next };
+        let address = unsafe { (*node).address } as Int;
+        if protected.contains(&address) {
+            enqueue(node);
+        } else {
+            unsafe {
+                cbgr_deallocate(address);
+                cbgr_deallocate(node as Int);
+                atomic_fetch_sub_u64(&mut RETIRED_COUNT as *mut UInt64, 1, ORDERING_RELAXED);
+            }
         }
     }
 }
 
-// SOUNDNESS: HazardGuard is intentionally !Send.
-//
-
-// Drop calls `THREAD_HAZARD_RECORD.release(self.slot)`, where
-// `THREAD_HAZARD_RECORD` is thread-local. A guard acquired on
-// thread A and dropped on thread B would call B's
-// THREAD_HAZARD_RECORD.release(slot_from_A) — clobbering a slot
-// in B's record that may belong to a live hazard pointer of
-// B's, corrupting B's CBGR validation surface.
-//
-
-// The earlier `unsafe implement Send for HazardGuard {}` was
-// load-bearingly wrong: the doc claimed "protection is per-slot,
-// not per-thread" but the implementation does the opposite —
-// release indexes into the *dropping* thread's record, not the
-// acquiring thread's. Even worse, `next_slot` is also per-thread
-// (LIFO stack discipline), so a cross-thread drop also breaks
-// the LIFO invariant.
-//
-
-// Removing the Send impl makes HazardGuard a thread-local RAII
-// resource, which matches every actual call site (try_deref
-// always drops the guard in the same scope it acquires it).
-// Code that needs cross-thread CBGR protection should acquire
-// a fresh guard on the destination thread.
-
-// =============================================================================
-// Public API
-// =============================================================================
-
-/// Acquire a hazard pointer for the given address.
-///
-
-/// This protects the address from deallocation until the returned guard
-/// is dropped. Use this before CBGR validation to prevent race conditions.
-///
-
-/// # Performance
-///
-
-/// ~5-10ns (thread-local operation, no synchronization on fast path)
-///
-
-/// # Example
-///
-
-/// ```verum
-/// let guard = acquire_hazard(ptr);
-/// // ptr is now protected from deallocation
-/// validate(ptr)?;
-/// let value = unsafe { *ptr };
-/// // guard dropped here, ptr no longer protected
-/// ```
-@inline
-public fn acquire_hazard(ptr: &unsafe Byte) -> HazardGuard {
-    unsafe { THREAD_HAZARD_RECORD.acquire(ptr) }
-}
-
-/// Retire a pointer for later reclamation.
-///
-
-/// The pointer will be freed once no hazard pointers reference it.
-/// This is called by the allocator during deallocation.
-///
-
-/// # Safety
-///
-
-/// Caller must ensure:
-/// - `ptr` was allocated by the CBGR allocator
-/// - `size` matches the original allocation size
-@inline
-public unsafe fn retire_hazard(ptr: &unsafe Byte, size: Int) {
-    THREAD_HAZARD_RECORD.retire(ptr, size);
-}
-
-/// Force reclamation of all retired nodes.
-///
-
-/// This is useful for cleanup or when memory pressure is high.
-/// Normally, reclamation happens automatically when the retirement
-/// threshold is reached.
-public fn force_reclaim_all() {
-    unsafe { THREAD_HAZARD_RECORD.reclaim() }
-}
-
-/// Get statistics about the hazard pointer system.
-public fn hazard_stats() -> HazardStats {
-    let protected = unsafe { GLOBAL_HAZARD_DOMAIN.scan_hazards() };
-    let retired_count = unsafe { THREAD_HAZARD_RECORD.retired.len() };
-
-    HazardStats {
-        protected_count: protected.len(),
-        retired_count: retired_count,
-        thread_count: unsafe {
-            atomic_load_int(&GLOBAL_HAZARD_DOMAIN.thread_count, ORDERING_RELAXED)
-        },
-    }
-}
-
-/// Statistics for the hazard pointer system.
 public type HazardStats is {
-    /// Current number of protected pointers across all threads.
+    /// Distinct non-null addresses observed during the scan.
     public protected_count: Int,
-
-    /// Current number of retired nodes waiting for reclamation.
+    /// Retirements across all threads, including a batch being scanned.
     public retired_count: Int,
-
-    /// Number of registered threads.
+    /// Rows currently registered to a thread.
     public thread_count: Int,
 };
 
-implement HazardStats {
-    /// Check if reclamation is needed.
-    public fn needs_reclaim(&self) -> Bool {
-        self.retired_count >= RETIRED_THRESHOLD
-    }
-
-    /// Estimate memory held by retired nodes (assuming average allocation size).
-    public fn estimated_retired_bytes(&self, avg_size: Int) -> Int {
-        self.retired_count * avg_size
-    }
+public fn hazard_stats() -> HazardStats {
+    let (protected, registered) = scan_hazards();
+    let retired = unsafe { atomic_load_u64(&RETIRED_COUNT as *const UInt64, ORDERING_RELAXED) };
+    HazardStats { protected_count: protected.len(), retired_count: retired as Int, thread_count: registered }
 }
 
-// =============================================================================
-// Thread Cleanup
-// =============================================================================
+implement HazardStats {
+    public fn needs_reclaim(&self) -> Bool { self.retired_count >= RETIRED_THRESHOLD }
 
-/// Clean up hazard pointers for the current thread.
-///
+    public fn estimated_retired_bytes(&self, avg_size: Int) -> Int { self.retired_count * avg_size }
+}
 
-/// Called automatically when a thread exits. Marks the thread record
-/// as inactive and reclaims any remaining retired nodes.
+/// Release the thread registration. Outstanding guards keep their slots and
+/// a subsequent registration obtains a different row until those guards drop.
 public fn cleanup_thread_hazards() {
-    unsafe {
-        // Mark thread record as inactive
-        match THREAD_HAZARD_RECORD.record {
-            Maybe.Some(record) => {
-                record.active = false;
-            }
-            Maybe.None => {}
-        }
-
-        // Reclaim any remaining retired nodes
-        THREAD_HAZARD_RECORD.reclaim();
+    let row = unsafe { THREAD_ROW };
+    if row != 0 {
+        unsafe { THREAD_ROW = 0; }
+        atomic_fetch_and_u64(row as *mut UInt64, !REGISTERED, ORDERING_SEQ_CST);
     }
+    force_reclaim_all();
 }
