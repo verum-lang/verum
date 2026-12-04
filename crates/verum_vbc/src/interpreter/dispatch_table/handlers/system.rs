@@ -709,6 +709,12 @@ pub(in super::super) fn handle_grad_begin(
         _ => AutodiffGradMode::Reverse,
     };
 
+    if state.grad_forward_depth.is_some() {
+        return Err(InterpreterError::UnsupportedRuntimeOperation {
+            operation: "nested gradient recording".into(),
+            reason: "a scalar forward scope is already active".into(),
+        });
+    }
     state.grad_tape.begin_scope(mode);
     begin_recording(state, &wrt);
 
@@ -739,6 +745,11 @@ pub(in super::super) fn handle_grad_end(
         grad_regs.push(read_reg(state)?);
     }
 
+    if state.grad_forward_depth.is_some() {
+        return Err(InterpreterError::InvalidOperand {
+            message: "a forward scope requires its matching forward-mode result".into(),
+        });
+    }
     let handle = finish_recording(state, output_reg).unwrap_or(0);
     state.set_reg(handle_reg, Value::from_i64(handle as i64));
 

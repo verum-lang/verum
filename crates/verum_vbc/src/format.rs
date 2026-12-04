@@ -204,7 +204,10 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.103 retains selected borrowed operations of inherent static method inputs.
 /// VBC 2.104 retains borrowed-input requirements of a selected protocol implementation.
 /// VBC 2.105 preserves checked calls on receiver fields in implementation headers.
-pub const VERSION_MINOR: u16 = 106;
+/// VBC 2.106 preserves the selected future polled for an awaited parameter.
+/// VBC 2.107 returns the tangent of an explicit primal output in a forward scope.
+pub const VERSION_MINOR: u16 = 107;
+pub const FORWARD_TANGENT_VERSION: u16 = 107;
 pub const AWAITED_PARAMETER_RESULTS_VERSION: u16 = 106;
 pub const FORWARDED_BORROWED_CALL_VERSION: u16 = 105;
 pub const IMPLEMENTATION_PARAMETER_RESULTS_VERSION: u16 = 104;

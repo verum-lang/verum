@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E405
+// @expected-error-count: 1
+
+module autodiff_jvp_protocol_fail;
+
+mount core.math.differentiable.Differentiable;
+
+type Other is protocol { type Tangent; };
+
+fn wrong_owner<T: Other>(value: T, direction: T.Tangent) -> Int {
+    @vbc(JVP_BEGIN, value, direction)
+}

@@ -572,6 +572,9 @@ pub struct InterpreterState {
     /// does no autodiff work at all — see `interpreter::autodiff_record`.
     pub grad_recording: bool,
 
+    /// Frame that owns a seeded forward scope and its temporary tape.
+    pub(crate) grad_forward_depth: Option<usize>,
+
     /// Maps an absolute register slot (`reg_base + reg`) to the tape node the
     /// slot currently holds, stamped with the value bits recorded at the time.
     ///
@@ -2827,6 +2830,7 @@ impl InterpreterState {
             nurseries: NurseryRegistry::new(),
             grad_tape: GradientTape::new(),
             grad_recording: false,
+            grad_forward_depth: None,
             grad_reg_nodes: std::collections::HashMap::new(),
             grad_pending_return: None,
             grad_unsupported: None,

@@ -863,9 +863,8 @@ impl GradientTape {
             }
 
             // Compute output tangent based on operation type
-            if let Some(out_tangent) = compute_jvp(entry, &input_tangents, scope) {
-                scope.tangents.insert(entry.output, out_tangent);
-            }
+            let out_tangent = compute_jvp(entry, &input_tangents, scope)?;
+            scope.tangents.insert(entry.output, out_tangent);
         }
 
         self.in_backward = false;
@@ -2389,15 +2388,7 @@ fn compute_jvp(
             }
         }
 
-        TapeOp::Custom(_) => {
-            // Custom ops require user-provided JVP rules
-            // Return zero tangent as fallback
-            let output_tensor = scope.tensors.get(&entry.output)?;
-            TensorHandle::zeros(
-                &output_tensor.shape[..output_tensor.ndim as usize],
-                output_tensor.dtype,
-            )
-        }
+        TapeOp::Custom(_) => None,
     }
 }
 

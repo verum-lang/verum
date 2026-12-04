@@ -287,6 +287,33 @@ pub fn decode_reg(data: &[u8], offset: &mut usize) -> VbcResult<Reg> {
     }
 }
 
+/// Decode the full operand envelope for a seeded forward scope or its result.
+pub fn decode_jvp_registers(data: &[u8]) -> VbcResult<[Reg; 3]> {
+    use crate::instruction::MlSubOpcode;
+    if !matches!(data.first().copied().and_then(MlSubOpcode::from_byte),
+        Some(MlSubOpcode::JvpSeed | MlSubOpcode::JvpFinish)) {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: 0, reason: "expected a seeded forward-mode operation".into(),
+        });
+    }
+    let mut cursor = 1;
+    let payload = decode_payload_range(data, &mut cursor)?;
+    let operands = &data[payload];
+    let mut offset = 0;
+    let registers = [
+        decode_reg(operands, &mut offset)?,
+        decode_reg(operands, &mut offset)?,
+        decode_reg(operands, &mut offset)?,
+    ];
+    if offset != operands.len() || cursor != data.len() || registers.iter().any(|reg| reg.0 > Reg::MAX) {
+        return Err(VbcError::InvalidInstructionEncoding {
+            offset: cursor,
+            reason: "a forward-mode operation requires a destination and two input registers".into(),
+        });
+    }
+    Ok(registers)
+}
+
 /// Eight little-endian 32-bit words each for the scalar and u-coordinate.
 pub const X25519_INPUT_WORDS: usize = 16;
 

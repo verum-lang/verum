@@ -634,6 +634,7 @@ pub struct FunctionContext<'a, 'ctx> {
     // receive the original cell. Entry allocas make joins/backedges sound.
     field_reference_slots: verum_common::Map<u16, PointerValue<'ctx>>,
     pub(super) local_borrow_grants: super::local_borrow_grants::LocalBorrowGrants<'ctx>,
+    pub(super) forward_tangents: Option<super::forward_tangents::Frame<'ctx>>,
     /// First failure from legacy infallible register writes. Lowering boundaries
     /// must reject the function before any incomplete provenance can be used.
     register_write_error: Option<LlvmLoweringError>,
@@ -990,6 +991,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             gete_element_ptrs: std::collections::HashMap::new(),
             field_reference_slots: verum_common::Map::new(),
             local_borrow_grants: Default::default(),
+            forward_tangents: None,
             register_write_error: None,
             len_list_overrides: std::collections::HashSet::new(),
             current_vbc_instr_idx: 0,
@@ -1124,6 +1126,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             gete_element_ptrs: std::collections::HashMap::new(),
             field_reference_slots: verum_common::Map::new(),
             local_borrow_grants: Default::default(),
+            forward_tangents: None,
             register_write_error: None,
             len_list_overrides: std::collections::HashSet::new(),
             current_vbc_instr_idx: 0,
@@ -3210,6 +3213,12 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     /// Values are coerced to i64 on store (zext for small ints, ptrtoint for pointers).
     pub fn set_register(&mut self, reg: u16, value: BasicValueEnum<'ctx>) {
         if self.register_write_error.is_some() {
+            return;
+        }
+        if let Some(frame) = self.forward_tangents
+            && let Err(error) = frame.clear(self, Reg(reg))
+        {
+            self.register_write_error = Some(error);
             return;
         }
         if self.tracks_integer_width(Reg(reg)) {

@@ -2966,25 +2966,6 @@ impl IntrinsicLowering {
                 region: None,
             }),
 
-            InlineSequenceId::JvpBegin => self.emit(MlirOp {
-                name: "verum.jvp.begin".to_string(),
-                attrs: vec![],
-                result_types: vec![MlirType::I64],
-                operands: vec![],
-                region: None,
-            }),
-
-            InlineSequenceId::JvpEnd => self.emit(MlirOp {
-                name: "verum.jvp.end".to_string(),
-                attrs: vec![],
-                result_types: vec![MlirType::Tensor {
-                    elem: Box::new(MlirType::F32),
-                    shape: vec![],
-                }],
-                operands: operands.to_vec(),
-                region: None,
-            }),
-
             InlineSequenceId::GradZeroTangent => self.emit(MlirOp {
                 name: "verum.grad.zero_tangent".to_string(),
                 attrs: vec![],

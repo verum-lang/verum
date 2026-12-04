@@ -1,0 +1,34 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: expected a Float primal
+
+module autodiff_jvp_carrier;
+
+mount core.math.autodiff.{JVPResult, jvp};
+mount core.math.differentiable.Differentiable;
+
+type Pair is { left: Float, right: Float };
+
+implement Differentiable for Pair {
+    type Tangent = Pair;
+    type Cotangent = Pair;
+    fn zero_tangent(&self) -> Pair { Pair { left: 0.0, right: 0.0 } }
+    fn add_tangent(a: Pair, b: Pair) -> Pair {
+        Pair { left: a.left + b.left, right: a.right + b.right }
+    }
+    fn scale_tangent(a: Pair, scale: Float) -> Pair {
+        Pair { left: a.left * scale, right: a.right * scale }
+    }
+}
+
+fn total(p: Pair) -> Float { p.left + p.right }
+
+fn probe_pair() -> Int {
+    let input = Pair { left: 1.0, right: 2.0 };
+    let direction = Pair { left: -1.0, right: 4.0 };
+    let result: JVPResult<Float> = jvp(total, input, direction);
+    if *result.primal() == 3.0 && *result.tangent() == 3.0 { 73 } else { 41 }
+}
+
+fn main() -> Int { probe_pair() }

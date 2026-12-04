@@ -2357,7 +2357,7 @@ pub(super) fn program_static_address<'ctx>(ctx: &FunctionContext<'_, 'ctx>, slot
     }).as_pointer_value()
 }
 
-fn as_i64<'ctx>(
+pub(super) fn as_i64<'ctx>(
     ctx: &FunctionContext<'_, 'ctx>,
     val: BasicValueEnum<'ctx>,
     name: &str,
@@ -2630,10 +2630,18 @@ pub(super) fn lower_instruction_with_producers<'ctx>(
     ctx.begin_array_storage_instruction(instr);
     ctx.begin_callable_instruction(instr);
     let grant = super::local_borrow_grants::before(ctx, instr)?;
+    let tangent = if let Some(frame) = ctx.forward_tangents {
+        frame.before(ctx, instr)?
+    } else {
+        super::forward_tangents::Transfer::None
+    };
     if ctx.conditional_integer_inputs == [None; 2] {
         lower_instruction_impl(ctx, instr, reaching_callables)?;
     } else {
         integer_width::lower(ctx, instr, reaching_callables)?;
+    }
+    if let Some(frame) = ctx.forward_tangents {
+        frame.after(ctx, tangent)?;
     }
     if let Some((reg, value)) = grant {
         ctx.local_borrow_grants.set(ctx.builder(), reg, value)?;
@@ -8755,6 +8763,14 @@ fn lower_instruction_impl<'ctx>(
         // ==================================================================
         Instruction::Extended { sub_op, operands } => lower_extended(ctx, *sub_op, operands),
 
+        Instruction::Raw { opcode: verum_vbc::instruction::Opcode::MlExtended, data }
+            if ctx.vbc_module().is_some_and(|module| module.header.version_minor >= verum_vbc::format::FORWARD_TANGENT_VERSION)
+                && let Some(op) = super::forward_tangents::operation(data) =>
+        {
+            let frame = ctx.forward_tangents.or_internal("scalar JVP requires a forward-mode frame")?;
+            frame.lower_scope(ctx, op, verum_vbc::encoding::decode_jvp_registers(data)
+                .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?)
+        }
         Instruction::Raw { .. } => {
             // Raw bytecode: should not appear after decoding
             Ok(())
@@ -32070,7 +32086,7 @@ fn try_lower_sizedint_method<'ctx>(
 }
 
 /// Helper: coerce a value to f64, converting from int if needed.
-fn as_f64<'ctx>(
+pub(super) fn as_f64<'ctx>(
     ctx: &FunctionContext<'_, 'ctx>,
     val: BasicValueEnum<'ctx>,
     name: &str,

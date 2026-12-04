@@ -167,6 +167,7 @@ pub mod permissions;
 mod element_reference;
 mod callable_entries;
 mod local_borrow_grants;
+mod forward_tangents;
 pub mod slice_cell;
 pub mod target_triple;
 

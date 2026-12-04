@@ -4120,6 +4120,16 @@ pub enum MlSubOpcode {
     /// Format: `dst:reg, checkpoint:reg, grad_output:reg`
     GradRecompute = 0x6A,
 
+    /// Begin a recording with an explicit primal register and its tangent.
+    ///
+    /// Format: `dst:reg, primal:reg, tangent:reg`
+    JvpSeed = 0x6B,
+
+    /// Return the tangent of the designated output and retire its forward scope.
+    ///
+    /// Format: `dst:reg, scope:reg, output:reg`
+    JvpFinish = 0x6C,
+
     // ========================================================================
     // Actor/Mesh Operations (0x70-0x7F)
     // ========================================================================
@@ -4322,6 +4332,8 @@ impl MlSubOpcode {
             0x68 => Some(Self::GradCustom),
             0x69 => Some(Self::GradZeroTangent),
             0x6A => Some(Self::GradRecompute),
+            0x6B => Some(Self::JvpSeed),
+            0x6C => Some(Self::JvpFinish),
             // Actor/Mesh Operations
             0x70 => Some(Self::MeshSelect),
             0x71 => Some(Self::ActorNewId),
@@ -4435,6 +4447,8 @@ impl MlSubOpcode {
             Self::GradCustom              => m!("ML_GRAD_CUSTOM",               GradientOperations,    coll=false, p2p=false),
             Self::GradZeroTangent         => m!("ML_GRAD_ZERO_TANGENT",         GradientOperations,    coll=false, p2p=false),
             Self::GradRecompute           => m!("ML_GRAD_RECOMPUTE",            GradientOperations,    coll=false, p2p=false),
+            Self::JvpSeed                 => m!("ML_JVP_SEED",                  GradientOperations,    coll=false, p2p=false),
+            Self::JvpFinish               => m!("ML_JVP_FINISH",                GradientOperations,    coll=false, p2p=false),
 
             // ===== Actor/Mesh (0x70-0x7F) =====
             Self::MeshSelect              => m!("ML_MESH_SELECT",               ActorMesh,             coll=false, p2p=false),

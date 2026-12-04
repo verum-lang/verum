@@ -39515,12 +39515,6 @@ impl VbcCodegen {
             InlineSequenceId::GradEnd => {
                 self.emit_intrinsic_library_call("verum_grad_end", args, dest)?;
             }
-            InlineSequenceId::JvpBegin => {
-                self.emit_intrinsic_library_call("verum_jvp_begin", args, dest)?;
-            }
-            InlineSequenceId::JvpEnd => {
-                self.emit_intrinsic_library_call("verum_jvp_end", args, dest)?;
-            }
             InlineSequenceId::GradZeroTangent => {
                 self.emit_intrinsic_library_call("verum_grad_zero_tangent", args, dest)?;
             }
@@ -42606,17 +42600,6 @@ impl VbcCodegen {
                 wrt: args.to_vec(),
             }),
             "verum_grad_end" => self.ctx.emit(Instruction::GradEnd {
-                scope_id: 0,
-                output: args.first().copied().unwrap_or(dest),
-                grad_out: args.get(1).copied().unwrap_or(dest),
-                grad_regs: args.get(2..).map(|s| s.to_vec()).unwrap_or_default(),
-            }),
-            "verum_jvp_begin" => self.ctx.emit(Instruction::GradBegin {
-                scope_id: 0,
-                mode: crate::instruction::GradMode::Forward,
-                wrt: args.to_vec(),
-            }),
-            "verum_jvp_end" => self.ctx.emit(Instruction::GradEnd {
                 scope_id: 0,
                 output: args.first().copied().unwrap_or(dest),
                 grad_out: args.get(1).copied().unwrap_or(dest),

@@ -591,6 +591,7 @@ pub(crate) fn do_return(
     state: &mut InterpreterState,
     mut value: Value,
 ) -> InterpreterResult<DispatchResult> {
+    super::autodiff_record::check_forward_return(state)?;
     if let Some(super::state::PendingException::RuntimePanic(owner)) = &state.current_exception
         && owner.handler_depth >= state.call_stack.depth()
     {

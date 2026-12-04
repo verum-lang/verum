@@ -883,6 +883,22 @@ impl<'a> Validator<'a> {
         let func_name = format!("fn#{}@0x{:x}", func.id.0, instr_start);
 
         match instr {
+            Instruction::Raw { opcode: crate::instruction::Opcode::MlExtended, data }
+                if matches!(data.first().copied().and_then(crate::instruction::MlSubOpcode::from_byte),
+                    Some(crate::instruction::MlSubOpcode::JvpSeed | crate::instruction::MlSubOpcode::JvpFinish)) =>
+            {
+                if self.module.header.version_minor < crate::format::FORWARD_TANGENT_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "seeded forward-mode differentiation requires VBC 2.107".into(),
+                    });
+                }
+                match crate::encoding::decode_jvp_registers(data) {
+                    Ok(registers) => {
+                        for reg in registers { self.check_reg(reg, max_reg, &func_name); }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
             Instruction::ProvideContextMethods { ctx_type, value, receiver, methods, .. } => {
                 self.check_reg(*value, max_reg, &func_name);
                 self.validate_type_ref(receiver, 0);

@@ -1,0 +1,59 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 73
+// @tags: math, autodiff, gradient
+
+module autodiff_scalar_jvp;
+
+mount core.math.autodiff.{JVPResult, jvp};
+
+static mut primal_calls: Int = 0;
+
+fn square(x: Float) -> Float { x * x }
+fn three(x: Float) -> Float { 3.0 }
+fn cubic(x: Float) -> Float { x * x * x - 4.0 * x + 1.0 }
+fn reflected(x: Float) -> Float { 5.0 - x }
+fn counted_square(x: Float) -> Float {
+    unsafe { primal_calls = primal_calls + 1; }
+    x * x
+}
+
+fn probe_square() -> Int {
+    let active: JVPResult<Float> = jvp(square, 3.0, -2.0);
+    let zero: JVPResult<Float> = jvp(square, 3.0, 0.0);
+    if *active.primal() == 9.0 && *active.tangent() == -12.0 &&
+        *zero.primal() == 9.0 && *zero.tangent() == 0.0 { 73 } else { 41 }
+}
+
+fn probe_constant() -> Int {
+    let equal: JVPResult<Float> = jvp(three, 3.0, 2.0);
+    let difference: JVPResult<Float> = jvp(reflected, 3.0, -2.0);
+    if *equal.primal() == 3.0 && *equal.tangent() == 0.0 &&
+        *difference.primal() == 2.0 && *difference.tangent() == 2.0 { 73 } else { 42 }
+}
+
+fn probe_independent_inputs() -> Int {
+    let a: JVPResult<Float> = jvp(cubic, 2.0, -0.5);
+    let b: JVPResult<Float> = jvp(cubic, -1.0, 3.0);
+    if *a.primal() == 1.0 && *a.tangent() == -4.0 &&
+        *b.primal() == 4.0 && *b.tangent() == -3.0 { 73 } else { 43 }
+}
+
+fn probe_primal_calls() -> Int {
+    unsafe { primal_calls = 0; }
+    let once: JVPResult<Float> = jvp(counted_square, 5.0, 2.0);
+    let scale = 3.0;
+    let scaled: JVPResult<Float> = jvp(|x: Float| x * scale, 3.0, -4.0);
+    if unsafe { primal_calls } == 1 && *once.primal() == 25.0 && *once.tangent() == 20.0 &&
+        *scaled.primal() == 9.0 && *scaled.tangent() == -12.0 { 73 } else { 45 }
+}
+
+fn main() -> Int {
+    if probe_square() == 73 && probe_constant() == 73 && probe_independent_inputs() == 73 &&
+        probe_primal_calls() == 73 {
+        73
+    } else {
+        44
+    }
+}

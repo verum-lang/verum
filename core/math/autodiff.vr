@@ -131,6 +131,11 @@ public type JVPResult<Out: Differentiable> is {
     tangent: Out.Tangent,
 };
 
+implement<Out: Differentiable> JVPResult<Out> {
+    public fn primal(&self) -> &Out { &self.primal }
+    public fn tangent(&self) -> &Out.Tangent where Out: Differentiable { &self.tangent }
+}
+
 // Compute Jacobian-Vector Product (forward mode AD)
 //
 
@@ -149,9 +154,9 @@ where
     In: Differentiable,
     Out: Differentiable,
 {
-    @vbc(JVP_BEGIN, tangent);
+    let scope: Int = @vbc(JVP_BEGIN, x, tangent);
     let primal = f(x);
-    let tangent_out: Out.Tangent = @vbc(JVP_END);
+    let tangent_out: Out.Tangent = @vbc(JVP_END, scope, primal);
     JVPResult { primal, tangent: tangent_out }
 }
 

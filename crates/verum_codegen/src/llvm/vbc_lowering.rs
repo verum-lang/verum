@@ -1257,6 +1257,9 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             }
         };
 
+        super::forward_tangents::install(self.context, &self.module, vbc_module,
+            |id| reachable_for_lowering.as_ref().is_none_or(|selected| selected.contains(&id)))?;
+
         // Phase 1.6: Create coverage counter array if coverage is enabled.
         // Global array: i64[N] where N = number of functions.
         // Each function increments its counter on entry.
@@ -4419,6 +4422,8 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                 }
             }
         }
+
+        ctx.forward_tangents = super::forward_tangents::Frame::prepare(&ctx, &vbc_func.descriptor)?;
 
         // Pre-scan: mark registers used as BinaryF/UnaryF/CmpF operands as float.
         // This ensures GetVariantData-extracted float fields are known before ToString.

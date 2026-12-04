@@ -35,26 +35,60 @@ fn ml_extended_body(
     use crate::instruction::MlSubOpcode;
 
     let sub_op = MlSubOpcode::from_byte(sub_op_byte);
+    if matches!(sub_op, Some(MlSubOpcode::JvpSeed | MlSubOpcode::JvpFinish))
+        && state.module.header.version_minor < crate::format::FORWARD_TANGENT_VERSION
+    {
+        return Err(InterpreterError::InvalidOperand {
+            message: "seeded forward-mode differentiation requires VBC 2.107".into(),
+        });
+    }
 
     match sub_op {
         // ====================================================================
-        // Forward-Mode Autodiff (JVP) Operations (0x66-0x67)
+        // Forward-mode operations. Unseeded legacy scopes retain their wire meaning.
         // ====================================================================
+        Some(MlSubOpcode::JvpSeed) => {
+            let dst = read_reg(state)?;
+            let primal = read_reg(state)?;
+            let tangent = read_reg(state)?;
+            let scope = super::super::super::autodiff_record::begin_forward(state, primal, tangent)?;
+            state.set_reg(dst, Value::from_i64(i64::from(scope.0)));
+            Ok(DispatchResult::Continue)
+        }
         Some(MlSubOpcode::JvpBegin) => {
             let dst = read_reg(state)?;
-            let _primals_reg = read_reg(state)?;
-            let _tangents_reg = read_reg(state)?;
-
-            // Begin forward-mode autodiff scope
+            let _primal = read_reg(state)?;
+            let _tangent = read_reg(state)?;
+            if state.grad_forward_depth.is_some() {
+                return Err(InterpreterError::InvalidOperand {
+                    message: "nested gradient recordings require higher-order differentiation".into(),
+                });
+            }
             let scope_id = state.grad_tape.begin_scope(AutodiffGradMode::Forward);
             let id_val = scope_id.map(|s| s.0 as i64).unwrap_or(0);
             state.set_reg(dst, Value::from_i64(id_val));
             Ok(DispatchResult::Continue)
         }
 
+        Some(MlSubOpcode::JvpFinish) => {
+            let dst = read_reg(state)?;
+            let scope = read_reg(state)?;
+            let output = read_reg(state)?;
+            let scope = state.get_reg(scope).try_as_i64()
+                .ok_or_else(|| InterpreterError::InvalidOperand { message: "expected a forward scope handle".into() })?;
+            let tangent = super::super::super::autodiff_record::finish_forward(state, scope, output)?;
+            state.set_reg(dst, Value::from_f64(tangent));
+            Ok(DispatchResult::Continue)
+        }
+
         Some(MlSubOpcode::JvpEnd) => {
             let dst = read_reg(state)?;
             let _scope_reg = read_reg(state)?;
+            if state.grad_forward_depth.is_some() {
+                return Err(InterpreterError::InvalidOperand {
+                    message: "forward scope must finish with its output register".into(),
+                });
+            }
 
             // Run forward pass (tangent propagation) and end scope
             state.grad_tape.backward();

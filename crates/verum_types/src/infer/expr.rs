@@ -11992,6 +11992,41 @@ impl TypeChecker {
                     self.synth_expr(value)?;
                     return Ok(if opcode == Opcode::GradBegin { Type::Unit } else { Type::Int });
                 }
+                CodegenStrategy::MlExtendedOpcode(sub_op @ (verum_vbc::instruction::MlSubOpcode::JvpSeed
+                    | verum_vbc::instruction::MlSubOpcode::JvpFinish)) => {
+                    use verum_vbc::instruction::MlSubOpcode;
+                    let [_, first, second] = args.as_slice() else {
+                        return Err(TypeError::wrong_arg_count(
+                            operation.intrinsic.name.into(), 2, args.len() - 1, expr.span,
+                        ));
+                    };
+                    let primal = if sub_op == MlSubOpcode::JvpSeed {
+                        first
+                    } else {
+                        self.check_expr(first, &Type::Int)?;
+                        second
+                    };
+                    let inferred = self.synth_expr(primal)?.ty;
+                    let carrier = self.normalize_type(&inferred);
+                    let tangent = self.with_source_operator(
+                        &carrier, "core.math.differentiable.Differentiable".into(), primal.span,
+                        |registry, protocol, environment| {
+                            let bound = crate::protocol::ProtocolBound::simple(protocol.clone());
+                            registry.check_universal_bounds_in(
+                                &carrier, std::slice::from_ref(&bound), environment,
+                            )?;
+                            registry.resolve_owned_associated_family_in(
+                                &carrier, &bound, &"Tangent".into(), &[], environment,
+                            )?.map(|application| application.result)
+                                .ok_or_else(|| "the selected Differentiable implementation has no Tangent".into())
+                        },
+                    )?;
+                    if sub_op == MlSubOpcode::JvpSeed {
+                        self.check_expr(second, &tangent)?;
+                        return Ok(Type::Int);
+                    }
+                    return Ok(tangent);
+                }
                 CodegenStrategy::InlineSequence(
                     slot @ (InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake
                         | InlineSequenceId::HeapSlotBorrow { .. }),

@@ -1138,10 +1138,6 @@ pub enum InlineSequenceId {
     GradBegin,
     /// grad_end: exit gradient computation scope, return pullback
     GradEnd,
-    /// jvp_begin: enter JVP computation scope (forward mode)
-    JvpBegin,
-    /// jvp_end: exit JVP scope, return tangent output
-    JvpEnd,
     /// grad_zero_tangent: create zero tangent for a type
     GradZeroTangent,
     /// grad_stop: stop gradient propagation (detach)
@@ -1902,6 +1898,7 @@ impl Intrinsic {
             // Tape recording and reverse replay run to completion on the
             // caller's stack. They may allocate, change tape state or fail.
             | CodegenStrategy::DirectOpcode(Opcode::GradBegin | Opcode::GradEnd)
+            | CodegenStrategy::MlExtendedOpcode(MlSubOpcode::JvpSeed | MlSubOpcode::JvpFinish)
             | CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::ModuleBackward)
             | CodegenStrategy::DirectOpcode(Opcode::Panic | Opcode::AtomicFence) => IntrinsicCallBound::Synchronous,
             _ => IntrinsicCallBound::Unknown,
@@ -12520,21 +12517,21 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         name: "JVP_BEGIN",
         category: IntrinsicCategory::Autodiff,
         hints: &[IntrinsicHint::SideEffect],
-        param_count: 1, // tangent input
-        return_count: 0,
-        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::JvpBegin),
-        mlir_op: Some("verum.jvp_begin"),
-        doc: "Enter JVP (forward mode) computation scope",
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::MlExtendedOpcode(MlSubOpcode::JvpSeed),
+        mlir_op: None,
+        doc: "Open a forward-mode scope with its primal input and tangent seed",
     },
     Intrinsic {
         name: "JVP_END",
         category: IntrinsicCategory::Autodiff,
         hints: &[IntrinsicHint::SideEffect],
-        param_count: 0,
-        return_count: 1, // tangent output
-        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::JvpEnd),
-        mlir_op: Some("verum.jvp_end"),
-        doc: "Exit JVP scope and return tangent output",
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::MlExtendedOpcode(MlSubOpcode::JvpFinish),
+        mlir_op: None,
+        doc: "Evaluate the tangent of the supplied primal output and close its forward scope",
     },
     Intrinsic {
         name: "GRAD_ZERO_TANGENT",

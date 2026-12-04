@@ -1,0 +1,24 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: nested gradient recordings require higher-order differentiation
+
+module autodiff_nested_jvp;
+
+mount core.math.autodiff.{JVPResult, jvp};
+mount core.math.differentiable.Differentiable;
+
+fn square(x: Float) -> Float { x * x }
+
+fn nested<T: Differentiable>(x: T, direction: T.Tangent) -> Int {
+    let enclosing: Int = @vbc(JVP_BEGIN, x, direction);
+    let result: JVPResult<Float> = jvp(square, 3.0, 1.0);
+    let _direction: T.Tangent = @vbc(JVP_END, enclosing, x);
+    if *result.tangent() == 6.0 { 73 } else { 41 }
+}
+
+fn probe_nested() -> Int { nested(3.0, 2.0) }
+
+fn leave_open(x: Float, direction: Float) -> Int { @vbc(JVP_BEGIN, x, direction) }
+
+fn main() -> Int { probe_nested() }

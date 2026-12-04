@@ -15,7 +15,8 @@
 //! needs a saved activation, one arm to the tables in
 //! [`saved_for_unop`] / [`saved_for_binop`].
 
-use super::autodiff::{SavedValue, TapeOp, TensorId};
+use super::autodiff::{GradMode, SavedValue, ScopeId, TapeOp, TensorId};
+use super::error::{InterpreterError, InterpreterResult};
 use super::state::InterpreterState;
 use super::tensor::{DType, TensorHandle};
 use crate::instruction::Reg;
@@ -24,6 +25,94 @@ use crate::instruction::Reg;
 /// engine and its VJP rules rather than needing a parallel scalar engine.
 fn scalar_node_value(v: f64) -> Option<TensorHandle> {
     TensorHandle::full(&[], DType::F64, v)
+}
+
+fn forward_error(reason: &str) -> InterpreterError {
+    InterpreterError::UnsupportedRuntimeOperation {
+        operation: "forward-mode differentiation".into(),
+        reason: reason.into(),
+    }
+}
+
+/// Seed the input register's identity before the user's callable runs.
+pub(crate) fn begin_forward(
+    state: &mut InterpreterState, primal: Reg, seed: Reg,
+) -> InterpreterResult<ScopeId> {
+    if state.grad_tape.current_scope().is_some() {
+        return Err(forward_error("nested gradient recordings require higher-order differentiation"));
+    }
+    let value = state.get_reg(primal).try_as_f64().ok_or_else(|| forward_error("expected a Float primal"))?;
+    let direction = state.get_reg(seed).try_as_f64().ok_or_else(|| forward_error("expected a Float tangent"))?;
+    let input = scalar_node_value(value).ok_or_else(|| forward_error("cannot allocate the primal"))?;
+    let tangent = scalar_node_value(direction).ok_or_else(|| forward_error("cannot allocate the tangent"))?;
+    let id = state.grad_tape.begin_scope(GradMode::Forward).ok_or_else(|| forward_error("gradient scope limit exceeded"))?;
+    let Some(node) = state.grad_tape.track_tensor(input) else {
+        state.grad_tape.end_scope();
+        return Err(forward_error("cannot record the primal"));
+    };
+    if state.grad_tape.set_input_tangent(node, tangent).is_none() {
+        state.grad_tape.end_scope();
+        return Err(forward_error("cannot seed the recorded primal"));
+    }
+    state.grad_forward_depth = Some(state.call_stack.depth());
+    state.grad_reg_nodes.clear();
+    state.grad_pending_return = None;
+    state.grad_unsupported = None;
+    bind(state, primal, node, value);
+    state.grad_recording = true;
+    Ok(id)
+}
+
+/// Evaluate the reached output once. A constant can equal the input numerically
+/// and still have no recorded dependency on it.
+pub(crate) fn finish_forward(
+    state: &mut InterpreterState, scope: i64, primal: Reg,
+) -> InterpreterResult<f64> {
+    let current = state.grad_tape.current_scope();
+    if state.grad_forward_depth != Some(state.call_stack.depth()) ||
+        !current.is_some_and(|s| s.mode == GradMode::Forward && i64::from(s.id.0) == scope) {
+        return Err(forward_error("expected the matching live forward scope"));
+    }
+    let result = (|| {
+        let value = state.get_reg(primal).try_as_f64().ok_or_else(|| forward_error("expected a Float output"))?;
+        if let Some(operation) = state.grad_unsupported {
+            return Err(forward_error(operation));
+        }
+        let Some(&(output, stamp)) = state.grad_reg_nodes.get(&slot_of(state, primal)) else { return Ok(0.0); };
+        if stamp != value.to_bits() { return Ok(0.0); }
+        state.grad_tape.backward().ok_or_else(|| forward_error("missing a forward differentiation rule"))?;
+        match state.grad_tape.get_tangent(output) {
+            Some(tangent) => tangent.get_scalar_f64()
+                .ok_or_else(|| forward_error("expected a scalar Float tangent for this output")),
+            None => Ok(0.0),
+        }
+    })();
+    close_forward(state);
+    result
+}
+
+fn close_forward(state: &mut InterpreterState) {
+    state.grad_tape.end_scope();
+    state.grad_recording = false;
+    state.grad_forward_depth = None;
+    state.grad_reg_nodes.clear();
+    state.grad_pending_return = None;
+    state.grad_unsupported = None;
+}
+
+/// Discard a failed callback's recording when execution leaves its owning frame.
+pub(crate) fn unwind_forward(state: &mut InterpreterState, remaining_depth: usize) {
+    if state.grad_forward_depth.is_some_and(|depth| depth > remaining_depth) {
+        close_forward(state);
+    }
+}
+
+pub(crate) fn check_forward_return(state: &mut InterpreterState) -> InterpreterResult<()> {
+    if state.grad_forward_depth == Some(state.call_stack.depth()) {
+        close_forward(state);
+        return Err(forward_error("forward scope left its owning frame before completion"));
+    }
+    Ok(())
 }
 
 /// Absolute slot identity for a register in the current frame.
