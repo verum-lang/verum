@@ -1740,42 +1740,23 @@ fn compute_jvp(
     input_tangents: &[Option<TensorHandle>],
     scope: &GradScope,
 ) -> Option<TensorHandle> {
-    // Helper to get tangent or zeros if None (reserved for future use)
-    let _get_tangent_or_zeros =
-        |idx: usize, dtype: DType, shape: &[usize]| -> Option<TensorHandle> {
-            if idx < input_tangents.len() {
-                input_tangents[idx]
-                    .clone()
-                    .or_else(|| TensorHandle::zeros(shape, dtype))
-            } else {
-                TensorHandle::zeros(shape, dtype)
-            }
-        };
-
     match entry.op {
-        TapeOp::Add => {
-            // d/dx (x + y) = 1, d/dy (x + y) = 1
-            // JVP: d_out = d_x + d_y
-            let dx = input_tangents.first()?.clone()?;
-            let dy = input_tangents.get(1).and_then(|t| t.clone());
-
-            if let Some(dy) = dy {
-                tensor_add(&dx, &dy)
+        TapeOp::Add | TapeOp::Sub => {
+            // A constant contributes zero with its primal's shape, so the two
+            // directions broadcast over the same axes as the forward operands.
+            let tangent = |index: usize| {
+                if let Some(value) = input_tangents.get(index)? {
+                    return Some(value.clone());
+                }
+                let primal = scope.tensors.get(entry.inputs.get(index)?)?;
+                TensorHandle::zeros(&primal.shape[..primal.ndim as usize], primal.dtype)
+            };
+            let lhs = tangent(0)?;
+            let rhs = tangent(1)?;
+            if entry.op == TapeOp::Add {
+                tensor_add(&lhs, &rhs)
             } else {
-                Some(dx)
-            }
-        }
-
-        TapeOp::Sub => {
-            // d/dx (x - y) = 1, d/dy (x - y) = -1
-            // JVP: d_out = d_x - d_y
-            let dx = input_tangents.first()?.clone()?;
-            let dy = input_tangents.get(1).and_then(|t| t.clone());
-
-            if let Some(dy) = dy {
-                tensor_sub(&dx, &dy)
-            } else {
-                Some(dx)
+                tensor_sub(&lhs, &rhs)
             }
         }
 
