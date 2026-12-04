@@ -1,0 +1,35 @@
+// @test: run
+// @level: L0
+// @tier: 0
+// @tags: references, ownership
+// @expected-exit: 0
+
+module returned_exclusive_loan;
+mount core.base.memory.Heap;
+mount core.base.result.Result;
+
+fn lend(owner: &mut Heap<Int>) -> Result<&mut Int, ()> {
+    Result.Ok(owner.as_mut())
+}
+
+fn probe_scopes() -> Int {
+    let mut owner = Heap.new(40);
+    {
+        let first = lend(&mut owner).unwrap();
+        *first = *first + 1;
+    }
+    let next = lend(&mut owner).unwrap();
+    *next + 32
+}
+
+fn probe_separate_owners() -> Int {
+    let mut left = Heap.new(31);
+    let mut right = Heap.new(42);
+    let a = lend(&mut left).unwrap();
+    let b = lend(&mut right).unwrap();
+    *a + *b
+}
+
+fn main() -> Int {
+    if probe_scopes() == 73 && probe_separate_owners() == 73 { 0 } else { 1 }
+}

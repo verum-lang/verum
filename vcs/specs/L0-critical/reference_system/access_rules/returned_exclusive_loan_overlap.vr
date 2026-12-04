@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @level: L0
+// @tier: 0
+// @tags: references, ownership
+// @expected-error: E310
+
+module returned_exclusive_loan_overlap;
+mount core.base.memory.Heap;
+mount core.base.result.Result;
+
+fn lend(owner: &mut Heap<Int>) -> Result<&mut Int, ()> {
+    Result.Ok(owner.as_mut())
+}
+
+fn overlap(mut owner: Heap<Int>) -> Int {
+    let a = lend(&mut owner).unwrap();
+    let b = lend(&mut owner).unwrap();
+    *a + *b
+}

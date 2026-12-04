@@ -163,6 +163,40 @@ fn returning_each_borrowed_binder_preserves_the_checkout() {
 }
 
 #[test]
+fn consuming_a_wrapper_retains_the_extracted_exclusive_loan() {
+    let declarations = "
+        type Number is { value: Int };
+        type Parcel<T> is Full(T) | Empty;
+        implement<T> Parcel<T> {
+            fn extract(self) -> T {
+                match self { Parcel.Full(item) => item, Parcel.Empty => panic(\"empty\") }
+            }
+        }
+        fn lend(n: &mut Number) -> Parcel<&mut Int> { Parcel.Full(&mut n.value) }
+    ";
+    let separate = diagnostics(declarations, "
+        fn inspect(mut a: Number, mut b: Number) -> Int {
+            let first = lend(&mut a).extract();
+            let second = lend(&mut b).extract();
+            *first + *second
+        }
+    ");
+    assert!(separate.is_empty(), "{separate:?}");
+    let overlap = diagnostics(declarations, "
+        fn inspect(mut n: Number) -> Int {
+            let first = lend(&mut n).extract();
+            let second = lend(&mut n).extract();
+            *first + *second
+        }
+    ");
+    assert!(
+        overlap.iter().any(|error| error.contains("cannot borrow `n`")
+            && (error.contains("conflicting borrows") || error.contains("already borrowed as mutable"))),
+        "{overlap:?}",
+    );
+}
+
+#[test]
 fn exhaustive_returns_from_different_payload_positions_work_with_a_source_prelude() {
     let shapes = SHAPES.replace("Empty | ", "");
     let declaration = method("panic(\"empty\")").replace("Slot.Empty => panic(\"empty\"),", "");

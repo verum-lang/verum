@@ -856,6 +856,18 @@ impl TypeChecker {
             if self.complete_slot_value_origins(value) {
                 return Ok(Some(ReferenceOrigin::BorrowBounds(candidates.into_boxed_slice())));
             }
+        } else if let ExprKind::MethodCall { receiver, args, .. } = &unparen(value).kind
+            && self.type_registry.explicit_input_target(value.span).is_none()
+        {
+            // A borrowed receiver can lend its place. A consumed receiver can
+            // forward a previously acquired exclusive loan in its payload.
+            for origin in &candidates {
+                if candidates.iter().any(|other| other.binding == origin.binding
+                    && other.fields.len() < origin.fields.len() && origin.fields.starts_with(&other.fields))
+                { continue; }
+                self.retain_call_result_place(origin, holder, true, value.span,
+                    std::iter::once(receiver.as_ref()).chain(args))?;
+            }
         }
         Ok((!candidates.is_empty())
             .then(|| ReferenceOrigin::Candidates(candidates.into_boxed_slice())))
