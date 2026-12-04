@@ -221,9 +221,13 @@ implement Attribute {
 
     /// For `@attr(A, B, C)`
     public fn as_ident_list(&self) -> List<Text> {
-        self.args.iter()
-            .filter_map(|a| a.as_ident())
-            .collect()
+        let mut names: List<Text> = List.new();
+        for arg in &self.args {
+            if let Maybe.Some(name) = arg.as_ident() {
+                names.push(name);
+            }
+        }
+        names
     }
 
     /// Copy the named keys and borrow their values in source order.

@@ -1,0 +1,31 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: meta, attributes, ownership
+module public_attribute_identifiers;
+mount core.meta.attribute.{Attribute, AttributeArg, MetaAttributeValue};
+mount core.collections.list.List;
+mount core.text.text.Text;
+
+fn names_from_temporary() -> List<Text> {
+    let mut args: List<AttributeArg> = List.new();
+    args.push(AttributeArg.positional(MetaAttributeValue.Ident("First")));
+    args.push(AttributeArg.positional(MetaAttributeValue.String("ignored")));
+    args.push(AttributeArg.named("key", MetaAttributeValue.Ident("Second")));
+    args.push(AttributeArg.positional(MetaAttributeValue.Int(2)));
+    args.push(AttributeArg.positional(MetaAttributeValue.Ident("First")));
+    let attr = Attribute.with_args("test", args);
+    attr.as_ident_list()
+}
+
+fn probe_idents() -> Int {
+    let names = names_from_temporary();
+    if names.len() == 3 && names[0] == "First" && names[1] == "Second" && names[2] == "First" { 73 } else { 1 }
+}
+
+fn probe_empty() -> Int {
+    if Attribute.simple("empty").as_ident_list().is_empty() { 73 } else { 2 }
+}
+
+fn main() { assert_eq(probe_idents(), 73); assert_eq(probe_empty(), 73); }
