@@ -1,0 +1,86 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, references, enumeration
+module public_reverse_indices;
+mount core.base.iterator.{Iterator, ExactSizeIterator, DoubleEndedIterator};
+mount core.base.maybe.Maybe;
+static mut EVENTS: Int = 0;
+type Interval is { front: Int, back: Int };
+implement Iterator for Interval {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        unsafe { EVENTS = 10 * EVENTS + 3; }
+        if self.front > self.back { return Maybe.None; }
+        let value = self.front;
+        self.front += 1;
+        Maybe.Some(value)
+    }
+}
+implement ExactSizeIterator for Interval {
+    fn len(&self) -> Int {
+        unsafe { EVENTS = 10 * EVENTS + 1; }
+        self.back - self.front + 1
+    }
+}
+implement DoubleEndedIterator for Interval {
+    fn next_back(&mut self) -> Maybe<Int> {
+        unsafe { EVENTS = 10 * EVENTS + 2; }
+        if self.front > self.back { return Maybe.None; }
+        let value = self.back;
+        self.back -= 1;
+        Maybe.Some(value)
+    }
+}
+fn number(step: Maybe<(Int, Int)>) -> Int {
+    match step {
+        Maybe.Some((index, value)) => 10 * index + value,
+        Maybe.None => -1,
+    }
+}
+fn probe_mixed() -> Int {
+    unsafe { EVENTS = 0; }
+    let mut cursor = (Interval { front: 1, back: 4 }).enumerate();
+    let a = number(cursor.next_back());
+    let b = number(cursor.next());
+    let c = number(cursor.next_back());
+    let d = number(cursor.next());
+    let e = number(cursor.next_back());
+    if a == 34 && b == 1 && c == 23 && d == 12 && e == -1 && unsafe { EVENTS == 12312312 } { 73 } else { 0 }
+}
+static mut COUNTED: Int = 0;
+type Cell is { value: Int, used: Bool };
+implement Iterator for Cell {
+    type Item = &mut Int;
+    fn next(&mut self) -> Maybe<&mut Int> {
+        if self.used { return Maybe.None; }
+        self.used = true;
+        Maybe.Some(&mut self.value)
+    }
+}
+implement DoubleEndedIterator for Cell {
+    fn next_back(&mut self) -> Maybe<&mut Int> {
+        if self.used { return Maybe.None; }
+        self.used = true;
+        Maybe.Some(&mut self.value)
+    }
+}
+implement ExactSizeIterator for Cell {
+    fn len(&self) -> Int {
+        unsafe { COUNTED = self.value; }
+        if self.used { 0 } else { 1 }
+    }
+}
+fn probe_exclusive() -> Int {
+    unsafe { COUNTED = 0; }
+    let mut cursor = (Cell { value: 5, used: false }).enumerate();
+    match cursor.next_back() {
+        Maybe.Some((index, value)) => {
+            *value += 68;
+            if index == 0 && unsafe { COUNTED == 5 } { *value } else { 0 }
+        },
+        Maybe.None => 0,
+    }
+}
+fn main() { assert_eq(probe_mixed(), 73); assert_eq(probe_exclusive(), 73); }

@@ -2083,9 +2083,12 @@ implement<I: Iterator> Iterator for EnumerateIter<I> {
 
 implement<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for EnumerateIter<I> {
     fn next_back(&mut self) -> Maybe<(Int, I.Item)> {
-        let item = self.iter.next_back()?;
-        let index = self.index + self.iter.len();
-        Maybe.Some((index, item))
+        let remaining = self.iter.len();
+        let front = self.index;
+        match self.iter.next_back() {
+            Maybe.Some(item) => Maybe.Some((front + (remaining - 1), item)),
+            Maybe.None => Maybe.None,
+        }
     }
 }
 

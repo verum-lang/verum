@@ -1,0 +1,24 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, references, enumeration
+module public_reverse_index_escape;
+mount core.base.iterator.{Iterator, ExactSizeIterator, DoubleEndedIterator};
+mount core.base.maybe.Maybe;
+type Cell is { value: Int };
+implement Iterator for Cell {
+    type Item = &mut Int;
+    fn next(&mut self) -> Maybe<&mut Int> { Maybe.Some(&mut self.value) }
+}
+implement DoubleEndedIterator for Cell {
+    fn next_back(&mut self) -> Maybe<&mut Int> { Maybe.Some(&mut self.value) }
+}
+implement ExactSizeIterator for Cell { fn len(&self) -> Int { 1 } }
+fn escape() -> &mut Int {
+    let mut cursor = (Cell { value: 73 }).enumerate();
+    match cursor.next_back() {
+        Maybe.Some((index, value)) => value,
+        Maybe.None => unreachable(),
+    }
+}
