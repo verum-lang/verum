@@ -1,0 +1,22 @@
+module indexed_records;
+type Entry is { key: Int, value: Int };
+type Holder is { entry: Entry };
+fn selected(entries: &List<Entry>, index: Int) -> &Entry { &entries[index] }
+fn field_entry(holder: &Holder) -> &Entry { &holder.entry }
+fn update(entries: &mut List<Entry>, index: Int, value: Int) {
+    let item = &mut entries[index];
+    item.value = value;
+}
+public fn probe_records() -> Int {
+    let mut entries: List<Entry> = [Entry { key: 13, value: 17 }, Entry { key: 29, value: 31 }];
+    {
+        let first = &entries[0];
+        if first.key != 13 || first.value != 17 { return 1; }
+    }
+    if selected(&entries, 1).value != 31 { return 2; }
+    update(&mut entries, 1, 43);
+    if entries[0].value != 17 || selected(&entries, 1).key != 29 { return 3; }
+    let holder = Holder { entry: Entry { key: 11, value: 30 } };
+    field_entry(&holder).value + entries[1].value
+}
+fn main() -> Int { probe_records() }

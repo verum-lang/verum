@@ -27,8 +27,8 @@ happened to be.
    actually selects that body; see the native-call prerequisite below.
 3. **The caller owes the difference.** A returned address needs one load
    before any consumer applies a layout to it; a returned pre-loaded
-   element needs its `interior_list_ref` mark restored so the consumer
-   does *not* load.
+   element carries `InteriorReference::LoadedElement` into the consumer,
+   which reads the field from the element itself.
 4. **Every uncertainty resolves to "do nothing".** Both walks that decide
    this are allowed to be incomplete and are not allowed to be wrong; an
    unreadable instruction ends a walk with the answer that reproduces the
@@ -90,10 +90,11 @@ to elements and ranges can coexist. Taking a fresh exclusive borrow of the
 owner retires the earlier views. The incoming rights apply to older operands
 that omit the access byte.
 
-The shared native lowering performs the load and marks the register
-`interior_list_ref`, so its `Deref` arm passes the value through instead
-of loading a second time (`DEREF-INTERIOR-1`). Native consumers rely on
-that register mark within a function and on its preservation at call boundaries.
+The shared native projection loads the element and records
+`InteriorReference::LoadedElement`. For a record, `GetF` uses that value as
+the record base. A writable indexed projection carries the address and width
+of its storage. The consumer loads the stored record when it needs a value
+and retains the original place for writes.
 For `DerefScalarRef`, the selected shared projection records its completed
 load. When every incoming path carries that word, the consumer narrows it to
 the declared scalar width and applies its signed or unsigned extension. A
@@ -297,7 +298,7 @@ is the other half — the caller was never told.
 |----------------|-------------|
 | `SlotAddress` and this function wants the CONTENTS | one `load` before the value is stored to the destination register |
 | `SlotAddress` and this function wants the ADDRESS | nothing — it returns it onward, derefs it, or writes through it |
-| `InteriorElementValue` | restore `mark_interior_list_ref` on the destination register |
+| `InteriorElementValue` | record `InteriorReference::LoadedElement` on the destination register |
 | anything else | nothing |
 
 "Wants the contents" is the *only* case that loads, and it is decided by
@@ -584,14 +585,11 @@ The current shared `ListIter` retains the list's slice and its two cursor
 indices. Both `next` and `next_back` project the stored slice with
 `RefListElement`. Creating the slice preserves the actual element stride.
 
-The historic comparison uses these instructions from `lower_cbgr_extended`.
-0x0B computes `elem_ptr`, LOADS through it with a width switch, stores
-the VALUE and calls `mark_interior_list_ref`; 0x0D stores the ADDRESS
-unchanged and calls `mark_interior_list_ref`. **Both producers set the
-same mark on opposite representations** — 0x0D's own comment says it does
-so "for DEREF-INTERIOR-1 parity, mirroring RefListElement", and the
-parity is syntactic. The mark says "do not deref HERE"; what it implies
-one frame later is exactly the question this section is about.
+For a shared projection, `RefListElement` (0x0B) loads an element at the
+storage width and records `LoadedElement`. `RefRawAddr` (0x0D) returns the
+raw address and records `SlotAddress`. Register moves preserve this distinction.
+A field read through the latter loads the record from its slot before
+applying the record's field offset.
 
 Between them stands `EnumerateIter.next`, which returns
 `Maybe<(Int, I.Item)>`. It is ONE function — `nm` on a binary that

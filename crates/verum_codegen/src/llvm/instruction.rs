@@ -23,6 +23,7 @@ use verum_vbc::types::{StringId, TypeId, TypeRef};
 use super::context::{CaptureKind, FunctionContext, MaybePayloadType, ReferenceInfo};
 use super::error::{BuildExt, CallSiteExt, LlvmLoweringError, OptionExt, Result};
 use super::ffi::{FfiLowering, ffi_subop_to_calling_convention};
+use super::register_types::InteriorReference;
 use super::runtime::RuntimeLowering;
 use super::types::RefTier;
 use super::target_triple::{target_is_aarch64, target_is_darwin, target_is_x86_64};
@@ -6036,7 +6037,7 @@ fn lower_instruction_impl<'ctx>(
                 // StructFieldAddr'd garbage and crashed at 0x18.
                 // Mirrors the interpreter's cbgr_mutable_ptrs semantics
                 // where the interior slot is consumed pre-loaded.
-                || ctx.is_interior_list_ref(ref_reg.0)
+                || ctx.interior_reference(ref_reg.0).is_some()
                 || ctx.is_list_register(ref_reg.0)
                 || ctx.is_map_register(ref_reg.0)
                 || ctx.is_set_register(ref_reg.0)
@@ -6085,7 +6086,7 @@ fn lower_instruction_impl<'ctx>(
                 // misclassify real objects as slots.
                 let discriminate = !is_inline
                     && (val.is_int_value() || val.is_pointer_value())
-                    && !ctx.is_interior_list_ref(ref_reg.0)
+                    && ctx.interior_reference(ref_reg.0).is_none()
                     && !ctx.is_list_register(ref_reg.0)
                     && !ctx.is_map_register(ref_reg.0)
                     && !ctx.is_set_register(ref_reg.0)
@@ -10921,7 +10922,7 @@ fn load_returned_slot_address<'ctx>(
     Ok((loaded, kind))
 }
 
-/// Re-apply the `interior_list_ref` mark a returned pre-loaded element
+/// Re-apply the `LoadedElement` representation a returned pre-loaded element
 /// lost at the call boundary.
 ///
 /// **INTERIOR-ELEMENT-MARK-RESTORE-1 (T1197)** — `RefListElement`'s arm
@@ -10943,7 +10944,7 @@ fn load_returned_slot_address<'ctx>(
 /// marks so it is not overwritten by them.
 fn restore_interior_element_mark(ctx: &mut FunctionContext<'_, '_>, dst: u16, kind: ReturnedReference) {
     if kind == ReturnedReference::InteriorElementValue {
-        ctx.mark_interior_list_ref(dst);
+        ctx.set_interior_reference(dst, InteriorReference::LoadedElement);
     }
 }
 
@@ -24364,7 +24365,7 @@ fn caller_slot_address_fate(instructions: &[Instruction], seed: u16) -> SlotAddr
 /// Bag.nth_ref  -> &Int { &self.items[i] }
 ///   0: GetF  1: CbgrExtended{sub_op:11}  2: Mov  3: Ret
 ///     RefListElement — its arm ALREADY LOADED the element, so the
-///     register holds the VALUE, and marks itself `interior_list_ref`
+///     register holds the VALUE, marked `LoadedElement`
 ///     so the `Deref` arm passes it through instead of loading again
 /// ```
 ///
@@ -24409,7 +24410,7 @@ enum ReturnedReference {
     /// An indexed mutable place keeps its address and physical width across calls.
     IndexedPlace,
     /// An interior element the producer ALREADY loaded; the caller owes
-    /// the `interior_list_ref` mark so its `Deref` does not load again.
+    /// the `LoadedElement` representation at the consumer.
     InteriorElementValue,
 }
 
@@ -24653,9 +24654,7 @@ fn lower_cbgr_extended<'ctx>(
             }
             ctx.set_register(dst, rle_phi.as_basic_value());
             ctx.record_reference_site(super::native_call::ReferenceSiteKind::LoadedElement(dst));
-            // Track that this register originated from an interior list
-            // ref so downstream passes can special-case if needed.
-            ctx.mark_interior_list_ref(dst);
+            ctx.set_interior_reference(dst, InteriorReference::LoadedElement);
             Ok(())
         }
         0x0D => {
@@ -24663,9 +24662,7 @@ fn lower_cbgr_extended<'ctx>(
             // ADDRESS computed as an int (`&*self.ptr.offset(i)`).
             // Tier-1's reference model uses real machine pointers, so
             // the lowering is the identity: the address value IS the
-            // pointer. Copy it through (marked as an interior list
-            // ref for DEREF-INTERIOR-1 parity, mirroring
-            // RefListElement) — downstream Deref reads the pointee.
+            // pointer. Preserve this address for reads through the referenced slot.
             // Format: `dst:reg, addr:reg`.
             if operands.len() < 2 {
                 return Ok(());
@@ -24674,7 +24671,7 @@ fn lower_cbgr_extended<'ctx>(
             let addr_reg = op_reg(operands, 1);
             let addr = ctx.get_register(addr_reg)?;
             ctx.set_register(dst, addr);
-            ctx.mark_interior_list_ref(dst);
+            ctx.set_interior_reference(dst, InteriorReference::SlotAddress);
             Ok(())
         }
         CBGR_SUB_REF_FIELD => {
@@ -25883,7 +25880,7 @@ fn lower_cbgr_extended<'ctx>(
             let ([dst, base], name) = verum_vbc::encoding::decode_record_field_projection(operands, &mut 0)
                 .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
             lower_field_named_dynamic(ctx, base, name, Some(dst), None, true)?;
-            ctx.mark_interior_list_ref(dst.0);
+            ctx.set_interior_reference(dst.0, InteriorReference::SlotAddress);
             Ok(())
         }
         0x10 => {
@@ -41634,13 +41631,8 @@ fn propagate_value_type_facts<'ctx>(
         ctx.mark_variant_register(dst.0);
     }
     ctx.copy_variant_float_fields(src.0, dst.0);
-    // DEREF-INTERIOR-1: the pre-loaded-element property must survive
-    // register moves — `CbgrExtended 0x0B; MOV; CHK_REF; DEREF` is the
-    // canonical archive shape for `&mut list[i]` consumption, and a
-    // dropped mark sends DEREF down the load path (double-deref of a
-    // record element → header word treated as an address).
-    if ctx.is_interior_list_ref(src.0) {
-        ctx.mark_interior_list_ref(dst.0);
+    if let Some(representation) = ctx.interior_reference(src.0) {
+        ctx.set_interior_reference(dst.0, representation);
     }
     // CLONE-AOT-ALIAS-1: statically-known alloc size follows the value.
     if let Some(sz) = ctx.get_obj_alloc_size(src.0) {
@@ -42623,12 +42615,9 @@ fn lower_get_field<'ctx>(
                     .builder()
                     .build_int_to_ptr(iv, ptr_type, "i2p_getf")
                     .or_llvm_err()?;
-                // Interior reference produced by `&list[i]` — the pointer
-                // addresses a List slot whose content is a Value. Load the
-                // slot once to recover the real heap pointer before reading
-                // the field. Without this, GetF treats the slot address
-                // itself as an ObjectHeader and reads garbage.
-                if ctx.is_interior_list_ref(obj.0) {
+                // Raw and named field projections give us a slot address. A shared
+                // indexed element already carries the record value at this use.
+                if ctx.interior_reference(obj.0) == Some(InteriorReference::SlotAddress) {
                     let slot_val = ctx
                         .builder()
                         .build_load(i64_type, ptr, "ilr_slot")

@@ -41,6 +41,13 @@ use verum_vbc::types::{TypeId, TypeRef};
 // RegisterType: rich type descriptor for a single register
 // ============================================================================
 
+/// Representation emitted for an interior reference passed through ordinary dereference.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(super) enum InteriorReference {
+    LoadedElement,
+    SlotAddress,
+}
+
 /// Complete type information for a register, derived from VBC TypeRef.
 ///
 /// This replaces all the individual boolean tracking sets (is_list, is_map, etc.)
@@ -591,15 +598,8 @@ pub struct RegisterTypeMap {
     /// keeps the address and the pass-through mark makes a later `*v`
     /// identity on it (T1260).
     maybe_ref_payload: HashSet<u16>,
-    /// Interior reference produced by `&list[i]` (RefListElement).
-    /// The register holds a pointer to a List *slot* whose content is a
-    /// NaN-boxed Value — typically an object pointer for struct elements.
-    /// Field access (`ref.field`) must load the slot once to recover the
-    /// real heap pointer before doing the usual header + offset read. The
-    /// VBC interpreter handles this via `cbgr_mutable_ptrs` in
-    /// `handle_get_field`; the AOT lowering uses this flag for the same
-    /// purpose (see `lower_get_field`).
-    interior_list_ref: HashSet<u16>,
+    /// Keep a preloaded element distinct from an address containing the record value.
+    interior_references: verum_common::Map<u16, InteriorReference>,
     /// Orthogonal flags: prescan float (survives set_register clearing).
     prescan_float: HashSet<u16>,
     /// Orthogonal flags: prescan text (survives set_register clearing).
@@ -618,7 +618,7 @@ impl RegisterTypeMap {
             pass_through_ref: HashSet::new(),
             pass_through_ref_list: HashSet::new(),
             maybe_ref_payload: HashSet::new(),
-            interior_list_ref: HashSet::new(),
+            interior_references: verum_common::Map::new(),
             prescan_float: HashSet::new(),
             prescan_text: HashSet::new(),
             owned_ffi: HashSet::new(),
@@ -633,7 +633,7 @@ impl RegisterTypeMap {
         self.pass_through_ref.remove(&reg);
         self.pass_through_ref_list.remove(&reg);
         self.maybe_ref_payload.remove(&reg);
-        self.interior_list_ref.remove(&reg);
+        self.interior_references.remove(&reg);
     }
 
     /// Set the type for a register.
@@ -886,17 +886,12 @@ impl RegisterTypeMap {
         self.maybe_ref_payload.contains(&reg)
     }
 
-    /// Mark a register as an interior reference into a List<T> slot
-    /// (produced by `&list[i]`). The register's value is a pointer to
-    /// the slot; dereferencing the slot yields the stored `Value`.
-    /// `lower_get_field` consults this flag to perform an extra load
-    /// before the normal header+offset field access.
-    pub fn mark_interior_list_ref(&mut self, reg: u16) {
-        self.interior_list_ref.insert(reg);
+    pub(super) fn set_interior_reference(&mut self, reg: u16, representation: InteriorReference) {
+        self.interior_references.insert(reg, representation);
     }
 
-    pub fn is_interior_list_ref(&self, reg: u16) -> bool {
-        self.interior_list_ref.contains(&reg)
+    pub(super) fn interior_reference(&self, reg: u16) -> Option<InteriorReference> {
+        self.interior_references.get(&reg).copied()
     }
 
     /// Set all prescan float registers (survives register reuse).

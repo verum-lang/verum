@@ -89,6 +89,11 @@ fn wide_record_projections_write_only_the_declared_field() {
 }
 
 #[test]
+fn shared_and_writable_indexed_records_preserve_their_fields() {
+    source_image::run(include_str!("fixtures/indexed_record_fields.vr"));
+}
+
+#[test]
 fn addresses_in_a_mapped_c_record_use_the_darwin_layout() {
     source_image::run(r#"module mapped_record;
         @repr(C) type Fields is { tag: Byte, left: Int32, right: UInt64 };

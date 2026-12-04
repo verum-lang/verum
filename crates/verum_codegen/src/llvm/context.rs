@@ -42,7 +42,7 @@ pub struct ExceptionHandler<'ctx> {
 
 use super::cbgr::CbgrLowering;
 use super::error::{BuildExt, LlvmLoweringError, OptionExt, Result};
-use super::register_types::{MethodDispatchTable, RegisterType, RegisterTypeMap};
+use super::register_types::{InteriorReference, MethodDispatchTable, RegisterType, RegisterTypeMap};
 use super::types::{RefTier, TypeLowering};
 use std::sync::Arc;
 
@@ -1914,16 +1914,12 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         self.reg_types.is_maybe_ref_payload(reg)
     }
 
-    /// Mark a register as the interior reference result of `&list[i]`
-    /// (RefListElement). Used by `lower_get_field` to insert an extra
-    /// slot → value load before header-offset field access.
-    pub fn mark_interior_list_ref(&mut self, reg: u16) {
-        self.reg_types.mark_interior_list_ref(reg);
+    pub(super) fn set_interior_reference(&mut self, reg: u16, representation: InteriorReference) {
+        self.reg_types.set_interior_reference(reg, representation);
     }
 
-    /// Check whether this register is an interior ref into a List slot.
-    pub fn is_interior_list_ref(&self, reg: u16) -> bool {
-        self.reg_types.is_interior_list_ref(reg)
+    pub(super) fn interior_reference(&self, reg: u16) -> Option<InteriorReference> {
+        self.reg_types.interior_reference(reg)
     }
 
     /// **CLONE-AOT-ALIAS-1** — record the STATIC byte size of the heap
