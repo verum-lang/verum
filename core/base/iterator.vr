@@ -2384,17 +2384,25 @@ implement<T: Copy, I: DoubleEndedIterator<Item = &T>> DoubleEndedIterator for Co
     }
 }
 
+fn advance_cycle<I: Iterator + Clone>(current: &mut I, original: &I) -> Maybe<I.Item> {
+    let mut restarted = false;
+    loop {
+        match current.next() {
+            Maybe.Some(item) => return Maybe.Some(item),
+            Maybe.None => {},
+        };
+        if restarted { return Maybe.None; }
+        let old: I = @intrinsic("replace", current, original.clone());
+        core.base.memory.drop(old);
+        restarted = true;
+    }
+}
+
 implement<I: Iterator + Clone> Iterator for CycleIter<I> {
     type Item = I.Item;
 
     fn next(&mut self) -> Maybe<I.Item> {
-        match self.iter.next() {
-            Maybe.None => {
-                self.iter = self.orig.clone();
-                self.iter.next()
-            }
-            x => x,
-        }
+        advance_cycle<I>(&mut self.iter, &self.orig)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {

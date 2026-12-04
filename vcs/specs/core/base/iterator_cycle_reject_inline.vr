@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, clone, references
+module public_cycle_escape;
+mount core.base.iterator.Iterator;
+mount core.base.protocols.Clone;
+mount core.base.maybe.Maybe;
+type Cursor is { value: Int };
+implement Clone for Cursor { fn clone(&self) -> Cursor { Cursor { value: self.value } } }
+implement Iterator for Cursor {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> { Maybe.Some(&self.value) }
+}
+fn escape() -> &Int {
+    let mut cursor = (Cursor { value: 3 }).cycle();
+    match cursor.next() { Maybe.Some(n) => n, Maybe.None => unreachable() }
+}

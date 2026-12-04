@@ -1,0 +1,104 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, clone, ownership
+module public_cycle_resets;
+mount core.base.iterator.Iterator;
+mount core.base.protocols.{Clone, Drop};
+mount core.base.maybe.Maybe;
+mount core.base.memory.drop;
+static mut COPIES: Int = 0;
+static mut POLLS: Int = 0;
+static mut FIRST: Int = 0;
+static mut ORIGINAL: Int = 0;
+static mut RESET: Int = 0;
+
+type affine Counter is { id: Int, position: Int, limit: Int };
+implement Clone for Counter {
+    fn clone(&self) -> Counter {
+        unsafe { COPIES += 1; }
+        Counter { id: self.id + 1, position: self.position, limit: self.limit }
+    }
+}
+implement Drop for Counter {
+    fn drop(&mut self) {
+        unsafe {
+            if self.id == 1 { FIRST += 1; } else if self.id == 2 { ORIGINAL += 1; } else { RESET += 1; }
+        }
+    }
+}
+implement Iterator for Counter {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        unsafe { POLLS += 1; }
+        if self.position == self.limit { return Maybe.None; }
+        self.position += 1;
+        Maybe.Some(self.position)
+    }
+}
+fn start() { unsafe { COPIES = 0; POLLS = 0; FIRST = 0; ORIGINAL = 0; RESET = 0; } }
+fn probe_cycle() -> Int {
+    start();
+    let mut cursor = (Counter { id: 1, position: 0, limit: 3 }).cycle();
+    let mut result = 0;
+    let mut count = 0;
+    while count < 7 {
+        let item = match cursor.next() { Maybe.Some(n) => n, Maybe.None => 0 };
+        result = result * 10 + item;
+        count += 1;
+    }
+    let retired = unsafe { FIRST == 1 && ORIGINAL == 0 && RESET == 1 };
+    drop(cursor);
+    if result == 1231231 && retired && unsafe { POLLS == 9 && COPIES == 3 && FIRST == 1 && ORIGINAL == 1 && RESET == 2 }
+    { 73 } else { 0 }
+}
+fn probe_empty() -> Int {
+    start();
+    let mut cursor = (Counter { id: 1, position: 0, limit: 0 }).cycle();
+    let empty = cursor.next().is_none();
+    drop(cursor);
+    if empty && unsafe { POLLS == 2 && COPIES == 2 && FIRST == 1 && ORIGINAL == 1 && RESET == 1 } { 73 } else { 0 }
+}
+static mut ITEMS: Int = 0;
+type affine Gift is { id: Int };
+implement Drop for Gift {
+    fn drop(&mut self) { unsafe { ITEMS = ITEMS * 10 + self.id; } }
+}
+type Gifts is { position: Int };
+implement Clone for Gifts {
+    fn clone(&self) -> Gifts { Gifts { position: self.position } }
+}
+implement Iterator for Gifts {
+    type Item = Gift;
+    fn next(&mut self) -> Maybe<Gift> {
+        if self.position == 2 { return Maybe.None; }
+        self.position += 1;
+        Maybe.Some(Gift { id: self.position })
+    }
+}
+fn consume(step: Maybe<Gift>) -> Int {
+    let id = match step.as_ref() {
+        Maybe.Some(item) => item.id,
+        Maybe.None => 0,
+    };
+    drop(step);
+    id
+}
+fn probe_moved_items() -> Int {
+    unsafe { ITEMS = 0; }
+    let mut cursor = (Gifts { position: 0 }).cycle();
+    let mut sequence = 0;
+    let mut count = 0;
+    while count < 5 {
+        sequence = sequence * 10 + consume(cursor.next());
+        count += 1;
+    }
+    drop(cursor);
+    if sequence == 12121 && unsafe { ITEMS == 12121 } { 73 } else { 0 }
+}
+fn main() {
+    assert_eq(probe_cycle(), 73);
+    assert_eq(probe_empty(), 73);
+    assert_eq(probe_moved_items(), 73);
+}
