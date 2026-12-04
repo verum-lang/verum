@@ -5,6 +5,12 @@ use verum_ast::source_signature::{BorrowedCallField, ForwardedBorrowedCall};
 use verum_ast::{ExprKind, FunctionDecl};
 use verum_common::{List, Set};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in crate::infer) enum ForwardedReceiver {
+    Field,
+    DereferencedField,
+}
+
 impl TypeChecker {
     /// Resolve a single call from its checked expression graph. An argument
     /// borrowed from another receiver field belongs to that field when the
@@ -13,6 +19,15 @@ impl TypeChecker {
         &self,
         body: &ReturnedValue,
     ) -> Option<ForwardedBorrowedCall> {
+        let (call, receiver) = self.source_forwarded_borrowed_call(body)?;
+        // The published field-call signature describes a call on the field itself.
+        (receiver == ForwardedReceiver::Field).then_some(call)
+    }
+
+    pub(in crate::infer) fn source_forwarded_borrowed_call(
+        &self,
+        body: &ReturnedValue,
+    ) -> Option<(ForwardedBorrowedCall, ForwardedReceiver)> {
         let Node::SelectedCall {
             span,
             receiver: Some(origin),
@@ -21,10 +36,15 @@ impl TypeChecker {
         else {
             return None;
         };
+        let (field_node, receiver) = match body.nodes.get(*origin)? {
+            Node::ScalarRead(field) => (*field, ForwardedReceiver::DereferencedField),
+            _ => (*origin, ForwardedReceiver::Field),
+        };
         if !body.locals.is_empty()
             || !body.writes.is_empty()
             || !body.nodes.iter().enumerate().all(|(index, node)| {
                 index == body.result
+                    || (receiver == ForwardedReceiver::DereferencedField && index == *origin)
                     || matches!(
                         node,
                         Node::Receiver
@@ -45,7 +65,7 @@ impl TypeChecker {
         if !selected.arguments.is_empty() {
             return None;
         }
-        let Node::Field { source: root, name } = body.nodes.get(*origin)? else {
+        let Node::Field { source: root, name } = body.nodes.get(field_node)? else {
             return None;
         };
         if !matches!(body.nodes.get(*root), Some(Node::Receiver)) {
@@ -73,13 +93,14 @@ impl TypeChecker {
                 mutable: *mutable,
             });
         }
-        Some(ForwardedBorrowedCall {
+        let call = ForwardedBorrowedCall {
             receiver_field: name.clone(),
             mutable_receiver,
             protocol: selected.protocol.clone(),
             member: selected.name.clone(),
             arguments: operands,
-        })
+        };
+        Some((call, receiver))
     }
 
     pub(in crate::infer) fn checked_field_forwarder(

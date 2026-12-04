@@ -103,6 +103,7 @@ impl TypeChecker {
         site: Span,
         remaining: &mut usize,
     ) -> Option<List<Text>> {
+        use super::borrowed_call_fields::ForwardedReceiver;
         use crate::infer::protocol_methods::ProtocolMethodReceiver;
         let graph = Shared::new(parking_lot::RwLock::new(
             self.module_registry.read().clone(),
@@ -113,6 +114,7 @@ impl TypeChecker {
         let mut mode = kind;
         let mut inputs: List<Type> = List::new();
         let mut path = List::new();
+        let mut crossed_reference = false;
         let mut seen = Set::new();
 
         loop {
@@ -202,10 +204,11 @@ impl TypeChecker {
                 return None;
             }
             *remaining = remaining.checked_sub(block.items.len())?;
-            let forwarder = if function.body.is_none() {
+            let (forwarder, projected_receiver) = if function.body.is_none() {
                 // This member belongs to the exact selected implementation. An
                 // older declaration cannot describe which inline field is lent.
-                verum_ast::source_signature::checked_forwarded_borrowed_call(function)?.clone()
+                let call = verum_ast::source_signature::checked_forwarded_borrowed_call(function)?;
+                (call.clone(), ForwardedReceiver::Field)
             } else {
                 let source = self.callable_source_module(&owner)?;
                 *remaining = remaining.checked_sub(source.module().items.len())?;
@@ -228,22 +231,34 @@ impl TypeChecker {
                     if let Some(leaf) =
                         self.selected_borrowed_leaf(&body, &current, mode, &inputs, &result, site)?
                     {
-                        path.push(leaf);
+                        if !crossed_reference {
+                            path.push(leaf);
+                        }
                     } else {
                         path.clear();
                     }
                     return Some(path);
                 }
-                checker.forwarded_borrowed_call(&body)?
+                checker.source_forwarded_borrowed_call(&body)?
             };
             *remaining = remaining.checked_sub(forwarder.arguments.len())?;
             if forwarder.mutable_receiver && mode != ReceiverKind::SelfMut {
                 return None;
             }
             let next = self.lookup_field_type(&current, &forwarder.receiver_field)?;
-            if self.reference_mode(&next, site).ok()?.is_some() {
-                return None;
-            }
+            let next = match projected_receiver {
+                ForwardedReceiver::Field if self.reference_mode(&next, site).ok()?.is_none() => {
+                    next
+                }
+                ForwardedReceiver::Field => return None,
+                ForwardedReceiver::DereferencedField => {
+                    match self.place_reference_head(&next, site).ok()? {
+                        Type::Reference { mutable: true, inner }
+                        | Type::CheckedReference { mutable: true, inner } => *inner,
+                        _ => return None,
+                    }
+                }
+            };
             let mut next_inputs = List::new();
             for operand in &forwarder.arguments {
                 let field_ty = self.lookup_field_type(&current, &operand.field)?;
@@ -254,7 +269,12 @@ impl TypeChecker {
                 }
                 next_inputs.push(Type::reference(operand.mutable, field_ty));
             }
-            path.push(forwarder.receiver_field);
+            // A field beyond the first reference belongs to its referent. The
+            // caller must retain the origin of the stored reference itself.
+            if !crossed_reference {
+                path.push(forwarder.receiver_field);
+            }
+            crossed_reference |= projected_receiver == ForwardedReceiver::DereferencedField;
             current = next;
             inputs = next_inputs;
             protocol = forwarder.protocol;
