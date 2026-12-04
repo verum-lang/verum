@@ -2508,3 +2508,33 @@ fn a_consuming_application_checks_an_associated_output_across_a_declaration_inte
         }
     }
 }
+
+#[test]
+fn borrowed_protocol_method_with_a_generic_callable_publishes() {
+    let provider = r#"
+        module archive.equalities;
+        public type Apply is protocol {
+            fn apply<F: fn(Int) -> Int>(&mut self, f: F) -> Int { f(73) }
+        };
+    "#;
+    let client = r#"
+        module archive.client;
+        mount archive.equalities.Apply;
+        type Number is ();
+        implement Apply for Number {}
+        fn identity(value: Int) -> Int { value }
+        fn run(input: &mut Number) -> Int { input.apply(identity) }
+    "#;
+    for interface in [true, false] {
+        let bytes = verum_vbc::serialize::serialize_module(&produce(provider, interface)).unwrap();
+        let module = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        let metadata = publish(&module).unwrap();
+        for eager in [false, true] {
+            let errors = consumer_errors(&metadata, client, eager);
+            assert!(
+                errors.is_empty(),
+                "interface={interface} eager={eager}: {errors:?}"
+            );
+        }
+    }
+}

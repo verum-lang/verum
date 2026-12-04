@@ -578,7 +578,9 @@ fn commit_resolved_in_protocol_items(
                 && let Some(conditions) = registry.consumed_result_conditions(decl.span)
             {
                 verum_ast::source_signature::set_checked_consumed_results(decl, conditions);
-                verum_ast::source_signature::set_checked_consumed_applications(decl, &[]);
+                if verum_ast::source_signature::needs_checked_consumed_default(decl) {
+                    verum_ast::source_signature::set_checked_consumed_applications(decl, &[]);
+                }
             }
             for body in decl.body.iter_mut().chain(default_impl.iter_mut()) {
                 commit_resolved_in_function_body(body, table);
