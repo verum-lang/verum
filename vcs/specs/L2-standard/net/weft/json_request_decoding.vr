@@ -1,0 +1,49 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: weft, json, extractor
+// @expected-exit: 0
+module public_weft_json;
+
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+mount core.collections.list.List;
+mount core.net.http.{Headers, Method};
+mount core.net.weft.handler.{FromRequest, WeftRequest};
+mount core.net.weft.json_extractor.{extract_json, Json, JsonExtractError, JsonExtractorConfig};
+
+fn request(content_type: &Text, bytes: List<Byte>) -> WeftRequest {
+    let mut headers = Headers.new();
+    headers.append(&"Content-Type", content_type);
+    WeftRequest.new(Method.Post, "/events", Maybe.None, headers, bytes)
+}
+
+async fn probe_request() -> Int {
+    let wrong_type = request(&"text/plain", [0x37_u8, 0x33_u8]);
+    match extract_json<Int>(&wrong_type, JsonExtractorConfig.default()) {
+        Result.Err(JsonExtractError.WrongContentType { .. }) => {},
+        _ => return 1,
+    }
+
+    let malformed = request(&"application/json", [0x5b_u8, 0x2c_u8, 0x5d_u8]);
+    match extract_json<Int>(&malformed, JsonExtractorConfig.default()) {
+        Result.Err(JsonExtractError.ParseError { .. }) => {},
+        _ => return 2,
+    }
+
+    let decimal = request(&"application/json; charset=utf-8", [0x32_u8, 0x39_u8]);
+    match extract_json<Int>(&decimal, JsonExtractorConfig.default()) {
+        Result.Ok(29) => {},
+        _ => return 3,
+    }
+
+    let mut body = request(&"application/json", [0x37_u8, 0x33_u8]);
+    match Json<Int>.from_request(&mut body).await {
+        Result.Ok(value) => value.into_inner(),
+        Result.Err(_) => 4,
+    }
+}
+
+public async fn main() -> Int {
+    if probe_request().await == 73 { 0 } else { 1 }
+}

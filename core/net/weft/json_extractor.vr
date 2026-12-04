@@ -313,7 +313,8 @@ public fn extract_json<T>(req: &WeftRequest, cfg: JsonExtractorConfig)
     where T: JsonDeserialize<T>
 {
     // Gate 1: content-type.
-    let ct = req.headers.get(&"content-type");
+    let header_name = "content-type";
+    let ct = req.headers.get(&header_name);
     match ct {
         Maybe.None if cfg.require_content_type =>
             return Result.Err(JsonExtractError.MissingContentType),

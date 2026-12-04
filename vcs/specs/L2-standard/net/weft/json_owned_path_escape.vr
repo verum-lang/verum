@@ -1,0 +1,21 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: weft, json, extractor, lifetime
+// @expected-error: E312
+// @expected-error-count: 1
+module public_weft_local_input;
+
+mount core.base.result.Result;
+mount core.encoding.json.JsonValue;
+mount core.net.weft.json_extractor.{JsonDeserialize, JsonExtractError};
+
+type BorrowedPath is { path: &Text };
+
+implement JsonDeserialize<BorrowedPath> for BorrowedPath {
+    fn from_json(value: JsonValue, path: Text) -> Result<BorrowedPath, JsonExtractError> {
+        Result.Ok(BorrowedPath { path: &path })
+    }
+}
+
+fn main() {}
