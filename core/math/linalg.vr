@@ -1109,85 +1109,94 @@ public type QRDecomposition<T> is {
     r: Matrix<T>,  // Upper triangular matrix R
 };
 
-// QR decomposition via Householder reflections
+// QR decomposition via Householder reflections.
 public fn qr<T: RealField>(a: &Matrix<T>) -> QRDecomposition<T> {
-    let m = a.rows;
-    let n = a.cols;
-    let mut q = Matrix.eye(m);
-    let mut r = a.clone();
-
-    for k in 0..n.min(m - 1) {
-        // Extract column k below diagonal
-        let mut v = Vector.zeros(m - k);
-        for i in k..m {
-            v.set(i - k, r.get(i, k));
-        }
-
-        // Compute Householder vector
-        let norm = v.norm_l2();
-        if norm < T.epsilon() {
-            continue;
-        }
-
-        let sign = if v.get(0) >= T.zero() { T.one() } else { -T.one() };
-        v.set(0, v.get(0) + sign * norm);
-
-        let v_norm = v.norm_l2();
-        if v_norm > T.epsilon() {
-            scal(T.one() / v_norm, &mut v);
-        }
-
-        // Apply H = I - 2vvᵀ to R
-        for j in k..n {
-            let mut dot_val = T.zero();
-            for i in k..m {
-                dot_val = v.get(i - k).mul_add(r.get(i, j), dot_val);
-            }
-            let two = T.one() + T.one();
-            for i in k..m {
-                r.set(i, j, r.get(i, j) - two * dot_val * v.get(i - k));
-            }
-        }
-
-        // Apply H to Q
-        for j in 0..m {
-            let mut dot_val = T.zero();
-            for i in k..m {
-                dot_val = v.get(i - k).mul_add(q.get(i, j), dot_val);
-            }
-            let two = T.one() + T.one();
-            for i in k..m {
-                q.set(i, j, q.get(i, j) - two * dot_val * v.get(i - k));
-            }
-        }
+    let rows: Int = a.rows;
+    let cols: Int = a.cols;
+    if rows == 0 {
+        return QRDecomposition { q: Matrix.from_data([], 0, 0), r: Matrix.from_data([], 0, cols) };
     }
-
-    QRDecomposition { q: q.transpose(), r }
+    // Each reflection transforms the trailing columns of [A | I] together.
+    let width: Int = cols.checked_add(rows).expect("matrix dimensions overflow");
+    let _ = matrix_element_count(rows, width);
+    let mut work: List<T> = [
+        if j < cols { a.data[i * cols + j] } else if j - cols == i { T.one() } else { T.zero() }
+        for i in 0..rows for j in 0..width
+    ];
+    for k in 0..rows.min(cols) {
+        if k + 1 == rows { break; }
+        let mut length = T.zero();
+        for i in k..rows {
+            let element = work[i * width + k];
+            length = length.hypot(element);
+        }
+        if length.is_zero() { continue; }
+        let first = work[k * width + k];
+        let sign = if first >= T.zero() { T.one() } else { -T.one() };
+        let direction: List<T> = [
+            if i == k { first / length + sign } else { work[i * width + k] / length }
+            for i in k..rows
+        ];
+        // The scaled direction has squared norm 2(1 + |a[k,k]| / length).
+        let scale = T.one() / (T.one() + first.abs() / length);
+        let previous = work;
+        work = reflect_columns(previous, rows, width, k, k, direction, scale);
+    }
+    let q: List<T> = [work[j * width + cols + i] for i in 0..rows for j in 0..rows];
+    let r: List<T> = [work[i * width + j] for i in 0..rows for j in 0..cols];
+    QRDecomposition { q: Matrix.from_data(q, rows, rows), r: Matrix.from_data(r, rows, cols) }
 }
 
-// Solve least squares min||Ax - b||² using QR
-public fn qr_solve<T: RealField>(decomp: &QRDecomposition<T>, b: &Vector<T>) -> Vector<T> {
-    let m = decomp.q.rows;
-    let n = decomp.r.cols;
-    assert(b.len() == m, "dimension mismatch");
-
-    // Compute Qᵀb
-    let qt_b = decomp.q.transpose().matvec(b);
-
-    // Solve Rx = Qᵀb by back-substitution
-    let mut x = Vector.zeros(n);
-    for i in (0..n).rev() {
-        let mut sum = qt_b.get(i);
-        for j in (i + 1)..n {
-            sum = sum - decomp.r.get(i, j) * x.get(j);
+fn reflect_columns<T: RealField>(
+    entries: List<T>, rows: Int, cols: Int, first_row: Int, first_col: Int, direction: List<T>, scale: T,
+) -> List<T> {
+    let mut projections: List<T> = List.with_capacity(cols);
+    for j in 0..cols {
+        let mut dot = T.zero();
+        if j >= first_col {
+            for i in first_row..rows {
+                let left = direction[i - first_row];
+                let right = entries[i * cols + j];
+                let previous = dot;
+                dot = left.mul_add(right, previous);
+            }
         }
-        let diag = decomp.r.get(i, i);
-        if diag.abs() > T.epsilon() {
-            x.set(i, sum / diag);
-        }
+        let projection = scale * dot;
+        projections.insert(j, projection);
     }
+    let reflected: List<T> = [
+        if i < first_row || j < first_col { entries[i * cols + j] }
+        else { entries[i * cols + j] - direction[i - first_row] * projections[j] }
+        for i in 0..rows for j in 0..cols
+    ];
+    reflected
+}
 
-    x
+// Solve least squares min||Ax - b||² using QR.
+public fn qr_solve<T: RealField>(decomp: &QRDecomposition<T>, b: &Vector<T>) -> Vector<T> {
+    let m: Int = decomp.q.rows;
+    let n: Int = decomp.r.cols;
+    assert(b.len == m && m >= n, "dimension mismatch");
+    let mut backward: List<T> = List.with_capacity(n);
+    for step in 0..n {
+        let i: Int = n - 1 - step;
+        let mut sum = T.zero();
+        for row in 0..m {
+            let coefficient = decomp.q.data[row * m + i];
+            let component = b.data[row];
+            sum = sum + coefficient * component;
+        }
+        for j in (i + 1)..n {
+            let coefficient = decomp.r.data[i * n + j];
+            sum = sum - coefficient * backward[n - 1 - j];
+        }
+        let diagonal = decomp.r.data[i * n + i];
+        let mut solution = T.zero();
+        if diagonal.abs() > T.epsilon() { solution = sum / diagonal; }
+        backward.insert(step, solution);
+    }
+    let answer: List<T> = [backward[n - 1 - i] for i in 0..n];
+    Vector.from_list(answer)
 }
 
 // Cholesky decomposition result: A = L*Lᵀ

@@ -1,0 +1,16 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: dimension mismatch
+// @tags: math, linalg, qr
+module qr_wide_solve;
+mount core.math.linalg.{Matrix, Vector, qr, qr_solve};
+
+fn probe_wide_solve() -> Int {
+    let a = Matrix.from_data([1.0, 0.0], 1, 2);
+    let b = Vector.from_list([2.0]);
+    let factors = qr<Float>(&a);
+    qr_solve<Float>(&factors, &b).len()
+}
+
+fn main() -> Int { probe_wide_solve() }

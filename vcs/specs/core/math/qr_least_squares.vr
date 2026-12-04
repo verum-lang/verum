@@ -1,0 +1,38 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, linalg, qr
+module external.householder;
+mount core.math.linalg.{Matrix, Vector, qr, qr_solve};
+
+fn near(a: Float, b: Float) -> Bool { (a - b).abs() < 1e-12 }
+
+fn probe_overdetermined() -> Int {
+    let a: Matrix<Float> = Matrix.from_data([1.0, 0.0, 0.0, 1.0, 1.0, 1.0], 3, 2);
+    let b = Vector.from_list([2.0, 0.0, 5.0]);
+    let q = qr<Float>(&a);
+    let x = qr_solve<Float>(&q, &b);
+    if !near(x.get(0), 3.0) || !near(x.get(1), 1.0) { return 1; }
+    let r0 = x.get(0) - 2.0;
+    let r1 = x.get(1);
+    let r2 = x.get(0) + x.get(1) - 5.0;
+    if !near(r0 + r2, 0.0) || !near(r1 + r2, 0.0) { return 2; }
+    let exact = Vector.from_list([2.0, -1.0, 1.0]);
+    let y = qr_solve<Float>(&q, &exact);
+    if near(y.get(0), 2.0) && near(y.get(1), -1.0) { 73 } else { 3 }
+}
+
+fn probe_zero_column_and_square() -> Int {
+    let diagonal = Matrix.from_data([0.0, 0.0, 0.0, 2.0], 2, 2);
+    let b = Vector.from_list([3.0, 8.0]);
+    let factors = qr<Float>(&diagonal);
+    let x = qr_solve<Float>(&factors, &b);
+    if near(x.get(0), 0.0) && near(x.get(1), 4.0) { 73 } else { 1 }
+}
+
+fn main() -> Int {
+    assert(probe_overdetermined() == 73);
+    assert(probe_zero_column_and_square() == 73);
+    0
+}
