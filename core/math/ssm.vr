@@ -4,30 +4,11 @@
 // Layer: 8 (State Space Models - SSM/Mamba)
 //
 
-// State Space Models provide an alternative to Transformers with linear-time
-// sequence modeling O(L) vs O(L²) for attention. Mamba achieves 5x higher
-// throughput than Transformers while matching quality on language modeling.
+// StateSpaceKernel initializes HiPPO-LegS dynamics. S4Layer evaluates a
+// diagonal plus rank-one complex transition; MambaBlock uses input-dependent
+// time steps and projections. Both evaluate the sequence in causal order.
+// Jamba combines Mamba and attention, and the MoE layers route token rows.
 //
-
-// # Architecture
-//
-
-// - StateSpaceKernel: Core SSM with HiPPO initialization
-// - S4Layer: rank-one complex state transition and a causal recurrent convolution
-// - MambaBlock: Selective SSM with input-dependent dynamics
-// - BiMambaBlock: Bidirectional Mamba for classification tasks
-// - JambaLayer: Hybrid Mamba-Transformer architecture
-// - MoE: Mixture of Experts for sparse activation
-//
-
-// # Key Innovations
-//
-
-// 1. Selection mechanism: B, C, Δ are functions of input (Mamba)
-// 2. Hardware-aware algorithm: parallel associative scan O(L) vs O(L²)
-// 3. Linear-time complexity for long sequences
-//
-
 // Spec: math-spec.md §38
 // =============================================================================
 
@@ -39,29 +20,24 @@
 module core.math.ssm;
 
 mount core.math.tensor.{
-    DynTensor, zeros, ones, full, eye, randn, linspace, arange,
-    complex_components, complex_from_components, filled_on, from_list, mul_scalar, rand_uniform,
-    tensor_exp, mul, add, sub, div, neg, matmul, transpose, einsum,
-    reshape, unsqueeze, squeeze, slice, flip, cat, chunk,
-    sum_axis, mean_axis, softmax, topk, gather, scatter_add,
+    DynTensor, zeros, ones, ones_like, full, eye, randn, rand_uniform, from_list,
+    complex_components, complex_from_components, filled_on, mul_scalar, require_same_shape,
+    mul, add, sub, matmul, transpose, flip, cat, mean_axis, sum, mean, logsumexp,
+    tensor_tanh, softmax, topk,
 };
 mount core.math.nn.{
-    Module, StochasticModule, AttentionInput, Linear, Conv1d, Embedding, RMSNorm, MultiHeadAttention,
+    Module, StochasticModule, AttentionInput, Linear, Embedding, RMSNorm, MultiHeadAttention,
     gelu, silu, relu, sigmoid, softplus,
 };
 mount core.context.random.Random;
+mount core.base.cell.Cell;
 mount core.math.gpu.ComputeDevice;
-mount core.math.elementary.{sqrt, log};
+mount core.math.elementary.sqrt;
 mount core.math.constants.{PI};
-mount core.math.autodiff.{Differentiable};
 mount core.prelude.{List, Maybe};
 mount core.math.complex.{Complex};
 mount core.math.algebra.StarRing;
 mount core.intrinsics.float as scalar_float;
-// Mounted rather than inherited: the prelude used to publish math's
-// 28 names into every file, which §4ter forbids — the language does
-// not name `sqrt` or Euler's number.
-mount core.math.elementary.{exp};
 
 // =============================================================================
 // Discretization Methods
@@ -137,7 +113,7 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}> StateSpaceKernel<D, N> {
 
     // Discretize continuous parameters
     // ZOH: Ā = exp(A·Δt), B̄ = (Ā - I)·A^{-1}·B
-    public fn discretize(&self, dt: &DynTensor<Float>) -> (DynTensor<Float>, DynTensor<Float>) {
+    public fn discretize(&self, dt: &DynTensor<Float>) -> (DynTensor<Float>, DynTensor<Float>) using [ComputeDevice] {
         match self.method {
             DiscretizationMethod.ZeroOrderHold => {
                 // Ā = exp(A · Δt)
@@ -150,7 +126,7 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}> StateSpaceKernel<D, N> {
             },
             DiscretizationMethod.Bilinear => {
                 // Bilinear (Tustin): Ā = (I + A·Δt/2)(I - A·Δt/2)^{-1}
-                let half_dt = mul(&dt, &full(&dt.shape(), 0.5));
+                let half_dt: DynTensor<Float> = mul(dt, &full(dt.shape(), 0.5));
                 let half_dt_A = mul(&self.A, &half_dt.unsqueeze(-1).unsqueeze(-1));
                 let I = eye(N);
                 let A_discrete = matmul(&add(&I, &half_dt_A), &matrix_inverse(&sub(&I, &half_dt_A)));
@@ -176,7 +152,7 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}> StateSpaceKernel<D, N> {
 public type S4Layer<D: meta USize{D > 0}, N: meta USize{N > 0}> is {
     // Diagonal plus low-rank: A = Λ - PP*
     Lambda: DynTensor<Complex<Float>>,  // Diagonal eigenvalues [N]
-    P: DynTensor<Complex<Float>>,       // Low-rank factor [N, r]
+    P: DynTensor<Complex<Float>>,       // Rank-one factor [N, 1]
     B: DynTensor<Complex<Float>>,       // Input projection [N, D]
     C: DynTensor<Complex<Float>>,       // Output projection [D, N]
     D: DynTensor<Float>,                // Skip connection [D]
@@ -363,17 +339,14 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
 // =============================================================================
 
 // Mamba: Selective State Space with input-dependent dynamics
-// Key innovations:
-// 1. Selection mechanism: B, C, Δ are functions of input
-// 2. Hardware-aware algorithm: parallel scan instead of convolution
-// 3. Linear-time complexity: O(L) vs O(L²) for attention
+// B, C and Δ depend on the input. Each scan maintains one state per batch, channel and mode.
 public type MambaBlock<D: meta USize{D > 0}, N: meta USize{N > 0}> is {
     // Input expansion dimension (typically 2*D)
     expand: USize,
     // Input projection: D -> 2*expand (for x and z paths)
     in_proj: Linear,
-    // Conv1d for local context (kernel_size typically 4)
-    conv: Conv1d,
+    // Causal depthwise kernel [expand, kernel_size]
+    conv: DynTensor<Float>,
     // SSM dimension projection: expand -> N for B, C
     x_proj: Linear,
     // Time step projection: expand -> D for Δ
@@ -390,64 +363,82 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}> MambaBlock<D, N> {
     public fn new(
         expand_factor: USize{expand_factor > 0},
         conv_kernel: USize{conv_kernel > 0},
-    ) -> Self {
-        let expand = D * expand_factor;
+    ) -> Self using [Random, ComputeDevice] {
+        let expand: USize = D * expand_factor;
+        let bound: Float = 1.0 / scalar_float.sqrt<Float>(conv_kernel as Float);
+        let mut rates: List<Float> = List.new();
+        for h in 0..expand {
+            for n in 0..N { rates.push(scalar_float.log<Float>(n as Float + 1.0)); }
+        }
 
-        MambaBlock {
+        let block: MambaBlock<D, N> = MambaBlock {
             expand,
             in_proj: Linear.new(D, expand * 2, false),
-            conv: Conv1d.new(expand, expand, conv_kernel, 1, (conv_kernel - 1) / 2, expand), // depthwise
+            conv: rand_uniform<Float>(&[expand, conv_kernel], -bound, bound),
             x_proj: Linear.new(expand, N * 2 + D, false),  // B, C, dt
             dt_proj: Linear.new(D, expand, true),
-            A_log: reshape(&repeat(&log(&linspace(1.0, N as Float, N)), expand), &[expand, N]),
-            D: ones(&[expand]),
+            A_log: from_list<Float>(rates.as_slice(), &[expand, N]),
+            D: ones<Float>(&[expand]),
             out_proj: Linear.new(expand, D, false),
-        }
+        };
+        block
     }
 
-    // Selective scan: parallel associative scan for O(L) complexity
-    // h_t = Ā_t ⊙ h_{t-1} + B̄_t ⊙ x_t
-    // y_t = C_t ⊙ h_t
-    @cost(O(expand * N * L))
-    public fn selective_scan(
-        &self,
-        x: &DynTensor<Float>,     // [batch, L, expand]
-        dt: &DynTensor<Float>,    // [batch, L, expand]
-        B: &DynTensor<Float>,     // [batch, L, N]
-        C: &DynTensor<Float>,     // [batch, L, N]
-    ) -> DynTensor<Float> {
-        let shape = x.shape();
-        let batch = shape[0];
-        let L = shape[1];
+    // Left-padded depthwise convolution preserves the sequence length and never reads a future sample.
+    fn local_convolution(&self, x: &DynTensor<Float>) -> DynTensor<Float> {
+        let mut output: DynTensor<Float> = filled_on(x.shape(), 0.0, x.device());
+        let width = self.conv.dim(1);
+        for b in 0..x.dim(0) {
+            for t in 0..x.dim(1) {
+                for h in 0..self.expand {
+                    let mut value = 0.0;
+                    for k in 0..width {
+                        let lag = width - 1 - k as USize;
+                        if lag <= t as USize {
+                            value += x.get(&[b as USize, t as USize - lag, h as USize]) * self.conv.get(&[h as USize, k as USize]);
+                        }
+                    }
+                    output.set(&[b as USize, t as USize, h as USize], value);
+                }
+            }
+        }
+        output
+    }
 
-        // Discretize with input-dependent dt
-        // A is diagonal, so Ā = exp(A · Δt)
-        let A = neg(&exp(&self.A_log));  // [expand, N]
-        let A_bar = exp(&einsum("en,ble->blen", &[&A, dt]));  // [batch, L, expand, N]
-
-        // B̄ = Δt · B (simplified for diagonal case)
-        let B_bar = einsum("ble,bln->blen", &[dt, B]);  // [batch, L, expand, N]
-
-        // Parallel associative scan
-        // Key insight: (a_1, b_1) ∘ (a_2, b_2) = (a_1 · a_2, a_2 · b_1 + b_2)
-        // This is associative, enabling O(log L) parallel depth
-        let x_expanded = x.unsqueeze(-1);  // [batch, L, expand, 1]
-        let Bx = mul(&B_bar, &x_expanded);  // [batch, L, expand, N]
-
-        // Scan: h_t = A_bar_t · h_{t-1} + Bx_t
-        let h = associative_scan(
-            |carry: &DynTensor<Float>, elem: (&DynTensor<Float>, &DynTensor<Float>)| {
-                let (a, bx) = elem;
-                add(&mul(a, carry), bx)
-            },
-            &zeros(&[batch, self.expand, N]),  // Initial state
-            (&A_bar, &Bx),  // Elements to scan
-            1,  // Scan along sequence dimension
-        );  // [batch, L, expand, N]
-
-        // Output: y = C · h + D · x
-        let y = einsum("blen,bln->ble", &[&h, C]);  // [batch, L, expand]
-        add(&y, &mul(x, &self.D.unsqueeze(0).unsqueeze(0)))
+    // Input-dependent diagonal recurrence, with one state vector per batch and expanded feature.
+    public fn selective_scan(&self, x: &DynTensor<Float>, dt: &DynTensor<Float>, B: &DynTensor<Float>, C: &DynTensor<Float>) -> DynTensor<Float> {
+        assert(x.rank() == 3 && x.dim(2) == self.expand, "Mamba scan expects [batch, length, features]");
+        require_same_shape(x, dt);
+        require_same_shape(B, C);
+        let batch = x.dim(0);
+        let length = x.dim(1);
+        assert(B.rank() == 3 && B.dim(0) == batch && B.dim(1) == length && B.dim(2) == N, "Mamba coefficients must have shape [batch, length, modes]");
+        let rates: &DynTensor<Float> = &self.A_log;
+        let skip: &DynTensor<Float> = &self.D;
+        let mut state: DynTensor<Float> = filled_on(&[batch, self.expand, N], 0.0, x.device());
+        let mut output: DynTensor<Float> = filled_on(x.shape(), 0.0, x.device());
+        for batch_index in 0..batch {
+            let b = batch_index as USize;
+            for time in 0..length {
+                let t = time as USize;
+                for feature in 0..self.expand {
+                    let h = feature as USize;
+                    let delta: Float = dt.get(&[b, t, h]);
+                    let input: Float = x.get(&[b, t, h]);
+                    let mut value: Float = skip.get(&[h]) * input;
+                    for mode in 0..N {
+                        let n = mode as USize;
+                        let rate: Float = scalar_float.exp<Float>(rates.get(&[h, n]));
+                        let decay: Float = scalar_float.exp<Float>(-rate * delta);
+                        let updated: Float = decay * state.get(&[b, h, n]) + delta * B.get(&[b, t, n]) * input;
+                        state.set(&[b, h, n], updated);
+                        value += C.get(&[b, t, n]) * updated;
+                    }
+                    output.set(&[b, t, h], value);
+                }
+            }
+        }
+        output
     }
 }
 
@@ -455,9 +446,7 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
     Module<DynTensor<Float>, DynTensor<Float>> for MambaBlock<D, N>
 {
     // Mamba forward pass
-    // Complexity: O(batch · L · D · expand_factor) - LINEAR in sequence length
     @differentiable
-    @cost(O(batch * L * D * expand))
     fn forward(&self, x: DynTensor<Float>) -> DynTensor<Float> {
         let shape = x.shape();
         let batch = shape[0];
@@ -465,19 +454,18 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
 
         // Split into main path (x_path) and gate path (z_path)
         let xz = self.in_proj.forward(x.clone());  // [batch, L, 2*expand]
-        let chunks = xz.chunk(2, -1);
-        let x_path = &chunks[0];
-        let z_path = &chunks[1];
+        let x_path: DynTensor<Float> = ssm_channels(&xz, 0, self.expand);
+        let z_path: DynTensor<Float> = ssm_channels(&xz, self.expand, self.expand * 2);
 
         // Local convolution for short-range dependencies
-        let x_conv = self.conv.forward(x_path.transpose(1, 2)).transpose(1, 2);
+        let x_conv = self.local_convolution(&x_path);
         let x_conv = silu(&x_conv);
 
         // Project to get B, C, dt (selection mechanism)
         let x_dbl = self.x_proj.forward(x_conv.clone());  // [batch, L, N*2 + D]
-        let B = x_dbl.slice(&[.., .., 0..N]);
-        let C = x_dbl.slice(&[.., .., N..2*N]);
-        let dt_raw = x_dbl.slice(&[.., .., 2*N..]);
+        let B = ssm_channels(&x_dbl, 0, N);
+        let C = ssm_channels(&x_dbl, N, 2 * N);
+        let dt_raw = ssm_channels(&x_dbl, 2 * N, 2 * N + D);
 
         // Compute delta (time step) with softplus for positivity
         let dt = softplus(&self.dt_proj.forward(dt_raw));  // [batch, L, expand]
@@ -486,32 +474,28 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
         let y = self.selective_scan(&x_conv, &dt, &B, &C);
 
         // Gated output
-        let z = silu(z_path);
+        let z = silu(&z_path);
         let output = mul(&y, &z);
 
         self.out_proj.forward(output)
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
-        let mut params = self.in_proj.parameters();
-        params.extend(self.conv.parameters());
-        params.extend(self.x_proj.parameters());
-        params.extend(self.dt_proj.parameters());
-        params.push(&self.A_log);
-        params.push(&self.D);
-        params.extend(self.out_proj.parameters());
-        params
+        self.in_proj.parameters()
+            .concat(List.of(&self.conv))
+            .concat(self.x_proj.parameters())
+            .concat(self.dt_proj.parameters())
+            .concat(List.from([&self.A_log, &self.D]))
+            .concat(self.out_proj.parameters())
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
-        let mut params = self.in_proj.parameters_mut();
-        params.extend(self.conv.parameters_mut());
-        params.extend(self.x_proj.parameters_mut());
-        params.extend(self.dt_proj.parameters_mut());
-        params.push(&mut self.A_log);
-        params.push(&mut self.D);
-        params.extend(self.out_proj.parameters_mut());
-        params
+        self.in_proj.parameters_mut()
+            .concat(List.of(&mut self.conv))
+            .concat(self.x_proj.parameters_mut())
+            .concat(self.dt_proj.parameters_mut())
+            .concat(List.from([&mut self.A_log, &mut self.D]))
+            .concat(self.out_proj.parameters_mut())
     }
 
 }
@@ -534,10 +518,12 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}> Mamba<D, N> {
         n_layers: USize{n_layers > 0},
         expand_factor: USize,
         conv_kernel: USize,
-    ) -> Self {
-        let layers = (0..n_layers).map(|_| {
-            (RMSNorm.new(D), MambaBlock.new(expand_factor, conv_kernel))
-        }).collect();
+    ) -> Self using [Random, ComputeDevice] {
+        let mut layers: List<(RMSNorm, MambaBlock<D, N>)> = List.new();
+        for layer in 0..n_layers {
+            let block: MambaBlock<D, N> = MambaBlock<D, N>.new(expand_factor, conv_kernel);
+            layers.push((RMSNorm.new(D), block));
+        }
 
         Mamba {
             embedding: Embedding.new(vocab_size, D),
@@ -566,22 +552,22 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
     fn parameters(&self) -> List<&DynTensor<Float>> {
         let mut params = self.embedding.parameters();
         for (norm, block) in &self.layers {
-            params.extend(norm.parameters());
-            params.extend(block.parameters());
+            params = params.concat(norm.parameters());
+            params = params.concat(block.parameters());
         }
-        params.extend(self.norm_f.parameters());
-        params.extend(self.lm_head.parameters());
+        params = params.concat(self.norm_f.parameters());
+        params = params.concat(self.lm_head.parameters());
         params
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
         let mut params = self.embedding.parameters_mut();
         for (norm, block) in &mut self.layers {
-            params.extend(norm.parameters_mut());
-            params.extend(block.parameters_mut());
+            params = params.concat(norm.parameters_mut());
+            params = params.concat(block.parameters_mut());
         }
-        params.extend(self.norm_f.parameters_mut());
-        params.extend(self.lm_head.parameters_mut());
+        params = params.concat(self.norm_f.parameters_mut());
+        params = params.concat(self.lm_head.parameters_mut());
         params
     }
 
@@ -600,10 +586,10 @@ public type BiMambaBlock<D: meta USize{D > 0}, N: meta USize{N > 0}> is {
 };
 
 implement<D: meta USize{D > 0}, N: meta USize{N > 0}> BiMambaBlock<D, N> {
-    public fn new(expand_factor: USize, conv_kernel: USize) -> Self {
+    public fn new(expand_factor: USize, conv_kernel: USize) -> Self using [Random, ComputeDevice] {
         BiMambaBlock {
-            forward_mamba: MambaBlock.new(expand_factor, conv_kernel),
-            backward_mamba: MambaBlock.new(expand_factor, conv_kernel),
+            forward_mamba: MambaBlock<D, N>.new(expand_factor, conv_kernel),
+            backward_mamba: MambaBlock<D, N>.new(expand_factor, conv_kernel),
             merge_proj: Linear.new(D * 2, D, false),
         }
     }
@@ -618,8 +604,8 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
         let h_fwd = self.forward_mamba.forward(x.clone());
 
         // Backward direction (flip, process, flip back)
-        let x_rev = flip(&x, 1);  // Reverse along sequence dim
-        let h_bwd = flip(&self.backward_mamba.forward(x_rev), 1);
+        let x_rev = flip(&x, &[1]);  // Reverse along sequence dim
+        let h_bwd = flip(&self.backward_mamba.forward(x_rev), &[1]);
 
         // Merge bidirectional representations
         let h_cat = cat(&[&h_fwd, &h_bwd], -1);  // [batch, L, 2*D]
@@ -628,15 +614,15 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
         let mut params = self.forward_mamba.parameters();
-        params.extend(self.backward_mamba.parameters());
-        params.extend(self.merge_proj.parameters());
+        params = params.concat(self.backward_mamba.parameters());
+        params = params.concat(self.merge_proj.parameters());
         params
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
         let mut params = self.forward_mamba.parameters_mut();
-        params.extend(self.backward_mamba.parameters_mut());
-        params.extend(self.merge_proj.parameters_mut());
+        params = params.concat(self.backward_mamba.parameters_mut());
+        params = params.concat(self.merge_proj.parameters_mut());
         params
     }
 
@@ -660,16 +646,16 @@ public type JambaLayer<D: meta USize{D > 0}, N: meta USize{N > 0}> is
     };
 
 implement<D: meta USize{D > 0}, N: meta USize{N > 0}> JambaLayer<D, N> {
-    public fn mamba_only(expand_factor: USize, conv_kernel: USize) -> Self {
+    public fn mamba_only(expand_factor: USize, conv_kernel: USize) -> Self using [Random, ComputeDevice] {
         JambaLayer.MambaOnly {
-            block: MambaBlock.new(expand_factor, conv_kernel),
+            block: MambaBlock<D, N>.new(expand_factor, conv_kernel),
             norm: RMSNorm.new(D),
         }
     }
 
-    public fn hybrid(expand_factor: USize, num_heads: USize) -> Self {
+    public fn hybrid(expand_factor: USize, num_heads: USize) -> Self using [Random, ComputeDevice] {
         JambaLayer.Hybrid {
-            mamba: MambaBlock.new(expand_factor, 4),
+            mamba: MambaBlock<D, N>.new(expand_factor, 4),
             attention: MultiHeadAttention.new(D, num_heads, 0.0),
             norm1: RMSNorm.new(D),
             norm2: RMSNorm.new(D),
@@ -696,7 +682,7 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
 
                 // Gated combination: gate · mamba + (1 - gate) · attention
                 let g = sigmoid(gate).unsqueeze(0).unsqueeze(0);
-                let one_minus_g = sub(&ones_like(&g), &g);
+                let one_minus_g = sub(&ones_like<Float>(&g), &g);
                 let h = add(&mul(&g, &h_mamba), &mul(&one_minus_g, &h_attn));
 
                 add(&x, &h)
@@ -708,15 +694,15 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
         match self {
             JambaLayer.MambaOnly { block, norm } => {
                 let mut p = block.parameters();
-                p.extend(norm.parameters());
+                p = p.concat(norm.parameters());
                 p
             },
             JambaLayer.Hybrid { mamba, attention, norm1, norm2, gate } => {
                 let mut p = mamba.parameters();
-                p.extend(attention.parameters());
-                p.extend(norm1.parameters());
-                p.extend(norm2.parameters());
-                p.push(gate);
+                p = p.concat(attention.parameters());
+                p = p.concat(norm1.parameters());
+                p = p.concat(norm2.parameters());
+                p = p.concat(List.of(gate));
                 p
             },
         }
@@ -726,15 +712,15 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
         match self {
             JambaLayer.MambaOnly { block, norm } => {
                 let mut p = block.parameters_mut();
-                p.extend(norm.parameters_mut());
+                p = p.concat(norm.parameters_mut());
                 p
             },
             JambaLayer.Hybrid { mamba, attention, norm1, norm2, gate } => {
                 let mut p = mamba.parameters_mut();
-                p.extend(attention.parameters_mut());
-                p.extend(norm1.parameters_mut());
-                p.extend(norm2.parameters_mut());
-                p.push(gate);
+                p = p.concat(attention.parameters_mut());
+                p = p.concat(norm1.parameters_mut());
+                p = p.concat(norm2.parameters_mut());
+                p = p.concat(List.of(gate));
                 p
             },
         }
@@ -758,14 +744,16 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}> Jamba<D, N> {
         num_heads: USize,
         expand_factor: USize,
         attention_ratio: USize{attention_ratio > 0},  // Insert attention every N layers
-    ) -> Self {
-        let layers = (0..n_layers).map(|i| {
-            if i % attention_ratio == attention_ratio - 1 {
+    ) -> Self using [Random, ComputeDevice] {
+        let mut layers: List<JambaLayer<D, N>> = List.new();
+        for i in 0..n_layers {
+            let layer: JambaLayer<D, N> = if i as USize % attention_ratio == attention_ratio - 1 {
                 JambaLayer.hybrid(expand_factor, num_heads)
             } else {
                 JambaLayer.mamba_only(expand_factor, 4)
-            }
-        }).collect();
+            };
+            layers.push(layer);
+        }
 
         Jamba {
             embedding: Embedding.new(vocab_size, D),
@@ -793,20 +781,20 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}>
     fn parameters(&self) -> List<&DynTensor<Float>> {
         let mut p = self.embedding.parameters();
         for lyr in &self.layers {
-            p.extend(lyr.parameters());
+            p = p.concat(lyr.parameters());
         }
-        p.extend(self.norm_f.parameters());
-        p.extend(self.lm_head.parameters());
+        p = p.concat(self.norm_f.parameters());
+        p = p.concat(self.lm_head.parameters());
         p
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
         let mut p = self.embedding.parameters_mut();
         for lyr in &mut self.layers {
-            p.extend(lyr.parameters_mut());
+            p = p.concat(lyr.parameters_mut());
         }
-        p.extend(self.norm_f.parameters_mut());
-        p.extend(self.lm_head.parameters_mut());
+        p = p.concat(self.norm_f.parameters_mut());
+        p = p.concat(self.lm_head.parameters_mut());
         p
     }
 
@@ -849,7 +837,7 @@ public type SsmActivation is GELU | SiLU | ReLU | Tanh | Sigmoid;
 public type Activation is SsmActivation;
 
 implement<D: meta USize{D > 0}, H: meta USize{H > 0}> Expert<D, H> {
-    public fn new(activation: SsmActivation) -> Self {
+    public fn new(activation: SsmActivation) -> Self using [Random, ComputeDevice] {
         Expert {
             w1: Linear.new(D, H, false),
             w2: Linear.new(H, D, false),
@@ -868,7 +856,7 @@ implement<D: meta USize{D > 0}, H: meta USize{H > 0}>
             SsmActivation.GELU => gelu(&h),
             SsmActivation.SiLU => silu(&h),
             SsmActivation.ReLU => relu(&h),
-            SsmActivation.Tanh => tanh(&h),
+            SsmActivation.Tanh => tensor_tanh(&h),
             SsmActivation.Sigmoid => sigmoid(&h),
         };
         self.w2.forward(h)
@@ -876,13 +864,13 @@ implement<D: meta USize{D > 0}, H: meta USize{H > 0}>
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
         let mut p = self.w1.parameters();
-        p.extend(self.w2.parameters());
+        p = p.concat(self.w2.parameters());
         p
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
         let mut p = self.w1.parameters_mut();
-        p.extend(self.w2.parameters_mut());
+        p = p.concat(self.w2.parameters_mut());
         p
     }
 
@@ -896,7 +884,7 @@ public type MoeRouter<D: meta USize{D > 0}, E: meta USize{E > 1}> is {
 };
 
 implement<D: meta USize{D > 0}, E: meta USize{E > 1}> MoeRouter<D, E> {
-    public fn new(strategy: RoutingStrategy, noise_std: Float) -> Self {
+    public fn new(strategy: RoutingStrategy, noise_std: Float) -> Self using [Random, ComputeDevice] {
         MoeRouter {
             gate: Linear.new(D, E, false),
             noise_std,
@@ -904,78 +892,65 @@ implement<D: meta USize{D > 0}, E: meta USize{E > 1}> MoeRouter<D, E> {
         }
     }
 
-    // Compute routing weights and indices
-    // Returns: (weights, indices, auxiliary_loss)
-    public fn route(
-        &self,
-        x: &DynTensor<Float>,
-        training: Bool,
-    ) -> (DynTensor<Float>, DynTensor<USize>, Float) {
-        let shape = x.shape();
-        let batch = shape[0];
-        let seq_len = shape[1];
-        let tokens = batch * seq_len;
+    // TopK and SoftMoE return token-major matrices. ExpertChoice returns
+    // expert-major matrices whose indices identify the selected tokens.
+    public fn route(&self, x: &DynTensor<Float>, training: Bool)
+        -> (DynTensor<Float>, DynTensor<USize>, Float) using [Random, ComputeDevice]
+    {
+        let (weights, indices, aux, _) = self.route_with_losses(x, training);
+        (weights, indices, aux)
+    }
 
-        // Compute router logits
-        let logits = self.gate.forward(x.reshape(&[tokens, D]));  // [tokens, E]
-
-        // Add noise during training for load balancing
-        let logits = if training && self.noise_std > 0.0 {
-            let noise = mul(&randn_like(&logits), &full_like(&logits, self.noise_std));
-            add(&logits, &noise)
-        } else {
-            logits
+    fn route_with_losses(&self, x: &DynTensor<Float>, training: Bool)
+        -> (DynTensor<Float>, DynTensor<USize>, Float, Float) using [Random, ComputeDevice]
+    {
+        assert(x.rank() == 3 && x.dim(2) == D, "MoE input must have shape [batch, length, features]");
+        let tokens: USize = x.dim(0) * x.dim(1);
+        let base: DynTensor<Float> = self.gate.forward(x.reshape(&[tokens, D]));
+        let logits: DynTensor<Float> = if training && self.noise_std > 0.0 {
+            let normal: DynTensor<Float> = randn<Float>(base.shape());
+            add(&base, &mul_scalar(&normal, self.noise_std))
+        } else { base };
+        let probs: DynTensor<Float> = softmax(&logits, -1);
+        let z_loss: Float = if tokens == 0 { 0.0 } else {
+            let z: DynTensor<Float> = logsumexp(&logits, -1);
+            mean(&mul(&z, &z))
         };
-
         match &self.strategy {
             RoutingStrategy.TopK { k } => {
-                // Top-k expert selection per token
-                let (top_weights, top_indices) = topk(&softmax(&logits, -1), *k);
-                // Renormalize weights
-                let weights = div(&top_weights, &sum_axis(&top_weights, -1).unsqueeze(-1));
-
-                // Compute auxiliary load balancing loss
-                let aux_loss = self.compute_balance_loss(&logits, &top_indices);
-
-                (weights, top_indices, aux_loss)
+                assert(*k > 0 && *k <= E, "top-k routing requires 1..E experts");
+                let (scores, ids) = topk(&logits, *k);
+                let weights: DynTensor<Float> = softmax(&scores, -1);
+                let loss: Float = self.compute_balance_loss(&probs, &ids);
+                (weights, ids, loss, z_loss)
             },
             RoutingStrategy.ExpertChoice { k } => {
-                // Each expert selects its top-k tokens
-                let expert_logits = logits.transpose(0, 1);  // [E, tokens]
-                let (_, token_indices) = topk(&expert_logits, *k);  // [E, k]
-
-                // Compute weights for selected tokens
-                let weights = softmax(&gather_nd(&logits, &token_indices), -1);
-
-                (weights, token_indices, 0.0)  // Expert choice naturally balances
+                assert(*k > 0 && *k <= tokens, "expert-choice routing needs k available tokens");
+                let scores_by_expert: DynTensor<Float> = transpose(&logits);
+                let (scores, ids) = topk(&scores_by_expert, *k);
+                (softmax(&scores, -1), ids, 0.0, z_loss)
             },
             RoutingStrategy.SoftMoE => {
-                // Soft assignment: all experts receive weighted input
-                let weights = softmax(&logits, -1);  // [tokens, E]
-                let indices = arange_usize(0, E, 1).unsqueeze(0).expand(&[tokens, E]);
-                (weights, indices, 0.0)
+                let mut ids: List<USize> = List.new();
+                for token in 0..tokens {
+                    for expert in 0..E { ids.push(expert as USize); }
+                }
+                (probs, DynTensor<USize>.from_indices(ids.as_slice(), &[tokens, E]), 0.0, z_loss)
             },
         }
     }
 
-    // Auxiliary loss to encourage balanced expert utilization
-    fn compute_balance_loss(&self, logits: &DynTensor<Float>, indices: &DynTensor<USize>) -> Float {
-        let shape = logits.shape();
-        let tokens = shape[0];
-        let probs = softmax(logits, -1);  // [tokens, E]
-
-        // Fraction of tokens routed to each expert
-        let expert_counts = bincount(indices, E);
-        let counts_f: DynTensor<Float> = expert_counts.cast();
-        let expert_frac = div(&counts_f, &full(&[E], tokens as Float));
-
-        // Mean probability for each expert
-        let expert_prob = mean_axis(&probs, 0);  // [E]
-
-        // Balance loss: encourage uniform distribution
-        // L_aux = E · sum(expert_frac · expert_prob)
-        E as Float * sum(&mul(&expert_frac, &expert_prob))
+    fn compute_balance_loss(&self, probs: &DynTensor<Float>, indices: &DynTensor<USize>) -> Float {
+        if indices.numel() == 0 { return 0.0; }
+        let mut counts: DynTensor<Float> = filled_on(&[E], 0.0, probs.device());
+        for id in indices.to_indices() {
+            let count: Float = counts.get(&[id]);
+            counts.set(&[id], count + 1.0);
+        }
+        let mean_probability: DynTensor<Float> = mean_axis(probs, 0);
+        E as Float * sum(&mul(&counts, &mean_probability)) / indices.numel() as Float
     }
+
 }
 
 // Full MoE layer with gating and experts
@@ -990,8 +965,8 @@ public type MoELayer<
     // Capacity factor: max tokens per expert = (total_tokens / E) · capacity_factor
     capacity_factor: Float,
     // Cached auxiliary loss from last forward pass
-    last_aux_loss: Float,
-    last_z_loss: Float,
+    last_aux_loss: Cell<Float>,
+    last_z_loss: Cell<Float>,
 };
 
 implement<D: meta USize{D > 0}, H: meta USize{H > 0}, E: meta USize{E > 1}>
@@ -1002,102 +977,106 @@ implement<D: meta USize{D > 0}, H: meta USize{H > 0}, E: meta USize{E > 1}>
         activation: SsmActivation,
         balance_loss: BalanceLoss,
         capacity_factor: Float{capacity_factor > 0.0},
-    ) -> Self {
-        let mut experts: List<Expert<D, H>> = [];
-        let mut i: USize = 0;
-        while i < E {
-            experts.push(Expert.new(activation));
-            i = i + 1;
+    ) -> Self using [Random, ComputeDevice] {
+        let mut experts: List<Expert<D, H>> = List.new();
+        for i in 0..E {
+            let expert: Expert<D, H> = Expert<D, H>.new(activation);
+            experts.push(expert);
         }
 
         MoELayer {
-            router: MoeRouter.new(strategy, 0.1),
+            router: MoeRouter<D, E>.new(strategy, 0.1),
             experts,
             balance_loss,
             capacity_factor,
-            last_aux_loss: 0.0,
-            last_z_loss: 0.0,
+            last_aux_loss: Cell.new(0.0),
+            last_z_loss: Cell.new(0.0),
+        }
+    }
+
+    fn add_assignment(&self, output: &mut DynTensor<Float>, inputs: &DynTensor<Float>,
+        token: USize, expert: USize, weight: Float)
+    {
+        let row: DynTensor<Float> = inputs.slice(&[(Maybe.Some(token), Maybe.Some(token + 1)), (Maybe.None, Maybe.None)]);
+        let values: DynTensor<Float> = self.experts[expert].forward(row);
+        for d in 0..D {
+            let feature = d as USize;
+            let previous: Float = output.get(&[token, feature]);
+            let value: Float = values.get(&[0, feature]);
+            output.set(&[token, feature], previous + weight * value);
         }
     }
 
     // Get the auxiliary loss from the last forward pass
     public fn get_aux_loss(&self) -> Float {
         match &self.balance_loss {
-            BalanceLoss.Auxiliary { coefficient } => self.last_aux_loss * *coefficient,
-            BalanceLoss.ZLoss { coefficient } => self.last_z_loss * *coefficient,
+            BalanceLoss.Auxiliary { coefficient } => self.last_aux_loss.get() * *coefficient,
+            BalanceLoss.ZLoss { coefficient } => self.last_z_loss.get() * *coefficient,
             BalanceLoss.Combined { aux, z } =>
-                self.last_aux_loss * *aux + self.last_z_loss * *z,
+                self.last_aux_loss.get() * *aux + self.last_z_loss.get() * *z,
         }
     }
 }
 
 implement<D: meta USize{D > 0}, H: meta USize{H > 0}, E: meta USize{E > 1}>
-    Module<DynTensor<Float>, DynTensor<Float>> for MoELayer<D, H, E>
+    StochasticModule<DynTensor<Float>, DynTensor<Float>> for MoELayer<D, H, E>
 {
-    // MoE forward pass with sparse expert dispatch
-    // Complexity: O(batch · seq_len · D · H · k / E) for top-k routing
     @differentiable
-    @cost(O(batch * seq_len * D * H * k / E))
-    fn forward(&self, x: DynTensor<Float>) -> DynTensor<Float> {
-        let shape = x.shape();
-        let batch = shape[0];
-        let seq_len = shape[1];
-        let tokens = batch * seq_len;
-
-        // Route tokens to experts
-        let (weights, indices, aux_loss) = self.router.route(&x, is_training());
-        self.last_aux_loss = aux_loss;
-
-        let x_flat = x.reshape(&[tokens, D]);
-        let mut output = zeros(&[tokens, D]);
-
+    fn forward(&self, x: DynTensor<Float>) -> DynTensor<Float> using [Random, ComputeDevice] {
+        let (weights, indices, aux, z) = self.router.route_with_losses(&x, is_training());
+        self.last_aux_loss.set(aux);
+        self.last_z_loss.set(z);
+        let batch = x.dim(0);
+        let length = x.dim(1);
+        let tokens: USize = batch * length;
+        let inputs: DynTensor<Float> = x.reshape(&[tokens, D]);
+        let mut output: DynTensor<Float> = filled_on(&[tokens, D], 0.0, x.device());
+        let ids: List<USize> = indices.to_indices();
         match &self.router.strategy {
             RoutingStrategy.TopK { k } => {
-                // Dispatch tokens to top-k experts
-                for token_idx in 0..tokens {
-                    for i in 0..*k {
-                        let expert_idx = indices[[token_idx, i]] as USize;
-                        let weight = weights[[token_idx, i]];
-
-                        let token = x_flat.slice(&[token_idx..token_idx+1, ..]);
-                        let expert_output = self.experts[expert_idx].forward(token);
-
-                        let scaled = mul(&expert_output, &full_like(&expert_output, weight));
-                        output = scatter_add(&output, &make_tensor([token_idx as USize]), &scaled, 0);
+                let assignments: USize = tokens * *k;
+                let capacity: USize = scalar_float.ceil<Float>(assignments as Float * self.capacity_factor / E as Float) as USize;
+                let mut counts: List<USize> = List.new();
+                for expert in 0..E { counts.push(0); }
+                for t in 0..tokens {
+                    for slot in 0..*k {
+                        let token = t as USize;
+                        let choice = slot as USize;
+                        let expert: USize = ids[token * *k + choice];
+                        if counts[expert] < capacity {
+                            counts[expert] = counts[expert] + 1;
+                            self.add_assignment(&mut output, &inputs, token, expert, weights.get(&[token, choice]));
+                        }
                     }
                 }
             },
             RoutingStrategy.ExpertChoice { k } => {
-                // Each expert processes its selected tokens
-                for expert_idx in 0..E {
-                    let token_indices = indices.slice(&[expert_idx..expert_idx+1, ..]).squeeze(0);
-                    let selected_tokens = gather(&x_flat, &token_indices, 0);
-                    let expert_weights = weights.slice(&[expert_idx..expert_idx+1, ..]).squeeze(0);
-
-                    let expert_output = self.experts[expert_idx].forward(selected_tokens);
-                    let weighted_output = mul(&expert_output, &expert_weights.unsqueeze(-1));
-
-                    // Scatter back to output
-                    output = scatter_add(&output, &token_indices, &weighted_output, 0);
+                for e in 0..E {
+                    for slot in 0..*k {
+                        let expert = e as USize;
+                        let choice = slot as USize;
+                        let token: USize = ids[expert * *k + choice];
+                        self.add_assignment(&mut output, &inputs, token, expert, weights.get(&[expert, choice]));
+                    }
                 }
             },
             RoutingStrategy.SoftMoE => {
-                // Soft combination: all experts contribute
-                for expert_idx in 0..E {
-                    let expert_output = self.experts[expert_idx].forward(x_flat.clone());
-                    let expert_weight = weights.slice(&[.., expert_idx..expert_idx+1]);
-                    output = add(&output, &mul(&expert_output, &expert_weight));
+                for t in 0..tokens {
+                    for e in 0..E {
+                        let token = t as USize;
+                        let expert = e as USize;
+                        self.add_assignment(&mut output, &inputs, token, expert, weights.get(&[token, expert]));
+                    }
                 }
             },
         }
-
-        output.reshape(&[batch, seq_len, D])
+        output.reshape(&[batch, length, D])
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
         let mut p = self.router.gate.parameters();
         for expert in &self.experts {
-            p.extend(expert.parameters());
+            p = p.concat(expert.parameters());
         }
         p
     }
@@ -1105,7 +1084,7 @@ implement<D: meta USize{D > 0}, H: meta USize{H > 0}, E: meta USize{E > 1}>
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
         let mut p = self.router.gate.parameters_mut();
         for expert in &mut self.experts {
-            p.extend(expert.parameters_mut());
+            p = p.concat(expert.parameters_mut());
         }
         p
     }
@@ -1131,12 +1110,12 @@ implement<D: meta USize{D > 0}, H: meta USize{H > 0}, E: meta USize{E > 1}>
         num_heads: USize,
         top_k: USize,
         activation: SsmActivation,
-    ) -> Self {
+    ) -> Self using [Random, ComputeDevice] {
         MoETransformerBlock {
             ln1: RMSNorm.new(D),
             attn: MultiHeadAttention.new(D, num_heads, 0.0),
             ln2: RMSNorm.new(D),
-            moe: MoELayer.new(
+            moe: MoELayer<D,H,E>.new(
                 RoutingStrategy.TopK { k: top_k },
                 activation,
                 BalanceLoss.Auxiliary { coefficient: 0.01 },
@@ -1165,17 +1144,17 @@ implement<D: meta USize{D > 0}, H: meta USize{H > 0}, E: meta USize{E > 1}>
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
         let mut p = self.ln1.parameters();
-        p.extend(self.attn.parameters());
-        p.extend(self.ln2.parameters());
-        p.extend(self.moe.parameters());
+        p = p.concat(self.attn.parameters());
+        p = p.concat(self.ln2.parameters());
+        p = p.concat(self.moe.parameters());
         p
     }
 
     fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> {
         let mut p = self.ln1.parameters_mut();
-        p.extend(self.attn.parameters_mut());
-        p.extend(self.ln2.parameters_mut());
-        p.extend(self.moe.parameters_mut());
+        p = p.concat(self.attn.parameters_mut());
+        p = p.concat(self.ln2.parameters_mut());
+        p = p.concat(self.moe.parameters_mut());
         p
     }
 
@@ -1184,20 +1163,6 @@ implement<D: meta USize{D > 0}, H: meta USize{H > 0}, E: meta USize{E > 1}>
 // =============================================================================
 // Utility Functions
 // =============================================================================
-
-// Parallel associative scan (Blelloch algorithm)
-// Complexity: O(L) work, O(log L) depth
-fn associative_scan<T, F>(
-    op: F,
-    init: &T,
-    elements: (&DynTensor<Float>, &DynTensor<Float>),
-    dim: USize,
-) -> DynTensor<Float>
-where
-    F: fn(&T, (&DynTensor<Float>, &DynTensor<Float>)) -> T,
-{
-    @vbc(SSM_SCAN, op, init, elements, dim)
-}
 
 // Matrix exponential for ZOH discretization
 fn matrix_exp(mat: &DynTensor<Float>) -> DynTensor<Float> {
@@ -1209,84 +1174,9 @@ fn matrix_inverse(mat: &DynTensor<Float>) -> DynTensor<Float> {
     @vbc(MATRIX_INVERSE, mat)
 }
 
-// Complex power operation
-fn pow_complex(base: &DynTensor<Complex<Float>>, exp: &DynTensor<Float>) -> DynTensor<Complex<Float>> {
-    @vbc(COMPLEX_POW, base, exp)
-}
-
-// Complex multiplication
-fn mul_complex(a: &DynTensor<Complex<Float>>, b: &DynTensor<Complex<Float>>) -> DynTensor<Complex<Float>> {
-    @vbc(COMPLEX_MUL, a, b)
-}
-
-// Real FFT
-fn rfft(x: &DynTensor<Float>, n: USize) -> DynTensor<Complex<Float>> {
-    @vbc(RFFT, x, n)
-}
-
-// Inverse real FFT
-fn irfft(x: &DynTensor<Complex<Float>>, n: USize) -> DynTensor<Float> {
-    @vbc(IRFFT, x, n)
-}
-
-// Uniform random tensor
-fn uniform(shape: &[USize], low: Float, high: Float) -> DynTensor<Float> {
-    @vbc(UNIFORM, shape, low, high)
-}
-
-// Random tensor like another tensor
-fn randn_like(x: &DynTensor<Float>) -> DynTensor<Float> {
-    randn(&x.shape())
-}
-
-// Full tensor like another tensor
-fn full_like(x: &DynTensor<Float>, value: Float) -> DynTensor<Float> {
-    full(&x.shape(), value)
-}
-
-// Ones tensor like another tensor
-fn ones_like(x: &DynTensor<Float>) -> DynTensor<Float> {
-    ones(&x.shape())
-}
-
 // Check if in training mode
 fn is_training() -> Bool {
     @vbc(IS_TRAINING)
-}
-
-// Bincount for expert load statistics
-fn bincount(indices: &DynTensor<USize>, num_bins: USize) -> DynTensor<USize> {
-    @vbc(BINCOUNT, indices, num_bins)
-}
-
-// Gather N-dimensional indices
-fn gather_nd(x: &DynTensor<Float>, indices: &DynTensor<USize>) -> DynTensor<Float> {
-    @vbc(GATHER_ND, x, indices)
-}
-
-// Integer range tensor
-fn arange_usize(start: USize, end: USize, step: USize) -> DynTensor<USize> {
-    @vbc(ARANGE_USIZE, start, end, step)
-}
-
-// Repeat tensor along new dimension
-fn repeat(x: &DynTensor<Float>, times: USize) -> DynTensor<Float> {
-    @vbc(REPEAT, x, times)
-}
-
-// Hyperbolic tangent
-fn tanh(x: &DynTensor<Float>) -> DynTensor<Float> {
-    @vbc(TANH, x)
-}
-
-// Sum over tensor
-fn sum(x: &DynTensor<Float>) -> Float {
-    @vbc(SUM, x)
-}
-
-// Create tensor from single value
-fn make_tensor(values: [USize]) -> DynTensor<USize> {
-    @vbc(TENSOR_FROM_ARRAY, values)
 }
 
 // =============================================================================
