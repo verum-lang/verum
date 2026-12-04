@@ -153,6 +153,15 @@ fn contains_nominal_parameter<'a>(
     inputs: impl Iterator<Item = &'a Type>,
     parameters: &Set<&str>,
 ) -> bool {
+    visit_nominal_arguments(inputs, |name| parameters.contains(&name)).unwrap_or(true)
+}
+
+/// Visit names under owned nominal applications. A caller can stop at its
+/// first match. An exhausted traversal budget leaves the outcome unknown.
+pub(super) fn visit_nominal_arguments<'a>(
+    inputs: impl Iterator<Item = &'a Type>,
+    mut found: impl FnMut(&'a str) -> bool,
+) -> Option<bool> {
     use crate::ty::GenericArg;
     let mut pending = List::new();
     let mut remaining = super::MAX_NODES;
@@ -162,16 +171,13 @@ fn contains_nominal_parameter<'a>(
         }
         pending.push(input);
         while let Some(ty) = pending.pop() {
-            let Some(next) = remaining.checked_sub(1) else {
-                return true;
-            };
-            remaining = next;
-            if names_parameter(ty, parameters) {
-                return true;
+            remaining = remaining.checked_sub(1)?;
+            if let TypeKind::Path(path) = &ty.kind && let Some(name) = path.as_ident() && found(name.as_str()) {
+                return Some(true);
             }
             if let TypeKind::Generic { args, .. } = &ty.kind {
                 if args.len() > remaining.saturating_sub(pending.len()) {
-                    return true;
+                    return None;
                 }
                 pending.extend(args.iter().filter_map(|arg| match arg {
                     GenericArg::Type(inner) => Some(inner),
@@ -180,7 +186,7 @@ fn contains_nominal_parameter<'a>(
             }
         }
     }
-    false
+    Some(false)
 }
 
 pub fn needs_checked_consumed_default(function: &FunctionDecl) -> bool {

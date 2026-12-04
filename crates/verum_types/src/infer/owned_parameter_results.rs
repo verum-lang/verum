@@ -48,7 +48,7 @@ pub(super) fn needs_mutable_input_check(function: &FunctionDecl) -> bool {
 pub(super) struct OwnedParameterScope {
     function: Span,
     parameters: Map<crate::ty::TypeVar, u16>,
-    factory_results: Map<crate::ty::TypeVar, u16>,
+    indirect_futures: Map<crate::ty::TypeVar, u16>,
     application_binders: Map<crate::ty::TypeVar, u16>,
 }
 
@@ -234,29 +234,30 @@ impl TypeChecker {
                 Some(path.as_ident()?.as_str())
             }).collect()
         };
-        let factories: Set<_> = function.params.iter().filter_map(|input| {
+        let mut indirect = verum_ast::source_signature::nominal_await_binders(function);
+        indirect.extend(function.params.iter().filter_map(|input| {
             let FunctionParamKind::Regular { ty, .. } = &input.kind else { return None };
             verum_ast::source_signature::awaited_factory_binder(ty)
-        }).collect();
+        }));
         let mut parameters = Map::new();
-        let mut factory_results = Map::new();
+        let mut indirect_futures = Map::new();
         for (index, binder) in function.generics.iter().enumerate() {
             let GenericParamKind::Type { name, .. } = &binder.kind else { continue };
             let Some(Type::Var(variable)) = self.ctx.lookup_type(name.as_str()) else { continue };
             let position = u16::try_from(index).ok()?;
             if owned.contains(&name.as_str()) {
                 parameters.insert(*variable, position);
-            } else if factories.contains(&name.as_str()) {
-                factory_results.insert(*variable, position);
+            } else if indirect.contains(&name.as_str()) {
+                indirect_futures.insert(*variable, position);
             }
         }
-        if parameters.is_empty() && factory_results.is_empty() { return None; }
+        if parameters.is_empty() && indirect_futures.is_empty() { return None; }
         let application_binders = function.generics.iter().enumerate().filter_map(|(index, binder)| {
             let GenericParamKind::Type { name, .. } = &binder.kind else { return None };
             let Type::Var(variable) = self.ctx.lookup_type(name.as_str())? else { return None };
             Some((*variable, u16::try_from(index).ok()?))
         }).collect();
-        Some(OwnedParameterScope { function: function.span, parameters, factory_results, application_binders })
+        Some(OwnedParameterScope { function: function.span, parameters, indirect_futures, application_binders })
     }
 
     /// Only the selected implementation can discharge an accumulation which
@@ -379,6 +380,7 @@ impl TypeChecker {
     pub(super) fn owned_future_binders(&self, function: &FunctionDecl, scheme: &TypeScheme, owner: &Text) -> Result<List<u16>> {
         if !verum_ast::source_signature::needs_checked_parameter_await(function) { return Ok(List::new()); }
         let mut owned = mutable_input_binders(function);
+        owned.extend(verum_ast::source_signature::nominal_await_binders(function));
         owned.extend(function.params.iter().filter_map(|input| {
             let FunctionParamKind::Regular { ty, .. } = &input.kind else { return None };
             verum_ast::source_signature::awaited_factory_binder(ty)
@@ -593,7 +595,7 @@ impl TypeChecker {
         let Type::Var(variable) = subject else { return None };
         if !self.unifier.is_rigid(*variable) || self.closure_return_depth().is_some() { return None; }
         let scope = self.source_type_registration.owned_parameter_scope.as_ref()?;
-        let parameter = *scope.parameters.get(variable).or_else(|| scope.factory_results.get(variable))?;
+        let parameter = *scope.parameters.get(variable).or_else(|| scope.indirect_futures.get(variable))?;
         let function = scope.function;
         let input = binding(receiver)?;
         let slot = self.ctx.env.record_source(input, false)?;
@@ -617,7 +619,11 @@ impl TypeChecker {
             && self.closure_return_depth().is_none()
             && self.type_registry.callable_declaration(site).is_some()
             && let Some(scope) = &self.source_type_registration.owned_parameter_scope
-            && let Some(parameter) = scope.parameters.get(variable)
+            && let Some(parameter) = scope.parameters.get(variable).or_else(|| {
+                (requirement.method.as_str() == "poll"
+                    && self.source_operator_name(verum_common::well_known_types::WellKnownProtocol::Future).as_ref() == Some(&requirement.protocol))
+                    .then(|| scope.indirect_futures.get(variable)).flatten()
+            })
         {
             self.type_registry.retain_borrowed_parameter_result(scope.function, ReceiverResultCondition {
                 parameter: *parameter, protocol: requirement.protocol.clone(), method: requirement.method.clone(),
@@ -650,6 +656,16 @@ impl TypeChecker {
             return Ok(());
         }
         if self.protocol_dispatch_type_is_known(subject) {
+            if requirement.method.as_str() == "poll"
+                && self.source_operator_name(verum_common::well_known_types::WellKnownProtocol::Future).as_ref() == Some(&requirement.protocol)
+                && !self.carries_stored_loan(subject)
+                && self.resolve_source_future(subject, site)?.is_some_and(|future| !self.carries_stored_loan(&future.output))
+            {
+                // Neither the child across Pending nor the result across Ready
+                // can retain an address from the temporary polling context.
+                let bound = crate::protocol::ProtocolBound::simple(Self::text_to_path(&requirement.protocol));
+                return self.check_instantiated_receiver_conditions(subject, std::slice::from_ref(&bound), site);
+            }
             let condition = ConsumedResultCondition {
                 subject: ConsumedResultSubject::Receiver,
                 protocol: requirement.protocol.clone(),

@@ -55,6 +55,26 @@ pub fn awaited_factory_binder(ty: &crate::Type) -> Option<&str> {
     Some(path.as_ident()?.as_str())
 }
 
+/// A checked await may consume a caller-chosen future after moving it out of
+/// an owned nominal input. References and function parameters do not expose
+/// owned children. Checking the actual move still belongs to the loan checker.
+pub fn nominal_await_binders(function: &FunctionDecl) -> Set<&str> {
+    let mut names = Set::new();
+    if !function.is_async || function.is_method() { return names; }
+    let bounded = super::protocol_type_parameters(function);
+    if bounded.is_empty() { return names; }
+    let inputs = function.params.iter().filter_map(|p| match &p.kind {
+        FunctionParamKind::Regular { ty, .. } => Some(ty),
+        _ => None,
+    });
+    let complete = super::consumed_results::visit_nominal_arguments(inputs, |name| {
+        if bounded.contains(&name) { names.insert(name); }
+        false
+    });
+    if complete.is_none() { names.clear(); }
+    names
+}
+
 fn is_future_poll(condition: &ReceiverResultCondition) -> bool {
     let future = verum_common::well_known_types::WellKnownProtocol::Future;
     let Some((owner, name)) = condition.protocol.as_str().rsplit_once('.') else { return false };
@@ -87,14 +107,35 @@ pub(super) fn has_factory_await_condition(function: &FunctionDecl, conditions: &
     })
 }
 
-pub fn needs_checked_parameter_await(function: &FunctionDecl) -> bool {
-    if function.is_method() && !function.is_async || function.extern_abi.is_some() || function.is_generator || function.is_unsafe || function.is_variadic { return false; }
+fn has_direct_or_factory_await_input(function: &FunctionDecl) -> bool {
     let bound = super::protocol_type_parameters(function);
     function.params.iter().any(|p| {
         let FunctionParamKind::Regular { ty, .. } = &p.kind else { return false; };
         matches!(&ty.kind, TypeKind::Path(path) if path.as_ident().is_some_and(|name| bound.contains(&name.as_str())))
             || awaited_factory_binder(ty).is_some_and(|name| bound.contains(&name))
     })
+}
+
+pub fn needs_checked_parameter_await(function: &FunctionDecl) -> bool {
+    if function.is_method() && !function.is_async || function.extern_abi.is_some() || function.is_generator || function.is_unsafe || function.is_variadic { return false; }
+    has_direct_or_factory_await_input(function) || !nominal_await_binders(function).is_empty()
+}
+
+pub(super) fn uses_nominal_await(function: &FunctionDecl, conditions: &[ReceiverResultCondition]) -> bool {
+    let mut nominal = nominal_await_binders(function);
+    if nominal.is_empty() { return false; }
+    if !has_direct_or_factory_await_input(function) { return true; }
+    for input in &function.params {
+        let FunctionParamKind::Regular { ty, .. } = &input.kind else { continue };
+        if let TypeKind::Path(path) = &ty.kind && let Some(name) = path.as_ident() {
+            nominal.remove(&name.as_str());
+        } else if let Some(name) = awaited_factory_binder(ty) {
+            nominal.remove(&name);
+        }
+    }
+    conditions.iter().any(|condition| is_future_poll(condition)
+        && matches!(function.generics.get(usize::from(condition.parameter)).map(|parameter| &parameter.kind),
+            Some(GenericParamKind::Type { name, .. }) if nominal.contains(&name.as_str())))
 }
 
 pub fn checked_static_borrowed_parameter_results(
@@ -203,7 +244,8 @@ pub(super) fn valid(function: &FunctionDecl, conditions: &[ReceiverResultConditi
             Some(path.as_ident()?.as_str())
         })
         .collect();
-    let factories = if has_checked_parameter_await(function) { factory_only_parameters(function) } else { Set::new() };
+    let mut indirect = if has_checked_parameter_await(function) { factory_only_parameters(function) } else { Set::new() };
+    if has_checked_parameter_await(function) { indirect.extend(nominal_await_binders(function)); }
     conditions.windows(2).all(|pair| pair[0] < pair[1])
         && conditions.iter().all(|condition| {
             let Some(GenericParamKind::Type { name, .. }) = function
@@ -221,6 +263,6 @@ pub(super) fn valid(function: &FunctionDecl, conditions: &[ReceiverResultConditi
                     .all(|segment| !segment.is_empty())
                 && !condition.method.is_empty()
                 && !condition.method.contains(".")
-                && (owned.contains(&name.as_str()) || is_future_poll(condition) && factories.contains(&name.as_str()))
+                && (owned.contains(&name.as_str()) || is_future_poll(condition) && indirect.contains(&name.as_str()))
         })
 }

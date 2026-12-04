@@ -205,3 +205,86 @@ fn a_consumer_selects_the_poll_of_a_composed_future() {
         }
     }
 }
+
+#[test]
+fn polling_a_future_from_an_owned_record_preserves_its_obligation_after_import() {
+    let source = format!(r#"{DECLARATIONS}
+        public type Packet<F> is {{ public child: F }};
+        public async fn receive<F: Future>(input: Packet<F>) -> F.Output {{
+            let Packet {{ child }} = input;
+            child.await
+        }}
+        public async fn relay_packet<F: Future>(input: Packet<F>) -> F.Output {{ receive(input) }}
+    "#);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(FUTURES);
+    let failures = errors(&mut checker, &source);
+    assert!(failures.is_empty(), "{failures:?}");
+    let mut ast = parse(&source);
+    checker.commit_resolved_call_targets(&mut ast);
+    let poll = ReceiverResultCondition { parameter: 0, protocol: "core.async.future.Future".into(), method: "poll".into() };
+    for function in ast.items.iter().filter_map(|item| match &item.kind {
+        ItemKind::Function(function) if matches!(function.name.as_str(), "receive" | "relay_packet") => Some(function),
+        _ => None,
+    }) {
+        assert_eq!(checked_borrowed_parameter_results(function), Some(std::slice::from_ref(&poll)));
+    }
+
+    for interface in [true, false] {
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new(FUTURES));
+        let module = if interface { codegen.collect_declaration_interface(&[&ast]) } else { codegen.compile_module(&ast) }.unwrap();
+        let mut wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let reopened = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+        let metadata = publish_in(FUTURES, &reopened).unwrap();
+        wire[6..8].copy_from_slice(&(verum_vbc::format::NOMINAL_AWAITED_RESULTS_VERSION - 1).to_le_bytes());
+        assert!(verum_vbc::deserialize::deserialize_module(&wire).unwrap_err().to_string().contains("owned nominal inputs"));
+        for eager in [false, true] {
+            for (expression, allowed) in [("self.external", true), ("&self.inline", false), ("&cx.number", false)] {
+                let program = format!(r#"
+                    mount core.async.future.{{Poll, Context, Future, Packet, relay_packet}};
+                    type Work is {{ external: &Int, inline: Int }};
+                    implement Future for Work {{
+                        type Output = &Int;
+                        fn poll(&mut self, cx: &mut Context) -> Poll<&Int> {{ Poll.Ready({expression}) }}
+                    }}
+                    async fn run(job: Work) -> &Int {{ relay_packet(Packet {{ child: job }}) }}
+                "#);
+                let diagnostics = consumer_errors_in(FUTURES, &metadata, &program, eager);
+                if allowed {
+                    assert!(diagnostics.is_empty(), "{interface}/{eager} {diagnostics:?}");
+                } else {
+                    assert!(diagnostics.iter().any(|d| d.starts_with("E312 ")), "{interface}/{eager} {diagnostics:?}");
+                }
+            }
+            let scalar = r#"
+                mount core.async.future.{Poll, Context, Future, Packet, receive};
+                type Countdown is { count: Int };
+                implement Future for Countdown {
+                    type Output = Int;
+                    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+                        self.count += 1;
+                        if self.count > 1 { Poll.Ready(self.count) } else { Poll.Pending }
+                    }
+                }
+                async fn run(job: Countdown) -> Int { receive(Packet { child: job }) }
+            "#;
+            assert!(consumer_errors_in(FUTURES, &metadata, scalar, eager).is_empty());
+            let retaining = r#"
+                mount core.async.future.{Poll, Context, Future, Packet, receive};
+                type Slot is { saved: &Int };
+                type Writer is { slot: &mut Slot };
+                implement Future for Writer {
+                    type Output = Int;
+                    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+                        self.slot.saved = &cx.number;
+                        Poll.Ready(1)
+                    }
+                }
+                async fn run(job: Writer) -> Int { receive(Packet { child: job }) }
+            "#;
+            let diagnostics = consumer_errors_in(FUTURES, &metadata, retaining, eager);
+            assert!(diagnostics.iter().any(|d| d.starts_with("E312 ")), "{interface}/{eager} {diagnostics:?}");
+        }
+    }
+}
