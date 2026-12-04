@@ -2819,42 +2819,21 @@ fn tensor_extended_body(
             let tape_reg = read_reg(state)?;
             let seed_reg = read_reg(state)?;
 
-            let handle = state.get_reg(tape_reg).as_i64();
-            let seed = state.get_reg(seed_reg).as_f64();
-
-            // An op with no VJP rule ran inside the scope, so the chain is
-            // broken. Report it rather than returning a plausible wrong number.
-            if let Some(what) = state.grad_unsupported {
-                return Err(InterpreterError::Panic {
-                    message: format!(
-                        "autodiff: {what} ran inside a gradient scope, so the \
-                         gradient would be silently wrong"
-                    ),
-                });
+            use super::super::super::autodiff_record::reverse_error;
+            if state.scalar_recording.is_some() {
+                return Err(reverse_error("nested gradient recordings require higher-order differentiation"));
             }
-
-            if handle <= 0 || handle > u32::MAX as i64 {
-                return Err(InterpreterError::Panic {
-                    message: format!(
-                        "autodiff: pullback applied to invalid tape handle {handle} \
-                         (GRAD_END did not produce a live tape)"
-                    ),
-                });
-            }
-
-            match state.grad_tape.run_pullback(handle as u32, seed) {
-                Some(grads) => {
-                    let grad = grads.first().copied().unwrap_or(0.0);
-                    state.set_reg(dst, Value::from_f64(grad));
-                }
-                None => {
-                    return Err(InterpreterError::Panic {
-                        message: format!(
-                            "autodiff: backward sweep failed for tape handle {handle}"
-                        ),
-                    });
-                }
-            }
+            let handle = state.get_reg(tape_reg).try_as_i64()
+                .and_then(|value| u32::try_from(value).ok()).filter(|&value| value != 0)
+                .ok_or_else(|| reverse_error("expected a live reverse tape handle"))?;
+            let seed = state.get_reg(seed_reg).try_as_f64()
+                .ok_or_else(|| reverse_error("expected a Float cotangent seed"))?;
+            let gradients = state.grad_tape.run_pullback(handle, seed)
+                .ok_or_else(|| reverse_error("cannot evaluate the recorded pullback"))?;
+            let [gradient] = gradients.as_slice() else {
+                return Err(reverse_error("a scalar pullback requires one recorded input"));
+            };
+            state.set_reg(dst, Value::from_f64(*gradient));
             Ok(DispatchResult::Continue)
         }
 

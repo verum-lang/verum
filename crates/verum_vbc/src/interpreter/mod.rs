@@ -257,7 +257,7 @@ pub fn execute_table_with_args(
 
     // Run table-based dispatch loop
     let result = dispatch_table::dispatch_loop_table_with_entry_depth(state, entry_depth);
-    autodiff_record::unwind_forward(state, entry_depth);
+    autodiff_record::unwind_recording(state, entry_depth);
     result
 }
 pub use cbgr_heap::{OBJECT_META_SIZE, ObjectMeta};

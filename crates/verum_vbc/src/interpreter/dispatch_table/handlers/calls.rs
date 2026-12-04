@@ -1203,7 +1203,7 @@ pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: 
 pub(in super::super) fn handle_tail_call_op(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    super::super::super::autodiff_record::check_forward_return(state)?;
+    super::super::super::autodiff_record::check_recording_return(state)?;
     let func_id = FunctionId(read_varint(state)? as u32);
     let args = read_reg_range(state)?;
 

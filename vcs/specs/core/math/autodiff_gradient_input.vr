@@ -1,0 +1,36 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: expected a Float primal
+// @tags: math, autodiff, gradient
+
+module autodiff_gradient_input;
+
+mount core.base.protocols.{Copy, Clone};
+mount core.math.autodiff.{Differentiable, grad};
+
+type Point is { x: Float, y: Float };
+
+implement Clone for Point {
+    fn clone(&self) -> Point { Point { x: self.x, y: self.y } }
+}
+implement Copy for Point {}
+
+implement Differentiable for Point {
+    type Tangent = Point;
+    type Cotangent = Point;
+    fn zero_tangent(&self) -> Point { Point { x: 0.0, y: 0.0 } }
+    fn add_tangent(a: Point, b: Point) -> Point { Point { x: a.x + b.x, y: a.y + b.y } }
+    fn scale_tangent(a: Point, scale: Float) -> Point { Point { x: a.x * scale, y: a.y * scale } }
+}
+
+fn loss(p: Point) -> Float { p.x * p.y }
+fn derivative() -> fn(Point) -> Point { grad(loss) }
+
+fn probe_point() -> Int {
+    let differentiate = derivative();
+    let result = differentiate(Point { x: 2.0, y: 3.0 });
+    if result.x == 3.0 && result.y == 2.0 { 73 } else { 41 }
+}
+
+fn main() -> Int { probe_point() }

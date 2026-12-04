@@ -59,7 +59,7 @@ fn ml_extended_body(
             let dst = read_reg(state)?;
             let _primal = read_reg(state)?;
             let _tangent = read_reg(state)?;
-            if state.grad_forward_depth.is_some() {
+            if state.scalar_recording.is_some() {
                 return Err(InterpreterError::InvalidOperand {
                     message: "nested gradient recordings require higher-order differentiation".into(),
                 });
@@ -84,9 +84,9 @@ fn ml_extended_body(
         Some(MlSubOpcode::JvpEnd) => {
             let dst = read_reg(state)?;
             let _scope_reg = read_reg(state)?;
-            if state.grad_forward_depth.is_some() {
+            if state.scalar_recording.is_some() {
                 return Err(InterpreterError::InvalidOperand {
-                    message: "forward scope must finish with its output register".into(),
+                    message: "scalar gradient recording requires its matching result operation".into(),
                 });
             }
 

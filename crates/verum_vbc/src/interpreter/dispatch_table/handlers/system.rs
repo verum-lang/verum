@@ -7,7 +7,7 @@
 //! GradAccumulate (0xEE), GradStop (0xEF)
 
 use super::super::super::autodiff::GradMode as AutodiffGradMode;
-use super::super::super::autodiff_record::{begin_recording, finish_recording};
+use super::super::super::autodiff_record::{begin_recording, finish_recording, reverse_error};
 use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
@@ -693,7 +693,7 @@ pub(in super::super) fn handle_grad_begin(
     // the same width or the stream desyncs (a 1-byte varint read as 4-byte u32
     // shifted the stream and surfaced as "invalid TypeRef tag" — this handler
     // was never exercised until grad() was wired end-to-end).
-    let _scope_id = read_varint(state)? as u32;
+    let scope_id = read_varint(state)? as u32;
     let mode_byte = read_u8(state)?;
     let num_wrt = read_varint(state)? as usize;
 
@@ -706,17 +706,10 @@ pub(in super::super) fn handle_grad_begin(
         0 => AutodiffGradMode::Reverse,
         1 => AutodiffGradMode::Forward,
         2 => AutodiffGradMode::Auto,
-        _ => AutodiffGradMode::Reverse,
+        _ => return Err(reverse_error("invalid gradient mode")),
     };
 
-    if state.grad_forward_depth.is_some() {
-        return Err(InterpreterError::UnsupportedRuntimeOperation {
-            operation: "nested gradient recording".into(),
-            reason: "a scalar forward scope is already active".into(),
-        });
-    }
-    state.grad_tape.begin_scope(mode);
-    begin_recording(state, &wrt);
+    begin_recording(state, scope_id, mode, &wrt)?;
 
     Ok(DispatchResult::Continue)
 }
@@ -735,7 +728,7 @@ pub(in super::super) fn handle_grad_end(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     // Same varint contract as GradBegin (bytecode.rs GradEnd serializer).
-    let _scope_id = read_varint(state)? as u32;
+    let scope_id = read_varint(state)? as u32;
     let output_reg = read_reg(state)?;
     let handle_reg = read_reg(state)?;
     let num_grads = read_varint(state)? as usize;
@@ -745,25 +738,20 @@ pub(in super::super) fn handle_grad_end(
         grad_regs.push(read_reg(state)?);
     }
 
-    if state.grad_forward_depth.is_some() {
-        return Err(InterpreterError::InvalidOperand {
-            message: "a forward scope requires its matching forward-mode result".into(),
-        });
+    let handle = finish_recording(state, scope_id, output_reg, grad_regs.len())?;
+
+    if grad_regs.is_empty() {
+        state.set_reg(handle_reg, Value::from_i64(handle as i64));
+        return Ok(DispatchResult::Continue);
     }
-    let handle = finish_recording(state, output_reg).unwrap_or(0);
+    let Some(grads) = state.grad_tape.run_pullback(handle, 1.0) else {
+        state.grad_tape.release_tape(handle);
+        return Err(reverse_error("cannot evaluate the recorded pullback"));
+    };
     state.set_reg(handle_reg, Value::from_i64(handle as i64));
-
-    if !grad_regs.is_empty() {
-        let grads = state
-            .grad_tape
-            .run_pullback(handle, 1.0)
-            .unwrap_or_default();
-        for (i, grad_reg) in grad_regs.iter().enumerate() {
-            let val = grads.get(i).copied().unwrap_or(0.0);
-            state.set_reg(*grad_reg, Value::from_f64(val));
-        }
+    for (reg, value) in grad_regs.into_iter().zip(grads) {
+        state.set_reg(reg, Value::from_f64(value));
     }
-
     Ok(DispatchResult::Continue)
 }
 

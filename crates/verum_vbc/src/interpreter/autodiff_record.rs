@@ -21,6 +21,20 @@ use super::state::InterpreterState;
 use super::tensor::{DType, TensorHandle};
 use crate::instruction::Reg;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScalarRecording {
+    Forward { depth: usize },
+    Reverse { depth: usize, scope: u32 },
+}
+
+impl ScalarRecording {
+    fn depth(self) -> usize {
+        match self {
+            Self::Forward { depth } | Self::Reverse { depth, .. } => depth,
+        }
+    }
+}
+
 /// Scalars enter the tape as rank-0 tensors so they reuse the one reverse
 /// engine and its VJP rules rather than needing a parallel scalar engine.
 fn scalar_node_value(v: f64) -> Option<TensorHandle> {
@@ -30,6 +44,13 @@ fn scalar_node_value(v: f64) -> Option<TensorHandle> {
 fn forward_error(reason: &str) -> InterpreterError {
     InterpreterError::UnsupportedRuntimeOperation {
         operation: "forward-mode differentiation".into(),
+        reason: reason.into(),
+    }
+}
+
+pub(crate) fn reverse_error(reason: &str) -> InterpreterError {
+    InterpreterError::UnsupportedRuntimeOperation {
+        operation: "reverse-mode differentiation".into(),
         reason: reason.into(),
     }
 }
@@ -54,7 +75,7 @@ pub(crate) fn begin_forward(
         state.grad_tape.end_scope();
         return Err(forward_error("cannot seed the recorded primal"));
     }
-    state.grad_forward_depth = Some(state.call_stack.depth());
+    state.scalar_recording = Some(ScalarRecording::Forward { depth: state.call_stack.depth() });
     state.grad_reg_nodes.clear();
     state.grad_pending_return = None;
     state.grad_unsupported = None;
@@ -69,7 +90,7 @@ pub(crate) fn finish_forward(
     state: &mut InterpreterState, scope: i64, primal: Reg,
 ) -> InterpreterResult<f64> {
     let current = state.grad_tape.current_scope();
-    if state.grad_forward_depth != Some(state.call_stack.depth()) ||
+    if state.scalar_recording != Some(ScalarRecording::Forward { depth: state.call_stack.depth() }) ||
         !current.is_some_and(|s| s.mode == GradMode::Forward && i64::from(s.id.0) == scope) {
         return Err(forward_error("expected the matching live forward scope"));
     }
@@ -87,30 +108,37 @@ pub(crate) fn finish_forward(
             None => Ok(0.0),
         }
     })();
-    close_forward(state);
+    discard_recording(state);
     result
 }
 
-fn close_forward(state: &mut InterpreterState) {
+fn discard_recording(state: &mut InterpreterState) {
     state.grad_tape.end_scope();
+    clear_recording(state);
+}
+
+fn clear_recording(state: &mut InterpreterState) {
     state.grad_recording = false;
-    state.grad_forward_depth = None;
+    state.scalar_recording = None;
     state.grad_reg_nodes.clear();
     state.grad_pending_return = None;
     state.grad_unsupported = None;
 }
 
 /// Discard a failed callback's recording when execution leaves its owning frame.
-pub(crate) fn unwind_forward(state: &mut InterpreterState, remaining_depth: usize) {
-    if state.grad_forward_depth.is_some_and(|depth| depth > remaining_depth) {
-        close_forward(state);
+pub(crate) fn unwind_recording(state: &mut InterpreterState, remaining_depth: usize) {
+    if state.scalar_recording.is_some_and(|scope| scope.depth() > remaining_depth) {
+        discard_recording(state);
     }
 }
 
-pub(crate) fn check_forward_return(state: &mut InterpreterState) -> InterpreterResult<()> {
-    if state.grad_forward_depth == Some(state.call_stack.depth()) {
-        close_forward(state);
-        return Err(forward_error("forward scope left its owning frame before completion"));
+pub(crate) fn check_recording_return(state: &mut InterpreterState) -> InterpreterResult<()> {
+    if let Some(scope) = state.scalar_recording.filter(|scope| scope.depth() == state.call_stack.depth()) {
+        discard_recording(state);
+        return Err(match scope {
+            ScalarRecording::Forward { .. } => forward_error("forward scope left its owning frame before completion"),
+            ScalarRecording::Reverse { .. } => reverse_error("reverse scope left its owning frame before completion"),
+        });
     }
     Ok(())
 }
@@ -301,8 +329,7 @@ fn record_unop_cold(
 ///
 /// Such an operation breaks the chain: its result would otherwise re-enter the
 /// tape as a fresh leaf and contribute a silent zero to the gradient. Recording
-/// the name lets the pullback fail loudly instead of returning a plausible
-/// wrong number.
+/// the name identifies the unsupported operation when the scope closes.
 #[inline(always)]
 pub(crate) fn note_unsupported(state: &mut InterpreterState, what: &'static str) {
     if !state.grad_recording {
@@ -521,43 +548,57 @@ fn restore_return_cold(
 ///
 /// Called by `GradBegin`. Keeping this here rather than in the handler keeps
 /// every register-to-node decision in one module.
-pub(crate) fn begin_recording(state: &mut InterpreterState, wrt_regs: &[Reg]) {
-    state.grad_reg_nodes.clear();
-    state.grad_unsupported = None;
-
-    let mut wrt = Vec::with_capacity(wrt_regs.len());
-    for reg in wrt_regs {
-        let value = state.get_reg(*reg).as_f64();
-        let Some(tensor) = scalar_node_value(value) else {
-            continue;
-        };
-        let Some(node) = state.grad_tape.track_tensor(tensor) else {
-            continue;
-        };
-        bind(state, *reg, node, value);
-        wrt.push(node);
+pub(crate) fn begin_recording(
+    state: &mut InterpreterState, scope: u32, mode: GradMode, wrt_regs: &[Reg],
+) -> InterpreterResult<()> {
+    if state.grad_tape.current_scope().is_some() {
+        return Err(reverse_error("nested gradient recordings require higher-order differentiation"));
     }
-    state.grad_tape.set_wrt(wrt);
+    clear_recording(state);
+    state.grad_tape.begin_scope(mode).ok_or_else(|| reverse_error("gradient scope limit exceeded"))?;
+    let mut wrt = Vec::with_capacity(wrt_regs.len());
+    let result = (|| {
+        for &reg in wrt_regs {
+            let value = state.get_reg(reg).try_as_f64().ok_or_else(|| reverse_error("expected a Float primal"))?;
+            let tensor = scalar_node_value(value).ok_or_else(|| reverse_error("cannot allocate the primal"))?;
+            let node = state.grad_tape.track_tensor(tensor).ok_or_else(|| reverse_error("cannot record the primal"))?;
+            bind(state, reg, node, value);
+            wrt.push(node);
+        }
+        state.grad_tape.set_wrt(wrt).ok_or_else(|| reverse_error("cannot seed the recorded primals"))
+    })();
+    if result.is_err() {
+        discard_recording(state);
+        return result;
+    }
+    state.scalar_recording = Some(ScalarRecording::Reverse { depth: state.call_stack.depth(), scope });
     state.grad_recording = true;
+    Ok(())
 }
 
 /// Closes the recording scope and retains the tape for a later pullback.
 ///
 /// Returns the handle the pullback passes back to reach this tape. Called by
 /// `GradEnd`.
-pub(crate) fn finish_recording(state: &mut InterpreterState, output_reg: Reg) -> Option<u32> {
-    state.grad_recording = false;
-
-    let value = state.get_reg(output_reg).as_f64();
-    let slot = slot_of(state, output_reg);
-    let output = state
-        .grad_reg_nodes
-        .get(&slot)
-        .filter(|(_, stamp)| *stamp == value.to_bits())
-        .map(|(node, _)| *node);
-
-    state.grad_reg_nodes.clear();
-    state.grad_tape.finish_scope(output)
+pub(crate) fn finish_recording(
+    state: &mut InterpreterState, scope: u32, output_reg: Reg, destinations: usize,
+) -> InterpreterResult<u32> {
+    if state.scalar_recording != Some(ScalarRecording::Reverse { depth: state.call_stack.depth(), scope }) {
+        return Err(reverse_error("expected the matching live reverse scope"));
+    }
+    let result = (|| {
+        let value = state.get_reg(output_reg).try_as_f64().ok_or_else(|| reverse_error("expected a Float output"))?;
+        if let Some(operation) = state.grad_unsupported { return Err(reverse_error(operation)); }
+        if destinations != 0 && state.grad_tape.current_scope().is_none_or(|active| active.wrt.len() != destinations) {
+            return Err(reverse_error("expected one gradient destination per recorded input"));
+        }
+        let output = state.grad_reg_nodes.get(&slot_of(state, output_reg))
+            .filter(|(_, stamp)| *stamp == value.to_bits())
+            .map(|(node, _)| *node);
+        state.grad_tape.finish_scope(output).ok_or_else(|| reverse_error("cannot retain the recorded scope"))
+    })();
+    if result.is_ok() { clear_recording(state); } else { discard_recording(state); }
+    result
 }
 
 /// Maps a float METHOD NAME to its tape operation — the name-keyed twin of

@@ -180,7 +180,7 @@ pub(in super::super) fn unwind_to_handler(
     state: &mut InterpreterState,
     handler: super::super::super::state::ExceptionHandler,
 ) -> InterpreterResult<()> {
-    super::super::super::autodiff_record::unwind_forward(state, handler.stack_depth);
+    super::super::super::autodiff_record::unwind_recording(state, handler.stack_depth);
     while state.call_stack.depth() > handler.stack_depth {
         let depth = state.call_stack.depth();
         let frame = state.call_stack.pop_frame()?;
