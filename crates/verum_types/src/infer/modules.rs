@@ -20617,11 +20617,21 @@ impl TypeChecker {
                     }
                 }
 
-                // Step 7: Return method's return type with substitution
-                let resolved_return = self.unifier.apply(return_type);
-                // Projection substitution preserves the nominal result. Expanding
-                // its constructor here discards the declaring module before a
-                // chained call can look up its public methods.
+                // Keep the method's own associated families while applying
+                // the callback type selected by its actual arguments.
+                let resolved_return = if let Some(selected) = instance
+                    && self.has_associated_projection(return_type)
+                {
+                    if !selected.type_bounds.is_empty() {
+                        self.enforce_call_type_bounds(&selected.type_bounds, span)?;
+                    }
+                    self.resolve_call_output(
+                        return_type, &selected.protocol_bounds, &selected.where_clauses,
+                        &self.unifier.save_substitution(), span,
+                    )?
+                } else {
+                    self.unifier.apply(return_type)
+                };
                 let resolved_return = self.resolve_method_output_projections(
                     &resolved_return, &recv_ty, protocol_path,
                 );

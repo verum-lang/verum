@@ -830,13 +830,17 @@ impl TypeChecker {
             caller: caller.as_ref().map(|premises| premises.as_slice()),
             span,
         };
+        let unapplied = match (&declared.scope, receiver) {
+            (Some(method), ProtocolMethodReceiver::Call(_)) => method.binders.local.as_slice(),
+            _ => &[],
+        };
         if resolve_signature {
-            applied.ty = self.resolve_call_output_projections(&declared.ty, &scope)?;
+            applied.ty = self.resolve_call_signature_projections(&declared.ty, &scope, unapplied)?;
         }
         for (parameter, bounds) in &declared.type_param_bounds {
             let resolved: List<_> = bounds
                 .iter()
-                .map(|bound| self.resolve_call_output_projections(bound, &scope))
+                .map(|bound| self.resolve_call_signature_projections(bound, &scope, unapplied))
                 .collect::<Result<_>>()?;
             applied.type_param_bounds.insert(parameter.clone(), resolved);
         }

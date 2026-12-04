@@ -10,6 +10,7 @@
 enum MethodProjection<'a> {
     Implementation(&'a Type, &'a verum_ast::Path),
     ReceiverBound(&'a crate::protocol::WhereClause),
+    UnappliedParameters(&'a [crate::ty::TypeVar]),
 }
 
 #[allow(unused_imports)]
@@ -6770,7 +6771,15 @@ impl TypeChecker {
     pub(super) fn resolve_call_output_projections(
         &self, ty: &Type, call: &super::call_obligations::CallProjectionScope<'_>,
     ) -> Result<Type> {
-        self.resolve_assoc_projections_in_scope(ty, None, Some(call), 0)
+        self.resolve_call_signature_projections(ty, call, &[])
+    }
+
+    pub(super) fn resolve_call_signature_projections(
+        &self, ty: &Type, call: &super::call_obligations::CallProjectionScope<'_>,
+        unapplied: &[crate::ty::TypeVar],
+    ) -> Result<Type> {
+        let selected = (!unapplied.is_empty()).then_some(MethodProjection::UnappliedParameters(unapplied));
+        self.resolve_assoc_projections_in_scope(ty, selected, Some(call), 0)
             .map_err(|error| match error {
                 TypeError::Other(msg) => TypeError::OtherWithCodeSpanned {
                     code: "E405".into(), msg, span: call.span,
@@ -6815,6 +6824,12 @@ impl TypeChecker {
                 let owner = checker.associated_projection_owner(receiver, &assoc, call.declaration)
                     .map_err(TypeError::Other)?;
                 if let Some(mut owner) = owner {
+                    if let Some(MethodProjection::UnappliedParameters(locals)) = selected
+                        && matches!(receiver, Type::Var(binder) if locals.contains(binder))
+                        && matches!(base, Type::Var(_))
+                    {
+                        return instantiate(ty);
+                    }
                     owner.args = owner.args.iter().map(instantiate).collect::<Result<_>>()?;
                     let inferred;
                     let premises = match call.caller {
