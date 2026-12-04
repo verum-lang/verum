@@ -1,0 +1,16 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: matrix product inner dimensions must match
+// @tags: math, tensor, matmul, shape
+module external.bad_contraction;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{zeros, matmul};
+fn probe_contraction() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let a = zeros<Float>(&[1,2]);
+    let b = zeros<Float>(&[3,1]);
+    let c = matmul(&a, &b);
+    c.rank() as Int
+}
+fn main() -> Int { probe_contraction() }

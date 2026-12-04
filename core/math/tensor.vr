@@ -2903,24 +2903,91 @@ public fn one_hot<T: RealField>(indices: &DynTensor<USize>, num_classes: USize) 
 // Linear Algebra (Tensor)
 // =============================================================================
 
-// Matrix multiply (2D tensors)
+// Matrix multiply two rank-two tensors on their physical storage.
 public fn mm<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> {
     assert(a.rank() == 2 && b.rank() == 2, "mm requires 2D tensors");
-    assert(a.dim(1) == b.dim(0), "mm: inner dimensions must match");
-    @vbc(TENSOR_MM, a.data, b.data)
+    assert(a.device() == b.device(), "matrix product requires one device");
+    assert(a.dim(1) == b.dim(0), "matrix product inner dimensions must match");
+    let rows = a.dim(0);
+    let cols = b.dim(1);
+    if rows == 0 || cols == 0 || a.dim(1) == 0 {
+        let zero: T = T.zero();
+        return filled_on<T>(&[rows, cols], zero, a.device());
+    }
+    let storage: TensorStorage = @vbc(TENSOR_MATMUL, a.data.storage, b.data.storage);
+    from_storage<T>(storage, a.device())
 }
 
-// Batched matrix multiply (3D tensors)
+// A strict batched product pairs matrices with the same batch index.
 public fn bmm<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> {
     assert(a.rank() == 3 && b.rank() == 3, "bmm requires 3D tensors");
-    assert(a.dim(0) == b.dim(0), "bmm: batch sizes must match");
-    assert(a.dim(2) == b.dim(1), "bmm: inner dimensions must match");
-    @vbc(TENSOR_BMM, a.data, b.data)
+    assert(a.dim(0) == b.dim(0), "bmm batch dimensions must match");
+    matmul<T>(a, b)
 }
 
-// General matrix multiply (handles batching and broadcasting)
+// Map an output batch coordinate to a right-aligned operand with singleton axes.
+fn matmul_batch_index(output: &[USize], operand: &[USize], index: USize) -> USize {
+    let mut remaining = index;
+    let mut offset: USize = 0;
+    let mut stride: USize = 1;
+    for i in 0..operand.len() {
+        let width = output[output.len() - 1 - i];
+        let dimension = operand[operand.len() - 1 - i];
+        if dimension != 1 { offset += (remaining % width) * stride; }
+        remaining /= width;
+        stride *= dimension;
+    }
+    offset
+}
+
+// Matrices contract their inside axes. Vectors omit their promoted unit axis
+// from the result, and leading axes of any rank broadcast from the right.
 public fn matmul<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_MATMUL, a.data, b.data)
+    let left_rank: USize = a.rank();
+    let right_rank: USize = b.rank();
+    if left_rank == 2 && right_rank == 2 { return mm<T>(a, b); }
+    assert(left_rank > 0 && right_rank > 0, "matrix product requires nonscalar operands");
+    assert(a.device() == b.device(), "matrix product requires one device");
+    let left_dims: USize = if left_rank > 1 { left_rank - 2 } else { 0 };
+    let right_dims: USize = if right_rank > 1 { right_rank - 2 } else { 0 };
+    let rows: USize = if left_rank == 1 { 1 } else { a.dim(left_rank - 2) };
+    let inner: USize = a.dim(left_rank - 1);
+    let right_inner: USize = b.dim(right_dims);
+    let cols: USize = if right_rank == 1 { 1 } else { b.dim(right_rank - 1) };
+    assert(inner == right_inner, "matrix product inner dimensions must match");
+    let left_shape: List<USize> = [a.dim(i) for i in 0..left_dims];
+    let right_shape: List<USize> = [b.dim(i) for i in 0..right_dims];
+    let dims: USize = if left_dims >= right_dims { left_dims } else { right_dims };
+    let mut batch_shape: List<USize> = List.with_capacity(dims as Int);
+    for i in 0..dims {
+        let l: USize = if i < dims - left_dims { 1 } else { left_shape[i - (dims - left_dims)] };
+        let r: USize = if i < dims - right_dims { 1 } else { right_shape[i - (dims - right_dims)] };
+        assert(l == r || l == 1 || r == 1, "matrix product batch dimensions cannot broadcast");
+        batch_shape.push(if l == 1 { r } else { l });
+    }
+    let batches: USize = shape_element_count(batch_shape.as_slice());
+    let mut output_shape: List<USize> = [batch_shape[i] for i in 0..dims];
+    if left_rank > 1 { output_shape.push(rows); }
+    if right_rank > 1 { output_shape.push(cols); }
+    if shape_element_count(output_shape.as_slice()) == 0 || inner == 0 {
+        let zero: T = T.zero();
+        return filled_on<T>(output_shape.as_slice(), zero, a.device());
+    }
+    let left: DynTensor<T> = a.reshape(&[shape_element_count(left_shape.as_slice()), rows, inner]);
+    let right: DynTensor<T> = b.reshape(&[shape_element_count(right_shape.as_slice()), inner, cols]);
+    let mut products: List<DynTensor<T>> = List.with_capacity(batches as Int);
+    for batch in 0..batches {
+        let li: USize = matmul_batch_index(batch_shape.as_slice(), left_shape.as_slice(), batch);
+        let ri: USize = matmul_batch_index(batch_shape.as_slice(), right_shape.as_slice(), batch);
+        let left_slice: DynTensor<T> = narrow(&left, 0, li, 1);
+        let right_slice: DynTensor<T> = narrow(&right, 0, ri, 1);
+        let l: DynTensor<T> = left_slice.reshape(&[rows, inner]);
+        let r: DynTensor<T> = right_slice.reshape(&[inner, cols]);
+        let product: DynTensor<T> = mm<T>(&l, &r);
+        products.push(product);
+    }
+    let combined: DynTensor<T> = concatenate_batch(products.as_slice());
+    combined.reshape(output_shape.as_slice())
 }
 
 // Matrix-vector multiply
