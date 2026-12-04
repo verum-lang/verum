@@ -1,0 +1,69 @@
+// @test: run
+// @level: L2
+// @tier: 0
+// @tags: collections, btree, ordering
+// @expected-exit: 0
+
+module btree_ordered_insert;
+
+mount core.collections.btree.BTreeMap;
+mount core.base.protocols.{Clone, Eq, Ord, PartialEq};
+mount core.base.ordering.Ordering;
+
+type Key is { order: Int, serial: Int };
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Self) -> Bool { self.order == other.order }
+}
+
+implement Eq for Key {}
+
+implement Clone for Key {
+    fn clone(&self) -> Self { Key { order: self.order, serial: self.serial } }
+}
+
+implement Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.order > other.order { Ordering.Less }
+        else if self.order < other.order { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+}
+
+fn probe_replacements() -> Int {
+    let mut entries: BTreeMap<Int, Int> = BTreeMap.new();
+    let mut key = 137;
+    while key > 0 {
+        key = key - 1;
+        if entries.insert(key, 1000 + key).is_some() { return 1; }
+    }
+    while key < 137 {
+        match entries.insert(key, 2 * key) {
+            Maybe.Some(prior) => if prior != 1000 + key { return 2; },
+            Maybe.None => return 3,
+        }
+        key = key + 1;
+    }
+    if entries.len() == 137 { 73 } else { 4 }
+}
+
+fn probe_reverse_order() -> Int {
+    let mut entries: BTreeMap<Key, Int> = BTreeMap.new();
+    let mut key = 0;
+    while key < 90 {
+        if entries.insert(Key { order: key, serial: 1 }, key + 50).is_some() { return 1; }
+        key = key + 1;
+    }
+    while key > 0 {
+        key = key - 1;
+        match entries.insert(Key { order: key, serial: 2 }, key) {
+            Maybe.Some(prior) => if prior != key + 50 { return 2; },
+            Maybe.None => return 3,
+        }
+    }
+    if entries.len() == 90 { 73 } else { 4 }
+}
+
+fn main() -> Int {
+    if probe_replacements() == 73 && probe_reverse_order() == 73 { 0 } else { 1 }
+}

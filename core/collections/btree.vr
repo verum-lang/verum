@@ -235,47 +235,12 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn insert(&mut self, key: K, value: V) -> Maybe<V>
     where K: Clone, V: Clone
     {
-        // Handle empty tree
         if self.root.is_none() {
-            let mut node = BTreeNode.new_leaf();
-            node.keys.push(key);
-            node.values.push(value);
-            self.root = Maybe.Some(Heap.new(node));
-            self.len = 1;
-            return Maybe.None;
+            self.root = Maybe.Some(BTreeNode<K, V>.allocate(true));
         }
-
-        // Check if key exists — replace value directly via SetE (no &mut references)
-        // Pass key by value (not &key) to avoid alloca/deref mismatch in VBC generics.
-        // Match-extract used instead of `.as_mut().expect()` — see `get` for the
-        // codegen type-inference root cause that makes the latter mis-resolve.
-        let replace_outcome = match &mut self.root {
-            Maybe.Some(root_ref) => self.replace_value_in_node(root_ref, key, value),
-            Maybe.None           => Maybe.None,
-        };
-        match replace_outcome {
-            Maybe.Some(old_val) => {
-                return Maybe.Some(old_val);
-            },
-            Maybe.None => {},
-        }
-
-        // Insert into tree — match-extract instead of `.as_mut().expect()`.
-        match &mut self.root {
-            Maybe.Some(root) => {
-                // If root is full, split it
-                if root.keys.len() == MAX_KEYS {
-                    let new_root = BTreeNode.new_internal();
-                    let old_root = replace(root, Heap.new(new_root));
-                    root.children.push(old_root);
-                    self.split_child(root, 0);
-                }
-                self.insert_non_full(root, key, value);
-            },
-            Maybe.None => {},
-        }
-        self.len = self.len + 1;
-        Maybe.None
+        let previous: Maybe<V> = BTreeNode<K, V>.insert_root(self.root.as_mut().expect("BTreeMap root"), key, value);
+        if previous.is_none() { self.len = self.len + 1; }
+        previous
     }
 
     /// Removes a key from the map, returning the value at the key if it existed.
@@ -705,124 +670,6 @@ implement<K: Ord, V> BTreeMap<K, V> {
         }
 
         self.search_node_mut(&mut node.children[i], key)
-    }
-
-    /// Find a key in a node and replace its value directly via list element
-    /// assignment (SetE). Returns the old value if found.
-    /// This avoids &mut references through Maybe variants, which the VBC
-    /// compiler doesn't handle correctly (no Ref emission for &mut in variants).
-    fn replace_value_in_node(&mut self, node: &mut Heap<BTreeNode<K, V>>, key: K, value: V) -> Maybe<V>
-    where V: Clone
-    {
-        let mut i = 0;
-        let keys_len = node.keys.len();
-        while i < keys_len {
-            if key > node.keys[i] {
-                i = i + 1;
-            } else {
-                break;
-            }
-        }
-
-        if i < keys_len && key == node.keys[i] {
-            let old = node.values[i];
-            node.values[i] = value;
-            return Maybe.Some(old);
-        }
-
-        if node.is_leaf {
-            return Maybe.None;
-        }
-
-        self.replace_value_in_node(&mut node.children[i], key, value)
-    }
-
-    fn split_child(&mut self, parent: &mut Heap<BTreeNode<K, V>>, child_idx: Int)
-    where K: Clone, V: Clone
-    {
-        let mid = B - 1;
-
-        // Extract data from child in a scope to end borrow before modifying parent
-        let (new_node, mid_key, mid_value) = {
-            let child = &mut parent.children[child_idx];
-            let child_is_leaf = child.is_leaf;
-            let child_keys_len = child.keys.len();
-            let child_children_len = child.children.len();
-
-            // Create new node with right half
-            let mut new_node = BTreeNode {
-                keys: List.new(),
-                values: List.new(),
-                children: List.new(),
-                is_leaf: child_is_leaf,
-            };
-
-            // Move keys && values to new node
-            let mut i = mid + 1;
-            while i < child_keys_len {
-                new_node.keys.push(child.keys[i].clone());
-                new_node.values.push(child.values[i].clone());
-                i = i + 1;
-            }
-
-            // Move children if internal node
-            if !child_is_leaf {
-                let mut j = mid + 1;
-                while j < child_children_len {
-                    new_node.children.push(child.children[j].clone());
-                    j = j + 1;
-                }
-            }
-
-            // Get middle key/value
-            let mid_key = child.keys[mid].clone();
-            let mid_value = child.values[mid].clone();
-
-            // Truncate child
-            child.keys.truncate(mid);
-            child.values.truncate(mid);
-            if !child_is_leaf {
-                child.children.truncate(mid + 1);
-            }
-
-            (new_node, mid_key, mid_value)
-        };
-
-        // Insert middle key into parent (child borrow ended)
-        parent.keys.insert(child_idx, mid_key);
-        parent.values.insert(child_idx, mid_value);
-        parent.children.insert(child_idx + 1, Heap.new(new_node));
-    }
-
-    fn insert_non_full(&mut self, node: &mut Heap<BTreeNode<K, V>>, key: K, value: V)
-    where K: Clone, V: Clone
-    {
-        let mut i = node.keys.len() as Int - 1;
-
-        if node.is_leaf {
-            // Find position && insert
-            while i >= 0 && key < node.keys[i as Int] {
-                i = i - 1;
-            }
-            node.keys.insert((i + 1) as Int, key);
-            node.values.insert((i + 1) as Int, value);
-        } else {
-            // Find child to recurse into
-            while i >= 0 && key < node.keys[i as Int] {
-                i = i - 1;
-            }
-            i = i + 1;
-
-            // Split child if full
-            if node.children[i as Int].keys.len() == MAX_KEYS {
-                self.split_child(node, i as Int);
-                if key > node.keys[i as Int] {
-                    i = i + 1;
-                }
-            }
-
-            self.insert_non_full(&mut node.children[i as Int], key, value);
-        }
     }
 
     fn remove_from_node(&mut self, node: &mut Heap<BTreeNode<K, V>>, key: &K) -> Maybe<V>
@@ -1476,22 +1323,103 @@ implement<K: Ord, V> BTreeMap<K, V> {
 }
 
 implement<K: Ord, V> BTreeNode<K, V> {
-    fn new_leaf() -> BTreeNode<K, V> {
+    fn empty(leaf: Bool) -> BTreeNode<K, V> {
         BTreeNode {
-            keys: List.new(),
-            values: List.new(),
-            children: List.new(),
-            is_leaf: true,
+            keys: List.with_capacity(MAX_KEYS),
+            values: List.with_capacity(MAX_KEYS),
+            children: if leaf { List.new() } else { List.with_capacity(MAX_KEYS + 1) },
+            is_leaf: leaf,
         }
     }
 
-    fn new_internal() -> BTreeNode<K, V> {
-        BTreeNode {
-            keys: List.new(),
-            values: List.new(),
-            children: List.new(),
-            is_leaf: false,
+    fn allocate(leaf: Bool) -> Heap<BTreeNode<K, V>> {
+        Heap.new(BTreeNode<K, V>.empty(leaf))
+    }
+
+    /// Split a full child and continue in the half containing the incoming key.
+    fn split_child(parent: &mut BTreeNode<K, V>, at: Int, order: Ordering,
+                   mut storage: Heap<BTreeNode<K, V>>, incoming: K, entry: V) -> Maybe<V> {
+        let right = storage.as_mut();
+        {
+            let left = parent.children[at].as_mut();
+            let key = left.keys.remove(MIN_KEYS);
+            let value = left.values.remove(MIN_KEYS);
+            while left.keys.len() > MIN_KEYS {
+                let next_key = left.keys.remove(MIN_KEYS);
+                let next_value = left.values.remove(MIN_KEYS);
+                right.keys.push(next_key);
+                right.values.push(next_value);
+            }
+            while left.children.len() > B {
+                let next_child = left.children.remove(B);
+                right.children.push(next_child);
+            }
+            parent.keys.insert(at, key);
+            parent.values.insert(at, value);
         }
+        parent.children.insert(at + 1, storage);
+        let next = match order {
+            Ordering.Less => at,
+            Ordering.Greater => at + 1,
+            Ordering.Equal => {
+                let prior = parent.values.remove(at);
+                parent.values.insert(at, entry);
+                return Maybe.Some(prior);
+            },
+        };
+        let prior: Maybe<V> = BTreeNode<K, V>.insert_node(parent.children[next].as_mut(), incoming, entry);
+        prior
+    }
+
+    fn insert_root(root: &mut Heap<BTreeNode<K, V>>, key: K, value: V) -> Maybe<V> {
+        if root.keys.len() == MAX_KEYS {
+            let order = key.cmp(&root.keys[MIN_KEYS]);
+            let sibling = BTreeNode<K, V>.allocate(root.is_leaf);
+            let parent: Heap<BTreeNode<K, V>> = BTreeNode<K, V>.allocate(false);
+            let old_root = replace(root, parent);
+            {
+                let node = root.as_mut();
+                node.children.push(old_root);
+            }
+            let prior: Maybe<V> = BTreeNode<K, V>.split_child(root.as_mut(), 0, order, sibling, key, value);
+            return prior;
+        }
+        let prior: Maybe<V> = BTreeNode<K, V>.insert_node(root.as_mut(), key, value);
+        prior
+    }
+
+    fn position(node: &BTreeNode<K, V>, key: &K) -> (Int, Bool) {
+        let mut at = 0;
+        while at < node.keys.len() {
+            match key.cmp(&node.keys[at]) {
+                Ordering.Less => break,
+                Ordering.Equal => return (at, true),
+                Ordering.Greater => at = at + 1,
+            }
+        }
+        (at, false)
+    }
+
+    fn insert_node(node: &mut BTreeNode<K, V>, key: K, value: V) -> Maybe<V> {
+        let (at, found) = BTreeNode<K, V>.position(node, &key);
+        if found {
+            let prior = node.values.remove(at);
+            node.values.insert(at, value);
+            return Maybe.Some(prior);
+        }
+        if node.is_leaf {
+            node.keys.insert(at, key);
+            node.values.insert(at, value);
+            return Maybe.None;
+        }
+        if node.children[at].keys.len() == MAX_KEYS {
+            let order = key.cmp(&node.children[at].as_ref().keys[MIN_KEYS]);
+            let sibling = BTreeNode<K, V>.allocate(node.children[at].as_ref().is_leaf);
+            let prior: Maybe<V> = BTreeNode<K, V>.split_child(node, at, order, sibling, key, value);
+            return prior;
+        }
+        let prior: Maybe<V> = BTreeNode<K, V>.insert_node(node.children[at].as_mut(), key, value);
+        prior
     }
 }
 

@@ -2830,12 +2830,27 @@ impl TypeChecker {
         element: &Type,
         take: bool,
     ) -> Option<List<RecordReceiver>> {
-        let backing = self.slot_backing_place(owner)?;
-        if take {
-            self.refinement_evidence
-                .invalidate_write(std::slice::from_ref(&backing));
+        if let Some(backing) = self.slot_backing_place(owner) {
+            if take {
+                self.refinement_evidence.invalidate_write(std::slice::from_ref(&backing));
+            }
+            return self.stored_slot_origins(&backing, element, owner.span);
         }
-        self.stored_slot_origins(&backing, element, owner.span)
+
+        let (backing, collection) = self.exclusive_interior_field(owner).ok()??;
+        let (carrier, [item]) = self.conversion_nominal_head(&collection)? else { return None };
+        self.declared_runtime_storage_carrier(&carrier)?;
+        if !self.types_equivalent(item, element) { return None; }
+        if take { self.refinement_evidence.invalidate_write(std::slice::from_ref(&backing)); }
+        if !self.carries_stored_loan(element) { return Some(List::new()); }
+        if !self.check_payload_origin_observation(&backing, owner.span)
+            || !self.ctx.env.storage_has_payload_origins(backing.binding)
+        {
+            return None;
+        }
+        // An element moved out of a nested owning collection can carry any
+        // loan in its backing allocation, including a previous insertion.
+        self.ctx.env.collection_element_origins(&backing)
     }
 
     fn stored_slot_origins(&mut self, backing: &RecordReceiver, element: &Type, span: verum_ast::Span) -> Option<List<RecordReceiver>> {
@@ -3241,20 +3256,21 @@ impl TypeChecker {
             return self.retain_slot_payload_at(destination, value, element, span);
         }
 
-        // A proven interior borrow identifies its backing allocation without
-        // identifying the selected element. Retain the write on that carrier.
-        let (root, fields) = field_root(owner);
-        let Some(name) = lexical_place_root(root) else { return Ok(false) };
-        let Some(scheme) = self.ctx.env.lookup(name) else { return Ok(false) };
-        let head = self.place_reference_head(&scheme.ty, root.span)?;
-        let Type::Reference { mutable: true, inner } = head else { return Ok(false) };
-        if fields.is_empty()
-            || self.project_inline_fields(*inner, fields, &mut [], FieldProjection::Value).is_none()
-        {
-            return Ok(false);
-        }
-        let Some(carrier) = self.ctx.env.interior_borrow_storage(name) else { return Ok(false) };
+        let Some((carrier, _)) = self.exclusive_interior_field(owner)? else { return Ok(false) };
         self.retain_slot_payload_at(carrier, value, element, span)
+    }
+
+    /// An inline field reached through a proven interior borrow is bounded
+    /// by the backing allocation. Its dynamic element has no exact identity.
+    fn exclusive_interior_field(&mut self, owner: &Expr) -> crate::Result<Option<(RecordReceiver, Type)>> {
+        let (root, fields) = field_root(owner);
+        let Some(name) = lexical_place_root(root) else { return Ok(None) };
+        let Some(scheme) = self.ctx.env.lookup(name) else { return Ok(None) };
+        let head = self.place_reference_head(&scheme.ty, root.span)?;
+        let Type::Reference { mutable: true, inner } = head else { return Ok(None) };
+        if fields.is_empty() { return Ok(None); }
+        let field = self.project_inline_fields(*inner, fields, &mut [], FieldProjection::Value);
+        Ok(self.ctx.env.interior_borrow_storage(name).zip(field))
     }
 
     pub(super) fn retain_field_inputs(

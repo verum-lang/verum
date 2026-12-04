@@ -52,6 +52,33 @@ fn probe_child_values() -> Int {
     *child.entries[0] + *child.entries[1]
 }
 
+fn take_and_append<T>(bucket: &mut Bucket<T>, replacement: T) -> T {
+    let child = bucket.children[0].as_mut();
+    let prior = child.entries.remove(0);
+    child.entries.push(replacement);
+    prior
+}
+
+fn probe_take() -> Int {
+    let mut bucket: Bucket<Int> = Bucket {
+        keys: List.new(), children: [Heap.new(Node { entries: [31] })],
+    };
+    let prior = take_and_append(&mut bucket, 42);
+    prior + bucket.children[0].as_ref().entries[0]
+}
+
+fn probe_removed_reference() -> Int {
+    let first = 31;
+    let second = 42;
+    let mut bucket: Bucket<&Int> = Bucket {
+        keys: List.new(), children: [Heap.new(Node { entries: [&first, &second] })],
+    };
+    let child = bucket.children[0].as_mut();
+    let removed = child.entries.remove(0);
+    *removed + *child.entries[0]
+}
+
 fn main() -> Int {
-    if probe_read_and_append() == 73 && probe_child_values() == 73 { 0 } else { 1 }
+    if probe_read_and_append() == 73 && probe_child_values() == 73
+        && probe_take() == 73 && probe_removed_reference() == 73 { 0 } else { 1 }
 }

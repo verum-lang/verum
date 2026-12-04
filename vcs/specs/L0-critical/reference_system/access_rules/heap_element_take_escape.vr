@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @level: L0
+// @tier: 0
+// @tags: references, ownership
+// @expected-error: E312
+// @expected-error-count: 1
+
+module heap_element_take_escape;
+
+mount core.base.memory.Heap;
+mount core.collections.list.List;
+
+type Node<T> is { entries: List<T> };
+
+fn take_local() -> &Int {
+    let short = 31;
+    let mut children: List<Heap<Node<&Int>>> = [Heap.new(Node { entries: [&short] })];
+    let child = children[0].as_mut();
+    child.entries.remove(0)
+}
