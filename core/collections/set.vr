@@ -199,6 +199,13 @@ implement<T: Hash + Eq> Set<T> {
         }
     }
 
+    fn stored_key_at(&self, index: Int) -> Maybe<&T> {
+        match self.inner.occupied_pair_at(index) {
+            Maybe.Some(pair) => Maybe.Some(pair.0),
+            Maybe.None => Maybe.None,
+        }
+    }
+
     // Iterator over values.
     public fn iter(&self) -> SetIter<T> {
         SetIter { inner: self.inner.keys() }
@@ -325,13 +332,9 @@ implement<T: Hash + Eq> Set<T> {
     public fn extend_from_set(&mut self, other: &Set<T>)
     where T: Clone
     {
-        let mut iter = other.iter();
-        loop {
-            match iter.next() {
-                Maybe.None => break,
-                Maybe.Some(val) => {
-                    self.insert(val.clone());
-                }
+        for index in range(0, other.capacity()) {
+            if let Maybe.Some(stored) = other.stored_key_at(index) {
+                self.insert(stored.clone());
             }
         }
     }
@@ -343,13 +346,9 @@ implement<T: Hash + Eq> Set<T> {
 
     // Difference in place: remove elements also in other.
     public fn remove_from_set(&mut self, other: &Set<T>) {
-        let mut iter = other.iter();
-        loop {
-            match iter.next() {
-                Maybe.None => break,
-                Maybe.Some(val) => {
-                    self.inner.remove_by_ref(val);
-                }
+        for index in range(0, other.capacity()) {
+            if let Maybe.Some(stored) = other.stored_key_at(index) {
+                self.inner.remove_by_ref(stored);
             }
         }
     }
@@ -358,16 +357,12 @@ implement<T: Hash + Eq> Set<T> {
     public fn symmetric_difference_update(&mut self, other: &Set<T>)
     where T: Clone
     {
-        let mut iter = other.iter();
-        loop {
-            match iter.next() {
-                Maybe.None => break,
-                Maybe.Some(val) => {
-                    if self.get(val).is_some() {
-                        self.inner.remove_by_ref(val);
-                    } else {
-                        self.insert(val.clone());
-                    }
+        for index in range(0, other.capacity()) {
+            if let Maybe.Some(stored) = other.stored_key_at(index) {
+                if self.get(stored).is_some() {
+                    self.inner.remove_by_ref(stored);
+                } else {
+                    self.insert(stored.clone());
                 }
             }
         }
@@ -433,15 +428,9 @@ implement<T: Hash + Eq> Set<T> {
     /// Find the first element matching a predicate.
     /// Order is implementation-defined (hash table order).
     public fn find<F: fn(&T) -> Bool>(&self, f: F) -> Maybe<&T> {
-        let mut iter = self.iter();
-        loop {
-            match iter.next() {
-                Maybe.None => break,
-                Maybe.Some(v) => {
-                    if f(v) {
-                        return Maybe.Some(v);
-                    }
-                }
+        for index in range(0, self.capacity()) {
+            if let Maybe.Some(stored) = self.stored_key_at(index) {
+                if f(stored) { return Maybe.Some(stored); }
             }
         }
         Maybe.None

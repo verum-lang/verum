@@ -1,0 +1,58 @@
+module core.collections.tests.set_table_query;
+mount core.collections.set.Set;
+mount core.base.protocols.{Clone, Eq, Hash, Hasher, PartialEq};
+
+type Key is { id: Int, label: Int };
+
+implement PartialEq for Key {
+    fn eq(&self, rhs: &Key) -> Bool { self.id == rhs.id }
+}
+implement Eq for Key {}
+// Every key follows the same probe chain.
+implement Hash for Key { fn hash(&self, _state: &mut Hasher) {} }
+implement Clone for Key {
+    fn clone(&self) -> Key { Key { id: self.id, label: self.label } }
+}
+
+fn find_id(keys: &Set<Key>, id: Int) -> Maybe<&Key> {
+    keys.find(|key: &Key| key.id == id)
+}
+
+@test
+fn test_colliding_search() {
+    let mut keys: Set<Key> = Set.new();
+    assert(keys.insert(Key { id: 1, label: 17 }));
+    assert(keys.insert(Key { id: 2, label: 73 }));
+    let chosen = find_id(&keys, 2);
+    match chosen {
+        Maybe.Some(key) => assert(key.label == 73),
+        Maybe.None => panic("missing stored key"),
+    }
+    assert(find_id(&keys, 4) is Maybe.None);
+}
+
+@test
+fn test_table_updates() {
+    let mut a: Set<Key> = Set.new();
+    let mut b: Set<Key> = Set.new();
+    assert(a.insert(Key { id: 1, label: 11 }));
+    assert(a.insert(Key { id: 2, label: 22 }));
+    assert(b.insert(Key { id: 2, label: 42 }));
+    assert(b.insert(Key { id: 3, label: 73 }));
+    a.extend_from_set(&b);
+    assert(a.len() == 3);
+    assert(match find_id(&a, 2) {
+        Maybe.Some(key) => key.label == 22,
+        Maybe.None => false,
+    });
+    a.remove_from_set(&b);
+    assert(a.len() == 1 && b.len() == 2);
+    a.symmetric_difference_update(&b);
+    assert(a.len() == 3 && b.len() == 2);
+    a.symmetric_difference_update(&b);
+    assert(a.len() == 1 && b.len() == 2);
+    assert(match find_id(&b, 3) {
+        Maybe.Some(key) => key.label == 73,
+        Maybe.None => false,
+    });
+}
