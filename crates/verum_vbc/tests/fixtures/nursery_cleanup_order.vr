@@ -1,0 +1,32 @@
+module nursery_order;
+mount core.base.protocols.Drop;
+mount core.async.nursery.NurseryError;
+
+static mut events: Int = 0;
+
+fn record(digit: Int) { unsafe { events = events * 10 + digit; } }
+type affine Marker is { digit: Int };
+implement Drop for Marker { fn drop(&mut self) { record(self.digit); } }
+async fn finish() -> Int { record(1); 17 }
+async fn fail() -> Int { record(1); throw NurseryError.Panic("child"); }
+public async fn normal() -> Int {
+    unsafe { events = 0; }
+    let body = nursery {
+        let marker = Marker { digit: 2 };
+        defer { record(3); };
+        spawn finish();
+        7
+    };
+    unsafe { events } * 10 + body
+}
+public async fn failure() -> Int {
+    unsafe { events = 0; }
+    let body = nursery {
+        let marker = Marker { digit: 2 };
+        spawn fail();
+        7
+    } recover |fault| {
+        match fault { NurseryError.Panic(message) => if message == "child" { 9 } else { -1 }, _ => -2, }
+    };
+    unsafe { events } * 10 + body
+}

@@ -34677,17 +34677,10 @@ impl VbcCodegen {
             nursery: nursery_handle,
         });
 
-        // === Compile body ===
-        // The body contains spawn expressions that will register tasks with the nursery
-        let body_result = self.compile_block_with_demand(body, demand)?;
-
-        // === Wait for all tasks ===
-        // After body completes, wait for all spawned tasks to finish
         let all_ok = self.ctx.alloc_temp();
-        self.ctx.emit(Instruction::NurseryAwaitAll {
-            nursery: nursery_handle,
-            success: all_ok,
-        });
+        let body_result = self.in_constant_scope(body, |cg| {
+            cg.compile_block_contents(body, demand, Some((nursery_handle, all_ok)))
+        })?;
 
         // Check if all tasks succeeded
         self.ctx

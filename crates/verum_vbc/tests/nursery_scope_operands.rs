@@ -118,6 +118,30 @@ fn scoped_children_run_once_and_propagate_failure() {
 }
 
 #[test]
+fn scoped_children_finish_before_the_body_releases_its_owners() {
+    let symbols = SYMBOLS.replace("base/result.vr Error", "base/result.vr Error Result")
+        + "\nbase/protocols.vr Drop Drop#drop Debug Formatter FormatSpec FormatError TextAlignment Sign";
+    let source = stdlib_client::module(
+        &symbols,
+        include_str!("fixtures/nursery_cleanup_order.vr"),
+    );
+    let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    for (layer, image) in [("source", source), ("wire", wire)] {
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        for (name, expected) in [("normal", 1327), ("failure", 129)] {
+            let entry = vm
+                .state
+                .module
+                .find_function_by_name(&format!("nursery_order.{name}"))
+                .unwrap();
+            let value = vm.execute_function(entry).unwrap();
+            assert_eq!(value.try_as_i64(), Some(expected), "{layer} {name}");
+        }
+    }
+}
+
+#[test]
 fn configured_values_reach_the_entered_nursery() {
     let image = stdlib_client::module(SYMBOLS, CLIENT);
     let wire = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();

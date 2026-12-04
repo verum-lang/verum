@@ -20199,7 +20199,7 @@ impl VbcCodegen {
     ) -> CodegenResult<Option<Reg>> {
         // Function-body locals remain available to the playground's final
         // type report. Nested lexical blocks restore their outer bindings.
-        self.in_constant_scope(block, |cg| cg.compile_block_contents(block, demand))
+        self.in_constant_scope(block, |cg| cg.compile_block_contents(block, demand, None))
     }
 
     /// Carry the result declaration back to the bindings actually returned.
@@ -20242,7 +20242,12 @@ impl VbcCodegen {
         Some(bindings)
     }
 
-    fn compile_block_contents(&mut self, block: &Block, demand: ResultDemand) -> CodegenResult<Option<Reg>> {
+    fn compile_block_contents(
+        &mut self,
+        block: &Block,
+        demand: ResultDemand,
+        nursery_join: Option<(Reg, Reg)>,
+    ) -> CodegenResult<Option<Reg>> {
         let outer_type_names = (self.ctx.registers.scope_level() > 0)
             .then(|| self.ctx.variable_type_names.clone());
         self.ctx.enter_scope();
@@ -20333,6 +20338,11 @@ impl VbcCodegen {
             None
         };
 
+        // A nursery child can depend on an owner in this block. Join before
+        // its defers and destructors, including when a child reports failure.
+        if let Some((nursery, success)) = nursery_join {
+            self.ctx.emit(Instruction::NurseryAwaitAll { nursery, success });
+        }
         let transferred = result.filter(|_| demand.is_used() && block.expr.is_some());
         self.finish_value_scope(transferred, local_unwind, |cg, name| {
             if let Some(outer) = &outer_type_names {
