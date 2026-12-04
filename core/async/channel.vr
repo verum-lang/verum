@@ -19,8 +19,8 @@
     lifecycle: Lifecycle.Definition
 )
 module core.async.channel;
-mount collections.*;
-mount sync.*;
+mount core.collections.*;
+mount core.sync.*;
 mount super.poll.*;
 mount super.waker.*;
 mount super.future.*;
@@ -31,7 +31,7 @@ mount super.cancellation.{CancellationToken, CancellationError, CancelReason};
 // Synchronous sleep for the bounded-channel send/recv timeout
 // busy-loops below. Imported under the historic `sleep_millis` alias
 // since that's the name the busy-loop sites use.
-mount sys.time_ops.{sleep_ms as sleep_millis};
+mount core.sys.time_ops.{sleep_ms as sleep_millis};
 
 // Mounted rather than inherited: §4ter — the prelude carries only what
 // the LANGUAGE requires, and this is library API.
@@ -213,7 +213,7 @@ type ChannelState<T> is {
 };
 
 fn lock_channel_state<T>(cell: &Mutex<ChannelState<T>>) -> MutexGuard<ChannelState<T>> {
-    cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    cell.lock_recover()
 }
 
 fn pending_watcher(entries: &Deque<ChannelWatch>, ticket: &Shared<AtomicBool>) -> Maybe<Int> {
@@ -1131,7 +1131,7 @@ implement<T> Debug for OneshotReceiver<T> {
 }
 
 fn close_oneshot<T>(cell: &Mutex<OneshotInner<T>>) -> Maybe<Waker> {
-    let mut state = cell.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut state: MutexGuard<OneshotInner<T>> = cell.lock_recover();
     state.closed = true;
     state.waiter.take()
 }
@@ -1140,7 +1140,7 @@ implement<T> OneshotSender<T> {
     // Publication and closure use the same lock as registration in poll.
     public fn send(self, value: T) -> Result<(), T> {
         let waiter: Maybe<Waker> = {
-            let mut state = self.inner.get().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state: MutexGuard<OneshotInner<T>> = self.inner.get().lock_recover();
             if state.closed { return Result.Err(value); }
             state.value = Maybe.Some(value);
             state.closed = true;
@@ -1168,7 +1168,7 @@ implement<T> Future for OneshotReceiver<T> {
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<T, RecvError>> {
         let next = cx.waker().clone();
         let previous: Maybe<Waker> = {
-            let mut state = self.inner.get().lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let mut state: MutexGuard<OneshotInner<T>> = self.inner.get().lock_recover();
             if let Maybe.Some(value) = state.value.take() { return Poll.Ready(Result.Ok(value)); }
             if state.closed { return Poll.Ready(Result.Err(RecvError)); }
             state.waiter.replace(next)
