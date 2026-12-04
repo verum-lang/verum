@@ -1,0 +1,46 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, linalg, eigenvalues, schur
+module external.schur_blocks;
+mount core.math.linalg.{Matrix, eig, schur};
+
+fn near(a: Float, b: Float) -> Bool { (a - b).abs() < 1e-10 }
+
+fn probe_distinct_scales() -> Int {
+    let a = Matrix.from_data([1e100, 0.0, 0.0, 0.0, 0.0, -2e-20, 0.0, 2e-20, 0.0], 3, 3);
+    let (real, imaginary) = eig<Float>(&a).into_parts();
+    if real.get(0) != 1e100 || imaginary.get(0) != 0.0 { return 1; }
+    if real.get(1) != 0.0 || real.get(2) != 0.0 { return 2; }
+    if near(imaginary.get(1) / 2e-20, 1.0) && near(imaginary.get(2) / 2e-20, -1.0) { 73 } else { 3 }
+}
+
+fn probe_defective_pair() -> Int {
+    let a = Matrix.from_data([3.0, 0.0, 4.0, 3.0], 2, 2);
+    let (form, basis) = schur<Float>(&a).into_factors();
+    if form.get(1,0) != 0.0 || !near(form.get(0,1).abs(), 4.0) { return 1; }
+    for i in 0..2 {
+        for j in 0..2 {
+            let left = a.get(i,0) * basis.get(0,j) + a.get(i,1) * basis.get(1,j);
+            let right = basis.get(i,0) * form.get(0,j) + basis.get(i,1) * form.get(1,j);
+            if !near(left, right) { return 2; }
+        }
+    }
+    let (real, imaginary) = eig<Float>(&a).into_parts();
+    if near(real.get(0),3.0) && near(real.get(1),3.0) && imaginary.get(0) == 0.0 && imaginary.get(1) == 0.0 { 73 } else { 3 }
+}
+
+fn probe_two_pairs() -> Int {
+    let a = Matrix.from_data([1.0, -2.0, 3.0, 4.0, 2.0, 1.0, -5.0, 6.0, 0.0, 0.0, -3.0, -4.0, 0.0, 0.0, 4.0, -3.0], 4, 4);
+    let (real, imaginary) = eig<Float>(&a).into_parts();
+    if !near(real.get(0),1.0) || !near(real.get(1),1.0) || !near(real.get(2),-3.0) || !near(real.get(3),-3.0) { return 1; }
+    if near(imaginary.get(0),2.0) && near(imaginary.get(1),-2.0) && near(imaginary.get(2),4.0) && near(imaginary.get(3),-4.0) { 73 } else { 2 }
+}
+
+fn main() -> Int {
+    assert(probe_distinct_scales() == 73);
+    assert(probe_defective_pair() == 73);
+    assert(probe_two_pairs() == 73);
+    0
+}

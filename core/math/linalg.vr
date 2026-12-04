@@ -42,8 +42,6 @@ module core.math.linalg;
 
 mount core.base.ordering.Ordering;
 mount core.base.coercion.{IntCoercible, TensorLike, Indexable};
-mount super.ieee754.{is_nan, copysign};
-mount super.elementary.{hypot};
 mount super.algebra.{Semiring, Ring, CommutativeRing, Field, StarRing, Normed, RealField};
 // Reached through ambient visibility rather than a request
 // until now (T0780 census).
@@ -1134,32 +1132,44 @@ public fn qr<T: RealField>(a: &Matrix<T>) -> QRDecomposition<T> {
     // Each reflection transforms the trailing columns of [A | I] together.
     let width: Int = cols.checked_add(rows).expect("matrix dimensions overflow");
     let _ = matrix_element_count(rows, width);
-    let mut work: List<T> = [
+    let work: List<T> = [
         if j < cols { a.data[i * cols + j] } else if j - cols == i { T.one() } else { T.zero() }
         for i in 0..rows for j in 0..width
     ];
-    for k in 0..rows.min(cols) {
-        if k + 1 == rows { break; }
-        let mut length = T.zero();
-        for i in k..rows {
-            let element = work[i * width + k];
-            length = length.hypot(element);
+    let augmented: Matrix<T> = Matrix.from_data(work, rows, width);
+    augmented.factor_augmented_qr()
+}
+
+implement<T: RealField> Matrix<T> {
+    // The right square block starts as the identity and accumulates Qᵀ.
+    fn factor_augmented_qr(self) -> QRDecomposition<T> {
+        let rows: Int = self.rows;
+        let width: Int = self.cols;
+        let cols: Int = width - rows;
+        let mut work = self.data;
+        for k in 0..rows.min(cols) {
+            if k + 1 == rows { break; }
+            let mut length = T.zero();
+            for i in k..rows {
+                let element = work[i * width + k];
+                length = length.hypot(element);
+            }
+            if length.is_zero() { continue; }
+            let first = work[k * width + k];
+            let sign = if real_greater(&T.zero(), &first) { -T.one() } else { T.one() };
+            let direction: List<T> = [
+                if i == k { first / length + sign } else { work[i * width + k] / length }
+                for i in k..rows
+            ];
+            // The scaled direction has squared norm 2(1 + |a[k,k]| / length).
+            let scale = T.one() / (T.one() + first.abs() / length);
+            let previous = work;
+            work = reflect_columns(previous, rows, width, k, k, direction, scale);
         }
-        if length.is_zero() { continue; }
-        let first = work[k * width + k];
-        let sign = if real_greater(&T.zero(), &first) { -T.one() } else { T.one() };
-        let direction: List<T> = [
-            if i == k { first / length + sign } else { work[i * width + k] / length }
-            for i in k..rows
-        ];
-        // The scaled direction has squared norm 2(1 + |a[k,k]| / length).
-        let scale = T.one() / (T.one() + first.abs() / length);
-        let previous = work;
-        work = reflect_columns(previous, rows, width, k, k, direction, scale);
+        let q: List<T> = [work[j * width + cols + i] for i in 0..rows for j in 0..rows];
+        let r: List<T> = [work[i * width + j] for i in 0..rows for j in 0..cols];
+        QRDecomposition { q: Matrix.from_data(q, rows, rows), r: Matrix.from_data(r, rows, cols) }
     }
-    let q: List<T> = [work[j * width + cols + i] for i in 0..rows for j in 0..rows];
-    let r: List<T> = [work[i * width + j] for i in 0..rows for j in 0..cols];
-    QRDecomposition { q: Matrix.from_data(q, rows, rows), r: Matrix.from_data(r, rows, cols) }
 }
 
 fn reflect_columns<T: RealField>(
@@ -1713,366 +1723,209 @@ public fn eigh<T: RealField>(a: &Matrix<T>) -> EigenDecomposition<T> {
     EigenDecomposition { values: Vector.from_list(sorted), vectors: Matrix.from_data(vectors, n, n) }
 }
 
-// Compute eigenvalues of a general (non-symmetric) matrix via QR algorithm
-// Returns complex eigenvalues as (real_part, imag_part) vectors
-//
+// Real Schur form A = Z T Zᵀ. A conjugate pair occupies one diagonal 2 by 2 block.
+public type SchurDecomposition<T> is { t: Matrix<T>, z: Matrix<T> };
 
-// # Note
-// For symmetric matrices, use `eigh` which is more efficient.
-public type ComplexEigenDecomposition<T> is {
-    real_parts: Vector<T>,
-    imag_parts: Vector<T>,
-};
+implement<T> SchurDecomposition<T> {
+    /// Return the real quasi-triangular matrix and the orthogonal change of basis.
+    public fn into_factors(self) -> (Matrix<T>, Matrix<T>) { (self.t, self.z) }
+}
 
-public fn eig<T: RealField>(a: &Matrix<T>) -> ComplexEigenDecomposition<T> {
-    let n = a.rows;
-    assert(n == a.cols, "Matrix must be square");
-
-    // Reduce to upper Hessenberg form first
-    let mut h = a.clone();
-
-    // Householder reduction to Hessenberg
-    for k in 0..(n-2) {
-        // Compute Householder vector for column k
-        let mut norm_sq = T.zero();
-        for i in (k+1)..n {
-            norm_sq = norm_sq + h.get(i, k) * h.get(i, k);
-        }
-
-        if norm_sq > T.epsilon() {
-            let alpha = -(copysign(norm_sq.sqrt(), h.get(k+1, k)));
-            let beta = norm_sq - h.get(k+1, k) * alpha;
-
-            // v = [h[k+1,k] - alpha, h[k+2,k], ..., h[n-1,k]]
-            let mut v = Vector.zeros(n - k - 1);
-            v.set(0, h.get(k+1, k) - alpha);
-            for i in (k+2)..n {
-                v.set(i - k - 1, h.get(i, k));
-            }
-
-            // Normalize
-            for i in 0..(n-k-1) {
-                v.set(i, v.get(i) / beta.sqrt());
-            }
-
-            // Apply H = I - 2vvᵀ from left: H * A
-            for j in k..n {
-                let mut dot = T.zero();
-                for i in (k+1)..n {
-                    dot = dot + v.get(i - k - 1) * h.get(i, j);
-                }
-                for i in (k+1)..n {
-                    h.set(i, j, h.get(i, j) - v.get(i - k - 1) * dot * (T.one() + T.one()));
-                }
-            }
-
-            // Apply from right: A * H
-            for i in 0..n {
-                let mut dot = T.zero();
-                for j in (k+1)..n {
-                    dot = dot + h.get(i, j) * v.get(j - k - 1);
-                }
-                for j in (k+1)..n {
-                    h.set(i, j, h.get(i, j) - dot * v.get(j - k - 1) * (T.one() + T.one()));
-                }
+// Apply Qᵀ to the chosen rows of H and Q to the chosen columns of both H and Z.
+// The two matrices occupy successive square blocks of the same workspace.
+implement<T: RealField> Matrix<T> {
+    fn change_schur_basis(self, entries: List<T>, n: Int, start: Int) -> List<T> {
+        let size: Int = self.rows;
+        let orthogonal = self.data;
+        let mut left: List<T> = List.with_capacity(entries.len());
+        for i in 0..(2 * n) {
+            for j in 0..n {
+                let mut value = T.zero();
+                if i >= start && i < start + size {
+                    for k in 0..size {
+                        let coefficient = orthogonal[k * size + i - start];
+                        let previous = value;
+                        value = coefficient.mul_add(entries[(start + k) * n + j], previous);
+                    }
+                } else { value = entries[i * n + j]; }
+                left.insert(i * n + j, value);
             }
         }
-    }
-
-    // QR iteration on Hessenberg matrix
-    let max_iter = 100 * n;
-    let mut real_parts = Vector.zeros(n);
-    let mut imag_parts = Vector.zeros(n);
-
-    let mut p = n;
-    for _ in 0..max_iter {
-        if p <= 0 { break; }
-
-        // Check for deflation
-        while p > 1 {
-            if h.get(p-1, p-2).abs() < T.epsilon() * (h.get(p-2, p-2).abs() + h.get(p-1, p-1).abs()) {
-                h.set(p-1, p-2, T.zero());
-                p = p - 1;
-            } else {
-                break;
+        let mut result: List<T> = List.with_capacity(entries.len());
+        for i in 0..(2 * n) {
+            for j in 0..n {
+                let mut value = T.zero();
+                if j >= start && j < start + size {
+                    for k in 0..size {
+                        let coefficient = left[i * n + start + k];
+                        let previous = value;
+                        value = coefficient.mul_add(orthogonal[k * size + j - start], previous);
+                    }
+                } else { value = left[i * n + j]; }
+                result.insert(i * n + j, value);
             }
         }
-
-        if p <= 1 {
-            if p == 1 {
-                real_parts.set(0, h.get(0, 0));
-                imag_parts.set(0, T.zero());
-            }
-            break;
-        }
-
-        // Wilkinson shift
-        let a11 = h.get(p-2, p-2);
-        let a12 = h.get(p-2, p-1);
-        let a21 = h.get(p-1, p-2);
-        let a22 = h.get(p-1, p-1);
-
-        let trace = a11 + a22;
-        let det = a11 * a22 - a12 * a21;
-        let disc = trace * trace / (T.one() + T.one() + T.one() + T.one()) - det;
-
-        if disc < T.zero() {
-            // Complex eigenvalues - extract 2x2 block
-            real_parts.set(p-1, trace / (T.one() + T.one()));
-            real_parts.set(p-2, trace / (T.one() + T.one()));
-            let imag = (-disc).sqrt();
-            imag_parts.set(p-1, imag);
-            imag_parts.set(p-2, -imag);
-            p = p - 2;
-        } else {
-            // Real shift - single QR step
-            let shift = trace / (T.one() + T.one()) + copysign(disc.sqrt(), trace / (T.one() + T.one()) - a22);
-
-            // Implicit QR step
-            let mut x = h.get(0, 0) - shift;
-            let mut z = h.get(1, 0);
-
-            for k in 0..(p-1) {
-                // Givens rotation
-                let r = hypot(x, z);
-                let c = if r > T.epsilon() { x / r } else { T.one() };
-                let s = if r > T.epsilon() { z / r } else { T.zero() };
-
-                // Apply from left
-                for j in k..n.min(k+4) {
-                    let hkj = h.get(k, j);
-                    let hk1j = h.get(k+1, j);
-                    h.set(k, j, c * hkj + s * hk1j);
-                    h.set(k+1, j, -s * hkj + c * hk1j);
-                }
-
-                // Apply from right
-                for i in 0..n.min(k+3) {
-                    let hik = h.get(i, k);
-                    let hik1 = h.get(i, k+1);
-                    h.set(i, k, c * hik + s * hik1);
-                    h.set(i, k+1, -s * hik + c * hik1);
-                }
-
-                if k < p - 2 {
-                    x = h.get(k+1, k);
-                    z = h.get(k+2, k);
-                }
-            }
-        }
-    }
-
-    // Extract remaining eigenvalues from diagonal
-    for i in 0..p {
-        if imag_parts.get(i).abs() < T.epsilon() {
-            real_parts.set(i, h.get(i, i));
-            imag_parts.set(i, T.zero());
-        }
-    }
-
-    ComplexEigenDecomposition {
-        real_parts: real_parts,
-        imag_parts: imag_parts,
+        result
     }
 }
 
-// =============================================================================
-// Schur Decomposition
-// =============================================================================
+// Dense QR must check the entire lower-left rectangle before a block can deflate.
+fn schur_separated<T: RealField>(entries: &List<T>, n: Int, split: Int, end: Int) -> Bool {
+    for i in split..end {
+        for j in 0..split {
+            let tolerance = T.epsilon() * entries[i * n + i].abs() + T.epsilon() * entries[j * n + j].abs();
+            if real_greater(&entries[i * n + j].abs(), &tolerance) { return false; }
+        }
+    }
+    true
+}
 
-// Schur decomposition result: A = Z * T * Zᵀ
-// - T: Upper quasi-triangular (real eigenvalues on diagonal, 2x2 blocks for complex pairs)
-// - Z: Orthogonal matrix (Schur vectors)
-public type SchurDecomposition<T> is {
-    t: Matrix<T>,   // Upper quasi-triangular
-    z: Matrix<T>,   // Orthogonal Schur vectors
-};
+fn deflate_schur<T: RealField>(entries: List<T>, n: Int, split: Int, end: Int) -> List<T> {
+    let cleaned: List<T> = [
+        if i >= split && i < end && j < split { T.zero() } else { entries[i * n + j] }
+        for i in 0..(2 * n) for j in 0..n
+    ];
+    cleaned
+}
 
-// Compute real Schur decomposition: A = Z * T * Zᵀ
-// where T is upper quasi-triangular and Z is orthogonal
-//
+fn schur_turn<T: RealField>(entries: List<T>, n: Int, end: Int, stalled: Int) -> (List<T>, Int) {
+    let last = end - 1;
+    if schur_separated(&entries, n, last, end) {
+        let deflated = deflate_schur(entries, n, last, end);
+        return (deflated, last);
+    }
+    let first = end - 2;
+    let isolated = schur_separated(&entries, n, first, end);
+    // An isolated pair scales itself independently of the rest of the matrix.
+    let start = if isolated { first } else { 0 };
+    let mut largest = start * n + start;
+    for i in start..end {
+        for j in start..end {
+            let index = i * n + j;
+            if real_greater(&entries[index].abs(), &entries[largest].abs()) { largest = index; }
+        }
+    }
+    let scale = entries[largest].abs();
+    let a = entries[first * n + first] / scale;
+    let b = entries[first * n + last] / scale;
+    let c = entries[last * n + first] / scale;
+    let d = entries[last * n + last] / scale;
+    let half = T.one() / (T.one() + T.one());
+    let mean = (a + d) * half;
+    let gap = (a - d) * half;
+    let discriminant = gap * gap + b * c;
+    let complex_pair = real_greater(&T.zero(), &discriminant);
+    if isolated {
+        let clean = deflate_schur(entries, n, first, end);
+        if complex_pair { return (clean, first); }
+        // The first column of Q is an eigenvector of this isolated real block.
+        let root = discriminant.sqrt();
+        let eigenvalue = if real_greater(&d, &a) { mean - root } else { mean + root };
+        let length1 = b.hypot(eigenvalue - a);
+        let length2 = c.hypot(eigenvalue - d);
+        let (x, y) = if real_greater(&length1, &length2) {
+            (b / length1, (eigenvalue - a) / length1)
+        } else if !length2.is_zero() {
+            ((eigenvalue - d) / length2, c / length2)
+        } else { (T.one(), T.zero()) };
+        let q: Matrix<T> = Matrix.from_data([x, T.zero() - y, y, x], 2, 2);
+        let rotated = q.change_schur_basis(clean, n, first);
+        let deflated = deflate_schur(rotated, n, last, end);
+        return (deflated, first);
+    }
+    // QR on the real shift polynomial spans the same invariant subspaces as
+    // two complex-conjugate shifted steps, and keeps every iterate real.
+    let exceptional = stalled % 20 == 19;
+    let shifted = if exceptional { d + c.abs() }
+        else if complex_pair { T.zero() }
+        else if real_greater(&d, &a) { mean + discriminant.sqrt() }
+        else { mean - discriminant.sqrt() };
+    let trace = a + d;
+    let determinant = a * d - b * c;
+    let width: Int = end.checked_add(end).expect("matrix dimensions overflow");
+    let augmented: List<T> = [
+        if j >= end { if j - end == i { T.one() } else { T.zero() } }
+        else if complex_pair && !exceptional {
+            let mut value = T.zero() - trace * (entries[i * n + j] / scale);
+            if i == j { value = value + determinant; }
+            for k in 0..end { value = value + (entries[i * n + k] / scale) * (entries[k * n + j] / scale); }
+            value
+        } else if i == j { entries[i * n + j] / scale - shifted }
+        else { entries[i * n + j] / scale }
+        for i in 0..end for j in 0..width
+    ];
+    let polynomial: Matrix<T> = Matrix.from_data(augmented, end, width);
+    let orthogonal = polynomial.factor_augmented_qr();
+    let next = orthogonal.q.change_schur_basis(entries, n, 0);
+    (next, end)
+}
 
-// # Algorithm
-// Uses QR iteration with implicit double shifts.
-// The matrix T has real eigenvalues on diagonal and 2x2 blocks
-// for complex conjugate eigenvalue pairs.
-//
-
-// # Example
-// ```verum
-// let a = Matrix.from_data(list![0.0, -1.0, 1.0, 0.0], 2, 2);
-// let decomp = schur(&a);
-// // decomp.t is quasi-triangular, decomp.z is orthogonal
-// ```
+/// Factor a finite real square matrix into orthogonal real Schur form.
 public fn schur<T: RealField>(a: &Matrix<T>) -> SchurDecomposition<T> {
-    let n = a.rows;
+    let n: Int = a.rows;
     assert(n == a.cols, "Matrix must be square");
-
-    // Initialize T = A, Z = I
-    let mut t = a.clone();
-    let mut z = Matrix.eye(n);
-
-    // Reduce to upper Hessenberg form while accumulating transformations in Z
-    for k in 0..(n-2) {
-        let mut norm_sq = T.zero();
-        for i in (k+1)..n {
-            norm_sq = norm_sq + t.get(i, k) * t.get(i, k);
-        }
-
-        if norm_sq > T.epsilon() {
-            let alpha = -(copysign(norm_sq.sqrt(), t.get(k+1, k)));
-            let r = ((alpha - t.get(k+1, k)) * alpha).sqrt();
-
-            if r > T.epsilon() {
-                let mut v = Vector.zeros(n - k - 1);
-                v.set(0, (t.get(k+1, k) - alpha) / r);
-                for i in (k+2)..n {
-                    v.set(i - k - 1, t.get(i, k) / r);
-                }
-
-                // Apply H = I - 2vvᵀ from left: T = H * T
-                for j in k..n {
-                    let mut dot = T.zero();
-                    for i in (k+1)..n {
-                        dot = dot + v.get(i - k - 1) * t.get(i, j);
-                    }
-                    for i in (k+1)..n {
-                        t.set(i, j, t.get(i, j) - v.get(i - k - 1) * dot * (T.one() + T.one()));
-                    }
-                }
-
-                // Apply from right: T = T * H
-                for i in 0..n {
-                    let mut dot = T.zero();
-                    for j in (k+1)..n {
-                        dot = dot + t.get(i, j) * v.get(j - k - 1);
-                    }
-                    for j in (k+1)..n {
-                        t.set(i, j, t.get(i, j) - dot * v.get(j - k - 1) * (T.one() + T.one()));
-                    }
-                }
-
-                // Accumulate in Z: Z = Z * H
-                for i in 0..n {
-                    let mut dot = T.zero();
-                    for j in (k+1)..n {
-                        dot = dot + z.get(i, j) * v.get(j - k - 1);
-                    }
-                    for j in (k+1)..n {
-                        z.set(i, j, z.get(i, j) - dot * v.get(j - k - 1) * (T.one() + T.one()));
-                    }
-                }
-            }
-        }
+    let height: Int = n.checked_add(n).expect("matrix dimensions overflow");
+    let _ = matrix_element_count(height, n);
+    let mut work: List<T> = [
+        if i < n { a.data[i * n + j] } else if i - n == j { T.one() } else { T.zero() }
+        for i in 0..height for j in 0..n
+    ];
+    let mut end: Int = n;
+    let mut stalled: Int = 0;
+    let limit = n.checked_mul(200).expect("matrix dimensions overflow");
+    while end > 1 {
+        assert(stalled < limit, "real Schur iteration did not converge");
+        let previous = work;
+        let (next, remaining) = schur_turn(previous, n, end, stalled);
+        work = next;
+        if remaining == end { stalled += 1; } else { stalled = 0; }
+        end = remaining;
     }
+    let form: List<T> = [work[i * n + j] for i in 0..n for j in 0..n];
+    let basis: List<T> = [work[(n + i) * n + j] for i in 0..n for j in 0..n];
+    SchurDecomposition { t: Matrix.from_data(form, n, n), z: Matrix.from_data(basis, n, n) }
+}
 
-    // QR iteration on Hessenberg form
-    let max_iter = 100 * n;
-    let mut p = n;
+// The two owned vectors associate real and imaginary parts by index.
+public type ComplexEigenDecomposition<T> is { real_parts: Vector<T>, imag_parts: Vector<T> };
 
-    for _ in 0..max_iter {
-        if p <= 1 { break; }
+implement<T> ComplexEigenDecomposition<T> {
+    public fn into_parts(self) -> (Vector<T>, Vector<T>) { (self.real_parts, self.imag_parts) }
+}
 
-        // Check for deflation
-        while p > 1 {
-            if t.get(p-1, p-2).abs() < T.epsilon() * (t.get(p-2, p-2).abs() + t.get(p-1, p-1).abs()) {
-                t.set(p-1, p-2, T.zero());
-                p = p - 1;
-            } else {
-                break;
-            }
-        }
-
-        if p <= 1 { break; }
-
-        // Double shift QR step
-        let a11 = t.get(p-2, p-2);
-        let a12 = t.get(p-2, p-1);
-        let a21 = t.get(p-1, p-2);
-        let a22 = t.get(p-1, p-1);
-
-        let trace = a11 + a22;
-        let det = a11 * a22 - a12 * a21;
-
-        // Implicit double shift
-        let mut x = t.get(0, 0) * t.get(0, 0) + t.get(0, 1) * t.get(1, 0) - trace * t.get(0, 0) + det;
-        let mut y = t.get(1, 0) * (t.get(0, 0) + t.get(1, 1) - trace);
-        let mut w = if p > 2 { t.get(2, 1) * t.get(1, 0) } else { T.zero() };
-
-        for k in 0..(p-1) {
-            // Householder to eliminate y, w
-            let r = (x * x + y * y + w * w).sqrt();
-            if r > T.epsilon() {
-                let beta = copysign(r, x);
-                let v0 = x + beta;
-                let v1 = y;
-                let v2 = w;
-                let norm = (v0 * v0 + v1 * v1 + v2 * v2).sqrt();
-
-                if norm > T.epsilon() {
-                    let u0 = v0 / norm;
-                    let u1 = v1 / norm;
-                    let u2 = v2 / norm;
-
-                    let j_start = if k > 0 { k - 1 } else { 0 };
-                    let j_end = n;
-                    let i_end = n.min(k + 4);
-
-                    // Apply from left
-                    for j in j_start..j_end {
-                        let t0 = t.get(k, j);
-                        let t1 = if k + 1 < n { t.get(k + 1, j) } else { T.zero() };
-                        let t2 = if k + 2 < n && k + 2 < p { t.get(k + 2, j) } else { T.zero() };
-                        let dot = u0 * t0 + u1 * t1 + u2 * t2;
-                        t.set(k, j, t0 - dot * u0 * (T.one() + T.one()));
-                        if k + 1 < n { t.set(k + 1, j, t1 - dot * u1 * (T.one() + T.one())); }
-                        if k + 2 < n && k + 2 < p { t.set(k + 2, j, t2 - dot * u2 * (T.one() + T.one())); }
-                    }
-
-                    // Apply from right
-                    for i in 0..i_end {
-                        let t0 = t.get(i, k);
-                        let t1 = if k + 1 < n { t.get(i, k + 1) } else { T.zero() };
-                        let t2 = if k + 2 < n && k + 2 < p { t.get(i, k + 2) } else { T.zero() };
-                        let dot = u0 * t0 + u1 * t1 + u2 * t2;
-                        t.set(i, k, t0 - dot * u0 * (T.one() + T.one()));
-                        if k + 1 < n { t.set(i, k + 1, t1 - dot * u1 * (T.one() + T.one())); }
-                        if k + 2 < n && k + 2 < p { t.set(i, k + 2, t2 - dot * u2 * (T.one() + T.one())); }
-                    }
-
-                    // Accumulate in Z
-                    for i in 0..n {
-                        let z0 = z.get(i, k);
-                        let z1 = if k + 1 < n { z.get(i, k + 1) } else { T.zero() };
-                        let z2 = if k + 2 < n && k + 2 < p { z.get(i, k + 2) } else { T.zero() };
-                        let dot = u0 * z0 + u1 * z1 + u2 * z2;
-                        z.set(i, k, z0 - dot * u0 * (T.one() + T.one()));
-                        if k + 1 < n { z.set(i, k + 1, z1 - dot * u1 * (T.one() + T.one())); }
-                        if k + 2 < n && k + 2 < p { z.set(i, k + 2, z2 - dot * u2 * (T.one() + T.one())); }
-                    }
-                }
-            }
-
-            // Set up for next iteration
-            if k < p - 2 {
-                x = t.get(k + 1, k);
-                y = t.get(k + 2, k);
-                w = if k + 3 < p { t.get(k + 3, k) } else { T.zero() };
-            }
-        }
+fn schur_block_value<T: RealField>(x: T, upper: T, lower: T, y: T, positive: Bool) -> (T, T) {
+    let magnitudes: List<T> = [x.abs(), upper.abs(), lower.abs(), y.abs()];
+    let mut largest: Int = 0;
+    for i in 1..4 {
+        if real_greater(&magnitudes[i], &magnitudes[largest]) { largest = i; }
     }
+    let scale = magnitudes[largest];
+    let a = x / scale;
+    let d = y / scale;
+    let two = T.one() + T.one();
+    let gap = (a - d) / two;
+    let center = scale * ((a + d) / two);
+    let magnitude = scale * (T.zero() - (gap * gap + (upper / scale) * (lower / scale))).sqrt();
+    let imaginary = if positive { magnitude } else { T.zero() - magnitude };
+    (center, imaginary)
+}
 
-    // Clean up subdiagonal (set small elements to zero)
-    for i in 1..n {
-        if t.get(i, i-1).abs() < T.epsilon() * (t.get(i-1, i-1).abs() + t.get(i, i).abs()) {
-            t.set(i, i-1, T.zero());
-        }
-    }
-
-    SchurDecomposition {
-        t: t,
-        z: z,
-    }
+/// Read the eigenvalues from isolated diagonal blocks of the real Schur form.
+public fn eig<T: RealField>(a: &Matrix<T>) -> ComplexEigenDecomposition<T> {
+    let factors = schur<T>(a);
+    let n: Int = factors.t.rows;
+    let entries = factors.t.data;
+    let values: List<(T, T)> = [
+        if i > 0 && !entries[i * n + i - 1].is_zero() {
+            schur_block_value(entries[(i - 1) * n + i - 1], entries[(i - 1) * n + i], entries[i * n + i - 1], entries[i * n + i], false)
+        } else if i + 1 < n && !entries[(i + 1) * n + i].is_zero() {
+            schur_block_value(entries[i * n + i], entries[i * n + i + 1], entries[(i + 1) * n + i], entries[(i + 1) * n + i + 1], true)
+        } else { (entries[i * n + i], T.zero()) }
+        for i in 0..n
+    ];
+    let real: List<T> = [values[i].0 for i in 0..n];
+    let imaginary: List<T> = [values[i].1 for i in 0..n];
+    ComplexEigenDecomposition { real_parts: Vector.from_list(real), imag_parts: Vector.from_list(imaginary) }
 }
 
 // =============================================================================

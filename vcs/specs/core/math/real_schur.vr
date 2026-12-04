@@ -1,0 +1,71 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, linalg, eigenvalues, schur
+module external.real_schur;
+mount core.math.linalg.{Matrix, eig, schur};
+
+fn near(a: Float, b: Float) -> Bool { (a - b).abs() < 1e-10 }
+
+fn check_form(a: &Matrix<Float>) -> Bool {
+    let (form, basis) = schur<Float>(a).into_factors();
+    let n: Int = a.rows();
+    if form.rows() != n || form.cols() != n || basis.rows() != n || basis.cols() != n { return false; }
+    for i in 0..n {
+        for j in 0..n {
+            if i > j + 1 && !near(form.get(i,j), 0.0) { return false; }
+            let mut action = 0.0;
+            let mut transformed = 0.0;
+            let mut product = 0.0;
+            for k in 0..n {
+                action = action + a.get(i,k) * basis.get(k,j);
+                transformed = transformed + basis.get(i,k) * form.get(k,j);
+                product = product + basis.get(k,i) * basis.get(k,j);
+            }
+            if !near(action, transformed) || !near(product, if i == j { 1.0 } else { 0.0 }) { return false; }
+        }
+        if i > 1 && form.get(i,i-1) != 0.0 && form.get(i-1,i-2) != 0.0 { return false; }
+    }
+    true
+}
+
+fn probe_dense_complex_pair() -> Int {
+    let a = Matrix.from_data([-2.0, 1.0, 3.0, -1.0, 1.0, 2.0, -3.0, 2.0, 3.0], 3, 3);
+    if !check_form(&a) { return 1; }
+    let (x, y) = eig<Float>(&a).into_parts();
+    let mut positive = 0;
+    let mut negative = 0;
+    let mut real = 0;
+    for i in 0..3 {
+        if near(x.get(i), 2.0) && near(y.get(i), 0.0) { real += 1; }
+        if near(x.get(i), 0.0) && near(y.get(i), 1.0) { positive += 1; }
+        if near(x.get(i), 0.0) && near(y.get(i), -1.0) { negative += 1; }
+    }
+    if real == 1 && positive == 1 && negative == 1 { 73 } else { 2 }
+}
+
+fn probe_dense_real_eigenvalues() -> Int {
+    let a = Matrix.from_data([-5.0, 6.0, 3.0, -3.0, 4.0, 3.0, -6.0, 6.0, 4.0], 3, 3);
+    if !check_form(&a) { return 1; }
+    let (values, imaginary) = eig<Float>(&a).into_parts();
+    let mut mask = 0;
+    for i in 0..3 {
+        if !near(imaginary.get(i), 0.0) { return 2; }
+        if near(values.get(i), -2.0) { mask |= 1; }
+        if near(values.get(i), 1.0) { mask |= 2; }
+        if near(values.get(i), 4.0) { mask |= 4; }
+    }
+    if mask == 7 { 73 } else { 3 }
+}
+
+fn probe_triangular_and_empty() -> Int {
+    let a = Matrix.from_data([2.0, 7.0, -5.0, 0.0, -1.0, 3.0, 0.0, 0.0, 4.0], 3, 3);
+    let (values, imaginary) = eig<Float>(&a).into_parts();
+    if !near(values.get(0), 2.0) || !near(values.get(1), -1.0) || !near(values.get(2), 4.0) { return 1; }
+    for i in 0..3 { if !near(imaginary.get(i), 0.0) { return 2; } }
+    let empty: Matrix<Float> = Matrix.from_data([], 0, 0);
+    if check_form(&empty) { 73 } else { 3 }
+}
+
+fn main() -> Int { assert(probe_dense_complex_pair() == 73); assert(probe_dense_real_eigenvalues() == 73); assert(probe_triangular_and_empty() == 73); 0 }

@@ -1,0 +1,13 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: Matrix must be square
+// @tags: math, linalg, schur
+module external.schur_shape;
+mount core.math.linalg.{Matrix, schur};
+fn probe_nonsquare() -> Int {
+    let a = Matrix.from_data([1.0, 2.0], 1, 2);
+    let (form, _) = schur<Float>(&a).into_factors();
+    form.rows()
+}
+fn main() -> Int { probe_nonsquare() }
