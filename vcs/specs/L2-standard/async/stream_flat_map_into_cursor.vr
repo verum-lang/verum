@@ -1,0 +1,85 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @description: Flat map converts each mapped value once and drops its affine cursor on exhaustion or cancellation.
+// @expected-exit: 0
+module verification.stream_flat_map;
+mount core.async.poll.Poll;
+mount core.async.stream.{IntoStream, Stream, StreamExt, StreamFlatMap};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.maybe.Maybe;
+
+static mut retired: Int = 0;
+static mut mapped: Int = 0;
+static mut converted: Int = 0;
+
+type Page is { value: Int };
+type affine Entries is { value: Int, at: Int };
+implement IntoStream for Page {
+    type Item = Int;
+    type IntoStream = Entries;
+    fn into_stream(self) -> Entries {
+        unsafe { converted += 1; }
+        Entries { value: self.value, at: 0 }
+    }
+}
+implement Drop for Entries { fn drop(&mut self) { unsafe { retired += self.value; } } }
+implement Stream for Entries {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> {
+        if self.at == 0 { self.at = 1; return Poll.Pending; }
+        if self.at == 1 { self.at = 2; return Poll.Ready(Maybe.Some(self.value)); }
+        Poll.Ready(Maybe.None)
+    }
+}
+
+type Outer is { at: Int };
+implement Stream for Outer {
+    type Item = Page;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Page>> {
+        if self.at == 0 { self.at = 1; return Poll.Pending; }
+        if self.at == 1 { self.at = 2; return Poll.Ready(Maybe.Some(Page { value: 41 })); }
+        if self.at == 2 { self.at = 3; return Poll.Ready(Maybe.Some(Page { value: 32 })); }
+        Poll.Ready(Maybe.None)
+    }
+}
+
+fn map_page(input: Page) -> Page {
+    unsafe { mapped += 1; }
+    Page { value: input.value + 1 }
+}
+
+type Holder<S> is { stream: S, cx: Context };
+fn next(h: &mut Holder<StreamFlatMap<Outer, fn(Page) -> Page, Page>>) -> Poll<Maybe<Int>> {
+    h.stream.poll_next(&mut h.cx)
+}
+
+fn exercise_mapper(mapper: fn(Page) -> Page) -> Int {
+    let wake = noop_waker();
+    let start = unsafe { retired };
+    let before_map = unsafe { mapped };
+    let before_conversion = unsafe { converted };
+    {
+        let mut h = Holder { stream: Outer { at: 0 }.flat_map(mapper), cx: Context.from_waker(&wake) };
+        assert(next(&mut h) is Poll.Pending);
+        assert(next(&mut h) is Poll.Pending);
+        assert(next(&mut h) is Poll.Ready(Maybe.Some(42)));
+        assert(unsafe { retired } == start);
+        assert(next(&mut h) is Poll.Pending);
+        assert(unsafe { retired } == start + 42);
+        assert(next(&mut h) is Poll.Ready(Maybe.Some(33)));
+        assert(next(&mut h) is Poll.Ready(Maybe.None));
+        assert(unsafe { retired } == start + 42 + 33);
+    }
+    {
+        let mut h = Holder { stream: Outer { at: 2 }.flat_map(mapper), cx: Context.from_waker(&wake) };
+        assert(next(&mut h) is Poll.Pending);
+    }
+    assert(unsafe { mapped } == before_map + 3);
+    assert(unsafe { converted } == before_conversion + 3);
+    if unsafe { retired } == start + 42 + 33 + 33 { 73 } else { -1 }
+}
+
+fn probe_inner() -> Int { exercise_mapper(map_page) }
+fn main() { assert(probe_inner() == 73); }

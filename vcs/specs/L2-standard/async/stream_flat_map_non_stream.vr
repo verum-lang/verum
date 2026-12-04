@@ -1,0 +1,25 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, stream
+// @expected-error: E405
+module verification.stream_flat_map_non_stream;
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt};
+mount core.async.waker.Context;
+mount core.base.maybe.Maybe;
+
+type Feed is { value: Int };
+implement Stream for Feed {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> {
+        Poll.Ready(Maybe.Some(self.value))
+    }
+}
+
+fn scalar(item: Int) -> Int { item + 1 }
+
+fn invalid() {
+    let bad = Feed { value: 4 }.flat_map(scalar);
+}
+fn main() {}
