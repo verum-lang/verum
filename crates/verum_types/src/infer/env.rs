@@ -9731,6 +9731,9 @@ impl TypeChecker {
                     // quantified over, causing instantiate() to create new fresh variables
                     // that lose the unification information.
                     let resolved_ty = self.unifier.try_apply(&actual_ty, val.span)?;
+                    if matches!(pattern.kind, verum_ast::PatternKind::Wildcard) {
+                        self.check_discarded_linear_result(&resolved_ty, val.span)?;
+                    }
                     if let ExprKind::Path(path) = &val.kind && let Some(ident) = path.as_ident()
                         && !self.is_reference_type(&resolved_ty)
                     {
@@ -9978,7 +9981,9 @@ impl TypeChecker {
                     self.borrow_tracker.enter_scope();
                     let result = self.synth_expr(expr);
                     self.borrow_tracker.exit_scope();
-                    result?
+                    let result = result?;
+                    self.check_discarded_linear_result(&result.ty, expr.span)?;
+                    result
                 } else {
                     self.synth_expr(expr)?
                 };

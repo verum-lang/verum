@@ -580,8 +580,12 @@ impl TypeChecker {
                 // transfers. They can be used multiple times without being consumed.
                 // Only register affine tracking for non-ref (owning) bindings.
                 if !*by_ref {
-                    let contains_affine = self.type_contains_affine(&scheme.ty);
-                    if contains_affine {
+                    if self.linear_result_owner(&binding_scheme.ty, pattern.span)?.is_some() {
+                        self.affine_tracker.bind_with_kind(
+                            name.name.as_str(), binding_scheme.ty.clone(),
+                            crate::affine::ResourceKind::Linear, pattern.span,
+                        );
+                    } else if self.type_contains_affine(&scheme.ty) {
                         self.affine_tracker.bind_container(
                             name.name.as_str(),
                             scheme.ty.clone(),

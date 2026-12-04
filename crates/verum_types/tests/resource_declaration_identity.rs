@@ -164,6 +164,32 @@ fn alias_preserves_linear_must_consume_constraint() {
     }
 }
 
+#[test]
+fn discarded_results_keep_the_declared_consumption_obligation() {
+    let alpha = "public type linear Token is { public id: Int };";
+    let beta = "public type affine Token is { public id: Int };";
+    let prelude = "type Alias is alpha.Token;
+        fn make() -> Alias { alpha.Token { id: 1 } }
+        fn identity<T>(value: T) -> T { value }";
+    for reverse in [false, true] {
+        for body in ["make();", "let _ = make();", "identity(make());"] {
+            let source = format!("{prelude} fn probe() {{ {body} }}");
+            let reported = errors_with_declarations(reverse, alpha, beta, &source);
+            assert!(!reported.is_empty() && reported.iter().all(|e| e.contains("LinearNotConsumed")),
+                "reverse={reverse} body={body} errors={reported:?}");
+        }
+        for source in [
+            "fn probe() -> Alias { identity(make()) }",
+            "fn probe() { beta.Token { id: 3 }; }",
+            "fn probe() -> Alias { let item = make(); { let _ = &item; } identity(item) }",
+        ] {
+            let source = format!("{prelude} {source}");
+            let reported = errors_with_declarations(reverse, alpha, beta, &source);
+            assert!(reported.is_empty(), "reverse={reverse} source={source} errors={reported:?}");
+        }
+    }
+}
+
 fn inline_errors(source: &str) -> Vec<String> {
     let mut checker = TypeChecker::new();
     let module = parse(source);

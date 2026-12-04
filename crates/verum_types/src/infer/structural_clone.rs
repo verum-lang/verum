@@ -16,6 +16,36 @@ pub(super) enum StructuralUse {
 }
 
 impl TypeChecker {
+    pub(super) fn linear_result_owner(&self, ty: &Type, span: Span) -> Result<Option<Type>> {
+        if !matches!(ty, Type::Var(_) | Type::Named { .. } | Type::Generic { .. }
+            | Type::Refined { .. } | Type::CapabilityRestricted { .. }) {
+            return Ok(None);
+        }
+        let value = self.unifier.try_apply(ty, span)?;
+        if self.affine_tracker.is_type_linear(&value) {
+            return Ok(Some(value));
+        }
+        if !matches!(value, Type::Refined { .. } | Type::CapabilityRestricted { .. })
+            && !self.conversion_nominal_head(&value)
+                .is_some_and(|(name, _)| self.ctx.type_aliases.contains_key(&name)) {
+            return Ok(None);
+        }
+        let head = self.place_reference_head(&value, span)?;
+        Ok(self.affine_tracker.is_type_linear(&head).then_some(head))
+    }
+
+    /// Dropping an anonymous result owes the same consumption as binding it.
+    pub(super) fn check_discarded_linear_result(&self, ty: &Type, span: Span) -> Result<()> {
+        if let Some(value) = self.linear_result_owner(ty, span)? {
+            return Err(TypeError::LinearNotConsumed {
+                name: value.to_string().into(),
+                binding_span: span,
+                scope_end: span,
+            });
+        }
+        Ok(())
+    }
+
     pub(super) fn check_structural_clone(&self, ty: &Type, span: Span) -> Result<()> {
         self.check_resource_layout(ty, StructuralUse::Clone, None, None)
             .map_err(|reason| TypeError::OtherWithCodeSpanned {
