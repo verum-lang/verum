@@ -1,0 +1,36 @@
+// @test: run-interpreter
+// @level: L0
+// @tier: 0
+// @tags: cbgr, heap, list
+// @expected-exit: 0
+
+module demo.heap_payload_list;
+mount core.base.memory.Heap;
+
+type Bucket is { entries: List<Int> };
+
+fn exchange_entry(entries: &mut List<Int>, index: Int, replacement: Int) -> Int {
+    let slot = &mut entries[index];
+    let old = *slot;
+    *slot = replacement;
+    old
+}
+
+fn probe_heap_entry() -> Int {
+    let mut entries: List<Int> = List.new();
+    entries.push(11);
+    entries.push(23);
+    entries.push(41);
+    let mut owner = Heap.new(Bucket { entries });
+    {
+        let payload = owner.as_mut();
+        if exchange_entry(&mut payload.entries, 1, 73) != 23 { return 1; }
+    }
+    let stored = owner.as_ref();
+    if stored.entries[0] != 11 || stored.entries[2] != 41 { return 2; }
+    stored.entries[1]
+}
+
+fn main() -> Int {
+    if probe_heap_entry() == 73 { 0 } else { 1 }
+}

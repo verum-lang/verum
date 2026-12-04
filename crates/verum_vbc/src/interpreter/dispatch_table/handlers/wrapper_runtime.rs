@@ -147,7 +147,7 @@ pub(super) fn borrow_live_heap_slot(
         unsafe { ((header + ALLOCATION_HEADER_CAPABILITIES_OFFSET as usize) as *const u16).read() };
     let available = inherited.intersect(&Capabilities(caps));
     let requested = if mutable {
-        Capabilities::READ | Capabilities::WRITE
+        Capabilities::READ | Capabilities::WRITE | Capabilities::EXCLUSIVE
     } else {
         Capabilities::READ
     };
