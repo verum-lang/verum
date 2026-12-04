@@ -99,32 +99,37 @@ public type StateSpaceKernel<D: meta USize{D > 0}, N: meta USize{N > 0}> is {
 implement<D: meta USize{D > 0}, N: meta USize{N > 0}> StateSpaceKernel<D, N> {
     // Create HiPPO-initialized SSM kernel
     // HiPPO matrix approximates continuous history via Legendre polynomials
-    public fn hippo_init() -> Self {
-        // HiPPO-LegS initialization: A_{nk} = -(2n+1)^{1/2}(2k+1)^{1/2} if n > k else n+1
-        let A = zeros(&[N, N]);
+    public fn hippo_init() -> Self using [Random, ComputeDevice] {
+        // HiPPO-LegS has diagonal -(n + 1) and a strictly lower weighted triangle.
+        let mut A: DynTensor<Float> = zeros<Float>(&[N, N]);
         for n in 0..N {
             for k in 0..N {
-                let val = if n > k {
+                let val: Float = if n > k {
                     -sqrt((2.0 * n as Float + 1.0) * (2.0 * k as Float + 1.0))
                 } else if n == k {
                     -(n as Float + 1.0)
                 } else {
                     0.0
                 };
-                A[[n, k]] = val;
+                A.set(&[n as USize, k as USize], val);
             }
         }
 
-        let B = mul(&randn(&[N, D]), &full(&[N, D], 0.01));
-        let C = mul(&randn(&[D, N]), &full(&[D, N], 0.01));
-        let log_dt = full(&[D], -4.0); // dt ≈ 0.018
+        let b_samples: DynTensor<Float> = randn<Float>(&[N, D]);
+        let b_scale: DynTensor<Float> = full<Float>(&[N, D], 0.01);
+        let B: DynTensor<Float> = mul<Float>(&b_samples, &b_scale);
+        let c_samples: DynTensor<Float> = randn<Float>(&[D, N]);
+        let c_scale: DynTensor<Float> = full<Float>(&[D, N], 0.01);
+        let C: DynTensor<Float> = mul<Float>(&c_samples, &c_scale);
+        let log_dt = full<Float>(&[D], -4.0); // dt ≈ 0.018
 
-        StateSpaceKernel {
+        let kernel: StateSpaceKernel<D, N> = StateSpaceKernel {
             A, B, C,
             D: Maybe.None,
             log_dt,
             method: DiscretizationMethod.ZeroOrderHold,
-        }
+        };
+        kernel
     }
 
     // Discretize continuous parameters
