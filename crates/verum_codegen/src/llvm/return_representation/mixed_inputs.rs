@@ -8,7 +8,13 @@ use verum_llvm::{
     values::{AsValueRef, BasicValue, FunctionValue},
 };
 
-pub(super) const OBJECT_AND_PLACE: u8 = 1 | 2;
+/// Keep the physical place on opaque or mutating uses, and load it only at
+/// individual object observations with a complete incoming carrier proof.
+pub(super) fn observes_mixed(demand: u8) -> bool {
+    const OBJECT: u8 = 1;
+    const PLACE_OR_OPAQUE: u8 = 2 | 8;
+    demand & OBJECT != 0 && demand & PLACE_OR_OPAQUE != 0 && demand & !(OBJECT | PLACE_OR_OPAQUE) == 0
+}
 
 #[derive(Clone, Copy, Debug)]
 pub(super) enum Incoming {
@@ -46,13 +52,14 @@ pub(super) fn resolve(
         for (target, receipt) in receipts {
             if summaries
                 .get(target)
-                .is_some_and(|body| body.parameter_uses.contains(&OBJECT_AND_PLACE))
+                .is_some_and(|body| body.parameter_uses.iter().copied().any(observes_mixed))
             {
                 edges.entry(*target).or_default().push((caller, receipt));
             }
         }
     }
     let mut requirements = Map::new();
+    let mut budget = 1_000_000;
     for (target, entries) in edges {
         let Some(function) = entries[0].1.call.get_called_fn_value() else {
             continue;
@@ -65,18 +72,22 @@ pub(super) fn resolve(
             continue;
         }
         for (index, &demand) in summaries[&target].parameter_uses.iter().enumerate() {
-            if demand != OBJECT_AND_PLACE {
+            if !observes_mixed(demand) {
                 continue;
             }
             let sources: Option<List<_>> = entries
                 .iter()
                 .map(|(caller, receipt)| {
-                    let source = *summaries
+                    let source = summaries
                         .get(caller)?
                         .receiving_cells
-                        .get(&receipt.instruction)?
-                        .get(&target)?
-                        .get(&index)?;
+                        .get(&receipt.instruction)
+                        .and_then(|targets| targets.get(&target)?.get(&index))
+                        .copied()
+                        .or_else(|| {
+                            super::foreign_records::forwarded_parameter(receipt, index, &mut budget)
+                                .map(Incoming::Parameter)
+                        })?;
                     Some((*caller, source))
                 })
                 .collect();

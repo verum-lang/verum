@@ -1,0 +1,52 @@
+// @test: run
+// @tier: 2
+// @level: L3
+// @tags: memory, raw-pointer, records
+// @expected-exit: 0
+
+module forwarded_record_receiver;
+
+mount core.base.memory.{alloc, dealloc};
+mount core.intrinsics.memory.{ptr_read, ptr_write};
+
+type Page is { first: Int, last: Int, data: *mut Int };
+
+implement Page {
+    fn attach(&mut self, next: Int) {
+        let prior = self.first;
+        let destination: *mut Int = unsafe { @intrinsic("ptr_offset_mut", self.data, 1) };
+        unsafe { ptr_write<Int>(destination, next); }
+        self.first = next;
+        self.last = self.last + prior;
+    }
+
+    fn grow(&mut self, count: Int) {
+        let scratch = alloc(count, 8);
+        assert(!scratch.is_null() && self.last >= 0);
+        self.attach(count);
+        dealloc(scratch, count, 8);
+    }
+
+    fn ensure(&mut self) {
+        if self.first == 7 { self.grow(32); }
+    }
+}
+
+fn replace_page(page: &mut Page) {
+    *page = Page { first: 7, last: 34, data: page.data };
+}
+
+fn total(page: Page) -> Int { page.first + page.last }
+
+fn probe_forwarded_record() -> Int {
+    let raw = alloc(16, 8);
+    let mut page = Page { first: 9, last: 10, data: raw as *mut Int };
+    replace_page(&mut page);
+    page.ensure();
+    let sum = total(page);
+    let stored = unsafe { ptr_read<Int>((raw as *const Int).add(1)) };
+    dealloc(raw, 16, 8);
+    if stored == 32 && sum == 73 { 0 } else { 1 }
+}
+
+fn main() -> Int { probe_forwarded_record() }

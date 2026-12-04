@@ -921,6 +921,23 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                     write = Some((*dst, R::Value));
                 }
                 I::MemExtended { sub_op, operands }
+                    if matches!(verum_vbc::instruction::MemSubOpcode::from_byte(*sub_op),
+                        Some(verum_vbc::instruction::MemSubOpcode::PtrAddT
+                            | verum_vbc::instruction::MemSubOpcode::PtrSubT)) =>
+                {
+                    let Some((_, registers)) = operands.split_last() else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    let Ok([dst, pointer, count]) = super::instruction::exact_operand_registers(registers) else {
+                        return BodyFacts::unknown(instructions.len());
+                    };
+                    // Computing an address reads its two operands; neither the
+                    // original storage nor independent parameter words change.
+                    use_input(pointer, 8, &state);
+                    use_input(count, 8, &state);
+                    write = Some((dst, R::Unknown));
+                }
+                I::MemExtended { sub_op, operands }
                     if verum_vbc::encoding::PackedArrayLayout::for_subopcode(*sub_op).is_some() =>
                 {
                     use verum_vbc::encoding::PackedArrayLayout;
@@ -1302,7 +1319,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                         && self.immutable_reference_parameter(*target, index)));
                                 if demand == 1 && (value.permits_object_view() || reads_shared) {
                                     call_inputs.entry(pc).or_default().entry(*target).or_default().insert(index, matches!(value, R::IndexedSlot));
-                                } else if demand == mixed_inputs::OBJECT_AND_PLACE
+                                } else if mixed_inputs::observes_mixed(demand)
                                     && let Some(place) = value.incoming_place()
                                 {
                                     receiving_cells.entry(pc).or_default().entry(*target).or_default().insert(index, place);
@@ -1362,7 +1379,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                                     ArgumentView::Adjusted(reg) => (reg, R::Unknown),
                                 };
                                 let demand = callee.parameter_uses.get(index).copied().unwrap_or(8);
-                                if demand == mixed_inputs::OBJECT_AND_PLACE
+                                if mixed_inputs::observes_mixed(demand)
                                     && matches!(argument.view, ArgumentView::Register(_))
                                 {
                                     if let Some(incoming) = value.incoming_place() {
@@ -1878,11 +1895,13 @@ pub(super) fn apply<'ctx>(
     let foreign_operands = foreign_records::plan(&sites, &calls, &analysis.cache);
     let field_arguments = field_arguments::plan(context, &analysis, &sites, &calls);
     let mut refined = Map::new();
-    for (id, cells) in mixed_inputs::resolve(&calls, &analysis.cache) {
+    let incoming = mixed_inputs::resolve(&calls, &analysis.cache);
+    let mut observation_budget = 1_000_000;
+    for (&id, cells) in &incoming {
         if let Some(fd) = analysis.declaration(id)
             && let Some(instructions) = fd.instructions.as_deref()
         {
-            refined.insert(id, analysis.analyze(id, fd, instructions, Some(&cells)));
+            refined.insert(id, analysis.analyze(id, fd, instructions, Some(cells)));
         }
     }
     for id in ids {
@@ -1927,15 +1946,24 @@ pub(super) fn apply<'ctx>(
             let ReferenceSiteKind::ValueInput(register) = site.kind else {
                 continue;
             };
-            let Some(&indexed) = facts.value_inputs.get(&site.instruction).and_then(|regs| regs.get(&register)) else {
-                continue;
-            };
-            let Some(anchor) = site.anchor else {
-                continue;
-            };
-            let Some(value) = anchor.get_operand(0).and_then(|operand| operand.value()) else {
-                continue;
-            };
+            let Some(anchor) = site.anchor else { continue };
+            let Some(value) = anchor.get_operand(0).and_then(|operand| operand.value()) else { continue };
+            let proved = facts.value_inputs.get(&site.instruction)
+                .and_then(|regs| regs.get(&register)).copied();
+            let indexed = proved.or_else(|| {
+                let cells = incoming.get(&id)?;
+                let instruction = analysis.declaration(id)?.instructions.as_ref()?.get(site.instruction)?;
+                if !matches!(instruction, verum_vbc::Instruction::GetF { obj, .. }
+                    | verum_vbc::Instruction::SetF { obj, .. } if obj.0 == register)
+                {
+                    return None;
+                }
+                // Opaque operations can forget the VBC register's origin.
+                // The emitted field receiver can still be the unchanged input.
+                let parameter = foreign_records::original_parameter(anchor, value, &mut observation_budget)?;
+                cells.get(&parameter).copied()
+            });
+            let Some(indexed) = indexed else { continue };
             plans.push((anchor, None, value, indexed));
         }
         for (target, call) in calls.get(&id).into_iter().flatten() {

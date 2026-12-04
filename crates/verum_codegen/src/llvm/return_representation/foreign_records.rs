@@ -171,6 +171,39 @@ fn origin(
     result
 }
 
+/// A selected caller may forward its original parameter past an opaque call.
+/// Only loads from a private cell with the same reaching word on every path
+/// preserve that identity. Changed or address-taken storage proves nothing.
+pub(super) fn forwarded_parameter(
+    receipt: &NativeCallReceipt<'_>,
+    index: usize,
+    budget: &mut usize,
+) -> Option<usize> {
+    let argument = receipt.arguments.get(index)?;
+    if !matches!(argument.view, super::ArgumentView::Register(_)) {
+        return None;
+    }
+    // SAFETY: the authority already validated the call in the sealed source body.
+    let call = unsafe { InstructionValue::new(receipt.call.as_value_ref()) };
+    let actual = operand(call, u32::try_from(index).ok()?)?;
+    if actual.as_value_ref() != argument.value.as_value_ref() {
+        return None;
+    }
+    original_parameter(call, actual, budget)
+}
+
+pub(super) fn original_parameter(
+    anchor: InstructionValue<'_>,
+    actual: BasicValueEnum<'_>,
+    budget: &mut usize,
+) -> Option<usize> {
+    let function = anchor.get_parent()?.get_parent()?;
+    match origin(actual, function, &Map::new(), budget)? {
+        Origin::Parameter(parameter) => Some(parameter),
+        _ => None,
+    }
+}
+
 pub(super) struct Edit<'ctx> {
     call: InstructionValue<'ctx>,
     index: u32,

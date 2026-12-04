@@ -895,7 +895,12 @@ write invalidates facts about aliased storage.
 Actual argument positions and adaptations govern parameter composition. A
 callee that only consumes an object value may receive a temporary loaded view
 of a proved slot. Forwarding, mutable-cell and mixed-use parameters keep the
-original operand. Field-address sidecars are included at the use site. A direct
+original operand. An opaque operation can obscure which VBC register holds
+the parameter. A subsequent field read or write may still load its object
+if every caller supplied a place and every native path to that field uses the
+same incoming word from private storage. A register reassignment, an escaped
+cell or a conflicting caller defeats this proof. Field-address sidecars are
+included at the use site. A direct
 cast between a 64-bit word and a default-address-space pointer preserves the
 carrier when the selected target has 64-bit pointers and the emitted cast
 uses that exact word. Numeric conversions and address arithmetic remain
