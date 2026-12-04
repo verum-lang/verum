@@ -562,13 +562,17 @@ impl TypeChecker {
                 continue;
             }
             result?;
-            if !checker.take_deferred_errors().is_empty()
-                || !checker.diagnostic_sources().is_empty()
-                || checker.diagnostics().iter().any(|d| d.is_error())
-            {
-                return Err(invalid_at(
-                    "cannot publish the requirements of a rejected consuming declaration",
-                ));
+            let deferred = checker.take_deferred_errors();
+            let rejection = deferred.first().or_else(|| checker.diagnostic_sources().first())
+                .map(|error| error.to_diagnostic().message().to_owned())
+                .or_else(|| checker.diagnostics().iter().find(|d| d.is_error()).map(|d| d.message().to_owned()));
+            if let Some(reason) = rejection {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: "E312".into(),
+                    msg: format!("cannot publish the requirements of a rejected consuming declaration `{}.{}`: {reason}",
+                        entry.owner, entry.source.name.as_str()).into(),
+                    span: site,
+                });
             }
             let mut function =
                 verum_ast::source_signature::capture_source_signature(&entry.source, entry.static_member)
