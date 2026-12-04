@@ -154,6 +154,7 @@ impl VbcCodegen {
         scope: &std::collections::HashMap<String, u16>,
         declared_ids: &[crate::types::TypeParamId],
         output: &mut Map<TypeRef, List<BoundProtocol>>,
+        declaring_default: Option<&super::FunctionInfo>,
     ) {
         let declaration = super::formal_parameters::DeclarationTypeScope {
             owner: self.lexical_type_scope(), substitution: &self.current_source_substitution,
@@ -161,6 +162,13 @@ impl VbcCodegen {
         };
         self.visit_declared_protocol_bounds(generics, where_clause, scope, declared_ids, &declaration,
             |subject| self.protocol_bound_subject(subject), |subject, mut bound| {
+            // A materialized default's obligation still belongs to the declaring
+            // protocol even when its concrete receiver has another member of the same name.
+            if let Some(method) = declaring_default
+                && let Some(application) = self.callable_declaration_type(method, &bound.application)
+            {
+                bound.application = application;
+            }
             for target in bound.associated.values_mut() {
                 let Some(known) = self.protocol_bound_subject(target) else { return; };
                 *target = known;

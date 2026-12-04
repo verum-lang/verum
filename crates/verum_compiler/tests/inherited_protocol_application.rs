@@ -643,3 +643,62 @@ fn return_selected_override_retains_only_its_own_requirements() {
         assert_eq!(errors.is_empty(), accepted, "{output}: {errors:?}");
     }
 }
+#[test]
+fn default_body_qualifies_its_own_associated_type_inside_a_protocol_argument() {
+    let api = r#"
+        module applications;
+        type New is protocol { fn empty() -> Self; };
+        type Evaluate<T> is protocol { fn accept(&mut self, value: T); };
+        type Feed is protocol {
+            type Item;
+            fn item(&mut self) -> Self.Item;
+            fn evaluate<E: New + Evaluate<Self.Item>>(mut self) -> E {
+                let mut evaluator = E.empty();
+                let value = self.item();
+                evaluator.accept(value);
+                evaluator
+            }
+        };
+        type Other is protocol { type Item; };
+        type Input is {};
+        implement Feed for Input {
+            type Item = Int;
+            fn item(&mut self) -> Int { 70 }
+        }
+        implement Other for Input { type Item = Bool; }
+        type Scorer is { total: Int };
+        implement New for Scorer { fn empty() -> Scorer { Scorer { total: 3 } } }
+        implement Evaluate<Bool> for Scorer {
+            fn accept(&mut self, value: Bool) { self.total = 12; }
+        }
+    "#;
+    let call = "fn main() -> Int { (Input {}).evaluate<Scorer>().total }";
+    let wrong = source_errors(&format!("{api} {call}"));
+    assert!(
+        wrong
+            .iter()
+            .any(|error| error.contains("E405") && error.contains("Evaluate")),
+        "{wrong:?}"
+    );
+
+    let source = format!(
+        "{api} implement Evaluate<Int> for Scorer {{
+        fn accept(&mut self, value: Int) {{ self.total += value; }}
+    }} {call}"
+    );
+    let errors = source_errors(&source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let ast = FastParser::new()
+        .parse_module_str(&source, FileId::new(0))
+        .unwrap();
+    let image = VbcCodegen::with_config(CodegenConfig::new("applications"))
+        .compile_module(&ast)
+        .unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&image).unwrap();
+    let restored = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [image, restored] {
+        let entry = image.find_function_by_name("applications.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+}

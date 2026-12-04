@@ -18873,11 +18873,12 @@ impl VbcCodegen {
         if impl_type_name.is_some() {
             self.collect_receiver_protocols(
                 self.current_impl_ast_generics.as_deref().unwrap_or_default(),
-                self.current_impl_where_clause.as_ref(), &receiver_generics, &declared_ids, &mut bounds,
+                self.current_impl_where_clause.as_ref(), &receiver_generics, &declared_ids, &mut bounds, None,
             );
         }
         self.collect_receiver_protocols(
             &func.generics, func.generic_where_clause.as_ref(), &caller_generics, &declared_ids, &mut bounds,
+            self.default_method_protocols.contains_key(&func_info.id).then_some(&func_info),
         );
         self.current_protocol_bounds = bounds;
         self.bind_body_member_equalities()?;

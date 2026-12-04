@@ -68,4 +68,25 @@ fn probe_accumulated() -> Int {
     }
 }
 
-fn main() { assert_eq(probe_accumulated(), 73); }
+type Numbers is { index: Int };
+
+implement Iterator for Numbers {
+    type Item = Int;
+
+    fn next(&mut self) -> Maybe<Int> {
+        self.index += 1;
+        match self.index { 1 => Maybe.Some(6), 2 => Maybe.Some(30), 3 => Maybe.Some(37), _ => Maybe.None }
+    }
+}
+
+fn small(value: &Int) -> Bool { *value < 10 }
+
+fn probe_partition() -> Int {
+    let (low, high): (Total, Total) = (Numbers { index: 0 }).partition<Total, fn(&Int) -> Bool>(small);
+    if low.count == 1 && high.count == 2 && low.sum == 6 { low.sum + high.sum } else { 0 }
+}
+
+fn main() {
+    assert_eq(probe_accumulated(), 73);
+    assert_eq(probe_partition(), 73);
+}
