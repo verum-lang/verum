@@ -143,68 +143,16 @@ implement<K: Ord, V> BTreeMap<K, V> {
         self.len = 0;
     }
 
-    /// Returns a reference to the value corresponding to the key.
-    ///
-
-    /// # Example
-    ///
-
-    /// ```verum
-    /// let mut map = BTreeMap.new();
-    /// map.insert(1, "a");
-    /// assert_eq(map.get(&1), Maybe.Some(&"a"));
-    /// assert_eq(map.get(&2), Maybe.None);
-    /// ```
+    /// Returns the stored value for an equal key, or None if the key is absent.
     public fn get(&self, key: &K) -> Maybe<V> {
-        // FULLY INLINED — sidesteps the search_node call boundary
-        // entirely.  For single-level trees (the common case for
-        // any insert count < MAX_KEYS), the search is one pass
-        // over the root's keys.  Deeper trees descend via
-        // search_node helper.
-        //
-        // **Receiver stability discipline**: each field access on
-        // `node` is preceded by a let binding that captures a
-        // fresh &-reference, dodging the codegen register-reuse
-        // defect that re-uses `node`'s slot across intermediate
-        // accesses (task #16 — diagnostic at commit c2f74b263
-        // localised receiver to type_id=512 List at pc=176).
         match &self.root {
+            Maybe.Some(root) => BTreeNode<K, V>.lookup(root.as_ref(), key),
             Maybe.None => Maybe.None,
-            Maybe.Some(node) => {
-                // Stabilise via explicit local bindings BEFORE the
-                // loop so the codegen doesn't reuse `node`'s reg.
-                let keys_ref = &node.keys;
-                let klen = keys_ref.len();
-                let mut i = 0;
-                while i < klen {
-                    if *key > keys_ref[i] {
-                        i = i + 1;
-                    } else {
-                        break;
-                    }
-                }
-                if i < klen {
-                    let keys_ref2 = &node.keys;
-                    if *key == keys_ref2[i] {
-                        let values_ref = &node.values;
-                        return Maybe.Some(values_ref[i]);
-                    }
-                }
-                // Children check: re-bind &node.children fresh to
-                // dodge stale register state.
-                let children_ref = &node.children;
-                if children_ref.len() == 0 {
-                    Maybe.None
-                } else {
-                    self.search_node(&children_ref[i], key)
-                }
-            },
         }
     }
 
     /// Returns a mutable reference to the value corresponding to the key.
     public fn get_mut(&mut self, key: &K) -> Maybe<&mut V> {
-        // See `get` for the match-extract rationale.
         match &mut self.root {
             Maybe.Some(node) => self.search_node_mut(node, key),
             Maybe.None       => Maybe.None,
@@ -262,7 +210,6 @@ implement<K: Ord, V> BTreeMap<K, V> {
             return Maybe.None;
         }
 
-        // Match-extract instead of `.as_mut().expect()` — see `get` for rationale.
         let res = match &mut self.root {
             Maybe.Some(root_ref) => self.remove_from_node(root_ref, key),
             Maybe.None           => Maybe.None,
@@ -606,42 +553,6 @@ implement<K: Ord, V> BTreeMap<K, V> {
         }
 
         self.search_node_kv(&node.children[i], key)
-    }
-
-    fn search_node(&self, node: &Heap<BTreeNode<K, V>>, key: &K) -> Maybe<V> {
-        // Access keys/values FIRST (fields 0, 1) before is_leaf (field 3)
-        // — works around the codegen register-reuse defect that
-        // surfaces when accessing the higher-index field on
-        // `&Heap<BTreeNode<K, V>>` (task #16).
-        let keys_ref = &node.keys;
-        let values_ref = &node.values;
-        let klen = keys_ref.len();
-        let mut i = 0;
-        while i < klen {
-            if *key > keys_ref[i] {
-                i = i + 1;
-            } else {
-                break;
-            }
-        }
-
-        if i < klen {
-            if *key == keys_ref[i] {
-                return Maybe.Some(values_ref[i]);
-            }
-        }
-
-        // Defer is_leaf check — the codegen mis-binds `node` to a
-        // List (keys field) after intermediate accesses. Use the
-        // children list's emptiness as a proxy for leaf-vs-internal
-        // distinction (leaf has empty children, internal has at
-        // least keys.len()+1 children).
-        let children_ref = &node.children;
-        if children_ref.len() == 0 {
-            return Maybe.None;
-        }
-
-        self.search_node(&children_ref[i], key)
     }
 
     fn search_node_mut(&mut self, node: &mut Heap<BTreeNode<K, V>>, key: &K) -> Maybe<&mut V> {
@@ -1386,6 +1297,13 @@ implement<K: Ord, V> BTreeNode<K, V> {
         }
         let prior: Maybe<V> = BTreeNode<K, V>.insert_node(root.as_mut(), key, value);
         prior
+    }
+
+    fn lookup(node: &BTreeNode<K, V>, key: &K) -> Maybe<V> {
+        let (at, found) = BTreeNode<K, V>.position(node, key);
+        if found { return Maybe.Some(node.values[at]); }
+        if node.is_leaf { return Maybe.None; }
+        BTreeNode<K, V>.lookup(node.children[at].as_ref(), key)
     }
 
     fn position(node: &BTreeNode<K, V>, key: &K) -> (Int, Bool) {

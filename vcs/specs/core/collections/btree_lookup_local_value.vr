@@ -1,0 +1,14 @@
+// @test: compile-fail
+// @level: L2
+// @tags: collections, btree, references
+// @expected-error: E312
+// @expected-error-count: 1
+
+module btree_lookup_local_value;
+
+mount core.collections.btree.BTreeMap;
+
+fn escape(entries: &BTreeMap<Int, Int>, key: &Int) -> &Int {
+    let value: Int = entries.get(key).expect("stored key");
+    &value
+}

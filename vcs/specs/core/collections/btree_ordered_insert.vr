@@ -32,19 +32,28 @@ implement Ord for Key {
 
 fn probe_replacements() -> Int {
     let mut entries: BTreeMap<Int, Int> = BTreeMap.new();
+    if entries.get(&0).is_some() { return 1; }
     let mut key = 137;
     while key > 0 {
         key = key - 1;
-        if entries.insert(key, 1000 + key).is_some() { return 1; }
+        if entries.insert(2 * key, 1000 + key).is_some() { return 2; }
     }
     while key < 137 {
-        match entries.insert(key, 2 * key) {
-            Maybe.Some(prior) => if prior != 1000 + key { return 2; },
-            Maybe.None => return 3,
+        let search = 2 * key;
+        match entries.get(&search) {
+            Maybe.Some(prior) => if prior != 1000 + key { return 3; },
+            Maybe.None => return 4,
         }
+        if entries.get(&(search + 1)).is_some() { return 5; }
+        match entries.insert(search, 2 * key) {
+            Maybe.Some(prior) => if prior != 1000 + key { return 6; },
+            Maybe.None => return 7,
+        }
+        if entries.get(&search).expect("updated key") != 2 * key { return 8; }
         key = key + 1;
     }
-    if entries.len() == 137 { 73 } else { 4 }
+    if entries.get(&(-2)).is_some() || entries.get(&274).is_some() { return 9; }
+    if entries.len() == 137 { 73 } else { 10 }
 }
 
 fn probe_reverse_order() -> Int {
@@ -56,6 +65,8 @@ fn probe_reverse_order() -> Int {
     }
     while key > 0 {
         key = key - 1;
+        let search = Key { order: key, serial: 900 };
+        if entries.get(&search).expect("equivalent key") != key + 50 { return 5; }
         match entries.insert(Key { order: key, serial: 2 }, key) {
             Maybe.Some(prior) => if prior != key + 50 { return 2; },
             Maybe.None => return 3,
