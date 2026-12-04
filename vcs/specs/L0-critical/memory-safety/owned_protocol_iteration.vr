@@ -1,0 +1,92 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L0
+// @expected-exit: 0
+// @tags: iterator, ownership, drop
+
+module verification.owned_protocol_iteration;
+mount core.collections.list.List;
+
+static mut SEEN: Int = 0;
+static mut CALLS: Int = 0;
+type affine Ticket is { id: Int };
+
+implement Drop for Ticket {
+    fn drop(&mut self) {
+        SEEN = SEEN | self.id;
+        CALLS += 1;
+    }
+}
+
+fn tickets() -> List<Ticket> {
+    let mut group: List<Ticket> = List.new();
+    group.push(Ticket { id: 1 });
+    group.push(Ticket { id: 2 });
+    group.push(Ticket { id: 4 });
+    group
+}
+
+fn probe_step_cleanup() -> Int {
+    SEEN = 0;
+    CALLS = 0;
+    let mut total = 0;
+    for ticket in tickets() {
+        if ticket.id == 2 {
+            if CALLS != 1 || SEEN != 1 { return 1; }
+            continue;
+        }
+        if ticket.id == 4 && (CALLS != 2 || SEEN != 3) { return 2; }
+        total += ticket.id;
+    }
+    if total == 5 && CALLS == 3 && SEEN == 7 { 73 } else { 3 }
+}
+
+fn first<T>(group: List<T>) -> Maybe<T> {
+    for item in group { return Maybe.Some(item); }
+    Maybe.None
+}
+
+fn probe_transferred_item() -> Int {
+    SEEN = 0;
+    CALLS = 0;
+    match first(tickets()) {
+        Maybe.Some(ticket) => {
+            if ticket.id != 1 || CALLS != 2 || SEEN != 6 { return 4; }
+            drop(ticket);
+            if CALLS == 3 && SEEN == 7 { 73 } else { 5 }
+        },
+        Maybe.None => 6,
+    }
+}
+
+fn probe_destructured_items() -> Int {
+    SEEN = 0;
+    CALLS = 0;
+    let mut pairs: List<(Ticket, Ticket)> = List.new();
+    pairs.push((Ticket { id: 1 }, Ticket { id: 2 }));
+    pairs.push((Ticket { id: 4 }, Ticket { id: 8 }));
+    let mut total = 0;
+    for (ticket, _) in pairs { total += ticket.id; }
+    if total == 5 && CALLS == 4 && SEEN == 15 { 73 } else { 7 }
+}
+
+fn stop(group: List<Ticket>) -> Int {
+    for ticket in group {
+        if ticket.id == 2 { throw 29; }
+    }
+    0
+}
+
+fn probe_unwind() -> Int {
+    SEEN = 0;
+    CALLS = 0;
+    let outcome = try { stop(tickets()) } recover |_| { 29 };
+    if outcome == 29 && CALLS == 3 && SEEN == 7 { 73 } else { 8 }
+}
+
+fn main() {
+    assert(probe_step_cleanup() == 73);
+    assert(probe_transferred_item() == 73);
+    assert(probe_destructured_items() == 73);
+    assert(probe_unwind() == 73);
+}

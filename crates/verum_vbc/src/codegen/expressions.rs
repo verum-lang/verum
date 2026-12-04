@@ -86,7 +86,11 @@ enum IterationCursor {
         item_unwind: Option<super::value_uses::LocalUnwind>,
     },
     Native { iterable: Reg, cursor: Reg, limit: Option<Reg> },
-    Protocol { cursor: Reg, step: Reg, owned: Option<crate::types::TypeRef> },
+    Protocol {
+        step: Reg,
+        cursor_unwind: Option<super::value_uses::LocalUnwind>,
+        item_unwind: Option<super::value_uses::LocalUnwind>,
+    },
 }
 
 type FieldWriteback = (Reg, u32, bool, verum_common::Text);
@@ -19290,9 +19294,13 @@ impl VbcCodegen {
             src: iter_val,
         });
         self.ctx.free_temp(iter_val);
-        if owns_cursor && let Some(cursor) = &iterator {
+        let cursor_unwind = if owns_cursor && let Some(cursor) = &iterator {
             self.publish_resolved_binding_type("$for_iter", cursor);
-        }
+            self.declaration_requires_drop(cursor)
+                .then(|| self.begin_initialized_unwind([iter_reg].into_iter().collect()))
+        } else {
+            None
+        };
 
         // FUNC-REGISTRY-QUALIFICATION-1: record the iterator's static type as
         // a register hint on `__for_iter`. The `next` CallM below is emitted
@@ -19374,17 +19382,19 @@ impl VbcCodegen {
         self.ctx.free_temp(tag_reg);
 
         self.ctx.enter_scope();
-        if let Some(item) = item {
-            self.bind_typed_pattern(pattern, elem_reg, &item, None)?;
-        } else {
-            self.compile_pattern_bind(pattern, elem_reg)?;
-        }
+        let item_unwind = match item {
+            Some(item) if self.declaration_requires_drop(&item) => {
+                self.bind_owned_iteration_item(pattern, elem_reg, &item)?
+            }
+            Some(item) => { self.bind_typed_pattern(pattern, elem_reg, &item, None)?; None }
+            None => { self.compile_pattern_bind(pattern, elem_reg)?; None }
+        };
 
         Ok(ActiveIteration {
             control: loop_ctx,
             element: elem_reg,
             cursor: IterationCursor::Protocol {
-                cursor: iter_reg, step: opt_reg, owned: iterator.filter(|_| owns_cursor),
+                step: opt_reg, cursor_unwind, item_unwind,
             },
         })
     }
@@ -19689,11 +19699,16 @@ impl VbcCodegen {
     }
 
     fn finish_iteration(&mut self, mut iteration: ActiveIteration) -> CodegenResult<()> {
-        if let IterationCursor::OwnedArray { item_unwind, .. } = &mut iteration.cursor {
-            self.finish_array_owner_scope(item_unwind.take());
-        } else {
-            let (_, defers) = self.ctx.exit_scope(false);
-            for instruction in defers.into_iter().flatten() { self.ctx.emit(instruction); }
+        match &mut iteration.cursor {
+            IterationCursor::OwnedArray { item_unwind, .. }
+            | IterationCursor::Protocol { item_unwind, .. } if item_unwind.is_some() => {
+                self.finish_iteration_owner_scope(item_unwind.take());
+            }
+            IterationCursor::OwnedArray { .. } => self.finish_iteration_owner_scope(None),
+            _ => {
+                let (_, defers) = self.ctx.exit_scope(false);
+                for instruction in defers.into_iter().flatten() { self.ctx.emit(instruction); }
+            }
         }
         self.ctx.emit_backward_jump(&iteration.control.continue_label, |offset| Instruction::Jmp { offset })?;
         self.ctx.define_label(&iteration.control.break_label);
@@ -19702,16 +19717,19 @@ impl VbcCodegen {
             IterationCursor::OwnedArray { cursor, index, array_unwind, .. } => {
                 self.ctx.free_temp(cursor);
                 self.ctx.free_temp(index);
-                self.finish_array_owner_scope(Some(array_unwind));
+                self.finish_iteration_owner_scope(Some(array_unwind));
             }
             IterationCursor::Native { iterable, cursor, limit } => {
                 self.ctx.free_temp(iterable);
                 self.ctx.free_temp(cursor);
                 if let Some(limit) = limit { self.ctx.free_temp(limit); }
             }
-            IterationCursor::Protocol { cursor, step, owned } => {
-                if let Some(ty) = &owned { self.emit_local_drop(cursor, Some(ty)); }
-                self.ctx.exit_scope(false);
+            IterationCursor::Protocol { step, cursor_unwind, .. } => {
+                if cursor_unwind.is_some() {
+                    self.finish_iteration_owner_scope(cursor_unwind);
+                } else {
+                    self.ctx.exit_scope(false);
+                }
                 self.ctx.free_temp(step);
             }
         }

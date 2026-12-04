@@ -12,7 +12,7 @@ impl VbcCodegen {
         let source = self.compile_expr(iter)?.or_internal("array loop source has no value")?;
         let received = self.receive_owned_place(iter, source, Some(array), ResultDemand::Used)?;
         self.ctx.enter_scope();
-        let owner = self.array_iteration_owner("$for_array", received, array);
+        let owner = self.iteration_owner("$for_array", received, array);
         if received != source { self.ctx.free_temp(source); }
         self.ctx.free_temp(received);
         let array_unwind = self.begin_initialized_unwind([owner].into_iter().collect());
@@ -54,22 +54,28 @@ impl VbcCodegen {
         self.ctx.define_label(&retained);
 
         self.ctx.enter_scope();
-        if matches!(pattern.kind, PatternKind::Ident { by_ref: false, subpattern: None, .. }) {
-            self.bind_typed_pattern(pattern, element, item, None)?;
-        } else {
-            let current = self.array_iteration_owner("$for_item", element, item);
-            self.compile_pattern_bind_mode(pattern, current, &PatternBindingMode::Observed, Some(item))?;
-            self.bind_pattern_declaration(pattern, item, None);
-            self.record_owned_pattern_fields(pattern, current, item, true, &verum_common::Map::new());
-        }
-        let item_unwind = self.begin_local_unwind(0);
+        let item_unwind = self.bind_owned_iteration_item(pattern, element, item)?;
         Ok(ActiveIteration {
             control, element,
             cursor: IterationCursor::OwnedArray { cursor, index, array_unwind, item_unwind },
         })
     }
 
-    fn array_iteration_owner(&mut self, prefix: &str, value: Reg, declaration: &TypeRef) -> Reg {
+    pub(super) fn bind_owned_iteration_item(
+        &mut self, pattern: &Pattern, element: Reg, item: &TypeRef,
+    ) -> CodegenResult<Option<LocalUnwind>> {
+        if matches!(pattern.kind, PatternKind::Ident { by_ref: false, subpattern: None, .. }) {
+            self.bind_typed_pattern(pattern, element, item, None)?;
+        } else {
+            let current = self.iteration_owner("$for_item", element, item);
+            self.compile_pattern_bind_mode(pattern, current, &PatternBindingMode::Observed, Some(item))?;
+            self.bind_pattern_declaration(pattern, item, None);
+            self.record_owned_pattern_fields(pattern, current, item, true, &verum_common::Map::new());
+        }
+        Ok(self.begin_local_unwind(0))
+    }
+
+    fn iteration_owner(&mut self, prefix: &str, value: Reg, declaration: &TypeRef) -> Reg {
         let name = self.ctx.new_label(prefix);
         let owner = self.ctx.define_var(&name, false);
         let discipline = self.value_resource_discipline(declaration);
@@ -80,7 +86,7 @@ impl VbcCodegen {
 
     // A destructured binder borrows its current shell until an owning operand
     // transfers the declared component. Only the shell and real locals retire.
-    pub(super) fn finish_array_owner_scope(&mut self, unwind: Option<LocalUnwind>) {
+    pub(super) fn finish_iteration_owner_scope(&mut self, unwind: Option<LocalUnwind>) {
         let owners = self.scope_unwind_owners();
         let (_, defers) = self.ctx.exit_scope(false);
         for instruction in defers.into_iter().flatten() { self.ctx.emit(instruction); }
