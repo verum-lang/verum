@@ -74,6 +74,65 @@ implement Drop for OwnedKey {
     fn drop(&mut self) { unsafe { KEY_DROPS = KEY_DROPS + self.weight; } }
 }
 
+@derive(Clone)
+type DisplacedKey is { id: Int, home: Int };
+implement PartialEq for DisplacedKey {
+    fn eq(&self, other: &Self) -> Bool { self.id == other.id }
+}
+implement Eq for DisplacedKey {}
+implement Hash for DisplacedKey {
+    fn hash(&self, hasher: &mut Hasher) { hasher.write_byte(self.home as Byte); }
+    fn hash_value(&self) -> Int { self.home }
+}
+
+@test
+fn test_displaced_bucket_preserves_its_value_and_the_inserted_slot() {
+    unsafe { VALUE_DROPS = 0; }
+    {
+        let mut table: Map<DisplacedKey, Guard> = Map.new();
+        let a = DisplacedKey { id: 1, home: 4 };
+        let b = DisplacedKey { id: 2, home: 5 };
+        let c = DisplacedKey { id: 3, home: 4 };
+        assert(table.insert_if_absent(a, Guard { weight: 10 }).is_ok());
+        assert(table.insert_if_absent(b, Guard { weight: 20 }).is_ok());
+        match table.insert_if_absent(c, Guard { weight: 30 }) {
+            Result.Ok(slot) => { slot.weight += 3; }
+            Result.Err(_) => panic("missing displaced slot"),
+        }
+        assert(table.len() == 3 && unsafe { VALUE_DROPS } == 0);
+        assert(match table.get_key_value(&b) { Some(pair) => pair.1.weight == 20, None => false });
+        assert(match table.get_key_value(&c) { Some(pair) => pair.1.weight == 33, None => false });
+        {
+            let removed = table.remove_entry(b);
+            assert(match &removed { Some(pair) => pair.0.id == 2 && pair.1.weight == 20, None => false });
+        }
+        assert(unsafe { VALUE_DROPS } == 20);
+        assert(table.insert_if_absent(DisplacedKey { id: 4, home: 4 }, Guard { weight: 40 }).is_ok());
+        assert(match table.get_key_value(&a) { Some(pair) => pair.1.weight == 10, None => false });
+    }
+    assert(unsafe { VALUE_DROPS } == 103);
+}
+
+@test
+fn test_cloned_collision_chain_owns_its_buckets_across_a_tombstone() {
+    let mut original: Map<DisplacedKey, Int> = Map.with_capacity(16);
+    let home = original.capacity() - 1;
+    let first = DisplacedKey { id: 1, home };
+    let last = DisplacedKey { id: 3, home };
+    original.insert(first.clone(), 10);
+    original.insert(DisplacedKey { id: 2, home }, 20);
+    original.insert(last.clone(), 30);
+    assert(original.remove(DisplacedKey { id: 2, home }) is Some(20));
+
+    let mut duplicate = original.clone();
+    assert(duplicate.len() == 2);
+    assert(duplicate.remove(last.clone()) is Some(30));
+    assert(duplicate.insert(first.clone(), 41) is Some(10));
+    assert(original.remove(last) is Some(30));
+    assert(original.remove(first) is Some(10));
+    assert(original.len() == 0 && duplicate.len() == 1);
+}
+
 @test
 fn test_insert_if_absent_returns_the_supplied_value_or_borrows_the_bucket() {
     unsafe { KEY_DROPS = 0; VALUE_DROPS = 0; }

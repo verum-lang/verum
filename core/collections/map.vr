@@ -42,8 +42,8 @@ mount core.base.protocols.Default;
 // Allocator primitives for typed-OOM (#65, #68). See list.vr for
 // rationale — `mount core.*` doesn't surface these via the re-export
 // chain in `core/base/mod.vr` for unqualified function references.
-mount core.base.memory.{alloc, try_alloc, dealloc, replace, swap, take};
-mount core.intrinsics.memory.{null_ptr_mut, ptr_read, ptr_write};
+mount core.base.memory.{alloc, try_alloc, dealloc, replace, take};
+mount core.intrinsics.memory.{null_ptr_mut, ptr_read};
 
 // =============================================================================
 // Constants
@@ -1777,35 +1777,57 @@ implement<K: Hash + Eq, V> Map<K, V> {
         Maybe.None
     }
 
-    // The caller established absence and reserved a vacant bucket. Keep the
-    // first placement of the incoming key across later Robin Hood displacements.
-    fn insert_vacant(&mut self, mut key: K, mut value: V, mut hash: Int) -> Int {
+    // The caller established absence and reserved a vacant bucket.
+    fn insert_vacant(&mut self, key: K, value: V, hash: Int) -> Int {
+        let (index, psl) = self.open_bucket(hash);
+        self.write_vacant(index, Slot { key, value, hash, psl });
+        self.len += 1;
+        index
+    }
+
+    // Transfer the owned key and value together. References inside either
+    // payload keep their original lifetimes when the map retains the slot.
+    fn write_vacant(&mut self, index: Int, slot: Slot<K, V>) {
+        unsafe { @intrinsic("map_storage_init", self, index, slot); }
+    }
+
+    fn advance_bucket(&mut self, from: Int, to: Int) {
+        let address = unsafe { self.entries.offset(from) };
+        let Slot { key, value, hash, psl } = unsafe { ptr_read<Slot<K, V>>(address as *const Slot<K, V>) };
+        unsafe {
+            (*address).hash = EMPTY;
+            (*address).psl = 0;
+        };
+        self.write_vacant(to, Slot { key, value, hash, psl: psl + 1 });
+    }
+
+    fn open_bucket(&mut self, hash: Int) -> (Int, Int) {
         let mask = self.cap - 1;
-        let mut index = hash & mask;
+        let start = hash & mask;
         let mut psl = 0;
-        let mut inserted_index = -1;
+        let mut first = -1;
         loop {
-            let slot = unsafe { &mut *self.entries.offset(index) };
-            if slot.hash == EMPTY || slot.hash == TOMBSTONE {
-                if slot.hash == TOMBSTONE { self.tombstones = self.tombstones - 1; }
-                // No key or value is live in this bucket.
-                unsafe {
-                    ptr_write(self.entries.offset(index) as *mut Slot<K, V>, Slot {
-                        key: key, value: value, hash: hash, psl: psl,
-                    });
+            if psl >= self.cap { panic("Map insertion requires a vacant bucket"); }
+            let index = (start + psl) & mask;
+            let address = unsafe { self.entries.offset(index) };
+            let resident_hash = unsafe { (*address).hash };
+            if resident_hash == EMPTY || resident_hash == TOMBSTONE {
+                if resident_hash == TOMBSTONE { self.tombstones -= 1; }
+                if first < 0 { return (index, psl); }
+                // In probe order, insert before the first resident with a
+                // shorter distance. Shift back from the gap so every move
+                // has an unoccupied destination, including across wraparound.
+                let mut gap = index;
+                let inserted = (start + first) & mask;
+                while gap != inserted {
+                    let previous = (gap - 1) & mask;
+                    self.advance_bucket(previous, gap);
+                    gap = previous;
                 }
-                self.len = self.len + 1;
-                return if inserted_index < 0 { index } else { inserted_index };
+                return (inserted, first);
             }
-            if psl > slot.psl {
-                if inserted_index < 0 { inserted_index = index; }
-                swap(&mut slot.key, &mut key);
-                swap(&mut slot.value, &mut value);
-                swap(&mut slot.hash, &mut hash);
-                swap(&mut slot.psl, &mut psl);
-            }
-            psl = psl + 1;
-            index = (index + 1) & mask;
+            if first < 0 && psl > unsafe { (*address).psl } { first = psl; }
+            psl += 1;
         }
     }
 
@@ -1908,14 +1930,23 @@ implement<K: Hash + Eq, V> Drop for Map<K, V> {
 
 implement<K: Hash + Eq + Clone, V: Clone> Clone for Map<K, V> {
     fn clone(&self) -> Map<K, V> {
-        let mut new_map = Map.with_capacity(self.len);
-        // Direct iteration over entries to avoid associated type resolution issues
+        if self.len == 0 { return Map.new(); }
+        // Preserve the probe layout, including tombstones between colliding
+        // keys. Each live key and value still receives its own clone.
+        let mut new_map: Map<K, V> = Map.with_capacity(self.cap);
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-            if (entry.hash > 0) {
-                let key: &K = &entry.key;
-                let value: &V = &entry.value;
-                new_map.insert(key.clone(), value.clone());
+            let source = unsafe { self.slot_address(i) };
+            let hash = unsafe { (*source).hash };
+            if hash > 0 {
+                let key: K = self.key_at(i).clone();
+                let value: V = self.stored_value_at(i).clone();
+                let psl = unsafe { (*source).psl };
+                unsafe { @intrinsic("map_storage_init", &mut new_map, i, Slot { key, value, hash, psl }); }
+                new_map.len += 1;
+            } else if hash == TOMBSTONE {
+                let empty: *mut Slot<K, V> = unsafe { @intrinsic("ptr_offset_mut", new_map.entries, i) };
+                unsafe { (*empty).hash = TOMBSTONE; }
+                new_map.tombstones += 1;
             }
         }
         new_map
