@@ -228,6 +228,10 @@ implement ConnState {
         Result.Ok(Maybe.Some(packet))
     }
 
+    pub(in core.net.quic) fn install_handshake_keys(&mut self, tx: QuicSpaceKeys, rx: QuicSpaceKeys) {
+        self.keys.handshake = Maybe.Some((tx, rx));
+    }
+
     pub(in core.net.quic) fn install_application_keys(&mut self, tx: QuicSpaceKeys, rx: QuicSpaceKeys) {
         self.keys.app = Maybe.Some((tx, rx));
     }
@@ -352,7 +356,7 @@ implement QuicConnectionSm<Initial> {
         hs_keys_tx: QuicSpaceKeys,
         hs_keys_rx: QuicSpaceKeys,
     ) -> QuicConnectionSm<Handshake> {
-        self.inner.keys.handshake = Maybe.Some((hs_keys_tx, hs_keys_rx));
+        self.inner.install_handshake_keys(hs_keys_tx, hs_keys_rx);
         QuicConnectionSm { inner: self.inner }
     }
 }
@@ -366,7 +370,7 @@ implement QuicConnectionSm<Handshake> {
         app_keys_tx: QuicSpaceKeys,
         app_keys_rx: QuicSpaceKeys,
     ) -> QuicConnectionSm<OneRtt> {
-        self.inner.keys.app = Maybe.Some((app_keys_tx, app_keys_rx));
+        self.inner.install_application_keys(app_keys_tx, app_keys_rx);
         QuicConnectionSm { inner: self.inner }
     }
 

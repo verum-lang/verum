@@ -55,6 +55,7 @@ mount core.net.quic.connection_sm.dispatch.{CryptoChunk};
 mount core.net.tls13.handshake.client_sm.{ClientSm, StepOutput};
 mount core.net.tls13.handshake.server_sm.{ServerSm, ServerHandshakeStep};
 mount core.net.tls13.error.{TlsError};
+mount core.net.tls13.cipher_suite.CipherSuite;
 mount core.net.tls13.keyschedule.{TrafficSecret};
 
 // =============================================================================
@@ -362,6 +363,14 @@ implement HandshakeDriver {
 
     public fn completion(&self) -> Maybe<&HandshakeOutput> {
         match &self.connected_secrets { Maybe.Some(output) => Maybe.Some(output), Maybe.None => Maybe.None }
+    }
+
+    pub(in core.net.quic) fn handshake_traffic(&self) -> Maybe<(&CipherSuite, &TrafficSecret, &TrafficSecret)> {
+        match &self.role {
+            Maybe.Some(HandshakeRole.AsClient(machine)) => machine.handshake_traffic(),
+            Maybe.Some(HandshakeRole.AsServer(machine)) => machine.handshake_traffic(),
+            Maybe.None => Maybe.None,
+        }
     }
 }
 

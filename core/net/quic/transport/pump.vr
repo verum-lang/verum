@@ -38,9 +38,8 @@
 //  HP-protected + AEAD-sealed, then UDP-sent via transport.
 //
 
-//  4. **Phase promotion** — when handshake_driver reports keys ready,
-//  extract the traffic secrets + call `QuicConnection.promote_*`
-//  + discard Initial/Handshake keys per RFC 9001 §4.9.
+//  After each incoming packet, install any new TLS traffic keys before
+//  opening the next coalesced packet or sending the pending CRYPTO flight.
 //
 
 // =============================================================================
@@ -76,6 +75,7 @@ mount core.net.quic.transport.abstraction.{
 };
 
 mount core.net.tls13.cipher_suite.{HashKind, AeadKind};
+mount core.net.tls13.keyschedule.TrafficSecret;
 
 // =============================================================================
 // Pump error
@@ -269,13 +269,8 @@ implement ConnectionPump {
             Maybe.None => {},
         }
 
-        // 3. Drain outbound (accumulate + send).
-        self.drain_outbound(transport, now).await?;
-
-        // 4. Phase promotion bookkeeping.
         self.check_handshake_progress()?;
-
-        Result.Ok(())
+        self.drain_outbound(transport, now).await
     }
 
     /// Open and service this connection's datagram before exposing its new
@@ -334,6 +329,9 @@ implement ConnectionPump {
                 Result.Err(_) => return Result.Err(PumpError.QuicFrame("decode frames")),
             };
             self.accept_frames(space, pn, frames)?;
+            // The following packet in the same datagram can already use the
+            // secrets obtained from this packet's ServerHello or Finished.
+            self.check_handshake_progress()?;
             offset = offset + consumed;
         }
         if offset > 0 { path_control.on_inbound_bytes(&mut self.paths, data.len() as UInt64); }
@@ -474,11 +472,24 @@ implement ConnectionPump {
         Result.Ok(Maybe.None)
     }
 
-    // ==================== step 4: phase promotion ====================
+    // ==================== phase promotion ====================
 
     fn check_handshake_progress(&mut self) -> Result<(), PumpError> {
         match self.phase_tag {
             PumpPhase.PumpOneRtt | PumpPhase.PumpClosing | PumpPhase.PumpDraining => return Result.Ok(()),
+            PumpPhase.PumpInitial => {
+                let keys = match self.handshake.handshake_traffic() {
+                    Maybe.Some((suite, tx, rx)) => {
+                        let aead = suite.aead_kind();
+                        Maybe.Some(directional_packet_keys(&aead, tx, rx)?)
+                    },
+                    Maybe.None => Maybe.None,
+                };
+                if let Maybe.Some((sending, receiving)) = keys {
+                    self.connection.install_handshake_keys(sending, receiving);
+                    self.phase_tag = PumpPhase.PumpHandshake;
+                }
+            },
             _ => {},
         }
         let (hash, aead, tx, rx) = match self.handshake.completion() {
@@ -510,9 +521,16 @@ fn application_packet_keys(output: &HandshakeOutput) -> Result<(HashKind, AeadKi
         },
     };
     let aead = suite.aead_kind();
-    let tx_keys = derive_space_keys(tx, &aead).map_err(|_| PumpError.Crypto("derive application sending keys"))?;
-    let rx_keys = derive_space_keys(rx, &aead).map_err(|_| PumpError.Crypto("derive application receiving keys"))?;
+    let (tx_keys, rx_keys) = directional_packet_keys(&aead, tx, rx)?;
     Result.Ok((suite.hash_kind(), aead, tx_keys, rx_keys))
+}
+
+fn directional_packet_keys(aead: &AeadKind, tx: &TrafficSecret, rx: &TrafficSecret)
+    -> Result<(QuicSpaceKeys, QuicSpaceKeys), PumpError>
+{
+    let sending = derive_space_keys(tx, aead).map_err(|_| PumpError.Crypto("derive sending keys"))?;
+    let receiving = derive_space_keys(rx, aead).map_err(|_| PumpError.Crypto("derive receiving keys"))?;
+    Result.Ok((sending, receiving))
 }
 
 fn any_ack_eliciting(frames: &List<QuicFrame>) -> Bool {

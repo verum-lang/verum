@@ -202,6 +202,15 @@ implement ServerStepOutput {
 }
 
 implement ServerSm {
+    /// Negotiated cipher suite and local sending/receiving secrets for Handshake packets.
+    pub(in core.net) fn handshake_traffic(&self) -> Maybe<(&CipherSuite, &TrafficSecret, &TrafficSecret)> {
+        match self {
+            ServerSm.WaitClientFinishedSm(s) =>
+                Maybe.Some((&s.suite, &s.server_hs_traffic, &s.client_hs_traffic)),
+            _ => Maybe.None,
+        }
+    }
+
     public fn new(config: ServerConfig) -> ServerSm {
         ServerSm.new_session(Shared.new(config))
     }

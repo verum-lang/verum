@@ -237,6 +237,19 @@ implement StepOutput {
 }
 
 implement ClientSm {
+    /// Negotiated cipher suite and local sending/receiving secrets for Handshake packets.
+    pub(in core.net) fn handshake_traffic(&self) -> Maybe<(&CipherSuite, &TrafficSecret, &TrafficSecret)> {
+        let state = match self {
+            ClientSm.WaitEncryptedExtensionsSm(s) => s,
+            ClientSm.WaitCertOrCrSm(s) => &s.inner,
+            ClientSm.WaitCertSm(s) => &s.inner,
+            ClientSm.WaitCertVerifySm(s) => &s.inner,
+            ClientSm.WaitFinishedSm(s) => &s.inner,
+            _ => return Maybe.None,
+        };
+        Maybe.Some((&state.chosen_suite, &state.client_hs_traffic, &state.server_hs_traffic))
+    }
+
     /// Initial state; emit ClientHello.
     public fn new(config: Tls13ClientConfig) -> ClientSm {
         ClientSm.StartSm { config: config }

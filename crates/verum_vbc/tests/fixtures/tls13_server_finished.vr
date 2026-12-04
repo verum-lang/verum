@@ -49,7 +49,27 @@ fn take_completed_session() -> Maybe<ServerConnected> {
     }
 }
 
+fn check_handshake_directions() -> Bool {
+    let waiting = match waiting_for_client_finished() {
+        Result.Ok(state) => ServerSm.WaitClientFinishedSm(state),
+        Result.Err(_) => return false,
+    };
+    let (suite, sending, receiving) = match waiting.handshake_traffic() {
+        Maybe.Some(keys) => keys,
+        Maybe.None => return false,
+    };
+    // Independent HKDF-Expand-Label answers for this transcript and "quic key".
+    let label: [Byte; 8] = [113, 117, 105, 99, 32, 107, 101, 121];
+    let tx = match sending.expand_traffic_label(&label[..], 16) { Result.Ok(key) => key, _ => return false };
+    let rx = match receiving.expand_traffic_label(&label[..], 16) { Result.Ok(key) => key, _ => return false };
+    let server_key: [Byte; 16] = [0x36, 0x32, 0x31, 0x02, 0xae, 0xea, 0xb8, 0x5f, 0x0d, 0x9e, 0xfc, 0x7f, 0x64, 0xc9, 0xf1, 0x21];
+    let client_key: [Byte; 16] = [0xc4, 0x5e, 0x51, 0x33, 0x37, 0x5a, 0x68, 0x34, 0x51, 0x88, 0x62, 0xa8, 0x3a, 0xed, 0x53, 0x18];
+    suite.to_u16() == 0x1301 && constant_time_eq(tx.as_slice(), &server_key[..])
+        && constant_time_eq(rx.as_slice(), &client_key[..])
+}
+
 fn probe_server_finished() -> Int {
+    if !check_handshake_directions() { return 9; }
     let short = Finished { verify_data: [0_u8] };
     let short_mac: [Byte; 1] = [0];
     if short.verifies(&HashKind.Sha256, &short_mac[..]) { return 8; }

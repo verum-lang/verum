@@ -102,7 +102,7 @@ fn verified_client_finished_publishes_one_server_session_and_directional_keys() 
         ),
         "net/tls13/handshake/server_sm.vr",
         include_str!("fixtures/tls13_server_finished.vr"),
-        &[],
+        &[("net/tls13/handshake/server_sm.vr", "ServerSm.handshake_traffic")],
     );
     joined_task::check_both_images(module, "core.net.tls13.handshake.server_sm.probe_server_finished", 1);
 }
