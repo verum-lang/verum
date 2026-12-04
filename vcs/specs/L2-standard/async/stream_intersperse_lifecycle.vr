@@ -1,0 +1,109 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @description: Intersperse keeps the next owned item across a separator and releases it on cancellation.
+// @expected-exit: 0
+module verification.stream_intersperse;
+
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt, StreamIntersperse};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.maybe.Maybe;
+
+static mut polls: Int = 0;
+static mut clones: Int = 0;
+static mut items_dropped: Int = 0;
+static mut separators_dropped: Int = 0;
+
+type Token is { value: Int };
+implement Clone for Token {
+    fn clone(&self) -> Self {
+        unsafe { clones += 1; }
+        Token { value: self.value }
+    }
+}
+implement Drop for Token {
+    fn drop(&mut self) {
+        if self.value == 0 { unsafe { separators_dropped += 1; } }
+        else { unsafe { items_dropped += self.value; } }
+    }
+}
+
+type Feed is { position: Int };
+implement Stream for Feed {
+    type Item = Token;
+
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Token>> {
+        unsafe { polls += 1; }
+        if self.position == 0 {
+            self.position = 1;
+            return Poll.Ready(Maybe.Some(Token { value: 2 }));
+        }
+        if self.position == 1 { self.position = 2; return Poll.Pending; }
+        if self.position == 2 {
+            self.position = 3;
+            return Poll.Ready(Maybe.Some(Token { value: 3 }));
+        }
+        if self.position == 3 {
+            self.position = 4;
+            return Poll.Ready(Maybe.Some(Token { value: 5 }));
+        }
+        Poll.Ready(Maybe.None)
+    }
+}
+
+type Cursor is { stream: StreamIntersperse<Feed>, cx: Context };
+
+fn next(cursor: &mut Cursor) -> Poll<Maybe<Token>> {
+    cursor.stream.poll_next(&mut cursor.cx)
+}
+
+fn value(item: &Poll<Maybe<Token>>) -> Int {
+    match item {
+        Poll.Ready(Maybe.Some(token)) => token.value,
+        Poll.Ready(Maybe.None) => -2,
+        Poll.Pending => -1,
+    }
+}
+
+fn probe_separators() -> Int {
+    let wake = noop_waker();
+    let before = unsafe { items_dropped };
+    let start = unsafe { polls };
+    let emitted = unsafe { clones };
+    let first_start = {
+        let mut cursor = Cursor {
+            stream: Feed { position: 0 }.intersperse(Token { value: 0 }),
+            cx: Context.from_waker(&wake),
+        };
+        let retained = unsafe { separators_dropped };
+        { let item = next(&mut cursor); assert(value(&item) == 2 && unsafe { items_dropped } == before); }
+        assert(unsafe { items_dropped } == before + 2);
+        { let item = next(&mut cursor); assert(value(&item) == -1); }
+        { let item = next(&mut cursor); assert(value(&item) == 0); }
+        assert(unsafe { items_dropped } == before + 2 && unsafe { polls } == start + 3);
+        { let item = next(&mut cursor); assert(value(&item) == 3); }
+        assert(unsafe { polls } == start + 3);
+        { let item = next(&mut cursor); assert(value(&item) == 0); }
+        { let item = next(&mut cursor); assert(value(&item) == 5); }
+        { let item = next(&mut cursor); assert(value(&item) == -2); }
+        assert(unsafe { clones } == emitted + 2 && unsafe { items_dropped } == before + 10);
+        retained
+    };
+    assert(unsafe { separators_dropped } == first_start + 3 && unsafe { polls } == start + 5);
+    let second_start = {
+        let mut cursor = Cursor {
+            stream: Feed { position: 2 }.intersperse(Token { value: 0 }),
+            cx: Context.from_waker(&wake),
+        };
+        let retained = unsafe { separators_dropped };
+        { let item = next(&mut cursor); assert(value(&item) == 3); }
+        { let item = next(&mut cursor); assert(value(&item) == 0); }
+        assert(unsafe { items_dropped } == before + 13);
+        retained
+    };
+    if unsafe { items_dropped } == before + 18 && unsafe { separators_dropped } == second_start + 2 { 73 } else { -3 }
+}
+
+fn main() { assert(probe_separators() == 73); }

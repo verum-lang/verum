@@ -277,8 +277,8 @@ public type StreamExt is protocol extends Stream {
         StreamIntersperse {
             stream: self,
             separator,
-            next_sep: false,
-            item: Maybe.None,
+            started: false,
+            buffered: Poll.Pending,
         }
     }
 
@@ -1477,39 +1477,29 @@ implement<S: Stream> Stream for StreamPeekable<S> {
 public type StreamIntersperse<S: Stream> is {
     stream: S,
     separator: S.Item,
-    next_sep: Bool,
-    item: Maybe<S.Item>,
+    started: Bool,
+    buffered: Poll<Maybe<S.Item>>,
 };
 
-implement<S: Stream> Stream for StreamIntersperse<S>
-where S.Item: Clone
-{
-    type Item = S.Item;
-
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        if self.next_sep && self.item.is_some() {
-            self.next_sep = false;
-            return Poll.Ready(Maybe.Some(self.separator.clone()));
+fn poll_interspersed<A: Clone, S: Stream<Item = A>>(
+    source: &mut S, separator: &A, started: &mut Bool, buffered: &mut Poll<Maybe<A>>, cx: &mut Context,
+) -> Poll<Maybe<A>> {
+    if buffered.is_pending() {
+        let old: Poll<Maybe<A>> = @intrinsic("replace", buffered, source.poll_next(cx));
+        core.base.memory.drop(old);
+        if let Poll.Ready(Maybe.Some(_)) = &*buffered {
+            if *started { return Poll.Ready(Maybe.Some(separator.clone())); }
+            *started = true;
         }
+    }
+    @intrinsic("replace", buffered, Poll.Pending)
+}
 
-        if let Maybe.Some(item) = self.item.take() {
-            return Poll.Ready(Maybe.Some(item));
-        }
+implement<A: Clone, S: Stream<Item = A>> Stream for StreamIntersperse<S> {
+    type Item = A;
 
-        match self.stream.poll_next(cx) {
-            Poll.Ready(Maybe.Some(item)) => {
-                if self.next_sep {
-                    self.item = Maybe.Some(item);
-                    self.next_sep = false;
-                    Poll.Ready(Maybe.Some(self.separator.clone()))
-                } else {
-                    self.next_sep = true;
-                    Poll.Ready(Maybe.Some(item))
-                }
-            }
-            Poll.Ready(Maybe.None) => Poll.Ready(Maybe.None),
-            Poll.Pending => Poll.Pending,
-        }
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
+        poll_interspersed(&mut self.stream, &self.separator, &mut self.started, &mut self.buffered, cx)
     }
 }
 
