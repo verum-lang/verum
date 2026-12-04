@@ -177,6 +177,24 @@ impl ArrayResultFacts {
                 };
                 self.record_selected_result(destination, ArrayResultFact::IndexTensor);
             }
+            I::TensorExtended { sub_op, operands }
+                if crate::instruction::TensorSubOpcode::from_byte(*sub_op)
+                    == Some(crate::instruction::TensorSubOpcode::Where) =>
+            {
+                let Some(([dst, _, left, right], [])) = register_prefix(operands) else {
+                    self.clear();
+                    return false;
+                };
+                // Selection preserves the exact integer encoding and rank only
+                // when either choice has that representation. Shape and dtype
+                // equality are checked by WHERE before any result is issued.
+                let index_tensor = [left, right].into_iter()
+                    .all(|reg| self.get(reg) == Some(ArrayResultFact::IndexTensor));
+                self.forget(dst);
+                if index_tensor {
+                    self.record_selected_result(dst, ArrayResultFact::IndexTensor);
+                }
+            }
             I::MemExtended { sub_op, operands } if *sub_op == MemSubOpcode::X25519ScalarMult.to_byte() => {
                 let Ok((dst, _)) = crate::encoding::decode_x25519_operands(operands, &mut 0) else {
                     self.clear();
@@ -292,16 +310,20 @@ impl ArrayResultFacts {
 
 /// Read the destination and source before an extended scalar operation's immediates.
 fn scalar_register_pair(operands: &[u8]) -> Option<(Reg, &[u8])> {
+    let ([destination, _], rest) = register_prefix(operands)?;
+    Some((destination, rest))
+}
+
+fn register_prefix<const N: usize>(operands: &[u8]) -> Option<([Reg; N], &[u8])> {
     let mut cursor = 0;
-    let mut read = || {
+    let mut registers = [Reg(0); N];
+    for register in &mut registers {
         let start = cursor;
-        let register = decode_reg(operands, &mut cursor).ok()?;
+        *register = decode_reg(operands, &mut cursor).ok()?;
         let width = if register.0 < 128 { 1 } else { 2 };
-        (cursor - start == width).then_some(register)
-    };
-    let destination = read()?;
-    read()?;
-    Some((destination, &operands[cursor..]))
+        if cursor - start != width { return None; }
+    }
+    Some((registers, &operands[cursor..]))
 }
 
 /// Summarize one completed, straight-line executable body. This establishes the

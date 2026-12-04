@@ -30,6 +30,34 @@ fn selected_integer_storage_follows_moves_and_expires_on_overwrite() {
 }
 
 #[test]
+fn selection_requires_two_integer_storage_producers() {
+    use verum_vbc::{
+        array_storage::{ArrayResultFact, ArrayResultFacts},
+        instruction::{Instruction, Reg, TensorSubOpcode},
+    };
+
+    let mut facts = ArrayResultFacts::default();
+    for dst in [2, 3] {
+        facts.observe(&Instruction::TensorExtended {
+            sub_op: TensorSubOpcode::TensorFromSliceUsize.to_byte(),
+            operands: vec![dst, 1],
+        });
+    }
+    for (left, right, expected) in [(2, 3, true), (2, 1, false), (1, 3, false)] {
+        facts.observe(&Instruction::TensorExtended {
+            sub_op: TensorSubOpcode::Where.to_byte(),
+            operands: vec![4, 0, left, right],
+        });
+        assert_eq!(facts.get(Reg(4)), expected.then_some(ArrayResultFact::IndexTensor));
+    }
+    assert!(!facts.observe(&Instruction::TensorExtended {
+        sub_op: TensorSubOpcode::Where.to_byte(),
+        operands: vec![4, 0, 2, 3, 5],
+    }));
+    assert_eq!(facts.get(Reg(2)), None);
+}
+
+#[test]
 fn index_vector_preserves_integral_bits_and_rejects_invalid_reads() {
     let program = Parser::new(
         r#"

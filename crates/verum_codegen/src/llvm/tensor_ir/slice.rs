@@ -1,20 +1,5 @@
 use super::*;
-use verum_llvm::builder::Builder;
-use verum_llvm::types::IntType;
-use verum_llvm::values::{IntValue, PointerValue};
-
-/// Address an axis or element after the calling block has checked its index.
-fn word_slot<'ctx>(
-    b: &Builder<'ctx>,
-    word: IntType<'ctx>,
-    base: PointerValue<'ctx>,
-    index: IntValue<'ctx>,
-    name: &str,
-) -> Result<PointerValue<'ctx>> {
-    // SAFETY: axis arrays have TENSOR_MAX_DIMS cells. Tensor payload indices
-    // have separately been checked against the owning header's element count.
-    unsafe { b.build_in_bounds_gep(word, base, &[index], name).or_llvm_err() }
-}
+use super::storage::word_slot;
 
 impl<'ctx> TensorIR<'ctx> {
     /// Materialize a rectangular slice in row-major order. Each native payload

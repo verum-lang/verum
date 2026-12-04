@@ -1,5 +1,22 @@
 //! The native tensor allocator issues its receipt alongside its positive reference count.
 use super::*;
+use verum_llvm::builder::Builder;
+use verum_llvm::types::IntType;
+use verum_llvm::values::{IntValue, PointerValue};
+
+/// Address an axis or element after the calling block has checked its index.
+pub(super) fn word_slot<'ctx>(
+    b: &Builder<'ctx>,
+    word: IntType<'ctx>,
+    base: PointerValue<'ctx>,
+    index: IntValue<'ctx>,
+    name: &str,
+) -> Result<PointerValue<'ctx>> {
+    // SAFETY: axis arrays have TENSOR_MAX_DIMS cells. Tensor payload indices
+    // have separately been checked against the owning header's element count.
+    unsafe { b.build_in_bounds_gep(word, base, &[index], name).or_llvm_err() }
+}
+
 
 impl<'ctx> TensorIR<'ctx> {
     pub(super) fn emit_tensor_storage_check(&self, module: &Module<'ctx>) -> Result<()> {

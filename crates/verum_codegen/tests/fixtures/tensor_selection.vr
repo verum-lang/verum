@@ -1,0 +1,77 @@
+fn filled(shape: &[USize], value: Float, dtype: Int) -> TensorStorage {
+    @vbc(TENSOR_FILL, shape, value, dtype)
+}
+
+fn cell(storage: TensorStorage, index: Int) -> Float {
+    @vbc(TENSOR_GET_SCALAR, storage, index)
+}
+
+fn compare(a: Float, b: Float, op: Int, dtype: Int) -> Float {
+    let mask: TensorStorage = @vbc(TENSOR_CMP, filled(&[], a, dtype), filled(&[], b, dtype), op);
+    cell(mask, 0)
+}
+
+fn broadcast_and_choose(dtype: Int) {
+    let column = filled(&[2, 1], 0.0, dtype);
+    let a: TensorStorage = @vbc(TENSOR_SET_SCALAR, column, 1, -3.0);
+    let row = filled(&[2], 0.0, dtype);
+    let b: TensorStorage = @vbc(TENSOR_SET_SCALAR, row, 0, -4.0);
+    let mask: TensorStorage = @vbc(TENSOR_CMP, a, b, 5);
+    let x = filled(&[2, 2], 16777217.0, dtype);
+    let y = filled(&[2, 2], -0.0, dtype);
+    let output: TensorStorage = @vbc(TENSOR_WHERE, mask, x, y);
+    let rounded = if dtype == 0 { 16777216.0 } else { 16777217.0 };
+    assert(@vbc(TENSOR_STORAGE_DTYPE, mask) == 12);
+    assert(@vbc(TENSOR_STORAGE_DTYPE, output) == dtype);
+    assert(@vbc(TENSOR_STORAGE_RANK, output) == 2);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, output, 0) == 2);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, output, 1) == 2);
+    assert(cell(output, 0) == rounded && cell(output, 1) == rounded);
+    assert(cell(output, 2) == rounded);
+    assert(@intrinsic("f64_to_bits", cell(output, 3)) == @intrinsic("f64_to_bits", -0.0));
+}
+
+fn main() -> Int {
+    broadcast_and_choose(0);
+    broadcast_and_choose(1);
+    let nan: Float = @intrinsic("f64_from_bits", 0x7FF8000000000037);
+    assert(compare(nan, nan, 0, 1) == 0.0);
+    assert(compare(nan, 2.0, 1, 0) == 1.0);
+    assert(compare(2.0, nan, 2, 1) == 0.0);
+    assert(compare(nan, 2.0, 3, 0) == 0.0);
+    assert(compare(2.0, nan, 4, 1) == 0.0);
+    assert(compare(nan, nan, 5, 0) == 0.0);
+    assert(compare(-0.0, 0.0, 0, 1) == 1.0);
+    assert(compare(-4.0, -2.0, 2, 4) == 1.0);
+    assert(compare(-2.0, -4.0, 4, 5) == 1.0);
+    assert(compare(3.0, 3.0, 3, 1) == 1.0);
+    assert(compare(3.0, 3.0, 1, 1) == 0.0);
+    let scalar_mask: TensorStorage = @vbc(TENSOR_CMP, filled(&[], -2.0, 1), filled(&[], 3.0, 1), 2);
+    let scalar: TensorStorage = @vbc(TENSOR_WHERE, scalar_mask, filled(&[], 17.0, 1), filled(&[], 29.0, 1));
+    assert(@vbc(TENSOR_STORAGE_RANK, scalar) == 0 && cell(scalar, 0) == 17.0);
+    let empty = filled(&[0, 2], 1.0, 1);
+    let mask: TensorStorage = @vbc(TENSOR_CMP, empty, filled(&[1, 2], 0.0, 1), 5);
+    let output: TensorStorage = @vbc(TENSOR_WHERE, mask, empty, empty);
+    assert(@vbc(TENSOR_STORAGE_EXTENT, output, 0) == 0 && @vbc(TENSOR_STORAGE_EXTENT, output, 1) == 2);
+
+    exact_index_selection();
+    73
+}
+
+fn selected_index(mask: TensorStorage, left: &[USize], right: &[USize], index: USize) -> USize {
+    @vbc(TENSOR_INDEX_VALUE,
+        @vbc(TENSOR_WHERE, mask, @vbc(TENSOR_FROM_SLICE_USIZE, left), @vbc(TENSOR_FROM_SLICE_USIZE, right)),
+        index)
+}
+
+fn check_index_lanes(mask: TensorStorage, left: &[USize], right: &[USize]) {
+    assert(selected_index(mask, left, right, 0) == 9007199254740993);
+    assert(selected_index(mask, left, right, 1) == 11);
+}
+
+fn exact_index_selection() {
+    let initial = filled(&[2], -1.0, 1);
+    let scores: TensorStorage = @vbc(TENSOR_SET_SCALAR, initial, 0, 1.0);
+    let mask: TensorStorage = @vbc(TENSOR_CMP, scores, filled(&[2], 0.0, 1), 4);
+    check_index_lanes(mask, &[9007199254740993, 9007199254740995], &[7, 11]);
+}
