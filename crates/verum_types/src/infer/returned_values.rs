@@ -1994,6 +1994,22 @@ impl TypeChecker {
         facts.nodes.get(body.result).cloned()
     }
 
+    /// The source derivation starts with one node per formal parameter. Each
+    /// must occur exactly once inside the returned constructors. Their field
+    /// types come from the instantiated record and sum declarations.
+    pub(super) fn record_encloses_parameters(
+        &mut self, body: &ReturnedValue, parameters: &[Type], result: &Type, span: verum_ast::Span,
+    ) -> bool {
+        if !matches!(body.nodes.get(body.result), Some(ReturnedValueNode::Record { .. })) {
+            return false;
+        }
+        let Some(used) = constructor_inputs(body) else { return false };
+        parameters.iter().enumerate().all(|(index, _)| {
+            used.get(index) == Some(&true)
+                && matches!(body.nodes.get(index), Some(ReturnedValueNode::Parameter(input)) if *input == index)
+        }) && self.returned_body_types_with_calls(body, parameters, None, Some(result), span, &Map::new()).is_some()
+    }
+
     /// One flat type derivation serves source result inference and call-site
     /// payload reasoning. This supplies type facts, not permission to copy,
     /// mutate or drop a value; the ownership consumer checks those separately.

@@ -1,0 +1,65 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, future, join, ownership
+
+module public_join_children;
+mount core.async.future.Future;
+mount core.async.select.{join, join3, join4, join5};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+static mut SEEN: Int = 0;
+static mut ORDER: Int = 0;
+static mut DROPS: Int = 0;
+
+type affine Child is { id: Int, bit: Int, all: Int, polls: Int };
+implement Future for Child {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if (SEEN & self.bit) == 0 {
+            SEEN = SEEN | self.bit;
+            ORDER = ORDER * 10 + self.id;
+        }
+        self.polls += 1;
+        if SEEN == self.all { return Poll.Ready(self.id); }
+        if self.polls > 6 { return Poll.Ready(-1); }
+        cx.waker().wake_by_ref();
+        Poll.Pending
+    }
+}
+implement Drop for Child { fn drop(&mut self) { DROPS += 1; } }
+
+fn child(id: Int, bit: Int, all: Int) -> Child { Child { id, bit, all, polls: 0 } }
+
+fn probe_join2() -> Int {
+    SEEN = 0; ORDER = 0; DROPS = 0;
+    let (v1, v2) = async { join(child(1, 1, 3), child(2, 2, 3)).await };
+    if v1 == 1 && v2 == 2 && ORDER == 12 && DROPS == 2 { 73 } else { 1 }
+}
+
+fn probe_join3() -> Int {
+    SEEN = 0; ORDER = 0; DROPS = 0;
+    let (v1, v2, v3) = async { join3(child(1, 1, 7), child(2, 2, 7), child(3, 4, 7)).await };
+    if v1 == 1 && v2 == 2 && v3 == 3 && ORDER == 123 && DROPS == 3 { 73 } else { 1 }
+}
+
+fn probe_join4() -> Int {
+    SEEN = 0; ORDER = 0; DROPS = 0;
+    let (v1, v2, v3, v4) = async { join4(child(1, 1, 15), child(2, 2, 15), child(3, 4, 15), child(4, 8, 15)).await };
+    if v1 == 1 && v2 == 2 && v3 == 3 && v4 == 4 && ORDER == 1234 && DROPS == 4 { 73 } else { 1 }
+}
+
+fn probe_join5() -> Int {
+    SEEN = 0; ORDER = 0; DROPS = 0;
+    let (v1, v2, v3, v4, v5) = async { join5(child(1, 1, 31), child(2, 2, 31), child(3, 4, 31), child(4, 8, 31), child(5, 16, 31)).await };
+    if v1 == 1 && v2 == 2 && v3 == 3 && v4 == 4 && v5 == 5 && ORDER == 12345 && DROPS == 5 { 73 } else { 1 }
+}
+
+fn main() {
+    assert(probe_join2() == 73);
+    assert(probe_join3() == 73);
+    assert(probe_join4() == 73);
+    assert(probe_join5() == 73);
+}

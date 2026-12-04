@@ -128,28 +128,18 @@ impl TypeChecker {
         })
     }
 
-    /// All fields of the actual result receive a distinct argument of the
-    /// same instantiated type. The caller has already evaluated each argument
-    /// and can transfer its recorded loans just as for a record expression.
-    pub(in crate::infer) fn constructs_record_from_inputs(&self, span: Span, result: &Type, args: &[Expr]) -> bool {
-        use crate::context::ReturnedValueNode;
+    /// The caller can transfer its recorded loans when the selected function
+    /// encloses each argument in a field of the result, including sum payloads.
+    pub(in crate::infer) fn constructs_record_from_inputs(&mut self, span: Span, result: &Type, args: &[Expr]) -> bool {
         let Some((_, declaration)) = self.type_registry.callable_declaration(span) else { return false };
         if declaration.is_method() || !has_explicit_source_semantics(declaration) { return false; }
-        let Some(body) = self.type_registry.returned_value(span) else { return false };
-        let Some(ReturnedValueNode::Record { owner, fields }) = body.nodes.get(body.result) else { return false };
-        if !body.locals.is_empty() || !body.writes.is_empty() || fields.len() != args.len()
-            || self.conversion_nominal_head(result).is_none_or(|(nominal, _)| nominal != *owner)
-        { return false; }
+        let Some(body) = self.type_registry.returned_value(span).cloned() else { return false };
         let Some(Type::Function { params, contexts, .. }) = self.type_registry.explicit_input_target(span) else { return false };
-        let Some(types) = self.resolve_to_record_type(result) else { return false };
-        if params.len() != args.len() || contexts.as_ref().is_some_and(|c| !c.is_empty()) || types.len() != fields.len() { return false; }
-        let mut used = Set::new();
-        fields.iter().all(|(field, node)| {
-            let Some(ReturnedValueNode::Parameter(index)) = body.nodes.get(*node) else { return false };
-            let Some(actual) = args.get(*index).and_then(|arg| self.observed_operand_type(arg)) else { return false };
-            used.insert(*index) && types.get(field).is_some_and(|ty| self.types_equivalent(ty, &actual))
-                && self.types_equivalent(&self.unifier.apply(&params[*index]), &actual)
-        })
+        if params.len() != args.len() || contexts.as_ref().is_some_and(|c| !c.is_empty()) { return false; }
+        let params: List<_> = params.iter().map(|ty| self.unifier.apply(ty)).collect();
+        args.iter().zip(&params).all(|(arg, parameter)| self.observed_operand_type(arg)
+            .is_some_and(|actual| self.types_equivalent(parameter, &actual)))
+            && self.record_encloses_parameters(&body, &params, result, span)
     }
 
     /// A checked body can exclude shared arguments from its return. The caller
@@ -1215,6 +1205,7 @@ impl TypeChecker {
             }
             if verum_ast::source_signature::checked_receiver_results(&declaration).is_some_and(|conditions| !conditions.is_empty())
                 || verum_ast::source_signature::checked_borrowed_parameter_results(&declaration).is_some_and(|conditions| !conditions.is_empty())
+                || !verum_ast::source_signature::awaited_applications(&declaration).is_empty()
                 || verum_ast::source_signature::checked_consumed_results(&declaration).is_some_and(|conditions| !conditions.is_empty())
                 || verum_ast::source_signature::checked_consumed_applications(&declaration).is_some_and(|conditions| !conditions.is_empty()) {
                 let checked = self.scheme_from_source_function(&declaration, owner.as_str())?;

@@ -659,8 +659,14 @@ impl TypeChecker {
             }
             // No borrow of the polling Context or temporary Future can occur in
             // a returned value whose declared output contains no references.
-            if self.resolve_source_future(&subject, site)?.is_some_and(|resolution| !self.carries_stored_loan(&resolution.output)) {
-                return Ok(());
+            if let Some(resolution) = self.resolve_source_future(&subject, site)? {
+                if !self.carries_stored_loan(&resolution.output) {
+                    return Ok(());
+                }
+                // Polling the composed future also consumes children through the
+                // selected implementation's own receiver requirements.
+                let bound = crate::protocol::ProtocolBound::simple(Self::text_to_path(&requirement.protocol));
+                self.check_instantiated_receiver_conditions(&subject, std::slice::from_ref(&bound), site)?;
             }
             return self.prove_borrowed_parameter_result(requirement, &subject, site);
         }
