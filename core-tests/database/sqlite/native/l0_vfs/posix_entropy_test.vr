@@ -1,0 +1,27 @@
+module core.database.sqlite.native.l0_vfs.tests.posix_entropy;
+
+mount core.database.sqlite.native.l0_vfs.posix_vfs.PosixVfs;
+mount core.database.sqlite.native.l0_vfs.vfs_protocol.VfsProtocol;
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+@test
+fn returns_owned_entropy_across_the_darwin_chunk_size() {
+    let vfs = PosixVfs {};
+    assert_eq(vfs.random_bytes(0).expect("empty entropy request").len(), 0);
+
+    let first = vfs.random_bytes(300).expect("first entropy request");
+    let second = vfs.random_bytes(300).expect("second entropy request");
+    assert_eq(first.len(), 300);
+    assert_eq(second.len(), 300);
+
+    let mut distinct_prefix = false;
+    let mut distinct_tail = false;
+    let mut i = 0;
+    while i < first.len() {
+        if first[i] != second[i] {
+            if i < 256 { distinct_prefix = true; } else { distinct_tail = true; }
+        }
+        i = i + 1;
+    }
+    assert(distinct_prefix && distinct_tail);
+}

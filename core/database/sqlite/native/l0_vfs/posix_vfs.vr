@@ -547,8 +547,7 @@ implement VfsProtocol for PosixVfs {
         }
         let mut out: List<Byte> = List.with_capacity(len);
         out.resize(len, 0 as Byte);
-        let slice: &mut [Byte] = out.as_mut_slice();
-        match core.sys.common.random_bytes(slice) {
+        match core.sys.common.random_bytes(out.as_mut_slice()) {
             Result.Ok(_) => Result.Ok(out),
             Result.Err(_) => Result.Err(VfsError {
                 kind: IoFailure,
