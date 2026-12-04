@@ -200,11 +200,10 @@ implement ConsistentHashRing {
     fn sorted_positions(&self) -> List<UInt64> {
         // BTreeMap iterates in sorted order — collect the keys.
         let mut out: List<UInt64> = [];
-        let keys = self.positions.keys();
-        let mut iter = keys;
+        let mut iter = self.positions.keys();
         loop {
             match iter.next() {
-                Maybe.Some(k) => out.push(k),
+                Maybe.Some(k) => out.push(*k),
                 Maybe.None    => break,
             }
         }
