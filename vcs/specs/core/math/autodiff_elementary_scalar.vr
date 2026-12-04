@@ -1,0 +1,41 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 73
+// @tags: math, autodiff, gradient
+
+module autodiff_elementary_scalar;
+
+mount core.math.autodiff.{JVPResult, VJPResult, jvp, vjp};
+
+fn root_product(x: Float) -> Float { x.sqrt() * x }
+fn harmonic(x: Float) -> Float { x.sin() + x.cos() }
+fn tangent(x: Float) -> Float { x.tan() }
+
+fn near(actual: Float, expected: Float) -> Bool {
+    actual > expected - 0.0000001 && actual < expected + 0.0000001
+}
+
+fn probe_root_product() -> Int {
+    let forward: JVPResult<Float> = jvp(root_product, 9.0, -2.0);
+    let reverse: VJPResult<Float, Float> = vjp(root_product, 16.0);
+    if *forward.tangent() == -9.0 && reverse.pullback(3.0) == 18.0 { 73 } else { 41 }
+}
+
+fn probe_sine_and_cosine() -> Int {
+    let forward: JVPResult<Float> = jvp(harmonic, 3.141592653589793, 1.75);
+    let reverse: VJPResult<Float, Float> = vjp(harmonic, -1.5707963267948966);
+    if near(*forward.tangent(), -1.75) && near(reverse.pullback(-2.0), -2.0) { 73 } else { 41 }
+}
+
+fn probe_tangent() -> Int {
+    let forward: JVPResult<Float> = jvp(tangent, 0.7853981633974483, -2.0);
+    let reverse: VJPResult<Float, Float> = vjp(tangent, -0.7853981633974483);
+    if near(*forward.tangent(), -4.0) && near(reverse.pullback(3.0), 6.0) { 73 } else { 41 }
+}
+
+fn main() -> Int {
+    if probe_root_product() == 73 && probe_sine_and_cosine() == 73 && probe_tangent() == 73 {
+        73
+    } else { 41 }
+}

@@ -1,5 +1,7 @@
 //! Math extended opcode handler for VBC interpreter dispatch.
 
+use super::super::super::autodiff::TapeOp;
+use super::super::super::autodiff_record::record_unop;
 use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
@@ -40,6 +42,20 @@ pub(in super::super) fn handle_math_extended(
     dispatch_enveloped(state, math_extended_body)
 }
 
+fn unary_f64_with_derivative(
+    state: &mut InterpreterState,
+    operation: TapeOp,
+    evaluate: fn(f64) -> f64,
+) -> InterpreterResult<DispatchResult> {
+    let dst = read_reg(state)?;
+    let src = read_reg(state)?;
+    let input = lenient_f64(state.get_reg(src));
+    let result = evaluate(input);
+    state.set_reg(dst, Value::from_f64(result));
+    record_unop(state, operation, dst, src, input, result);
+    Ok(DispatchResult::Continue)
+}
+
 /// `MathExtended` sub-op arms. Invoked through
 /// [`dispatch_enveloped`](super::envelope::dispatch_enveloped), which owns the
 /// sub-op byte, the operand-length envelope and the pc reposition — an arm may
@@ -55,27 +71,9 @@ fn math_extended_body(
         // ================================================================
         // Trigonometric F64 (0x00-0x07)
         // ================================================================
-        Some(MathSubOpcode::SinF64) => {
-            let dst = read_reg(state)?;
-            let src = read_reg(state)?;
-            let x = lenient_f64(state.get_reg(src));
-            state.set_reg(dst, Value::from_f64(x.sin()));
-            Ok(DispatchResult::Continue)
-        }
-        Some(MathSubOpcode::CosF64) => {
-            let dst = read_reg(state)?;
-            let src = read_reg(state)?;
-            let x = lenient_f64(state.get_reg(src));
-            state.set_reg(dst, Value::from_f64(x.cos()));
-            Ok(DispatchResult::Continue)
-        }
-        Some(MathSubOpcode::TanF64) => {
-            let dst = read_reg(state)?;
-            let src = read_reg(state)?;
-            let x = lenient_f64(state.get_reg(src));
-            state.set_reg(dst, Value::from_f64(x.tan()));
-            Ok(DispatchResult::Continue)
-        }
+        Some(MathSubOpcode::SinF64) => unary_f64_with_derivative(state, TapeOp::Sin, f64::sin),
+        Some(MathSubOpcode::CosF64) => unary_f64_with_derivative(state, TapeOp::Cos, f64::cos),
+        Some(MathSubOpcode::TanF64) => unary_f64_with_derivative(state, TapeOp::Tan, f64::tan),
         Some(MathSubOpcode::AsinF64) => {
             let dst = read_reg(state)?;
             let src = read_reg(state)?;
@@ -399,13 +397,7 @@ fn math_extended_body(
         // ================================================================
         // Root/Power F64 (0x38-0x3F)
         // ================================================================
-        Some(MathSubOpcode::SqrtF64) => {
-            let dst = read_reg(state)?;
-            let src = read_reg(state)?;
-            let x = lenient_f64(state.get_reg(src));
-            state.set_reg(dst, Value::from_f64(x.sqrt()));
-            Ok(DispatchResult::Continue)
-        }
+        Some(MathSubOpcode::SqrtF64) => unary_f64_with_derivative(state, TapeOp::Sqrt, f64::sqrt),
         Some(MathSubOpcode::CbrtF64) => {
             let dst = read_reg(state)?;
             let src = read_reg(state)?;

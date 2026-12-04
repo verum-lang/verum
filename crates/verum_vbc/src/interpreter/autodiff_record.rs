@@ -207,6 +207,7 @@ fn saved_for_unop(op: TapeOp, xv: f64, result: f64) -> Option<Option<SavedValue>
         TapeOp::Log | TapeOp::Abs | TapeOp::Atanh => Some(xv),
         TapeOp::Sin => Some(xv.cos()),
         TapeOp::Cos => Some(xv.sin()),
+        TapeOp::Tan => Some(1.0 + result * result),
         TapeOp::Sinh => Some(xv.cosh()),
         TapeOp::Cosh => Some(xv.sinh()),
         // Anything reaching here is not on the recorded-op list.
@@ -618,6 +619,7 @@ pub(crate) fn unary_float_tape_op_by_name(name: &str) -> Option<TapeOp> {
         "ln" => TapeOp::Log,
         "sin" => TapeOp::Sin,
         "cos" => TapeOp::Cos,
+        "tan" => TapeOp::Tan,
         "abs" => TapeOp::Abs,
         // The FREE-FUNCTION half (T1235b). These four have no arm in
         // `method_dispatch.rs` at all — `x.tanh()` falls through the
@@ -647,6 +649,7 @@ pub(crate) fn unary_float_tape_op(sub_op: u8) -> Option<TapeOp> {
         4 => TapeOp::Log,
         5 => TapeOp::Sin,
         6 => TapeOp::Cos,
+        7 => TapeOp::Tan,
         14 => TapeOp::Sinh,
         15 => TapeOp::Cosh,
         16 => TapeOp::Tanh,

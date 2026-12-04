@@ -1793,6 +1793,9 @@ impl Intrinsic {
             | CodegenStrategy::TargetHasAtomic | CodegenStrategy::TargetHasFeature
             | CodegenStrategy::TypeLayout(_) | CodegenStrategy::TypeIdentity
             | CodegenStrategy::TypeInspect(_)
+            | CodegenStrategy::MathExtendedOpcode(
+                MathSubOpcode::SqrtF64 | MathSubOpcode::SinF64 | MathSubOpcode::CosF64 | MathSubOpcode::TanF64,
+            )
             | CodegenStrategy::InlineSequence(InlineSequenceId::NullPtr) => IntrinsicCallBound::Pure,
             // Both tiers compute the result from scalar operands and construct
             // a fresh Maybe value. Overflow is represented in that value; the

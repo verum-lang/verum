@@ -110,6 +110,8 @@ pub enum TapeOp {
     Sin,
     /// Cosine function.
     Cos,
+    /// Circular tangent function.
+    Tan,
     /// Hyperbolic tangent.
     Tanh,
     /// Sigmoid activation.
@@ -1109,14 +1111,9 @@ fn compute_vjp(
             Some(vec![dx])
         }
 
-        TapeOp::Sin => {
-            // d/dx sin(x) = cos(x)
-            // VJP: dx = dout * cos(x)
-            if entry.saved.is_empty() {
-                return None;
-            }
-            let cos_x = get_saved_tensor(&entry.saved[0])?; // We save cos(x) during forward
-            let dx = tensor_mul(out_grad, cos_x)?;
+        TapeOp::Sin | TapeOp::Tan => {
+            let slope = get_saved_tensor(entry.saved.first()?)?;
+            let dx = tensor_mul(out_grad, slope)?;
             Some(vec![dx])
         }
 
@@ -1855,15 +1852,10 @@ fn compute_jvp(
             tensor_div(&half_dx, sqrt_x)
         }
 
-        TapeOp::Sin => {
-            // d/dx sin(x) = cos(x)
-            // JVP: d_out = d_x * cos(x)
-            if entry.saved.is_empty() {
-                return None;
-            }
-            let cos_x = get_saved_tensor(&entry.saved[0])?; // cos(x) saved during forward
+        TapeOp::Sin | TapeOp::Tan => {
+            let slope = get_saved_tensor(entry.saved.first()?)?;
             let dx = input_tangents.first()?.clone()?;
-            tensor_mul(&dx, cos_x)
+            tensor_mul(&dx, slope)
         }
 
         TapeOp::Cos => {
