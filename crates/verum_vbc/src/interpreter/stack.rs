@@ -101,6 +101,8 @@ pub struct CallStack {
     /// drops entries above the new depth, so lookups never see a stale
     /// table from a dead frame.
     generic_witnesses: Vec<(usize, Box<[crate::types::TypeRef]>)>,
+    /// Nursery scopes travel with this task's call frames across scheduler turns.
+    nursery_scopes: verum_common::List<(usize, u64)>,
 }
 
 impl Default for CallStack {
@@ -121,6 +123,7 @@ impl CallStack {
             frames: Vec::with_capacity(32),
             max_depth,
             generic_witnesses: Vec::new(),
+            nursery_scopes: Default::default(),
         }
     }
 
@@ -179,7 +182,26 @@ impl CallStack {
         {
             self.generic_witnesses.pop();
         }
+        while self.nursery_scopes.last().is_some_and(|(depth, _)| *depth > self.frames.len()) {
+            self.nursery_scopes.pop();
+        }
         Ok(popped)
+    }
+
+    pub(crate) fn enter_nursery(&mut self, id: u64) {
+        self.nursery_scopes.push((self.frames.len(), id));
+    }
+
+    pub(crate) fn current_nursery(&self) -> Option<u64> {
+        self.nursery_scopes.last().map(|(_, id)| *id)
+    }
+
+    pub(crate) fn exit_nursery(&mut self, id: u64) -> bool {
+        if self.nursery_scopes.last() != Some(&(self.frames.len(), id)) {
+            return false;
+        }
+        self.nursery_scopes.pop();
+        true
     }
 
     /// Attach a `CallG`-delivered generic-witness table to the CURRENT
@@ -277,6 +299,7 @@ impl CallStack {
     /// Clears all frames.
     pub fn clear(&mut self) {
         self.frames.clear();
+        self.nursery_scopes.clear();
     }
 
     /// Returns an iterator over frames from bottom to top.

@@ -6,10 +6,10 @@
 //! NurseryCancel (0xAB), NurseryConfig (0xAC), NurseryError (0xAD)
 
 use super::super::super::error::{InterpreterError, InterpreterResult};
-use super::super::super::state::{GeneratorId, InterpreterState, TaskId, TaskStatus};
+use super::super::super::state::{GeneratorId, InterpreterState, NurseryStatus, TaskId, TaskStatus};
 use super::super::DispatchResult;
 use super::super::{
-    alloc_list_from_values, call_closure_sync, dispatch_loop_table_with_entry_depth,
+    alloc_list_from_values, dispatch_loop_table_with_entry_depth,
     execute_pending_task,
 };
 use super::bytecode_io::*;
@@ -133,6 +133,9 @@ pub(super) fn spawn(
     let task_id = state
         .tasks
         .spawn_function(func_id, arg_values, parent_contexts, call);
+    if let Some(id) = state.call_stack.current_nursery() {
+        state.nurseries.get_mut(id).expect("entered nursery").attach_task(task_id, func_id);
+    }
 
     state.set_reg(dst, Value::from_i64(encode_task_id(task_id)));
 
@@ -541,35 +544,27 @@ pub(in super::super) fn handle_nursery_init(
 pub(in super::super) fn handle_nursery_spawn(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
+    let dst = read_reg(state)?;
     let nursery_reg = read_reg(state)?;
     let task_reg = read_reg(state)?;
 
-    let nursery_val = state.get_reg(nursery_reg);
     let task_val = state.get_reg(task_reg);
-    let nursery_id = nursery_val.as_i64() as u64;
+    let nursery_id = checked_nursery_id(state, nursery_reg)?;
 
-    if task_val.is_ptr() && !task_val.is_nil() {
-        // Closure -- register for deferred execution
-        if let Some(nursery) = state.nurseries.get_mut(nursery_id) {
-            nursery.spawn_closure(task_val);
-        }
-    } else if task_val.is_int() {
-        // Task ID from a previous Spawn -- link to this nursery
-        let task_id = TaskId(task_val.as_i64() as u64);
-        if let Some(task) = state.tasks.get(task_id) {
-            let func_id = task.func_id;
-            let result = task.result;
-            let status = task.status;
-            state.nurseries.spawn_task(nursery_id, func_id);
-            if let Some(nursery) = state.nurseries.get_mut(nursery_id)
-                && let Some(ntask) = nursery.tasks.last_mut()
-            {
-                ntask.status = status;
-                ntask.result = result;
-            }
-        }
-    }
-
+    let (id, function) = if let Some(id) = task_val.try_as_i64().and_then(decode_task_id) {
+        let task = state.tasks.get(id).ok_or(InterpreterError::TaskFailed { task_id: id })?;
+        (id, task.func_id)
+    } else {
+        let (function, _) = super::super::synchronous_callable(state, task_val)?;
+        let contexts = state.context_stack.clone_entries();
+        (state.tasks.spawn_closure_deferred_with_contexts(task_val, contexts), function)
+    };
+    let nursery = state.nurseries.get_mut(nursery_id).expect("checked nursery");
+    let child = match nursery.tasks.iter().find(|child| child.scheduled == Some(id)) {
+        Some(child) => child.task_id,
+        None => nursery.attach_task(id, function),
+    };
+    state.set_reg(dst, Value::from_i64(child as i64));
     Ok(DispatchResult::Continue)
 }
 
@@ -577,84 +572,51 @@ pub(in super::super) fn handle_nursery_spawn(
 pub(in super::super) fn handle_nursery_await(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let nursery_reg = read_reg(state)?;
+    let retry_pc = state.pc() - 1;
     let success_reg = read_reg(state)?;
+    let nursery_reg = read_reg(state)?;
 
-    let nursery_val = state.get_reg(nursery_reg);
-    let nursery_id = nursery_val.as_i64() as u64;
+    let nursery_id = checked_nursery_id(state, nursery_reg)?;
 
-    // Collect pending closures from the nursery before executing
-    let pending_closures: Vec<(usize, Value)> =
-        if let Some(nursery) = state.nurseries.get(nursery_id) {
-            nursery
-                .tasks
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.status == TaskStatus::Pending && t.closure_val.is_some())
-                .filter_map(|(i, t)| t.closure_val.map(|v| (i, v)))
-                .collect()
-        } else {
-            Vec::new()
+    let nursery = state.nurseries.get_mut(nursery_id).expect("checked nursery");
+    let child_count = nursery.tasks.len();
+    nursery.status = NurseryStatus::Awaiting;
+    for index in 0..child_count {
+        let child = &mut state.nurseries.get_mut(nursery_id).expect("checked nursery").tasks[index];
+        if child.status != TaskStatus::Pending {
+            continue;
+        }
+        let id = *child.scheduled.get_or_insert_with(|| {
+            let contexts = state.context_stack.clone_entries();
+            match child.closure_val.take() {
+                Some(closure) => state.tasks.spawn_closure_deferred_with_contexts(closure, contexts),
+                None => state.tasks.spawn_deferred_with_contexts(child.func_id, Default::default(), contexts),
+            }
+        });
+        let (status, result, error) = match super::super::task_turn::task_result(state, id, retry_pc) {
+            Ok(Some(value)) => (TaskStatus::Completed, Some(value), None),
+            Ok(None) => return Ok(DispatchResult::Continue),
+            Err(error) if super::panic_runtime::panic_class_message(&error).is_some()
+                || matches!(error, InterpreterError::TaskFailed { .. }) => {
+                let thrown = state.tasks.get_mut(id).and_then(|task| task.thrown_value.take());
+                let value = nursery_failure(state, thrown, error)?;
+                (TaskStatus::Failed, None, Some(value))
+            }
+            Err(error) => return Err(error),
         };
-
-    // Execute each pending closure
-    for (task_idx, closure_val) in pending_closures {
-        match call_closure_sync(state, closure_val, &[]) {
-            Ok(result) => {
-                if let Some(nursery) = state.nurseries.get_mut(nursery_id)
-                    && let Some(task) = nursery.tasks.get_mut(task_idx)
-                {
-                    task.status = TaskStatus::Completed;
-                    task.result = Some(result);
-                }
-            }
-            Err(e) => {
-                // Preserve error message instead of dropping it silently.
-                // Store the formatted error as a Verum string value in both
-                // task.error and nursery.accumulated_error for downstream inspection.
-                let err_str = format!("{}", e);
-                let err_value = alloc_string_value(state, &err_str).unwrap_or(Value::nil());
-                if let Some(nursery) = state.nurseries.get_mut(nursery_id) {
-                    if let Some(task) = nursery.tasks.get_mut(task_idx) {
-                        task.status = TaskStatus::Failed;
-                        task.error = Some(err_value);
-                    }
-                    nursery.accumulated_error = Some(err_value);
-                }
-            }
+        let nursery = state.nurseries.get_mut(nursery_id).expect("checked nursery");
+        let child = &mut nursery.tasks[index];
+        child.status = status;
+        child.result = result;
+        child.error = error;
+        if nursery.accumulated_error.is_none() {
+            nursery.accumulated_error = error;
         }
     }
-
-    // Also execute any tasks that were linked from Spawn (not closures)
-    let linked_task_ids: Vec<(usize, FunctionId)> =
-        if let Some(nursery) = state.nurseries.get(nursery_id) {
-            nursery
-                .tasks
-                .iter()
-                .enumerate()
-                .filter(|(_, t)| t.status == TaskStatus::Pending && t.closure_val.is_none())
-                .map(|(i, t)| (i, t.func_id))
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-    for (task_idx, _func_id) in linked_task_ids {
-        if let Some(nursery) = state.nurseries.get_mut(nursery_id)
-            && let Some(task) = nursery.tasks.get_mut(task_idx)
-        {
-            task.status = TaskStatus::Completed;
-            task.result = Some(Value::unit());
-        }
-    }
-
-    let all_ok = if let Some(nursery) = state.nurseries.get(nursery_id) {
-        !nursery.has_error()
-    } else {
-        true
-    };
-
-    state.set_reg(success_reg, Value::from_bool(all_ok));
+    let nursery = state.nurseries.get_mut(nursery_id).expect("checked nursery");
+    nursery.status = NurseryStatus::Completed;
+    let success = !nursery.has_error();
+    state.set_reg(success_reg, Value::from_bool(success));
 
     Ok(DispatchResult::Continue)
 }
@@ -665,12 +627,11 @@ pub(in super::super) fn handle_nursery_cancel(
 ) -> InterpreterResult<DispatchResult> {
     let nursery_reg = read_reg(state)?;
 
-    let nursery_val = state.get_reg(nursery_reg);
-    let nursery_id = nursery_val.as_i64() as u64;
+    let nursery_id = checked_nursery_id(state, nursery_reg)?;
 
     // Mark all pending tasks as cancelled with a descriptive error so the
     // parent nursery can distinguish cancellation from silent nil failures.
-    let cancel_err = alloc_string_value(state, "nursery cancelled").unwrap_or(Value::nil());
+    let cancel_err = alloc_string_value(state, "nursery cancelled")?;
     if let Some(nursery) = state.nurseries.get_mut(nursery_id) {
         for task in &mut nursery.tasks {
             if task.status == TaskStatus::Pending {
@@ -683,28 +644,72 @@ pub(in super::super) fn handle_nursery_cancel(
     Ok(DispatchResult::Continue)
 }
 
-/// NurseryConfig (0xAC) - Configure nursery options.
+fn checked_nursery_id(state: &InterpreterState, reg: Reg) -> InterpreterResult<u64> {
+    state.get_reg(reg).try_as_i64()
+        .and_then(|id| u64::try_from(id).ok())
+        .filter(|id| state.nurseries.get(*id).is_some())
+        .ok_or_else(|| InterpreterError::InvalidBytecode {
+            pc: state.pc() as usize, message: "expected a live nursery handle".into(),
+        })
+}
+
+/// A recover parameter is the declared NurseryError. A task may also terminate with
+/// an unhandled throw or a VM panic; preserve that diagnostic inside its Panic variant.
+fn nursery_failure(
+    state: &mut InterpreterState,
+    thrown: Option<Value>,
+    cause: InterpreterError,
+) -> InterpreterResult<Value> {
+    let Some(error_type) = state.type_name_index.get("core.async.nursery.NurseryError").copied() else {
+        return Err(cause);
+    };
+    if let Some(value) = thrown.filter(Value::is_ptr) {
+        let payload = value.as_ptr::<u8>().wrapping_add(crate::interpreter::heap::OBJECT_HEADER_SIZE);
+        if state.heap.get_object(payload).is_some_and(|object| object.type_id() == error_type) {
+            return Ok(value);
+        }
+    }
+    let tag = state.module.get_type(error_type).and_then(|descriptor| {
+        descriptor.variants.iter().find(|variant| {
+            state.module.get_string(variant.name) == Some("Panic") && variant.arity == 1
+        }).map(|variant| variant.tag)
+    });
+    let Some(tag) = tag else { return Err(cause); };
+    let message = match super::panic_runtime::panic_class_message(&cause) {
+        Some(message) => alloc_string_value(state, message)?,
+        None => alloc_string_value(state, &cause.to_string())?,
+    };
+    super::method_dispatch::alloc_variant_with_payload(state, error_type, tag, message)
+}
+
+/// NurseryConfig (0xAC) carries the option between the nursery and value registers.
 pub(in super::super) fn handle_nursery_config(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let nursery_reg = read_reg(state)?;
-    let config_reg = read_reg(state)?;
-
-    let nursery_val = state.get_reg(nursery_reg);
-    let config_val = state.get_reg(config_reg);
-    let nursery_id = nursery_val.as_i64() as u64;
-    let config_int = config_val.as_i64();
-
-    if let Some(nursery) = state.nurseries.get_mut(nursery_id) {
-        let config_type = (config_int >> 32) & 0xFF;
-        let config_value = config_int & 0xFFFFFFFF;
-        match config_type {
-            0 => nursery.timeout_ms = config_value as u64,
-            1 => nursery.max_tasks = config_value as u64,
-            _ => {} // Unknown config -- ignore
-        }
+    let option = read_varint(state)?;
+    let value = read_reg(state)?;
+    let nursery = checked_nursery_id(state, nursery_reg)?;
+    let argument = match option {
+        0..=2 => state.get_reg(value).try_as_i64()
+            .and_then(|value| u64::try_from(value).ok())
+            .filter(|value| option != 2 || *value <= 2)
+            .ok_or_else(|| InterpreterError::InvalidBytecode {
+                pc: state.pc() as usize, message: "invalid nursery option value".into(),
+            })?,
+        3 | 4 => 0,
+        _ => return Err(InterpreterError::InvalidBytecode {
+            pc: state.pc() as usize, message: "unknown nursery option".into(),
+        }),
+    };
+    match option {
+        3 => state.call_stack.enter_nursery(nursery),
+        4 if !state.call_stack.exit_nursery(nursery) => return Err(InterpreterError::InvalidBytecode {
+            pc: state.pc() as usize, message: "nursery exit does not match the entered scope".into(),
+        }),
+        4 => {}
+        _ => state.nurseries.configure(nursery, option as u8, argument),
     }
-
     Ok(DispatchResult::Continue)
 }
 
@@ -715,19 +720,10 @@ pub(in super::super) fn handle_nursery_error(
     let dst = read_reg(state)?;
     let nursery_reg = read_reg(state)?;
 
-    let nursery_val = state.get_reg(nursery_reg);
-    let nursery_id = nursery_val.as_i64() as u64;
+    let nursery_id = checked_nursery_id(state, nursery_reg)?;
 
-    if let Some(nursery) = state.nurseries.get(nursery_id) {
-        if let Some(err_val) = nursery.accumulated_error {
-            state.set_reg(dst, err_val);
-        } else {
-            state.set_reg(dst, Value::nil());
-        }
-    } else {
-        state.set_reg(dst, Value::nil());
-    }
-
+    let error = state.nurseries.get_error(nursery_id).unwrap_or(Value::nil());
+    state.set_reg(dst, error);
     Ok(DispatchResult::Continue)
 }
 

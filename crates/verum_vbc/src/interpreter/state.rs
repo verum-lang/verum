@@ -1608,6 +1608,8 @@ pub struct Task {
     pub result: Option<Value>,
     /// Original execution failure for observers that arrive after a scheduler turn.
     pub(super) error: Option<Box<InterpreterError>>,
+    /// The source value of an uncaught Throw, available to the nursery's recover block.
+    pub(super) thrown_value: Option<Value>,
     pub(crate) call: SpawnCall,
     /// Deferred argument values (for cooperative scheduling).
     /// Stored at spawn time, consumed when the task is actually executed.
@@ -1700,6 +1702,7 @@ impl TaskQueue {
             saved_pc: 0,
             result: None,
             error: None,
+            thrown_value: None,
             call: SpawnCall::default(),
             arg_values: Vec::new(),
             closure_val: None,
@@ -1743,6 +1746,7 @@ impl TaskQueue {
             saved_pc: 0,
             result: None,
             error: None,
+            thrown_value: None,
             call,
             arg_values: args,
             closure_val: None,
@@ -1778,6 +1782,7 @@ impl TaskQueue {
             saved_pc: 0,
             result: None,
             error: None,
+            thrown_value: None,
             call: SpawnCall::default(),
             arg_values: Vec::new(),
             closure_val: Some(closure_val),
@@ -2239,6 +2244,8 @@ pub struct NurseryTask {
     pub error: Option<Value>,
     /// Deferred closure value (for cooperative scheduling).
     pub closure_val: Option<Value>,
+    /// A task already submitted to the scheduler keeps its original arguments and witnesses.
+    pub(crate) scheduled: Option<TaskId>,
 }
 
 /// A nursery instance.
@@ -2291,6 +2298,7 @@ impl Nursery {
             result: None,
             error: None,
             closure_val: None,
+            scheduled: None,
         });
 
         task_id
@@ -2308,9 +2316,16 @@ impl Nursery {
             result: None,
             error: None,
             closure_val: Some(closure_val),
+            scheduled: None,
         });
 
         task_id
+    }
+
+    pub(crate) fn attach_task(&mut self, task: TaskId, function: FunctionId) -> u64 {
+        let index = self.spawn(function);
+        self.tasks[index as usize].scheduled = Some(task);
+        index
     }
 
     /// Returns true if all tasks are completed.

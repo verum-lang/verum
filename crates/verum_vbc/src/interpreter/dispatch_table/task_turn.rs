@@ -197,6 +197,9 @@ pub(in crate::interpreter) fn run_one_turn(
         }
         Err(error) => {
             state.tasks.fail_with(id, error.clone());
+            if let Some(PendingException::Thrown(value)) = activation.current_exception {
+                state.tasks.get_mut(id).expect("failed child").thrown_value = Some(value);
+            }
             Err(error)
         }
     }

@@ -34741,6 +34741,9 @@ impl VbcCodegen {
                 nursery: nursery_handle,
                 dst: error_reg,
             });
+            self.ctx.emit(Instruction::NurseryExit {
+                nursery: nursery_handle,
+            });
             self.ctx.emit(Instruction::Throw { error: error_reg });
             self.ctx.free_temp(error_reg);
         }

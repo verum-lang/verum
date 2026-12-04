@@ -1,0 +1,250 @@
+//! Lexical nurseries observe the tasks that actually ran, including after a task switch.
+#![cfg(feature = "codegen")]
+
+#[path = "support/stdlib_client.rs"]
+mod stdlib_client;
+
+use verum_vbc::interpreter::{Interpreter, InterpreterError};
+use verum_vbc::{
+    VbcModule,
+    instruction::{Instruction, Reg, RegRange},
+};
+use verum_vbc::{deserialize::deserialize_module_validated, serialize::serialize_module};
+
+const SYMBOLS: &str = "mod.vr prelude\nbase/mod.vr mount:Heap\nbase/memory.vr Heap\ncollections/mod.vr mount:List\ncollections/list.vr List\nbase/result.vr Error\nasync/nursery.vr NurseryError";
+const CLIENT: &str = r#"
+    module nursery_client;
+    mount core.async.nursery.NurseryError;
+    static mut total: Int = 0;
+    async fn add(delta: Int) -> Int {
+        unsafe { total += delta; }
+        delta
+    }
+    async fn failed() -> Int {
+        throw NurseryError.Panic("child 37")
+    }
+    async fn raw_failure() -> Int { throw 37 }
+    pub async fn empty_scope() -> Int {
+        nursery { };
+        73
+    }
+    pub async fn configured() -> Int {
+        unsafe { total = 0; }
+        nursery(timeout: 1000, max_tasks: 3, on_error: wait_all) {
+            spawn add(11);
+            nursery(on_error: fail_fast) { spawn add(29); };
+            spawn { add(33).await; };
+        };
+        unsafe { total }
+    }
+    async fn parent(delta: Int) -> Int {
+        nursery { spawn add(delta); };
+        delta
+    }
+    pub async fn switched() -> Int {
+        unsafe { total = 0; }
+        nursery(on_error: cancel_all) {
+            spawn parent(31);
+            spawn parent(42);
+        };
+        unsafe { total }
+    }
+    pub async fn recovered() -> Int {
+        unsafe { total = 0; }
+        let value = nursery(on_error: wait_all) {
+            spawn failed();
+            spawn add(36);
+            0
+        } recover |error| {
+            match error {
+                NurseryError.Panic(message) => if message == "child 37" { 37 } else { -1 },
+                _ => -2,
+            }
+        };
+        value + unsafe { total }
+    }
+    pub async fn propagated() -> Int {
+        nursery { spawn raw_failure(); };
+        0
+    }
+    pub async fn raw_cause() -> Int {
+        nursery { spawn raw_failure(); 0 } recover |fault| {
+            match fault {
+                NurseryError.Panic(message) => if message == "unhandled exception: 37" { 73 } else { -1 },
+                _ => -2,
+            }
+        }
+    }
+    fn add_thirty_three() -> Int { unsafe { total += 33; } 33 }
+    fn read_total() -> Int { unsafe { total } }
+    fn explicit() -> Int { 0 }
+"#;
+
+#[test]
+fn scoped_children_run_once_and_propagate_failure() {
+    let source = stdlib_client::module(SYMBOLS, CLIENT);
+    let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    for (layer, image) in [("source", source), ("wire", wire)] {
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        for name in [
+            "empty_scope",
+            "configured",
+            "switched",
+            "recovered",
+            "raw_cause",
+        ] {
+            let entry = vm
+                .state
+                .module
+                .find_function_by_name(&format!("nursery_client.{name}"))
+                .unwrap();
+            let result = vm
+                .execute_function(entry)
+                .unwrap_or_else(|error| panic!("{layer} {name}: {error}"));
+            assert_eq!(result.try_as_i64(), Some(73), "{layer} {name}");
+        }
+        let entry = vm
+            .state
+            .module
+            .find_function_by_name("nursery_client.propagated")
+            .unwrap();
+        let error = vm.execute_function(entry).unwrap_err();
+        assert!(
+            matches!(error, InterpreterError::Panic { ref message } if message.contains("37")),
+            "{layer}: {error}"
+        );
+    }
+}
+
+#[test]
+fn configured_values_reach_the_entered_nursery() {
+    let image = stdlib_client::module(SYMBOLS, CLIENT);
+    let wire = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
+    for image in [image, wire] {
+        let entry = image
+            .find_function_by_name("nursery_client.configured")
+            .unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+        let outer = vm.state.nurseries.get(0).unwrap();
+        assert_eq!(outer.timeout_ms, 1000);
+        assert_eq!(outer.max_tasks, 3);
+        assert_eq!(outer.error_behavior, 1_u64.into());
+        assert_eq!(outer.tasks.len(), 2);
+        let inner = vm.state.nurseries.get(1).unwrap();
+        assert_eq!(inner.error_behavior, 2_u64.into());
+        assert_eq!(inner.tasks.len(), 1);
+    }
+}
+
+fn replace_explicit_body(image: &mut VbcModule, instructions: &[Instruction]) {
+    let entry = image
+        .find_function_by_name("nursery_client.explicit")
+        .unwrap();
+    let offset = image.bytecode.len();
+    for instruction in instructions {
+        verum_vbc::bytecode::encode_instruction(instruction, &mut image.bytecode);
+    }
+    let length = image.bytecode.len() - offset;
+    let function = image.get_function_mut(entry).unwrap();
+    function.bytecode_offset = offset as u32;
+    function.bytecode_length = length as u32;
+    function.register_count = 8;
+    function.instructions = Some(instructions.to_vec());
+}
+
+#[test]
+fn explicit_spawn_keeps_the_queued_call_and_registers_a_closure_once() {
+    use Instruction::*;
+    let mut image = stdlib_client::module(SYMBOLS, CLIENT);
+    let add = image.find_function_by_name("nursery_client.add").unwrap();
+    let closure = image
+        .find_function_by_name("nursery_client.add_thirty_three")
+        .unwrap();
+    replace_explicit_body(
+        &mut image,
+        &[
+            NurseryInit { dst: Reg(2) },
+            NurseryEnter { nursery: Reg(2) },
+            LoadI {
+                dst: Reg(3),
+                value: 40,
+            },
+            Spawn {
+                dst: Reg(4),
+                func_id: add.0,
+                args: RegRange::new(Reg(3), 1),
+                lexical_types: Default::default(),
+            },
+            NurserySpawn {
+                dst: Reg(5),
+                nursery: Reg(2),
+                task: Reg(4),
+            },
+            NewClosure {
+                dst: Reg(6),
+                func_id: closure.0,
+                captures: Default::default(),
+                owns_captures: false,
+                capture_types: Some(Default::default()),
+                lexical_types: Default::default(),
+            },
+            NurserySpawn {
+                dst: Reg(5),
+                nursery: Reg(2),
+                task: Reg(6),
+            },
+            NurseryAwaitAll {
+                success: Reg(7),
+                nursery: Reg(2),
+            },
+            NurseryExit { nursery: Reg(2) },
+            Ret { value: Reg(5) },
+        ],
+    );
+    let wire = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
+    for image in [image, wire] {
+        let entry = image
+            .find_function_by_name("nursery_client.explicit")
+            .unwrap();
+        let total = image
+            .find_function_by_name("nursery_client.read_total")
+            .unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(1));
+        assert_eq!(vm.execute_function(total).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
+fn mismatched_scope_exit_is_rejected() {
+    use Instruction::*;
+    let mut image = stdlib_client::module(SYMBOLS, CLIENT);
+    replace_explicit_body(
+        &mut image,
+        &[
+            NurseryInit { dst: Reg(0) },
+            NurseryEnter { nursery: Reg(0) },
+            NurseryInit { dst: Reg(1) },
+            NurseryEnter { nursery: Reg(1) },
+            NurseryExit { nursery: Reg(0) },
+            Ret { value: Reg(0) },
+        ],
+    );
+    let wire = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
+    for image in [image, wire] {
+        let entry = image
+            .find_function_by_name("nursery_client.explicit")
+            .unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        let error = vm.execute_function(entry).unwrap_err();
+        assert!(
+            matches!(error, InterpreterError::InvalidBytecode { ref message, .. }
+            if message.contains("exit does not match")),
+            "{error}"
+        );
+    }
+}
