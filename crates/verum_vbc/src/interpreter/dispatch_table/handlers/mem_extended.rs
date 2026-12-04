@@ -278,7 +278,7 @@ fn mem_extended_body(
             Ok(DispatchResult::Continue)
         }
         0x28 => super::cbgr::handle_deref(state),
-        0x26 | 0x27 | 0x29 | 0x2A | 0x2C => {
+        0x26 | 0x27 | 0x29 | 0x2A | 0x2C | 0x2D => {
             let dst = read_reg(state)?;
             let address_reg = read_reg(state)?;
             let pointer = state.get_reg(address_reg);
@@ -345,6 +345,21 @@ fn mem_extended_body(
                         state.source_heap_slots.insert(address, None);
                     }
                     Value::from_bool(captures == 0)
+                } else if sub_op == crate::instruction::MemSubOpcode::HeapSlotDrop.to_byte() {
+                    // Raw concrete allocations can lack an initializer. Erasure
+                    // above always requires a checked, concrete allocating type.
+                    let allocated = state.source_heap_slots.get(&address)
+                        .and_then(Option::as_ref).unwrap_or(&element);
+                    let plan = crate::drop_plan::build(&state.module, allocated)
+                        .map_err(|reason| invalid(&reason))?;
+                    // SAFETY: the live aligned slot and its element declaration were checked above.
+                    let payload = unsafe { slot.read() };
+                    super::cbgr::validate_typed_drop(state, payload, &plan)?;
+                    state.source_heap_slots.insert(address, None);
+                    // SAFETY: publish vacancy before user Drop can re-enter this allocation.
+                    unsafe { slot.write(Value::nil()) };
+                    super::cbgr::execute_typed_drop(state, payload, &plan)?;
+                    Value::unit()
                 } else if sub_op == crate::instruction::MemSubOpcode::HeapSlotTake.to_byte() {
                     state.source_heap_slots.insert(address, None);
                     // SAFETY: the owner transfers the initialized Value out of its checked slot.

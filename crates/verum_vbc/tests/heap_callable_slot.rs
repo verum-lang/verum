@@ -79,3 +79,19 @@ fn the_new_release_is_rejected_by_a_legacy_header() {
     previous_bytes[6..8].copy_from_slice(&previous.header.version_minor.to_le_bytes());
     deserialize_module_validated(&previous_bytes).unwrap();
 }
+
+#[test]
+fn destroying_the_allocating_element_requires_its_wire_version() {
+    let source = r#"fn clear(slot: &unsafe mut Int) { unsafe { @intrinsic("heap_slot_drop", slot); } }"#;
+    let ast = verum_fast_parser::Parser::new(source).parse_module().unwrap();
+    let mut image = verum_vbc::codegen::VbcCodegen::new().compile_module(&ast).unwrap();
+    let mut bytes = serialize_module(&image).unwrap();
+    deserialize_module_validated(&bytes).unwrap();
+    image.header.version_minor = verum_vbc::format::HEAP_SLOT_DROP_VERSION - 1;
+    let reason = "allocated Heap destruction requires VBC 2.113";
+    let error = verum_vbc::validate::validate_module(&image).unwrap_err();
+    assert!(error.to_string().contains(reason), "{error}");
+    bytes[6..8].copy_from_slice(&image.header.version_minor.to_le_bytes());
+    let error = deserialize_module_validated(&bytes).unwrap_err();
+    assert!(error.to_string().contains(reason), "{error}");
+}

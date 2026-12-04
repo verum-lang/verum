@@ -50,7 +50,7 @@ fn heap_program(client: &str) -> verum_vbc::VbcModule {
         ),
         (
             include_str!("../../../core/mem/header.vr"),
-            &["HEADER_SIZE"],
+            &["HEADER_SIZE", "GEN_OFFSET", "EPOCH_CAPS_OFFSET"],
         ),
         (
             include_str!("../../../core/intrinsics/atomic.vr"),
@@ -399,4 +399,80 @@ fn open_static_methods_bind_their_protocol_and_receiver_in_native_code() {
     source_image::run(include_str!(
         "../../verum_vbc/tests/fixtures/open_static_implementation.vr"
     ));
+}
+
+#[test]
+fn erased_heap_calls_the_issuing_payload_destructor() {
+    let source = heap_program(include_str!("fixtures/erased_heap_destruction.vr"));
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [source, wire.clone()] {
+        let main = image.find_function_by_name("heap_owner_probe.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(main).unwrap().try_as_i64(), Some(73));
+    }
+    source_image::run_module(wire, |_| {});
+}
+
+#[test]
+fn an_initialized_native_heap_survives_relocation_and_refuses_a_truncated_extent() {
+    let module = heap_program(
+        r#"
+        module transferred;
+        mount core.base.memory.Heap;
+        fn main() -> Int {
+            let original = Heap.new(73).into_raw();
+            let empty = unsafe { @intrinsic("cbgr_realloc_user", original as Int, 0) };
+            if empty != 0 { return 6; }
+            let shortened = unsafe { @intrinsic("cbgr_realloc_user", original as Int, 4) };
+            if shortened != 0 { return 7; }
+            let address = unsafe { @intrinsic("cbgr_realloc_user", original as Int, 80) };
+            if address == 0 { return 8; }
+            let owner: Heap<Int> = unsafe { Heap.from_raw(address as &unsafe mut Int) };
+            owner.into_inner()
+        }
+    "#,
+    );
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    source_image::run_module(wire, |_| {});
+}
+
+#[test]
+fn native_heap_access_checks_the_issuing_type_extent_and_liveness() {
+    for (name, body) in [
+        (
+            "wrong_type",
+            r#"let p = Heap.new(37).into_raw();
+            unsafe { @intrinsic("heap_slot_drop", p as &unsafe mut UInt64); }"#,
+        ),
+        (
+            "twice",
+            r#"let p = Heap.new(37).into_raw();
+            unsafe { @intrinsic("heap_slot_drop", p); @intrinsic("heap_slot_drop", p); }"#,
+        ),
+        (
+            "retired",
+            r#"let p = Heap.new(37).into_raw();
+            let owner: Heap<Int> = unsafe { Heap.from_raw(p) };
+            let value = owner.into_inner();
+            if value != 37 { return 9; }
+            unsafe { @intrinsic("heap_slot_drop", p); }"#,
+        ),
+    ] {
+        let client =
+            format!("module {name}; mount core.base.memory.Heap; fn main() -> Int {{ {body} 73 }}");
+        let module = heap_program(&client);
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        let refused = source_image::execute_module(wire, |_| {});
+        let message = verum_common::Text::from_utf8_lossy(&refused.stderr);
+        assert!(
+            message
+                .contains("Heap requires a live allocation and its matching initialized element"),
+            "{name}: {:?} {message}",
+            refused.status
+        );
+    }
 }

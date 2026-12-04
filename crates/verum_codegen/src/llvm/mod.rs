@@ -97,6 +97,7 @@ mod linux_signal;
 mod array_storage;
 mod addressed_scalar;
 mod object_storage;
+mod heap_slot_registry;
 pub(crate) mod text_storage;
 mod return_representation;
 

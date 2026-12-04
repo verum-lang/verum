@@ -1395,6 +1395,8 @@ pub enum InlineSequenceId {
     /// Initialize or transfer a language value in storage belonging to Heap.
     HeapSlotInit,
     HeapSlotTake,
+    /// Run the destructor selected by the original allocating declaration.
+    HeapSlotDrop,
     /// Release a verified empty callback environment and vacate its owning slot.
     HeapSlotTryReleaseCallable,
     /// Reborrow the allocated payload with the requested access.
@@ -3068,6 +3070,16 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::HeapSlotTake),
         mlir_op: None,
         doc: "Move the stored language value out of its Heap allocation",
+    },
+    Intrinsic {
+        name: "heap_slot_drop",
+        category: IntrinsicCategory::Memory,
+        hints: &[IntrinsicHint::Unsafe, IntrinsicHint::MemoryEffect, IntrinsicHint::Generic, IntrinsicHint::Inline],
+        param_count: 1,
+        return_count: 0,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::HeapSlotDrop),
+        mlir_op: None,
+        doc: "Destroy an initialized Heap value using its allocating declaration",
     },
     Intrinsic {
         name: "heap_slot_try_release_callable",

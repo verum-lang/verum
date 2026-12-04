@@ -176,6 +176,14 @@ releases one owner, clears the slot and returns true. With captures it
 returns false and preserves the function and all of its owners. The caller
 can deallocate a cleared slot or restore ordinary Heap ownership after a refusal.
 
+VBC 2.113 gives the allocating declaration responsibility for destroying an
+initialized `Heap<T>` slot. On erasure to `Heap<dyn P>`, the slot retains its
+concrete element identity. The interpreter and native code check that the live
+allocation satisfies the requested protocol before running its concrete drop
+plan. The slot becomes vacant before any user destructor runs. A successful
+resize carries that identity to the new allocation. A refused resize leaves
+the original value in place.
+
 ## Storage operations
 
 | Declared shape | Operation |

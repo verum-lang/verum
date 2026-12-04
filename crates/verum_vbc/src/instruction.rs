@@ -5144,6 +5144,8 @@ pub enum MemSubOpcode {
     PtrWriteRecord = 0x2B,
     /// Vacate a Heap callback slot only if its actual environment has no captures.
     HeapSlotTryReleaseCallable = 0x2C,
+    /// Destroy a Heap value using its allocating declaration and vacate the slot.
+    HeapSlotDrop = 0x2D,
     // -- Byte/typed array primitives (0x30-0x3F), carried over from
     //    SystemSubOpcode 0x49-0x4E / 0x5E / 0x5F.
     /// Allocate a packed byte array (dst, len).
@@ -5224,6 +5226,7 @@ impl MemSubOpcode {
             0x2A => Some(Self::HeapSlotBorrowMut),
             0x2B => Some(Self::PtrWriteRecord),
             0x2C => Some(Self::HeapSlotTryReleaseCallable),
+            0x2D => Some(Self::HeapSlotDrop),
             0x30 => Some(Self::NewByteArray),
             0x31 => Some(Self::ByteArrayElementAddr),
             0x32 => Some(Self::ByteArrayLoad),
@@ -10835,6 +10838,8 @@ pub enum HeapSlotAction {
     Borrow { mutable: bool },
     /// Return true after releasing the stored callback, or false with its owner intact.
     TryReleaseCallable,
+    /// Vacate the slot and destroy its value with the allocating type's glue.
+    Drop,
 }
 
 /// Full instruction with opcode and operands.

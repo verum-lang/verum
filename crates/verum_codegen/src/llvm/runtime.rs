@@ -15602,6 +15602,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
     // Both entry points share header construction and target allocation ABI.
     // Fallible container growth must preserve its owner when OS allocation fails.
     fn emit_cbgr_allocate_aligned_mode(&self, module: &Module<'ctx>, fallible: bool) -> Result<()> {
+        super::heap_slot_registry::emit(module)?;
         let name = if fallible {
             "verum_try_cbgr_allocate_aligned"
         } else {
@@ -15660,16 +15661,32 @@ impl<'ctx> RuntimeLowering<'ctx> {
             .into_int_value();
 
         let header_size = i64_type.const_int(Self::ALLOC_HEADER_SIZE, false);
+        let with_prefix = i64_type.const_int(Self::ALLOC_HEADER_SIZE + super::heap_slot_registry::PREFIX, false);
         let aligned_size = self.emit_align_up(&builder, size)?;
         // total = header + user + slack. `align` bytes of slack always
         // suffice to place an aligned `user` with the header below it.
         let with_hdr = builder
-            .build_int_add(aligned_size, header_size, "with_hdr")
+            .build_int_add(aligned_size, with_prefix, "with_hdr")
             .or_llvm_err()?;
         let total_size = builder
             .build_int_add(with_hdr, align, "total")
             .or_llvm_err()?;
 
+        let usable = self.context.append_basic_block(func, "representable_allocation");
+        // Match the source allocator and the interpreter's CBGR allocation contract.
+        let nonempty = builder.build_int_compare(verum_llvm::IntPredicate::NE, size,
+            i64_type.const_zero(), "nonempty").or_llvm_err()?;
+        let bounded_size = builder.build_int_compare(verum_llvm::IntPredicate::ULE, size,
+            i64_type.const_int(verum_common::layout::MAX_ALLOCATION_SIZE as u64, false), "size_fits").or_llvm_err()?;
+        let fit_size = builder.build_and(nonempty, bounded_size, "valid_size").or_llvm_err()?;
+        let fit_align = builder.build_int_compare(verum_llvm::IntPredicate::ULE, align,
+            i64_type.const_int(4096, false), "align_fits").or_llvm_err()?;
+        let fit_total = builder.build_int_compare(verum_llvm::IntPredicate::ULE, total_size,
+            i64_type.const_int(u64::from(u32::MAX), false), "extent_fits").or_llvm_err()?;
+        let fits_args = builder.build_and(fit_size, fit_align, "arguments_fit").or_llvm_err()?;
+        let fits = builder.build_and(fits_args, fit_total, "allocation_fits").or_llvm_err()?;
+        builder.build_conditional_branch(fits, usable, exhausted).or_llvm_err()?;
+        builder.position_at_end(usable);
         let alloc_fn = self.get_or_declare_fn(
             module,
             if fallible {
@@ -15714,7 +15731,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
             .build_ptr_to_int(raw, i64_type, "raw_int")
             .or_llvm_err()?;
         let user0 = builder
-            .build_int_add(raw_int, header_size, "user0")
+            .build_int_add(raw_int, with_prefix, "user0")
             .or_llvm_err()?;
         let align_m1 = builder
             .build_int_sub(align, i64_type.const_int(1, false), "align_m1")
@@ -15848,6 +15865,8 @@ impl<'ctx> RuntimeLowering<'ctx> {
         let user_ptr = builder
             .build_int_to_ptr(user_int, ptr_type, "user_ptr")
             .or_llvm_err()?;
+        super::heap_slot_registry::call(module, &builder, super::heap_slot_registry::Action::Publish,
+            user_ptr, i64_type.const_zero(), i64_type.const_zero(), 0)?;
         builder.build_return(Some(&user_ptr)).or_llvm_err()?;
         Ok(())
     }
@@ -15926,6 +15945,18 @@ impl<'ctx> RuntimeLowering<'ctx> {
             .or_internal("missing param 0")?
             .into_pointer_value();
 
+        // Ordinary deallocation and a successful relocation use one retirement
+        // path. Only the relocation that reserved the allocation can retire it
+        // while its payload is in transit.
+        let retire = module.add_function("verum_cbgr_retire_allocation",
+            void_type.fn_type(&[ptr_type.into(), i64_type.into()], false),
+            Some(verum_llvm::module::Linkage::Private));
+        builder.build_call(retire, &[ptr.into(), i64_type.const_zero().into()], "").or_llvm_err()?;
+        builder.build_return(None).or_llvm_err()?;
+        let func = retire;
+        builder.position_at_end(self.context.append_basic_block(func, "entry"));
+        let ptr = func.get_nth_param(0).or_internal("retirement address")?.into_pointer_value();
+        let reservation = func.get_nth_param(1).or_internal("retirement reservation")?.into_int_value();
         // if (!ptr) return
         let is_null = builder.build_is_null(ptr, "is_null").or_llvm_err()?;
         let do_dealloc = self.context.append_basic_block(func, "do_dealloc");
@@ -15938,6 +15969,13 @@ impl<'ctx> RuntimeLowering<'ctx> {
         builder.build_return(None).or_llvm_err()?;
 
         builder.position_at_end(do_dealloc);
+        super::heap_slot_registry::emit(module)?;
+        let prior = super::heap_slot_registry::call(module, &builder, super::heap_slot_registry::Action::Retire,
+            ptr, reservation, i64_type.const_zero(), 0)?;
+        let owned = builder.build_int_compare(verum_llvm::IntPredicate::NE, prior, i64_type.const_zero(), "retired").or_llvm_err()?;
+        let release = self.context.append_basic_block(func, "release_allocation");
+        builder.build_conditional_branch(owned, release, ret_bb).or_llvm_err()?;
+        builder.position_at_end(release);
 
         // header = ptr - 32
         let header = self.emit_cbgr_get_header(&builder, ptr)?;
@@ -16082,7 +16120,8 @@ impl<'ctx> RuntimeLowering<'ctx> {
             .or_internal("missing param 2")?
             .into_int_value();
 
-        // if (!ptr) return cbgr_allocate_aligned(new_size, align)
+        // Only the explicit-alignment allocation form accepts a null source.
+        // A user resize needs the stored alignment of a live allocation.
         let is_null = builder.build_is_null(ptr, "ptr_null").or_llvm_err()?;
         let null_bb = self.context.append_basic_block(func, "null_ptr");
         let check_size = self.context.append_basic_block(func, "check_size");
@@ -16094,6 +16133,13 @@ impl<'ctx> RuntimeLowering<'ctx> {
         let alloc_fn = module
             .get_function("verum_cbgr_allocate_aligned")
             .or_missing_fn("verum_cbgr_allocate_aligned")?;
+        let allocate_null = self.context.append_basic_block(func, "allocate_without_source");
+        let missing_source = self.context.append_basic_block(func, "missing_source");
+        let explicit = builder.build_int_compare(verum_llvm::IntPredicate::NE, align, i64_type.const_zero(), "explicit_alignment").or_llvm_err()?;
+        builder.build_conditional_branch(explicit, allocate_null, missing_source).or_llvm_err()?;
+        builder.position_at_end(missing_source);
+        builder.build_return(Some(&ptr_type.const_null())).or_llvm_err()?;
+        builder.position_at_end(allocate_null);
         let new_ptr = builder
             .build_call(alloc_fn, &[new_size.into(), align.into()], "new_ptr")
             .or_llvm_err()?
@@ -16101,7 +16147,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
             .into_pointer_value();
         builder.build_return(Some(&new_ptr)).or_llvm_err()?;
 
-        // if (new_size <= 0) { deallocate(ptr); return NULL; }
+        // An invalid size preserves ownership of the source allocation.
         builder.position_at_end(check_size);
         let le_zero = builder
             .build_int_compare(
@@ -16111,25 +16157,38 @@ impl<'ctx> RuntimeLowering<'ctx> {
                 "le_zero",
             )
             .or_llvm_err()?;
-        let free_bb = self.context.append_basic_block(func, "free_old");
+        let free_bb = self.context.append_basic_block(func, "invalid_size");
         let do_realloc = self.context.append_basic_block(func, "do_realloc");
         builder
             .build_conditional_branch(le_zero, free_bb, do_realloc)
             .or_llvm_err()?;
 
         builder.position_at_end(free_bb);
-        let dealloc_fn = module
-            .get_function("verum_cbgr_deallocate")
-            .or_missing_fn("verum_cbgr_deallocate")?;
-        builder
-            .build_call(dealloc_fn, &[ptr.into()], "")
-            .or_llvm_err()?;
         builder
             .build_return(Some(&ptr_type.const_null()))
             .or_llvm_err()?;
 
         // realloc: allocate new, copy min(old_size, new_size), deallocate old
         builder.position_at_end(do_realloc);
+        use super::heap_slot_registry::{self as slots, Action};
+        slots::emit(module)?;
+        let zero = i64_type.const_zero();
+        let raw_state = slots::call(module, &builder, Action::Read, ptr, zero, zero, 0)?;
+        let present = builder.build_int_compare(verum_llvm::IntPredicate::NE, raw_state, zero, "existing_allocation").or_llvm_err()?;
+        let busy = i64_type.const_int(slots::BUSY, false);
+        let available = builder.build_int_compare(verum_llvm::IntPredicate::NE, raw_state, busy, "not_being_transferred").or_llvm_err()?;
+        let live = builder.build_and(present, available, "may_resize").or_llvm_err()?;
+        let registered = self.context.append_basic_block(func, "registered");
+        let reject = self.context.append_basic_block(func, "unavailable");
+        builder.build_conditional_branch(live, registered, reject).or_llvm_err()?;
+        builder.position_at_end(reject);
+        builder.build_return(Some(&ptr_type.const_null())).or_llvm_err()?;
+        builder.position_at_end(registered);
+        let previous = slots::call(module, &builder, Action::Exchange, ptr, raw_state, busy, 0)?;
+        let won = builder.build_int_compare(verum_llvm::IntPredicate::EQ, previous, raw_state, "exclusive_resize").or_llvm_err()?;
+        let reserved = self.context.append_basic_block(func, "reserved_source");
+        builder.build_conditional_branch(won, reserved, reject).or_llvm_err()?;
+        builder.position_at_end(reserved);
         let header = self.emit_cbgr_get_header(&builder, ptr)?;
         // SAFETY: GEP into the CBGR header to access the allocation size field; the header layout is a compile-time constant
         let old_size_ptr = unsafe {
@@ -16159,6 +16218,29 @@ impl<'ctx> RuntimeLowering<'ctx> {
             .or_llvm_err()?
             .into_int_value();
 
+        // An initialized type tag is the address of a compiler-issued global
+        // containing the minimum extent needed for a lossless relocation.
+        let initialized = builder.build_int_compare(verum_llvm::IntPredicate::UGT, raw_state, busy, "has_element").or_llvm_err()?;
+        let typed = self.context.append_basic_block(func, "typed_extent");
+        let allocate_target = self.context.append_basic_block(func, "allocate_target");
+        let restore = self.context.append_basic_block(func, "restore_source");
+        builder.build_conditional_branch(initialized, typed, allocate_target).or_llvm_err()?;
+        builder.position_at_end(typed);
+        let tag = builder.build_int_to_ptr(raw_state, ptr_type, "issuing_element").or_llvm_err()?;
+        let needed = builder.build_load(i64_type, tag, "minimum_extent").or_llvm_err()?.into_int_value();
+        let enough = builder.build_int_compare(verum_llvm::IntPredicate::UGE, copy_size, needed, "preserves_value").or_llvm_err()?;
+        builder.build_conditional_branch(enough, allocate_target, restore).or_llvm_err()?;
+        builder.position_at_end(restore);
+        slots::call(module, &builder, Action::Exchange, ptr, busy, raw_state, 0)?;
+        builder.build_unconditional_branch(reject).or_llvm_err()?;
+        builder.position_at_end(allocate_target);
+        // SAFETY: this transfer exclusively owns the authenticated live allocation.
+        let alignment_slot = unsafe { builder.build_gep(i8_type, header,
+            &[i64_type.const_int(Self::AOT_HDR_ALIGN_OFFSET, false)], "alignment_slot").or_llvm_err()? };
+        let stored = builder.build_load(self.context.i16_type(), alignment_slot, "old_alignment").or_llvm_err()?.into_int_value();
+        let stored = builder.build_int_z_extend(stored, i64_type, "saved_alignment").or_llvm_err()?;
+        let inherit = builder.build_int_compare(verum_llvm::IntPredicate::EQ, align, zero, "inherit_alignment").or_llvm_err()?;
+        let align = builder.build_select(inherit, stored, align, "target_alignment").or_llvm_err()?.into_int_value();
         // new allocation
         let new_alloc = builder
             .build_call(alloc_fn, &[new_size.into(), align.into()], "new_alloc")
@@ -16175,6 +16257,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
             .or_llvm_err()?;
 
         builder.position_at_end(fail_bb);
+        slots::call(module, &builder, Action::Exchange, ptr, busy, raw_state, 0)?;
         builder
             .build_return(Some(&ptr_type.const_null()))
             .or_llvm_err()?;
@@ -16193,8 +16276,10 @@ impl<'ctx> RuntimeLowering<'ctx> {
                 "",
             )
             .or_llvm_err()?;
+        slots::call(module, &builder, Action::Exchange, new_alloc, i64_type.const_int(slots::RAW, false), raw_state, 0)?;
+        let retire = module.get_function("verum_cbgr_retire_allocation").or_missing_fn("verum_cbgr_retire_allocation")?;
         builder
-            .build_call(dealloc_fn, &[ptr.into()], "")
+            .build_call(retire, &[ptr.into(), busy.into()], "")
             .or_llvm_err()?;
         builder.build_return(Some(&new_alloc)).or_llvm_err()?;
         Ok(())

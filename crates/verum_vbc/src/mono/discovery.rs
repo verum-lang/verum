@@ -201,7 +201,8 @@ pub(super) fn discover_with_limit(
                 super::substitution::validate_witness_shape(application).map_err(super::SpecializationError::from)?;
                 std::slice::from_ref(receiver)
             }
-            Instruction::CallClosureTyped { type_ref, .. } | Instruction::BindMethodReceiver { type_ref } | Instruction::DropTyped { type_ref, .. } =>
+            Instruction::CallClosureTyped { type_ref, .. } | Instruction::BindMethodReceiver { type_ref } | Instruction::DropTyped { type_ref, .. }
+            | Instruction::HeapSlot { type_ref, .. } =>
                 std::slice::from_ref(type_ref),
             Instruction::ProvideContextMethods { receiver, .. } => std::slice::from_ref(receiver),
             _ => continue,
@@ -291,8 +292,13 @@ pub(super) fn concrete_drop_calls(
     module: &VbcModule,
     instr: &Instruction,
 ) -> Vec<(FunctionId, Vec<TypeRef>)> {
-    let Instruction::DropTyped { type_ref, .. } = instr else {
-        return Vec::new();
+    let type_ref = match instr {
+        Instruction::DropTyped { type_ref, .. } => type_ref,
+        // The allocating instruction still knows the concrete argument after
+        // a consumer erases it to a protocol object.
+        Instruction::HeapSlot { action: crate::instruction::HeapSlotAction::Init(_)
+            | crate::instruction::HeapSlotAction::Drop, type_ref, .. } => type_ref,
+        _ => return Vec::new(),
     };
     if !concrete(type_ref) {
         return Vec::new();

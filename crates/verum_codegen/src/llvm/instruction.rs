@@ -32,6 +32,7 @@ use verum_common::well_known_types::type_names as tn;
 
 mod allocation_result;
 mod drop_typed;
+mod heap_slot;
 mod retain_copy;
 mod copy_typed;
 mod callable_lifecycle;
@@ -2733,45 +2734,8 @@ fn lower_instruction_impl<'ctx>(
             ctx.set_register(dst.0, value);
             Ok(())
         }
-        Instruction::HeapSlot { dst, address, action, type_ref } => {
-            use verum_vbc::instruction::HeapSlotAction;
-            if matches!(action, HeapSlotAction::Borrow { .. }) {
-                let value = ctx.get_register(address.0)?;
-                ctx.set_register(dst.0, value);
-                ctx.record_reference_site(super::native_call::ReferenceSiteKind::SlotOutput(dst.0));
-                return Ok(());
-            }
-            let module = ctx.vbc_module().or_internal("Heap slot requires its declaring module")?;
-            if type_ref.is_generic() {
-                emit_runtime_abort(ctx, "unresolved Heap payload declaration", "heap_slot_unresolved")?;
-                ctx.builder().build_unreachable().or_llvm_err()?;
-                let dead = ctx.llvm_context().append_basic_block(ctx.function(), "heap_slot_dead");
-                ctx.builder().position_at_end(dead);
-                ctx.set_register(dst.0, ctx.types().i64_type().get_undef().into());
-                return Ok(());
-            }
-            let wide = matches!(verum_vbc::type_layout::numeric_representation_with(type_ref, |id| module.get_type(id)),
-                Some(verum_vbc::type_layout::NumericRepresentation::Integer { bits: 128, .. }));
-            let word = if wide { ctx.llvm_context().i128_type() } else { ctx.types().i64_type() };
-            let pointer = as_ptr(ctx, ctx.get_register(address.0)?, "heap_slot")?;
-            if *action == HeapSlotAction::TryReleaseCallable {
-                let released = callable_lifecycle::try_release_slot(ctx, pointer, type_ref)?;
-                ctx.set_register(dst.0, released.into());
-                return Ok(());
-            }
-            let result = if let HeapSlotAction::Init(source) = action {
-                let value = ctx.get_register(source.0)?;
-                let value = if wide { coerce_value(ctx, value, word.into(), "heap_wide")? } else { native_slot_value(ctx, value, "heap_value")?.into() };
-                ctx.builder().build_store(pointer, value).or_llvm_err()?;
-                ctx.types().i64_type().const_zero().into()
-            } else {
-                let value = ctx.builder().build_load(word, pointer, "heap_value").or_llvm_err()?;
-                ctx.builder().build_store(pointer, word.const_zero()).or_llvm_err()?;
-                value
-            };
-            ctx.set_register(dst.0, result);
-            Ok(())
-        }
+        Instruction::HeapSlot { dst, address, action, type_ref } =>
+            heap_slot::lower(ctx, *dst, *address, *action, type_ref),
         Instruction::DropTyped { src, type_ref } => drop_typed::lower(ctx, *src, type_ref),
 
         Instruction::TypeResource { dst, type_ref } => {
@@ -26843,14 +26807,13 @@ fn lower_cbgr_extended<'ctx>(
             });
             let ptr_val = as_ptr(ctx, ctx.get_register(ptr_reg)?, "cbgr_user_realloc_ptr")?;
             let new_size = as_i64(ctx, ctx.get_register(new_size_reg)?, "cbgr_user_realloc_size")?;
-            // The user-facing surface has no align parameter; its blocks
-            // come from the plain CBGR wrappers, whose alignment is 32.
-            let align_32 = i64_ty.const_int(32, false);
+            // The header of the authenticated source allocation supplies its alignment.
+            let stored_alignment = i64_ty.const_zero();
             let new_ptr = ctx
                 .builder()
                 .build_call(
                     realloc_fn,
-                    &[ptr_val.into(), new_size.into(), align_32.into()],
+                    &[ptr_val.into(), new_size.into(), stored_alignment.into()],
                     "cbgr_user_realloc",
                 )
                 .or_llvm_err()?

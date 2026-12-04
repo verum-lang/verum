@@ -467,11 +467,8 @@ implement<T> DerefMut for Heap<T> {
 implement<T> Drop for Heap<T> {
     fn drop(&mut self) {
         unsafe {
-            // The allocation owns the value stored by new or try_new. Move it
-            // out and run its declared destructor before releasing its storage.
-            {
-                let payload: T = @intrinsic("heap_slot_take", self.ptr);
-            }
+            // The allocation retains the concrete destructor across protocol erasure.
+            @intrinsic("heap_slot_drop", self.ptr);
             // Free the memory (increments generation for CBGR invalidation)
             match cbgr_dealloc(self.ptr as &unsafe Byte) {
                 Result.Ok(()) => {}

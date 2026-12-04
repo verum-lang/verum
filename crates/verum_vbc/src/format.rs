@@ -211,7 +211,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.110 preserves the input loan condition for a callback result retained inside a declaration.
 /// VBC 2.111 carries the selected static factory of a consuming method.
 /// VBC 2.112 admits a lexical nursery joining its children before rethrowing the original exception.
-pub const VERSION_MINOR: u16 = 112;
+/// VBC 2.113 destroys erased Heap values with their allocating declaration.
+pub const VERSION_MINOR: u16 = 113;
+pub const HEAP_SLOT_DROP_VERSION: u16 = 113;
 /// Minimum reader for structured nursery cleanup at a dedicated exception entry.
 pub const NURSERY_UNWIND_CLEANUP_VERSION: u16 = 112;
 pub const CONSUMED_FACTORY_RESULT_VERSION: u16 = 111;

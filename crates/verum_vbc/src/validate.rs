@@ -1301,6 +1301,12 @@ impl<'a> Validator<'a> {
                 if let crate::instruction::HeapSlotAction::Init(value) = action {
                     self.check_reg(*value, max_reg, &func_name);
                 }
+                if *action == crate::instruction::HeapSlotAction::Drop
+                    && self.module.header.version_minor < crate::format::HEAP_SLOT_DROP_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "allocated Heap destruction requires VBC 2.113".into(),
+                    });
+                }
                 if *action == crate::instruction::HeapSlotAction::TryReleaseCallable {
                     if self.module.header.version_minor < crate::format::HEAP_SLOT_CALLABLE_RELEASE_VERSION {
                         self.errors.push(VbcError::InvalidInstructionEncoding {

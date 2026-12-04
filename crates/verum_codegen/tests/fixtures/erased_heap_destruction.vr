@@ -1,0 +1,27 @@
+module heap_owner_probe;
+mount core.base.memory.Heap;
+mount core.base.protocols.Drop;
+type Report is protocol { fn value(&self) -> Int; };
+type affine Payload is { unit: Int };
+type affine Sample is { payload: Payload };
+static mut RELEASED: Int = 0;
+implement Drop for Payload {
+    fn drop(&mut self) { unsafe { RELEASED = RELEASED + self.unit; } }
+}
+implement Report for Sample {
+    fn value(&self) -> Int { self.payload.unit }
+}
+fn erased(weight: Int) -> Heap<dyn Report> {
+    Heap.new(Sample { payload: Payload { unit: weight } }) as Heap<dyn Report>
+}
+fn forward(value: Heap<dyn Report>) -> Heap<dyn Report> { value }
+fn probe_owned_report() -> Int {
+    {
+        let first = erased(11);
+        let second = forward(erased(31));
+        if first.as_ref().value() != 11 || second.as_ref().value() != 31 || unsafe { RELEASED } != 0 { return 0; }
+    }
+    if unsafe { RELEASED } == 42 { 1 } else { 0 }
+}
+
+fn main() -> Int { if probe_owned_report() == 1 { 73 } else { 6 } }
