@@ -851,6 +851,59 @@ fn append_value(
                     ReturnedValueNode::BorrowedField { input, fields, mutable }
                 }
                 ExprKind::Match { expr, arms } => borrowed_variant_match(checker, expr, arms, bindings, nodes)?,
+                ExprKind::Closure { params, move_, .. } if captures.is_none() => {
+                    let mut environment = ClosureCaptureBindings {
+                        arguments: params.len(),
+                        names: List::new(),
+                        nodes: Map::new(),
+                    };
+                    let body = checker.closure_returned_value(expression, Some(&mut environment))?;
+                    remaining = remaining.checked_sub(body.nodes.len())?;
+                    if !move_ && !environment.names.is_empty() {
+                        return None;
+                    }
+                    // Each let starts an expression walk. Bound the total retained inner
+                    // graphs across those walks as well. A capture walk cannot nest closures.
+                    let mut budget = MAX_RETURNED_VALUE_STEPS.checked_sub(body.nodes.len())?;
+                    for node in nodes.iter() {
+                        if let ReturnedValueNode::Closure { body, .. } = node {
+                            budget = budget.checked_sub(body.nodes.len())?;
+                        }
+                    }
+                    let captured = environment.names.iter().map(|name| bindings.get(name).copied())
+                        .collect::<Option<List<_>>>()?;
+                    ReturnedValueNode::Closure {
+                        arity: params.len(),
+                        captures: captured,
+                        body: Shared::new(body),
+                    }
+                }
+                ExprKind::Path(path) if captures.is_none()
+                    && let Some(id) = path.as_ident()
+                    && !bindings.contains_key(&id.name)
+                    && !checker.ctx.env.is_locally_bound(&id.name) =>
+                {
+                    // Declaration preparation can precede value registration. Pin the
+                    // defining span now and resolve its actual type at the use site.
+                    let owner = &checker.current_module_path;
+                    let declaration = checker.with_declaring_source_items(owner, |items| {
+                        let mut functions = items.iter().filter_map(|item| match &item.kind {
+                            verum_ast::ItemKind::Function(function) if function.name.name == id.name
+                                && checker.cfg_evaluator.should_include_item(item) => Some(function),
+                            _ => None,
+                        });
+                        let function = functions.next()?;
+                        (functions.next().is_none() && function.span.file_id == expression.span.file_id
+                            && function.contexts.is_empty() && function.generics.is_empty()
+                            && function.params.iter().all(|p| matches!(p.kind, FunctionParamKind::Regular { .. })))
+                            .then_some(function.span)
+                    })??;
+                    ReturnedValueNode::ModuleCallable {
+                        owner: owner.clone(),
+                        name: id.name.clone(),
+                        declaration,
+                    }
+                }
                 ExprKind::Path(path) => {
                     let slot = match path.segments.as_slice() {
                         [verum_ast::ty::PathSegment::Name(name)] =>
@@ -1686,6 +1739,7 @@ impl TypeChecker {
                     for arm in arms { mark(*arm)?; }
                 }
                 ReturnedValueNode::Tuple(parts)
+                | ReturnedValueNode::Closure { captures: parts, .. }
                 | ReturnedValueNode::Variant { fields: parts, .. } => {
                     for part in parts { mark(*part)?; }
                 }
@@ -1763,7 +1817,7 @@ impl TypeChecker {
                     }
                     origins
                 }
-                ReturnedValueNode::Literal(_) | ReturnedValueNode::Compound { .. }
+                ReturnedValueNode::Literal(_) | ReturnedValueNode::ModuleCallable { .. } | ReturnedValueNode::Compound { .. }
                 | ReturnedValueNode::ScalarBinary { .. } | ReturnedValueNode::ScalarRead(_)
                 | ReturnedValueNode::Condition(_) | ReturnedValueNode::BooleanNot(_)
                 | ReturnedValueNode::Index { .. } | ReturnedValueNode::SelectedCall { .. } => List::new(),
@@ -1785,6 +1839,7 @@ impl TypeChecker {
                     }
                 }
                 ReturnedValueNode::Tuple(parts)
+                | ReturnedValueNode::Closure { captures: parts, .. }
                 | ReturnedValueNode::Variant { fields: parts, .. } => {
                     for part in parts { include(*part)?; }
                     origins
@@ -2039,7 +2094,9 @@ impl TypeChecker {
                     input || known(source)
                 }
                 Node::Record {fields, ..} => fields.iter().all(|(_, part)| known(part)),
-                Node::Tuple(parts) | Node::Variant {fields:parts, ..} => parts.iter().all(known),
+                Node::ModuleCallable { .. } => true,
+                Node::Tuple(parts) | Node::Variant { fields: parts, .. }
+                | Node::Closure { captures: parts, .. } => parts.iter().all(known),
                 Node::Choice {arms, ..} => arms.iter().all(known),
                 // Reborrowing an element keeps the backing storage of the
                 // checked slice or array reference. An element containing a
@@ -2299,6 +2356,38 @@ impl TypeChecker {
                 }
                 ReturnedValueNode::Receiver => self.unifier.apply(receiver?),
                 ReturnedValueNode::Literal(ty) => ty.clone(),
+                ReturnedValueNode::ModuleCallable { owner, name, declaration } => {
+                    let qualified = verum_common::qualified_name::qualify_module_name(owner, name);
+                    let selected = self.ctx.env.lookup_in_root_only(&qualified)
+                        .or_else(|| self.ctx.env.lookup_in_root_only(name))?;
+                    let (declaring, function) = selected.callable_source.as_ref()?;
+                    if declaring != owner || function.span != *declaration || function.name.name != *name
+                        || selected.impl_self_type.is_some() || selected.receiver_kind.is_some() { return None; }
+                    let required = expected[index].as_ref()?;
+                    if !matches!(required, Type::Function { .. })
+                        || !self.subtyping.is_subtype(&selected.ty, required) {
+                        return None;
+                    }
+                    required.clone()
+                }
+                ReturnedValueNode::Closure { arity, captures, body: closure } => {
+                    let callable = expected[index].as_ref()?;
+                    let Type::Function { params, return_type, contexts, .. } = callable else { return None; };
+                    if *arity != params.len() || contexts.as_ref().is_some_and(|scope| !scope.is_empty()) {
+                        return None;
+                    }
+                    let mut inputs = params.clone();
+                    for &capture in captures {
+                        let ty = nodes.get(capture)?;
+                        if !self.forwarding_scalar(ty) && !matches!(ty, Type::Reference { mutable: false, .. }
+                            | Type::CheckedReference { mutable: false, .. }) { return None; }
+                        inputs.push(ty.clone());
+                    }
+                    // The capture walk refuses nested closures and selected calls. Its
+                    // result must match the declared signature with these actual captures.
+                    self.returned_body_types(closure, &inputs, None, Some(return_type), span)?;
+                    callable.clone()
+                }
                 ReturnedValueNode::BorrowedField { input, fields, mutable } => {
                     let field = self.borrowed_input_field_type(nodes.get(*input)?, *mutable, fields, span)?;
                     // Borrowing a field holding a reference introduces an additional

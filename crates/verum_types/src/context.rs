@@ -205,6 +205,18 @@ pub(crate) enum ReturnedValueNode {
     Parameter(usize),
     Receiver,
     Literal(Type),
+    /// The defining file must select this module function when the result is checked.
+    ModuleCallable {
+        owner: Text,
+        name: Text,
+        declaration: Span,
+    },
+    /// Forming a closure retains its captures. Its call has its own signature.
+    Closure {
+        arity: usize,
+        captures: List<usize>,
+        body: Shared<ReturnedValue>,
+    },
     Field { source: usize, name: Text },
     TupleIndex { source: usize, index: usize },
     Tuple(List<usize>),

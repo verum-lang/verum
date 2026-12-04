@@ -465,3 +465,62 @@ fn forwarding_a_selected_cursor_method_preserves_the_source_of_its_item() {
         }
     }
 }
+
+#[test]
+fn a_command_keeps_the_captures_of_its_selected_callback() {
+    let declaring = "
+        type Job is Idle | Run(fn() -> Int);
+        type Producer is protocol { fn command(&self) -> Job; };
+        type Model is { n:Int, prior:&Int };
+        fn chosen() -> Int { 73 }
+    ";
+    let escape = "fn run(input:&Int) -> Job { let local=Model {n:31, prior:input}; local.command() }";
+    for (body, allowed) in [
+        ("Job.Run(chosen)", true),
+        ("Job.Run(|| 73)", true),
+        ("let n=self.n; Job.Run(move || n)", true),
+        ("let saved=self.prior; Job.Run(move || *saved)", true),
+        ("let n=self.n; let saved=self.prior; Job.Run(move || n+*saved)", true),
+        ("let held=&self.n; Job.Run(move || *held)", false),
+        ("let n=self.n; let held=&self.n; Job.Run(move || n+*held)", false),
+        ("let held=&self.n; let chosen:fn()->Int=move || *held; Job.Run(chosen)", false),
+    ] {
+        let source = format!("{declaring} implement Producer for Model {{ fn command(&self) -> Job {{ {body} }} }} {escape}");
+        let errors = check_module(&source, None);
+        if allowed {
+            assert!(errors.is_empty(), "{body}: {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains("local") && e.contains("long enough")), "{body}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn a_command_holding_a_field_keeps_its_shared_borrow_live() {
+    let source = "
+        type Job is Idle | Run(fn() -> Int);
+        type Model is { n:Int };
+        implement Model {
+            fn command(&self) -> Job { let n=&self.n; Job.Run(move || *n) }
+        }
+        fn overlap() -> Int {
+            let mut model=Model {n:73};
+            let job=model.command();
+            model.n=42;
+            match job { Job.Run(callback) => callback(), _ => 0 }
+        }";
+    let errors = check_module(source, None);
+    assert!(errors.iter().any(|e| e.contains("borrow") && e.contains("model")), "{errors:?}");
+}
+
+#[test]
+fn selecting_a_module_function_preserves_the_payloads_callable_contract() {
+    let source = "
+        type Job is Idle | Run(fn() -> Int);
+        type Model is { n:Int };
+        async fn work() -> Int { 73 }
+        implement Model { fn command(&self) -> Job { Job.Run(work) } }
+        fn run() -> Job { let local=Model {n:31}; local.command() }";
+    let errors = check_module(source, None);
+    assert!(errors.iter().any(|e| e.contains("Async") && e.contains("mismatch")), "{errors:?}");
+}
