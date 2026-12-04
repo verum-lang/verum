@@ -1872,7 +1872,7 @@ impl TypeChecker {
             {
                 self.evaluated_value_origins.get(&value.span)?.origins.as_ref()
             }
-            ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::MetaFunction { .. } | ExprKind::Closure { .. }
+            ExprKind::Await(_) | ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::MetaFunction { .. } | ExprKind::Closure { .. }
             | ExprKind::Binary { .. } | ExprKind::Index { .. } | ExprKind::Tuple(_) | ExprKind::Array(_) | ExprKind::Record { .. }
             | ExprKind::Comprehension { .. } | ExprKind::MapComprehension { .. } | ExprKind::SetComprehension { .. }
             | ExprKind::Try(_) | ExprKind::TryBlock(_)

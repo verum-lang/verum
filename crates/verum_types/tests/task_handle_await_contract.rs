@@ -113,20 +113,20 @@ fn check_with_tasks(body: &str, reverse: bool, tasks: &str) -> (TypeChecker, Lis
     }
     for item in &ast.items {
         if let Err(error) = checker.check_item(item) {
-            errors.push(format!("body: {error:?}").into());
+            errors.push(format!("body: {} {error:?}", error.to_diagnostic().code().unwrap_or("?")).into());
         }
     }
     errors.extend(
         checker
             .take_deferred_errors()
             .into_iter()
-            .map(|e| Text::from(format!("deferred: {e:?}"))),
+            .map(|e| Text::from(format!("deferred: {} {e:?}", e.to_diagnostic().code().unwrap_or("?")))),
     );
     errors.extend(
         checker
             .diagnostic_sources()
             .iter()
-            .map(|e| Text::from(format!("diagnostic: {e:?}"))),
+            .map(|e| Text::from(format!("diagnostic: {} {e:?}", e.to_diagnostic().code().unwrap_or("?")))),
     );
     (checker, errors)
 }
@@ -393,4 +393,57 @@ fn equal_concrete_receivers_do_not_merge_distinct_component_protocols() {
     "#;
     accepts(&format!("{declarations} async fn read(f:Both<Value,Value>)->(Int,Bool) {{ f.await }}"));
     refuses_type_mismatch(&format!("{declarations} async fn read(f:Both<Value,Value>)->(Bool,Int) {{ f.await }}"));
+}
+
+#[test]
+fn await_tracks_the_source_of_a_concrete_poll_result() {
+    let mounts = "mount core.async.future.{Poll,Context};";
+    let declaration = |poll: &str| format!(r#"
+        {mounts}
+        type Job is {{ outside: &Int, value: Int }};
+        implement Future for Job {{
+            type Output = &Int;
+            fn poll(&mut self, _cx: &mut Context) -> Poll<&Int> {{ Poll.Ready({poll}) }}
+        }}
+    "#);
+    let stored = declaration("self.outside");
+    let inline = declaration("&self.value");
+    let clock = format!(r#"
+        {mounts}
+        type Work is {{ value: Int }};
+        implement Future for Work {{
+            type Output = &Context;
+            fn poll(&mut self, cx: &mut Context) -> Poll<&Context> {{ Poll.Ready(&*cx) }}
+        }}
+    "#);
+    let recursive = declaration("async { Job { outside: self.outside, value: 0 }.await }");
+    let eager = "async fn echo(x:&Int)->&Int {x}".to_owned();
+    let cases = [
+        (&stored, "async fn get(n:&Int)->&Int { Job {outside:n, value:0}.await }", None),
+        (&stored, "async fn get(n:&Int)->&Int { let mut j=Job{outside:n,value:0}; let r=j.await; j.value=3; r }", None),
+        (&inline, "async fn read(n:&Int)->Int { let mut j=Job{outside:n,value:73}; *j.await }", None),
+        (&inline, "async fn get(j:&mut Job)->&Int { (*j).await }", None),
+        (&stored, "async fn bad()->&Int { let n=1; Job{outside:&n,value:0}.await }", Some("E312")),
+        (&inline, "async fn bad(n:&Int)->Int { *Job{outside:n,value:0}.await }", Some("E312")),
+        (&inline, "async fn bad(n:&Int)->&Int { let mut j=Job{outside:n,value:1}; j.await }", Some("E312")),
+        (&inline, "async fn bad(n:&Int)->Int { let mut j=Job{outside:n,value:1}; let r=j.await; j.value=2; *r }", Some("E310")),
+        (&inline, "async fn bad(n:&Int)->Int { let mut j=Job{outside:n,value:1}; let a=j.await; let b=j.await; *a+*b }", Some("E310")),
+        (&clock, "async fn bad()->&Context { Work{value:1}.await }", Some("E312")),
+        (&recursive, "async fn bad(n:&Int)->&Int { Job{outside:n,value:0}.await }", Some("E312")),
+        (&eager, "async fn read(n:&Int)->&Int { echo(n).await }", None),
+        (&eager, "async fn bad()->&Int { let n=1; echo(&n).await }", Some("E312")),
+        (&eager, "async fn bad()->&Int { let n=1; let v=echo(&n).await; v }", Some("E312")),
+    ];
+    for (provider, source, expected) in cases {
+        for reverse in [false, true] {
+            let (_, errors) = check(&format!("{provider}\n{source}"), reverse);
+            match expected {
+                None => assert!(errors.is_empty(), "{source}: {errors:?}"),
+                Some(code) => assert!(
+                    !errors.is_empty() && errors.iter().all(|e| e.as_str().split_whitespace().nth(1) == Some(code)),
+                    "{source}: {errors:?}"
+                ),
+            }
+        }
+    }
 }

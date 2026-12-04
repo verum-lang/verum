@@ -17,6 +17,23 @@ enum ReceiverProjection {
     StoredLoan,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResultInputs {
+    None,
+    ReceiverPayload,
+    ReceiverPlace,
+    ReceiverAndPayload,
+    ExcludingArgument(usize),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ReceiverLoan {
+    None,
+    Payload,
+    Place,
+    PlaceAndPayload,
+}
+
 struct ScalarCallProof {
     parameters: List<Type>,
     receiver: Option<Type>,
@@ -1174,7 +1191,7 @@ impl TypeChecker {
             if !matches!(parameter, Type::Reference { mutable: false, .. }) { continue; }
             let Some(left) = remaining.checked_sub(body.nodes.len()) else { break };
             remaining = left;
-            if self.result_uses_payloads(&body, &facts, Some(index))
+            if self.result_uses_payloads(&body, &facts, ResultInputs::ExcludingArgument(index))
                 && let Ok(index) = u16::try_from(index) {
                 proven.push(index);
             }
@@ -1880,12 +1897,31 @@ impl TypeChecker {
     pub(super) fn borrowed_method_returns_payload(
         &mut self, body: &ReturnedValue, subject: &Type, operands: &[Type], output: &Type, mutable: bool, span: verum_ast::Span,
     ) -> bool {
-        if !mutable && !body.writes.is_empty() { return false; }
+        self.borrowed_result_facts(body, subject, operands, output, mutable, span)
+            .is_some_and(|facts| self.result_uses_payloads(body, &facts, ResultInputs::ReceiverPayload))
+    }
+
+    pub(super) fn borrowed_result_receiver_loan(
+        &mut self, body: &ReturnedValue, subject: &Type, operands: &[Type], output: &Type, span: verum_ast::Span,
+    ) -> Option<ReceiverLoan> {
+        let facts = self.borrowed_result_facts(body, subject, operands, output, true, span)?;
+        [
+            (ResultInputs::None, ReceiverLoan::None),
+            (ResultInputs::ReceiverPayload, ReceiverLoan::Payload),
+            (ResultInputs::ReceiverPlace, ReceiverLoan::Place),
+            (ResultInputs::ReceiverAndPayload, ReceiverLoan::PlaceAndPayload),
+        ].into_iter().find(|(allowed, _)| self.result_uses_payloads(body, &facts, *allowed))
+            .map(|(_, origin)| origin)
+    }
+
+    fn borrowed_result_facts(
+        &mut self, body: &ReturnedValue, subject: &Type, operands: &[Type], output: &Type, mutable: bool, span: verum_ast::Span,
+    ) -> Option<ReturnedBodyTypes> {
+        if !mutable && !body.writes.is_empty() { return None; }
         let receiver = Type::Reference { mutable, inner: Box::new(subject.clone()) };
-        let Some(facts) = self.returned_body_types(body, operands, Some(&receiver), Some(output), span)
-            else { return false; };
+        let facts = self.returned_body_types(body, operands, Some(&receiver), Some(output), span)?;
         if facts.writes_through_borrow || facts.writes.iter().any(|field| self.carries_stored_loan(field)) {
-            return false;
+            return None;
         }
         // Retiring a local or replacing a field can invoke user code. The
         // borrowed operands must stay scoped even when the result is a scalar.
@@ -1894,13 +1930,13 @@ impl TypeChecker {
                 || body.locals.iter().any(|index| facts.nodes.get(*index)
                     .is_none_or(|ty| !self.return_value_has_trivial_cleanup(ty))))
         {
-            return false;
+            return None;
         }
-        self.result_uses_payloads(body, &facts, None)
+        Some(facts)
     }
 
     fn result_uses_payloads(
-        &self, body: &ReturnedValue, facts: &ReturnedBodyTypes, argument: Option<usize>,
+        &self, body: &ReturnedValue, facts: &ReturnedBodyTypes, allowed: ResultInputs,
     ) -> bool {
         use ReturnedValueNode as Node;
         let mut outside: List<bool> = List::new();
@@ -1908,11 +1944,13 @@ impl TypeChecker {
             let Some(ty) = facts.nodes.get(index) else { return false; };
             let known = |part: &usize| outside.get(*part) == Some(&true);
             let independent = !self.carries_stored_loan(ty) || match node {
-                Node::Parameter(input) => argument.is_some_and(|arg| arg != *input),
+                Node::Parameter(input) => matches!(allowed, ResultInputs::ExcludingArgument(arg) if arg != *input),
+                Node::BorrowedField { input, .. } => matches!(allowed, ResultInputs::ReceiverPlace | ResultInputs::ReceiverAndPayload)
+                    && matches!(body.nodes.get(*input), Some(Node::Receiver)),
                 Node::Field {source, ..} | Node::TupleIndex {source, ..} => {
                     let input = match body.nodes.get(*source) {
-                        Some(Node::Receiver) => argument.is_none(),
-                        Some(Node::Parameter(input)) => Some(*input) == argument,
+                        Some(Node::Receiver) => matches!(allowed, ResultInputs::ReceiverPayload | ResultInputs::ReceiverAndPayload),
+                        Some(Node::Parameter(input)) => allowed == ResultInputs::ExcludingArgument(*input),
                         _ => false,
                     };
                     input || known(source)

@@ -1059,6 +1059,93 @@ impl TypeChecker {
         })
     }
 
+    /// A concrete poll can return an earlier loan held by the Future or an
+    /// address inside the Future itself. Its implicit polling Context is
+    /// retired before the await expression returns to its caller.
+    pub(super) fn observe_concrete_await_result(
+        &mut self,
+        operand: &verum_ast::Expr,
+        receiver: &Type,
+        output: &Type,
+        site: Span,
+    ) -> Result<()> {
+        use super::{protocol_methods::ProtocolMethodReceiver, returned_values::ReceiverLoan};
+        use crate::core_metadata::ReceiverKind;
+        use verum_common::well_known_types::WellKnownProtocol;
+
+        if matches!(receiver, Type::Future { .. } | Type::DynProtocol { .. } | Type::Exists { .. })
+            || !self.protocol_dispatch_type_is_known(receiver)
+        {
+            return Ok(());
+        }
+        if self.borrow_place(operand).is_some() {
+            self.check_write_access(operand, None, site)?;
+        }
+        // This proof classifies the referent of a reference result. An
+        // owned permit, for example, can retain a waker through a shared
+        // allocation without being a reference to the polled future.
+        if self.reference_mode(output, site)?.is_none() {
+            return Ok(());
+        }
+        let unavailable = |reason: &str| TypeError::OtherWithCodeSpanned {
+            code: "E312".into(),
+            msg: format!("cannot establish the lifetime of the awaited result of {receiver}: {reason}").into(),
+            span: site,
+        };
+        // A selected poll body is checked once in its declaring module. A
+        // nested await is not a node in that body's bounded result proof.
+        if self.source_type_registration.checking_callable_evidence {
+            return Err(unavailable("a nested poll has no checked result derivation"));
+        }
+        let protocol = self.source_operator_name(WellKnownProtocol::Future)
+            .ok_or_else(|| unavailable("no selected Future protocol"))?;
+        let member = Text::from("poll");
+        let declarations = self.applied_protocol_methods_in_hierarchy(
+            &protocol, &[], ProtocolMethodReceiver::Call(receiver), &member, site,
+        )?;
+        let [selected] = declarations.as_slice() else {
+            return Err(unavailable("no unambiguous poll method"));
+        };
+        let method = &selected.method;
+        let Type::Function { params, return_type, contexts, .. } = &method.ty else {
+            return Err(unavailable("poll has no function signature"));
+        };
+        if selected.owner != protocol || !selected.arguments.is_empty()
+            || method.receiver_kind() != Some(ReceiverKind::SelfMut)
+            || !matches!(params.as_slice(), [Type::Reference { mutable: true, .. }])
+            || !method.type_param_names.is_empty() || method.is_async || !method.context_requirements.is_empty()
+            || contexts.as_ref().is_some_and(|c| !c.is_empty())
+            || method.scope.as_ref().is_none_or(|s| s.requires_unsafe || s.is_generator || s.is_variadic || s.extern_abi.is_some())
+        {
+            return Err(unavailable("poll does not have its checked scoped signature"));
+        }
+        let result = self.resolve_method_output_projections(return_type, receiver, &Self::text_to_path(&protocol));
+        let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        let mut budget = super::callable_properties::MAX_SOURCE_CALL_STEPS;
+        let body = self.checked_borrowed_method_result(
+            receiver, &protocol, &member, ReceiverKind::SelfMut, params.len(), &graph, &mut budget,
+        ).ok_or_else(|| unavailable("the selected poll has no checked result derivation"))?;
+        let loan = self.borrowed_result_receiver_loan(&body, receiver, params, &result, site)
+            .ok_or_else(|| unavailable("the selected poll may retain or return a borrow of its Context"))?;
+        let mut origins = List::new();
+        if matches!(loan, ReceiverLoan::Place | ReceiverLoan::PlaceAndPayload) {
+            self.collect_borrowed_place_candidates(operand, &mut origins);
+            if origins.is_empty() || origins.iter().any(|source| self.ctx.env.is_expression_temporary(source.binding, false)) {
+                return Err(unavailable("the selected poll borrows the storage of a temporary Future"));
+            }
+        }
+        if matches!(loan, ReceiverLoan::Payload | ReceiverLoan::PlaceAndPayload) && self.carries_stored_loan(receiver) {
+            if !self.complete_slot_value_origins(operand) {
+                return Err(unavailable("the references stored in the Future have no complete origins"));
+            }
+            for source in self.aggregate_origins(operand, receiver) {
+                if !origins.contains(&source) { origins.push(source); }
+            }
+        }
+        self.record_owned_value_origins(site, Some(origins), true);
+        Ok(())
+    }
+
     /// Source loading and projection must agree on both the selected protocol
     /// and the declaration premises available at the operator site.
     pub(super) fn with_source_operator<R>(

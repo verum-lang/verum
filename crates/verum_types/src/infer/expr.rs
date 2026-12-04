@@ -4718,7 +4718,7 @@ impl TypeChecker {
 
                 // Await expression: value.await or await value
                 // Syntax grammar: recursive-descent parseable (LL(k), k<=3), reserved keywords only let/fn/is, unified "type X is" definitions — Async/await syntax
-                Await(_) => self.infer_expr_await_expr(current_expr),
+                Await(operand) => self.with_place_types(operand, |checker| checker.infer_expr_await_expr(current_expr)),
 
                 // Spawn expression: spawn expr
                 // Syntax grammar: recursive-descent parseable (LL(k), k<=3), reserved keywords only let/fn/is, unified "type X is" definitions — Task spawning
@@ -10682,6 +10682,7 @@ impl TypeChecker {
                         span: inner_expr.span,
                     });
                 }
+                self.observe_concrete_await_result(inner_expr, &receiver, &resolution.output, expr.span)?;
                 Ok(InferResult::new(resolution.output))
             }
             None => {
@@ -10719,6 +10720,13 @@ impl TypeChecker {
                     Maybe::Some(n) if n.as_str() == "main"
                 );
                 if self.in_async_context || in_main_entry {
+                    // Awaiting an eager value preserves the value itself,
+                    // including any loans it already carried into the yield.
+                    if self.carries_stored_loan(&receiver) {
+                        let sources = self.aggregate_origins(inner_expr, &receiver);
+                        let complete = self.complete_slot_value_origins(inner_expr);
+                        self.record_owned_value_origins(expr.span, Some(sources), complete);
+                    }
                     Ok(InferResult::new(inner_result.ty))
                 } else {
                     Err(TypeError::AsyncPropertyViolation {

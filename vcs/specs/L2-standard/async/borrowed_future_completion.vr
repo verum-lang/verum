@@ -5,7 +5,7 @@
 // @description: A self-driving future returns its caller's value after Pending.
 
 module app.borrowed_future_completion;
-mount core.async.future.{Future, FutureExt};
+mount core.async.future.{Future, FutureExt, IntoFuture};
 mount core.async.poll.Poll;
 mount core.async.waker.Context;
 
@@ -32,4 +32,40 @@ fn probe_value() -> Int {
     *finish(&first) + *finish(&second)
 }
 
-fn main() { assert_eq(probe_value(), 73); }
+async fn await_source(source: &Int) -> &Int {
+    Cursor { pending: true, source }.await
+}
+
+fn probe_await_source() -> Int {
+    let first = 41;
+    let second = 32;
+    async { *await_source(&first) + *await_source(&second) }
+}
+
+async fn forward_source(source: &Int) -> &Int { await_source(source).await }
+
+fn probe_forwarded_value() -> Int {
+    let first = 13;
+    let second = 60;
+    async { *forward_source(&first) + *forward_source(&second) }
+}
+
+type Inline is { value: Int };
+implement Future for Inline {
+    type Output = &Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<&Int> { Poll.Ready(&self.value) }
+}
+
+fn probe_await_live_field() -> Int {
+    let mut job = Inline { value: 41 };
+    let first = async { *job.await };
+    job.value = 32;
+    first + (async { *job.await })
+}
+
+fn main() {
+    assert_eq(probe_value(), 73);
+    assert_eq(probe_await_source(), 73);
+    assert_eq(probe_await_live_field(), 73);
+    assert_eq(probe_forwarded_value(), 73);
+}
