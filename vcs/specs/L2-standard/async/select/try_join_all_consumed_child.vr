@@ -1,0 +1,26 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @tags: async, future, join, ownership
+
+module verification.try_join_all_consumed_child;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.try_join_all;
+mount core.async.waker.Context;
+mount core.collections.list.List;
+
+type Reading is { value: Int };
+implement Future for Reading {
+    type Output = Result<&Int, Int>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<&Int, Int>> {
+        Poll.Ready(Result.Ok(&self.value))
+    }
+}
+
+async fn escaped(tasks: List<Reading>) -> Result<List<&Int>, Int> {
+    try_join_all(tasks).await
+}
+
+fn main() {}

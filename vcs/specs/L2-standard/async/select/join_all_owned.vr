@@ -1,0 +1,46 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, select, ownership
+
+module verification.join_all_owned;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.join_all;
+mount core.async.waker.Context;
+mount core.collections.list.List;
+
+static mut ORDER: Int = 0;
+static mut DROPS: Int = 0;
+type affine Number is { id: Int, pending: Bool };
+
+implement Future for Number {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        ORDER = ORDER * 10 + self.id;
+        if self.pending {
+            self.pending = false;
+            cx.waker().wake_by_ref();
+            Poll.Pending
+        } else {
+            Poll.Ready(self.id * 10)
+        }
+    }
+}
+
+implement Drop for Number { fn drop(&mut self) { DROPS += 1; } }
+
+fn probe_order() -> Int {
+    ORDER = 0;
+    DROPS = 0;
+    let mut group: List<Number> = List.new();
+    group.push(Number { id: 1, pending: true });
+    group.push(Number { id: 2, pending: false });
+    let done: List<Int> = async { join_all(group).await };
+    if done.len() == 2 && done[0] == 10 && done[1] == 20 && ORDER == 121 && DROPS == 2 {
+        73
+    } else { 1 }
+}
+
+fn main() { assert(probe_order() == 73); }

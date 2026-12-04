@@ -33,10 +33,10 @@ module core.async.select;
 mount core.base.{Maybe, Result};
 mount core.base.memory.replace;
 mount core.collections.List;
-mount super.future.{Future, FutureExt, join as join_pair, join3 as join_triple};
+mount super.future.{Future, FutureExt, join as join_pair, join3 as join_triple, poll_slot};
 mount super.poll.Poll;
 mount super.timer.sleep_until;
-mount super.waker.Context;
+mount super.waker.{Context, Waker};
 mount time.{Duration, Instant};
 
 // =============================================================================
@@ -303,19 +303,53 @@ public async fn race2<T,
     race(fut_a, fut_b).await
 }
 
-/// Wait for all fallible futures in a collection; short-circuit on first error.
+/// Poll the children in input order. Return the first observed error and drop
+/// the rest. On success the values retain their original input order.
 public async fn try_join_all<T, E, F: Future<Output = Result<T, E>>>(
     futures: List<F>,
 ) -> Result<List<T>, E> {
-    let results = join_all(futures).await;
-    let mut unwrapped: List<T> = List.new();
-    for r in results.into_iter() {
-        match r {
-            Result.Ok(v) => unwrapped.push(v),
-            Result.Err(e) => return Result.Err(e),
+    let count = futures.len();
+    let mut pending: List<Maybe<F>> = List.with_capacity(count);
+    let mut results: List<Maybe<T>> = List.with_capacity(count);
+    for child in futures {
+        pending.push(Maybe.Some(child));
+        results.push(Maybe.None);
+    }
+    let slots: GroupSlots<T, F> = GroupSlots { pending, results, completed: 0 };
+    TryJoinAll { slots }.await
+}
+
+type TryJoinAll<T, E, F: Future<Output = Result<T, E>>> is { slots: GroupSlots<T, F> };
+implement<T, E, F: Future<Output = Result<T, E>>> Future for TryJoinAll<T, E, F> {
+    type Output = Result<List<T>, E>;
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<List<T>, E>> {
+        poll_fallible_group(&mut self.slots.pending, &mut self.slots.results, &mut self.slots.completed, cx.waker())
+    }
+}
+
+fn poll_fallible_group<T, E, F: Future<Output = Result<T, E>>>(
+    pending: &mut List<Maybe<F>>, results: &mut List<Maybe<T>>, completed: &mut Int, wake: &Waker,
+) -> Poll<Result<List<T>, E>> {
+    let count = pending.len();
+    for index in range(0, count) {
+        if let Maybe.Some(outcome) = poll_slot(&mut pending[index], wake) {
+            match outcome {
+                Result.Err(error) => return Poll.Ready(Result.Err(error)),
+                Result.Ok(value) => {
+                    let ready: Maybe<T> = Maybe.Some(value);
+                    let previous: Maybe<T> = replace(&mut results[index], ready);
+                    core.base.memory.drop(previous);
+                    *completed += 1;
+                },
+            }
         }
     }
-    Result.Ok(unwrapped)
+    if *completed == count {
+        Poll.Ready(Result.Ok(take_group_results(results)))
+    } else {
+        Poll.Pending
+    }
 }
 
 /// Join two fallible futures. Short-circuits on first Err.
@@ -389,63 +423,59 @@ public async fn join_all<T, F: Future<Output = T>>(
 ) -> List<T> {
     let count = futures.len();
     let mut pending: List<Maybe<F>> = List.with_capacity(count);
-    for future in futures {
-        pending.push(Maybe.Some(future));
+    let mut results: List<Maybe<T>> = List.with_capacity(count);
+    for child in futures {
+        pending.push(Maybe.Some(child));
+        results.push(Maybe.None);
     }
-    let results: List<Maybe<T>> = List.with_capacity(count);
-    JoinAll {
-        futures: pending,
-        results: results,
-        completed: 0,
-    }.await
+    let slots: GroupSlots<T, F> = GroupSlots { pending, results, completed: 0 };
+    JoinAll { slots }.await
 }
 
-type JoinAll<T, F: Future<Output = T>> is {
-    futures: List<Maybe<F>>,
+// A completed child has left its pending slot and supplied exactly one result.
+type GroupSlots<T, F> is {
+    pending: List<Maybe<F>>,
     results: List<Maybe<T>>,
     completed: Int,
 };
 
+fn take_group_results<T>(slots: &mut List<Maybe<T>>) -> List<T> {
+    let filled: List<Maybe<T>> = replace(slots, List.new());
+    let mut output: List<T> = List.with_capacity(filled.len());
+    for slot in filled {
+        match slot {
+            Maybe.Some(value) => output.push(value),
+            Maybe.None => unreachable(),
+        }
+    }
+    output
+}
+
+type JoinAll<T, F: Future<Output = T>> is { slots: GroupSlots<T, F> };
 implement<T, F: Future<Output = T>> Future for JoinAll<T, F> {
     type Output = List<T>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<List<T>> {
-        // Initialize results if needed
-        while self.results.len() < self.futures.len() {
-            self.results.push(Maybe.None);
-        }
+        poll_group_slots(&mut self.slots.pending, &mut self.slots.results, &mut self.slots.completed, cx.waker())
+    }
+}
 
-        // Poll all pending futures
-        for i in 0..self.futures.len() {
-            if self.results[i].is_none() {
-                if let Maybe.Some(ref mut fut) = self.futures[i] {
-                    match fut.poll(cx) {
-                        Poll.Ready(val) => {
-                            self.results[i] = Maybe.Some(val);
-                            self.futures[i] = Maybe.None;
-                            self.completed = self.completed + 1;
-                        }
-                        Poll.Pending => {}
-                    }
-                }
-            }
+fn poll_group_slots<T, F: Future<Output = T>>(
+    pending: &mut List<Maybe<F>>, results: &mut List<Maybe<T>>, completed: &mut Int, wake: &Waker,
+) -> Poll<List<T>> {
+    let count = pending.len();
+    for index in range(0, count) {
+        if let Maybe.Some(value) = poll_slot(&mut pending[index], wake) {
+            let ready: Maybe<T> = Maybe.Some(value);
+            let previous: Maybe<T> = replace(&mut results[index], ready);
+            core.base.memory.drop(previous);
+            *completed += 1;
         }
-
-        // Check if all done
-        if self.completed == self.futures.len() {
-            // Every result slot is Some by the time `completed`
-            // counts up to `futures.len()` — each future-poll branch
-            // above sets exactly one result slot before incrementing
-            // `completed`.
-            let mut ress: List<T> = List.with_capacity(self.results.len());
-            for opt in self.results.iter_mut() {
-                ress.push(opt.take()
-                    .expect("JoinAll: every result slot is_some when completed == futures.len()"));
-            }
-            Poll.Ready(ress)
-        } else {
-            Poll.Pending
-        }
+    }
+    if *completed == count {
+        Poll.Ready(take_group_results(results))
+    } else {
+        Poll.Pending
     }
 }
 

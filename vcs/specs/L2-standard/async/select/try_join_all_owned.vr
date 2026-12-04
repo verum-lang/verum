@@ -1,0 +1,79 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, select, ownership
+
+module verification.try_join_all_owned;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.try_join_all;
+mount core.async.waker.Context;
+mount core.collections.list.List;
+
+static mut ORDER: Int = 0;
+static mut DROPS: Int = 0;
+
+type affine Attempt is { id: Int, pending: Int, fails: Bool };
+
+implement Future for Attempt {
+    type Output = Result<Int, Int>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<Int, Int>> {
+        ORDER = ORDER * 10 + self.id;
+        if self.pending > 0 {
+            self.pending -= 1;
+            cx.waker().wake_by_ref();
+            return Poll.Pending;
+        }
+        if self.fails { Poll.Ready(Result.Err(0 - self.id)) }
+        else { Poll.Ready(Result.Ok(10 * self.id)) }
+    }
+}
+
+implement Drop for Attempt { fn drop(&mut self) { DROPS += 1; } }
+
+fn job(id: Int, pending: Int, fails: Bool) -> Attempt { Attempt { id, pending, fails } }
+
+fn probe_early_error() -> Int {
+    ORDER = 0;
+    DROPS = 0;
+    let mut group: List<Attempt> = List.new();
+    group.push(job(1, 4, false));
+    group.push(job(2, 0, true));
+    group.push(job(3, 0, true));
+    let values: Result<List<Int>, Int> = async { try_join_all(group).await };
+    match values {
+        Result.Err(n) => if n == -2 && ORDER == 12 && DROPS == 3 { 73 } else { 10 },
+        Result.Ok(_) => 11,
+    }
+}
+
+fn probe_order() -> Int {
+    ORDER = 0;
+    DROPS = 0;
+    let mut group: List<Attempt> = List.new();
+    group.push(job(1, 1, false));
+    group.push(job(2, 0, false));
+    group.push(job(3, 1, false));
+    let values: Result<List<Int>, Int> = async { try_join_all(group).await };
+    match values {
+        Result.Ok(xs) => if xs.len() == 3 && xs[0] == 10 && xs[1] == 20
+            && xs[2] == 30 && ORDER == 12313 && DROPS == 3 { 73 } else { 12 },
+        Result.Err(_) => 13,
+    }
+}
+
+fn probe_empty() -> Int {
+    let empty: List<Attempt> = List.new();
+    let values: Result<List<Int>, Int> = async { try_join_all(empty).await };
+    match values {
+        Result.Ok(xs) => if xs.is_empty() { 73 } else { 14 },
+        Result.Err(_) => 15,
+    }
+}
+
+fn main() {
+    assert(probe_early_error() == 73);
+    assert(probe_order() == 73);
+    assert(probe_empty() == 73);
+}
