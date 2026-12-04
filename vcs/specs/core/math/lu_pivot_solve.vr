@@ -1,0 +1,58 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, linalg, lu
+module example.pivoted_lu;
+mount core.math.linalg.{Matrix, Vector, determinant, lu, lu_solve, solve};
+mount core.math.complex.Complex;
+
+fn probe_row_swap_and_reuse() -> Int {
+    let a: Matrix<Float> = Matrix.from_data([0.0, 3.0, 2.0, 4.0], 2, 2);
+    let b = Vector.from_list([-3.0, 4.0]);
+    let second = Vector.from_list([3.0, 6.0]);
+    let factors = lu<Float, Float>(&a);
+    let x = lu_solve<Float>(&factors, &b);
+    let y = lu_solve<Float>(&factors, &second);
+    if x.get(0) != 4.0 || x.get(1) != -1.0 { return 1; }
+    if y.get(0) != 1.0 || y.get(1) != 1.0 { return 2; }
+    if determinant<Float, Float>(&a) != -6.0 || a.get(0, 0) != 0.0 { return 3; }
+    for i in 0..2 {
+        if a.get(i, 0) * x.get(0) + a.get(i, 1) * x.get(1) != b.get(i) { return 4; }
+    }
+    73
+}
+
+fn probe_complex_solve() -> Int {
+    let a = Matrix.from_data([Complex.new(0.0, 0.0), Complex.new(1.0, 1.0), Complex.new(2.0, 0.0), Complex.new(1.0, 0.0)], 2, 2);
+    let b = Vector.from_list([Complex.new(3.0, 1.0), Complex.new(4.0, 1.0)]);
+    match solve<Complex<Float>, Float>(&a, &b) {
+        Maybe.Some(x) => {
+            if x.get(0) != Complex.new(1.0, 1.0) || x.get(1) != Complex.new(2.0, -1.0) { return 1; }
+            for i in 0..2 {
+                if a.get(i, 0) * x.get(0) + a.get(i, 1) * x.get(1) != b.get(i) { return 2; }
+            }
+            73
+        },
+        Maybe.None => 3,
+    }
+}
+
+fn probe_singular_and_scaled() -> Int {
+    let singular = Matrix.from_data([1.0, 2.0, 2.0, 4.0], 2, 2);
+    let rhs = Vector.from_list([3.0, 6.0]);
+    if solve<Float, Float>(&singular, &rhs) is Maybe.Some(_) || determinant<Float, Float>(&singular) != 0.0 { return 1; }
+    let small = Matrix.from_data([1e-20, 0.0, 0.0, 2e-20], 2, 2);
+    let scaled = Vector.from_list([1e-20, 4e-20]);
+    match solve<Float, Float>(&small, &scaled) {
+        Maybe.Some(x) => if x.get(0) == 1.0 && x.get(1) == 2.0 { 73 } else { 2 },
+        Maybe.None => 3,
+    }
+}
+
+fn main() -> Int {
+    assert(probe_row_swap_and_reuse() == 73);
+    assert(probe_complex_solve() == 73);
+    assert(probe_singular_and_scaled() == 73);
+    0
+}

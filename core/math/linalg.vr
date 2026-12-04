@@ -999,97 +999,99 @@ public type LUDecomposition<T> is {
     num_swaps: Int,        // Number of row swaps (for determinant sign)
 };
 
-// Compute PA = LU decomposition with partial pivoting
+// Compute PA = LU using partial pivoting. The input stays available to the caller.
 public fn lu<T: Field + Normed<R>, R: RealField>(a: &Matrix<T>) -> LUDecomposition<T> {
-    let m = a.rows;
-    let n = a.cols;
-    let mut lu = a.clone();
-    let mut pivots = List.with_capacity(m);
-    for i in 0..m {
-        pivots.push(i);
+    let m: Int = a.rows;
+    let n: Int = a.cols;
+    let mut factors: List<T> = [a.data[i] for i in 0..a.data.len()];
+    let mut pivots: List<Int> = [i for i in 0..m];
+    let mut swaps = 0;
+    for k in 0..m.min(n) {
+        let mut pivot_row = k;
+        let mut largest = factors[k * n + k].abs();
+        for row in (k + 1)..m {
+            let norm = factors[row * n + k].abs();
+            if norm > largest { largest = norm; pivot_row = row; }
+        }
+        let pivot = factors[pivot_row * n + k];
+        if pivot.is_zero() { continue; }
+        if pivot_row != k {
+            pivots.swap(k, pivot_row);
+            swaps += 1;
+        }
+        let previous = factors;
+        factors = eliminate_lu_column(previous, m, n, k, pivot_row, pivot);
     }
-    let mut num_swaps = 0;
-    let min_mn = m.min(n);
-
-    for k in 0..min_mn {
-        // Find pivot (maximum absolute value in column k, rows k..m)
-        let mut max_val = lu.get(k, k).abs();
-        let mut max_idx = k;
-        for i in (k + 1)..m {
-            let val = lu.get(i, k).abs();
-            if val > max_val {
-                max_val = val;
-                max_idx = i;
-            }
-        }
-
-        // Swap rows if needed
-        if max_idx != k {
-            lu.swap_rows(k, max_idx);
-            let tmp = pivots[k];
-            pivots[k] = pivots[max_idx];
-            pivots[max_idx] = tmp;
-            num_swaps += 1;
-        }
-
-        // Skip if pivot is too small (singular matrix)
-        let pivot = lu.get(k, k);
-        if pivot.abs() < R.epsilon() {
-            continue;
-        }
-
-        // Eliminate below
-        for i in (k + 1)..m {
-            let factor = lu.get(i, k) / pivot;
-            lu.set(i, k, factor);  // Store L factor
-            for j in (k + 1)..n {
-                lu.set(i, j, lu.get(i, j) - factor * lu.get(k, j));
-            }
-        }
-    }
-
-    LUDecomposition { lu, pivots, num_swaps }
+    LUDecomposition { lu: Matrix.from_data(factors, m, n), pivots, num_swaps: swaps }
 }
 
-// Solve Ax = b using LU decomposition
+fn eliminate_lu_column<T: Field>(
+    entries: List<T>, rows: Int, cols: Int, column: Int, pivot_row: Int, pivot: T,
+) -> List<T> {
+    let order: List<Int> = [
+        if i == column { pivot_row } else if i == pivot_row { column } else { i }
+        for i in 0..rows
+    ];
+    let multipliers: List<T> = [entries[order[i] * cols + column] / pivot for i in (column + 1)..rows];
+    let next: List<T> = [
+        if i <= column || j < column { entries[row * cols + j] }
+        else if j == column { multipliers[i - column - 1] }
+        else { entries[row * cols + j] - multipliers[i - column - 1] * entries[pivot_row * cols + j] }
+        for i in 0..rows let row = order[i] for j in 0..cols
+    ];
+    next
+}
+
+// Solve Ax = b using a square, nonsingular LU factorization.
 public fn lu_solve<T: Field>(decomp: &LUDecomposition<T>, b: &Vector<T>) -> Vector<T> {
-    let n = decomp.lu.rows;
-    assert(n == b.len(), "dimension mismatch");
+    let n: Int = decomp.lu.rows;
+    assert(decomp.lu.cols == n && b.len == n, "dimension mismatch");
+    let coefficients: List<T> = [decomp.lu.data[i] for i in 0..decomp.lu.data.len()];
+    let order: List<Int> = [decomp.pivots[i] for i in 0..n];
+    substitute_ordered(coefficients, order, n, b)
+}
 
-    // Apply permutation: x = P*b
-    let mut x = Vector.zeros(n);
+fn substitute_ordered<T: Field>(
+    coefficients: List<T>, order: List<Int>, n: Int, b: &Vector<T>,
+) -> Vector<T> {
+    assert(b.len == n, "dimension mismatch");
+    let mut forward: List<T> = List.with_capacity(n);
     for i in 0..n {
-        x.set(i, b.get(decomp.pivots[i]));
-    }
-
-    // Forward substitution: Ly = Pb (L has unit diagonal)
-    for i in 1..n {
-        let mut sum = x.get(i);
+        let row: Int = order[i];
+        let mut sum = b.data[row];
         for j in 0..i {
-            sum = sum - decomp.lu.get(i, j) * x.get(j);
+            let coefficient = coefficients[i * n + j];
+            sum = sum - coefficient * forward[j];
         }
-        x.set(i, sum);
+        forward.insert(i, sum);
     }
-
-    // Backward substitution: Ux = y
-    for i in (0..n).rev() {
-        let mut sum = x.get(i);
+    let mut backward: List<T> = List.with_capacity(n);
+    for step in 0..n {
+        let i = n - 1 - step;
+        let mut sum = forward.remove(i);
         for j in (i + 1)..n {
-            sum = sum - decomp.lu.get(i, j) * x.get(j);
+            let coefficient = coefficients[i * n + j];
+            sum = sum - coefficient * backward[n - 1 - j];
         }
-        x.set(i, sum / decomp.lu.get(i, i));
+        let diagonal = coefficients[i * n + i];
+        assert(!diagonal.is_zero(), "singular matrix");
+        let solution = sum / diagonal;
+        backward.insert(step, solution);
     }
-
-    x
+    for i in 0..n {
+        let value = backward.remove(n - 1 - i);
+        forward.insert(i, value);
+    }
+    Vector.from_list(forward)
 }
 
 // Determinant via LU decomposition
 public fn determinant<T: Field + Normed<R>, R: RealField>(a: &Matrix<T>) -> T {
     assert(a.rows == a.cols, "matrix must be square");
-    let decomp = lu(a);
+    let decomp = lu<T, R>(a);
     let mut det = if decomp.num_swaps % 2 == 0 { T.one() } else { -T.one() };
     for i in 0..a.rows {
-        det = det * decomp.lu.get(i, i);
+        det = det * decomp.lu.data[decomp.lu.offset(i, i)];
     }
     det
 }
@@ -1393,16 +1395,17 @@ public fn inverse<T: Field + Normed<R>, R: RealField>(a: &Matrix<T>) -> Maybe<Ma
 public fn solve<T: Field + Normed<R>, R: RealField>(a: &Matrix<T>, b: &Vector<T>) -> Maybe<Vector<T>> {
     assert(a.rows == a.cols && a.rows == b.len(), "dimension mismatch");
 
-    let decomp = lu(a);
+    let decomp = lu<T, R>(a);
 
     // Check if singular
     for i in 0..a.rows {
-        if decomp.lu.get(i, i).abs() < R.epsilon() {
+        if decomp.lu.data[decomp.lu.offset(i, i)].is_zero() {
             return Maybe.None;
         }
     }
 
-    Maybe.Some(lu_solve(&decomp, b))
+    let n: Int = decomp.lu.rows;
+    Maybe.Some(substitute_ordered(decomp.lu.data, decomp.pivots, n, b))
 }
 
 // Matrix condition number (2-norm) approximation

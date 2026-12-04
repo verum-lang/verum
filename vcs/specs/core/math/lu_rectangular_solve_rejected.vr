@@ -1,0 +1,17 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: dimension mismatch
+
+module lu_shape;
+mount core.math.linalg.{Matrix, Vector, lu, lu_solve};
+
+fn probe_rectangular_factor() -> Int {
+    let a = Matrix.from_data([1.0, 0.0, 0.0, 1.0, 0.0, 2.0], 3, 2);
+    let decomp = lu<Float, Float>(&a);
+    let rhs = Vector.from_list([1.0, 1.0, 2.0]);
+    let x = lu_solve<Float>(&decomp, &rhs);
+    x.len()
+}
+
+fn main() -> Int { probe_rectangular_factor() }
