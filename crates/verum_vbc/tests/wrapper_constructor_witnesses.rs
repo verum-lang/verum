@@ -279,16 +279,28 @@ fn managed_cell_retires_its_named_payload_once_after_a_generic_handoff() {
         }
         fn wrap<T>(value: T) -> Heap<T> { Heap.new(value) }
         fn check() -> Int {
-            let mut counter = 0;
+            let mut forwarded = 0;
+            let mut direct = 0;
             {
-                let guard = Guard { counter: &mut counter };
+                let guard = Guard { counter: &mut forwarded };
                 let cell: Heap<Guard> = wrap(guard);
             }
             {
-                let guard = Guard { counter: &mut counter };
+                let guard = Guard { counter: &mut direct };
                 let inferred = Heap.new(guard);
             }
-            counter
+            if forwarded != 1 || direct != 1 { return -1; }
+            forwarded + direct
+        }
+        fn fail_after_handoff(counter: &mut Int) {
+            let guard = Guard { counter };
+            let cell: Heap<Guard> = wrap(guard);
+            throw 37;
+        }
+        fn check_unwind() -> Int {
+            let mut count = 0;
+            let code = try { fail_after_handoff(&mut count); 0 } recover |error| { error };
+            if code == 37 { count } else { -1 }
         }
     "#;
     let client = Parser::new(source).parse_module().unwrap();
@@ -299,21 +311,31 @@ fn managed_cell_retires_its_named_payload_once_after_a_generic_handoff() {
     cg.compile_unit_items(&[&client], ItemFailurePolicy::Strict).unwrap();
     let archive = cg.finalize_module_from_state().unwrap();
     let wire = verum_vbc::serialize::serialize_module(&archive).unwrap();
-    let archive = verum_vbc::deserialize::deserialize_module(&wire).unwrap();
-    let entry = archive.find_function_by_name("managed_cell.check").unwrap();
-    let descriptor = archive.get_function(entry).unwrap();
-    let start = descriptor.bytecode_offset as usize;
-    let instructions = verum_vbc::bytecode::decode_instructions(
-        &archive.bytecode[start..start + descriptor.bytecode_length as usize],
-    ).unwrap();
-    let heap_drops = instructions.iter().filter(|instruction| matches!(instruction,
-        verum_vbc::Instruction::DropTyped {
-            type_ref: verum_vbc::types::TypeRef::Instantiated { base, args }, ..
-        } if *base == verum_vbc::types::TypeId::HEAP && args.len() == 1
-    )).count();
-    assert_eq!(heap_drops, 2, "{instructions:?}");
-    let result = Interpreter::new(Arc::new(archive)).execute_function(entry).unwrap();
-    assert_eq!(result.try_as_i64(), Some(2));
+    let restored = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+    for module in [archive, restored] {
+        let guard = module.types.iter().find(|ty| module.strings.get(ty.name)
+            .is_some_and(|name| name.rsplit('.').next() == Some("Guard"))).unwrap();
+        let entries = [("managed_cell.check", 2), ("managed_cell.check_unwind", 1)]
+            .map(|(name, expected)| (module.find_function_by_name(name).unwrap(), expected));
+        for function in ["managed_cell.check", "managed_cell.fail_after_handoff"] {
+            let entry = module.find_function_by_name(function).unwrap();
+            let function = module.get_function(entry).unwrap();
+            let start = function.bytecode_offset as usize;
+            let end = start + function.bytecode_length as usize;
+            let body = verum_vbc::bytecode::decode_instructions(&module.bytecode[start..end]).unwrap();
+            assert!(body.iter().any(|instruction| matches!(instruction,
+                verum_vbc::Instruction::DropTyped {
+                    type_ref: verum_vbc::types::TypeRef::Instantiated { base, args }, ..
+                } if *base == verum_vbc::types::TypeId::HEAP
+                    && args.as_slice() == [verum_vbc::types::TypeRef::Concrete(guard.id)]
+            )), "{body:?}");
+        }
+        let mut vm = Interpreter::new(Arc::new(module));
+        for (entry, expected) in entries {
+            let result = vm.execute_function(entry).unwrap();
+            assert_eq!(result.try_as_i64(), Some(expected));
+        }
+    }
 }
 
 #[test]
