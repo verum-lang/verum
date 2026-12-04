@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E613
+// @description: A state-space constructor also needs a compute device when Random is available.
+
+module ssm_missing_constructor_device;
+
+mount core.context.random.Random;
+mount core.math.ssm.S4Layer;
+
+fn make() -> S4Layer<1, 1> using [Random] {
+    S4Layer<1, 1>.dplr_init()
+}

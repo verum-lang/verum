@@ -23152,6 +23152,7 @@ impl TypeChecker {
                 if let Type::Function {
                     params,
                     return_type,
+                    contexts,
                     ..
                 } = &instance.ty
                 {
@@ -23208,6 +23209,9 @@ impl TypeChecker {
                                 .is_ok()
                         {
                             resolved_return = self.unifier.apply(&resolved_return);
+                        }
+                        if let Some(contexts) = contexts {
+                            self.check_callable_contexts(contexts, span)?;
                         }
                         self.type_registry.register_declared_static_target(
                             span, self.unifier.apply(&instance.ty), &scheme,
@@ -24430,6 +24434,7 @@ impl TypeChecker {
                     if let Type::Function {
                         params,
                         return_type,
+                        contexts,
                         ..
                     } = &instance.ty
                     {
@@ -24477,6 +24482,9 @@ impl TypeChecker {
                         self.check_static_call_arguments(args, params)?;
 
                         let resolved_return = self.unifier.apply(return_type);
+                        if let Some(contexts) = contexts {
+                            self.check_callable_contexts(contexts, span)?;
+                        }
                         self.type_registry.register_declared_static_target(span, self.unifier.apply(&instance.ty), &scheme);
                         if crate::ctor_trace_enabled() {
                             eprintln!(
@@ -24527,6 +24535,7 @@ impl TypeChecker {
                         if let Type::Function {
                             params,
                             return_type,
+                            contexts,
                             ..
                         } = &instance.ty
                         {
@@ -24563,6 +24572,9 @@ impl TypeChecker {
 
                                 // Apply accumulated substitution to return type
                                 let resolved_return = self.unifier.apply(return_type);
+                                if let Some(contexts) = contexts {
+                                    self.check_callable_contexts(contexts, span)?;
+                                }
                                 self.type_registry.register_declared_static_target(span, self.unifier.apply(&instance.ty), &scheme);
                                 return Ok(Some(InferResult::method(resolved_return, instance.receiver_kind)));
                             }
