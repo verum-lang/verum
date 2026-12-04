@@ -1750,16 +1750,12 @@ implement<K: Hash + Eq, V> Map<K, V> {
     }
 
     fn insert_internal(&mut self, key: K, value: V, hash: Int) -> Maybe<V> {
-        match self.find_index(&key, hash) {
-            Maybe.Some(index) => {
-                let slot = unsafe { &mut *self.entries.offset(index) };
-                Maybe.Some(replace(&mut slot.value, value))
-            }
-            Maybe.None => {
-                self.insert_vacant(key, value, hash);
-                Maybe.None
-            }
+        if let Maybe.Some(index) = self.find_index(&key, hash) {
+            let prior = Maybe.Some(replace(self.value_mut_at(index), value));
+            return prior;
         }
+        self.insert_vacant(key, value, hash);
+        Maybe.None
     }
 
     // The caller established absence and reserved a vacant bucket. Keep the
