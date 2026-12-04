@@ -1,0 +1,34 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: atomic, width, compare-exchange
+// @expected-exit: 0
+module app.atomic_halfword;
+
+mount core.sync.atomic.{AtomicU16, MemoryOrdering};
+
+type Counters is { first: AtomicU16, second: AtomicU16 };
+
+fn probe_halfwords() -> Int {
+    let cells = Counters { first: AtomicU16.new(65534_u16), second: AtomicU16.new(0x5a5a_u16) };
+    let order = MemoryOrdering.SeqCst;
+    assert_eq(cells.first.fetch_add(3_u16, order), 65534_u16);
+    assert_eq(cells.first.fetch_sub(2_u16, order), 1_u16);
+    assert_eq(cells.first.fetch_and(0x0ff0_u16, order), 65535_u16);
+    assert_eq(cells.first.fetch_or(0x8007_u16, order), 0x0ff0_u16);
+    assert_eq(cells.first.swap(41_u16, order), 0x8ff7_u16);
+    match cells.first.compare_exchange(40_u16, 99_u16, order, MemoryOrdering.Acquire) {
+        Err(actual) => assert_eq(actual, 41_u16),
+        Ok(_) => panic("compare-exchange matched the wrong value"),
+    }
+    match cells.first.compare_exchange(41_u16, 73_u16, MemoryOrdering.AcqRel, MemoryOrdering.Acquire) {
+        Ok(previous) => assert_eq(previous, 41_u16),
+        Err(_) => panic("compare-exchange failed on a matching value"),
+    }
+    assert_eq(cells.second.load(order), 0x5a5a_u16);
+    assert_eq(cells.second.swap(7_u16, order), 0x5a5a_u16);
+    assert_eq(cells.second.load(order), 7_u16);
+    cells.first.load(order) as Int
+}
+
+fn main() -> Int { if probe_halfwords() == 73 { 0 } else { 1 } }

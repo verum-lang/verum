@@ -49,12 +49,12 @@ mount core.intrinsics.atomic.{
     // Typed atomic CAS intrinsics
     atomic_cas_u32, atomic_cas_u64,
     // Typed atomic fetch operations (per-width)
-    atomic_fetch_add_u8, atomic_fetch_add_u32, atomic_fetch_add_u64,
-    atomic_fetch_sub_u8, atomic_fetch_sub_u32, atomic_fetch_sub_u64,
-    atomic_fetch_and_u8, atomic_fetch_and_u64,
-    atomic_fetch_or_u8, atomic_fetch_or_u64,
+    atomic_fetch_add_u8, atomic_fetch_add_u16, atomic_fetch_add_u32, atomic_fetch_add_u64,
+    atomic_fetch_sub_u8, atomic_fetch_sub_u16, atomic_fetch_sub_u32, atomic_fetch_sub_u64,
+    atomic_fetch_and_u8, atomic_fetch_and_u16, atomic_fetch_and_u64,
+    atomic_fetch_or_u8, atomic_fetch_or_u16, atomic_fetch_or_u64,
     atomic_fetch_xor_u8,
-    atomic_exchange_u8, atomic_cas_u8,
+    atomic_exchange_u8, atomic_exchange_u16, atomic_cas_u8, atomic_cas_u16,
 };
 mount core.intrinsics.platform.{spin_hint};
 mount core.intrinsics.runtime.sync.{futex_wait as wait_on_word, futex_wake as wake_word};
@@ -556,26 +556,12 @@ implement AtomicU16 {
     }
 
     // Swap value, returning old value.
-    // Uses u32-aligned CAS loop for true atomicity on sub-word types.
     public fn swap(&self, val: UInt16, order: MemoryOrdering) -> UInt16 {
-        let order_u8 = ordering_to_u8(order);
-        let half_ptr = &self.value as *const UInt16 as Int;
-        let aligned_ptr = (half_ptr & !3) as *mut UInt32;
-        let half_offset = ((half_ptr & 2) >> 1) as UInt32;
-        let shift = half_offset * 16;
-        let mask: UInt32 = 0xFFFF << shift;
-        loop {
-            let word = atomic_load_u32(aligned_ptr as *const UInt32, order_u8);
-            let new_word = (word & !mask) | (((val as UInt32) & 0xFFFF) << shift);
-            let (old_word, success) = atomic_cas_u32(aligned_ptr, word, new_word, order_u8, ORDERING_RELAXED);
-            if success {
-                return ((old_word >> shift) & 0xFFFF) as UInt16;
-            }
-        }
+        let ptr = &self.value as *const UInt16 as *mut UInt16;
+        atomic_exchange_u16(ptr, val, ordering_to_u8(order))
     }
 
-    // Compare && swap. Returns Result.Ok(current) if successful, Result.Err(actual) otherwise.
-    // Uses u32-aligned word-level CAS with halfword masking for true atomicity.
+    // Compare the entire halfword and return its observed value.
     public fn compare_exchange(
         &self,
         current: UInt16,
@@ -583,25 +569,11 @@ implement AtomicU16 {
         success: MemoryOrdering,
         failure: MemoryOrdering
     ) -> Result<UInt16, UInt16> {
-        let half_ptr = &self.value as *const UInt16 as Int;
-        let aligned_ptr = (half_ptr & !3) as *mut UInt32;
-        let half_offset = ((half_ptr & 2) >> 1) as UInt32;
-        let shift = half_offset * 16;
-        let mask: UInt32 = 0xFFFF << shift;
-        let success_u8 = ordering_to_u8(success);
-        let failure_u8 = ordering_to_u8(failure);
-        loop {
-            let word = atomic_load_u32(aligned_ptr as *const UInt32, failure_u8);
-            let actual_half = ((word >> shift) & 0xFFFF) as UInt16;
-            if actual_half != current {
-                return Result.Err(actual_half);
-            }
-            let new_word = (word & !mask) | (((new as UInt32) & 0xFFFF) << shift);
-            let (_, did_swap) = atomic_cas_u32(aligned_ptr, word, new_word, success_u8, failure_u8);
-            if did_swap {
-                return Result.Ok(current);
-            }
-        }
+        let ptr = &self.value as *const UInt16 as *mut UInt16;
+        let (actual, did_swap) = atomic_cas_u16(
+            ptr, current, new, ordering_to_u8(success), ordering_to_u8(failure),
+        );
+        if did_swap { Result.Ok(actual) } else { Result.Err(actual) }
     }
 
     /// Weak compare-and-exchange — same contract as `compare_exchange`,
@@ -621,87 +593,27 @@ implement AtomicU16 {
 
 
     // Atomic fetch-add, returns old value.
-    // Uses u32-aligned CAS loop for true atomicity.
     public fn fetch_add(&self, val: UInt16, order: MemoryOrdering) -> UInt16 {
-        let half_ptr = &self.value as *const UInt16 as Int;
-        let aligned_ptr = (half_ptr & !3) as *mut UInt32;
-        let half_offset = ((half_ptr & 2) >> 1) as UInt32;
-        let shift = half_offset * 16;
-        let mask: UInt32 = 0xFFFF << shift;
-        let order_u8 = ordering_to_u8(order);
-        loop {
-            let word = atomic_load_u32(aligned_ptr as *const UInt32, order_u8);
-            let old_half = ((word >> shift) & 0xFFFF) as UInt16;
-            let new_half = ((old_half as UInt32 + val as UInt32) & 0xFFFF) as UInt32;
-            let new_word = (word & !mask) | (new_half << shift);
-            let (_, success) = atomic_cas_u32(aligned_ptr, word, new_word, order_u8, ORDERING_RELAXED);
-            if success {
-                return old_half;
-            }
-        }
+        let ptr = &self.value as *const UInt16 as *mut UInt16;
+        atomic_fetch_add_u16(ptr, val, ordering_to_u8(order))
     }
 
     // Atomic fetch-sub, returns old value.
-    // Uses u32-aligned CAS loop for true atomicity.
     public fn fetch_sub(&self, val: UInt16, order: MemoryOrdering) -> UInt16 {
-        let half_ptr = &self.value as *const UInt16 as Int;
-        let aligned_ptr = (half_ptr & !3) as *mut UInt32;
-        let half_offset = ((half_ptr & 2) >> 1) as UInt32;
-        let shift = half_offset * 16;
-        let mask: UInt32 = 0xFFFF << shift;
-        let order_u8 = ordering_to_u8(order);
-        loop {
-            let word = atomic_load_u32(aligned_ptr as *const UInt32, order_u8);
-            let old_half = ((word >> shift) & 0xFFFF) as UInt16;
-            let new_half = ((old_half as UInt32 - val as UInt32) & 0xFFFF) as UInt32;
-            let new_word = (word & !mask) | (new_half << shift);
-            let (_, success) = atomic_cas_u32(aligned_ptr, word, new_word, order_u8, ORDERING_RELAXED);
-            if success {
-                return old_half;
-            }
-        }
+        let ptr = &self.value as *const UInt16 as *mut UInt16;
+        atomic_fetch_sub_u16(ptr, val, ordering_to_u8(order))
     }
 
     // Atomic fetch-or, returns old value.
-    // Uses u32-aligned CAS loop for true atomicity.
     public fn fetch_or(&self, val: UInt16, order: MemoryOrdering) -> UInt16 {
-        let half_ptr = &self.value as *const UInt16 as Int;
-        let aligned_ptr = (half_ptr & !3) as *mut UInt32;
-        let half_offset = ((half_ptr & 2) >> 1) as UInt32;
-        let shift = half_offset * 16;
-        let mask: UInt32 = 0xFFFF << shift;
-        let order_u8 = ordering_to_u8(order);
-        loop {
-            let word = atomic_load_u32(aligned_ptr as *const UInt32, order_u8);
-            let old_half = ((word >> shift) & 0xFFFF) as UInt16;
-            let new_half = ((old_half as UInt32 | val as UInt32) & 0xFFFF) as UInt32;
-            let new_word = (word & !mask) | (new_half << shift);
-            let (_, success) = atomic_cas_u32(aligned_ptr, word, new_word, order_u8, ORDERING_RELAXED);
-            if success {
-                return old_half;
-            }
-        }
+        let ptr = &self.value as *const UInt16 as *mut UInt16;
+        atomic_fetch_or_u16(ptr, val, ordering_to_u8(order))
     }
 
     // Atomic fetch-and, returns old value.
-    // Uses u32-aligned CAS loop for true atomicity.
     public fn fetch_and(&self, val: UInt16, order: MemoryOrdering) -> UInt16 {
-        let half_ptr = &self.value as *const UInt16 as Int;
-        let aligned_ptr = (half_ptr & !3) as *mut UInt32;
-        let half_offset = ((half_ptr & 2) >> 1) as UInt32;
-        let shift = half_offset * 16;
-        let mask: UInt32 = 0xFFFF << shift;
-        let order_u8 = ordering_to_u8(order);
-        loop {
-            let word = atomic_load_u32(aligned_ptr as *const UInt32, order_u8);
-            let old_half = ((word >> shift) & 0xFFFF) as UInt16;
-            let new_half = ((old_half as UInt32 & val as UInt32) & 0xFFFF) as UInt32;
-            let new_word = (word & !mask) | (new_half << shift);
-            let (_, success) = atomic_cas_u32(aligned_ptr, word, new_word, order_u8, ORDERING_RELAXED);
-            if success {
-                return old_half;
-            }
-        }
+        let ptr = &self.value as *const UInt16 as *mut UInt16;
+        atomic_fetch_and_u16(ptr, val, ordering_to_u8(order))
     }
 
     // Get mutable reference to underlying value.

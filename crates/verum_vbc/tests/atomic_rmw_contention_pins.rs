@@ -476,6 +476,10 @@ fn atomic_fetch_intrinsics_lower_to_one_indivisible_opcode() {
         "atomic_fetch_add_u32",
         "atomic_fetch_sub_u32",
         "atomic_fetch_add_u16",
+        "atomic_fetch_sub_u16",
+        "atomic_fetch_and_u16",
+        "atomic_fetch_or_u16",
+        "atomic_exchange_u16",
         "atomic_fetch_add_u8",
     ];
 

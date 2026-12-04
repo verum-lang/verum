@@ -430,6 +430,24 @@ public fn atomic_cas_u8(
     failure_order: UInt8,
 ) -> (UInt8, Bool);
 
+/// Exchange one unsigned halfword and return its previous value.
+@intrinsic("atomic_exchange_u16")
+public fn atomic_exchange_u16(ptr: *mut UInt16, value: UInt16, ordering: UInt8) -> UInt16;
+
+/// Atomically set the given bits and return the previous halfword.
+@intrinsic("atomic_fetch_or_u16")
+public fn atomic_fetch_or_u16(ptr: *mut UInt16, value: UInt16, ordering: UInt8) -> UInt16;
+
+/// Return the observed halfword and whether it matched the expected value.
+@intrinsic("atomic_cas_u16")
+public fn atomic_cas_u16(
+    ptr: *mut UInt16,
+    expected: UInt16,
+    desired: UInt16,
+    success_order: UInt8,
+    failure_order: UInt8,
+) -> (UInt16, Bool);
+
 // -----------------------------------------------------------------------------
 // Symmetric coverage closure (#100, task #24)
 // -----------------------------------------------------------------------------
