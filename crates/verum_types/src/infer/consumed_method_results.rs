@@ -360,7 +360,11 @@ impl TypeChecker {
             // member must preserve the stored loans even when specialization
             // makes the member's own result a scalar.
             let checks_write = kind == ReceiverKind::SelfMut && self.carries_stored_loan(receiver);
-            if params.is_empty() && !checks_write && !self.carries_stored_loan(&output) {
+            if params.is_empty() && !self.carries_stored_loan(&output)
+                && (!checks_write || self.borrowed_member_preserves_slots(
+                    receiver, &condition.protocol, &condition.method, site, &graph, &mut remaining,
+                ).is_some())
+            {
                 completed.insert(key);
                 continue;
             }

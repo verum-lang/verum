@@ -1,0 +1,25 @@
+// @test: typecheck-fail
+// @level: L1
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, ownership
+
+module invalid_cursor_storage;
+mount core.base.iterator.{FromIterator, Iterator};
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+
+type Inline is { value: Int, stored: &Int };
+
+implement Iterator for Inline {
+    type Item = Int;
+
+    fn next(&mut self) -> Maybe<Int> {
+        self.stored = &self.value;
+        Maybe.None
+    }
+}
+
+fn collect_with_inline_loan(source: &Int) -> List<Int> {
+    (Inline { value: 7, stored: source }).collect<List<Int>>()
+}

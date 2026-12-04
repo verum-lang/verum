@@ -1,0 +1,17 @@
+// @test: run
+// @level: L2
+// @tier: 0
+// @tags: text, iterator, unicode
+
+module collected_characters;
+mount core.collections.list.List;
+mount core.text.text.Text;
+
+fn probe_unicode() -> Int {
+    let letters = "Aλ🙂".to_chars();
+    if letters.len() != 3 { return 1; }
+    if letters[0] != 'A' || letters[1] != 'λ' || letters[2] != '🙂' { return 2; }
+    if "".to_chars().is_empty() { 73 } else { 3 }
+}
+
+fn main() { assert_eq(probe_unicode(), 73); }

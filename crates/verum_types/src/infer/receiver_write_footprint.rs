@@ -452,6 +452,78 @@ impl TypeChecker {
                 Some(ReceiverLoanWrites::Fields(writes)) if writes.is_empty())
     }
 
+    /// A closed result needs no returned-value origin. Its selected mutable
+    /// member must still leave the receiver's stored loans within their bounds.
+    pub(in crate::infer) fn borrowed_member_preserves_slots(
+        &mut self,
+        receiver: &Type,
+        protocol: &Text,
+        name: &Text,
+        span: Span,
+        graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
+        remaining: &mut usize,
+    ) -> Option<()> {
+        let (owner, implementation, index) = {
+            let protocols = self.protocol_checker.read();
+            let (selected, _) = protocols.find_impl_for_instantiation(
+                receiver,
+                &Self::text_to_path(protocol),
+                &[],
+            )?;
+            protocols.method_source_for_implementation(selected, name)?
+        };
+        let source = self.callable_source_module(&owner)?;
+        *remaining = remaining.checked_sub(
+            source
+                .module()
+                .items
+                .len()
+                .checked_add(implementation.items.len())?,
+        )?;
+        let verum_ast::decl::ImplItemKind::Function(function) =
+            &implementation.items.get(index)?.kind
+        else {
+            return None;
+        };
+        if !has_explicit_source_semantics(function)
+            || !function.generics.is_empty()
+            || !matches!(function.params.as_slice(), [p] if matches!(p.kind, FunctionParamKind::SelfRefMut))
+        {
+            return None;
+        }
+        let mut checker = self.prepare_callable_evidence(&owner, source.module(), graph)?;
+        let observation = Shared::new(crate::context::ReceiverPayloadWrites::default());
+        checker.source_type_registration.receiver_payload_writes =
+            Some((function.params[0].span, observation.clone()));
+        checker
+            .check_selected_impl_member(&implementation, function)
+            .ok()?;
+        if !checker.take_deferred_errors().is_empty()
+            || !checker.diagnostic_sources().is_empty()
+            || checker.diagnostics().iter().any(|e| e.is_error())
+            || !observation.preserves_bounds()
+        {
+            return None;
+        }
+        let mut writes = List::new();
+        let mut transforms = List::new();
+        let mut caller = CallerReceiver {
+            checker: self,
+            receiver,
+            span,
+        };
+        let nested = checker.receiver_body_footprint(
+            receiver,
+            function,
+            remaining,
+            &mut writes,
+            None,
+            &mut transforms,
+            &mut caller,
+        )?;
+        (writes.is_empty() && nested.is_empty() && transforms.is_empty()).then_some(())
+    }
+
     pub(in crate::infer) fn selected_receiver_loan_writes(
         &mut self,
         span: Span,
