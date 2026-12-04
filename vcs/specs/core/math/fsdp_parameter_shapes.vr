@@ -1,0 +1,51 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, tensor, distributed, parameters
+module external.sharded_parameter_shapes;
+mount core.math.distributed.{FSDP, ProcessGroup, ShardingStrategy, DistributedDType, current_rank};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.nn.Module;
+mount core.math.tensor.{DynTensor, add, full, matmul, transpose};
+
+type Model is { weight: DynTensor<Float>, bias: DynTensor<Float>, gradient: DynTensor<Float> };
+static mut calls: Int = 0;
+implement Module<DynTensor<Float>, DynTensor<Float>> for Model {
+    fn forward(&self, x: DynTensor<Float>) -> DynTensor<Float> {
+        unsafe { calls += 1; }
+        assert(self.weight.rank() == 2 && self.weight.dim(0) == 1 && self.weight.dim(1) == 2);
+        assert(self.bias.rank() == 1 && self.bias.dim(0) == 1);
+        assert(self.gradient.rank() == 2 && self.gradient.get(&[0,1]) == -7.5);
+        add(&matmul(&x, &transpose(&self.weight)), &self.bias)
+    }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.from([&self.weight, &self.bias]) }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.from([&mut self.weight, &mut self.bias]) }
+}
+fn new_model() -> Model using [ComputeDevice] {
+    let w: [Float; 2] = [3.0, -2.0];
+    let b: [Float; 1] = [0.5];
+    let g: [Float; 2] = [1.25, -7.5];
+    Model { weight: DynTensor<Float>.from_slice(&w[..], &[1,2]), bias: DynTensor<Float>.from_slice(&b[..], &[1]), gradient: DynTensor<Float>.from_slice(&g[..], &[1,2]) }
+}
+fn replace_weight(params: List<&mut DynTensor<Float>>) {
+    let mut list = params;
+    let weight: &mut DynTensor<Float> = list.remove(0);
+    weight.set(&[0,1], 2.0);
+}
+fn probe_model() -> Int {
+    provide ComputeDevice = CPUDevice;
+    unsafe { calls = 0; }
+    let group: ProcessGroup = ProcessGroup.from_ranks(List.of(current_rank()));
+    let mut wrapped: FSDP<Model> = FSDP.new(new_model(), group);
+    wrapped.shard_params();
+    wrapped.shard_params();
+    wrapped.reduce_scatter_grads();
+    let values: [Float; 2] = [2.0, -3.0];
+    let a: DynTensor<Float> = wrapped.forward(DynTensor<Float>.from_slice(&values[..], &[1,2]));
+    replace_weight(wrapped.parameters_mut());
+    wrapped.shard_params();
+    let b: DynTensor<Float> = wrapped.forward(DynTensor<Float>.from_slice(&values[..], &[1,2]));
+    if a.item() == 12.5 && b.item() == 0.5 && unsafe { calls } == 2 { 73 } else { 1 }
+}
+fn main() -> Int { assert(probe_model() == 73); 0 }

@@ -1,0 +1,9 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E405
+// @tags: math, distributed, parameters
+module external.invalid_fsdp;
+mount core.math.distributed.{FSDP, ProcessGroup};
+type Payload is { value: Int };
+fn invalid() -> FSDP<Payload, Int, Int> { FSDP.new(Payload { value: 3 }, ProcessGroup.world()) }

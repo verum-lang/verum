@@ -39,7 +39,7 @@ module core.math.distributed;
 
 mount core.math.tensor.{
     Device, DynTensor, zeros, ones, full, slice, narrow, concatenate_batch, reshape, permute, gather, scatter_add,
-    add, mul, div, transpose, matmul, sum_axis, flatten,
+    add, mul, div, transpose, matmul, sum_axis,
 };
 mount core.math.nn.{Module, Linear, Parameter, weight_and_bias_tensors, weight_and_bias_tensors_mut};
 mount core.math.gpu.ComputeDevice;
@@ -628,7 +628,7 @@ public type ShardingStrategy is
     | NoShard;
 
 // FSDP wrapper for memory-efficient distributed training
-public type FSDP<M> is {
+public type FSDP<M, In = DynTensor<Float>, Out = DynTensor<Float>> is {
     model: M,
     process_group: ProcessGroup,
     sharding_strategy: ShardingStrategy,
@@ -638,7 +638,7 @@ public type FSDP<M> is {
 // Data type for mixed precision
 public type DistributedDType is Float32 | Float16 | BFloat16;
 
-implement<M: Module<In, Out>, In, Out> FSDP<M> {
+implement<M: Module<In, Out>, In, Out> FSDP<M, In, Out> {
     public fn new(model: M, process_group: ProcessGroup) -> Self {
         FSDP {
             model,
@@ -660,59 +660,33 @@ implement<M: Module<In, Out>, In, Out> FSDP<M> {
         self
     }
 
-    // Shard parameters across ranks
+    // NoShard and ShardGradOp retain complete parameter tensors on each rank.
+    // FullShard needs remote values to restore the full weights before forward.
+    fn require_parameters(&self) {
+        let _ = self.process_group.rank();
+        assert(self.mixed_precision.is_none(), "FSDP mixed-precision conversion is unavailable");
+        if self.sharding_strategy is ShardingStrategy.FullShard {
+            self.process_group.require_local_collective();
+        }
+    }
+
     public fn shard_params(&mut self) {
-        let rank = self.process_group.rank();
-        let world_size = self.process_group.size();
-
-        for param in self.model.parameters_mut() {
-            let flat = flatten(param, 0, -1);
-            let numel = flat.numel();
-            let chunk_size = (numel + world_size - 1) / world_size;
-            let start = rank * chunk_size;
-            let end = ((rank + 1) * chunk_size).min(numel);
-
-            // Keep only local shard
-            *param = slice(&flat, &[start..end]);
-        }
+        self.require_parameters();
+        // A singleton's shard is the entire tensor with its original shape.
     }
 
-    // All-gather parameters before forward
-    fn unshard_params(&self) -> List<DynTensor<Float>> {
-        self.model.parameters().iter().map(|param| {
-            all_gather(*param, &self.process_group)
-        }).collect()
-    }
-
-    // Reduce-scatter gradients after backward
     public fn reduce_scatter_grads(&mut self) {
-        // T0455 (FORLOOP-XMOD-ITEM-PIN-1) interim: pin the item type. The
-        // for-loop item inference does not fix `param` to the concrete
-        // element type &mut DynTensor<Float> returned by the cross-module
-        // Module protocol's parameters_mut(); without this binding `param`
-        // resolves as a use-order-dependent free var — get_grad(&) collapses
-        // it to & before set_grad(&mut) — yielding a spurious E400. Root
-        // tracked in T0455; drop this annotation once the inference is fixed.
-        let params: List<&mut DynTensor<Float>> = self.model.parameters_mut();
-        for param in params {
-            if let Maybe.Some(grad) = get_grad(param) {
-                let sharded_grad = reduce_scatter(&grad, &self.process_group, CollectiveReduceOp.Avg);
-                set_grad(param, sharded_grad);
-            }
-        }
+        assert(self.mixed_precision.is_none(), "FSDP mixed-precision conversion is unavailable");
+        // One participant contributes the entire gradient. Averaging one value
+        // and assigning its unique shard preserves gradient and parameter data.
+        self.process_group.require_local_collective();
     }
 }
 
-implement<M: Module<In, Out>, In, Out> Module<In, Out> for FSDP<M> {
+implement<M: Module<In, Out>, In, Out> Module<In, Out> for FSDP<M, In, Out> {
     fn forward(&self, input: In) -> Out {
-        // All-gather params for forward pass
-        let full_params = self.unshard_params();
-
-        // Temporarily replace sharded params with full params
-        @with_params(&self.model, &full_params) {
-            self.model.forward(input)
-        }
-        // Full params freed after forward (unless needed for backward)
+        self.require_parameters();
+        self.model.forward(input)
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
@@ -723,16 +697,6 @@ implement<M: Module<In, Out>, In, Out> Module<In, Out> for FSDP<M> {
         self.model.parameters_mut()
     }
 
-}
-
-// Get gradient from parameter
-fn get_grad(param: &DynTensor<Float>) -> Maybe<DynTensor<Float>> {
-    @vbc(GET_GRAD, param)
-}
-
-// Set gradient on parameter
-fn set_grad(param: &mut DynTensor<Float>, grad: DynTensor<Float>) {
-    @vbc(SET_GRAD, param, grad)
 }
 
 // =============================================================================
@@ -1005,15 +969,6 @@ public type DistributedTensor is protocol {
     fn numel(&self) -> USize;
     fn clone(&self) -> Self;
 };
-
-// =============================================================================
-// Utility Functions
-// =============================================================================
-
-// Flatten tensor
-fn flatten<T>(t: &DynTensor<T>, start_dim: ISize, end_dim: ISize) -> DynTensor<T> {
-    @vbc(FLATTEN, t, start_dim, end_dim)
-}
 
 // =============================================================================
 // Substantive distributed-computation theorems (SMT-discharged)

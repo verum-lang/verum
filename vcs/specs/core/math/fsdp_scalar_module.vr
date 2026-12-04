@@ -1,0 +1,22 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, distributed, parameters
+module external.fsdp_scalar_module;
+mount core.math.distributed.{FSDP, ProcessGroup, ShardingStrategy};
+mount core.math.nn.Module;
+mount core.math.tensor.DynTensor;
+
+type Offset is { amount: Int };
+implement Module<Int, Int> for Offset {
+    fn forward(&self, input: Int) -> Int { self.amount + input }
+    fn parameters(&self) -> List<&DynTensor<Float>> { List.new() }
+    fn parameters_mut(&mut self) -> List<&mut DynTensor<Float>> { List.new() }
+}
+fn probe_scalar() -> Int {
+    let original: FSDP<Offset, Int, Int> = FSDP<Offset, Int, Int>.new(Offset { amount: 13 }, ProcessGroup.world());
+    let local: FSDP<Offset, Int, Int> = original.with_strategy(ShardingStrategy.NoShard);
+    local.forward(60)
+}
+fn main() -> Int { assert(probe_scalar() == 73); 0 }
