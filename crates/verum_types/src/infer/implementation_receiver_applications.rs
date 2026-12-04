@@ -89,10 +89,6 @@ impl TypeChecker {
         if !source_signature::needs_checked_implementation_applications(block) {
             return Ok(());
         }
-        let selected = self.unifier.try_apply(receiver, site)?;
-        let (Type::Named { args, .. } | Type::Generic { args, .. }) = &selected else {
-            return Ok(());
-        };
         let mut conditions = List::new();
         if let Some(packet) = source_signature::checked_implementation_applications(block) {
             conditions.extend(packet.iter().cloned());
@@ -114,6 +110,30 @@ impl TypeChecker {
         }
         conditions.sort();
         conditions.dedup();
+        if conditions.is_empty() {
+            return Ok(());
+        }
+        let selected = self.unifier.try_apply(receiver, site)?;
+        let selected = {
+            let registry = self.protocol_checker.read();
+            let implementation = registry.source_impl(owner, block)?
+                .ok_or_else(|| invalid(site, "the selected receiver has no source implementation"))?;
+            let actual_head = self.conversion_nominal_head(&selected).map(|(name, _)| name);
+            let declared_head = self.conversion_nominal_head(&implementation.for_type).map(|(name, _)| name);
+            if actual_head.is_some() && actual_head == declared_head {
+                selected
+            } else {
+                // The packet indexes the selected declaration. Either spelling
+                // of a transparent alias may reorder or fix its arguments.
+                let substitution = registry.instantiate_applicable_implementation(implementation, &selected, None)
+                    .ok_or_else(|| invalid(site, "the receiver alias does not match the selected implementation"))?;
+                implementation.for_type.try_apply_subst(&substitution)
+                    .map_err(|why| invalid(site, why.as_str()))?
+            }
+        };
+        let (Type::Named { args, .. } | Type::Generic { args, .. }) = &selected else {
+            return Ok(());
+        };
         for condition in conditions {
             let subject = self
                 .restore_selected_application(&condition.receiver, |i| {

@@ -35,9 +35,13 @@ const IMPLEMENTATIONS: &str = r#"
 "#;
 
 fn checked_producer(associated: bool, explicit: bool) -> Module {
+    checked_producer_with(associated, explicit, IMPLEMENTATIONS)
+}
+
+fn checked_producer_with(associated: bool, explicit: bool, implementations: &str) -> Module {
     let enclosing = super::associated_consumption_source();
     let source = format!(
-        "{}\n{}\n{IMPLEMENTATIONS}",
+        "{}\n{}\n{implementations}",
         enclosing,
         super::borrowed_slot_applications::provider("F.Value", false)
     );
@@ -310,6 +314,73 @@ fn a_module_function_called_inside_an_implementation_keeps_its_own_result_condit
                         "{tier} {call} {read}: {diagnostics:#?}"
                     );
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn receiver_aliases_restore_the_implementation_arguments_in_declaration_order() {
+    let through = r#"
+        public type Local<Tag, F> is { public tag: Tag, public slot: MaybeValue<F> };
+        public type Through<F, Tag> is Local<Tag, F>;
+        implement<F: Work, Tag> Pull for Through<F, Tag> {
+            type Item = F.Value;
+            fn pull(&mut self) -> MaybeValue<F.Value> {
+                match by_slot(&mut self.slot) {
+                    MaybeValue.Ready(Completion.Finished(value)) => MaybeValue.Ready(value),
+                    _ => MaybeValue.Pending,
+                }
+            }
+        }
+    "#;
+    let ast = checked_producer_with(true, false, &format!("{IMPLEMENTATIONS}\n{through}"));
+    let mut generator = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+    let interface = generator.collect_declaration_interface(&[&ast]).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&interface).unwrap();
+    let reopened = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let metadata = publish(&reopened).unwrap();
+
+    for (receiver, allowed) in [
+        ("External", true),
+        ("Inner", false),
+        ("Reordered<Saved, Inline>", true),
+        ("Reordered<Inline, Saved>", false),
+        ("Chained<Saved>", true),
+        ("Chained<Inline>", false),
+        ("Identity<Identity<External>>", true),
+        ("Identity<Identity<Inner>>", false),
+        // An imported implementation written on the reordered alias must
+        // also refuse the inline child when dispatch uses the nominal target.
+        ("Local<Saved, Inline>", false),
+        ("Through<Inline, Saved>", false),
+    ] {
+        let client = format!(r#"
+            mount archive.equalities.{{MaybeValue, Tick, Work, Pull, Cursor, Local, Through}};
+            type Saved is {{ field: &Int }};
+            type Inline is {{ field: Int }};
+            implement Work for Saved {{
+                type Value = &Int;
+                fn read(&mut self, clock: &mut Tick) -> MaybeValue<&Int> {{ MaybeValue.Ready(self.field) }}
+            }}
+            implement Work for Inline {{
+                type Value = &Int;
+                fn read(&mut self, clock: &mut Tick) -> MaybeValue<&Int> {{ MaybeValue.Ready(&self.field) }}
+            }}
+            type External is Cursor<Inline, Saved>;
+            type Inner is Cursor<Saved, Inline>;
+            type Reordered<F, Tag> is Cursor<Tag, F>;
+            type Chained<F> is Reordered<F, Int>;
+            type Identity<T> is T;
+            fn examine(source: &mut {receiver}) {{ let result = source.pull(); }}
+        "#);
+        for eager in [false, true] {
+            let diagnostics = consumer_errors(&metadata, &client, eager);
+            if allowed {
+                assert!(diagnostics.is_empty(), "{receiver}, eager={eager}: {diagnostics:#?}");
+            } else {
+                assert!(!diagnostics.is_empty() && diagnostics.iter().all(|d| d.starts_with("E312 ")),
+                    "{receiver}, eager={eager}: {diagnostics:#?}");
             }
         }
     }
