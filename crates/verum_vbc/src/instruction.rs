@@ -2289,6 +2289,11 @@ pub enum TensorSubOpcode {
     /// Encoding: destination, field byte, tensor and optional axis register.
     StorageGeometry = 0x25,
 
+    /// Pack a trailing pair of F64 lanes as each Complex128 element: destination, source.
+    Complex128FromComponents = 0x26,
+    /// Append the real and imaginary lanes of Complex128 elements: destination, source.
+    Complex128Components = 0x27,
+
     // ========================================================================
     // Linear System Solvers (0x30-0x3F)
     // ========================================================================
@@ -3388,6 +3393,8 @@ impl TensorSubOpcode {
             0x23 => Some(Self::Roll),
             0x24 => Some(Self::IndexValue),
             0x25 => Some(Self::StorageGeometry),
+            0x26 => Some(Self::Complex128FromComponents),
+            0x27 => Some(Self::Complex128Components),
             // Linear System Solvers
             0x30 => Some(Self::Solve),
             0x31 => Some(Self::Lstsq),
@@ -3601,6 +3608,8 @@ impl TensorSubOpcode {
             Self::Roll                  => m!("TENSOR_ROLL",               AdvancedIndexing,         multi=false, square=false),
             Self::IndexValue            => m!("TENSOR_INDEX_VALUE",        AdvancedIndexing,         multi=false, square=false),
             Self::StorageGeometry       => m!("TENSOR_STORAGE_GEOMETRY",   AdvancedIndexing,         multi=false, square=false),
+            Self::Complex128FromComponents => m!("TENSOR_COMPLEX128_FROM_COMPONENTS", AdvancedIndexing, multi=false, square=false),
+            Self::Complex128Components  => m!("TENSOR_COMPLEX128_COMPONENTS", AdvancedIndexing, multi=false, square=false),
 
             // ===== Linear System Solvers (0x30-0x3F) =====
             // Lstsq returns (x, residuals, rank, s) — multi-output.

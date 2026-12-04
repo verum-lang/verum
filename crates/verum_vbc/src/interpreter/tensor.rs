@@ -2023,6 +2023,34 @@ pub fn tensor_reshape(src: &TensorHandle, shape: &[usize]) -> Option<TensorHandl
     storage.retained_view(shape, &strides[..shape.len()], storage.offset)
 }
 
+/// Copy the logical real/imaginary lanes between F64 and Complex128 storage.
+/// Both forms contain the same bytes in contiguous row-major order. Source
+/// offset, strides and backing bounds are checked by `copy_elements_into`.
+pub fn tensor_complex128_components(input: &TensorHandle, pack: bool) -> Option<TensorHandle> {
+    let rank = usize::from(input.ndim);
+    let mut dimensions = input.shape;
+    let (shape, dtype) = if pack {
+        let (last, outer) = input.shape.get(..rank)?.split_last()?;
+        if input.dtype != DType::F64 || *last != 2 { return None; }
+        (outer, DType::Complex128)
+    } else {
+        if input.dtype != DType::Complex128 { return None; }
+        *dimensions.get_mut(rank)? = 2;
+        (&dimensions[..rank + 1], DType::F64)
+    };
+    let mut result = TensorHandle::zeros_on(shape, dtype, input.storage_device()?)?;
+    let bytes = input.numel.checked_mul(input.dtype.size())?;
+    if result.numel.checked_mul(dtype.size())? != bytes { return None; }
+    if bytes != 0 {
+        // SAFETY: the result is a fresh, uniquely owned allocation with exactly the requested layout.
+        let data = unsafe { result.data.as_mut()?.as_mut() };
+        if bytes > data.capacity() { return None; }
+        let destination = unsafe { std::slice::from_raw_parts_mut(data.as_mut_ptr(), bytes) };
+        input.copy_elements_into(0, destination)?;
+    }
+    Some(result)
+}
+
 /// Transposes a 2D tensor.
 pub fn tensor_transpose(src: &TensorHandle) -> Option<TensorHandle> {
     if src.ndim != 2 {

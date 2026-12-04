@@ -39697,6 +39697,17 @@ fn lower_tensor_extended<'ctx>(
             .basic_value_or("ReshapeFromArgs: expected return value")?;
             ctx.set_register(dst_reg, result);
         }
+        Some(operation @ (TensorSubOpcode::Complex128FromComponents | TensorSubOpcode::Complex128Components)) => {
+            let [dst, source] = exact_operand_registers(operands)?;
+            let input = as_i64(ctx, ctx.get_register(source.0)?, "tensor_storage")?;
+            let function = if operation == TensorSubOpcode::Complex128FromComponents {
+                "verum_tensor_pack_complex128"
+            } else {
+                "verum_tensor_unpack_complex128"
+            };
+            let output = call_tensor_runtime_i64(ctx, function, &[input], "complex_tensor_storage")?;
+            ctx.set_register(dst.0, output.into());
+        }
         Some(TensorSubOpcode::StorageGeometry) => {
             let (dst, field, source, axis) = verum_vbc::bytecode::decode_tensor_geometry_operands(operands)
                 .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;

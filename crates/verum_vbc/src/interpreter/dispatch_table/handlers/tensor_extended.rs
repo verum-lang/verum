@@ -433,6 +433,23 @@ fn tensor_extended_body(
             Ok(DispatchResult::Continue)
         }
 
+        Some(operation @ (TensorSubOpcode::Complex128FromComponents | TensorSubOpcode::Complex128Components)) => {
+            let dst = read_reg(state)?;
+            let src = read_reg(state)?;
+            let carrier = super::cbgr_helpers::read_live_reference(state, state.get_reg(src))?;
+            let owner = state.heap.tensor_owner(carrier)?;
+            // SAFETY: the live tensor owner retains its initialized header throughout the copy.
+            let input = unsafe { &*owner.data_ptr().cast::<TensorHandle>() };
+            let pack = operation == TensorSubOpcode::Complex128FromComponents;
+            let output = super::super::super::tensor::tensor_complex128_components(input, pack)
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "invalid dtype, shape or storage for complex128 tensor components".into(),
+                })?;
+            let result = alloc_tensor_value(state, output)?;
+            state.set_reg(dst, result);
+            Ok(DispatchResult::Continue)
+        }
+
         Some(TensorSubOpcode::StorageGeometry) => {
             use crate::instruction::TensorGeometryField;
             let dst = read_reg(state)?;

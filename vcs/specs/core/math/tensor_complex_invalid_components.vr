@@ -1,0 +1,16 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: invalid dtype, shape or storage for complex128 tensor components
+
+module tensor_complex_invalid_components;
+
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, full, complex_from_components};
+
+fn main() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let triples: DynTensor<Float> = full(&[2, 3], 8.0);
+    complex_from_components(&triples);
+    41
+}

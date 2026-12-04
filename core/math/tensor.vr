@@ -55,6 +55,7 @@ mount core.context.random.{Random};
 mount super.elementary.{sqrt, exp, log, sin, cos, abs};
 mount core.random.deterministic.{RandomKey};
 mount super.gpu.{ComputeDevice, DeviceId, DeviceInfo};
+mount super.complex.Complex;
 // Mounted rather than inherited: the prelude used to publish math's
 // 28 names into every file, which §4ter forbids — the language does
 // not name `sqrt` or Euler's number.
@@ -440,6 +441,19 @@ implement<T> DynTensor<T> {
     public fn device(&self) -> Device {
         self.data.device
     }
+}
+
+/// Copy the trailing real and imaginary components of an N×…×2 F64 tensor
+/// into one complex element per pair, in logical row-major order.
+public fn complex_from_components(parts: &DynTensor<Float>) -> DynTensor<Complex<Float>> {
+    let storage: TensorStorage = @vbc(TENSOR_COMPLEX128_FROM_COMPONENTS, parts.data.storage);
+    from_storage<Complex<Float>>(storage, parts.device())
+}
+
+/// Copy each Complex128 element into a trailing axis of length two, real first.
+public fn complex_components(input: &DynTensor<Complex<Float>>) -> DynTensor<Float> {
+    let storage: TensorStorage = @vbc(TENSOR_COMPLEX128_COMPONENTS, input.data.storage);
+    from_storage<Float>(storage, input.device())
 }
 
 implement DynTensor<USize> {

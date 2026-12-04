@@ -35,7 +35,7 @@ fn load_word<'ctx>(
 /// Clamp factor * stride + previous to a word. Inputs are unsigned words, so
 /// their full multiply and the addition of one word fit in i128. A zero axis
 /// may still bring a saturated shape product back to zero.
-fn saturating_mul_add<'ctx>(
+pub(super) fn saturating_mul_add<'ctx>(
     b: &Builder<'ctx>,
     wide: verum_llvm::types::IntType<'ctx>,
     factor: IntValue<'ctx>,

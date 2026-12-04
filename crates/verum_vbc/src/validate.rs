@@ -917,6 +917,36 @@ impl<'a> Validator<'a> {
         let func_name = format!("fn#{}@0x{:x}", func.id.0, instr_start);
 
         match instr {
+            Instruction::TensorExtended { sub_op, operands }
+                if matches!(
+                    crate::instruction::TensorSubOpcode::from_byte(*sub_op),
+                    Some(crate::instruction::TensorSubOpcode::Complex128FromComponents
+                        | crate::instruction::TensorSubOpcode::Complex128Components)
+                ) =>
+            {
+                if self.module.header.version_minor < crate::format::COMPLEX128_COMPONENTS_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start,
+                        reason: "complex128 tensor components require VBC 2.122".into(),
+                    });
+                }
+                let mut offset = 0;
+                for _ in 0..2 {
+                    match crate::encoding::decode_reg(operands, &mut offset) {
+                        Ok(reg) => self.check_reg(reg, max_reg, &func_name),
+                        Err(error) => {
+                            self.errors.push(error);
+                            return;
+                        }
+                    }
+                }
+                if offset != operands.len() {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start,
+                        reason: "trailing complex128 tensor component operands".into(),
+                    });
+                }
+            }
             Instruction::Raw { opcode: crate::instruction::Opcode::MlExtended, data }
                 if matches!(data.first().copied().and_then(crate::instruction::MlSubOpcode::from_byte),
                     Some(crate::instruction::MlSubOpcode::JvpSeed | crate::instruction::MlSubOpcode::JvpFinish)) =>

@@ -3,7 +3,7 @@ use super::storage::word_slot;
 
 impl<'ctx> TensorIR<'ctx> {
     /// Materialize a rectangular slice in row-major order. Each native payload
-    /// lane occupies one word, including F32 and integer lanes. Copy its bits.
+    /// lane occupies one word. Complex128 elements have two lanes.
     pub(super) fn emit_tensor_slice(&self, module: &Module<'ctx>) -> Result<()> {
         let ctx = self.context;
         let word = ctx.i64_type();
@@ -56,6 +56,8 @@ impl<'ctx> TensorIR<'ctx> {
         let dtype = self.load_header_i8(&b, input, OFF_DTYPE, "dtype_byte")?;
         let dtype = b.build_int_z_extend(dtype, word, "dtype").or_llvm_err()?;
         let input_count = self.load_header_i64(&b, input, OFF_NUMEL, "input_count")?;
+        let element_bytes = self.native_tensor_element_bytes(&b, dtype)?;
+        let words_per_element = b.build_int_unsigned_div(element_bytes, word.const_int(8, false), "words_per_element").or_llvm_err()?;
         let extents = self.header_field_ptr_in_bounds(&b, input, OFF_SHAPE, "extents")?;
         let strides = self.header_field_ptr_in_bounds(&b, input, OFF_STRIDES, "strides")?;
         let bounded = b.build_int_compare(IntPredicate::ULE, rank, limit, "supported_rank").or_llvm_err()?;
@@ -194,10 +196,11 @@ impl<'ctx> TensorIR<'ctx> {
         b.build_conditional_branch(in_bounds, copy, invalid).or_llvm_err()?;
 
         b.position_at_end(copy);
-        let src = word_slot(&b, word, source_data, source_index, "source_lane")?;
-        let dest = word_slot(&b, word, result_data, index, "result_lane")?;
-        let bits = b.build_load(word, src, "lane_bits").or_llvm_err()?;
-        b.build_store(dest, bits).or_llvm_err()?;
+        let src_index = b.build_int_mul(source_index, words_per_element, "source_word").or_llvm_err()?;
+        let dst_index = b.build_int_mul(index, words_per_element, "result_word").or_llvm_err()?;
+        let src = word_slot(&b, word, source_data, src_index, "source_lane")?;
+        let dest = word_slot(&b, word, result_data, dst_index, "result_lane")?;
+        b.build_memcpy(dest, 8, src, 8, element_bytes).or_llvm_err()?;
         let next = b.build_int_add(index, one, "next_element").or_llvm_err()?;
         index_phi.add_incoming(&[(&next, copy)]);
         b.build_unconditional_branch(elements).or_llvm_err()?;

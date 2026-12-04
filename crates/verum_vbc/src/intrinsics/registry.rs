@@ -11889,6 +11889,26 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         mlir_op: Some("verum.tensor_repeat"),
         doc: "Repeat tensor along dimensions",
     },
+    Intrinsic {
+        name: "TENSOR_COMPLEX128_FROM_COMPONENTS",
+        category: IntrinsicCategory::Tensor,
+        hints: &[IntrinsicHint::Alloc],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::Complex128FromComponents),
+        mlir_op: None,
+        doc: "Copy trailing pairs of Float real and imaginary components into complex tensor elements.",
+    },
+    Intrinsic {
+        name: "TENSOR_COMPLEX128_COMPONENTS",
+        category: IntrinsicCategory::Tensor,
+        hints: &[IntrinsicHint::Alloc],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::Complex128Components),
+        mlir_op: None,
+        doc: "Copy complex tensor elements into a trailing Float axis in real, imaginary order.",
+    },
     // Tensor Element Access
     Intrinsic {
         name: "TENSOR_STORAGE_RANK",

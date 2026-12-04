@@ -30,6 +30,7 @@ use verum_llvm::types::FunctionType;
 use verum_llvm::values::FunctionValue;
 use verum_llvm::{AddressSpace, FloatPredicate, IntPredicate};
 
+mod components;
 mod index_vector;
 mod selection;
 mod slice;
@@ -118,6 +119,8 @@ impl<'ctx> TensorIR<'ctx> {
         self.emit_tensor_storage_check(module)?;
         self.emit_tensor_geometry(module)?;
         self.emit_tensor_slice(module)?;
+        self.emit_tensor_complex_components(module, true)?;
+        self.emit_tensor_complex_components(module, false)?;
         self.emit_tensor_selection(module)?;
         self.emit_tensor_free(module, counters)?;
         self.emit_tensor_clone(module)?;
@@ -1074,9 +1077,9 @@ impl<'ctx> TensorIR<'ctx> {
             .build_load(i64_type, shape_elem_ptr, "dim")
             .or_llvm_err()?
             .into_int_value();
-        let new_prod = builder
-            .build_int_mul(prod_val, dim_val, "new_prod")
-            .or_llvm_err()?;
+        let new_prod = selection::saturating_mul_add(
+            &builder, ctx.i128_type(), prod_val, dim_val, i64_type.const_zero(),
+        )?;
         let next_j = builder
             .build_int_add(j_val, i64_type.const_int(1, false), "next_j")
             .or_llvm_err()?;
@@ -1231,13 +1234,19 @@ impl<'ctx> TensorIR<'ctx> {
 
         // Allocate data array
         builder.position_at_end(bb_data_ok);
-        let data_size = builder
-            .build_int_mul(numel, i64_type.const_int(8, false), "data_size")
-            .or_llvm_err()?;
+        let width = self.native_tensor_element_bytes(&builder, dtype_param)?;
+        let data_size = builder.build_int_mul(numel, width, "data_size").or_llvm_err()?;
         let allocate_data = ctx.append_basic_block(func, "allocate_data");
         let initialized = ctx.append_basic_block(func, "initialize_data");
         let release_header = ctx.append_basic_block(func, "release_empty_header");
-        let empty = builder.build_int_compare(IntPredicate::EQ, data_size, i64_type.const_zero(), "empty_shape").or_llvm_err()?;
+        let size_fits = ctx.append_basic_block(func, "size_fits");
+        let max_elements = builder.build_int_unsigned_div(
+            i64_type.const_int(i64::MAX as u64, false), width, "max_elements",
+        ).or_llvm_err()?;
+        let fits = builder.build_int_compare(IntPredicate::ULE, numel, max_elements, "allocation_fits").or_llvm_err()?;
+        builder.build_conditional_branch(fits, size_fits, release_header).or_llvm_err()?;
+        builder.position_at_end(size_fits);
+        let empty = builder.build_int_compare(IntPredicate::EQ, numel, i64_type.const_zero(), "empty_shape").or_llvm_err()?;
         builder.build_conditional_branch(empty, bb_zero, allocate_data).or_llvm_err()?;
         builder.position_at_end(allocate_data);
         let data_ptr = builder.build_call(alloc_fn, &[data_size.into()], "data").or_llvm_err()?
@@ -1423,14 +1432,20 @@ impl<'ctx> TensorIR<'ctx> {
             .basic_value_or("expected basic value")?
             .into_int_value();
 
-        // Copy data: memcpy(tensor->data, data_param, numel * 8)
+        let copy = ctx.append_basic_block(func, "copy_elements");
+        let failed = ctx.append_basic_block(func, "failed_allocation");
+        let no_storage = builder.build_int_compare(IntPredicate::EQ, handle, i64_type.const_zero(), "no_storage").or_llvm_err()?;
+        builder.build_conditional_branch(no_storage, failed, copy).or_llvm_err()?;
+        builder.position_at_end(failed);
+        builder.build_return(Some(&i64_type.const_zero())).or_llvm_err()?;
+        builder.position_at_end(copy);
+        // Copy complete elements, including both lanes of Complex128.
         let ptr = self.handle_to_ptr(&builder, handle, "hdr_ptr")?;
         let numel = self.load_header_i64(&builder, ptr, OFF_NUMEL, "numel")?;
         let data_ptr = self.load_header_ptr(&builder, ptr, OFF_DATA, "data_ptr")?;
         let src_ptr = self.handle_to_ptr(&builder, data_param, "src_ptr")?;
-        let byte_count = builder
-            .build_int_mul(numel, i64_type.const_int(8, false), "bytes")
-            .or_llvm_err()?;
+        let width = self.native_tensor_element_bytes(&builder, dtype)?;
+        let byte_count = builder.build_int_mul(numel, width, "bytes").or_llvm_err()?;
 
         let memcpy_fn = self.get_or_declare(
             module,
