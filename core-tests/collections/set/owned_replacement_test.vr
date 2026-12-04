@@ -1,0 +1,56 @@
+module core.collections.tests.set_owned_replacement;
+mount core.collections.set.Set;
+mount core.base.protocols.{Drop, Eq, Hash, Hasher, PartialEq};
+
+static mut DROPPED_WEIGHTS: Int = 0;
+
+type affine Key is { id: Int, weight: Int };
+
+implement PartialEq for Key {
+    fn eq(&self, rhs: &Key) -> Bool { self.id == rhs.id }
+}
+implement Eq for Key {}
+implement Hash for Key {
+    // Both distinct ids enter the same probe chain.
+    fn hash(&self, _state: &mut Hasher) {}
+}
+implement Drop for Key {
+    fn drop(&mut self) {
+        unsafe { DROPPED_WEIGHTS = DROPPED_WEIGHTS + self.weight; }
+    }
+}
+
+@test
+fn test_replace_returns_the_old_key_and_transfers_the_new_key() {
+    unsafe { DROPPED_WEIGHTS = 0; }
+    {
+        let mut keys: Set<Key> = Set.new();
+        assert(keys.replace(Key { id: 1, weight: 1 }) is Maybe.None);
+        assert(keys.replace(Key { id: 2, weight: 2 }) is Maybe.None);
+        {
+            let old = keys.replace(Key { id: 1, weight: 4 });
+            match &old {
+                Maybe.Some(prior) => assert(prior.id == 1 && prior.weight == 1),
+                Maybe.None => panic("missing equal key"),
+            }
+            assert(unsafe { DROPPED_WEIGHTS } == 0);
+        }
+        assert(unsafe { DROPPED_WEIGHTS } == 1);
+        assert(keys.len() == 2);
+
+        let owned = keys.into_list();
+        assert(owned.len() == 2);
+        let mut replacement_count = 0;
+        let mut neighbor_count = 0;
+        for i in range(0, owned.len()) {
+            let entry = &owned[i];
+            if entry.id == 1 && entry.weight == 4 { replacement_count += 1; }
+            if entry.id == 2 && entry.weight == 2 { neighbor_count += 1; }
+        }
+        assert(replacement_count == 1 && neighbor_count == 1);
+        assert(unsafe { DROPPED_WEIGHTS } == 1);
+    }
+    assert(unsafe { DROPPED_WEIGHTS } == 7);
+    let empty: Set<Key> = Set.new();
+    assert(empty.into_list().is_empty());
+}

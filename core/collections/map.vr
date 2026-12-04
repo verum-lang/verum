@@ -612,6 +612,18 @@ implement<K: Hash + Eq, V> Map<K, V> {
         self.insert_internal(key, value, hash)
     }
 
+    /// Return the previous equal key, or insert the key with the supplied value.
+    pub(in core.collections) fn replace_key(&mut self, key: K, value_if_absent: V) -> Maybe<K> {
+        let hash = self.make_hash_val(&key);
+        if let Maybe.Some(index) = self.find_index(&key, hash) {
+            let prior = Maybe.Some(replace(self.key_mut_at(index), key));
+            return prior;
+        }
+        self.ensure_capacity();
+        self.insert_vacant(key, value_if_absent, hash);
+        Maybe.None
+    }
+
     /// Fallible counterpart to `insert`.
     ///
 
@@ -1716,6 +1728,11 @@ implement<K: Hash + Eq, V> Map<K, V> {
         self.tombstones = self.tombstones + 1;
         if self.tombstones > self.cap / 4 { self.compact(); }
         removed
+    }
+
+    // The occupied bucket was selected with the replacement's hash and equality.
+    fn key_mut_at(&mut self, index: Int) -> &mut K {
+        unsafe { &mut (*self.entries.offset(index)).key }
     }
 
     fn value_mut_at(&mut self, index: Int) -> &mut V {

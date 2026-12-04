@@ -186,10 +186,7 @@ implement<T: Hash + Eq> Set<T> {
 
     /// Replace a value in the set, returning the old value if present.
     public fn replace(&mut self, value: T) -> Maybe<T> {
-        // Remove old value if present, insert new
-        let old = self.take(value);
-        self.insert(value);
-        old
+        self.inner.replace_key(value, ())
     }
 
     // Get reference to equivalent value in set.
@@ -247,12 +244,8 @@ implement<T: Hash + Eq> Set<T> {
     /// let list = s.into_list(); // [1, 2, 3] (order may vary)
     /// ```
     public fn into_list(self) -> List<T> {
-        let mut result: List<T> = List.with_capacity(self.len());
-        let mut drain = self.inner.drain();
-        while let Maybe.Some(pair) = drain.next() {
-            result.push(pair.0);
-        }
-        result
+        let Set { inner } = self;
+        inner.into_keys()
     }
 
     // ==========================================================================
