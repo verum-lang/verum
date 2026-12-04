@@ -378,10 +378,11 @@ silently stops counting.
 
 At the producer, `RefField` follows each live alias through the function's
 control-flow graph. A `Deref` or `Ret` on a reachable path needs the field
-address. A comparison or variant constructor that writes the same register
-defines a fresh value on that path. Other branches and surviving copies
-retain the original field reference. This lets a method read a nested
-record and then reuse the receiver register for its Boolean result. The
+address. A comparison, scalar conversion or variant constructor that writes
+the same register defines a fresh value on that path. Other branches and
+surviving copies retain the original field reference. For example, a caller
+can borrow a nested counter, call its load method, and reuse the receiver
+register for the converted integer it returns. The
 bounded analysis reports a lowering error if it exhausts its state budget.
 
 ---

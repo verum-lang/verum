@@ -117,6 +117,9 @@ pub(in crate::llvm) fn field_borrow_needs_address(
             I::Mov { dst, src } if *src == live => copied_to = Some(*dst),
             I::Mov { dst, .. } | I::Deref { dst, .. } | I::DropTyped { src: dst, .. }
             | I::LoadI { dst, .. } | I::LoadSmallI { dst, .. } | I::LoadUnit { dst }
+            | I::CvtIF { dst, .. } | I::CvtFI { dst, .. } | I::CvtIC { dst, .. }
+            | I::CvtCI { dst, .. } | I::CvtBI { dst, .. }
+            | I::CvtToI { dst, .. } | I::CvtToF { dst, .. }
             | I::GetF { dst, .. } | I::Call { dst, .. } | I::CallM { dst, .. }
             | I::CallG { dst, .. } | I::CallClosure { dst, .. } | I::CallClosureTyped { dst, .. }
             | I::CallV { dst, .. } | I::CallC { dst, .. } | I::CallR { dst, .. }
