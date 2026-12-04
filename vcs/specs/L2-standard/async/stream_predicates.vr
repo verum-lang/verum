@@ -1,0 +1,84 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, stream
+// @description: Borrowing predicates preserve the pending item, order, and short-circuit point.
+// @expected-exit: 0
+module verification.stream_observations;
+
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt, StreamFilter, StreamTakeWhile, StreamAny, StreamAll, StreamFind};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.maybe.Maybe;
+
+static mut observed: Int = 0;
+
+type Feed is { position: Int };
+implement Stream for Feed {
+    type Item = Int;
+    fn poll_next(&mut self, _cx: &mut Context) -> Poll<Maybe<Int>> {
+        let current = self.position;
+        self.position += 1;
+        match current {
+            0 => Poll.Pending,
+            1 => Poll.Ready(Maybe.Some(41)),
+            2 => Poll.Ready(Maybe.Some(6)),
+            3 => Poll.Ready(Maybe.Some(8)),
+            _ => Poll.Ready(Maybe.None),
+        }
+    }
+}
+
+fn even(value: &Int) -> Bool {
+    unsafe { observed += 1; }
+    *value % 2 == 0
+}
+
+type Cursor<S> is { stream: S, cx: Context };
+
+fn poll_filter(cursor: &mut Cursor<StreamFilter<Feed, fn(&Int) -> Bool>>) -> Poll<Maybe<Int>> {
+    cursor.stream.poll_next(&mut cursor.cx)
+}
+
+fn poll_take_while(cursor: &mut Cursor<StreamTakeWhile<Feed, fn(&Int) -> Bool>>) -> Poll<Maybe<Int>> {
+    cursor.stream.poll_next(&mut cursor.cx)
+}
+
+fn poll_any(cursor: &mut Cursor<StreamAny<Feed, fn(&Int) -> Bool>>) -> Poll<Bool> {
+    cursor.stream.poll(&mut cursor.cx)
+}
+
+fn poll_all(cursor: &mut Cursor<StreamAll<Feed, fn(&Int) -> Bool>>) -> Poll<Bool> {
+    cursor.stream.poll(&mut cursor.cx)
+}
+
+fn poll_find(cursor: &mut Cursor<StreamFind<Feed, fn(&Int) -> Bool>>) -> Poll<Maybe<Int>> {
+    cursor.stream.poll(&mut cursor.cx)
+}
+
+fn run_filters(predicate: fn(&Int) -> Bool) -> Int {
+    unsafe { observed = 0; }
+    let wake = noop_waker();
+    let mut filtered = Cursor { stream: Feed { position: 0 }.filter(predicate), cx: Context.from_waker(&wake) };
+    assert(poll_filter(&mut filtered) is Poll.Pending);
+    assert(poll_filter(&mut filtered) is Poll.Ready(Maybe.Some(6)));
+    assert(poll_filter(&mut filtered) is Poll.Ready(Maybe.Some(8)));
+    assert(poll_filter(&mut filtered) is Poll.Ready(Maybe.None));
+    assert(unsafe { observed } == 3);
+    let mut first = Cursor { stream: Feed { position: 1 }.find(predicate), cx: Context.from_waker(&wake) };
+    assert(poll_find(&mut first) is Poll.Ready(Maybe.Some(6)));
+    assert(unsafe { observed } == 5);
+    let mut any_match = Cursor { stream: Feed { position: 2 }.any(predicate), cx: Context.from_waker(&wake) };
+    assert(poll_any(&mut any_match) is Poll.Ready(true));
+    let mut all_match = Cursor { stream: Feed { position: 3 }.all(predicate), cx: Context.from_waker(&wake) };
+    assert(poll_all(&mut all_match) is Poll.Ready(true));
+    let mut prefix = Cursor { stream: Feed { position: 1 }.take_while(predicate), cx: Context.from_waker(&wake) };
+    assert(poll_take_while(&mut prefix) is Poll.Ready(Maybe.None));
+    assert(poll_take_while(&mut prefix) is Poll.Ready(Maybe.None));
+    if unsafe { observed } == 8 { 73 } else { -1 }
+}
+
+fn probe_filter() -> Int { run_filters(even) }
+
+fn main() { assert(probe_filter() == 73); }

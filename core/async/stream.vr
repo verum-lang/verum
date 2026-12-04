@@ -1092,14 +1092,18 @@ public type StreamFilter<S, F> is {
     pred: F,
 };
 
-implement<S: Stream, F: fn(&S.Item) -> Bool> Stream for StreamFilter<S, F> {
-    type Item = S.Item;
+fn accepts_item<A, P: fn(&A) -> Bool>(predicate: &P, item: &A) -> Bool {
+    (*predicate)(item)
+}
 
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
+implement<A, S: Stream<Item = A>, F: fn(&A) -> Bool> Stream for StreamFilter<S, F> {
+    type Item = A;
+
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
         loop {
             match self.stream.poll_next(cx) {
                 Poll.Ready(Maybe.Some(item)) => {
-                    if (self.pred)(&item) {
+                    if accepts_item(&self.pred, &item) {
                         return Poll.Ready(Maybe.Some(item));
                     }
                 }
@@ -1173,26 +1177,28 @@ public type StreamTakeWhile<S, F> is {
     done: Bool,
 };
 
-implement<S: Stream, F: fn(&S.Item) -> Bool> Stream for StreamTakeWhile<S, F> {
-    type Item = S.Item;
-
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        if self.done {
-            return Poll.Ready(Maybe.None);
-        }
-
-        match self.stream.poll_next(cx) {
-            Poll.Ready(Maybe.Some(item)) => {
-                if (self.pred)(&item) {
-                    Poll.Ready(Maybe.Some(item))
-                } else {
-                    self.done = true;
-                    Poll.Ready(Maybe.None)
-                }
+fn poll_prefix<S: Stream, F: fn(&S.Item) -> Bool>(
+    source: &mut S, predicate: &F, done: &mut Bool, cx: &mut Context,
+) -> Poll<Maybe<S.Item>> {
+    if *done { return Poll.Ready(Maybe.None); }
+    match source.poll_next(cx) {
+        Poll.Ready(Maybe.Some(item)) => {
+            if accepts_item(predicate, &item) {
+                Poll.Ready(Maybe.Some(item))
+            } else {
+                *done = true;
+                Poll.Ready(Maybe.None)
             }
-            Poll.Ready(Maybe.None) => Poll.Ready(Maybe.None),
-            Poll.Pending => Poll.Pending,
         }
+        Poll.Ready(Maybe.None) => Poll.Ready(Maybe.None),
+        Poll.Pending => Poll.Pending,
+    }
+}
+
+implement<A, S: Stream<Item = A>, F: fn(&A) -> Bool> Stream for StreamTakeWhile<S, F> {
+    type Item = A;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
+        poll_prefix(&mut self.stream, &self.pred, &mut self.done, cx)
     }
 }
 
@@ -1707,14 +1713,14 @@ public type StreamAny<S, F> is {
     pred: F,
 };
 
-implement<S: Stream, F: fn(&S.Item) -> Bool> Future for StreamAny<S, F> {
+implement<A, S: Stream<Item = A>, F: fn(&A) -> Bool> Future for StreamAny<S, F> {
     type Output = Bool;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Bool> {
         loop {
             match self.stream.poll_next(cx) {
                 Poll.Ready(Maybe.Some(item)) => {
-                    if (self.pred)(&item) {
+                    if accepts_item(&self.pred, &item) {
                         return Poll.Ready(true);
                     }
                 }
@@ -1731,14 +1737,14 @@ public type StreamAll<S, F> is {
     pred: F,
 };
 
-implement<S: Stream, F: fn(&S.Item) -> Bool> Future for StreamAll<S, F> {
+implement<A, S: Stream<Item = A>, F: fn(&A) -> Bool> Future for StreamAll<S, F> {
     type Output = Bool;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Bool> {
         loop {
             match self.stream.poll_next(cx) {
                 Poll.Ready(Maybe.Some(item)) => {
-                    if !(self.pred)(&item) {
+                    if !accepts_item(&self.pred, &item) {
                         return Poll.Ready(false);
                     }
                 }
@@ -1755,14 +1761,14 @@ public type StreamFind<S, F> is {
     pred: F,
 };
 
-implement<S: Stream, F: fn(&S.Item) -> Bool> Future for StreamFind<S, F> {
-    type Output = Maybe<S.Item>;
+implement<A, S: Stream<Item = A>, F: fn(&A) -> Bool> Future for StreamFind<S, F> {
+    type Output = Maybe<A>;
 
-    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
+    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
         loop {
             match self.stream.poll_next(cx) {
                 Poll.Ready(Maybe.Some(item)) => {
-                    if (self.pred)(&item) {
+                    if accepts_item(&self.pred, &item) {
                         return Poll.Ready(Maybe.Some(item));
                     }
                 }
