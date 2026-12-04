@@ -1,0 +1,39 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: h3, spawn, ownership, cancellation
+// @timeout: 15000
+// @expected-exit: 0
+module app.request_admission;
+
+mount core.net.weft.listener.{ConnectionLimiter, ConnectionTicket};
+mount core.sync.atomic.{AtomicInt, MemoryOrdering};
+
+type Application is { calls: AtomicInt };
+
+fn dispatch(ticket: ConnectionTicket, app: Shared<Application>, fail: Bool) -> Int {
+    let _admitted = ticket;
+    let _ = app.calls.fetch_add(1, MemoryOrdering.AcqRel);
+    if fail { panic("application failed"); }
+    17
+}
+
+async fn probe_requests() -> Int {
+    let limiter = ConnectionLimiter.new(1);
+    let app = Shared.new(Application { calls: AtomicInt.new(0) });
+    let first = match limiter.try_acquire() { Maybe.Some(t) => t, Maybe.None => return 1, };
+    if limiter.try_acquire() is Maybe.Some(_) { return 2; }
+    let worker = app.clone();
+    let child = spawn { dispatch(first, worker, false) };
+    if child.await != 17 || limiter.in_flight() != 0 { return 3; }
+    let second = match limiter.try_acquire() { Maybe.Some(t) => t, Maybe.None => return 4, };
+    let again = app.clone();
+    let failure = try {
+        let failed = spawn { dispatch(second, again, true) };
+        failed.await
+    } recover |_error| { 23 };
+    if failure != 23 || limiter.in_flight() != 0 { return 5; }
+    if app.calls.load(MemoryOrdering.Acquire) == 2 { 73 } else { 6 }
+}
+
+async fn main() -> Int { if probe_requests().await == 73 { 0 } else { 1 } }

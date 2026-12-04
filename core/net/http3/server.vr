@@ -31,6 +31,13 @@ public type Http3RequestHandle is {
     handle: UInt64,
 }
 
+implement Http3Request {
+    public(in core.net) fn into_parts(self) -> (Method, Text, List<HeaderField>, UInt64) {
+        let Http3Request { method, path, headers, stream_id } = self;
+        (method, path, headers, stream_id)
+    }
+}
+
 implement Http3Server {
     pub async fn bind(local: &SocketAddr, config: QuicConfig)
         -> Result<Http3Server, Http3Error>

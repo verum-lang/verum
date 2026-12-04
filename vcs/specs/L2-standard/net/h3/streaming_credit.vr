@@ -1,0 +1,67 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: h3, streaming, backpressure, cancellation
+// @timeout: 15000
+// @expected-exit: 0
+module app.streaming_credit;
+
+mount core.async.cancellation.CancellationToken;
+mount core.async.timer.sleep_ms;
+mount core.collections.list.List;
+mount core.net.h3.error.H3Error;
+mount core.net.h3.streaming.{H3DataDrain, H3DataSink};
+
+async fn receive(drain: H3DataDrain) -> Int {
+    let mut received = 0;
+    while received < 7 {
+        let chunk = drain.take_pending();
+        if chunk.len() > 2 { drain.cancel(); return 1; }
+        for i in 0..chunk.len() {
+            received += 1;
+            if chunk[i] != (received as Byte) { drain.cancel(); return 2; }
+        }
+        if chunk.is_empty() {
+            sleep_ms(1).await;
+        } else {
+            drain.acknowledge(chunk.len());
+        }
+    }
+    received
+}
+
+async fn probe_window() -> Int {
+    let (mut sink, drain) = H3DataSink.with_drain(2, CancellationToken.new());
+    let consumer = spawn { receive(drain).await };
+    let owned: List<Byte> = [1_u8, 2_u8, 3_u8, 4_u8, 5_u8];
+    if sink.write_chunk(owned).await is Result.Err(_) { return 1; }
+    let tail: [Byte; 2] = [6_u8, 7_u8];
+    if sink.write(&tail[..]).await is Result.Err(_) { return 2; }
+    if consumer.await != 7 || sink.bytes_written() != 7 { return 3; }
+    if sink.finish().await is Result.Err(_) { return 4; }
+    73
+}
+
+async fn probe_cancel() -> Int {
+    let (mut sink, drain) = H3DataSink.with_drain(1, CancellationToken.new());
+    let producer = spawn {
+        let pair: List<Byte> = [8_u8, 9_u8];
+        sink.write_chunk(pair).await
+    };
+    loop {
+        let prefix = drain.take_pending();
+        if !prefix.is_empty() {
+            if prefix.len() != 1 || prefix[0] != 8_u8 { drain.cancel(); return 1; }
+            break;
+        }
+        sleep_ms(1).await;
+    }
+    drain.cancel();
+    if producer.await is Result.Err(H3Error.StreamCancelled) && drain.take_pending().is_empty() {
+        73
+    } else { 2 }
+}
+
+async fn main() -> Int {
+    if probe_window().await == 73 && probe_cancel().await == 73 { 0 } else { 1 }
+}

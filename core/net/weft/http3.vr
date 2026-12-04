@@ -61,6 +61,7 @@
 module core.net.weft.http3;
 
 mount core.collections.list.{List};
+mount core.collections.slice.*;
 mount core.collections.map.{Map};
 mount core.net.addr.{SocketAddr};
 mount core.net.http.{Method, StatusCode, Headers, Response};
@@ -69,14 +70,16 @@ mount core.time.system_time.{SystemTime};
 mount core.net.http2.hpack.{HeaderField};
 mount core.net.quic.{QuicConfig};
 mount core.net.http3.server.{Http3Server, Http3Request, Http3RequestHandle};
-mount core.net.http3.error.{Http3Error};
-mount core.net.h3.streaming.{H3DataSink, H3StreamingResponse, H3StreamWriter};
+mount core.net.http3.error.{Http3Error, Http3ErrorCode};
+mount core.net.h3.streaming.{H3DataSink, H3DataDrain, H3StreamingResponse, H3StreamWriter};
+mount core.net.h3.error.H3Error;
+mount core.net.h3.qpack.decoder.QpackHeaderField;
 mount core.net.tls.{Certificate, PrivateKey};
 mount core.async.cancellation.{CancellationToken};
-mount core.async.task;
 mount core.sync.atomic.{AtomicBool, AtomicInt, MemoryOrdering};
 mount core.net.weft.handler.{WeftRequest, Handler};
 mount core.net.weft.error.{WeftError, IntoResponse};
+mount core.net.weft.listener.ConnectionLimiter;
 
 // =============================================================================
 // WeftQuicConfig — §6.11 PQ-hybrid defaults
@@ -170,44 +173,48 @@ implement<H: Handler + Send + Sync + 'static> Http3WeftServer<H> {
     /// next await inside the handler.
     pub async fn serve(self) -> Result<(), Text> {
         let Http3WeftServer { inner, app, config, token, draining } = self;
-        let in_flight: Shared<AtomicInt> = Shared.new(AtomicInt.new(0));
-        let max = config.max_concurrent_requests;
+        let limiter = ConnectionLimiter.new(config.max_concurrent_requests);
+        let mut accept_error: Maybe<Http3Error> = Maybe.None;
 
         loop {
             if token.is_cancelled() { break; }
             if draining.load(MemoryOrdering.Acquire) { break; }
 
             match inner.accept().await {
-                Result.Err(_e) => {
-                    // Listener-level errors bail the loop; caller can
-                    // restart via supervisor (§4.5).
+                Result.Err(error) => {
+                    if !token.is_cancelled() && !draining.load(MemoryOrdering.Acquire) {
+                        accept_error = Maybe.Some(error);
+                    }
                     break;
                 }
                 Result.Ok((req, handle)) => {
-                    let cur = in_flight.fetch_add(1, MemoryOrdering.AcqRel) + 1;
-                    if cur > max {
-                        in_flight.fetch_sub(1, MemoryOrdering.AcqRel);
-                        let _ = handle.reset(0xF1).await;   // H3 REQUEST_REJECTED
-                        continue;
-                    }
-                    let app_c = app.clone();
-                    let tok_c = token.clone();
-                    let counter = in_flight.clone();
-                    let _ = task.spawn(async move {
-                        let _ = dispatch_one_request(req, handle, app_c.get(), &tok_c).await;
-                        counter.fetch_sub(1, MemoryOrdering.AcqRel);
-                    });
+                    let ticket = match limiter.try_acquire() {
+                        Maybe.Some(ticket) => ticket,
+                        Maybe.None => {
+                            let _ = handle.reset(Http3ErrorCode.H3_REQUEST_REJECTED).await;
+                            continue;
+                        }
+                    };
+                    let application = app.clone();
+                    let shutdown = token.clone();
+                    let _ = spawn {
+                        let _ticket = ticket;
+                        let _ = dispatch_one_request(req, handle, application.get(), &shutdown).await;
+                    };
                 }
             }
         }
 
         // Drain wait — poll-based.
         let mut elapsed: Int = 0;
-        while in_flight.load(MemoryOrdering.Acquire) > 0 && elapsed < 30_000 {
+        while limiter.in_flight() > 0 && elapsed < 30_000 {
             core.async.timer.sleep_ms(50).await;
             elapsed = elapsed + 50;
         }
-        Result.Ok(())
+        match accept_error {
+            Maybe.Some(error) => Result.Err(f"h3 accept: {error}"),
+            Maybe.None => Result.Ok(()),
+        }
     }
 }
 
@@ -219,8 +226,11 @@ async fn dispatch_one_request<H: Handler>(
     req: Http3Request,
     handle: Http3RequestHandle,
     app: &H,
-    _token: &CancellationToken,
+    token: &CancellationToken,
 ) -> Result<(), Http3Error> {
+    if token.is_cancelled() {
+        return handle.reset(Http3ErrorCode.H3_REQUEST_CANCELLED).await;
+    }
     // §6.1 listener stamping (Phase K, #68): capture the wall-clock
     // moment we accepted this H3 request. Mirrors the HTTP/1.1
     // connection-level stamp at `core/net/weft/connection.vr` so the
@@ -230,9 +240,10 @@ async fn dispatch_one_request<H: Handler>(
     let submitted_at_ms = SystemTime.now().duration_since_epoch().as_millis();
 
     // 1. Convert Http3Request → WeftRequest.
-    let mut headers = Headers.with_capacity(req.headers.len());
-    for f in req.headers.iter() {
-        headers.append(&f.name, &f.value);
+    let (method, target, request_headers, _) = req.into_parts();
+    let mut headers = Headers.with_capacity(request_headers.len());
+    for field in request_headers.iter() {
+        headers.append(field.name(), field.value());
     }
     // §6.10 0-RTT replay-defence stamping. `x-weft-via-0rtt: 1` is
     // emitted when this request arrived in 0-RTT data; downstream
@@ -243,16 +254,19 @@ async fn dispatch_one_request<H: Handler>(
     // bridge follow-up), default to "0" — the gate sees a safe value
     // until the runtime side surfaces the bit.
     headers.set(&"x-weft-via-0rtt", &"0");
-    if let Maybe.Some(client_ts) = headers.get(&"x-weft-submitted-at") {
+    let client_timestamp = match headers.get(&"x-weft-submitted-at") {
+        Maybe.Some(value) => Maybe.Some(value.clone()),
+        Maybe.None => Maybe.None,
+    };
+    if let Maybe.Some(client_ts) = client_timestamp {
         // Preserve any client-supplied submission timestamp under a
         // separate header so downstream auditing can compare it
         // against our authoritative stamp. Defends against clients
         // injecting a forged sojourn to escape CoDel admission.
-        headers.append(&"x-weft-submitted-at-client", &client_ts.clone());
+        headers.append(&"x-weft-submitted-at-client", &client_ts);
     }
     headers.set(&"x-weft-submitted-at", &submitted_at_ms.to_text());
-    let (path, raw_query) = split_path_query(&req.path);
-    let peer_addr: Maybe<SocketAddr> = Maybe.None;  // §6.10 follow-up — QUIC peer lookup.
+    let (path, raw_query) = split_path_query(&target);
 
     // H/3 request bodies arrive on the stream — phase-4 scaffolding
     // assumes empty body for now (works for GET/HEAD/OPTIONS/TRACE).
@@ -260,7 +274,7 @@ async fn dispatch_one_request<H: Handler>(
     // QUIC stream read API stabilises.
     let body: List<Byte> = List.new();
 
-    let weft_req = WeftRequest.new(req.method, path, raw_query, headers, body);
+    let weft_req = WeftRequest.new(method, path, raw_query, headers, body);
 
     // 2. Dispatch.
     let response = match app.handle(weft_req).await {
@@ -272,12 +286,13 @@ async fn dispatch_one_request<H: Handler>(
     let mut h3_headers: List<HeaderField> = List.new();
     // `:status` pseudo-header is implicit in send_response_headers;
     // all other response headers copy across verbatim.
-    for (k, v) in response.headers.iter().iter() {
+    for (k, v) in response.headers().iter().iter() {
         h3_headers.push(HeaderField.new(k.clone(), v.clone()));
     }
-    handle.send_response_headers(response.status, &h3_headers).await?;
-    if !response.body.is_empty() {
-        handle.write_body(&response.body).await?;
+    handle.send_response_headers(response.status_code(), &h3_headers).await?;
+    let content = response.body_bytes();
+    if !content.is_empty() {
+        handle.write_body(content).await?;
     }
     handle.finish().await
 }
@@ -289,86 +304,88 @@ fn split_path_query(raw: &Text) -> (Text, Maybe<Text>) {
     }
 }
 
-// =============================================================================
-// Streaming response emission (#63 / Phase F) — drives an H3StreamWriter
-// against an H3DataSink with chunk-flushing. Until the H3 layer
-// surfaces per-stream MAX_STREAM_DATA + STOP_SENDING events through
-// `Http3RequestHandle`, this adapter polls the sink between writer
-// awaits and flushes accumulated bytes via `handle.write_body` —
-// preserving structured-concurrency semantics (cancel-safe via the
-// passed token) while keeping the wire-level integration buffered.
-// When the runtime exposes the streaming intrinsics (sink.write
-// directly emits a DATA frame past the AEAD-seal path), the body of
-// this function changes; the call site in user code stays the same.
-// =============================================================================
+fn transport_fields(fields: List<QpackHeaderField>) -> List<HeaderField> {
+    let mut result = List.with_capacity(fields.len());
+    for field in fields {
+        let QpackHeaderField { name, value } = field;
+        result.push(HeaderField.new(name, value));
+    }
+    result
+}
 
-/// Emit a streaming response over an existing H3 request handle.
-/// Sends the header section, drives the user's `H3StreamWriter` to
-/// completion via an H3DataSink, then flushes any accumulated bytes
-/// and finishes the stream.
-///
+const STREAM_WRITING: Int = 0;
+const STREAM_COMPLETE: Int = 1;
+const STREAM_ABORTED: Int = 2;
 
-/// On success: the stream is closed cleanly with END_STREAM.
-/// On `H3Error.StreamCancelled`: the surrounding cancellation token
-/// fires, the sink reports cancellation, and we propagate the error
-/// without finishing — the H3 layer will reset the stream as part
-/// of normal cancellation handling.
+type affine WriterCompletion is { state: Shared<AtomicInt> };
+
+implement Drop for WriterCompletion {
+    fn drop(&mut self) {
+        let _ = self.state.compare_exchange(
+            STREAM_WRITING, STREAM_ABORTED, MemoryOrdering.AcqRel, MemoryOrdering.Acquire
+        );
+    }
+}
+
+type affine BodyTransport is { drain: H3DataDrain };
+
+implement Drop for BodyTransport {
+    fn drop(&mut self) { self.drain.cancel(); }
+}
+
+async fn pump_response_body(
+    handle: Http3RequestHandle, transport: BodyTransport, state: Shared<AtomicInt>,
+    trailers: List<QpackHeaderField>,
+) -> Result<(), Http3Error> {
+    loop {
+        // Acquire the writer's completion before checking the queue for its last bytes.
+        let phase = state.load(MemoryOrdering.Acquire);
+        if phase == STREAM_ABORTED {
+            return handle.reset(Http3ErrorCode.H3_REQUEST_CANCELLED).await;
+        }
+        if transport.drain.is_cancelled() {
+            handle.reset(Http3ErrorCode.H3_REQUEST_CANCELLED).await?;
+            return Result.Err(Http3Error.ResponseWriter(H3Error.StreamCancelled));
+        }
+        let chunk = transport.drain.take_pending();
+        if !chunk.is_empty() {
+            handle.write_body(chunk.as_slice()).await?;
+            transport.drain.acknowledge(chunk.len());
+        } else if phase == STREAM_COMPLETE {
+            break;
+        } else {
+            core.async.timer.sleep_ms(1).await;
+        }
+    }
+    if !trailers.is_empty() {
+        let fields = transport_fields(trailers);
+        handle.write_trailers(&fields).await?;
+    }
+    handle.finish().await
+}
+
+/// Submit response headers, then drive the application writer while the
+/// transport sends its bytes. Trailers and FIN follow a successful writer.
 public async fn emit_streaming_response(
     handle: Http3RequestHandle,
     response: H3StreamingResponse,
     cancel: CancellationToken,
 ) -> Result<(), Http3Error> {
-    // 1. Send headers (pseudo + ordinary).
-    let h3_headers = response.to_field_list();
-    let status = StatusCode { code: response.status as Int };
-    handle.send_response_headers(status, &h3_headers).await?;
-
-    // 2. Drive the writer. The 64 KiB initial credit matches the
-    // typical QUIC default per-stream MAX_STREAM_DATA window — large
-    // enough to avoid spurious park cycles during the warm-up RTT,
-    // small enough that the periodic drain loop below stays
-    // responsive on long-running streams.
+    let (code, fields, mut writer, trailers) = response.into_parts();
+    let headers = transport_fields(fields);
+    handle.send_response_headers(StatusCode.new(code as Int), &headers).await?;
     const INITIAL_CREDIT: Int = 64 * 1024;
-    let mut sink = H3DataSink.new_with_credit(INITIAL_CREDIT, cancel.clone());
-    let mut writer = response.writer;
-
-    // The writer runs concurrently with the drain loop; the writer's
-    // `await sink.write` blocks naturally on credit depletion, and
-    // the drain loop replenishes the sink's credit + flushes pending
-    // bytes through the H3 handle.
-    //
-
-    // Phase-F current scope drives them sequentially (writer to
-    // completion, then single drain) — the credit-aware spawn
-    // pattern is a §6.10 follow-up once the runtime exposes
-    // per-stream backpressure events.
-    let writer_outcome = writer.write_to(&mut sink).await;
-
-    // 3. Drain whatever the writer accumulated. Multiple drain
-    // iterations — the writer may have called sink.write more times
-    // than the H3 wire can carry in a single frame, but pending
-    // currently buffers everything. Future incremental form: drain
-    // every N bytes inside the writer-driver loop.
-    loop {
-        let chunk = sink.drain_pending();
-        if chunk.is_empty() { break; }
-        handle.write_body(&chunk).await?;
+    let (mut sink, endpoint) = H3DataSink.with_drain(INITIAL_CREDIT, cancel);
+    let transport = BodyTransport { drain: endpoint };
+    let completion = WriterCompletion { state: Shared.new(AtomicInt.new(STREAM_WRITING)) };
+    let state = completion.state.clone();
+    let drain = spawn { pump_response_body(handle, transport, state, trailers).await };
+    let outcome: Result<(), H3Error> = writer.write_to(&mut sink).await;
+    completion.state.store(if outcome is Result.Ok(_) { STREAM_COMPLETE } else { STREAM_ABORTED },
+                           MemoryOrdering.Release);
+    drain.await?;
+    match outcome {
+        Result.Ok(()) => Result.Ok(()),
+        Result.Err(error) => Result.Err(Http3Error.ResponseWriter(error)),
     }
-
-    // 4. Trailers (RFC 9114 §4.4). Emitted as a second QPACK-encoded
-    // HEADERS frame after the final DATA frame and before stream FIN.
-    // gRPC over HTTP/3 carries grpc-status / grpc-message in trailers,
-    // so this is a load-bearing path.
-    if response.trailers.len() > 0 {
-        let mut tr: List<HeaderField> = List.with_capacity(response.trailers.len());
-        for f in response.trailers.iter() {
-            tr.push(HeaderField.new(f.name.clone(), f.value.clone()));
-        }
-        handle.write_trailers(&tr).await?;
-    }
-
-    // 5. Finish. If the writer errored we still finish gracefully so
-    // the peer doesn't see a hang — the writer error is the return.
-    handle.finish().await?;
-    writer_outcome
 }

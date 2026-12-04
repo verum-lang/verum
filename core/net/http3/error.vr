@@ -9,6 +9,7 @@
 )
 module core.net.http3.error;
 
+mount core.net.h3.error.H3Error;
 
 public type Http3ErrorCode is {
     code: UInt64,
@@ -47,6 +48,7 @@ public type Http3Error is
     | StreamError { stream_id: UInt64, code: Http3ErrorCode, reason: Text }
     | FrameError(Text)
     | QpackError(Text)
+    | ResponseWriter(H3Error)
     | NeedMore
     | Closed;
 
@@ -79,6 +81,7 @@ implement Display for Http3Error {
                 f.write_str(f"HTTP/3 stream {stream_id} error {code}: {reason}".as_str()),
             Http3Error.FrameError(reason)  => f.write_str(f"HTTP/3 frame error: {reason}".as_str()),
             Http3Error.QpackError(reason)  => f.write_str(f"HTTP/3 QPACK error: {reason}".as_str()),
+            Http3Error.ResponseWriter(error) => f.write_str(f"HTTP/3 response writer: {error}".as_str()),
             Http3Error.NeedMore            => f.write_str("HTTP/3: need more bytes"),
             Http3Error.Closed              => f.write_str("HTTP/3: closed"),
         }
@@ -94,6 +97,7 @@ implement Debug for Http3Error {
                 f.write_str(f"StreamError {{ stream_id: {stream_id}, code: {code}, reason: {reason} }}".as_str()),
             Http3Error.FrameError(reason)  => f.write_str(f"FrameError({reason})".as_str()),
             Http3Error.QpackError(reason)  => f.write_str(f"QpackError({reason})".as_str()),
+            Http3Error.ResponseWriter(error) => error.fmt_debug(f),
             Http3Error.NeedMore            => f.write_str("NeedMore"),
             Http3Error.Closed              => f.write_str("Closed"),
         }
@@ -109,6 +113,7 @@ implement PartialEq for Http3Error {
              Http3Error.StreamError { stream_id: sb, code: cb, reason: rb }) => sa == sb && ca == cb && ra == rb,
             (Http3Error.FrameError(a),  Http3Error.FrameError(b))  => a == b,
             (Http3Error.QpackError(a),  Http3Error.QpackError(b))  => a == b,
+            (Http3Error.ResponseWriter(a), Http3Error.ResponseWriter(b)) => a == b,
             (Http3Error.NeedMore,       Http3Error.NeedMore)       => true,
             (Http3Error.Closed,         Http3Error.Closed)         => true,
             _ => false,

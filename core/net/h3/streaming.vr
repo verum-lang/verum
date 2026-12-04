@@ -37,10 +37,8 @@
 //  streaming handler returns.
 //
 
-// Backpressure is structural: every `H3DataSink.write` is `async fn`,
-// and the connection flow-control awakens it only when the peer
-// extends the window via `MAX_STREAM_DATA`. There is no implicit
-// buffer between the writer and the wire.
+// The sink stages at most the available credit. The transport takes
+// the queued bytes and returns their credit after the write succeeds.
 //
 
 // Cancellation: if the peer sends `STOP_SENDING` or the connection
@@ -71,41 +69,64 @@ mount core.net.h3.qpack.decoder.{QpackHeaderField};
 // =============================================================================
 //
 
-// Conceptually a `WriteHalf` over a single H3 stream. Internally,
-// each `write(bytes)` enqueues a DATA frame for emission, awaits the
-// stream-level flow-control window when it closes, and resolves
-// when at least one byte has been accepted by the AEAD-seal path.
-//
+// Each write queues the entire input in order, waiting for additional
+// credit when necessary. The transport owns DATA emission, trailers and FIN.
 
-// `finish()` consumes the sink and emits an empty DATA frame with the
-// FIN flag set (RFC 9000 §19.8 STREAM frame, semantically), which
-// the H3 frame layer translates to the trailing-headers block (or
-// just END_STREAM if no trailers).
-//
-
-// All methods are cancel-safe: a CancellationToken passed at
-// construction wakes any pending await.
-
-public type H3DataSink is {
-    /// The underlying connection's send-buffer cursor for this
-    /// stream — opaque to users; the integration layer constructs
-    /// it during `send_streaming_response`.
-    pending:        Shared<Mutex<List<Byte>>>,
-    /// Per-stream remaining flow-control credit (bytes the peer has
-    /// granted us via `MAX_STREAM_DATA`).
-    credit:         Shared<AtomicInt>,
-    /// Whether the peer signalled cancellation via STOP_SENDING.
-    cancelled:      Shared<AtomicBool>,
-    /// Whether finish() has been called (idempotent).
-    finished:       Shared<AtomicBool>,
-    /// Cancellation token wired from the surrounding handler future.
-    cancel_token:   CancellationToken,
-    /// Strict-monotonic counter of bytes successfully accepted —
-    /// observability of progress.
-    bytes_written:  Shared<AtomicInt>,
+type StreamBuffer is {
+    pending: Mutex<List<Byte>>,
+    credit: AtomicInt,
+    writing: AtomicBool,
+    cancelled: AtomicBool,
+    finished: AtomicBool,
+    token: CancellationToken,
+    bytes_written: AtomicInt,
 };
 
+implement StreamBuffer {
+    fn new(initial_credit: Int, token: CancellationToken) -> StreamBuffer {
+        StreamBuffer {
+            pending: Mutex.new([]), credit: AtomicInt.new(initial_credit),
+            writing: AtomicBool.new(false), cancelled: AtomicBool.new(false), finished: AtomicBool.new(false),
+            bytes_written: AtomicInt.new(0), token: token,
+        }
+    }
+
+    fn is_cancelled(&self) -> Bool {
+        self.cancelled.load(MemoryOrdering.Acquire) || self.token.is_cancelled()
+    }
+
+    fn grant_credit(&self, count: Int) {
+        if count > 0 { let _ = self.credit.fetch_add(count, MemoryOrdering.AcqRel); }
+    }
+}
+
+public type H3DataSink is { state: Shared<StreamBuffer> };
+
+/// The transport drains and acknowledges bytes while the writer owns the sink.
+public type H3DataDrain is { state: Shared<StreamBuffer> };
+
+type affine WritePermit is { state: Shared<StreamBuffer> };
+
+implement Drop for WritePermit {
+    fn drop(&mut self) { self.state.writing.store(false, MemoryOrdering.Release); }
+}
+
+implement H3DataDrain {
+    public fn take_pending(&self) -> List<Byte> { self.state.pending.replace_recover(List.new()) }
+    /// Return credit after these bytes have reached the transport.
+    public fn acknowledge(&self, count: Int) {
+        self.state.grant_credit(count);
+    }
+    public fn cancel(&self) { self.state.cancelled.store(true, MemoryOrdering.Release); }
+    public fn is_cancelled(&self) -> Bool { self.state.is_cancelled() }
+}
+
 implement H3DataSink {
+    /// Create an exclusive writer and a transport handle over the same byte window.
+    public fn with_drain(initial_credit: Int, cancel: CancellationToken) -> (H3DataSink, H3DataDrain) {
+        let state = Shared.new(StreamBuffer.new(initial_credit, cancel));
+        (H3DataSink { state: state }, H3DataDrain { state: state })
+    }
     /// Construct a fresh sink. The integration layer (h3/connection)
     /// owns this constructor; user code never instantiates a sink
     /// directly — sinks are handed to the writer at emission time.
@@ -113,14 +134,7 @@ implement H3DataSink {
         initial_credit: Int,
         cancel: CancellationToken,
     ) -> H3DataSink {
-        H3DataSink {
-            pending:       Shared.new(Mutex.new([])),
-            credit:        Shared.new(AtomicInt.new(initial_credit)),
-            cancelled:     Shared.new(AtomicBool.new(false)),
-            finished:      Shared.new(AtomicBool.new(false)),
-            cancel_token:  cancel,
-            bytes_written: Shared.new(AtomicInt.new(0)),
-        }
+        H3DataSink { state: Shared.new(StreamBuffer.new(initial_credit, cancel)) }
     }
 
     /// Emit a chunk. Awaits when the stream's flow-control window
@@ -132,60 +146,81 @@ implement H3DataSink {
     ///  * `Result.Ok(())` — chunk accepted (may still be in flight).
     ///  * `Result.Err(H3Error.StreamCancelled)` — peer reset the stream
     ///  or the surrounding nursery was cancelled.
-    ///  * `Result.Err(H3Error.SendBufferFull)` — connection-level
-    ///  buffer cap exceeded; caller should slow producer.
-    pub async fn write(&mut self, bytes: &[Byte]) -> Result<(), H3Error> {
-        let need = bytes.len();
-        self.reserve_credit(need).await?;
-        let mut p = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        let mut i: Int = 0;
-        while i < need { p.push(bytes[i]); i = i + 1; }
-        let _ = self.bytes_written.fetch_add(need, MemoryOrdering.AcqRel);
-        Result.Ok(())
+    ///  * `Result.Err(H3Error.WriteAfterFinish)` — writing has finished.
+    pub async fn write(&self, bytes: &[Byte]) -> Result<(), H3Error> {
+        let _permit = self.acquire_writer().await?;
+        self.write_from(bytes, 0).await
     }
 
-    /// The callback transfers its chunk. An empty queue can adopt its allocation.
-    async fn write_chunk(&mut self, mut chunk: List<Byte>) -> Result<(), H3Error> {
-        let need = chunk.len();
-        self.reserve_credit(need).await?;
-        let mut pending = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        enqueue_owned_chunk(&mut *pending, &mut chunk);
-        let _ = self.bytes_written.fetch_add(need, MemoryOrdering.AcqRel);
-        Result.Ok(())
-    }
-
-    async fn reserve_credit(&mut self, need: Int) -> Result<(), H3Error> {
-        if self.cancelled.load(MemoryOrdering.Acquire) {
-            return Result.Err(H3Error.StreamCancelled);
-        }
-        if self.finished.load(MemoryOrdering.Acquire) {
-            return Result.Err(H3Error.WriteAfterFinish);
-        }
-        // Flow-control credit gate. The integration layer's tx pump
-        // is the producer that bumps `credit` on inbound
-        // MAX_STREAM_DATA; here we await until at least `need` is
-        // available. The await is cancel-safe via the token.
+    async fn acquire_writer(&self) -> Result<WritePermit, H3Error> {
         loop {
-            if self.cancel_token.is_cancelled() {
+            if self.is_cancelled() { return Result.Err(H3Error.StreamCancelled); }
+            if self.state.writing.compare_exchange(
+                false, true, MemoryOrdering.AcqRel, MemoryOrdering.Acquire
+            ) is Result.Ok(_) {
+                return Result.Ok(WritePermit { state: self.state });
+            }
+            core.async.timer.sleep_ms(1).await;
+        }
+    }
+
+    async fn write_from(&self, bytes: &[Byte], mut offset: Int) -> Result<(), H3Error> {
+        loop {
+            let count = self.reserve_credit(bytes.len() - offset).await?;
+            {
+                let mut pending = self.state.pending.lock_recover();
+                let end = offset + count;
+                while offset < end { pending.push(bytes[offset]); offset += 1; }
+            }
+            let _ = self.state.bytes_written.fetch_add(count, MemoryOrdering.AcqRel);
+            if offset == bytes.len() { return Result.Ok(()); }
+        }
+    }
+
+    /// Transfer an owned chunk. An empty queue can adopt its allocation.
+    public async fn write_chunk(&self, mut chunk: List<Byte>) -> Result<(), H3Error> {
+        let _permit = self.acquire_writer().await?;
+        let need = chunk.len();
+        let count = self.reserve_credit(need).await?;
+        {
+            let mut pending = self.state.pending.lock_recover();
+            if count == need {
+                enqueue_owned_chunk(&mut *pending, &mut chunk);
+            } else {
+                for i in 0..count { pending.push(chunk[i]); }
+            }
+        }
+        let _ = self.state.bytes_written.fetch_add(count, MemoryOrdering.AcqRel);
+        if count == need { return Result.Ok(()); }
+        self.write_from(chunk.as_slice(), count).await
+    }
+
+    async fn reserve_credit(&self, need: Int) -> Result<Int, H3Error> {
+        loop {
+            if self.is_cancelled() {
                 return Result.Err(H3Error.StreamCancelled);
             }
-            if self.cancelled.load(MemoryOrdering.Acquire) {
-                return Result.Err(H3Error.StreamCancelled);
+            if self.state.finished.load(MemoryOrdering.Acquire) {
+                return Result.Err(H3Error.WriteAfterFinish);
             }
-            let avail = self.credit.load(MemoryOrdering.Acquire);
-            if avail >= need { break; }
+            let avail = self.state.credit.load(MemoryOrdering.Acquire);
+            if need == 0 { return Result.Ok(0); }
+            if avail > 0 {
+                let count = if avail < need { avail } else { need };
+                if self.state.credit.compare_exchange(
+                    avail, avail - count, MemoryOrdering.AcqRel, MemoryOrdering.Acquire
+                ) is Result.Ok(_) { return Result.Ok(count); }
+                continue;
+            }
             // Park until window opens or cancellation fires. The
             // 5ms cadence is the worst-case wakeup; the typical case
             // is < 1 RTT after MAX_STREAM_DATA arrives.
             core.async.timer.sleep_ms(5).await;
         }
-        // Reserve the credit before publishing any DATA bytes.
-        let _ = self.credit.fetch_sub(need, MemoryOrdering.AcqRel);
-        Result.Ok(())
     }
 
     /// Convenience: emit a Text chunk as UTF-8 bytes.
-    pub async fn write_text(&mut self, text: &Text) -> Result<(), H3Error> {
+    pub async fn write_text(&self, text: &Text) -> Result<(), H3Error> {
         self.write(text.as_bytes()).await
     }
 
@@ -193,10 +228,11 @@ implement H3DataSink {
     /// no-op. The connection's tx pump drains any pending bytes
     /// then emits an empty FIN-tagged DATA frame.
     pub async fn finish(self) -> Result<(), H3Error> {
-        if self.finished.swap(true, MemoryOrdering.AcqRel) {
+        let _permit = self.acquire_writer().await?;
+        if self.state.finished.swap(true, MemoryOrdering.AcqRel) {
             return Result.Ok(());
         }
-        if self.cancelled.load(MemoryOrdering.Acquire) {
+        if self.is_cancelled() {
             return Result.Err(H3Error.StreamCancelled);
         }
         Result.Ok(())
@@ -204,42 +240,33 @@ implement H3DataSink {
 
     /// Snapshot of bytes successfully accepted so far.
     public fn bytes_written(&self) -> Int {
-        self.bytes_written.load(MemoryOrdering.Acquire)
+        self.state.bytes_written.load(MemoryOrdering.Acquire)
     }
 
     /// Used by the integration layer to grant additional
     /// flow-control credit when a MAX_STREAM_DATA frame arrives.
     public fn grant_credit(&self, additional: Int) {
-        let _ = self.credit.fetch_add(additional, MemoryOrdering.AcqRel);
+        self.state.grant_credit(additional);
     }
 
     /// Used by the integration layer to mark the stream cancelled
     /// when STOP_SENDING arrives or the peer connection closes.
     public fn signal_cancellation(&self) {
-        self.cancelled.store(true, MemoryOrdering.Release);
+        self.state.cancelled.store(true, MemoryOrdering.Release);
     }
 
     /// Drain pending bytes into a List<Byte> for a single DATA-frame
     /// emission. Called by the tx pump.
     public fn drain_pending(&self) -> List<Byte> {
-        let mut p = self.pending.lock().unwrap_or_else(|p| p.into_inner());
-        // Output is exactly p.len() bytes.
-        let mut out: List<Byte> = List.with_capacity(p.len());
-        let mut i: Int = 0;
-        while i < p.len() {
-            out.push(p[i]);
-            i = i + 1;
-        }
-        p.clear();
-        out
+        self.state.pending.replace_recover(List.new())
     }
 
     public fn is_finished(&self) -> Bool {
-        self.finished.load(MemoryOrdering.Acquire)
+        self.state.finished.load(MemoryOrdering.Acquire)
     }
 
     public fn is_cancelled(&self) -> Bool {
-        self.cancelled.load(MemoryOrdering.Acquire)
+        self.state.is_cancelled()
     }
 }
 
@@ -293,6 +320,13 @@ public type H3StreamingResponse is {
 };
 
 implement H3StreamingResponse {
+    public(in core.net) fn into_parts(self)
+        -> (UInt16, List<QpackHeaderField>, Heap<dyn H3StreamWriter>, List<QpackHeaderField>)
+    {
+        let H3StreamingResponse { status, headers, writer, trailers } = self;
+        (status, headers, writer, trailers)
+    }
+
     /// 200 OK with caller-provided writer. Common ctor for
     /// SSE / chunked-transfer scenarios.
     public fn ok(writer: Heap<dyn H3StreamWriter>) -> H3StreamingResponse {
@@ -372,7 +406,7 @@ implement BytesWriter {
 
 implement H3StreamWriter for BytesWriter {
     async fn write_to(&mut self, sink: &mut H3DataSink) -> Result<(), H3Error> {
-        if self.consumed { return sink.finish().await; }
+        if self.consumed { return Result.Ok(()); }
         sink.write(self.bytes.as_slice()).await?;
         self.consumed = true;
         Result.Ok(())
