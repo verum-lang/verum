@@ -9927,7 +9927,8 @@ impl TypeChecker {
         scheme.type_equalities = type_equalities.clone();
         scheme.receiver_results = self.signature_receiver_results(func, &scheme)?;
         scheme.callable_results = self.signature_callable_results(func, &scheme)?;
-        self.source_type_registration.callable_result_forwarder = self.callable_result_forwarder(func);
+        self.source_type_registration.callable_result_forwarder =
+            self.callable_result_forwarder(func, &scheme);
         self.source_type_registration.receiver_result_forwarder = self.receiver_result_forwarder(func);
         if func.body.is_some() && (!self.in_impl_block || self.in_inherent_impl) && verum_ast::source_signature::needs_checked_parameter_await(func)
             && let Some(owner) = self.source_operator_name(verum_common::well_known_types::WellKnownProtocol::Future)

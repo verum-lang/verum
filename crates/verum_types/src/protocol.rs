@@ -613,6 +613,8 @@ pub struct ProtocolMethodScope {
     pub consumed_results: Option<List<verum_ast::ty::ConsumedResultCondition>>,
     /// Requirements on the declared method's ordinary mapper operands.
     pub borrowed_callback_results: List<verum_ast::source_signature::BorrowedCallbackResult>,
+    /// These callback operands yield a composite that must be checked as a whole.
+    pub nested_callback_inputs: Map<u16, verum_ast::Span>,
     pub term_owner: Option<Text>,
     /// An unsafe source member may impose obligations on its caller.
     pub requires_unsafe: bool,

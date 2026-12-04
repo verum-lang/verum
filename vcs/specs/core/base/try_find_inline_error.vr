@@ -1,0 +1,28 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, callbacks, references
+module fallible_inline_error;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+
+type Reading is { value: Int };
+type Samples is { ready: Bool };
+implement Iterator for Samples {
+    type Item = Reading;
+    fn next(&mut self) -> Maybe<Reading> {
+        if !self.ready { return Maybe.None; }
+        self.ready = false;
+        Maybe.Some(Reading { value: 3 })
+    }
+}
+fn inline_error(item: &Reading) -> Result<Bool, &Int> { Result.Err(&item.value) }
+
+fn read_error(samples: &mut Samples) -> Int {
+    match samples.try_find(inline_error) {
+        Result.Err(error) => *error,
+        _ => 0,
+    }
+}

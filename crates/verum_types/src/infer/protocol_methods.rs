@@ -185,6 +185,8 @@ impl TypeChecker {
         };
         let mut scope = ProtocolMethodScope {
             borrowed_callback_results,
+            nested_callback_inputs: verum_ast::source_signature::nested_callback_parameters(method)
+                .into_iter().map(|condition|(condition.callback,method.span)).collect(),
             checks_consumed_result: verum_ast::source_signature::needs_checked_consumed_default(method),
             checked_receiver_borrows: method.body.is_some()
                 || verum_ast::source_signature::has_checked_consumed_receiver_borrows(method),
@@ -331,7 +333,7 @@ impl TypeChecker {
                     // Implementation input conditions are applied from the selected
                     // declaration, with its own method parameters in scope.
                     if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ImplementationParameterResults(_)
-                        | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_) | verum_ast::ty::WherePredicateKind::RetainedCallbackResults(_) | verum_ast::ty::WherePredicateKind::ConsumedFactoryResult(_) | verum_ast::ty::WherePredicateKind::ReceiverWrites(_)) {
+                        | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_) | verum_ast::ty::WherePredicateKind::RetainedCallbackResults(_) | verum_ast::ty::WherePredicateKind::NestedCallbackResults(_) | verum_ast::ty::WherePredicateKind::ConsumedFactoryResult(_) | verum_ast::ty::WherePredicateKind::ReceiverWrites(_)) {
                         continue;
                     }
                     // A field-forwarding summary is consumed only after selecting this
@@ -481,7 +483,12 @@ impl TypeChecker {
                 let Some(variable) = locals.get(usize::from(condition.result_parameter)) else {
                     return Err(TypeError::Other("borrowed mapper result is outside its method telescope".into()));
                 };
-                scheme.callable_results.push(super::borrowed_callback_results::mapper_requirement(*condition, Type::Var(*variable)));
+                let subject = if let Some(site) = scope.nested_callback_inputs.get(&condition.callback) {
+                    self.nested_callback_subject(&scheme, *condition, false, *site)?
+                } else {
+                    Type::Var(*variable)
+                };
+                scheme.callable_results.push(super::borrowed_callback_results::mapper_requirement(*condition, subject));
             }
             let projection_site = scope.result_factory.as_ref().map(|fact|fact.site)
                 .or_else(||scope.result_mutators.as_ref().map(|source|source.site));

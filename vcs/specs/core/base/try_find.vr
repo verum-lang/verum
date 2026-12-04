@@ -1,0 +1,71 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, callbacks, references
+module public_fallible_search;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.result.Result;
+
+type Reading is { score: Int, outside: &Int };
+type Samples is { current: Int, end: Int, outside: &Int };
+
+implement Iterator for Samples {
+    type Item = Reading;
+    fn next(&mut self) -> Maybe<Reading> {
+        if self.current == self.end { return Maybe.None; }
+        self.current += 1;
+        Maybe.Some(Reading { score: self.current, outside: self.outside })
+    }
+}
+
+static mut SEEN: Int = 0;
+fn inspect(reading: &Reading) -> Result<Bool, Int> {
+    unsafe { SEEN = SEEN * 10 + reading.score; }
+    if reading.score == 4 { Result.Err(41) }
+    else { Result.Ok(reading.score == 2) }
+}
+fn held(reading: &Reading) -> Result<Bool, &Int> { Result.Err(reading.outside) }
+
+fn probe_hit() -> Int {
+    let n = 7;
+    let mut samples = Samples { current: 0, end: 6, outside: &n };
+    unsafe { SEEN = 0; }
+    match samples.try_find(inspect) {
+        Result.Ok(Maybe.Some(item)) => if item.score == 2 && unsafe { SEEN == 12 } { 73 } else { 1 },
+        _ => 1,
+    }
+}
+fn probe_miss() -> Int {
+    let n = 7;
+    let mut samples = Samples { current: 4, end: 6, outside: &n };
+    unsafe { SEEN = 0; }
+    match samples.try_find(inspect) {
+        Result.Ok(Maybe.None) => if unsafe { SEEN == 56 } { 73 } else { 1 },
+        _ => 1,
+    }
+}
+fn probe_error() -> Int {
+    let n = 7;
+    let mut samples = Samples { current: 2, end: 6, outside: &n };
+    unsafe { SEEN = 0; }
+    match samples.try_find(inspect) {
+        Result.Err(error) => if error == 41 && unsafe { SEEN == 34 } { 73 } else { 1 },
+        _ => 1,
+    }
+}
+fn probe_external() -> Int {
+    let n = 73;
+    let mut samples = Samples { current: 0, end: 1, outside: &n };
+    match samples.try_find(held) {
+        Result.Err(error) => *error,
+        _ => 1,
+    }
+}
+fn main() {
+    assert_eq(probe_hit(), 73);
+    assert_eq(probe_miss(), 73);
+    assert_eq(probe_error(), 73);
+    assert_eq(probe_external(), 73);
+}

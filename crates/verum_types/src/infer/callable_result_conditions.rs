@@ -28,6 +28,7 @@ pub(super) struct CallableResultForwarder {
     callee: Span,
     binders: Map<crate::ty::TypeVar, u16>,
     inputs: List<u16>,
+    nested_results: List<(verum_ast::source_signature::BorrowedCallbackResult, Type)>,
 }
 
 fn binding(pattern: &Pattern) -> Option<&Text> {
@@ -431,6 +432,7 @@ impl TypeChecker {
     pub(super) fn callable_result_forwarder(
         &self,
         function: &FunctionDecl,
+        scheme: &crate::context::TypeScheme,
     ) -> Option<CallableResultForwarder> {
         if self.in_impl_block
             || !verum_ast::source_signature::needs_checked_callable_results(function)
@@ -472,7 +474,17 @@ impl TypeChecker {
                 Some((*variable, u16::try_from(i).ok()?))
             })
             .collect();
+        let nested_results = verum_ast::source_signature::nested_callback_parameters(function)
+            .into_iter()
+            .map(|condition| {
+                let subject = self
+                    .nested_callback_subject(scheme, condition, function.is_method(), function.span)
+                    .ok()?;
+                Some((condition, subject))
+            })
+            .collect::<Option<List<_>>>()?;
         Some(CallableResultForwarder {
+            nested_results,
             function: function.span,
             call: value.span,
             callee,
@@ -486,7 +498,7 @@ impl TypeChecker {
         function: &FunctionDecl,
         scheme: &crate::context::TypeScheme,
     ) -> crate::Result<List<crate::context::CallableResultRequirement>> {
-        let borrowed = self.signature_borrowed_callback_results(function)?;
+        let borrowed = self.signature_borrowed_callback_results(function, scheme)?;
         if !verum_ast::source_signature::needs_checked_callable_results(function) {
             return Ok(borrowed);
         }
@@ -780,32 +792,40 @@ impl TypeChecker {
                 .callable_declaration(forwarder.callee)
                 .or_else(|| self.type_registry.callable_declaration(forwarder.call))
                 .is_some() || requirement.borrowed_argument.is_some() && self.type_registry.bound_member(forwarder.call).is_some())
-            && let Type::Var(variable) = &subject
-            && let Some(&parameter) = forwarder.binders.get(variable)
         {
             let mut source = requirement.condition.source.clone();
             if let Some(source) = &mut source {
-                source.input =
-                    *forwarder
-                        .inputs
-                        .get(usize::from(source.input))
-                        .ok_or_else(|| TypeError::OtherWithCodeSpanned {
-                            code: "E312".into(),
-                            msg: "missing forwarded input for the captured callable result".into(),
-                            span: site,
-                        })?;
+                source.input = *forwarder.inputs.get(usize::from(source.input))
+                    .ok_or_else(|| TypeError::OtherWithCodeSpanned {
+                        code: "E312".into(),
+                        msg: "missing forwarded input for the captured callable result".into(),
+                        span: site,
+                    })?;
             }
             if let Some(argument) = requirement.borrowed_argument {
                 let Some(input) = source.filter(|input| input.fields.is_empty()) else {
                     return Err(TypeError::OtherWithCodeSpanned { code: "E312".into(),
                         msg: "missing the ordinary input of a forwarded mapper".into(), span: site });
                 };
-                self.type_registry.retain_borrowed_callback_result(forwarder.function,
-                    verum_ast::source_signature::BorrowedCallbackResult { result_parameter: parameter, callback: input.input, argument });
-            } else {
+                let nested: List<_> = forwarder.nested_results.iter().filter_map(|(condition, declared)| {
+                    (condition.callback == input.input && condition.argument == argument
+                        && self.types_equivalent(declared, &subject)).then_some(*condition)
+                }).collect();
+                if !nested.is_empty() {
+                    for condition in nested {
+                        self.type_registry.retain_borrowed_callback_result(forwarder.function, condition);
+                    }
+                    return Ok(());
+                }
+                if let Type::Var(variable) = &subject && let Some(&parameter) = forwarder.binders.get(variable) {
+                    self.type_registry.retain_borrowed_callback_result(forwarder.function,
+                        verum_ast::source_signature::BorrowedCallbackResult { result_parameter: parameter, callback: input.input, argument });
+                    return Ok(());
+                }
+            } else if let Type::Var(variable) = &subject && let Some(&parameter) = forwarder.binders.get(variable) {
                 self.type_registry.retain_callable_result(forwarder.function, CallableResultCondition { parameter, source });
+                return Ok(());
             }
-            return Ok(());
         }
         if let Some(argument) = requirement.borrowed_argument {
             return Err(TypeError::OtherWithCodeSpanned { code: "E312".into(), msg: format!(

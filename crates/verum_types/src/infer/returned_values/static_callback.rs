@@ -5,11 +5,16 @@ use verum_ast::{
 };
 use verum_common::{List, Set, Text};
 
-pub(super) fn returns_static_value(
+pub(super) enum DeclaredCallbackResult {
+    Body(verum_common::Shared<crate::context::ReturnedValue>),
+    Static,
+}
+
+pub(super) fn declared_callback_result(
     checker: &mut TypeChecker,
     owner: &Text,
     declaration: &FunctionDecl,
-) -> bool {
+) -> Option<DeclaredCallbackResult> {
     // Individual check_item calls can follow a completed preparation without
     // keeping its frame active. Resolve the callback in that same snapshot.
     let prepared = checker
@@ -34,12 +39,16 @@ pub(super) fn returns_static_value(
             .local_declarations
             .push(source);
     }
-    let result = checker
-        .with_source_signature_scope(owner, |checker| static_result(checker, owner, declaration));
+    let result = checker.with_source_signature_scope(owner, |checker| {
+        if let Some(body) = super::returned_value(checker, declaration) {
+            return Some(DeclaredCallbackResult::Body(body));
+        }
+        static_result(checker, owner, declaration).map(|()| DeclaredCallbackResult::Static)
+    });
     if entered {
         checker.source_type_registration.local_declarations.pop();
     }
-    result.is_some()
+    result
 }
 
 /// Is every reference in this callback's result borrowed directly from an

@@ -146,6 +146,7 @@ pub(super) struct BorrowedCallbackSite {
     function: Span,
     callback: Text,
     result: Text,
+    nested: bool,
     condition: BorrowedCallbackResult,
 }
 
@@ -176,6 +177,7 @@ impl BorrowedCallbackSites {
                 _ => None,
             })
             .collect();
+        let nested = verum_ast::source_signature::nested_callback_parameters(function);
         for condition in borrowed_callback_parameters(function) {
             let Some(callback) = parameters
                 .get(usize::from(condition.callback))
@@ -218,6 +220,7 @@ impl BorrowedCallbackSites {
                                     function: function.span,
                                     callback: callback.clone(),
                                     result: result.name.clone(),
+                                    nested: nested.as_slice().binary_search(&condition).is_ok(),
                                     condition,
                                 });
                         }
@@ -268,12 +271,69 @@ impl BorrowedCallbackSites {
 }
 
 impl TypeChecker {
+    /// The callback's declared return type includes the entire container. A
+    /// closed generic leaf alone cannot rule out another borrowed field.
+    pub(super) fn nested_callback_subject(
+        &self,
+        scheme: &crate::context::TypeScheme,
+        condition: BorrowedCallbackResult,
+        includes_receiver: bool,
+        span: Span,
+    ) -> crate::Result<Type> {
+        let missing = || crate::TypeError::OtherWithCodeSpanned {
+            code: "E312".into(),
+            msg: "the nested mapper result requires its declared callable signature".into(),
+            span,
+        };
+        let Type::Function { params, .. } = &scheme.ty else {
+            return Err(missing());
+        };
+        let callback = usize::from(condition.callback) + usize::from(includes_receiver);
+        let formal = params.get(callback).ok_or_else(missing)?;
+        let signature = match formal {
+            Type::Var(variable) => self
+                .unifier
+                .rigid_fn_bound_ref(*variable)
+                .or_else(|| {
+                    let mut bounds = scheme
+                        .var_type_bounds
+                        .get(variable)?
+                        .iter()
+                        .filter(|ty| matches!(ty, Type::Function { .. }));
+                    let bound = bounds.next()?;
+                    bounds.next().is_none().then_some(bound)
+                })
+                .ok_or_else(missing)?,
+            ty => ty,
+        };
+        let Type::Function {
+            params,
+            return_type,
+            contexts,
+            ..
+        } = signature
+        else {
+            return Err(missing());
+        };
+        if contexts.as_ref().is_some_and(|items| !items.is_empty())
+            || !matches!(
+                params.get(usize::from(condition.argument)),
+                Some(Type::Reference { mutable: false, .. })
+            )
+        {
+            return Err(missing());
+        }
+        Ok(return_type.as_ref().clone())
+    }
+
     pub(super) fn signature_borrowed_callback_results(
         &self,
         function: &FunctionDecl,
+        scheme: &crate::context::TypeScheme,
     ) -> crate::Result<List<crate::context::CallableResultRequirement>> {
         let mut required = List::new();
         let possible = borrowed_callback_parameters(function);
+        let nested = verum_ast::source_signature::nested_callback_parameters(function);
         if possible.is_empty() {
             return Ok(required);
         }
@@ -318,6 +378,11 @@ impl TypeChecker {
                 .lookup_type(name.as_str())
                 .cloned()
                 .ok_or_else(invalid)?;
+            let subject = if nested.as_slice().binary_search(&condition).is_ok() {
+                self.nested_callback_subject(scheme, condition, function.is_method(), function.span)?
+            } else {
+                subject
+            };
             required.push(mapper_requirement(condition, subject));
         }
         Ok(required)
@@ -372,10 +437,8 @@ impl TypeChecker {
         for site in sites {
             if selected != &site.callback
                 || self.ctx.env.binding_place_is_mutable(selected)
-                || !self
-                    .ctx
-                    .lookup_type(&site.result)
-                    .is_some_and(|expected| self.types_equivalent(expected, result))
+                || !self.ctx.lookup_type(&site.result).is_some_and(|expected|
+                    site.nested || self.types_equivalent(expected, result))
             {
                 continue;
             }

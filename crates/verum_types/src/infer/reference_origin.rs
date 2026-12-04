@@ -1575,6 +1575,14 @@ impl TypeChecker {
             self.record_owned_value_origins(span, Some(origins), true);
             return Ok(());
         }
+        if callable.is_none()
+            && args.is_empty()
+            && let Some((receiver, true)) = receiver
+            && let Some(bounds) = self.incoming_receiver_sum_bounds(span, receiver, result)
+        {
+            self.record_owned_value_origins(span, Some(bounds), true);
+            return Ok(());
+        }
         if let Some(origins) = self.static_protocol_input_bounds(span, args) {
             self.record_owned_value_origins(span, Some(origins), true);
             return Ok(());
@@ -1734,7 +1742,11 @@ impl TypeChecker {
     /// A selected safe method with no other borrow-carrying input can lend
     /// its receiver or forward its contents. Preserve both possibilities.
     fn shared_receiver_result_bounds(
-        &mut self, span: verum_ast::Span, receiver: &Expr, result: &Type, args: &[Expr],
+        &mut self,
+        span: verum_ast::Span,
+        receiver: &Expr,
+        result: &Type,
+        args: &[Expr],
     ) -> Option<List<RecordReceiver>> {
         if self.type_registry.callable_declaration(span).is_some_and(|(_, source)|
             source.is_async || source.is_generator) { return None; }
@@ -1750,6 +1762,63 @@ impl TypeChecker {
             || !params.iter().all(|param| self.forwarding_scalar(&self.unifier.apply(param)))
         { return None; }
         self.shared_input_bounds(receiver, &owner, span)
+    }
+
+    /// The only input of this synchronous protocol member is a borrowed
+    /// caller-owned receiver. A case moved from its returned sum may still
+    /// borrow that receiver or one of its contents.
+    fn incoming_receiver_sum_bounds(
+        &mut self,
+        span: verum_ast::Span,
+        receiver: &Expr,
+        result: &Type,
+    ) -> Option<List<RecordReceiver>> {
+        let member = self.type_registry.bound_member(span)?;
+        if member.kind != crate::core_metadata::ReceiverKind::SelfMut {
+            return None;
+        }
+        let selected = member.receiver.clone();
+        let parameter = member.parameter;
+        let Type::Function {
+            params, contexts, ..
+        } = self.type_registry.lookup_call_target(span)?
+        else {
+            return None;
+        };
+        if !params.is_empty()
+            || contexts.as_ref().is_some_and(|scope| !scope.is_empty())
+            || !matches!(
+                self.expand_generic_to_variant(result).ok()?,
+                Type::Variant(_)
+            )
+        {
+            return None;
+        }
+        let (place, actual) =
+            self.record_place_for_auto_borrow(receiver, AutoBorrowRoot::IncludeExclusive)?;
+        let Type::Reference {
+            mutable: true,
+            inner,
+        } = self.unifier.apply(&actual)
+        else {
+            return None;
+        };
+        let input = self.ctx.env.incoming_referent_parameter(place.binding)?;
+        if !place.fields.is_empty()
+            || parameter.is_some_and(|parameter| input != parameter)
+            || !self.types_equivalent(&inner, &selected)
+            || self.ctx.env.unverified_payload_write(&place).is_some()
+        {
+            return None;
+        }
+        let mut sources = self.ctx.env.referent_value_origins(&place)?;
+        if !self.check_payload_origin_observation(&place, span) {
+            return None;
+        }
+        if !sources.contains(&place) {
+            sources.push(place);
+        }
+        Some(sources)
     }
 
     /// An open protocol's safe synchronous static member can lend a shared

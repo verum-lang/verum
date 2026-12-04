@@ -1,4 +1,6 @@
 //! A current sidecar must not turn absent archive call obligations into none.
+#[path = "fixtures/nested_callback_results.rs"]
+mod nested_callback_results;
 #[path = "fixtures/delegated_receiver_results.rs"]
 mod delegated_receiver_results;
 #[path = "fixtures/consumed_static_factory.rs"]

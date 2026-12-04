@@ -1265,16 +1265,20 @@ impl TypeChecker {
                 if self.ctx.env.binding_place_is_mutable(&name) { return proven; }
                 let Some(scheme) = self.callee_scheme_with_mount_authority(&name) else { return proven };
                 if !scheme.payload_only_callback_inputs.is_empty() { return scheme.payload_only_callback_inputs; }
-                if scheme.returned_value.is_none()
-                    && let Some((owner, decl)) = &scheme.callable_source
-                    && static_callback::returns_static_value(self, owner, decl)
-                {
-                    return parameter_types.iter().enumerate().filter_map(|(index, ty)| {
-                        matches!(ty, Type::Reference { mutable: false, .. }).then(|| u16::try_from(index).ok()).flatten()
-                    }).collect();
+                if let Some(body) = scheme.returned_value {
+                    body
+                } else {
+                    let Some((owner, decl)) = &scheme.callable_source else { return proven; };
+                    match static_callback::declared_callback_result(self, owner, decl) {
+                        Some(static_callback::DeclaredCallbackResult::Body(body)) => body,
+                        Some(static_callback::DeclaredCallbackResult::Static) => {
+                            return parameter_types.iter().enumerate().filter_map(|(index, ty)| {
+                                matches!(ty, Type::Reference { mutable: false, .. }).then(|| u16::try_from(index).ok()).flatten()
+                            }).collect();
+                        }
+                        None => return proven,
+                    }
                 }
-                let Some(body) = scheme.returned_value else { return proven; };
-                body
             }
             ExprKind::Closure { move_, .. } => {
                 let mut captures = ClosureCaptureBindings {

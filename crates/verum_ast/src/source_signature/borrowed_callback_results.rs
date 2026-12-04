@@ -46,10 +46,77 @@ fn collect_bound<'a>(bounds: &'a [TypeBound], slot: &mut Option<Option<&'a Type>
     }
 }
 
+/// A nominal or tuple result is checked as a whole at the caller. The
+/// ordinal identifies an actual declaration binder underneath that output.
+fn output_binders(ty: &Type, parameters: &Map<Text, u16>, nested_only: bool) -> List<u16> {
+    use crate::ty::GenericArg;
+    let mut found = List::new();
+    if let Some(name) = identifier(ty) {
+        if !nested_only && let Some(parameter) = parameters.get(name) {
+            found.push(*parameter);
+        }
+        return found;
+    }
+    let mut work = List::from_single(ty);
+    let mut remaining = super::MAX_NODES;
+    while let Some(ty) = work.pop() {
+        let Some(left) = remaining.checked_sub(1) else {
+            return List::new();
+        };
+        remaining = left;
+        match &ty.kind {
+            TypeKind::Path(_) => {
+                if let Some(parameter) = identifier(ty).and_then(|name| parameters.get(name)) {
+                    found.push(*parameter);
+                }
+            }
+            TypeKind::Generic { base, args }
+                if matches!(base.kind, TypeKind::Path(_))
+                    && args.len() <= remaining.saturating_sub(work.len()) =>
+            {
+                for arg in args {
+                    let GenericArg::Type(inner) = arg else {
+                        return List::new();
+                    };
+                    work.push(inner);
+                }
+            }
+            TypeKind::Tuple(items) if items.len() <= remaining.saturating_sub(work.len()) => {
+                work.extend(items);
+            }
+            TypeKind::Reference { inner, .. }
+            | TypeKind::CheckedReference { inner, .. }
+            | TypeKind::UnsafeReference { inner, .. }
+                if work.len() < remaining =>
+            {
+                work.push(inner)
+            }
+            TypeKind::Unit
+            | TypeKind::Bool
+            | TypeKind::Int
+            | TypeKind::Float
+            | TypeKind::Char
+            | TypeKind::Text => {}
+            _ => return List::new(),
+        }
+    }
+    found.sort_unstable();
+    found.dedup();
+    found
+}
+
 /// A checked source can require an ordinary callback argument to contribute
 /// only the references already stored in it. The signature names both the
 /// callback and the generic result type on which this requirement depends.
 pub fn borrowed_callback_parameters(function: &FunctionDecl) -> List<BorrowedCallbackResult> {
+    callback_parameters(function, false)
+}
+
+pub fn nested_callback_parameters(function: &FunctionDecl) -> List<BorrowedCallbackResult> {
+    callback_parameters(function, true)
+}
+
+fn callback_parameters(function: &FunctionDecl, nested_only: bool) -> List<BorrowedCallbackResult> {
     let mut subjects = List::new();
     if function.generics.is_empty()
         || function.is_async
@@ -130,18 +197,19 @@ pub fn borrowed_callback_parameters(function: &FunctionDecl) -> List<BorrowedCal
             calling_convention: None,
         } = &signature.kind
             && contexts.is_empty()
-            && let Some(result_parameter) = identifier(return_type).and_then(|name| result_parameters.get(name)).copied()
         {
+            let ordinals = output_binders(return_type, &result_parameters, nested_only);
+            if ordinals.is_empty() || params.len().saturating_mul(ordinals.len()) > super::MAX_NODES.saturating_sub(subjects.len()) {
+                continue;
+            }
             for (index, ty) in params.iter().enumerate() {
                 let Ok(argument) = u16::try_from(index) else {
                     break;
                 };
                 if matches!(ty.kind, TypeKind::Reference { mutable: false, .. }) {
-                    subjects.push(BorrowedCallbackResult {
-                        result_parameter,
-                        callback,
-                        argument,
-                    });
+                    subjects.extend(ordinals.iter().map(|&result_parameter| BorrowedCallbackResult {
+                        result_parameter, callback, argument,
+                    }));
                 }
             }
         }
@@ -171,8 +239,9 @@ pub fn checked_borrowed_callback_results(
         .iter()
         .flat_map(|clause| &clause.predicates)
         .find_map(|predicate| match &predicate.kind {
-            WherePredicateKind::RetainedCallbackResults(conditions) => Some(conditions.as_slice()),
-            WherePredicateKind::BorrowedCallbackResults(conditions) if !checks_retained_results(function) => Some(conditions.as_slice()),
+            WherePredicateKind::NestedCallbackResults(conditions) if !nested_callback_parameters(function).is_empty() => Some(conditions.as_slice()),
+            WherePredicateKind::RetainedCallbackResults(conditions) if nested_callback_parameters(function).is_empty() => Some(conditions.as_slice()),
+            WherePredicateKind::BorrowedCallbackResults(conditions) if !checks_retained_results(function) && nested_callback_parameters(function).is_empty() => Some(conditions.as_slice()),
             _ => None,
         })
 }
@@ -185,7 +254,9 @@ pub fn set_checked_borrowed_callback_results(
     let mut conditions = List::from(conditions);
     conditions.sort_unstable();
     conditions.dedup();
-    let kind = if checks_retained_results(function) {
+    let kind = if !nested_callback_parameters(function).is_empty() {
+        WherePredicateKind::NestedCallbackResults(conditions)
+    } else if checks_retained_results(function) {
         WherePredicateKind::RetainedCallbackResults(conditions)
     } else {
         WherePredicateKind::BorrowedCallbackResults(conditions)
@@ -196,7 +267,7 @@ pub fn set_checked_borrowed_callback_results(
     if let Some(predicate) = clause.predicates.iter_mut().find(|predicate| {
         matches!(
             predicate.kind,
-            WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_)
+            WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::NestedCallbackResults(_)
         )
     }) {
         predicate.kind = kind;
@@ -205,11 +276,24 @@ pub fn set_checked_borrowed_callback_results(
     }
 }
 
-pub(super) fn valid(function: &FunctionDecl, conditions: &[BorrowedCallbackResult], retained: bool) -> bool {
+pub(super) fn valid(
+    function: &FunctionDecl,
+    conditions: &[BorrowedCallbackResult],
+    retained: bool,
+    nested: bool,
+) -> bool {
     let mut possible = borrowed_callback_parameters(function);
-    if retained {
-        if possible.iter().all(|condition| returns_callback_parameter(function, *condition)) { return false; }
+    let wrapped = nested_callback_parameters(function);
+    if nested {
+        if wrapped.is_empty() {
+            return false;
+        }
     } else {
+        possible.retain(|candidate| wrapped.as_slice().binary_search(candidate).is_err());
+    }
+    if !nested && retained {
+        if possible.iter().all(|condition| returns_callback_parameter(function, *condition)) { return false; }
+    } else if !nested {
         possible.retain(|condition| returns_callback_parameter(function, *condition));
     }
     !possible.is_empty()

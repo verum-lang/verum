@@ -11,9 +11,8 @@ struct Local<'a> {
     mapper_input: Option<usize>,
 }
 
-enum Step<'a> {
-    Block(&'a Block, Option<&'a Pattern>),
-    Arm(&'a Expr, &'a Pattern),
+enum Step<'a> {    Block(&'a Block, Option<&'a Pattern>),
+    Arm(&'a Expr, &'a Pattern, Option<usize>),
     Expr(&'a Expr),
     Statement(&'a Stmt),
     End(usize),
@@ -55,8 +54,38 @@ fn input_depth<'a>(
     Some(depth)
 }
 
+/// A tuple retains its components. A returned call can also retain any
+/// argument passed to it, including a binding moved from a matched case.
+fn returns_scoped_payload(
+    value: &Expr,
+    locals: &[Local<'_>],
+    remaining: &mut usize,
+) -> Option<bool> {
+    let mut work = List::from_single(value);
+    while let Some(value) = work.pop() {
+        *remaining = remaining.checked_sub(1)?;
+        if let Some(selected) = name(value) {
+            if local(locals, selected).is_some_and(|entry| entry.mapper_input.is_some()) {
+                return Some(true);
+            }
+            continue;
+        }
+        let children = match &unparen(value).kind {
+            ExprKind::Tuple(items)
+            | ExprKind::Call { args: items, .. }
+            | ExprKind::MethodCall { args: items, .. } => items.as_slice(),
+            _ => continue,
+        };
+        if children.len() > remaining.saturating_sub(work.len()) {
+            return None;
+        }
+        work.extend(children);
+    }
+    Some(false)
+}
+
 /// Return mapper invocations only when one of their actual results is stored
-/// in a mutable binding outside the lexical scope of its borrowed operand.
+/// in a longer-lived mutable binding or returned from a matched variant.
 pub(super) fn retained_calls<'a>(
     body: &'a FunctionBody,
     callback: &Text,
@@ -96,14 +125,10 @@ pub(super) fn retained_calls<'a>(
                 }
                 work.extend(block.stmts.iter().rev().map(Step::Statement));
             }
-            Step::Arm(value, pattern) => {
+            Step::Arm(value, pattern, mapper_input) => {
                 work.push(Step::End(locals.len()));
                 depth += 1;
-                locals.push(Local {
-                    pattern,
-                    depth,
-                    mapper_input: None,
-                });
+                locals.push(Local { pattern, depth, mapper_input });
                 work.push(Step::Expr(value));
             }
             Step::Statement(statement) => match &statement.kind {
@@ -122,12 +147,16 @@ pub(super) fn retained_calls<'a>(
             },
             Step::Expr(value) => match &unparen(value).kind {
                 ExprKind::Block(block) => work.push(Step::Block(block, None)),
-                ExprKind::Match { arms, .. } => {
+                ExprKind::Return(Some(value)) => {
+                    required |= returns_scoped_payload(value, &locals, remaining)?;
+                }
+                ExprKind::Match { expr, arms } => {
+                    let mapper_input = input_depth(expr, callback, argument, &locals, &mut calls);
                     if arms.len().saturating_add(work.len()) >= *remaining {
                         return None;
                     }
                     for arm in arms.iter().rev() {
-                        work.push(Step::Arm(&arm.body, &arm.pattern));
+                        work.push(Step::Arm(&arm.body, &arm.pattern, mapper_input));
                     }
                 }
                 ExprKind::While {
