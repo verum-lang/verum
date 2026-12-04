@@ -1,0 +1,15 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, linalg, svd, float32
+module external.float32_condition;
+mount core.math.linalg.{Matrix, try_cond, cond};
+fn probe_f32_condition() -> Int {
+    let a: Matrix<Float32> = Matrix.from_data([0.0f32, 0.0f32, 0.0f32, 2.0f32], 2, 2);
+    if try_cond<Float32>(&a).is_some() { return 1; }
+    let bad = cond<Float32>(&a);
+    if bad.is_infinite() && bad > 0.0f32 { 73 } else { 2 }
+}
+
+fn main() -> Int { assert(probe_f32_condition() == 73); 0 }

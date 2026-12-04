@@ -1,0 +1,12 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: rank tolerance must be nonnegative
+// @tags: math, linalg, rank
+module external.negative_rank_tolerance;
+mount core.math.linalg.{Matrix, rank};
+fn probe_negative_tolerance() -> Int {
+    let a = Matrix.from_data([1.0], 1, 1);
+    rank<Float>(&a, -0.125)
+}
+fn main() -> Int { probe_negative_tolerance() }

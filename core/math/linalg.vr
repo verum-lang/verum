@@ -1403,61 +1403,49 @@ public fn solve<T: Field + Normed<R>, R: RealField>(a: &Matrix<T>, b: &Vector<T>
     Maybe.Some(substitute_ordered(decomp.lu.data, decomp.pivots, n, b, TriangularFactors.LU))
 }
 
-// Matrix condition number (2-norm) approximation
-// Uses power iteration to estimate largest/smallest singular values
+/// Return the ratio of the largest to smallest singular value when the spectrum is nonempty and the smallest value is nonzero.
+public fn try_cond<T: RealField>(a: &Matrix<T>) -> Maybe<T> {
+    let decomposition = svd<T>(a);
+    let count: Int = decomposition.s.len;
+    if count == 0 { return Maybe.None; }
+    let smallest = decomposition.s.data[count - 1];
+    if smallest.is_zero() { return Maybe.None; }
+    Maybe.Some(decomposition.s.data[0] / smallest)
+}
+
+/// The spectral condition number. A singular matrix uses the carrier's positive one divided by zero.
 public fn cond<T: RealField>(a: &Matrix<T>) -> T {
-    // Estimate largest singular value via A*Aᵀ
-    let aat = a.matmul(&a.transpose());
-    let (max_sq, _) = power_iteration(&aat, 100, T.epsilon());
-
-    // For smallest singular value, we'd need inverse iteration
-    // This is a simplified approximation
-    let max_sv = max_sq.sqrt();
-
-    // Use Frobenius norm heuristic for condition estimate
-    let frob = a.norm_frobenius();
-    let n = a.rows.min(a.cols) as Float;
-
-    max_sv * n.sqrt() as T / frob
+    assert(a.rows > 0 && a.cols > 0, "condition number requires a nonempty spectrum");
+    match try_cond<T>(a) {
+        Maybe.Some(value) => value,
+        Maybe.None => T.one() / T.zero(),
+    }
 }
 
-// Rank of matrix (via QR decomposition)
+fn spectral_rank<T: RealField>(values: &Vector<T>, tolerance: T) -> Int {
+    assert(!real_greater(&T.zero(), &tolerance), "rank tolerance must be nonnegative");
+    let mut count = 0;
+    for i in 0..values.len {
+        if !real_greater(&values.data[i], &tolerance) { break; }
+        count += 1;
+    }
+    count
+}
+
+/// Count singular values strictly above the absolute tolerance.
 public fn rank<T: RealField>(a: &Matrix<T>, tol: T) -> Int {
-    let decomp = qr(a);
-    let n = a.rows.min(a.cols);
-    let mut r = 0;
-    for i in 0..n {
-        if decomp.r.get(i, i).abs() > tol {
-            r += 1;
-        }
-    }
-    r
+    let decomposition = svd<T>(a);
+    spectral_rank(&decomposition.s, tol)
 }
 
-// Null space basis (kernel) via QR decomposition
-// Returns columns that span null(A)
+/// Return an orthonormal basis for the right null space at the given tolerance.
 public fn null_space<T: RealField>(a: &Matrix<T>, tol: T) -> Matrix<T> {
-    let decomp = qr(&a.transpose());
-    let m = a.cols;
-    let n = a.rows;
-    let r = rank(a, tol);
-    let null_dim = m - r;
-
-    if null_dim == 0 {
-        return Matrix.zeros(m, 0);
-    }
-
-    // Extract columns of Q corresponding to zero rows of R
-    let mut null_basis = Matrix.zeros(m, null_dim);
-    let mut col_idx = 0;
-    for j in r..m {
-        for i in 0..m {
-            null_basis.set(i, col_idx, decomp.q.get(i, j));
-        }
-        col_idx += 1;
-    }
-
-    null_basis
+    let decomposition = svd<T>(a);
+    let rank = spectral_rank(&decomposition.s, tol);
+    let n: Int = a.cols;
+    let dimension = n - rank;
+    let columns: List<T> = [decomposition.vt.data[(rank + j) * n + i] for i in 0..n for j in 0..dimension];
+    Matrix.from_data(columns, n, dimension)
 }
 
 // =============================================================================

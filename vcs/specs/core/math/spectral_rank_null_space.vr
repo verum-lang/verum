@@ -1,0 +1,43 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, linalg, svd, rank
+module external.spectral_properties;
+mount core.math.linalg.{Matrix, cond, try_cond, rank, null_space};
+
+fn near(a: Float, b: Float) -> Bool { (a - b).abs() < 1e-12 }
+
+fn probe_condition() -> Int {
+    let a = Matrix.from_data([10.0, 0.0, 0.0, 1.0], 2, 2);
+    if !near(cond<Float>(&a), 10.0) { return 1; }
+    let singular = Matrix.from_data([0.0, 1.0, 0.0, 0.0], 2, 2);
+    if try_cond<Float>(&singular).is_some() { return 2; }
+    let infinity = cond<Float>(&singular);
+    if !infinity.is_infinite() || infinity < 0.0 { return 3; }
+    let empty: Matrix<Float> = Matrix.from_data([], 0, 2);
+    if try_cond<Float>(&empty).is_none() { 73 } else { 4 }
+}
+
+fn probe_right_null_basis() -> Int {
+    let a = Matrix.from_data([0.0, 0.5, 0.5, 0.0, -0.5, -0.5], 2, 3);
+    if rank<Float>(&a, 1e-10) != 1 { return 1; }
+    let kernel = null_space<Float>(&a, 1e-10);
+    if kernel.rows() != 3 || kernel.cols() != 2 { return 2; }
+    for i in 0..2 {
+        for j in 0..2 {
+            let mut action = 0.0;
+            let mut product = 0.0;
+            for k in 0..3 {
+                action = action + a.get(i, k) * kernel.get(k, j);
+                product = product + kernel.get(k, i) * kernel.get(k, j);
+            }
+            if !near(action, 0.0) || !near(product, if i == j { 1.0 } else { 0.0 }) { return 3; }
+        }
+    }
+    let full = Matrix.from_data([0.25, 0.0, 0.0, 0.5], 2, 2);
+    let trivial = null_space<Float>(&full, 0.0);
+    if rank<Float>(&full, 0.25) == 1 && trivial.rows() == 2 && trivial.cols() == 0 { 73 } else { 4 }
+}
+
+fn main() -> Int { assert(probe_condition() == 73); assert(probe_right_null_basis() == 73); 0 }
