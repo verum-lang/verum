@@ -45,6 +45,8 @@ mount core.math.nn.{Module, Linear, Parameter, weight_and_bias_tensors, weight_a
 mount core.math.gpu.ComputeDevice;
 mount core.context.random.Random;
 mount core.math.algebra.RealField;
+mount core.math.advanced.CheckpointSegment;
+mount core.math.tensor.{require_same_shape, full_like};
 mount core.time.{Duration};
 mount core.time.instant.{Instant};
 mount core.async.channel.{Channel};
@@ -526,7 +528,8 @@ public type PipelineSchedule is
     // Interleaved 1F1B: multiple stages per rank
     | Interleaved;
 
-// Pipeline-parallel model
+// A local pipeline executes each microbatch's forward pass and its pullback
+// before moving on to the next microbatch. The stage placements are world ranks.
 public type PipelineParallel<M> is {
     stages: List<M>,
     stage_devices: List<USize>,
@@ -534,124 +537,81 @@ public type PipelineParallel<M> is {
     schedule: PipelineSchedule,
 };
 
-implement<M: Module<In, Out>, In, Out> PipelineParallel<M> {
-    public fn new(
-        stages: List<M>,
-        stage_devices: List<USize>,
-        num_microbatches: USize,
-    ) -> Self {
+public type PipelineStep<T: RealField> is {
+    loss: Float,
+    gradients: List<DynTensor<T>>,
+};
+
+implement<T: RealField> PipelineStep<T> {
+    public fn mean_loss(&self) -> Float { self.loss }
+    public fn input_gradients(&self) -> &[DynTensor<T>] { self.gradients.as_slice() }
+}
+
+implement<M> PipelineParallel<M> {
+    public fn new(stages: List<M>, stage_devices: List<USize>, num_microbatches: USize) -> Self {
+        assert(stages.len() > 0, "pipeline requires at least one stage");
         assert(stages.len() == stage_devices.len(), "stages and devices must match");
-        PipelineParallel {
-            stages,
-            stage_devices,
-            num_microbatches,
-            schedule: PipelineSchedule.OneFOneBSchedule,
-        }
+        assert(num_microbatches > 0, "pipeline requires at least one microbatch");
+        PipelineParallel { stages, stage_devices, num_microbatches, schedule: PipelineSchedule.OneFOneBSchedule }
     }
 
-    // Set pipeline schedule
     public fn with_schedule(mut self, schedule: PipelineSchedule) -> Self {
         self.schedule = schedule;
         self
     }
 
-    // 1F1B schedule execution
-    public fn forward_backward_1f1b<LossFn>(
-        &mut self,
-        inputs: &[In],
-        loss_fn: LossFn,
-    ) -> Float {
-        let num_stages = self.stages.len();
-        let num_micro = self.num_microbatches;
-        let rank = current_rank();
-
-        let mut input_buffers: List<Maybe<In>> = (0..num_micro).map(|_| Maybe.None).collect();
-        let mut output_buffers: List<Maybe<Out>> = (0..num_micro).map(|_| Maybe.None).collect();
-        let mut total_loss = 0.0;
-
-        // Warmup: forward passes to fill pipeline
-        for i in 0..rank.min(num_micro) {
-            if rank > 0 {
-                input_buffers[i] = Maybe.Some(recv_from(rank - 1));
-            } else {
-                input_buffers[i] = Maybe.Some(inputs[i].clone());
-            }
-
-            let output = self.stages[rank].forward(input_buffers[i].clone().unwrap());
-            output_buffers[i] = Maybe.Some(output.clone());
-
-            if rank < num_stages - 1 {
-                send_to(rank + 1, &output);
-            }
+    // The objective is a unary differentiable segment that returns one scalar.
+    public fn forward_backward_1f1b<T: RealField, Objective: CheckpointSegment<T>>(
+        &self, inputs: &[DynTensor<T>], objective: &Objective,
+    ) -> PipelineStep<T> where M: CheckpointSegment<T> {
+        assert(self.schedule is PipelineSchedule.OneFOneBSchedule, "pipeline execution requires the one-forward one-backward schedule");
+        assert(inputs.len() == self.num_microbatches, "pipeline input count must match the configured microbatches");
+        let rank: USize = current_rank();
+        for placement in self.stage_devices.as_slice() {
+            assert(*placement == rank, "multi-process pipeline transport is unavailable");
         }
 
-        // Steady state: 1 forward, 1 backward alternating
-        for i in rank..num_micro {
-            // Forward for microbatch i
-            if i < num_micro {
-                if rank > 0 {
-                    input_buffers[i] = Maybe.Some(recv_from(rank - 1));
-                } else {
-                    input_buffers[i] = Maybe.Some(inputs[i].clone());
-                }
-
-                let output = self.stages[rank].forward(input_buffers[i].clone().unwrap());
-                output_buffers[i] = Maybe.Some(output.clone());
-
-                if rank < num_stages - 1 {
-                    send_to(rank + 1, &output);
-                } else {
-                    // Last stage computes loss
-                    total_loss += loss_fn(&output);
-                }
+        let segments: &[M] = self.stages.as_slice();
+        let stages: Int = segments.len();
+        let mut total: Float = 0.0;
+        let mut gradients: List<DynTensor<T>> = List.with_capacity(inputs.len());
+        let scale: Float = 1.0 / (self.num_microbatches as Float);
+        for batch in 0..inputs.len() {
+            let mut values: List<DynTensor<T>> = List.with_capacity(stages + 1);
+            values.push(inputs[batch].clone());
+            for i in 0..stages {
+                let arguments: &[DynTensor<T>] = &values.as_slice()[i..i + 1];
+                let next: DynTensor<T> = segments[i].forward(arguments);
+                values.push(next);
             }
-
-            // Backward for microbatch i - num_stages + 1
-            let backward_idx = i as ISize - num_stages as ISize + 1;
-            if backward_idx >= 0 {
-                let bi = backward_idx as USize;
-                let grad_output: Out = if rank < num_stages - 1 {
-                    recv_from(rank + 1)
-                } else {
-                    // Last stage: gradient of loss
-                    ones_like(&output_buffers[bi].clone().unwrap())
-                };
-
-                let grad_input = backward(&self.stages[rank], &grad_output);
-
-                if rank > 0 {
-                    send_to(rank - 1, &grad_input);
-                }
+            let final_input: &[DynTensor<T>] = &values.as_slice()[stages..stages + 1];
+            let loss: DynTensor<T> = objective.forward(final_input);
+            assert(loss.numel() == 1, "pipeline objective must return one scalar value");
+            total += loss.item() as Float;
+            let unit: DynTensor<T> = full_like(&loss, scale as T);
+            let mut boundary: List<DynTensor<T>> = objective.pullback(final_input, &loss, &unit);
+            assert(boundary.len() == 1, "pipeline objective must return one activation gradient");
+            let mut cotangent: DynTensor<T> = boundary.pop().expect("missing objective gradient");
+            require_pipeline_shape(&values[stages], &cotangent);
+            let mut i: Int = stages;
+            while i > 0 {
+                i -= 1;
+                let arguments: &[DynTensor<T>] = &values.as_slice()[i..i + 1];
+                let mut result: List<DynTensor<T>> = segments[i].pullback(arguments, &values[i + 1], &cotangent);
+                assert(result.len() == 1, "unary pipeline stage must return one input gradient");
+                let previous: DynTensor<T> = result.pop().expect("missing pipeline input gradient");
+                require_pipeline_shape(&values[i], &previous);
+                cotangent = previous;
             }
+            gradients.push(cotangent);
         }
-
-        // Cooldown: remaining backward passes
-        for i in (num_micro - num_stages + rank + 1)..num_micro {
-            let grad_output: Out = if rank < num_stages - 1 {
-                recv_from(rank + 1)
-            } else {
-                ones_like(&output_buffers[i].clone().unwrap())
-            };
-
-            let grad_input = backward(&self.stages[rank], &grad_output);
-
-            if rank > 0 {
-                send_to(rank - 1, &grad_input);
-            }
-        }
-
-        total_loss / num_micro as Float
+        PipelineStep { loss: total * scale, gradients }
     }
 }
 
-// Compute backward pass for a module
-fn backward<M: Module<In, Out>, In, Out: DistributedTensor>(m: &M, grad_output: &Out) -> In {
-    @vbc(MODULE_BACKWARD, m, grad_output)
-}
-
-// Create ones tensor like another
-fn ones_like<T>(x: &DynTensor<T>) -> DynTensor<T> {
-    ones(&x.shape())
+fn require_pipeline_shape<T: RealField>(primal: &DynTensor<T>, gradient: &DynTensor<T>) {
+    assert(primal.device() == gradient.device(), "pipeline cotangent device must match its activation");
+    require_same_shape(primal, gradient);
 }
 
 // =============================================================================

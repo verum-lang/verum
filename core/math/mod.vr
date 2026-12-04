@@ -982,6 +982,7 @@ public mount .distributed.{
     // Pipeline parallelism
     PipelineSchedule,
     PipelineParallel,
+    PipelineStep,
     // FSDP
     ShardingStrategy,
     FSDP,

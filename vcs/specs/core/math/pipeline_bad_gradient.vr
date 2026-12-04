@@ -1,0 +1,30 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: tensor ranks must match
+// @tags: math, tensor, distributed, gradients
+module external.pipeline_bad_gradient;
+mount core.math.advanced.CheckpointSegment;
+mount core.math.distributed.PipelineParallel;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, full};
+
+type Segment is ();
+implement CheckpointSegment<Float> for Segment {
+    fn forward(&self, x: &[DynTensor<Float>]) -> DynTensor<Float> { x[0].clone() }
+    fn pullback(&self, x: &[DynTensor<Float>], y: &DynTensor<Float>, seed: &DynTensor<Float>) -> List<DynTensor<Float>> {
+        List.of(seed.reshape(&[1,1]))
+    }
+}
+fn probe_failure() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let stage: Segment = Segment;
+    let stages: List<Segment> = List.of(stage);
+    let ranks: List<USize> = List.of(0);
+    let pipeline: PipelineParallel<Segment> = PipelineParallel.new(stages, ranks, 1);
+    let objective: Segment = Segment;
+    let inputs: List<DynTensor<Float>> = List.of(full<Float>(&[1], 3.0));
+    let result = pipeline.forward_backward_1f1b(inputs.as_slice(), &objective);
+    result.mean_loss() as Int
+}
+fn main() -> Int { probe_failure() }

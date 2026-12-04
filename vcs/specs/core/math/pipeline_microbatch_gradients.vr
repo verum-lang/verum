@@ -1,0 +1,50 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, tensor, distributed, gradients
+module external.local_training_pipeline;
+mount core.math.advanced.CheckpointSegment;
+mount core.math.distributed.{PipelineParallel, PipelineStep};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, add_scalar, full, full_like, mul, mul_scalar};
+
+type Layer is { step: Int };
+static mut order: Int = 0;
+implement CheckpointSegment<Float> for Layer {
+    fn forward(&self, x: &[DynTensor<Float>]) -> DynTensor<Float> {
+        unsafe { order = order * 10 + self.step; }
+        if self.step == 1 { mul(&x[0], &x[0]) } else { add_scalar(&mul_scalar(&x[0], 3.0), 1.0) }
+    }
+    fn pullback(&self, x: &[DynTensor<Float>], y: &DynTensor<Float>, dy: &DynTensor<Float>) -> List<DynTensor<Float>> {
+        unsafe { order = order * 10 + self.step + 2; }
+        if self.step == 2 {
+            assert(y.item() == x[0].item() * 3.0 + 1.0);
+            List.of(mul_scalar(dy, 3.0))
+        } else {
+            assert(y.item() == x[0].item() * x[0].item());
+            List.of(mul(&mul_scalar(&x[0], 2.0), dy))
+        }
+    }
+}
+type SquaredLoss is ();
+implement CheckpointSegment<Float> for SquaredLoss {
+    fn forward(&self, x: &[DynTensor<Float>]) -> DynTensor<Float> { mul(&x[0], &x[0]) }
+    fn pullback(&self, x: &[DynTensor<Float>], y: &DynTensor<Float>, seed: &DynTensor<Float>) -> List<DynTensor<Float>> {
+        List.of(mul(&mul_scalar(&x[0], 2.0), seed))
+    }
+}
+fn probe_order_and_gradients() -> Int {
+    provide ComputeDevice = CPUDevice;
+    unsafe { order = 0; }
+    let mut stages: List<Layer> = List.of(Layer { step: 1 });
+    stages.push(Layer { step: 2 });
+    let ranks: List<USize> = [0,0];
+    let pipeline: PipelineParallel<Layer> = PipelineParallel.new(stages, ranks, 2);
+    let inputs: List<DynTensor<Float>> = [full<Float>(&[1], 2.0), full<Float>(&[1], -1.0)];
+    let objective: SquaredLoss = SquaredLoss;
+    let result: PipelineStep<Float> = pipeline.forward_backward_1f1b(inputs.as_slice(), &objective);
+    let grads: &[DynTensor<Float>] = result.input_gradients();
+    if result.mean_loss() == 92.5 && grads.len() == 2 && grads[0].item() == 156.0 && grads[1].item() == -24.0 && unsafe { order } == 12431243 { 73 } else { 1 }
+}
+fn main() -> Int { assert(probe_order_and_gradients() == 73); 0 }
