@@ -25,6 +25,7 @@ pub(super) struct ReceiverResultForwarder {
 
 #[derive(Debug, Default)]
 pub(crate) struct SourceTypeRegistration {
+    pub(super) evidence_declarations: Option<verum_common::Heap<super::callable_properties::EvidenceDeclarations>>,
     /// Function and output spans of the owning protocol default under its selected-method assumptions.
     pub(super) checking_mutator_input: bool,
     pub(super) result_mutators: Option<super::result_mutators::ResultMutators>,

@@ -1496,6 +1496,113 @@ impl TypeChecker {
         .then_some(checker)
     }
 
+    pub(in crate::infer) fn schedule_evidence_receiver(
+        &self,
+        receiver: &Type,
+        owner: &Text,
+        implementation: &std::sync::Arc<verum_ast::decl::ImplDecl>,
+        site: Span,
+    ) -> crate::Result<bool> {
+        let Some(active) = self.source_type_registration.evidence_declarations.as_deref() else {
+            return Ok(false);
+        };
+        if !active.preparing {
+            return Ok(false);
+        }
+        let mut pending = active.pending.lock();
+        if pending.iter().any(|entry| {
+            entry.site == site
+                && &entry.receiver == receiver
+                && &entry.implementation_owner == owner
+                && entry.implementation.span == implementation.span
+                && entry.scope.matches(&active.scope)
+                && entry.implementation == *implementation
+        }) {
+            return Ok(true);
+        }
+        if pending.len() >= MAX_SOURCE_CALL_STEPS {
+            return Err(crate::TypeError::OtherWithCodeSpanned {
+                code: "E312".into(),
+                msg: "too many associated receiver prerequisites".into(),
+                span: site,
+            });
+        }
+        pending.push(EvidenceReceiver {
+            scope: active.scope.clone(),
+            site,
+            receiver: receiver.clone(),
+            implementation_owner: owner.clone(),
+            implementation: implementation.clone(),
+        });
+        Ok(true)
+    }
+
+    fn evidence_has_no_diagnostics(&mut self) -> bool {
+        self.take_deferred_errors().is_empty() && self.diagnostic_sources().is_empty()
+            && !self.diagnostics().iter().any(|diagnostic| diagnostic.is_error())
+    }
+
+    fn evidence_declaration_source(
+        &self,
+        owner: &Text,
+        source: &verum_ast::Module,
+        graph: &verum_modules::ModuleRegistry,
+    ) -> CallableSource {
+        let state = &self.source_type_registration;
+        if let Some(active) = state.evidence_declarations.as_deref()
+            && &active.scope.owner == owner
+            && (std::ptr::eq(active.scope.source.module(), source)
+                || state.prepared_source.as_ref().is_some_and(|(path, ast)| {
+                    path == owner && std::ptr::eq(&**ast, source)
+                }))
+        {
+            return active.scope.source.clone();
+        }
+        if let Some((_, local)) = state.local_declarations.iter().rev()
+            .chain(state.prepared_source.iter())
+            .find(|(path, ast)| path == owner && std::ptr::eq(&**ast, source))
+        {
+            return CallableSource::Lexical(local.clone());
+        }
+        if let Some(module) = graph.get_by_path_aliased(owner)
+            && std::ptr::eq(&module.ast, source)
+        {
+            return CallableSource::Registered(module);
+        }
+        CallableSource::Lexical(Shared::new(source.clone()))
+    }
+
+    fn discharge_evidence_declarations(&mut self, active: &EvidenceDeclarations) -> crate::Result<()> {
+        // A selected body can prepare another scope, adding prerequisites to
+        // this same list. Keep the checked prefix until the entire proof ends.
+        let mut index = 0;
+        loop {
+            let Some(entry) = active.pending.lock().get(index).cloned() else { return Ok(()); };
+            self.check_analysis_control()?;
+            index += 1;
+            if entry.scope.matches(&active.scope) {
+                self.prove_selected_implementation_applications(
+                    &entry.receiver, &entry.implementation_owner, &entry.implementation, entry.site,
+                )?;
+            } else {
+                let graph = Shared::new(parking_lot::RwLock::new(entry.scope.registry.clone()));
+                let mut checker = self.prepare_callable_evidence(&entry.scope.owner, entry.scope.source.module(), &graph)
+                    .ok_or_else(|| crate::TypeError::OtherWithCodeSpanned {
+                        code: "E312".into(), msg: "cannot prepare an associated receiver prerequisite".into(), span: entry.site,
+                    })?;
+                checker.source_type_registration.checking_callable_evidence = false;
+                checker.prove_selected_implementation_applications(
+                    &entry.receiver, &entry.implementation_owner, &entry.implementation, entry.site,
+                )?;
+                if !checker.evidence_has_no_diagnostics() {
+                    return Err(crate::TypeError::OtherWithCodeSpanned {
+                        code: "E312".into(), msg: "invalid associated receiver prerequisite".into(), span: entry.site,
+                    });
+                }
+            }
+        }
+    }
+
     pub(super) fn prepare_callable_evidence(
         &self,
         owner: &Text,
@@ -1507,6 +1614,20 @@ impl TypeChecker {
             None => TypeChecker::with_minimal_context(),
         };
         checker.source_type_registration.checking_callable_evidence = true;
+        let outer = self.source_type_registration.evidence_declarations.as_deref();
+        let registry = graph.read().clone();
+        let active = EvidenceDeclarations {
+            scope: Shared::new(EvidenceScope {
+                owner: owner.clone(),
+                source: self.evidence_declaration_source(owner, source, &registry),
+                registry,
+            }),
+            pending: outer.map(|parent| parent.pending.clone())
+                .unwrap_or_else(|| Shared::new(parking_lot::Mutex::new(List::new()))),
+            preparing: true,
+        };
+        let prior_count = active.pending.lock().len();
+        checker.source_type_registration.evidence_declarations = Some(verum_common::Heap::new(active.clone()));
         checker.set_cfg_target(self.cfg_evaluator.config().clone());
         checker.analysis_control = self.analysis_control.clone();
         checker.set_cubical_enabled(self.unifier.cubical_enabled());
@@ -1535,20 +1656,30 @@ impl TypeChecker {
         {
             verum_ast::prelude::inject_implicit_prelude_mount(module.to_mut());
         }
-        if !checker.prepare_module_declarations(&module).is_empty()
-            || !checker.take_deferred_errors().is_empty()
-            || !checker.diagnostic_sources().is_empty()
-            || checker
-                .diagnostics()
-                .iter()
-                .any(|diagnostic| diagnostic.is_error())
-        {
+        let valid = checker.prepare_module_declarations(&module).is_empty()
+            && checker.evidence_has_no_diagnostics();
+        let prepared = &checker.source_type_registration.prepared_source;
+        let Some(prepared) = prepared.as_ref().filter(|_| valid).cloned() else {
+            // This scope cannot supply evidence. Discard its provisional work.
+            active.pending.lock().truncate(prior_count);
             return None;
-        }
+        };
         // Preparation retained the exact target-filtered lexical module and its mounts.
         // Its item identities must also be the ones used while checking the selected body.
-        let prepared = checker.source_type_registration.prepared_source.as_ref()?.clone();
         checker.source_type_registration.local_declarations.push(prepared);
+        checker.source_type_registration.evidence_declarations.as_deref_mut()?.preparing = false;
+        if outer.is_none() {
+            // Each queued method now has its complete declaring environment.
+            // It is the root of its own body proof. Its callees retain the usual
+            // checks for nested evidence, including cyclic and rejected bodies.
+            checker.source_type_registration.checking_callable_evidence = false;
+            checker.discharge_evidence_declarations(&active).ok()?;
+            if !checker.evidence_has_no_diagnostics() {
+                return None;
+            }
+            checker.source_type_registration.checking_callable_evidence = true;
+            checker.source_type_registration.evidence_declarations = None;
+        }
         Some(checker)
     }
 

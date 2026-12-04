@@ -260,6 +260,38 @@ impl CallableSource {
     }
 }
 
+/// The extra receiver contracts of a closed associated assignment can require
+/// a method body from the same declarations currently being registered.
+#[derive(Clone, Debug)]
+pub(super) struct EvidenceDeclarations {
+    scope: Shared<EvidenceScope>,
+    pending: Shared<parking_lot::Mutex<List<EvidenceReceiver>>>,
+    preparing: bool,
+}
+
+#[derive(Debug)]
+struct EvidenceScope {
+    owner: Text,
+    source: CallableSource,
+    registry: verum_modules::ModuleRegistry,
+}
+
+impl EvidenceScope {
+    fn matches(&self, other: &Self) -> bool {
+        self.owner == other.owner && std::ptr::eq(self.source.module(), other.source.module())
+            && self.registry.shares_read_context(&other.registry)
+    }
+}
+
+#[derive(Clone, Debug)]
+struct EvidenceReceiver {
+    scope: Shared<EvidenceScope>,
+    site: Span,
+    receiver: Type,
+    implementation_owner: Text,
+    implementation: std::sync::Arc<verum_ast::decl::ImplDecl>,
+}
+
 // Retain the immutable snapshot and the selected declaration's location.
 // Generated functions may share a name and span; neither identifies a node.
 #[derive(Clone, Debug)]

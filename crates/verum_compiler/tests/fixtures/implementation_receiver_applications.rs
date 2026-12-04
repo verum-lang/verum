@@ -98,6 +98,58 @@ fn cursor_condition() -> ConsumedApplicationCondition {
     }
 }
 
+#[test]
+fn associated_assignments_check_the_selected_cursor_body_during_declaration_preparation() {
+    let enclosing = super::associated_consumption_source();
+    let slot = super::borrowed_slot_applications::provider("F.Value", false);
+    for (cursor, output, value, accepted) in [
+        ("Cursor", "Int", "self.value", true),
+        ("Cursor", "&Int", "&self.value", false),
+        ("Quiet", "&Int", "&self.value", true),
+    ] {
+        let source = format!(r#"
+            {enclosing}
+            {slot}
+            {IMPLEMENTATIONS}
+            type Chosen is {{value:Int}};
+            implement Work for Chosen {{
+                type Value = {output};
+                fn read(&mut self, clock:&mut Tick)->MaybeValue<{output}> {{
+                    MaybeValue.Ready({value})
+                }}
+            }}
+            type Sequence is protocol {{ type State: Pull; }};
+            type Feed is ();
+            implement Sequence for Feed {{ type State={cursor}<Int,Chosen>; }}
+        "#);
+        let ast = parse(&source);
+        for registered in [true, false] {
+            let mut checker = TypeChecker::with_minimal_context();
+            checker.register_primitives();
+            if registered {
+                let mut registry = verum_modules::ModuleRegistry::new();
+                registry.register(verum_modules::ModuleInfo::new(
+                    verum_modules::ModuleId::new(0),
+                    verum_modules::ModulePath::from_str(OWNER),
+                    ast.clone(),
+                    verum_ast::FileId::new(0),
+                    source.as_str().into(),
+                ));
+                checker.set_module_registry_direct(registry);
+            }
+            checker.set_current_module_path(OWNER);
+            checker.register_stdlib_types_for_module(&ast);
+            let diagnostics = errors(&mut checker, &source);
+            if accepted {
+                assert!(diagnostics.is_empty(), "{cursor} {output} registered={registered}: {diagnostics:#?}");
+            } else {
+                assert!(diagnostics.iter().any(|error| error.starts_with("E312 ")),
+                    "{cursor} {output} registered={registered}: {diagnostics:#?}");
+            }
+        }
+    }
+}
+
 fn check_missing_or_invalid_conditions(
     reopened: &VbcModule,
     condition: &ConsumedApplicationCondition,

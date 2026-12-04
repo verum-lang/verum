@@ -70,7 +70,10 @@ impl TypeChecker {
                 }
                 (declared, prerequisites)
             };
-            if let Some((owner, block)) = declared {
+            if let Some((owner, block)) = declared
+                && source_signature::needs_checked_implementation_applications(&block)
+                && !self.schedule_evidence_receiver(&subject, &owner, &block, site)?
+            {
                 self.prove_selected_implementation_applications(&subject, &owner, &block, site)?;
             }
             visited.push((subject, bound));
