@@ -957,10 +957,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
             };
 
             if should_remove {
-                // Separate borrow scope for removal
-                let _removed = unsafe { take_slot(self.entries, i, TOMBSTONE) };
-                self.len = self.len - 1;
-                self.tombstones = self.tombstones + 1;
+                self.discard_occupied_at(i);
             }
         }
 
@@ -968,6 +965,20 @@ implement<K: Hash + Eq, V> Map<K, V> {
         if self.tombstones > self.cap / 4 {
             self.compact();
         }
+    }
+
+    public(in core.collections) fn retain_keys_in(&mut self, other: &Map<K, V>) {
+        for index in range(0, self.cap) {
+            let remove = match self.occupied_pair_at(index) {
+                Maybe.Some(pair) => other.lookup_key_index(pair.0).is_none(),
+                Maybe.None => false,
+            };
+            if remove {
+                self.discard_occupied_at(index);
+            }
+        }
+        // Moving buckets before the scan ends could skip a surviving key.
+        if self.tombstones > self.cap / 4 { self.compact(); }
     }
 
     /// Get a mutable reference to the value for `key`, inserting `default` if not present.
@@ -1720,6 +1731,12 @@ implement<K: Hash + Eq, V> Map<K, V> {
             probed = probed + 1;
         }
         Maybe.None
+    }
+
+    fn discard_occupied_at(&mut self, index: Int) {
+        let _removed = unsafe { take_slot(self.entries, index, TOMBSTONE) };
+        self.len = self.len - 1;
+        self.tombstones = self.tombstones + 1;
     }
 
     fn remove_slot(&mut self, index: Int) -> (K, V) {

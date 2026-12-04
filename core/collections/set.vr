@@ -341,7 +341,7 @@ implement<T: Hash + Eq> Set<T> {
 
     // Intersection in place: keep only elements also in other.
     public fn retain_from_set(&mut self, other: &Set<T>) {
-        self.retain(|v| other.get(v).is_some());
+        self.inner.retain_keys_in(&other.inner);
     }
 
     // Difference in place: remove elements also in other.

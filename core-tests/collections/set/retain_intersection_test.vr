@@ -1,0 +1,53 @@
+module core.collections.tests.set_retain_intersection;
+mount core.collections.set.Set;
+mount core.base.protocols.{Drop, Eq, Hash, Hasher, PartialEq};
+
+static mut DROPPED_WEIGHTS: Int = 0;
+
+type affine Member is { id: Int, weight: Int };
+
+implement PartialEq for Member {
+    fn eq(&self, rhs: &Member) -> Bool { self.id == rhs.id }
+}
+implement Eq for Member {}
+implement Hash for Member {
+    fn hash(&self, _state: &mut Hasher) {}
+}
+implement Drop for Member {
+    fn drop(&mut self) {
+        unsafe { DROPPED_WEIGHTS = DROPPED_WEIGHTS + self.weight; }
+    }
+}
+
+@test
+fn test_intersection_retains_the_original_colliding_keys() {
+    unsafe { DROPPED_WEIGHTS = 0; }
+    {
+        let mut keys: Set<Member> = Set.new();
+        let mut keep: Set<Member> = Set.new();
+        for id in range(0, 20) {
+            assert(keys.insert(Member { id, weight: id + 1 }));
+        }
+        for id in [2, 7, 17, 37] {
+            assert(keep.insert(Member { id, weight: 100 + id }));
+        }
+
+        keys.retain_from_set(&keep);
+        assert(keys.len() == 3 && keep.len() == 4);
+        assert(unsafe { DROPPED_WEIGHTS } == 181);
+        for id in [2, 7, 17] {
+            assert(match keys.find(|key: &Member| key.id == id) {
+                Maybe.Some(key) => key.weight == id + 1,
+                Maybe.None => false,
+            });
+        }
+        keys.retain_from_set(&keep);
+        assert(unsafe { DROPPED_WEIGHTS } == 181);
+        let mut empty: Set<Member> = Set.new();
+        empty.retain_from_set(&keep);
+        keys.retain_from_set(&empty);
+        assert(keys.is_empty() && empty.is_empty());
+        assert(unsafe { DROPPED_WEIGHTS } == 210);
+    }
+    assert(unsafe { DROPPED_WEIGHTS } == 673);
+}
