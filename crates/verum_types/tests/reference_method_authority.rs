@@ -271,3 +271,34 @@ fn concrete_inherited_calls_keep_the_unique_implementation_and_its_receiver_loan
     let found = errors(invalid, &[("widgets", &providers)]);
     assert!(found.iter().any(|error| error.contains("DanglingReference")), "{found:?}");
 }
+
+#[test]
+fn a_conditional_method_uses_the_caller_bounds_before_deref() {
+    let protocols = r#"
+        public type Deref is protocol { type Target; fn deref(&self) -> &Self.Target; };
+        public type Duplicate is protocol { fn duplicate(&self) -> Self; };
+    "#;
+    let carrier = r#"
+        mount core.base.protocols.{Deref, Duplicate};
+        public type Stored<T> is { public item: T };
+        implement<T> Deref for Stored<T> {
+            type Target = T;
+            fn deref(&self) -> &T { &self.item }
+        }
+        implement<T: Duplicate> Duplicate for Stored<T> {
+            fn duplicate(&self) -> Stored<T> { Stored { item: self.item.duplicate() } }
+        }
+    "#;
+    let providers = [("core.base.protocols", protocols), ("store", carrier)];
+    let imports = "mount store.Stored; mount core.base.protocols.Duplicate;";
+    for (function, accepted) in [
+        ("fn copy<T: Duplicate>(s: &Stored<T>) -> Stored<T> { s.duplicate() }", true),
+        ("fn copy<T: Duplicate>(s: &Stored<T>) -> T { s.duplicate() }", false),
+        ("fn copy<T>(s: &Stored<T>) -> Stored<T> { s.duplicate() }", false),
+        ("type Item is { value: Int }; implement Item { public fn count(&self) -> Int { self.value } }\n\
+          fn read(s: &Stored<Item>) -> Int { s.count() }", true),
+    ] {
+        let found = errors(&format!("{imports} {function}"), &providers);
+        assert_eq!(found.is_empty(), accepted, "{function}: {found:?}");
+    }
+}

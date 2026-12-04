@@ -1,0 +1,68 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, clone, method-dispatch
+module public_optional_adapters;
+mount core.base.iterator.{Iterator, FuseIter};
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Clone;
+
+type Digits is { pos: Int, end: Int };
+static mut COPIES: Int = 0;
+
+implement Clone for Digits {
+    fn clone(&self) -> Digits {
+        unsafe { COPIES += 1; }
+        Digits { pos: self.pos, end: self.end }
+    }
+}
+implement Iterator for Digits {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        if self.pos >= self.end { return Maybe.None; }
+        self.pos += 1;
+        Maybe.Some(self.pos)
+    }
+}
+
+fn copy_slot<A: Clone>(slot: &Maybe<A>) -> Maybe<A> { slot.clone() }
+
+fn digit(step: Maybe<Int>) -> Int {
+    match step { Maybe.Some(n) => n, Maybe.None => -1 }
+}
+
+fn probe_present() -> Int {
+    unsafe { COPIES = 0; }
+    let active = Maybe.Some(Digits { pos: 2, end: 4 });
+    match copy_slot(&active) {
+        Maybe.Some(copy) => if copy.pos == 2 && copy.end == 4 && unsafe { COPIES == 1 } { 73 } else { 1 },
+        Maybe.None => 1,
+    }
+}
+fn probe_empty() -> Int {
+    unsafe { COPIES = 0; }
+    let empty: Maybe<Digits> = Maybe.None;
+    match copy_slot(&empty) {
+        Maybe.None => if unsafe { COPIES == 0 } { 73 } else { 1 },
+        Maybe.Some(_) => 1,
+    }
+}
+fn probe_advanced() -> Int {
+    unsafe { COPIES = 0; }
+    let mut original: FuseIter<Digits> = (Digits { pos: 0, end: 3 }).fuse();
+    let first = digit(original.next());
+    let mut copied = original.clone();
+    let second = digit(original.next());
+    let third = digit(original.next());
+    let independent = digit(copied.next());
+    let end = digit(original.next());
+    let mut exhausted = original.clone();
+    let still_end = digit(exhausted.next());
+    if first == 1 && second == 2 && third == 3 && independent == 2 && end == -1 && still_end == -1 && unsafe { COPIES == 1 } { 73 } else { 1 }
+}
+fn main() {
+    assert_eq(probe_present(), 73);
+    assert_eq(probe_empty(), 73);
+    assert_eq(probe_advanced(), 73);
+}

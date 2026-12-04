@@ -17951,7 +17951,12 @@ impl TypeChecker {
             // for a reason the commit that added it did not record, and an
             // A/B in one binary is how to find out what that was.
             let force_materialise = std::env::var_os("VERUM_MATERIALISE_CARRIER_DEREF").is_some();
-            while hops < 8 && !self.type_or_dyn_has_method(&current, &method_name_t) {
+            let (premises, callables) = self.method_dispatch_premises(span)?;
+            let has_method = |checker: &Self, subject: &Type| {
+                let environment = checker.source_type_registration.proof_environment(&premises, &callables);
+                checker.type_or_dyn_has_method(subject, &method_name_t, environment)
+            };
+            while hops < 8 && !has_method(self, &current) {
                 let carrier_exempt = current.is_transparent_carrier()
                     && !(force_materialise && !Self::type_is_maybe_carrier(&current));
                 if !carrier_exempt {
@@ -17986,7 +17991,7 @@ impl TypeChecker {
             }
             // A loop that exited without finding the method took steps
             // that resolve nothing; only a successful chase is recorded.
-            let found = self.type_or_dyn_has_method(&current, &method_name_t);
+            let found = has_method(self, &current);
             // The remaining resolver receives `current` even when this early
             // lookup has no method. Preserve every actual borrowed step.
             *borrowed_deref_target = target_value.map(|target| (target, hops));

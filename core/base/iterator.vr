@@ -2203,20 +2203,23 @@ implement<I: DoubleEndedIterator, F: fn(&I.Item)> DoubleEndedIterator for Inspec
     }
 }
 
+fn advance_fused<I: Iterator>(slot: &mut Maybe<I>) -> Maybe<I.Item> {
+    match slot.as_mut() {
+        Maybe.Some(cursor) => match cursor.next() {
+            Maybe.Some(item) => return Maybe.Some(item),
+            Maybe.None => {},
+        },
+        Maybe.None => return Maybe.None,
+    };
+    core.base.memory.drop(slot.take());
+    Maybe.None
+}
+
 implement<I: Iterator> Iterator for FuseIter<I> {
     type Item = I.Item;
 
     fn next(&mut self) -> Maybe<I.Item> {
-        match self.iter {
-            Maybe.Some(ref mut inner) => match inner.next() {
-                Maybe.None => {
-                    self.iter = Maybe.None;
-                    Maybe.None
-                }
-                x => x,
-            },
-            Maybe.None => Maybe.None,
-        }
+        advance_fused<I>(&mut self.iter)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {

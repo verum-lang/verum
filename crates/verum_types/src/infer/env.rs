@@ -2323,8 +2323,10 @@ impl TypeChecker {
     /// `return true` paths (inherent, static-marker, dyn-protocol) and
     /// instrumenting only the last one would report nothing for the case
     /// that matters and look like a clean negative.
-    pub(super) fn type_or_dyn_has_method(&self, ty: &Type, method_name: &Text) -> bool {
-        let answer = self.type_or_dyn_has_method_impl(ty, method_name);
+    pub(super) fn type_or_dyn_has_method(
+        &self, ty: &Type, method_name: &Text, environment: crate::protocol::ConstraintEnvironment<'_>,
+    ) -> bool {
+        let answer = self.type_or_dyn_has_method_impl(ty, method_name, environment);
         if std::env::var_os("VERUM_TRACE_HASMETHOD").is_some() {
             eprintln!(
                 "[hasmethod] ty={} method={} -> {}",
@@ -2336,7 +2338,9 @@ impl TypeChecker {
         answer
     }
 
-    fn type_or_dyn_has_method_impl(&self, ty: &Type, method_name: &Text) -> bool {
+    fn type_or_dyn_has_method_impl(
+        &self, ty: &Type, method_name: &Text, environment: crate::protocol::ConstraintEnvironment<'_>,
+    ) -> bool {
         // Peel a single reference layer so `&dyn Tracer` and `&T` are
         // treated as their underlying type for the purposes of method
         // lookup. This keeps the auto-deref cascade halt-condition in
@@ -2376,12 +2380,26 @@ impl TypeChecker {
             }
             return false;
         }
-        // Protocol-impl lookup for the concrete type.
         let checker = self.protocol_checker.read();
-        match checker.lookup_all_protocol_methods(inner_ty, method_name) {
-            Ok(candidates) => !candidates.is_empty(),
-            Err(_) => false,
+        // A protocol used as a receiver exposes its declared members directly.
+        let protocol_receiver = match inner_ty {
+            Type::Named { path, .. } => path.as_ident().map(|name| name.as_str()),
+            Type::Generic { name, .. } => Some(name.as_str()),
+            _ => None,
+        };
+        if protocol_receiver.is_some_and(|name| checker.is_protocol_by_name(name)) {
+            return checker.lookup_all_protocol_methods(inner_ty, method_name)
+                .is_ok_and(|methods| !methods.is_empty());
         }
+        // A conditional implementation on this receiver takes precedence over
+        // Deref when its conditions follow from the caller's own bounds.
+        checker.get_implementations_in_environment(inner_ty, environment).iter().any(|implementation| {
+            implementation.methods.contains_key(method_name)
+                || checker.lookup_protocol(&implementation.protocol).is_some_and(|protocol| {
+                    protocol.methods.contains_key(method_name)
+                        || checker.find_superprotocol_method(protocol, method_name).is_some()
+                })
+        })
     }
 
     /// Does `ty` directly define a field named `field_name`?
