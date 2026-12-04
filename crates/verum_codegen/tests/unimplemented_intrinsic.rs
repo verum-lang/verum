@@ -124,6 +124,48 @@ fn linux_signal_program_links_freestanding_for_both_lanes() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn authenticated_linux_signal_dispositions_change_real_process_delivery() {
+    for (arch, getpid, kill) in [("aarch64", 172, 129), ("x86_64", 39, 62)] {
+        // SIGUSR1 terminates a process by default. The first client survives
+        // real delivery to SIG_IGN. The second must end by signal 10.
+        for (case, expected, last) in [("ignored", 73, "73"), ("default", -10, "deliver(); 6")] {
+            let source = format!(
+                r#"
+                @intrinsic("linux_signal_install") fn acquire(signal: Int) -> Int;
+                @intrinsic("linux_signal_take") fn take(ticket: Int) -> Int;
+                @intrinsic("linux_signal_reset") fn reset(ticket: Int) -> Int;
+                @intrinsic("linux_signal_ignore") fn ignore(ticket: Int) -> Int;
+                fn deliver() -> Int {{
+                    let pid = @intrinsic("syscall0", {getpid});
+                    @intrinsic("syscall2", {kill}, pid, 10)
+                }}
+                fn main() -> Int {{
+                    let old = acquire(10);
+                    if old < 1 || ignore(old) != 0 || deliver() != 0 {{ return 1; }}
+                    let current = acquire(10);
+                    if current <= old || reset(old) != -9 {{ return 2; }}
+                    if deliver() != 0 || take(current) != 1 {{ return 3; }}
+                    if reset(current) != 0 || ignore(current) != -9 {{ return 4; }}
+                    {last}
+                }}
+            "#
+            );
+            let [_, wire] = routes(&source);
+            let context = Context::create();
+            let mut lower = VbcToLlvmLowering::new(
+                &context,
+                LoweringConfig::debug("linux_signal_disposition")
+                    .with_debug_info(false)
+                    .with_target(format!("{arch}-unknown-linux-gnu")),
+            );
+            lower.lower_module(&wire).unwrap();
+            linux_elf::check(lower.module(), arch, "verum_main", case, expected, b"");
+        }
+    }
+}
+
 fn assert_refused(source: &str, declaration: &str, intrinsic: &str) {
     for module in routes(source) {
         let context = Context::create();

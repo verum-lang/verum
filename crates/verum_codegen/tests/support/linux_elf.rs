@@ -83,7 +83,19 @@ pub fn check(
     }
     if cfg!(target_os = "linux") && std::env::consts::ARCH == arch {
         let run = Command::new(&exe).output().unwrap();
-        assert_eq!(run.status.code(), Some(expected));
+        // Negative expected values identify termination by a Unix signal.
+        let code = run.status.code().or_else(|| {
+            #[cfg(unix)]
+            {
+                use std::os::unix::process::ExitStatusExt;
+                run.status.signal().map(|number| -number)
+            }
+            #[cfg(not(unix))]
+            {
+                None
+            }
+        });
+        assert_eq!(code, Some(expected));
         assert_eq!(run.stdout, stdout);
     }
 }
