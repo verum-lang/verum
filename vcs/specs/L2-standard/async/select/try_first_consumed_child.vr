@@ -1,0 +1,26 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @tags: async, future, select, ownership
+
+module verification.try_first_consumed_child;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.{try_first, TryFirstError};
+mount core.async.waker.Context;
+mount core.collections.list.List;
+
+type Inline is { value: Int };
+implement Future for Inline {
+    type Output = Result<&Int, Int>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<&Int, Int>> {
+        Poll.Ready(Result.Ok(&self.value))
+    }
+}
+
+async fn escape(jobs: List<Inline>) -> Result<&Int, TryFirstError<Int>> {
+    try_first(jobs).await
+}
+
+fn main() {}

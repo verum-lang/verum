@@ -106,7 +106,7 @@ public async fn race<T, FA: Future<Output = T>, FB: Future<Output = T>>(
 /// fallback chain) into typed error values so callers can handle them with
 /// `?` instead of crashing the task.
 public type SelectError is
-    /// `select_all` / `race_all` / `try_first` was given an empty list.
+    /// `select_all` or `race_all` was given an empty list.
     /// There is no future to wait on, so the call returns this error
     /// synchronously (no Pending hang, no panic).
     | EmptyInput;
@@ -539,92 +539,28 @@ public async fn timeout<T, F: Future<Output = T>>(
 // First Successful
 // =============================================================================
 
-/// Try futures in order, returning the first successful result.
-///
-
-/// Unlike `race`, this tries futures sequentially && returns on first success.
-///
-
-/// Returns:
-/// - `Result.Ok(value)` — first future that succeeded
-/// - `Result.Err(LastError(e))` — every future errored; `e` is the last seen
-///  error (preserves the existing per-future error type `E`)
-/// - `Result.Err(EmptyInput)` — input list was empty (previously panicked)
-///
-
-/// # Example
-///
-
-/// ```verum
-/// let res = try_first(List.from([
-///  || fetch_primary().await,
-///  || fetch_secondary().await,
-///  || fetch_fallback().await,
-/// ])).await?;
-/// ```
+/// A sequential search received no futures or every future returned an error.
 public type TryFirstError<E> is
     | EmptyInput
     | LastError(E);
 
+/// Wait for each future in input order until one succeeds. If all fail,
+/// return the last error. An empty list returns `TryFirstError.EmptyInput`.
 public async fn try_first<T, E, F: Future<Output = Result<T, E>>>(
     futures: List<F>,
 ) -> Result<T, TryFirstError<E>> {
-    TryFirst {
-        futures: futures,
-        current: 0,
-    }.await
-}
-
-type TryFirst<T, E, F: Future<Output = Result<T, E>>> is {
-    futures: List<F>,
-    current: Int,
-};
-
-implement<T, E, F: Future<Output = Result<T, E>>> Future for TryFirst<T, E, F> {
-    type Output = Result<T, TryFirstError<E>>;
-
-    fn poll(&mut self, cx: &mut Context) -> Poll<Result<T, TryFirstError<E>>> {
-        // Synchronous EmptyInput: covers both the initial-empty-list
-        // case and the post-drain case (current ≥ len with len == 0).
-        if self.futures.is_empty() {
-            return Poll.Ready(Result.Err(TryFirstError.EmptyInput));
+    let mut remaining = futures.len();
+    for child in futures {
+        remaining -= 1;
+        match child.await {
+            Result.Ok(value) => return Result.Ok(value),
+            Result.Err(error) => {
+                if remaining == 0 { return Result.Err(TryFirstError.LastError(error)); }
+                core.base.memory.drop(error);
+            },
         }
-
-        while self.current < self.futures.len() {
-            match self.futures[self.current].poll(cx) {
-                Poll.Ready(Result.Ok(val)) => {
-                    return Poll.Ready(Result.Ok(val));
-                }
-                Poll.Ready(Result.Err(e)) => {
-                    self.current = self.current + 1;
-                    if self.current >= self.futures.len() {
-                        return Poll.Ready(Result.Err(TryFirstError.LastError(e)));
-                    }
-                    // Continue to next future
-                }
-                Poll.Pending => {
-                    return Poll.Pending;
-                }
-                // Exhaustiveness shim: Verum's checker can't prove
-                // that `Result<T, E>` only inhabits Ok / Err, so this
-                // arm is required even though it is provably dead by
-                // construction. We yield Pending instead of panicking
-                // — if the unreachable ever fires, the executor will
-                // simply re-poll, and the deadlock-detector surfaces
-                // any hang.
-                Poll.Ready(_) => return Poll.Pending,
-            }
-        }
-
-        // Loop exit: only reachable when `current ≥ len` AND the list
-        // is non-empty (the empty-list path returned earlier). This
-        // happens after every future errored: the final iteration
-        // returned `LastError(e)`, so we can never actually reach
-        // here. Be defensive anyway with EmptyInput rather than a
-        // panic — a hostile mutator that cleared `futures` mid-poll
-        // is the only way to land here.
-        Poll.Ready(Result.Err(TryFirstError.EmptyInput))
     }
+    Result.Err(TryFirstError.EmptyInput)
 }
 
 // =============================================================================

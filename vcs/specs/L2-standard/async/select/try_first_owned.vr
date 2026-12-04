@@ -1,0 +1,107 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, select, ownership
+
+module verification.try_first_owned;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.{try_first, TryFirstError};
+mount core.async.waker.Context;
+mount core.collections.list.List;
+
+static mut POLLED: Int = 0;
+static mut DROPPED: Int = 0;
+type affine Candidate is { number: Int, fail: Bool, waited: Bool };
+
+implement Future for Candidate {
+    type Output = Result<Int, Int>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<Int, Int>> {
+        POLLED = POLLED * 10 + self.number;
+        if !self.waited {
+            self.waited = true;
+            cx.waker().wake_by_ref();
+            return Poll.Pending;
+        }
+        if self.fail { Poll.Ready(Result.Err(self.number)) }
+        else { Poll.Ready(Result.Ok(self.number)) }
+    }
+}
+
+implement Drop for Candidate { fn drop(&mut self) { DROPPED += 1; } }
+
+fn probe_order() -> Int {
+    POLLED = 0;
+    DROPPED = 0;
+    let mut inputs: List<Candidate> = List.new();
+    inputs.push(Candidate { number: 1, fail: true, waited: true });
+    inputs.push(Candidate { number: 2, fail: false, waited: false });
+    inputs.push(Candidate { number: 3, fail: false, waited: true });
+    let outcome: Result<Int, TryFirstError<Int>> = async { try_first(inputs).await };
+    match outcome {
+        Result.Ok(value) => if value == 2 && POLLED == 122 && DROPPED == 3 { 73 } else { 10 },
+        Result.Err(_) => 11,
+    }
+}
+
+fn probe_errors() -> Int {
+    POLLED = 0;
+    DROPPED = 0;
+    let none: List<Candidate> = List.new();
+    let empty: Result<Int, TryFirstError<Int>> = async { try_first(none).await };
+    match empty { Result.Err(TryFirstError.EmptyInput) => (), _ => return 12 };
+    let mut jobs: List<Candidate> = List.new();
+    jobs.push(Candidate { number: 4, fail: true, waited: true });
+    jobs.push(Candidate { number: 7, fail: true, waited: true });
+    let failed: Result<Int, TryFirstError<Int>> = async { try_first(jobs).await };
+    match failed {
+        Result.Err(TryFirstError.LastError(last)) => if last == 7 && POLLED == 47 && DROPPED == 2 { 73 } else { 13 },
+        _ => 14,
+    }
+}
+
+static mut ERRORS_DROPPED: Int = 0;
+static mut ERROR_MASK: Int = 0;
+type affine Failure is { id: Int };
+
+implement Drop for Failure {
+    fn drop(&mut self) {
+        ERROR_MASK = ERROR_MASK | self.id;
+        ERRORS_DROPPED += 1;
+    }
+}
+
+type Failing is { id: Int };
+implement Future for Failing {
+    type Output = Result<Int, Failure>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<Int, Failure>> {
+        Poll.Ready(Result.Err(Failure { id: self.id }))
+    }
+}
+
+fn observe_last_error() -> Bool {
+    let mut group: List<Failing> = List.new();
+    group.push(Failing { id: 1 });
+    group.push(Failing { id: 2 });
+    group.push(Failing { id: 4 });
+    let last: Result<Int, TryFirstError<Failure>> = async { try_first(group).await };
+    match last {
+        Result.Err(TryFirstError.LastError(problem)) =>
+            problem.id == 4 && ERROR_MASK == 3 && ERRORS_DROPPED == 2,
+        _ => false,
+    }
+}
+
+fn probe_error_transfer() -> Int {
+    ERRORS_DROPPED = 0;
+    ERROR_MASK = 0;
+    let retained = observe_last_error();
+    if retained && ERROR_MASK == 7 && ERRORS_DROPPED == 3 { 73 } else { 15 }
+}
+
+fn main() {
+    assert(probe_order() == 73);
+    assert(probe_errors() == 73);
+    assert(probe_error_transfer() == 73);
+}

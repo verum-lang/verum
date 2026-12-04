@@ -1,0 +1,33 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, select, ownership
+
+module verification.try_first_external;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.{try_first, TryFirstError};
+mount core.async.waker.Context;
+mount core.collections.list.List;
+
+type Reading is { value: &Int, ready: Bool };
+implement Future for Reading {
+    type Output = Result<&Int, Int>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<&Int, Int>> {
+        if self.ready { Poll.Ready(Result.Ok(self.value)) }
+        else { Poll.Ready(Result.Err(13)) }
+    }
+}
+
+fn probe_loan() -> Int {
+    let x = 25;
+    let y = 73;
+    let mut group: List<Reading> = List.new();
+    group.push(Reading { value: &x, ready: false });
+    group.push(Reading { value: &y, ready: true });
+    let got: Result<&Int, TryFirstError<Int>> = async { try_first(group).await };
+    match got { Result.Ok(value) => *value, Result.Err(_) => 1 }
+}
+
+fn main() { assert(probe_loan() == 73); }
