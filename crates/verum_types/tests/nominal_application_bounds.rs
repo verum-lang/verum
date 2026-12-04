@@ -565,3 +565,27 @@ fn a_record_literal_must_prove_its_declared_domain_even_without_an_annotation() 
     accepted(&format!("{DECL} fn good() {{ let _item = Requires {{ value: 1 }}; }}"));
     refused(&format!("{DECL} fn bad() {{ let _item = Requires {{ value: true }}; }}"));
 }
+
+#[test]
+fn a_concrete_prerequisite_can_exclude_a_competing_associated_assignment() {
+    let source = r#"
+        type Feed is protocol {};
+        type Convert is protocol { type Cursor; };
+        type Page is { n: Int };
+        type Entries is { n: Int };
+        implement<S: Feed> Convert for S { type Cursor = S; }
+        implement Convert for Page { type Cursor = Entries; }
+        type Requires<S: Convert<Cursor = Entries>> is { source: S };
+    "#;
+    accepted(&format!("{source} fn use_page(p: Page) -> Requires<Page> {{ Requires {{ source: p }} }}"));
+    for client in [
+        "fn invalid<T: Feed>(p: T) -> Requires<T> { Requires { source: p } }",
+        "type Wrong<S: Convert<Cursor = Int>> is { source: S }; fn invalid(p: Page) -> Wrong<Page> { Wrong { source: p } }",
+        "implement Feed for Page {} fn invalid(p: Page) -> Requires<Page> { Requires { source: p } }",
+    ] {
+        for owner in [None, Some("demo")] {
+            let found = errors(&format!("{source} {client}"), owner);
+            assert!(found.iter().any(|error| error.contains("sets Cursor") || error.contains("overlapping implementation")), "{owner:?}: {client}\n{found:#?}");
+        }
+    }
+}

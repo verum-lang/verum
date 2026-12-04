@@ -759,7 +759,7 @@ impl ProtocolChecker {
     /// A fixed nominal constructor cannot acquire a witness by specializing its
     /// arguments if every registered receiver head is disjoint. Any candidate
     /// with that constructor (even a conditional one) keeps the domain open.
-    fn disjoint_nominal_requirement(
+    pub(super) fn disjoint_nominal_requirement(
         &self, subject: &Type, bound: &ProtocolBound, environment: ConstraintEnvironment<'_>,
     ) -> Result<bool, Text> {
         if bound.is_negative || !bound.args.is_empty() || !bound.associated_types.is_empty()

@@ -399,7 +399,7 @@ impl<'a> Obligations<'a> {
             .unwrap_or_default();
         let mut covering = false;
         let mut first_unsatisfied = None;
-        for index in candidates {
+        'candidate: for index in candidates {
             let implementation = &self.checker.impls[index];
             let overlap = match self.checker.match_implementation_candidate_in_environment(
                 implementation,
@@ -420,6 +420,19 @@ impl<'a> Obligations<'a> {
                     ).into());
                 }
             };
+            // A fixed nominal prerequisite can rule out a blanket
+            // implementation before its associated assignments are compared.
+            if !bound.associated_types.is_empty() {
+                for clause in &implementation.where_clauses {
+                    let requirement = clause.ty.try_apply_subst(&overlap)?;
+                    for prerequisite in &clause.bounds {
+                        let prerequisite = prerequisite.try_apply_subst(&overlap)?;
+                        if self.checker.disjoint_nominal_requirement(&requirement, &prerequisite, self.environment)? {
+                            continue 'candidate;
+                        }
+                    }
+                }
+            }
             // A case that can become applicable after instantiation cannot be
             // discarded merely because its where clause is currently unknown.
             self.check_equalities(implementation, bound, &overlap)?;
