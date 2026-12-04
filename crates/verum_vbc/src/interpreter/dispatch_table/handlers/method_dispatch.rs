@@ -1013,7 +1013,7 @@ fn execute_method_call(
     if let Some(target) = declared_numeric
         && (target.borrows_self || !is_cbgr_ref(&receiver))
     {
-        let slot = state.reg_base() + u32::from(receiver_reg.0);
+        let slot = state.registers.physical_slot(state.reg_base() + u32::from(receiver_reg.0));
         let receiver_slot = (!target.borrows_self).then_some(slot);
         let receiver = if target.borrows_self {
             borrow_method_receiver(state, receiver, receiver_reg, target.mutable_self)?

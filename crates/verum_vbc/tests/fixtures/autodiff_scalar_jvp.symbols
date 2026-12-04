@@ -1,4 +1,4 @@
-math/autodiff.vr mount:Differentiable JVPResult JVPResult<Out>.primal JVPResult<Out>.tangent jvp
+math/autodiff.vr mount:Differentiable JVPResult JVPResult<Out>.primal JVPResult<Out>.tangent jvp VJPResult VJPResult<In,Out>.pullback vjp
 math/differentiable.vr Differentiable Differentiable@Float.add_tangent Differentiable@Float.scale_tangent Differentiable@Float.zero_tangent mount:RealField
 math/algebra.vr RealField
 base/protocols.vr Add Add#add Mul Mul#mul PartialEq PartialEq#eq Sub Sub#sub Neg Neg#neg

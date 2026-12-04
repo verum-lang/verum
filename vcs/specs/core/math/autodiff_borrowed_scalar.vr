@@ -1,0 +1,51 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 73
+// @tags: math, autodiff, gradient, references
+
+module autodiff_borrowed_scalar;
+
+mount core.math.autodiff.{JVPResult, VJPResult, jvp, vjp};
+
+fn read_value(value: &Float) -> Float { *value }
+fn assign(target: &mut Float, value: Float) { *target = value; }
+
+fn loss(x: Float) -> Float {
+    let value = read_value(&x);
+    value * value - 2.0 * value
+}
+
+fn update(x: Float) -> Float {
+    let mut slot = 4.0;
+    assign(&mut slot, x * x);
+    read_value(&slot)
+}
+
+fn replace_with_constant(x: Float) -> Float {
+    let mut slot = x;
+    assign(&mut slot, 4.0);
+    read_value(&slot)
+}
+
+fn probe_read() -> Int {
+    let forward: JVPResult<Float> = jvp(loss, 4.0, -0.5);
+    let reverse: VJPResult<Float, Float> = vjp(loss, -1.0);
+    if *forward.tangent() == -3.0 && reverse.pullback(3.0) == -12.0 { 73 } else { 41 }
+}
+
+fn probe_write() -> Int {
+    let forward: JVPResult<Float> = jvp(update, -2.0, 3.0);
+    let reverse: VJPResult<Float, Float> = vjp(update, 3.0);
+    if *forward.tangent() == -12.0 && reverse.pullback(-2.0) == -12.0 { 73 } else { 41 }
+}
+
+fn probe_equal_constant() -> Int {
+    let forward: JVPResult<Float> = jvp(replace_with_constant, 4.0, -2.0);
+    let reverse: VJPResult<Float, Float> = vjp(replace_with_constant, 4.0);
+    if *forward.tangent() == 0.0 && reverse.pullback(3.0) == 0.0 { 73 } else { 41 }
+}
+
+fn main() -> Int {
+    if probe_read() == 73 && probe_write() == 73 && probe_equal_constant() == 73 { 73 } else { 41 }
+}

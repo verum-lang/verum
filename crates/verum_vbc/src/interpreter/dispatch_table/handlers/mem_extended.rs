@@ -582,13 +582,14 @@ fn mem_extended_body(
             let src_reg = read_reg(state)?;
             let place = state.get_reg(dest_reg);
             let value = state.get_reg(src_reg);
+            let origin = crate::interpreter::autodiff_record::register_origin(state, src_reg);
             if place.is_nil() {
                 return Err(InterpreterError::Panic {
                     message: "replace: null destination pointer".into(),
                 });
             }
             super::cbgr::load_referent_into(state, dst, place, false)?;
-            super::cbgr::store_referent(state, place, value)
+            super::cbgr::store_referent(state, place, value, origin)
         }
 
         // NewByteList: [dst, cap] — allocate `List<Byte>` with packed
@@ -792,7 +793,8 @@ fn mem_extended_body(
                         message: "scalar width does not match managed register storage".into(),
                     });
                 }
-                return super::cbgr::store_referent(state, val, val_value);
+                let origin = crate::interpreter::autodiff_record::register_origin(state, value_reg);
+                return super::cbgr::store_referent(state, val, val_value, origin);
             }
             let ptr: *mut u8 = if val.is_fat_ref() {
                 val.as_fat_ref().ptr()

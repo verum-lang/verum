@@ -1,6 +1,7 @@
 //! CBGR (Capability-Based Generational References) instruction handlers for VBC interpreter.
 
 use super::bytecode_io::read_u8;
+use crate::interpreter::{autodiff::TensorId, autodiff_record};
 use super::super::super::error::{CbgrFailure, CbgrTarget, CbgrViolationKind, InterpreterError, InterpreterResult};
 use super::super::super::heap;
 use super::super::super::state::InterpreterState;
@@ -609,6 +610,9 @@ pub(super) fn load_referent_into(
     ref_val: Value,
     allow_reborrow: bool,
 ) -> InterpreterResult<DispatchResult> {
+    if state.grad_recording && !is_cbgr_ref(&ref_val) {
+        autodiff_record::clear_register(state, dst);
+    }
     if state.config.count_instructions {
         state.stats.cbgr_stats.tier0_derefs += 1;
     }
@@ -847,6 +851,8 @@ pub(super) fn load_referent_into(
         validate_cbgr_generation(state, abs_index, generation)?;
         let value = state.registers.get_absolute(abs_index);
         state.set_reg(dst, value);
+        let destination = state.reg_base() + u32::from(dst.0);
+        autodiff_record::propagate_arg_from_slot(state, Some(abs_index), destination);
     } else if let Some(slot) = int_tagged_bridge_slot(state, ref_val, "ptr_read")? {
         // **T0108 — Int-tagged BRIDGE address.**  `cbgr_allocate` returns
         // its user pointer Int-tagged (`Value::from_i64`), so a
@@ -1024,13 +1030,15 @@ pub(in super::super) fn handle_deref_mut(
     let value_reg = read_reg(state)?;
     let ref_val = state.get_reg(ref_reg);
     let value = state.get_reg(value_reg);
-    store_referent(state, ref_val, value)
+    let origin = autodiff_record::register_origin(state, value_reg);
+    store_referent(state, ref_val, value, origin)
 }
 
 pub(super) fn store_referent(
     state: &mut InterpreterState,
     ref_val: Value,
     value: Value,
+    origin: Option<(TensorId, u64)>,
 ) -> InterpreterResult<DispatchResult> {
     super::cbgr_helpers::require_reference_write(state, ref_val)?;
     if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TracePtrwrite) {
@@ -1095,6 +1103,7 @@ pub(super) fn store_referent(
 
     if let Some(abs_index) = super::cbgr_helpers::live_register_slot(state, ref_val)? {
         state.registers.set_absolute(abs_index, value);
+        autodiff_record::store_register_origin(state, abs_index, origin);
         // CBGR epoch advancement: mutation through reference advances the epoch
         // This enables temporal ordering detection for stale references
         state.heap.advance_epoch();

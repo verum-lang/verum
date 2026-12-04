@@ -575,7 +575,7 @@ pub struct InterpreterState {
     /// Invocation that owns the active scalar recording.
     pub(crate) scalar_recording: Option<super::autodiff_record::ScalarRecording>,
 
-    /// Maps an absolute register slot (`reg_base + reg`) to the tape node the
+    /// Maps a physical register slot to the tape node the
     /// slot currently holds, stamped with the value bits recorded at the time.
     ///
     /// The stamp is what makes the mapping safe against register reuse: a slot

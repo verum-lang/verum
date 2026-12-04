@@ -143,13 +143,11 @@ pub(crate) fn check_recording_return(state: &mut InterpreterState) -> Interprete
     Ok(())
 }
 
-/// Absolute slot identity for a register in the current frame.
-///
-/// The register file is windowed, so `reg` alone is ambiguous across frames;
-/// `reg_base + reg` is what uniquely names a slot at a point in time.
+/// A checked register reference and its source must name the same physical
+/// slot, including when a task's logical frames have been paged apart.
 #[inline]
 fn slot_of(state: &InterpreterState, reg: Reg) -> u32 {
-    state.reg_base() + reg.0 as u32
+    state.registers.physical_slot(state.reg_base() + u32::from(reg.0))
 }
 
 /// Resolves the tape node a register currently holds, creating a leaf node if
@@ -346,15 +344,17 @@ pub(crate) fn propagate_arg(
     callee_base: u32,
     dst: Reg,
 ) {
+    if !state.grad_recording { return; }
+    let source = state.registers.physical_slot(caller_base + u32::from(src.0));
     propagate_arg_from_slot(
         state,
-        Some(caller_base + u32::from(src.0)),
+        Some(source),
         callee_base + u32::from(dst.0),
     );
 }
 
-/// Transfers an argument whose absolute source slot is known, or clears a
-/// recycled callee slot when the argument has no tracked register origin.
+/// Transfers a physical source into a logical frame destination, clearing the
+/// destination when the source has no recorded origin.
 /// A heap/reference address is never interpreted as a register identity.
 #[inline(always)]
 pub(crate) fn propagate_arg_from_slot(
@@ -365,7 +365,20 @@ pub(crate) fn propagate_arg_from_slot(
     if !state.grad_recording {
         return;
     }
-    propagate_arg_cold(state, source, destination);
+    propagate_arg_cold(state, source, state.registers.physical_slot(destination));
+}
+
+/// Capture the source before a replacing instruction can overwrite an alias.
+#[inline]
+pub(crate) fn register_origin(state: &InterpreterState, src: Reg) -> Option<(TensorId, u64)> {
+    if !state.grad_recording { return None; }
+    let value = state.get_reg(src).try_as_f64()?;
+    state.grad_reg_nodes.get(&slot_of(state, src)).copied().filter(|(_, stamp)| *stamp == value.to_bits())
+}
+
+#[inline]
+pub(crate) fn store_register_origin(state: &mut InterpreterState, physical: u32, origin: Option<(TensorId, u64)>) {
+    if state.grad_recording { set_slot_node(state, physical, origin); }
 }
 
 #[cold]
@@ -460,13 +473,13 @@ fn propagate_tail_args_cold(state: &mut InterpreterState, base: u32, start: Reg,
         .map(|i| {
             state
                 .grad_reg_nodes
-                .get(&(base + start.0 as u32 + i as u32))
+                .get(&state.registers.physical_slot(base + u32::from(start.0) + u32::from(i)))
                 .copied()
         })
         .collect();
 
     for (i, entry) in snapshot.into_iter().enumerate() {
-        let slot = base + i as u32;
+        let slot = state.registers.physical_slot(base + i as u32);
         match entry {
             Some(e) => {
                 state.grad_reg_nodes.insert(slot, e);
@@ -520,7 +533,8 @@ fn restore_return_cold(
     value_bits: u64,
 ) {
     let node = state.grad_pending_return.take().filter(|(_, stamp)| *stamp == value_bits);
-    set_slot_node(state, caller_base + u32::from(return_reg.0), node);
+    let destination = state.registers.physical_slot(caller_base + u32::from(return_reg.0));
+    set_slot_node(state, destination, node);
 }
 
 /// Opens a recording scope, seeding one leaf node per `wrt` register.
