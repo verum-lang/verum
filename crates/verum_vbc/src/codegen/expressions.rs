@@ -27117,21 +27117,20 @@ impl VbcCodegen {
             self.ctx
                 .lookup_function_in_scope(canonical)
                 .or_else(|| self.ctx.lookup_function_in_scope(short))
-                .map(|info| info.id.0)
+                .map(|info| (info.id.0, info.return_type.clone()))
                 .ok_or_else(|| CodegenError::internal(format!("Future await requires {canonical}")))
         };
-        let noop_id = resolve("core.async.waker.noop_waker", "noop_waker")?;
-        let context_id = resolve("core.async.waker.Context.from_waker", "Context.from_waker")?;
+        let (noop_id, noop_type) = resolve("core.async.waker.noop_waker", "noop_waker")?;
+        let (context_id, context_type) = resolve("core.async.waker.Context.from_waker", "Context.from_waker")?;
         // The waker-only standard library also works in a standalone VM.
         // Only the canonical executor declarations can install an active driver.
         let executor = self.ctx.lookup_function_in_scope("core.async.executor.register_protocol_await")
             .map(|info| (info.id.0, info.return_type.clone()))
             .map(|(register, signal_type)| -> CodegenResult<_> {
-                let waker = resolve("core.async.executor.protocol_await_waker", "core.async.executor.protocol_await_waker")?;
-                let service = resolve("core.async.executor.service_protocol_await", "core.async.executor.service_protocol_await")?;
+                let (waker, waker_type) = resolve("core.async.executor.protocol_await_waker", "core.async.executor.protocol_await_waker")?;
+                let (service, _) = resolve("core.async.executor.service_protocol_await", "core.async.executor.service_protocol_await")?;
                 let signal_type = signal_type.or_internal("protocol await notification type missing")?;
-                let waker_type = self.ctx.lookup_function_in_scope("core.async.executor.protocol_await_waker")
-                    .and_then(|info| info.return_type.clone()).or_internal("protocol await waker type missing")?;
+                let waker_type = waker_type.or_internal("protocol await waker type missing")?;
                 Ok((register, waker, service, signal_type, waker_type))
             }).transpose()?;
         let result = self.ctx.alloc_temp();
@@ -27142,14 +27141,25 @@ impl VbcCodegen {
         let args = self.ctx.registers.reserve(2);
         let cx_arg = Reg(args.0 + 1);
 
+        let mut owners = verum_common::List::new();
+        if owned {
+            owners.push((future, poll.future_type.clone()));
+        }
+        owners.push((context, context_type.or_internal("protocol await Context type missing")?));
+        // The input has arrived. Driver slots become owners only after each
+        // corresponding call returns, including when a later initializer throws.
+        let unwind = self.begin_initialized_unwind(owned.then_some(future).into_iter().collect());
         let notification = if let Some((register, make_waker, service, signal_type, waker_type)) = executor {
             let signal = self.ctx.alloc_temp();
             let argument = self.ctx.alloc_temp();
+            owners.push((waker, waker_type));
+            owners.push((signal, signal_type));
             self.ctx.emit(Instruction::Call { dst: signal, func_id: register, args: RegRange::new(args, 0) });
             self.ctx.emit(Instruction::RefObj { dst: argument, src: signal });
             self.ctx.emit(Instruction::Call { dst: waker, func_id: make_waker, args: RegRange::new(argument, 1) });
-            Some((signal, argument, service, signal_type, waker_type))
+            Some((signal, argument, service))
         } else {
+            owners.push((waker, noop_type.or_internal("protocol await noop waker type missing")?));
             self.ctx.emit(Instruction::Call { dst: waker, func_id: noop_id, args: RegRange::new(args, 0) });
             None
         };
@@ -27188,7 +27198,7 @@ impl VbcCodegen {
         let wait_label = self.ctx.new_label("await_notification");
         self.ctx.define_label(&wait_label);
         self.ctx.emit(Instruction::AsyncYield);
-        if let Some((_, argument, service, _, _)) = &notification {
+        if let Some((_, argument, service)) = &notification {
             self.ctx.emit(Instruction::Call { dst: ready, func_id: *service, args: RegRange::new(*argument, 1) });
             self.ctx.emit_backward_jump(&wait_label, |offset| Instruction::JmpNot { cond: ready, offset })?;
         }
@@ -27196,11 +27206,12 @@ impl VbcCodegen {
             .emit_backward_jump(&poll_label, |offset| Instruction::Jmp { offset })?;
         self.ctx.define_label(&ready_label);
         self.take_poll_output(polled, result, ready);
-        if owned { self.ctx.emit(Instruction::DropTyped { src: future, type_ref: poll.future_type.clone() }); }
-
-        if let Some((signal, argument, _, signal_type, waker_type)) = notification {
-            self.ctx.emit(Instruction::DropTyped { src: waker, type_ref: waker_type });
-            self.ctx.emit(Instruction::DropTyped { src: signal, type_ref: signal_type });
+        for (src, ty) in &owners {
+            let type_ref = self.runtime_member_witness(ty.clone());
+            self.ctx.emit(Instruction::DropTyped { src: *src, type_ref });
+        }
+        self.end_local_unwind(unwind, owners);
+        if let Some((signal, argument, _)) = notification {
             self.ctx.free_temp(argument);
             self.ctx.free_temp(signal);
         }

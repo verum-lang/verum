@@ -1,0 +1,12 @@
+mod.vr prelude
+base/mod.vr mount:Heap
+base/memory.vr Heap
+collections/mod.vr mount:List
+collections/list.vr List
+base/result.vr Error Result
+async/nursery.vr NurseryError
+base/protocols.vr Drop Drop#drop Debug Formatter FormatSpec FormatError TextAlignment Sign
+async/poll.vr Poll
+async/future.vr Future Future#poll
+async/waker.vr RawWakerVTable RawWakerVTable.new RawWaker RawWaker.new Waker Context Context.from_waker Context.waker noop_clone noop_wake noop_wake_by_ref noop_drop noop_vtable noop_waker Waker.wake Waker.wake_by_ref Clone@Waker.clone Drop@Waker.drop Waker.from_raw Waker.will_wake
+intrinsics/memory.vr forget ptr_read ptr_write ptr_offset null_ptr slice_from_raw_parts memcpy memmove memset memcmp

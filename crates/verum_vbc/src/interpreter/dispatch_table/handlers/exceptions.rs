@@ -111,9 +111,15 @@ pub(in super::super) fn take_unhandled_error(state: &mut InterpreterState) -> In
     })?;
     Ok(match pending {
         PendingException::RuntimePanic(owner) => owner.cause,
-        PendingException::Thrown(value) => InterpreterError::Panic {
-            message: format!("unhandled exception: {}", format_value_for_print(state, value)),
-        },
+        PendingException::Thrown(value) => {
+            let message = format!("unhandled exception: {}", format_value_for_print(state, value));
+            // A task leaving its outermost dispatch hands the thrown value to
+            // its observer even when lexical cleanup rethrew the exception.
+            if state.task_may_suspend && state.executing_task.is_some() {
+                state.current_exception = Some(PendingException::Thrown(value));
+            }
+            InterpreterError::Panic { message }
+        }
     })
 }
 

@@ -460,6 +460,37 @@ async fn probe() -> Int {{
 #[path = "fixtures/joined_task.rs"]
 mod joined_task;
 
+#[path = "support/stdlib_client.rs"]
+mod stdlib_client;
+
+#[test]
+fn temporary_and_borrowed_futures_keep_their_owners_on_ready_and_unwind() {
+    let source = stdlib_client::module(
+        include_str!("fixtures/await_owned_unwind.symbols"),
+        include_str!("fixtures/await_owned_unwind.vr"),
+    );
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for (layer, image) in [("source", source), ("wire", wire)] {
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        for (name, expected) in [
+            ("probe_normal", 133),
+            ("probe_error", 127),
+            ("probe_borrowed", 133),
+            ("probe_borrowed_error", 127),
+        ] {
+            let entry = vm
+                .state
+                .module
+                .find_function_by_name(&format!("nursery_owned_poll.{name}"))
+                .unwrap();
+            let value = vm.execute_function(entry).unwrap();
+            assert_eq!(value.try_as_i64(), Some(expected), "{layer} {name}");
+        }
+    }
+}
+
 #[test]
 fn registered_runtime_runs_tasks_awaited_by_a_sibling() {
     let program = concat!(

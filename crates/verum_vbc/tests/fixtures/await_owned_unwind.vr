@@ -1,0 +1,69 @@
+module nursery_owned_poll;
+mount core.base.protocols.Drop;
+mount core.async.nursery.NurseryError;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+static mut destroyed: Int = 0;
+static mut polls: Int = 0;
+type Counted is { phase: Int, fail: Bool };
+implement Drop for Counted {
+    fn drop(&mut self) { unsafe { destroyed += 1; } }
+}
+implement Future for Counted {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        unsafe { polls += 1; }
+        if self.phase == 0 { self.phase = 1; return Poll.Pending; }
+        if self.fail { throw NurseryError.Panic("typed child"); }
+        Poll.Ready(13)
+    }
+}
+fn work(fail: Bool) -> Counted { Counted { phase: 0, fail } }
+type affine Owned is { job: Counted };
+implement Future for Owned {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> { self.job.poll(cx) }
+}
+async fn consume(fail: Bool) -> Int { Owned { job: work(fail) }.await }
+public async fn probe_normal() -> Int {
+    unsafe { destroyed = 0; polls = 0; }
+    let value = consume(false);
+    unsafe { destroyed * 100 + polls * 10 } + value
+}
+public async fn probe_error() -> Int {
+    unsafe { destroyed = 0; polls = 0; }
+    let value = nursery {
+        spawn consume(true);
+        0
+    } recover |fault| {
+        match fault { NurseryError.Panic(message) => if message == "typed child" { 7 } else { -1 }, _ => -2, }
+    };
+    unsafe { destroyed * 100 + polls * 10 } + value
+}
+
+public async fn probe_borrowed() -> Int {
+    unsafe { destroyed = 0; polls = 0; }
+    let value = {
+        let mut job = work(false);
+        let result = job.await;
+        if job.phase == 1 && unsafe { destroyed == 0 } { result } else { -1 }
+    };
+    unsafe { destroyed * 100 + polls * 10 } + value
+}
+
+public async fn probe_borrowed_error() -> Int {
+    unsafe { destroyed = 0; polls = 0; }
+    let value = {
+        let mut job = work(true);
+        let result = try { job.await } recover |fault| {
+            match fault {
+                NurseryError.Panic(message) => if message == "typed child" { 7 } else { -1 },
+                _ => -2,
+            }
+        };
+        if job.phase == 1 && unsafe { destroyed == 0 } { result } else { -3 }
+    };
+    unsafe { destroyed * 100 + polls * 10 } + value
+}
