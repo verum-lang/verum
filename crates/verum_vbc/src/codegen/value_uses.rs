@@ -788,14 +788,26 @@ impl super::VbcCodegen {
             sum.kind == crate::types::TypeKind::Sum && sum.drop_fn.is_none() && !sum.is_transparent_wrapper)
     }
 
+    pub(super) fn can_extract_record_field(&self, ty: &TypeRef) -> bool {
+        let Some(record) = ty.base_type_id().and_then(|id| self.type_by_id(id)) else { return false };
+        record.kind == crate::types::TypeKind::Record
+            && record.drop_fn.is_none()
+            && !record.is_transparent_wrapper
+            && !self.ffi_record_layouts.get(&record.id).is_some_and(|layout| layout.declared_repr_c)
+    }
+
+    pub(super) fn can_extract_pattern_field(&self, ty: &TypeRef) -> bool {
+        self.can_extract_sum_field(ty) || self.can_extract_record_field(ty)
+    }
+
     pub(super) fn owns_pattern_temporary(&self, expr: &verum_ast::Expr, reg: Reg) -> bool {
         use verum_ast::ExprKind;
         let value = Self::normalized_place(expr);
         match &value.kind {
-            ExprKind::Call { .. } | ExprKind::MethodCall { .. } => true,
+            ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Record { base: None, .. } => true,
             ExprKind::Await(_) => self.ctx.declared_result_types.get(&value.span)
                 .and_then(Option::as_ref)
-                .is_some_and(|output| self.can_extract_sum_field(output)),
+                .is_some_and(|output| self.can_extract_pattern_field(output)),
             ExprKind::Try(_) => self.ctx.registers.value_uses.detached_payloads.contains(&reg),
             _ => false,
         }

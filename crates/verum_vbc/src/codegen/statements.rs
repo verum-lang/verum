@@ -620,7 +620,7 @@ impl VbcCodegen {
             local.foreign_record_owner = Some(owner);
         }
         // A call returns its result to this scope. A fresh binding can pass its
-        // sum payload on at function exit until user code observes the binding.
+        // field on at function exit until user code observes the binding.
         if value.is_some_and(|value| matches!(Self::normalized_place(value).kind,
             verum_ast::ExprKind::Call { .. } | verum_ast::ExprKind::MethodCall { .. }))
         {
@@ -629,7 +629,7 @@ impl VbcCodegen {
                 if let Some(binding) = self.ctx.lookup_var(name)
                     && binding.pattern_alias.is_none() && !binding.is_mutable && !binding.conditional_owner
                     && self.ctx.registers.value_uses.captured_declaration(binding)
-                        .is_some_and(|ty| self.can_extract_sum_field(&ty))
+                        .is_some_and(|ty| self.can_extract_pattern_field(&ty))
                 {
                     let name = name.clone();
                     self.ctx.registers.track_return_owner(&name);

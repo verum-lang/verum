@@ -19747,11 +19747,11 @@ impl VbcCodegen {
         let temporary = self.owns_pattern_temporary(scrutinee, scrutinee_reg);
         let retires_owner = returning_owner == Some(scrutinee_reg) || temporary;
         let mut can_transfer = retires_owner
-            && scrutinee_type.as_ref().is_some_and(|ty| self.can_extract_sum_field(ty));
+            && scrutinee_type.as_ref().is_some_and(|ty| self.can_extract_pattern_field(ty));
         let owned_shell = scrutinee_type.as_ref().filter(|ty| temporary
             && !matches!(ty, crate::TypeRef::Reference { .. })
-            && ty.base_type_id().and_then(|id| self.type_by_id(id))
-                .is_some_and(|decl| decl.kind == crate::types::TypeKind::Sum));
+            && (self.can_extract_record_field(ty) || ty.base_type_id().and_then(|id| self.type_by_id(id))
+                .is_some_and(|decl| decl.kind == crate::types::TypeKind::Sum)));
         let scrutinee_reg = if let Some(ty) = owned_shell {
             self.ctx.enter_scope();
             self.own_pattern_subject(scrutinee_reg, ty)
@@ -19823,8 +19823,15 @@ impl VbcCodegen {
             let field = (can_transfer && demand.is_used())
                 .then(|| self.forwarded_variant_field(&arm.body, scrutinee_reg, bind_start, bind_end))
                 .flatten();
+            let returned_field = (can_transfer && demand.is_used())
+                .then(|| self.forwarded_pattern_binding(&arm.body, scrutinee_reg))
+                .flatten();
             let arm_demand = demand.for_branch();
-            let arm_demand = if field.is_some() { arm_demand.for_transferred_value() } else { arm_demand };
+            let arm_demand = if returned_field.is_some() || field.is_some() {
+                arm_demand.for_transferred_value()
+            } else {
+                arm_demand
+            };
             let arm_result = self.with_forwarded_result(span, Self::normalized_place(&arm.body).span, |cg|
                 cg.compile_expr_with_demand(&arm.body, arm_demand))?;
             let arm_type = self.declared_expression_result(
@@ -19841,11 +19848,12 @@ impl VbcCodegen {
                 );
             }
             if let Some(reg) = arm_result {
-                self.ctx.emit(Instruction::Mov {
-                    dst: result,
-                    src: reg,
-                });
-                if let Some(field) = field {
+                if returned_field == Some(reg) {
+                    self.ctx.emit_transferring_value(result, reg);
+                } else {
+                    self.ctx.emit(Instruction::Mov { dst: result, src: reg });
+                }
+                if let Some(field) = field.filter(|_| returned_field != Some(reg)) {
                     // Typed cleanup already treats Unit as a retired slot. The
                     // subject still owns its shell and every sibling field.
                     self.retire_variant_field(scrutinee_reg, field);
@@ -19898,7 +19906,7 @@ impl VbcCodegen {
         Ok(Some(result))
     }
 
-    /// Direct by-value bindings are distinct slots of the selected variant.
+    /// By-value bindings name distinct slots of the selected aggregate.
     /// Guard evaluation has finished. Observation leaves ownership in the
     /// temporary, and a later consuming edge can retire just its own field.
     fn record_retiring_pattern_fields(
@@ -19907,7 +19915,7 @@ impl VbcCodegen {
     ) {
         // A straight-line result can hand an owned operand directly to its
         // declared destination. Captures, repeated evaluation, and observing
-        // the original sum all keep the ownership obligation in its shell.
+        // the original owner all keep the ownership obligation in its shell.
         let mut pending = vec![body];
         let mut names = verum_common::Map::<&str, u8>::new();
         'uses: while let Some(expr) = pending.pop() {
@@ -19999,10 +20007,7 @@ impl VbcCodegen {
                         let Some(variant) = self.descriptor_variant(descriptor, name.as_str()) else { continue };
                         (&variant.fields, Some(variant.tag))
                     } else if matches!(pattern.kind, PatternKind::Record { .. })
-                        && descriptor.kind == crate::types::TypeKind::Record
-                        && descriptor.drop_fn.is_none()
-                        && !descriptor.is_transparent_wrapper
-                        && !self.ffi_record_layouts.get(&descriptor.id).is_some_and(|layout| layout.declared_repr_c)
+                        && self.can_extract_record_field(&ty)
                         && self.source_nominal_type_id(&tag.to_string()) == Some(Some(descriptor.id))
                     {
                         (&descriptor.fields, None)
@@ -20041,6 +20046,15 @@ impl VbcCodegen {
                 fact.retiring_variant_field = Some(RetiringVariantField { owner, projections: path, final_use });
             }
         }
+    }
+
+    /// The pattern supplies the full storage path of a binding returned directly by this arm.
+    fn forwarded_pattern_binding(&self, body: &Expr, owner: Reg) -> Option<Reg> {
+        let binding = self.ctx.lookup_var(Self::named_place_binding(body)?)?;
+        let fact = self.ctx.registers.value_uses.active.get(&binding.reg)?;
+        let field = fact.retiring_variant_field.as_ref()?;
+        (fact.id == binding.binding_id && field.owner == owner && field.final_use)
+            .then_some(binding.reg)
     }
 
     /// Trace the selected binding back through this arm's emitted reads.

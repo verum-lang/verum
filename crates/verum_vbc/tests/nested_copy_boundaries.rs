@@ -27,6 +27,7 @@ fn run(source: &str) {
         for (route, module) in [("source", module), ("wire", decoded)] {
             let entry = module.find_function_by_name("nested.probe").unwrap();
             let mut interpreter = Interpreter::try_new_validated(module.into()).unwrap();
+            interpreter.run_global_ctors().expect("program initialization");
             let value = interpreter.execute_function(entry).unwrap();
             assert_eq!(value.try_as_i64(), Some(73), "unit={unit}, route={route}");
         }

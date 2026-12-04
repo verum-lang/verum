@@ -1,0 +1,31 @@
+type Ticket is { number: Int };
+type Boxed<T> is Full(T) | Empty;
+type affine Envelope<T> is { cargo: Boxed<T>, other: Ticket };
+
+fn total(delta: Int) -> Int {
+    static mut DROPS: Int = 0;
+    DROPS += delta;
+    DROPS
+}
+
+implement Drop for Ticket {
+    fn drop(&mut self) { let _ = total(self.number); }
+}
+
+fn take_ticket<T>(input: Envelope<T>) -> T {
+    match input {
+        Envelope { cargo: Boxed.Full(ticket), other: _ } => ticket,
+        _ => panic("missing ticket"),
+    }
+}
+
+fn probe() -> Int {
+    {
+        let kept = take_ticket<Ticket>(Envelope {
+            cargo: Boxed.Full(Ticket { number: 9 }), other: Ticket { number: 64 },
+        });
+        if total(0) != 64 { return 1000 + total(0); }
+        if kept.number != 9 { return -1; }
+    }
+    total(0)
+}

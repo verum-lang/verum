@@ -11,6 +11,92 @@ use verum_vbc::{
 };
 
 #[test]
+fn a_retiring_record_transfers_an_ordinary_variant_payload() {
+    run(concat!(
+        "mount core.base.protocols.Drop;\n",
+        include_str!("fixtures/retiring_record_subject.vr"),
+    ));
+}
+
+#[test]
+fn a_discarded_match_releases_every_field_of_its_temporary_record() {
+    run(r#"
+        mount core.base.protocols.Drop;
+        type Ticket is { number: Int };
+        type Packet is { payload: Ticket, sibling: Ticket };
+        fn count(delta: Int) -> Int { static mut DROPS: Int = 0; DROPS += delta; DROPS }
+        implement Drop for Ticket { fn drop(&mut self) { let _ = count(self.number); } }
+        fn packet() -> Packet { Packet { payload: Ticket { number: 9 }, sibling: Ticket { number: 28 } } }
+        fn probe() -> Int {
+            match packet() { Packet { payload, sibling: _ } => payload, };
+            match (Packet { payload: Ticket { number: 4 }, sibling: Ticket { number: 32 } }) {
+                Packet { payload, sibling: _ } => payload,
+            };
+            count(0)
+        }
+    "#);
+}
+
+#[test]
+fn a_surviving_record_keeps_its_child_when_the_payload_is_copied() {
+    run(r#"
+        mount core.base.protocols.Drop;
+        type Ticket is { number: Int };
+        type Boxed is Full(Ticket) | Empty;
+        type Envelope is { cargo: Boxed, other: Ticket };
+        fn total(delta: Int) -> Int { static mut DROPS: Int = 0; DROPS += delta; DROPS }
+        implement Drop for Ticket { fn drop(&mut self) { let _ = total(self.number); } }
+        fn duplicate(input: &Envelope) -> Ticket {
+            match input { Envelope { cargo: Boxed.Full(ticket), other: _ } => ticket, _ => panic("missing") }
+        }
+        fn weight(input: &Envelope) -> Int {
+            match input { Envelope { cargo: Boxed.Full(ticket), other: _ } => ticket.number, _ => 0 }
+        }
+        fn probe() -> Int {
+            {
+                let original = Envelope { cargo: Boxed.Full(Ticket { number: 9 }), other: Ticket { number: 55 } };
+                { let copy = duplicate(&original); assert_eq(copy.number, 9); }
+                assert_eq(total(0), 9);
+                assert_eq(weight(&original), 9);
+            }
+            total(0)
+        }
+    "#);
+}
+
+#[test]
+fn a_borrowed_observed_or_drop_bearing_record_keeps_its_exclusive_payload() {
+    let declarations = r#"
+        mount core.base.protocols.Drop;
+        type affine Ticket is { number: Int };
+        type Boxed is Full(Ticket) | Empty;
+        type Envelope is { cargo: Boxed };
+        fn inspect(ticket: &Ticket) -> Bool { ticket.number > 0 }
+    "#;
+    for (argument, guard, destructor) in [
+        ("&Envelope", "", ""),
+        ("Envelope", " if inspect(&ticket)", ""),
+        ("Envelope", "", "implement Drop for Envelope { fn drop(&mut self) {} }"),
+        ("Envelope", "", "implement Drop for Boxed { fn drop(&mut self) {} }"),
+    ] {
+        let source = format!(r#"
+            {declarations} {destructor}
+            fn extract(input: {argument}) -> Ticket {{
+                match input {{
+                    Envelope {{ cargo: Boxed.Full(ticket) }}{guard} => ticket,
+                    _ => panic("missing ticket"),
+                }}
+            }}
+        "#);
+        for unit in [false, true] {
+            let error = compile(&source, unit).expect_err("the existing owner retains the payload");
+            let message = error.to_string();
+            assert!(message.contains("owned") || message.contains("borrow"), "{message}");
+        }
+    }
+}
+
+#[test]
 fn a_retiring_variant_transfers_its_nested_record_field() {
     run(concat!(
         "mount core.base.protocols.Drop;\n",
