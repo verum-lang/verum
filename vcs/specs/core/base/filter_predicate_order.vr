@@ -1,0 +1,66 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, predicate
+module public_filter_steps;
+mount core.base.iterator.{Iterator, DoubleEndedIterator, Range};
+mount core.base.maybe.Maybe;
+
+static mut SEEN: Int = 0;
+
+fn keep_odd(value: &Int) -> Bool {
+    unsafe { SEEN = SEEN * 10 + *value + 1; }
+    *value == 1 || *value == 3
+}
+
+fn value_of(step: Maybe<Int>) -> Int {
+    match step {
+        Maybe.Some(item) => item,
+        Maybe.None => -1,
+    }
+}
+
+fn probe_named() -> Int {
+    unsafe { SEEN = 0; }
+    let mut cursor = (0..5).filter(keep_odd);
+    let mut folded = 0;
+    let mut n = 0;
+    while n < 3 {
+        let number = value_of(cursor.next());
+        if number >= 0 { folded = folded * 10 + number; }
+        n += 1;
+    }
+    if folded == 13 && unsafe { SEEN == 12345 } { 73 } else { 0 }
+}
+
+fn probe_reverse() -> Int {
+    unsafe { SEEN = 0; }
+    let mut cursor = (0..5).filter(keep_odd);
+    let mut folded = 0;
+    let mut n = 0;
+    while n < 3 {
+        let number = value_of(cursor.next_back());
+        if number >= 0 { folded = folded * 10 + number; }
+        n += 1;
+    }
+    if folded == 31 && unsafe { SEEN == 54321 } { 73 } else { 0 }
+}
+
+fn captured(target: Int) -> Int {
+    unsafe { SEEN = 0; }
+    let mut cursor = (0..4).filter(|item: &Int| {
+        unsafe { SEEN += 1; }
+        *item == target
+    });
+    let found = value_of(cursor.next());
+    if found == target && unsafe { SEEN == 3 } { 73 } else { 0 }
+}
+
+fn probe_capture() -> Int { captured(2) }
+
+fn main() {
+    assert_eq(probe_named(), 73);
+    assert_eq(probe_reverse(), 73);
+    assert_eq(probe_capture(), 73);
+}

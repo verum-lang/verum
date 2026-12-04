@@ -1723,12 +1723,16 @@ implement<I: DoubleEndedIterator, B, F: fn(I.Item) -> B> DoubleEndedIterator for
     }
 }
 
+fn accepts_item<T, P: fn(&T) -> Bool>(predicate: &P, item: &T) -> Bool {
+    (*predicate)(item)
+}
+
 implement<I: Iterator, P: fn(&I.Item) -> Bool> Iterator for FilterIter<I, P> {
     type Item = I.Item;
 
     fn next(&mut self) -> Maybe<I.Item> {
         while let Maybe.Some(x) = self.iter.next() {
-            if (self.predicate)(&x) {
+            if accepts_item<I.Item, P>(&self.predicate, &x) {
                 return Maybe.Some(x);
             }
         }
@@ -1744,7 +1748,7 @@ implement<I: Iterator, P: fn(&I.Item) -> Bool> Iterator for FilterIter<I, P> {
 implement<I: DoubleEndedIterator, P: fn(&I.Item) -> Bool> DoubleEndedIterator for FilterIter<I, P> {
     fn next_back(&mut self) -> Maybe<I.Item> {
         while let Maybe.Some(x) = self.iter.next_back() {
-            if (self.predicate)(&x) {
+            if accepts_item<I.Item, P>(&self.predicate, &x) {
                 return Maybe.Some(x);
             }
         }
