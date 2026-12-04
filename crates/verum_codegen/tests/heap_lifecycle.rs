@@ -182,6 +182,41 @@ fn actual_heap_moves_and_borrows_its_declared_payload_in_both_tiers() {
 }
 
 #[test]
+fn heap_drops_a_payload_instantiated_with_unit_once() {
+    let source = heap_program(r#"
+        module unit_payload;
+        mount core.base.memory.Heap;
+        mount core.base.protocols.Drop;
+        static mut RELEASED: Int = 0;
+        type affine Ticket<T> is { value: T, count: Int };
+        implement<T> Drop for Ticket<T> {
+            fn drop(&mut self) { unsafe { RELEASED = RELEASED + self.count; } }
+        }
+        fn main() -> Int {
+            {
+                let ticket: Heap<Ticket<()>> = Heap.new(Ticket { value: (), count: 37 });
+                if ticket.as_ref().count != 37 || unsafe { RELEASED } != 0 { return 1; }
+            }
+            if unsafe { RELEASED } != 37 { return 2; }
+            {
+                let ticket: Heap<Ticket<()>> = Heap.new(Ticket { value: (), count: 36 });
+                if ticket.as_ref().count != 36 || unsafe { RELEASED } != 37 { return 3; }
+            }
+            unsafe { RELEASED }
+        }
+    "#);
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [source, wire.clone()] {
+        let main = image.find_function_by_name("unit_payload.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(main).unwrap().try_as_i64(), Some(73));
+    }
+    source_image::run_module(wire, |_| {});
+}
+
+#[test]
 fn raw_transfers_preserve_the_source_heap_initializer() {
     let source = heap_program(r#"
         module initialized;
