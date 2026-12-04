@@ -1,0 +1,78 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, references, evaluation-order
+module public_zipped_sources;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+
+static mut LEFT: Int = 0;
+static mut RIGHT: Int = 0;
+type Pulse is { turn: Int, gap: Int, side: Bool };
+implement Iterator for Pulse {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        self.turn += 1;
+        if self.side { unsafe { RIGHT += 1; } } else { unsafe { LEFT += 1; } }
+        if self.turn == self.gap { Maybe.None } else { Maybe.Some(self.turn) }
+    }
+}
+fn number(step: Maybe<Int>) -> Int {
+    match step { Maybe.Some(n) => n, Maybe.None => -1 }
+}
+fn pair(step: Maybe<(Maybe<Int>, Maybe<Int>)>) -> Int {
+    match step {
+        Maybe.Some((left, right)) => 10 * number(left) + number(right),
+        Maybe.None => -100,
+    }
+}
+fn probe_zipped() -> Int {
+    unsafe { LEFT = 0; RIGHT = 0; }
+    let left = Pulse { turn: 0, gap: 2, side: false };
+    let right = Pulse { turn: 0, gap: 4, side: true };
+    let mut cursor = left.zip_longest(right);
+    let a = pair(cursor.next());
+    let b = pair(cursor.next());
+    let c = pair(cursor.next());
+    let d = pair(cursor.next());
+    let e = pair(cursor.next());
+    let (lower, upper) = cursor.size_hint();
+    if a == 11 && b == -8 && c == -7 && d == -100 && e == -100 && lower == 0
+        && number(upper) == 0 && unsafe { LEFT == 2 && RIGHT == 4 } { 73 } else { 0 }
+}
+type Cell is { value: Int };
+implement Iterator for Cell {
+    type Item = &mut Int;
+    fn next(&mut self) -> Maybe<&mut Int> { Maybe.Some(&mut self.value) }
+}
+fn probe_two_fields() -> Int {
+    let left = Cell { value: 1 };
+    let right = Cell { value: 70 };
+    let mut cursor = left.zip_longest(right);
+    match cursor.next() {
+        Maybe.Some((Maybe.Some(a), Maybe.Some(b))) => { *a += 1; *b += 1; *a + *b },
+        _ => 0,
+    }
+}
+type Outside is { target: &Int };
+implement Iterator for Outside {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> { Maybe.Some(self.target) }
+}
+fn probe_existing() -> Int {
+    let a = 5;
+    let b = 68;
+    let left = Outside { target: &a };
+    let right = Outside { target: &b };
+    let mut cursor = left.zip_longest(right);
+    match cursor.next() {
+        Maybe.Some((Maybe.Some(x), Maybe.Some(y))) => *x + *y,
+        _ => 0,
+    }
+}
+fn main() {
+    assert_eq(probe_existing(), 73);
+    assert_eq(probe_zipped(), 73);
+    assert_eq(probe_two_fields(), 73);
+}

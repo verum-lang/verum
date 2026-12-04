@@ -2733,44 +2733,35 @@ where I.Item: Clone {
 // ZipLongestIter Implementation
 // =============================================================================
 
+fn poll_zip_side<I: Iterator>(source: &mut I, done: &mut Bool) -> Maybe<I.Item> {
+    if *done { return Maybe.None; }
+    let item = source.next();
+    if item is None { *done = true; }
+    item
+}
+
+fn advance_zip_longest<A: Iterator, B: Iterator>(
+    a: &mut A, a_done: &mut Bool, b: &mut B, b_done: &mut Bool,
+) -> Maybe<(Maybe<A.Item>, Maybe<B.Item>)> {
+    let left = poll_zip_side<A>(a, a_done);
+    let right = poll_zip_side<B>(b, b_done);
+    if left is None && right is None {
+        Maybe.None
+    } else {
+        Maybe.Some((left, right))
+    }
+}
+
 implement<A: Iterator, B: Iterator> Iterator for ZipLongestIter<A, B> {
     type Item = (Maybe<A.Item>, Maybe<B.Item>);
 
     fn next(&mut self) -> Maybe<(Maybe<A.Item>, Maybe<B.Item>)> {
-        let left = if self.a_done {
-            Maybe.None
-        } else {
-            match self.a.next() {
-                Maybe.Some(v) => Maybe.Some(v),
-                Maybe.None => {
-                    self.a_done = true;
-                    Maybe.None
-                },
-            }
-        };
-
-        let right = if self.b_done {
-            Maybe.None
-        } else {
-            match self.b.next() {
-                Maybe.Some(v) => Maybe.Some(v),
-                Maybe.None => {
-                    self.b_done = true;
-                    Maybe.None
-                },
-            }
-        };
-
-        if left is None && right is None {
-            Maybe.None
-        } else {
-            Maybe.Some((left, right))
-        }
+        advance_zip_longest<A, B>(&mut self.a, &mut self.a_done, &mut self.b, &mut self.b_done)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
-        let (a_lower, a_upper) = self.a.size_hint();
-        let (b_lower, b_upper) = self.b.size_hint();
+        let (a_lower, a_upper) = if self.a_done { (0, Maybe.Some(0)) } else { self.a.size_hint() };
+        let (b_lower, b_upper) = if self.b_done { (0, Maybe.Some(0)) } else { self.b.size_hint() };
         let lower = if a_lower > b_lower { a_lower } else { b_lower };
         let upper = match (a_upper, b_upper) {
             (Maybe.Some(a), Maybe.Some(b)) => if a > b { Maybe.Some(a) } else { Maybe.Some(b) },

@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, references
+module public_disjoint_escape;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+type Cell is { value: Int };
+implement Iterator for Cell {
+    type Item = &mut Int;
+    fn next(&mut self) -> Maybe<&mut Int> { Maybe.Some(&mut self.value) }
+}
+fn escape() -> &mut Int {
+    let mut cursor = (Cell { value: 1 }).zip_longest(Cell { value: 70 });
+    match cursor.next() {
+        Maybe.Some((Maybe.Some(a), _)) => a,
+        _ => unreachable(),
+    }
+}
