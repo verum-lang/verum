@@ -1089,7 +1089,10 @@ impl TypeChecker {
                 return false;
             };
             let Some((_, declaration)) = &scheme.callable_source else {
-                return false;
+                // A trap lowered directly to a registered opcode has no
+                // closure environment. Its argument still gets evaluated.
+                return scheme.builtin_trap_arity.is_some()
+                    && path.as_ident().is_some_and(|id| self.source_allows_builtin_trap(&id.name));
             };
             return scheme.impl_self_type.is_none()
                 && declaration.contexts.is_empty()

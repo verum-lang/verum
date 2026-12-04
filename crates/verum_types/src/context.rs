@@ -1506,6 +1506,24 @@ impl UnverifiedWrites {
     }
 }
 
+/// A separate body check records writes on every branch, including paths
+/// that return or unwind before the normal join. Cloned flow states share
+/// this observation. A missing parameter never certifies the method.
+#[derive(Debug, Default)]
+pub(crate) struct ReceiverPayloadWrites {
+    attached: std::sync::atomic::AtomicBool,
+    changed: std::sync::atomic::AtomicBool,
+}
+
+impl ReceiverPayloadWrites {
+    fn changed(&self) { self.changed.store(true, std::sync::atomic::Ordering::Relaxed); }
+
+    pub(crate) fn preserves_bounds(&self) -> bool {
+        self.attached.load(std::sync::atomic::Ordering::Relaxed)
+            && !self.changed.load(std::sync::atomic::Ordering::Relaxed)
+    }
+}
+
 /// Identity changes on a write. An old alias can never attach its evidence
 /// to a subsequently installed value, even when the binding name is reused.
 #[derive(Clone, Debug, Default)]
@@ -1528,6 +1546,7 @@ struct RecordPlace {
     /// Each path identifies an inline subplace whose previous stored loans
     /// no longer describe its payload. An empty path covers the entire binding.
     unverified_writes: UnverifiedWrites,
+    observed_writes: Option<Shared<ReceiverPayloadWrites>>,
 }
 
 impl RecordPlace {
@@ -2015,6 +2034,29 @@ impl TypeEnv {
         self.incoming_referent_parameter(id).is_some()
     }
 
+    pub(crate) fn observe_receiver_writes(&mut self, parameter: Span, writes: Shared<ReceiverPayloadWrites>) {
+        if let Some(place) = self.local_record_place("self")
+            && matches!(place.reference, Some(ReferenceOrigin::Parameter(span)) if span == parameter)
+            && place.identity().is_some()
+        {
+            writes.attached.store(true, std::sync::atomic::Ordering::Relaxed);
+            place.observed_writes = Some(writes);
+        }
+    }
+
+    /// Bounds of a shared reference copied out of an incoming value. These
+    /// constrain its lifetime without identifying the address to write.
+    pub(crate) fn copied_input_payload_bounds(
+        &mut self, place: &crate::ty::RecordReceiver,
+    ) -> Option<List<crate::ty::RecordReceiver>> {
+        if !place.fields.is_empty() { return None; }
+        let (_, binding) = self.loan_input_source(place.binding)?;
+        if binding == place.binding || !self.storage_has_payload_origins(binding) {
+            return None;
+        }
+        self.exchanged_value_origins(&crate::ty::RecordReceiver { binding, fields: List::new() })
+    }
+
     /// Assignments may run conditionally or zero times in a loop. Retain every
     /// possible origin in the destination's owning scope, including its old value.
     pub(crate) fn assign_reference_origins(&mut self, name: &str, sources: &[crate::ty::RecordReceiver]) {
@@ -2169,16 +2211,12 @@ impl TypeEnv {
         destination: &crate::ty::RecordReceiver,
         incoming: &[crate::ty::RecordReceiver],
     ) -> bool {
-        let mut scope = self;
-        loop {
-            if let Some(place) = scope
-                .record_places
-                .values_mut()
+        let mut scope = &mut *self;
+        let observed = loop {
+            if let Some(place) = scope.record_places.values_mut()
                 .find(|place| place.id == Some(destination.binding))
             {
-                if destination.fields.is_empty() {
-                    place.may_replace_reference();
-                }
+                if destination.fields.is_empty() { place.may_replace_reference(); }
                 if let Some(ReferenceOrigin::OwnedRecord { origins, fields }) = &mut place.reference
                     && let Some(field) = destination.fields.first().and_then(|field| fields.get_mut(field))
                 {
@@ -2186,20 +2224,29 @@ impl TypeEnv {
                         if !field.contains(origin) { field.push(origin.clone()); }
                         if !origins.contains(origin) { origins.push(origin.clone()); }
                     }
-                    return true;
-                }
-                for origin in incoming {
-                    if !place.inserted_origins.contains(origin) {
-                        place.inserted_origins.push(origin.clone());
+                } else {
+                    for origin in incoming {
+                        if !place.inserted_origins.contains(origin) {
+                            place.inserted_origins.push(origin.clone());
+                        }
                     }
                 }
-                return true;
+                break place.observed_writes.as_ref().map(Shared::clone);
             }
-            let Some(parent) = scope.parent.as_deref_mut() else {
-                return false;
+            scope = match scope.parent.as_deref_mut() {
+                Some(parent) => parent,
+                None => return false,
             };
-            scope = parent;
+        };
+        // A reborrow of the receiver's own slot would become a new loan in
+        // the sum. Only bounds of the previous contents may be retained.
+        if let Some(writes) = observed
+            && !incoming.iter().all(|origin| origin.binding != destination.binding
+                && self.loan_input_source(origin.binding).is_some_and(|(_, input)| input == destination.binding))
+        {
+            writes.changed();
         }
+        true
     }
 
     pub(crate) fn binding_has_payload_origins(&mut self, name: &str) -> bool {
@@ -2279,6 +2326,7 @@ impl TypeEnv {
                 if destination.fields.is_empty() {
                     place.may_replace_reference();
                 }
+                if let Some(writes) = &place.observed_writes { writes.changed(); }
                 place.unverified_writes.insert(inline_fields, span);
                 return;
             }
@@ -2298,6 +2346,7 @@ impl TypeEnv {
         while scope.parent.is_some() {
             for (name, place) in &mut scope.record_places {
                 if matches!(place.reference, Some(ReferenceOrigin::Parameter(_))) {
+                    if let Some(writes) = &place.observed_writes { writes.changed(); }
                     if let Some(bounds) = bounds && scope.bindings.get(name).is_some_and(|scheme|
                         matches!(scheme.ty, Type::Reference { mutable, .. }
                             if !mutable || matches!(bounds, IndirectWriteBounds::Consumed(_))))
@@ -2324,6 +2373,7 @@ impl TypeEnv {
                 if matches!(place.reference, Some(ReferenceOrigin::Parameter(_) | ReferenceOrigin::Exact(_) | ReferenceOrigin::Interior(_)
                     | ReferenceOrigin::Candidates(_) | ReferenceOrigin::BorrowBounds(_) | ReferenceOrigin::OwnedPayload(_) | ReferenceOrigin::OwnedRecord { .. })) {
                     place.may_replace_reference();
+                    if let Some(writes) = &place.observed_writes { writes.changed(); }
                     place.unverified_writes.insert(&[], span);
                 }
             }

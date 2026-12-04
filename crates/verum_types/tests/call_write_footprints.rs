@@ -1409,6 +1409,48 @@ fn returned_exclusive_access_keeps_the_receiver_and_external_permissions() {
 }
 
 #[test]
+fn variant_mutation_keeps_only_the_previous_contents_lifetimes() {
+    let prelude = "
+        mount core.base.memory.replace;
+        type Buffer is Frozen(&Int) | Writable(Int);
+        implement Buffer {
+            fn open(&mut self) -> &mut Int {
+                let number = match *self { Frozen(old) => *old, Writable(old) => old };
+                let old = replace(self, Writable(number));
+                match self { Writable(value) => value, Frozen(_) => panic(\"promotion\") }
+            }
+        }";
+    for (body, expected) in [
+        ("fn repeat(mut buffer:Buffer) -> Buffer {
+            { let a = buffer.open(); *a = 3; }
+            { let b = buffer.open(); *b = 7; } buffer
+        }", None),
+        ("fn dangling(promote:Bool) -> Buffer {
+            let n=3; let mut buffer=Frozen(&n); if promote { let b=buffer.open(); *b=4; } buffer
+        }", Some("does not live long enough")),
+        ("fn keep(mut buffer:Buffer, change:fn(&mut Buffer)) -> Buffer {
+            change(&mut buffer); buffer
+          }",
+          Some("cannot establish the lifetime")),
+        ("fn shadow(mut buffer:Buffer, panic:fn(&mut Buffer)) -> Buffer {
+            panic(&mut buffer); buffer
+          }",
+          Some("cannot establish the lifetime")),
+    ] {
+        let replace = declaration(include_str!("../../../core/base/memory.vr"), "replace");
+        let reported = registered_errors([
+            ("core.base.memory", replace.into()),
+            ("consumer", format!("{prelude} {body}").into()),
+        ]);
+        match expected {
+            None => assert!(reported.is_empty(), "{body}: {reported:?}"),
+            Some(message) => assert!(reported.iter().any(|e| e.contains(message)),
+                "{body}: {reported:?}"),
+        }
+    }
+}
+
+#[test]
 fn moving_a_pattern_payload_preserves_its_known_origins() {
     let list = list_with_push();
     let maybe = declaration(include_str!("../../../core/base/maybe.vr"), "Maybe");

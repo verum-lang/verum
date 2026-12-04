@@ -615,9 +615,8 @@ impl TypeChecker {
         let ExprKind::Unary { op: UnOp::Deref, expr: input } = &unparen(subject).kind else {
             return Ok(None);
         };
-        let ExprKind::Path(path) = &unparen(input).kind else { return Ok(None) };
-        let Some(name) = path.as_ident() else { return Ok(None) };
-        let Some(declared) = self.ctx.env.lookup(&name.name) else { return Ok(None) };
+        let Some(name) = lexical_place_root(unparen(input)) else { return Ok(None) };
+        let Some(declared) = self.ctx.env.lookup(name) else { return Ok(None) };
         if !matches!(self.place_reference_head(&declared.ty, input.span)?,
             Type::Reference { mutable: true, .. }) {
             return Ok(None);
@@ -1807,6 +1806,12 @@ impl TypeChecker {
         if places.is_empty() { return None; }
         let mut bounds = if include_storage { places.clone() } else { List::new() };
         for place in places {
+            if include_storage && let Some(carried) = self.ctx.env.copied_input_payload_bounds(&place) {
+                for source in carried {
+                    if !bounds.contains(&source) { bounds.push(source); }
+                }
+                continue;
+            }
             if !self.ctx.env.storage_has_payload_origins(place.binding)
                 || !self.check_payload_origin_observation(&place, span) { return None; }
             for stored in self.ctx.env.referent_value_origins(&place)? {

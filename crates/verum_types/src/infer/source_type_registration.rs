@@ -66,6 +66,7 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) expected_callable: Option<(verum_ast::Span, Type)>,
     /// Collected only while checking one selected method in its declaring scope.
     pub(super) returned_loan_inputs: Option<super::reference_origin::ReturnedLoanInputs>,
+    pub(super) receiver_payload_writes: Option<(verum_ast::Span, Shared<crate::context::ReceiverPayloadWrites>)>,
     /// Each checked occurrence at this operator site received two scalar values.
     pub(super) scalar_binary_operands: Map<verum_ast::Span, bool>,
     /// The checked assignment can only retain the previous payload of its own field.

@@ -387,6 +387,12 @@ impl TypeChecker {
         use crate::context::ReferenceOrigin;
         if self.reference_mode(ty, span)?.is_some() {
             self.ctx.env.set_reference_origin(name, ReferenceOrigin::Parameter(span));
+            if name == "self"
+                && let Some((parameter, writes)) = &self.source_type_registration.receiver_payload_writes
+                && *parameter == span
+            {
+                self.ctx.env.observe_receiver_writes(span, writes.clone());
+            }
         } else if self.carries_stored_loan(ty) {
             // The incoming value may carry its caller's loans. At entry it
             // contains no loans from this activation. Borrowing the local

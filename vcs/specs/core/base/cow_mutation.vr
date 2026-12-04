@@ -20,21 +20,26 @@ fn probe_borrowed_once() -> Int {
     unsafe { COPIES = 0; }
     let original = Tracked { marker: 11 };
     let mut cow = Cow.borrowed(&original);
-    let promoted = cow.to_mut();
-    let before = promoted.marker;
-    promoted.marker = 19;
-    if before != 11 || promoted.marker != 19 || original.marker != 11 { return 1; }
-    if unsafe { COPIES } == 1 { 73 } else { 2 }
+    if !cow.is_borrowed() { return 1; }
+    {
+        let promoted = cow.to_mut();
+        if promoted.marker != 11 { return 2; }
+        promoted.marker = 19;
+    }
+    if !cow.is_owned() || unsafe { COPIES } != 1 { return 3; }
+    { let again = cow.to_mut(); again.marker = again.marker + 4; }
+    if cow.as_ref().marker == 23 && original.marker == 11 && unsafe { COPIES } == 1 { 73 } else { 4 }
 }
 
 fn probe_owned_once() -> Int {
     unsafe { COPIES = 0; }
     let mut cow = Cow.owned(Tracked { marker: 29 });
-    let current = cow.to_mut();
-    let before = current.marker;
-    current.marker = 41;
-    if before != 29 || current.marker != 41 { return 3; }
-    if unsafe { COPIES } == 0 { 73 } else { 4 }
+    {
+        let current = cow.to_mut();
+        if current.marker != 29 { return 5; }
+        current.marker = 41;
+    }
+    if cow.as_ref().marker == 41 && unsafe { COPIES } == 0 { 73 } else { 6 }
 }
 
 fn main() -> Int {

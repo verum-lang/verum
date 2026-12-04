@@ -151,6 +151,7 @@ enum ReceiverOperation {
     ReborrowClosedStorage,
     BorrowSlot,
     ReadGuard,
+    PreserveSumPayload,
 }
 
 struct PreparedReceiver {
@@ -264,14 +265,11 @@ impl TypeChecker {
             return Some(ReceiverLoanWrites::Fields(List::new()));
         }
         let (record, arguments) = self.conversion_nominal_head(&inner)?;
-        if !matches!(
-            self.source_type_registration
-                .completed_declaration(&record)?
-                .body,
-            TypeDeclBody::Record(_)
-        ) {
-            return None;
-        }
+        let sum = match &self.source_type_registration.completed_declaration(&record)?.body {
+            TypeDeclBody::Record(_) => false,
+            TypeDeclBody::Variant(_) => true,
+            _ => return None,
+        };
         let carrier = self.declared_runtime_storage_carrier(&record);
         let element_parameter = carrier.is_some()
             && matches!((arguments, self.type_registry.lookup_call_target(span)),
@@ -280,7 +278,7 @@ impl TypeChecker {
                         && self.unifier.apply(return_type) == Type::Unit);
         let borrowed_slot = self.type_registry.callable_declaration(span)
             .is_some_and(|(_, declaration)| slot_borrow::projection(declaration).is_some());
-        if carrier.is_none() && !borrowed_slot {
+        if !sum && carrier.is_none() && !borrowed_slot {
             let fields = self.resolve_to_record_type(&inner)?;
             if !fields.values().any(|field| match field {
                 Type::Reference { mutable: true, inner } => matches!(inner.as_ref(), Type::DynProtocol { .. })
@@ -298,6 +296,7 @@ impl TypeChecker {
         }
         let (owner, source, operation) =
             self.receiver_forwarding_target(span, &inner, element_parameter)?;
+        if sum && operation != ReceiverOperation::PreserveSumPayload { return None; }
         let previous = self
             .source_type_registration
             .receiver_proofs
@@ -403,7 +402,7 @@ impl PreparedReceiver {
             };
             // Only the last checked body still owns every expression receipt
             // in this registry. Generated declarations can share source spans.
-            let already_checked = root_module
+            let already_checked = operation != ReceiverOperation::PreserveSumPayload && root_module
                 && self.last_checked.as_ref().map(SourceFunction::identity) == Some(selected.identity());
             if !already_checked {
                 let item = &selected.source.module().items[selected.item];
@@ -413,12 +412,22 @@ impl PreparedReceiver {
                 // visited method. This private checker needs only this body's
                 // expression facts. Keep conflicting sites within that body
                 // ambiguous, without combining them with earlier invocations.
+                if root_module {
+                    self.last_checked = None;
+                }
                 checker.type_registry.clear();
                 checker.deref_adjustments.clear();
                 checker.source_type_registration.payload_preserving_assignments.clear();
                 // Keep the selected implementation's associated types and
                 // witnesses in scope, isolating this method's expression facts.
+                let observed = (operation == ReceiverOperation::PreserveSumPayload)
+                    .then(|| Shared::new(crate::context::ReceiverPayloadWrites::default()));
+                if let Some(writes) = &observed {
+                    checker.source_type_registration.receiver_payload_writes =
+                        Some((selected.declaration().params.first()?.span, writes.clone()));
+                }
                 let checked = checker.check_selected_impl_member(implementation, selected.declaration());
+                checker.source_type_registration.receiver_payload_writes = None;
                 if checked.is_err()
                     || !checker.take_deferred_errors().is_empty()
                     || !checker.diagnostic_sources().is_empty()
@@ -428,6 +437,7 @@ impl PreparedReceiver {
                     self.reusable = false;
                     return None;
                 }
+                if observed.is_some_and(|writes| !writes.preserves_bounds()) { return None; }
                 if root_module {
                     self.last_checked = Some(selected.clone());
                 }
@@ -443,6 +453,10 @@ impl PreparedReceiver {
             } else {
                 None
             };
+            if operation == ReceiverOperation::PreserveSumPayload {
+                pending.push(Visit::Leave { source: selected, inside_field, operation });
+                continue;
+            }
             if operation == ReceiverOperation::BorrowSlot {
                 let guards = checker.slot_borrow_guards(selected.declaration(), &mut remaining)?;
                 pending.push(Visit::Leave { source: selected, inside_field, operation });
@@ -575,6 +589,17 @@ impl TypeChecker {
         }
         let owner = owner.clone();
         let selected = self.selected_callable_source(span, &owner, declaration)?;
+        if params.is_empty() && matches!(return_type.as_ref(), Type::Reference { mutable: true, inner }
+            if !self.may_supply_call_borrow(inner))
+            && matches!(selected.declaration().params.as_slice(), [p] if matches!(p.kind, verum_ast::FunctionParamKind::SelfRefMut))
+            && super::has_explicit_source_semantics(selected.declaration())
+            && self.conversion_nominal_head(receiver).is_some_and(|(key, _)|
+                self.source_type_registration.completed_declaration(&key)
+                    .is_some_and(|decl| matches!(decl.body, TypeDeclBody::Variant(_))))
+            && !self.may_expose_external_exclusive(receiver)
+        {
+            return Some((owner, selected, ReceiverOperation::PreserveSumPayload));
+        }
         if params.is_empty() && matches!(return_type.as_ref(), Type::Reference { mutable: true, .. })
             && slot_borrow::projection(selected.declaration()).is_some() {
             return Some((owner, selected, ReceiverOperation::BorrowSlot));
