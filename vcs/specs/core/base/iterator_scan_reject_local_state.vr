@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, state, references
+module public_scan_escape;
+mount core.base.iterator.{Iterator, once};
+mount core.base.maybe.Maybe;
+type Count is { sum: Int };
+fn lend(state: &mut Count, item: Int) -> Maybe<&Int> { Maybe.Some(&state.sum) }
+fn escape() -> &Int {
+    let mut cursor = once(4).scan(Count { sum: 1 }, lend);
+    match cursor.next() { Maybe.Some(value) => value, Maybe.None => unreachable() }
+}

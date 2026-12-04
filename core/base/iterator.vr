@@ -2421,12 +2421,26 @@ implement<I: Iterator + Clone> Iterator for CycleIter<I> {
     }
 }
 
+fn run_scan_step<St, T, B, F: fn(&mut St, T) -> Maybe<B>>(
+    callback: &F, state: &mut St, item: T,
+) -> Maybe<B> {
+    (*callback)(state, item)
+}
+
+fn advance_scan<I: Iterator, St, B, F: fn(&mut St, I.Item) -> Maybe<B>>(
+    callback: &F, state: &mut St, source: &mut I,
+) -> Maybe<B> {
+    match source.next() {
+        Maybe.Some(item) => run_scan_step<St, I.Item, B, F>(callback, state, item),
+        Maybe.None => Maybe.None,
+    }
+}
+
 implement<I: Iterator, St, B, F: fn(&mut St, I.Item) -> Maybe<B>> Iterator for ScanIter<I, St, F> {
     type Item = B;
 
     fn next(&mut self) -> Maybe<B> {
-        let item = self.iter.next()?;
-        (self.f)(&mut self.state, item)
+        advance_scan<I, St, B, F>(&self.f, &mut self.state, &mut self.iter)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {

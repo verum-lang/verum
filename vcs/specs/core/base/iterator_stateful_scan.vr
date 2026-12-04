@@ -1,0 +1,51 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, state, references
+module public_stateful_scan;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+static mut CALLS: Int = 0;
+static mut POLLS: Int = 0;
+type Pulse is { turn: Int };
+implement Iterator for Pulse {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        self.turn += 1;
+        unsafe { POLLS = 10 * POLLS + self.turn; }
+        match self.turn {
+            1 => Maybe.Some(2),
+            3 => Maybe.Some(3),
+            4 => Maybe.Some(7),
+            5 => Maybe.Some(5),
+            _ => Maybe.None,
+        }
+    }
+}
+type Count is { sum: Int };
+fn tally(state: &mut Count, item: Int) -> Maybe<Int> {
+    unsafe { CALLS = 10 * CALLS + item; }
+    state.sum += item;
+    if item == 3 { Maybe.None } else { Maybe.Some(state.sum) }
+}
+fn probe_states() -> Int {
+    unsafe { CALLS = 0; POLLS = 0; }
+    let mut cursor = (Pulse { turn: 0 }).scan(Count { sum: 0 }, tally);
+    let mut i = 0;
+    let mut values = 0;
+    while i < 5 {
+        let value = match cursor.next() { Maybe.Some(x) => x, Maybe.None => 0 };
+        values = values * 100 + value;
+        i += 1;
+    }
+    if values == 200001217 && unsafe { POLLS == 12345 && CALLS == 2375 } { 73 } else { 0 }
+}
+type Holding is { outside: &Int };
+fn existing(state: &mut Holding, item: Int) -> Maybe<&Int> { Maybe.Some(state.outside) }
+fn probe_existing() -> Int {
+    let n = 73;
+    let mut cursor = (Pulse { turn: 0 }).scan(Holding { outside: &n }, existing);
+    match cursor.next() { Maybe.Some(value) => *value, Maybe.None => 0 }
+}
+fn main() { assert_eq(probe_states(), 73); assert_eq(probe_existing(), 73); }
