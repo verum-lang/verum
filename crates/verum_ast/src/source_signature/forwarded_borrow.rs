@@ -38,13 +38,26 @@ pub struct BorrowedCallField {
     pub mutable: bool,
 }
 
-pub fn checked_forwarded_borrowed_call(function: &FunctionDecl) -> Option<&ForwardedBorrowedCall> {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ForwardedReceiver {
+    Field,
+    DereferencedField,
+}
+
+pub fn checked_forwarded_borrowed_call(
+    function: &FunctionDecl,
+) -> Option<(&ForwardedBorrowedCall, ForwardedReceiver)> {
     function
         .generic_where_clause
         .iter()
         .flat_map(|clause| &clause.predicates)
         .find_map(|predicate| match &predicate.kind {
-            WherePredicateKind::ForwardedBorrowedCall(call) => Some(call),
+            WherePredicateKind::ForwardedBorrowedCall(call) => {
+                Some((call, ForwardedReceiver::Field))
+            }
+            WherePredicateKind::ReborrowedFieldCall(call) => {
+                Some((call, ForwardedReceiver::DereferencedField))
+            }
             _ => None,
         })
 }
@@ -52,22 +65,26 @@ pub fn checked_forwarded_borrowed_call(function: &FunctionDecl) -> Option<&Forwa
 pub fn set_checked_forwarded_borrowed_call(
     function: &mut FunctionDecl,
     call: ForwardedBorrowedCall,
+    receiver: ForwardedReceiver,
 ) {
+    let kind = match receiver {
+        ForwardedReceiver::Field => WherePredicateKind::ForwardedBorrowedCall(call),
+        ForwardedReceiver::DereferencedField => WherePredicateKind::ReborrowedFieldCall(call),
+    };
     let span = function.span;
     let clause = function
         .generic_where_clause
         .get_or_insert_with(|| WhereClause::empty(span));
-    if let Some(predicate) = clause
-        .predicates
-        .iter_mut()
-        .find(|predicate| matches!(predicate.kind, WherePredicateKind::ForwardedBorrowedCall(_)))
-    {
-        predicate.kind = WherePredicateKind::ForwardedBorrowedCall(call);
+    if let Some(predicate) = clause.predicates.iter_mut().find(|predicate| {
+        matches!(
+            predicate.kind,
+            WherePredicateKind::ForwardedBorrowedCall(_)
+                | WherePredicateKind::ReborrowedFieldCall(_)
+        )
+    }) {
+        predicate.kind = kind;
     } else {
-        clause.predicates.push(WherePredicate {
-            kind: WherePredicateKind::ForwardedBorrowedCall(call),
-            span,
-        });
+        clause.predicates.push(WherePredicate { kind, span });
     }
 }
 

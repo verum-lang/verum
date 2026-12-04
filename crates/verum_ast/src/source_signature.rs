@@ -23,7 +23,7 @@ pub use borrowed_parameter_results::{
 };
 mod forwarded_borrow;
 pub use forwarded_borrow::{
-    BorrowedCallField, ForwardedBorrowedCall, checked_forwarded_borrowed_call,
+    BorrowedCallField, ForwardedBorrowedCall, ForwardedReceiver, checked_forwarded_borrowed_call,
     set_checked_forwarded_borrowed_call,
 };
 mod consumed_results;
@@ -85,6 +85,7 @@ pub struct SourceConstraintFeatures {
     pub implementation_parameter_results: bool,
     pub shared_receiver_origin: bool,
     pub forwarded_borrowed_call: bool,
+    pub reborrowed_field_call: bool,
     pub awaited_parameter_results: bool,
     pub implementation_receiver_applications: bool,
     pub awaited_factory_results: bool,
@@ -649,6 +650,7 @@ struct SignatureScan {
     uses_implementation_parameter_results: bool,
     uses_shared_receiver_origin: bool,
     uses_forwarded_borrowed_call: bool,
+    uses_reborrowed_field_call: bool,
     uses_awaited_parameter_results: bool,
     uses_implementation_receiver_applications: bool,
     uses_awaited_factory_results: bool,
@@ -681,6 +683,7 @@ impl SignatureScan {
             implementation_parameter_results: self.uses_implementation_parameter_results,
             shared_receiver_origin: self.uses_shared_receiver_origin,
             forwarded_borrowed_call: self.uses_forwarded_borrowed_call,
+            reborrowed_field_call: self.uses_reborrowed_field_call,
             awaited_parameter_results: self.uses_awaited_parameter_results,
             implementation_receiver_applications: self.uses_implementation_receiver_applications,
             awaited_factory_results: self.uses_awaited_factory_results,
@@ -710,6 +713,7 @@ impl SignatureScan {
             uses_implementation_parameter_results: false,
             uses_shared_receiver_origin: false,
             uses_forwarded_borrowed_call: false,
+            uses_reborrowed_field_call: false,
             uses_awaited_parameter_results: false,
             uses_implementation_receiver_applications: false,
             uses_awaited_factory_results: false,
@@ -966,7 +970,7 @@ impl Visitor for SignatureScan {
             WherePredicateKind::SharedReceiverOrigin(_) => {
                 self.fail("shared receiver origin belongs to the method generic where clause");
             }
-            WherePredicateKind::ForwardedBorrowedCall(_) => {
+            WherePredicateKind::ForwardedBorrowedCall(_) | WherePredicateKind::ReborrowedFieldCall(_) => {
                 self.fail("a forwarded borrowed call belongs to the method's generic where clause");
             }
             WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) => {
@@ -1161,11 +1165,15 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate shared receiver result origin");
                     }
                     saw_shared_receiver_origin = true;
-                } else if let WherePredicateKind::ForwardedBorrowedCall(call) = &predicate.kind {
+                } else if let WherePredicateKind::ForwardedBorrowedCall(call)
+                    | WherePredicateKind::ReborrowedFieldCall(call) = &predicate.kind {
+                    let dereferenced = matches!(predicate.kind, WherePredicateKind::ReborrowedFieldCall(_));
+                    self.uses_reborrowed_field_call |= dereferenced;
                     self.uses_forwarded_borrowed_call = true;
                     if self.validate
                         && (self.nominal_depth != 0
                             || saw_forwarded_borrowed_call
+                            || dereferenced && !matches!(function.params.as_slice(), [p] if matches!(p.kind, crate::FunctionParamKind::SelfRefMut))
                             || !forwarded_borrow::valid(function, call))
                     {
                         self.fail("invalid or duplicate forwarded borrowed call on a selected implementation method");

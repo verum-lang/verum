@@ -1,6 +1,8 @@
 //! A current sidecar must not turn absent archive call obligations into none.
 #[path = "fixtures/consumed_static_factory.rs"]
 mod consumed_static_factory;
+#[path = "fixtures/reborrowed_field_calls.rs"]
+mod reborrowed_field_calls;
 #[path = "fixtures/shared_receiver_results.rs"]
 mod shared_receiver_results;
 #[path = "fixtures/accumulator_mutators.rs"]
@@ -468,6 +470,56 @@ fn a_composed_transition_requires_each_component_in_the_reopened_archive() {
                 }
             }
         }
+    }
+}
+
+fn execute_imported_program(
+    source: &str,
+    metadata: &CoreMetadata,
+    decoded: &VbcModule,
+    generator: &VbcCodegen,
+) {
+    let mut consumer = parse(source);
+    let mut checker = TypeChecker::new_with_core(Shared::new(metadata.clone()).into_arc());
+    checker.register_primitives();
+    let mut registry = verum_modules::ModuleRegistry::new();
+    registry.register(verum_modules::ModuleInfo::new(
+        verum_modules::ModuleId::new(0),
+        verum_modules::ModulePath::from_str(OWNER),
+        parse(""),
+        verum_ast::FileId::new(0),
+        Text::new(),
+    ));
+    checker.set_module_registry_direct(registry);
+    checker.set_current_module_path("archive.client");
+    checker.register_stdlib_types_for_module(&consumer);
+    let failed = errors(&mut checker, source);
+    assert!(
+        failed.is_empty() && checker.diagnostics().iter().all(|d| !d.is_error()),
+        "{failed:?} {:?}",
+        checker.diagnostics()
+    );
+    checker.commit_resolved_call_targets(&mut consumer);
+    let mut output = VbcCodegen::with_config(CodegenConfig::new("archive.client"));
+    output.import_functions(&generator.export_functions());
+    output
+        .import_bootstrap_nominal_dependencies(&[&consumer], &[decoded])
+        .unwrap();
+    output.import_archive_module_types(decoded);
+    let relocation = decoded.functions.iter().map(|f| (f.id.0, f.id)).collect();
+    output.merge_archive_function_bodies(decoded, &relocation);
+    output.collect_unit_declarations(&[&consumer]).unwrap();
+    output
+        .compile_unit_items(&[&consumer], verum_vbc::codegen::ItemFailurePolicy::Strict)
+        .unwrap();
+    let linked = output.finalize_module_from_state().unwrap();
+    let program = verum_vbc::serialize::serialize_module(&linked).unwrap();
+    let restored = verum_vbc::deserialize::deserialize_module_validated(&program).unwrap();
+    for image in [linked, restored] {
+        let entry = image.find_function_by_name("archive.client.main").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
     }
 }
 
@@ -1949,8 +2001,9 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
     use verum_ast::source_signature::{
         BorrowedCallField, ForwardedBorrowedCall, checked_forwarded_borrowed_call,
     };
-    let proof =
+    let (proof, receiver) =
         checked_forwarded_borrowed_call(method).expect("a checked call on the worker field");
+    assert_eq!(receiver, verum_ast::source_signature::ForwardedReceiver::Field);
     assert_eq!(
         proof,
         &ForwardedBorrowedCall {
@@ -1970,7 +2023,7 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
         let mut invalid = proof.clone();
         invalid.arguments[0].field = field.into();
         invalid.protocol = protocol.into();
-        verum_ast::source_signature::set_checked_forwarded_borrowed_call(&mut candidate, invalid);
+        verum_ast::source_signature::set_checked_forwarded_borrowed_call(&mut candidate, invalid, receiver);
         assert!(verum_ast::source_signature::validate_source_signature(&candidate, true).is_err());
     }
     let condition = ConsumedApplicationCondition {

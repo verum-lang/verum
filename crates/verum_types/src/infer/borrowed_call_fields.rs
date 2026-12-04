@@ -1,30 +1,15 @@
 use crate::context::{ReturnedValue, ReturnedValueNode as Node};
 use crate::core_metadata::ReceiverKind;
 use crate::infer::TypeChecker;
-use verum_ast::source_signature::{BorrowedCallField, ForwardedBorrowedCall};
+use verum_ast::source_signature::{BorrowedCallField, ForwardedBorrowedCall, ForwardedReceiver};
 use verum_ast::{ExprKind, FunctionDecl};
 use verum_common::{List, Set};
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(in crate::infer) enum ForwardedReceiver {
-    Field,
-    DereferencedField,
-}
 
 impl TypeChecker {
     /// Resolve a single call from its checked expression graph. An argument
     /// borrowed from another receiver field belongs to that field when the
     /// selected implementation is instantiated in the importing module.
     pub(in crate::infer) fn forwarded_borrowed_call(
-        &self,
-        body: &ReturnedValue,
-    ) -> Option<ForwardedBorrowedCall> {
-        let (call, receiver) = self.source_forwarded_borrowed_call(body)?;
-        // The published field-call signature describes a call on the field itself.
-        (receiver == ForwardedReceiver::Field).then_some(call)
-    }
-
-    pub(in crate::infer) fn source_forwarded_borrowed_call(
         &self,
         body: &ReturnedValue,
     ) -> Option<(ForwardedBorrowedCall, ForwardedReceiver)> {
@@ -106,7 +91,7 @@ impl TypeChecker {
     pub(in crate::infer) fn checked_field_forwarder(
         &self,
         method: &FunctionDecl,
-    ) -> Option<ForwardedBorrowedCall> {
+    ) -> Option<(ForwardedBorrowedCall, ForwardedReceiver)> {
         if !matches!(method.params.as_slice(), [receiver] if matches!(receiver.kind,
             verum_ast::FunctionParamKind::SelfRef | verum_ast::FunctionParamKind::SelfRefMut))
             || !method.generics.is_empty()
@@ -119,6 +104,15 @@ impl TypeChecker {
             return None;
         }
         let body = crate::infer::returned_values::returned_value(self, method)?;
-        self.forwarded_borrowed_call(&body)
+        let (call, projection) = self.forwarded_borrowed_call(&body)?;
+        if projection == ForwardedReceiver::DereferencedField
+            && !matches!(
+                method.params[0].kind,
+                verum_ast::FunctionParamKind::SelfRefMut
+            )
+        {
+            return None;
+        }
+        Some((call, projection))
     }
 }

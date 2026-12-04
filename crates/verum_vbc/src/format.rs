@@ -214,7 +214,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.113 destroys erased Heap values with their allocating declaration.
 /// VBC 2.114 carries checked write bounds for unary mutable receiver methods.
 /// VBC 2.115 records the checked origins retained by a selected shared receiver method.
-pub const VERSION_MINOR: u16 = 115;
+/// VBC 2.116 checks borrowed calls through exclusive references stored in fields.
+pub const VERSION_MINOR: u16 = 116;
+pub const REBORROWED_FIELD_CALL_VERSION: u16 = 116;
 pub const SHARED_RECEIVER_ORIGIN_VERSION: u16 = 115;
 pub const RECEIVER_WRITES_VERSION: u16 = 114;
 pub const HEAP_SLOT_DROP_VERSION: u16 = 113;

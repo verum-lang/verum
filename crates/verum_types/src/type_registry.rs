@@ -38,6 +38,7 @@
 //! }
 //! ```
 
+use verum_ast::source_signature::{ForwardedBorrowedCall, ForwardedReceiver};
 use verum_ast::span::Span;
 use verum_common::{List, Map, Maybe, Set, Shared, Text};
 
@@ -146,7 +147,7 @@ pub struct TypeRegistry {
     checked_awaited_parameter_bodies: Map<Span, bool>,
     awaited_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
     shared_receiver_origins: Map<Span, verum_ast::source_signature::SharedReceiverOrigin>,
-    forwarded_borrowed_calls: Map<Span, verum_ast::source_signature::ForwardedBorrowedCall>,
+    forwarded_borrowed_calls: Map<Span, (ForwardedBorrowedCall, ForwardedReceiver)>,
 }
 
 impl TypeRegistry {
@@ -169,7 +170,7 @@ impl TypeRegistry {
     pub(crate) fn set_forwarded_borrowed_call(
         &mut self,
         method: Span,
-        forwarder: Option<verum_ast::source_signature::ForwardedBorrowedCall>,
+        forwarder: Option<(ForwardedBorrowedCall, ForwardedReceiver)>,
     ) {
         if let Some(forwarder) = forwarder {
             self.forwarded_borrowed_calls.insert(method, forwarder);
@@ -181,7 +182,7 @@ impl TypeRegistry {
     pub(crate) fn forwarded_borrowed_call(
         &self,
         method: Span,
-    ) -> Option<&verum_ast::source_signature::ForwardedBorrowedCall> {
+    ) -> Option<&(ForwardedBorrowedCall, ForwardedReceiver)> {
         self.forwarded_borrowed_calls.get(&method)
     }
 

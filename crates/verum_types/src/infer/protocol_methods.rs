@@ -337,7 +337,7 @@ impl TypeChecker {
                     if matches!(
                         predicate.kind,
                         verum_ast::ty::WherePredicateKind::SharedReceiverOrigin(_)
-                        | verum_ast::ty::WherePredicateKind::ForwardedBorrowedCall(_)
+                        | verum_ast::ty::WherePredicateKind::ForwardedBorrowedCall(_) | verum_ast::ty::WherePredicateKind::ReborrowedFieldCall(_)
                     ) {
                         continue;
                     }

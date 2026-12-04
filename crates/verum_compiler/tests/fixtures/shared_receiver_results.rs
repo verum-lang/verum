@@ -177,53 +177,7 @@ fn a_shared_methods_checked_result_survives_an_independent_import() {
             }
         }
         if !interface {
-            execute_import(&metadata, &decoded, &generator);
+            execute_imported_program(&format!("{PREFIX} {CALLER}"), &metadata, &decoded, &generator);
         }
-    }
-}
-
-fn execute_import(metadata: &CoreMetadata, decoded: &VbcModule, generator: &VbcCodegen) {
-    let source = format!("{PREFIX} {CALLER}");
-    let mut consumer = parse(&source);
-    let mut checker = TypeChecker::new_with_core(Shared::new(metadata.clone()).into_arc());
-    checker.register_primitives();
-    let mut registry = verum_modules::ModuleRegistry::new();
-    registry.register(verum_modules::ModuleInfo::new(
-        verum_modules::ModuleId::new(0),
-        verum_modules::ModulePath::from_str(OWNER),
-        parse(""),
-        verum_ast::FileId::new(0),
-        Text::new(),
-    ));
-    checker.set_module_registry_direct(registry);
-    checker.set_current_module_path("archive.client");
-    checker.register_stdlib_types_for_module(&consumer);
-    let failed = errors(&mut checker, &source);
-    assert!(
-        failed.is_empty() && checker.diagnostics().iter().all(|d| !d.is_error()),
-        "{failed:?} {:?}",
-        checker.diagnostics()
-    );
-    checker.commit_resolved_call_targets(&mut consumer);
-    let mut output = VbcCodegen::with_config(CodegenConfig::new("archive.client"));
-    output.import_functions(&generator.export_functions());
-    output
-        .import_bootstrap_nominal_dependencies(&[&consumer], &[decoded])
-        .unwrap();
-    output.import_archive_module_types(decoded);
-    let relocation = decoded.functions.iter().map(|f| (f.id.0, f.id)).collect();
-    output.merge_archive_function_bodies(decoded, &relocation);
-    output.collect_unit_declarations(&[&consumer]).unwrap();
-    output
-        .compile_unit_items(&[&consumer], verum_vbc::codegen::ItemFailurePolicy::Strict)
-        .unwrap();
-    let linked = output.finalize_module_from_state().unwrap();
-    let program = verum_vbc::serialize::serialize_module(&linked).unwrap();
-    let restored = verum_vbc::deserialize::deserialize_module_validated(&program).unwrap();
-    for image in [linked, restored] {
-        let entry = image.find_function_by_name("archive.client.main").unwrap();
-        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(image.into()).unwrap();
-        vm.run_global_ctors().unwrap();
-        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
     }
 }

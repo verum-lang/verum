@@ -103,7 +103,7 @@ impl TypeChecker {
         site: Span,
         remaining: &mut usize,
     ) -> Option<List<Text>> {
-        use super::borrowed_call_fields::ForwardedReceiver;
+        use verum_ast::source_signature::ForwardedReceiver;
         use crate::infer::protocol_methods::ProtocolMethodReceiver;
         let graph = Shared::new(parking_lot::RwLock::new(
             self.module_registry.read().clone(),
@@ -205,10 +205,9 @@ impl TypeChecker {
             }
             *remaining = remaining.checked_sub(block.items.len())?;
             let (forwarder, projected_receiver) = if function.body.is_none() {
-                // This member belongs to the exact selected implementation. An
-                // older declaration cannot describe which inline field is lent.
-                let call = verum_ast::source_signature::checked_forwarded_borrowed_call(function)?;
-                (call.clone(), ForwardedReceiver::Field)
+                let (call, receiver) =
+                    verum_ast::source_signature::checked_forwarded_borrowed_call(function)?;
+                (call.clone(), receiver)
             } else {
                 let source = self.callable_source_module(&owner)?;
                 *remaining = remaining.checked_sub(source.module().items.len())?;
@@ -239,7 +238,7 @@ impl TypeChecker {
                     }
                     return Some(path);
                 }
-                checker.source_forwarded_borrowed_call(&body)?
+                checker.forwarded_borrowed_call(&body)?
             };
             *remaining = remaining.checked_sub(forwarder.arguments.len())?;
             if forwarder.mutable_receiver && mode != ReceiverKind::SelfMut {

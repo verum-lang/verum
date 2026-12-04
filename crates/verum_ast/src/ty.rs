@@ -1496,6 +1496,9 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     ReceiverWrites(crate::source_signature::ReceiverWriteContract),
     /// A selected shared method retains its receiver or previously stored field references.
     SharedReceiverOrigin(crate::source_signature::SharedReceiverOrigin),
+    /// The selected implementation borrows the target of an exclusive reference
+    /// held in a field, together with arguments borrowed from sibling fields.
+    ReborrowedFieldCall(crate::source_signature::ForwardedBorrowedCall),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children
