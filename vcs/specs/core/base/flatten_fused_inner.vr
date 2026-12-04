@@ -1,0 +1,67 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, associated-types
+module public_fused_flatten;
+mount core.base.iterator.{Iterator, IntoIterator, FusedIterator, FlattenIter};
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Drop;
+
+static mut RETIRED: Int = 0;
+
+type affine Burst is { seed: Int, turn: Int };
+implement Iterator for Burst {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        self.turn += 1;
+        if self.turn == 1 { Maybe.Some(self.seed) }
+        else if self.turn == 3 { Maybe.Some(99) }
+        else { Maybe.None }
+    }
+}
+implement Drop for Burst {
+    fn drop(&mut self) { unsafe { RETIRED = RETIRED * 10 + self.seed; } }
+}
+
+type Page is { seed: Int };
+implement IntoIterator for Page {
+    type Item = Int;
+    type IntoIter = Burst;
+    fn into_iter(self) -> Burst { Burst { seed: self.seed, turn: 0 } }
+}
+
+type Pages is { supplied: Int };
+implement Iterator for Pages {
+    type Item = Page;
+    fn next(&mut self) -> Maybe<Page> {
+        self.supplied += 1;
+        if self.supplied == 1 { Maybe.Some(Page { seed: 7 }) }
+        else if self.supplied == 2 { Maybe.Some(Page { seed: 3 }) }
+        else { Maybe.None }
+    }
+}
+implement FusedIterator for Pages {}
+
+fn require_fused<I: FusedIterator>(cursor: &I) {}
+fn digit(value: Maybe<Int>) -> Int {
+    match value { Maybe.Some(x) => x, Maybe.None => -1 }
+}
+fn probe_flatten() -> Int {
+    unsafe { RETIRED = 0; }
+    let mut pages: FlattenIter<Pages, Burst> = (Pages { supplied: 0 }).flatten();
+    require_fused(&pages);
+    let first = digit(pages.next());
+    let before_retirement = unsafe { RETIRED };
+    let second = digit(pages.next());
+    let replaced = unsafe { RETIRED };
+    let end = digit(pages.next());
+    let still_done = digit(pages.next());
+    if first == 7 && second == 3 && end == -1 && still_done == -1
+        && before_retirement == 0 && replaced == 7 && unsafe { RETIRED == 73 } {
+        73
+    } else {
+        1
+    }
+}
+fn main() { assert_eq(probe_flatten(), 73); }

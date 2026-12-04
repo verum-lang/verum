@@ -1346,7 +1346,7 @@ implement<A: FusedIterator, B: FusedIterator> FusedIterator for ZipIter<A, B> {}
 implement<I: FusedIterator, U: Iterator, F: fn(I.Item) -> U> FusedIterator for FlatMapIter<I, U, F> {}
 
 /// FlattenIter is fused if the outer iterator is fused.
-implement<I: FusedIterator, U: Iterator> FusedIterator for FlattenIter<I, U> {}
+implement<T: IntoIterator<IntoIter = U>, I: FusedIterator<Item = T>, U: Iterator> FusedIterator for FlattenIter<I, U> {}
 
 /// InterleaveIter is fused if both inner iterators are fused.
 implement<T, A: FusedIterator<Item = T>, B: FusedIterator<Item = T>> FusedIterator for InterleaveIter<A, B> {}
@@ -2541,22 +2541,36 @@ implement<I: Iterator, G: fn() -> I.Item> Iterator for IntersperseWithIter<I, G>
     }
 }
 
-implement<I: Iterator, U: Iterator> Iterator for FlattenIter<I, U>
-where I.Item: IntoIterator<IntoIter = U> {
+fn advance_flatten<T: IntoIterator<IntoIter = U>, I: Iterator<Item = T>, U: Iterator>(
+    outer: &mut I,
+    slot: &mut Maybe<U>,
+) -> Maybe<U.Item> {
+    loop {
+        match slot.as_mut() {
+            Maybe.Some(inner) => match inner.next() {
+                Maybe.Some(value) => return Maybe.Some(value),
+                Maybe.None => {},
+            },
+            Maybe.None => {},
+        };
+        match outer.next() {
+            Maybe.Some(item) => {
+                core.base.memory.drop(core.base.memory.replace(slot, Maybe.Some(item.into_iter())));
+            },
+            Maybe.None => {
+                // A non-fused inner cursor can yield again if polled after None.
+                core.base.memory.drop(slot.take());
+                return Maybe.None;
+            }
+        }
+    }
+}
+
+implement<T: IntoIterator<IntoIter = U>, I: Iterator<Item = T>, U: Iterator> Iterator for FlattenIter<I, U> {
     type Item = U.Item;
 
     fn next(&mut self) -> Maybe<U.Item> {
-        loop {
-            if let Maybe.Some(ref mut inner) = self.inner {
-                if let Maybe.Some(x) = inner.next() {
-                    return Maybe.Some(x);
-                }
-            }
-            match self.outer.next() {
-                Maybe.Some(item) => self.inner = Maybe.Some(item.into_iter()),
-                Maybe.None => return Maybe.None,
-            }
-        }
+        advance_flatten<T, I, U>(&mut self.outer, &mut self.inner)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -2574,8 +2588,7 @@ where I.Item: IntoIterator<IntoIter = U> {
     }
 }
 
-implement<I: Iterator, U: Iterator> IntoIterator for FlattenIter<I, U>
-where I.Item: IntoIterator<IntoIter = U> {
+implement<T: IntoIterator<IntoIter = U>, I: Iterator<Item = T>, U: Iterator> IntoIterator for FlattenIter<I, U> {
     type Item = U.Item;
     type IntoIter = FlattenIter<I, U>;
     fn into_iter(self) -> FlattenIter<I, U> { self }

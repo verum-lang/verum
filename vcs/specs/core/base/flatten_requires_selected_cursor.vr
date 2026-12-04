@@ -1,0 +1,33 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E405
+// @tags: iterator, associated-types
+module incompatible_flatten;
+mount core.base.iterator.{Iterator, IntoIterator, FusedIterator, FlattenIter};
+mount core.base.maybe.Maybe;
+
+type Children is ();
+implement Iterator for Children {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> { Maybe.None }
+}
+type Page is ();
+implement IntoIterator for Page {
+    type Item = Int;
+    type IntoIter = Children;
+    fn into_iter(self) -> Children { Children() }
+}
+type Pages is ();
+implement Iterator for Pages {
+    type Item = Page;
+    fn next(&mut self) -> Maybe<Page> { Maybe.None }
+}
+implement FusedIterator for Pages {}
+type Other is ();
+implement Iterator for Other {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> { Maybe.None }
+}
+fn require_fused<I: FusedIterator>(cursor: &I) {}
+fn incompatible(cursor: &FlattenIter<Pages, Other>) { require_fused(cursor); }
