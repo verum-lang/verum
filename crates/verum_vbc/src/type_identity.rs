@@ -144,11 +144,7 @@ fn normalize(
                 TypeRef::Instantiated { args, .. } => args.as_slice(),
                 _ => &[],
             };
-            let scalar = id.well_known_name().and_then(|name| {
-                TypeId::from_well_known_scalar_name(
-                    verum_common::well_known_types::type_names::canonical_identity_name(name),
-                )
-            });
+            let scalar = id.well_known_name().and_then(TypeId::from_well_known_scalar_name);
             if *id == TypeId::PTR {
                 return Err("type identity requires semantic pointer or integer witnesses, not an ABI carrier".into());
             }

@@ -21,6 +21,10 @@ fn complete_generic_identity_agrees_with_properties_and_survives_archive() {
             assert(type_id<Float>() == type_id<Float64>());
             assert(outer<Word>() == property<UInt16>());
             assert(type_id<Tag<Int>>() == type_id<Alias<Int>>());
+            assert(type_id<Tag<()>>() == property<Alias<Unit>>());
+            assert(type_id<Tag<()>>() != type_id<Tag<Bool>>());
+            assert(type_id<Text>() == property<Text>());
+            assert(type_id<Never>() != type_id<()>());
             assert(type_id<Tag<Int>>() != type_id<Tag<UInt64>>());
             assert(type_id<Tag<Int>>() != type_id<Other<Int>>());
             assert(type_id<&Int>() != type_id<&mut Int>());
@@ -108,6 +112,10 @@ fn incomplete_and_excessively_nested_identity_never_becomes_a_number() {
         TypeRef::Concrete(TypeId(99)),
         TypeRef::Concrete(TypeId::PTR),
         TypeRef::Concrete(TypeId(10000)),
+        TypeRef::Instantiated {
+            base: TypeId::UNIT,
+            args: [TypeRef::Concrete(TypeId::BOOL)].into(),
+        },
         TypeRef::ConstValue(42),
     ] {
         assert!(identities.query(&module, &ty).is_err(), "{ty:?}");
