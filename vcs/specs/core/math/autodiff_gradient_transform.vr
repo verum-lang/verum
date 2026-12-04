@@ -1,0 +1,45 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 73
+// @tags: math, autodiff, gradient
+
+module autodiff_gradient_transform;
+
+mount core.math.autodiff.{grad, value_and_grad};
+
+static mut primal_calls: Int = 0;
+
+fn shifted_square(x: Float) -> Float {
+    let shifted = x - 2.0;
+    shifted * shifted
+}
+
+fn composite(x: Float) -> Float {
+    unsafe { primal_calls = primal_calls + 1; }
+    let squared = shifted_square(x);
+    squared * squared + x
+}
+
+fn probe_gradient() -> Int {
+    let derivative: fn(Float) -> Float = grad(composite);
+    assert(derivative(4.0) == 33.0);
+    assert(derivative(-1.0) == -107.0);
+    73
+}
+
+fn probe_primal_and_gradient() -> Int {
+    let evaluate: fn(Float) -> (Float, Float) = value_and_grad(composite);
+    unsafe { primal_calls = 0; }
+    let (a, da) = evaluate(4.0);
+    let (b, db) = evaluate(-1.0);
+    assert(a == 20.0 && da == 33.0);
+    assert(b == 80.0 && db == -107.0);
+    assert(unsafe { primal_calls } == 2);
+    73
+}
+
+fn main() -> Int {
+    assert(probe_gradient() == 73);
+    probe_primal_and_gradient()
+}

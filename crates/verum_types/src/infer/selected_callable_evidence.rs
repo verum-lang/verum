@@ -729,7 +729,10 @@ impl TypeChecker {
         for (parameter, input) in params.iter().zip(inputs) {
             let ty = self.unifier.apply(input);
             let site = parameter.pattern.span;
-            if self.return_value_has_trivial_cleanup(&ty) || self.storage_cleanup(&ty, site, None) { continue; }
+            // A canonical Copy witness excludes a destructor throughout the owned
+            // layout. Borrowed components keep their ordinary lifetime obligations.
+            if self.return_value_has_trivial_cleanup(&ty) || self.parameter_has_copy_bound(&ty)
+                || self.storage_cleanup(&ty, site, None) { continue; }
             if let Some(binding) = binding(&parameter.pattern) {
                 if matches!(&tail.kind, ExprKind::Path(path) if path.as_ident().is_some_and(|id| &id.name == binding))
                     && self.returned_input_type_matches(&ty, &result) { continue; }

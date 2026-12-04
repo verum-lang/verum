@@ -1,0 +1,27 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E405
+// @expected-error-count: 1
+// @tags: math, autodiff, gradient
+
+module autodiff_gradient_drop_fail;
+
+mount core.base.protocols.Drop;
+mount core.math.autodiff.{Differentiable, grad};
+
+type Resource is { x: Float };
+
+async fn release_resource() {}
+implement Drop for Resource {
+    fn drop(&mut self) { release_resource(); }
+}
+implement Differentiable for Resource {
+    type Tangent = Float;
+    type Cotangent = Float;
+    fn zero_tangent(&self) -> Float { 0.0 }
+    fn add_tangent(a: Float, b: Float) -> Float { a + b }
+    fn scale_tangent(a: Float, scale: Float) -> Float { a * scale }
+}
+
+fn transform(f: fn(Resource) -> Float) -> fn(Resource) -> Float { grad(f) }

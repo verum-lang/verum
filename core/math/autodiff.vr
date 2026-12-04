@@ -33,6 +33,7 @@ mount super.linalg.{Vector, Matrix};
 mount super.algebra.RealField;
 public mount core.math.differentiable.{AutodiffScalar, Differentiable};
 
+mount core.base.protocols.Copy;
 mount core.collections.graph.Edge;
 
 // =============================================================================
@@ -172,17 +173,16 @@ where
 
 // # Example
 // ```verum
-// let loss_fn = |x: &Tensor<Float, [N]>| x.sum();
-// let grad_fn = grad(loss_fn);
-// let gradients = grad_fn(&input);
+// let derivative = grad(|x: Float| x * x);
+// let slope = derivative(3.0);  // 6.0
 // ```
 public fn grad<F, In>(f: F) -> fn(In) -> In.Cotangent
 where
     F: fn(In) -> Float,
-    In: Differentiable,
+    In: Differentiable + Copy,
 {
     // Each call records a fresh evaluation and seeds its scalar output with one.
-    |x| {
+    |x: In| -> In.Cotangent {
         @vbc(GRAD_BEGIN, x);
         let primal = f(x);
         let tape: Int = @vbc(GRAD_END, primal);
@@ -199,16 +199,17 @@ where
 
 // # Example
 // ```verum
-// let (loss, grads) = value_and_grad(loss_fn)(&params);
+// let evaluate = value_and_grad(|x: Float| x * x);
+// let (value, slope) = evaluate(3.0);  // (9.0, 6.0)
 // ```
 public fn value_and_grad<F, In>(f: F) -> fn(In) -> (Float, In.Cotangent)
 where
     F: fn(In) -> Float,
-    In: Differentiable,
+    In: Differentiable + Copy,
 {
     // Same direct-tape form as `grad`, keeping the primal that the forward
     // pass already produced rather than recomputing it.
-    |x| {
+    |x: In| -> (Float, In.Cotangent) {
         @vbc(GRAD_BEGIN, x);
         let primal = f(x);
         let tape: Int = @vbc(GRAD_END, primal);
