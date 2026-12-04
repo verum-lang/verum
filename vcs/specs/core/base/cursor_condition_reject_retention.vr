@@ -1,0 +1,32 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, predicate, references
+module public_cursor_condition_retentions;
+mount core.base.iterator.{Iterator, Range};
+mount core.base.maybe.Maybe;
+
+fn escaped_take() -> Int {
+    let mut saved: Maybe<&Int> = Maybe.None;
+    {
+        let mut cursor = (0..3).take_while(|item: &Int| {
+            saved = Maybe.Some(item);
+            true
+        });
+        cursor.next();
+    };
+    match saved { Maybe.Some(n) => *n, Maybe.None => -1 }
+}
+
+fn escaped_skip() -> Int {
+    let mut saved: Maybe<&Int> = Maybe.None;
+    {
+        let mut cursor = (0..3).skip_while(|item: &Int| {
+            saved = Maybe.Some(item);
+            true
+        });
+        cursor.next();
+    };
+    match saved { Maybe.Some(n) => *n, Maybe.None => -1 }
+}

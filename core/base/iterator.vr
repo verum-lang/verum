@@ -1919,20 +1919,29 @@ implement<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for Sk
     }
 }
 
+fn accepts_present<T, P: fn(&T) -> Bool>(predicate: &P, step: &Maybe<T>) -> Bool {
+    match step.as_ref() {
+        Maybe.Some(item) => accepts_item<T, P>(predicate, item),
+        Maybe.None => false,
+    }
+}
+
+fn advance_take_while<I: Iterator, P: fn(&I.Item) -> Bool>(
+    iter: &mut I, predicate: &P, done: &mut Bool,
+) -> Maybe<I.Item> {
+    if *done { return Maybe.None; }
+    let step = iter.next();
+    if accepts_present<I.Item, P>(predicate, &step) { return step; }
+    *done = true;
+    core.base.memory.drop(step);
+    Maybe.None
+}
+
 implement<I: Iterator, P: fn(&I.Item) -> Bool> Iterator for TakeWhileIter<I, P> {
     type Item = I.Item;
 
     fn next(&mut self) -> Maybe<I.Item> {
-        if self.done {
-            return Maybe.None;
-        }
-        match self.iter.next() {
-            Maybe.Some(x) if (self.predicate)(&x) => Maybe.Some(x),
-            _ => {
-                self.done = true;
-                Maybe.None
-            }
-        }
+        advance_take_while<I, P>(&mut self.iter, &self.predicate, &mut self.done)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -1945,20 +1954,25 @@ implement<I: Iterator, P: fn(&I.Item) -> Bool> Iterator for TakeWhileIter<I, P> 
     }
 }
 
+fn advance_skip_while<I: Iterator, P: fn(&I.Item) -> Bool>(
+    iter: &mut I, predicate: &P, done: &mut Bool,
+) -> Maybe<I.Item> {
+    loop {
+        let step = iter.next();
+        if *done || step.is_none() { return step; }
+        if !accepts_present<I.Item, P>(predicate, &step) {
+            *done = true;
+            return step;
+        }
+        core.base.memory.drop(step);
+    }
+}
+
 implement<I: Iterator, P: fn(&I.Item) -> Bool> Iterator for SkipWhileIter<I, P> {
     type Item = I.Item;
 
     fn next(&mut self) -> Maybe<I.Item> {
-        if self.done {
-            return self.iter.next();
-        }
-        while let Maybe.Some(x) = self.iter.next() {
-            if !(self.predicate)(&x) {
-                self.done = true;
-                return Maybe.Some(x);
-            }
-        }
-        Maybe.None
+        advance_skip_while<I, P>(&mut self.iter, &self.predicate, &mut self.done)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {

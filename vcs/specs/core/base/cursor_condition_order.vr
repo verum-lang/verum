@@ -1,0 +1,105 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, predicate, ownership
+module public_cursor_predicates;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.memory.drop;
+mount core.base.protocols.Drop;
+
+static mut TESTED: Int = 0;
+static mut RETIRED: Int = 0;
+static mut POLLED: Int = 0;
+
+type affine Token is { id: Int };
+implement Drop for Token {
+    fn drop(&mut self) { unsafe { RETIRED = RETIRED * 10 + self.id; } }
+}
+
+type Pulse is { turn: Int };
+implement Iterator for Pulse {
+    type Item = Token;
+    fn next(&mut self) -> Maybe<Token> {
+        self.turn += 1;
+        unsafe { POLLED = POLLED * 10 + self.turn; }
+        if self.turn < 3 || self.turn == 4 || self.turn == 5 {
+            Maybe.Some(Token { id: self.turn })
+        } else { Maybe.None }
+    }
+}
+
+fn accept_before_gap(token: &Token) -> Bool {
+    unsafe { TESTED = TESTED * 10 + token.id; }
+    token.id != 4
+}
+
+fn observe(value: Maybe<Token>, expected_before: Int) -> Int {
+    let before = unsafe { RETIRED };
+    let id = match value.as_ref() {
+        Maybe.Some(token) => token.id,
+        Maybe.None => 0,
+    };
+    drop(value);
+    if before == expected_before { id } else { -1 }
+}
+
+fn stop_at(limit: Int) -> Int {
+    unsafe { TESTED = 0; RETIRED = 0; POLLED = 0; }
+    let mut cursor = (Pulse { turn: 0 }).take_while(|token: &Token| {
+        unsafe { TESTED = TESTED * 10 + token.id; }
+        token.id < limit
+    });
+    let mut step = 0;
+    let mut values = 0;
+    while step < 3 {
+        let before = if step == 0 { 0 } else { 12 };
+        let item = observe(cursor.next(), before);
+        if item < 0 { return 0; }
+        values = values * 10 + item;
+        step += 1;
+    }
+    if values == 100 && unsafe { TESTED == 12 && POLLED == 12 && RETIRED == 12 }
+    { 73 } else { 0 }
+}
+
+fn probe_first_false() -> Int { stop_at(2) }
+
+fn probe_inner_end() -> Int {
+    unsafe { TESTED = 0; RETIRED = 0; POLLED = 0; }
+    let mut cursor = (Pulse { turn: 0 }).take_while(accept_before_gap);
+    let mut step = 0;
+    let mut values = 0;
+    while step < 4 {
+        let before = if step == 0 { 0 } else if step == 1 { 1 } else { 12 };
+        let item = observe(cursor.next(), before);
+        if item < 0 { return 0; }
+        values = values * 10 + item;
+        step += 1;
+    }
+    if values == 1200 && unsafe { TESTED == 12 && POLLED == 123 && RETIRED == 12 }
+    { 73 } else { 0 }
+}
+
+fn probe_skip_gap() -> Int {
+    unsafe { TESTED = 0; RETIRED = 0; POLLED = 0; }
+    let mut cursor = (Pulse { turn: 0 }).skip_while(accept_before_gap);
+    let mut step = 0;
+    let mut values = 0;
+    while step < 4 {
+        let before = if step < 2 { 12 } else if step == 2 { 124 } else { 1245 };
+        let item = observe(cursor.next(), before);
+        if item < 0 { return 0; }
+        values = values * 10 + item;
+        step += 1;
+    }
+    if values == 450 && unsafe { TESTED == 124 && POLLED == 123456 && RETIRED == 1245 }
+    { 73 } else { 0 }
+}
+
+fn main() {
+    assert_eq(probe_first_false(), 73);
+    assert_eq(probe_inner_end(), 73);
+    assert_eq(probe_skip_gap(), 73);
+}
