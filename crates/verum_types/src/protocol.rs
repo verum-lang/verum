@@ -581,12 +581,22 @@ pub struct ProtocolMethod {
 }
 
 /// Source method variables are owned by their declaration, not inferred from use.
+/// The consuming default forwards its receiver to its result type's static method.
+#[derive(Clone, Debug)]
+pub struct FactoryForward {
+    pub parameter: u16,
+    pub member: Text,
+    pub protocol: Option<Text>,
+    pub site: verum_ast::Span,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProtocolMethodScope {
     /// The source signature accounts for a consumed receiver and its value operands.
     pub checks_consumed_result: bool,
     /// An implementation of this static member can impose obligations on its owned arguments.
     pub checks_implementation_inputs: bool,
+    pub result_factory: Option<FactoryForward>,
     /// Body-free requirements of an inherited consuming method in its declaration.
     pub consumed_results: Option<List<verum_ast::ty::ConsumedResultCondition>>,
     /// Requirements on the declared method's ordinary mapper operands.

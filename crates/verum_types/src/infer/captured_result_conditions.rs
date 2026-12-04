@@ -606,6 +606,9 @@ impl TypeChecker {
         site: Span,
     ) -> crate::Result<()> {
         let subject = self.unifier.try_apply(&requirement.subject, site)?;
+        if let crate::context::ReceiverResultBinding::StaticFactory { input, arguments } = &requirement.binding {
+            return self.prove_result_factory(requirement, &subject, input, arguments, site);
+        }
         if matches!(requirement.binding, crate::context::ReceiverResultBinding::BorrowedParameter(_)) {
             return self.prove_borrowed_parameter_result(requirement, &subject, site);
         }

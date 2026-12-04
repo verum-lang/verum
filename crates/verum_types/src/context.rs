@@ -417,6 +417,8 @@ pub struct TypeEquality {
 pub(crate) enum ReceiverResultBinding {
     Parameter(u16),
     BorrowedParameter(u16),
+    /// The selected static method consumes this input, under the declared protocol arguments.
+    StaticFactory { input: Type, arguments: List<Type> },
     Application(List<verum_ast::ty::ConsumedApplicationPart>),
 }
 
@@ -432,8 +434,19 @@ pub(crate) struct ReceiverResultRequirement {
 }
 
 impl ReceiverResultRequirement {
+    pub(crate) fn is_static_factory(&self) -> bool {
+        matches!(self.binding, ReceiverResultBinding::StaticFactory { .. })
+    }
+
     fn try_apply_subst(&self, substitution: &Substitution) -> Result<Self, Text> {
-        Ok(Self { subject: self.subject.try_apply_subst(substitution)?, ..self.clone() })
+        let binding = match &self.binding {
+            ReceiverResultBinding::StaticFactory { input, arguments } => ReceiverResultBinding::StaticFactory {
+                input: input.try_apply_subst(substitution)?,
+                arguments: arguments.iter().map(|arg| arg.try_apply_subst(substitution)).collect::<Result<_, _>>()?,
+            },
+            other => other.clone(),
+        };
+        Ok(Self { subject: self.subject.try_apply_subst(substitution)?, binding, ..self.clone() })
     }
 }
 

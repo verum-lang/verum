@@ -1490,6 +1490,8 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     /// Checked lifetimes of callback results used within this declaration,
     /// including results kept after the lifetime of their borrowed operand.
     RetainedCallbackResults(List<crate::source_signature::BorrowedCallbackResult>),
+    /// A selected static factory consumes this method's receiver to form its result.
+    ConsumedFactoryResult(Option<crate::source_signature::ResultFactory>),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

@@ -1,0 +1,18 @@
+// @test: typecheck-fail
+// @level: L2
+// @tags: iterator, ownership, collection
+// @expected-error: E312
+// @expected-error-count: 1
+
+module iterator_factory_lending;
+mount core.base.iterator.{FromIterator, Iterator};
+mount core.base.maybe.Maybe;
+mount core.collections.deque.Deque;
+
+type Inline is { value: Int };
+implement Iterator for Inline {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> { Maybe.Some(&self.value) }
+}
+
+fn escape() -> Deque<&Int> { (Inline { value: 73 }).collect<Deque<&Int>>() }

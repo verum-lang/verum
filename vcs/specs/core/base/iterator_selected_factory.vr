@@ -1,0 +1,71 @@
+// @test: run
+// @level: L2
+// @tags: iterator, ownership, collection
+
+module iterator_selected_factory;
+mount core.base.iterator.{FromIterator, Iterator};
+mount core.base.maybe.Maybe;
+mount core.collections.deque.Deque;
+
+type Numbers is { index: Int };
+implement Iterator for Numbers {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        let value = match self.index { 0 => 12, 1 => 40, 2 => 21, _ => return Maybe.None };
+        self.index += 1;
+        Maybe.Some(value)
+    }
+}
+
+type Outside is { value: &Int, emitted: Bool };
+implement Iterator for Outside {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> {
+        if self.emitted { return Maybe.None; }
+        self.emitted = true;
+        Maybe.Some(self.value)
+    }
+}
+
+type Inline is { value: Int };
+implement Iterator for Inline {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> { Maybe.Some(&self.value) }
+}
+
+type Ignoring<T> is { stored: Maybe<T> };
+implement<T> FromIterator<T> for Ignoring<T> {
+    fn from_iter<I: Iterator<Item=T>>(input: I) -> Ignoring<T> { Ignoring { stored: Maybe.None } }
+}
+
+fn probe_numbers() -> Int {
+    let mut buffer: Deque<Int> = (Numbers { index: 0 }).collect();
+    let first = buffer.pop_front();
+    let second = buffer.pop_front();
+    let third = buffer.pop_front();
+    match (first, second, third, buffer.pop_front()) {
+        (Maybe.Some(12), Maybe.Some(40), Maybe.Some(21), Maybe.None) => 73,
+        _ => 0,
+    }
+}
+
+fn collect_outside(value: &Int) -> Deque<&Int> {
+    (Outside { value: value, emitted: false }).collect<Deque<&Int>>()
+}
+
+fn probe_outside() -> Int {
+    let value = 73;
+    let mut buffer = collect_outside(&value);
+    match buffer.pop_front() { Maybe.Some(item) => *item, Maybe.None => 0 }
+}
+
+fn probe_ignored() -> Int {
+    let result = (Inline { value: 17 }).collect<Ignoring<&Int>>();
+    match result.stored { Maybe.None => 73, Maybe.Some(_) => 0 }
+}
+
+fn main() {
+    assert(probe_numbers() == 73);
+    assert(probe_outside() == 73);
+    assert(probe_ignored() == 73);
+}

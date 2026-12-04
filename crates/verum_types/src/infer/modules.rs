@@ -17493,27 +17493,6 @@ impl TypeChecker {
             return Ok(result);
         }
 
-        // `iter.collect()` is generic in its return type — `collect<C: FromIterator<Item>>()
-        // -> C`. Without an expected target the result type is fully unconstrained, so
-        // synthesize a fresh type variable and let bidirectional `check_expr` unify it
-        // with the let-binding annotation (`let v: List<Int> = (0..N).collect();`).
-        // Several of the deeper type-resolution paths inside this function happily return
-        // the *element* type for `.collect()` on adapter shapes that don't carry a real
-        // `FromIterator` dictionary — `Range<Int>` ended up as `Int`, which then failed
-        // to unify with `List<Int>`. Short-circuit before any of those paths run.
-        //
-
-        // Audit confirmed (2026-04-18): this collect-only short-circuit is sufficient
-        // for the most-broken case. Other generic methods either resolve through their
-        // own bidirectional paths (`.into()`, `.from()`, `.parse_int()`) or have
-        // shape-specific issues that need a different fix (`.max()` returns
-        // `Item<ListIter<Int>>` because ListIter isn't in the synthetic-adapter list
-        // and the associated-type projection isn't normalized to the element type
-        // — tracked separately).
-        if method.name.as_str() == "collect" && args.is_empty() {
-            return Ok(InferResult::new(Type::Var(TypeVar::fresh())));
-        }
-
         if let Some(r) = self.try_resolve_pre_receiver_method(
             receiver, method, type_args, args, span, skip_static_lookup,
         )? {
@@ -18473,7 +18452,7 @@ impl TypeChecker {
                         ty: method_ty, fresh_vars: ordered_fresh_vars,
                         explicit_method_vars: explicit_vars, type_bounds, impl_self_type,
                         protocol_bounds, where_clauses, type_equalities, value_parameters,
-                        nominal_applications, referent_overwrites, callable_results, ..
+                        nominal_applications, referent_overwrites, callable_results, receiver_results, ..
                     } = instance;
                     let impl_var_count = source_scheme.impl_var_count;
                     let receiver_kind = source_scheme.receiver_kind;
@@ -18591,9 +18570,11 @@ impl TypeChecker {
                                 }
                             }
                             if !signature_mismatch {
+                                let factories: List<_> = receiver_results.into_iter().filter(|fact| fact.is_static_factory()).collect();
+                                let selected_factory = !factories.is_empty();
                                 self.retain_instance_domains(
                                     value_parameters, nominal_applications, referent_overwrites,
-                                    callable_results, span,
+                                    callable_results, factories, span,
                                 )?;
                                 // Type check each argument with substituted param types
                                 for (arg, param_ty) in args.iter().zip(params_cloned.iter()) {
@@ -18682,7 +18663,7 @@ impl TypeChecker {
                                     let qualified = format!("{type_name_text}.{method_name_text}");
                                     self.record_resolved_static_call(span, qualified, &source_scheme);
                                 }
-                                let verified_consumed_payload = self.consumed_source_field_result(
+                                let verified_consumed_payload = selected_factory || self.consumed_source_field_result(
                                     &source_scheme, recv_ty, &final_return_type, span,
                                 ) || (self.carries_stored_loan(&final_return_type)
                                     && self.selected_consuming_parameter_return(&source_scheme, recv_ty, span)?);
@@ -20482,6 +20463,9 @@ impl TypeChecker {
             verified_consumed_payload = self.check_consumed_default_result(
                 &resolved_ty, protocol_path, &method_name, method_ty, span,
             )?;
+            if instance.as_ref().is_some_and(|candidate| candidate.receiver_results.iter().any(|fact| fact.is_static_factory())) {
+                verified_consumed_payload = true;
+            }
             self.type_registry.register_call_target(span, method_ty.clone());
         }
         if let Some(instance) = instance {
@@ -21149,12 +21133,6 @@ impl TypeChecker {
                         let _ = self.synth_expr(arg)?;
                     }
                     return Ok(Some(InferResult::new(recv_ty.clone())));
-                }
-                "collect" => {
-                    for arg in args.iter() {
-                        let _ = self.synth_expr(arg)?;
-                    }
-                    return Ok(Some(InferResult::new(Type::Var(TypeVar::fresh()))));
                 }
                 "sum" | "product" => {
                     for arg in args.iter() {

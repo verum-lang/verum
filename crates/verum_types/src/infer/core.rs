@@ -534,6 +534,11 @@ fn commit_resolved_in_protocol_items(
     for item in items {
         if let verum_ast::decl::ProtocolItemKind::Function { decl, default_impl } = &mut item.kind {
             if let Some((registry, _)) = table.inferred
+                && let Some(fact) = registry.result_factory(decl.span)
+            {
+                verum_ast::source_signature::set_checked_result_factory(decl, fact.clone());
+            }
+            if let Some((registry, _)) = table.inferred
                 && let Some(conditions) = registry.checked_borrowed_callback_results(decl.span)
             {
                 verum_ast::source_signature::set_checked_borrowed_callback_results(decl, conditions);

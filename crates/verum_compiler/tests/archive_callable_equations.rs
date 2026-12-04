@@ -1,4 +1,6 @@
 //! A current sidecar must not turn absent archive call obligations into none.
+#[path = "fixtures/consumed_static_factory.rs"]
+mod consumed_static_factory;
 #[path = "fixtures/retained_callback_results.rs"]
 mod retained_callback_results;
 #[path = "fixtures/awaited_parameter_results.rs"]

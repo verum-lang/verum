@@ -69,6 +69,10 @@ impl TypeChecker {
             let arguments = checker.install_protocol_body_owner(protocol, parameters, function, None)?;
             let consuming = parameters.is_empty() && verum_ast::source_signature::needs_checked_consumed_default(function);
             let previous = checker.source_type_registration.consumed_default_scope.take();
+            let factory = function.body.as_ref()
+                .and_then(|body| super::result_factories::source_forward(function, body))
+                .map(|forward| (function.span, forward));
+            let previous_factory = std::mem::replace(&mut checker.source_type_registration.result_factory_site, factory);
             let mutating = function.return_type.as_ref()
                 .filter(|_| consuming)
                 .map(|output| (function.span, output.span));
@@ -135,6 +139,13 @@ impl TypeChecker {
             checker.source_type_registration.projected_result_rechecks = previous_projections;
             checker.source_type_registration.consumed_receiver_reborrows = previous_reborrows;
             checker.source_type_registration.consumed_default_scope = previous;
+            checker.source_type_registration.result_factory_site = previous_factory;
+            if verum_ast::source_signature::result_factory_parameter(function).is_some() {
+                let valid = result.is_ok()
+                    && diagnostics.1 == checker.deferred_soundness_errors.len()
+                    && !checker.diagnostics.iter().skip(diagnostics.0).any(|entry| entry.is_error());
+                checker.type_registry.finish_result_factory(function.span, valid);
+            }
             result.map(|_| arguments)
         })
     }

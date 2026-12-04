@@ -26,6 +26,7 @@ pub(super) struct ReceiverResultForwarder {
 #[derive(Debug, Default)]
 pub(crate) struct SourceTypeRegistration {
     /// Function and output spans of the owning protocol default under its selected-method assumptions.
+    pub(super) result_factory_site: Option<(verum_ast::Span, crate::protocol::FactoryForward)>,
     pub(super) consumed_default_scope: Option<(verum_ast::Span, verum_ast::Span)>,
     pub(super) projected_result_rechecks: verum_common::Map<verum_ast::Span, Option<verum_common::Text>>,
     pub(super) consumed_mutation_scope: Option<(verum_ast::Span, verum_ast::Span)>,

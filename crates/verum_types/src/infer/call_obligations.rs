@@ -147,16 +147,17 @@ impl TypeChecker {
         nominal_applications: List<crate::context::NominalApplication>,
         referent_overwrites: List<crate::context::ReferentOverwrite>,
         callable_results: List<crate::context::CallableResultRequirement>,
+        receiver_results: List<crate::context::ReceiverResultRequirement>,
         span: Span,
     ) -> Result<()> {
-        if parameters.is_empty() && nominal_applications.is_empty() && referent_overwrites.is_empty() && callable_results.is_empty() { return Ok(()); }
+        if parameters.is_empty() && nominal_applications.is_empty() && referent_overwrites.is_empty() && callable_results.is_empty() && receiver_results.is_empty() { return Ok(()); }
         if self.value_obligation_scope_depth == 0 {
             return Err(TypeError::UniverseBinding { message: "domain checking requires an inference obligation scope".into(), span });
         }
         self.pending_value_obligations.push(PendingValueObligation {
             inference_variables: List::new(),
             value_parameters: parameters, type_bounds: Map::new(), protocol_bounds: Map::new(),
-            where_clauses: List::new(), type_equalities: List::new(), nominal_applications, referent_overwrites, receiver_results: List::new(), callable_results, forwarded_result: None, span,
+            where_clauses: List::new(), type_equalities: List::new(), nominal_applications, referent_overwrites, receiver_results, callable_results, forwarded_result: None, span,
         });
         Ok(())
     }

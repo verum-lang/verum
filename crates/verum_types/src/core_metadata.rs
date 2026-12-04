@@ -37,7 +37,7 @@ mod source_signature_wire;
 // Schema 20 records the selected protocol implementation’s owned input obligations.
 // Schema 21 preserves checked field projections of selected implementation calls.
 // Schema 24 retains poll obligations for futures produced by an input factory.
-pub const CORE_METADATA_VERSION: u32 = 25;
+pub const CORE_METADATA_VERSION: u32 = 26;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";

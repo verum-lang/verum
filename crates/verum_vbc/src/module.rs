@@ -2098,7 +2098,13 @@ impl VbcModule {
     ) -> Result<Option<(FunctionId, Vec<TypeRef>)>, String> {
         let (qualifier, name) = selector.rsplit_once('.')
             .ok_or_else(|| format!("invalid static protocol member `{selector}`"))?;
-        let (base, actual) = match application {
+        // The protocol argument in a generic default can project an associated
+        // type of the consumed operand. Match the implementation against the
+        // declaration of that concrete operand after type substitution.
+        let mut applied = application.clone();
+        crate::associated_types::normalize_projections(self, &mut applied)
+            .map_err(|error| error.to_string())?;
+        let (base, actual) = match &applied {
             TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
             TypeRef::Concrete(id) => (*id, &[][..]),
             _ => return Err(format!("invalid static protocol application {application:?}")),

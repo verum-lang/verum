@@ -209,7 +209,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.108 records consuming calls on the selected implementation receiver.
 /// VBC 2.109 retains the selected poll of a future supplied by a factory.
 /// VBC 2.110 preserves the input loan condition for a callback result retained inside a declaration.
-pub const VERSION_MINOR: u16 = 110;
+/// VBC 2.111 carries the selected static factory of a consuming method.
+pub const VERSION_MINOR: u16 = 111;
+pub const CONSUMED_FACTORY_RESULT_VERSION: u16 = 111;
 pub const RETAINED_CALLBACK_RESULTS_VERSION: u16 = 110;
 pub const AWAITED_FACTORY_RESULTS_VERSION: u16 = 109;
 /// Checked consuming calls bound to the chosen nominal protocol implementation.

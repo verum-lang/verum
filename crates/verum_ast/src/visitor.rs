@@ -2155,7 +2155,7 @@ pub fn walk_where_predicate<V: Visitor>(visitor: &mut V, predicate: &WherePredic
         | WherePredicateKind::ConsumedResults(_)
         | WherePredicateKind::ConsumedReceiverResults(_)
         | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_)
-        | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_)
+        | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::ConsumedFactoryResult(_)
         | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. }
         | WherePredicateKind::StaticBorrowedParameterResults(_)
         | WherePredicateKind::ImplementationParameterResults(_)

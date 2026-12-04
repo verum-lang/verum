@@ -67,6 +67,30 @@ impl TypeChecker {
         bounds
     }
 
+    pub(super) fn static_protocol_members<'a>(
+        &self,
+        receiver: &Type,
+        bounds: impl Iterator<Item = &'a crate::protocol::ProtocolBound>,
+        method: &Text,
+        span: Span,
+    ) -> Result<List<AppliedProtocolMethod>> {
+        let mut candidates = List::new();
+        for bound in bounds.filter(|bound| !bound.is_negative) {
+            let owner = self.path_to_string(&bound.protocol);
+            for candidate in self.applied_protocol_methods_in_hierarchy(
+                &owner, &bound.args, ProtocolMethodReceiver::Call(receiver), method, span,
+            )? {
+                if candidate.method.receiver_kind() == Some(crate::core_metadata::ReceiverKind::None)
+                    && !candidates.iter().any(|other: &AppliedProtocolMethod|
+                        other.owner == candidate.owner && other.arguments == candidate.arguments)
+                {
+                    candidates.push(candidate);
+                }
+            }
+        }
+        Ok(candidates)
+    }
+
     /// Select a static protocol member from the premises of the lexical type
     /// parameter or associated projection that appears before the dot.
     pub(super) fn bounded_static_call(
@@ -103,20 +127,7 @@ impl TypeChecker {
             }
         };
         let bounds = self.lexical_receiver_bounds(&ty);
-        let mut candidates = List::new();
-        for bound in bounds.iter().filter(|bound| !bound.is_negative) {
-            let owner = self.path_to_string(&bound.protocol);
-            for candidate in self.applied_protocol_methods_in_hierarchy(
-                &owner, &bound.args, ProtocolMethodReceiver::Call(&ty), &method.name, span,
-            )? {
-                if candidate.method.receiver_kind() == Some(crate::core_metadata::ReceiverKind::None)
-                    && !candidates.iter().any(|other: &AppliedProtocolMethod|
-                        other.owner == candidate.owner && other.arguments == candidate.arguments)
-                {
-                    candidates.push(candidate);
-                }
-            }
-        }
+        let candidates = self.static_protocol_members(&ty, bounds.iter(), &method.name, span)?;
         let selected = match candidates.as_slice() {
             [candidate] => candidate,
             [] if !requires_bound => return Ok(None),
@@ -135,9 +146,11 @@ impl TypeChecker {
         }
         self.check_static_call_arguments(operands, params)?;
         let result = self.unifier.apply(return_type);
-        if selected.method.scope.as_ref().is_some_and(|scope| scope.checks_implementation_inputs)
-            && self.carries_stored_loan(&result)
-        {
+        let requires_input_check = selected.method.scope.as_ref().is_some_and(|scope| scope.checks_implementation_inputs)
+            && self.carries_stored_loan(&result);
+        let verified_factory = requires_input_check
+            && self.record_static_factory(span, &ty, &result, &selected.owner, &method.name);
+        if requires_input_check && !verified_factory {
             return Err(TypeError::OtherWithCodeSpanned {
                 code: "E312".into(),
                 msg: format!("cannot verify input obligations of the unselected static implementation of {method} on {ty}").into(),
@@ -146,7 +159,10 @@ impl TypeChecker {
         }
         let signature = self.unifier.apply(&signature);
         let _ = self.type_registry.register_bound_member_target(span, signature, &selected.method, None, None);
-        Ok(Some(super::InferResult::method(result, Some(crate::core_metadata::ReceiverKind::None))))
+        Ok(Some(super::InferResult {
+            verified_consumed_payload: verified_factory,
+            ..super::InferResult::method(result, Some(crate::core_metadata::ReceiverKind::None))
+        }))
     }
 
     pub(super) fn elaborate_protocol_method(
@@ -169,6 +185,7 @@ impl TypeChecker {
         let mut scope = ProtocolMethodScope {
             borrowed_callback_results,
             checks_consumed_result: verum_ast::source_signature::needs_checked_consumed_default(method),
+            result_factory: super::result_factories::method_forward(method, method.body.as_ref().or(default_body)),
             checks_implementation_inputs: verum_ast::source_signature::needs_checked_consumed_results(method),
             consumed_results: verum_ast::source_signature::checked_consumed_results(method).map(List::from),
             requires_unsafe: method.is_unsafe,
@@ -258,6 +275,15 @@ impl TypeChecker {
                     self.source_type_registration.projection_assumptions.push(crate::protocol::WhereClause {
                         ty: Type::Var(*variable), bounds: protocol_bounds.clone(),
                     });
+                    if protocol_bounds.iter().any(|bound| bound.args.iter().chain(bound.associated_types.values())
+                        .any(|ty| ty.contains_type(|part| part.self_projection_name().is_some())))
+                    {
+                        for premise in &self.source_type_registration.projection_assumptions {
+                            if premise.ty.is_declared_self() && !scope.where_clauses.contains(premise) {
+                                scope.where_clauses.push(premise.clone());
+                            }
+                        }
+                    }
                     scope.protocol_bounds.insert(*variable, protocol_bounds);
                 }
             }
@@ -278,7 +304,7 @@ impl TypeChecker {
                     // Implementation input conditions are applied from the selected
                     // declaration, with its own method parameters in scope.
                     if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ImplementationParameterResults(_)
-                        | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_) | verum_ast::ty::WherePredicateKind::RetainedCallbackResults(_)) {
+                        | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_) | verum_ast::ty::WherePredicateKind::RetainedCallbackResults(_) | verum_ast::ty::WherePredicateKind::ConsumedFactoryResult(_)) {
                         continue;
                     }
                     // A field-forwarding summary is consumed only after selecting this
@@ -421,12 +447,28 @@ impl TypeChecker {
                 scheme.var_type_bounds.insert(*variable, bound.clone());
             }
         }
-        if let Some(scope) = applied.scope {
+        if let Some(mut scope) = applied.scope {
             for condition in &scope.borrowed_callback_results {
                 let Some(variable) = locals.get(usize::from(condition.result_parameter)) else {
                     return Err(TypeError::Other("borrowed mapper result is outside its method telescope".into()));
                 };
                 scheme.callable_results.push(super::borrowed_callback_results::mapper_requirement(*condition, Type::Var(*variable)));
+            }
+            if let Some(fact) = &scope.result_factory {
+                if !receiver.is_declared_self() && receiver.free_vars().is_empty() {
+                    let substitution = crate::ty::Substitution::new();
+                    let proof = super::call_obligations::CallProjectionScope {
+                        declaration: &scope.where_clauses, caller: None, arguments: &substitution, span: fact.site,
+                    };
+                    for bound in scope.protocol_bounds.values_mut().flat_map(|bounds| bounds.iter_mut()) {
+                        for argument in bound.args.iter_mut().chain(bound.associated_types.values_mut()) {
+                            *argument = self.resolve_call_output_projections(argument, &proof)?;
+                        }
+                    }
+                }
+                if let Some(requirement) = self.result_factory_requirement(&scope, receiver, fact)? {
+                    scheme.receiver_results.push(requirement);
+                }
             }
             scheme.var_protocol_bounds = scope.protocol_bounds;
             scheme.where_clauses = scope.where_clauses;

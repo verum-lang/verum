@@ -135,6 +135,7 @@ pub struct TypeRegistry {
     checked_callable_result_bodies: Set<Span>,
     consumed_result_conditions: Map<Span, List<verum_ast::ty::ConsumedResultCondition>>,
     checked_consumed_result_bodies: Set<Span>,
+    checked_result_factories: Map<Span, Option<verum_ast::source_signature::ResultFactory>>,
     checked_consumed_application_bodies: Set<Span>,
     consumed_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
     implementation_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
@@ -240,6 +241,22 @@ impl TypeRegistry {
         self.checked_consumed_application_bodies
             .contains(&function)
             .then(|| self.inferred_consumed_applications(function))
+    }
+
+    pub(crate) fn set_result_factory(&mut self, function: Span, fact: verum_ast::source_signature::ResultFactory) {
+        self.checked_result_factories.insert(function, Some(fact));
+    }
+
+    pub(crate) fn finish_result_factory(&mut self, function: Span, valid: bool) {
+        if valid {
+            self.checked_result_factories.entry(function).or_insert(None);
+        } else {
+            self.checked_result_factories.remove(&function);
+        }
+    }
+
+    pub(crate) fn result_factory(&self, function: Span) -> Option<&Option<verum_ast::source_signature::ResultFactory>> {
+        self.checked_result_factories.get(&function)
     }
 
     pub(crate) fn retain_consumed_result_condition(&mut self, function: Span, condition: verum_ast::ty::ConsumedResultCondition) {

@@ -13945,7 +13945,9 @@ impl VbcCodegen {
                     let type_args = member.method_arguments.into_iter().map(|ty| self.runtime_member_witness(ty)).collect();
                     self.ctx.emit(Instruction::SetCallWitness { type_args });
                 }
-                let application = self.runtime_member_witness(member.application);
+                let declared = self.deferred_protocol_result(member.application)
+                    .or_internal("static protocol argument has no unique associated member in the declaring receiver")?;
+                let application = self.runtime_member_witness(declared);
                 self.ctx.emit(Instruction::BindProtocolReceiver { receiver: type_ref, application });
             } else {
                 self.ctx.emit(Instruction::LoadT { dst: recv_reg, type_ref });

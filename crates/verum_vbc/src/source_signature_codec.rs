@@ -52,11 +52,14 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::RETAINED_CALLBACK_RESULTS_VERSION {
+    if minor >= crate::format::CONSUMED_FACTORY_RESULT_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
-    if features.retained_callback_results {
+    if features.consumed_factory_result {
+        return Err(VbcError::Deserialization("static result factory requires VBC 2.111; rebuild from source".into()));
+    }
+    if minor < crate::format::RETAINED_CALLBACK_RESULTS_VERSION && features.retained_callback_results {
         return Err(VbcError::Deserialization("retained callback input requirements require VBC 2.110; rebuild from source".into()));
     }
     if minor < crate::format::AWAITED_FACTORY_RESULTS_VERSION && features.awaited_factory_results {

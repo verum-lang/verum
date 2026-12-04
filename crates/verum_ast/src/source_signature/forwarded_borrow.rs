@@ -71,7 +71,7 @@ pub fn set_checked_forwarded_borrowed_call(
     }
 }
 
-fn identifier(text: &str) -> bool {
+pub(super) fn identifier(text: &str) -> bool {
     let mut chars = text.chars();
     chars
         .next()
