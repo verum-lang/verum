@@ -15,6 +15,14 @@ implement Future for Reading {
     fn poll(&mut self, cx: &mut Context) -> Poll<&Int> { Poll.Ready(self.source) }
 }
 
+type Sample is { source: &Int };
+implement Future for Sample {
+    type Output = (Int, &Int);
+    fn poll(&mut self, cx: &mut Context) -> Poll<(Int, &Int)> {
+        Poll.Ready((*self.source, self.source))
+    }
+}
+
 fn probe_join() -> Int {
     let a = 41;
     let b = 32;
@@ -28,7 +36,20 @@ fn probe_select() -> Int {
     let result = async { race(Reading { source: &a }, Reading { source: &b }).await };
     match result { SelectResult.Left(reading) => *reading, SelectResult.Right(_) => -1, }
 }
+
+fn probe_sample() -> Int {
+    let a = 41;
+    let b = 32;
+    let ((a_value, a_ref), (b_value, b_ref)) = async {
+        join(Sample { source: &a }, Sample { source: &b }).await
+    };
+    assert_eq(a_value, *a_ref);
+    assert_eq(b_value, *b_ref);
+    a_value + b_value
+}
+
 fn main() {
     assert_eq(probe_join(), 73);
     assert_eq(probe_select(), 73);
+    assert_eq(probe_sample(), 73);
 }

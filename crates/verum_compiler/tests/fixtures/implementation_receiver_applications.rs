@@ -245,9 +245,12 @@ fn a_module_function_called_inside_an_implementation_keeps_its_own_result_condit
     let reopened = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
     let metadata = publish(&reopened).unwrap();
 
-    for (fields, read, allowed) in [
-        ("outside: &Int", "self.outside", true),
-        ("inline: Int", "&self.inline", false),
+    for (fields, output, read, allowed) in [
+        ("outside: &Int", "&Int", "self.outside", true),
+        ("inline: Int", "&Int", "&self.inline", false),
+        ("outside: &Int", "(Int, &Int)", "(*self.outside, self.outside)", true),
+        ("outside: &Int, inline: Int", "(Int, &Int)", "(*self.outside, &self.inline)", false),
+        ("outside: &Int", "(Int, &Int)", "(*self.outside, &clock.step)", false),
     ] {
         for (import, call) in [
             ("mount archive.equalities.by_slot;", "by_slot"),
@@ -259,14 +262,14 @@ fn a_module_function_called_inside_an_implementation_keeps_its_own_result_condit
                 {import}
                 type Reading is {{ {fields} }};
                 implement Work for Reading {{
-                    type Value = &Int;
-                    fn read(&mut self, clock: &mut Tick) -> MaybeValue<&Int> {{
+                    type Value = {output};
+                    fn read(&mut self, clock: &mut Tick) -> MaybeValue<{output}> {{
                         MaybeValue.Ready({read})
                     }}
                 }}
                 type Holder is {{ slot: MaybeValue<Reading> }};
                 implement Holder {{
-                    fn pull(&mut self) -> MaybeValue<&Int> {{
+                    fn pull(&mut self) -> MaybeValue<{output}> {{
                         match {call}(&mut self.slot) {{
                             MaybeValue.Ready(Completion.Finished(n)) => MaybeValue.Ready(n),
                             _ => MaybeValue.Pending,
@@ -299,12 +302,12 @@ fn a_module_function_called_inside_an_implementation_keeps_its_own_result_condit
                 ("eager", consumer_errors(&metadata, &client, true)),
             ] {
                 if allowed {
-                    assert!(diagnostics.is_empty(), "{tier} {call}: {diagnostics:#?}");
+                    assert!(diagnostics.is_empty(), "{tier} {call} {read}: {diagnostics:#?}");
                 } else {
                     assert!(
                         !diagnostics.is_empty()
                             && diagnostics.iter().all(|d| d.starts_with("E312 ")),
-                        "{tier} {call}: {diagnostics:#?}"
+                        "{tier} {call} {read}: {diagnostics:#?}"
                     );
                 }
             }

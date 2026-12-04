@@ -793,6 +793,7 @@ fn append_value(
         Variant(Text, Text, usize),
         Call(verum_ast::Span, bool, usize),
         Binary(BinOp),
+        ScalarRead,
         Choice,
         Index,
         StoredElement(usize, List<Text>, verum_common::well_known_types::WellKnownType),
@@ -806,6 +807,11 @@ fn append_value(
         if pending.len() > remaining || nodes.len() >= MAX_RETURNED_VALUE_STEPS { return None; }
         let node = match step {
             Step::Enter(expression) => match &unparen(expression).kind {
+                ExprKind::Unary { op: verum_ast::UnOp::Deref, expr } => {
+                    pending.push(Step::ScalarRead);
+                    pending.push(Step::Enter(expr));
+                    continue;
+                }
                 ExprKind::Unary { op: op @ (verum_ast::UnOp::Ref | verum_ast::UnOp::RefMut), expr } => {
                     if let ExprKind::Index { expr: source, index } = &unparen(expr).kind {
                         let mutable = *op == verum_ast::UnOp::RefMut;
@@ -1043,6 +1049,7 @@ fn append_value(
                 let consequent = values.pop()?;
                 ReturnedValueNode::Choice { condition: values.pop()?, arms: [consequent, otherwise] }
             }
+            Step::ScalarRead => ReturnedValueNode::ScalarRead(values.pop()?),
             Step::Binary(op) => {
                 let right = values.pop()?;
                 let left = values.pop()?;
@@ -1740,7 +1747,8 @@ impl TypeChecker {
                     origins
                 }
                 ReturnedValueNode::Literal(_) | ReturnedValueNode::Compound { .. }
-                | ReturnedValueNode::ScalarBinary { .. } | ReturnedValueNode::Condition(_)
+                | ReturnedValueNode::ScalarBinary { .. } | ReturnedValueNode::ScalarRead(_)
+                | ReturnedValueNode::Condition(_)
                 | ReturnedValueNode::Index { .. } | ReturnedValueNode::SelectedCall { .. } => List::new(),
                 ReturnedValueNode::Field { source, .. }
                 | ReturnedValueNode::TupleIndex { source, .. } => {
@@ -2426,6 +2434,14 @@ impl TypeChecker {
                     };
                     if !self.forwarding_scalar(&element) { return None; }
                     element
+                }
+                ReturnedValueNode::ScalarRead(source) => {
+                    let head = self.place_reference_head(nodes.get(*source)?, span).ok()?;
+                    let (Type::Reference { inner, .. } | Type::CheckedReference { inner, .. }) = head else {
+                        return None;
+                    };
+                    if !self.forwarding_scalar(&inner) { return None; }
+                    *inner
                 }
                 ReturnedValueNode::ScalarBinary { op, left, right } => {
                     let left = nodes.get(*left)?;
