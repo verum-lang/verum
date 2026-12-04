@@ -24,6 +24,10 @@ const DECLARATIONS: &str = r#"
     public type Named is protocol { fn name(&self) -> Int; };
     public fn unrelated<F: Named>(value: F) -> Int { value.name() }
     public async fn finish<F: Future>(job: F) -> F.Output { job.await }
+    public async fn finish_factory<F: Future>(factory: fn() -> F) -> F.Output {
+        let job = factory();
+        job.await
+    }
     public async fn relay<G: Future>(job: G) -> G.Output { finish(job) }
     public async fn choose<F: Future>(job: F, fallback: F.Output) -> F.Output { fallback }
     public async fn inspect<F: Future<Output=&Int>>(job: F) -> Int { *job.await }
@@ -47,7 +51,7 @@ fn a_wholly_checked_await_requires_the_selected_poll_after_import() {
     for item in &ast.items {
         if let ItemKind::Function(function) = &item.kind {
             match function.name.as_str() {
-                "finish" | "relay" | "inspect" => {
+                "finish" | "finish_factory" | "relay" | "inspect" => {
                     assert!(has_checked_parameter_await(function));
                     assert_eq!(checked_borrowed_parameter_results(function), Some(std::slice::from_ref(&poll)));
                 }
@@ -66,6 +70,13 @@ fn a_wholly_checked_await_requires_the_selected_poll_after_import() {
         let mut wire = verum_vbc::serialize::serialize_module(&module).unwrap();
         let reopened = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
         let metadata = publish_in(FUTURES, &reopened).unwrap();
+        let mut stale = verum_types::core_metadata::encode_metadata(&metadata).unwrap();
+        stale[8..12].copy_from_slice(&23_u32.to_le_bytes());
+        let error = verum_types::core_metadata::decode_metadata(&stale).unwrap_err();
+        assert!(error.contains("unsupported metadata schema"), "{error}");
+        let previous_factory = verum_vbc::format::AWAITED_FACTORY_RESULTS_VERSION - 1;
+        wire[6..8].copy_from_slice(&previous_factory.to_le_bytes());
+        assert!(verum_vbc::deserialize::deserialize_module(&wire).unwrap_err().to_string().contains("awaited factory"));
         let previous = verum_vbc::format::AWAITED_PARAMETER_RESULTS_VERSION - 1;
         wire[6..8].copy_from_slice(&previous.to_le_bytes());
         assert!(verum_vbc::deserialize::deserialize_module(&wire).unwrap_err().to_string().contains("awaited"));
@@ -77,7 +88,7 @@ fn a_wholly_checked_await_requires_the_selected_poll_after_import() {
                 ("&Int", "&clock.number", "x: &Int", "x", false),
             ] {
                 let worker = format!(r#"
-                    mount core.async.future.{{Poll, Context, Future, Gate, finish, relay, choose, inspect}};
+                    mount core.async.future.{{Poll, Context, Future, Gate, finish, finish_factory, relay, choose, inspect}};
                     type Work is {{ number: Int, prior: &Int }};
                     implement Future for Work {{
                         type Output = {output};
@@ -87,6 +98,7 @@ fn a_wholly_checked_await_requires_the_selected_poll_after_import() {
                 let job = "Work { number: 73, prior: x }";
                 let calls = [
                     (format!("finish({job})"), output, external),
+                    (format!("finish_factory(|| {job})"), output, external),
                     (format!("relay({job})"), output, external),
                     (format!("Gate {{ tag: 0 }}.complete({job})"), output, external),
                     (format!("let complete = Gate {{ tag: 0 }}.complete; complete({job})"), output, external),

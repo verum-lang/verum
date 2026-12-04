@@ -198,7 +198,8 @@ public async fn execute_with_retry<F: Future<Output = Result<T, E>>, T, E: Displ
     operation: fn() -> F,
 ) -> Result<T, E> {
     loop {
-        let outcome: Result<T, E> = operation().await;
+        let attempt = operation();
+        let outcome: Result<T, E> = attempt.await;
         match outcome {
             Ok(value) => {
                 policy.reset();
@@ -247,13 +248,13 @@ implement RecoveryBackoffStrategy {
             Fixed { delay_ms } => delay_ms,
 
             Linear { base_ms, increment_ms, max_ms } => {
-                let delay = base_ms + (attempt as UInt64 * increment_ms);
+                let delay: UInt64 = base_ms + (attempt as UInt64 * increment_ms);
                 min(delay, max_ms)
             }
 
             Exponential { base_ms, max_ms, multiplier } => {
                 // base * multiplier^attempt, capped at max
-                let mut delay = base_ms;
+                let mut delay: UInt64 = base_ms;
                 for _ in 0..attempt {
                     delay = delay * (multiplier as UInt64);
                     if delay >= max_ms {
@@ -714,7 +715,8 @@ public async fn execute_with_circuit_breaker<F: Future<Output = Result<T, E>>, T
         return Err(CircuitBreakerError.Open);
     }
 
-    let outcome = operation().await;
+    let attempt = operation();
+    let outcome = attempt.await;
     record_breaker_outcome(breaker, outcome)
 }
 

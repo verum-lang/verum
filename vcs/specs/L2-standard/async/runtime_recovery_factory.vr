@@ -1,0 +1,107 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, retry, circuit-breaker, ownership
+// @timeout: 15000
+// @expected-exit: 0
+module app.runtime_recovery_factory;
+
+mount core.async.future.{Future, ReadyFuture, ready};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.runtime.recovery.{
+    CircuitBreakerError, RecoveryCircuitBreaker, RecoveryRetryPolicy, RuntimeRecoveryStrategy,
+    execute_with_circuit_breaker, execute_with_retry,
+};
+
+static mut ATTEMPTS: Int = 0;
+
+fn retry_once() -> ReadyFuture<Result<Int, Text>> {
+    unsafe { ATTEMPTS = ATTEMPTS + 1; }
+    if unsafe { ATTEMPTS } == 1 { ready(Result.Err("again")) } else { ready(Result.Ok(73)) }
+}
+
+fn always_fails() -> ReadyFuture<Result<Int, Text>> {
+    unsafe { ATTEMPTS = ATTEMPTS + 1; }
+    ready(Result.Err("original"))
+}
+
+fn policy(retries: Int) -> RecoveryRetryPolicy {
+    match RuntimeRecoveryStrategy.retry(retries) {
+        Retry(config) => RecoveryRetryPolicy.new(config),
+        _ => panic("expected a retry policy"),
+    }
+}
+
+fn breaker() -> RecoveryCircuitBreaker {
+    match RuntimeRecoveryStrategy.circuit_breaker(1) {
+        UseBreaker(config) => RecoveryCircuitBreaker.new(config),
+        _ => panic("expected a circuit breaker"),
+    }
+}
+
+async fn probe_retry() -> Int {
+    unsafe { ATTEMPTS = 0; }
+    let mut budget = policy(1);
+    match execute_with_retry(&mut budget, retry_once).await {
+        Ok(value) => assert_eq(value, 73),
+        Err(message) => panic(message),
+    }
+    assert_eq(unsafe { ATTEMPTS }, 2);
+    unsafe { ATTEMPTS = 0; }
+    match execute_with_retry(&mut budget, always_fails).await {
+        Err(message) => assert(message == "original"),
+        Ok(_) => panic("expected the last failure"),
+    }
+    assert_eq(unsafe { ATTEMPTS }, 2);
+    73
+}
+
+async fn probe_breaker() -> Int {
+    unsafe { ATTEMPTS = 0; }
+    let gate = breaker();
+    match execute_with_circuit_breaker(&gate, always_fails).await {
+        Err(CircuitBreakerError.Failed(message)) => assert(message == "original"),
+        _ => panic("expected the operation error"),
+    }
+    match execute_with_circuit_breaker(&gate, retry_once).await {
+        Err(CircuitBreakerError.Open) => {},
+        _ => panic("expected an open circuit"),
+    }
+    assert_eq(unsafe { ATTEMPTS }, 1);
+    73
+}
+
+type Borrowed is { source: &Int, pending: Bool };
+
+implement Future for Borrowed {
+    type Output = Result<&Int, Text>;
+
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Result<&Int, Text>> {
+        if self.pending {
+            self.pending = false;
+            Poll.Pending
+        } else {
+            Poll.Ready(Result.Ok(self.source))
+        }
+    }
+}
+
+async fn probe_borrowed() -> Int {
+    let first = 41;
+    let second = 32;
+    let first_ref = &first;
+    let second_ref = &second;
+    let mut budget = policy(0);
+    let gate = breaker();
+    let left = execute_with_retry(&mut budget, || Borrowed { source: first_ref, pending: true }).await;
+    let right = execute_with_circuit_breaker(&gate, || Borrowed { source: second_ref, pending: true }).await;
+    match (left, right) {
+        (Ok(a), Ok(b)) => *a + *b,
+        _ => panic("both operations should complete"),
+    }
+}
+
+async fn main() -> Int {
+    if probe_retry().await == 73 && probe_breaker().await == 73 && probe_borrowed().await == 73 { 0 } else { 1 }
+}

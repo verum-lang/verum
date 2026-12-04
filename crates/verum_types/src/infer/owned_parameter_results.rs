@@ -48,6 +48,7 @@ pub(super) fn needs_mutable_input_check(function: &FunctionDecl) -> bool {
 pub(super) struct OwnedParameterScope {
     function: Span,
     parameters: Map<crate::ty::TypeVar, u16>,
+    factory_results: Map<crate::ty::TypeVar, u16>,
     application_binders: Map<crate::ty::TypeVar, u16>,
 }
 
@@ -233,19 +234,29 @@ impl TypeChecker {
                 Some(path.as_ident()?.as_str())
             }).collect()
         };
-        let parameters: Map<_, _> = function.generics.iter().enumerate().filter_map(|(index, binder)| {
-            let GenericParamKind::Type { name, .. } = &binder.kind else { return None };
-            if !owned.contains(&name.as_str()) { return None; }
-            let Type::Var(variable) = self.ctx.lookup_type(name.as_str())? else { return None };
-            Some((*variable, u16::try_from(index).ok()?))
+        let factories: Set<_> = function.params.iter().filter_map(|input| {
+            let FunctionParamKind::Regular { ty, .. } = &input.kind else { return None };
+            verum_ast::source_signature::awaited_factory_binder(ty)
         }).collect();
-        if parameters.is_empty() { return None; }
+        let mut parameters = Map::new();
+        let mut factory_results = Map::new();
+        for (index, binder) in function.generics.iter().enumerate() {
+            let GenericParamKind::Type { name, .. } = &binder.kind else { continue };
+            let Some(Type::Var(variable)) = self.ctx.lookup_type(name.as_str()) else { continue };
+            let position = u16::try_from(index).ok()?;
+            if owned.contains(&name.as_str()) {
+                parameters.insert(*variable, position);
+            } else if factories.contains(&name.as_str()) {
+                factory_results.insert(*variable, position);
+            }
+        }
+        if parameters.is_empty() && factory_results.is_empty() { return None; }
         let application_binders = function.generics.iter().enumerate().filter_map(|(index, binder)| {
             let GenericParamKind::Type { name, .. } = &binder.kind else { return None };
             let Type::Var(variable) = self.ctx.lookup_type(name.as_str())? else { return None };
             Some((*variable, u16::try_from(index).ok()?))
         }).collect();
-        Some(OwnedParameterScope { function: function.span, parameters, application_binders })
+        Some(OwnedParameterScope { function: function.span, parameters, factory_results, application_binders })
     }
 
     /// Only the selected implementation can discharge an accumulation which
@@ -367,7 +378,11 @@ impl TypeChecker {
 
     pub(super) fn owned_future_binders(&self, function: &FunctionDecl, scheme: &TypeScheme, owner: &Text) -> Result<List<u16>> {
         if !verum_ast::source_signature::needs_checked_parameter_await(function) { return Ok(List::new()); }
-        let owned = mutable_input_binders(function);
+        let mut owned = mutable_input_binders(function);
+        owned.extend(function.params.iter().filter_map(|input| {
+            let FunctionParamKind::Regular { ty, .. } = &input.kind else { return None };
+            verum_ast::source_signature::awaited_factory_binder(ty)
+        }));
         let mut binders = List::new();
         for (index, generic) in function.generics.iter().enumerate() {
             let GenericParamKind::Type { name, .. } = &generic.kind else { continue };
@@ -578,7 +593,7 @@ impl TypeChecker {
         let Type::Var(variable) = subject else { return None };
         if !self.unifier.is_rigid(*variable) || self.closure_return_depth().is_some() { return None; }
         let scope = self.source_type_registration.owned_parameter_scope.as_ref()?;
-        let parameter = *scope.parameters.get(variable)?;
+        let parameter = *scope.parameters.get(variable).or_else(|| scope.factory_results.get(variable))?;
         let function = scope.function;
         let input = binding(receiver)?;
         let slot = self.ctx.env.record_source(input, false)?;

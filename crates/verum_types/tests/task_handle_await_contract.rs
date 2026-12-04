@@ -597,3 +597,35 @@ fn a_published_generic_await_requires_a_selected_poll_for_reference_payloads() {
         assert!(!diagnostics.is_empty() && diagnostics.iter().all(|d| d.contains("E312")), "{diagnostics:?}");
     }
 }
+#[test]
+fn factory_future_checks_the_selected_poll_and_keeps_captured_loans() {
+    let program = r#"
+        mount core.async.future.{Poll,Context};
+        type Ticket is { number: Int, external: &Int };
+        implement Future for Ticket {
+            type Output = &Int;
+            fn poll(&mut self, clock: &mut Context) -> Poll<&Int> { Poll.Ready(SELECTED) }
+        }
+        async fn finish<F: Future>(factory: fn() -> F) -> F.Output {
+            let attempt = factory();
+            attempt.await
+        }
+        async fn apply(external: &Int) -> &Int { BODY }
+    "#;
+    for (selected, body, valid) in [
+        ("self.external", "finish(|| Ticket { number: 73, external })", true),
+        ("&self.number", "finish(|| Ticket { number: 73, external })", false),
+        ("self.external", "let short = 31; finish(|| Ticket { number: 73, external: &short })", false),
+        ("self.external", "let short = 31; let saved = &short; finish(move || Ticket { number: 73, external: saved })", false),
+    ] {
+        let source = program.replace("SELECTED", selected).replace("BODY", body);
+        for reverse in [false, true] {
+            let (_, diagnostics) = check(&source, reverse);
+            if valid {
+                assert!(diagnostics.is_empty(), "{body}: {diagnostics:?}");
+            } else {
+                assert!(diagnostics.iter().any(|d| d.contains("E312")), "{selected}, {body}: {diagnostics:?}");
+            }
+        }
+    }
+}

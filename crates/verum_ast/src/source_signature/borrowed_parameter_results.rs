@@ -44,12 +44,56 @@ pub fn set_checked_awaited_parameter_results(
     set_results(function, parameters, |parameters| WherePredicateKind::AwaitedParameterResults { parameters, applications });
 }
 
+/// A synchronous, context-free factory supplies the caller's choice of future
+/// each time the function invokes it. Its returned type has its own poll witness.
+pub fn awaited_factory_binder(ty: &crate::Type) -> Option<&str> {
+    let TypeKind::Function { is_async: false, calling_convention: None, params, contexts, return_type } = &ty.kind else {
+        return None;
+    };
+    if !params.is_empty() || !contexts.is_empty() { return None; }
+    let TypeKind::Path(path) = &return_type.kind else { return None };
+    Some(path.as_ident()?.as_str())
+}
+
+fn is_future_poll(condition: &ReceiverResultCondition) -> bool {
+    let future = verum_common::well_known_types::WellKnownProtocol::Future;
+    let Some((owner, name)) = condition.protocol.as_str().rsplit_once('.') else { return false };
+    condition.method.as_str() == "poll" && name == future.as_str()
+        && future.canonical_archive_modules().first() == Some(&owner)
+}
+
+fn factory_only_parameters(function: &FunctionDecl) -> Set<&str> {
+    let mut factories = Set::new();
+    let mut direct = Set::new();
+    for parameter in &function.params {
+        let FunctionParamKind::Regular { ty, .. } = &parameter.kind else { continue };
+        if let Some(name) = awaited_factory_binder(ty) {
+            factories.insert(name);
+        } else if let TypeKind::Path(path) = &ty.kind && let Some(name) = path.as_ident() {
+            direct.insert(name.as_str());
+        }
+    }
+    factories.retain(|name| !direct.contains(name));
+    factories
+}
+
+pub(super) fn has_factory_await_condition(function: &FunctionDecl, conditions: &[ReceiverResultCondition]) -> bool {
+    let factories = factory_only_parameters(function);
+    conditions.iter().any(|condition| {
+        is_future_poll(condition) && matches!(
+            function.generics.get(usize::from(condition.parameter)).map(|parameter| &parameter.kind),
+            Some(GenericParamKind::Type { name, .. }) if factories.contains(&name.as_str())
+        )
+    })
+}
+
 pub fn needs_checked_parameter_await(function: &FunctionDecl) -> bool {
     if function.is_method() && !function.is_async || function.extern_abi.is_some() || function.is_generator || function.is_unsafe || function.is_variadic { return false; }
     let bound = super::protocol_type_parameters(function);
     function.params.iter().any(|p| {
         let FunctionParamKind::Regular { ty, .. } = &p.kind else { return false; };
         matches!(&ty.kind, TypeKind::Path(path) if path.as_ident().is_some_and(|name| bound.contains(&name.as_str())))
+            || awaited_factory_binder(ty).is_some_and(|name| bound.contains(&name))
     })
 }
 
@@ -159,6 +203,7 @@ pub(super) fn valid(function: &FunctionDecl, conditions: &[ReceiverResultConditi
             Some(path.as_ident()?.as_str())
         })
         .collect();
+    let factories = if has_checked_parameter_await(function) { factory_only_parameters(function) } else { Set::new() };
     conditions.windows(2).all(|pair| pair[0] < pair[1])
         && conditions.iter().all(|condition| {
             let Some(GenericParamKind::Type { name, .. }) = function
@@ -176,6 +221,6 @@ pub(super) fn valid(function: &FunctionDecl, conditions: &[ReceiverResultConditi
                     .all(|segment| !segment.is_empty())
                 && !condition.method.is_empty()
                 && !condition.method.contains(".")
-                && owned.contains(&name.as_str())
+                && (owned.contains(&name.as_str()) || is_future_poll(condition) && factories.contains(&name.as_str()))
         })
 }

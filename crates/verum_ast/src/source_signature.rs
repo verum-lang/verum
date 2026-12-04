@@ -17,7 +17,7 @@ mod consumed_applications;
 pub use consumed_applications::{binds_implementation_receiver, checked_implementation_applications, implementation_receiver_slots, needs_checked_implementation_applications, set_checked_implementation_applications};
 mod borrowed_parameter_results;
 pub use borrowed_parameter_results::{
-    awaited_applications, has_checked_parameter_await, needs_checked_parameter_await, set_checked_awaited_parameter_results,
+    awaited_applications, awaited_factory_binder, has_checked_parameter_await, needs_checked_parameter_await, set_checked_awaited_parameter_results,
     checked_borrowed_parameter_results, checked_static_borrowed_parameter_results, checked_implementation_parameter_results, needs_checked_parameter_writes,
     set_checked_borrowed_parameter_results, set_checked_static_borrowed_parameter_results, set_checked_implementation_parameter_results,
 };
@@ -69,6 +69,7 @@ pub struct SourceConstraintFeatures {
     pub forwarded_borrowed_call: bool,
     pub awaited_parameter_results: bool,
     pub implementation_receiver_applications: bool,
+    pub awaited_factory_results: bool,
     pub consumed_receiver_results: bool,
 }
 
@@ -606,6 +607,7 @@ struct SignatureScan {
     uses_forwarded_borrowed_call: bool,
     uses_awaited_parameter_results: bool,
     uses_implementation_receiver_applications: bool,
+    uses_awaited_factory_results: bool,
     uses_consumed_receiver_results: bool,
     uses_refinements: bool,
     universe_in_rank_two: bool,
@@ -633,6 +635,7 @@ impl SignatureScan {
             forwarded_borrowed_call: self.uses_forwarded_borrowed_call,
             awaited_parameter_results: self.uses_awaited_parameter_results,
             implementation_receiver_applications: self.uses_implementation_receiver_applications,
+            awaited_factory_results: self.uses_awaited_factory_results,
             consumed_receiver_results: self.uses_consumed_receiver_results,
         }
     }
@@ -657,6 +660,7 @@ impl SignatureScan {
             uses_forwarded_borrowed_call: false,
             uses_awaited_parameter_results: false,
             uses_implementation_receiver_applications: false,
+            uses_awaited_factory_results: false,
             uses_consumed_receiver_results: false,
             uses_refinements: false,
             universe_in_rank_two: false,
@@ -1093,6 +1097,7 @@ impl Visitor for SignatureScan {
                     | WherePredicateKind::ImplementationParameterResults(conditions) = &predicate.kind {
                     if let WherePredicateKind::AwaitedParameterResults { applications, .. } = &predicate.kind {
                         self.uses_awaited_parameter_results = true;
+                        self.uses_awaited_factory_results |= borrowed_parameter_results::has_factory_await_condition(function, conditions);
                         if self.validate && (!needs_checked_parameter_await(function)
                             || !consumed_applications::valid_receivers(function, applications)
                             || applications.iter().any(|operation| operation.method.as_str() != "poll" || operation.arguments != 1))
