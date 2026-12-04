@@ -6534,6 +6534,18 @@ fn substitute_refinement_binder(
         if self.subtyping.is_subtype(from_ty, to_ty) {
             return Ok(());
         }
+        // A Verum callable carries a selected entry and its environment. A
+        // machine address supplies neither the signature nor that environment.
+        if matches!(to_ty, Function { .. })
+            || matches!(to_ty, Forall { body, .. } if body.is_function())
+        {
+            return Err(TypeError::InvalidCast {
+                from: from_ty.to_text(),
+                to: to_ty.to_text(),
+                reason: "a function cast requires a compatible typed callable".into(),
+                span,
+            });
+        }
 
         // Sized float primitives are Named types so their methods retain the
         // declared width. Handle their conversion before the broader numeric
@@ -7635,11 +7647,10 @@ fn substitute_refinement_binder(
                 Ok(())
             }
 
-            // Function pointer <-> Int casts (for signal handlers and FFI trampolines)
-            (Type::Function { .. }, Int) | (Int, Type::Function { .. }) => {
+            (Type::Function { .. }, Int) => {
                 self.emit_diagnostic(
                     DiagnosticBuilder::warning()
-                        .message("casting between function pointer and integer - ensure valid function address")
+                        .message("casting a function value to an integer discards its callable type")
                         // `check_cast` has the cast's span; a builder without it
                         // renders positionless.
                         .span(span_to_line_col(span))
