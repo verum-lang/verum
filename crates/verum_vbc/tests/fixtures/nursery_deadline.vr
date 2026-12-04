@@ -1,0 +1,211 @@
+module nursery_budget;
+mount core.base.protocols.Drop;
+mount core.async.nursery.NurseryError;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.time.Instant;
+
+static mut started: Int = 0;
+static mut finished: Int = 0;
+static mut destroyed: Int = 0;
+
+type Until is { deadline: Int };
+implement Future for Until {
+    type Output = ();
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> {
+        if Instant.now().as_nanos() >= self.deadline { Poll.Ready(()) } else { Poll.Pending }
+    }
+}
+type affine Timed is { until: Until };
+implement Future for Timed {
+    type Output = ();
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> { self.until.poll(cx) }
+}
+implement Drop for Timed { fn drop(&mut self) { unsafe { destroyed += 1; } } }
+fn until(ms: Int) -> Until { Until { deadline: Instant.now().as_nanos() + ms * 1_000_000 } }
+async fn child(ms: Int) -> Int {
+    unsafe { started += 1; }
+    Timed { until: until(ms) }.await;
+    unsafe { finished += 1; }
+    23
+}
+async fn fast() -> Int { 42 }
+fn clear_events() { unsafe { started = 0; finished = 0; destroyed = 0; } }
+public async fn over_budget() -> Int {
+    clear_events();
+    let before = Instant.now().as_nanos();
+    let status = nursery(timeout: 140) {
+        spawn fast();
+        spawn fast();
+        spawn child(650);
+        5
+    } recover |fault| {
+        match fault {
+            NurseryError.Timeout { .. } => 11,
+            _ => -1,
+        }
+    };
+    let elapsed = (Instant.now().as_nanos() - before) / 1_000_000;
+    let at_return = unsafe { started * 100 + finished * 10 + destroyed };
+    until(700).await;
+    if status == 11 && elapsed >= 120 && elapsed < 600 && at_return == 101 &&
+        unsafe { started == 1 && finished == 0 && destroyed == 1 } { 73 }
+    else { status * 1_000_000 + elapsed * 1_000 + at_return }
+}
+public async fn in_budget() -> Int {
+    clear_events();
+    let result = nursery(timeout: 2000) { spawn child(25); 42 };
+    if result == 42 && unsafe { started == 1 && finished == 1 && destroyed == 1 } { 73 } else { -1 }
+}
+
+async fn fork_child(ms: Int) -> Int { spawn child(ms); 31 }
+async fn nested_parent(ms: Int) -> Int {
+    nursery(timeout: 2000) { spawn child(ms); 23 }
+}
+async fn first_return() -> Int {
+    nursery { spawn child(50); return 17; };
+    33
+}
+async fn late_parent() -> Int {
+    nursery { spawn child(650); return 17; };
+    33
+}
+public async fn nested_timeout() -> Int {
+    clear_events();
+    let code = nursery(timeout: 140) { spawn nested_parent(650); 7 } recover |fault| {
+        if fault is NurseryError.Timeout { .. } { 11 } else { -1 }
+    };
+    let final_count = unsafe { started * 100 + finished * 10 + destroyed };
+    until(700).await;
+    if code == 11 && final_count == 101 && unsafe { finished == 0 && destroyed == 1 } { 73 }
+    else { code * 100000 + final_count * 100 + unsafe { finished } }
+}
+public async fn grandchild_timeout() -> Int {
+    clear_events();
+    let code = nursery(timeout: 140) { spawn fork_child(650); 7 } recover |fault| {
+        if fault is NurseryError.Timeout { .. } { 11 } else { -1 }
+    };
+    let final_count = unsafe { started * 100 + finished * 10 + destroyed };
+    until(700).await;
+    if code == 11 && final_count == 101 && unsafe { finished == 0 && destroyed == 1 } { 73 }
+    else { code * 100000 + final_count * 100 + unsafe { finished } }
+}
+public async fn zero_budget() -> Int {
+    clear_events();
+    let code = nursery(timeout: 0) { spawn child(25); 7 } recover |fault| {
+        if fault is NurseryError.Timeout { .. } { 11 } else { -1 }
+    };
+    if code == 11 && unsafe { finished == 0 } { 73 } else { code + unsafe { finished } }
+}
+public async fn explicit_return() -> Int {
+    clear_events();
+    let code = first_return().await;
+    let at_return = unsafe { started * 100 + finished * 10 + destroyed };
+    until(75).await;
+    if code == 17 && at_return == 111 { 73 } else { code * 100000 + at_return * 100 + unsafe { finished } }
+}
+public async fn nested_return() -> Int {
+    clear_events();
+    let code = nursery(timeout: 140) { spawn late_parent(); 7 } recover |fault| {
+        if fault is NurseryError.Timeout { .. } { 11 } else { -1 }
+    };
+    let at_return = unsafe { started * 100 + finished * 10 + destroyed };
+    until(700).await;
+    if code == 11 && at_return == 101 && unsafe { finished == 0 && destroyed == 1 } { 73 }
+    else { code * 100000 + at_return * 100 + unsafe { finished } }
+}
+
+async fn immediate() -> Int { unsafe { finished += 1; } 3 }
+async fn fail_typed() -> Int { throw NurseryError.Panic("typed child") }
+async fn return_with_failure(leave: Bool) -> Int {
+    nursery {
+        spawn fail_typed();
+        if leave { return 17; }
+        31
+    } recover |fault| {
+        if fault is NurseryError.Panic("typed child") { 73 } else { -1 }
+    }
+}
+public async fn early_failure() -> Int { return_with_failure(true).await }
+public async fn body_panic() -> Int {
+    clear_events();
+    let code = try {
+        nursery { spawn immediate(); assert(false); 0 }
+    } recover |_| { 72 };
+    code + unsafe { finished }
+}
+public async fn body_throw() -> Int {
+    clear_events();
+    let code = try {
+        nursery { spawn immediate(); throw 37; 0 }
+    } recover |fault| { if fault == 37 { 72 } else { -1 } };
+    code + unsafe { finished }
+}
+public async fn uncaught_body_panic() -> Int {
+    nursery { spawn immediate(); panic("original nursery failure 37"); 0 }
+}
+public async fn escape_loop() -> Int {
+    clear_events();
+    loop {
+        nursery { spawn immediate(); break; };
+    };
+    let before = unsafe { finished };
+    let mut i = 0;
+    while i < 2 {
+        i += 1;
+        nursery { spawn immediate(); continue; };
+    }
+    if before == 1 && unsafe { finished == 3 } { 73 } else { -2 }
+}
+
+type affine OneYield is { polled: Bool };
+implement Future for OneYield {
+    type Output = ();
+    fn poll(&mut self, cx: &mut Context) -> Poll<()> {
+        if self.polled { return Poll.Ready(()); }
+        self.polled = true;
+        Poll.Pending
+    }
+}
+implement Drop for OneYield { fn drop(&mut self) { unsafe { destroyed += 1; } } }
+async fn resume_once() -> Int {
+    unsafe { started += 1; }
+    OneYield { polled: false }.await;
+    unsafe { finished += 1; }
+    31
+}
+async fn occupy_turn(ms: Int) -> Int {
+    let deadline = Instant.now().as_nanos() + ms * 1_000_000;
+    while Instant.now().as_nanos() < deadline { }
+    42
+}
+public async fn expired_during_yield() -> Int {
+    clear_events();
+    let code = nursery(timeout: 140) {
+        spawn resume_once();
+        spawn occupy_turn(350);
+        0
+    } recover |fault| {
+        if fault is NurseryError.Timeout { .. } { 71 } else { -1 }
+    };
+    code + unsafe { started + destroyed - finished }
+}
+
+type Receipt is { weight: Int };
+implement Drop for Receipt { fn drop(&mut self) { unsafe { destroyed += self.weight; } } }
+async fn return_receipt(leave: Bool, fail: Bool) -> Receipt {
+    nursery {
+        if fail { spawn fail_typed(); }
+        if leave { return Receipt { weight: 1 }; }
+        Receipt { weight: 2 }
+    } recover |_| { Receipt { weight: 10 } }
+}
+public async fn outgoing_owner() -> Int {
+    clear_events();
+    {
+        let receipt = return_receipt(true, true).await;
+        if receipt.weight != 10 { return -1; }
+    };
+    if unsafe { destroyed == 11 } { 73 } else { unsafe { destroyed } }
+}

@@ -1197,6 +1197,24 @@ pub fn dispatch_loop_table(state: &mut InterpreterState) -> InterpreterResult<Va
     dispatch_loop_table_with_entry_depth(state, 0)
 }
 
+/// Dispatch and resumed tasks enter the same bytecode handler with an owned panic ticket.
+fn catch_runtime_panic(
+    state: &mut InterpreterState, entry_depth: usize, error: &InterpreterError,
+) -> InterpreterResult<bool> {
+    if state.exception_handlers.peek().is_none_or(|handler| handler.stack_depth <= entry_depth) {
+        return Ok(false);
+    }
+    let Some(message) = handlers::panic_runtime::panic_class_message(error) else { return Ok(false); };
+    handlers::exceptions::discard_unread_panic(state)?;
+    let ticket = handlers::panic_runtime::panic_packet(state, message)?;
+    let handler = state.exception_handlers.pop().expect("checked handler");
+    state.current_exception = Some(super::state::PendingException::RuntimePanic(super::state::PendingPanic {
+        ticket, handler_depth: handler.stack_depth, cause: error.clone(),
+    }));
+    handlers::exceptions::unwind_to_handler(state, handler)?;
+    Ok(true)
+}
+
 /// Dispatch loop for nested/callback execution.
 ///
 /// This variant tracks the entry stack depth and returns when the stack depth
@@ -1424,22 +1442,10 @@ fn dispatch_until_return(
         // T1536: panic-class errors follow the bytecode handler stack too.
         // A synchronous nested dispatch must propagate to its Rust caller
         // before entering a handler owned by that caller's bytecode frame.
-        let dispatched = match dispatched {
-            Err(error) if state.exception_handlers.peek().is_some_and(|h| h.stack_depth > entry_depth) => {
-                if let Some(message) = handlers::panic_runtime::panic_class_message(&error) {
-                    handlers::exceptions::discard_unread_panic(state)?;
-                    let ticket = handlers::panic_runtime::panic_packet(state, message)?;
-                    let handler = state.exception_handlers.pop().expect("handler checked above");
-                    state.current_exception = Some(super::state::PendingException::RuntimePanic(
-                        super::state::PendingPanic { ticket, handler_depth: handler.stack_depth, cause: error },
-                    ));
-                    handlers::exceptions::unwind_to_handler(state, handler)?;
-                    continue;
-                }
-                Err(error)
-            }
-            outcome => outcome,
-        };
+        if let Err(error) = &dispatched
+            && catch_runtime_panic(state, entry_depth, error)? {
+            continue;
+        }
         let result = dispatched.map_err(|e| {
             match e {
                 InterpreterError::NotImplemented {

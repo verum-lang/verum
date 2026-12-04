@@ -1610,6 +1610,9 @@ pub struct Task {
     pub(super) error: Option<Box<InterpreterError>>,
     /// The source value of an uncaught Throw, available to the nursery's recover block.
     pub(super) thrown_value: Option<Value>,
+    /// Lexical scope that owns this submission, retained across scheduler turns.
+    pub(super) nursery: Option<u64>,
+    pub(super) nursery_deadline_state: NurseryDeadlineState,
     pub(crate) call: SpawnCall,
     /// Deferred argument values (for cooperative scheduling).
     /// Stored at spawn time, consumed when the task is actually executed.
@@ -1703,6 +1706,8 @@ impl TaskQueue {
             result: None,
             error: None,
             thrown_value: None,
+            nursery: None,
+            nursery_deadline_state: NurseryDeadlineState::Running,
             call: SpawnCall::default(),
             arg_values: Vec::new(),
             closure_val: None,
@@ -1747,6 +1752,8 @@ impl TaskQueue {
             result: None,
             error: None,
             thrown_value: None,
+            nursery: None,
+            nursery_deadline_state: NurseryDeadlineState::Running,
             call,
             arg_values: args,
             closure_val: None,
@@ -1783,6 +1790,8 @@ impl TaskQueue {
             result: None,
             error: None,
             thrown_value: None,
+            nursery: None,
+            nursery_deadline_state: NurseryDeadlineState::Running,
             call: SpawnCall::default(),
             arg_values: Vec::new(),
             closure_val: Some(closure_val),
@@ -2207,6 +2216,15 @@ pub enum NurseryStatus {
     Completed,
 }
 
+/// A yielded child rechecks time before executing its next instruction.
+/// A caught interruption is delivered only once to the same task.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum NurseryDeadlineState {
+    Running,
+    Yielded,
+    Delivered,
+}
+
 /// Error handling behavior for nursery.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NurseryErrorBehavior {
@@ -2259,10 +2277,16 @@ pub struct Nursery {
     pub status: NurseryStatus,
     /// Tasks spawned in this nursery.
     pub tasks: Vec<NurseryTask>,
+    /// First child whose scheduler outcome has not yet been collected.
+    pub(super) next_to_join: usize,
     /// Next task ID to assign.
     pub next_task_id: u64,
-    /// Timeout in milliseconds (0 = no timeout).
+    /// Configured timeout in milliseconds.
     pub timeout_ms: u64,
+    /// Effective monotonic deadline and the nursery that established it.
+    pub(super) deadline: Option<(std::time::Instant, u64)>,
+    /// Pending and completed direct children when the deadline was first observed.
+    pub(super) timeout_counts: Option<(usize, usize)>,
     /// Maximum concurrent tasks (0 = unlimited).
     pub max_tasks: u64,
     /// Error handling behavior.
@@ -2278,8 +2302,11 @@ impl Nursery {
             id,
             status: NurseryStatus::Active,
             tasks: Vec::new(),
+            next_to_join: 0,
             next_task_id: 0,
             timeout_ms: 0,
+            deadline: None,
+            timeout_counts: None,
             max_tasks: 0,
             error_behavior: NurseryErrorBehavior::CancelAll,
             accumulated_error: None,

@@ -188,12 +188,22 @@ pub(super) struct ShadowedTypeHints {
 /// Marker for scope boundaries.
 #[derive(Debug, Clone)]
 struct ScopeMarker {
+    nursery: Option<LexicalNursery>,
     /// Variables defined in this scope.
     scope_vars: Vec<String>,
     /// Shadowed variables that need to be restored on scope exit.
     /// Maps variable name to its previous RegisterInfo.
     shadowed_vars: Vec<(String, RegisterInfo, Option<ShadowedTypeHints>)>,
     shadowed_value_facts: verum_common::List<(Reg, super::value_uses::BindingFact)>,
+}
+
+/// A control transfer out of this scope must settle the tasks of this nursery.
+#[derive(Debug, Clone)]
+pub(super) struct LexicalNursery {
+    pub handle: Reg,
+    pub success: Reg,
+    pub recover: verum_common::Text,
+    pub handler_depth: u32,
 }
 
 impl Default for RegisterAllocator {
@@ -209,6 +219,7 @@ impl RegisterAllocator {
             next_reg: 0,
             variables: HashMap::new(),
             scope_stack: vec![ScopeMarker {
+                nursery: None,
                 scope_vars: Vec::new(),
                 shadowed_vars: Vec::new(),
                 shadowed_value_facts: verum_common::List::new(),
@@ -486,10 +497,21 @@ impl RegisterAllocator {
     /// Any shadowed variables will be restored to their previous bindings.
     pub fn enter_scope(&mut self) {
         self.scope_stack.push(ScopeMarker {
+            nursery: None,
             scope_vars: Vec::new(),
             shadowed_vars: Vec::new(),
             shadowed_value_facts: verum_common::List::new(),
         });
+    }
+
+    pub(super) fn set_scope_nursery(&mut self, nursery: LexicalNursery) {
+        self.scope_stack.last_mut().expect("entered nursery scope").nursery = Some(nursery);
+    }
+
+    pub(super) fn nurseries_exited_by(&self, retained_level: usize) -> verum_common::List<(usize, LexicalNursery)> {
+        self.scope_stack.iter().enumerate().skip(retained_level + 1).rev()
+            .filter_map(|(level, scope)| scope.nursery.clone().map(|nursery| (level, nursery)))
+            .collect()
     }
 
     /// Exits the current scope.
@@ -760,6 +782,7 @@ impl RegisterAllocator {
         self.variables.clear();
         self.scope_stack.clear();
         self.scope_stack.push(ScopeMarker {
+            nursery: None,
             scope_vars: Vec::new(),
             shadowed_vars: Vec::new(),
             shadowed_value_facts: verum_common::List::new(),

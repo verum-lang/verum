@@ -6,7 +6,7 @@
 //! NurseryCancel (0xAB), NurseryConfig (0xAC), NurseryError (0xAD)
 
 use super::super::super::error::{InterpreterError, InterpreterResult};
-use super::super::super::state::{GeneratorId, InterpreterState, NurseryStatus, TaskId, TaskStatus};
+use super::super::super::state::{GeneratorId, InterpreterState, NurseryDeadlineState, NurseryStatus, TaskId, TaskStatus};
 use super::super::DispatchResult;
 use super::super::{
     alloc_list_from_values, dispatch_loop_table_with_entry_depth,
@@ -118,6 +118,8 @@ pub(super) fn spawn(
     let call = super::super::super::state::SpawnCall {
         parameters_checked: true, witnesses: witnesses.into_boxed_slice(),
     };
+    let nursery = current_nursery(state);
+    if let Some(id) = nursery { require_open_nursery(state, id)?; }
 
     // Collect arguments (register base may change when task runs later)
     let mut arg_values = Vec::with_capacity(args.count as usize);
@@ -133,7 +135,8 @@ pub(super) fn spawn(
     let task_id = state
         .tasks
         .spawn_function(func_id, arg_values, parent_contexts, call);
-    if let Some(id) = state.call_stack.current_nursery() {
+    if let Some(id) = nursery {
+        state.tasks.get_mut(task_id).expect("submitted task").nursery = Some(id);
         state.nurseries.get_mut(id).expect("entered nursery").attach_task(task_id, func_id);
     }
 
@@ -144,6 +147,9 @@ pub(super) fn spawn(
 
 /// Let the oldest ready task take a turn, or return the current child to its scheduler.
 pub(in super::super) fn handle_async_yield(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
+    if let Some(id) = check_child_deadline(state)? {
+        state.tasks.get_mut(id).expect("running child").nursery_deadline_state = NurseryDeadlineState::Yielded;
+    }
     if state.executing_task.is_some() {
         state.turn_yielded = true;
     } else if state.coop_pump_depth < super::net_runtime::MAX_COOP_PUMP_DEPTH {
@@ -167,8 +173,13 @@ pub(in super::super) fn handle_await(
         state.set_reg(dst, value);
         return Ok(DispatchResult::Continue);
     };
+    let timed = check_child_deadline(state)?.is_some();
     if let Some(result) = super::super::task_turn::task_result(state, id, retry_pc)? {
         state.set_reg(dst, result);
+    } else if timed {
+        // The awaited handle may belong to another scope. Its completion must
+        // not be the only event that can wake a child with its own deadline.
+        state.waiting_for = None;
     }
     Ok(DispatchResult::Continue)
 }
@@ -551,14 +562,19 @@ pub(in super::super) fn handle_nursery_spawn(
     let task_val = state.get_reg(task_reg);
     let nursery_id = checked_nursery_id(state, nursery_reg)?;
 
+    require_open_nursery(state, nursery_id)?;
     let (id, function) = if let Some(id) = task_val.try_as_i64().and_then(decode_task_id) {
         let task = state.tasks.get(id).ok_or(InterpreterError::TaskFailed { task_id: id })?;
+        if task.nursery.is_some_and(|owner| owner != nursery_id) {
+            return Err(InterpreterError::InvalidOperand { message: "task already belongs to a different nursery".into() });
+        }
         (id, task.func_id)
     } else {
         let (function, _) = super::super::synchronous_callable(state, task_val)?;
         let contexts = state.context_stack.clone_entries();
         (state.tasks.spawn_closure_deferred_with_contexts(task_val, contexts), function)
     };
+    state.tasks.get_mut(id).expect("registered task").nursery.get_or_insert(nursery_id);
     let nursery = state.nurseries.get_mut(nursery_id).expect("checked nursery");
     let child = match nursery.tasks.iter().find(|child| child.scheduled == Some(id)) {
         Some(child) => child.task_id,
@@ -577,13 +593,25 @@ pub(in super::super) fn handle_nursery_await(
     let nursery_reg = read_reg(state)?;
 
     let nursery_id = checked_nursery_id(state, nursery_reg)?;
+    if state.current_exception.is_some() && state.call_stack.current_frame_nursery() != Some(nursery_id) {
+        return Err(InterpreterError::InvalidBytecode {
+            pc: retry_pc as usize, message: "exception cleanup must join the nursery entered by this frame".into(),
+        });
+    }
 
     let nursery = state.nurseries.get_mut(nursery_id).expect("checked nursery");
-    let child_count = nursery.tasks.len();
+    if nursery.status == NurseryStatus::Completed {
+        let success = nursery.accumulated_error.is_none() && !nursery.has_error();
+        state.set_reg(success_reg, Value::from_bool(success));
+        return Ok(DispatchResult::Continue);
+    }
     nursery.status = NurseryStatus::Awaiting;
-    for index in 0..child_count {
-        let child = &mut state.nurseries.get_mut(nursery_id).expect("checked nursery").tasks[index];
+    loop {
+        let nursery = state.nurseries.get_mut(nursery_id).expect("checked nursery");
+        let index = nursery.next_to_join;
+        let Some(child) = nursery.tasks.get_mut(index) else { break; };
         if child.status != TaskStatus::Pending {
+            nursery.next_to_join += 1;
             continue;
         }
         let id = *child.scheduled.get_or_insert_with(|| {
@@ -593,14 +621,19 @@ pub(in super::super) fn handle_nursery_await(
                 None => state.tasks.spawn_deferred_with_contexts(child.func_id, Default::default(), contexts),
             }
         });
+        state.tasks.get_mut(id).expect("scheduled child").nursery.get_or_insert(nursery_id);
         let (status, result, error) = match super::super::task_turn::task_result(state, id, retry_pc) {
             Ok(Some(value)) => (TaskStatus::Completed, Some(value), None),
             Ok(None) => return Ok(DispatchResult::Continue),
             Err(error) if super::panic_runtime::panic_class_message(&error).is_some()
                 || matches!(error, InterpreterError::TaskFailed { .. }) => {
-                let thrown = state.tasks.get_mut(id).and_then(|task| task.thrown_value.take());
-                let value = nursery_failure(state, thrown, error)?;
-                (TaskStatus::Failed, None, Some(value))
+                if observe_deadline(state, nursery_id).is_some() {
+                    (TaskStatus::Failed, None, None)
+                } else {
+                    let thrown = state.tasks.get_mut(id).and_then(|task| task.thrown_value.take());
+                    let value = nursery_failure(state, thrown, error)?;
+                    (TaskStatus::Failed, None, Some(value))
+                }
             }
             Err(error) => return Err(error),
         };
@@ -609,13 +642,17 @@ pub(in super::super) fn handle_nursery_await(
         child.status = status;
         child.result = result;
         child.error = error;
+        nursery.next_to_join += 1;
         if nursery.accumulated_error.is_none() {
             nursery.accumulated_error = error;
         }
     }
+    let expired = observe_deadline(state, nursery_id);
+    let error = expired.map(|counts| timeout_error(state, counts)).transpose()?;
     let nursery = state.nurseries.get_mut(nursery_id).expect("checked nursery");
     nursery.status = NurseryStatus::Completed;
-    let success = !nursery.has_error();
+    if let Some(error) = error { nursery.accumulated_error = Some(error); }
+    let success = nursery.accumulated_error.is_none() && !nursery.has_error();
     state.set_reg(success_reg, Value::from_bool(success));
 
     Ok(DispatchResult::Continue)
@@ -651,6 +688,84 @@ fn checked_nursery_id(state: &InterpreterState, reg: Reg) -> InterpreterResult<u
         .ok_or_else(|| InterpreterError::InvalidBytecode {
             pc: state.pc() as usize, message: "expected a live nursery handle".into(),
         })
+}
+
+fn current_nursery(state: &InterpreterState) -> Option<u64> {
+    state.call_stack.current_nursery().or_else(||
+        state.executing_task.and_then(|id| state.tasks.get(id)).and_then(|task| task.nursery))
+}
+
+fn require_open_nursery(state: &InterpreterState, id: u64) -> InterpreterResult<()> {
+    if state.nurseries.get(id).is_some_and(|scope| matches!(scope.status, NurseryStatus::Active | NurseryStatus::Awaiting)) {
+        return Ok(());
+    }
+    Err(InterpreterError::Panic { message: "cannot spawn into a closed nursery".into() })
+}
+
+/// Check only at an ordinary suspension point. When unwinding, the active
+/// exception retains its ticket while its lexical children are joined.
+fn check_child_deadline(state: &mut InterpreterState) -> InterpreterResult<Option<TaskId>> {
+    let Some(id) = state.executing_task else { return Ok(None); };
+    if !state.task_may_suspend || state.current_exception.is_some()
+        || state.tasks.get(id).is_none_or(|task| task.nursery_deadline_state == NurseryDeadlineState::Delivered) {
+        return Ok(None);
+    }
+    let Some(nursery) = current_nursery(state)
+        .filter(|id| state.nurseries.get(*id).is_some_and(|scope| scope.deadline.is_some()))
+    else { return Ok(None); };
+    if observe_deadline(state, nursery).is_some() {
+        state.tasks.get_mut(id).expect("running child").nursery_deadline_state = NurseryDeadlineState::Delivered;
+        return Err(InterpreterError::Panic { message: "nursery deadline expired".into() });
+    }
+    Ok(Some(id))
+}
+
+pub(in super::super) fn resume_after_yield(state: &mut InterpreterState, id: TaskId) -> InterpreterResult<()> {
+    let task = state.tasks.get_mut(id).expect("resumed child");
+    if task.nursery_deadline_state == NurseryDeadlineState::Yielded {
+        task.nursery_deadline_state = NurseryDeadlineState::Running;
+        check_child_deadline(state)?;
+    }
+    Ok(())
+}
+
+pub(in super::super) fn observe_deadline(state: &mut InterpreterState, nursery: u64) -> Option<(usize, usize)> {
+    let (deadline, owner) = state.nurseries.get(nursery)?.deadline?;
+    if std::time::Instant::now() < deadline { return None; }
+    let scope = state.nurseries.get(owner)?;
+    if let Some(counts) = scope.timeout_counts { return Some(counts); }
+    let mut counts = (0, 0);
+    for child in &scope.tasks {
+        let status = child.scheduled.and_then(|id| state.tasks.get(id)).map(|task| task.status);
+        match status.unwrap_or(child.status) {
+            TaskStatus::Completed => counts.1 += 1,
+            TaskStatus::Failed => {}
+            _ => counts.0 += 1,
+        }
+    }
+    state.nurseries.get_mut(owner)?.timeout_counts = Some(counts);
+    Some(counts)
+}
+
+fn timeout_error(state: &mut InterpreterState, (pending, completed): (usize, usize)) -> InterpreterResult<Value> {
+    const ERROR: &str = "core.async.nursery.NurseryError";
+    let variant = state.type_name_index.get(ERROR).and_then(|id| state.module.get_type(*id))
+        .and_then(|ty| ty.variants.iter().find(|variant| state.module.get_string(variant.name) == Some("Timeout")));
+    let Some(variant) = variant.filter(|v| v.kind == crate::types::VariantKind::Record && v.fields.len() == 2) else {
+        return Err(InterpreterError::Panic { message: format!("nursery timed out with {pending} pending and {completed} completed") });
+    };
+    let fields = variant.fields.as_slice();
+    let names = (state.module.get_string(fields[0].name), state.module.get_string(fields[1].name));
+    let counts = match names {
+        (Some("pending_count"), Some("completed_count")) => [pending, completed],
+        (Some("completed_count"), Some("pending_count")) => [completed, pending],
+        _ => return Err(InterpreterError::InvalidOperand { message: "invalid NurseryError.Timeout count fields".into() }),
+    };
+    if fields.iter().any(|field| field.type_ref != crate::TypeRef::Concrete(crate::TypeId::INT)) {
+        return Err(InterpreterError::InvalidOperand { message: "NurseryError.Timeout counts must be Int".into() });
+    }
+    let values = counts.map(|count| Value::from_i64(count as i64));
+    super::heap_helpers::wrap_in_variant(state, ERROR, variant.tag, &values)
 }
 
 /// A recover parameter is the declared NurseryError. A task may also terminate with
@@ -703,7 +818,20 @@ pub(in super::super) fn handle_nursery_config(
         }),
     };
     match option {
-        3 => state.call_stack.enter_nursery(nursery),
+        0 => {
+            let deadline = std::time::Instant::now().checked_add(std::time::Duration::from_millis(argument))
+                .ok_or_else(|| InterpreterError::InvalidOperand { message: "nursery deadline outside the monotonic clock range".into() })?;
+            state.nurseries.configure(nursery, 0, argument);
+            state.nurseries.get_mut(nursery).expect("checked nursery").deadline = Some((deadline, nursery));
+        }
+        3 => {
+            let parent = current_nursery(state).and_then(|id| state.nurseries.get(id)).and_then(|scope| scope.deadline);
+            let scope = state.nurseries.get_mut(nursery).expect("checked nursery");
+            if let Some(parent) = parent && scope.deadline.is_none_or(|(at, _)| parent.0 < at) {
+                scope.deadline = Some(parent);
+            }
+            state.call_stack.enter_nursery(nursery);
+        }
         4 if !state.call_stack.exit_nursery(nursery) => return Err(InterpreterError::InvalidBytecode {
             pc: state.pc() as usize, message: "nursery exit does not match the entered scope".into(),
         }),

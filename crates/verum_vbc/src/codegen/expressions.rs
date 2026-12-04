@@ -18594,6 +18594,44 @@ impl VbcCodegen {
 
         Ok(Some(result))
     }
+    /// Settle the tasks while their lexical owners are still alive. Failure
+    /// takes the same recovery arm as a nursery reaching the end of its body.
+    pub(super) fn join_nurseries_on_exit(
+        &mut self, retained_level: usize, temporary: Option<(Reg, &crate::types::TypeRef)>,
+    ) -> verum_common::List<Reg> {
+        let scopes = self.ctx.registers.nurseries_exited_by(retained_level);
+        let mut joined = verum_common::List::new();
+        for (level, scope) in scopes {
+            self.ctx.emit(Instruction::NurseryAwaitAll { nursery: scope.handle, success: scope.success });
+            let success = self.ctx.new_label("nursery_transfer_ok");
+            self.ctx.emit_forward_jump(&success, |offset| Instruction::JmpIf { cond: scope.success, offset });
+            // The outgoing value is abandoned when a child fails. Locals in
+            // the exited body retain their existing cleanup obligations.
+            if let Some((reg, ty)) = temporary {
+                self.emit_local_drop(reg, Some(ty));
+            }
+            for leaving in (level..=self.ctx.registers.scope_level()).rev() {
+                for instruction in self.ctx.exit_edge_defers(leaving, true) {
+                    self.ctx.emit(instruction);
+                }
+            }
+            self.retire_conditional_owners(level - 1);
+            self.retire_loop_locals(level - 1, None);
+            self.ctx.leave_handlers_to(scope.handler_depth);
+            for inner in &joined {
+                self.ctx.emit(Instruction::NurseryExit { nursery: *inner });
+            }
+            self.ctx.emit_forward_jump(scope.recover.as_str(), |offset| Instruction::Jmp { offset });
+            self.ctx.define_label(&success);
+            joined.push(scope.handle);
+        }
+        joined
+    }
+
+    pub(super) fn exit_joined_nurseries(&mut self, joined: verum_common::List<Reg>) {
+        for nursery in joined { self.ctx.emit(Instruction::NurseryExit { nursery }); }
+    }
+
     /// Compiles return expression.
     fn compile_return(&mut self, value: Option<&Expr>) -> CodegenResult<Option<Reg>> {
         if !self.ctx.in_function {
@@ -18627,11 +18665,13 @@ impl VbcCodegen {
             }
 
             if !self.emit_direct_affine_return(expr, reg, return_uses)? {
-                self.emit_lexical_return(Some(reg), Some(reg), false, !return_uses.unhandled);
+                let temporary = semantic_result.as_ref().filter(|ty| self.declaration_requires_drop(ty)
+                    && self.observation_owns_temporary(expr, reg));
+                self.emit_lexical_return(Some(reg), Some(reg), false, !return_uses.unhandled, temporary);
             }
             self.ctx.registers.source_returns.record(self.ctx.instructions.len() - 1, semantic_result);
         } else {
-            self.emit_lexical_return(None, None, false, true);
+            self.emit_lexical_return(None, None, false, true, None);
             self.ctx.registers.source_returns.record(self.ctx.instructions.len() - 1,
                 Some(crate::types::TypeRef::Concrete(crate::types::TypeId::UNIT)));
         }
@@ -18653,6 +18693,7 @@ impl VbcCodegen {
 
         let mut declared = Some(crate::types::TypeRef::Concrete(crate::types::TypeId::UNIT));
         let mut returned = None;
+        let mut temporary = None;
         if let Some(expr) = value {
             let start = self.ctx.instructions.len();
             let reg = if let Some((_, Some(expected))) = &loop_ctx.result_expression {
@@ -18668,6 +18709,10 @@ impl VbcCodegen {
 
             if let Some(break_reg) = loop_ctx.break_value_reg {
                 returned = Some(val_reg);
+                if self.observation_owns_temporary(expr, val_reg) {
+                    temporary = self.declared_expression_result(expr, reg, start, self.ctx.instructions.len())
+                        .filter(|ty| self.declaration_requires_drop(ty)).map(|ty| (break_reg, ty));
+                }
                 self.ctx.emit(Instruction::Mov {
                     dst: break_reg,
                     src: val_reg,
@@ -18680,11 +18725,13 @@ impl VbcCodegen {
             *joined = super::place_copies::join_result_types(joined.take(), declared);
         }
 
+        let joined = self.join_nurseries_on_exit(loop_ctx.scope_level, temporary.as_ref().map(|(reg, ty)| (*reg, ty)));
         self.retire_conditional_owners(loop_ctx.scope_level);
 
         // Jump to loop end
         self.retire_loop_locals(loop_ctx.scope_level, returned);
         self.ctx.leave_handlers_to(loop_ctx.handler_depth);
+        self.exit_joined_nurseries(joined);
         self.ctx
             .emit_forward_jump(&loop_ctx.break_label, |offset| Instruction::Jmp { offset });
 
@@ -18699,11 +18746,13 @@ impl VbcCodegen {
             .ok_or_else(|| CodegenError::new(CodegenErrorKind::ContinueOutsideLoop))?
             .clone();
 
+        let joined = self.join_nurseries_on_exit(loop_ctx.scope_level, None);
         self.retire_conditional_owners(loop_ctx.scope_level);
 
         // Jump to loop start
         self.retire_loop_locals(loop_ctx.scope_level, None);
         self.ctx.leave_handlers_to(loop_ctx.handler_depth);
+        self.exit_joined_nurseries(joined);
         self.ctx
             .emit_backward_jump(&loop_ctx.continue_label, |offset| Instruction::Jmp {
                 offset,
@@ -27460,7 +27509,10 @@ impl VbcCodegen {
             };
             use super::formal_parameters::ReturnEvidence;
             let emit_residual_return = |codegen: &mut Self, value, evidence| {
-                codegen.emit_lexical_return(Some(value), Some(value), true, true);
+                let temporary = outer_declared.as_ref().or(failure_type.as_ref()).filter(|ty|
+                    codegen.declaration_requires_drop(ty)
+                    && (value != inner_reg || codegen.observation_owns_temporary(inner, value)));
+                codegen.emit_lexical_return(Some(value), Some(value), true, true, temporary);
                 codegen.ctx.registers.source_returns.record_evidence(codegen.ctx.instructions.len() - 1, evidence);
             };
             // A residual conversion is a by-value call on this edge. A named
@@ -34691,8 +34743,14 @@ impl VbcCodegen {
         });
 
         let all_ok = self.ctx.alloc_temp();
+        let scope = super::registers::LexicalNursery {
+            handle: nursery_handle,
+            success: all_ok,
+            recover: recover_label.as_str().into(),
+            handler_depth: self.ctx.try_recover_depth + self.ctx.unwind_cleanup_depth,
+        };
         let body_result = self.in_constant_scope(body, |cg| {
-            cg.compile_block_contents(body, demand, Some((nursery_handle, all_ok)))
+            cg.compile_block_contents(body, demand, Some(scope))
         })?;
 
         // Check if all tasks succeeded
@@ -34720,12 +34778,13 @@ impl VbcCodegen {
 
         // === Cancel handler ===
         self.ctx.define_label(&cancel_label);
+        self.ctx.emit(Instruction::NurseryExit { nursery: nursery_handle });
         if let Some(cancel_block) = on_cancel {
             let _ = self.compile_block_with_demand(cancel_block, ResultDemand::Discarded)?;
         }
         // After cancel, go to cleanup
         self.ctx
-            .emit_forward_jump(&cleanup_label, |offset| Instruction::Jmp { offset });
+            .emit_forward_jump(&end_label, |offset| Instruction::Jmp { offset });
 
         // === Recover handler ===
         self.ctx.define_label(&recover_label);
@@ -34737,9 +34796,11 @@ impl VbcCodegen {
                 dst: error_reg,
             });
 
+            self.ctx.emit(Instruction::NurseryExit { nursery: nursery_handle });
             self.compile_recover_body(recover_body, error_reg, dest, demand, None, None, None)?;
 
             self.ctx.free_temp(error_reg);
+            self.ctx.emit_forward_jump(&end_label, |offset| Instruction::Jmp { offset });
         } else {
             // No recover handler - re-throw the error
             let error_reg = self.ctx.alloc_temp();
@@ -34762,6 +34823,7 @@ impl VbcCodegen {
             nursery: nursery_handle,
         });
 
+        self.ctx.define_label(&end_label);
         // Run deferred statements
         let (_, defers) = self.ctx.exit_scope(false);
         for defer_instrs in defers {
@@ -34771,8 +34833,6 @@ impl VbcCodegen {
         }
 
         self.ctx.free_temp(nursery_handle);
-
-        self.ctx.define_label(&end_label);
 
         Ok(Some(dest))
     }

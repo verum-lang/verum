@@ -159,6 +159,9 @@ pub(in crate::interpreter) fn run_one_turn(
     let mut result = (|| {
         if let Some((function, args, closure, call)) = entry {
             begin_task(state, function, &args, closure, call)?;
+        } else if let Err(error) = super::handlers::async_nursery::resume_after_yield(state, id)
+            && !super::catch_runtime_panic(state, 0, &error)? {
+            return Err(error);
         }
         super::dispatch_loop_table_with_entry_depth(state, 0)
     })();
@@ -189,6 +192,9 @@ pub(in crate::interpreter) fn run_one_turn(
             Err(error) => state.blocking_pools.report_dispatch_error(error),
         }
         return Ok(());
+    }
+    if let Some(scope) = state.tasks.get(id).and_then(|task| task.nursery) {
+        super::handlers::async_nursery::observe_deadline(state, scope);
     }
     match result {
         Ok(value) => {

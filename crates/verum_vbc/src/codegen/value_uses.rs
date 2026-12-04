@@ -37,6 +37,7 @@ pub(super) enum ParameterOwnership {
 pub(super) struct LocalUnwind {
     entry: usize,
     initialized: verum_common::Set<Reg>,
+    pub(super) nursery: Option<(Reg, Reg)>,
 }
 
 /// Only evaluated operands belong to this full expression. Nested blocks and
@@ -894,7 +895,7 @@ impl super::VbcCodegen {
         // The set of later lexical declarations becomes known at scope exit.
         self.ctx.emit(Instruction::Nop);
         self.ctx.unwind_cleanup_depth += 1;
-        LocalUnwind { entry, initialized }
+        LocalUnwind { entry, initialized, nursery: None }
     }
 
     fn ordered_unwind_locals<'a>(
@@ -942,9 +943,15 @@ impl super::VbcCodegen {
         } else {
             self.ctx.instructions[region.entry] = Instruction::TryBegin { handler_offset: start as i32 - region.entry as i32 };
         }
+        if let Some((nursery, success)) = region.nursery {
+            self.ctx.emit(Instruction::NurseryAwaitAll { nursery, success });
+        }
         for (src, ty) in owners {
             let type_ref = self.runtime_member_witness(ty);
             self.ctx.emit(Instruction::DropTyped { src, type_ref });
+        }
+        if let Some((nursery, _)) = region.nursery {
+            self.ctx.emit(Instruction::NurseryExit { nursery });
         }
         self.ctx.emit(Instruction::RethrowException);
         self.ctx.define_label(&end);
@@ -1237,8 +1244,10 @@ impl super::VbcCodegen {
     /// the untaken path. A result must survive deferred code that changes a local.
     pub(super) fn emit_lexical_return(
         &mut self, value: Option<Reg>, preserved: Option<Reg>, residual: bool, independent: bool,
+        temporary: Option<&TypeRef>,
     ) {
         let returned = value.and_then(|reg| self.ctx.registers.value_uses.fact(reg)).map(|fact| fact.id);
+        let joined = self.join_nurseries_on_exit(0, value.zip(temporary));
         let has_defers = self.ctx.has_pending_defers();
         let value = if has_defers {
             value.map(|src| {
@@ -1277,6 +1286,7 @@ impl super::VbcCodegen {
             }
         }
         self.emit_parameter_cleanup(returned);
+        self.exit_joined_nurseries(joined);
         self.ctx.emit(match value {
             Some(value) => Instruction::Ret { value },
             None => Instruction::RetV,
@@ -1348,6 +1358,8 @@ impl super::VbcCodegen {
         }
 
         let returned_fact = fact.cloned();
+        let temporary = declared.as_ref().filter(|ty| !direct_local && self.declaration_requires_drop(ty));
+        let joined = self.join_nurseries_on_exit(0, Some(source).zip(temporary));
         // Establish the receiving slot first, then consume the original on this
         // CFG edge only. The other edge still owns its untouched local slot.
         let returned = self.ctx.registers.alloc_fresh();
@@ -1374,6 +1386,7 @@ impl super::VbcCodegen {
         if let Some(fact) = returned_fact {
             self.ctx.registers.value_uses.forward_result(returned, fact);
         }
+        self.exit_joined_nurseries(joined);
         self.ctx.emit(Instruction::Ret { value: returned });
         Ok(true)
     }

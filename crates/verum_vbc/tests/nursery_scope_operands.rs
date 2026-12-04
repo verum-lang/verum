@@ -272,3 +272,52 @@ fn mismatched_scope_exit_is_rejected() {
         );
     }
 }
+
+#[test]
+fn deadlines_join_descendants_and_retire_owners_on_every_exit() {
+    let source = stdlib_client::module(
+        include_str!("fixtures/nursery_deadline.symbols"),
+        include_str!("fixtures/nursery_deadline.vr"),
+    );
+    let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    for (layer, image) in [("source", source), ("wire", wire)] {
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        for name in [
+            "over_budget", "in_budget", "nested_timeout", "grandchild_timeout", "zero_budget",
+            "explicit_return", "nested_return", "early_failure", "body_panic", "body_throw",
+            "escape_loop", "expired_during_yield", "outgoing_owner",
+        ] {
+            let entry = vm.state.module.find_function_by_name(&format!("nursery_budget.{name}")).unwrap();
+            let value = vm.execute_function(entry).unwrap_or_else(|error| panic!("{layer} {name}: {error}"));
+            assert_eq!(value.try_as_i64(), Some(73), "{layer} {name}");
+            if name == "over_budget" { assert_timeout_counts(&vm, layer); }
+        }
+        let entry = vm.state.module.find_function_by_name("nursery_budget.uncaught_body_panic").unwrap();
+        let error = vm.execute_function(entry).unwrap_err();
+        assert!(matches!(error, InterpreterError::Panic { ref message } if message == "original nursery failure 37"),
+            "{layer} {error}");
+    }
+}
+
+fn assert_timeout_counts(vm: &Interpreter, layer: &str) {
+    let error = vm.state.nurseries.get(0).unwrap().accumulated_error.unwrap();
+    let data = error.as_ptr::<u8>().wrapping_add(verum_vbc::interpreter::OBJECT_HEADER_SIZE);
+    let object = vm.state.heap.get_object(data).unwrap();
+    let ty = vm.state.type_name_index["core.async.nursery.NurseryError"];
+    assert_eq!(object.type_id(), ty);
+    let data = object.data_slice();
+    let tag = u32::from_ne_bytes(data[..4].try_into().unwrap());
+    let field_count = u32::from_ne_bytes(data[4..8].try_into().unwrap());
+    assert_eq!(field_count, 2);
+    let variant = vm.state.module.get_type(ty).unwrap().variants.iter().find(|variant| variant.tag == tag).unwrap();
+    assert_eq!(vm.state.module.get_string(variant.name), Some("Timeout"));
+    for (field, bytes) in variant.fields.iter().zip(data[8..].chunks_exact(8)) {
+        let count = verum_vbc::Value::from_bits(u64::from_ne_bytes(bytes.try_into().unwrap())).try_as_i64();
+        match vm.state.module.get_string(field.name).unwrap() {
+            "pending_count" => assert_eq!(count, Some(1), "{layer}"),
+            "completed_count" => assert_eq!(count, Some(2), "{layer}"),
+            name => panic!("{layer}: unexpected Timeout field {name}"),
+        }
+    }
+}

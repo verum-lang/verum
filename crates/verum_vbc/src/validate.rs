@@ -694,7 +694,11 @@ impl<'a> Validator<'a> {
         let mut handler_edges = verum_common::Set::new();
         let mut dispositions = verum_common::Set::new();
         let mut cleanup_prefixes = verum_common::List::new();
-        let mut cleanup_start = None;
+        enum CleanupPrefix {
+            Locals(u32),
+            Nursery { start: u32, handle: crate::instruction::Reg, success: crate::instruction::Reg, exited: bool },
+        }
+        let mut cleanup_prefix = None;
         let mut falls_through = true;
 
         let mut offset = func_start;
@@ -781,17 +785,47 @@ impl<'a> Validator<'a> {
             if let Instruction::TryBegin { handler_offset } = &instr {
                 handler_edges.insert((instr_start as u32, (offset as i64 + i64::from(*handler_offset)) as u32));
             }
-            if matches!(instr, Instruction::DropTyped { .. }) {
-                if !falls_through { cleanup_start = Some(instr_start as u32); }
-            } else {
-                let cleanup = cleanup_start.take();
-                if matches!(instr, Instruction::RethrowException) && let Some(start) = cleanup {
-                    // A linear series of typed retirements belongs to this one
-                    // handler. No ordinary edge, nor a second handler, may enter it.
-                    if self.module.header.version_minor < crate::format::TYPED_UNWIND_CLEANUP_VERSION {
+            // The exceptional fall-through is a single straight line. The
+            // status register and nursery owner remain reserved for the join.
+            let continues_cleanup = match &instr {
+                Instruction::DropTyped { src, .. } => {
+                    if !falls_through {
+                        cleanup_prefix = Some(CleanupPrefix::Locals(instr_start as u32));
+                    } else if let Some(CleanupPrefix::Nursery { handle, success, exited, .. }) = &cleanup_prefix
+                        && (*exited || src == handle || src == success)
+                    {
+                        cleanup_prefix = None;
+                    }
+                    true
+                }
+                Instruction::NurseryAwaitAll { nursery, success } if !falls_through && nursery != success => {
+                    cleanup_prefix = Some(CleanupPrefix::Nursery {
+                        start: instr_start as u32, handle: *nursery, success: *success, exited: false,
+                    });
+                    true
+                }
+                Instruction::NurseryExit { nursery } => match &mut cleanup_prefix {
+                    Some(CleanupPrefix::Nursery { handle, exited, .. }) if handle == nursery && !*exited => {
+                        *exited = true;
+                        true
+                    }
+                    _ => false,
+                },
+                _ => false,
+            };
+            if !continues_cleanup {
+                let cleanup = match cleanup_prefix.take() {
+                    Some(CleanupPrefix::Locals(start)) => Some((start, crate::format::TYPED_UNWIND_CLEANUP_VERSION)),
+                    Some(CleanupPrefix::Nursery { start, exited: true, .. }) =>
+                        Some((start, crate::format::NURSERY_UNWIND_CLEANUP_VERSION)),
+                    _ => None,
+                };
+                if matches!(instr, Instruction::RethrowException) && let Some((start, required)) = cleanup {
+                    if self.module.header.version_minor < required {
+                        let kind = if required == crate::format::TYPED_UNWIND_CLEANUP_VERSION { "typed" } else { "nursery" };
                         self.errors.push(VbcError::InvalidInstructionEncoding {
                             offset: start as usize,
-                            reason: "typed unwind cleanup requires VBC minor 81 or newer".into(),
+                            reason: format!("{kind} unwind cleanup requires VBC minor {required} or newer").into(),
                         });
                     }
                     dispositions.insert(start);

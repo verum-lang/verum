@@ -196,8 +196,12 @@ impl CallStack {
         self.nursery_scopes.last().map(|(_, id)| *id)
     }
 
+    pub(crate) fn current_frame_nursery(&self) -> Option<u64> {
+        self.nursery_scopes.last().filter(|(depth, _)| *depth == self.frames.len()).map(|(_, id)| *id)
+    }
+
     pub(crate) fn exit_nursery(&mut self, id: u64) -> bool {
-        if self.nursery_scopes.last() != Some(&(self.frames.len(), id)) {
+        if self.current_frame_nursery() != Some(id) {
             return false;
         }
         self.nursery_scopes.pop();

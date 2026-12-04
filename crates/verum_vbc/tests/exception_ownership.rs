@@ -78,15 +78,75 @@ fn observing_a_thrown_value_preserves_the_selected_value_and_handler_work() {
 }
 
 fn wire_body(body: &[verum_vbc::Instruction]) -> verum_common::List<u8> {
+    wire_body_with_registers(body, 2)
+}
+
+fn wire_body_with_registers(body: &[verum_vbc::Instruction], registers: u16) -> verum_common::List<u8> {
     use verum_vbc::{
         VbcModule, bytecode::encode_instructions_with_fixup, module::FunctionDescriptor,
     };
     let mut module = VbcModule::new("exception_wire".into());
     let mut function = FunctionDescriptor::new(module.intern_string("probe"));
-    function.register_count = 2;
+    function.register_count = registers;
     function.bytecode_length = encode_instructions_with_fixup(body, &mut module.bytecode) as u32;
     module.add_function(function);
     serialize_module(&module).unwrap().into()
+}
+
+#[test]
+fn nursery_unwind_preserves_the_original_panic_ticket_and_scope() {
+    use verum_vbc::{FunctionId, Instruction as I, Reg, interpreter::InterpreterError};
+    let body = [
+        I::NurseryInit { dst: Reg(0) },
+        I::NurseryEnter { nursery: Reg(0) },
+        I::TryBegin { handler_offset: 2 },
+        I::Unreachable,
+        I::NurseryAwaitAll { nursery: Reg(0), success: Reg(1) },
+        I::NurseryExit { nursery: Reg(0) },
+        I::RethrowException,
+    ];
+    let mut bytes = wire_body(&body);
+    let image = deserialize_module_validated(&bytes).unwrap();
+    let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+    let error = vm.execute_function(FunctionId(0)).unwrap_err();
+    assert!(matches!(error, InterpreterError::Unreachable { pc: 9 }), "{error}");
+    let stats = vm.state.heap.stats();
+    assert_eq!((stats.total_allocs, stats.total_frees), (2, 2));
+    bytes.as_mut_slice()[6..8].copy_from_slice(&111_u16.to_le_bytes());
+    let error = deserialize_module_validated(&bytes).unwrap_err();
+    assert!(error.to_string().contains("nursery unwind cleanup requires VBC minor 112"), "{error}");
+
+    let mut mismatched = body.clone();
+    mismatched[5] = I::NurseryExit { nursery: Reg(1) };
+    assert!(deserialize_module_validated(&wire_body(&mismatched)).is_err());
+    let mut overwritten = body;
+    overwritten[4] = I::NurseryAwaitAll { nursery: Reg(0), success: Reg(0) };
+    assert!(deserialize_module_validated(&wire_body(&overwritten)).is_err());
+}
+
+#[test]
+fn an_exceptional_join_rejects_another_live_scope_before_touching_it() {
+    use verum_vbc::{FunctionId, Instruction as I, Reg, interpreter::InterpreterError};
+    let bytes = wire_body_with_registers(&[
+        I::NurseryInit { dst: Reg(0) },
+        I::NurseryEnter { nursery: Reg(0) },
+        I::NurseryInit { dst: Reg(1) },
+        I::NurseryEnter { nursery: Reg(1) },
+        I::TryBegin { handler_offset: 2 },
+        I::Unreachable,
+        I::NurseryAwaitAll { nursery: Reg(0), success: Reg(2) },
+        I::NurseryExit { nursery: Reg(0) },
+        I::RethrowException,
+    ], 3);
+    let image = deserialize_module_validated(&bytes).unwrap();
+    let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+    let error = vm.execute_function(FunctionId(0)).unwrap_err();
+    assert!(matches!(error, InterpreterError::InvalidBytecode { ref message, .. }
+        if message.contains("must join the nursery entered by this frame")), "{error}");
+    let fresh = vm.state.nurseries.create();
+    let active = vm.state.nurseries.get(fresh).unwrap().status;
+    assert_eq!(vm.state.nurseries.get(0).unwrap().status, active);
+    assert_eq!(vm.state.nurseries.get(1).unwrap().status, active);
 }
 
 #[test]
@@ -230,7 +290,7 @@ fn a_raw_throw_cannot_issue_ownership_for_a_matching_caller_owned_record() {
 }
 
 #[test]
-fn uncaught_rethrow_keeps_the_original_message_and_retires_the_pending_owner() {
+fn uncaught_rethrow_keeps_the_original_instruction_error_and_retires_the_pending_owner() {
     use verum_vbc::{FunctionId, Instruction as I, interpreter::InterpreterError};
     let wire = wire_body(&[
         I::TryBegin { handler_offset: 2 },
@@ -241,7 +301,7 @@ fn uncaught_rethrow_keeps_the_original_message_and_retires_the_pending_owner() {
     let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
     let error = vm.execute_function(FunctionId(0)).unwrap_err();
     assert!(
-        matches!(error, InterpreterError::Panic { ref message } if message == "entered unreachable code"),
+        matches!(error, InterpreterError::Unreachable { pc: 3 }),
         "{error}"
     );
     let stats = vm.state.heap.stats();

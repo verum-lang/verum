@@ -20246,14 +20246,19 @@ impl VbcCodegen {
         &mut self,
         block: &Block,
         demand: ResultDemand,
-        nursery_join: Option<(Reg, Reg)>,
+        nursery_join: Option<registers::LexicalNursery>,
     ) -> CodegenResult<Option<Reg>> {
         let outer_type_names = (self.ctx.registers.scope_level() > 0)
             .then(|| self.ctx.variable_type_names.clone());
         self.ctx.enter_scope();
 
         let mut result = None;
-        let mut local_unwind = None;
+        let mut local_unwind = nursery_join.as_ref().map(|scope| {
+            self.ctx.registers.set_scope_nursery(scope.clone());
+            let mut unwind = self.begin_initialized_unwind(Default::default());
+            unwind.nursery = Some((scope.handle, scope.success));
+            unwind
+        });
         let block_start = self.ctx.instructions.len();
         let result_bindings = self.result_binding_statements(block, demand);
 
@@ -20340,8 +20345,20 @@ impl VbcCodegen {
 
         // A nursery child can depend on an owner in this block. Join before
         // its defers and destructors, including when a child reports failure.
-        if let Some((nursery, success)) = nursery_join {
-            self.ctx.emit(Instruction::NurseryAwaitAll { nursery, success });
+        if let Some(scope) = nursery_join {
+            self.ctx.emit(Instruction::NurseryAwaitAll { nursery: scope.handle, success: scope.success });
+            if let (Some(reg), Some(expr)) = (result, &block.expr)
+                && demand.is_used()
+                && (self.observation_owns_temporary(expr, reg) || self.ctx.registers.scope_declarations_after(0)
+                    .any(|(_, binding)| binding.reg == reg && binding.scope_level == self.ctx.registers.scope_level()
+                        && !binding.is_cell && binding.pattern_alias.is_none()))
+                && let Some(ty) = self.ctx.declared_result_types.get(&block.span).cloned().flatten()
+                && self.declaration_requires_drop(&ty) {
+                let keep = self.ctx.new_label("nursery_keep_result");
+                self.ctx.emit_forward_jump(&keep, |offset| Instruction::JmpIf { cond: scope.success, offset });
+                self.emit_local_drop(reg, Some(&ty));
+                self.ctx.define_label(&keep);
+            }
         }
         let transferred = result.filter(|_| demand.is_used() && block.expr.is_some());
         self.finish_value_scope(transferred, local_unwind, |cg, name| {

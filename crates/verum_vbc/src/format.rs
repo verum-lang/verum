@@ -210,7 +210,10 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.109 retains the selected poll of a future supplied by a factory.
 /// VBC 2.110 preserves the input loan condition for a callback result retained inside a declaration.
 /// VBC 2.111 carries the selected static factory of a consuming method.
-pub const VERSION_MINOR: u16 = 111;
+/// VBC 2.112 admits a lexical nursery joining its children before rethrowing the original exception.
+pub const VERSION_MINOR: u16 = 112;
+/// Minimum reader for structured nursery cleanup at a dedicated exception entry.
+pub const NURSERY_UNWIND_CLEANUP_VERSION: u16 = 112;
 pub const CONSUMED_FACTORY_RESULT_VERSION: u16 = 111;
 pub const RETAINED_CALLBACK_RESULTS_VERSION: u16 = 110;
 pub const AWAITED_FACTORY_RESULTS_VERSION: u16 = 109;
