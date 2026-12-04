@@ -1501,6 +1501,8 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     ReborrowedFieldCall(crate::source_signature::ForwardedBorrowedCall),
     /// A consuming default checked the borrows of its receiver even when its result is closed.
     ConsumedReceiverBorrows,
+    /// Per-method consuming calls on the selected implementation's nominal type arguments.
+    DelegatedReceiverResults(List<crate::source_signature::DelegatedReceiverResult>),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

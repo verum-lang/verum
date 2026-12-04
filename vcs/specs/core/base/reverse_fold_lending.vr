@@ -1,0 +1,23 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, associated-types
+module public_reverse_lending;
+mount core.base.iterator.{Iterator, DoubleEndedIterator};
+mount core.base.maybe.Maybe;
+
+type Lender is {field:Int};
+type Other is protocol {type Item;};
+implement Other for Lender {type Item=Int;}
+implement Iterator for Lender {
+    type Item=&Int;
+    fn next(&mut self)->Maybe<&Int> {Maybe.Some(&self.field)}
+}
+implement DoubleEndedIterator for Lender {
+    fn next_back(&mut self)->Maybe<&Int> {Maybe.Some(&self.field)}
+}
+fn last(_seed:&Int,next:&Int)->&Int {next}
+fn expired(outside:&Int)->&Int {
+    Lender{field:41}.rev().fold(outside,last)
+}

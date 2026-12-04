@@ -1,4 +1,6 @@
 //! A current sidecar must not turn absent archive call obligations into none.
+#[path = "fixtures/delegated_receiver_results.rs"]
+mod delegated_receiver_results;
 #[path = "fixtures/consumed_static_factory.rs"]
 mod consumed_static_factory;
 #[path = "fixtures/retained_cursor_items.rs"]

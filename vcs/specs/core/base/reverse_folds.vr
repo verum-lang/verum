@@ -1,0 +1,71 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, method-dispatch
+module public_reverse_fold;
+mount core.base.iterator.{Iterator, DoubleEndedIterator, Rev};
+mount core.base.maybe.Maybe;
+
+type Ends is { start: Int, end: Int };
+
+implement Iterator for Ends {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        if self.start >= self.end { return Maybe.None; }
+        let value = self.start;
+        self.start += 1;
+        Maybe.Some(value)
+    }
+}
+implement DoubleEndedIterator for Ends {
+    fn next_back(&mut self) -> Maybe<Int> {
+        if self.start >= self.end { return Maybe.None; }
+        self.end -= 1;
+        Maybe.Some(self.end)
+    }
+}
+
+type Special is { marker: Int };
+implement Iterator for Special {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> { panic("selected fold should own iteration"); }
+    fn fold<B, F:fn(B, Int)->B>(self, initial:B, join:F)->B {
+        join(initial, self.marker + 1)
+    }
+}
+implement DoubleEndedIterator for Special {
+    fn next_back(&mut self) -> Maybe<Int> { panic("selected reverse fold should own iteration"); }
+    fn rfold<B, F:fn(B, Int)->B>(self, initial:B, join:F)->B {
+        join(join(initial, self.marker), 3)
+    }
+}
+fn decimal(acc:Int, digit:Int)->Int { acc * 10 + digit }
+fn reverse_order<I:DoubleEndedIterator<Item=Int>>(items:Rev<I>)->Int {
+    items.fold(0, decimal)
+}
+fn reverse_with<I:DoubleEndedIterator<Item=Int>, B, F:fn(B,Int)->B>(items:Rev<I>, initial:B, join:F)->B {
+    items.fold(initial, join)
+}
+fn probe_default()->Int {
+    let order = (Ends {start:1, end:4}).rev().fold(0, decimal);
+    if order == 321 { 73 } else { 1 }
+}
+fn probe_override()->Int { (Special {marker:7}).rev().fold(0, decimal) }
+fn probe_other_direction()->Int {
+    let digit = (Special {marker:7}).rev().rfold(0, decimal);
+    if digit == 8 { 73 } else { 1 }
+}
+fn probe_generic()->Int {
+    let order=reverse_order((Ends{start:1,end:4}).rev());
+    let override_value=reverse_order((Special{marker:7}).rev());
+    let from_seed = reverse_with((Ends{start:1,end:4}).rev(), 4, decimal);
+    let from_override = reverse_with((Special{marker:7}).rev(), 1, decimal);
+    if order==321 && override_value==73 && from_seed==4321 && from_override==173 {73} else {1}
+}
+fn main() {
+    assert_eq(probe_default(), 73);
+    assert_eq(probe_override(), 73);
+    assert_eq(probe_other_direction(), 73);
+    assert_eq(probe_generic(), 73);
+}

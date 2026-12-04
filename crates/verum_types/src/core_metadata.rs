@@ -38,7 +38,7 @@ mod source_signature_wire;
 // Schema 21 preserves checked field projections of selected implementation calls.
 // Schema 24 retains poll obligations for futures produced by an input factory.
 // Schema 28 preserves the origin of the result of a selected shared receiver method.
-pub const CORE_METADATA_VERSION: u32 = 30;
+pub const CORE_METADATA_VERSION: u32 = 31;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";
@@ -155,6 +155,10 @@ pub fn validate_source_callable_owners(metadata: &CoreMetadata) -> Result<(), Te
     let mut record = |target: &Text, source: &verum_ast::source_implementation::AssociatedImplementationSource| -> Result<(), Text> {
         let origin = Text::from(source.origin_module());
         let declaration = source.declaration()?;
+        if verum_ast::source_signature::needs_checked_delegated_results(&declaration)
+            && verum_ast::source_signature::checked_delegated_results(&declaration).is_none() {
+            return Err(format!("selected implementation of {target} lacks its checked delegated results; rebuild the archive").into());
+        }
         if verum_ast::source_signature::needs_checked_implementation_applications(&declaration)
             && verum_ast::source_signature::checked_implementation_applications(&declaration).is_none() {
             return Err(format!("{} lacks checked consuming implementation receiver applications; rebuild its declaring source", target).into());

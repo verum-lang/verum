@@ -13,6 +13,9 @@ pub use borrowed_callback_results::{
     BorrowedCallbackResult, borrowed_callback_parameters, checked_borrowed_callback_results,
     returns_callback_parameter, set_checked_borrowed_callback_results,
 };
+mod delegated_receiver;
+pub use delegated_receiver::{DelegatedReceiverResult, can_delegate_receiver_result, checked_delegated_results,
+    needs_checked_delegated_results, set_checked_delegated_results};
 mod consumed_applications;
 pub use consumed_applications::{binds_implementation_receiver, checked_implementation_applications, implementation_receiver_slots, needs_checked_implementation_applications, set_checked_implementation_applications};
 mod borrowed_parameter_results;
@@ -88,6 +91,7 @@ pub struct SourceConstraintFeatures {
     pub reborrowed_field_call: bool,
     pub consumed_receiver_borrows: bool,
     pub awaited_parameter_results: bool,
+    pub delegated_receiver_results: bool,
     pub implementation_receiver_applications: bool,
     pub awaited_factory_results: bool,
     pub consumed_receiver_results: bool,
@@ -654,6 +658,7 @@ struct SignatureScan {
     uses_reborrowed_field_call: bool,
     uses_consumed_receiver_borrows: bool,
     uses_awaited_parameter_results: bool,
+    uses_delegated_receiver_results: bool,
     uses_implementation_receiver_applications: bool,
     uses_awaited_factory_results: bool,
     uses_consumed_receiver_results: bool,
@@ -688,6 +693,7 @@ impl SignatureScan {
             reborrowed_field_call: self.uses_reborrowed_field_call,
             consumed_receiver_borrows: self.uses_consumed_receiver_borrows,
             awaited_parameter_results: self.uses_awaited_parameter_results,
+            delegated_receiver_results: self.uses_delegated_receiver_results,
             implementation_receiver_applications: self.uses_implementation_receiver_applications,
             awaited_factory_results: self.uses_awaited_factory_results,
             consumed_receiver_results: self.uses_consumed_receiver_results,
@@ -719,6 +725,7 @@ impl SignatureScan {
             uses_reborrowed_field_call: false,
             uses_consumed_receiver_borrows: false,
             uses_awaited_parameter_results: false,
+            uses_delegated_receiver_results: false,
             uses_implementation_receiver_applications: false,
             uses_awaited_factory_results: false,
             uses_consumed_receiver_results: false,
@@ -980,7 +987,7 @@ impl Visitor for SignatureScan {
             WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) => {
                 self.fail("a borrowed callback result belongs to a function's generic where clause");
             }
-            WherePredicateKind::ImplementationReceiverApplications(_) => {
+            WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::DelegatedReceiverResults(_) => {
                 self.fail("consuming receiver applications belong to the selected protocol implementation");
             }
             WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) => {
@@ -1148,6 +1155,10 @@ impl Visitor for SignatureScan {
                     saw_consumed_results = true;
                 } else if matches!(predicate.kind, WherePredicateKind::ConsumedReceiverBorrows) {
                     self.uses_consumed_receiver_borrows = true;
+                    self.uses_delegated_receiver_results |= matches!(
+                        consumed_results::consuming_input(function),
+                        Some(consumed_results::ConsumingInput::Nominal)
+                    );
                     if self.validate && saw_consumed_receiver_borrows {
                         self.fail("invalid or duplicate consuming receiver borrow attestation");
                     }
@@ -1771,7 +1782,12 @@ fn scan_source_associated_implementation(
     }
     if let Some(clause) = &declaration.generic_where_clause {
         for predicate in &clause.predicates {
-            if let WherePredicateKind::ImplementationReceiverApplications(conditions) = &predicate.kind {
+            if let WherePredicateKind::DelegatedReceiverResults(results) = &predicate.kind {
+                if scan.uses_delegated_receiver_results || !delegated_receiver::valid(declaration, results) {
+                    return Err("invalid or duplicate delegated result in a protocol implementation".into());
+                }
+                scan.uses_delegated_receiver_results = true;
+            } else if let WherePredicateKind::ImplementationReceiverApplications(conditions) = &predicate.kind {
                 if scan.uses_implementation_receiver_applications
                     || !consumed_applications::valid_implementation_applications(declaration, conditions) {
                     return Err("invalid or duplicate consuming receiver in a protocol implementation".into());

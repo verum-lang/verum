@@ -11,6 +11,7 @@ use verum_common::{List, Map, Text};
 pub(super) struct AppliedConsumptionScope {
     pub function: Span,
     binders: Map<TypeVar, u16>,
+    pub(super) delegated_call: Option<Span>,
 }
 
 fn invalid(span: Span, reason: &str) -> TypeError {
@@ -22,14 +23,47 @@ fn invalid(span: Span, reason: &str) -> TypeError {
 }
 
 impl TypeChecker {
+    /// A consuming implementation can delegate its entire result to the
+    /// selected method of an owned field, passing on its ordinary operands.
+    pub(crate) fn delegated_field_call(function: &FunctionDecl) -> Option<Span> {
+        use super::callable_properties::forwarded_parameter_index;
+        use super::write_places::unparen;
+        use verum_ast::ExprKind;
+        if !super::callable_properties::has_explicit_source_semantics(function)
+            || !verum_ast::source_signature::can_delegate_receiver_result(function)
+        {
+            return None;
+        }
+        let value = unparen(Self::source_forwarding_expression(function)?);
+        let ExprKind::MethodCall { receiver, args, type_args, .. } = &value.kind else { return None };
+        let ExprKind::Field { expr: base, .. } = &unparen(receiver).kind else { return None };
+        let ExprKind::Path(path) = &unparen(base).kind else { return None };
+        if !matches!(path.segments.as_slice(), [verum_ast::ty::PathSegment::SelfValue])
+            && !path.as_ident().is_some_and(|name| name.as_str() == "self")
+        {
+            return None;
+        }
+        (type_args.is_empty() && args.len().checked_add(1) == Some(function.params.len())
+            && args.iter().enumerate().all(|(index, arg)| forwarded_parameter_index(function, arg) == Some(index + 1)))
+            .then_some(value.span)
+    }
+
+    pub(super) fn delegated_field_parameter(&self, receiver: &Type, call: Span) -> Option<(Span, u16)> {
+        let scope = self.source_type_registration.applied_consumption.as_ref()?;
+        let Type::Var(binder) = receiver else { return None };
+        if scope.delegated_call != Some(call) || !self.unifier.is_rigid(*binder) { return None; }
+        Some((scope.function, *scope.binders.get(binder)?))
+    }
+
     pub(in crate::infer) fn applied_consumption_scope(
         &self,
         function: &FunctionDecl,
     ) -> Option<AppliedConsumptionScope> {
         use verum_ast::source_signature::{needs_checked_consumed_results, needs_checked_slot_applications};
         if self.in_impl_block {
-            if self.in_inherent_impl || !function.generics.is_empty()
-                || !function.params.first().is_some_and(|p| matches!(p.kind, verum_ast::FunctionParamKind::SelfRefMut)) {
+            let delegated_call = Self::delegated_field_call(function);
+            if self.in_inherent_impl || (delegated_call.is_none() && (!function.generics.is_empty()
+                || !function.params.first().is_some_and(|p| matches!(p.kind, verum_ast::FunctionParamKind::SelfRefMut)))) {
                 return None;
             }
             let (Type::Named { args, .. } | Type::Generic { args, .. }) = self.current_self_type.as_ref()? else {
@@ -41,7 +75,7 @@ impl TypeChecker {
                     && binders.insert(*binder, u16::try_from(index).ok()?).is_some() { return None; }
             }
             if binders.is_empty() { return None; }
-            return Some(AppliedConsumptionScope { function: function.span, binders });
+            return Some(AppliedConsumptionScope { function: function.span, binders, delegated_call });
         }
         if !(needs_checked_consumed_results(function) || needs_checked_slot_applications(function)) {
             return None;
@@ -58,6 +92,7 @@ impl TypeChecker {
         Some(AppliedConsumptionScope {
             function: function.span,
             binders,
+            delegated_call: None,
         })
     }
 
@@ -223,6 +258,9 @@ impl TypeChecker {
         signature: &Type,
         site: Span,
     ) -> crate::Result<bool> {
+        if self.source_type_registration.applied_consumption.as_ref().is_some_and(|scope| scope.delegated_call.is_some()) {
+            return Ok(false);
+        }
         if !matches!(receiver, Type::Named { args, .. } | Type::Generic { args, .. } if !args.is_empty())
         {
             return Ok(false);

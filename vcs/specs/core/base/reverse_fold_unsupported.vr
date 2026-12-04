@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E405
+// @tags: iterator, method-dispatch
+module public_reverse_wrong_receiver;
+mount core.base.iterator.{Iterator, DoubleEndedIterator, Rev};
+mount core.base.maybe.Maybe;
+type ForwardOnly is { count:Int };
+implement Iterator for ForwardOnly {
+    type Item=Int;
+    fn next(&mut self)->Maybe<Int> { Maybe.Some(self.count) }
+}
+fn reverse_order<I:DoubleEndedIterator<Item=Int>>(items:Rev<I>)->Int { items.fold(0, |acc, digit| acc*10+digit) }
+fn impossible(cursor:Rev<ForwardOnly>)->Int { reverse_order(cursor) }

@@ -113,24 +113,7 @@ impl TypeChecker {
         if conditions.is_empty() {
             return Ok(());
         }
-        let selected = self.unifier.try_apply(receiver, site)?;
-        let selected = {
-            let registry = self.protocol_checker.read();
-            let implementation = registry.source_impl(owner, block)?
-                .ok_or_else(|| invalid(site, "the selected receiver has no source implementation"))?;
-            let actual_head = self.conversion_nominal_head(&selected).map(|(name, _)| name);
-            let declared_head = self.conversion_nominal_head(&implementation.for_type).map(|(name, _)| name);
-            if actual_head.is_some() && actual_head == declared_head {
-                selected
-            } else {
-                // The packet indexes the selected declaration. Either spelling
-                // of a transparent alias may reorder or fix its arguments.
-                let substitution = registry.instantiate_applicable_implementation(implementation, &selected, None)
-                    .ok_or_else(|| invalid(site, "the receiver alias does not match the selected implementation"))?;
-                implementation.for_type.try_apply_subst(&substitution)
-                    .map_err(|why| invalid(site, why.as_str()))?
-            }
-        };
+        let selected = self.selected_implementation_receiver(receiver, owner, block, site)?;
         let (Type::Named { args, .. } | Type::Generic { args, .. }) = &selected else {
             return Ok(());
         };
@@ -156,5 +139,28 @@ impl TypeChecker {
             self.prove_receiver_result(&requirement, site)?;
         }
         Ok(())
+    }
+    pub(super) fn selected_implementation_receiver(
+        &mut self, receiver: &Type, owner: &Text, block: &ImplDecl, site: Span,
+    ) -> crate::Result<Type> {
+        let selected = self.unifier.try_apply(receiver, site)?;
+        let selected = {
+            let registry = self.protocol_checker.read();
+            let implementation = registry.source_impl(owner, block)?
+                .ok_or_else(|| invalid(site, "the selected receiver has no source implementation"))?;
+            let actual_head = self.conversion_nominal_head(&selected).map(|(name, _)| name);
+            let declared_head = self.conversion_nominal_head(&implementation.for_type).map(|(name, _)| name);
+            if actual_head.is_some() && actual_head == declared_head {
+                selected
+            } else {
+                // The packet indexes the selected declaration. Either spelling
+                // of a transparent alias may reorder or fix its arguments.
+                let substitution = registry.instantiate_applicable_implementation(implementation, &selected, None)
+                    .ok_or_else(|| invalid(site, "the receiver alias does not match the selected implementation"))?;
+                implementation.for_type.try_apply_subst(&substitution)
+                    .map_err(|why| invalid(site, why.as_str()))?
+            }
+        };
+        Ok(selected)
     }
 }

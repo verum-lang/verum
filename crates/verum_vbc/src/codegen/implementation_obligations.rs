@@ -424,7 +424,7 @@ impl VbcCodegen {
                     }
                     // Receiver-result conditions are discharged at the source use.
                     // They do not select a different runtime implementation.
-                    WherePredicateKind::ImplementationReceiverApplications(_) => {}
+                    WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::DelegatedReceiverResults(_) => {}
                     _ => {
                         premises.unknown =
                             Some("implementation refinement has not been discharged".into())
@@ -485,7 +485,7 @@ impl VbcCodegen {
             if let Some(clause) = &mut generic_where {
                 clause.predicates.retain(|predicate| !matches!(
                     predicate.kind,
-                    WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::ConsumedFactoryResult(_) | WherePredicateKind::ReceiverWrites(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) | WherePredicateKind::SharedReceiverOrigin(_)
+                    WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::DelegatedReceiverResults(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::ConsumedFactoryResult(_) | WherePredicateKind::ReceiverWrites(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) | WherePredicateKind::SharedReceiverOrigin(_)
                     | WherePredicateKind::ForwardedBorrowedCall(_) | WherePredicateKind::ReborrowedFieldCall(_) | WherePredicateKind::ConsumedReceiverBorrows
                 ));
             }

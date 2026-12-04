@@ -1302,6 +1302,9 @@ impl TypeChecker {
         if let Some((owner, block, Some(index))) = &selected_impl {
             let Some(verum_ast::decl::ImplItemKind::Function(function)) = block.items.get(*index).map(|item| &item.kind)
             else { return Ok(false) };
+            if let Some(proved) = self.prove_delegated_receiver_result(receiver, owner, block, function, signature, site)? {
+                return Ok(proved);
+            }
             if function.params.len() == 1 {
                 // The selected concrete override owns its only parameter. Its
                 // body was checked for this concrete receiver independently
@@ -1443,8 +1446,14 @@ impl TypeChecker {
         // This proof admits only an immediate return of one named parameter.
         // Rechecking it cannot open another method through its return expression.
         if Self::consuming_returned_parameter(method).is_none() { return Ok(false); }
+        self.selected_consuming_body_is_checked(owner, implementation, method, MAX_SOURCE_CALL_STEPS)
+    }
+
+    pub(in crate::infer) fn selected_consuming_body_is_checked(
+        &self, owner: &Text, implementation: &verum_ast::decl::ImplDecl, method: &FunctionDecl, remaining: usize,
+    ) -> crate::Result<bool> {
         let Some(source) = self.callable_source_module(owner) else { return Ok(false) };
-        if source.module().items.len().saturating_add(implementation.items.len()) > MAX_SOURCE_CALL_STEPS {
+        if source.module().items.len().saturating_add(implementation.items.len()) > remaining {
             return Ok(false);
         }
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));

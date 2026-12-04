@@ -470,6 +470,11 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                 }
             }
             ItemKind::Impl(impl_decl) => {
+                if verum_ast::source_signature::needs_checked_delegated_results(impl_decl)
+                    && let Some((registry, _)) = table.inferred
+                    && let Some(results) = registry.delegated_receiver_results(impl_decl) {
+                    verum_ast::source_signature::set_checked_delegated_results(impl_decl, results);
+                }
                 if let Some((registry, _)) = table.inferred
                     && let Some(conditions) = registry.implementation_applications(impl_decl.span) {
                     verum_ast::source_signature::set_checked_implementation_applications(impl_decl, List::from(conditions));

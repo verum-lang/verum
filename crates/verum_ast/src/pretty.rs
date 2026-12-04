@@ -611,7 +611,7 @@ impl PrettyPrinter {
         // Inferred receiver obligations are stored in the checked interface.
         // Source formatting reproduces only authored predicates.
         let mut source = where_clause.predicates.iter().filter(|predicate|
-            !matches!(predicate.kind, WherePredicateKind::ReceiverResults(_) | WherePredicateKind::CallableResults(_) | WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::ConsumedFactoryResult(_) | WherePredicateKind::ReceiverWrites(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) | WherePredicateKind::SharedReceiverOrigin(_)
+            !matches!(predicate.kind, WherePredicateKind::ReceiverResults(_) | WherePredicateKind::CallableResults(_) | WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::DelegatedReceiverResults(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::ConsumedFactoryResult(_) | WherePredicateKind::ReceiverWrites(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) | WherePredicateKind::SharedReceiverOrigin(_)
             | WherePredicateKind::ForwardedBorrowedCall(_) | WherePredicateKind::ReborrowedFieldCall(_) | WherePredicateKind::ConsumedReceiverBorrows)).peekable();
         if source.peek().is_none() {
             return;
@@ -657,7 +657,7 @@ impl PrettyPrinter {
             | WherePredicateKind::CallableResults(_)
             | WherePredicateKind::ConsumedResults(_)
             | WherePredicateKind::ConsumedReceiverResults(_)
-            | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_)
+            | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::DelegatedReceiverResults(_)
             | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::ConsumedFactoryResult(_) | WherePredicateKind::ReceiverWrites(_)
             | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. }
             | WherePredicateKind::StaticBorrowedParameterResults(_)

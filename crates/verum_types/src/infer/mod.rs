@@ -33,6 +33,7 @@ mod universe_parameters;
 mod atomic_access;
 mod call_obligations;
 mod applied_consumed_results;
+mod delegated_receiver_results;
 mod implementation_receiver_applications;
 mod type_equalities;
 mod context_methods;

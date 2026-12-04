@@ -216,7 +216,8 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.115 records the checked origins retained by a selected shared receiver method.
 /// VBC 2.116 checks borrowed calls through exclusive references stored in fields.
 /// VBC 2.117 records borrow checks for consuming defaults with closed results.
-pub const VERSION_MINOR: u16 = 117;
+pub const VERSION_MINOR: u16 = 118;
+pub const DELEGATED_RECEIVER_RESULTS_VERSION: u16 = 118;
 pub const CONSUMED_RECEIVER_BORROWS_VERSION: u16 = 117;
 pub const REBORROWED_FIELD_CALL_VERSION: u16 = 116;
 pub const SHARED_RECEIVER_ORIGIN_VERSION: u16 = 115;

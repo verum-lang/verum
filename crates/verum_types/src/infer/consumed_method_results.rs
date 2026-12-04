@@ -400,7 +400,7 @@ impl TypeChecker {
             let Some(method) = protocol.methods.get(&member.name) else {
                 return Ok(None);
             };
-            if !method.has_default
+            if (!method.has_default && self.delegated_field_parameter(&member.receiver, span).is_none())
                 || !method.scope.as_ref().is_some_and(|scope| scope.checks_consumed_result)
                 || method.is_async
                 || !method.context_requirements.is_empty()
@@ -423,6 +423,22 @@ impl TypeChecker {
             {
                 return Err(TypeError::OtherWithCodeSpanned { code: "E312".into(),
                     msg: format!("{}.{} lacks checked borrows for its consuming receiver", member.protocol, member.name).into(), span });
+            }
+            if let Some((function, parameter)) = self.delegated_field_parameter(&member.receiver, span)
+                && !self.deref_adjustments.contains_key(&receiver.span)
+                && let verum_ast::ExprKind::Field { expr: base, .. } = &super::write_places::unparen(receiver).kind
+                && let Ok(arguments) = u16::try_from(argument_count)
+            {
+                drop(protocols);
+                let Some(origins) = self.lexical_self_payload(super::write_places::unparen(base)) else {
+                    return Err(TypeError::OtherWithCodeSpanned { code: "E312".into(),
+                        msg: "cannot establish the payload of the consumed field".into(), span });
+                };
+                self.type_registry.retain_consumed_application(function, verum_ast::ty::ConsumedApplicationCondition {
+                    receiver: List::from_single(verum_ast::ty::ConsumedApplicationPart::Parameter(parameter)),
+                    protocol: member.protocol.clone(), method: member.name.clone(), arguments,
+                });
+                return Ok(Some(origins));
             }
             if let Some(function) = conditional {
                 self.type_registry.retain_consumed_result_condition(function, ConsumedResultCondition {

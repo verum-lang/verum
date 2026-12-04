@@ -90,9 +90,16 @@ impl TypeChecker {
                 for predicate in &clause.predicates {
                     // Proven while selecting the implementation for a concrete caller.
                     // These are result-origin conditions, not type-class assumptions.
-                    if let WherePredicateKind::ImplementationReceiverApplications(_) = &predicate.kind {
+                    let required_receiver = match &predicate.kind {
+                        WherePredicateKind::ImplementationReceiverApplications(_) =>
+                            Some(verum_ast::source_signature::needs_checked_implementation_applications(source)),
+                        WherePredicateKind::DelegatedReceiverResults(_) =>
+                            Some(verum_ast::source_signature::needs_checked_delegated_results(source)),
+                        _ => None,
+                    };
+                    if let Some(matches_receiver) = required_receiver {
                         if !source.generic_where_clause.as_ref().is_some_and(|own| std::ptr::eq(own, clause))
-                            || !verum_ast::source_signature::needs_checked_implementation_applications(source) {
+                            || !matches_receiver {
                             return Err(invalid(predicate.span, "consuming calls need their declared implementation receiver"));
                         }
                         continue;

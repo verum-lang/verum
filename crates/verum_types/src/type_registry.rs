@@ -211,6 +211,34 @@ impl TypeRegistry {
             .then(|| self.inferred_borrowed_callback_results(function))
     }
 
+    pub(crate) fn delegated_receiver_results(&self, block: &verum_ast::decl::ImplDecl)
+        -> Option<List<verum_ast::source_signature::DelegatedReceiverResult>>
+    {
+        use verum_ast::decl::ImplItemKind;
+        use verum_ast::source_signature::{can_delegate_receiver_result, DelegatedReceiverResult};
+        use verum_ast::ty::ConsumedApplicationPart;
+        let mut results = List::new();
+        for item in &block.items {
+            let ImplItemKind::Function(function) = &item.kind else { continue };
+            if !can_delegate_receiver_result(function) { continue; }
+            let checked = self.checked_consumed_applications(function.span)?;
+            function.body.as_ref()?;
+            if crate::TypeChecker::delegated_field_call(function).is_none() { continue; }
+            match checked {
+                [] => {}
+                [call] => {
+                    let [ConsumedApplicationPart::Parameter(receiver_parameter)] = call.receiver.as_slice() else { return None };
+                    results.push(DelegatedReceiverResult {
+                        method: function.name.name.clone(), receiver_parameter: *receiver_parameter,
+                        protocol: call.protocol.clone(), selected_method: call.method.clone(), arguments: call.arguments,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        Some(results)
+    }
+
     pub(crate) fn complete_implementation_applications(&mut self, implementation: &verum_ast::decl::ImplDecl) {
         let members = implementation.items.iter().filter_map(|item| match &item.kind {
             verum_ast::decl::ImplItemKind::Function(function)

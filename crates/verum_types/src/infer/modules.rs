@@ -9498,6 +9498,9 @@ impl TypeChecker {
             let owned_override = self.in_impl_block && !self.in_inherent_impl
                 && func.params.len() == 1 && func.generics.is_empty()
                 && verum_ast::source_signature::needs_checked_consumed_default(func);
+            if self.in_impl_block && !self.in_inherent_impl && verum_ast::source_signature::can_delegate_receiver_result(func) {
+                self.type_registry.complete_consumed_application_check(func.span, complete);
+            }
             if owned_override || verum_ast::source_signature::needs_checked_consumed_results(func)
                 || verum_ast::source_signature::needs_checked_parameter_writes(func) {
                 self.type_registry.complete_consumed_result_check(func.span, complete);
@@ -17300,6 +17303,20 @@ impl TypeChecker {
             });
             if (args.is_empty() || borrowed_inputs) && let Some(member) = &selected_member {
                 tc.retain_mutating_consumed_receiver(receiver, member, &result.ty, borrowed_inputs);
+            }
+            if kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
+                && let Some((owner, function)) = tc.type_registry.callable_declaration(span).cloned()
+                && verum_ast::source_signature::can_delegate_receiver_result(&function)
+                && let Some(actual) = receiver_type.as_ref()
+                && let Some(signature) = call_target.as_ref()
+            {
+                let block = tc.protocol_checker.read().receiver_application_owner(&owner, function.span)?;
+                if let Some(block) = block
+                    && let Some(proved) = tc.prove_delegated_receiver_result(
+                        &Self::auto_deref_for_method_call(actual), &owner, &block, &function, signature, span,
+                    )? {
+                    result.verified_consumed_payload |= proved;
+                }
             }
             let consumed_self = if let Some(selected) = &selected_member
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)

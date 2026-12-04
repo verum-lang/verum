@@ -642,7 +642,7 @@ impl Visitor for Paths {
             | WherePredicateKind::CallableResults(_)
             | WherePredicateKind::ConsumedResults(_)
             | WherePredicateKind::ConsumedReceiverResults(_)
-            | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_)
+            | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::DelegatedReceiverResults(_)
             | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::ConsumedFactoryResult(_) | WherePredicateKind::ReceiverWrites(_)
             | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. }
             | WherePredicateKind::StaticBorrowedParameterResults(_)

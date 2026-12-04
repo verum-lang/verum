@@ -17,18 +17,35 @@ pub fn checked_consumed_results(function: &FunctionDecl) -> Option<&[ConsumedRes
         })
 }
 
-/// A value parameter with a positive protocol bound may call a consuming
-/// default whose internal borrows depend on the caller's implementation.
-/// The result of that default need not contain a reference.
-pub fn has_consuming_input(function: &FunctionDecl) -> bool {
+pub(super) enum ConsumingInput {
+    Parameter,
+    Nominal,
+}
+
+/// A positive protocol parameter can occur directly at the call or inside
+/// an owned nominal argument. In either case its selected consuming method
+/// may affect storage even when the caller returns a scalar.
+pub(super) fn consuming_input(function: &FunctionDecl) -> Option<ConsumingInput> {
     if function.is_method() || function.extern_abi.is_some() || function.generics.is_empty() {
-        return false;
+        return None;
     }
     let parameters = protocol_type_parameters(function);
-    !parameters.is_empty() && function.params.iter().any(|parameter| {
-        matches!(&parameter.kind, FunctionParamKind::Regular { ty, .. }
-            if names_parameter(ty, &parameters))
-    })
+    if parameters.is_empty() {
+        return None;
+    }
+    let inputs = function.params.iter().filter_map(|parameter| match &parameter.kind {
+        FunctionParamKind::Regular { ty, .. } => Some(ty),
+        _ => None,
+    });
+    if inputs.clone().any(|ty| names_parameter(ty, &parameters)) {
+        Some(ConsumingInput::Parameter)
+    } else {
+        contains_nominal_parameter(inputs, &parameters).then_some(ConsumingInput::Nominal)
+    }
+}
+
+pub fn has_consuming_input(function: &FunctionDecl) -> bool {
+    consuming_input(function).is_some()
 }
 
 /// A consumed value can be supplied as a bare protocol parameter or owned

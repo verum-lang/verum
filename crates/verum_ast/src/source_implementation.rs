@@ -163,7 +163,7 @@ impl AssociatedImplementationSource {
         if !protocol_args.is_empty() || declaration.specialize_attr.is_some()
             || declaration.generic_where_clause.iter().chain(&declaration.meta_where_clause)
                 .flat_map(|clause| &clause.predicates).any(|p|
-                    !matches!(p.kind, crate::ty::WherePredicateKind::ImplementationReceiverApplications(_)))
+                    !matches!(p.kind, crate::ty::WherePredicateKind::ImplementationReceiverApplications(_) | crate::ty::WherePredicateKind::DelegatedReceiverResults(_)))
         { return None; }
         let mut parameters = Map::new();
         for parameter in &declaration.generics {
