@@ -1,0 +1,36 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 73
+// @tags: math, autodiff, gradient
+
+module autodiff_argnums_transform;
+mount core.math.autodiff.grad_argnums;
+static mut calls: Int = 0;
+fn loss(x: Float) -> Float {
+    unsafe { calls = calls + 1; }
+    x * x - x
+}
+fn probe_position_zero() -> Int {
+    let indices: [USize; 1] = [0];
+    let derivative: fn(Float) -> List<Float> = grad_argnums(loss, &indices[..]);
+    let a = derivative(4.0);
+    let b = derivative(-2.0);
+    assert(a.len() == 1 && a[0] == 7.0);
+    assert(b.len() == 1 && b[0] == -5.0);
+    73
+}
+fn probe_empty_positions() -> Int {
+    unsafe { calls = 0; }
+    let indices: [USize; 0] = [];
+    let derivative: fn(Float) -> List<Float> = grad_argnums(loss, &indices[..]);
+    let result = derivative(3.0);
+    assert(result.len() == 0);
+    assert(unsafe { calls } == 1);
+    73
+}
+
+fn main() -> Int {
+    assert(probe_position_zero() == 73);
+    probe_empty_positions()
+}

@@ -1,0 +1,25 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: expected position zero at most once
+// @tags: math, autodiff, gradient
+
+module autodiff_argnums_invalid;
+mount core.math.autodiff.grad_argnums;
+fn loss(x: Float) -> Float { x * x }
+fn probe_position_one() -> Int {
+    let indices: [USize; 1] = [1];
+    let derivative: fn(Float) -> List<Float> = grad_argnums(loss, &indices[..]);
+    let ignored = derivative(3.0);
+    41
+}
+fn probe_position_twice() -> Int {
+    let indices: [USize; 2] = [0, 0];
+    let derivative: fn(Float) -> List<Float> = grad_argnums(loss, &indices[..]);
+    let ignored = derivative(3.0);
+    41
+}
+
+fn main() -> Int {
+    probe_position_one()
+}

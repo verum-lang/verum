@@ -217,19 +217,27 @@ where
     }
 }
 
-// Gradient with respect to specific argument indices
-//
-
-// Useful when only gradients for some arguments are needed.
+// The callback takes one positional argument. Selecting position zero requests
+// the complete cotangent of that argument.
 public fn grad_argnums<F, Args>(f: F, argnums: &[USize]) -> fn(Args) -> List<Args.Cotangent>
 where
     F: fn(Args) -> Float,
-    Args: Differentiable,
+    Args: Differentiable + Copy,
 {
-    |args| {
-        let vjp_result = vjp(f, args);
-        let all_grads = vjp_result.pullback(1.0);
-        argnums.iter().map(|&i| all_grads.get(i).clone()).collect()
+    let count = argnums.len();
+    let selected = count == 1;
+    assert(count == 0 || (selected && argnums[0] == 0),
+           "expected position zero at most once for this one-argument callback");
+    move |args: Args| -> List<Args.Cotangent> {
+        if selected {
+            @vbc(GRAD_BEGIN, args);
+            let primal = f(args);
+            let tape: Int = @vbc(GRAD_END, primal);
+            [@vbc(GRAD_BACKWARD, tape, 1.0)]
+        } else {
+            f(args);
+            []
+        }
     }
 }
 
