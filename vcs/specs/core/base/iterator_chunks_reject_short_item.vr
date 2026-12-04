@@ -1,0 +1,18 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, chunks, references
+module public_chunk_expired;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+type Local is { item: Int };
+implement Iterator for Local {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> { Maybe.Some(&self.item) }
+}
+fn expire() -> List<&Int> {
+    let mut chunks = (Local { item: 5 }).chunks(2);
+    match chunks.next() { Maybe.Some(items) => items, Maybe.None => unreachable() }
+}

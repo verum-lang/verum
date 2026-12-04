@@ -88,7 +88,7 @@ public type ScanIter<I, St, F> is { iter: I, state: St, f: F };
 public type IntersperseIter<I: Iterator> is { iter: I, separator: I.Item, next_sep: Bool, started: Bool };
 
 /// Chunks iterator adapter (forward declaration).
-public type ChunksIter<I> is { iter: I, size: Int };
+public type ChunksIter<I> is { iter: I, size: Int, done: Bool };
 
 /// Windows iterator adapter (forward declaration).
 public type WindowsIter<I: Iterator> is { iter: I, size: Int, buffer: List<I.Item>, done: Bool };
@@ -349,7 +349,7 @@ public type Iterator is protocol {
     /// Audit #12 fix.
     fn chunks(self, size: Int) -> ChunksIter<Self> {
         assert(size > 0, "chunks size must be positive");
-        ChunksIter { iter: self, size: size }
+        ChunksIter { iter: self, size: size, done: false }
     }
 
     /// Sliding window over elements.
@@ -1357,7 +1357,7 @@ implement<I: FusedIterator, G: fn() -> I.Item> FusedIterator for IntersperseWith
 /// CycleIter is always fused (empty cycles return Maybe.None forever, non-empty never return Maybe.None).
 implement<I: Clone + Iterator> FusedIterator for CycleIter<I> {}
 
-/// ChunksIter is fused (finite iterator).
+/// Once the source ends, the final partial chunk is followed by exhaustion.
 implement<I: Iterator> FusedIterator for ChunksIter<I> {}
 
 /// WindowsIter is fused (has done flag).
@@ -2510,39 +2510,37 @@ implement<T: Clone, I: Iterator<Item = T>> Iterator for WindowsIter<I> {
     }
 }
 
+fn take_chunk<I: Iterator>(source: &mut I, size: Int, done: &mut Bool) -> Maybe<List<I.Item>> {
+    if *done { return Maybe.None; }
+    let mut group: List<I.Item> = List.new();
+    let mut count = 0;
+    while count < size {
+        match source.next() {
+            Maybe.Some(item) => { group.push(item); count += 1; },
+            Maybe.None => { *done = true; break; },
+        };
+    }
+    if count == 0 { Maybe.None } else { Maybe.Some(group) }
+}
+
+fn remaining_chunks(n: Int, size: Int) -> Int {
+    if n % size == 0 { n / size } else { n / size + 1 }
+}
+
 implement<I: Iterator> Iterator for ChunksIter<I> {
     type Item = List<I.Item>;
 
     fn next(&mut self) -> Maybe<List<I.Item>> {
-        let mut chunk: List<I.Item> = [];
-        let mut i = 0;
-        while i < self.size {
-            match self.iter.next() {
-                Maybe.Some(v) => chunk.push(v),
-                Maybe.None => { break; },
-            }
-            i = i + 1;
-        }
-        if chunk.is_empty() {
-            Maybe.None
-        } else {
-            Maybe.Some(chunk)
-        }
+        take_chunk<I>(&mut self.iter, self.size, &mut self.done)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
+        if self.done { return (0, Maybe.Some(0)); }
         let (lower, upper) = self.iter.size_hint();
-        let s = self.size;
-        if s == 0 {
-            (0, Maybe.Some(0))
-        } else {
-            let ceil_lower = (lower + s - 1) / s;
-            let ceil_upper = match upper {
-                Maybe.Some(u) => Maybe.Some((u + s - 1) / s),
-                Maybe.None => Maybe.None,
-            };
-            (ceil_lower, ceil_upper)
-        }
+        let size = self.size;
+        (remaining_chunks(lower, size), match upper {
+            Maybe.Some(n) => Maybe.Some(remaining_chunks(n, size)), Maybe.None => Maybe.None,
+        })
     }
 }
 

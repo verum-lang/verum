@@ -1,0 +1,87 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, chunks, ownership
+module public_owned_chunks;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.memory.drop;
+mount core.base.protocols.Drop;
+mount core.collections.list.List;
+
+static mut POLLS: Int = 0;
+static mut DROPS: Int = 0;
+static mut WEIGHTS: Int = 0;
+type affine Ticket is { number: Int };
+implement Drop for Ticket {
+    fn drop(&mut self) { unsafe { DROPS += 1; WEIGHTS += self.number * self.number; } }
+}
+type Pulse is { next_value: Int };
+implement Iterator for Pulse {
+    type Item = Ticket;
+    fn next(&mut self) -> Maybe<Ticket> {
+        unsafe { POLLS += 1; }
+        self.next_value += 1;
+        if self.next_value == 4 { Maybe.None } else { Maybe.Some(Ticket { number: self.next_value }) }
+    }
+}
+fn examine(result: Maybe<List<Ticket>>) -> Int {
+    let code = match result.as_ref() {
+        Maybe.Some(group) => if group.len() == 1 { group[0].number } else { 10 * group[0].number + group[1].number },
+        Maybe.None => -1,
+    };
+    drop(result);
+    code
+}
+fn probe_partial_end() -> Int {
+    unsafe { POLLS = 0; DROPS = 0; WEIGHTS = 0; }
+    let mut cursor = (Pulse { next_value: 0 }).chunks(2);
+    let one = examine(cursor.next());
+    let two = examine(cursor.next());
+    let end = examine(cursor.next());
+    let again = examine(cursor.next());
+    if one == 12 && two == 3 && end == -1 && again == -1 && unsafe { POLLS == 4 && DROPS == 3 && WEIGHTS == 14 } { 73 } else { 0 }
+}
+type Outside is { a: &Int, b: &Int, i: Int };
+implement Iterator for Outside {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> {
+        self.i += 1;
+        match self.i { 1 => Maybe.Some(self.a), 2 => Maybe.Some(self.b), _ => Maybe.None }
+    }
+}
+fn probe_existing() -> Int {
+    let first = 5;
+    let second = 68;
+    let mut cursor = (Outside { a: &first, b: &second, i: 0 }).chunks(2);
+    let output = cursor.next();
+    match output.as_ref() { Maybe.Some(group) => *group[0] + *group[1], Maybe.None => 0 }
+}
+type CountOnly is { length: Int };
+implement Iterator for CountOnly {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        if self.length == 0 { return Maybe.None; }
+        self.length -= 1;
+        Maybe.Some(1)
+    }
+    fn size_hint(&self) -> (Int, Maybe<Int>) { (self.length, Maybe.Some(self.length)) }
+}
+fn exact(hint: (Int, Maybe<Int>), n: Int) -> Bool {
+    hint.0 == n && match hint.1 { Maybe.Some(upper) => upper == n, Maybe.None => false }
+}
+fn probe_limits() -> Int {
+    let largest = Int.max_value();
+    let entire = (CountOnly { length: largest }).chunks(1);
+    let by_two = (CountOnly { length: largest }).chunks(2);
+    let mut empty = (CountOnly { length: 0 }).chunks(2);
+    let end = empty.next();
+    if exact(entire.size_hint(), largest) && exact(by_two.size_hint(), largest / 2 + 1)
+        && exact(empty.size_hint(), 0) && end is None { 73 } else { 0 }
+}
+fn main() {
+    assert_eq(probe_limits(), 73);
+    assert_eq(probe_partial_end(), 73);
+    assert_eq(probe_existing(), 73);
+}

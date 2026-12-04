@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E310
+// @tags: iterator, chunks, references
+module public_chunk_overlap;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+type Local is { item: Int };
+implement Iterator for Local {
+    type Item = &mut Int;
+    fn next(&mut self) -> Maybe<&mut Int> { Maybe.Some(&mut self.item) }
+}
+fn overlap() {
+    let mut cursor = (Local { item: 1 }).chunks(1);
+    let first = cursor.next();
+    let second = cursor.next();
+    let count = match first.as_ref() { Maybe.Some(items) => items.len(), Maybe.None => 0 };
+}
