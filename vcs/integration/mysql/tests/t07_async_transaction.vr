@@ -10,104 +10,81 @@
 // adapter and the typed Database<P, C> works structurally for any P.
 // =============================================================================
 
-mount conn_config.{
-    expect, expect_ok, expect_eq_int, pass,
-    TEST_HOST, TEST_PORT, TEST_DB, APP_USER, APP_PW,
-};
+mount conn_config.{pass, TEST_HOST, TEST_PORT, TEST_DB, APP_USER, APP_PW};
+mount core.async.executor.AsyncRuntime;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, noop_waker};
+mount core.database.common.capability.{DbRead, DbReadWriteTx};
+mount core.database.common.db_handle.Database;
+mount core.database.common.error.DbError;
 mount core.database.mysql.{
-    MysqlConfig, MtmDisable,
-    AsyncMysqlPool, AsyncMysqlPoolConfig,
-    AsyncMysqlTxScope,
-    async_mysql_database_from_pool,
+    MysqlConfig, MysqlTlsMode, AsyncMysqlPool, AsyncMysqlPoolConfig,
+    AsyncMysqlReadDatabase, AsyncMysqlWriteDatabase, AsyncMysqlTransactions, AsyncMysqlTxScope,
+    async_mysql_database_from_pool, my_tx_opts_default,
 };
-mount core.async.executor.block_on;
+mount core.sync.Send;
 
-fn pool_config() -> AsyncMysqlPoolConfig {
-    AsyncMysqlPoolConfig.default().with_size(2, 4).with_mailbox_capacity(8)
+async fn check_transactions() -> Result<(), DbError> {
+    let cfg = MysqlConfig.new(TEST_HOST.clone(), TEST_PORT, APP_USER.clone(),
+        APP_PW.clone(), TEST_DB.clone())
+        .with_tls(MysqlTlsMode.MtmDisable);
+    let settings = AsyncMysqlPoolConfig.default().with_size(2, 4).with_mailbox_capacity(8);
+    let pool = AsyncMysqlPool.launch(cfg, settings).await?;
+    let db: Database<AsyncMysqlPool, DbReadWriteTx> = async_mysql_database_from_pool(pool);
+    let first = db.query_simple(&"SELECT 1").await?;
+    assert_eq(first.rows().len() as Int, 1);
+
+    let cleanup = "DELETE FROM accounts WHERE email IN ('atx-rb@x.co', 'atx-cm@x.co')";
+    db.execute_simple(&cleanup).await?;
+
+    let cancelling: AsyncMysqlTxScope = db.begin().await?;
+    cancelling.conn_ref().execute(&"INSERT INTO accounts (email, age) VALUES ('atx-rb@x.co', 25)").await?;
+    cancelling.rollback().await?;
+    let rolled_back = db.query_simple(&"SELECT email FROM accounts WHERE email = 'atx-rb@x.co'").await?;
+    assert_eq(rolled_back.rows().len() as Int, 0);
+
+    let options = my_tx_opts_default();
+    let committing: AsyncMysqlTxScope = db.begin_with_opts(&options).await?;
+    committing.conn_ref().execute(&"INSERT INTO accounts (email, age) VALUES ('atx-cm@x.co', 30)").await?;
+    committing.commit().await?;
+    let committed = db.query_simple(&"SELECT email FROM accounts WHERE email = 'atx-cm@x.co'").await?;
+    assert_eq(committed.rows().len() as Int, 1);
+    db.execute_simple(&cleanup).await?;
+
+    let readonly: Database<AsyncMysqlPool, DbRead> = db.into_readonly();
+    let last = readonly.query_simple(&"SELECT 2").await?;
+    assert_eq(last.rows().len() as Int, 1);
+    Result.Ok(())
+}
+
+type TransactionCheck is ();
+implement Send for TransactionCheck {}
+implement Future for TransactionCheck {
+    type Output = Result<(), DbError>;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Result<(), DbError>> {
+        Poll.Ready(check_transactions())
+    }
 }
 
 fn main() {
-    block_on(async move {
-        let cfg = MysqlConfig {
-            host: TEST_HOST.clone(),
-            port: TEST_PORT,
-            user: APP_USER.clone(),
-            password: APP_PW.clone(),
-            database: TEST_DB.clone(),
-            character_set: 255,
-            tls_mode: MtmDisable,
-            connect_timeout_ms: 10_000,
-        };
-        let pool = expect_ok(
-            AsyncMysqlPool.launch(cfg, pool_config()).await,
-            &"AsyncMysqlPool.launch failed".clone(),
-        );
-
-        let db = async_mysql_database_from_pool(pool);
-
-        let r1 = expect_ok(
-            db.query_simple(&"SELECT 1".clone()).await,
-            &"db.query_simple SELECT 1 failed".clone(),
-        );
-        expect_eq_int(r1.rows.len() as Int, 1, &"SELECT 1 row count".clone());
-
-        let db_ro = db.clone().into_readonly();
-        let r2 = expect_ok(
-            db_ro.query_simple(&"SELECT 2".clone()).await,
-            &"db_ro.query_simple SELECT 2 failed".clone(),
-        );
-        expect_eq_int(r2.rows.len() as Int, 1, &"SELECT 2 row count".clone());
-
-        let _ = db.execute_simple(&"DELETE FROM accounts".clone()).await;
-
-        // Rollback path.
-        let mut tx1 = expect_ok(
-            db.begin().await,
-            &"db.begin (rollback case) failed".clone(),
-        );
-        expect_ok(
-            tx1.conn_ref().execute(&
-                "INSERT INTO accounts (email, age) VALUES ('atx-rb@x.co', 25)".clone()
-            ).await,
-            &"INSERT inside tx1 failed".clone(),
-        );
-        expect_ok(
-            tx1.rollback().await,
-            &"AsyncMysqlTxScope.rollback failed".clone(),
-        );
-        let after_rb = expect_ok(
-            db.query_simple(&
-                "SELECT count(*) FROM accounts WHERE email = 'atx-rb@x.co'".clone()
-            ).await,
-            &"count after rollback failed".clone(),
-        );
-        expect_eq_int(after_rb.rows.len() as Int, 1, &"count rows".clone());
-
-        // Commit path.
-        let mut tx2 = expect_ok(
-            db.begin().await,
-            &"db.begin (commit case) failed".clone(),
-        );
-        expect_ok(
-            tx2.conn_ref().execute(&
-                "INSERT INTO accounts (email, age) VALUES ('atx-cm@x.co', 30)".clone()
-            ).await,
-            &"INSERT inside tx2 failed".clone(),
-        );
-        expect_ok(
-            tx2.commit().await,
-            &"AsyncMysqlTxScope.commit failed".clone(),
-        );
-        let after_cm = expect_ok(
-            db.query_simple(&
-                "SELECT email FROM accounts WHERE email = 'atx-cm@x.co'".clone()
-            ).await,
-            &"post-commit SELECT failed".clone(),
-        );
-        expect_eq_int(after_cm.rows.len() as Int, 1, &"row visible after commit".clone());
-
-        let _ = db.execute_simple(&"DELETE FROM accounts".clone()).await;
-
-        pass(&"t07_async_transaction".clone());
-    });
+    let runtime = AsyncRuntime.new();
+    let mut task = runtime.spawn(TransactionCheck());
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    let mut remaining = 1000;
+    while remaining > 0 {
+        runtime.run_until_idle();
+        match task.poll(&mut cx) {
+            Poll.Ready(Result.Ok(result)) => {
+                if result.is_err() { panic("MySQL transaction client returned an error"); }
+                pass(&"t07_async_transaction");
+                return;
+            }
+            Poll.Ready(Result.Err(_)) => panic("transaction task failed"),
+            Poll.Pending => core.sys.time_ops.sleep_ms(1),
+        }
+        remaining -= 1;
+    }
+    panic("transaction task timed out")
 }
