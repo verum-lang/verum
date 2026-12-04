@@ -1,0 +1,24 @@
+// @test: typecheck-pass
+// @tier: 0
+// @level: L1
+// @tags: types, closure, protocol
+
+module associated_storage_cleanup;
+
+mount core.collections.list.List;
+
+type Storage is protocol { type Payload; };
+type Envelope<A: Storage> is { value: A.Payload };
+type Numbers is ();
+type Scalar is ();
+
+implement Storage for Numbers { type Payload = List<Float>; }
+implement Storage for Scalar { type Payload = Float; }
+
+fn retire_numbers(make: fn() -> Envelope<Numbers>) -> fn() -> Int {
+    move || -> Int { let result = make(); 7 }
+}
+
+fn retire_scalar(make: fn() -> Envelope<Scalar>) -> fn() -> Int {
+    move || -> Int { let result = make(); 9 }
+}

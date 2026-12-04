@@ -1,0 +1,29 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E400
+// @expected-error-count: 2
+// @tags: types, closure, protocol
+
+module associated_storage_cleanup_fail;
+
+mount core.base.protocols.Drop;
+
+type Storage is protocol { type Payload; };
+type Envelope<A: Storage> is { value: A.Payload };
+type Resource is { token: Int };
+type Selection is ();
+
+async fn release_resource() {}
+implement Drop for Resource {
+    fn drop(&mut self) { release_resource(); }
+}
+implement Storage for Selection { type Payload = Resource; }
+
+fn retire_selected(make: fn() -> Envelope<Selection>) -> fn() -> Int {
+    move || -> Int { let result = make(); 7 }
+}
+
+fn retire_unknown<A: Storage>(make: fn() -> Envelope<A>) -> fn() -> Int {
+    move || -> Int { let result = make(); 7 }
+}

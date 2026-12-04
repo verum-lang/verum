@@ -1,0 +1,29 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 73
+// @tags: math, autodiff, closure
+
+module autodiff_projection_cleanup;
+
+mount core.math.autodiff.{JVPResult, jvp};
+mount core.math.linalg.Vector;
+
+fn retire_vector_trace() -> fn(JVPResult<Vector<Float>>) -> Int {
+    |trace: JVPResult<Vector<Float>>| -> Int { trace.primal().len() }
+}
+
+fn read_tangent() -> fn(JVPResult<Float>) -> Float {
+    |trace: JVPResult<Float>| -> Float { *trace.tangent() }
+}
+
+fn square(x: Float) -> Float { x * x }
+
+fn probe_tangents() -> Int {
+    let read = read_tangent();
+    let first = jvp(square, 3.0, -2.0);
+    let second = jvp(square, -2.0, -0.5);
+    if read(first) == -12.0 && read(second) == 2.0 { 73 } else { 41 }
+}
+
+fn main() -> Int { probe_tangents() }

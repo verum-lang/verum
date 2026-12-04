@@ -979,6 +979,17 @@ impl TypeChecker {
             {
                 continue;
             }
+            if super::associated_family_applications::checked_projection_parts(&ty).is_some() {
+                // A stored projection owns the concrete type selected by its implementation.
+                let Ok(selected) = self.resolve_checked_family_application(&ty, span) else {
+                    return false;
+                };
+                if selected == ty {
+                    return false;
+                }
+                pending.push(Step::Inspect(selected));
+                continue;
+            }
             match &ty {
                 // A refinement narrows which values of the base type occur.
                 // Its predicate does not introduce another runtime owner.
