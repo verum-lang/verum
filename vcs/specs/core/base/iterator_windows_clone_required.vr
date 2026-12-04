@@ -1,0 +1,9 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E405
+// @tags: iterator, windows, clone
+module public_window_missing_clone;
+mount core.base.iterator.{Iterator, once};
+type Plain is { id: Int };
+fn missing() { let mut cursor = once(Plain { id: 1 }).windows(1); let output = cursor.next(); }

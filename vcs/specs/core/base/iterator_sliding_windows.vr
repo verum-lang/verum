@@ -1,0 +1,75 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, windows, clone, ownership
+module public_sliding_windows;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.protocols.{Clone, Drop};
+mount core.base.memory.drop;
+mount core.collections.list.List;
+static mut COPIES: Int = 0;
+static mut DROPS: Int = 0;
+static mut SUM: Int = 0;
+static mut POLLS: Int = 0;
+type affine Mark is { id: Int };
+implement Clone for Mark {
+    fn clone(&self) -> Mark {
+        unsafe { COPIES = COPIES * 10 + self.id; }
+        Mark { id: self.id + 10 }
+    }
+}
+implement Drop for Mark {
+    fn drop(&mut self) { unsafe { DROPS += 1; SUM += self.id; } }
+}
+type Sequence is { position: Int, limit: Int };
+implement Iterator for Sequence {
+    type Item = Mark;
+    fn next(&mut self) -> Maybe<Mark> {
+        unsafe { POLLS += 1; }
+        if self.position == self.limit { return Maybe.None; }
+        self.position += 1;
+        Maybe.Some(Mark { id: self.position })
+    }
+    fn size_hint(&self) -> (Int, Maybe<Int>) {
+        let remaining = self.limit - self.position;
+        (remaining, Maybe.Some(remaining))
+    }
+
+}
+fn exact(hint: (Int, Maybe<Int>), expected: Int) -> Bool {
+    hint.0 == expected && match hint.1 { Maybe.Some(n) => n == expected, Maybe.None => false }
+}
+fn read_window(step: Maybe<List<Mark>>) -> Int {
+    let code = match step.as_ref() {
+        Maybe.Some(group) => 100 * group[0].id + group[1].id,
+        Maybe.None => -1,
+    };
+    drop(step);
+    code
+}
+fn reset() { unsafe { COPIES = 0; DROPS = 0; SUM = 0; POLLS = 0; } }
+fn probe_overlapping() -> Int {
+    reset();
+    let mut cursor = (Sequence { position: 0, limit: 3 }).windows(2);
+    let before = exact(cursor.size_hint(), 2);
+    let first = read_window(cursor.next());
+    let middle = exact(cursor.size_hint(), 1);
+    let second = read_window(cursor.next());
+    let last = exact(cursor.size_hint(), 0);
+    let end = read_window(cursor.next());
+    let again = read_window(cursor.next());
+    drop(cursor);
+    if before && middle && last && first == 1112 && second == 1213 && end == -1 && again == -1 &&
+        unsafe { COPIES == 1223 && DROPS == 7 && SUM == 54 && POLLS == 4 } { 73 } else { 0 }
+}
+fn probe_short() -> Int {
+    reset();
+    let mut cursor = (Sequence { position: 0, limit: 1 }).windows(2);
+    let result = read_window(cursor.next());
+    let again = read_window(cursor.next());
+    drop(cursor);
+    if result == -1 && again == -1 && unsafe { COPIES == 0 && DROPS == 1 && SUM == 1 && POLLS == 2 } { 73 } else { 0 }
+}
+fn main() { assert_eq(probe_overlapping(), 73); assert_eq(probe_short(), 73); }

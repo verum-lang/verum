@@ -1,0 +1,18 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, windows, references
+module public_window_escape;
+mount core.base.iterator.{Iterator, once};
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Clone;
+mount core.collections.list.List;
+type Mark is { inline: Int, stored: &Int };
+implement Clone for Mark {
+    fn clone(&self) -> Mark { Mark { inline: self.inline, stored: &self.inline } }
+}
+fn keep(n: &Int) -> List<Mark> {
+    let mut cursor = once(Mark { inline: 5, stored: n }).windows(1);
+    match cursor.next() { Maybe.Some(group) => group, Maybe.None => unreachable() }
+}

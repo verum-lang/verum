@@ -1361,7 +1361,7 @@ implement<I: Clone + Iterator> FusedIterator for CycleIter<I> {}
 implement<I: Iterator> FusedIterator for ChunksIter<I> {}
 
 /// WindowsIter is fused (has done flag).
-implement<I: Iterator> FusedIterator for WindowsIter<I> {}
+implement<T: Clone, I: Iterator<Item = T>> FusedIterator for WindowsIter<I> {}
 
 /// PairwiseIter is fused (tracks exhaustion via prev state).
 implement<I: Iterator> FusedIterator for PairwiseIter<I> where I.Item: Clone {}
@@ -2457,41 +2457,33 @@ implement<I: Iterator, St, B, F: fn(&mut St, I.Item) -> Maybe<B>> Iterator for S
     }
 }
 
-implement<I: Iterator> Iterator for WindowsIter<I> {
-    type Item = List<I.Item>;
+fn advance_window<T: Clone, I: Iterator<Item = T>>(
+    source: &mut I, buffer: &mut List<T>, size: Int, done: &mut Bool,
+) -> Maybe<List<T>> {
+    if *done { return Maybe.None; }
+    let initial = buffer.is_empty();
+    let mut needed = if initial { size } else { 1 };
+    while needed > 0 {
+        match source.next() {
+            Maybe.Some(item) => {
+                if !initial { core.base.memory.drop(buffer.remove(0)); }
+                buffer.push(item);
+            },
+            Maybe.None => {
+                *done = true;
+                return Maybe.None;
+            },
+        };
+        needed -= 1;
+    }
+    Maybe.Some(buffer.clone())
+}
 
-    fn next(&mut self) -> Maybe<List<I.Item>> {
-        if self.done {
-            return Maybe.None;
-        }
-        if self.buffer.is_empty() {
-            // Fill initial buffer
-            let mut i = 0;
-            while i < self.size {
-                match self.iter.next() {
-                    Maybe.Some(v) => self.buffer.push(v),
-                    Maybe.None => {
-                        self.done = true;
-                        return Maybe.None;
-                    },
-                }
-                i = i + 1;
-            }
-            Maybe.Some(self.buffer.clone())
-        } else {
-            // Slide window: remove first, add next
-            match self.iter.next() {
-                Maybe.Some(v) => {
-                    self.buffer.remove(0);
-                    self.buffer.push(v);
-                    Maybe.Some(self.buffer.clone())
-                },
-                Maybe.None => {
-                    self.done = true;
-                    Maybe.None
-                },
-            }
-        }
+implement<T: Clone, I: Iterator<Item = T>> Iterator for WindowsIter<I> {
+    type Item = List<T>;
+
+    fn next(&mut self) -> Maybe<List<T>> {
+        advance_window<T, I>(&mut self.iter, &mut self.buffer, self.size, &mut self.done)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -2512,13 +2504,7 @@ implement<I: Iterator> Iterator for WindowsIter<I> {
                 };
                 (win_lower, win_upper)
             } else {
-                // Buffer already filled, each remaining element yields one more window
-                let win_lower = lower + 1;
-                let win_upper = match upper {
-                    Maybe.Some(u) => Maybe.Some(u + 1),
-                    Maybe.None => Maybe.None,
-                };
-                (win_lower, win_upper)
+                (lower, upper)
             }
         }
     }
@@ -4298,8 +4284,8 @@ implement<I: Iterator, St, B, F: fn(&mut St, I.Item) -> Maybe<B>> IntoIterator f
     fn into_iter(self) -> ScanIter<I, St, F> { self }
 }
 
-implement<I: Iterator> IntoIterator for WindowsIter<I> {
-    type Item = List<I.Item>;
+implement<T: Clone, I: Iterator<Item = T>> IntoIterator for WindowsIter<I> {
+    type Item = List<T>;
     type IntoIter = WindowsIter<I>;
     fn into_iter(self) -> WindowsIter<I> { self }
 }
