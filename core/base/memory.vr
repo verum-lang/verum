@@ -42,7 +42,7 @@ mount super.super.mem.header.{AllocationHeader, HEADER_SIZE, GEN_OFFSET, EPOCH_C
 // core.action, which declares no Hasher at all: the name resolved
 // ambiently while the ring gate read the spelled path as an upward
 // edge base(r0) -> action(r3).
-mount core.base.protocols.{Default, Hasher};
+mount core.base.protocols.{Default, Hasher, Unpin};
 mount core.intrinsics.atomic.{
     MemoryOrder,
     ORDERING_RELAXED, ORDERING_ACQUIRE, ORDERING_RELEASE,
@@ -1629,15 +1629,16 @@ implement<T> Pin<T> {
     /// For non-Unpin types, this violates pinning guarantees and
     /// should only be used with care.
     public fn into_inner(self) -> T {
-        self.pointer
+        let Pin { pointer } = self;
+        pointer
     }
 
     /// Replace the pinned value, returning the old value.
     ///
 
     /// This is safe for Unpin types.
-    public fn set(&mut self, value: T) {
-        self.pointer = value;
+    public fn set(&mut self, value: T) -> T where T: Unpin {
+        replace(&mut self.pointer, value)
     }
 
     /// Get an immutable reference to the inner value.

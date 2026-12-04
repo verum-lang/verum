@@ -18,6 +18,7 @@
     lifecycle: Lifecycle.Definition
 )
 module core.base.primitives;
+mount core.base.protocols.Unpin;
 
 // Import intrinsics from specific submodules for reliable resolution
 // (glob re-exports via core.intrinsics may not propagate properly)
@@ -797,6 +798,7 @@ implement Clone for Int {
 
 implement Copy for Int {}
 implement Sized for Int {}
+implement Unpin for Int {}
 
 implement Default for Int {
     @inline(always)
@@ -1619,6 +1621,7 @@ implement Clone for Bool {
 
 implement Copy for Bool {}
 implement Sized for Bool {}
+implement Unpin for Bool {}
 
 implement Default for Bool {
     @inline(always)
@@ -1985,6 +1988,7 @@ implement Clone for Char {
 
 implement Copy for Char {}
 implement Sized for Char {}
+implement Unpin for Char {}
 
 implement Default for Char {
     @inline(always)
@@ -2029,6 +2033,7 @@ implement Clone for () {
 
 implement Copy for () {}
 implement Sized for () {}
+implement Unpin for () {}
 
 implement Default for () {
     public fn default() -> () { () }
@@ -4709,6 +4714,7 @@ implement Clone for Int8 {
 }
 implement Copy for Int8 {}
 implement Sized for Int8 {}
+implement Unpin for Int8 {}
 
 // --- Int16 ---
 implement PartialEq for Int16 {
@@ -4731,6 +4737,7 @@ implement Clone for Int16 {
 }
 implement Copy for Int16 {}
 implement Sized for Int16 {}
+implement Unpin for Int16 {}
 
 // --- Int32 ---
 implement PartialEq for Int32 {
@@ -4753,6 +4760,7 @@ implement Clone for Int32 {
 }
 implement Copy for Int32 {}
 implement Sized for Int32 {}
+implement Unpin for Int32 {}
 
 // --- Int128 ---
 implement PartialEq for Int128 {
@@ -4775,10 +4783,12 @@ implement Clone for Int128 {
 }
 implement Copy for Int128 {}
 implement Sized for Int128 {}
+implement Unpin for Int128 {}
 
 // --- UInt8 ---
 implement Copy for UInt8 {}
 implement Sized for UInt8 {}
+implement Unpin for UInt8 {}
 
 // --- UInt16 ---
 implement PartialEq for UInt16 {
@@ -4801,6 +4811,7 @@ implement Clone for UInt16 {
 }
 implement Copy for UInt16 {}
 implement Sized for UInt16 {}
+implement Unpin for UInt16 {}
 
 // --- UInt32 ---
 implement PartialEq for UInt32 {
@@ -4823,6 +4834,7 @@ implement Clone for UInt32 {
 }
 implement Copy for UInt32 {}
 implement Sized for UInt32 {}
+implement Unpin for UInt32 {}
 
 // --- UInt64 ---
 implement PartialEq for UInt64 {
@@ -4845,6 +4857,7 @@ implement Clone for UInt64 {
 }
 implement Copy for UInt64 {}
 implement Sized for UInt64 {}
+implement Unpin for UInt64 {}
 
 // --- UInt128 ---
 implement PartialEq for UInt128 {
@@ -4867,6 +4880,7 @@ implement Clone for UInt128 {
 }
 implement Copy for UInt128 {}
 implement Sized for UInt128 {}
+implement Unpin for UInt128 {}
 
 // --- Float32 ---
 // `PartialEq`, not `Eq`: `Eq` promises REFLEXIVITY — that `a == a`
@@ -4899,12 +4913,14 @@ implement Clone for Float32 {
 }
 implement Copy for Float32 {}
 implement Sized for Float32 {}
+implement Unpin for Float32 {}
 
 // =============================================================================
 // Float64
 // =============================================================================
 implement Copy for Float64 {}
 implement Sized for Float64 {}
+implement Unpin for Float64 {}
 
 // --- Display for Byte ---
 implement Display for Byte {

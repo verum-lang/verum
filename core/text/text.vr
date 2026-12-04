@@ -39,7 +39,7 @@ module core.text.text;
 // rationale on the explicit mount.
 mount core.base.memory.{try_alloc, try_realloc};
 mount core.base.iterator.{FromIterator, Extend};
-mount core.base.protocols.int_to_string;
+mount core.base.protocols.{int_to_string, Unpin};
 mount core.collections.slice.*;
 mount core.text.char.*;
 mount core.text.binary64.extended_decimal_magnitude;
@@ -3503,6 +3503,8 @@ implement AddAssign<Text> for Text {
 // =============================================================================
 // Protocol Implementations
 // =============================================================================
+
+implement Unpin for Text {}
 
 implement Clone for Text {
     pure fn clone(&self) -> Text {

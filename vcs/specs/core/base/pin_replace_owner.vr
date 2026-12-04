@@ -1,0 +1,31 @@
+// @test: run
+// @tier: all
+// @level: L1
+// @expected-exit: 0
+module app.pin_replace;
+
+mount core.base.memory.Pin;
+mount core.base.protocols.Unpin;
+
+type linear Ticket is { number: Int };
+implement Unpin for Ticket {}
+
+fn probe_owners() -> Int {
+    let mut slot = Pin.new(Ticket { number: 31 });
+    let Ticket { number: original } = slot.set(Ticket { number: 42 });
+    let Ticket { number: replacement } = slot.into_inner();
+    original + replacement
+}
+
+fn probe_scalars() -> Int {
+    let mut slot = Pin.new(31);
+    let old = slot.set(42);
+    let mut text = Pin.new("before");
+    if text.set("after") != "before" || *text.get_ref() != "after" { return 11; }
+    old + slot.into_inner()
+}
+
+fn main() {
+    assert_eq(probe_owners(), 73);
+    assert_eq(probe_scalars(), 73);
+}
