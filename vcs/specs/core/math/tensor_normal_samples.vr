@@ -1,0 +1,57 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @description: Sample typed normal tensors with an explicit Random provider.
+
+module normal_samples;
+mount core.collections.list.List;
+mount core.math.gpu.{ComputeDevice,CPUDevice};
+mount core.context.random.Random;
+mount core.math.tensor.{DynTensor, DType, randn};
+static mut DRAWS: Int = 0;
+type CountedSamples is { sample: Float };
+
+implement CountedSamples {
+    public fn int(&self, max: Int) -> Int { unsafe { DRAWS += 1; } 3 % max }
+    public fn int_range(&self, min: Int, max: Int) -> Int { min + self.int(max - min) }
+    public fn float(&self) -> Float { unsafe { DRAWS += 1; } self.sample }
+    public fn bytes(&self, count: Int) -> List<Byte> {
+        let mut bytes: List<Byte> = List.new();
+        for _ in 0..count { bytes.push(self.int(256) as Byte); }
+        bytes
+    }
+    public fn bool(&self) -> Bool { self.int(2) == 1 }
+}
+
+
+fn probe_odd() -> Int {
+    provide ComputeDevice = CPUDevice;
+    provide Random = CountedSamples { sample: 0.5 };
+    unsafe { DRAWS = 0; }
+    let t: DynTensor<Float> = randn<Float>(&[1,3]);
+    let a: Float = t.get(&[0,0]);
+    let b: Float = t.get(&[0,1]);
+    let c: Float = t.get(&[0,2]);
+    if t.dtype() is DType.F64 && t.dim(0) == 1 && t.dim(1) == 3
+        && a > -1.177411 && a < -1.177409 && b > -0.000001 && b < 0.000001
+        && c == a && unsafe { DRAWS } == 4 { 73 } else { 41 }
+}
+fn probe_float32_and_empty() -> Int {
+    provide ComputeDevice = CPUDevice;
+    provide Random = CountedSamples { sample: 0.75 };
+    unsafe { DRAWS = 0; }
+    let empty: DynTensor<Float32> = randn<Float32>(&[0,2]);
+    if empty.numel() != 0 || unsafe { DRAWS } != 0 { return 41; }
+    let t: DynTensor<Float32> = DynTensor<Float32>.randn(&[2]);
+    let a: Float = t.get(&[0]) as Float;
+    let b: Float = t.get(&[1]) as Float;
+    if t.dtype() is DType.F32 && t.dim(0) == 2
+        && a > -0.000001 && a < 0.000001 && b > -1.665111 && b < -1.665107
+        && unsafe { DRAWS } == 2 { 73 } else { 41 }
+}
+fn main() -> Int {
+    assert(probe_odd() == 73);
+    assert(probe_float32_and_empty() == 73);
+    0
+}

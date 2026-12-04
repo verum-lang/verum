@@ -43,6 +43,8 @@ module core.math.tensor;
 
 mount core.base.coercion.{IntCoercible, TensorLike, Indexable};
 mount super.algebra.RealField;
+mount core.intrinsics.float as float_intrinsics;
+mount core.math.constants.TAU;
 // The DI context is mounted here rather than arriving ambiently: the
 // prelude published `context.standard`'s twelve names into every file
 // for convenience, which core-reference-architecture.md §4ter forbids
@@ -569,7 +571,7 @@ implement<T: RealField> DynTensor<T> {
     public fn randn(shape: &[USize]) -> DynTensor<T>
         using [Random, ComputeDevice]
     {
-        @vbc(TENSOR_RANDN, shape, Random.int(2147483647), ComputeDevice.device())
+        randn<T>(shape)
     }
 
     // Create tensor with the same shape as another, filled with ones.
@@ -915,7 +917,25 @@ fn data_on_cpu<T: RealField>(data: &[T], shape: &[USize]) -> DynTensor<T> {
 public fn randn<T: RealField>(shape: &[USize]) -> DynTensor<T>
     using [Random, ComputeDevice]
 {
-    @vbc(TENSOR_RANDN, shape, Random.int(2147483647), ComputeDevice.device())
+    let device: Device = Device.current();
+    assert(device is Device.CPU, "normal tensor requires the CPU device");
+    let count = shape_element_count(shape);
+    let mut samples: List<Float> = List.with_capacity(count as Int);
+    while samples.len() < count {
+        let u: Float = Random.float();
+        let v: Float = Random.float();
+        assert(u >= 0.0 && u < 1.0 && v >= 0.0 && v < 1.0,
+            "Random.float must return a value in [0, 1)");
+        let radius: Float = float_intrinsics.sqrt<Float>(-2.0 * float_intrinsics.log<Float>(1.0 - u));
+        let angle: Float = TAU * v;
+        samples.push(radius * float_intrinsics.cos<Float>(angle));
+        if samples.len() < count {
+            samples.push(radius * float_intrinsics.sin<Float>(angle));
+        }
+    }
+    let code = real_dtype_tag(dtype_of<T>());
+    let storage: TensorStorage = @vbc(TENSOR_FROM_SLICE, samples.as_slice(), shape, code);
+    from_storage<T>(storage, device)
 }
 
 // Create random tensor from U[0, 1)
