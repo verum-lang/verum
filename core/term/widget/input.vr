@@ -543,8 +543,7 @@ implement StatefulWidget for TextInput {
                 let w = grapheme_width(&g);
                 let in_sel = byte >= sel_s && byte < sel_e;
                 let st = if in_sel { self.selection_style } else { self.style };
-                let cell = buf.get_mut(text_area.x + col, text_area.y);
-                cell.set_char(&g, st);
+                buf.get_mut(text_area.x + col, text_area.y).set_char(&g, st);
                 if w == 2 && col + 1 < text_area.width() {
                     buf.get_mut(text_area.x + col + 1, text_area.y).set_continuation(st);
                 }

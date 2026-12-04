@@ -520,8 +520,7 @@ implement StatefulWidget for TextArea {
                     }
                     col = col + take;
                 } else {
-                    let cell = buf.get_mut(content_x + col, y);
-                    cell.set_char(&g, st);
+                    buf.get_mut(content_x + col, y).set_char(&g, st);
                     if w == 2 && col + 1 < content_w {
                         buf.get_mut(content_x + col + 1, y).set_continuation(st);
                     }
