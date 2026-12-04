@@ -27,6 +27,19 @@ fn probe_guarded_list() -> Int {
     guard[0] + guard[1]
 }
 
+fn probe_filtered() -> Int {
+    let samples = Samples { values: Mutex.new(List.new()) };
+    samples.append(31);
+    samples.append(7);
+    samples.append(42);
+    let mut guard = samples.values.lock().unwrap_or_else(|error| error.into_inner());
+    let items = guard.deref_mut();
+    items.retain(|number| *number > 10);
+    if items.len() != 2 { return 11; }
+    items[0] + items[1]
+}
+
 fn main() {
     assert_eq(probe_guarded_list(), 73);
+    assert_eq(probe_filtered(), 73);
 }

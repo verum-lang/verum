@@ -504,7 +504,16 @@ implement<T> List<T> {
     /// Retain only elements satisfying predicate.
     /// Preserves the relative order of retained elements.
     public fn retain<F: fn(&T) -> Bool>(&mut self, f: F) {
-        self.retain_mut(|item| f(item));
+        let mut kept = 0;
+        let mut read = 0;
+        while read < self.len {
+            if f(&self[read]) {
+                if kept != read { self.swap(kept, read); }
+                kept = kept + 1;
+            }
+            read = read + 1;
+        }
+        self.truncate(kept);
     }
 
     // Swap two elements.
