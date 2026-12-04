@@ -30,6 +30,10 @@ fn mutable_input_binders(function: &FunctionDecl) -> Set<&str> {
     }).collect()
 }
 
+pub(super) fn possible_method_await(function: &FunctionDecl) -> bool {
+    function.is_method() && verum_ast::source_signature::needs_checked_parameter_await(function)
+}
+
 pub(super) fn needs_mutable_input_check(function: &FunctionDecl) -> bool {
     verum_ast::source_signature::needs_checked_parameter_writes(function)
         && (function.body.is_none()
@@ -44,6 +48,7 @@ pub(super) fn needs_mutable_input_check(function: &FunctionDecl) -> bool {
 pub(super) struct OwnedParameterScope {
     function: Span,
     parameters: Map<crate::ty::TypeVar, u16>,
+    application_binders: Map<crate::ty::TypeVar, u16>,
 }
 
 /// An accumulator can keep successive results of the same selected operation.
@@ -96,6 +101,7 @@ pub(super) struct OwnedParameterResultSite {
     binder: Text,
     input: Text,
     method: Text,
+    awaited: bool,
     pub(super) protocol: Option<Text>,
     store: Option<Span>,
     pending: Option<ReceiverResultCondition>,
@@ -139,7 +145,7 @@ fn returned_parameter_method(function: &FunctionDecl) -> Option<(&Expr, Option<S
     for slot in slots {
         let value = super::write_places::unparen(slot);
         let result = match (&value.kind, local) {
-            (ExprKind::MethodCall { .. }, None) => value,
+            (ExprKind::MethodCall { .. } | ExprKind::Await(_), None) => value,
             (ExprKind::Path(path), Some((binding, initializer)))
                 if path.as_ident().is_some_and(|name| &name.name == binding) =>
             {
@@ -157,25 +163,21 @@ fn returned_parameter_method(function: &FunctionDecl) -> Option<(&Expr, Option<S
 
 impl OwnedParameterResultSite {
     pub(super) fn for_function(function: &FunctionDecl) -> Option<Self> {
-        if !(needs_checked_consumed_results(function) || verum_ast::source_signature::needs_checked_parameter_writes(function))
-            || function.is_async || function.is_unsafe || function.is_generator || function.is_variadic
+        if !(needs_checked_consumed_results(function) || verum_ast::source_signature::needs_checked_parameter_writes(function)
+            || possible_method_await(function))
+            || function.is_unsafe || function.is_generator || function.is_variadic
         {
             return None;
         }
         let (call, store) = returned_parameter_method(function)?;
-        let ExprKind::MethodCall {
-            receiver,
-            method,
-            args,
-            type_args,
-            ..
-        } = &call.kind
-        else {
-            return None;
+        let (receiver, method, awaited) = match &call.kind {
+            ExprKind::MethodCall { receiver, method, args, type_args, .. }
+                if !function.is_async && args.is_empty() && type_args.is_empty() =>
+                (receiver, method.name.clone(), false),
+            ExprKind::Await(receiver) if function.is_async && store.is_none() =>
+                (receiver, Text::from("poll"), true),
+            _ => return None,
         };
-        if !args.is_empty() || !type_args.is_empty() {
-            return None;
-        }
         let index = forwarded_parameter_index(function, receiver)?;
         let FunctionParamKind::Regular { pattern, ty, .. } = &function.params.get(index)?.kind
         else {
@@ -197,7 +199,8 @@ impl OwnedParameterResultSite {
             parameter: u16::try_from(parameter).ok()?,
             binder: binder.clone(),
             input: input.name.clone(),
-            method: method.name.clone(),
+            method,
+            awaited,
             protocol: None,
             store,
             pending: None,
@@ -211,10 +214,16 @@ impl OwnedParameterResultSite {
 }
 
 impl TypeChecker {
+    pub(super) fn publishing_awaited_parameters(&self) -> bool {
+        self.source_type_registration.owned_parameter_scope.as_ref()
+            .is_some_and(|scope| self.type_registry.tracks_awaited_parameters(scope.function))
+    }
+
     pub(super) fn owned_parameter_scope(&self, function: &FunctionDecl) -> Option<OwnedParameterScope> {
-        if !(needs_checked_consumed_results(function) || verum_ast::source_signature::needs_checked_parameter_writes(function))
-            || function.is_async || function.is_unsafe || function.is_generator || function.is_variadic
+        if !(needs_checked_consumed_results(function) || verum_ast::source_signature::needs_checked_parameter_writes(function) || verum_ast::source_signature::needs_checked_parameter_await(function))
+            || function.is_unsafe || function.is_generator || function.is_variadic
         { return None; }
+        if possible_method_await(function) && !self.in_inherent_impl && !verum_ast::source_signature::needs_checked_parameter_writes(function) { return None; }
         let owned: Set<_> = if function.is_method() {
             mutable_input_binders(function)
         } else {
@@ -230,7 +239,13 @@ impl TypeChecker {
             let Type::Var(variable) = self.ctx.lookup_type(name.as_str())? else { return None };
             Some((*variable, u16::try_from(index).ok()?))
         }).collect();
-        (!parameters.is_empty()).then_some(OwnedParameterScope { function: function.span, parameters })
+        if parameters.is_empty() { return None; }
+        let application_binders = function.generics.iter().enumerate().filter_map(|(index, binder)| {
+            let GenericParamKind::Type { name, .. } = &binder.kind else { return None };
+            let Type::Var(variable) = self.ctx.lookup_type(name.as_str())? else { return None };
+            Some((*variable, u16::try_from(index).ok()?))
+        }).collect();
+        Some(OwnedParameterScope { function: function.span, parameters, application_binders })
     }
 
     /// Only the selected implementation can discharge an accumulation which
@@ -271,9 +286,23 @@ impl TypeChecker {
     /// Specialize the method's own type binder through its declared by-value
     /// input. Type arguments from the enclosing implementation occupy separate slots.
     pub(in crate::infer) fn check_static_input_results(
-        &mut self, function: &FunctionDecl, arguments: &[Type], site: Span,
+        &mut self, owner: &Text, function: &FunctionDecl, arguments: &[Type], output: &Type, site: Span,
     ) -> Result<()> {
         use verum_ast::source_signature::checked_static_borrowed_parameter_results;
+        if !verum_ast::source_signature::awaited_applications(function).is_empty()
+            || function.body.is_none() && possible_method_await(function)
+                && !verum_ast::source_signature::has_checked_parameter_await(function)
+        {
+            let mut scheme = self.scheme_from_source_function(function, owner.as_str())?;
+            // A bound method's value has already supplied its self parameter.
+            // A source declaration restored in isolation still includes it.
+            if function.is_method() && let Type::Function { params, .. } = &mut scheme.ty
+                && params.len() == function.params.len() && params.len() == arguments.len() + 1
+            {
+                params.remove(0);
+            }
+            return self.check_forwarded_receiver_requirements(&scheme, arguments, output, site);
+        }
         use verum_common::Map;
         let invalid = || TypeError::OtherWithCodeSpanned {
             code: "E312".into(), span: site,
@@ -281,6 +310,7 @@ impl TypeChecker {
         };
         let conditions = checked_static_borrowed_parameter_results(function)
             .or_else(|| verum_ast::source_signature::checked_implementation_parameter_results(function))
+            .or_else(|| verum_ast::source_signature::checked_borrowed_parameter_results(function))
             .ok_or_else(invalid)?;
         if conditions.is_empty() { return Ok(()); }
         let formals = function.params.as_slice().get(usize::from(function.is_method())..).ok_or_else(invalid)?;
@@ -335,6 +365,28 @@ impl TypeChecker {
         Ok(())
     }
 
+    pub(super) fn owned_future_binders(&self, function: &FunctionDecl, scheme: &TypeScheme, owner: &Text) -> Result<List<u16>> {
+        if !verum_ast::source_signature::needs_checked_parameter_await(function) { return Ok(List::new()); }
+        let owned = mutable_input_binders(function);
+        let mut binders = List::new();
+        for (index, generic) in function.generics.iter().enumerate() {
+            let GenericParamKind::Type { name, .. } = &generic.kind else { continue };
+            if !owned.contains(&name.as_str()) { continue; }
+            let Some(Type::Var(binder)) = self.ctx.lookup_type(name.as_str()) else { continue };
+            let selected = scheme.var_protocol_bounds.get(binder).into_iter().flatten().any(|bound| {
+                let selected_owner = self.path_to_string(&bound.protocol);
+                !bound.is_negative && (&selected_owner == owner || self.protocol_checker.read().inherits_from(&selected_owner, owner))
+            });
+            if selected {
+                let position = u16::try_from(index).map_err(|_| TypeError::OtherWithCodeSpanned {
+                    code: "E312".into(), msg: "too many parameters to publish the Future result requirement".into(), span: function.span,
+                })?;
+                binders.push(position);
+            }
+        }
+        Ok(binders)
+    }
+
     fn parameter_requirements(
         &self, function: &FunctionDecl, scheme: &TypeScheme, selecting_store: bool,
     ) -> Result<List<ReceiverResultRequirement>> {
@@ -367,6 +419,18 @@ impl TypeChecker {
         {
             selections.push((site.parameter, &site.method, None));
         }
+        // A legacy declaration did not distinguish an unchecked await from an
+        // unused Future parameter. Its actual implementation must satisfy poll.
+        let future = self.source_operator_name(verum_common::well_known_types::WellKnownProtocol::Future);
+        let poll: Text = "poll".into();
+        if function.body.is_none() && verum_ast::source_signature::needs_checked_parameter_await(function)
+            && !verum_ast::source_signature::has_checked_parameter_await(function) && let Some(owner) = &future
+        {
+            for index in self.owned_future_binders(function, scheme, owner)? {
+                let entry = (index, &poll, Some(owner));
+                if !selections.contains(&entry) { selections.push(entry); }
+            }
+        }
         let mut requirements = List::new();
         for (index, method, declared_owner) in selections {
             let invalid = || TypeError::OtherWithCodeSpanned {
@@ -388,15 +452,21 @@ impl TypeChecker {
                 return Err(invalid());
             };
             let subject = Type::Var(*binder);
-            let member = self.selected_result_method(scheme, *binder, method, declared_owner, function.span)?;
-            let Some((protocol, _)) = member.filter(|(_, declaration)| {
+            let awaited = (candidate.as_ref().is_some_and(|site| site.awaited)
+                || declared_owner.is_some() && declared_owner == future.as_ref()) && method.as_str() == "poll";
+            let owner = if awaited { future.as_ref() } else { declared_owner };
+            let member = self.selected_result_method(scheme, *binder, method, owner, function.span)?;
+            let Some((protocol, _)) = member.filter(|(protocol, declaration)| {
                 matches!(declaration.receiver_kind(), Some(ReceiverKind::SelfMut | ReceiverKind::SelfRef))
                     && declaration.type_param_names.is_empty() && !declaration.is_async
                     && declaration.context_requirements.is_empty()
                     && declaration.scope.as_ref().is_some_and(|scope| !scope.requires_unsafe
                         && !scope.is_generator && !scope.is_variadic && scope.extern_abi.is_none())
                     && matches!(&declaration.ty, Type::Function { params, contexts, return_type, .. }
-                        if params.is_empty() && contexts.as_ref().is_none_or(|value| value.is_empty())
+                        if (params.is_empty() && !awaited || awaited && future.as_ref() == Some(protocol)
+                            && declaration.receiver_kind() == Some(ReceiverKind::SelfMut)
+                            && matches!(params.as_slice(), [Type::Reference { mutable: true, .. }]))
+                            && contexts.as_ref().is_none_or(|value| value.is_empty())
                             && self.carries_stored_loan(return_type.as_ref()))
             }) else {
                 if declared_owner.is_some() { return Err(invalid()); }
@@ -411,7 +481,34 @@ impl TypeChecker {
                 input_name: candidate.as_ref().map(|site| site.input.clone()),
             });
         }
+        let published = verum_ast::source_signature::awaited_applications(function);
+        let inferred = if function.body.is_some() { self.type_registry.awaited_applications(function.span) } else { &[] };
+        for application in published.iter().chain(inferred) {
+            if future.as_ref() != Some(&application.protocol) || application.method.as_str() != "poll" || application.arguments != 1 {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: "E312".into(), msg: "the awaited obligation does not name the selected Future operation".into(), span: function.span,
+                });
+            }
+            let subject = self.restore_applied_receiver(function, &application.receiver).ok_or_else(|| TypeError::OtherWithCodeSpanned {
+                code: "E312".into(), msg: "cannot recover the nominal type or binder of the awaited Future".into(), span: function.span,
+            })?;
+            let requirement = ReceiverResultRequirement {
+                consuming_arguments: None, binding: ReceiverResultBinding::Application(application.receiver.clone()),
+                subject, protocol: application.protocol.clone(), method: application.method.clone(), input_name: None,
+            };
+            if !requirements.contains(&requirement) { requirements.push(requirement); }
+        }
         Ok(requirements)
+    }
+
+    pub(super) fn defer_applied_await(&mut self, subject: &Type, protocol: &Text) -> bool {
+        if !self.publishing_awaited_parameters() || self.closure_return_depth().is_some() { return false; }
+        let Some(scope) = &self.source_type_registration.owned_parameter_scope else { return false };
+        let Some(receiver) = self.receiver_application(subject, &scope.application_binders) else { return false };
+        self.type_registry.retain_awaited_application(scope.function, verum_ast::ty::ConsumedApplicationCondition {
+            receiver, protocol: protocol.clone(), method: "poll".into(), arguments: 1,
+        });
+        true
     }
 
     pub(super) fn owned_parameter_payload(
@@ -420,6 +517,9 @@ impl TypeChecker {
         member: &BoundMember,
         call: Span,
     ) -> Option<List<RecordReceiver>> {
+        if !member.arguments.is_empty() || !matches!(member.kind, ReceiverKind::SelfMut | ReceiverKind::SelfRef) {
+            return None;
+        }
         let site = self
             .source_type_registration
             .owned_parameter_result_site
@@ -430,10 +530,9 @@ impl TypeChecker {
         let input = &path.as_ident()?.name;
         if site.call != call
             || site.input != *input
+            || site.awaited
             || site.method != member.name
             || site.protocol.as_ref() != Some(&member.protocol)
-            || !member.arguments.is_empty()
-            || !matches!(member.kind, ReceiverKind::SelfMut | ReceiverKind::SelfRef)
             || self.closure_return_depth().is_some()
         {
             return None;
@@ -466,6 +565,29 @@ impl TypeChecker {
         } else {
             self.type_registry.retain_borrowed_parameter_result(function, condition);
         }
+        Some(origins)
+    }
+
+    pub(super) fn awaited_parameter_payload(
+        &mut self, receiver: &Expr, subject: &Type,
+    ) -> Option<List<RecordReceiver>> {
+        let protocol = self.source_operator_name(verum_common::well_known_types::WellKnownProtocol::Future)?;
+        // The binder still identifies the caller's choice after a local move
+        // or inside either arm of a conditional. Observe the actual operand
+        // separately so its earlier loans follow the value that gets polled.
+        let Type::Var(variable) = subject else { return None };
+        if !self.unifier.is_rigid(*variable) || self.closure_return_depth().is_some() { return None; }
+        let scope = self.source_type_registration.owned_parameter_scope.as_ref()?;
+        let parameter = *scope.parameters.get(variable)?;
+        let function = scope.function;
+        let input = binding(receiver)?;
+        let slot = self.ctx.env.record_source(input, false)?;
+        if !self.check_payload_origin_observation(&slot, receiver.span) { return None; }
+        let mut origins = self.ctx.env.reference_candidates(input);
+        origins.retain(|origin| origin != &slot);
+        self.type_registry.retain_borrowed_parameter_result(function, ReceiverResultCondition {
+            parameter, protocol, method: "poll".into(),
+        });
         Some(origins)
     }
 

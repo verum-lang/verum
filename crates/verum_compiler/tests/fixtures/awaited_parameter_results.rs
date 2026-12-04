@@ -1,0 +1,193 @@
+use super::{consumer_errors_in, errors, parse, publish_in};
+use verum_ast::ItemKind;
+use verum_ast::source_signature::{checked_borrowed_parameter_results, has_checked_parameter_await};
+use verum_ast::ty::ReceiverResultCondition;
+use verum_types::TypeChecker;
+use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+
+const FUTURES: &str = "core.async.future";
+const DECLARATIONS: &str = r#"
+    module core.async.future;
+    public type Waker is { public number: Int };
+    public type Context is { public number: Int, public waker: &Waker };
+    implement Context {
+        public fn from_waker(waker: &Waker) -> Context { Context { number: 17, waker } }
+    }
+    public fn noop_waker() -> Waker { Waker { number: 1 } }
+    public type Thread is ();
+    implement Thread { public fn yield_now() {} }
+    public type Poll<T> is Pending | Ready(T);
+    public type Future is protocol {
+        type Output;
+        fn poll(&mut self, clock: &mut Context) -> Poll<Self.Output>;
+    };
+    public type Named is protocol { fn name(&self) -> Int; };
+    public fn unrelated<F: Named>(value: F) -> Int { value.name() }
+    public async fn finish<F: Future>(job: F) -> F.Output { job.await }
+    public async fn relay<G: Future>(job: G) -> G.Output { finish(job) }
+    public async fn choose<F: Future>(job: F, fallback: F.Output) -> F.Output { fallback }
+    public async fn inspect<F: Future<Output=&Int>>(job: F) -> Int { *job.await }
+    public type Gate is { public tag: Int };
+    implement Gate {
+        public async fn complete<F: Future>(self, job: F) -> F.Output { job.await }
+        public async fn fallback<F: Future>(self, job: F, result: F.Output) -> F.Output { result }
+    }
+"#;
+
+#[test]
+fn a_wholly_checked_await_requires_the_selected_poll_after_import() {
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(FUTURES);
+    let failures = errors(&mut checker, DECLARATIONS);
+    assert!(failures.is_empty(), "{failures:?}");
+    let mut ast = parse(DECLARATIONS);
+    checker.commit_resolved_call_targets(&mut ast);
+    let poll = ReceiverResultCondition { parameter: 0, protocol: "core.async.future.Future".into(), method: "poll".into() };
+    for item in &ast.items {
+        if let ItemKind::Function(function) = &item.kind {
+            match function.name.as_str() {
+                "finish" | "relay" | "inspect" => {
+                    assert!(has_checked_parameter_await(function));
+                    assert_eq!(checked_borrowed_parameter_results(function), Some(std::slice::from_ref(&poll)));
+                }
+                "choose" => {
+                    assert!(has_checked_parameter_await(function));
+                    assert_eq!(checked_borrowed_parameter_results(function), Some([].as_slice()));
+                }
+                "unrelated" => assert!(!has_checked_parameter_await(function)),
+                _ => {}
+            }
+        }
+    }
+    for interface in [true, false] {
+        let mut producer = VbcCodegen::with_config(CodegenConfig::new(FUTURES));
+        let module = if interface { producer.collect_declaration_interface(&[&ast]) } else { producer.compile_module(&ast) }.unwrap();
+        let mut wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let reopened = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+        let metadata = publish_in(FUTURES, &reopened).unwrap();
+        let previous = verum_vbc::format::AWAITED_PARAMETER_RESULTS_VERSION - 1;
+        wire[6..8].copy_from_slice(&previous.to_le_bytes());
+        assert!(verum_vbc::deserialize::deserialize_module(&wire).unwrap_err().to_string().contains("awaited"));
+        for eager in [false, true] {
+            for (output, ready, caller, fallback, external) in [
+                ("Int", "self.number", "x: &Int", "11", true),
+                ("&Int", "self.prior", "x: &Int", "x", true),
+                ("&Int", "&self.number", "x: &Int", "x", false),
+                ("&Int", "&clock.number", "x: &Int", "x", false),
+            ] {
+                let worker = format!(r#"
+                    mount core.async.future.{{Poll, Context, Future, Gate, finish, relay, choose, inspect}};
+                    type Work is {{ number: Int, prior: &Int }};
+                    implement Future for Work {{
+                        type Output = {output};
+                        fn poll(&mut self, clock: &mut Context) -> Poll<{output}> {{ Poll.Ready({ready}) }}
+                    }}
+                "#);
+                let job = "Work { number: 73, prior: x }";
+                let calls = [
+                    (format!("finish({job})"), output, external),
+                    (format!("relay({job})"), output, external),
+                    (format!("Gate {{ tag: 0 }}.complete({job})"), output, external),
+                    (format!("let complete = Gate {{ tag: 0 }}.complete; complete({job})"), output, external),
+                    (format!("choose({job}, {fallback})"), output, true),
+                    (format!("Gate {{ tag: 0 }}.fallback({job}, {fallback})"), output, true),
+                ];
+                for (call, result, allowed) in calls {
+                    let client = format!("{worker} async fn run({caller}) -> {result} {{ {call} }}");
+                    let diagnostics = consumer_errors_in(FUTURES, &metadata, &client, eager);
+                    if allowed {
+                        assert!(diagnostics.is_empty(), "{interface}/{eager} {call}: {diagnostics:?}");
+                    } else {
+                        assert!(!diagnostics.is_empty() && diagnostics.iter().all(|d| d.starts_with("E312 ")), "{interface}/{eager} {call}: {diagnostics:?}");
+                    }
+                }
+                if output == "&Int" {
+                    let inspect = format!("{worker} async fn run({caller}) -> Int {{ inspect({job}) }}");
+                    let diagnostics = consumer_errors_in(FUTURES, &metadata, &inspect, eager);
+                    if external { assert!(diagnostics.is_empty(), "{diagnostics:?}"); }
+                    else { assert!(diagnostics.iter().any(|d| d.starts_with("E312 ")), "{diagnostics:?}"); }
+                }
+            }
+            for chooser in ["finish(Work { prior: &n })", "choose(Work { prior: &n }, &n)", "Gate {tag:0}.complete(Work {prior:&n})"] {
+                let client = format!(r#"
+                    mount core.async.future.{{Poll, Context, Future, Gate, finish, choose}};
+                    type Work is {{ prior: &Int }};
+                    implement Future for Work {{ type Output = &Int;
+                        fn poll(&mut self, c: &mut Context) -> Poll<&Int> {{ Poll.Ready(self.prior) }}
+                    }}
+                    async fn escape() -> &Int {{ let n=7; {chooser} }}
+                "#);
+                let diagnostics = consumer_errors_in(FUTURES, &metadata, &client, eager);
+                assert!(diagnostics.iter().any(|d| d.starts_with("E312 ")), "{interface}/{eager} {chooser}: {diagnostics:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_consumer_selects_the_poll_of_a_composed_future() {
+    let source = format!(r#"{DECLARATIONS}
+        public type Envelope<F> is {{ public work: F, public previous: &Int, public n: Int }};
+        implement<F: Future> Future for Envelope<F> {{
+            type Output = &Int;
+            fn poll(&mut self, clock: &mut Context) -> Poll<&Int> {{ Poll.Pending }}
+        }}
+        public async fn enclosed<F: Future>(input: F, prior: &Int) -> &Int {{
+            Envelope {{ work: input, previous: prior, n: 17 }}.await
+        }}
+        public async fn relay_enclosed<F: Future>(input: F, prior: &Int) -> &Int {{ enclosed(input, prior) }}
+        implement Gate {{
+            public async fn enclosed<F: Future>(self, input: F, prior: &Int) -> &Int {{
+                Envelope {{ work: input, previous: prior, n: self.tag }}.await
+            }}
+        }}
+    "#);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(FUTURES);
+    let failures = errors(&mut checker, &source);
+    assert!(failures.is_empty(), "{failures:?}");
+    let mut ast = parse(&source);
+    checker.commit_resolved_call_targets(&mut ast);
+    for item in &ast.items {
+        if let ItemKind::Function(function) = &item.kind
+            && matches!(function.name.as_str(), "enclosed" | "relay_enclosed")
+        {
+            let conditions = verum_ast::source_signature::awaited_applications(function);
+            assert_eq!(conditions.len(), 1, "{}", function.name);
+            assert_eq!(conditions[0].method.as_str(), "poll");
+        }
+    }
+    for interface in [true, false] {
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new(FUTURES));
+        let module = if interface { codegen.collect_declaration_interface(&[&ast]) } else { codegen.compile_module(&ast) }.unwrap();
+        let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let metadata = publish_in(FUTURES, &verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap()).unwrap();
+        for eager in [false, true] {
+            for (result, accepted) in [("self.previous", true), ("&self.n", false)] {
+                let worker = format!(r#"
+                    mount core.async.future.{{Context, Poll, Future, Gate, Envelope, enclosed, relay_enclosed}};
+                    type Work is {{ n: Int }};
+                    implement Future for Work {{ type Output = Int;
+                        fn poll(&mut self, clock: &mut Context) -> Poll<Int> {{ Poll.Ready(self.n) }}
+                    }}
+                    @specialize implement Future for core.async.future.Envelope<Work> {{ type Output = &Int;
+                        fn poll(&mut self, clock: &mut Context) -> Poll<&Int> {{ Poll.Ready({result}) }}
+                    }}
+                "#);
+                for call in ["enclosed(Work {n: 1}, x)", "relay_enclosed(Work {n: 2}, x)",
+                    "Gate {tag: 3}.enclosed(Work {n: 3}, x)", "let done = Gate {tag: 4}.enclosed; done(Work {n: 4}, x)"]
+                {
+                    let program = format!("{worker} async fn run(x: &Int) -> &Int {{ {call} }}");
+                    let failures = consumer_errors_in(FUTURES, &metadata, &program, eager);
+                    if accepted { assert!(failures.is_empty(), "{interface}/{eager} {call}: {failures:?}"); }
+                    else { assert!(!failures.is_empty() && failures.iter().all(|d| d.starts_with("E312 ")), "{interface}/{eager} {call}: {failures:?}"); }
+                }
+                let local = format!("{worker} async fn leak() -> &Int {{ let n=7; let done=Gate {{tag:4}}.enclosed; done(Work {{n:4}}, &n) }}");
+                let failures = consumer_errors_in(FUTURES, &metadata, &local, eager);
+                assert!(failures.iter().any(|d| d.starts_with("E312 ")), "{interface}/{eager} {failures:?}");
+            }
+        }
+    }
+}

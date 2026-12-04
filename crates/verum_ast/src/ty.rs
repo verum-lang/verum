@@ -1475,6 +1475,14 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     /// The selected implementation forwards its borrowed receiver to a protocol
     /// method on a field, borrowing any operands from distinct sibling fields.
     ForwardedBorrowedCall(crate::source_signature::ForwardedBorrowedCall),
+
+    /// A complete source body checked uses of `await` on owned parameters,
+    /// including operations whose surrounding function returns a scalar.
+    AwaitedParameterResults {
+        parameters: List<ReceiverResultCondition>,
+        /// The importer selects poll after substituting its type arguments.
+        applications: List<ConsumedApplicationCondition>,
+    },
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

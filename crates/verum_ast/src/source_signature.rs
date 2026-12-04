@@ -16,6 +16,7 @@ pub use borrowed_callback_results::{
 mod consumed_applications;
 mod borrowed_parameter_results;
 pub use borrowed_parameter_results::{
+    awaited_applications, has_checked_parameter_await, needs_checked_parameter_await, set_checked_awaited_parameter_results,
     checked_borrowed_parameter_results, checked_static_borrowed_parameter_results, checked_implementation_parameter_results, needs_checked_parameter_writes,
     set_checked_borrowed_parameter_results, set_checked_static_borrowed_parameter_results, set_checked_implementation_parameter_results,
 };
@@ -65,6 +66,7 @@ pub struct SourceConstraintFeatures {
     pub static_borrowed_parameter_results: bool,
     pub implementation_parameter_results: bool,
     pub forwarded_borrowed_call: bool,
+    pub awaited_parameter_results: bool,
     pub consumed_receiver_results: bool,
 }
 
@@ -571,7 +573,7 @@ fn supported(scan: &SignatureScan, is_method: bool) -> Result<()> {
     if scan.universe_in_rank_two {
         return Err("universe-bearing rank-2 signatures are not supported in metadata".into());
     }
-    if is_method && scan.uses_borrowed_parameter_results {
+    if is_method && scan.uses_borrowed_parameter_results && !scan.uses_awaited_parameter_results {
         return Err("borrowed parameter-result requirements belong to free function declarations".into());
     }
     if !is_method && scan.uses_forwarded_borrowed_call {
@@ -600,6 +602,7 @@ struct SignatureScan {
     uses_static_borrowed_parameter_results: bool,
     uses_implementation_parameter_results: bool,
     uses_forwarded_borrowed_call: bool,
+    uses_awaited_parameter_results: bool,
     uses_consumed_receiver_results: bool,
     uses_refinements: bool,
     universe_in_rank_two: bool,
@@ -625,6 +628,7 @@ impl SignatureScan {
             static_borrowed_parameter_results: self.uses_static_borrowed_parameter_results,
             implementation_parameter_results: self.uses_implementation_parameter_results,
             forwarded_borrowed_call: self.uses_forwarded_borrowed_call,
+            awaited_parameter_results: self.uses_awaited_parameter_results,
             consumed_receiver_results: self.uses_consumed_receiver_results,
         }
     }
@@ -647,6 +651,7 @@ impl SignatureScan {
             uses_static_borrowed_parameter_results: false,
             uses_implementation_parameter_results: false,
             uses_forwarded_borrowed_call: false,
+            uses_awaited_parameter_results: false,
             uses_consumed_receiver_results: false,
             uses_refinements: false,
             universe_in_rank_two: false,
@@ -901,7 +906,7 @@ impl Visitor for SignatureScan {
             WherePredicateKind::BorrowedCallbackResults(_) => {
                 self.fail("a borrowed callback result belongs to a function's generic where clause");
             }
-            WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) => {
+            WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) => {
                 self.fail("a consuming-result requirement belongs to a function's generic where clause");
             }
         }
@@ -1075,8 +1080,18 @@ impl Visitor for SignatureScan {
                     }
                     saw_forwarded_borrowed_call = true;
                 } else if let WherePredicateKind::BorrowedParameterResults(conditions)
+                    | WherePredicateKind::AwaitedParameterResults { parameters: conditions, .. }
                     | WherePredicateKind::StaticBorrowedParameterResults(conditions)
                     | WherePredicateKind::ImplementationParameterResults(conditions) = &predicate.kind {
+                    if let WherePredicateKind::AwaitedParameterResults { applications, .. } = &predicate.kind {
+                        self.uses_awaited_parameter_results = true;
+                        if self.validate && (!needs_checked_parameter_await(function)
+                            || !consumed_applications::valid_receivers(function, applications)
+                            || applications.iter().any(|operation| operation.method.as_str() != "poll" || operation.arguments != 1))
+                        {
+                            self.fail("invalid applied poll or parameter in a checked await result");
+                        }
+                    }
                     if matches!(predicate.kind, WherePredicateKind::ImplementationParameterResults(_)) {
                         self.uses_implementation_parameter_results = true;
                     } else if matches!(predicate.kind, WherePredicateKind::StaticBorrowedParameterResults(_)) {
@@ -1085,7 +1100,7 @@ impl Visitor for SignatureScan {
                         self.uses_borrowed_parameter_results = true;
                     }
                     if self.validate && (self.nominal_depth != 0 || saw_borrowed_parameter_results
-                        || function.is_method() && !matches!(predicate.kind, WherePredicateKind::ImplementationParameterResults(_))
+                        || function.is_method() && !matches!(predicate.kind, WherePredicateKind::ImplementationParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. })
                         || !borrowed_parameter_results::valid(function, conditions)) {
                         self.fail("invalid or duplicate borrowed parameter result in the function telescope");
                     }
@@ -1667,12 +1682,15 @@ fn scan_source_associated_implementation(
                         "a forwarded borrowed call needs a selected protocol implementation".into(),
                     );
                 }
+                if has_checked_parameter_await(function) && (!inherent || !function.is_method()) {
+                    return Err("a selected await result needs its inherent receiver".into());
+                }
                 let selected = checked_implementation_parameter_results(function).is_some() || forwarded;
                 if selected && inherent && !needs_checked_parameter_writes(function) || !inherent && checked_static_borrowed_parameter_results(function).is_some() {
                     return Err("borrowed parameter-result requirement belongs to a different implementation".into());
                 }
                 if inherent || selected {
-                    if checked_borrowed_parameter_results(function).is_some() {
+                    if checked_borrowed_parameter_results(function).is_some() && !(inherent && function.is_method() && has_checked_parameter_await(function)) {
                         return Err("an implementation member cannot publish a free borrowed parameter-result requirement".into());
                     }
                     scan.nominal_depth = 0;

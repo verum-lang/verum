@@ -1,6 +1,6 @@
 use crate::decl::{FunctionDecl, FunctionParamKind};
 use crate::ty::{
-    GenericParamKind, ReceiverResultCondition, TypeKind, WhereClause, WherePredicate,
+    ConsumedApplicationCondition, GenericParamKind, ReceiverResultCondition, TypeKind, WhereClause, WherePredicate,
     WherePredicateKind,
 };
 use verum_common::{List, Set};
@@ -14,12 +14,43 @@ pub fn checked_borrowed_parameter_results(
         .predicates
         .iter()
         .find_map(|predicate| {
-            if let WherePredicateKind::BorrowedParameterResults(conditions) = &predicate.kind {
+            if let WherePredicateKind::BorrowedParameterResults(conditions) | WherePredicateKind::AwaitedParameterResults { parameters: conditions, .. } = &predicate.kind {
                 Some(conditions.as_slice())
             } else {
                 None
             }
         })
+}
+
+pub fn has_checked_parameter_await(function: &FunctionDecl) -> bool {
+    function.generic_where_clause.iter().flat_map(|clause| &clause.predicates)
+        .any(|predicate| matches!(predicate.kind, WherePredicateKind::AwaitedParameterResults { .. }))
+}
+
+pub fn awaited_applications(function: &FunctionDecl) -> &[ConsumedApplicationCondition] {
+    function.generic_where_clause.iter().flat_map(|clause| &clause.predicates)
+        .find_map(|predicate| match &predicate.kind {
+            WherePredicateKind::AwaitedParameterResults { applications, .. } => Some(applications.as_slice()),
+            _ => None,
+        }).unwrap_or_default()
+}
+
+pub fn set_checked_awaited_parameter_results(
+    function: &mut FunctionDecl, parameters: &[ReceiverResultCondition], applications: &[ConsumedApplicationCondition],
+) {
+    let mut applications = List::from(applications);
+    applications.sort();
+    applications.dedup();
+    set_results(function, parameters, |parameters| WherePredicateKind::AwaitedParameterResults { parameters, applications });
+}
+
+pub fn needs_checked_parameter_await(function: &FunctionDecl) -> bool {
+    if function.is_method() && !function.is_async || function.extern_abi.is_some() || function.is_generator || function.is_unsafe || function.is_variadic { return false; }
+    let bound = super::protocol_type_parameters(function);
+    function.params.iter().any(|p| {
+        let FunctionParamKind::Regular { ty, .. } = &p.kind else { return false; };
+        matches!(&ty.kind, TypeKind::Path(path) if path.as_ident().is_some_and(|name| bound.contains(&name.as_str())))
+    })
 }
 
 pub fn checked_static_borrowed_parameter_results(
@@ -68,7 +99,7 @@ pub fn set_checked_static_borrowed_parameter_results(
 fn set_results(
     function: &mut FunctionDecl,
     conditions: &[ReceiverResultCondition],
-    make_predicate: fn(List<ReceiverResultCondition>) -> WherePredicateKind,
+    make_predicate: impl FnOnce(List<ReceiverResultCondition>) -> WherePredicateKind,
 ) {
     let span = function.span;
     let mut conditions = List::from(conditions);
@@ -81,7 +112,7 @@ fn set_results(
     if let Some(predicate) = clause.predicates.iter_mut().find(|predicate| {
         matches!(
             predicate.kind,
-            WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::StaticBorrowedParameterResults(_)
+            WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_)
                 | WherePredicateKind::ImplementationParameterResults(_)
         )
     }) {
@@ -112,7 +143,7 @@ pub fn needs_checked_parameter_writes(function: &FunctionDecl) -> bool {
 }
 
 pub(super) fn valid(function: &FunctionDecl, conditions: &[ReceiverResultCondition]) -> bool {
-    if !(super::needs_checked_consumed_results(function) || needs_checked_parameter_writes(function)) || conditions.len() > super::MAX_NODES {
+    if !(super::needs_checked_consumed_results(function) || needs_checked_parameter_writes(function) || has_checked_parameter_await(function) && needs_checked_parameter_await(function)) || conditions.len() > super::MAX_NODES {
         return false;
     }
     let owned: Set<_> = function

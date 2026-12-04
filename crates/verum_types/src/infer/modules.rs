@@ -9462,6 +9462,9 @@ impl TypeChecker {
             if verum_ast::source_signature::needs_checked_receiver_results(func) {
                 self.type_registry.complete_receiver_result_check(func.span, complete);
             }
+            if (!self.in_impl_block || self.in_inherent_impl) && verum_ast::source_signature::needs_checked_parameter_await(func) {
+                self.type_registry.complete_awaited_parameter_check(func.span, complete);
+            }
             if verum_ast::source_signature::needs_checked_callable_results(func) {
                 self.type_registry.complete_callable_result_check(func.span, complete);
             }
@@ -9895,6 +9898,12 @@ impl TypeChecker {
         scheme.callable_results = self.signature_callable_results(func, &scheme)?;
         self.source_type_registration.callable_result_forwarder = self.callable_result_forwarder(func);
         self.source_type_registration.receiver_result_forwarder = self.receiver_result_forwarder(func);
+        if func.body.is_some() && (!self.in_impl_block || self.in_inherent_impl) && verum_ast::source_signature::needs_checked_parameter_await(func)
+            && let Some(owner) = self.source_operator_name(verum_common::well_known_types::WellKnownProtocol::Future)
+            && !self.owned_future_binders(func, &scheme, &owner)?.is_empty()
+        {
+            self.type_registry.begin_awaited_parameter_check(func.span);
+        }
         self.source_type_registration.owned_parameter_scope = self.owned_parameter_scope(func);
         self.source_type_registration.applied_consumption = self.applied_consumption_scope(func);
         self.resolve_owned_parameter_site(func, &scheme)?;
@@ -17172,9 +17181,10 @@ impl TypeChecker {
                 Some(Type::Function { params, .. }) if params.len() == args.len() => Some(params.as_slice()),
                 _ => None,
             };
-            if kind == Some(crate::core_metadata::ReceiverKind::SelfMut)
+            if kind.is_some()
                 && let Some((owner, selected)) = tc.type_registry.callable_declaration(span).cloned()
-                && super::owned_parameter_results::needs_mutable_input_check(&selected)
+                && (kind == Some(crate::core_metadata::ReceiverKind::SelfMut) && super::owned_parameter_results::needs_mutable_input_check(&selected)
+                    || super::owned_parameter_results::possible_method_await(&selected))
                 && let Some(target) = &call_target
             {
                 tc.check_forwarded_consuming_result(&owner, &selected, target, true, span)?;
@@ -22254,7 +22264,7 @@ impl TypeChecker {
                 None
             })
         };
-        let Some(scheme) = scheme else {
+        let Some(mut scheme) = scheme else {
             return if rejected_receiver {
                 Err(TypeError::MethodNotFound {
                     ty: self.unifier.diagnostic_type(receiver), method: method.name.clone(),
@@ -22278,6 +22288,11 @@ impl TypeChecker {
         self.source_type_registration.observe_callable_inputs(
             span, (!mutable_binding).then(|| List::from_single(captured.clone())),
         );
+        // A bound method can be called after this expression has been moved or
+        // stored. Its instance keeps the same selected body and type arguments.
+        if scheme.callable_source.as_ref().is_some_and(|(_, source)| super::owned_parameter_results::possible_method_await(source)) {
+            scheme.static_result_forwarder = true;
+        }
         let mut value = self.instantiate_value_instance(&scheme, span)?;
         let Some(pattern) = value.impl_self_type.as_ref() else {
             return Err(TypeError::MethodNotFound {
@@ -22305,9 +22320,17 @@ impl TypeChecker {
             scheme.returned_value.as_ref().is_some_and(|body|
                 self.receiver_result_only_uses_payloads(body, captured, return_type, span))
         } else { false };
-        let complete_capture = shared_method && !mutable_binding
+        // A checked method that consumes its receiver cannot return the address
+        // of a field in that activation. Its awaited requirements are still
+        // checked against the actual inputs when the bound value is invoked.
+        let consumed_data = value.receiver_kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
+            && !mutable_result && !self.carries_stored_loan(captured)
+            && scheme.callable_source.as_ref().is_some_and(|(_, source)|
+                verum_ast::source_signature::has_checked_parameter_await(source)
+                || source.body.is_some() && self.type_registry.checked_awaited_parameter_results(source.span).is_some());
+        let complete_capture = (shared_method || consumed_data) && !mutable_binding
             && (!self.carries_stored_loan(captured) || self.complete_slot_value_origins(place));
-        let external_storage = complete_capture && (borrowed_receiver || stored_receiver_payload);
+        let external_storage = complete_capture && (consumed_data || borrowed_receiver || stored_receiver_payload);
         self.source_type_registration.bound_method_external_storage.entry(span)
             .and_modify(|previous| *previous &= external_storage).or_insert(external_storage);
         if complete_capture {

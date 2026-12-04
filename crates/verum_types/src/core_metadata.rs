@@ -36,7 +36,7 @@ mod source_signature_wire;
 // Schema 19 distinguishes checked inherent static inputs from older headers.
 // Schema 20 records the selected protocol implementation’s owned input obligations.
 // Schema 21 preserves checked field projections of selected implementation calls.
-pub const CORE_METADATA_VERSION: u32 = 21;
+pub const CORE_METADATA_VERSION: u32 = 22;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";

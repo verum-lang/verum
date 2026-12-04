@@ -1,4 +1,6 @@
 //! A current sidecar must not turn absent archive call obligations into none.
+#[path = "fixtures/awaited_parameter_results.rs"]
+mod awaited_parameter_results;
 #[path = "fixtures/borrowed_slot_applications.rs"]
 mod borrowed_slot_applications;
 #[path = "fixtures/scoped_poll_results.rs"]
@@ -68,9 +70,13 @@ fn produce(source: &str, interface: bool) -> VbcModule {
 }
 
 fn publish(module: &VbcModule) -> Result<CoreMetadata, Text> {
+    publish_in(OWNER, module)
+}
+
+fn publish_in(owner: &str, module: &VbcModule) -> Result<CoreMetadata, Text> {
     let mut builder = ArchiveBuilder::new();
     builder
-        .add_module(OWNER, module, &[])
+        .add_module(owner, module, &[])
         .map_err(|error| Text::from(error.to_string()))?;
     let mut bytes = List::new();
     write_archive(&builder.finish(), &mut bytes).map_err(|error| Text::from(error.to_string()))?;
@@ -456,6 +462,10 @@ fn a_composed_transition_requires_each_component_in_the_reopened_archive() {
 }
 
 fn consumer_errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<Text> {
+    consumer_errors_in(OWNER, metadata, source, eager)
+}
+
+fn consumer_errors_in(owner: &str, metadata: &CoreMetadata, source: &str, eager: bool) -> List<Text> {
     let metadata = Shared::new(metadata.clone()).into_arc();
     let mut checker = if eager {
         TypeChecker::with_minimal_context()
@@ -466,7 +476,7 @@ fn consumer_errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<T
     let mut registry = verum_modules::ModuleRegistry::new();
     registry.register(verum_modules::ModuleInfo::new(
         verum_modules::ModuleId::new(0),
-        verum_modules::ModulePath::from_str(OWNER),
+        verum_modules::ModulePath::from_str(owner),
         parse(""),
         verum_ast::FileId::new(0),
         Text::new(),

@@ -632,6 +632,19 @@ impl TypeChecker {
                 }
             }
         }
+        if matches!(requirement.binding, crate::context::ReceiverResultBinding::Application(_))
+            && requirement.consuming_arguments.is_none()
+        {
+            if !self.protocol_dispatch_type_is_known(&subject) && self.defer_applied_await(&subject, &requirement.protocol) {
+                return Ok(());
+            }
+            // No borrow of the polling Context or temporary Future can occur in
+            // a returned value whose declared output contains no references.
+            if self.resolve_source_future(&subject, site)?.is_some_and(|resolution| !self.carries_stored_loan(&resolution.output)) {
+                return Ok(());
+            }
+            return self.prove_borrowed_parameter_result(requirement, &subject, site);
+        }
         if !self.in_impl_block && let Type::Var(variable) = &subject
             && self.unifier.is_rigid(*variable)
             && let Some(forwarder) = &self.source_type_registration.receiver_result_forwarder
@@ -745,7 +758,7 @@ impl TypeChecker {
     /// Reconstruct a selected declaration's quantified subjects from its
     /// whole callable type. An input of a returned computation may be the
     /// only occurrence of a quantified type on a zero-argument factory.
-    pub(super) fn check_forwarded_receiver_requirements(
+    pub(in crate::infer) fn check_forwarded_receiver_requirements(
         &mut self,
         scheme: &crate::context::TypeScheme,
         arguments: &[Type],

@@ -532,3 +532,68 @@ fn a_copied_notification_record_requires_known_cleanup() {
         }
     }
 }
+
+#[test]
+fn a_published_generic_await_requires_a_selected_poll_for_reference_payloads() {
+    let prelude = "mount core.async.future.{Poll,Context};";
+    for (selected, allow) in [("self.prior", true), ("&self.n", false)] {
+        let source = format!(r#"
+            {prelude}
+            type Packet is {{ reference: &Int }};
+            type Work is {{ n: Int, prior: &Int }};
+            implement Future for Work {{
+                type Output = Packet;
+                fn poll(&mut self, clock: &mut Context) -> Poll<Packet> {{
+                    Poll.Ready(Packet {{ reference: {selected} }})
+                }}
+            }}
+            async fn read<F: Future>(spare: F, external: &Int) -> Packet {{
+                Work {{ n: 73, prior: external }}.await
+            }}
+        "#);
+        for reverse in [false, true] {
+            let (_, diagnostics) = check(&source, reverse);
+            if allow {
+                assert!(diagnostics.is_empty(), "{diagnostics:?}");
+            } else {
+                assert!(!diagnostics.is_empty() && diagnostics.iter().all(|d| d.contains("E312")), "{diagnostics:?}");
+            }
+        }
+    }
+    let packet = r#"
+        mount core.async.future.{Poll,Context};
+        type Number is { n:Int };
+        implement Future for Number { type Output = Int; fn poll(&mut self, clock: &mut Context) -> Poll<Int> { Poll.Ready(1) } }
+        type Packet<F> is { input: F, external: &Int, marker: Int };
+        implement<F: Future> Future for Packet<F> {
+            type Output = &Int;
+            fn poll(&mut self, clock: &mut Context) -> Poll<&Int> { Poll.Ready(self.external) }
+        }
+        async fn apply<F: Future>(input: F, prior: &Int) -> &Int {
+            Packet { input: input, external: prior, marker: 0 }.await
+        }
+        async fn run(prior: &Int) -> &Int { apply(Number { n: 1 }, prior) }
+    "#;
+    for (field, allowed) in [("self.external", true), ("&self.marker", false)] {
+        let source = packet.replace("Poll.Ready(self.external)", &format!("Poll.Ready({field})"));
+        for reverse in [false, true] {
+            let (_, diagnostics) = check(&source, reverse);
+            if allowed { assert!(diagnostics.is_empty(), "{diagnostics:?}"); }
+            else { assert!(!diagnostics.is_empty() && diagnostics.iter().all(|d| d.contains("E312")), "{diagnostics:?}"); }
+        }
+    }
+    let local_receiver = r#"
+        type Gate is { tag: Int };
+        implement Gate { async fn get<F: Future>(self, input: F) -> &Int { &self.tag } }
+    "#;
+    for reverse in [false, true] {
+        let (_, diagnostics) = check(local_receiver, reverse);
+        assert!(diagnostics.iter().any(|d| d.contains("E312")), "{diagnostics:?}");
+    }
+    accepts("async fn value<F: Future<Output=Int>>(job: F) -> Int { let erased: dyn Future<Output=Int> = job; erased.await }");
+    let erased = "async fn borrow<F: Future<Output=&Int>>(job: F) -> &Int { let erased: dyn Future<Output=&Int> = job; erased.await }";
+    for reverse in [false, true] {
+        let (_, diagnostics) = check(erased, reverse);
+        assert!(!diagnostics.is_empty() && diagnostics.iter().all(|d| d.contains("E312")), "{diagnostics:?}");
+    }
+}

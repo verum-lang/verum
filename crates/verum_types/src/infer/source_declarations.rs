@@ -1073,9 +1073,47 @@ impl TypeChecker {
         use crate::core_metadata::ReceiverKind;
         use verum_common::well_known_types::WellKnownProtocol;
 
+        if matches!(receiver, Type::Var(_)) && self.carries_stored_loan(output) {
+            let origins = self.awaited_parameter_payload(operand, receiver)
+                .ok_or_else(|| TypeError::OtherWithCodeSpanned {
+                    code: "E312".into(),
+                    msg: "the generic Future has no checked origin for a result that can carry a borrow".into(),
+                    span: site,
+                })?;
+            self.record_owned_value_origins(site, Some(origins), true);
+            return Ok(());
+        }
+        if matches!(receiver, Type::DynProtocol { .. } | Type::Exists { .. })
+            && self.carries_stored_loan(output)
+        {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E312".into(),
+                msg: "the erased Future has no selected poll witness for a result that can carry a borrow".into(),
+                span: site,
+            });
+        }
+        // A consumer of this header will only see the recorded requirements.
+        // Every other awaited borrow in its body needs an actual poll witness.
+        let certify_payload = self.publishing_awaited_parameters() && self.carries_stored_loan(output);
         if matches!(receiver, Type::Future { .. } | Type::DynProtocol { .. } | Type::Exists { .. })
             || !self.protocol_dispatch_type_is_known(receiver)
         {
+            if certify_payload {
+                let unavailable = |reason: &str| TypeError::OtherWithCodeSpanned {
+                    code: "E312".into(), msg: format!("cannot publish the awaited result of {receiver}: {reason}").into(), span: site,
+                };
+                let protocol = self.source_operator_name(WellKnownProtocol::Future)
+                    .ok_or_else(|| unavailable("no selected Future protocol"))?;
+                if !self.complete_slot_value_origins(operand) {
+                    return Err(unavailable("the references stored in the operand have no complete origins"));
+                }
+                let origins = self.aggregate_origins(operand, receiver);
+                if !self.defer_applied_await(receiver, &protocol) {
+                    return Err(unavailable("the nominal receiver cannot be expressed using the function's type parameters"));
+                }
+                self.record_owned_value_origins(site, Some(origins), true);
+                return Ok(());
+            }
             return Ok(());
         }
         if self.borrow_place(operand).is_some() {
@@ -1084,7 +1122,7 @@ impl TypeChecker {
         // This proof classifies the referent of a reference result. An
         // owned permit, for example, can retain a waker through a shared
         // allocation without being a reference to the polled future.
-        if self.reference_mode(output, site)?.is_none() {
+        if !certify_payload && self.reference_mode(output, site)?.is_none() {
             return Ok(());
         }
         let unavailable = |reason: &str| TypeError::OtherWithCodeSpanned {

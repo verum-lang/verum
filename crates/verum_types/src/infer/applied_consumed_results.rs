@@ -133,10 +133,10 @@ impl TypeChecker {
         Ok(())
     }
 
-    fn receiver_application(
+    pub(super) fn receiver_application(
         &self,
         subject: &Type,
-        scope: &AppliedConsumptionScope,
+        binders: &Map<TypeVar, u16>,
     ) -> Option<List<ConsumedApplicationPart>> {
         enum Work<'a> {
             Type(&'a Type, usize),
@@ -154,7 +154,7 @@ impl TypeChecker {
                 }
                 Work::Type(Type::Var(variable), _) => {
                     parts.push(ConsumedApplicationPart::Parameter(
-                        *scope.binders.get(variable)?,
+                        *binders.get(variable)?,
                     ));
                     binder = true;
                 }
@@ -244,7 +244,7 @@ impl TypeChecker {
                 )
             })?;
         let condition = ConsumedApplicationCondition {
-            receiver: self.receiver_application(receiver, scope).ok_or_else(|| invalid(site, "cannot retain the applied receiver of this consuming result in its type telescope"))?,
+            receiver: self.receiver_application(receiver, &scope.binders).ok_or_else(|| invalid(site, "cannot retain the applied receiver of this consuming result in its type telescope"))?,
             protocol: owner,
             method: member.clone(),
             arguments: u16::try_from(params.len()).map_err(|_| invalid(site, "too many value arguments on a consuming method"))?,
@@ -254,7 +254,7 @@ impl TypeChecker {
         Ok(true)
     }
 
-    fn restore_applied_receiver(
+    pub(super) fn restore_applied_receiver(
         &self,
         function: &FunctionDecl,
         parts: &[ConsumedApplicationPart],

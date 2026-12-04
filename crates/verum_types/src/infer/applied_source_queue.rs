@@ -30,6 +30,9 @@ fn checked_inputs(function: &FunctionDecl, static_member: bool) -> bool {
         checked_static_borrowed_parameter_results,
     };
     if static_member {
+        if super::owned_parameter_results::possible_method_await(function) {
+            return verum_ast::source_signature::has_checked_parameter_await(function);
+        }
         checked_static_borrowed_parameter_results(function).is_some()
             || verum_ast::source_signature::checked_implementation_parameter_results(function).is_some()
     } else {
@@ -70,6 +73,7 @@ impl TypeChecker {
         };
         if !(needs_checked_consumed_results(declaration)
             || verum_ast::source_signature::needs_checked_parameter_writes(declaration)
+            || static_member && super::owned_parameter_results::possible_method_await(declaration)
             || !static_member && needs_checked_slot_applications(declaration)) {
             return Ok(());
         }
@@ -127,7 +131,7 @@ impl TypeChecker {
             ));
         };
         if static_member {
-            return self.check_static_input_results(&source, &params, site);
+            return self.check_static_input_results(owner, &source, &params, &return_type, site);
         }
         let checked = self.scheme_from_source_function(&source, owner.as_str())?;
         self.check_forwarded_receiver_requirements(&checked, &params, &return_type, site)
@@ -174,6 +178,7 @@ impl TypeChecker {
             }
             if checked_inputs(&entry.source, entry.static_member) || !(needs_checked_consumed_results(&entry.source)
                 || verum_ast::source_signature::needs_checked_parameter_writes(&entry.source)
+                || entry.static_member && super::owned_parameter_results::possible_method_await(&entry.source)
                 || !entry.static_member && needs_checked_slot_applications(&entry.source))
             {
                 active.remove(&key);
@@ -258,10 +263,6 @@ impl TypeChecker {
                     "cannot publish the requirements of a rejected consuming declaration",
                 ));
             }
-            let applied = checker
-                .type_registry
-                .checked_consumed_applications(entry.source.span)
-                .ok_or_else(|| invalid_at("missing checked applied receiver obligations"))?;
             let mut function =
                 verum_ast::source_signature::capture_source_signature(&entry.source, entry.static_member)
                     .map_err(|why| TypeError::OtherWithCodeSpanned {
@@ -275,6 +276,8 @@ impl TypeChecker {
             } else if entry.static_member {
                 verum_ast::source_signature::set_checked_static_borrowed_parameter_results(&mut function, parameters);
             } else {
+                let applied = checker.type_registry.checked_consumed_applications(entry.source.span)
+                    .ok_or_else(|| invalid_at("missing checked applied receiver obligations"))?;
                 set_checked_consumed_applications(&mut function, applied);
                 if needs_checked_consumed_results(&entry.source) {
                     let ordinary = checker.type_registry.consumed_result_conditions(entry.source.span)
@@ -282,6 +285,13 @@ impl TypeChecker {
                     set_checked_consumed_results(&mut function, ordinary);
                     verum_ast::source_signature::set_checked_borrowed_parameter_results(&mut function, parameters);
                 }
+            }
+            if !selected_protocol && (!entry.static_member || entry.source.is_method())
+                && let Some(awaited) = checker.type_registry.checked_awaited_parameter_results(entry.source.span)
+            {
+                verum_ast::source_signature::set_checked_awaited_parameter_results(
+                    &mut function, awaited, checker.type_registry.awaited_applications(entry.source.span),
+                );
             }
             active.remove(&key);
             known.insert(

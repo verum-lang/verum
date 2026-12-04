@@ -1528,6 +1528,16 @@ impl TypeChecker {
             self.record_owned_value_origins(span, Some(origins), true);
             return Ok(());
         }
+        if receiver.is_none() && self.constructs_record_from_inputs(span, result, args)
+            && args.iter().all(|argument| self.operand_has_complete_payload(argument))
+        {
+            let mut origins = List::new();
+            for argument in args {
+                self.collect_evaluated_operand_origins(argument, &mut origins);
+            }
+            self.record_owned_value_origins(span, Some(origins), true);
+            return Ok(());
+        }
         if let Some(origins) = precise {
             // A checked whole-value forward transfers exactly the payload
             // observed at its argument, including any uncertainty.

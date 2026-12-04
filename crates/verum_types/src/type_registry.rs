@@ -140,6 +140,8 @@ pub struct TypeRegistry {
     borrowed_parameter_results: Map<Span, List<verum_ast::ty::ReceiverResultCondition>>,
     borrowed_callback_results: Map<Span, List<verum_ast::source_signature::BorrowedCallbackResult>>,
     checked_borrowed_callback_bodies: Set<Span>,
+    checked_awaited_parameter_bodies: Map<Span, bool>,
+    awaited_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
     forwarded_borrowed_calls: Map<Span, verum_ast::source_signature::ForwardedBorrowedCall>,
 }
 
@@ -229,6 +231,33 @@ impl TypeRegistry {
 
     pub(crate) fn inferred_consumed_results(&self, function: Span) -> &[verum_ast::ty::ConsumedResultCondition] {
         self.consumed_result_conditions.get(&function).map_or(&[], List::as_slice)
+    }
+
+    pub(crate) fn begin_awaited_parameter_check(&mut self, function: Span) {
+        self.checked_awaited_parameter_bodies.insert(function, false);
+    }
+
+    pub(crate) fn tracks_awaited_parameters(&self, function: Span) -> bool {
+        self.checked_awaited_parameter_bodies.contains_key(&function)
+    }
+
+    pub(crate) fn complete_awaited_parameter_check(&mut self, function: Span, complete: bool) {
+        if let Some(checked) = self.checked_awaited_parameter_bodies.get_mut(&function) {
+            *checked = complete;
+        }
+    }
+
+    pub(crate) fn checked_awaited_parameter_results(&self, function: Span) -> Option<&[verum_ast::ty::ReceiverResultCondition]> {
+        (self.checked_awaited_parameter_bodies.get(&function) == Some(&true)).then(|| self.inferred_borrowed_parameter_results(function))
+    }
+
+    pub(crate) fn retain_awaited_application(&mut self, function: Span, condition: verum_ast::ty::ConsumedApplicationCondition) {
+        let applications = self.awaited_applications.entry(function).or_default();
+        if !applications.contains(&condition) { applications.push(condition); }
+    }
+
+    pub(crate) fn awaited_applications(&self, function: Span) -> &[verum_ast::ty::ConsumedApplicationCondition] {
+        self.awaited_applications.get(&function).map_or(&[], List::as_slice)
     }
 
     pub(crate) fn retain_borrowed_parameter_result(&mut self, function: Span, condition: verum_ast::ty::ReceiverResultCondition) {

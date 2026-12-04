@@ -442,6 +442,11 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                         );
                     }
                 }
+                if func.body.is_some() && let Some((registry, _)) = table.inferred
+                    && let Some(conditions) = registry.checked_awaited_parameter_results(func.span)
+                {
+                    verum_ast::source_signature::set_checked_awaited_parameter_results(func, conditions, registry.awaited_applications(func.span));
+                }
                 if let Some((registry, _)) = table.inferred
                     && let Some(conditions) = registry.consumed_result_conditions(func.span)
                 {
@@ -485,6 +490,12 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                                 _ =>
                                     verum_ast::source_signature::set_checked_implementation_parameter_results(func, conditions),
                             }
+                        }
+                        if matches!(impl_decl.kind, verum_ast::decl::ImplKind::Inherent(_)) && func.is_method() && func.body.is_some()
+                            && let Some((registry, _)) = table.inferred
+                            && let Some(conditions) = registry.checked_awaited_parameter_results(func.span)
+                        {
+                            verum_ast::source_signature::set_checked_awaited_parameter_results(func, conditions, registry.awaited_applications(func.span));
                         }
                         if let Some((registry, _)) = table.inferred
                             && let Some(conditions) = registry.checked_borrowed_callback_results(func.span)

@@ -55,6 +55,7 @@ fn probe_selection() -> Int {
 }
 
 fn main() {
+    assert_eq(probe_concrete_wake(), 73);
     assert_eq(probe_forwarded(), 73);
     assert_eq(probe_selection(), 73);
 }

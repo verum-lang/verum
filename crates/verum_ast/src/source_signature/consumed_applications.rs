@@ -58,6 +58,10 @@ pub(super) fn valid(function: &FunctionDecl, conditions: &[ConsumedApplicationCo
     if function.is_method() {
         return conditions.is_empty() && super::needs_checked_consumed_default(function);
     }
+    valid_receivers(function, conditions)
+}
+
+pub(super) fn valid_receivers(function: &FunctionDecl, conditions: &[ConsumedApplicationCondition]) -> bool {
     if !function
         .generics
         .iter()
