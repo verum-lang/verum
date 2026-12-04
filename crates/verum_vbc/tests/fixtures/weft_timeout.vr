@@ -1,0 +1,118 @@
+module application.weft_deadline;
+mount core.net.weft.handler.{Handler, WeftRequest};
+mount core.net.weft.error.{WeftError, IntoResponse};
+mount core.net.weft.timeout.{TimeoutLayer, TimeoutHandler};
+mount core.net.weft.service.ServiceBuilder;
+mount core.net.http.{Method, Response, StatusCode, Headers};
+mount core.time.Instant;
+mount core.async.timer.sleep_ms;
+static mut starts: Int = 0;
+static mut finishes: Int = 0;
+
+type App is { delay: Int };
+implement Handler for App {
+    async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
+        unsafe { starts += 1; }
+        if self.delay > 0 { sleep_ms(self.delay).await; }
+        unsafe { finishes += 1; }
+        if req.path == "/reject" { return Result.Err(WeftError.BadRequest("bad input")); }
+        Result.Ok(Response.new(StatusCode.new(209)))
+    }
+}
+fn request(path: Text) -> WeftRequest {
+    WeftRequest.new(Method.Get, path, Maybe.None, Headers.new(), [])
+}
+
+async fn measure(delay: Int, limit: Int, path: Text) -> Int {
+    unsafe { starts = 0; finishes = 0; }
+    let layer = TimeoutLayer.ms(limit);
+    let builder: ServiceBuilder<App> = ServiceBuilder.new(App { delay: delay });
+    let configured: ServiceBuilder<TimeoutHandler<App>> = builder.layer(&layer);
+    let middleware: TimeoutHandler<App> = configured.build();
+    let began = Instant.now().as_nanos();
+    let result: Result<Response, WeftError> = middleware.handle(request(path.clone())).await;
+    let elapsed = (Instant.now().as_nanos() - began) / 1_000_000;
+    let started_at_return = unsafe { starts };
+    let finished_at_return = unsafe { finishes };
+    if limit <= 0 {
+        sleep_ms(75).await;
+        return if result is Result.Err(WeftError.Timeout) && started_at_return == 0
+            && finished_at_return == 0 && unsafe { starts == 0 && finishes == 0 } { 73 } else { 201 };
+    }
+    if limit < delay {
+        sleep_ms(delay + 100).await;
+        if !(result is Result.Err(WeftError.Timeout)) { return 211; }
+        if elapsed < limit || elapsed >= delay { return 212; }
+        if started_at_return != 1 || finished_at_return != 0 { return 213; }
+        if unsafe { finishes == 1 } { return 214; }
+        return if unsafe { starts == 1 && finishes == 0 } { 73 } else { 215 };
+    }
+    if started_at_return != 1 || finished_at_return != 1 { return 216; }
+    match result {
+        Result.Ok(response) if path == "/pass" && response.status_code().code() == 209 => 73,
+        Result.Err(WeftError.BadRequest(why)) if path == "/reject" && why == "bad input" => 73,
+        _ => 217,
+    }
+}
+
+type DomainFault is { code: Int };
+implement IntoResponse for DomainFault {
+    fn into_response(self) -> Response { Response.new(StatusCode.new(self.code)) }
+}
+type DomainApp is { code: Int };
+implement Handler for DomainApp {
+    type Error = DomainFault;
+    async fn handle(&self, req: WeftRequest) -> Result<Response, DomainFault> {
+        if req.path == "/domain" { Result.Err(DomainFault { code: self.code }) }
+        else { Result.Ok(Response.new(StatusCode.new(209))) }
+    }
+}
+
+async fn probe_prompt() -> Int { measure(0, 1000, "/pass").await }
+async fn probe_error() -> Int { measure(0, 1000, "/reject").await }
+async fn probe_zero() -> Int { measure(40, 0, "/pass").await }
+async fn probe_negative() -> Int { measure(40, -1, "/pass").await }
+async fn probe_domain() -> Int {
+    let layer = TimeoutLayer.ms(1000);
+    let builder: ServiceBuilder<DomainApp> = ServiceBuilder.new(DomainApp { code: 422 });
+    let configured: ServiceBuilder<TimeoutHandler<DomainApp>> = builder.layer(&layer);
+    let wrapper: TimeoutHandler<DomainApp> = configured.build();
+    match wrapper.handle(request("/domain")).await {
+        Result.Ok(r) if r.status_code().code() == 422 => 73,
+        _ => 218,
+    }
+}
+
+async fn probe_slow() -> Int { measure(650, 140, "/pass").await }
+
+type TimedReader is { source: &Int, delay: Int };
+implement Handler for TimedReader {
+    async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
+        unsafe { starts += 1; }
+        if self.delay > 0 { sleep_ms(self.delay).await; }
+        unsafe { finishes += 1; }
+        Result.Ok(Response.new(StatusCode.new(*self.source)))
+    }
+}
+async fn scoped_read(source: &Int, delay: Int, limit: Int) -> Int {
+    unsafe { starts = 0; finishes = 0; }
+    let layer = TimeoutLayer.ms(limit);
+    let initial: ServiceBuilder<TimedReader> = ServiceBuilder.new(TimedReader { source: source, delay: delay });
+    let configured: ServiceBuilder<TimeoutHandler<TimedReader>> = initial.layer(&layer);
+    let middleware: TimeoutHandler<TimedReader> = configured.build();
+    let result: Result<Response, WeftError> = middleware.handle(request("/read")).await;
+    if limit < delay {
+        let retired = unsafe { starts == 1 && finishes == 0 };
+        sleep_ms(delay + 100).await;
+        return if result is Result.Err(WeftError.Timeout) && retired && unsafe { finishes == 0 } && *source == 209 { 73 } else { -1 };
+    }
+    match result { Result.Ok(reply) => reply.status_code().code(), Result.Err(_) => -1 }
+}
+public async fn borrowed_ready() -> Int {
+    let code = 209;
+    scoped_read(&code, 0, 1000).await
+}
+public async fn borrowed_slow() -> Int {
+    let code = 209;
+    scoped_read(&code, 650, 140).await
+}

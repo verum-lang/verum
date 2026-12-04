@@ -1,35 +1,8 @@
-// =============================================================================
-// core/net/weft/timeout.vr — TimeoutLayer
-// =============================================================================
-// Layer: 6 (Weft)
-// Spec: net-framework spec §5.5
-// =============================================================================
-//
-
-// Wraps any `Handler` with a per-request deadline. On timeout the
-// wrapped call is cancelled (Future drop => cancellation propagates
-// through structured-concurrency to whatever I/O is inside) and the
-// framework returns `WeftError.Timeout` (→ 504 Gateway Timeout).
-//
-
-// # Example
-//
-
-// ```verum
-// let svc = ServiceBuilder.new(router)
-//  .layer(TimeoutLayer.ms(5000))
-//  .build();
-// ```
-//
-
-// # Zero-overhead on the happy path
-//
-
-// Implementation is a plain `select` against a timer; no extra
-// allocations, no boxed future. Matches Tower's `Timeout` cost profile.
-//
-
-// =============================================================================
+// Per-request deadlines for handlers built with ServiceBuilder.
+// A positive budget uses the monotonic clock and the nursery waits for the
+// request and its children to finish. Suspension points can interrupt a
+// handler. Blocking code or a handler that catches interruption can extend
+// the wait. Zero and negative budgets reject the request before dispatch.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -39,10 +12,12 @@
 module core.net.weft.timeout;
 
 mount core.time.{Duration};
+mount core.async.nursery.NurseryError;
+mount core.base.memory.Shared;
 mount core.net.http.{Response};
 mount core.net.weft.service.{Layer};
 mount core.net.weft.handler.{WeftRequest, Handler};
-mount core.net.weft.error.{WeftError};
+mount core.net.weft.error.{IntoResponse, WeftError};
 
 // =============================================================================
 // TimeoutLayer
@@ -74,7 +49,7 @@ implement<H: Handler> Layer<H> for TimeoutLayer {
     type Wrapped = TimeoutHandler<H>;
     fn wrap(&self, inner: H) -> TimeoutHandler<H> {
         TimeoutHandler {
-            inner: inner,
+            inner: Shared.new(inner),
             duration: self.duration,
         }
     }
@@ -85,15 +60,36 @@ implement<H: Handler> Layer<H> for TimeoutLayer {
 // =============================================================================
 
 public type TimeoutHandler<H> is {
-    inner: H,
+    inner: Shared<H>,
     duration: Duration,
 };
 
+async fn invoke<H: Handler>(handler: Shared<H>, req: WeftRequest) -> Result<Response, WeftError> {
+    match handler.get().handle(req).await {
+        Result.Ok(response) => Result.Ok(response),
+        Result.Err(error) => error.into_route_result(),
+    }
+}
+
 implement<H: Handler> Handler for TimeoutHandler<H> {
     async fn handle(&self, req: WeftRequest) -> Result<Response, WeftError> {
-        match core.async.select.timeout(self.duration, self.inner.handle(req)).await {
-            Result.Ok(r)  => r,
-            Result.Err(_) => Result.Err(WeftError.Timeout),
+        let nanos = self.duration.as_nanos();
+        if nanos <= 0 { return Result.Err(WeftError.Timeout); }
+        let handler = self.inner.clone();
+        let budget = (nanos - 1) / 1_000_000 + 1;
+        let completed: Maybe<Result<Response, WeftError>> = nursery(timeout: budget) {
+            let request_task = spawn invoke(handler, req);
+            // The join inspects the originating task and propagates its cause.
+            try { Maybe.Some(request_task.await) } recover |_| { Maybe.None }
+        } recover |fault| {
+            match fault {
+                NurseryError.Timeout { .. } => Maybe.Some(Result.Err(WeftError.Timeout)),
+                _ => throw fault,
+            }
+        };
+        match completed {
+            Maybe.Some(outcome) => outcome,
+            Maybe.None => panic("completed request has no result"),
         }
     }
 }
