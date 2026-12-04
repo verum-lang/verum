@@ -880,7 +880,11 @@ exact word through the selected calls preserves its layout. If both branches
 agree and the field is within the recorded width, a word-field read, write
 or borrow uses the byte offset from the beginning of that record. A conflicting
 branch, a possibly overwritten word or an opaque call result leaves the layout
-unknown. The private allocation pointer loaded from a declared `Shared` or
+unknown. Raw pointer arithmetic uses the declared pointee stride. For arrays
+of multi-field Verum records, the intrinsic and its `offset`, `add` and `sub`
+methods annotate the resulting address with the record declaration. Foreign
+records retain the byte offsets of their declared ABI layout.
+The private allocation pointer loaded from a declared `Shared` or
 `Weak` handle also addresses headerless slots. The selected field load, its
 declaring owner and the pointee's record declaration establish this layout.
 A user record can hold an unsafe reference to an ordinary boxed value.

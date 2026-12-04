@@ -15151,6 +15151,17 @@ impl VbcCodegen {
             let count_reg = self
                 .compile_expr(&args[0])?
                 .or_internal("ptr offset count has no value")?;
+            if let Some(crate::types::TypeRef::Reference { tier: CbgrTier::Tier2, inner, .. }) =
+                receiver_result_declaration.or_else(|| self.projection_operand_declaration(receiver))
+            {
+                let result = self.ctx.alloc_temp();
+                self.emit_declared_pointer_offset(
+                    result, receiver_reg, count_reg, *inner, method.name == "sub",
+                );
+                self.ctx.free_temp(count_reg);
+                self.ctx.free_temp(receiver_reg);
+                return Ok(Some(result));
+            }
             // For `sub`, negate the count via UnaryI{Neg} through a
             // temp.  `add` and `offset` use the count unchanged.
             let final_count_reg = if method.name == "sub" {
@@ -37108,6 +37119,13 @@ impl VbcCodegen {
         &mut self, dest: Reg, address: Reg, count: Reg,
         pointee: crate::types::TypeRef, subtract: bool,
     ) {
+        // A raw offset into an array of Verum records addresses its first
+        // payload word. Foreign records retain their declared byte-field layout.
+        let word_record = pointee.base_type_id().filter(|id| {
+            self.type_by_id(*id).is_some_and(|ty| {
+                ty.kind == crate::types::TypeKind::Record && ty.fields.len() >= 2
+            }) && !self.ffi_record_layouts.get(id).is_some_and(|layout| layout.declared_repr_c)
+        });
         let stride = self.ctx.alloc_temp();
         self.ctx.emit(Instruction::TypeLayout {
             dst: stride, type_ref: pointee, property: crate::instruction::LayoutProperty::Stride,
@@ -37124,6 +37142,9 @@ impl VbcCodegen {
             operands,
         });
         self.ctx.mark_raw_pointer(dest);
+        if let Some(id) = word_record {
+            self.ctx.emit(Instruction::Spec { reg: dest, expected_type: id.0 });
+        }
         self.ctx.free_temp(bytes);
         self.ctx.free_temp(stride);
     }

@@ -22,11 +22,16 @@ fn main() -> Int {
     unsafe {
         ptr_write(entries.offset(0), Entry { first: 3, value: 5, last: 7 });
         ptr_write(entries.offset(1), Entry { first: 11, value: 13, last: 17 });
+        let next: *mut Entry<Int> = @intrinsic("ptr_offset_mut", entries, 1);
+        (*next).value = 19;
+        let previous = next.sub(1);
+        assert((*previous).last == 7);
+        assert((*entries.add(1)).last == 17);
     }
     let first = unsafe { read_entry<Int>(entries as *const Entry<Int>, 0) };
     let second = unsafe { read_entry<Int>(entries as *const Entry<Int>, 1) };
     dealloc(raw, bytes, Entry<Int>.alignment);
     assert(first.first == 3 && first.value == 5 && first.last == 7);
-    assert(second.first == 11 && second.value == 13 && second.last == 17);
+    assert(second.first == 11 && second.value == 19 && second.last == 17);
     0
 }
