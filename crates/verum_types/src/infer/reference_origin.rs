@@ -598,6 +598,38 @@ impl TypeChecker {
         Ok(moved)
     }
 
+    /// Copying the stored shared reference from a variant of an exclusive
+    /// input keeps the old payload's lifetime, independently of its slot.
+    pub(super) fn copied_variant_reference_origins(
+        &mut self, subject: &Expr, pattern: &verum_ast::Pattern, bindings: &[(Text, Type)],
+    ) -> crate::Result<Option<List<RecordReceiver>>> {
+        use verum_ast::pattern::{PatternKind, VariantPatternData};
+
+        let PatternKind::Variant { data: Some(VariantPatternData::Tuple(parts)), .. } =
+            &pattern.kind else { return Ok(None) };
+        let ([part], [(binding, ty)]) = (parts.as_slice(), bindings) else { return Ok(None) };
+        if !matches!(&part.kind, PatternKind::Ident { name, by_ref: false, subpattern: None, .. }
+            if &name.name == binding) || !self.is_shared_reference_head(ty, part.span)? {
+            return Ok(None);
+        }
+        let ExprKind::Unary { op: UnOp::Deref, expr: input } = &unparen(subject).kind else {
+            return Ok(None);
+        };
+        let ExprKind::Path(path) = &unparen(input).kind else { return Ok(None) };
+        let Some(name) = path.as_ident() else { return Ok(None) };
+        let Some(declared) = self.ctx.env.lookup(&name.name) else { return Ok(None) };
+        if !matches!(self.place_reference_head(&declared.ty, input.span)?,
+            Type::Reference { mutable: true, .. }) {
+            return Ok(None);
+        }
+        let Some((place, _)) = self.call_input_place(input) else { return Ok(None) };
+        if !place.fields.is_empty() || !self.ctx.env.storage_has_payload_origins(place.binding)
+            || self.ctx.env.unverified_payload_write(&place).is_some() {
+            return Ok(None);
+        }
+        Ok(self.ctx.env.exchanged_value_origins(&place))
+    }
+
     /// A moved component can carry the aggregate's existing loans. An explicit
     /// ref pattern borrows its storage and is handled by the place-borrow rules.
     pub(super) fn moved_pattern_origins(
@@ -875,11 +907,31 @@ impl TypeChecker {
         {
             // A borrowed receiver can lend its place. A consumed receiver can
             // forward a previously acquired exclusive loan in its payload.
+            let exclusive_owner = if args.is_empty() && !self.deref_adjustments.contains_key(&receiver.span)
+                && self.type_registry.callable_declaration(value.span).is_some_and(|(_, declaration)|
+                    declaration.body.is_some() && super::callable_properties::has_explicit_source_semantics(declaration))
+                && matches!(self.type_registry.lookup_call_target(value.span),
+                    Some(Type::Function { contexts, params, return_type, .. }) if params.is_empty()
+                        && contexts.as_ref().is_none_or(|required| required.is_empty())
+                        && matches!(return_type.as_ref(), Type::Reference { mutable: true, inner }
+                            if !self.may_supply_call_borrow(inner)))
+                && let Some(Type::Reference { mutable: true, inner }) = self.type_registry.declared_receiver(value.span)
+                && !self.may_expose_external_exclusive(inner)
+            {
+                self.call_input_place(receiver).map(|(owner, _)| owner)
+            } else { None };
+            if let Some(owner) = &exclusive_owner && !candidates.contains(owner) {
+                self.check_temporary_binding(std::slice::from_ref(owner), value.span)?;
+                candidates.push(owner.clone());
+            }
             for origin in &candidates {
                 if candidates.iter().any(|other| other.binding == origin.binding
                     && other.fields.len() < origin.fields.len() && origin.fields.starts_with(&other.fields))
                 { continue; }
-                self.retain_call_result_place(origin, holder, true, value.span,
+                // Existing shared loans still bound the result's lifetime.
+                // A plain shared referent supplies no exclusive access to it.
+                let mutable = exclusive_owner.as_ref().is_none_or(|owner| owner.binding == origin.binding);
+                self.retain_call_result_place(origin, holder, mutable, value.span,
                     std::iter::once(receiver.as_ref()).chain(args))?;
             }
         }

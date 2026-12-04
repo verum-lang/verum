@@ -1449,16 +1449,15 @@ implement<T: Clone> Cow<T> {
 
     /// After this call, the Cow is guaranteed to be in the Owned state.
     public fn to_mut(&mut self) -> &mut T {
+        if let Borrowed(source) = *self {
+            // The previous variant owns a shared reference. Finish cloning
+            // before exchanging it so a failed clone leaves the Cow intact.
+            let cloned: T = source.clone();
+            let previous = replace(self, Owned(cloned));
+        }
         match self {
-            Borrowed(r) => {
-                let cloned = r.clone();
-                *self = Owned(cloned);
-                match self {
-                    Owned(v) => v,
-                    Borrowed(_) => unreachable("just set to Owned"),
-                }
-            }
-            Owned(v) => v,
+            Owned(value) => value,
+            Borrowed(_) => unreachable("Cow was promoted to Owned"),
         }
     }
 }

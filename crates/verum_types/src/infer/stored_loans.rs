@@ -42,6 +42,7 @@ enum LoanInspection {
     ReturnedFromOwnedInput,
     Writable,
     SharedRetention,
+    ReachableExclusive,
 }
 
 fn immediate(ty: &Type, inspection: LoanInspection) -> Option<bool> {
@@ -49,6 +50,11 @@ fn immediate(ty: &Type, inspection: LoanInspection) -> Option<bool> {
         Type::Reference { mutable, .. }
         | Type::CheckedReference { mutable, .. }
         | Type::UnsafeReference { mutable, .. } => {
+            if inspection == LoanInspection::ReachableExclusive {
+                // A shared reference cannot provide exclusive access to its
+                // slot. Its contents can still hold an independent capability.
+                return (*mutable).then_some(true);
+            }
             if inspection == LoanInspection::SharedRetention && *mutable {
                 // An exclusive slot cannot hold a shared loan. Its referent
                 // may itself have writable fields that can hold one, however.
@@ -58,13 +64,14 @@ fn immediate(ty: &Type, inspection: LoanInspection) -> Option<bool> {
             }
         }
         Type::GenRef { .. } => Some(true),
+        Type::Tensor { .. } if inspection == LoanInspection::ReachableExclusive => Some(true),
         Type::Pointer { mutable, .. } | Type::VolatilePointer { mutable, .. }
             if matches!(inspection, LoanInspection::Writable | LoanInspection::SharedRetention) =>
         {
             Some(*mutable)
         }
         Type::Pointer { .. } | Type::VolatilePointer { .. } | Type::Slice { .. }
-            if matches!(inspection, LoanInspection::Exposable | LoanInspection::ReturnedFromOwnedInput) =>
+            if matches!(inspection, LoanInspection::Exposable | LoanInspection::ReturnedFromOwnedInput | LoanInspection::ReachableExclusive) =>
         {
             Some(true)
         }
@@ -171,6 +178,11 @@ impl TypeChecker {
 
     pub(super) fn may_store_writable_reference(&self, ty: &Type) -> bool {
         self.stored_loan_shape(ty, LoanInspection::Writable)
+    }
+
+    /// Can an existing payload expose writable storage outside its own place?
+    pub(super) fn may_expose_external_exclusive(&self, ty: &Type) -> bool {
+        self.stored_loan_shape(ty, LoanInspection::ReachableExclusive)
     }
 
     /// A shared loan cannot be installed in an exclusively borrowed slot.
@@ -295,6 +307,8 @@ impl TypeChecker {
             };
             match node.ty {
                 Type::Var(var) if self.has_integer_representation_bound(*var) => continue,
+                Type::Reference { mutable: false, inner } | Type::CheckedReference { mutable: false, inner }
+                    if inspection == LoanInspection::ReachableExclusive => pending.push(child(inner)),
                 Type::Reference { mutable: true, inner }
                 | Type::CheckedReference { mutable: true, inner }
                 | Type::UnsafeReference { mutable: true, inner }
@@ -378,7 +392,7 @@ impl TypeChecker {
                         // nested references; allocation ownership erases none.
                         // Its buffer can be exposed by an opaque call even when
                         // the elements themselves contain no references.
-                        if inspection == LoanInspection::Exposable {
+                        if matches!(inspection, LoanInspection::Exposable | LoanInspection::ReachableExclusive) {
                             return true;
                         }
                         if !queue(

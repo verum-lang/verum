@@ -1345,6 +1345,70 @@ fn consumed_method_inputs_must_own_their_values_and_cover_the_call_context() {
 }
 
 #[test]
+fn copying_a_variant_reference_preserves_its_referent_when_the_slot_changes() {
+    let slot = "type Slot<T> is External(&T) | Inline(T);";
+    for (body, expected) in [
+        ("fn update(slot: &mut Slot<Int>) {
+            if let External(old) = *slot { *slot = Inline(*old); }
+        }", None),
+        ("fn update<T>(slot: &mut Slot<&T>) {
+            if let External(old) = *slot { let saved: &T = *old; *slot = Inline(saved); }
+        }", None),
+        ("fn pick(slot: &mut Slot<Int>) -> &Int { match *slot {
+            Inline(ref old) => { *slot = Inline(2); old }, External(old) => old, } }",
+            Some("cannot borrow `slot`")),
+        ("fn escape() -> &Int { let n = 3; let mut slot = External(&n);
+            match slot { External(old) => old, Inline(ref local) => local, } }",
+            Some("does not live long enough")),
+    ] {
+        let reported = errors(slot, body);
+        match expected {
+            None => assert!(reported.is_empty(), "{body}: {reported:?}"),
+            Some(message) => assert!(reported.iter().any(|e| e.contains(message)),
+                "{body}: {reported:?}"),
+        }
+    }
+}
+
+#[test]
+fn returned_exclusive_access_keeps_the_receiver_and_external_permissions() {
+    let declarations = "
+        type Buffer is Outside(&Int) | Local(Int);
+        implement Buffer {
+            fn edit(&mut self) -> &mut Int {
+                match self { Local(value) => value, Outside(_) => panic(\"outside\") }
+            }
+        }
+        type Lending is Forward(&mut Int) | Stored(Int);
+        implement Lending {
+            fn edit(&mut self) -> &mut Int {
+                match self { Stored(value) => value, Forward(slot) => &mut **slot }
+            }
+        }";
+    for (body, expected) in [
+        ("fn read_while_editing(original: &Int, mut buffer: Buffer) -> Int {
+            let edit = buffer.edit(); *edit = 5; *original + *edit
+        }", None),
+        ("fn conflicting(mut buffer: Buffer) -> Int {
+            let first = buffer.edit(); let second = buffer.edit(); *first + *second
+        }", Some("cannot borrow")),
+        ("fn overlapping(mut original: Int) -> Int {
+            let mut buffer = Forward(&mut original); let edit = buffer.edit();
+            let second = &mut original; *second + *edit
+        }", Some("cannot borrow")),
+        ("fn escape() -> &mut Int { let mut buffer = Local(3); buffer.edit() }",
+            Some("does not live long enough")),
+    ] {
+        let reported = errors(declarations, body);
+        match expected {
+            None => assert!(reported.is_empty(), "{body}: {reported:?}"),
+            Some(message) => assert!(reported.iter().any(|e| e.contains(message)),
+                "{body}: {reported:?}"),
+        }
+    }
+}
+
+#[test]
 fn moving_a_pattern_payload_preserves_its_known_origins() {
     let list = list_with_push();
     let maybe = declaration(include_str!("../../../core/base/maybe.vr"), "Maybe");

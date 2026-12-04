@@ -1,0 +1,10 @@
+// @test: typecheck-fail
+// @level: L0
+// @expected-error: E312
+module cow_invalid;
+mount core.base.memory.Cow;
+fn escaped() -> &Int {
+    let source = 3;
+    let mut cow = Cow.borrowed(&source);
+    cow.to_mut()
+}

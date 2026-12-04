@@ -5615,6 +5615,7 @@ impl TypeChecker {
     ) -> Result<BranchPatternScope> {
         let bindings = self.collect_pattern_bindings(pattern, scrutinee_ty)?;
         let (consumes, ref_bindings) = self.match_pattern_use(pattern, &bindings);
+        let stored_reference = self.copied_variant_reference_origins(scrutinee, pattern, &bindings)?;
         // The pattern can shadow the subject's name. Read its ownership
         // evidence while it still denotes the value being destructured.
         let complete_payload = !bindings.is_empty() && self.complete_slot_value_origins(scrutinee)
@@ -5684,10 +5685,12 @@ impl TypeChecker {
                 self.ctx.env.set_reference_origin(&name,
                     crate::context::ReferenceOrigin::Candidates(origins.into_boxed_slice()));
             }
-            let moved = self.moved_pattern_origins(&bindings, &ref_bindings, complete_payload, sources, pattern.span)?;
+            let moved_sources = stored_reference.as_deref().unwrap_or(sources);
+            let moved = self.moved_pattern_origins(&bindings, &ref_bindings,
+                complete_payload || stored_reference.is_some(), moved_sources, pattern.span)?;
             for (name, origin) in moved {
                 if scrutinee_ty.reference_parts().is_none() {
-                    for source in sources { self.retain_origin(source, None, pattern.span)?; }
+                    for source in moved_sources { self.retain_origin(source, None, pattern.span)?; }
                 }
                 self.ctx.env.set_reference_origin(&name, origin);
             }
