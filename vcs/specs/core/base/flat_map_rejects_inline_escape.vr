@@ -1,0 +1,37 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, flat-map, ownership
+module flat_map_inline_escape;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+
+type Source is { done: Bool };
+implement Iterator for Source {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        if self.done { return Maybe.None; }
+        self.done = true;
+        Maybe.Some(73)
+    }
+}
+
+type affine Leaf is { value: Int, done: Bool };
+implement Iterator for Leaf {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> {
+        if self.done { return Maybe.None; }
+        self.done = true;
+        Maybe.Some(&self.value)
+    }
+}
+
+fn make_leaf(value: Int) -> Leaf { Leaf { value, done: false } }
+fn escaping() -> &Int {
+    let mut cursor = (Source { done: false }).flat_map<Leaf, _>(make_leaf);
+    match cursor.next() {
+        Maybe.Some(value) => value,
+        Maybe.None => unreachable(),
+    }
+}

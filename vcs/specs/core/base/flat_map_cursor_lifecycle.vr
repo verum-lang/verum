@@ -1,0 +1,85 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, flat-map, ownership
+module public_flat_map_cursor;
+mount core.base.iterator.{Iterator, FusedIterator, FlatMapIter};
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Drop;
+
+static mut MAPPED: Int = 0;
+static mut RETIRED: Int = 0;
+
+type Outer is { supplied: Int };
+implement Iterator for Outer {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        self.supplied += 1;
+        if self.supplied == 1 { Maybe.Some(7) }
+        else if self.supplied == 2 { Maybe.Some(3) }
+        else { Maybe.None }
+    }
+}
+implement FusedIterator for Outer {}
+type affine Burst is { seed: Int, turn: Int };
+implement Iterator for Burst {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        self.turn += 1;
+        if self.turn == 1 { Maybe.Some(self.seed) }
+        else if self.turn == 3 { Maybe.Some(99) }
+        else { Maybe.None }
+    }
+}
+implement Drop for Burst {
+    fn drop(&mut self) { unsafe { RETIRED = RETIRED * 10 + self.seed; } }
+}
+fn create(seed: Int) -> Burst {
+    unsafe { MAPPED = MAPPED * 10 + seed; }
+    Burst { seed, turn: 0 }
+}
+fn require_fused<I: FusedIterator>(cursor: &I) {}
+fn digit(value: Maybe<Int>) -> Int {
+    match value { Maybe.Some(n) => n, Maybe.None => -1 }
+}
+fn probe_named() -> Int {
+    unsafe { RETIRED = 0; MAPPED = 0; }
+    let mut items = (Outer { supplied: 0 }).flat_map<Burst, _>(create);
+    require_fused(&items);
+    let mut turn = 0;
+    let mut valid = unsafe { MAPPED == 0 && RETIRED == 0 };
+    while turn < 4 {
+        let value = digit(items.next());
+        if turn == 0 { valid = valid && value == 7 && unsafe { MAPPED == 7 && RETIRED == 0 }; }
+        else if turn == 1 { valid = valid && value == 3 && unsafe { MAPPED == 73 && RETIRED == 7 }; }
+        else { valid = valid && value == -1 && unsafe { MAPPED == 73 && RETIRED == 73 }; }
+        turn += 1;
+    }
+    if valid { 73 } else { 1 }
+}
+
+fn captured(offset: Int) -> Int {
+    unsafe { RETIRED = 0; MAPPED = 0; }
+    let mut items = (Outer { supplied: 0 }).flat_map(|seed: Int| create(seed + offset));
+    require_fused(&items);
+    let first = 7 + offset;
+    let second = 3 + offset;
+    let combined = first * 10 + second;
+    let mut turn = 0;
+    let mut valid = unsafe { MAPPED == 0 && RETIRED == 0 };
+    while turn < 4 {
+        let value = digit(items.next());
+        if turn == 0 { valid = valid && value == first && unsafe { MAPPED == first && RETIRED == 0 }; }
+        else if turn == 1 { valid = valid && value == second && unsafe { MAPPED == combined && RETIRED == first }; }
+        else { valid = valid && value == -1 && unsafe { MAPPED == combined && RETIRED == combined }; }
+        turn += 1;
+    }
+    if valid { 73 } else { 1 }
+}
+
+fn probe_capture() -> Int { captured(1) }
+fn main() {
+    assert_eq(probe_named(), 73);
+    assert_eq(probe_capture(), 73);
+}

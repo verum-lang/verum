@@ -1781,21 +1781,41 @@ implement<I: DoubleEndedIterator, B, F: fn(I.Item) -> Maybe<B>> DoubleEndedItera
     }
 }
 
+fn poll_inner_cursor<U: Iterator>(slot: &mut Maybe<U>) -> Maybe<U.Item> {
+    match slot.as_mut() {
+        Maybe.Some(inner) => inner.next(),
+        Maybe.None => Maybe.None,
+    }
+}
+
+fn advance_flat_map<I: Iterator, U: Iterator, F: fn(I.Item) -> U>(
+    outer: &mut I,
+    current: &mut Maybe<U>,
+    mapper: &F,
+) -> Maybe<U.Item> {
+    loop {
+        if let Maybe.Some(value) = poll_inner_cursor<U>(current) {
+            return Maybe.Some(value);
+        }
+        match outer.next() {
+            Maybe.Some(item) => {
+                let next_inner: U = (*mapper)(item);
+                core.base.memory.drop(core.base.memory.replace(current, Maybe.Some(next_inner)));
+            },
+            Maybe.None => {
+                // A non-fused inner cursor can yield again if polled after None.
+                core.base.memory.drop(current.take());
+                return Maybe.None;
+            }
+        }
+    }
+}
+
 implement<I: Iterator, U: Iterator, F: fn(I.Item) -> U> Iterator for FlatMapIter<I, U, F> {
     type Item = U.Item;
 
     fn next(&mut self) -> Maybe<U.Item> {
-        loop {
-            if let Maybe.Some(ref mut inner) = self.current {
-                if let Maybe.Some(x) = inner.next() {
-                    return Maybe.Some(x);
-                }
-            }
-            match self.iter.next() {
-                Maybe.Some(item) => self.current = Maybe.Some((self.f)(item)),
-                Maybe.None => return Maybe.None,
-            }
-        }
+        advance_flat_map<I, U, F>(&mut self.iter, &mut self.current, &self.f)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -2546,13 +2566,9 @@ fn advance_flatten<T: IntoIterator<IntoIter = U>, I: Iterator<Item = T>, U: Iter
     slot: &mut Maybe<U>,
 ) -> Maybe<U.Item> {
     loop {
-        match slot.as_mut() {
-            Maybe.Some(inner) => match inner.next() {
-                Maybe.Some(value) => return Maybe.Some(value),
-                Maybe.None => {},
-            },
-            Maybe.None => {},
-        };
+        if let Maybe.Some(value) = poll_inner_cursor<U>(slot) {
+            return Maybe.Some(value);
+        }
         match outer.next() {
             Maybe.Some(item) => {
                 core.base.memory.drop(core.base.memory.replace(slot, Maybe.Some(item.into_iter())));
