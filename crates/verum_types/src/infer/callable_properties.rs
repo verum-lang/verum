@@ -144,12 +144,15 @@ fn intrinsic_declaration_bound(function: &FunctionDecl) -> Option<PropertyRequir
 }
 
 fn has_implicit_call_computation(function: &FunctionDecl) -> bool {
-    let has_defaults = function.params.iter().any(|param| matches!(
+    has_implicit_call_boundary(function) || function.params.iter().any(|param| matches!(
         &param.kind, verum_ast::FunctionParamKind::Regular { default_value: Some(_), .. }
-    ));
+    ))
+}
+
+fn has_implicit_call_boundary(function: &FunctionDecl) -> bool {
     function.is_async || function.is_generator || function.extern_abi.is_some()
         || !function.contexts.is_empty() || function.std_attr.is_some()
-        || !function.requires.is_empty() || !function.ensures.is_empty() || has_defaults
+        || !function.requires.is_empty() || !function.ensures.is_empty()
 }
 
 /// This registered operation consumes its only callback and invokes it once.
@@ -436,6 +439,8 @@ struct Calls<'a> {
 #[derive(Clone, Debug, PartialEq)]
 struct CallInstance {
     default_arguments: List<Type>,
+    /// Positional value arguments supplied by the source call, excluding self.
+    supplied_arguments: usize,
     parameters: List<Type>,
     /// Actual referents borrowed for protocol-typed parameters at this call.
     protocol_arguments: List<(usize, Type)>,

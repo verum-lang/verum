@@ -1,0 +1,17 @@
+// @test: typecheck-fail
+// @level: L1
+// @tier: 0
+// @expected-error: E400
+// @expected-error-count: 3
+// @tags: types, closure, defaults
+
+module supplied_default_properties_fail;
+
+async fn suspend_call() {}
+fn deferred() -> Int { suspend_call(); 19 }
+fn choose(value: Int = deferred()) -> Int { value }
+fn run_body(value: Int = 7) -> Int { suspend_call(); value }
+
+fn omitted() -> fn() -> Int { || -> Int { choose(23) + choose() } }
+fn argument() -> fn() -> Int { || -> Int { choose(deferred()) } }
+fn body() -> fn() -> Int { || -> Int { run_body(31) } }

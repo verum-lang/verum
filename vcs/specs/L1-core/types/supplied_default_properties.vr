@@ -1,0 +1,22 @@
+// @test: run-interpreter
+// @level: L1
+// @tier: 0
+// @expected-exit: 73
+// @tags: types, closure, defaults
+
+module supplied_default_properties;
+
+async fn suspend_call() {}
+fn deferred() -> Int { suspend_call(); 19 }
+fn choose(first: Int = deferred(), second: Int = 7) -> Int { first + second }
+
+fn explicit() -> fn() -> Int { || -> Int { choose(13, 17) } }
+fn partial() -> fn() -> Int { || -> Int { choose(11) } }
+
+fn probe_selected_defaults() -> Int {
+    let both = explicit();
+    let one = partial();
+    if both() == 30 && one() == 18 { 73 } else { 41 }
+}
+
+fn main() -> Int { probe_selected_defaults() }

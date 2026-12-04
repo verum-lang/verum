@@ -111,6 +111,7 @@ impl TypeChecker {
             .map(|ty| self.unifier.apply(ty));
         let instance = CallInstance {
             default_arguments: List::new(),
+            supplied_arguments: arguments.len(),
             protocol_arguments: self.borrowed_protocol_arguments(arguments, &params),
             parameters: params,
             environments: arguments.iter().enumerate().filter_map(|(index, site)|
@@ -384,6 +385,7 @@ impl TypeChecker {
         };
         let mut instance = CallInstance {
             default_arguments: List::new(),
+            supplied_arguments: params.len(),
             protocol_arguments: List::new(),
             parameters: params.clone(),
             environments: List::new(),
@@ -471,7 +473,7 @@ impl TypeChecker {
                 return false;
             };
             remaining = next;
-            if has_implicit_call_computation(&declaration) || declaration.body.is_none() {
+            if has_implicit_call_boundary(&declaration) || declaration.body.is_none() {
                 tracing::debug!(target: "verum_types::callable_contract", %owner, name = %declaration.name.name,
                     "selected declaration has no explicit synchronous body");
                 return false;
@@ -927,13 +929,28 @@ impl TypeChecker {
         pending.extend(nested.iter().cloned());
         let local = self.property_inferrer.infer_function_body(body);
         let mut members = List::new();
+        // A selected call evaluates only its omitted trailing defaults. The
+        // caller separately checks all supplied argument expressions.
+        let omitted = function.params.iter().filter_map(|parameter| match &parameter.kind {
+            verum_ast::FunctionParamKind::Regular { default_value, .. } => Some(default_value.as_ref()),
+            _ => None,
+        }).skip(instance.supplied_arguments);
+        let mut bound = PropertyRequirement::AtMost(local);
+        for value in omitted.clone() {
+            let Some(value) = value else { return false; };
+            if !self.synchronous_cleanup(ScopeCleanup::for_expression(self, value), Some(&matcher), Some(pending)) {
+                return false;
+            }
+            bound = bound.join(&PropertyRequirement::AtMost(self.property_inferrer.infer_local_operations(value)));
+        }
         let mut calls = Calls {
             checker: self,
-            bound: PropertyRequirement::AtMost(local),
+            bound,
             source: None,
             obligations: Some(pending),
             specialization: Some((&matcher, &mut members)),
         };
+        for value in omitted.flatten() { calls.visit_expr(value); }
         match body {
             verum_ast::FunctionBody::Block(block) => calls.visit_block(block),
             verum_ast::FunctionBody::Expr(expression) => calls.visit_expr(expression),
@@ -982,6 +999,7 @@ impl TypeChecker {
             else { return None; };
         let instance = CallInstance {
             default_arguments: List::new(),
+            supplied_arguments: arguments.len(),
             protocol_arguments: self.borrowed_protocol_arguments(arguments, &params),
             parameters: params,
             result: Some(*return_type),

@@ -377,6 +377,7 @@ impl TypeChecker {
         );
         let instance = CallInstance {
             default_arguments: List::new(),
+            supplied_arguments: 0,
             protocol_arguments: List::new(),
             parameters: List::new(),
             environments: List::new(),
