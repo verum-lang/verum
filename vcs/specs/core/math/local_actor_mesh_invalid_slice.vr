@@ -1,0 +1,18 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: actor mesh slice step must be positive
+// @tags: math, distributed, actors
+module external.mesh_invalid_slice;
+mount core.math.distributed.{Actor, ActorMesh, ActorMeshSlice, DistributedMessage, MeshDims, MeshSelector, MeshTopology, SliceOrIndex};
+
+type Counter is { total: Int };
+implement Actor for Counter {
+    fn handle_message(&mut self, msg: DistributedMessage<Counter>) -> Maybe<DistributedMessage<Counter>> { Maybe.None }
+}
+fn probe_zero_step() -> Int {
+    let topology: MeshTopology = MeshTopology.new(MeshDims.new(1, 2, 3));
+    let selector: MeshSelector = MeshSelector.new(SliceOrIndex.All, SliceOrIndex.range(0, 2, 0), SliceOrIndex.All);
+    topology.select_indices(&selector).len()
+}
+fn main() -> Int { probe_zero_step() }

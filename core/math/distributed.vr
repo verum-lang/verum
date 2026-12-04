@@ -49,7 +49,9 @@ mount core.math.advanced.CheckpointSegment;
 mount core.math.tensor.{require_same_shape, full_like};
 mount core.time.{Duration};
 mount core.time.instant.{Instant};
-mount core.async.channel.{Channel};
+mount core.async.channel.TryRecvError;
+mount core.collections.deque.Deque;
+mount core.sync.atomic.{AtomicU64, MemoryOrdering};
 mount core.collections.slice.*;
 mount core.base.env.{var_opt};
 
@@ -703,148 +705,225 @@ implement<M: Module<In, Out>, In, Out> Module<In, Out> for FSDP<M, In, Out> {
 // Actor Mesh System (Monarch-Inspired)
 // =============================================================================
 
-// Mesh dimensions with named axes
-public type MeshDims is {
-    // Number of host machines
-    hosts: USize,
-    // GPUs per host
-    gpus: USize,
-    // Pipeline stages (optional)
-    pipelines: USize,
-};
+public type MeshDims is { hosts: USize, gpus: USize, pipelines: USize };
 
-// Mesh topology descriptor
-public type MeshTopology<DIMS: meta MeshDims> is {
-    shape: [USize; 3],  // [hosts, gpus, pipelines]
-    strides: [USize; 3],
-};
-
-implement<DIMS: meta MeshDims> MeshTopology<DIMS> {
-    public fn new() -> Self {
-        let shape = [DIMS.hosts, DIMS.gpus, DIMS.pipelines];
-        let strides = [
-            DIMS.gpus * DIMS.pipelines,
-            DIMS.pipelines,
-            1,
-        ];
-        MeshTopology { shape, strides }
-    }
-
-    // Select indices based on selector
-    public fn select_indices(&self, selector: &MeshSelector) -> List<USize> {
-        @vbc(MESH_SELECT, self, selector)
+implement MeshDims {
+    public fn new(hosts: USize, gpus: USize, pipelines: USize) -> Self {
+        MeshDims { hosts, gpus, pipelines }
     }
 }
 
-// Mesh selector for slicing
-public type MeshSelector is {
-    hosts: SliceOrIndex,
-    gpus: SliceOrIndex,
-    pipelines: SliceOrIndex,
-};
+public type MeshSelector is { hosts: SliceOrIndex, gpus: SliceOrIndex, pipelines: SliceOrIndex };
+public type SliceOrIndex is All | SliceRange { start: USize, end: USize, step: USize } | Index { value: USize };
 
-// Slice or index selector
-public type SliceOrIndex is
-    // Select all
-    | All
-    // Select range
-    | SliceRange { start: USize, end: USize, step: USize }
-    // Select single index
-    | Index { value: USize };
+implement SliceOrIndex {
+    public fn at(value: USize) -> Self { SliceOrIndex.Index { value } }
+    public fn range(start: USize, end: USize, step: USize) -> Self {
+        SliceOrIndex.SliceRange { start, end, step }
+    }
+}
 
-// Actor identifier
+implement MeshSelector {
+    public fn new(hosts: SliceOrIndex, gpus: SliceOrIndex, pipelines: SliceOrIndex) -> Self {
+        MeshSelector { hosts, gpus, pipelines }
+    }
+}
+
+public type MeshTopology is { dims: MeshDims, count: USize };
+
+fn axis_range(axis: &SliceOrIndex, length: USize) -> (USize, USize, USize) {
+    match axis {
+        SliceOrIndex.All => (0, length, 1),
+        SliceOrIndex.Index { value } => {
+            assert(*value < length, "actor mesh index is outside its axis");
+            (*value, *value + 1, 1)
+        },
+        SliceOrIndex.SliceRange { start, end, step } => {
+            assert(*step > 0, "actor mesh slice step must be positive");
+            assert(*start <= *end && *end <= length, "actor mesh slice is outside its axis");
+            (*start, *end, *step)
+        },
+    }
+}
+
+fn next_coordinate(value: USize, end: USize, step: USize) -> USize {
+    if step >= end - value { end } else { value + step }
+}
+
+implement MeshTopology {
+    public fn new(dims: MeshDims) -> Self {
+        assert(dims.hosts > 0 && dims.gpus > 0 && dims.pipelines > 0, "actor mesh axes must be positive");
+        let devices: Maybe<USize> = dims.hosts.checked_mul(dims.gpus);
+        let device_count: USize = devices.expect("actor mesh size overflows USize");
+        let actors: Maybe<USize> = device_count.checked_mul(dims.pipelines);
+        let count: USize = actors.expect("actor mesh size overflows USize");
+        assert(count <= (Int.MAX as USize), "actor mesh exceeds the maximum list length");
+        MeshTopology { dims, count }
+    }
+
+    public fn size(&self) -> USize { self.count }
+
+    public fn select_indices(&self, selector: &MeshSelector) -> List<USize> {
+        let (h0, hn, hs) = axis_range(&selector.hosts, self.dims.hosts);
+        let (g0, gn, gs) = axis_range(&selector.gpus, self.dims.gpus);
+        let (p0, pn, ps) = axis_range(&selector.pipelines, self.dims.pipelines);
+        let mut ids: List<USize> = List.new();
+        let mut h: USize = h0;
+        while h < hn {
+            let mut g: USize = g0;
+            while g < gn {
+                let mut p: USize = p0;
+                while p < pn {
+                    ids.push((h * self.dims.gpus + g) * self.dims.pipelines + p);
+                    p = next_coordinate(p, pn, ps);
+                }
+                g = next_coordinate(g, gn, gs);
+            }
+            h = next_coordinate(h, hn, hs);
+        }
+        ids
+    }
+}
+
 public type ActorId is (U64);
-
+static NEXT_ACTOR_ID: AtomicU64 = AtomicU64.new(1);
 implement ActorId {
     public fn new() -> Self {
-        @vbc(ACTOR_NEW_ID)
+        let mut id: UInt64 = NEXT_ACTOR_ID.load(MemoryOrdering.Relaxed);
+        loop {
+            assert(id != UInt64.MAX, "actor identifiers exhausted");
+            let changed = NEXT_ACTOR_ID.compare_exchange(id, id + 1, MemoryOrdering.Relaxed, MemoryOrdering.Relaxed);
+            match changed {
+                Result.Ok(_) => return ActorId(id),
+                Result.Err(observed) => { id = observed; },
+            }
+        }
     }
+    public fn raw(&self) -> UInt64 { self.0 }
 }
 
-// Device identifier for actor placement
-public type ActorDeviceId is {
-    host: USize,
-    gpu: USize,
-};
-
-// Actor handle with typed endpoints
-public type ActorHandle<A> is {
-    id: ActorId,
-    rank: USize,
-    device: ActorDeviceId,
-    mailbox: Channel<DistributedMessage<A>>,
-};
-
-// DistributedMessage wrapper
+public type ActorDeviceId is { host: USize, gpu: USize };
 public type DistributedMessage<A> is (A);
+implement<A> DistributedMessage<A> {
+    public fn into_inner(self) -> A { self.0 }
+}
 
-// N-dimensional mesh of actors with compile-time bounds checking
-public type ActorMesh<A, DIMS: meta MeshDims> is {
-    actors: List<ActorHandle<A>>,
-    topology: MeshTopology<DIMS>,
-};
-
-// Actor protocol
 public type Actor is protocol {
     fn handle_message(&mut self, msg: DistributedMessage<Self>) -> Maybe<DistributedMessage<Self>>;
 };
 
-implement<A: Actor, DIMS: meta MeshDims> ActorMesh<A, DIMS> {
-    // Create mesh on cluster
-    public fn spawn<F: fn(USize) -> A>(init: F) -> Self using [ClusterContext] {
-        let total = DIMS.hosts * DIMS.gpus;
-        let actors = (0..total).map(|rank| {
-            let device = ActorDeviceId {
-                host: rank / DIMS.gpus,
-                gpu: rank % DIMS.gpus,
-            };
-            ClusterContext.spawn_on(device, || ActorHandle {
-                id: ActorId.new(),
-                rank,
-                device,
-                // 16 was the retired interpreter builtin's default
-                // capacity; `Channel.new` has always DECLARED a required
-                // `capacity`, and the zero-argument spelling only worked
-                // because the constructor never reached this body.
-                mailbox: Channel.new(16),
-            })
-        }).collect();
+// Each local actor owns its state and a bounded FIFO of accepted messages.
+public type affine ActorHandle<A> is {
+    id: ActorId,
+    rank: USize,
+    state: A,
+    mailbox: Deque<DistributedMessage<A>>,
+    capacity: Int,
+    closed: Bool,
+};
 
-        ActorMesh {
-            actors,
-            topology: MeshTopology.new(),
-        }
+implement<A: Actor> ActorHandle<A> {
+    fn offer(&mut self, msg: A) -> Bool {
+        if self.closed || self.mailbox.len() >= self.capacity { return false; }
+        self.mailbox.push_back(DistributedMessage(msg));
+        true
     }
-
-    // Slice mesh with selector
-    public fn slice_mesh(&self, selector: MeshSelector) -> ActorMesh<A, DIMS> {
-        let indices = self.topology.select_indices(&selector);
-        ActorMesh {
-            actors: indices.iter().map(|&i| self.actors[i].clone()).collect(),
-            topology: self.topology.clone(),
-        }
-    }
-
-    /// Try each mailbox in handle order. A full or closed mailbox returns false.
-    public fn broadcast(&mut self, msg: A) -> List<Bool> where type A: Clone {
-        let mut accepted: List<Bool> = List.with_capacity(self.actors.len());
-        for actor in self.actors.iter_mut() {
-            accepted.push(actor.mailbox.send(DistributedMessage(msg.clone())));
-        }
-        accepted
-    }
-
-    // Call function on all actors
-    public fn call<R, F: fn(&A) -> R>(&self, endpoint: F) -> List<R> {
-        self.actors.iter().map(|actor| {
-            endpoint(&actor)
-        }).collect()
+    fn process_one(&mut self) -> Result<Maybe<DistributedMessage<A>>, TryRecvError> {
+        handle_next_message(&mut self.state, &mut self.mailbox, self.closed)
     }
 }
 
-// Cluster context for spawning actors
-context ClusterContext {
-    fn spawn_on<A, F: fn() -> ActorHandle<A>>(device: ActorDeviceId, init: F) -> ActorHandle<A>;
+fn handle_next_message<A: Actor>(state: &mut A, mailbox: &mut Deque<DistributedMessage<A>>, closed: Bool) -> Result<Maybe<DistributedMessage<A>>, TryRecvError> {
+    match mailbox.pop_front() {
+        Maybe.Some(message) => Result.Ok(state.handle_message(message)),
+        Maybe.None => if closed { Result.Err(TryRecvError.Disconnected) } else { Result.Err(TryRecvError.Empty) },
+    }
+}
+
+public type affine ActorMesh<A> is { actors: List<ActorHandle<A>>, topology: MeshTopology };
+// A selection contains stable coordinates and actor identities. Operations
+// validate the supplied mesh before accessing its states or mailboxes.
+type ActorAddress is { identity: UInt64, rank: USize };
+public type ActorMeshSlice is { root_id: UInt64, addresses: List<ActorAddress> };
+
+implement<A: Actor> ActorMesh<A> {
+    // The local launcher runs all logical GPU and pipeline slots on the caller's host.
+    public fn spawn<F: fn(USize) -> A>(dims: MeshDims, init: F, capacity: Int = 16) -> Self {
+        assert(dims.hosts == 1, "remote actor placement requires a cluster provider");
+        assert(capacity > 0, "actor mailbox capacity must be positive");
+        let topology: MeshTopology = MeshTopology.new(dims);
+        let count: USize = topology.size();
+        let mut actors: List<ActorHandle<A>> = List.with_capacity(count as Int);
+        for rank in (0 as USize)..count {
+            let actor: A = init(rank);
+            let mailbox: Deque<DistributedMessage<A>> = Deque.new();
+            actors.push(ActorHandle { id: ActorId.new(), rank, state: actor, mailbox, capacity, closed: false });
+        }
+        ActorMesh { actors, topology }
+    }
+
+    public fn len(&self) -> USize { self.actors.len() as USize }
+    public fn id_at(&self, index: USize) -> UInt64 { self.actors[index].id.raw() }
+    public fn rank_at(&self, index: USize) -> USize { self.actors[index].rank }
+    public fn close(&mut self, index: USize) { self.actors[index].closed = true; }
+    public fn process_one(&mut self, index: USize) -> Result<Maybe<DistributedMessage<A>>, TryRecvError> {
+        self.actors[index].process_one()
+    }
+
+    public fn slice_mesh(&self, selector: MeshSelector) -> ActorMeshSlice {
+        let ranks: List<USize> = self.topology.select_indices(&selector);
+        let handles: &[ActorHandle<A>] = self.actors.as_slice();
+        let addresses: List<ActorAddress> = [
+            ActorAddress { identity: handles[*rank].id.raw(), rank: *rank }
+            for rank in ranks.as_slice()
+        ];
+        ActorMeshSlice { root_id: handles[0].id.raw(), addresses }
+    }
+
+    public fn broadcast(&mut self, msg: A) -> List<Bool> where type A: Clone {
+        let handles: &mut [ActorHandle<A>] = self.actors.as_mut_slice();
+        let mut accepted: List<Bool> = List.with_capacity(handles.len());
+        for i in 0..handles.len() { accepted.push(handles[i].offer(msg.clone())); }
+        accepted
+    }
+
+    public fn state_at(&self, index: USize) -> &A { &self.actors[index].state }
+}
+
+implement ActorMeshSlice {
+    public fn len(&self) -> USize { self.addresses.len() as USize }
+    public fn rank_at(&self, index: USize) -> USize { self.addresses[index].rank }
+    public fn id_at(&self, index: USize) -> UInt64 { self.addresses[index].identity }
+
+    fn require_owner<A: Actor>(&self, mesh: &ActorMesh<A>) {
+        assert(mesh.id_at(0) == self.root_id, "actor mesh slice belongs to another mesh");
+    }
+    fn owner_rank<A: Actor>(&self, mesh: &ActorMesh<A>, index: USize) -> USize {
+        self.require_owner(mesh);
+        let address: &ActorAddress = &self.addresses[index];
+        assert(address.rank < mesh.len() && mesh.id_at(address.rank) == address.identity, "actor mesh slice belongs to another mesh");
+        address.rank
+    }
+
+    public fn process_one<A: Actor>(&self, mesh: &mut ActorMesh<A>, index: USize) -> Result<Maybe<DistributedMessage<A>>, TryRecvError> {
+        let rank: USize = self.owner_rank(mesh, index);
+        mesh.process_one(rank)
+    }
+    public fn close<A: Actor>(&self, mesh: &mut ActorMesh<A>, index: USize) {
+        let rank: USize = self.owner_rank(mesh, index);
+        mesh.close(rank);
+    }
+    public fn broadcast<A: Actor + Clone>(&self, mesh: &mut ActorMesh<A>, msg: A) -> List<Bool> {
+        self.require_owner(mesh);
+        let count: USize = self.len();
+        for i in (0 as USize)..count { let _ = self.owner_rank(mesh, i); }
+        let handles: &mut [ActorHandle<A>] = mesh.actors.as_mut_slice();
+        let mut accepted: List<Bool> = List.with_capacity(count as Int);
+        for i in (0 as USize)..count {
+            accepted.push(handles[self.rank_at(i)].offer(msg.clone()));
+        }
+        accepted
+    }
 }
 
 // =============================================================================

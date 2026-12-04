@@ -1,0 +1,18 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: remote actor placement requires a cluster provider
+// @tags: math, distributed, actors
+module external.mesh_remote;
+mount core.math.distributed.{Actor, ActorMesh, ActorMeshSlice, DistributedMessage, MeshDims, MeshSelector, MeshTopology, SliceOrIndex};
+
+type Counter is { total: Int };
+implement Actor for Counter {
+    fn handle_message(&mut self, msg: DistributedMessage<Counter>) -> Maybe<DistributedMessage<Counter>> { Maybe.None }
+}
+fn initialize(rank: USize) -> Counter { Counter { total: rank as Int } }
+fn probe_remote() -> Int {
+    let mesh: ActorMesh<Counter> = ActorMesh.spawn(MeshDims.new(2, 1, 1), initialize, 1);
+    mesh.len() as Int
+}
+fn main() -> Int { probe_remote() }

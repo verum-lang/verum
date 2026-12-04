@@ -995,7 +995,9 @@ public mount .distributed.{
     ActorDeviceId,
     ActorHandle,
     ActorMesh,
+    ActorMeshSlice,
     Actor,
+    DistributedMessage,
     // Supervision
     DistributedSupervisionStrategy,
     MeshFailure,

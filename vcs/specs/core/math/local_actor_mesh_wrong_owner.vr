@@ -1,0 +1,24 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: actor mesh slice belongs to another mesh
+// @tags: math, distributed, actors
+module external.mesh_wrong_owner;
+mount core.math.distributed.{Actor, ActorMesh, ActorMeshSlice, DistributedMessage, MeshDims, MeshSelector, MeshTopology, SliceOrIndex};
+
+type Counter is { total: Int };
+implement Clone for Counter { fn clone(&self) -> Counter { panic("message clone ran before mesh identity validation") } }
+implement Actor for Counter {
+    fn handle_message(&mut self, msg: DistributedMessage<Counter>) -> Maybe<DistributedMessage<Counter>> { Maybe.None }
+}
+fn initialize(rank: USize) -> Counter { Counter { total: rank as Int } }
+fn probe_wrong_owner() -> Int {
+    let first: ActorMesh<Counter> = ActorMesh.spawn(MeshDims.new(1, 1, 1), initialize, 1);
+    let mut second: ActorMesh<Counter> = ActorMesh.spawn(MeshDims.new(1, 1, 1), initialize, 1);
+    let all: MeshSelector = MeshSelector.new(SliceOrIndex.All, SliceOrIndex.All, SliceOrIndex.All);
+    let selection: ActorMeshSlice = first.slice_mesh(all);
+    let accepted: List<Bool> = selection.broadcast(&mut second, Counter { total: 7 });
+    assert(!accepted.is_empty());
+    73
+}
+fn main() -> Int { probe_wrong_owner() }

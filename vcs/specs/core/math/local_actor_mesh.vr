@@ -1,0 +1,56 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, distributed, actors, bounded
+module external.local_mesh;
+mount core.math.distributed.{Actor, ActorMesh, ActorMeshSlice, DistributedMessage, MeshDims, MeshSelector, SliceOrIndex};
+mount core.async.channel.TryRecvError;
+
+type Counter is { total: Int };
+implement Clone for Counter { fn clone(&self) -> Counter { Counter { total: self.total } } }
+implement Actor for Counter {
+    fn handle_message(&mut self, msg: DistributedMessage<Counter>) -> Maybe<DistributedMessage<Counter>> {
+        let incoming: Counter = msg.into_inner();
+        self.total += incoming.total;
+        Maybe.Some(DistributedMessage(Counter { total: self.total }))
+    }
+}
+fn make_counter(rank: USize) -> Counter { Counter { total: 10 + rank as Int } }
+fn reply(result: Result<Maybe<DistributedMessage<Counter>>, TryRecvError>) -> Int {
+    match result {
+        Result.Ok(Maybe.Some(message)) => { let value: Counter = message.into_inner(); value.total },
+        _ => -1,
+    }
+}
+fn probe_state_and_delivery() -> Int {
+    let mut mesh: ActorMesh<Counter> = ActorMesh.spawn(MeshDims.new(1,2,2), make_counter, 1);
+    assert(mesh.len() == 4 && mesh.rank_at(1) == 1);
+    let third: UInt64 = mesh.id_at(2);
+    let fourth: UInt64 = mesh.id_at(3);
+    assert(third != fourth);
+    assert(mesh.state_at(0).total == 10 && mesh.state_at(3).total == 13);
+    let selector: MeshSelector = MeshSelector.new(SliceOrIndex.All, SliceOrIndex.at(1), SliceOrIndex.All);
+    let selected: ActorMeshSlice = mesh.slice_mesh(selector);
+    let other: MeshSelector = MeshSelector.new(SliceOrIndex.All, SliceOrIndex.All, SliceOrIndex.at(1));
+    let intersecting: ActorMeshSlice = mesh.slice_mesh(other);
+    assert(intersecting.len() == 2 && intersecting.rank_at(0) == 1 && intersecting.rank_at(1) == 3);
+    assert(selected.len() == 2 && selected.rank_at(0) == 2 && selected.rank_at(1) == 3);
+    assert(selected.id_at(0) == third && selected.id_at(1) == fourth && intersecting.id_at(1) == fourth);
+    let initial: List<Bool> = selected.broadcast(&mut mesh, Counter { total: 5 });
+    let full: List<Bool> = selected.broadcast(&mut mesh, Counter { total: 100 });
+    assert(initial[0] && initial[1] && !full[0] && !full[1]);
+    assert(reply(selected.process_one(&mut mesh, 0)) == 17);
+    assert(reply(intersecting.process_one(&mut mesh, 1)) == 18);
+    selected.close(&mut mesh, 0);
+    assert(mesh.state_at(0).total == 10 && mesh.state_at(1).total == 11);
+    assert(mesh.state_at(2).total == 17 && mesh.state_at(3).total == 18);
+    let sent: List<Bool> = selected.broadcast(&mut mesh, Counter { total: -2 });
+    assert(!sent[0] && sent[1]);
+    assert(reply(mesh.process_one(3)) == 16);
+    assert(mesh.process_one(3) is Result.Err(TryRecvError.Empty));
+    assert(mesh.process_one(2) is Result.Err(TryRecvError.Disconnected));
+    let final_send: List<Bool> = mesh.broadcast(Counter { total: 1 });
+    if final_send[0] && final_send[1] && !final_send[2] && final_send[3] { 73 } else { 1 }
+}
+fn main() -> Int { assert(probe_state_and_delivery() == 73); 0 }
