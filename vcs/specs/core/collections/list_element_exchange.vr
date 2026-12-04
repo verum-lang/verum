@@ -1,0 +1,51 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, ownership
+// @expected-exit: 0
+
+module list_element_exchange;
+mount core.base.memory.replace;
+mount core.collections.list.List;
+
+type Shelf<T> is { entries: List<T> };
+
+fn probe_replace_slot() -> Int {
+    let x = 70;
+    let y = 2;
+    let z = 1;
+    let mut items: List<&Int> = [&x, &y];
+    let index = 0;
+    let prior = replace(&mut items[index], &z);
+    *prior + *items[index] + *items[1]
+}
+
+fn field_swap(i: Int) -> Int {
+    let left = 2;
+    let right = 70;
+    let fresh = 1;
+    let mut shelf: Shelf<&Int> = Shelf { entries: [&left, &right] };
+    let old = replace(&mut shelf.entries[i], &fresh);
+    *old + *shelf.entries[0] + *shelf.entries[1]
+}
+
+fn probe_dynamic_fields() -> Int {
+    if field_swap(0) == 73 && field_swap(1) == 73 { 73 } else { 0 }
+}
+
+fn next_index(counter: &mut Int) -> Int {
+    let position = *counter;
+    *counter = position + 1;
+    position
+}
+
+fn probe_computed_key_runs_once() -> Int {
+    let mut counter = 0;
+    let mut items: List<Int> = [10, 20];
+    let prior = replace(&mut items[next_index(&mut counter)], 42);
+    prior + items[0] + items[1] + counter
+}
+
+fn main() -> Int {
+    if probe_replace_slot() == 73 && probe_dynamic_fields() == 73 && probe_computed_key_runs_once() == 73 { 0 } else { 1 }
+}

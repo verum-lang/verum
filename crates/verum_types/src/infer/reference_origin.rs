@@ -23,6 +23,11 @@ enum FieldProjection {
     Store,
 }
 
+enum ExchangeDestination {
+    Place(RecordReceiver),
+    ListElement(RecordReceiver),
+}
+
 enum InlineField<'a> {
     Named(&'a verum_ast::Ident),
     Tuple(u32, verum_ast::Span),
@@ -2815,7 +2820,7 @@ impl TypeChecker {
         args: &[Expr],
         params: &[Type],
         result: &Type,
-    ) -> Option<(RecordReceiver, Type, Option<usize>)> {
+    ) -> Option<(ExchangeDestination, Type, Option<usize>)> {
         let (slot, replacement) = self.exchange_parameters(span)?;
         if args.len() != params.len() || args.iter().any(|arg| self.deref_adjustments.contains_key(&arg.span)) {
             return None;
@@ -2831,6 +2836,30 @@ impl TypeChecker {
         let origin = if let ExprKind::Unary { op: UnOp::RefMut, expr } = &argument.kind {
             let place = unparen(expr);
             match &place.kind {
+                ExprKind::Index { expr: owner, index } => {
+                    // The declared runtime List uses its backing allocation for
+                    // an Int subscript. A custom indexer can select other state.
+                    // A computed key may also change the backing during evaluation.
+                    if !matches!(unparen(index).kind, ExprKind::Path(_) | ExprKind::Literal(_))
+                        || self.deref_adjustments.contains_key(&owner.span)
+                        || self.deref_adjustments.contains_key(&place.span)
+                        || !self.types_equivalent(self.type_registry.lookup_expr(index.span)?, &Type::Int)
+                    {
+                        return None;
+                    }
+                    let owner_ty = self.type_registry.lookup_expr(owner.span)?;
+                    let head = self.place_reference_head(owner_ty, owner.span).ok()?;
+                    let storage = match head.reference_parts() {
+                        Some((referent, true, _)) => self.place_reference_head(referent, owner.span).ok()?,
+                        Some(_) => return None,
+                        None => head,
+                    };
+                    if !self.types_equivalent(&self.declared_list_element(&storage)?, &inner) {
+                        return None;
+                    }
+                    let backing = self.slot_backing_place(owner)?;
+                    return Some((ExchangeDestination::ListElement(backing), *inner, replacement));
+                }
                 ExprKind::Path(path) => self.ctx.env.record_source(path.as_ident()?.as_str(), false)?,
                 ExprKind::Unary { op: UnOp::Deref, expr: reference } => {
                     // A built-in exclusive reborrow designates the same slot.
@@ -2860,7 +2889,7 @@ impl TypeChecker {
         {
             return None;
         }
-        Some((origin, *inner, replacement))
+        Some((ExchangeDestination::Place(origin), *inner, replacement))
     }
 
     pub(super) fn observe_value_exchange(
@@ -2870,11 +2899,20 @@ impl TypeChecker {
             return Ok(None);
         };
         // Capture the old contents before retaining any loan in the new value.
-        let old = if self.carries_stored_loan(&element) {
-            let Some(origins) = self.ctx.env.exchanged_value_origins(&destination) else { return Ok(None) };
-            origins
-        } else {
-            List::new()
+        let (destination, old) = match destination {
+            ExchangeDestination::ListElement(backing) => {
+                let Some(old) = self.stored_slot_origins(&backing, &element, span) else { return Ok(None) };
+                (backing, old)
+            }
+            ExchangeDestination::Place(place) => {
+                let old = if self.carries_stored_loan(&element) {
+                    let Some(old) = self.ctx.env.exchanged_value_origins(&place) else { return Ok(None) };
+                    old
+                } else {
+                    List::new()
+                };
+                (place, old)
+            }
         };
         self.record_owned_value_origins(span, Some(old), true);
         let accounted_for = match replacement.and_then(|index| args.get(index)) {

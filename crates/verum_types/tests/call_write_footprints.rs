@@ -813,6 +813,47 @@ fn a_checked_slot_read_transfers_existing_loans_without_borrowing_its_local_owne
 }
 
 #[test]
+fn exchanging_a_list_element_preserves_neighboring_and_incoming_loans() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    let replace = declaration(include_str!("../../../core/base/memory.vr"), "replace");
+    for (caller, expected) in [
+        (
+            "fn exchange(i:Int)->Int {let a=70; let b=2; let c=1;
+             let mut xs:List<&Int> = [&a,&b]; let old=replace(&mut xs[i],&c);
+             *old + *xs[0] + *xs[1]}",
+            None,
+        ),
+        (
+            "type Shelf<T> is { entries:List<T> };
+             fn update(shelf:&mut Shelf<&Int>,i:Int) {let short=9;
+             let previous=replace(&mut shelf.entries[i],&short);}",
+            Some("short"),
+        ),
+        (
+            "fn escape(a:&Int,b:&Int)->List<&Int> {let short=9;
+             let mut xs:List<&Int> = [a,&short]; let previous=replace(&mut xs[0],b); xs}",
+            Some("short"),
+        ),
+        (
+            "fn unknown(mut xs:List<&Int>, alter:fn(&mut List<&Int>), external:&Int)->&Int {
+             alter(&mut xs); replace(&mut xs[0],external)}",
+            Some("cannot establish the lifetime"),
+        ),
+    ] {
+        let errors = registered_errors([
+            ("core.collections.list", list.into()),
+            ("core.base.memory", replace.into()),
+            ("consumer", format!("mount core.collections.list.List; mount core.base.memory.replace; {caller}").into()),
+        ]);
+        if let Some(message) = expected {
+            assert!(errors.iter().any(|error| error.contains(message)), "{caller}: {errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{caller}: {errors:?}");
+        }
+    }
+}
+
+#[test]
 fn taking_a_slot_requires_its_exclusive_owner_and_retains_the_moved_values_loans() {
     let ring = include_str!("../../../core/collections/deque.vr");
     let take = declaration(ring, "deque_storage_take");
