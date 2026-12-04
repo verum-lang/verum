@@ -143,8 +143,7 @@ fn initialize_builtin_registry(registry: &FormatRegistry) {
     let toml_id = toml.format_id();
     let json_id = json.format_id();
     assert(toml_id != json_id, "built-in configuration formats must have distinct IDs");
-    let target: &mut Map<FormatId, Shared<dyn ConfigFormat>> = guard.deref_mut();
-    *target = Map.from([
+    *guard.deref_mut() = Map.from([
         (toml_id, Shared.new(toml) as Shared<dyn ConfigFormat>),
         (json_id, Shared.new(json) as Shared<dyn ConfigFormat>),
     ]);

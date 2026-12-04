@@ -1,0 +1,14 @@
+// @test: typecheck-fail
+// @level: L0
+// @expected-error: E312
+module guarded_list_escape;
+
+mount core.base.protocols.DerefMut;
+mount core.collections.list.List;
+mount core.sync.mutex.Mutex;
+
+fn escape(values: &Mutex<List<Int>>) -> &mut List<Int> {
+    let mut guard = values.lock().unwrap_or_else(|error| error.into_inner());
+    let leaked = guard.deref_mut();
+    leaked
+}

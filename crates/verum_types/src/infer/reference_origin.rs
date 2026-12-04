@@ -907,7 +907,8 @@ impl TypeChecker {
         {
             // A borrowed receiver can lend its place. A consumed receiver can
             // forward a previously acquired exclusive loan in its payload.
-            let exclusive_owner = if args.is_empty() && !self.deref_adjustments.contains_key(&receiver.span)
+            let place_only = args.is_empty() && !self.deref_adjustments.contains_key(&receiver.span);
+            let only_shared_inputs = place_only
                 && self.type_registry.callable_declaration(value.span).is_some_and(|(_, declaration)|
                     declaration.body.is_some() && super::callable_properties::has_explicit_source_semantics(declaration))
                 && matches!(self.type_registry.lookup_call_target(value.span),
@@ -915,8 +916,9 @@ impl TypeChecker {
                         && contexts.as_ref().is_none_or(|required| required.is_empty())
                         && matches!(return_type.as_ref(), Type::Reference { mutable: true, inner }
                             if !self.may_supply_call_borrow(inner)))
-                && let Some(Type::Reference { mutable: true, inner }) = self.type_registry.declared_receiver(value.span)
-                && !self.may_expose_external_exclusive(inner)
+                && matches!(self.type_registry.declared_receiver(value.span),
+                    Some(Type::Reference { mutable: true, inner }) if !self.may_expose_external_exclusive(inner));
+            let exclusive_owner = if only_shared_inputs || (place_only && self.lends_guarded_field(value.span))
             {
                 self.call_input_place(receiver).map(|(owner, _)| owner)
             } else { None };

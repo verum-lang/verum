@@ -508,7 +508,7 @@ implement WfqLayer {
             Result.Ok(guard) => guard,
             Result.Err(poisoned) => poisoned.into_inner(),
         };
-        let slot = tenants.entry(name).or_insert(TenantSlot {
+        let slot = (*tenants).entry(name).or_insert(TenantSlot {
             weight: weight,
             deficit_us: AtomicInt.new(0),
         });

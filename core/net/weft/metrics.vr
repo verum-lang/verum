@@ -120,30 +120,24 @@ implement WeftMetricsRegistry {
 
     /// Get-or-create a counter with the given name.
     public fn counter(&self, name: &Text) -> Shared<WeftCounter> {
-        let mut guard = self.counters.lock().unwrap_or_else(|p| p.into_inner());
-        let instruments: &mut Map<Text, Shared<WeftCounter>> = guard.deref_mut();
-        match instruments.get_key_value(name) {
-            Maybe.Some((_, instrument)) => instrument.clone(),
-            Maybe.None => {
-                let instrument = Shared.new(WeftCounter.new());
-                instruments.insert(name.clone(), instrument.clone());
-                instrument
-            }
+        let mut guard = self.counters.lock_recover();
+        if let Maybe.Some((_, instrument)) = guard.get_key_value(name) {
+            return instrument.clone();
         }
+        let instrument = Shared.new(WeftCounter.new());
+        guard.deref_mut().insert(name.clone(), instrument.clone());
+        instrument
     }
 
     /// Get-or-create a histogram with the given name.
     public fn histogram(&self, name: &Text) -> Shared<WeftHistogram> {
-        let mut guard = self.histograms.lock().unwrap_or_else(|p| p.into_inner());
-        let instruments: &mut Map<Text, Shared<WeftHistogram>> = guard.deref_mut();
-        match instruments.get_key_value(name) {
-            Maybe.Some((_, instrument)) => instrument.clone(),
-            Maybe.None => {
-                let instrument = Shared.new(WeftHistogram.new());
-                instruments.insert(name.clone(), instrument.clone());
-                instrument
-            }
+        let mut guard = self.histograms.lock_recover();
+        if let Maybe.Some((_, instrument)) = guard.get_key_value(name) {
+            return instrument.clone();
         }
+        let instrument = Shared.new(WeftHistogram.new());
+        guard.deref_mut().insert(name.clone(), instrument.clone());
+        instrument
     }
 
     /// Snapshot every counter as `(name, value)` pairs. Order is

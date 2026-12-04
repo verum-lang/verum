@@ -387,7 +387,7 @@ implement AsyncPgoutputBufferedConsumer {
                 // in-memory buffer holding ONLY the new change.
                 let new_bytes = estimate_change_bytes(&new_change);
                 let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
-                let tx = bufs.entry(xid).or_insert(BufferedTx.empty());
+                let tx = (*bufs).entry(xid).or_insert(BufferedTx.empty());
                 tx.changes.push(new_change);
                 tx.bytes_estimate += new_bytes;
                 AppendSpilled

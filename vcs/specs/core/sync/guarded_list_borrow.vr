@@ -1,0 +1,32 @@
+// @test: run
+// @tier: all
+// @level: L0
+// @expected-exit: 0
+module guarded_list_borrow;
+
+mount core.base.protocols.DerefMut;
+mount core.collections.list.List;
+mount core.sync.mutex.Mutex;
+
+type Samples is { values: Mutex<List<Int>> };
+
+implement Samples {
+    fn append(&self, n: Int) -> Int {
+        let mut guard = self.values.lock().unwrap_or_else(|error| error.into_inner());
+        let values: &mut List<Int> = guard.deref_mut();
+        values.push(n);
+        values.len()
+    }
+}
+
+fn probe_guarded_list() -> Int {
+    let samples = Samples { values: Mutex.new(List.new()) };
+    if samples.append(31) != 1 { return 11; }
+    if samples.append(42) != 2 { return 12; }
+    let guard = samples.values.lock().unwrap_or_else(|error| error.into_inner());
+    guard[0] + guard[1]
+}
+
+fn main() {
+    assert_eq(probe_guarded_list(), 73);
+}
