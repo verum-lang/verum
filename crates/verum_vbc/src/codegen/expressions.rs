@@ -5321,28 +5321,11 @@ impl VbcCodegen {
             }
             // Reborrow the place returned by a declared dereference. Loading
             // its value first would create a reference to a temporary copy.
-            let method = match op {
-                UnOp::RefMut => Some("deref_mut"),
-                UnOp::Ref => Some("deref"),
-                _ => None,
-            };
-            if method.is_some()
-                && let Some(owner) = self.projection_operand_declaration(ptr_expr)
-                && let Some(borrow) = self.heap_borrow_projection(&owner, op == UnOp::RefMut)
-            {
-                let receiver = self.compile_expr(ptr_expr)?.or_internal("missing Heap borrow receiver")?;
-                let reference = self.emit_projection_method(receiver, borrow, None);
-                self.ctx.free_temp(receiver);
-                return Ok(Some(reference));
-            }
-            if let Some(method) = method
-                && let Some(owner) = self.infer_expr_type_name(ptr_expr)
-                && !owner.starts_with(['&', '*'])
-                && self.user_deref_target_type_name(&owner).is_some()
-                && self.registered_receiver_method(&owner, method).is_some()
+            if matches!(op, UnOp::Ref | UnOp::RefMut)
+                && let Some(borrow) = self.explicit_deref_reborrow(ptr_expr, op == UnOp::RefMut)?
             {
                 let receiver = self.compile_expr(ptr_expr)?.or_internal("missing dereference receiver")?;
-                let reference = self.emit_user_deref_reference(receiver, method);
+                let reference = self.emit_projection_method(receiver, borrow, None);
                 self.ctx.free_temp(receiver);
                 return Ok(Some(reference));
             }

@@ -516,6 +516,64 @@ implement<T> DerefMut for Guard<T> {
 "#;
 
 #[test]
+fn explicit_reborrows_preserve_the_selected_generic_implementation() {
+    let source = format!(r#"{ENV}
+{MUTABLE_GUARD}
+fn probe() -> Int {{
+    let mut guard: Guard<Int> = Guard {{ marker: 19, value: 52 }};
+    {{
+        let shared: &Int = &*guard;
+        if *shared != 52 {{ return 1; }}
+    }}
+    {{
+        let writable: &mut Int = &mut *guard;
+        *writable = 73;
+    }}
+    guard.value
+}}
+"#);
+    let ast = Parser::new(&source).parse_module().unwrap();
+    let module = canonical_deref::compile(CodegenConfig::new("user_receiver"), &ast).unwrap();
+    let entry = module.find_function_by_name("user_receiver.probe").unwrap();
+    let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let restored = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+    for image in [module, restored] {
+        let function = image.get_function(entry).unwrap();
+        let start = function.bytecode_offset as usize;
+        let end = start + function.bytecode_length as usize;
+        let body = verum_vbc::bytecode::decode_instructions(&image.bytecode[start..end]).unwrap();
+        for suffix in ["Guard.deref", "Guard.deref_mut"] {
+            assert!(body.windows(2).any(|pair| matches!(pair, [
+                Instruction::SetCallWitness { type_args },
+                Instruction::CallM { method_id, .. },
+            ] if type_args.as_slice() == [verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::INT)]
+                && image.get_string(verum_vbc::types::StringId(*method_id)).is_some_and(|name| name.ends_with(suffix))
+            )), "{suffix}: {body:?}");
+        }
+        let value = Interpreter::new(image.into()).execute_function(entry).unwrap();
+        assert_eq!(value.try_as_i64(), Some(73));
+    }
+}
+
+#[test]
+fn explicit_mutable_reborrow_requires_the_declared_capability_and_a_mutable_place() {
+    let inherent = "implement<T> Guard<T> { fn deref_mut(&mut self) -> &mut T { &mut self.value } }";
+    for (methods, binding) in [("", "mut "), (inherent, "mut "), (MUTABLE_GUARD, "")] {
+        let source = format!(r#"{ENV}
+{methods}
+fn probe() {{
+    let {binding}g: Guard<Int> = Guard {{ marker: 19, value: 52 }};
+    let slot: &mut Int = &mut *g;
+    *slot = 73;
+}}"#);
+        let ast = Parser::new(&source).parse_module().unwrap();
+        let error = canonical_deref::compile(CodegenConfig::new("user_receiver"), &ast)
+            .err().expect("invalid mutable reborrow");
+        assert!(error.to_string().contains("mutable dereference"), "{error}");
+    }
+}
+
+#[test]
 fn mutable_target_methods_reborrow_the_original_place() {
     for receiver in ["g", "(*g)"] {
         let body = format!(r#"{MUTATING_TARGET}

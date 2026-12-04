@@ -444,6 +444,30 @@ impl VbcCodegen {
         Some(method)
     }
 
+    /// Resolve `&*owner` or `&mut *owner` to the actual implementing function
+    /// and its type arguments before emitting the borrow.
+    pub(super) fn explicit_deref_reborrow(
+        &self, place: &Expr, mutable: bool,
+    ) -> CodegenResult<Option<ProjectionMethod>> {
+        let Some(owner) = self.projection_operand_declaration(place) else {
+            return Ok(None);
+        };
+        let selected = self.heap_borrow_projection(&owner, mutable)
+            .or_else(|| self.dereference_projection(&owner, mutable).map(|(method, _)| method));
+        if mutable {
+            let denied = match &selected {
+                Some(_) => !self.mutable_projection_place(place, 0),
+                None => self.dereference_projection(&owner, false).is_some(),
+            };
+            if denied {
+                return Err(CodegenError::with_span(CodegenErrorKind::TypeInference(
+                    "mutable reborrow requires a mutable place and a declared mutable dereference".into(),
+                ), place.span));
+            }
+        }
+        Ok(selected)
+    }
+
     /// A user projection used for mutation must return a mutable reference.
     /// The callable and its witnesses come from the same declaration as the
     /// selected target, including inherited owner parameters.
