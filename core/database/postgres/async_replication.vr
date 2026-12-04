@@ -20,9 +20,8 @@ mount core.database.postgres.replication.{
     Lsn, ReplicationMessage, RmKeepalive,
     connect_replication,
 };
-mount core.async.channel.{oneshot, OneshotReceiver, OneshotSender, RecvError};
-mount core.async.select.{Either, select_either};
-mount core.async.cancellation.{CancellationToken, CancelReason, CancelledFuture};
+mount core.async.channel.{oneshot, OneshotReceiver, OneshotSender};
+mount core.async.cancellation.CancellationToken;
 mount core.time.instant.Instant;
 
 // =============================================================================
@@ -97,11 +96,9 @@ type ReplicationCancellation is {
 public(in super) async fn wait_for_replication_cancellation(
     token: CancellationToken, detached: OneshotReceiver<()>,
 ) -> Bool {
-    match select_either<CancelReason, Result<(), RecvError>, CancelledFuture, OneshotReceiver<()>>(
-        token.cancelled(), detached,
-    ).await {
-        Either.Left(_) => true,
-        Either.Right(_) => false,
+    select biased {
+        _ = token.cancelled().await => true,
+        _ = detached.await => false,
     }
 }
 

@@ -27,11 +27,10 @@ mount core.database.postgres.pgoutput.PG_EPOCH_OFFSET_US;
 mount core.database.postgres.async_replication.AsyncPgReplicationConnection;
 mount core.async.channel.{oneshot, OneshotReceiver, OneshotSender};
 mount core.database.postgres.async_replication.wait_for_replication_cancellation;
-mount core.async.cancellation.{CancellationToken, CancelReason, CancelledFuture};
-mount core.async.select.{Either, select_either};
+mount core.async.cancellation.CancellationToken;
 mount core.async.semaphore.{AsyncSemaphore};
 mount core.base.memory.Weak;
-mount core.async.timer.{Sleep, sleep_ms};
+mount core.async.timer.sleep_ms;
 // Mounted rather than inherited: §4ter — the prelude carries only what
 // the LANGUAGE requires, and this is library API.
 mount core.sync.{Mutex, AtomicBool, MemoryOrdering};
@@ -440,11 +439,9 @@ async fn stop_on_cancellation(
 }
 
 async fn timer_stopped(stop: CancellationToken, interval_ms: Int) -> Bool {
-    match select_either<CancelReason, (), CancelledFuture, Sleep>(
-        stop.cancelled(), sleep_ms(interval_ms),
-    ).await {
-        Either.Left(_) => true,
-        Either.Right(_) => false,
+    select biased {
+        _ = stop.cancelled().await => true,
+        _ = sleep_ms(interval_ms).await => false,
     }
 }
 
