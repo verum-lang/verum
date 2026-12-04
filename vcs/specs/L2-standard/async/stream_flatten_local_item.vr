@@ -1,0 +1,48 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @expected-error: E312
+module verification.stream_flatten;
+mount core.async.poll.Poll;
+mount core.async.stream.{IntoStream, Stream, StreamExt, StreamFlatten};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.maybe.Maybe;
+
+type Page is { value: &Int };
+type Entries is { value: &Int, ready: Bool };
+implement IntoStream for Page {
+    type Item = &Int;
+    type IntoStream = Entries;
+    fn into_stream(self) -> Entries { Entries { value: self.value, ready: true } }
+}
+implement Stream for Entries {
+    type Item = &Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<&Int>> {
+        if self.ready { self.ready = false; return Poll.Ready(Maybe.Some(self.value)); }
+        Poll.Ready(Maybe.None)
+    }
+}
+type Outer is { value: &Int, ready: Bool };
+implement Stream for Outer {
+    type Item = Page;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Page>> {
+        if self.ready { self.ready = false; return Poll.Ready(Maybe.Some(Page { value: self.value })); }
+        Poll.Ready(Maybe.None)
+    }
+}
+type Holder<S> is { stream: S, cx: Context };
+fn next(h: &mut Holder<StreamFlatten<Outer,Entries>>) -> Poll<Maybe<&Int>> {
+    h.stream.poll_next(&mut h.cx)
+}
+static FALLBACK: Int = 0;
+fn invalid() -> &Int {
+    let own = 17;
+    let wake = noop_waker();
+    let mut h = Holder { stream: Outer { value: &own, ready: true }.flatten(), cx: Context.from_waker(&wake) };
+    match next(&mut h) {
+        Poll.Ready(Maybe.Some(found)) => found,
+        _ => &FALLBACK,
+    }
+}
+fn main() {}

@@ -1,0 +1,74 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @description: Flatten converts each outer item once and drops exhausted and cancelled inner cursors.
+// @expected-exit: 0
+module verification.stream_flatten;
+mount core.async.poll.Poll;
+mount core.async.stream.{IntoStream, Stream, StreamExt, StreamFlatten};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.maybe.Maybe;
+
+static mut retired: Int = 0;
+static mut conversions: Int = 0;
+
+type Page is { value: Int };
+type affine Entries is { value: Int, at: Int };
+implement IntoStream for Page {
+    type Item = Int;
+    type IntoStream = Entries;
+    fn into_stream(self) -> Entries {
+        unsafe { conversions += 1; }
+        Entries { value: self.value, at: 0 }
+    }
+}
+implement Drop for Entries { fn drop(&mut self) { unsafe { retired += self.value; } } }
+implement Stream for Entries {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> {
+        if self.at == 0 { self.at = 1; return Poll.Pending; }
+        if self.at == 1 { self.at = 2; return Poll.Ready(Maybe.Some(self.value)); }
+        Poll.Ready(Maybe.None)
+    }
+}
+
+type Outer is { at: Int };
+implement Stream for Outer {
+    type Item = Page;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Page>> {
+        if self.at == 0 { self.at = 1; return Poll.Pending; }
+        if self.at == 1 { self.at = 2; return Poll.Ready(Maybe.Some(Page { value: 41 })); }
+        if self.at == 2 { self.at = 3; return Poll.Ready(Maybe.Some(Page { value: 32 })); }
+        Poll.Ready(Maybe.None)
+    }
+}
+
+type Holder<S> is { stream: S, cx: Context };
+fn next(h: &mut Holder<StreamFlatten<Outer>>) -> Poll<Maybe<Int>> { h.stream.poll_next(&mut h.cx) }
+
+fn probe_inner() -> Int {
+    let wake = noop_waker();
+    let start = unsafe { retired };
+    let before = unsafe { conversions };
+    {
+        let mut h = Holder { stream: Outer { at: 0 }.flatten(), cx: Context.from_waker(&wake) };
+        assert(next(&mut h) is Poll.Pending);
+        assert(next(&mut h) is Poll.Pending);
+        assert(next(&mut h) is Poll.Ready(Maybe.Some(41)));
+        assert(unsafe { retired } == start);
+        assert(next(&mut h) is Poll.Pending);
+        assert(unsafe { retired } == start + 41);
+        assert(next(&mut h) is Poll.Ready(Maybe.Some(32)));
+        assert(next(&mut h) is Poll.Ready(Maybe.None));
+        assert(unsafe { retired } == start + 41 + 32);
+    }
+    {
+        let mut h = Holder { stream: Outer { at: 2 }.flatten(), cx: Context.from_waker(&wake) };
+        assert(next(&mut h) is Poll.Pending);
+    }
+    assert(unsafe { conversions } == before + 3);
+    if unsafe { retired } == start + 41 + 32 + 32 { 73 } else { -1 }
+}
+
+fn main() { assert(probe_inner() == 73); }

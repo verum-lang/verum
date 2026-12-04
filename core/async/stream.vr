@@ -182,8 +182,8 @@ public type StreamExt is protocol extends Stream {
         StreamFilterMap { stream: self, f }
     }
 
-    /// Flatten a stream of streams.
-    fn flatten(self) -> StreamFlatten<Self>
+    /// Convert each item to a stream and yield its items in order.
+    fn flatten(self) -> StreamFlatten<Self, Self.Item.IntoStream>
     where Self.Item: IntoStream
     {
         StreamFlatten {
@@ -1367,37 +1367,37 @@ implement<S: Stream> Stream for StreamEnumerate<S> {
 }
 
 /// Flatten combinator.
-public type StreamFlatten<S> is {
+public type StreamFlatten<S: Stream, I = S.Item.IntoStream> is {
     stream: S,
-    current: Maybe<S.Item>,
+    current: Maybe<I>,
 };
 
-implement<S: Stream> Stream for StreamFlatten<S>
-where S.Item: IntoStream
-{
-    // S.Item: IntoStream, so S.Item.Item is the Item type of IntoStream for that type
-    type Item = S.Item.Item;
-
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Self.Item>> {
-        loop {
-            if let Maybe.Some(ref mut inner) = self.current {
-                match inner.into_stream().poll_next(cx) {
-                    Poll.Ready(Maybe.Some(item)) => return Poll.Ready(Maybe.Some(item)),
-                    Poll.Ready(Maybe.None) => {
-                        self.current = Maybe.None;
-                    }
-                    Poll.Pending => return Poll.Pending,
-                }
+fn poll_flattened<T, I: Stream<Item = T>, A: IntoStream<Item = T, IntoStream = I>, S: Stream<Item = A>>(
+    source: &mut S, current: &mut Maybe<I>, cx: &mut Context,
+) -> Poll<Maybe<T>> {
+    loop {
+        if current.is_some() {
+            match poll_next_with_waker(current, cx.waker()) {
+                Poll.Ready(Maybe.None) => {},
+                other => return other,
             }
-
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(inner)) => {
-                    self.current = Maybe.Some(inner);
-                }
-                Poll.Ready(Maybe.None) => return Poll.Ready(Maybe.None),
-                Poll.Pending => return Poll.Pending,
-            }
+            core.base.memory.drop(current.take());
         }
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(next)) => {
+                let old: Maybe<I> = @intrinsic("replace", current, Maybe.Some(next.into_stream()));
+                core.base.memory.drop(old);
+            }
+            Poll.Ready(Maybe.None) => return Poll.Ready(Maybe.None),
+            Poll.Pending => return Poll.Pending,
+        }
+    }
+}
+
+implement<T, I: Stream<Item = T>, A: IntoStream<Item = T, IntoStream = I>, S: Stream<Item = A>> Stream for StreamFlatten<S, I> {
+    type Item = T;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<T>> {
+        poll_flattened<T, I, A, S>(&mut self.stream, &mut self.current, cx)
     }
 }
 
