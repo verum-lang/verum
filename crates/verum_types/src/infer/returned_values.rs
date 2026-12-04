@@ -151,10 +151,15 @@ fn returned_source_body(checker: &TypeChecker, function: &FunctionDecl) -> Optio
     returned_body_with_conditional_writes(checker, function, false)
 }
 
+#[path = "returned_values/scoped_observers.rs"]
+mod scoped_observers;
+
 /// The selected borrowed-method proof checks every possible destination before
 /// admitting a result. Conditional writes are possible writes in that proof.
-pub(super) fn borrowed_operand_body(checker: &TypeChecker, function: &FunctionDecl) -> Option<Shared<ReturnedValue>> {
-    returned_body_with_conditional_writes(checker, function, true).map(Shared::new)
+pub(super) fn borrowed_operand_body(checker: &mut TypeChecker, function: &FunctionDecl) -> Option<Shared<ReturnedValue>> {
+    let mut body = returned_body_with_conditional_writes(checker, function, true)?;
+    scoped_observers::observe(checker, &mut body);
+    Some(Shared::new(body))
 }
 
 fn returned_body_with_conditional_writes(

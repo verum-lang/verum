@@ -49,6 +49,10 @@ fn check(body: &str, reverse: bool) -> (TypeChecker, List<Text>) {
 }
 
 fn check_with_tasks(body: &str, reverse: bool, tasks: &str) -> (TypeChecker, List<Text>) {
+    check_with_providers(body, reverse, tasks, FUTURE)
+}
+
+fn check_with_providers(body: &str, reverse: bool, tasks: &str, future: &str) -> (TypeChecker, List<Text>) {
     let consumer = format!("{MOUNTS}\n{body}");
     let mut checker = TypeChecker::new();
     checker.register_primitives();
@@ -56,9 +60,10 @@ fn check_with_tasks(body: &str, reverse: bool, tasks: &str) -> (TypeChecker, Lis
     checker.set_current_module_path("demo.main");
     let mut registry = ModuleRegistry::new();
     let mut providers = [
-        ("core.async.future", FUTURE),
+        ("core.async.future", future),
         ("demo.tasks", tasks),
         ("demo.foreign", FOREIGN),
+        ("core.base.protocols", "public type Drop is protocol { fn drop(&mut self); };"),
     ];
     let consumer_file = FileId::new(providers.len() as u32);
     let consumer_id = ModuleId::new(providers.len() as u32);
@@ -443,6 +448,86 @@ fn await_tracks_the_source_of_a_concrete_poll_result() {
                     !errors.is_empty() && errors.iter().all(|e| e.as_str().split_whitespace().nth(1) == Some(code)),
                     "{source}: {errors:?}"
                 ),
+            }
+        }
+    }
+}
+
+#[test]
+fn a_poll_observer_can_pass_existing_data_to_its_stored_callback() {
+    let source = r#"
+        mount core.async.future.{Poll,Context};
+        type Job is { external: &Int, local: Int };
+        implement Future for Job {
+            type Output = &Int;
+            fn poll(&mut self, clock: &mut Context) -> Poll<&Int> {
+                clock.signal().notify();
+                Poll.Ready(self.external)
+            }
+        }
+        async fn read(input: &Int) -> &Int { Job { external: input, local: 3 }.await }
+    "#;
+    for (argument, signature, result, permitted) in [
+        ("self.number", "Int", "self.external", true),
+        ("&self.number", "&Int", "self.external", false),
+        ("self.number", "Int", "&self.local", false),
+    ] {
+        let observer = format!(r#"
+            public type Signal is {{ number: Int, emit: fn({signature}) -> Unit }};
+            implement Signal {{ public fn notify(&self) {{ (self.emit)({argument}); }} }}
+            public type Context is {{ active: &Signal }};
+            implement Context {{ public fn signal(&self) -> &Signal {{ self.active }} }}
+        "#);
+        let future = FUTURE.replace("public type Context is ();", &observer);
+        for reverse in [false, true] {
+            let (_, errors) = check_with_providers(&source.replace("self.external", result), reverse, TASKS, &future);
+            if permitted {
+                assert!(errors.is_empty(), "{argument}, {result}: {errors:?}");
+            } else {
+                assert!(!errors.is_empty() && errors.iter().all(|error|
+                    error.as_str().split_whitespace().nth(1) == Some("E312")), "{argument}, {result}: {errors:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_copied_notification_record_requires_known_cleanup() {
+    let source = r#"
+        mount core.async.future.{Poll,Context};
+        type Job is { external: &Int };
+        implement Future for Job {
+            type Output = &Int;
+            fn poll(&mut self, clock: &mut Context) -> Poll<&Int> {
+                clock.signal().notify();
+                Poll.Ready(self.external)
+            }
+        }
+        async fn read(input: &Int) -> &Int { Job { external: input }.await }
+    "#;
+    for (destruction, accepted) in [
+        ("", true),
+        ("implement Drop for Message { fn drop(&mut self) {} }", false),
+    ] {
+        let observers = format!(r#"
+            public type Message is {{ number: Int, emit: fn(Int) -> Unit }};
+            {destruction}
+            public type Signal is {{ item: Message }};
+            implement Signal {{ public fn notify(&self) {{
+                let message: Message = self.item;
+                (message.emit)(message.number);
+            }} }}
+            public type Context is {{ active: &Signal }};
+            implement Context {{ public fn signal(&self) -> &Signal {{ self.active }} }}
+        "#);
+        let provider = format!("mount core.base.protocols.Drop; {}", FUTURE.replace("public type Context is ();", &observers));
+        for reverse in [false, true] {
+            let (_, errors) = check_with_providers(source, reverse, TASKS, &provider);
+            if accepted {
+                assert!(errors.is_empty(), "{errors:?}");
+            } else {
+                assert!(!errors.is_empty() && errors.iter().all(|error|
+                    error.as_str().split_whitespace().nth(1) == Some("E312")), "{errors:?}");
             }
         }
     }

@@ -920,7 +920,7 @@ impl TypeChecker {
         if arity == 0 {
             super::returned_values::returned_value(&checker, method)
         } else {
-            super::returned_values::borrowed_operand_body(&checker, method)
+            super::returned_values::borrowed_operand_body(&mut checker, method)
         }
     }
 }

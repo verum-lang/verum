@@ -30,6 +30,15 @@ async fn pick<A: Future<Output = &Int>, B: Future<Output = &Int>>(left: A, right
     select biased { a = left.await => *a, b = right.await => *b }
 }
 
+fn probe_concrete_wake() -> Int {
+    let first = 41;
+    let second = 32;
+    async {
+        *Cursor { remaining: 1, result: &first }.await +
+            *Cursor { remaining: 2, result: &second }.await
+    }
+}
+
 fn probe_forwarded() -> Int {
     let first = 41;
     let second = 32;

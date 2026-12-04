@@ -221,7 +221,7 @@ impl TypeChecker {
                 let body = if inputs.is_empty() {
                     crate::infer::returned_values::returned_value(&checker, function)
                 } else {
-                    crate::infer::returned_values::borrowed_operand_body(&checker, function)
+                    crate::infer::returned_values::borrowed_operand_body(&mut checker, function)
                 }?;
                 *remaining = remaining.checked_sub(body.nodes.len())?;
                 if !matches!(body.nodes.get(body.result), Some(Node::SelectedCall { .. })) {
