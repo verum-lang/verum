@@ -295,6 +295,19 @@ impl VbcCodegen {
         }
         if !projected { return unrefined(); }
         let Some(receiver) = descriptor.source_receiver.as_ref() else { return unrefined(); };
+        // A materialized default retains the protocol application in which its
+        // signature was written. Resolve Self's members through that hierarchy
+        // before considering homonymous assignments on the concrete receiver.
+        if let Some(application) = self.default_method_protocols.get(&function.id) {
+            let mut bounds = verum_common::Map::new();
+            bounds.insert(receiver.clone(), List::from_single(self.declared_protocol_application(application)?.into()));
+            let qualified = self.qualify_bound_projections(ty, &bounds)?;
+            if qualified != *ty {
+                let normalized = DeclarationEqualities::default().normalize(self, &qualified).ok()?;
+                return super::formal_parameters::resolved(&normalized, &function.type_param_ids, 0)
+                    .then_some(normalized);
+            }
+        }
         let Some(parent) = descriptor.parent_type.and_then(|id| self.type_by_id(id))
             else { return unrefined(); };
         let owner = match descriptor.origin_module {

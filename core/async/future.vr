@@ -152,7 +152,7 @@ fn poll_mapped<Fut: Future, F: fn(Fut.Output) -> T, T>(
     }
 }
 
-implement<Fut: Future, F: fn(Fut.Output) -> T, T> Future for MapFuture<Fut, F> {
+implement<A, Fut: Future<Output = A>, F: fn(A) -> T, T> Future for MapFuture<Fut, F> {
     type Output = T;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<T> {

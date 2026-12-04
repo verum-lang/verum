@@ -89,6 +89,39 @@ fn run_in(owner: &str, body: &str, expected: i64) {
 }
 
 #[test]
+fn inherited_callback_uses_its_declaring_protocols_member() {
+    let source = r#"
+type Source is protocol { type Item; fn read(&self) -> Self.Item; };
+type Transform is protocol extends Source {
+    fn apply_value<T, F: fn(Self.Item) -> T>(self, callback: F) -> T {
+        callback(self.read())
+    }
+};
+type Caption is protocol { type Item; };
+type Meter is { value: Int };
+implement Source for Meter {
+    type Item = Int;
+    fn read(&self) -> Int { self.value }
+}
+implement Caption for Meter { type Item = Text; }
+implement<S: Source> Transform for S {}
+fn add(value: Int) -> Int { value + 32 }
+fn probe() -> Int {
+    let meter = Meter { value: 41 };
+    meter.apply_value<Int, fn(Int) -> Int>(add)
+}
+"#;
+    run(source, 73);
+    for bootstrap in [false, true] {
+        let wrong_input = source.replace("fn add(value: Int) -> Int { value + 32 }",
+            "fn add(value: Text) -> Int { 73 }").replace("apply_value<Int, fn(Int)", "apply_value<Int, fn(Text)");
+        assert!(compile(&wrong_input, bootstrap).is_err());
+        let wrong_result = source.replace("apply_value<Int, fn(Int)", "apply_value<Text, fn(Int)");
+        assert!(compile(&wrong_result, bootstrap).is_err());
+    }
+}
+
+#[test]
 fn await_and_select_poll_the_future_bound_of_the_actual_operand() {
     run_in("core.async.future", r#"
 type Count is { wait: Int, result: Int };

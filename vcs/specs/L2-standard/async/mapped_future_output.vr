@@ -1,0 +1,34 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, future, associated-types
+
+module app.mapped_future_output;
+
+mount core.async.future.{Future, FutureExt};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type Reading is { pending: Int, value: Int };
+
+implement Future for Reading {
+    type Output = Int;
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if self.pending > 0 {
+            self.pending -= 1;
+            cx.waker().wake_by_ref();
+            return Poll.Pending;
+        }
+        Poll.Ready(self.value)
+    }
+}
+
+fn adjust(value: Int) -> Int { value + 32 }
+
+fn probe_value() -> Int {
+    let reading = Reading { pending: 2, value: 41 };
+    async { reading.map(adjust).await }
+}
+
+fn main() { assert_eq(probe_value(), 73); }

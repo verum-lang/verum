@@ -88,7 +88,7 @@ impl VbcCodegen {
             if signature.name.name != name.name || signature.is_method() {
                 return Err(invalid());
             }
-            if self.default_method_protocols.get(&id) != Some(&member.owner) {
+            if self.default_method_protocols.get(&id).and_then(|application| application.protocol) != Some(member.owner) {
                 let declaration = source.declaration().map_err(|_| invalid())?;
                 if descriptor
                     .origin_module

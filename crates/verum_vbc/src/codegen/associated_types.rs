@@ -123,7 +123,7 @@ impl VbcCodegen {
             .map(|(_, value)| value)
     }
 
-    fn proven_member_and_method(
+    pub(super) fn proven_member_and_method(
         &mut self, actual: &TypeRef, protocol: TypeId, args: &[TypeRef], member: &str,
         method_slot: Option<usize>, depth: usize, remaining: &mut usize,
     ) -> Option<(Option<crate::module::FunctionId>, TypeRef)> {

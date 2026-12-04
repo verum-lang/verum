@@ -1131,7 +1131,7 @@ pub struct VbcCodegen {
     /// Whether a checked indexed List declaration selects runtime storage or a specialized body.
     indexed_list_members: Map<(Text, verum_ast::Span), bool>,
     /// The declaring protocol of each locally registered default body.
-    default_method_protocols: HashMap<FunctionId, crate::types::TypeId>,
+    default_method_protocols: HashMap<FunctionId, std::sync::Arc<protocol_applications::ProtocolApplication>>,
 
     /// FN-BOUND-CARRY (T0701 next-leg): the CURRENT impl block's AST
     /// generic params, armed around the impl-item compile loop.  The
@@ -3981,8 +3981,9 @@ impl VbcCodegen {
             let id = self.with_deferred_method_scope(&method, |codegen| {
                 codegen.register_impl_function(default_func, type_name, &method.implementation.declaration.ordered_generics)
             }).map_err(|error| error.with_context(format!("in inherited signature {full_method_name}")))?;
-            if let Some(protocol) = method.protocol_owner() {
-                self.default_method_protocols.insert(id, protocol);
+            if let Some(application) = method.implementation.protocol.as_ref()
+                && application.protocol.is_some() {
+                self.default_method_protocols.insert(id, application.clone());
             }
             if let Some((row, slot)) = blanket_slot {
                 self.pending_blanket_rows[row].implementation.methods[slot] = id.0;

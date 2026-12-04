@@ -105,7 +105,7 @@ impl VbcCodegen {
             .as_ref()
             .and_then(|owner| self.ctx.lookup_function_in_scope(&format!("{owner}.poll")));
         let local = self.ctx.lookup_function_in_scope(&format!("{leaf}.poll"));
-        let (method, nominal, bindings) = [canonical, local]
+        let (method, nominal, mut bindings) = [canonical, local]
             .into_iter()
             .flatten()
             .filter_map(|method| {
@@ -144,7 +144,16 @@ impl VbcCodegen {
         // With open arguments the implementation declares which protocol owns
         // each nested member. Discharge its bounds in the caller's scope.
         let output_type = if crate::mono::is_concrete_type(&future_type) {
-            self.associated_future_output(&future_type, 0)
+            self.associated_future_output(&future_type, 0).or_else(|| {
+                let owner = self.nominal_protocol_role(&future_type, WellKnownProtocol::Future)?;
+                let names = self.implementation_member_names(self.type_by_id(owner), std::iter::empty()).ok()?;
+                let slot = names.iter().position(|name| name.as_str() == "poll")?;
+                let mut remaining = crate::types::MAX_TYPE_REF_NODES;
+                let (selected, output) = self.proven_member_and_method(
+                    &future_type, owner, &[], "Output", Some(slot), 0, &mut remaining,
+                )?;
+                (selected == Some(method.id)).then_some(output)
+            })
         } else {
             let protocol = self.future_implementation_for_type(owner_id).map(|row| row.protocol);
             let mut remaining = crate::types::MAX_TYPE_REF_NODES;
@@ -153,6 +162,10 @@ impl VbcCodegen {
                 &mut remaining,
             ))
         }.ok_or_else(|| CodegenError::internal("Future.Output has no ownership declaration"))?;
+        if method.type_param_ids.iter().any(|id| bindings.get(*id).is_none()) {
+            self.complete_declared_callable_arguments(&method, &mut bindings)
+                .ok_or_else(|| CodegenError::internal("Future.poll callable bounds cannot be satisfied"))?;
+        }
         let type_args = method
             .type_param_ids
             .iter()

@@ -340,10 +340,10 @@ impl VbcCodegen {
             if let Some(slot) = parameter.witness_slot { scope.insert(parameter.name.clone(), slot.0); }
         }
         let mut substitution = super::source_substitution::SourceTypeSubstitution::default();
-        let owner = if let Some(protocol) = self.default_method_protocols.get(&function.id) {
-            let declaration = self.type_by_id(*protocol)?;
+        let owner = if let Some(protocol) = self.default_method_protocols.get(&function.id).and_then(|application| application.protocol) {
+            let declaration = self.type_by_id(protocol)?;
             let arguments = &row.application.as_ref()?.arguments;
-            if *protocol != TypeId(row.protocol.0) || declaration.type_params.len() != arguments.len() { return None; }
+            if protocol != TypeId(row.protocol.0) || declaration.type_params.len() != arguments.len() { return None; }
             for (parameter, ty) in declaration.type_params.iter().zip(arguments) {
                 substitution.insert(self.ctx.strings.get(parameter.name.0 as usize)?.clone(),
                     super::ImplReceiverWitness { ty: ty.clone(), semantic: true });
