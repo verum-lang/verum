@@ -2,7 +2,8 @@
 module core.sys.darwin.signal_watch;
 
 mount core.sys.common.OSError;
-mount core.sys.darwin.errno.{EBADF, EBUSY, EIO};
+mount core.sys.darwin.errno.{EBADF, EBUSY, EINVAL, EIO};
+mount core.sys.signal.{reserve_disposition, release_disposition};
 mount core.sys.darwin.libsystem.{
     DarwinTimespec, KEvent, Sigaction,
     EV_ADD, EV_CLEAR, EV_ERROR, EVFILT_SIGNAL,
@@ -28,11 +29,18 @@ implement SignalWatch {
 
     /// The caller must own this disposition exclusively and restore it before dropping the watch.
     public unsafe fn install(&mut self, number: Int32) -> Result<(), OSError> {
+        if number < 1 || number > 31 { return Result.Err(OSError.from_code(EINVAL)); }
         if self.descriptor >= 0 {
             if self.number == number { return Result.Ok(()); }
             return Result.Err(OSError.from_code(EBUSY));
         }
+        if !reserve_disposition(number as Int) { return Result.Err(OSError.from_code(EBUSY)); }
+        let installed = self.install_reserved(number);
+        if installed.is_err() { release_disposition(number as Int); }
+        installed
+    }
 
+    fn install_reserved(&mut self, number: Int32) -> Result<(), OSError> {
         let fd = unsafe { kqueue() };
         if fd < 0 { return Result.Err(OSError.from_code(errno())); }
         let change = KEvent {
@@ -88,6 +96,7 @@ implement SignalWatch {
             return Result.Err(OSError.from_code(errno()));
         }
         let fd = self.descriptor;
+        release_disposition(self.number as Int);
         self.descriptor = -1;
         self.number = 0;
         if unsafe { close(fd) } < 0 { return Result.Err(OSError.from_code(errno())); }

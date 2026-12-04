@@ -61,7 +61,11 @@
 )
 module core.sys.signal;
 
-mount core.sync.atomic.{AtomicBool, MemoryOrdering};
+mount core.sync.atomic.{AtomicBool, AtomicU64, MemoryOrdering};
+@cfg(target_os = "linux")
+mount core.sys.linux.signal_watch.SignalWatch;
+@cfg(target_os = "macos")
+mount core.sys.darwin.signal_watch.SignalWatch;
 
 // =============================================================================
 // Platform-Specific FFI
@@ -81,7 +85,7 @@ mount core.sync.atomic.{AtomicBool, MemoryOrdering};
 //     involvement — kernel32 is the no-libc-allowed boundary on Windows).
 
 @cfg(target_os = "linux")
-mount super.linux.syscall.{kill, getpid};
+mount super.linux.syscall.{kill, getpid, syscall_raw, SYS_RT_SIGACTION};
 
 @cfg(target_os = "windows")
 @intrinsic("kernel32.SetConsoleCtrlHandler")
@@ -354,6 +358,57 @@ const MAX_SIGNALS: Int = 64;
 /// 0 means no handler registered.
 static mut SIGNAL_HANDLERS: [Int; 64] = [0; 64];
 
+/// Owns the process disposition and the callback that receives its notifications.
+/// The callback runs synchronously on the thread that calls dispatch_pending.
+@cfg(any(target_os = "linux", target_os = "macos"))
+public type affine SignalRegistration is {
+    sig: Signal,
+    watch: SignalWatch,
+    handler: fn(),
+};
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+implement SignalRegistration {
+    public fn install(sig: Signal, handler: fn()) -> Result<SignalRegistration, SignalError> {
+        if !sig.is_catchable() { return Result.Err(SignalError.Uncatchable(sig)); }
+        let number = sig.to_raw();
+        let mut watch = SignalWatch.new();
+        // SAFETY: SignalWatch reserves this disposition until close or drop.
+        match unsafe { watch.install(number as Int32) } {
+            Result.Ok(()) => Result.Ok(SignalRegistration { sig, watch, handler }),
+            Result.Err(_) => Result.Err(SignalError.RegistrationFailed(number)),
+        }
+    }
+
+    /// Replace the callback for subsequent drains, including notifications already waiting.
+    public fn replace(mut self, handler: fn()) -> SignalRegistration {
+        self.handler = handler;
+        self
+    }
+
+    /// Deliver one coalesced notification. A quiet watch returns false.
+    public fn dispatch_pending(&self) -> Result<Bool, SignalError> {
+        match self.watch.take() {
+            Result.Ok(0) => Result.Ok(false),
+            Result.Ok(_) => { (self.handler)(); Result.Ok(true) },
+            Result.Err(_) => Result.Err(SignalError.RegistrationFailed(self.sig.to_raw())),
+        }
+    }
+
+    /// Restore the disposition that was in force at installation.
+    public fn close(&mut self) -> Result<(), SignalError> {
+        match self.watch.restore() {
+            Result.Ok(()) => Result.Ok(()),
+            Result.Err(_) => Result.Err(SignalError.RegistrationFailed(self.sig.to_raw())),
+        }
+    }
+}
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+implement Drop for SignalRegistration {
+    fn drop(&mut self) { let _ = self.watch.restore(); }
+}
+
 /// Register a handler for the given signal.
 ///
 
@@ -407,22 +462,7 @@ public fn on_signal(sig: Signal, handler: fn()) -> Result<(), SignalError> {
 
 /// Remove a previously registered signal handler, restoring default behavior.
 public fn reset_signal(sig: Signal) -> Result<(), SignalError> {
-    let signum = sig.to_raw();
-    if signum < 0 || signum >= MAX_SIGNALS {
-        return Result.Err(SignalError.InvalidSignal(signum));
-    }
-
-    unsafe {
-        SIGNAL_HANDLERS[signum] = 0;
-    }
-
-    @cfg(any(target_os = "linux", target_os = "macos"))
-    {
-        // SIG_DFL = 0
-        signal(signum, 0 as fn(Int));
-    }
-
-    Result.Ok(())
+    set_disposition(sig, false)
 }
 
 /// Ignore a signal.
@@ -437,19 +477,53 @@ public fn reset_signal(sig: Signal) -> Result<(), SignalError> {
 /// ignore_signal(Signal.Pipe); // Prevent SIGPIPE crashes
 /// ```
 public fn ignore_signal(sig: Signal) -> Result<(), SignalError> {
+    set_disposition(sig, true)
+}
+
+// An installed watch owns the previous disposition until it restores it.
+// One-shot raw exchanges acquire the same bit for the duration of sigaction.
+static OWNED_DISPOSITIONS: AtomicU64 = AtomicU64.new(0);
+
+pub(in core) fn reserve_disposition(number: Int) -> Bool {
+    if number < 1 || number > 64 { return false; }
+    let bit = 1_u64 << ((number - 1) as UInt64);
+    (OWNED_DISPOSITIONS.fetch_or(bit, MemoryOrdering.AcqRel) & bit) == 0
+}
+
+pub(in core) fn release_disposition(number: Int) {
+    let bit = 1_u64 << ((number - 1) as UInt64);
+    let _ = OWNED_DISPOSITIONS.fetch_and(!bit, MemoryOrdering.Release);
+}
+
+fn set_disposition(sig: Signal, ignored: Bool) -> Result<(), SignalError> {
     if !sig.is_catchable() {
         return Result.Err(SignalError.Uncatchable(sig));
     }
-
     let signum = sig.to_raw();
-
     @cfg(any(target_os = "linux", target_os = "macos"))
     {
-        // SIG_IGN = 1
-        signal(signum, 1 as fn(Int));
+        if !reserve_disposition(signum) {
+            return Result.Err(SignalError.RegistrationFailed(signum));
+        }
+        defer release_disposition(signum);
+        @cfg(target_os = "macos")
+        {
+            let installed = core.sys.darwin.libsystem.set_signal_ignored(signum as Int32, ignored);
+            if !installed { return Result.Err(SignalError.RegistrationFailed(signum)); }
+        }
+        @cfg(target_os = "linux")
+        {
+            // x86_64 and aarch64 have four native words: handler, flags,
+            // restorer and kernel mask. SIG_DFL and SIG_IGN have no user entry.
+            let word: USize = if ignored { 1 } else { 0 };
+            let action: [USize; 4] = [word, 0, 0, 0];
+            let status = unsafe { syscall_raw(SYS_RT_SIGACTION, signum, action.as_ptr() as Int, 0, 8, 0, 0) };
+            if status < 0 { return Result.Err(SignalError.RegistrationFailed(signum)); }
+        }
+        return Result.Ok(());
     }
-
-    Result.Ok(())
+    @cfg(not(any(target_os = "linux", target_os = "macos")))
+    { Result.Err(SignalError.Unsupported(sig)) }
 }
 
 /// Send a signal to the current process.

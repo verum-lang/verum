@@ -1,5 +1,6 @@
 mount core.sys.darwin.signal_watch.SignalWatch;
-mount core.sys.signal.{Signal, raise_signal};
+mount core.sys.signal.{Signal, SignalRegistration, ignore_signal, raise_signal, reset_signal};
+mount core.sync.atomic.{AtomicU64, MemoryOrdering};
 
 @cfg(target_os = "macos")
 @ffi("libSystem.B.dylib")
@@ -37,10 +38,42 @@ fn public_raise_reaches_a_kernel_watch() {
     let mut watch = SignalWatch.new();
     let number = Signal.Winch.to_raw() as Int32;
     assert(unsafe { watch.install(number) } is Result.Ok(_));
+    let mut second = SignalWatch.new();
+    assert(unsafe { second.install(number) } is Result.Err(_));
+    assert(reset_signal(Signal.Winch) is Result.Err(_));
+    assert(ignore_signal(Signal.Winch) is Result.Err(_));
     assert(watch.take() is Result.Ok(0));
     assert(raise_signal(Signal.Winch) is Result.Ok(_));
     assert(watch.take() is Result.Ok(1));
     assert(watch.take() is Result.Ok(0));
     assert(watch.restore() is Result.Ok(_));
     assert(watch.take() is Result.Err(_));
+}
+
+@cfg(target_os = "macos")
+static CALLBACK_COUNT: AtomicU64 = AtomicU64.new(0);
+
+@cfg(target_os = "macos")
+fn count_seven() { let _ = CALLBACK_COUNT.fetch_add(7, MemoryOrdering.Relaxed); }
+
+@cfg(target_os = "macos")
+@test
+fn a_pending_signal_uses_the_replacement_callback() {
+    CALLBACK_COUNT.store(0, MemoryOrdering.Relaxed);
+    let amount: UInt64 = 3;
+    let mut registration = match SignalRegistration.install(Signal.Winch, || {
+        let _ = CALLBACK_COUNT.fetch_add(amount, MemoryOrdering.Relaxed);
+    }) {
+        Result.Ok(value) => value,
+        Result.Err(_) => panic("signal installation failed"),
+    };
+    assert(registration.dispatch_pending() is Result.Ok(false));
+    assert(raise_signal(Signal.Winch) is Result.Ok(_));
+    assert(registration.dispatch_pending() is Result.Ok(true));
+    assert_eq(CALLBACK_COUNT.load(MemoryOrdering.Relaxed), 3);
+    assert(raise_signal(Signal.Winch) is Result.Ok(_));
+    let mut replacement = registration.replace(count_seven);
+    assert(replacement.dispatch_pending() is Result.Ok(true));
+    assert_eq(CALLBACK_COUNT.load(MemoryOrdering.Relaxed), 10);
+    assert(replacement.close() is Result.Ok(_));
 }

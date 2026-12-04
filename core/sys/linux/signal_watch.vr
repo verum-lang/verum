@@ -3,6 +3,7 @@ module core.sys.linux.signal_watch;
 
 mount core.sys.common.OSError;
 mount core.sys.linux.errno.{EBADF, EBUSY, EINVAL};
+mount core.sys.signal.{reserve_disposition, release_disposition};
 
 @intrinsic("linux_signal_install") unsafe fn reserve(number: Int) -> Int;
 @intrinsic("linux_signal_take") unsafe fn drain(ticket: Int) -> Int;
@@ -25,8 +26,12 @@ implement SignalWatch {
             if ((self.ticket - 1) % 64) + 1 == number as Int { return Result.Ok(()); }
             return Result.Err(OSError.from_code(EBUSY));
         }
+        if !reserve_disposition(number as Int) { return Result.Err(OSError.from_code(EBUSY)); }
         let ticket = unsafe { reserve(number as Int) };
-        if ticket < 0 { return Result.Err(OSError.from_code(-ticket)); }
+        if ticket < 0 {
+            release_disposition(number as Int);
+            return Result.Err(OSError.from_code(-ticket));
+        }
         self.ticket = ticket;
         Result.Ok(())
     }
@@ -43,6 +48,7 @@ implement SignalWatch {
         if self.ticket == 0 { return Result.Ok(()); }
         let result = unsafe { release(self.ticket) };
         if result < 0 { return Result.Err(OSError.from_code(-result)); }
+        release_disposition(((self.ticket - 1) % 64) + 1);
         self.ticket = 0;
         Result.Ok(())
     }

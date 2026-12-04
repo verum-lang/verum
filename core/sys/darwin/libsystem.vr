@@ -593,9 +593,10 @@ extern {
     // Signals
     // =========================================================================
 
-    /// Set signal handler. C: `sig_t signal(int sig, sig_t func);`
-    /// (`sig_t = void (*)(int)`). All `int`-typed slots → Int32.
-    fn signal(signum: Int32, handler: fn(Int32)) -> fn(Int32);
+    // Darwin accepts the pointer sentinels SIG_DFL and SIG_IGN and returns
+    // the previous disposition or SIG_ERR. This entry never takes a Verum callback.
+    @ffi_name("signal")
+    fn signal_disposition(signum: Int32, action: *const Byte) -> *const Byte;
 
     /// Signal action. C: `int sigaction(int signum, const struct sigaction
     /// *act, struct sigaction *oldact);`.
@@ -753,6 +754,13 @@ public type KEvent is {
     /// An opaque pointer-sized cookie passed through to the caller.
     public udata: USize,
 };
+
+/// Select the system's default or ignored disposition for one signal.
+public(in core.sys) fn set_signal_ignored(signum: Int32, ignored: Bool) -> Bool {
+    let action = if ignored { 1 as *const Byte } else { 0 as *const Byte };
+    let previous = unsafe { signal_disposition(signum, action) };
+    previous as Int != -1
+}
 
 /// A zero-initialized kevent for an input or output slot.
 public fn kevent_zeroed() -> KEvent {
