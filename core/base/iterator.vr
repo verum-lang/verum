@@ -1349,7 +1349,7 @@ implement<I: FusedIterator, U: Iterator, F: fn(I.Item) -> U> FusedIterator for F
 implement<I: FusedIterator, U: Iterator> FusedIterator for FlattenIter<I, U> {}
 
 /// InterleaveIter is fused if both inner iterators are fused.
-implement<A: FusedIterator, B: FusedIterator> FusedIterator for InterleaveIter<A, B> {}
+implement<T, A: FusedIterator<Item = T>, B: FusedIterator<Item = T>> FusedIterator for InterleaveIter<A, B> {}
 
 /// IntersperseWithIter is fused if inner iterator is fused.
 implement<I: FusedIterator, G: fn() -> I.Item> FusedIterator for IntersperseWithIter<I, G> {}
@@ -2124,14 +2124,14 @@ implement<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for Interlea
         if self.turn_a {
             self.turn_a = false;
             match self.a.next() {
-                Maybe.Some(x) => Maybe.Some(x),
-                Maybe.None => self.b.next(),
+                Maybe.Some(x) => return Maybe.Some(x),
+                Maybe.None => return self.b.next(),
             }
         } else {
             self.turn_a = true;
             match self.b.next() {
-                Maybe.Some(x) => Maybe.Some(x),
-                Maybe.None => self.a.next(),
+                Maybe.Some(x) => return Maybe.Some(x),
+                Maybe.None => return self.a.next(),
             }
         }
     }

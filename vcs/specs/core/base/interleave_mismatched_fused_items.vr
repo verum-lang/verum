@@ -1,0 +1,25 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E405
+// @tags: iterator, associated-types
+module incompatible_interleave;
+mount core.base.iterator.{Iterator, FusedIterator, InterleaveIter};
+mount core.base.maybe.Maybe;
+
+type Numbers is ();
+implement Iterator for Numbers {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> { Maybe.None }
+}
+implement FusedIterator for Numbers {}
+
+type Flags is ();
+implement Iterator for Flags {
+    type Item = Bool;
+    fn next(&mut self) -> Maybe<Bool> { Maybe.None }
+}
+implement FusedIterator for Flags {}
+
+fn require_fused<I: FusedIterator>(cursor: &I) {}
+fn incompatible(cursor: &InterleaveIter<Numbers, Flags>) { require_fused(cursor); }

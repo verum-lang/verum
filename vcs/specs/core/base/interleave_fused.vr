@@ -1,0 +1,53 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, associated-types
+module public_fused_adapters;
+mount core.base.iterator.{Iterator, FusedIterator};
+mount core.base.maybe.Maybe;
+
+type Digits is { current: Int, end: Int };
+
+implement Iterator for Digits {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        if self.current > self.end { return Maybe.None; }
+        let value = self.current;
+        self.current += 1;
+        Maybe.Some(value)
+    }
+}
+implement FusedIterator for Digits {}
+
+fn require_fused<I: FusedIterator>(cursor: &I) {}
+fn digit(step: Maybe<Int>) -> Int {
+    match step { Maybe.Some(value) => value, Maybe.None => -1 }
+}
+
+fn probe_short_second() -> Int {
+    let mut both = (Digits { current: 1, end: 3 }).interleave(Digits { current: 7, end: 7 });
+    require_fused(&both);
+    let first = digit(both.next());
+    let second = digit(both.next());
+    let third = digit(both.next());
+    let fourth = digit(both.next());
+    let end = digit(both.next());
+    let still_done = digit(both.next());
+    if first == 1 && second == 7 && third == 2 && fourth == 3 && end == -1 && still_done == -1 { 73 } else { 1 }
+}
+
+fn probe_empty_first() -> Int {
+    let mut both = (Digits { current: 1, end: 0 }).interleave(Digits { current: 7, end: 8 });
+    require_fused(&both);
+    let first = digit(both.next());
+    let second = digit(both.next());
+    let end = digit(both.next());
+    let still_done = digit(both.next());
+    if first == 7 && second == 8 && end == -1 && still_done == -1 { 73 } else { 1 }
+}
+
+fn main() {
+    assert_eq(probe_short_second(), 73);
+    assert_eq(probe_empty_first(), 73);
+}
