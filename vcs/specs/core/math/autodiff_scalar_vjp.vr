@@ -1,0 +1,46 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: math, autodiff, gradient
+
+module autodiff_scalar_vjp;
+
+mount core.math.autodiff.{VJPResult, vjp};
+
+fn square(x: Float) -> Float { x * x }
+fn three(x: Float) -> Float { 3.0 }
+fn cubic(x: Float) -> Float { x * x * x - 4.0 * x + 1.0 }
+
+fn probe_repeated_seeds() -> Int {
+    let result: VJPResult<Float, Float> = vjp(square, 3.0);
+    assert(*result.primal() == 9.0);
+    assert(result.pullback(1.0) == 6.0);
+    assert(result.pullback(-2.0) == -12.0);
+    assert(result.pullback(0.0) == 0.0);
+    assert(result.pullback(1.0) == 6.0);
+    1
+}
+
+fn probe_constant() -> Int {
+    let result: VJPResult<Float, Float> = vjp(three, 3.0);
+    assert(*result.primal() == 3.0);
+    assert(result.pullback(1.0) == 0.0);
+    1
+}
+
+fn probe_independent_inputs() -> Int {
+    let positive: VJPResult<Float, Float> = vjp(cubic, 2.0);
+    let negative: VJPResult<Float, Float> = vjp(cubic, -1.0);
+    assert(*positive.primal() == 1.0);
+    assert(*negative.primal() == 4.0);
+    assert(positive.pullback(-0.5) == -4.0);
+    assert(negative.pullback(3.0) == -3.0);
+    assert(positive.pullback(2.0) == 16.0);
+    1
+}
+
+fn main() {
+    assert(probe_repeated_seeds() == 1);
+    assert(probe_constant() == 1);
+    assert(probe_independent_inputs() == 1);
+}
