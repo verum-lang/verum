@@ -5,6 +5,8 @@
 pub(super) mod callable;
 #[path = "instruction_flow/packed.rs"]
 mod packed;
+#[path = "instruction_flow/foreign.rs"]
+pub(in crate::llvm) mod foreign;
 #[path = "instruction_flow/integer.rs"]
 mod integer;
 #[path = "instruction_flow/type_tests.rs"]

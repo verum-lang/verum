@@ -350,19 +350,15 @@ const POSIX_SYSCALLS: &[SyscallSig] = &[
         variadic: false,
     },
     // ── kqueue event loop (darwin io-engine) ────────────────────────
-    // Dual-declared: `ensure_kqueue_declared` (platform_ir, all-i64)
-    // vs the libsystem.vr externs (Int32 widths). All emit-side calls
-    // route through the adaptive call helper, so either spelling makes
-    // valid IR — the registry entry pins WHICH one deterministically.
-    // C: int kqueue(void)
-    SyscallSig { name: "kqueue", args: &[], ret: AbiTy::I64, variadic: false },
+    // sys/event.h declares file descriptors, counts and results as C int.
+    SyscallSig { name: "kqueue", args: &[], ret: AbiTy::I32, variadic: false },
     // C: int kevent(int kq, const struct kevent *changelist, int nchanges,
     //               struct kevent *eventlist, int nevents,
     //               const struct timespec *timeout)
     SyscallSig {
         name: "kevent",
-        args: &[AbiTy::I64, AbiTy::Ptr, AbiTy::I64, AbiTy::Ptr, AbiTy::I64, AbiTy::Ptr],
-        ret: AbiTy::I64,
+        args: &[AbiTy::I32, AbiTy::Ptr, AbiTy::I32, AbiTy::Ptr, AbiTy::I32, AbiTy::Ptr],
+        ret: AbiTy::I32,
         variadic: false,
     },
     // ── Socket metadata ──────────────────────────────────────────────

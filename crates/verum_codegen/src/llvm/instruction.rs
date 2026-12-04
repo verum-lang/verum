@@ -39,6 +39,7 @@ mod callable_lifecycle;
 mod target_query;
 mod environment;
 mod field_carrier;
+mod foreign_record;
 mod flat_record;
 mod integer_width;
 mod tensor_indices;
@@ -34101,6 +34102,8 @@ fn lower_ffi_extended<'ctx>(
             // (register to copy into, stack slot the callee was given)
             let mut pending_writebacks = Vec::new();
             let mut record_inputs = verum_common::Map::new();
+            let mut packed_arguments = verum_common::List::new();
+            let mut packed_writebacks = verum_common::List::new();
             let expected_param_types: Vec<_> = llvm_fn.get_type().get_param_types();
             for i in 0..arg_count {
                 let arg_reg = arg_regs[i];
@@ -34173,13 +34176,10 @@ fn lower_ffi_extended<'ctx>(
                 // and pass the slot's address. The copy-back is after the
                 // call.
                 //
-                // STRUCTS ARE NOT HANDLED HERE and are left exactly as they
-                // were: `param_layout_indices[i]` is `Some` for a struct
-                // parameter, and that route needs the C layout copied field
-                // by field rather than a slot — a Verum object's payload is
-                // 8-byte slots, a C struct's is not. Doing half of that
-                // silently is what this guard exists to prevent; the struct
-                // row of the acceptance table stays visibly unfixed.
+                // A declared record takes the layout path first. Its Verum
+                // fields occupy word slots, while C can give the same fields
+                // narrower widths and add padding. The scalar slot path below
+                // serves parameters without a record layout.
                 let is_struct_param = ffi_symbol
                     .signature
                     .param_layout_indices
@@ -34194,6 +34194,33 @@ fn lower_ffi_extended<'ctx>(
                         && layout.fields.iter().enumerate().all(|(index, field)|
                             field.offset as usize == index * 8 && field.size == 8
                                 && field.c_type != CType::StructValue);
+                    if !slot_compatible
+                        && ffi_symbol.signature.param_types.get(i) == Some(&CType::StructPtr)
+                        && ffi_symbol.ownership == verum_vbc::module::FfiOwnership::Borrow
+                        && !ffi_symbol.signature.is_variadic && coerced.is_pointer_value()
+                        && (super::target_triple::target_is_x86_64(ctx.get_module()) || super::target_triple::target_is_aarch64(ctx.get_module()))
+                        && foreign_record::supports_layout(layout)
+                    {
+                        use super::vbc_lowering::instruction_flow::foreign::Storage;
+                        let source = ctx.foreign_record_inputs.get(&(ctx.current_vbc_instr_idx(), verum_vbc::Reg(arg_reg))).copied();
+                        let pointer = match source {
+                            Some(Storage::Null) => coerced.into_pointer_value().get_type().const_null(),
+                            Some(source @ Storage::Record { .. }) => {
+                                let packed = foreign_record::prepare(ctx, vbc_module, layout_index, layout,
+                                    source, coerced.into_pointer_value(), &packed_arguments)?;
+                                if mut_ref_pairs.iter().any(|&(index, _)| usize::from(index) == i) {
+                                    packed_writebacks.push(packed);
+                                }
+                                packed_arguments.push(packed);
+                                packed.address
+                            }
+                            None => return Err(LlvmLoweringError::unsupported(format!(
+                                "native FFI aggregate requires field adaptation: {symbol_name} argument {i} has no selected record storage in {} at instruction {} (r{arg_reg})",
+                                ctx.function().get_name().to_string_lossy(), ctx.current_vbc_instr_idx()))),
+                        };
+                        args.push(pointer.into());
+                        continue;
+                    }
                     if ffi_symbol.signature.param_types.get(i) == Some(&CType::StructValue) || !slot_compatible {
                         return Err(LlvmLoweringError::unsupported(
                             "native FFI aggregate requires field adaptation; this layout is supported by the interpreter only"));
@@ -34394,6 +34421,10 @@ layout is not all-8-byte slots — passed unchanged, still writes the object hea
             // Set calling convention on call site
             call_site.set_call_convention(calling_convention);
             mark_ffi_call_nobuiltin(ctx, call_site);
+
+            for packed in packed_writebacks {
+                packed.copy(ctx, &vbc_module.ffi_layouts[usize::from(packed.layout_index)], true)?;
+            }
 
             // T1403 — copy back what the callee wrote into the slots.
             // Reading happens before the ownership pass below, so a

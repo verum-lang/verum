@@ -635,6 +635,8 @@ pub struct FunctionContext<'a, 'ctx> {
     field_reference_slots: verum_common::Map<u16, PointerValue<'ctx>>,
     pub(super) local_borrow_grants: super::local_borrow_grants::LocalBorrowGrants<'ctx>,
     pub(super) forward_tangents: Option<super::forward_tangents::Frame<'ctx>>,
+    pub(super) foreign_record_inputs: super::vbc_lowering::instruction_flow::foreign::RecordInputs,
+    pub(super) foreign_record_bytes: u32,
     /// First failure from legacy infallible register writes. Lowering boundaries
     /// must reject the function before any incomplete provenance can be used.
     register_write_error: Option<LlvmLoweringError>,
@@ -992,6 +994,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             field_reference_slots: verum_common::Map::new(),
             local_borrow_grants: Default::default(),
             forward_tangents: None,
+            foreign_record_inputs: Default::default(),
+            foreign_record_bytes: 0,
             register_write_error: None,
             len_list_overrides: std::collections::HashSet::new(),
             current_vbc_instr_idx: 0,
@@ -1127,6 +1131,8 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             field_reference_slots: verum_common::Map::new(),
             local_borrow_grants: Default::default(),
             forward_tangents: None,
+            foreign_record_inputs: Default::default(),
+            foreign_record_bytes: 0,
             register_write_error: None,
             len_list_overrides: std::collections::HashSet::new(),
             current_vbc_instr_idx: 0,

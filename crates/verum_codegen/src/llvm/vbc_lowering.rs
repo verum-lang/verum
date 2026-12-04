@@ -62,7 +62,7 @@ use super::context::{CaptureKind, FunctionContext};
 use super::error::{BuildExt, CallSiteExt, LlvmLoweringError, OptionExt, Result};
 use super::instruction::{integer_branch_condition, lower_instruction_with_producers};
 #[path = "instruction_flow.rs"]
-mod instruction_flow;
+pub(in crate::llvm) mod instruction_flow;
 use instruction_flow::InstructionFlow;
 pub(super) use instruction_flow::{field_borrow_needs_address, has_linear_fallthrough, unwind_cleanup_ranges};
 use super::types::{RefTier, TypeLowering};
@@ -2999,6 +2999,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         let flow = InstructionFlow::build(vbc_module, &vbc_func.instructions)?;
         flow.check_context_scopes(&vbc_func.instructions)?;
         let packed_projections = flow.packed_projections(&vbc_func.instructions)?;
+        ctx.foreign_record_inputs = flow.foreign_record_inputs(vbc_module, &vbc_func.instructions, &vbc_func.descriptor)?;
         let callable_inputs = flow.callable_inputs(vbc_module, &vbc_func.instructions, inputs, places)?;
         let entry_is_jump_target = flow.entry_is_target;
         let block_starts = &flow.starts;

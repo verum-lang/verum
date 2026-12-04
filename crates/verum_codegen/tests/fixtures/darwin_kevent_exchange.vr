@@ -1,0 +1,33 @@
+module darwin_kevent_exchange;
+mount core.sys.darwin.libsystem.{KEvent, DarwinTimespec, kqueue, kevent, receive_kevent, kevent_zeroed, close, EV_ADD, EV_ONESHOT, EVFILT_READ, EVFILT_TIMER};
+
+// The parent supplies four bytes through a pipe connected to standard input.
+fn queue_status(fd: Int32) -> Int {
+    let immediate = DarwinTimespec { tv_sec: 0, tv_nsec: 0 };
+    let mut event = kevent_zeroed();
+    if unsafe { receive_kevent(fd, 0 as &unsafe KEvent, 0, &mut event, 1, &immediate) } != 0 { return 1; }
+    let cookie: USize = 0xfedcba9876543210_u64 as USize;
+    let pipe = KEvent { ident: 0, filter: EVFILT_READ, flags: EV_ADD | EV_ONESHOT,
+        fflags: 0, data: 0, udata: cookie };
+    if unsafe { kevent(fd, &pipe, 1, 0 as &unsafe KEvent, 0, &immediate) } != 0 { return 2; }
+    if unsafe { receive_kevent(fd, 0 as &unsafe KEvent, 0, &mut event, 1, &immediate) } != 1 { return 3; }
+    if event.ident != 0 || event.filter != EVFILT_READ || event.data != 4 || event.udata != cookie { return 4; }
+    let timer = KEvent { ident: 511, filter: EVFILT_TIMER, flags: EV_ADD | EV_ONESHOT,
+        fflags: 0, data: 2, udata: 23 };
+    if unsafe { kevent(fd, &timer, 1, 0 as &unsafe KEvent, 0, &immediate) } != 0 { return 5; }
+    let wait = DarwinTimespec { tv_sec: 2, tv_nsec: 0 };
+    if unsafe { receive_kevent(fd, 0 as &unsafe KEvent, 0, &mut event, 1, &wait) } != 1 { return 6; }
+    if event.filter != EVFILT_TIMER || event.ident != 511 || event.data < 1 || event.udata != 23 { return 7; }
+    if unsafe { receive_kevent(-1, 0 as &unsafe KEvent, 0, &mut event, 1, &immediate) } >= 0 { return 8; }
+    73
+}
+
+public fn probe_exchange() -> Int {
+    let fd = unsafe { kqueue() };
+    if fd < 0 { return 9; }
+    let observed = queue_status(fd);
+    if unsafe { close(fd) } != 0 { return 10; }
+    observed
+}
+
+fn main() -> Int { probe_exchange() }

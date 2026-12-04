@@ -34,25 +34,13 @@ patterns below → `sent=4`, `recv=4`, payload bytes `112,105,110,103`
    sin_family@1 }`, Linux/Windows `{ sin_family@0 (LE 16-bit) }`.
    `serialize_socket_addr` / `deserialize_socket_addr` must agree with the
    target's kernel on every field offset.
-6. **When C READS THE BYTES, a reference to a scalar or a record is
-   never the right pointer.** `&val` on an `Int32` local is the address
-   of a NaN-boxed register slot; `&rec` on a record is the address of
-   its `ObjectHeader`. Serialise into a packed `[Byte; N]` and pass
-   `&buf[..]`. The qualifier is load-bearing: when C only CARRIES the
-   pointer and hands it back (`pthread_create`'s `void* arg`,
-   `CreateThread`'s parameter), the object address is exactly right and
-   the round trip works — those sites are correct and must not be
-   "fixed". Ask what the callee DOES with the pointer, not what its
-   type says. **And when C WRITES through the pointer — a scalar
-   out-parameter — `&mut <scalar>` is now the right spelling at both
-   tiers** (T1403): the emitter gives such an argument a real stack slot,
-   seeded with the current value so an in-out parameter sees what it was
-   given, and copies the callee's write back afterwards. Before that fix
-   Tier 1 passed the VALUE as the destination address, so `time(&mut t)`
-   with `t = 0` wrote through NULL — which `time` accepts silently — and
-   with `t = 123456` wrote to 0x1E240. The RECORD half of this rule is
-   unchanged: `&mut <record>` still hands over the `ObjectHeader`
-   address (T1404).
+6. Match the pointer to the foreign function's declaration. For an
+   untyped byte payload, serialise the scalar or record into a packed
+   `[Byte; N]` and pass `&buf[..]`. An opaque context pointer can carry
+   the original object address through a call such as `pthread_create`.
+   A typed mutable scalar receives a stack slot seeded with its current
+   value and copied back after the call. A typed borrowed record follows
+   the native field-layout rules in [section 4b](#borrowing-a-verum-record-in-a-foreign-call).
 7. **An FFI wrapper takes `&[Byte]` / `&mut [Byte]`, never `&unsafe
    Byte`.** Taking the raw pointer forces every CALLER to produce it,
    and the call site is the one position where `.as_ptr()` returns the
@@ -170,8 +158,8 @@ whatever the caller's variable held:
 | `0` | `NULL` | legal for `time(NULL)` — writes nothing, silently |
 | `123456` | address `123456` | SIGSEGV (measured, exit 139) |
 
-and a `&mut <record>` hands over the object BASE, so the callee writes
-over the 24-byte header while the caller reads fields at `+24`.
+In the same historical run, a mutable record exposed its 24-byte header.
+Current typed borrows follow the field-layout rules in section 4b.
 
 Ordinary stdlib surfaces are affected, not corner cases:
 `core.io.fs.metadata` and `exists` SIGSEGV under `verum build` while
@@ -355,6 +343,24 @@ allocations and the native offset for foreign storage. LLVM lowers the
 foreign operation to a typed load or store. The source and wire tests use
 a Rust C-layout record and guarded VM storage. The native test checks the
 bytes of a Darwin memory mapping.
+
+### Borrowing a Verum record in a foreign call
+
+On 64-bit ARM and x86 targets, a fixed-signature foreign call can borrow a
+freshly constructed, concrete `@repr(C)` record of Boolean and integer
+fields. The native lowerer checks the record's allocation, declared field
+names and types, and the natural offsets and alignment of its C layout.
+It packs the Verum word slots into an aligned temporary before the call
+and copies fields of a mutable parameter back afterwards. Signed fields
+are sign-extended to the native Verum word. An indirect callee receiving
+unknown storage, a by-value record and an inline array requiring field
+conversion are outside this path.
+
+The Darwin regression in
+`crates/verum_codegen/tests/darwin_kevent_exchange.rs` registers a one-shot
+read on a pipe and reports four available bytes. The event retains its
+signed filter and the opaque word `0xfedcba9876543210`. The same client
+observes a timer and a negative result for an invalid queue descriptor.
 
 ## 5. sockaddr layout is per-platform
 

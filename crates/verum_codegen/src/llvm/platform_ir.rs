@@ -18967,6 +18967,7 @@ impl<'ctx> PlatformIR<'ctx> {
     // the right declarations.  Caller dispatches via `target_is_darwin(module)`.
 
     fn emit_macos_declarations(&self, module: &Module<'ctx>) -> super::error::Result<()> {
+        self.ensure_kqueue_declared(module)?;
         let i64_type = self.context.i64_type();
         let i32_type = self.context.i32_type();
         let ptr_type = self.context.ptr_type(AddressSpace::default());
@@ -19052,21 +19053,6 @@ impl<'ctx> PlatformIR<'ctx> {
             (
                 "waitpid",
                 i64_type.fn_type(&[i64_type.into(), ptr_type.into(), i64_type.into()], false),
-            ),
-            ("kqueue", i64_type.fn_type(&[], false)),
-            (
-                "kevent",
-                i64_type.fn_type(
-                    &[
-                        i64_type.into(),
-                        ptr_type.into(),
-                        i64_type.into(),
-                        ptr_type.into(),
-                        i64_type.into(),
-                        ptr_type.into(),
-                    ],
-                    false,
-                ),
             ),
         ];
 
