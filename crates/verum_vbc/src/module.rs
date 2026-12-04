@@ -1681,6 +1681,29 @@ impl VbcModule {
         bodies.next().is_none().then_some(target)
     }
 
+    /// Resolve a source instance method encoded with the short spelling of a scalar.
+    /// A competing declaration requires an exact selector from the producer.
+    pub fn scalar_instance_method(&self, selector: &str, argc: u8) -> Option<FunctionId> {
+        let (owner, member) = selector.split_once('.')?;
+        let scalar = TypeId::from_well_known_scalar_name(owner)?;
+        let mut candidates = self.functions_with_suffix(selector).filter(|(_, function, name)| {
+            let origin = function.origin_module.and_then(|id| self.get_string(id));
+            let declared_member = function.declaration_identity.as_ref()
+                .filter(|identity| identity.lexical_parent.is_none())
+                .and_then(|identity| self.get_string(identity.source_name));
+            origin.is_some() && name.strip_suffix(selector).and_then(|prefix| prefix.strip_suffix('.')) == origin
+                && declared_member == Some(member)
+                && function.has_source_body && function.has_definition()
+                && function.source_signature.as_ref().is_some_and(|declaration| declaration.is_method())
+                && function.params.len() == usize::from(argc) + 1
+        });
+        let (id, function, _) = candidates.next()?;
+        (candidates.next().is_none()
+            && function.parent_type == Some(scalar)
+            && function.source_receiver == Some(TypeRef::Concrete(scalar))
+            && function.type_params.is_empty()).then_some(id)
+    }
+
     /// A call witness identifies generic arguments. The complete source selector
     /// and its declared receiver convention identify the instance or static body.
     pub fn witnessed_source_method(

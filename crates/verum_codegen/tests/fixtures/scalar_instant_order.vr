@@ -1,0 +1,22 @@
+module declared_comparison;
+mount core.base.protocols.Ord;
+mount core.base.ordering.Ordering;
+mount core.time.instant.Instant;
+type Gauge is { reading: Int };
+implement Gauge {
+    fn cmp(&self, other: &Gauge) -> Int { self.reading + other.reading }
+}
+public fn probe_order() -> Int {
+    let early = Instant.from_nanos(17);
+    let late = Instant.from_nanos(43);
+    if !(early.cmp(&late) is Ordering.Less) { return 1; }
+    if !(late.cmp(&early) is Ordering.Greater) { return 2; }
+    if !(early.cmp(&early) is Ordering.Equal) { return 3; }
+    let below = -7;
+    let above = 5;
+    if !(below.cmp(&above) is Ordering.Less) { return 4; }
+    let first = Gauge { reading: 37 };
+    let second = Gauge { reading: 36 };
+    first.cmp(&second)
+}
+fn main() -> Int { probe_order() }

@@ -15312,9 +15312,14 @@ fn lower_call_method<'ctx>(
                     vbc_mod.get_string(parameter.name) == Some("self")
                 })
         });
+    let source_target = source_target.or_else(|| {
+        vbc_mod.scalar_instance_method(&method_name_str, args.count)
+            .and_then(|id| vbc_mod.get_function(id))
+    });
     if let Some(target) = source_target {
+        let name = vbc_mod.get_string(target.name).or_internal("selected instance method has no name")?;
         return lower_selected_method(
-            ctx, dst, receiver, args, &method_name_str, Some(target),
+            ctx, dst, receiver, args, name, Some(target),
             Some(target.return_type.clone()), call_witness.as_deref(), false,
         );
     }
