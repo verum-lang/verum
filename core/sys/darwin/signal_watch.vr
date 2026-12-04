@@ -7,7 +7,7 @@ mount core.sys.signal.{reserve_disposition, release_disposition};
 mount core.sys.darwin.libsystem.{
     DarwinTimespec, KEvent, Sigaction,
     EV_ADD, EV_CLEAR, EV_ERROR, EVFILT_SIGNAL,
-    close, errno, kevent, kevent_zeroed, kqueue, receive_kevent, sigaction,
+    close, errno, kevent, kevent_zeroed, kqueue, receive_kevent, set_signal_ignored, sigaction,
 };
 
 // A watch owns the process disposition for one signal along with its kqueue.
@@ -15,7 +15,9 @@ mount core.sys.darwin.libsystem.{
 public type affine SignalWatch is {
     descriptor: Int32,
     number: Int32,
-    previous: Sigaction,
+    previous_handler: USize,
+    previous_mask: UInt32,
+    previous_flags: Int32,
 };
 
 fn empty_action() -> Sigaction {
@@ -24,7 +26,9 @@ fn empty_action() -> Sigaction {
 
 implement SignalWatch {
     public fn new() -> SignalWatch {
-        SignalWatch { descriptor: -1, number: 0, previous: empty_action() }
+        SignalWatch {
+            descriptor: -1, number: 0, previous_handler: 0, previous_mask: 0, previous_flags: 0,
+        }
     }
 
     /// The caller must own this disposition exclusively and restore it before dropping the watch.
@@ -63,7 +67,9 @@ implement SignalWatch {
             let _ = unsafe { close(fd) };
             return Result.Err(OSError.from_code(code));
         }
-        self.previous = previous;
+        self.previous_handler = previous.sa_handler;
+        self.previous_mask = previous.sa_mask;
+        self.previous_flags = previous.sa_flags;
         self.number = number;
         self.descriptor = fd;
         Result.Ok(())
@@ -91,10 +97,24 @@ implement SignalWatch {
     /// A failed disposition exchange keeps the registration available for retry.
     public fn restore(&mut self) -> Result<(), OSError> {
         if self.descriptor < 0 { return Result.Ok(()); }
+        let previous = Sigaction {
+            sa_handler: self.previous_handler, sa_mask: self.previous_mask, sa_flags: self.previous_flags,
+        };
         let mut replaced = empty_action();
-        if unsafe { sigaction(self.number, &self.previous, &mut replaced) } < 0 {
+        if unsafe { sigaction(self.number, &previous, &mut replaced) } < 0 {
             return Result.Err(OSError.from_code(errno()));
         }
+        self.finish()
+    }
+
+    /// Replace the current disposition in one OS exchange while this watch owns it.
+    pub(in core) fn set_disposition(&mut self, ignored: Bool) -> Result<(), OSError> {
+        if self.descriptor < 0 { return Result.Err(OSError.from_code(EBADF)); }
+        if !set_signal_ignored(self.number, ignored) { return Result.Err(OSError.from_code(errno())); }
+        self.finish()
+    }
+
+    fn finish(&mut self) -> Result<(), OSError> {
         let fd = self.descriptor;
         release_disposition(self.number as Int);
         self.descriptor = -1;

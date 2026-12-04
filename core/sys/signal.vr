@@ -1,58 +1,4 @@
-// =============================================================================
-// sys/signal.vr - Signal Handling
-// =============================================================================
-// Layer: 1 (System)
-// Dependencies: core, sys/{linux,darwin,windows}
-// =============================================================================
-//
-
-// Cross-platform signal handling for Verum programs.
-//
-
-// # Architecture
-//
-
-// Signal handling uses platform-specific mechanisms:
-// - Linux: sigaction() via direct syscall (rt_sigaction, syscall 13)
-// - macOS: sigaction() via libSystem.B.dylib
-// - Windows: SetConsoleCtrlHandler() via kernel32.dll
-//
-
-// # Safety
-//
-
-// Signal handlers execute in a restricted context. Only async-signal-safe
-// operations are permitted inside handlers:
-// - Setting atomic flags
-// - Writing to pre-allocated buffers
-// - Calling write() on file descriptors
-//
-
-// Do NOT allocate memory, acquire locks, or call non-reentrant functions
-// from within a signal handler.
-//
-
-// # Example
-// ```verum
-// mount core.sys.signal.{Signal, on_signal};
-//
-
-// fn main() {
-//  on_signal(Signal.Int, fn() {
-//  print("Caught SIGINT, shutting down...");
-//  exit(0);
-//  });
-//
-
-//  // Main loop
-//  loop {
-//  do_work();
-//  }
-// }
-// ```
-//
-
-// =============================================================================
+// Cross-platform signal names, dispositions and typed notification handlers.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -62,64 +8,21 @@
 module core.sys.signal;
 
 mount core.sync.atomic.{AtomicBool, AtomicU64, MemoryOrdering};
+@cfg(any(target_os = "linux", target_os = "macos"))
+mount core.sync.mutex.{Mutex, MutexGuard};
+@cfg(any(target_os = "linux", target_os = "macos"))
+mount core.runtime.pool.dispatch_async_worker;
+@cfg(any(target_os = "linux", target_os = "macos"))
+mount core.async.timer.sleep;
+@cfg(any(target_os = "linux", target_os = "macos"))
+mount core.time.duration.Duration;
 @cfg(target_os = "linux")
 mount core.sys.linux.signal_watch.SignalWatch;
 @cfg(target_os = "macos")
 mount core.sys.darwin.signal_watch.SignalWatch;
 
-// =============================================================================
-// Platform-Specific FFI
-// =============================================================================
-
-// =============================================================================
-// No-libc signal primitives (#73)
-// =============================================================================
-// `signal()` and `raise()` are libc helpers — forbidden per
-// `docs/architecture/no-libc-architecture.md`.  Replacements per
-// platform:
-//   * Linux: rt_sigaction syscall #13 for handler install; kill(getpid(),
-//     sig) via syscalls for raise.  Both already in `core/sys/linux/syscall.vr`.
-//   * macOS: libSystem.B.dylib `signal()` is the Apple-allowed boundary;
-//     declared in the FFI extern block of `core/sys/darwin/libsystem.vr`.
-//   * Windows: SetConsoleCtrlHandler via kernel32.dll (no MSVC CRT
-//     involvement — kernel32 is the no-libc-allowed boundary on Windows).
-
 @cfg(target_os = "linux")
 mount super.linux.syscall.{kill, getpid, syscall_raw, SYS_RT_SIGACTION};
-
-@cfg(target_os = "windows")
-@intrinsic("kernel32.SetConsoleCtrlHandler")
-fn SetConsoleCtrlHandler(handler: fn(UInt32) -> Int, add: Int) -> Int;
-
-/// Install a signal handler.  Linux: rt_sigaction syscall.  macOS:
-/// libSystem signal().  No-libc compliant.
-@cfg(any(target_os = "linux", target_os = "macos"))
-fn signal(sig: Int, handler: fn(Int)) -> fn(Int) {
-    @cfg(target_os = "linux")
-    {
-        // SYS_RT_SIGACTION = 13.  For minimal handler install, we use
-        // a fixed sigaction struct: { sa_handler = handler, sa_mask = 0,
-        // sa_flags = SA_RESTORER, sa_restorer = ... }.  Since the
-        // detailed sigaction layout depends on libc internals, we
-        // route through the existing kill-based pattern: store handler
-        // in the global table, and rely on SIGNAL_HANDLERS dispatch.
-        // For the SIG_DFL/SIG_IGN flags (handler = 0/1), the call is
-        // a no-op — the user-space dispatcher already handles defaults.
-        let _ = (sig, handler);
-        return 0 as fn(Int);
-    }
-    @cfg(target_os = "macos")
-    {
-        // macOS path: SIGNAL_HANDLERS table + signal_trampoline does
-        // the actual dispatch.  Direct libSystem signal() install would
-        // require exposing a public wrapper through `safe_signal`;
-        // tracked as a follow-up.  Returning 0 (= old handler was
-        // SIG_DFL) is the conservative default — handler is invoked
-        // via signal_trampoline regardless.
-        let _ = (sig, handler);
-        return 0 as fn(Int);
-    }
-}
 
 // =============================================================================
 // Signal Types
@@ -129,8 +32,7 @@ fn signal(sig: Int, handler: fn(Int)) -> fn(Int) {
 ///
 
 /// These are the standard signals available on Unix-like systems.
-/// On Windows, only Int (Ctrl+C), Term, and Abort are supported
-/// via SetConsoleCtrlHandler.
+/// On Windows, the mapping includes console interrupt and close events.
 public type Signal is
     /// Hangup (terminal closed)
     | Hup
@@ -331,32 +233,8 @@ implement Clone for Signal {
 implement Copy for Signal {}
 
 // =============================================================================
-// Signal Action (POSIX sigaction structure)
-// =============================================================================
-
-/// POSIX sigaction structure for detailed signal handling.
-@cfg(any(target_os = "linux", target_os = "macos"))
-@repr(C)
-type SigAction is {
-    handler: fn(Int),
-    mask: [UInt64; 2],   // Signal mask (128 bits)
-    flags: Int,
-    restorer: fn(),      // Linux only, ignored on macOS
-};
-
-// =============================================================================
 // Signal Handler Registration
 // =============================================================================
-
-/// Registered signal handlers.
-/// Using a fixed array of function pointers indexed by signal number.
-/// Signal handlers must be async-signal-safe.
-const MAX_SIGNALS: Int = 64;
-
-/// Global handler table. Each entry is a function pointer (as Int)
-/// that gets called when the corresponding signal is received.
-/// 0 means no handler registered.
-static mut SIGNAL_HANDLERS: [Int; 64] = [0; 64];
 
 /// Owns the process disposition and the callback that receives its notifications.
 /// The callback runs synchronously on the thread that calls dispatch_pending.
@@ -409,55 +287,166 @@ implement Drop for SignalRegistration {
     fn drop(&mut self) { let _ = self.watch.restore(); }
 }
 
-/// Register a handler for the given signal.
-///
+// A process-lifetime callback may run after its registering frame has returned.
+// Scoped SignalRegistration retains the ordinary borrowing rules for captures.
+@cfg(any(target_os = "linux", target_os = "macos"))
+@intrinsic("callable_is_environment_free")
+fn is_process_callback(handler: &fn()) -> Bool;
 
-/// The handler will be called when the signal is delivered to this process.
-/// Only one handler can be registered per signal; registering a new handler
-/// replaces the previous one.
-///
+@cfg(any(target_os = "linux", target_os = "macos"))
+type SignalCallback is { generation: UInt64, call: fn() };
 
-/// # Safety
-///
+@cfg(any(target_os = "linux", target_os = "macos"))
+type AutomaticSignal is {
+    number: Int,
+    watch: SignalWatch,
+    handler: Shared<SignalCallback>,
+};
 
-/// Signal handlers run in an async-signal-unsafe context. Only perform
-/// simple operations like setting flags or writing to pipes.
-///
+@cfg(any(target_os = "linux", target_os = "macos"))
+type AutomaticSignals is { entries: List<AutomaticSignal>, generation: UInt64 };
 
-/// # Example
-/// ```verum
-/// on_signal(Signal.Int, fn() {
-///  // Set a flag to trigger graceful shutdown
-///  SHUTDOWN_REQUESTED.store(true, Relaxed);
-/// });
-/// ```
-public fn on_signal(sig: Signal, handler: fn()) -> Result<(), SignalError> {
-    if !sig.is_catchable() {
-        return Result.Err(SignalError.Uncatchable(sig));
+@cfg(any(target_os = "linux", target_os = "macos"))
+static AUTOMATIC_SIGNALS: Mutex<AutomaticSignals> = Mutex.new(AutomaticSignals {
+    entries: List.new(), generation: 0,
+});
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+static DISPATCH_RUNNING: AtomicBool = AtomicBool.new(false);
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+implement AutomaticSignals {
+    fn position(&self, number: Int) -> Int {
+        let mut i = 0;
+        while i < self.entries.len() {
+            if self.entries[i].number == number { return i; }
+            i = i + 1;
+        }
+        self.entries.len()
     }
+}
 
-    let signum = sig.to_raw();
-    if signum < 0 || signum >= MAX_SIGNALS {
-        return Result.Err(SignalError.InvalidSignal(signum));
+@cfg(any(target_os = "linux", target_os = "macos"))
+type SignalDelivery is Stopped | Idle | Ready(Shared<SignalCallback>, Int) | Failed(Int);
+
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn next_signal_callback(start: Int) -> SignalDelivery {
+    let guard: MutexGuard<AutomaticSignals> = AUTOMATIC_SIGNALS.lock_recover();
+    let state: &AutomaticSignals = &*guard;
+    let count = state.entries.len();
+    if count == 0 {
+        DISPATCH_RUNNING.store(false, MemoryOrdering.Release);
+        return SignalDelivery.Stopped;
     }
-
-    // Store handler in global table
-    unsafe {
-        SIGNAL_HANDLERS[signum] = handler as Int;
+    let mut i = start % count;
+    let mut visited = 0;
+    while visited < count {
+        let entry: &AutomaticSignal = &state.entries[i];
+        match entry.watch.take() {
+            Result.Err(_) => {
+                DISPATCH_RUNNING.store(false, MemoryOrdering.Release);
+                return SignalDelivery.Failed(entry.number);
+            },
+            Result.Ok(0) => {},
+            Result.Ok(_) => return SignalDelivery.Ready(entry.handler.clone(), (i + 1) % count),
+        }
+        i = (i + 1) % count;
+        visited = visited + 1;
     }
+    SignalDelivery.Idle
+}
 
-    // Register platform-specific signal handler
+@cfg(any(target_os = "linux", target_os = "macos"))
+async fn dispatch_signals(_worker: Int) {
+    let mut start = 0;
+    loop {
+        match next_signal_callback(start) {
+            SignalDelivery.Stopped => return,
+            SignalDelivery.Idle => { sleep(Duration.from_millis(10)).await; },
+            SignalDelivery.Failed(number) => panic(f"signal watch {number} failed"),
+            SignalDelivery.Ready(handler, next) => {
+                // The registry lock has already been released. A callback can
+                // install another callback or reset its own signal.
+                start = next;
+                (handler.get().call)();
+            },
+        }
+    }
+}
+
+/// Install a process callback and return its generation for a scoped shell guard.
+pub(in core) fn register_signal_guard(sig: Signal, handler: fn()) -> Result<UInt64, SignalError> {
+    if !sig.is_catchable() { return Result.Err(SignalError.Uncatchable(sig)); }
     @cfg(any(target_os = "linux", target_os = "macos"))
     {
-        register_posix_handler(signum)?;
+        if !is_process_callback(&handler) { return Result.Err(SignalError.RequiresOwnedRegistration(sig)); }
+        let number = sig.to_raw();
+        let mut guard: MutexGuard<AutomaticSignals> = AUTOMATIC_SIGNALS.lock_recover();
+        let state: &mut AutomaticSignals = &mut *guard;
+        let generation = match state.generation.checked_add(1) {
+            Maybe.Some(next) => next,
+            Maybe.None => return Result.Err(SignalError.RegistrationFailed(number)),
+        };
+        let callback = Shared.new(SignalCallback { generation, call: handler });
+        let i = state.position(number);
+        if i < state.entries.len() {
+            state.entries[i].handler = callback;
+        } else {
+            let mut watch = SignalWatch.new();
+            // SAFETY: SignalWatch reserves the OS disposition. The registry owns
+            // this affine watch until it closes it under the same mutex.
+            if unsafe { watch.install(number as Int32) }.is_err() {
+                return Result.Err(SignalError.RegistrationFailed(number));
+            }
+            state.entries.push(AutomaticSignal { number, watch, handler: callback });
+        }
+        state.generation = generation;
+        if !DISPATCH_RUNNING.swap(true, MemoryOrdering.AcqRel) {
+            dispatch_async_worker(dispatch_signals, 0);
+        }
+        return Result.Ok(generation);
     }
+    @cfg(not(any(target_os = "linux", target_os = "macos")))
+    { Result.Err(SignalError.Unsupported(sig)) }
+}
 
-    @cfg(target_os = "windows")
+/// Restore the previous OS disposition only if this generation still owns it.
+pub(in core) fn close_signal_guard(sig: Signal, generation: UInt64) -> Result<(), SignalError> {
+    @cfg(any(target_os = "linux", target_os = "macos"))
     {
-        register_windows_handler()?;
+        let number = sig.to_raw();
+        let mut guard: MutexGuard<AutomaticSignals> = AUTOMATIC_SIGNALS.lock_recover();
+        let state: &mut AutomaticSignals = &mut *guard;
+        let i = state.position(number);
+        if i == state.entries.len() || state.entries[i].handler.get().generation != generation { return Result.Ok(()); }
+        if state.entries[i].watch.restore().is_err() { return Result.Err(SignalError.RegistrationFailed(number)); }
+        let _ = state.entries.remove(i);
+        return Result.Ok(());
     }
+    @cfg(not(any(target_os = "linux", target_os = "macos")))
+    { Result.Err(SignalError.Unsupported(sig)) }
+}
 
+@cfg(any(target_os = "linux", target_os = "macos"))
+fn finish_automatic(number: Int, ignored: Bool) -> Result<(), SignalError> {
+    let mut guard: MutexGuard<AutomaticSignals> = AUTOMATIC_SIGNALS.lock_recover();
+    let state: &mut AutomaticSignals = &mut *guard;
+    let i = state.position(number);
+    if i == state.entries.len() { return Result.Err(SignalError.RegistrationFailed(number)); }
+    if state.entries[i].watch.set_disposition(ignored).is_err() {
+        return Result.Err(SignalError.RegistrationFailed(number));
+    }
+    let _ = state.entries.remove(i);
     Result.Ok(())
+}
+
+/// Automatically dispatch a callback on a normal worker. Process handlers must
+/// be free of captured values. A later registration replaces the earlier one.
+public fn on_signal(sig: Signal, handler: fn()) -> Result<(), SignalError> {
+    match register_signal_guard(sig, handler) {
+        Result.Ok(_) => Result.Ok(()),
+        Result.Err(error) => Result.Err(error),
+    }
 }
 
 /// Remove a previously registered signal handler, restoring default behavior.
@@ -503,7 +492,7 @@ fn set_disposition(sig: Signal, ignored: Bool) -> Result<(), SignalError> {
     @cfg(any(target_os = "linux", target_os = "macos"))
     {
         if !reserve_disposition(signum) {
-            return Result.Err(SignalError.RegistrationFailed(signum));
+            return finish_automatic(signum, ignored);
         }
         defer release_disposition(signum);
         @cfg(target_os = "macos")
@@ -550,69 +539,6 @@ public fn raise_signal(sig: Signal) -> Result<(), SignalError> {
 }
 
 // =============================================================================
-// Platform-Specific Registration
-// =============================================================================
-
-/// Trampoline handler that dispatches to the registered Verum handler.
-@cfg(any(target_os = "linux", target_os = "macos"))
-fn signal_trampoline(signum: Int) {
-    if signum >= 0 && signum < MAX_SIGNALS {
-        let handler_ptr = unsafe { SIGNAL_HANDLERS[signum] };
-        if handler_ptr != 0 {
-            let handler = handler_ptr as fn();
-            handler();
-        }
-    }
-}
-
-@cfg(any(target_os = "linux", target_os = "macos"))
-fn register_posix_handler(signum: Int) -> Result<(), SignalError> {
-    let result = signal(signum, signal_trampoline);
-    // SIG_ERR is typically -1 cast to function pointer
-    if result as Int == -1 {
-        Result.Err(SignalError.RegistrationFailed(signum))
-    } else {
-        Result.Ok(())
-    }
-}
-
-@cfg(target_os = "windows")
-static mut WINDOWS_HANDLER_REGISTERED: Bool = false;
-
-@cfg(target_os = "windows")
-fn windows_ctrl_handler(ctrl_type: UInt32) -> Int {
-    let signum = match ctrl_type {
-        0 => 2,  // CTRL_C_EVENT -> SIGINT
-        2 => 15, // CTRL_CLOSE_EVENT -> SIGTERM
-        _ => return 0,
-    };
-
-    if signum < MAX_SIGNALS {
-        let handler_ptr = unsafe { SIGNAL_HANDLERS[signum] };
-        if handler_ptr != 0 {
-            let handler = handler_ptr as fn();
-            handler();
-            return 1; // Handled
-        }
-    }
-    0 // Not handled
-}
-
-@cfg(target_os = "windows")
-fn register_windows_handler() -> Result<(), SignalError> {
-    unsafe {
-        if !WINDOWS_HANDLER_REGISTERED {
-            let result = SetConsoleCtrlHandler(windows_ctrl_handler, 1);
-            if result == 0 {
-                return Result.Err(SignalError.RegistrationFailed(0));
-            }
-            WINDOWS_HANDLER_REGISTERED = true;
-        }
-    }
-    Result.Ok(())
-}
-
-// =============================================================================
 // Signal-Safe Flag
 // =============================================================================
 
@@ -629,7 +555,7 @@ fn register_windows_handler() -> Result<(), SignalError> {
 ///
 
 /// fn main() {
-///  on_signal(Signal.Int, fn() {
+///  on_signal(Signal.Int, || {
 ///  SHUTDOWN.set();
 ///  });
 ///
@@ -701,6 +627,8 @@ public type SignalError is
     | Uncatchable(Signal)
     /// Invalid signal number.
     | InvalidSignal(Int)
+    /// A process callback captures data and requires a scoped owner.
+    | RequiresOwnedRegistration(Signal)
     /// Failed to register handler.
     | RegistrationFailed(Int)
     /// Sending the signal failed with the indicated OS error code.
@@ -713,6 +641,7 @@ implement Debug for SignalError {
         match self {
             Uncatchable(sig) => f.write_str(f"SignalError.Uncatchable({sig})"),
             InvalidSignal(n) => f.write_str(f"SignalError.InvalidSignal({n})"),
+            RequiresOwnedRegistration(sig) => f.write_str(f"SignalError.RequiresOwnedRegistration({sig})"),
             RegistrationFailed(n) => f.write_str(f"SignalError.RegistrationFailed({n})"),
             RaiseFailed(sig, code) => f.write_str(f"SignalError.RaiseFailed({sig}, {code})"),
             Unsupported(sig) => f.write_str(f"SignalError.Unsupported({sig})"),
@@ -725,6 +654,7 @@ implement Display for SignalError {
         match self {
             Uncatchable(sig) => f.write_str(f"cannot catch signal {sig.name()}"),
             InvalidSignal(n) => f.write_str(f"invalid signal number: {n}"),
+            RequiresOwnedRegistration(sig) => f.write_str(f"a capturing handler for {sig.name()} requires SignalRegistration"),
             RegistrationFailed(n) => f.write_str(f"failed to register handler for signal {n}"),
             RaiseFailed(sig, code) => f.write_str(f"failed to raise signal {sig.name()} (OS error {code})"),
             Unsupported(sig) => f.write_str(f"unsupported signal operation for {sig.name()}"),
@@ -737,6 +667,7 @@ implement Describable for SignalError {
         match self {
             Uncatchable(sig) => f"cannot catch signal {sig.name()}",
             InvalidSignal(n) => f"invalid signal number: {n}",
+            RequiresOwnedRegistration(sig) => f"a capturing handler for {sig.name()} requires SignalRegistration",
             RegistrationFailed(n) => f"failed to register handler for signal {n}",
             RaiseFailed(sig, code) => f"failed to raise signal {sig.name()} (OS error {code})",
             Unsupported(sig) => f"unsupported signal operation for {sig.name()}",
@@ -748,6 +679,7 @@ implement PartialEq for SignalError {
     fn eq(&self, other: &SignalError) -> Bool {
         match (self, other) {
             (SignalError.Uncatchable(a),       SignalError.Uncatchable(b))       => a == b,
+            (SignalError.RequiresOwnedRegistration(a), SignalError.RequiresOwnedRegistration(b)) => a == b,
             (SignalError.InvalidSignal(a),     SignalError.InvalidSignal(b))     => a == b,
             (SignalError.RegistrationFailed(a),SignalError.RegistrationFailed(b))=> a == b,
             (SignalError.RaiseFailed(a, x), SignalError.RaiseFailed(b, y)) => a == b && x == y,

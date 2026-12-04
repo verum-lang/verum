@@ -1,0 +1,50 @@
+mount core.async.timer.sleep_ms;
+mount core.shell.signal.SignalGuard;
+mount core.sync.atomic.{AtomicU64, MemoryOrdering};
+mount core.sys.signal.{Signal, SignalError, ignore_signal, on_signal, raise_signal, reset_signal};
+
+static DELIVERIES: AtomicU64 = AtomicU64.new(0);
+fn count_three() { let _ = DELIVERIES.fetch_add(3, MemoryOrdering.Relaxed); }
+fn count_seven() { let _ = DELIVERIES.fetch_add(7, MemoryOrdering.Relaxed); }
+
+async fn received(expected: UInt64) -> Bool {
+    let mut retries = 0;
+    while DELIVERIES.load(MemoryOrdering.Relaxed) != expected && retries < 200 {
+        sleep_ms(5).await;
+        retries = retries + 1;
+    }
+    DELIVERIES.load(MemoryOrdering.Relaxed) == expected
+}
+
+@cfg(any(target_os = "macos", target_os = "linux"))
+@test
+async fn automatic_callbacks_follow_the_current_registration() {
+    DELIVERIES.store(0, MemoryOrdering.Relaxed);
+    assert(on_signal(Signal.Kill, count_three) is Result.Err(SignalError.Uncatchable(_)));
+    let local: UInt64 = 11;
+    let capturing = || { let _ = DELIVERIES.fetch_add(local, MemoryOrdering.Relaxed); };
+    assert(on_signal(Signal.Winch, capturing) is Result.Err(SignalError.RequiresOwnedRegistration(_)));
+    let old = match SignalGuard.install(Signal.Winch, count_three) {
+        Result.Ok(guard) => guard, Result.Err(_) => panic("signal registration failed"),
+    };
+    assert(raise_signal(Signal.Winch) is Result.Ok(_));
+    assert(received(3).await);
+    assert(on_signal(Signal.Winch, count_seven) is Result.Ok(_));
+    old.release();
+    assert(raise_signal(Signal.Winch) is Result.Ok(_));
+    assert(received(10).await);
+    assert(ignore_signal(Signal.Winch) is Result.Ok(_));
+    assert(raise_signal(Signal.Winch) is Result.Ok(_));
+    sleep_ms(25).await;
+    assert(DELIVERIES.load(MemoryOrdering.Relaxed) == 10);
+    let current = match SignalGuard.install(Signal.Winch, count_three) {
+        Result.Ok(guard) => guard, Result.Err(_) => panic("signal re-registration failed"),
+    };
+    assert(raise_signal(Signal.Winch) is Result.Ok(_));
+    assert(received(13).await);
+    current.release();
+    assert(raise_signal(Signal.Winch) is Result.Ok(_));
+    sleep_ms(25).await;
+    assert(DELIVERIES.load(MemoryOrdering.Relaxed) == 13);
+    assert(reset_signal(Signal.Winch) is Result.Ok(_));
+}

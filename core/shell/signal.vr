@@ -17,8 +17,7 @@
 //  * `cleanup_on_exit(handler)` — runs `handler` on SIGINT, SIGTERM, SIGHUP
 //
 
-// All the heavy lifting (sigaction registration, trampoline) lives in
-// `core.sys.signal`. This module is purely sugar over `on_signal`.
+// The process registration and its delivery worker live in `core.sys.signal`.
 //
 
 // =============================================================================
@@ -34,6 +33,7 @@ mount core.{Maybe, Result};
 mount core.base.protocols.{Drop};
 mount core.sys.signal.{
     Signal, SignalError,
+    close_signal_guard, register_signal_guard,
     on_signal, reset_signal, ignore_signal, raise_signal,
 };
 
@@ -41,7 +41,7 @@ mount core.sys.signal.{
 // trap — install a handler
 // =============================================================================
 
-/// Install `handler` as the receiver for `sig`. Replaces any prior handler.
+/// Install an environment-free process handler for `sig`. Replaces its prior callback.
 public fn trap(sig: Signal, handler: fn()) -> Result<(), SignalError> {
     on_signal(sig, handler)
 }
@@ -68,17 +68,19 @@ public fn cleanup_on_exit(handler: fn()) -> Result<(), SignalError> {
 // with_trap — scoped, RAII-style restoration
 // =============================================================================
 
-/// Install `handler` for the duration of `body()`, then reset to default
-/// disposition. Use when a handler should only be active inside a specific
-/// section (e.g. ignore Ctrl+C while atomically writing config).
+/// Install a process handler for the duration of `body()`. The guard restores
+/// the original OS disposition if its handler still owns the signal.
 public fn with_trap<T>(
     sig: Signal,
     handler: fn(),
     body: fn() -> T,
 ) -> T {
-    let _ = on_signal(sig, handler);
+    let guard = match SignalGuard.install(sig, handler) {
+        Result.Ok(value) => value,
+        Result.Err(error) => panic(f"cannot install signal trap: {error}"),
+    };
     let result = body();
-    let _ = reset_signal(sig);
+    guard.release();
     result
 }
 
@@ -106,21 +108,22 @@ public fn with_signal_ignored<T>(sig: Signal, body: fn() -> T) -> T {
 // don't forget to release.
 
 @must_consume
-public type SignalGuard is {
+public type affine SignalGuard is {
     sig: Signal,
+    generation: UInt64,
     released: Bool,
 }
 
 implement SignalGuard {
-    /// Install `handler` and return a guard whose Drop resets the signal.
+    /// Dropping the current guard restores the previous OS disposition.
     public fn install(sig: Signal, handler: fn()) -> Result<SignalGuard, SignalError> {
-        on_signal(sig, handler)?;
-        Result.Ok(SignalGuard { sig, released: false })
+        let generation = register_signal_guard(sig, handler)?;
+        Result.Ok(SignalGuard { sig, generation, released: false })
     }
 
     public fn release(mut self) {
         if !self.released {
-            let _ = reset_signal(self.sig);
+            let _ = close_signal_guard(self.sig, self.generation);
             self.released = true;
         }
     }
@@ -129,7 +132,7 @@ implement SignalGuard {
 implement Drop for SignalGuard {
     fn drop(&mut self) {
         if !self.released {
-            let _ = reset_signal(self.sig);
+            let _ = close_signal_guard(self.sig, self.generation);
             self.released = true;
         }
     }

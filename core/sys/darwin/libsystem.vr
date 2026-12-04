@@ -923,7 +923,8 @@ public type DarwinSockaddrIn6 is {
     sin6_scope_id: UInt32,
 };
 
-/// sigaction structure
+/// Process disposition exchanged with the Darwin sigaction system interface.
+@repr(C)
 public type Sigaction is {
     // Darwin exposes a union of native handler addresses, including SIG_DFL and SIG_IGN.
     public sa_handler: USize,
