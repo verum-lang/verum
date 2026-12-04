@@ -1,0 +1,40 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: tensor, batchnorm, neural-network
+module public_batch_normalization;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.nn.{BatchNorm, Module};
+mount core.math.tensor.DynTensor;
+
+fn probe_channel_statistics() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let samples: [Float; 8] = [1.0, 3.0, 10.0, 10.0, 5.0, 7.0, 14.0, 14.0];
+    let input = DynTensor<Float>.from_slice(&samples[..], &[2, 2, 2]);
+    let output = BatchNorm.new(2).forward(input);
+    let low = output.get(&[0, 0, 0]);
+    let high = output.get(&[1, 0, 1]);
+    let other_low = output.get(&[0, 1, 1]);
+    let other_high = output.get(&[1, 1, 0]);
+    if output.rank() == 3 && output.dim(0) == 2 && output.dim(1) == 2 && output.dim(2) == 2
+        && low > -1.342 && low < -1.341 && high > 1.341 && high < 1.342
+        && other_low > -1.001 && other_low < -0.999 && other_high > 0.999 && other_high < 1.001 { 73 } else { 1 }
+}
+
+fn probe_constant_channel() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let samples: [Float; 4] = [1.0, 8.0, 3.0, 8.0];
+    let input = DynTensor<Float>.from_slice(&samples[..], &[2, 2]);
+    let output = BatchNorm.new(2).forward(input);
+    let low = output.get(&[0, 0]);
+    let high = output.get(&[1, 0]);
+    if output.rank() == 2 && output.dim(0) == 2 && output.dim(1) == 2
+        && low > -1.001 && low < -0.999 && high > 0.999 && high < 1.001
+        && output.get(&[0, 1]) == 0.0 && output.get(&[1, 1]) == 0.0 { 73 } else { 1 }
+}
+
+fn main() {
+    assert_eq(probe_channel_statistics(), 73);
+    assert_eq(probe_constant_channel(), 73);
+}

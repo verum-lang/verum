@@ -706,10 +706,10 @@ public type BatchNorm is {
 implement BatchNorm {
     public fn new(num_features: USize) -> Self using [ComputeDevice] {
         BatchNorm {
-            weight: Parameter.from_tensor(ones(&[num_features])),
-            bias: Parameter.from_tensor(zeros(&[num_features])),
-            running_mean: zeros(&[num_features]),
-            running_var: ones(&[num_features]),
+            weight: Parameter.from_tensor(ones<Float>(&[num_features])),
+            bias: Parameter.from_tensor(zeros<Float>(&[num_features])),
+            running_mean: zeros<Float>(&[num_features]),
+            running_var: ones<Float>(&[num_features]),
             num_features,
             eps: 1e-5,
             momentum: 0.1,
@@ -726,9 +726,13 @@ implement Module<DynTensor<Float>, DynTensor<Float>> for BatchNorm {
     fn forward(&self, input: DynTensor<Float>) -> DynTensor<Float> {
         let (mean, var) = if self.training {
             // Compute batch statistics
-            let reduce_axes: List<USize> = (0..input.rank())
-                .filter(|&i| i != 1)
-                .collect();
+            let rank = input.rank();
+            let mut reduce_axes: List<USize> = List.with_capacity(rank as Int);
+            let mut axis: USize = 0;
+            while axis < rank {
+                if axis != 1 { reduce_axes.push(axis); }
+                axis += 1;
+            }
             let mean = mean_axes(&input, reduce_axes.as_slice());
             let var = var_axes(&input, reduce_axes.as_slice());
 
@@ -1687,7 +1691,7 @@ fn unsqueeze(x: &DynTensor<Float>, axis: USize) -> DynTensor<Float> {
 // Reshape tensor for broadcasting along specific axis
 fn reshape_for_broadcast(x: &DynTensor<Float>, target_shape: &[USize], axis: USize) -> DynTensor<Float> {
     let rank = target_shape.len();
-    let mut shape = List.with_capacity(rank);
+    let mut shape: List<USize> = List.with_capacity(rank);
     for i in 0..rank {
         if (i as USize) == axis {
             shape.push(target_shape[i]);
