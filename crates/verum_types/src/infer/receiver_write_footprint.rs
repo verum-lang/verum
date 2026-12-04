@@ -1230,6 +1230,29 @@ impl TypeChecker {
         )
     }
 
+    /// An inline scalar projection reads the slot in place. Evaluating its
+    /// index can still call user code and must remain in the write walk.
+    fn indexed_scalar_key<'a>(&self, receiver: &Type, place: &'a Expr) -> Option<&'a Expr> {
+        let ExprKind::Field { expr: indexed, field } = &place.kind else { return None };
+        let ExprKind::Index { expr: list, index } = &indexed.kind else { return None };
+        let ExprKind::Field { expr: owner, field: list_field } = &list.kind else { return None };
+        if !is_receiver(owner)
+            || matches!(index.kind, ExprKind::Range { .. })
+            || [owner.span, list.span, indexed.span, place.span].iter()
+                .any(|span| self.deref_adjustments.contains_key(span))
+        {
+            return None;
+        }
+        let storage = self.lookup_field_type(receiver, &list_field.name)?;
+        // The selected List projection checks its scalar key against Int,
+        // including a key narrowed by a branch or loop condition.
+        let item = self.declared_list_element(&storage)?;
+        let item = self.place_reference_head(&item, indexed.span).ok()?;
+        if item.reference_parts().is_some() { return None; }
+        let scalar = self.lookup_field_type(&item, &field.name)?;
+        self.forwarding_scalar(&scalar).then_some(index)
+    }
+
     fn receiver_body_footprint(
         &mut self,
         receiver_ty: &Type,
@@ -1333,7 +1356,7 @@ impl TypeChecker {
                         }
                     }
                     ExprKind::Field { expr, .. } | ExprKind::Paren(expr) => {
-                        pending.push(Value(expr))
+                        pending.push(Value(self.indexed_scalar_key(receiver_ty, value).unwrap_or(expr)))
                     }
                     ExprKind::Cast { expr, ty } => {
                         let target = self.declared_type(ty).ok()?;
@@ -1356,7 +1379,9 @@ impl TypeChecker {
                         pending.push(Value(expr));
                     }
                     ExprKind::Binary { op, left, right } => {
-                        if op.is_assignment() && rooted_in_receiver(left) {
+                        if op.is_assignment() && rooted_in_receiver(left)
+                            && self.indexed_scalar_key(receiver_ty, left).is_none()
+                        {
                             let ExprKind::Field { expr, field } = &left.kind else { return None; };
                             if !is_receiver(expr) { return None; }
                             let assigned = self.lookup_field_type(receiver_ty, &field.name)?;

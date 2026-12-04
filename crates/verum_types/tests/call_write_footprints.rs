@@ -60,6 +60,51 @@ fn scalar_field_write_preserves_the_existing_reference_payload() {
 }
 
 #[test]
+fn selected_indexed_scalar_writes_preserve_the_other_record_fields() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    let replace = declaration(include_str!("../../../core/base/memory.vr"), "replace");
+    let protocols = include_str!("../../../core/base/protocols.vr");
+    let indices = format!("{} {}", declaration(protocols, "Index"), declaration(protocols, "IndexMut"));
+    let header = "mount core.collections.list.List; mount core.base.memory.replace;
+        mount core.base.protocols.{Index,IndexMut}; type Node<T> is {work:T, count:Int};";
+    for (client, accepted) in [
+        ("type Queue<T> is {nodes:List<Node<T>>}; implement<T> Queue<T> {
+            fn step(&mut self, n:Int) {if n>=0 {self.nodes[n].count=self.nodes[n].count-1;}}
+            fn take(&mut self, n:Int, fresh:T)->T {self.step(n);replace(&mut self.nodes[n].work,fresh)}
+        }", true),
+        ("type Queue is {nodes:List<Node<&Int>>}; implement Queue {
+            fn step(&mut self, n:Int, next:&Int) {self.nodes[n].work=next;}
+        } fn store(mut q:Queue)->Queue {let short=4;q.step(0,&short);q}", false),
+        ("type Queue is {nodes:List<Node<&Int>>}; implement Queue {
+            fn step(&mut self, key:fn(&mut List<Node<&Int>>)->Int) {self.nodes[key(&mut self.nodes)].count=0;}
+        } fn take(mut q:Queue, key:fn(&mut List<Node<&Int>>)->Int)->Queue {q.step(key);q}", false),
+        ("type Remote<T> is {item:Node<T>, callback:fn()};
+          implement<T> Index<Int> for Remote<T> {
+              type Output=Node<T>; fn index(&self, n:Int)->&Node<T>{&self.item}
+          }
+          implement<T> IndexMut<Int> for Remote<T> {
+              fn index_mut(&mut self,n:Int)->&mut Node<T>{(self.callback)();&mut self.item}
+          }
+          type Queue<T> is {nodes:Remote<T>}; implement<T> Queue<T> {
+            fn step(&mut self, n:Int) {self.nodes[n].count=0;}
+          } fn take(mut q:Queue<&Int>)->Queue<&Int>{q.step(0);q}", false),
+    ] {
+        let failures = registered_errors([
+            ("core.collections.list", list.into()),
+            ("core.base.memory", replace.into()),
+            ("core.base.protocols", indices.clone().into()),
+            ("consumer", format!("{header} {client}").into()),
+        ]);
+        if accepted {
+            assert!(failures.is_empty(), "{client}: {failures:?}");
+        } else {
+            assert!(failures.iter().any(|message| message.contains("possible write") || message.contains("borrow")
+                || message.contains("does not live long enough")), "{client}: {failures:?}");
+        }
+    }
+}
+
+#[test]
 fn scalar_write_uses_the_declared_argument_slot() {
     let found = errors(
         "fn update(value:Int, unrelated:&Int, cell:&mut Cell) { cell.value=value; }",
