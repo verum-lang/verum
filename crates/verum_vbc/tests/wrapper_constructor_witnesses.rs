@@ -168,6 +168,7 @@ fn canonical_allocation_supplies_the_nested_receiver_constructor_result() {
             let cell: Shared<Ticket<Receipt>> = Shared.new(Ticket.new(number));
             cell
         }
+        fn share_number(number: Int) -> Shared<Int> { Shared.new(number) }
         fn make_heap(number: Int) -> Heap<Ticket<Receipt>> {
             let cell: Heap<Ticket<Receipt>> = Heap.new(Ticket.new(number));
             cell
@@ -195,6 +196,56 @@ fn canonical_allocation_supplies_the_nested_receiver_constructor_result() {
                 if *func_id == ticket.0 && type_args.as_slice() == [TypeRef::Concrete(receipt.id)]
         )), "{name}: {body:?}");
     }
+    let share = module.find_function_by_name("allocation_client.share_number").unwrap();
+    let function = module.get_function(share).unwrap();
+    let start = function.bytecode_offset as usize;
+    let end = start + function.bytecode_length as usize;
+    let body = decode_instructions(&module.bytecode[start..end]).unwrap();
+    assert!(body.windows(2).any(|ops| matches!(ops, [
+        Instruction::SetCallWitness { type_args },
+        Instruction::CallM { method_id, .. },
+    ] if type_args.as_slice() == [TypeRef::Concrete(verum_vbc::TypeId::INT)]
+        && module.get_string(verum_vbc::StringId(*method_id)) == Some("core.base.memory.Shared.new")
+    )), "{body:?}");
+}
+
+#[test]
+fn a_mounted_allocation_alias_keeps_its_constructor_beside_a_local_shared() {
+    use verum_vbc::{Instruction, bytecode::decode_instructions, types::TypeRef};
+
+    let memory = canonical_allocation_declarations();
+    let client = Parser::new(r#"module allocation_alias;
+        mount core.base.memory.Shared as SharedAllocation;
+        type Shared<T> is { number: T };
+        implement<T> Shared<T> {
+            fn new(value: T) -> Shared<T> { Shared { number: value } }
+        }
+        fn imported(n: Int) -> SharedAllocation<Int> { SharedAllocation.new(n) }
+        fn local(n: Int) -> Shared<Int> { Shared.new(n) }
+    "#).parse_module().unwrap();
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("allocation_alias"));
+    cg.collect_owned_unit_declarations(&[("core.base.memory", &memory), ("allocation_alias", &client)]).unwrap();
+    cg.resolve_pending_imports();
+    cg.compile_owned_unit_items(&[("allocation_alias", &client)], ItemFailurePolicy::Strict).unwrap();
+    let built = cg.finalize_module_from_state().unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&built).unwrap();
+    let module = verum_vbc::deserialize::deserialize_module(&bytes).unwrap();
+    let instructions = |name| {
+        let entry = module.find_function_by_name(name).unwrap();
+        let descriptor = module.get_function(entry).unwrap();
+        let start = descriptor.bytecode_offset as usize;
+        let end = start + descriptor.bytecode_length as usize;
+        decode_instructions(&module.bytecode[start..end]).unwrap()
+    };
+    let args = [TypeRef::Concrete(verum_vbc::TypeId::INT)];
+    let imported = instructions("allocation_alias.imported");
+    assert!(imported.windows(2).any(|ops| matches!(ops, [
+        Instruction::SetCallWitness { type_args }, Instruction::CallM { method_id, .. },
+    ] if type_args.as_slice() == args && module.get_string(verum_vbc::StringId(*method_id)) == Some("core.base.memory.Shared.new"))), "{imported:?}");
+    let selected = module.find_function_by_name("allocation_alias.Shared.new").unwrap();
+    let local = instructions("allocation_alias.local");
+    assert!(local.iter().any(|op| matches!(op, Instruction::CallG { func_id, type_args, .. }
+        if *func_id == selected.0 && type_args.as_slice() == args)), "{local:?}");
 }
 
 fn list_dispatch_declarations() -> verum_ast::Module {

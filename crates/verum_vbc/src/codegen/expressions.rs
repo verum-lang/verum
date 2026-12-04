@@ -14122,7 +14122,8 @@ impl VbcCodegen {
             && let Some(id) = self.nominal_type_id(owner)
             && let Some(carrier) = self.declared_runtime_carrier(id).filter(|kind| kind.is_smart_pointer())
         {
-            let selected = self.registered_receiver_method(owner, "new")
+            let declaration = self.type_by_id(id).and_then(|ty| self.type_declaration_identity(ty));
+            let selected = self.registered_receiver_method(declaration.as_deref().unwrap_or(owner), "new")
                 .and_then(|name| self.ctx.lookup_qualified_function(&name)).cloned();
             let contextual = selected.as_ref()
                 .map(|info| self.contextual_call_parameters(info, type_args, args, None)).transpose()?.flatten();
@@ -14154,10 +14155,9 @@ impl VbcCodegen {
             self.ctx.free_temp(inner);
 
             let result = self.ctx.alloc_temp();
-            let heap_constructor = selected.as_ref()
-                .filter(|_| carrier == WKT::Heap)
+            let constructor = selected.as_ref()
                 .and_then(|function| self.declared_callable_name(function.id));
-            let method_id = if let Some(name) = heap_constructor {
+            let method_id = if let Some(name) = constructor {
                 self.intern_string(name.as_str())
             } else {
                 self.call_method_id(Some(carrier.as_str()), "new")
