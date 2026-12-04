@@ -1499,6 +1499,8 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     /// The selected implementation borrows the target of an exclusive reference
     /// held in a field, together with arguments borrowed from sibling fields.
     ReborrowedFieldCall(crate::source_signature::ForwardedBorrowedCall),
+    /// A consuming default checked the borrows of its receiver even when its result is closed.
+    ConsumedReceiverBorrows,
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

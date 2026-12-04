@@ -17,12 +17,29 @@ pub fn checked_consumed_results(function: &FunctionDecl) -> Option<&[ConsumedRes
         })
 }
 
+/// A value parameter with a positive protocol bound may call a consuming
+/// default whose internal borrows depend on the caller's implementation.
+/// The result of that default need not contain a reference.
+pub fn has_consuming_input(function: &FunctionDecl) -> bool {
+    if function.is_method() || function.extern_abi.is_some() || function.generics.is_empty() {
+        return false;
+    }
+    let parameters = protocol_type_parameters(function);
+    !parameters.is_empty() && function.params.iter().any(|parameter| {
+        matches!(&parameter.kind, FunctionParamKind::Regular { ty, .. }
+            if names_parameter(ty, &parameters))
+    })
+}
+
 /// A consumed value can be supplied as a bare protocol parameter or owned
 /// inside a nominal application. Either declaration can depend on the
 /// implementation chosen by its caller.
 pub fn needs_checked_consumed_results(function: &FunctionDecl) -> bool {
     if function.is_method() || function.extern_abi.is_some() || function.generics.is_empty() {
         return false;
+    }
+    if has_consuming_input(function) {
+        return true;
     }
     let Some(output) = function.return_type.as_ref() else {
         return false;
@@ -179,13 +196,17 @@ pub fn needs_checked_consumed_default(function: &FunctionDecl) -> bool {
                 ty.kind,
                 crate::TypeKind::Unit
                     | crate::TypeKind::Never
-                    | crate::TypeKind::Bool
                     | crate::TypeKind::Int
                     | crate::TypeKind::Float
                     | crate::TypeKind::Char
                     | crate::TypeKind::Text
             )
         })
+}
+
+pub fn has_checked_consumed_receiver_borrows(function: &FunctionDecl) -> bool {
+    function.generic_where_clause.iter().flat_map(|clause| &clause.predicates)
+        .any(|predicate| matches!(predicate.kind, WherePredicateKind::ConsumedReceiverBorrows))
 }
 
 pub fn set_checked_consumed_results(
@@ -196,7 +217,9 @@ pub fn set_checked_consumed_results(
     let mut conditions = List::from(conditions);
     conditions.sort();
     conditions.dedup();
-    let kind = if needs_checked_consumed_default(function) {
+    let consuming_receiver = needs_checked_consumed_default(function);
+    let checks_borrows = consuming_receiver || has_consuming_input(function);
+    let kind = if consuming_receiver {
         WherePredicateKind::ConsumedReceiverResults(conditions)
     } else {
         WherePredicateKind::ConsumedResults(conditions)
@@ -216,6 +239,10 @@ pub fn set_checked_consumed_results(
             span,
         });
     }
+    if checks_borrows && !clause.predicates.iter().any(|predicate| matches!(predicate.kind, WherePredicateKind::ConsumedReceiverBorrows)) {
+        clause.predicates.push(WherePredicate { kind: WherePredicateKind::ConsumedReceiverBorrows, span });
+    }
+
 }
 
 pub(super) fn valid(function: &FunctionDecl, conditions: &[ConsumedResultCondition], checked_projections: bool) -> bool {

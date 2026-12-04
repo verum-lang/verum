@@ -1098,7 +1098,11 @@ impl TypeChecker {
         let writes_input_results = result_mutators || verum_ast::source_signature::needs_checked_parameter_writes(declaration)
             || super::owned_parameter_results::possible_method_await(declaration)
             || !static_member && verum_ast::source_signature::needs_checked_slot_applications(declaration);
-        if !writes_input_results && !self.carries_stored_loan(return_type) { return Ok(()) }
+        let checks_input_borrows = !static_member
+            && verum_ast::source_signature::has_consuming_input(declaration);
+        if !writes_input_results && !checks_input_borrows && !self.carries_stored_loan(return_type) {
+            return Ok(());
+        }
         let mut arguments = params.clone();
         let mut positions: List<_> = (0..params.len()).map(u16::try_from)
             .collect::<std::result::Result<_,_>>().map_err(|_|TypeError::OtherWithCodeSpanned {
@@ -1141,6 +1145,16 @@ impl TypeChecker {
                 }
                 let scheme = self.scheme_from_source_callable(&declaration, owner.as_str())?;
                 self.check_forwarded_receiver_requirements(&scheme, &arguments, return_type, site)?;
+            }
+            if declaration.body.is_none() && !self.carries_stored_loan(return_type)
+                && verum_ast::source_signature::has_consuming_input(&declaration)
+                && !verum_ast::source_signature::has_checked_consumed_receiver_borrows(&declaration)
+            {
+                return Err(TypeError::OtherWithCodeSpanned {
+                    code: "E312".into(),
+                    msg: "the imported function lacks checked borrows for its consuming inputs; rebuild from its declaring source".into(),
+                    span: site,
+                });
             }
             let slot_applications = verum_ast::source_signature::needs_checked_slot_applications(&declaration);
             let missing_application = verum_ast::source_signature::checked_consumed_applications(&declaration).is_none();
@@ -1264,8 +1278,7 @@ impl TypeChecker {
         let Type::Function { return_type, .. } = signature else { return Ok(false) };
         let output = self.resolve_method_output_projections(return_type, receiver, path);
         let closed_output = !self.carries_stored_loan(&output);
-        if closed_output && !self.carries_stored_loan(receiver) { return Ok(true) }
-        let (body, selected_impl, conditions, protocol_name) = {
+        let (body, selected_impl, conditions, checked_borrows, protocol_name) = {
             let protocols = self.protocol_checker.read();
             let Some(protocol) = protocols.lookup_protocol(path) else { return Ok(false) };
             let Some(method) = protocol.methods.get(name) else { return Ok(false) };
@@ -1285,18 +1298,42 @@ impl TypeChecker {
             let implementation = protocols.find_impl_for_instantiation(receiver, path, &[])
                 .and_then(|(implementation, _)| protocols.source_member_for_implementation(implementation, name));
             (self.protocol_default_source(protocol, name), implementation,
-                method.scope.as_ref().and_then(|scope| scope.consumed_results.clone()), protocol.name.clone())
+                method.scope.as_ref().and_then(|scope| scope.consumed_results.clone()),
+                method.scope.as_ref().is_some_and(|scope| scope.checked_receiver_borrows), protocol.name.clone())
         };
         if let Some((owner, block, Some(index))) = &selected_impl {
             let Some(verum_ast::decl::ImplItemKind::Function(function)) = block.items.get(*index).map(|item| &item.kind)
             else { return Ok(false) };
             if function.params.len() == 1 {
+                // The selected concrete override owns its only parameter. Its
+                // body was checked for this concrete receiver independently
+                // of the protocol default. A reference-free receiver cannot
+                // retain a borrow, and a declared empty variant carries none.
+                if function.generics.is_empty() && self.footprint_cleanup(receiver, site) {
+                    let checked_override = verum_ast::source_signature::has_checked_consumed_receiver_borrows(function)
+                        && verum_ast::source_signature::checked_consumed_results(function).is_some_and(<[_]>::is_empty);
+                    if closed_output && !self.carries_stored_loan(receiver)
+                        && (block.generics.is_empty() || checked_override)
+                    {
+                        return Ok(true);
+                    }
+                    if block.generics.is_empty() && owner == &self.current_module_path
+                        && Self::source_forwarding_expression(function).is_some_and(|value|
+                            super::returned_values::is_empty_source_variant(self, value, &output))
+                    {
+                        return Ok(true);
+                    }
+                }
                 let mut scheme = crate::TypeScheme::mono(signature.clone());
                 scheme.receiver_kind = Some(ReceiverKind::SelfValue);
                 scheme.callable_source = Some((owner.clone(), Shared::new(function.clone())));
                 return Ok(self.consumed_source_field_result(&scheme, receiver, &output, site));
             }
             return self.checked_consuming_parameter_return(owner, block, function);
+        }
+        if closed_output && !checked_borrows && body.is_none() {
+            return Err(crate::TypeError::OtherWithCodeSpanned { code: "E312".into(),
+                msg: format!("{protocol_name}.{name} lacks checked borrows for its consuming receiver").into(), span: site });
         }
         let (Some((owner, selected, declaration)), Some((implementation_owner, selected_impl, None))) = (body, selected_impl) else {
             self.check_inherited_result_conditions(receiver, &protocol_name, name, conditions.as_deref(), site)?;

@@ -165,7 +165,8 @@ fn an_older_static_interface_cannot_supply_a_checked_empty_requirement() {
     let module = VbcCodegen::with_config(CodegenConfig::new(OWNER))
         .collect_declaration_interface(&[&ast])
         .unwrap();
-    let mut bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let prior = super::before_consuming_receiver_borrows(&module);
+    let mut bytes = verum_vbc::serialize::serialize_module(&prior).unwrap();
     bytes[6..8].copy_from_slice(&102u16.to_le_bytes());
     let previous = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
     let error = publish(&previous).unwrap_err();

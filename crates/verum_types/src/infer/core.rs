@@ -180,7 +180,7 @@ impl TypeChecker {
         // declaration and discharge its borrowed-member conditions.
         let needs_consumed_origin = scheme.receiver_kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
             && matches!(&scheme.ty, Type::Function { params, return_type, .. }
-                if (params.is_empty() || checks_consumed_result) && self.carries_stored_loan(return_type));
+                if checks_consumed_result || (params.is_empty() && self.carries_stored_loan(return_type)));
         if needs_consumed_origin || self.has_associated_projection(&scheme.ty) || scheme.var_type_bounds.values()
             .flatten().any(|bound| self.has_associated_projection(bound))
         {
@@ -491,6 +491,16 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                                 forwarder.clone(),
                                 *receiver,
                             );
+                        }
+                        if matches!(impl_decl.kind, verum_ast::decl::ImplKind::Protocol { .. })
+                            && func.params.len() == 1
+                            && verum_ast::source_signature::needs_checked_consumed_default(func)
+                            && let Some((registry, _)) = table.inferred
+                            && registry.consumed_result_conditions(func.span).is_some_and(<[_]>::is_empty)
+                            && registry.checked_consumed_applications(func.span).is_some_and(<[_]>::is_empty)
+                            && registry.inferred_borrowed_parameter_results(func.span).is_empty()
+                        {
+                            verum_ast::source_signature::set_checked_consumed_results(func, &[]);
                         }
                         if (verum_ast::source_signature::needs_checked_consumed_results(func)
                             || verum_ast::source_signature::needs_checked_parameter_writes(func))

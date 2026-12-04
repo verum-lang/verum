@@ -648,7 +648,7 @@ impl Visitor for Paths {
             | WherePredicateKind::StaticBorrowedParameterResults(_)
             | WherePredicateKind::ImplementationParameterResults(_)
             | WherePredicateKind::SharedReceiverOrigin(_)
-            | WherePredicateKind::ForwardedBorrowedCall(_) | WherePredicateKind::ReborrowedFieldCall(_) => {}
+            | WherePredicateKind::ForwardedBorrowedCall(_) | WherePredicateKind::ReborrowedFieldCall(_) | WherePredicateKind::ConsumedReceiverBorrows => {}
         }
     }
     fn visit_block(&mut self, block: &Block) {

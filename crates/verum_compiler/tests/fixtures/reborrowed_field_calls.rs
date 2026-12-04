@@ -145,9 +145,10 @@ fn reborrowed_field_calls_follow_the_selected_receiver_after_independent_import(
         let wire = verum_vbc::serialize::serialize_module(&image).unwrap();
         let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
         let metadata = publish(&decoded).unwrap();
+        let prior = before_consuming_receiver_borrows(&image);
         for mut bytes in [
-            wire,
-            verum_vbc::serialize::serialize_archive_member(&image).unwrap(),
+            verum_vbc::serialize::serialize_module(&prior).unwrap(),
+            verum_vbc::serialize::serialize_archive_member(&prior).unwrap(),
         ] {
             bytes[6..8].copy_from_slice(
                 &(verum_vbc::format::REBORROWED_FIELD_CALL_VERSION - 1).to_le_bytes(),
@@ -192,7 +193,7 @@ fn reborrowed_field_calls_follow_the_selected_receiver_after_independent_import(
 }
 
 #[test]
-fn a_forwarded_method_can_return_an_owned_number() {
+fn a_forwarded_owned_number_checks_writes_to_the_external_receiver() {
     let source = PROVIDER.replace("Step<&Int>", "Step<Int>");
     let mut ast = parse(&source);
     let mut checker = TypeChecker::with_minimal_context();
@@ -229,11 +230,20 @@ fn a_forwarded_method_can_return_an_owned_number() {
         }
         .unwrap();
         let wire = verum_vbc::serialize::serialize_module(&image).unwrap();
+        let mut previous_minor = wire.clone();
+        previous_minor[6..8].copy_from_slice(
+            &(verum_vbc::format::CONSUMED_RECEIVER_BORROWS_VERSION - 1).to_le_bytes(),
+        );
+        let error = verum_vbc::deserialize::deserialize_module_validated(&previous_minor).unwrap_err();
+        assert!(error.to_string().contains("2.117"), "{error}");
         let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
         let metadata = publish(&decoded).unwrap();
         for eager in [false, true] {
             let success = consumer_errors(&metadata, &format!("{IMPORTS} {owned}"), eager);
             assert!(success.is_empty(), "{success:?}");
+            let writes = RETAIN_SCRATCH.replace("Step<&Int>", "Step<Int>");
+            let failures = consumer_errors(&metadata, &format!("{IMPORTS} {writes}"), eager);
+            assert!(failures.iter().any(|issue| issue.starts_with("E312")), "{failures:?}");
         }
         if !interface {
             execute_imported_program(

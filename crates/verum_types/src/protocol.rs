@@ -604,6 +604,8 @@ pub struct ProtocolMethodScope {
     pub result_mutators: Option<ProtocolResultMutators>,
     /// The source signature accounts for a consumed receiver and its value operands.
     pub checks_consumed_result: bool,
+    /// Source is available or its published declaration checked the receiver borrows of closed defaults.
+    pub checked_receiver_borrows: bool,
     /// An implementation of this static member can impose obligations on its owned arguments.
     pub checks_implementation_inputs: bool,
     pub result_factory: Option<FactoryForward>,

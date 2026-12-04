@@ -186,6 +186,8 @@ impl TypeChecker {
         let mut scope = ProtocolMethodScope {
             borrowed_callback_results,
             checks_consumed_result: verum_ast::source_signature::needs_checked_consumed_default(method),
+            checked_receiver_borrows: method.body.is_some()
+                || verum_ast::source_signature::has_checked_consumed_receiver_borrows(method),
             result_factory: super::result_factories::method_forward(method, method.body.as_ref().or(default_body)),
             checks_implementation_inputs: verum_ast::source_signature::needs_checked_consumed_results(method),
             consumed_results: verum_ast::source_signature::checked_consumed_results(method).map(List::from),
@@ -338,6 +340,7 @@ impl TypeChecker {
                         predicate.kind,
                         verum_ast::ty::WherePredicateKind::SharedReceiverOrigin(_)
                         | verum_ast::ty::WherePredicateKind::ForwardedBorrowedCall(_) | verum_ast::ty::WherePredicateKind::ReborrowedFieldCall(_)
+                        | verum_ast::ty::WherePredicateKind::ConsumedReceiverBorrows
                     ) {
                         continue;
                     }

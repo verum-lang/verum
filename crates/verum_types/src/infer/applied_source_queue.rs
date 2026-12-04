@@ -55,6 +55,8 @@ fn checked_inputs(function: &FunctionDecl, static_member: bool) -> bool {
             || verum_ast::source_signature::checked_implementation_parameter_results(function).is_some()
     } else {
         checked_consumed_applications(function).is_some()
+            && (!verum_ast::source_signature::has_consuming_input(function)
+                || verum_ast::source_signature::has_checked_consumed_receiver_borrows(function))
             && (!needs_checked_consumed_results(function) || checked_borrowed_parameter_results(function).is_some())
     }
 }

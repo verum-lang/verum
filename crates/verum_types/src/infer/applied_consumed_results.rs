@@ -239,10 +239,6 @@ impl TypeChecker {
             }
             declaration.name.clone()
         };
-        let output = self.resolve_method_output_projections(return_type, receiver, protocol);
-        if !self.carries_stored_loan(&output) {
-            return Ok(true);
-        }
         if self.source_type_registration.checking_callable_evidence
             && self.source_type_registration.applied_consumption.is_none()
         {

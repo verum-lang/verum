@@ -9495,7 +9495,10 @@ impl TypeChecker {
             if !verum_ast::source_signature::borrowed_callback_parameters(func).is_empty() {
                 self.type_registry.complete_borrowed_callback_check(func.span, complete);
             }
-            if verum_ast::source_signature::needs_checked_consumed_results(func)
+            let owned_override = self.in_impl_block && !self.in_inherent_impl
+                && func.params.len() == 1 && func.generics.is_empty()
+                && verum_ast::source_signature::needs_checked_consumed_default(func);
+            if owned_override || verum_ast::source_signature::needs_checked_consumed_results(func)
                 || verum_ast::source_signature::needs_checked_parameter_writes(func) {
                 self.type_registry.complete_consumed_result_check(func.span, complete);
             } else if (!self.in_impl_block && verum_ast::source_signature::needs_checked_slot_applications(func))

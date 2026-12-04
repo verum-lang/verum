@@ -36,7 +36,7 @@ mod receiver_writes;
 mod result_factory;
 pub use consumed_applications::{checked_consumed_applications, set_checked_consumed_applications};
 pub use consumed_results::{
-    checked_consumed_results, needs_checked_consumed_default, needs_checked_consumed_results,
+    checked_consumed_results, has_checked_consumed_receiver_borrows, has_consuming_input, needs_checked_consumed_default, needs_checked_consumed_results,
     needs_checked_slot_applications, protocol_type_parameters, set_checked_consumed_results,
 };
 pub use receiver_writes::{
@@ -86,6 +86,7 @@ pub struct SourceConstraintFeatures {
     pub shared_receiver_origin: bool,
     pub forwarded_borrowed_call: bool,
     pub reborrowed_field_call: bool,
+    pub consumed_receiver_borrows: bool,
     pub awaited_parameter_results: bool,
     pub implementation_receiver_applications: bool,
     pub awaited_factory_results: bool,
@@ -651,6 +652,7 @@ struct SignatureScan {
     uses_shared_receiver_origin: bool,
     uses_forwarded_borrowed_call: bool,
     uses_reborrowed_field_call: bool,
+    uses_consumed_receiver_borrows: bool,
     uses_awaited_parameter_results: bool,
     uses_implementation_receiver_applications: bool,
     uses_awaited_factory_results: bool,
@@ -684,6 +686,7 @@ impl SignatureScan {
             shared_receiver_origin: self.uses_shared_receiver_origin,
             forwarded_borrowed_call: self.uses_forwarded_borrowed_call,
             reborrowed_field_call: self.uses_reborrowed_field_call,
+            consumed_receiver_borrows: self.uses_consumed_receiver_borrows,
             awaited_parameter_results: self.uses_awaited_parameter_results,
             implementation_receiver_applications: self.uses_implementation_receiver_applications,
             awaited_factory_results: self.uses_awaited_factory_results,
@@ -714,6 +717,7 @@ impl SignatureScan {
             uses_shared_receiver_origin: false,
             uses_forwarded_borrowed_call: false,
             uses_reborrowed_field_call: false,
+            uses_consumed_receiver_borrows: false,
             uses_awaited_parameter_results: false,
             uses_implementation_receiver_applications: false,
             uses_awaited_factory_results: false,
@@ -970,7 +974,7 @@ impl Visitor for SignatureScan {
             WherePredicateKind::SharedReceiverOrigin(_) => {
                 self.fail("shared receiver origin belongs to the method generic where clause");
             }
-            WherePredicateKind::ForwardedBorrowedCall(_) | WherePredicateKind::ReborrowedFieldCall(_) => {
+            WherePredicateKind::ForwardedBorrowedCall(_) | WherePredicateKind::ConsumedReceiverBorrows | WherePredicateKind::ReborrowedFieldCall(_) => {
                 self.fail("a forwarded borrowed call belongs to the method's generic where clause");
             }
             WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) => {
@@ -1093,6 +1097,8 @@ impl Visitor for SignatureScan {
             let mut saw_receiver_results = false;
             let mut saw_callable_results = false;
             let mut saw_consumed_results = false;
+            let mut saw_consumed_receiver_borrows = false;
+            let mut consuming_method_contract = false;
             let mut saw_consumed_applications = false;
             let mut saw_borrowed_callback_results = false;
             let mut saw_factory_result = false;
@@ -1130,6 +1136,7 @@ impl Visitor for SignatureScan {
                     saw_callable_results = true;
                 } else if let WherePredicateKind::ConsumedResults(conditions) | WherePredicateKind::ConsumedReceiverResults(conditions) = &predicate.kind {
                     let checked_projections = matches!(predicate.kind, WherePredicateKind::ConsumedReceiverResults(_));
+                    consuming_method_contract = checked_projections;
                     self.uses_consumed_receiver_results |= checked_projections;
                     self.uses_consumed_result = true;
                     self.uses_consumed_call_arguments |= function.is_method() && function.params.len() > 1
@@ -1139,6 +1146,12 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate consuming-result requirement in the function telescope");
                     }
                     saw_consumed_results = true;
+                } else if matches!(predicate.kind, WherePredicateKind::ConsumedReceiverBorrows) {
+                    self.uses_consumed_receiver_borrows = true;
+                    if self.validate && saw_consumed_receiver_borrows {
+                        self.fail("invalid or duplicate consuming receiver borrow attestation");
+                    }
+                    saw_consumed_receiver_borrows = true;
                 } else if let WherePredicateKind::ConsumedApplications(conditions) = &predicate.kind {
                     self.uses_consumed_applications = true;
                     if self.validate && (saw_consumed_applications || !consumed_applications::valid(function, conditions)) {
@@ -1221,6 +1234,12 @@ impl Visitor for SignatureScan {
                         matches!(predicate.kind, WherePredicateKind::Value { .. });
                     self.visit_where_predicate(predicate);
                 }
+            }
+            if self.validate && saw_consumed_receiver_borrows
+                && !(saw_consumed_results && (consuming_method_contract
+                    || has_consuming_input(function)))
+            {
+                self.fail("consuming receiver borrow attestation requires a checked consuming declaration");
             }
         }
         if let Some(clause) = &function.meta_where_clause {

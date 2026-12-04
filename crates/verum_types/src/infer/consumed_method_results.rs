@@ -84,12 +84,7 @@ impl TypeChecker {
             // receiver write, before it observes the result of this same call.
             self.source_type_registration.consumed_receiver_reborrows.insert(receiver.span);
         }
-        if member.kind != ReceiverKind::SelfMut
-            || self.carries_stored_loan(result)
-            || self
-                .current_function_return_type
-                .as_ref()
-                .is_none_or(|ty| !self.carries_stored_loan(ty))
+        if member.kind != ReceiverKind::SelfMut || self.carries_stored_loan(result)
         {
             return;
         }
@@ -393,7 +388,6 @@ impl TypeChecker {
     ) -> crate::Result<Option<List<RecordReceiver>>> {
         if member.kind != ReceiverKind::SelfValue
             || !member.arguments.is_empty()
-            || !self.carries_stored_loan(result)
         {
             return Ok(None);
         }
@@ -423,6 +417,12 @@ impl TypeChecker {
                 || !matches!(&method.ty, Type::Function{params,..} if params.len() == argument_count)
             {
                 return Ok(None);
+            }
+            if !self.carries_stored_loan(result) && method.scope.as_ref().is_none_or(|scope| !scope.checked_receiver_borrows)
+                && self.protocol_default_source(protocol, &member.name).is_none()
+            {
+                return Err(TypeError::OtherWithCodeSpanned { code: "E312".into(),
+                    msg: format!("{}.{} lacks checked borrows for its consuming receiver", member.protocol, member.name).into(), span });
             }
             if let Some(function) = conditional {
                 self.type_registry.retain_consumed_result_condition(function, ConsumedResultCondition {

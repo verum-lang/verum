@@ -422,7 +422,8 @@ fn selected_mutable_receiver_applications_survive_a_body_free_import() {
         );
 
         check_missing_or_invalid_conditions(&reopened, &condition);
-        let mut mislabeled = wire;
+        let prior = super::before_consuming_receiver_borrows(&image);
+        let mut mislabeled = verum_vbc::serialize::serialize_module(&prior).unwrap();
         mislabeled[6..8].copy_from_slice(&107u16.to_le_bytes());
         let error = verum_vbc::deserialize::deserialize_module_validated(&mislabeled).unwrap_err();
         assert!(error.to_string().contains("2.108"), "{error}");

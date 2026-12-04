@@ -52,7 +52,7 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::REBORROWED_FIELD_CALL_VERSION {
+    if minor >= crate::format::CONSUMED_RECEIVER_BORROWS_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
@@ -142,7 +142,12 @@ fn check_constraint_version(
                 .into(),
         ));
     }
-    if features.reborrowed_field_call {
+    if features.consumed_receiver_borrows {
+        return Err(VbcError::Deserialization(
+            "consuming receiver borrow checks require VBC 2.117; rebuild from source".into(),
+        ));
+    }
+    if minor < crate::format::REBORROWED_FIELD_CALL_VERSION && features.reborrowed_field_call {
         return Err(VbcError::Deserialization(
             "calls through reference fields require VBC 2.116; rebuild from source".into(),
         ));

@@ -1,6 +1,8 @@
 //! A current sidecar must not turn absent archive call obligations into none.
 #[path = "fixtures/consumed_static_factory.rs"]
 mod consumed_static_factory;
+#[path = "fixtures/retained_cursor_items.rs"]
+mod retained_cursor_items;
 #[path = "fixtures/reborrowed_field_calls.rs"]
 mod reborrowed_field_calls;
 #[path = "fixtures/shared_receiver_results.rs"]
@@ -71,7 +73,8 @@ fn produce(source: &str, interface: bool) -> VbcModule {
     checker.set_current_module_path(OWNER);
     let failures = errors(&mut checker, source);
     assert!(failures.is_empty(), "source checking: {failures:#?}");
-    let ast = parse(source);
+    let mut ast = parse(source);
+    checker.commit_resolved_call_targets(&mut ast);
     let mut producer = VbcCodegen::with_config(CodegenConfig::new(OWNER));
     if interface {
         producer.collect_declaration_interface(&[&ast])
@@ -692,7 +695,7 @@ fn selected_borrowed_results_of_owned_parameters_reach_independent_importers() {
         wrong_minor[6..8].copy_from_slice(&100u16.to_le_bytes());
         assert!(verum_vbc::deserialize::deserialize_module_validated(&wrong_minor).unwrap_err().to_string().contains("2.101"));
 
-        let mut prior = reopened;
+        let mut prior = before_consuming_receiver_borrows(&reopened);
         for function in &mut prior.functions {
             if let Some(clause) = function.source_signature.as_mut().and_then(|header| header.generic_where_clause.as_mut()) {
                 // A real 2.100 executable predates both kinds of evidence.
@@ -890,7 +893,7 @@ fn a_consuming_default_checks_its_own_associated_items_borrowed_member() {
                 }
             }
         };
-        let mut previous = module.clone();
+        let mut previous = before_consuming_receiver_borrows(&module);
         legacy_header(pair(&mut previous));
         for header in previous.functions.iter_mut().filter_map(|entry| entry.source_signature.as_mut()) {
             legacy_header(header);
@@ -957,6 +960,63 @@ fn borrowed_parameter_obligations_hold_before_and_after_a_forwarding_declaration
     }
 }
 
+/// Reconstruct the function and protocol headers that a pre-2.117
+/// producer could publish. Tests for an older feature then isolate that
+/// feature's own format boundary.
+fn before_consuming_receiver_borrows(module: &VbcModule) -> VbcModule {
+    fn clear(function: &mut verum_ast::FunctionDecl) {
+        if let Some(clause) = &mut function.generic_where_clause {
+            clause.predicates.retain(|predicate| !matches!(
+                predicate.kind,
+                verum_ast::ty::WherePredicateKind::ConsumedReceiverBorrows
+            ));
+        }
+    }
+    fn clear_implementation(source: &mut verum_ast::source_implementation::AssociatedImplementationSource) {
+        let mut block = source.declaration().unwrap();
+        let mut changed = false;
+        for item in &mut block.items {
+            if let verum_ast::decl::ImplItemKind::Function(function) = &mut item.kind
+                && verum_ast::source_signature::has_checked_consumed_receiver_borrows(function)
+            {
+                clear(function);
+                changed = true;
+            }
+        }
+        if changed {
+            *source = verum_ast::source_implementation::AssociatedImplementationSource::new(
+                source.origin_module().into(), &block,
+            ).unwrap();
+        }
+    }
+    let mut previous = module.clone();
+    for function in &mut previous.functions {
+        if let Some(signature) = &mut function.source_signature {
+            clear(signature);
+        }
+    }
+    for ty in &mut previous.types {
+        for source in &mut ty.source_inherent_implementations {
+            clear_implementation(source);
+        }
+        for implementation in &mut ty.protocols {
+            if let Some(source) = &mut implementation.source_implementation {
+                clear_implementation(source);
+            }
+        }
+        if let Some(declaration) = &mut ty.source_declaration
+            && let verum_ast::TypeDeclBody::Protocol(protocol) = &mut declaration.body
+        {
+            for item in &mut protocol.items {
+                if let verum_ast::decl::ProtocolItemKind::Function { decl, .. } = &mut item.kind {
+                    clear(decl);
+                }
+            }
+        }
+    }
+    previous
+}
+
 /// Reconstruct an older producer from a fixture whose applied-receiver
 /// tables are all empty. Earlier versions had no field for these facts.
 fn before_applied_consumption(module: &VbcModule) -> (VbcModule, List<Text>, List<Text>) {
@@ -979,7 +1039,7 @@ fn before_applied_consumption(module: &VbcModule) -> (VbcModule, List<Text>, Lis
         });
         true
     }
-    let mut previous = module.clone();
+    let mut previous = before_consuming_receiver_borrows(module);
     let mut functions = List::new();
     let mut methods = List::new();
     for function in &mut previous.functions {
@@ -1086,6 +1146,7 @@ fn an_imported_consuming_default_checks_the_actual_borrowed_member() {
                             predicate.kind,
                             verum_ast::ty::WherePredicateKind::ConsumedResults(_)
                                 | verum_ast::ty::WherePredicateKind::ConsumedReceiverResults(_)
+                                | verum_ast::ty::WherePredicateKind::ConsumedReceiverBorrows
                         )
                     });
             }
@@ -2129,6 +2190,7 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
         } else {
             producer.compile_module(&legacy_ast)
         }.unwrap();
+        let historical = before_consuming_receiver_borrows(&historical);
         let mut previous = verum_vbc::serialize::serialize_module(&historical).unwrap();
         let previous_minor = verum_vbc::format::FORWARDED_BORROWED_CALL_VERSION - 1;
         previous[6..8].copy_from_slice(&previous_minor.to_le_bytes());

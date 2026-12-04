@@ -103,7 +103,8 @@ impl TypeChecker {
                     TypeError::MoveWhileBorrowed { var, .. } => checker.source_type_registration
                         .projected_result_rechecks.values().any(|binding| binding.as_ref() == Some(var)),
                     TypeError::BorrowConflict { var, .. } => var.as_str() == "self"
-                        && !checker.source_type_registration.projected_result_rechecks.is_empty(),
+                        && (!checker.source_type_registration.projected_result_rechecks.is_empty()
+                            || function.return_type.as_ref().is_some_and(|ty| matches!(ty.kind, verum_ast::TypeKind::Bool))),
                     _ => false,
                 };
                 let recovered = &checker.diagnostic_sources.as_slice()[source_errors..];

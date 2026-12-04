@@ -74,6 +74,8 @@ fn a_wholly_checked_await_requires_the_selected_poll_after_import() {
         stale[8..12].copy_from_slice(&23_u32.to_le_bytes());
         let error = verum_types::core_metadata::decode_metadata(&stale).unwrap_err();
         assert!(error.contains("unsupported metadata schema"), "{error}");
+        let prior = super::before_consuming_receiver_borrows(&module);
+        wire = verum_vbc::serialize::serialize_module(&prior).unwrap();
         let previous_factory = verum_vbc::format::AWAITED_FACTORY_RESULTS_VERSION - 1;
         wire[6..8].copy_from_slice(&previous_factory.to_le_bytes());
         assert!(verum_vbc::deserialize::deserialize_module(&wire).unwrap_err().to_string().contains("awaited factory"));

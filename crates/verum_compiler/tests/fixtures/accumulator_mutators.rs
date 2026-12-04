@@ -86,9 +86,10 @@ fn generic_accumulator_checks_the_selected_mutator_after_archiving() {
         }
         .unwrap();
         let metadata = publish(&module).unwrap();
+        let prior = before_consuming_receiver_borrows(&module);
         for mut bytes in [
-            verum_vbc::serialize::serialize_module(&module).unwrap(),
-            verum_vbc::serialize::serialize_archive_member(&module).unwrap(),
+            verum_vbc::serialize::serialize_module(&prior).unwrap(),
+            verum_vbc::serialize::serialize_archive_member(&prior).unwrap(),
         ] {
             bytes[6..8].copy_from_slice(&113u16.to_le_bytes());
             let error = verum_vbc::deserialize::deserialize_module(&bytes).unwrap_err();

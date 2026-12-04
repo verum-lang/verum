@@ -42,7 +42,12 @@ fn a_shared_methods_checked_result_survives_an_independent_import() {
         checked_shared_receiver_origin, set_checked_shared_receiver_origin,
         validate_source_signature,
     };
-    let mut previous = verum_vbc::serialize::serialize_module(&produce(PROVIDER, true)).unwrap();
+    // Before VBC 2.115 the source interface carried no checked receiver origin.
+    let source = parse(PROVIDER);
+    let historical = VbcCodegen::with_config(CodegenConfig::new(OWNER))
+        .collect_declaration_interface(&[&source])
+        .unwrap();
+    let mut previous = verum_vbc::serialize::serialize_module(&historical).unwrap();
     let previous_minor = verum_vbc::format::SHARED_RECEIVER_ORIGIN_VERSION - 1;
     previous[6..8].copy_from_slice(&previous_minor.to_le_bytes());
     let legacy =
