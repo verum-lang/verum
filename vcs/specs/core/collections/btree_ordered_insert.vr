@@ -93,6 +93,39 @@ fn probe_updates() -> Int {
     if entries.get_mut(&(-2)).is_none() && entries.len() == 137 { 73 } else { 5 }
 }
 
+fn bound_matches(pair: Maybe<(&Key, &Int)>, order: Int) -> Bool {
+    match pair {
+        Maybe.Some((key, value)) => key.order == order && key.serial == 7 && *value == 100 + order,
+        Maybe.None => false,
+    }
+}
+
+fn probe_bounds() -> Int {
+    let mut entries: BTreeMap<Key, Int> = BTreeMap.new();
+    let mut order = 0;
+    while order < 128 {
+        entries.insert(Key { order, serial: 7 }, 100 + order);
+        order += 2;
+    }
+    // Key.cmp sorts larger orders first and treats different serials as equal.
+    let highest = Key { order: 127, serial: 0 };
+    if !bound_matches(entries.lower_bound(&highest), 126) { return 1; }
+    order = 126;
+    while order > 0 {
+        let equal = Key { order, serial: 0 };
+        let between = Key { order: order - 1, serial: 0 };
+        if !bound_matches(entries.lower_bound(&equal), order) { return 2; }
+        if !bound_matches(entries.upper_bound(&equal), order - 2) { return 3; }
+        if !bound_matches(entries.lower_bound(&between), order - 2) { return 4; }
+        if !bound_matches(entries.upper_bound(&between), order - 2) { return 5; }
+        order -= 2;
+    }
+    if entries.upper_bound(&Key { order: 0, serial: 0 }).is_some() { return 6; }
+    if entries.lower_bound(&Key { order: -1, serial: 0 }).is_some() { return 7; }
+    73
+}
+
 fn main() -> Int {
-    if probe_replacements() == 73 && probe_reverse_order() == 73 && probe_updates() == 73 { 0 } else { 1 }
+    if probe_replacements() == 73 && probe_reverse_order() == 73 && probe_updates() == 73
+        && probe_bounds() == 73 { 0 } else { 1 }
 }

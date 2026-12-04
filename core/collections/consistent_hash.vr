@@ -7,9 +7,7 @@
 //
 
 // Consistent hashing distributes keys to a set of nodes such that
-// adding or removing one node moves only `key_count / node_count`
-// entries. Used by every production distributed cache (memcached
-// Ketama, Redis Cluster, Cassandra, DynamoDB, Envoy ring_hash).
+// the keys in the intervals that change owners move when membership changes.
 //
 
 // # Shape
@@ -17,18 +15,15 @@
 
 //  * Each node owns `virtual_nodes` (aka replicas) positions on a
 //  64-bit ring. More virtual nodes = smoother distribution.
-//  Default 160 matches Ketama; load stays within ±5% of
-//  uniform at 100+ nodes.
+//  The default is 160 virtual positions per node.
 //
 
-//  * Lookup is O(log N) in node count thanks to a `BTreeMap`
-//  keyed by hash position.
+//  * Primary lookup is O(log N) for N virtual positions.
 //
 
 //  * Deterministic: same (node, vnode_index) pair always hashes
-//  to the same ring position across runs and across
-//  implementations. Ketama-compatible layout so cross-language
-//  interop works.
+//  to the same ring position. Positions are the first eight SHA-256
+//  digest bytes interpreted as an unsigned little-endian integer.
 //
 
 // # API
@@ -57,7 +52,7 @@
 module core.collections.consistent_hash;
 
 mount core.collections.list.{List};
-mount core.collections.btree.{BTreeMap};
+mount core.collections.btree.{BTreeMap, BTreeMapIter};
 mount core.hash.crypto.sha256.{Sha256};
 
 // =============================================================================
@@ -131,8 +126,13 @@ implement ConsistentHashRing {
     /// Return the single node that owns `key`.
     public fn node_for_key(&self, key: &[Byte]) -> Maybe<Text> {
         if self.positions.len() == 0 { return Maybe.None; }
-        let h = hash64(key);
-        self.find_successor(h)
+        match self.positions.lower_bound(&hash64(key)) {
+            Maybe.Some((_, node)) => Maybe.Some(node.clone()),
+            Maybe.None => match self.positions.first_key_value() {
+                Maybe.Some((_, node)) => Maybe.Some(node.clone()),
+                Maybe.None => Maybe.None,
+            },
+        }
     }
 
     /// Return up to `count` distinct nodes owning `key`, in
@@ -145,66 +145,15 @@ implement ConsistentHashRing {
         let capped = if count > self.nodes.len() { self.nodes.len() } else { count };
         let h = hash64(key);
 
-        // Sorted-iteration walk starting at h (with wrap). BTreeMap
-        // does not expose a range-from iterator in this stdlib
-        // revision — we materialise the sorted key list once and
-        // scan it linearly. N-way lookup is rare so this is fine.
-        let positions_sorted = self.sorted_positions();
-
-        // Find start index (first position >= h).
-        let mut start: Int = 0;
-        while start < positions_sorted.len() && positions_sorted[start] < h {
-            start = start + 1;
-        }
-
-        let mut i: Int = 0;
-        while out.len() < capped && i < positions_sorted.len() {
-            let idx = (start + i) % positions_sorted.len();
-            let pos = positions_sorted[idx];
-            match self.positions.get(&pos) {
-                Maybe.Some(name) => {
-                    if !contains_text(&out, name) {
-                        out.push(name.clone());
-                    }
+        let mut cursor = BTreeMapIter.seek_from(&self.positions, &h);
+        let mut remaining = self.positions.len();
+        while out.len() < capped && remaining > 0 {
+            match cursor.next() {
+                Maybe.Some((_, node)) => {
+                    if !contains_text(&out, node) { out.push(node.clone()); }
+                    remaining -= 1;
                 },
-                Maybe.None => {},
-            }
-            i = i + 1;
-        }
-        out
-    }
-
-    fn find_successor(&self, target: UInt64) -> Maybe<Text> {
-        let positions_sorted = self.sorted_positions();
-        let mut i: Int = 0;
-        while i < positions_sorted.len() {
-            if positions_sorted[i] >= target {
-                match self.positions.get(&positions_sorted[i]) {
-                    Maybe.Some(name) => return Maybe.Some(name.clone()),
-                    Maybe.None       => {},
-                }
-            }
-            i = i + 1;
-        }
-        // Wrap to minimum position.
-        if positions_sorted.len() > 0 {
-            match self.positions.get(&positions_sorted[0]) {
-                Maybe.Some(name) => Maybe.Some(name.clone()),
-                Maybe.None       => Maybe.None,
-            }
-        } else {
-            Maybe.None
-        }
-    }
-
-    fn sorted_positions(&self) -> List<UInt64> {
-        // BTreeMap iterates in sorted order — collect the keys.
-        let mut out: List<UInt64> = [];
-        let mut iter = self.positions.keys();
-        loop {
-            match iter.next() {
-                Maybe.Some(k) => out.push(*k),
-                Maybe.None    => break,
+                Maybe.None => { cursor = self.positions.iter(); },
             }
         }
         out
@@ -227,9 +176,7 @@ implement ConsistentHashRing {
 // Helpers
 // =============================================================================
 
-/// Ketama-compatible position derivation: sha256(node_name || "-" || vnode_idx)[..8]
-/// interpreted as little-endian u64. Matches memcached Ketama, Ruby's
-/// `redis-client`, Envoy's `envoy.load_balancing_policies.ring_hash`.
+/// Hash the node name, a hyphen and the decimal virtual-node index.
 fn vnode_position(name: &Text, vnode_idx: Int) -> UInt64 {
     let nb = name.as_bytes();
     // EXTSLICE-1 discipline: byte-by-byte push.

@@ -305,10 +305,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     /// assert_eq(map.lower_bound(&6), Maybe.None);
     /// ```
     public fn lower_bound(&self, key: &K) -> Maybe<(&K, &V)> {
-        match &self.root {
-            Maybe.None => Maybe.None,
-            Maybe.Some(node) => self.find_lower_bound(node, key),
-        }
+        self.bound_entry(key, false)
     }
 
     /// Returns the first key-value pair with a key strictly greater than the given key.
@@ -331,10 +328,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     /// assert_eq(map.upper_bound(&5), Maybe.None);
     /// ```
     public fn upper_bound(&self, key: &K) -> Maybe<(&K, &V)> {
-        match &self.root {
-            Maybe.None => Maybe.None,
-            Maybe.Some(node) => self.find_upper_bound(node, key),
-        }
+        self.bound_entry(key, true)
     }
 
     /// Returns the key-value pair corresponding to the supplied key.
@@ -567,74 +561,22 @@ implement<K: Ord, V> BTreeMap<K, V> {
         }
     }
 
-    /// Find first key-value pair where key >= given key.
-    fn find_lower_bound(&self, node: &Heap<BTreeNode<K, V>>, key: &K) -> Maybe<(&K, &V)> {
+    // A separator is the successor if its preceding subtree contains no
+    // closer key. At most one candidate is needed while descending.
+    fn bound_entry(&self, key: &K, exclusive: Bool) -> Maybe<(&K, &V)> {
+        let mut node = match self.root.as_ref() {
+            Maybe.Some(root) => root,
+            Maybe.None => return Maybe.None,
+        };
         let mut best: Maybe<(&K, &V)> = Maybe.None;
-
-        let mut i = 0;
-        while i < node.keys.len() {
-            if node.keys[i] >= *key {
-                best = Maybe.Some((&node.keys[i], &node.values[i]));
-                break;
-            }
-            i = i + 1;
+        loop {
+            let (index, found) = BTreeNode<K, V>.position(node.as_ref(), key);
+            if found && !exclusive { return Maybe.Some(node.as_ref().entry_at(index)); }
+            let gap = if found { index + 1 } else { index };
+            if gap < node.keys.len() { best = Maybe.Some(node.as_ref().entry_at(gap)); }
+            if node.is_leaf { return best; }
+            node = node.as_ref().child_at(gap);
         }
-
-        if !node.is_leaf {
-            let child_result = self.find_lower_bound(&node.children[i], key);
-            match child_result {
-                Maybe.Some(pair) => {
-                    match best {
-                        Maybe.None => { return Maybe.Some(pair); }
-                        Maybe.Some(curr) => {
-                            if *pair.0 < *curr.0 {
-                                return Maybe.Some(pair);
-                            } else {
-                                return Maybe.Some(curr);
-                            }
-                        }
-                    }
-                }
-                Maybe.None => {}
-            }
-        }
-
-        best
-    }
-
-    /// Find first key-value pair where key > given key.
-    fn find_upper_bound(&self, node: &Heap<BTreeNode<K, V>>, key: &K) -> Maybe<(&K, &V)> {
-        let mut best: Maybe<(&K, &V)> = Maybe.None;
-
-        let mut i = 0;
-        while i < node.keys.len() {
-            if node.keys[i] > *key {
-                best = Maybe.Some((&node.keys[i], &node.values[i]));
-                break;
-            }
-            i = i + 1;
-        }
-
-        if !node.is_leaf {
-            let child_result = self.find_upper_bound(&node.children[i], key);
-            match child_result {
-                Maybe.Some(pair) => {
-                    match best {
-                        Maybe.None => { return Maybe.Some(pair); }
-                        Maybe.Some(curr) => {
-                            if *pair.0 < *curr.0 {
-                                return Maybe.Some(pair);
-                            } else {
-                                return Maybe.Some(curr);
-                            }
-                        }
-                    }
-                }
-                Maybe.None => {}
-            }
-        }
-
-        best
     }
 
     /// Consume this map and return all keys as a sorted list.
@@ -1206,15 +1148,17 @@ implement<K: Ord, V> BTreeNode<K, V> {
     }
 
     fn position(node: &BTreeNode<K, V>, key: &K) -> (Int, Bool) {
-        let mut at = 0;
-        while at < node.keys.len() {
-            match key.cmp(&node.keys[at]) {
-                Ordering.Less => break,
-                Ordering.Equal => return (at, true),
-                Ordering.Greater => at = at + 1,
+        let mut low = 0;
+        let mut high = node.keys.len();
+        while low < high {
+            let mid = low + (high - low) / 2;
+            match key.cmp(&node.keys[mid]) {
+                Ordering.Less => high = mid,
+                Ordering.Equal => return (mid, true),
+                Ordering.Greater => low = mid + 1,
             }
         }
-        (at, false)
+        (low, false)
     }
 
     fn insert_node(node: &mut BTreeNode<K, V>, key: K, value: V) -> Maybe<V> {
@@ -1455,12 +1399,12 @@ implement<K: Ord, V> BTreeMapIter<K, V> {
 
     /// This is O(log n) instead of O(n) for range queries.
     /// Spec: audit1.md §13.2 (BTreeMap range optimization)
-    fn seek_from(map: &BTreeMap<K, V>, start_key: &K) -> BTreeMapIter<K, V> {
+    pub(in core.collections) fn seek_from(map: &BTreeMap<K, V>, start_key: &K) -> BTreeMapIter<K, V> {
         let mut stack: List<(&Heap<BTreeNode<K, V>>, Int, Bool)> = [];
         if let Maybe.Some(root) = map.root.as_ref() {
             let mut node: &Heap<BTreeNode<K, V>> = root;
             loop {
-                let index = BTreeMapIter.find_key_position(node, start_key);
+                let (index, _) = BTreeNode<K, V>.position(node.as_ref(), start_key);
                 if index < node.keys.len() {
                     stack.push((node, index, false));
                 }
@@ -1469,27 +1413,6 @@ implement<K: Ord, V> BTreeMapIter<K, V> {
             }
         }
         BTreeMapIter { stack: stack, len: map.len }
-    }
-
-    /// Binary search to find the index of the first key >= target.
-    ///
-
-    /// Returns the index where target would be inserted to maintain order.
-    fn find_key_position(node: &Heap<BTreeNode<K, V>>, target: &K) -> Int {
-        let mut low = 0;
-        let mut high = node.keys.len();
-
-        while low < high {
-            let mid = (low + high) / 2;
-            let key: &K = &node.keys[mid];
-            if *key < *target {
-                low = mid + 1;
-            } else {
-                high = mid;
-            }
-        }
-
-        low
     }
 
 }
