@@ -588,6 +588,7 @@ impl TypeChecker {
                 .map(|bound| bound.apply_subst(&substitution))
                 .collect();
             let bounds = &resolved_bounds;
+            self.check_instantiated_receiver_conditions(&resolved_ty, bounds, span)?;
             if universal_receiver {
                 // A universally bound caller chooses its arguments. Check the
                 // complete type, including any reference or nominal constructor,

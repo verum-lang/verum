@@ -422,6 +422,9 @@ impl VbcCodegen {
                         let subject = self.resolve_source_type_witness(ty, scope, &ids)?;
                         self.obligation_bounds(&subject, bounds, generics, scope, &mut premises)?;
                     }
+                    // Receiver-result conditions are discharged at the source use.
+                    // They do not select a different runtime implementation.
+                    WherePredicateKind::ImplementationReceiverApplications(_) => {}
                     _ => {
                         premises.unknown =
                             Some("implementation refinement has not been discharged".into())
@@ -479,7 +482,7 @@ impl VbcCodegen {
             if let Some(clause) = &mut generic_where {
                 clause.predicates.retain(|predicate| !matches!(
                     predicate.kind,
-                    WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) | WherePredicateKind::ForwardedBorrowedCall(_)
+                    WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) | WherePredicateKind::ForwardedBorrowedCall(_)
                 ));
             }
         }

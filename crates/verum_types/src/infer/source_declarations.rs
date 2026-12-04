@@ -1073,6 +1073,16 @@ impl TypeChecker {
         use crate::core_metadata::ReceiverKind;
         use verum_common::well_known_types::WellKnownProtocol;
 
+        // Await implicitly calls the selected poll, including when its value is
+        // a tuple or variant and when a pending child retains borrowed storage.
+        if self.protocol_dispatch_type_is_known(receiver)
+            && matches!(receiver, Type::Named { .. } | Type::Generic { .. })
+            && let Some(owner) = self.source_operator_name(WellKnownProtocol::Future)
+        {
+            let bound = crate::protocol::ProtocolBound::simple(Self::text_to_path(&owner));
+            self.check_instantiated_receiver_conditions(receiver, std::slice::from_ref(&bound), site)?;
+        }
+
         if matches!(receiver, Type::Var(_)) && self.carries_stored_loan(output) {
             let origins = self.awaited_parameter_payload(operand, receiver)
                 .ok_or_else(|| TypeError::OtherWithCodeSpanned {

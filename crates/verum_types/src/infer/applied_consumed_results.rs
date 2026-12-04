@@ -27,8 +27,23 @@ impl TypeChecker {
         function: &FunctionDecl,
     ) -> Option<AppliedConsumptionScope> {
         use verum_ast::source_signature::{needs_checked_consumed_results, needs_checked_slot_applications};
-        if self.in_impl_block
-            || !(needs_checked_consumed_results(function) || needs_checked_slot_applications(function)) {
+        if self.in_impl_block {
+            if self.in_inherent_impl || !function.generics.is_empty()
+                || !function.params.first().is_some_and(|p| matches!(p.kind, verum_ast::FunctionParamKind::SelfRefMut)) {
+                return None;
+            }
+            let (Type::Named { args, .. } | Type::Generic { args, .. }) = self.current_self_type.as_ref()? else {
+                return None;
+            };
+            let mut binders = Map::new();
+            for (index, argument) in args.iter().enumerate() {
+                if let Type::Var(binder) = argument
+                    && binders.insert(*binder, u16::try_from(index).ok()?).is_some() { return None; }
+            }
+            if binders.is_empty() { return None; }
+            return Some(AppliedConsumptionScope { function: function.span, binders });
+        }
+        if !(needs_checked_consumed_results(function) || needs_checked_slot_applications(function)) {
             return None;
         }
         let mut binders = Map::new();
@@ -259,6 +274,16 @@ impl TypeChecker {
         function: &FunctionDecl,
         parts: &[ConsumedApplicationPart],
     ) -> Option<Type> {
+        self.restore_selected_application(parts, |index| {
+            let parameter = function.generics.get(usize::from(index))?;
+            let GenericParamKind::Type { name, .. } = &parameter.kind else { return None; };
+            self.ctx.lookup_type(name.name.as_str()).cloned()
+        })
+    }
+
+    pub(super) fn restore_selected_application(
+        &self, parts: &[ConsumedApplicationPart], parameter_value: impl Fn(u16) -> Option<Type>,
+    ) -> Option<Type> {
         if parts.len() > MAX_SOURCE_CALL_STEPS {
             return None;
         }
@@ -266,11 +291,7 @@ impl TypeChecker {
         for part in parts {
             let value = match part {
                 ConsumedApplicationPart::Parameter(index) => {
-                    let parameter = function.generics.get(usize::from(*index))?;
-                    let GenericParamKind::Type { name, .. } = &parameter.kind else {
-                        return None;
-                    };
-                    self.ctx.lookup_type(name.name.as_str())?.clone()
+                    parameter_value(*index)?
                 }
                 ConsumedApplicationPart::Nominal { owner, arguments } => {
                     let count = usize::from(*arguments);
@@ -312,7 +333,7 @@ impl TypeChecker {
     ) -> crate::Result<List<ReceiverResultRequirement>> {
         let published = verum_ast::source_signature::checked_consumed_applications(function)
             .unwrap_or_default();
-        let inferred = if function.body.is_some() {
+        let inferred = if !function.is_method() && function.body.is_some() {
             self.type_registry
                 .inferred_consumed_applications(function.span)
         } else {

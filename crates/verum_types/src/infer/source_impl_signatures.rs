@@ -88,6 +88,15 @@ impl TypeChecker {
                 .into_iter().flatten()
             {
                 for predicate in &clause.predicates {
+                    // Proven while selecting the implementation for a concrete caller.
+                    // These are result-origin conditions, not type-class assumptions.
+                    if let WherePredicateKind::ImplementationReceiverApplications(_) = &predicate.kind {
+                        if !source.generic_where_clause.as_ref().is_some_and(|own| std::ptr::eq(own, clause))
+                            || !verum_ast::source_signature::needs_checked_implementation_applications(source) {
+                            return Err(invalid(predicate.span, "consuming calls need their declared implementation receiver"));
+                        }
+                        continue;
+                    }
                     let WherePredicateKind::Type { ty, bounds } = &predicate.kind else {
                         return Err(invalid(predicate.span,
                             "implementation predicate has no checked condition carrier"));

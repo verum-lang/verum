@@ -36,7 +36,7 @@ mod source_signature_wire;
 // Schema 19 distinguishes checked inherent static inputs from older headers.
 // Schema 20 records the selected protocol implementation’s owned input obligations.
 // Schema 21 preserves checked field projections of selected implementation calls.
-pub const CORE_METADATA_VERSION: u32 = 22;
+pub const CORE_METADATA_VERSION: u32 = 23;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";
@@ -148,6 +148,10 @@ pub fn validate_source_callable_owners(metadata: &CoreMetadata) -> Result<(), Te
     let mut record = |target: &Text, source: &verum_ast::source_implementation::AssociatedImplementationSource| -> Result<(), Text> {
         let origin = Text::from(source.origin_module());
         let declaration = source.declaration()?;
+        if verum_ast::source_signature::needs_checked_implementation_applications(&declaration)
+            && verum_ast::source_signature::checked_implementation_applications(&declaration).is_none() {
+            return Err(format!("{} lacks checked consuming implementation receiver applications; rebuild its declaring source", target).into());
+        }
         let inherent = matches!(declaration.kind, verum_ast::decl::ImplKind::Inherent(_));
         for item in declaration.items {
             if let verum_ast::decl::ImplItemKind::Function(method) = &item.kind

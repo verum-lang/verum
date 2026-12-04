@@ -9474,7 +9474,8 @@ impl TypeChecker {
             if verum_ast::source_signature::needs_checked_consumed_results(func)
                 || verum_ast::source_signature::needs_checked_parameter_writes(func) {
                 self.type_registry.complete_consumed_result_check(func.span, complete);
-            } else if !self.in_impl_block && verum_ast::source_signature::needs_checked_slot_applications(func) {
+            } else if (!self.in_impl_block && verum_ast::source_signature::needs_checked_slot_applications(func))
+                || (self.in_impl_block && !self.in_inherent_impl && self.applied_consumption_scope(func).is_some()) {
                 self.type_registry.complete_consumed_application_check(func.span, complete);
             }
         }
@@ -17188,6 +17189,30 @@ impl TypeChecker {
                 && let Some(target) = &call_target
             {
                 tc.check_forwarded_consuming_result(&owner, &selected, target, true, span)?;
+            }
+            if let Some(kind @ (crate::core_metadata::ReceiverKind::SelfMut | crate::core_metadata::ReceiverKind::SelfValue)) = kind
+                && let Some((owner, selected)) = tc.type_registry.callable_declaration(span).cloned()
+                && let Some(actual) = receiver_type.as_ref()
+            {
+                let subject = Self::auto_deref_for_method_call(actual);
+                let block = tc.protocol_checker.read().receiver_application_owner(&owner, selected.span)?;
+                if let Some(block) = block {
+                    if kind == crate::core_metadata::ReceiverKind::SelfMut {
+                        tc.prove_selected_implementation_applications(&subject, &owner, &block, span)?;
+                    } else if !result.verified_consumed_payload
+                        && !tc.protocol_dispatch_type_is_known(&subject)
+                        && tc.source_type_registration.applied_consumption.is_some()
+                        && let Some(signature) = &call_target
+                    {
+                        let protocol = tc.protocol_checker.read().source_impl(&owner, &block)?
+                            .map(|implementation| implementation.protocol.clone());
+                        if let Some(protocol) = protocol {
+                            result.verified_consumed_payload = tc.defer_applied_consumption(
+                                &subject, &protocol, &selected.name.name, signature, span,
+                            )?;
+                        }
+                    }
+                }
             }
             let precise_origins = tc.returned_call_value_origins(span, args, Some(receiver), true);
             let preserves_input_payloads = tc.type_registry.constructed_value(span).is_some()

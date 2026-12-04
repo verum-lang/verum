@@ -162,7 +162,8 @@ impl AssociatedImplementationSource {
         let ImplKind::Protocol { protocol_args, for_type, .. } = &declaration.kind else { return None; };
         if !protocol_args.is_empty() || declaration.specialize_attr.is_some()
             || declaration.generic_where_clause.iter().chain(&declaration.meta_where_clause)
-                .any(|clause| !clause.predicates.is_empty())
+                .flat_map(|clause| &clause.predicates).any(|p|
+                    !matches!(p.kind, crate::ty::WherePredicateKind::ImplementationReceiverApplications(_)))
         { return None; }
         let mut parameters = Map::new();
         for parameter in &declaration.generics {

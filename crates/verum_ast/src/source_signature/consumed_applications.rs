@@ -62,14 +62,88 @@ pub(super) fn valid(function: &FunctionDecl, conditions: &[ConsumedApplicationCo
 }
 
 pub(super) fn valid_receivers(function: &FunctionDecl, conditions: &[ConsumedApplicationCondition]) -> bool {
-    if !function
-        .generics
-        .iter()
-        .any(|binder| matches!(binder.kind, GenericParamKind::Type { .. }))
-        || conditions.windows(2).any(|pair| pair[0] >= pair[1])
-    {
+    if !function.generics.iter().any(|binder| matches!(binder.kind, GenericParamKind::Type { .. })) {
         return false;
     }
+    valid_application_parts(conditions, |index| function.generics.get(usize::from(index))
+        .is_some_and(|binder| matches!(binder.kind, GenericParamKind::Type { .. })))
+}
+
+pub fn binds_implementation_receiver(function: &FunctionDecl) -> bool {
+    function.generics.is_empty() && matches!(function.params.first().map(|p| &p.kind),
+        Some(crate::decl::FunctionParamKind::SelfRefMut))
+}
+
+/// Only a direct type parameter in the selected nominal receiver is an input
+/// to an implementation's consuming applications.
+pub fn implementation_receiver_slots(implementation: &crate::decl::ImplDecl) -> Option<verum_common::Set<usize>> {
+    use crate::decl::ImplKind;
+    use crate::ty::TypeKind;
+    let ImplKind::Protocol { for_type, .. } = &implementation.kind else { return None };
+    let TypeKind::Generic { base, args } = &for_type.kind else { return None };
+    if !matches!(base.kind, TypeKind::Path(_)) { return None; }
+    let binders: verum_common::Set<_> = implementation.generics.iter().filter_map(|parameter| match &parameter.kind {
+        GenericParamKind::Type { name, .. } => Some(name.name.clone()), _ => None,
+    }).collect();
+    let mut names = verum_common::Set::new();
+    let mut slots = verum_common::Set::new();
+    for (index, arg) in args.iter().enumerate() {
+        let ty = arg.type_for_declared_slot()?;
+        if let TypeKind::Path(path) = &ty.kind && let Some(name) = path.as_ident()
+            && binders.contains(&name.name) {
+            if !names.insert(name.name.clone()) { return None; }
+            slots.insert(index);
+        }
+    }
+    (!slots.is_empty()).then_some(slots)
+}
+
+pub fn needs_checked_implementation_applications(implementation: &crate::decl::ImplDecl) -> bool {
+    implementation_receiver_slots(implementation).is_some() && implementation.items.iter().any(|item|
+        matches!(&item.kind, crate::decl::ImplItemKind::Function(function) if binds_implementation_receiver(function)))
+}
+
+pub fn checked_implementation_applications(
+    implementation: &crate::decl::ImplDecl,
+) -> Option<&[ConsumedApplicationCondition]> {
+    implementation.generic_where_clause.iter().flat_map(|clause| &clause.predicates)
+        .find_map(|predicate| match &predicate.kind {
+            WherePredicateKind::ImplementationReceiverApplications(conditions) => Some(conditions.as_slice()),
+            _ => None,
+        })
+}
+
+pub fn set_checked_implementation_applications(
+    implementation: &mut crate::decl::ImplDecl, mut conditions: List<ConsumedApplicationCondition>,
+) {
+    conditions.sort();
+    conditions.dedup();
+    let span = implementation.span;
+    let clause = implementation.generic_where_clause.get_or_insert_with(|| WhereClause::empty(span));
+    let kind = WherePredicateKind::ImplementationReceiverApplications(conditions);
+    if let Some(predicate) = clause.predicates.iter_mut()
+        .find(|p| matches!(p.kind, WherePredicateKind::ImplementationReceiverApplications(_))) {
+        predicate.kind = kind;
+    } else {
+        clause.predicates.push(WherePredicate { kind, span });
+    }
+}
+
+pub(super) fn valid_implementation_applications(
+    implementation: &crate::decl::ImplDecl, conditions: &[ConsumedApplicationCondition],
+) -> bool {
+    if !implementation.items.iter().any(|item|
+        matches!(&item.kind, crate::decl::ImplItemKind::Function(f) if binds_implementation_receiver(f))) {
+        return false;
+    }
+    let Some(slots) = implementation_receiver_slots(implementation) else { return false; };
+    valid_application_parts(conditions, |index| slots.contains(&usize::from(index)))
+}
+
+fn valid_application_parts(
+    conditions: &[ConsumedApplicationCondition], valid_parameter: impl Fn(u16) -> bool,
+) -> bool {
+    if conditions.windows(2).any(|pair| pair[0] >= pair[1]) { return false; }
     let mut remaining = super::MAX_NODES;
     let mut depths = List::new();
     for condition in conditions {
@@ -89,11 +163,7 @@ pub(super) fn valid_receivers(function: &FunctionDecl, conditions: &[ConsumedApp
         for part in &condition.receiver {
             let depth = match part {
                 ConsumedApplicationPart::Parameter(index) => {
-                    if !function
-                        .generics
-                        .get(usize::from(*index))
-                        .is_some_and(|binder| matches!(binder.kind, GenericParamKind::Type { .. }))
-                    {
+                    if !valid_parameter(*index) {
                         return false;
                     }
                     uses_binder = true;

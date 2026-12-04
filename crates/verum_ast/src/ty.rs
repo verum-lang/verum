@@ -1483,6 +1483,10 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
         /// The importer selects poll after substituting its type arguments.
         applications: List<ConsumedApplicationCondition>,
     },
+    /// The chosen protocol implementation must discharge these consuming calls.
+    /// Parameters address its nominal receiver's type arguments in source order.
+    ImplementationReceiverApplications(List<ConsumedApplicationCondition>),
+
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

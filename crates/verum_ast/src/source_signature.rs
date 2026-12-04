@@ -14,6 +14,7 @@ pub use borrowed_callback_results::{
     set_checked_borrowed_callback_results,
 };
 mod consumed_applications;
+pub use consumed_applications::{binds_implementation_receiver, checked_implementation_applications, implementation_receiver_slots, needs_checked_implementation_applications, set_checked_implementation_applications};
 mod borrowed_parameter_results;
 pub use borrowed_parameter_results::{
     awaited_applications, has_checked_parameter_await, needs_checked_parameter_await, set_checked_awaited_parameter_results,
@@ -67,6 +68,7 @@ pub struct SourceConstraintFeatures {
     pub implementation_parameter_results: bool,
     pub forwarded_borrowed_call: bool,
     pub awaited_parameter_results: bool,
+    pub implementation_receiver_applications: bool,
     pub consumed_receiver_results: bool,
 }
 
@@ -603,6 +605,7 @@ struct SignatureScan {
     uses_implementation_parameter_results: bool,
     uses_forwarded_borrowed_call: bool,
     uses_awaited_parameter_results: bool,
+    uses_implementation_receiver_applications: bool,
     uses_consumed_receiver_results: bool,
     uses_refinements: bool,
     universe_in_rank_two: bool,
@@ -629,6 +632,7 @@ impl SignatureScan {
             implementation_parameter_results: self.uses_implementation_parameter_results,
             forwarded_borrowed_call: self.uses_forwarded_borrowed_call,
             awaited_parameter_results: self.uses_awaited_parameter_results,
+            implementation_receiver_applications: self.uses_implementation_receiver_applications,
             consumed_receiver_results: self.uses_consumed_receiver_results,
         }
     }
@@ -652,6 +656,7 @@ impl SignatureScan {
             uses_implementation_parameter_results: false,
             uses_forwarded_borrowed_call: false,
             uses_awaited_parameter_results: false,
+            uses_implementation_receiver_applications: false,
             uses_consumed_receiver_results: false,
             uses_refinements: false,
             universe_in_rank_two: false,
@@ -905,6 +910,9 @@ impl Visitor for SignatureScan {
             }
             WherePredicateKind::BorrowedCallbackResults(_) => {
                 self.fail("a borrowed callback result belongs to a function's generic where clause");
+            }
+            WherePredicateKind::ImplementationReceiverApplications(_) => {
+                self.fail("consuming receiver applications belong to the selected protocol implementation");
             }
             WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) => {
                 self.fail("a consuming-result requirement belongs to a function's generic where clause");
@@ -1647,7 +1655,20 @@ fn scan_source_associated_implementation(
             GenericArg::Lifetime(_) => {}
         }
     }
-    scan.generic_where_clause(declaration.generic_where_clause.as_ref());
+    if let Some(clause) = &declaration.generic_where_clause {
+        for predicate in &clause.predicates {
+            if let WherePredicateKind::ImplementationReceiverApplications(conditions) = &predicate.kind {
+                if scan.uses_implementation_receiver_applications
+                    || !consumed_applications::valid_implementation_applications(declaration, conditions) {
+                    return Err("invalid or duplicate consuming receiver in a protocol implementation".into());
+                }
+                scan.uses_implementation_receiver_applications = true;
+            } else {
+                scan.requires_constraint_classification |= matches!(predicate.kind, WherePredicateKind::Value { .. });
+                scan.visit_where_predicate(predicate);
+            }
+        }
+    }
     if let Some(clause) = &declaration.meta_where_clause {
         scan.visit_where_clause(clause);
     }

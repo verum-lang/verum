@@ -6670,6 +6670,9 @@ impl TypeChecker {
             checker.check_protocol_impl_is_complete(declaration);
             Ok(())
         });
+        if selected.is_none() && result.is_ok() {
+            self.type_registry.complete_implementation_applications(declaration);
+        }
         self.ctx.env.restore_scope_depth(depth);
         result
     }

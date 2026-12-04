@@ -1921,6 +1921,9 @@ pub struct ProtocolChecker {
     /// Successful source publications retain one exact declaration, shared by
     /// pre-registration, imported source, and body checking.
     source_impls: Map<(Text, Span), (Arc<verum_ast::decl::ImplDecl>, usize)>,
+    /// The registered source block of a mutable generic method. None marks a
+    /// collision between two different declarations in the same source owner.
+    receiver_application_owners: Map<(Text, Span), Option<Span>>,
     /// Span lookup narrows the candidates. Only the registered implementation
     /// identity can supply its concrete method body.
     source_impl_owners: Map<Span, List<Text>>,
@@ -2124,6 +2127,7 @@ impl ProtocolChecker {
             protocol_revisions: Map::new(),
             impls: List::new(),
             source_impls: Map::new(),
+            receiver_application_owners: Map::new(),
             source_impl_owners: Map::new(),
             impl_index: Map::new(),
             impls_by_protocol: Map::new(),
@@ -2165,6 +2169,7 @@ impl ProtocolChecker {
             protocol_revisions: Map::new(),
             impls: List::new(),
             source_impls: Map::new(),
+            receiver_application_owners: Map::new(),
             source_impl_owners: Map::new(),
             impl_index: Map::new(),
             impls_by_protocol: Map::new(),
@@ -5383,6 +5388,31 @@ impl ProtocolChecker {
 
     /// The selected source block may omit a method. Missing source or an
     /// ambiguous member cannot establish that the implementation uses a default.
+    pub(crate) fn receiver_application_owner(
+        &self, owner: &Text, method: Span,
+    ) -> crate::Result<Option<Arc<verum_ast::decl::ImplDecl>>> {
+        match self.receiver_application_owners.get(&(owner.clone(), method)) {
+            Some(Some(block)) => self.source_impls.get(&(owner.clone(), *block))
+                .map(|entry| Some(entry.0.clone()))
+                .ok_or_else(|| crate::TypeError::OtherWithCodeSpanned {
+                    code: "E312".into(), span: method,
+                    msg: "the selected method has no registered source implementation".into(),
+                }),
+            Some(None) => Err(crate::TypeError::OtherWithCodeSpanned { code: "E312".into(),
+                msg: "ambiguous declaration of a consuming implementation receiver".into(), span: method }),
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn source_for_selected_implementation(
+        &self, implementation: &ProtocolImpl,
+    ) -> Option<(Text, Arc<verum_ast::decl::ImplDecl>)> {
+        self.source_impl_owners.get(&implementation.span)?.iter().find_map(|owner| {
+            let (block, index) = self.source_impls.get(&(owner.clone(), implementation.span))?;
+            std::ptr::eq(self.impls.get(*index)?, implementation).then(|| (owner.clone(), block.clone()))
+        })
+    }
+
     pub(crate) fn source_member_for_implementation(
         &self, implementation: &ProtocolImpl, name: &Text,
     ) -> Option<(Text, Arc<verum_ast::decl::ImplDecl>, Option<usize>)> {
@@ -5458,6 +5488,17 @@ impl ProtocolChecker {
                 msg: "a different source declaration already owns this implementation".into(),
                 span: declaration.span,
             });
+        }
+        if verum_ast::source_signature::implementation_receiver_slots(declaration).is_some() {
+            for item in &declaration.items {
+                if let verum_ast::decl::ImplItemKind::Function(method) = &item.kind
+                    && (verum_ast::source_signature::binds_implementation_receiver(method)
+                        || verum_ast::source_signature::needs_checked_consumed_default(method)) {
+                    self.receiver_application_owners.entry((owner.clone(), method.span))
+                        .and_modify(|previous| { if *previous != Some(declaration.span) { *previous = None; } })
+                        .or_insert(Some(declaration.span));
+                }
+            }
         }
         self.source_impls.insert(
             (owner.clone(), declaration.span),

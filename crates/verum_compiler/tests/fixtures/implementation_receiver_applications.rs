@@ -1,0 +1,260 @@
+use super::{
+    CodegenConfig, CoreMetadata, OWNER, TypeChecker, VbcCodegen, VbcModule, consumer_errors,
+    errors, parse, publish,
+};
+use verum_ast::ItemKind;
+use verum_ast::Module;
+use verum_ast::source_implementation::AssociatedImplementationSource;
+use verum_ast::source_signature::{
+    checked_implementation_applications, set_checked_implementation_applications,
+};
+use verum_ast::ty::WherePredicateKind;
+use verum_ast::ty::{ConsumedApplicationCondition, ConsumedApplicationPart};
+use verum_common::List;
+
+const IMPLEMENTATIONS: &str = r#"
+    public type Pull is protocol {
+        type Item;
+        fn pull(&mut self) -> MaybeValue<Self.Item>;
+    };
+    public type Cursor<Tag, F> is { public tag: Tag, public slot: MaybeValue<F> };
+    implement<F: Work, Tag> Pull for Cursor<Tag, F> {
+        type Item = F.Value;
+        fn pull(&mut self) -> MaybeValue<F.Value> {
+            match by_slot(&mut self.slot) {
+                MaybeValue.Ready(Completion.Finished(value)) => MaybeValue.Ready(value),
+                _ => MaybeValue.Pending,
+            }
+        }
+    }
+    public type Quiet<Tag, F> is { public tag: Tag, public slot: MaybeValue<F> };
+    implement<Tag, F: Work> Pull for Quiet<Tag, F> {
+        type Item = F.Value;
+        fn pull(&mut self) -> MaybeValue<F.Value> { MaybeValue.Pending }
+    }
+"#;
+
+fn checked_producer(associated: bool, explicit: bool) -> Module {
+    let enclosing = super::associated_consumption_source();
+    let source = format!(
+        "{}\n{}\n{IMPLEMENTATIONS}",
+        enclosing,
+        super::borrowed_slot_applications::provider("F.Value", false)
+    );
+    let source = if explicit {
+        source.replace(
+            "type Value=F.Value;",
+            r#"
+            type Value=F.Value;
+            fn finish(mut self) -> Completion<Self,F.Value> {
+                match self.read_inner() {
+                    MaybeValue.Ready(number) => Completion.Finished(number),
+                    MaybeValue.Pending => Completion.Waiting(self),
+                }
+            }
+        "#,
+        )
+    } else {
+        source
+    };
+    let source = if associated {
+        source
+    } else {
+        source
+            .replace("type Value;", "")
+            .replace("type Value=F.Value;", "")
+            .replace("Self.Value", "Int")
+            .replace("F.Value", "Int")
+    };
+    let mut ast = parse(&source);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(OWNER);
+    let failures = errors(&mut checker, &source);
+    assert!(
+        failures.is_empty(),
+        "declaring implementations: {failures:#?}"
+    );
+    checker.commit_resolved_call_targets(&mut ast);
+    ast
+}
+
+fn cursor_condition() -> ConsumedApplicationCondition {
+    ConsumedApplicationCondition {
+        receiver: List::from_iter([
+            ConsumedApplicationPart::Parameter(1),
+            ConsumedApplicationPart::Nominal {
+                owner: "archive.equalities.Both".into(),
+                arguments: 1,
+            },
+        ]),
+        protocol: "archive.equalities.Driver".into(),
+        method: "finish".into(),
+        arguments: 0,
+    }
+}
+
+fn check_missing_or_invalid_conditions(
+    reopened: &VbcModule,
+    condition: &ConsumedApplicationCondition,
+) {
+    let mut missing = reopened.clone();
+    let mut stripped = 0;
+    for descriptor in &mut missing.types {
+        for entry in &mut descriptor.protocols {
+            let Some(carrier) = &entry.source_implementation else {
+                continue;
+            };
+            let mut block = carrier.declaration().unwrap();
+            if checked_implementation_applications(&block).is_none_or(|rows| rows.is_empty()) {
+                continue;
+            }
+            let mut bad = block.clone();
+            let clause = bad.generic_where_clause.as_mut().unwrap();
+            let receipt = clause
+                .predicates
+                .iter()
+                .find(|p| {
+                    matches!(
+                        p.kind,
+                        WherePredicateKind::ImplementationReceiverApplications(_)
+                    )
+                })
+                .unwrap()
+                .clone();
+            clause.predicates.push(receipt);
+            assert!(AssociatedImplementationSource::new(OWNER.into(), &bad).is_err());
+            let mut wrong_slot = condition.clone();
+            wrong_slot.receiver[0] = ConsumedApplicationPart::Parameter(3);
+            let mut bad = block.clone();
+            set_checked_implementation_applications(&mut bad, List::from_single(wrong_slot));
+            assert!(AssociatedImplementationSource::new(OWNER.into(), &bad).is_err());
+            block
+                .generic_where_clause
+                .as_mut()
+                .unwrap()
+                .predicates
+                .retain(|p| {
+                    !matches!(
+                        p.kind,
+                        WherePredicateKind::ImplementationReceiverApplications(_)
+                    )
+                });
+            entry.source_implementation = Some(
+                AssociatedImplementationSource::new(carrier.origin_module().into(), &block)
+                    .unwrap(),
+            );
+            stripped += 1;
+        }
+    }
+    assert_eq!(stripped, 1);
+    assert!(
+        publish(&missing)
+            .unwrap_err()
+            .contains("consuming implementation receiver")
+    );
+}
+
+fn check_clients(metadata: &CoreMetadata, associated: bool, explicit: bool) {
+    for eager in [false, true] {
+        for (fields, output, read, valid) in [
+            ("value:Int", "Int", "MaybeValue.Ready(self.value)", true),
+            ("saved:&Int", "&Int", "MaybeValue.Ready(self.saved)", true),
+            ("value:Int", "&Int", "MaybeValue.Ready(&self.value)", false),
+            ("value:Int", "&Tick", "MaybeValue.Ready(clock)", false),
+            (
+                "saved:&Tick",
+                "Int",
+                "self.saved=clock; MaybeValue.Pending",
+                false,
+            ),
+            // The body-free override has no derivation for a returned receiver
+            // that contains a reference, even if this particular member is idle.
+            ("saved:&Tick", "Int", "MaybeValue.Pending", !explicit),
+        ] {
+            if !associated && output != "Int" {
+                continue;
+            }
+            let witness = if associated {
+                format!("type Value = {output};")
+            } else {
+                String::new()
+            };
+            for (kind, invoke) in [
+                ("Cursor", "slot.pull()"),
+                ("Cursor", "forward(slot)"),
+                ("Quiet", "slot.pull()"),
+                ("Quiet", "forward(slot)"),
+            ] {
+                let client = format!(
+                    r#"
+                        mount archive.equalities.{{MaybeValue,Completion,Tick,Work,Pull,Cursor,Quiet}};
+                        type Chosen is {{ {fields} }};
+                        implement Work for Chosen {{
+                            {witness}
+                            fn read(&mut self, clock:&mut Tick) -> MaybeValue<{output}> {{ {read} }}
+                        }}
+                        fn forward<N:Pull>(node:&mut N) -> MaybeValue<N.Item> {{ node.pull() }}
+                        fn examine(slot:&mut {kind}<Int,Chosen>) {{ let result = {invoke}; }}
+                    "#
+                );
+                let diagnostics = consumer_errors(metadata, &client, eager);
+                if valid || kind == "Quiet" {
+                    assert!(
+                        diagnostics.is_empty(),
+                        "associated={associated} explicit={explicit} eager={eager}\n{client}\n{diagnostics:#?}"
+                    );
+                } else {
+                    assert!(
+                        !diagnostics.is_empty()
+                            && diagnostics.iter().all(|e| e.starts_with("E312 ")),
+                        "associated={associated} explicit={explicit} eager={eager}\n{client}\n{diagnostics:#?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn selected_mutable_receiver_applications_survive_a_body_free_import() {
+    let condition = cursor_condition();
+    for (associated, interface_only, explicit) in [
+        (true, true, false),
+        (false, true, false),
+        (false, false, false),
+        (false, false, true),
+    ] {
+        let ast = checked_producer(associated, explicit);
+        let declarations: List<_> = ast
+            .items
+            .iter()
+            .filter_map(|item| match &item.kind {
+                ItemKind::Impl(block) => Some(checked_implementation_applications(block)),
+                _ => None,
+            })
+            .collect();
+        let mut generator = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let image = if interface_only {
+            generator.collect_declaration_interface(&[&ast])
+        } else {
+            generator.compile_module(&ast)
+        }
+        .expect("checked public producer");
+        let wire = verum_vbc::serialize::serialize_module(&image).unwrap();
+        let reopened = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+        let metadata =
+            publish(&reopened).expect("independent archive publisher and sidecar decoder");
+        check_clients(&metadata, associated, explicit);
+        assert!(
+            declarations.contains(&Some(std::slice::from_ref(&condition))),
+            "{declarations:#?}"
+        );
+
+        check_missing_or_invalid_conditions(&reopened, &condition);
+        let mut mislabeled = wire;
+        mislabeled[6..8].copy_from_slice(&107u16.to_le_bytes());
+        let error = verum_vbc::deserialize::deserialize_module_validated(&mislabeled).unwrap_err();
+        assert!(error.to_string().contains("2.108"), "{error}");
+    }
+}

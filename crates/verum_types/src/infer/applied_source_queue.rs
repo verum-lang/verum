@@ -15,6 +15,7 @@ pub(in crate::infer) struct CheckedConsumptionSource {
     pub owner: Text,
     pub source: verum_common::Shared<FunctionDecl>,
     pub static_member: bool,
+    receiver_member: bool,
 }
 
 #[derive(Debug)]
@@ -22,6 +23,7 @@ struct VerifiedConsumptionSource {
     original: verum_common::Shared<FunctionDecl>,
     header: verum_common::Shared<FunctionDecl>,
     static_member: bool,
+    receiver_applications: Option<List<verum_ast::ty::ConsumedApplicationCondition>>,
 }
 
 fn checked_inputs(function: &FunctionDecl, static_member: bool) -> bool {
@@ -114,6 +116,7 @@ impl TypeChecker {
                     owner: owner.clone(),
                     source: declaration.clone(),
                     static_member,
+                    receiver_member: false,
                 });
             }
             return Ok(());
@@ -146,6 +149,57 @@ impl TypeChecker {
         budget: &mut usize,
         site: Span,
     ) -> crate::Result<verum_common::Shared<FunctionDecl>> {
+        Ok(self.validate_consumption_source(owner, declaration, static_member, false, graph, budget, site)?.header)
+    }
+
+    /// The declaring source may follow the caller. During evidence discovery,
+    /// schedule its actual selected body and revisit the caller after validation.
+    pub(in crate::infer) fn selected_source_applications(
+        &mut self, owner: &Text, method: &FunctionDecl, site: Span,
+    ) -> crate::Result<List<verum_ast::ty::ConsumedApplicationCondition>> {
+        if let Some(known) = self.type_registry.checked_consumed_applications(method.span) {
+            return Ok(List::from(known));
+        }
+        let source = verum_common::Shared::new(method.clone());
+        if let Some(discovery) = self.source_type_registration.consume_discovery.as_mut() {
+            let key = (owner.clone(), method.span);
+            if let Some(known) = discovery.known.get(&key) {
+                if !same_consuming_declaration(owner, &known.original, method, site)? {
+                    return Err(invalid(site, "conflicting selected implementation method sources"));
+                }
+                return known.receiver_applications.clone()
+                    .ok_or_else(|| invalid(site, "the selected method has no checked receiver applications"));
+            }
+            if let Some(entry) = discovery.unresolved.iter().find(|e| e.owner == *owner && e.source.span == method.span) {
+                if !entry.receiver_member || !same_consuming_declaration(owner, &entry.source, method, site)? {
+                    return Err(invalid(site, "conflicting selected consuming method dependencies"));
+                }
+            } else {
+                if discovery.unresolved.len() >= MAX_SOURCE_CALL_STEPS {
+                    return Err(invalid(site, "too many selected consuming implementation methods"));
+                }
+                discovery.unresolved.push(CheckedConsumptionSource {
+                    owner: owner.clone(), source, static_member: true, receiver_member: true,
+                });
+            }
+            return Ok(List::new());
+        }
+        let graph = verum_common::Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        let mut budget = MAX_SOURCE_CALL_STEPS;
+        let checked = self.validate_consumption_source(owner, &source, true, true, &graph, &mut budget, site)?;
+        let conditions = checked.receiver_applications.ok_or_else(|| invalid(site, "missing checked implementation receiver requirements"))?;
+        for condition in &conditions {
+            self.type_registry.retain_consumed_application(method.span, condition.clone());
+        }
+        self.type_registry.complete_consumed_application_check(method.span, true);
+        Ok(conditions)
+    }
+
+    fn validate_consumption_source(
+        &mut self, owner: &Text, declaration: &verum_common::Shared<FunctionDecl>, static_member: bool,
+        receiver_member: bool, graph: &verum_common::Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
+        budget: &mut usize, site: Span,
+    ) -> crate::Result<VerifiedConsumptionSource> {
         use verum_ast::source_signature::{
             set_checked_consumed_applications, set_checked_consumed_results,
         };
@@ -157,6 +211,7 @@ impl TypeChecker {
                 owner: owner.clone(),
                 source: declaration.clone(),
                 static_member,
+                receiver_member,
             },
             false,
         ));
@@ -166,6 +221,7 @@ impl TypeChecker {
             if let Some(prior) = known.get(&key) {
                 let prior: &VerifiedConsumptionSource = prior;
                 if prior.static_member != entry.static_member
+                    || prior.receiver_applications.is_some() != entry.receiver_member
                     || !same_consuming_declaration(&entry.owner, &prior.original, &entry.source, site)? {
                     return Err(invalid_at(
                         "ambiguous consuming declaration in the evidence graph",
@@ -176,11 +232,11 @@ impl TypeChecker {
             if !recheck && !active.insert(key.clone()) {
                 return Err(invalid_at("cyclic unverified consuming declarations"));
             }
-            if checked_inputs(&entry.source, entry.static_member) || !(needs_checked_consumed_results(&entry.source)
+            let needs_body = needs_checked_consumed_results(&entry.source)
                 || verum_ast::source_signature::needs_checked_parameter_writes(&entry.source)
                 || entry.static_member && super::owned_parameter_results::possible_method_await(&entry.source)
-                || !entry.static_member && needs_checked_slot_applications(&entry.source))
-            {
+                || !entry.static_member && needs_checked_slot_applications(&entry.source);
+            if !entry.receiver_member && (!needs_body || checked_inputs(&entry.source, entry.static_member)) {
                 active.remove(&key);
                 known.insert(
                     key,
@@ -188,6 +244,7 @@ impl TypeChecker {
                         original: entry.source.clone(),
                         header: entry.source,
                         static_member: entry.static_member,
+                        receiver_applications: None,
                     },
                 );
                 continue;
@@ -271,19 +328,27 @@ impl TypeChecker {
                         span: site,
                     })?;
             let parameters = checker.type_registry.inferred_borrowed_parameter_results(entry.source.span);
-            if selected_protocol || entry.source.is_method() {
-                verum_ast::source_signature::set_checked_implementation_parameter_results(&mut function, parameters);
-            } else if entry.static_member {
-                verum_ast::source_signature::set_checked_static_borrowed_parameter_results(&mut function, parameters);
-            } else {
-                let applied = checker.type_registry.checked_consumed_applications(entry.source.span)
-                    .ok_or_else(|| invalid_at("missing checked applied receiver obligations"))?;
-                set_checked_consumed_applications(&mut function, applied);
-                if needs_checked_consumed_results(&entry.source) {
-                    let ordinary = checker.type_registry.consumed_result_conditions(entry.source.span)
-                        .ok_or_else(|| invalid_at("missing checked consuming receiver obligations"))?;
-                    set_checked_consumed_results(&mut function, ordinary);
-                    verum_ast::source_signature::set_checked_borrowed_parameter_results(&mut function, parameters);
+            let receiver_applications = if entry.receiver_member {
+                if !selected_protocol { return Err(invalid_at("a consuming receiver requires a selected protocol implementation")); }
+                Some(List::from(checker.type_registry.checked_consumed_applications(entry.source.span)
+                    .ok_or_else(|| invalid_at("the selected implementation method was not checked"))?))
+            } else { None };
+            // The enclosing implementation owns a mutable receiver's conditions.
+            if !entry.receiver_member {
+                if selected_protocol || entry.source.is_method() {
+                    verum_ast::source_signature::set_checked_implementation_parameter_results(&mut function, parameters);
+                } else if entry.static_member {
+                    verum_ast::source_signature::set_checked_static_borrowed_parameter_results(&mut function, parameters);
+                } else {
+                    let applied = checker.type_registry.checked_consumed_applications(entry.source.span)
+                        .ok_or_else(|| invalid_at("missing checked applied receiver obligations"))?;
+                    set_checked_consumed_applications(&mut function, applied);
+                    if needs_checked_consumed_results(&entry.source) {
+                        let ordinary = checker.type_registry.consumed_result_conditions(entry.source.span)
+                            .ok_or_else(|| invalid_at("missing checked consuming receiver obligations"))?;
+                        set_checked_consumed_results(&mut function, ordinary);
+                        verum_ast::source_signature::set_checked_borrowed_parameter_results(&mut function, parameters);
+                    }
                 }
             }
             if !selected_protocol && (!entry.static_member || entry.source.is_method())
@@ -300,12 +365,12 @@ impl TypeChecker {
                     original: entry.source,
                     header: verum_common::Shared::new(function),
                     static_member: entry.static_member,
+                    receiver_applications,
                 },
             );
         }
         known
             .remove(&root)
-            .map(|entry| entry.header)
             .ok_or_else(|| invalid_at("the consuming declaration has no completed proof"))
     }
 }

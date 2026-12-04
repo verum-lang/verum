@@ -481,6 +481,7 @@ impl TypeChecker {
         span: Span,
     ) -> Result<()> {
         self.load_protocol_bound_sources(ty, bounds, assumptions, callables, span)?;
+        self.check_instantiated_receiver_conditions(ty, bounds, span)?;
         let expanded = self.staged_proof_receiver(ty, span)?;
         let environment = self.source_type_registration.proof_environment(assumptions, callables);
         self.protocol_checker

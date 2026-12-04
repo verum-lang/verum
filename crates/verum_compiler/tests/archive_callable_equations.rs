@@ -1,6 +1,8 @@
 //! A current sidecar must not turn absent archive call obligations into none.
 #[path = "fixtures/awaited_parameter_results.rs"]
 mod awaited_parameter_results;
+#[path = "fixtures/implementation_receiver_applications.rs"]
+mod implementation_receiver_applications;
 #[path = "fixtures/borrowed_slot_applications.rs"]
 mod borrowed_slot_applications;
 #[path = "fixtures/scoped_poll_results.rs"]
@@ -2048,7 +2050,24 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
         }
         .unwrap();
         let wire = verum_vbc::serialize::serialize_module(&body).expect("checked program");
-        let mut previous = wire.clone();
+        // A genuine .105 declaration carries the forwarded method body, before
+        // the independent implementation-wide result obligation was introduced.
+        let mut legacy_ast = ast.clone();
+        for item in &mut legacy_ast.items {
+            if let ItemKind::Impl(block) = &mut item.kind
+                && let Some(where_clause) = &mut block.generic_where_clause {
+                where_clause.predicates.retain(|p| !matches!(&p.kind,
+                    verum_ast::ty::WherePredicateKind::ImplementationReceiverApplications(empty)
+                        if empty.is_empty()));
+            }
+        }
+        let mut producer = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+        let historical = if interface {
+            producer.collect_declaration_interface(&[&legacy_ast])
+        } else {
+            producer.compile_module(&legacy_ast)
+        }.unwrap();
+        let mut previous = verum_vbc::serialize::serialize_module(&historical).unwrap();
         let previous_minor = verum_vbc::format::FORWARDED_BORROWED_CALL_VERSION - 1;
         previous[6..8].copy_from_slice(&previous_minor.to_le_bytes());
         assert!(
@@ -2204,12 +2223,8 @@ fn a_generic_receiver_application_remains_a_condition_in_a_body_free_import() {
     }
 }
 
-#[test]
-fn a_consuming_application_checks_an_associated_output_across_a_declaration_interface() {
-    use verum_ast::ItemKind;
-    use verum_ast::source_signature::checked_consumed_applications;
-    use verum_ast::ty::{ConsumedApplicationCondition, ConsumedApplicationPart as Part};
-    let source = r#"
+fn associated_consumption_source() -> &'static str {
+    r#"
         module archive.equalities;
         public type MaybeValue<T> is Pending | Ready(T);
         public type Completion<F,V> is Waiting(F) | Finished(V);
@@ -2242,7 +2257,15 @@ fn a_consuming_application_checks_an_associated_output_across_a_declaration_inte
                 Completion.Waiting(pending)=>Completion.Waiting(pending.work),
             }
         }
-    "#;
+    "#
+}
+
+#[test]
+fn a_consuming_application_checks_an_associated_output_across_a_declaration_interface() {
+    use verum_ast::ItemKind;
+    use verum_ast::source_signature::checked_consumed_applications;
+    use verum_ast::ty::{ConsumedApplicationCondition, ConsumedApplicationPart as Part};
+    let source = associated_consumption_source();
     let source = format!("{source}\n{}", borrowed_slot_applications::provider("F.Value", false));
     let source = source.as_str();
     let mut ast = parse(source);

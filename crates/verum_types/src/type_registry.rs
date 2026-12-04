@@ -137,6 +137,7 @@ pub struct TypeRegistry {
     checked_consumed_result_bodies: Set<Span>,
     checked_consumed_application_bodies: Set<Span>,
     consumed_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
+    implementation_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
     borrowed_parameter_results: Map<Span, List<verum_ast::ty::ReceiverResultCondition>>,
     borrowed_callback_results: Map<Span, List<verum_ast::source_signature::BorrowedCallbackResult>>,
     checked_borrowed_callback_bodies: Set<Span>,
@@ -186,6 +187,30 @@ impl TypeRegistry {
     pub(crate) fn checked_borrowed_callback_results(&self, function: Span) -> Option<&[verum_ast::source_signature::BorrowedCallbackResult]> {
         self.checked_borrowed_callback_bodies.contains(&function)
             .then(|| self.inferred_borrowed_callback_results(function))
+    }
+
+    pub(crate) fn complete_implementation_applications(&mut self, implementation: &verum_ast::decl::ImplDecl) {
+        let members = implementation.items.iter().filter_map(|item| match &item.kind {
+            verum_ast::decl::ImplItemKind::Function(function)
+                if verum_ast::source_signature::binds_implementation_receiver(function) => Some(function.span),
+            _ => None,
+        });
+        if !verum_ast::source_signature::needs_checked_implementation_applications(implementation) { return; }
+        let mut conditions = List::new();
+        for member in members {
+            let Some(known) = self.checked_consumed_applications(member) else {
+                self.implementation_applications.remove(&implementation.span);
+                return;
+            };
+            conditions.extend(known.iter().cloned());
+        }
+        conditions.sort();
+        conditions.dedup();
+        self.implementation_applications.insert(implementation.span, conditions);
+    }
+
+    pub(crate) fn implementation_applications(&self, block: Span) -> Option<&[verum_ast::ty::ConsumedApplicationCondition]> {
+        self.implementation_applications.get(&block).map(List::as_slice)
     }
 
     pub(crate) fn retain_consumed_application(
