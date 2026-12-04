@@ -8,8 +8,8 @@ module mmio_local_store;
 mount core.sys.mmio.{MmioRegister, ReadOnly, ReadWrite, WriteOnly, WriteOneToClear, WriteOneToSet};
 
 fn probe_local_register() -> Int {
-    let mut word: UInt32 = 23_u32;
-    let addr: USize = (&mut word as *volatile mut UInt32) as USize;
+    let mut words: [UInt32; 3] = [0x11223344_u32, 23_u32, 0xA1B2C3D4_u32];
+    let addr: USize = (&mut words[1] as *volatile mut UInt32) as USize;
     let reader: MmioRegister<UInt32, ReadOnly> = MmioRegister.at(addr);
     let writer: MmioRegister<UInt32, WriteOnly> = MmioRegister.at(addr);
     let both: MmioRegister<UInt32, ReadWrite> = MmioRegister.at(addr);
@@ -22,6 +22,9 @@ fn probe_local_register() -> Int {
     both.write(41_u32);
     assert_eq(clear.read(), 41_u32);
     assert_eq(set.read(), 41_u32);
+    assert_eq(words[0], 0x11223344_u32);
+    assert_eq(words[1], 41_u32);
+    assert_eq(words[2], 0xA1B2C3D4_u32);
     1
 }
 

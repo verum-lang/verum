@@ -606,6 +606,36 @@ fn a_nominal_value_with_cleanup_is_not_a_primitive_scalar_write() {
     );
 }
 
+#[test]
+fn a_volatile_load_uses_its_registered_operation_and_declared_pointee() {
+    let consumer = "mount provider.{Word, read_word};
+        fn read<T:Word>(address:*volatile T)->T { read_word<T>(address) }";
+    for (attribute, accepted) in [
+        ("@intrinsic(\"volatile_load\")", true),
+        ("@intrinsic(\"intrinsic_volatile_load\")", true),
+        ("@intrinsic(\"volatile_load_acquire\")", true),
+        ("@intrinsic(\"volatile_store\")", false),
+        ("@intrinsic(\"unregistered_word_load\")", false),
+        ("", false),
+    ] {
+        let provider = format!("public type Word is protocol {{}}; {attribute}
+            public fn read_word<T:Word>(address:*volatile T)->T;");
+        let errors = registered_errors([("provider", provider.into()), ("consumer", consumer.into())]);
+        if accepted {
+            assert!(errors.is_empty(), "{attribute} {errors:?}");
+        } else {
+            assert!(errors.iter().any(|e| e.contains("lacks checked receiver writes")), "{attribute} {errors:?}");
+        }
+    }
+
+    let provider = "public type Word is protocol {};
+        @intrinsic(\"volatile_load\") public fn read_word<T:Word>(address:*volatile Int)->T;";
+    let consumer = "mount provider.{Word,read_word};
+        fn read<T:Word>(address:*volatile Int)->T { read_word<T>(address) }";
+    let errors = registered_errors([("provider", provider.into()), ("consumer", consumer.into())]);
+    assert!(errors.iter().any(|e| e.contains("lacks checked receiver writes")), "{errors:?}");
+}
+
 fn registered_errors<const N: usize>(sources: [(&str, Text); N]) -> List<Text> {
     registered_owner_errors("consumer", sources)
 }

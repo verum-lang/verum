@@ -12,6 +12,11 @@ use verum_ast::ty::{GenericParamKind, ReceiverResultCondition};
 use verum_ast::{Expr, ExprKind, FunctionDecl, Span};
 use verum_common::{List, Map, Text};
 
+pub(super) fn needs_result_mutator_evidence(function: &FunctionDecl) -> bool {
+    !result_mutator_parameters(function).is_empty()
+        && !super::callable_properties::is_volatile_pointee_load(function)
+}
+
 fn unavailable(site: Span, message: impl Into<Text>) -> TypeError {
     TypeError::OtherWithCodeSpanned {
         code: "E312".into(),

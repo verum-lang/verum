@@ -33,7 +33,7 @@ fn checked_inputs(function: &FunctionDecl, static_member: bool) -> bool {
         checked_borrowed_parameter_results, checked_consumed_applications,
         checked_static_borrowed_parameter_results,
     };
-    let named_result = !verum_ast::source_signature::result_mutator_parameters(function).is_empty();
+    let named_result = super::result_mutators::needs_result_mutator_evidence(function);
     let unary = static_member && verum_ast::source_signature::unary_mutator(function);
     if named_result || unary {
         if verum_ast::source_signature::checked_receiver_writes(function).is_none() {
@@ -91,7 +91,7 @@ impl TypeChecker {
         let Some(discovery) = self.source_type_registration.consume_discovery.as_mut() else {
             return Ok(());
         };
-        if !(!verum_ast::source_signature::result_mutator_parameters(declaration).is_empty()
+        if !(super::result_mutators::needs_result_mutator_evidence(declaration)
             || needs_checked_consumed_results(declaration)
             || verum_ast::source_signature::needs_checked_parameter_writes(declaration)
             || static_member && super::owned_parameter_results::possible_method_await(declaration)
@@ -364,7 +364,7 @@ impl TypeChecker {
             if !recheck && !active.insert(key.clone()) {
                 return Err(invalid_at("cyclic unverified consuming declarations"));
             }
-            let result_mutators = !verum_ast::source_signature::result_mutator_parameters(&entry.source).is_empty();
+            let result_mutators = super::result_mutators::needs_result_mutator_evidence(&entry.source);
             let unary_mutator = entry.static_member && verum_ast::source_signature::unary_mutator(&entry.source);
             let needs_body = result_mutators || unary_mutator || needs_checked_consumed_results(&entry.source)
                 || verum_ast::source_signature::needs_checked_parameter_writes(&entry.source)

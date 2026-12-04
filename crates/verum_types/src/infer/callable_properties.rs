@@ -92,6 +92,31 @@ pub(super) fn intrinsic_unit_result(declaration: &FunctionDecl) -> Option<Type> 
         .then_some(Type::Unit)
 }
 
+/// A registered volatile load returns the pointed-to value directly. Its
+/// implementation cannot select a mutating method on the result parameter.
+pub(super) fn is_volatile_pointee_load(function: &FunctionDecl) -> bool {
+    use verum_ast::TypeKind;
+    use verum_vbc::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
+
+    if function.body.is_some() || has_implicit_call_computation(function)
+        || function.is_variadic || function.is_meta || function.throws_clause.is_some()
+    {
+        return false;
+    }
+    let [address] = function.params.as_slice() else { return false };
+    let verum_ast::FunctionParamKind::Regular { ty, default_value: None, .. } = &address.kind
+        else { return false };
+    let TypeKind::VolatilePointer { inner, .. } = &ty.kind else { return false };
+    let (TypeKind::Path(pointee), Some(TypeKind::Path(output))) =
+        (&inner.kind, function.return_type.as_ref().map(|ty| &ty.kind)) else { return false };
+    address.attributes.is_empty()
+        && pointee.as_ident().zip(output.as_ident()).is_some_and(|(a, b)| a.name == b.name)
+        && crate::core_pipeline::extract_intrinsic_name(function)
+            .and_then(|name| lookup_intrinsic(&name))
+            .is_some_and(|entry| matches!(entry.intrinsic.strategy,
+                CodegenStrategy::InlineSequence(InlineSequenceId::VolatileLoad | InlineSequenceId::VolatileLoadAcquire)))
+}
+
 pub(super) fn intrinsic_requirement(name: &str) -> Option<PropertyRequirement> {
     intrinsic_requirement_for_operands(name, &[])
 }

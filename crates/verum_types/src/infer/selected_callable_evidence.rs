@@ -1093,8 +1093,7 @@ impl TypeChecker {
         }
         let signature = self.unifier.apply(signature);
         let Type::Function { params, return_type, .. } = &signature else { return Ok(()) };
-        let result_mutators =
-            !verum_ast::source_signature::result_mutator_parameters(declaration).is_empty();
+        let result_mutators = super::result_mutators::needs_result_mutator_evidence(declaration);
         let writes_input_results = result_mutators || verum_ast::source_signature::needs_checked_parameter_writes(declaration)
             || super::owned_parameter_results::possible_method_await(declaration)
             || !static_member && verum_ast::source_signature::needs_checked_slot_applications(declaration);
@@ -1121,8 +1120,7 @@ impl TypeChecker {
             return self.check_static_input_results(&owner, &checked, params, return_type, site);
         }
         loop {
-            let may_accumulate =
-                !verum_ast::source_signature::result_mutator_parameters(&declaration).is_empty();
+            let may_accumulate = super::result_mutators::needs_result_mutator_evidence(&declaration);
             if may_accumulate {
                 if declaration.body.is_some()
                     && verum_ast::source_signature::checked_receiver_writes(&declaration).is_none()
