@@ -829,3 +829,16 @@ The `retain_copy` and `retain_copy_wire` VBC tests cover source declarations,
 revoked/readonly counters, failure cleanup, serialization and specialization.
 The matching type-checker and native tests check computational properties,
 explicit unsafe admission and actual generated execution.
+
+## Initializing a vacant Map bucket
+
+`map_storage_init` transfers an owned `Slot<K, V>` into the allocation of
+an exclusively borrowed `core.collections.map.Map<K, V>`. The type checker
+resolves the slot through the table's declared `entries` field. References
+inside either payload retain their original lifetime obligations when stored.
+The unsafe caller must establish that the destination bucket is vacant.
+
+The VBC sequence checks the signed index against the table's capacity before
+computing an address. The instantiated slot declaration supplies the stride
+and the complete record consumed by `PtrWriteRecord`. During displacement,
+the caller retires the old bucket's control fields before filling the gap.

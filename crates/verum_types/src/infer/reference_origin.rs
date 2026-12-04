@@ -2684,8 +2684,30 @@ impl TypeChecker {
             return None;
         }
         let (name, args) = self.conversion_nominal_head(&inner)?;
+        if self.declared_runtime_storage_carrier(&name)? != carrier {
+            return None;
+        }
+        if carrier == verum_common::well_known_types::WellKnownType::Map {
+            let [key, value] = args else { return None };
+            let pointer = self.lookup_field_type(&inner, "entries")?;
+            let Type::Pointer {
+                mutable: true,
+                inner: slot,
+            } = self.place_reference_head(&pointer, span).ok()?
+            else {
+                return None;
+            };
+            let (slot_name, [stored_key, stored_value]) = self.conversion_nominal_head(&slot)?
+            else {
+                return None;
+            };
+            return (slot_name.as_str() == "core.collections.map.Slot"
+                && self.types_equivalent(key, stored_key)
+                && self.types_equivalent(value, stored_value))
+            .then_some(*slot);
+        }
         let [element] = args else { return None };
-        (self.declared_runtime_storage_carrier(&name)? == carrier).then(|| element.clone())
+        Some(element.clone())
     }
 
     /// Return the actual backing argument only for a complete forwarding

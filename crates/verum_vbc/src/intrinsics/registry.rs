@@ -1409,6 +1409,8 @@ pub enum InlineSequenceId {
     ListStorageRead,
     /// Write an element using its owner's physical encoding.
     ListStorageWrite,
+    /// Initialize one vacant raw bucket in the declared Map allocation.
+    MapStorageInit,
     /// Move element ranges within one owner, preserving overlapping regions.
     ListStorageMove,
     /// Resize an owner while preserving initialized length and allocation provenance.
@@ -1751,6 +1753,7 @@ impl Intrinsic {
         use verum_common::well_known_types::WellKnownType;
         match self.strategy {
             CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageWrite) => Some(WellKnownType::List),
+            CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageInit) => Some(WellKnownType::Map),
             CodegenStrategy::InlineSequence(InlineSequenceId::DequeStorageWrite) => Some(WellKnownType::Deque),
             _ => None,
         }
@@ -3240,6 +3243,21 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageWrite),
         mlir_op: None,
         doc: "Capacity-checked write using the exact List storage encoding",
+    },
+    Intrinsic {
+        name: "map_storage_init",
+        category: IntrinsicCategory::Memory,
+        hints: &[
+            IntrinsicHint::Unsafe,
+            IntrinsicHint::MemoryEffect,
+            IntrinsicHint::Generic,
+            IntrinsicHint::Inline,
+        ],
+        param_count: 3,
+        return_count: 0,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageInit),
+        mlir_op: None,
+        doc: "Initialize a vacant bucket of the exclusive Map with its full declared slot value",
     },
     Intrinsic {
         name: "list_storage_move",

@@ -490,7 +490,7 @@ fn expand_sequence(
                 operands: extended_operands(dest, args),
             });
         }
-        InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. } => return false,
+        InlineSequenceId::MapStorageInit | InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. } => return false,
         InlineSequenceId::DequeStorageTake
         | InlineSequenceId::DequeStorageWrite
         | InlineSequenceId::DequeStorageResize

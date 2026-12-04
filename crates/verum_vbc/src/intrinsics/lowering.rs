@@ -783,7 +783,7 @@ impl IntrinsicLowering {
         match seq_id {
             // This query is defined for VBC runtime carriers, not MLIR values.
             InlineSequenceId::ListStorageStride | InlineSequenceId::ListStorageEmptyLike | InlineSequenceId::ListStorageRead
-            | InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. }
+            | InlineSequenceId::MapStorageInit | InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake | InlineSequenceId::HeapSlotDrop | InlineSequenceId::HeapSlotTryReleaseCallable | InlineSequenceId::HeapSlotBorrow { .. }
             | InlineSequenceId::ListStorageWrite | InlineSequenceId::ListStorageMove
             | InlineSequenceId::ListStorageResize | InlineSequenceId::DequeStorageResize | InlineSequenceId::DequeStorageTake
             | InlineSequenceId::DequeStorageWrite | InlineSequenceId::DequeStorageRef
