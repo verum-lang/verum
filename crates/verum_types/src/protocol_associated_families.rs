@@ -105,6 +105,29 @@ impl ProtocolChecker {
         Ok(self.complete_family_components(application, environment)?.result)
     }
 
+    /// Interpret a projected operand in the implementation that declared its
+    /// callable bound. Distinct protocol parameters can share a concrete type.
+    pub(super) fn implementation_callable_type(
+        &self,
+        body: &Type,
+        scope: &Substitution,
+        implementation: &ProtocolImpl,
+        environment: ConstraintEnvironment<'_>,
+    ) -> Result<Type, Text> {
+        let result = body.try_apply_subst(scope)?;
+        let Some(components) = self.family_component_plan(body, scope, implementation)? else {
+            return Ok(result);
+        };
+        let application = FamilyApplication {
+            arguments: List::new(),
+            result,
+            components: Some(components),
+            alternatives: List::new(),
+        };
+        let application = self.complete_family_components(application, environment.nested_equality()?)?;
+        Ok(application.result)
+    }
+
     pub(crate) fn same_associated_owner(&self, left: &ProtocolBound, right: &ProtocolBound) -> bool {
         self.paths_equal(&left.protocol, &right.protocol)
             && left.args.len() == right.args.len()

@@ -1,6 +1,6 @@
 //! One rigid implementation matcher shared by proof obligations and family applications.
 use super::{ProtocolChecker, ProtocolImpl, WhereClause};
-use crate::ty::{Substitution, Type};
+use crate::ty::{Substitution, SubstitutionExt, Type};
 use std::borrow::Cow;
 use verum_ast::Span;
 use verum_ast::method_dispatch::ReceiverKind;
@@ -427,7 +427,23 @@ impl ProtocolChecker {
                     blocked.push((owner, bound));
                     continue;
                 };
-                let required = bound.try_apply_subst(&fresh).ok()?;
+                let required = if bound.contains_type(|ty| ty.ordinary_projection().is_some()) {
+                    let owners = fresh.compose(matcher.get_substitution()).ok()?;
+                    let applied = bound.try_apply_subst(&owners).ok()?;
+                    if applied.contains_type(|ty| {
+                        ty.ordinary_projection().is_some_and(|(subject, _)| {
+                            subject.free_vars().iter().any(|var| fresh_type_holes.contains(var))
+                        })
+                    }) {
+                        // A declared equality can determine this owner on the next pass.
+                        blocked.push((owner, bound));
+                        continue;
+                    }
+                    self.implementation_callable_type(bound, &owners, implementation, *environment)
+                        .ok()?
+                } else {
+                    bound.try_apply_subst(&fresh).ok()?
+                };
                 let (
                     Type::Function { params: actual_params, return_type: actual_result, .. },
                     Type::Function { params: required_params, return_type: required_result, .. },
@@ -671,7 +687,9 @@ impl ProtocolChecker {
             let actual = Type::Var(*variable).try_apply_subst(substitution)?;
             let actual = callable_contract(&actual, environment.callables).ok_or_else(||
                 verum_common::Text::from("callable implementation condition has no declared function evidence"))?;
-            let required = requirement.try_apply_subst(substitution)?;
+            let required = self.implementation_callable_type(
+                requirement, substitution, implementation, *environment,
+            )?;
             if !matches!(actual, Type::Function { .. })
                 || !matches!(required, Type::Function { .. })
             {

@@ -702,3 +702,77 @@ fn default_body_qualifies_its_own_associated_type_inside_a_protocol_argument() {
         assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
     }
 }
+#[test]
+fn implementation_callable_uses_the_declaring_projection_at_selection() {
+    let api = r#"module applications;
+        type Source is protocol { type Item; };
+        type Alternate is protocol { type Item; };
+        type Input is {};
+        implement Source for Input { type Item = Int; }
+        implement Alternate for Input { type Item = Bool; }
+        type Classified is protocol { fn score(&self) -> Int; };
+        type Adapter<S, P> is { input: S, predicate: P };
+        implement<S: Source, P: fn(&S.Item) -> Bool> Classified for Adapter<S, P> {
+            fn score(&self) -> Int { 73 }
+        }
+        fn score<A: Classified>(input: &A) -> Int { input.score() }
+        fn int_predicate(value: &Int) -> Bool { *value > 0 }
+        fn bool_predicate(value: &Bool) -> Bool { *value }
+    "#;
+    let client = |name| {
+        format!(
+            "{api} fn main() -> Int {{
+        let adapter = Adapter {{ input: Input {{}}, predicate: {name} }};
+        score(&adapter)
+    }}"
+        )
+    };
+    let wrong = source_errors(&client("bool_predicate"));
+    assert!(
+        wrong
+            .iter()
+            .any(|e| e.contains("E405") && e.contains("Classified")),
+        "{wrong:?}"
+    );
+    let source = client("int_predicate");
+    let errors = source_errors(&source);
+    assert!(errors.is_empty(), "{errors:?}");
+    let ast = FastParser::new()
+        .parse_module_str(&source, FileId::new(0))
+        .unwrap();
+    let image = VbcCodegen::with_config(CodegenConfig::new("applications"))
+        .compile_module(&ast)
+        .unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&image).unwrap();
+    let restored = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [image, restored] {
+        let entry = image.find_function_by_name("applications.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(Arc::new(image)).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
+fn callable_projection_waits_for_the_implementation_input_equality() {
+    let source = r#"module applications;
+        type ProtocolInput is protocol { type Value; };
+        type Source is protocol { type Item; };
+        type SourceOwner is {};
+        implement Source for SourceOwner { type Item = Int; }
+        type Input is {};
+        implement ProtocolInput for Input { type Value = SourceOwner; }
+        type Classified is protocol { fn score(&self) -> Int; };
+        type Adapter<S,P> is { input: S, predicate: P };
+        implement<S: ProtocolInput<Value=V>, V: Source, P: fn(&V.Item)->Bool> Classified for Adapter<S,P> {
+            fn score(&self) -> Int { 73 }
+        }
+        fn score<A: Classified>(input: &A) -> Int { input.score() }
+        fn positive(value: &Int) -> Bool { *value > 0 }
+        fn main() -> Int {
+            let item = Adapter { input: Input {}, predicate: positive };
+            score(&item)
+        }
+    "#;
+    let errors = source_errors(source);
+    assert!(errors.is_empty(), "{errors:?}");
+}
