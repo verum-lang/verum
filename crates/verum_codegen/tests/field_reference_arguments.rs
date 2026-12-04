@@ -51,6 +51,31 @@ fn generic_call_reads_the_original_scalar_field_cell() {
     assert_eq!(&fields[3..], &[11, 73]);
 }
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[test]
+fn generic_exchange_returns_the_old_record_and_updates_only_the_selected_field() {
+    source_image::run(r#"
+        type Number is { value: Int };
+        type Pair is { left: Number, right: Number };
+        fn exchange<T>(place: &mut T, new_value: T) -> T {
+            @intrinsic("replace", place, new_value)
+        }
+        fn change(pair: &mut Pair, left: Bool, value: Int) -> Int {
+            let place = if left { &mut pair.left } else { &mut pair.right };
+            let old = exchange(place, Number { value });
+            old.value
+        }
+        fn main() -> Int {
+            let mut pair = Pair { left: Number { value: 11 }, right: Number { value: 31 } };
+            if change(&mut pair, false, 42) != 31 { return 1; }
+            if pair.left.value != 11 || pair.right.value != 42 { return 2; }
+            if change(&mut pair, true, 23) != 11 { return 3; }
+            if pair.left.value != 23 || pair.right.value != 42 { return 4; }
+            73
+        }
+    "#);
+}
+
 #[test]
 fn field_reference_cast_has_explicit_raw_address_conversion() {
     let output = ir(r#"

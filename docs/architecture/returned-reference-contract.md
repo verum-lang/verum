@@ -706,10 +706,12 @@ loop backedges and register reuse from selecting another field's address.
 The alias set is computed by a finite worklist before instruction lowering.
 
 Calls whose declared parameter is a scalar reference or an unsafe reference use
-that original address. Record references retain their existing object-handle
-ABI. Raw-pointer casts use the existing `ToRawPtr` opcode, so they consume the
-same address provenance. A spill of the loaded value cannot implement this
-contract: writes and atomic waits must refer to the original cell.
+that original address. A record reader receives its object handle. For a mutable
+parameter, the native backend also checks how the selected callee uses the
+argument. When every use requires a storage address, the call takes the current
+field address if the register carries one. This lets a generic replacement
+update the selected field and return its previous contents, including a Text or
+an owned record. Raw-pointer casts use the same address through `ToRawPtr`.
 
 `field_reference_arguments` checks source-to-native mutation, aliases, branch
 selection, loops, method arguments, by-value controls and the nonblocking futex

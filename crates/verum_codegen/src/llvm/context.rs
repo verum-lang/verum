@@ -2024,6 +2024,10 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
                 .build_store(slot, self.types.i64_type().const_zero())
                 .or_llvm_err()?;
             self.field_reference_slots.insert(reg, slot);
+            self.record_reference_site_at(
+                super::native_call::ReferenceSiteKind::FieldAddressSlot(reg),
+                verum_llvm::values::BasicValue::as_instruction_value(&slot),
+            );
         }
         Ok(())
     }

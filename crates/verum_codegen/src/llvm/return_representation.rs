@@ -1845,6 +1845,7 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
 
 mod mixed_inputs;
 mod foreign_records;
+mod field_arguments;
 
 /// Compute the complete edit plan before changing any sealed body. Each load
 /// is a use-local view; original registers and cell addresses remain untouched.
@@ -1875,6 +1876,7 @@ pub(super) fn apply<'ctx>(
         if !analysis.cache.contains_key(&id) { analysis.emitted_body(id); }
     }
     let foreign_operands = foreign_records::plan(&sites, &calls, &analysis.cache);
+    let field_arguments = field_arguments::plan(context, &analysis, &sites, &calls);
     let mut refined = Map::new();
     for (id, cells) in mixed_inputs::resolve(&calls, &analysis.cache) {
         if let Some(fd) = analysis.declaration(id)
@@ -1959,6 +1961,7 @@ pub(super) fn apply<'ctx>(
         }
     }
     foreign_records::apply(context, foreign_operands)?;
+    field_arguments::apply(context, field_arguments)?;
     for (gep, offset) in field_offsets {
         if !gep.set_operand(1, context.i64_type().const_int(offset, false)) {
             return Err(LlvmLoweringError::internal("validated record offset disappeared"));

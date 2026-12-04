@@ -110,6 +110,8 @@ pub(crate) struct NativeCallReceipt<'ctx> {
 /// Actual non-call producer/adaptation or a deferred object-consuming view.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ReferenceSiteKind {
+    /// Entry alloca holding the current original field address for this register.
+    FieldAddressSlot(u16),
     ValueInput(u16),
     /// SPEC selected a headerless, word-strided record for this exact operand.
     InlineRecordOutput { register: u16, declaration: u32, fields: u32 },
