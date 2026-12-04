@@ -1534,18 +1534,27 @@ public type StreamInspect<S, F> is {
     f: F,
 };
 
-implement<S: Stream, F: fn(&S.Item)> Stream for StreamInspect<S, F> {
-    type Item = S.Item;
+fn observe_item<A, F: fn(&A)>(watch: &F, item: &A) {
+    (*watch)(item);
+}
 
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        match self.stream.poll_next(cx) {
-            Poll.Ready(Maybe.Some(item)) => {
-                (self.f)(&item);
-                Poll.Ready(Maybe.Some(item))
-            }
-            Poll.Ready(Maybe.None) => Poll.Ready(Maybe.None),
-            Poll.Pending => Poll.Pending,
+fn poll_observed<A, S: Stream<Item = A>, F: fn(&A)>(
+    source: &mut S, watch: &F, cx: &mut Context,
+) -> Poll<Maybe<A>> {
+    match source.poll_next(cx) {
+        Poll.Ready(Maybe.Some(item)) => {
+            observe_item(watch, &item);
+            Poll.Ready(Maybe.Some(item))
         }
+        Poll.Ready(Maybe.None) => Poll.Ready(Maybe.None),
+        Poll.Pending => Poll.Pending,
+    }
+}
+
+implement<A, S: Stream<Item = A>, F: fn(&A)> Stream for StreamInspect<S, F> {
+    type Item = A;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
+        poll_observed(&mut self.stream, &self.f, cx)
     }
 }
 
@@ -1556,17 +1565,20 @@ public type StreamScan<S, St, F> is {
     f: F,
 };
 
-implement<S: Stream, St, B, F: fn(&mut St, S.Item) -> Maybe<B>> Stream for StreamScan<S, St, F> {
-    type Item = B;
+fn poll_scanned<A, B, St, S: Stream<Item = A>, F: fn(&mut St, A) -> Maybe<B>>(
+    source: &mut S, state: &mut St, scan: &F, cx: &mut Context,
+) -> Poll<Maybe<B>> {
+    match source.poll_next(cx) {
+        Poll.Ready(Maybe.Some(item)) => Poll.Ready((*scan)(state, item)),
+        Poll.Ready(Maybe.None) => Poll.Ready(Maybe.None),
+        Poll.Pending => Poll.Pending,
+    }
+}
 
+implement<A, B, St, S: Stream<Item = A>, F: fn(&mut St, A) -> Maybe<B>> Stream for StreamScan<S, St, F> {
+    type Item = B;
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<B>> {
-        match self.stream.poll_next(cx) {
-            Poll.Ready(Maybe.Some(item)) => {
-                Poll.Ready((self.f)(&mut self.state, item))
-            }
-            Poll.Ready(Maybe.None) => Poll.Ready(Maybe.None),
-            Poll.Pending => Poll.Pending,
-        }
+        poll_scanned(&mut self.stream, &mut self.state, &self.f, cx)
     }
 }
 

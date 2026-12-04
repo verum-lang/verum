@@ -1,0 +1,80 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @description: Inspection observes each ready item once and scan retains its state across Pending.
+// @expected-exit: 0
+module verification.stream_callbacks;
+
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt, StreamInspect, StreamScan};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.maybe.Maybe;
+
+type Feed is { at: Int };
+implement Stream for Feed {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> {
+        if self.at == 0 { self.at = 1; return Poll.Ready(Maybe.Some(2)); }
+        if self.at == 1 { self.at = 2; return Poll.Pending; }
+        if self.at == 2 { self.at = 3; return Poll.Ready(Maybe.Some(3)); }
+        if self.at == 3 { self.at = 4; return Poll.Ready(Maybe.Some(5)); }
+        Poll.Ready(Maybe.None)
+    }
+}
+
+type Holder<S> is { stream: S, cx: Context };
+static mut observations: Int = 0;
+static mut additions: Int = 0;
+
+fn observe(item: &Int) {
+    unsafe { observations = observations * 10 + *item; }
+}
+
+fn add(state: &mut Int, item: Int) -> Maybe<Int> {
+    unsafe { additions += 1; }
+    *state += item;
+    Maybe.Some(*state)
+}
+
+fn poll_observer(h: &mut Holder<StreamInspect<Feed, fn(&Int)>>) -> Poll<Maybe<Int>> {
+    h.stream.poll_next(&mut h.cx)
+}
+
+fn poll_scan(h: &mut Holder<StreamScan<Feed, Int, fn(&mut Int, Int) -> Maybe<Int>>>) -> Poll<Maybe<Int>> {
+    h.stream.poll_next(&mut h.cx)
+}
+
+fn inspect_items(callback: fn(&Int)) {
+    let wake = noop_waker();
+    let mut h = Holder { stream: Feed { at: 0 }.inspect(callback), cx: Context.from_waker(&wake) };
+    assert(poll_observer(&mut h) is Poll.Ready(Maybe.Some(2)));
+    assert(unsafe { observations } == 2);
+    assert(poll_observer(&mut h) is Poll.Pending);
+    assert(unsafe { observations } == 2);
+    assert(poll_observer(&mut h) is Poll.Ready(Maybe.Some(3)));
+    assert(poll_observer(&mut h) is Poll.Ready(Maybe.Some(5)));
+    assert(poll_observer(&mut h) is Poll.Ready(Maybe.None));
+    assert(unsafe { observations } == 235);
+}
+
+fn scan_items(callback: fn(&mut Int, Int) -> Maybe<Int>) {
+    let wake = noop_waker();
+    let mut h = Holder { stream: Feed { at: 0 }.scan(10, callback), cx: Context.from_waker(&wake) };
+    assert(poll_scan(&mut h) is Poll.Ready(Maybe.Some(12)));
+    assert(poll_scan(&mut h) is Poll.Pending);
+    assert(unsafe { additions } == 1);
+    assert(poll_scan(&mut h) is Poll.Ready(Maybe.Some(15)));
+    assert(poll_scan(&mut h) is Poll.Ready(Maybe.Some(20)));
+    assert(poll_scan(&mut h) is Poll.Ready(Maybe.None));
+    assert(unsafe { additions } == 3);
+}
+
+fn probe_callbacks() -> Int {
+    unsafe { observations = 0; additions = 0; }
+    inspect_items(observe);
+    scan_items(add);
+    if unsafe { observations == 235 && additions == 3 } { 73 } else { -1 }
+}
+
+fn main() { assert(probe_callbacks() == 73); }

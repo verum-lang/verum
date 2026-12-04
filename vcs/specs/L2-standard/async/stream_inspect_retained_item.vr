@@ -1,0 +1,30 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @expected-error: E312 "item"
+module verification.stream_inspect_retained_item;
+
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.maybe.Maybe;
+
+type Feed is { value: Int };
+implement Stream for Feed {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> {
+        Poll.Ready(Maybe.Some(self.value))
+    }
+}
+
+type Slot is { found: Maybe<&Int> };
+
+fn register(callback: fn(&Int)) {
+    let cursor = Feed { value: 2 }.inspect(callback);
+}
+
+fn invalid(dst: &mut Slot) {
+    register(|item: &Int| { dst.found = Maybe.Some(item); });
+}
+fn main() {}

@@ -1,0 +1,41 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @expected-error: E312 "cursor"
+module verification.stream_scan_local_state;
+
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.maybe.Maybe;
+
+type Feed is { value: Int };
+implement Stream for Feed {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> {
+        Poll.Ready(Maybe.Some(self.value))
+    }
+}
+
+type Holder<S> is { stream: S, cx: Context };
+type Total is { value: Int };
+static FALLBACK: Int = 0;
+
+fn point(total: &mut Total, item: Int) -> Maybe<&Int> {
+    total.value += item;
+    Maybe.Some(&total.value)
+}
+
+fn invalid() -> &Int {
+    let wake = noop_waker();
+    let mut cursor = Holder {
+        stream: Feed { value: 2 }.scan(Total { value: 10 }, point),
+        cx: Context.from_waker(&wake),
+    };
+    match cursor.stream.poll_next(&mut cursor.cx) {
+        Poll.Ready(Maybe.Some(found)) => found,
+        _ => &FALLBACK,
+    }
+}
+fn main() {}
