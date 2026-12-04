@@ -1,0 +1,25 @@
+module shell_literal_filter_test;
+mount core.shell.text_utils.{grep, grep_v};
+
+@test
+fn reuses_a_literal_pattern_across_lines() {
+    let lines: List<Text> = ["abaababac", "Жé", "abab", "ababac", ""];
+    let matched = grep(&"ababac", &lines);
+    assert_eq(matched.len(), 2);
+    assert_eq(matched[0], "abaababac");
+    assert_eq(matched[1], "ababac");
+
+    let inverted = grep_v(&"ababac", &lines);
+    assert_eq(inverted.len(), 3);
+    assert_eq(inverted[0], "Жé");
+    assert_eq(inverted[1], "abab");
+    assert_eq(inverted[2], "");
+
+    let unicode = grep(&"Жé", &lines);
+    assert_eq(unicode.len(), 1);
+    assert_eq(unicode[0], "Жé");
+    assert_eq(grep(&"", &lines).len(), lines.len());
+    assert(grep_v(&"", &lines).is_empty());
+    let empty: List<Text> = [];
+    assert(grep(&"needle", &empty).is_empty());
+}

@@ -22,6 +22,7 @@
 module core.shell.text_utils;
 
 mount core.{Maybe, Result, List, Text};
+mount core.text.text.substring_matcher;
 mount core.text.regex.{Regex, RegexError};
 mount core.base.iterator.{Transducer, Reducer};
 mount core.shell.transducer.{
@@ -35,8 +36,10 @@ mount core.shell.transducer.{
 /// Return only lines matching the substring `pattern`.
 public fn grep(pattern: &Text, lines: &List<Text>) -> List<Text> {
     let mut out: List<Text> = [];
+    if lines.is_empty() { return out; }
+    let matches = substring_matcher(pattern.clone());
     for line in lines.iter() {
-        if line.contains(pattern) { out.push(line.clone()); }
+        if matches(line) { out.push(line.clone()); }
     }
     out
 }
@@ -54,8 +57,10 @@ public fn grep_i(pattern: &Text, lines: &List<Text>) -> List<Text> {
 /// Inverted grep: lines NOT matching `pattern`.
 public fn grep_v(pattern: &Text, lines: &List<Text>) -> List<Text> {
     let mut out: List<Text> = [];
+    if lines.is_empty() { return out; }
+    let matches = substring_matcher(pattern.clone());
     for line in lines.iter() {
-        if !line.contains(pattern) { out.push(line.clone()); }
+        if !matches(line) { out.push(line.clone()); }
     }
     out
 }
@@ -249,8 +254,7 @@ public fn column_format(rows: &List<List<Text>>) -> Text {
 
 /// Create a transducer that emits only lines matching `pattern`.
 public fn t_grep(pattern: Text) -> Transducer<Text, Text> {
-    let p = pattern;
-    filtering(move |line: &Text| line.contains(&p))
+    filtering(substring_matcher(pattern))
 }
 
 /// Create a transducer that applies `sed_replace` to each line.

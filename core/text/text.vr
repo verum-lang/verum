@@ -302,6 +302,12 @@ fn kmp_find(haystack: &[Byte], pattern: &[Byte], table: &List<Int>, start: Int) 
     -1
 }
 
+/// Prepare the KMP failure table once for a line filter.
+pub(in core) fn substring_matcher(needle: Text) -> fn(&Text) -> Bool {
+    let table = kmp_failure_table(needle.as_bytes());
+    move |haystack: &Text| kmp_find(haystack.as_bytes(), needle.as_bytes(), &table, 0) >= 0
+}
+
 implement Text {
     // =========================================================================
     // Construction
