@@ -1,4 +1,4 @@
-term/app/app.vr AppWork AppNode AppPlan AppPlan<Msg>.new AppPlan<Msg>.add AppPlan<Msg>.finish AppPlan<Msg>.commands
+term/app/app.vr AppWork AppNode AppPlan AppPlan<Msg>.new AppPlan<Msg>.add AppPlan<Msg>.finish AppPlan<Msg>.commands AppPlan<Msg>.subscriptions
 term/app/command.vr Command
 term/app/subscription.vr Subscription
 mod.vr prelude
@@ -6,7 +6,7 @@ base/mod.vr mount:List mount:Maybe
 collections/mod.vr mount:List
 time/mod.vr Instant Duration
 time/instant.vr Instant
-time/duration.vr Duration
+time/duration.vr Duration Duration.zero
 base/memory.vr Heap
 base/maybe.vr Maybe<T>.unwrap_or
 async/future.vr Future Future#poll

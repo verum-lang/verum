@@ -18,6 +18,39 @@ fn ready_message(plan: &mut AppPlan<Int>) -> Int {
     }
 }
 
+fn ready_subscription(plan: &mut AppPlan<Int>) -> Int {
+    let id = plan.ready.pop_front().unwrap_or(-1);
+    if id < 0 { return -1; }
+    match &plan.nodes[id].work {
+        AppWork.Sub(Subscription.Once(delay, notify)) => notify(),
+        _ => -2,
+    }
+}
+
+fn check_subscriptions(group: &mut AppPlan<Int>, empty: &mut AppPlan<Int>) -> Int {
+    if group.ready.pop_front().unwrap_or(-1) != 0 { return 1; }
+    let first: Subscription<Int> = Subscription.Once(Duration.zero(), first_message);
+    let second: Subscription<Int> = Subscription.Once(Duration.zero(), second_message);
+    let children: List<Subscription<Int>> = [first, second];
+    group.subscriptions(0, children);
+    if ready_subscription(group) != 4 || ready_subscription(group) != 9 { return 2; }
+    group.finish(2);
+    if group.complete { return 3; }
+    group.finish(1);
+    if !group.complete || !group.ready.is_empty() { return 4; }
+
+    if empty.ready.pop_front().unwrap_or(-1) != 0 { return 5; }
+    let none: List<Subscription<Int>> = List.new();
+    empty.subscriptions(0, none);
+    if empty.complete && empty.ready.is_empty() { 73 } else { 6 }
+}
+
+fn verify_subscriptions() -> Int {
+    let mut group: AppPlan<Int> = AppPlan.new(AppWork.Sub(Subscription.None));
+    let mut empty: AppPlan<Int> = AppPlan.new(AppWork.Sub(Subscription.None));
+    check_subscriptions(&mut group, &mut empty)
+}
+
 fn check_plans(sequence: &mut AppPlan<Int>, batch: &mut AppPlan<Int>, empty: &mut AppPlan<Int>) -> Int {
     if sequence.ready.pop_front().unwrap_or(-1) != 0 { return 1; }
     sequence.commands(0, children(), true);

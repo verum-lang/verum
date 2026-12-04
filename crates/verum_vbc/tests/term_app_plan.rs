@@ -15,5 +15,6 @@ fn terminal_plan_runs_sequence_children_in_order_and_completes_groups_once() {
         include_str!("fixtures/term_app_plan.vr"),
         &[],
     );
-    joined_task::check_both_images(module, "core.term.app.app.verify_child_order", 73);
+    joined_task::check_both_images(module.clone(), "core.term.app.app.verify_child_order", 73);
+    joined_task::check_both_images(module, "core.term.app.app.verify_subscriptions", 73);
 }

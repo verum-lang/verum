@@ -229,6 +229,11 @@ implement<Msg> AppPlan<Msg> {
         }
     }
 
+    fn subscriptions(&mut self, id: Int, children: List<Subscription<Msg>>) {
+        if children.is_empty() { self.finish(id); return; }
+        for child in children { self.add(id, -1, AppWork.Sub(child)); }
+    }
+
     fn step(&mut self, now: Instant, messages: &mut List<Msg>) -> Bool {
         let mut parked: List<Int> = List.new();
         let mut cx = noop_context();
@@ -274,11 +279,7 @@ implement<Msg> AppPlan<Msg> {
                         self.nodes[id].work = AppWork.StreamWork(stream);
                         self.ready.push_back(id);
                     },
-                    Subscription.Batch(mut children) => {
-                        if children.is_empty() { self.finish(id); }
-                        children.reverse();
-                        while let Maybe.Some(child) = children.pop() { self.add(id, -1, AppWork.Sub(child)); }
-                    },
+                    Subscription.Batch(children) => self.subscriptions(id, children),
                 },
                 AppWork.FutureWork(mut future) => match future.as_mut().poll(&mut cx) {
                     Poll.Ready(msg) => { messages.push(msg); self.finish(id); },
