@@ -1,0 +1,51 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, select, ownership
+// @description: select_either preserves an external reference and releases both children once.
+
+module verification.selected_references;
+mount core.async.future.Future;
+mount core.async.select.{Either, select_either};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+static mut released: Int = 0;
+type affine Reading is { source: &Int, ready: Bool, weight: Int };
+
+implement Drop for Reading {
+    fn drop(&mut self) { unsafe { released += self.weight; } }
+}
+
+implement Future for Reading {
+    type Output = &Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<&Int> {
+        if self.ready { Poll.Ready(self.source) } else { Poll.Pending }
+    }
+}
+
+fn probe_selection() -> Int {
+    let first = 41;
+    let second = 32;
+    let initial = unsafe { released };
+    let both_ready = async {
+        select_either(
+            Reading { source: &first, ready: true, weight: 1 },
+            Reading { source: &second, ready: true, weight: 10 }
+        ).await
+    };
+    let left = match both_ready { Either.Left(v) => *v, Either.Right(_) => return -1 };
+    if unsafe { released } != initial + 11 { return -2; }
+
+    let right_ready = async {
+        select_either(
+            Reading { source: &first, ready: false, weight: 100 },
+            Reading { source: &second, ready: true, weight: 1000 }
+        ).await
+    };
+    let right = match right_ready { Either.Right(v) => *v, Either.Left(_) => return -3 };
+    if unsafe { released } != initial + 1111 { return -4; }
+    left + right
+}
+
+fn main() { assert(probe_selection() == 73); }

@@ -1,0 +1,24 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @description: select_either cannot return a reference to a field of a consumed future.
+
+module verification.consumed_selection;
+mount core.async.future.Future;
+mount core.async.select.{Either, select_either};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type Reading is { value: Int };
+implement Future for Reading {
+    type Output = &Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<&Int> { Poll.Ready(&self.value) }
+}
+
+async fn escape(first: Reading, second: Reading) -> &Int {
+    match select_either(first, second).await {
+        Either.Left(value) => value,
+        Either.Right(value) => value,
+    }
+}

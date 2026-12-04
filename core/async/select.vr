@@ -57,9 +57,9 @@ public async fn select_either<A, B, FA: Future<Output = A>, FB: Future<Output = 
     fut_a: FA,
     fut_b: FB,
 ) -> Either<A, B> {
-    match select_pair(fut_a, fut_b).await {
-        SelectResult.Left(a) => Either.Left(a),
-        SelectResult.Right(b) => Either.Right(b),
+    select biased {
+        a = fut_a.await => Either.Left(a),
+        b = fut_b.await => Either.Right(b),
     }
 }
 
