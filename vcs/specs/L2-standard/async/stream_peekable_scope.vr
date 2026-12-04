@@ -1,0 +1,28 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @description: A reference returned by peek cannot outlive the local cursor that holds the item.
+// @expected-error: E312
+module verification.stream_peekable_scope;
+
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt};
+mount core.async.waker.Context;
+mount core.base.maybe.Maybe;
+
+type Feed is { value: Int };
+implement Stream for Feed {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> {
+        Poll.Ready(Maybe.Some(self.value))
+    }
+}
+
+fn leave(cx: &mut Context) -> &Int {
+    let mut local = Feed { value: 73 }.peekable();
+    match local.peek(cx) {
+        Poll.Ready(Maybe.Some(item)) => item,
+        _ => panic("missing item"),
+    }
+}

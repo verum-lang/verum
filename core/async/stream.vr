@@ -267,7 +267,7 @@ public type StreamExt is protocol extends Stream {
 
     /// Peek at items without consuming them.
     fn peekable(self) -> StreamPeekable<Self> {
-        StreamPeekable { stream: self, peeked: Maybe.None }
+        StreamPeekable { stream: self, peeked: Poll.Pending }
     }
 
     /// Insert a separator between items.
@@ -1437,30 +1437,26 @@ implement<S: Stream, U: IntoStream, F: fn(S.Item) -> U> Stream for StreamFlatMap
 /// Peekable stream adapter.
 public type StreamPeekable<S: Stream> is {
     stream: S,
-    peeked: Maybe<Maybe<S.Item>>,
+    peeked: Poll<Maybe<S.Item>>,
 };
+
+fn fill_peeked<S: Stream>(
+    source: &mut S, cached: &mut Poll<Maybe<S.Item>>, cx: &mut Context,
+) {
+    if cached.is_pending() {
+        let old: Poll<Maybe<S.Item>> = @intrinsic("replace", cached, source.poll_next(cx));
+        core.base.memory.drop(old);
+    }
+}
 
 implement<S: Stream> StreamPeekable<S> {
     /// Peek at the next item without consuming it.
     public fn peek(&mut self, cx: &mut Context) -> Poll<Maybe<&S.Item>> {
-        if self.peeked.is_none() {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(item) => {
-                    self.peeked = Maybe.Some(item);
-                }
-                Poll.Pending => return Poll.Pending,
-            }
-        }
-
+        fill_peeked(&mut self.stream, &mut self.peeked, cx);
         match &self.peeked {
-            Maybe.Some(Maybe.Some(item)) => Poll.Ready(Maybe.Some(item)),
-            Maybe.Some(Maybe.None) => Poll.Ready(Maybe.None),
-            // Invariant violation: the if-guard above just stored
-            // `Maybe.Some(item)` into `self.peeked` (or returned Pending).
-            // Reaching `Maybe.None` here means either the guard was
-            // bypassed by another path or `peeked` was concurrently
-            // mutated — both are bugs; surface them with context.
-            Maybe.None => unreachable("StreamPeekable.peek: self.peeked must be Some after the populate-guard ran"),
+            Poll.Ready(Maybe.Some(item)) => Poll.Ready(Maybe.Some(item)),
+            Poll.Ready(Maybe.None) => Poll.Ready(Maybe.None),
+            Poll.Pending => Poll.Pending,
         }
     }
 }
@@ -1469,10 +1465,11 @@ implement<S: Stream> Stream for StreamPeekable<S> {
     type Item = S.Item;
 
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        if let Maybe.Some(peeked) = self.peeked.take() {
-            return Poll.Ready(peeked);
+        if self.peeked.is_ready() {
+            @intrinsic("replace", &mut self.peeked, Poll.Pending)
+        } else {
+            self.stream.poll_next(cx)
         }
-        self.stream.poll_next(cx)
     }
 }
 

@@ -1,0 +1,84 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @description: Peeking preserves a ready value or EOF until poll_next consumes it.
+// @expected-exit: 0
+module verification.stream_peekable;
+
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt, StreamPeekable};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.maybe.Maybe;
+
+static mut polls: Int = 0;
+static mut drops: Int = 0;
+
+type Token is { value: Int };
+implement Drop for Token {
+    fn drop(&mut self) { unsafe { drops += 1; } }
+}
+
+type Feed is { position: Int };
+implement Stream for Feed {
+    type Item = Token;
+
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Token>> {
+        unsafe { polls += 1; }
+        if self.position == 0 { self.position = 1; return Poll.Pending; }
+        if self.position == 1 {
+            self.position = 2;
+            return Poll.Ready(Maybe.Some(Token { value: 73 }));
+        }
+        Poll.Ready(Maybe.None)
+    }
+}
+
+type Cursor is { stream: StreamPeekable<Feed>, cx: Context };
+
+fn peek(cursor: &mut Cursor) -> Int {
+    match cursor.stream.peek(&mut cursor.cx) {
+        Poll.Ready(Maybe.Some(token)) => token.value,
+        Poll.Ready(Maybe.None) => -2,
+        Poll.Pending => -1,
+    }
+}
+
+fn next(cursor: &mut Cursor) -> Poll<Maybe<Token>> {
+    cursor.stream.poll_next(&mut cursor.cx)
+}
+
+fn probe_lookahead() -> Int {
+    let wake = noop_waker();
+    let start = unsafe { polls };
+    let retired = unsafe { drops };
+    {
+        let mut cursor = Cursor {
+            stream: Feed { position: 0 }.peekable(),
+            cx: Context.from_waker(&wake),
+        };
+        assert(peek(&mut cursor) == -1 && unsafe { polls } == start + 1);
+        assert(peek(&mut cursor) == 73 && unsafe { polls } == start + 2);
+        assert(peek(&mut cursor) == 73 && unsafe { polls } == start + 2);
+        {
+            let item = next(&mut cursor);
+            assert(unsafe { polls } == start + 2);
+            assert(unsafe { drops } == retired);
+        }
+        assert(unsafe { drops } == retired + 1);
+        assert(peek(&mut cursor) == -2 && unsafe { polls } == start + 3);
+        assert(peek(&mut cursor) == -2 && unsafe { polls } == start + 3);
+        assert(next(&mut cursor) is Poll.Ready(Maybe.None));
+        assert(unsafe { polls } == start + 3);
+    }
+    {
+        let mut cancelled = Cursor {
+            stream: Feed { position: 1 }.peekable(),
+            cx: Context.from_waker(&wake),
+        };
+        assert(peek(&mut cancelled) == 73 && unsafe { drops } == retired + 1);
+    }
+    if unsafe { drops } == retired + 2 { 73 } else { -3 }
+}
+
+fn main() { assert(probe_lookahead() == 73); }
