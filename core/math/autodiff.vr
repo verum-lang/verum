@@ -279,9 +279,11 @@ where
     for j in 0..n {
         let mut tangent = Vector.zeros(n);
         tangent.set(j, 1.0);
-        let jvp_result = jvp(f, x.clone(), tangent);
+        let result: JVPResult<Vector<Float>> =
+            jvp(|point: Vector<Float>| f(&point), x.clone(), tangent);
+        let column: Vector<Float> = result.tangent;
         for i in 0..m {
-            jac.set(i, j, jvp_result.tangent.get(i));
+            jac.set(i, j, column.get(i));
         }
     }
     jac
@@ -327,9 +329,10 @@ where
     F: fn(&Vector<Float>) -> Vector<Float>,
 {
     // J^T J v = J^T (J v) using two JVP/VJP passes
-    let jv = jvp(f, x.clone(), v.clone()).tangent;  // J v
-    let vjp_result = vjp(f, x.clone());
-    vjp_result.pullback(jv)  // J^T (J v)
+    let apply: fn(Vector<Float>) -> Vector<Float> = |point: Vector<Float>| f(&point);
+    let forward: JVPResult<Vector<Float>> = jvp(apply, x.clone(), v.clone());
+    let reverse: VJPResult<Vector<Float>, Vector<Float>> = vjp(apply, x.clone());
+    reverse.pullback(forward.tangent)
 }
 
 // =============================================================================
