@@ -145,10 +145,27 @@ pub struct TypeRegistry {
     checked_borrowed_callback_bodies: Set<Span>,
     checked_awaited_parameter_bodies: Map<Span, bool>,
     awaited_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
+    shared_receiver_origins: Map<Span, verum_ast::source_signature::SharedReceiverOrigin>,
     forwarded_borrowed_calls: Map<Span, verum_ast::source_signature::ForwardedBorrowedCall>,
 }
 
 impl TypeRegistry {
+    pub(crate) fn set_shared_receiver_origin(
+        &mut self, method: Span, origin: Option<verum_ast::source_signature::SharedReceiverOrigin>,
+    ) {
+        if let Some(origin) = origin {
+            self.shared_receiver_origins.insert(method, origin);
+        } else {
+            self.shared_receiver_origins.remove(&method);
+        }
+    }
+
+    pub(crate) fn shared_receiver_origin(
+        &self, method: Span,
+    ) -> Option<&verum_ast::source_signature::SharedReceiverOrigin> {
+        self.shared_receiver_origins.get(&method)
+    }
+
     pub(crate) fn set_forwarded_borrowed_call(
         &mut self,
         method: Span,
@@ -534,7 +551,8 @@ impl TypeRegistry {
         });
         let declared_receiver = scheme.callable_source.as_ref().and_then(|(_, source)| {
             if !source.contexts.is_empty() || source.is_unsafe || source.extern_abi.is_some()
-                || source.is_variadic || source.body.is_none() { return None; }
+                || source.is_variadic || (source.body.is_none()
+                    && verum_ast::source_signature::checked_shared_receiver_origin(source).is_none()) { return None; }
             if scheme.receiver_kind != Some(crate::core_metadata::ReceiverKind::from_declaration(source)) {
                 return None;
             }

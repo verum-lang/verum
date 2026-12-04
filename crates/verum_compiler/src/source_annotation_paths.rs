@@ -647,6 +647,7 @@ impl Visitor for Paths {
             | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. }
             | WherePredicateKind::StaticBorrowedParameterResults(_)
             | WherePredicateKind::ImplementationParameterResults(_)
+            | WherePredicateKind::SharedReceiverOrigin(_)
             | WherePredicateKind::ForwardedBorrowedCall(_) => {}
         }
     }

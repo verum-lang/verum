@@ -52,7 +52,7 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::RECEIVER_WRITES_VERSION {
+    if minor >= crate::format::SHARED_RECEIVER_ORIGIN_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
@@ -142,7 +142,12 @@ fn check_constraint_version(
                 .into(),
         ));
     }
-    if features.receiver_writes {
+    if features.shared_receiver_origin {
+        return Err(VbcError::Deserialization(
+            "shared receiver result origins require VBC 2.115; rebuild from source".into(),
+        ));
+    }
+    if minor < crate::format::RECEIVER_WRITES_VERSION && features.receiver_writes {
         return Err(VbcError::Deserialization(
             "receiver write bounds require VBC 2.114; rebuild from source".into(),
         ));

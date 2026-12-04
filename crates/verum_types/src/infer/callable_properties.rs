@@ -603,6 +603,10 @@ impl TypeChecker {
         }
         if matches!(implementation.kind, verum_ast::decl::ImplKind::Protocol { .. }) {
             if declaration.body.is_some() {
+                if implementation.generics.is_empty() && !implementation.is_unsafe {
+                    let origin = self.prove_shared_receiver_origin(declaration, checked);
+                    self.type_registry.set_shared_receiver_origin(declaration.span, origin);
+                }
                 let forwarder = self.checked_field_forwarder(declaration);
                 self.type_registry
                     .set_forwarded_borrowed_call(declaration.span, forwarder);

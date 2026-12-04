@@ -1,6 +1,8 @@
 //! A current sidecar must not turn absent archive call obligations into none.
 #[path = "fixtures/consumed_static_factory.rs"]
 mod consumed_static_factory;
+#[path = "fixtures/shared_receiver_results.rs"]
+mod shared_receiver_results;
 #[path = "fixtures/accumulator_mutators.rs"]
 mod accumulator_mutators;
 #[path = "fixtures/retained_callback_results.rs"]

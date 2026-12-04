@@ -37,7 +37,8 @@ mod source_signature_wire;
 // Schema 20 records the selected protocol implementation’s owned input obligations.
 // Schema 21 preserves checked field projections of selected implementation calls.
 // Schema 24 retains poll obligations for futures produced by an input factory.
-pub const CORE_METADATA_VERSION: u32 = 27;
+// Schema 28 preserves the origin of the result of a selected shared receiver method.
+pub const CORE_METADATA_VERSION: u32 = 28;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";
@@ -111,6 +112,11 @@ fn validate_metadata_descriptors(metadata: &CoreMetadata) -> Result<(), Text> {
     NominalSourceOwners::default().admit(metadata)?;
     for descriptor in metadata.functions.values() {
         if let Some(signature) = &descriptor.source_signature {
+            if descriptor.parent_type.is_none()
+                && verum_ast::source_signature::checked_shared_receiver_origin(signature).is_some()
+            {
+                return Err("a shared receiver result has no declaring implementation".into());
+            }
             if descriptor.parent_type.is_none()
                 && verum_ast::source_signature::checked_forwarded_borrowed_call(signature).is_some()
             {

@@ -485,7 +485,8 @@ impl VbcCodegen {
             if let Some(clause) = &mut generic_where {
                 clause.predicates.retain(|predicate| !matches!(
                     predicate.kind,
-                    WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::ConsumedFactoryResult(_) | WherePredicateKind::ReceiverWrites(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) | WherePredicateKind::ForwardedBorrowedCall(_)
+                    WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::ConsumedFactoryResult(_) | WherePredicateKind::ReceiverWrites(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) | WherePredicateKind::SharedReceiverOrigin(_)
+                    | WherePredicateKind::ForwardedBorrowedCall(_)
                 ));
             }
         }

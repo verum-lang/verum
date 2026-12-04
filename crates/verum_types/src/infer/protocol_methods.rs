@@ -336,7 +336,8 @@ impl TypeChecker {
                     // implementation on the concrete receiver and checking its field types.
                     if matches!(
                         predicate.kind,
-                        verum_ast::ty::WherePredicateKind::ForwardedBorrowedCall(_)
+                        verum_ast::ty::WherePredicateKind::SharedReceiverOrigin(_)
+                        | verum_ast::ty::WherePredicateKind::ForwardedBorrowedCall(_)
                     ) {
                         continue;
                     }

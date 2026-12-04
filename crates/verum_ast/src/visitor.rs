@@ -2159,6 +2159,7 @@ pub fn walk_where_predicate<V: Visitor>(visitor: &mut V, predicate: &WherePredic
         | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. }
         | WherePredicateKind::StaticBorrowedParameterResults(_)
         | WherePredicateKind::ImplementationParameterResults(_)
+        | WherePredicateKind::SharedReceiverOrigin(_)
         | WherePredicateKind::ForwardedBorrowedCall(_) => {}
     }
 }

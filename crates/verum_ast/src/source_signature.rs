@@ -27,6 +27,11 @@ pub use forwarded_borrow::{
     set_checked_forwarded_borrowed_call,
 };
 mod consumed_results;
+mod receiver_origin;
+pub use receiver_origin::{
+    SharedReceiverOrigin, can_publish_shared_receiver_origin, checked_shared_receiver_origin,
+    set_checked_shared_receiver_origin,
+};
 mod receiver_writes;
 mod result_factory;
 pub use consumed_applications::{checked_consumed_applications, set_checked_consumed_applications};
@@ -78,6 +83,7 @@ pub struct SourceConstraintFeatures {
     pub borrowed_parameter_results: bool,
     pub static_borrowed_parameter_results: bool,
     pub implementation_parameter_results: bool,
+    pub shared_receiver_origin: bool,
     pub forwarded_borrowed_call: bool,
     pub awaited_parameter_results: bool,
     pub implementation_receiver_applications: bool,
@@ -534,6 +540,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
         && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_consumed_factory_result && !needs.uses_receiver_writes && !needs.uses_borrowed_parameter_results
         && !needs.uses_static_borrowed_parameter_results && !needs.uses_implementation_parameter_results && !needs.uses_forwarded_borrowed_call
+        && !needs.uses_shared_receiver_origin
     {
         return Ok(None);
     }
@@ -609,6 +616,9 @@ fn supported(scan: &SignatureScan, is_method: bool) -> Result<()> {
     if is_method && scan.uses_borrowed_parameter_results && !scan.uses_awaited_parameter_results {
         return Err("borrowed parameter-result requirements belong to free function declarations".into());
     }
+    if !is_method && scan.uses_shared_receiver_origin {
+        return Err("a shared receiver origin needs a selected implementation method".into());
+    }
     if !is_method && scan.uses_forwarded_borrowed_call {
         return Err("a forwarded borrowed call needs a declaring protocol implementation".into());
     }
@@ -637,6 +647,7 @@ struct SignatureScan {
     uses_borrowed_parameter_results: bool,
     uses_static_borrowed_parameter_results: bool,
     uses_implementation_parameter_results: bool,
+    uses_shared_receiver_origin: bool,
     uses_forwarded_borrowed_call: bool,
     uses_awaited_parameter_results: bool,
     uses_implementation_receiver_applications: bool,
@@ -668,6 +679,7 @@ impl SignatureScan {
             borrowed_parameter_results: self.uses_borrowed_parameter_results,
             static_borrowed_parameter_results: self.uses_static_borrowed_parameter_results,
             implementation_parameter_results: self.uses_implementation_parameter_results,
+            shared_receiver_origin: self.uses_shared_receiver_origin,
             forwarded_borrowed_call: self.uses_forwarded_borrowed_call,
             awaited_parameter_results: self.uses_awaited_parameter_results,
             implementation_receiver_applications: self.uses_implementation_receiver_applications,
@@ -696,6 +708,7 @@ impl SignatureScan {
             uses_borrowed_parameter_results: false,
             uses_static_borrowed_parameter_results: false,
             uses_implementation_parameter_results: false,
+            uses_shared_receiver_origin: false,
             uses_forwarded_borrowed_call: false,
             uses_awaited_parameter_results: false,
             uses_implementation_receiver_applications: false,
@@ -950,6 +963,9 @@ impl Visitor for SignatureScan {
             }
             WherePredicateKind::ReceiverWrites(_) => self.fail("a receiver write contract belongs to its callable declaration"),
             WherePredicateKind::ConsumedFactoryResult(_) => self.fail("a selected static factory belongs to a method declaration"),
+            WherePredicateKind::SharedReceiverOrigin(_) => {
+                self.fail("shared receiver origin belongs to the method generic where clause");
+            }
             WherePredicateKind::ForwardedBorrowedCall(_) => {
                 self.fail("a forwarded borrowed call belongs to the method's generic where clause");
             }
@@ -1078,7 +1094,8 @@ impl Visitor for SignatureScan {
             let mut saw_factory_result = false;
         let mut saw_receiver_writes = false;
             let mut saw_borrowed_parameter_results = false;
-            let mut saw_forwarded_borrowed_call = false;
+            let mut saw_shared_receiver_origin = false;
+        let mut saw_forwarded_borrowed_call = false;
             for predicate in &clause.predicates {
                 if let WherePredicateKind::ReceiverResults(requirements) = &predicate.kind {
                     self.uses_receiver_result = true;
@@ -1136,6 +1153,14 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate selected static factory in the method telescope");
                     }
                     saw_factory_result = true;
+                } else if let WherePredicateKind::SharedReceiverOrigin(origin) = &predicate.kind {
+                    self.uses_shared_receiver_origin = true;
+                    if self.validate && (self.nominal_depth != 0 || saw_shared_receiver_origin
+                        || !receiver_origin::valid(function, origin))
+                    {
+                        self.fail("invalid or duplicate shared receiver result origin");
+                    }
+                    saw_shared_receiver_origin = true;
                 } else if let WherePredicateKind::ForwardedBorrowedCall(call) = &predicate.kind {
                     self.uses_forwarded_borrowed_call = true;
                     if self.validate
@@ -1760,6 +1785,10 @@ fn scan_source_associated_implementation(
                 let nominal_depth = scan.nominal_depth;
                 let inherent = matches!(declaration.kind, ImplKind::Inherent(_));
                 let forwarded = checked_forwarded_borrowed_call(function).is_some();
+                let shared_origin = checked_shared_receiver_origin(function).is_some();
+                if shared_origin && (inherent || !declaration.generics.is_empty() || declaration.is_unsafe) {
+                    return Err("shared receiver origin requires a concrete protocol implementation".into());
+                }
                 if inherent && forwarded {
                     return Err(
                         "a forwarded borrowed call needs a selected protocol implementation".into(),
@@ -1768,7 +1797,7 @@ fn scan_source_associated_implementation(
                 if has_checked_parameter_await(function) && (!inherent || !function.is_method()) {
                     return Err("a selected await result needs its inherent receiver".into());
                 }
-                let selected = checked_implementation_parameter_results(function).is_some() || forwarded;
+                let selected = checked_implementation_parameter_results(function).is_some() || forwarded || shared_origin;
                 if selected && inherent && !needs_checked_parameter_writes(function) || !inherent && checked_static_borrowed_parameter_results(function).is_some() {
                     return Err("borrowed parameter-result requirement belongs to a different implementation".into());
                 }

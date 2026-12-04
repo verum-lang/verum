@@ -1,5 +1,6 @@
 //! Source-owned result derivations for direct values and structural projections.
 mod static_callback;
+mod selected_shared_origin;
 use super::TypeChecker;
 use crate::context::{BorrowedVariantCase, CounterAccess, CounterAddress, InputFieldWrite, ReturnedValue, ReturnedValueNode};
 use crate::ty::{RecordReceiver, Type};
@@ -1619,6 +1620,11 @@ impl TypeChecker {
         receiver: Option<&Expr>,
         invoking: bool,
     ) -> Option<List<RecordReceiver>> {
+        if args.is_empty() && let Some(value) = receiver
+            && let Some(origins) = self.apply_archived_shared_receiver_origin(span, value)
+        {
+            return Some(origins);
+        }
         let derivation = self.type_registry.returned_value(span)?.clone();
         let Type::Function {
             params,

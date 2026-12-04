@@ -478,6 +478,12 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                     if let verum_ast::decl::ImplItemKind::Function(func) = &mut impl_item.kind {
                         if matches!(impl_decl.kind, verum_ast::decl::ImplKind::Protocol { .. })
                             && let Some((registry, _)) = table.inferred
+                            && let Some(origin) = registry.shared_receiver_origin(func.span)
+                        {
+                            verum_ast::source_signature::set_checked_shared_receiver_origin(func, origin.clone());
+                        }
+                        if matches!(impl_decl.kind, verum_ast::decl::ImplKind::Protocol { .. })
+                            && let Some((registry, _)) = table.inferred
                             && let Some(forwarder) = registry.forwarded_borrowed_call(func.span)
                         {
                             verum_ast::source_signature::set_checked_forwarded_borrowed_call(

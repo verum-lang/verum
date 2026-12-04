@@ -1494,6 +1494,8 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     ConsumedFactoryResult(Option<crate::source_signature::ResultFactory>),
     /// Methods selected on a locally accumulated result must bound the loans written by their input.
     ReceiverWrites(crate::source_signature::ReceiverWriteContract),
+    /// A selected shared method retains its receiver or previously stored field references.
+    SharedReceiverOrigin(crate::source_signature::SharedReceiverOrigin),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children
