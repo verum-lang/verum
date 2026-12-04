@@ -13,7 +13,7 @@
 //
 
 // - StateSpaceKernel: Core SSM with HiPPO initialization
-// - S4Layer: Structured State Space with efficient FFT convolution
+// - S4Layer: rank-one complex state transition and a causal recurrent convolution
 // - MambaBlock: Selective SSM with input-dependent dynamics
 // - BiMambaBlock: Bidirectional Mamba for classification tasks
 // - JambaLayer: Hybrid Mamba-Transformer architecture
@@ -40,6 +40,7 @@ module core.math.ssm;
 
 mount core.math.tensor.{
     DynTensor, zeros, ones, full, eye, randn, linspace, arange,
+    complex_components, complex_from_components, filled_on, from_list, mul_scalar, rand_uniform,
     tensor_exp, mul, add, sub, div, neg, matmul, transpose, einsum,
     reshape, unsqueeze, squeeze, slice, flip, cat, chunk,
     sum_axis, mean_axis, softmax, topk, gather, scatter_add,
@@ -55,6 +56,8 @@ mount core.math.constants.{PI};
 mount core.math.autodiff.{Differentiable};
 mount core.prelude.{List, Maybe};
 mount core.math.complex.{Complex};
+mount core.math.algebra.StarRing;
+mount core.intrinsics.float as scalar_float;
 // Mounted rather than inherited: the prelude used to publish math's
 // 28 names into every file, which §4ter forbids — the language does
 // not name `sqrt` or Euler's number.
@@ -169,7 +172,7 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}> StateSpaceKernel<D, N> {
 // =============================================================================
 
 // S4: Structured State Space for Sequence Modeling
-// Key insight: Parameterize A with structure for efficient O(N log N) convolution
+// Its diagonal plus rank-one transition can be solved in linear work per mode scan.
 public type S4Layer<D: meta USize{D > 0}, N: meta USize{N > 0}> is {
     // Diagonal plus low-rank: A = Λ - PP*
     Lambda: DynTensor<Complex<Float>>,  // Diagonal eigenvalues [N]
@@ -181,78 +184,160 @@ public type S4Layer<D: meta USize{D > 0}, N: meta USize{N > 0}> is {
 };
 
 implement<D: meta USize{D > 0}, N: meta USize{N > 0}> S4Layer<D, N> {
-    // DPLR (Diagonal Plus Low-Rank) initialization from HiPPO
-    public fn dplr_init() -> Self {
-        // Initialize with NPLR (Normal Plus Low-Rank) then convert to diagonal
-        // This ensures stable eigenvalues in left half-plane
-        let Lambda = Complex.new(
-            linspace(-0.5, -0.5, N),  // Real part: negative for stability
-            linspace(0.0, (N - 1) as Float * PI, N)  // Imaginary: spread spectrum
-        );
-
-        let P = mul(&Complex.new(randn(&[N, 1]), randn(&[N, 1])), &full(&[N, 1], 0.5));
-        let B = mul(&Complex.new(randn(&[N, D]), randn(&[N, D])), &full(&[N, D], 0.01));
-        let C = mul(&Complex.new(randn(&[D, N]), randn(&[D, N])), &full(&[D, N], 0.01));
-        let D = zeros(&[D]);
-        let log_dt = uniform(&[D], -4.0, -3.0);
-
-        S4Layer { Lambda, P, B, C, D, log_dt }
+    // Each frequency has real part -1/2. Subtracting P P* preserves stability.
+    public fn dplr_init() -> Self using [Random, ComputeDevice] {
+        let mut frequencies: List<Float> = List.new();
+        for n in 0..N {
+            frequencies.push(-0.5);
+            frequencies.push(n as Float * PI);
+        }
+        let parts: DynTensor<Float> = from_list<Float>(frequencies.as_slice(), &[N, 2]);
+        let lambda: DynTensor<Complex<Float>> = complex_from_components(&parts);
+        let p: DynTensor<Complex<Float>> = s4_random_complex(&[N, 1, 2], 0.5);
+        let b: DynTensor<Complex<Float>> = s4_random_complex(&[N, D, 2], 0.01);
+        let c: DynTensor<Complex<Float>> = s4_random_complex(&[D, N, 2], 0.01);
+        let skip: DynTensor<Float> = zeros<Float>(&[D]);
+        let log_dt: DynTensor<Float> = rand_uniform<Float>(&[D], -4.0, -3.0);
+        let model: S4Layer<D, N> = S4Layer { Lambda: lambda, P: p, B: b, C: c, D: skip, log_dt };
+        model
     }
 
-    // Compute SSM convolution kernel via Cauchy kernel
-    // K(L) = C @ (I - Ā^L)^{-1} @ (I - Ā) @ B̄
-    // Complexity: O(N + L log L) using FFT
-    @cost(O(N + L * log(L)))
-    public fn compute_kernel(&self, L: USize) -> DynTensor<Float> {
-        let dt = exp(&self.log_dt);
-
-        // Discretize: Ā = exp(Λ · Δt) for diagonal case
-        let Lambda_bar = exp(&mul(&self.Lambda, &dt.unsqueeze(0)));
-
-        // Vandermonde-like multiplication via FFT
-        // K[k] = Σ_n C_n · Ā_n^k · B_n
-        let roots = Lambda_bar.unsqueeze(-1);  // [N, 1]
-        let powers = arange(0.0, L as Float, 1.0);  // [L]
-        let vandermonde = pow_complex(&roots, &powers);  // [N, L]
-
-        let kernel = einsum("dn,nl->dl", &[&self.C, &matmul(&vandermonde, &self.B)]);
-        kernel.real()  // Take real part
+    // Impulse response without the feed-through term, in [feature, time] order.
+    public fn compute_kernel(&self, length: USize) -> DynTensor<Float> {
+        let skip_weights: &DynTensor<Float> = &self.D;
+        let mut kernel: DynTensor<Float> = filled_on(&[D, length], 0.0, skip_weights.device());
+        let empty: DynTensor<Float> = filled_on(&[1, N, D, 2], 0.0, skip_weights.device());
+        let mut state: DynTensor<Complex<Float>> = complex_from_components(&empty);
+        let mut impulse: DynTensor<Float> = filled_on(&[1, D], 1.0, skip_weights.device());
+        for t in 0..length {
+            let response: DynTensor<Float> = self.step(&impulse, &mut state);
+            for h in 0..D {
+                let channel = h as USize;
+                let value: Float = response.get(&[0, channel]) - skip_weights.get(&[channel]) * impulse.get(&[0, channel]);
+                kernel.set(&[channel, t as USize], value);
+                impulse.set(&[0, channel], 0.0);
+            }
+        }
+        kernel
     }
 
-    // Apply S4 as convolution (training mode)
-    // Complexity: O(D · L log L) via FFT
-    @cost(O(D * L * log(L)))
+    // Apply the causal convolution as a recurrent scan with a zero initial state.
     public fn convolve(&self, u: &DynTensor<Float>) -> DynTensor<Float> {
-        let shape = u.shape();
-        let batch = shape[0];
-        let L = shape[1];
-        let K = self.compute_kernel(L);  // [D, L]
-
-        // FFT convolution: y = K * u
-        let u_fft = rfft(&u.permute(&[0, 2, 1]), L * 2);  // [batch, D, L*2]
-        let K_fft = rfft(&K, L * 2);  // [D, L*2]
-        let y_fft = mul_complex(&u_fft, &K_fft.unsqueeze(0));
-        let y = irfft(&y_fft, L * 2).slice(&[.., .., 0..L]);  // [batch, D, L]
-
-        // Add skip connection
-        add(&y.permute(&[0, 2, 1]), &mul(&u, &self.D.unsqueeze(0).unsqueeze(0)))
+        assert(u.rank() == 3 && u.dim(2) == D, "S4 input must have shape [batch, length, features]");
+        let batch = u.dim(0);
+        let length = u.dim(1);
+        let empty: DynTensor<Float> = filled_on(&[batch, N, D, 2], 0.0, u.device());
+        let mut state: DynTensor<Complex<Float>> = complex_from_components(&empty);
+        let mut input: DynTensor<Float> = filled_on(&[batch, D], 0.0, u.device());
+        let mut output: DynTensor<Float> = filled_on(u.shape(), 0.0, u.device());
+        for t in 0..length {
+            let time = t as USize;
+            for b in 0..batch {
+                for h in 0..D {
+                    let value: Float = u.get(&[b as USize, time, h as USize]);
+                    input.set(&[b as USize, h as USize], value);
+                }
+            }
+            let response: DynTensor<Float> = self.step(&input, &mut state);
+            for b in 0..batch {
+                for h in 0..D {
+                    let value: Float = response.get(&[b as USize, h as USize]);
+                    output.set(&[b as USize, time, h as USize], value);
+                }
+            }
+        }
+        output
     }
 
-    // Apply S4 as recurrence (inference mode)
-    // Complexity: O(D · N) per step - constant in sequence length
-    @cost(O(D * N))
+    // Bilinear discretization of A = diag(Lambda) - P P*. The rank-one
+    // Sherman–Morrison solve takes linear work in N for each batch and feature.
     public fn step(&self, u: &DynTensor<Float>, state: &mut DynTensor<Complex<Float>>) -> DynTensor<Float> {
-        let dt = exp(&self.log_dt);
-        let Lambda_bar = exp(&mul(&self.Lambda, &dt.unsqueeze(0)));
-        let B_bar = mul(&self.B, &dt.unsqueeze(0));
-
-        // x_k = Ā · x_{k-1} + B̄ · u_k
-        *state = add(&mul(&Lambda_bar.unsqueeze(0), state), &mul(&B_bar, &u.unsqueeze(-1)));
-
-        // y_k = Re(C · x_k) + D · u_k
-        let y = add(&einsum("dn,bnd->bd", &[&self.C, state]).real(), &mul(&u, &self.D));
-        y
+        assert(u.rank() == 2 && u.dim(1) == D, "S4 step expects [batch, features]");
+        let log_dt: &DynTensor<Float> = &self.log_dt;
+        let skip_weights: &DynTensor<Float> = &self.D;
+        let batch = u.dim(0);
+        assert(state.rank() == 3 && state.dim(0) == batch && state.dim(1) == N && state.dim(2) == D,
+               "S4 state must have shape [batch, modes, features]");
+        let lambda: DynTensor<Float> = s4_flat_components(&self.Lambda);
+        let p: DynTensor<Float> = s4_flat_components(&self.P);
+        let b: DynTensor<Float> = s4_flat_components(&self.B);
+        let c: DynTensor<Float> = s4_flat_components(&self.C);
+        let old: DynTensor<Float> = s4_flat_components(state);
+        let mut next: DynTensor<Float> = filled_on(&[batch, N, D, 2], 0.0, state.device());
+        let mut output: DynTensor<Float> = filled_on(u.shape(), 0.0, u.device());
+        let one: Complex<Float> = Complex.new(1.0, 0.0);
+        let zero: Complex<Float> = Complex.new(0.0, 0.0);
+        for batch_index in 0..batch {
+            let i = batch_index as USize;
+            for feature in 0..D {
+                let h = feature as USize;
+                let dt: Float = scalar_float.exp<Float>(log_dt.get(&[h]));
+                let half: Float = 0.5 * dt;
+                let input: Float = u.get(&[i, h]);
+                let mut projection: Complex<Float> = zero;
+                for mode in 0..N {
+                    let n = mode as USize;
+                    let x: Complex<Float> = s4_read(&old, (i * N + n) * D + h);
+                    projection = projection + s4_read(&p, n).conj() * x;
+                }
+                let mut diagonal_solution: List<Complex<Float>> = List.new();
+                let mut correction: List<Complex<Float>> = List.new();
+                let mut numerator: Complex<Float> = zero;
+                let mut denominator: Complex<Float> = one;
+                for mode in 0..N {
+                    let n = mode as USize;
+                    let x: Complex<Float> = s4_read(&old, (i * N + n) * D + h);
+                    let low_rank: Complex<Float> = s4_read(&p, n);
+                    let spectrum: Complex<Float> = s4_read(&lambda, n);
+                    let diagonal: Complex<Float> = spectrum.scale(&half);
+                    let channel_input: Complex<Float> = s4_read(&b, n * D + h);
+                    let drive: Complex<Float> = channel_input.scale(&(dt * input));
+                    let rhs: Complex<Float> = (one + diagonal) * x - low_rank.scale(&half) * projection + drive;
+                    let w = rhs / (one - diagonal);
+                    let q: Complex<Float> = low_rank.scale(&half) / (one - diagonal);
+                    diagonal_solution.push(w);
+                    correction.push(q);
+                    numerator = numerator + low_rank.conj() * w;
+                    denominator = denominator + low_rank.conj() * q;
+                }
+                let ratio: Complex<Float> = numerator / denominator;
+                let mut y = zero;
+                for mode in 0..N {
+                    let n = mode as USize;
+                    let x: Complex<Float> = diagonal_solution[n] - correction[n] * ratio;
+                    let (real, imaginary) = x.into_components();
+                    next.set(&[i, n, h, 0], real);
+                    next.set(&[i, n, h, 1], imaginary);
+                    y = y + s4_read(&c, h * N + n) * x;
+                }
+                let (real, _) = y.into_components();
+                let value: Float = real + skip_weights.get(&[h]) * input;
+                output.set(&[i, h], value);
+            }
+        }
+        *state = complex_from_components(&next);
+        output
     }
+}
+
+fn s4_flat_components(input: &DynTensor<Complex<Float>>) -> DynTensor<Float> {
+    let parts: DynTensor<Float> = complex_components(input);
+    parts.reshape(&[input.numel(), 2])
+}
+
+fn ssm_channels(input: &DynTensor<Float>, begin: USize, end: USize) -> DynTensor<Float> {
+    let full: (Maybe<USize>, Maybe<USize>) = (Maybe.None, Maybe.None);
+    input.slice(&[full, full, (Maybe.Some(begin), Maybe.Some(end))])
+}
+
+fn s4_read(parts: &DynTensor<Float>, index: USize) -> Complex<Float> {
+    Complex.new(parts.get(&[index, 0]), parts.get(&[index, 1]))
+}
+
+fn s4_random_complex(shape: &[USize], scale: Float) -> DynTensor<Complex<Float>> using [Random, ComputeDevice] {
+    let samples: DynTensor<Float> = randn<Float>(shape);
+    let parts: DynTensor<Float> = mul_scalar<Float>(&samples, scale);
+    complex_from_components(&parts)
 }
 
 implement<D: meta USize{D > 0}, N: meta USize{N > 0}>

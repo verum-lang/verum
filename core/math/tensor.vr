@@ -800,7 +800,7 @@ implement<T: RealField> TensorView<T> {
 // Creation Operations
 // =============================================================================
 
-fn filled_on<T: RealField>(shape: &[USize], value: T, device: Device) -> DynTensor<T> {
+public(in core.math) fn filled_on<T: RealField>(shape: &[USize], value: T, device: Device) -> DynTensor<T> {
     assert(device is Device.CPU, "filled tensor requires the CPU device");
     let dtype = dtype_of<T>();
     let wire_dtype = real_dtype_tag(dtype);

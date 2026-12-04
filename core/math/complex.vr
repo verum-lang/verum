@@ -54,6 +54,9 @@ public type Complex<T> is {
 };
 
 implement<T> Complex<T> {
+    /// Return the real and imaginary components.
+    public(in core.math) fn into_components(self) -> (T, T) { (self.re, self.im) }
+
     /// Create a new complex number.
     public fn new(re: T, im: T) -> Complex<T> {
         Complex { re: re, im: im }
