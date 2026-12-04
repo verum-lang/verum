@@ -2342,7 +2342,10 @@ implement<T: Clone, I: Iterator<Item = &T>> Iterator for Cloned<I> {
 
     @inline(always)
     fn next(&mut self) -> Maybe<T> {
-        self.inner.next().map(|x| x.clone())
+        match self.inner.next() {
+            Maybe.Some(item) => Maybe.Some(item.clone()),
+            Maybe.None => Maybe.None,
+        }
     }
 
     @inline(always)
@@ -2354,7 +2357,10 @@ implement<T: Clone, I: Iterator<Item = &T>> Iterator for Cloned<I> {
 implement<T: Clone, I: DoubleEndedIterator<Item = &T>> DoubleEndedIterator for Cloned<I> {
     @inline(always)
     fn next_back(&mut self) -> Maybe<T> {
-        self.inner.next_back().map(|x| x.clone())
+        match self.inner.next_back() {
+            Maybe.Some(item) => Maybe.Some(item.clone()),
+            Maybe.None => Maybe.None,
+        }
     }
 }
 

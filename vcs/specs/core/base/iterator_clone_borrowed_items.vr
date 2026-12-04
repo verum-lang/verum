@@ -1,0 +1,83 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, clone, references
+module public_borrowed_clones;
+mount core.base.iterator.{Iterator, DoubleEndedIterator};
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Clone;
+
+static mut CALLS: Int = 0;
+type Ticket is { number: Int, stored: &Int };
+implement Clone for Ticket {
+    fn clone(&self) -> Ticket {
+        unsafe { CALLS = CALLS * 10 + self.number; }
+        Ticket { number: self.number + 10, stored: self.stored }
+    }
+}
+type Pair is { first: &Ticket, last: &Ticket, front: Bool, back: Bool };
+implement Iterator for Pair {
+    type Item = &Ticket;
+    fn next(&mut self) -> Maybe<&Ticket> {
+        if self.front { return Maybe.None; }
+        self.front = true;
+        Maybe.Some(self.first)
+    }
+}
+implement DoubleEndedIterator for Pair {
+    fn next_back(&mut self) -> Maybe<&Ticket> {
+        if self.back { return Maybe.None; }
+        self.back = true;
+        Maybe.Some(self.last)
+    }
+}
+fn value(step: Maybe<Ticket>) -> Int {
+    match step { Maybe.Some(item) => item.number + *item.stored, Maybe.None => 0 }
+}
+fn probe_selected() -> Int {
+    unsafe { CALLS = 0; }
+    let external = 15;
+    let first = Ticket { number: 2, stored: &external };
+    let last = Ticket { number: 5, stored: &external };
+    let mut cursor = (Pair { first: &first, last: &last, front: false, back: false }).cloned<Ticket>();
+    let front = value(cursor.next());
+    if front == 27 && unsafe { CALLS == 2 } { 73 } else { 0 }
+}
+
+type Entry is { id: Int };
+implement Clone for Entry {
+    fn clone(&self) -> Entry {
+        unsafe { CALLS = CALLS * 10 + self.id; }
+        Entry { id: self.id + 10 }
+    }
+}
+type Slots is { a: Entry, b: Entry, front: Bool, back: Bool };
+implement Iterator for Slots {
+    type Item = &Entry;
+    fn next(&mut self) -> Maybe<&Entry> {
+        if self.front { return Maybe.None; }
+        self.front = true;
+        Maybe.Some(&self.a)
+    }
+}
+implement DoubleEndedIterator for Slots {
+    fn next_back(&mut self) -> Maybe<&Entry> {
+        if self.back { return Maybe.None; }
+        self.back = true;
+        Maybe.Some(&self.b)
+    }
+}
+fn number(step: Maybe<Entry>) -> Int {
+    match step { Maybe.Some(item) => item.id, Maybe.None => -1 }
+}
+fn probe_mixed() -> Int {
+    unsafe { CALLS = 0; }
+    let mut cursor = (Slots { a: Entry { id: 2 }, b: Entry { id: 5 }, front: false, back: false }).cloned<Entry>();
+    let front = number(cursor.next());
+    let back = number(cursor.next_back());
+    let again = number(cursor.next());
+    let end = number(cursor.next_back());
+    if front == 12 && back == 15 && again == -1 && end == -1 && unsafe { CALLS == 25 } { 73 } else { 0 }
+}
+fn main() { assert_eq(probe_selected(), 73); assert_eq(probe_mixed(), 73); }

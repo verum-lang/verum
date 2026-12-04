@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, clone, references
+module public_borrowed_clone_escape;
+mount core.base.iterator.{Iterator, once};
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Clone;
+type Ticket is { number: Int, stored: &Int };
+implement Clone for Ticket {
+    fn clone(&self) -> Ticket { Ticket { number: self.number, stored: &self.number } }
+}
+fn escape() -> &Int {
+    let n = 3;
+    let ticket = Ticket { number: 5, stored: &n };
+    let mut cursor = once(&ticket).cloned<Ticket>();
+    match cursor.next() { Maybe.Some(item) => item.stored, Maybe.None => unreachable() }
+}

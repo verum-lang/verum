@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E405
+// @tags: iterator, clone
+module public_requires_clone;
+mount core.base.iterator.{Iterator, once};
+type Ticket is { id: Int };
+fn missing() {
+    let ticket = Ticket { id: 7 };
+    let cursor = once(&ticket).cloned<Ticket>();
+}
