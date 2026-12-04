@@ -5,11 +5,15 @@
 
 module autodiff_vector_transform_input;
 
-mount core.math.autodiff.{jacobian, gnvp};
+mount core.math.autodiff.{jacobian, hessian, gnvp};
 mount core.math.linalg.{Vector, Matrix};
 
 fn derivative_matrix(f: fn(&Vector<Float>) -> Vector<Float>, x: &Vector<Float>) -> Matrix<Float> {
     jacobian(f, x)
+}
+
+fn second_derivative(f: fn(&Vector<Float>) -> Float) -> fn(&Vector<Float>) -> Matrix<Float> {
+    hessian(f)
 }
 
 fn normal_product(f: fn(&Vector<Float>) -> Vector<Float>, x: &Vector<Float>, direction: &Vector<Float>) -> Vector<Float> {
