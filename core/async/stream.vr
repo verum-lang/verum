@@ -1281,21 +1281,47 @@ public type StreamChain<S1, S2> is {
     second: S2,
 };
 
-implement<S1: Stream, S2: Stream<Item = S1.Item>> Stream for StreamChain<S1, S2> {
-    type Item = S1.Item;
+// A scoped context lets the caller retire an exhausted cursor after the poll returns.
+type StreamPollFrame<S> is { source: &mut S, cx: Context };
 
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S1.Item>> {
-        if let Maybe.Some(ref mut first) = self.first {
-            match first.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => return Poll.Ready(Maybe.Some(item)),
-                Poll.Ready(Maybe.None) => {
-                    self.first = Maybe.None;
-                }
-                Poll.Pending => return Poll.Pending,
-            }
+type StreamPollDriver is protocol {
+    type Item;
+    fn poll_first(&mut self) -> Poll<Maybe<Self.Item>>;
+    fn finish(mut self) -> Poll<Maybe<Self.Item>> { self.poll_first() }
+};
+
+implement<S: Stream> StreamPollDriver for StreamPollFrame<S> {
+    type Item = S.Item;
+    fn poll_first(&mut self) -> Poll<Maybe<S.Item>> { (*self.source).poll_next(&mut self.cx) }
+}
+
+fn poll_next_with_waker<S: Stream>(slot: &mut Maybe<S>, wake: &Waker) -> Poll<Maybe<S.Item>> {
+    match slot.as_mut() {
+        Maybe.Some(source) => {
+            let frame = StreamPollFrame { source, cx: Context.from_waker(wake) };
+            frame.finish()
         }
+        Maybe.None => Poll.Ready(Maybe.None),
+    }
+}
 
-        self.second.poll_next(cx)
+fn poll_chained<A, S: Stream<Item = A>, U: Stream<Item = A>>(
+    first: &mut Maybe<S>, second: &mut U, cx: &mut Context,
+) -> Poll<Maybe<A>> {
+    if first.is_some() {
+        match poll_next_with_waker(first, cx.waker()) {
+            Poll.Ready(Maybe.None) => {},
+            other => return other,
+        }
+        core.base.memory.drop(first.take());
+    }
+    second.poll_next(cx)
+}
+
+implement<A, S1: Stream<Item = A>, S2: Stream<Item = A>> Stream for StreamChain<S1, S2> {
+    type Item = A;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
+        poll_chained(&mut self.first, &mut self.second, cx)
     }
 }
 

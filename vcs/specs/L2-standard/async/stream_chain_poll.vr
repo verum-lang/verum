@@ -1,0 +1,55 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @description: A chained stream establishes order across Pending and retires the exhausted first cursor.
+// @expected-exit: 0
+module verification.stream_chain;
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt, StreamChain};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.maybe.Maybe;
+
+static mut retired: Int = 0;
+type affine Feed is { position: Int, item: Int, weight: Int };
+implement Drop for Feed { fn drop(&mut self) { unsafe { retired += self.weight; } } }
+implement Stream for Feed {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> {
+        if self.position == 0 { self.position = 1; return Poll.Pending; }
+        if self.position == 1 { self.position = 2; return Poll.Ready(Maybe.Some(self.item)); }
+        Poll.Ready(Maybe.None)
+    }
+}
+type Cursor<S> is { stream: S, cx: Context };
+fn next(c: &mut Cursor<StreamChain<Feed,Feed>>) -> Poll<Maybe<Int>> { c.stream.poll_next(&mut c.cx) }
+fn probe_order() -> Int {
+    let wake = noop_waker();
+    let baseline = unsafe { retired };
+    {
+        let mut c = Cursor {
+            stream: Feed { position: 0, item: 41, weight: 1 }.chain(Feed { position: 0, item: 32, weight: 10 }),
+            cx: Context.from_waker(&wake),
+        };
+        assert(unsafe { retired } == baseline);
+        assert(next(&mut c) is Poll.Pending);
+        assert(next(&mut c) is Poll.Ready(Maybe.Some(41)));
+        assert(unsafe { retired } == baseline);
+        assert(next(&mut c) is Poll.Pending);
+        assert(unsafe { retired } == baseline + 1);
+        assert(next(&mut c) is Poll.Ready(Maybe.Some(32)));
+        assert(next(&mut c) is Poll.Ready(Maybe.None));
+        assert(unsafe { retired } == baseline + 1);
+    }
+    assert(unsafe { retired } == baseline + 11);
+    {
+        let mut cancelled = Cursor {
+            stream: Feed { position: 0, item: 12, weight: 2 }.chain(Feed { position: 0, item: 34, weight: 3 }),
+            cx: Context.from_waker(&wake),
+        };
+        assert(next(&mut cancelled) is Poll.Pending);
+        assert(unsafe { retired } == baseline + 11);
+    }
+    if unsafe { retired } == baseline + 16 { 73 } else { -1 }
+}
+fn main() { assert(probe_order() == 73); }
