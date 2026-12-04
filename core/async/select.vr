@@ -140,11 +140,11 @@ implement Eq for SelectError {}
 /// Result of select_all operation.
 public type SelectAllResult<T, F> is {
     /// The completed value
-    value: T,
+    public value: T,
     /// Index of the future that completed
-    index: Int,
+    public index: Int,
     /// Remaining uncompleted futures
-    remaining: List<F>,
+    public remaining: List<F>,
 };
 
 /// Select from a collection of futures, completing when any one finishes.
@@ -170,43 +170,54 @@ public type SelectAllResult<T, F> is {
 /// println(f"Server {res.index} responded first");
 /// ```
 public async fn select_all<T, F: Future<Output = T>>(
-    mut futures: List<F>,
+    futures: List<F>,
 ) -> Result<SelectAllResult<T, F>, SelectError> {
-    SelectAll { futures: futures }.await
+    let mut pending: List<Maybe<F>> = List.with_capacity(futures.len());
+    for child in futures { pending.push(Maybe.Some(child)); }
+    SelectAll { pending }.await
 }
 
-type SelectAll<T, F: Future<Output = T>> is {
-    futures: List<F>,
-};
+type SelectAll<T, F: Future<Output = T>> is { pending: List<Maybe<F>> };
+// Exactly one slot is empty when a child has completed.
+fn remaining_children<F>(pending: List<Maybe<F>>) -> List<F> {
+    let mut remaining: List<F> = List.with_capacity(pending.len() - 1);
+    for mut slot in pending {
+        if let Maybe.Some(child) = replace(&mut slot, Maybe.None) {
+            remaining.push(child);
+        }
+    }
+    remaining
+}
+
+fn poll_selected_group<T, F: Future<Output = T>>(
+    pending: &mut List<Maybe<F>>, wake: &Waker,
+) -> Poll<Result<SelectAllResult<T, F>, SelectError>> {
+    let count = pending.len();
+    if count == 0 { return Poll.Ready(Result.Err(SelectError.EmptyInput)); }
+    let mut selected: Maybe<(Int, T)> = Maybe.None;
+    for index in range(0, count) {
+        if let Maybe.Some(value) = poll_slot(&mut pending[index], wake) {
+            let won: Maybe<(Int, T)> = Maybe.Some((index, value));
+            let old: Maybe<(Int, T)> = replace(&mut selected, won);
+            core.base.memory.drop(old);
+            break;
+        }
+    }
+    match selected {
+        Maybe.None => Poll.Pending,
+        Maybe.Some((index, value)) => {
+            let slots: List<Maybe<F>> = replace(pending, List.new());
+            let remaining: List<F> = remaining_children(slots);
+            Poll.Ready(Result.Ok(SelectAllResult { index, value, remaining }))
+        },
+    }
+}
 
 implement<T, F: Future<Output = T>> Future for SelectAll<T, F> {
     type Output = Result<SelectAllResult<T, F>, SelectError>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<SelectAllResult<T, F>, SelectError>> {
-        // Empty input → synchronous error (do this first so the for-loop
-        // bound check below is a pure "all-pending" signal).
-        if self.futures.is_empty() {
-            return Poll.Ready(Result.Err(SelectError.EmptyInput));
-        }
-
-        for i in 0..self.futures.len() {
-            match self.futures[i].poll(cx) {
-                Poll.Ready(val) => {
-                    // Remove the completed future
-                    self.futures.remove(i);
-                    let remaining = replace(&mut self.futures, List.new());
-
-                    return Poll.Ready(Result.Ok(SelectAllResult {
-                        value: val,
-                        index: i,
-                        remaining: remaining,
-                    }));
-                }
-                Poll.Pending => {}
-            }
-        }
-
-        Poll.Pending
+        poll_selected_group(&mut self.pending, cx.waker())
     }
 }
 

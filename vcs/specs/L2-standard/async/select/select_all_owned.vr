@@ -1,0 +1,82 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, select, ownership
+
+module verification.select_all_owned;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.{select_all, SelectAllResult, SelectError};
+mount core.async.waker.Context;
+mount core.collections.list.List;
+
+static mut POLLED: Int = 0;
+static mut DROPS: Int = 0;
+type affine Child is { id: Int, pending: Bool };
+
+implement Future for Child {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        POLLED = POLLED * 10 + self.id;
+        if self.pending {
+            self.pending = false;
+            cx.waker().wake_by_ref();
+            Poll.Pending
+        } else {
+            Poll.Ready(self.id * 10)
+        }
+    }
+}
+
+implement Drop for Child { fn drop(&mut self) { DROPS += 1; } }
+
+fn inspect_winner(all_pending: Bool) -> Int {
+    let mut group: List<Child> = List.new();
+    group.push(Child { id: 1, pending: true });
+    group.push(Child { id: 2, pending: all_pending });
+    group.push(Child { id: 3, pending: all_pending });
+    let picked: Result<SelectAllResult<Int, Child>, SelectError> = async { select_all(group).await };
+    match picked {
+        Result.Err(_) => 1,
+        Result.Ok(chosen) => {
+            if DROPS != 1 || chosen.remaining.len() != 2 || chosen.remaining[1].id != 3 { return 2; }
+            if all_pending {
+                if chosen.index == 0 && chosen.value == 10 && chosen.remaining[0].id == 2 && POLLED == 1231 { 73 } else { 3 }
+            } else {
+                if chosen.index == 1 && chosen.value == 20 && chosen.remaining[0].id == 1 && POLLED == 12 { 73 } else { 4 }
+            }
+        },
+    }
+}
+
+fn probe_first_ready() -> Int {
+    POLLED = 0;
+    DROPS = 0;
+    let result = inspect_winner(false);
+    if result == 73 && DROPS == 3 { 73 } else { 5 }
+}
+
+fn probe_next_poll() -> Int {
+    POLLED = 0;
+    DROPS = 0;
+    let result = inspect_winner(true);
+    if result == 73 && DROPS == 3 { 73 } else { 6 }
+}
+
+fn probe_empty() -> Int {
+    POLLED = 0;
+    DROPS = 0;
+    let group: List<Child> = List.new();
+    let picked: Result<SelectAllResult<Int, Child>, SelectError> = async { select_all(group).await };
+    match picked {
+        Result.Err(SelectError.EmptyInput) => if POLLED == 0 && DROPS == 0 { 73 } else { 7 },
+        _ => 8,
+    }
+}
+
+fn main() {
+    assert(probe_first_ready() == 73);
+    assert(probe_next_poll() == 73);
+    assert(probe_empty() == 73);
+}
