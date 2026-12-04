@@ -223,6 +223,7 @@ pub(crate) enum ReturnedValueNode {
     Compound { op: verum_ast::BinOp, left: usize, right: usize },
     ScalarBinary { op: verum_ast::BinOp, left: usize, right: usize },
     ScalarRead(usize),
+    BooleanNot(usize),
     Condition(usize),
     Choice { condition: usize, arms: [usize; 2] },
     Index { source: usize, index: usize },

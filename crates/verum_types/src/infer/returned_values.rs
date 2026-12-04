@@ -233,10 +233,19 @@ fn returned_body_with_conditional_writes(
     // so callers retain inputs from every possible normal return.
     let mut exits = List::new();
     while let Some((first, rest)) = statements.split_first() {
-        let Some((condition, returned)) = guarded_return(first) else { break; };
-        if nodes.len() >= MAX_RETURNED_VALUE_STEPS { return None; }
+        let Some((condition, prefix, returned)) = guarded_return(first) else { break; };
+        if nodes.len() >= MAX_RETURNED_VALUE_STEPS || exits.len() >= MAX_RETURNED_VALUE_STEPS {
+            return None;
+        }
         let condition = append_expression(checker, condition, &bindings, &mut nodes)?;
-        let returned = append_expression(checker, returned, &bindings, &mut nodes)?;
+        let returned = if prefix.is_empty() {
+            append_expression(checker, returned, &bindings, &mut nodes)?
+        } else {
+            if !allow_conditional_writes { return None; }
+            let mut arm = bindings.clone();
+            append_statements(checker, prefix, None, &mut arm, &mut nodes, &mut locals, &mut writes)?;
+            append_expression(checker, returned, &arm, &mut nodes)?
+        };
         exits.push((condition, returned));
         statements = rest;
     }
@@ -285,21 +294,22 @@ fn returned_body_with_conditional_writes(
     Some(ReturnedValue { nodes, result, locals, writes })
 }
 
-fn guarded_return(statement: &verum_ast::Stmt) -> Option<(&Expr, &Expr)> {
+fn guarded_return(statement: &verum_ast::Stmt) -> Option<(&Expr, &[verum_ast::Stmt], &Expr)> {
     if !statement.attributes.is_empty() { return None; }
     let StmtKind::Expr { expr, .. } = &statement.kind else { return None; };
     let ExprKind::If { condition, then_branch, else_branch: None } = &unparen(expr).kind else { return None; };
-    let only = match (then_branch.stmts.as_slice(), then_branch.expr.as_deref()) {
-        ([], Some(value)) => value,
-        ([stmt], None) if stmt.attributes.is_empty() => {
+    let (prefix, tail) = match then_branch.expr.as_deref() {
+        Some(value) => (then_branch.stmts.as_slice(), value),
+        None => {
+            let (stmt, prefix) = then_branch.stmts.split_last()?;
+            if !stmt.attributes.is_empty() { return None; }
             let StmtKind::Expr { expr, .. } = &stmt.kind else { return None; };
-            expr
+            (prefix, expr)
         }
-        _ => return None,
     };
-    let ExprKind::Return(Some(value)) = &unparen(only).kind else { return None; };
+    let ExprKind::Return(Some(value)) = &unparen(tail).kind else { return None; };
     let [verum_ast::expr::ConditionKind::Expr(test)] = condition.conditions.as_slice() else { return None; };
-    Some((test, value))
+    Some((test, prefix, value))
 }
 
 /// Do not invent a Unit result for an unannotated value-producing branch.
@@ -794,6 +804,7 @@ fn append_value(
         Call(verum_ast::Span, bool, usize),
         Binary(BinOp),
         ScalarRead,
+        BooleanNot,
         Choice,
         Index,
         StoredElement(usize, List<Text>, verum_common::well_known_types::WellKnownType),
@@ -807,6 +818,11 @@ fn append_value(
         if pending.len() > remaining || nodes.len() >= MAX_RETURNED_VALUE_STEPS { return None; }
         let node = match step {
             Step::Enter(expression) => match &unparen(expression).kind {
+                ExprKind::Unary { op: verum_ast::UnOp::Not, expr } => {
+                    pending.push(Step::BooleanNot);
+                    pending.push(Step::Enter(expr));
+                    continue;
+                }
                 ExprKind::Unary { op: verum_ast::UnOp::Deref, expr } => {
                     pending.push(Step::ScalarRead);
                     pending.push(Step::Enter(expr));
@@ -1050,6 +1066,7 @@ fn append_value(
                 ReturnedValueNode::Choice { condition: values.pop()?, arms: [consequent, otherwise] }
             }
             Step::ScalarRead => ReturnedValueNode::ScalarRead(values.pop()?),
+            Step::BooleanNot => ReturnedValueNode::BooleanNot(values.pop()?),
             Step::Binary(op) => {
                 let right = values.pop()?;
                 let left = values.pop()?;
@@ -1748,7 +1765,7 @@ impl TypeChecker {
                 }
                 ReturnedValueNode::Literal(_) | ReturnedValueNode::Compound { .. }
                 | ReturnedValueNode::ScalarBinary { .. } | ReturnedValueNode::ScalarRead(_)
-                | ReturnedValueNode::Condition(_)
+                | ReturnedValueNode::Condition(_) | ReturnedValueNode::BooleanNot(_)
                 | ReturnedValueNode::Index { .. } | ReturnedValueNode::SelectedCall { .. } => List::new(),
                 ReturnedValueNode::Field { source, .. }
                 | ReturnedValueNode::TupleIndex { source, .. } => {
@@ -2049,8 +2066,7 @@ impl TypeChecker {
         span: verum_ast::Span,
     ) -> Option<Option<Text>> {
         use ReturnedValueNode as Node;
-        if !body.locals.is_empty()
-            || (!body.writes.is_empty() && kind != crate::core_metadata::ReceiverKind::SelfMut)
+        if (!body.writes.is_empty() && kind != crate::core_metadata::ReceiverKind::SelfMut)
             || (!parameters.is_empty()
                 && body.writes.iter().any(|write| {
                     !matches!(body.nodes.get(write.input), Some(Node::Receiver))
@@ -2069,6 +2085,14 @@ impl TypeChecker {
         // Only direct writes to fields with no loans or observable cleanup
         // preserve the field contents used by the caller.
         if facts.writes_through_borrow
+            || body.locals.iter().any(|local| {
+                facts.nodes.get(*local).is_none_or(|ty| {
+                    !self.forwarding_scalar(ty) && !matches!(ty,
+                        Type::Reference { mutable: false, .. }
+                            | Type::CheckedReference { mutable: false, .. }
+                    )
+                })
+            })
             || facts.writes.iter().any(|field| {
                 self.carries_stored_loan(field) || !self.return_value_has_trivial_cleanup(field)
             })
@@ -2392,6 +2416,10 @@ impl TypeChecker {
                 ReturnedValueNode::Condition(source) => {
                     if nodes.get(*source)? != &Type::Bool { return None; }
                     Type::Unit
+                }
+                ReturnedValueNode::BooleanNot(source) => {
+                    if nodes.get(*source)? != &Type::Bool { return None; }
+                    Type::Bool
                 }
                 ReturnedValueNode::BorrowedIndex { source, bounds, range, mutable } => {
                     // This address is tied to the previously evaluated descriptor.

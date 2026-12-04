@@ -147,6 +147,34 @@ pub(super) fn check_clients(metadata: &CoreMetadata, associated: bool) {
         );
         let input = "fn examine(slot: &mut MaybeValue<Chosen>) { let output = by_slot(slot); }";
         check(
+            "waiting: Bool, value: Int",
+            "Int",
+            "if !self.waiting { self.waiting = true; return MaybeValue.Pending; } MaybeValue.Ready(self.value)",
+            input,
+            true,
+        );
+        check(
+            "waiting: Bool, outside: &Int",
+            "&Int",
+            "if !self.waiting { let saved = self.outside; self.waiting = true; return MaybeValue.Ready(saved); } MaybeValue.Pending",
+            input,
+            true,
+        );
+        check(
+            "waiting: Bool, value: Int",
+            "&Int",
+            "if !self.waiting { self.waiting = true; return MaybeValue.Ready(&self.value); } MaybeValue.Pending",
+            input,
+            false,
+        );
+        check(
+            "waiting: Bool, saved: &Tick",
+            "Int",
+            "if !self.waiting { self.saved = clock; return MaybeValue.Pending; } MaybeValue.Ready(73)",
+            input,
+            false,
+        );
+        check(
             "value: Int",
             "&Int",
             "MaybeValue.Ready(&self.value)",
