@@ -256,10 +256,8 @@ impl VbcCodegen {
         Some(BoundProtocol { application, associated })
     }
 
-    /// Receiver-owned associated equations determine implementation parameters
-    /// omitted from Self's nominal arguments. A free function's own bounds use
-    /// the same operation. Method-local bounds have a separate lexical owner;
-    /// they are not reinterpreted as bounds from the implementation's source.
+    /// Implementation and callable equations use separate lexical scopes.
+    /// Either can supply an argument absent from the operands of the call.
     pub(super) fn complete_declared_associated_arguments(
         &self, function: &super::FunctionInfo, descriptor: &crate::module::FunctionDescriptor,
         bindings: &mut crate::mono::TypeSubstitution,
@@ -277,7 +275,13 @@ impl VbcCodegen {
             super::ImplReceiverWitness { ty: ty.clone(), semantic: true });
         let empty = super::source_substitution::SourceTypeSubstitution::default();
         let declaration = DeclarationTypeScope { owner, substitution: &empty, receiver: receiver.as_ref() };
-        self.bind_associated_equations(retained, None, &scope, &declaration, bindings)
+        self.bind_associated_equations(retained, None, &scope, &declaration, bindings)?;
+        // A protocol default also needs the selected row's protocol arguments.
+        // Its method equations are opened in bind_overloaded_method_equations.
+        if descriptor.source_signature.is_some() && !self.default_method_protocols.contains_key(&function.id) {
+            self.bind_signature_equations(function, descriptor, &declaration, bindings)?;
+        }
+        Some(())
     }
 
     fn bind_associated_equations<'a>(
@@ -334,11 +338,6 @@ impl VbcCodegen {
         let descriptor = self.declared_callable_descriptors.get(&function.id)?;
         let source = descriptor.source_signature.as_ref()?;
         if source.generics.is_empty() && source.generic_where_clause.is_none() { return Some(()); }
-        let locals = Self::descriptor_generic_roster(descriptor, |id| self.ctx.strings.get(id.0 as usize).map(String::as_str))?;
-        let mut scope = self.callable_owner_generic_scope(function, descriptor)?;
-        for parameter in &locals {
-            if let Some(slot) = parameter.witness_slot { scope.insert(parameter.name.clone(), slot.0); }
-        }
         let mut substitution = super::source_substitution::SourceTypeSubstitution::default();
         let owner = if let Some(protocol) = self.default_method_protocols.get(&function.id).and_then(|application| application.protocol) {
             let declaration = self.type_by_id(protocol)?;
@@ -355,7 +354,22 @@ impl VbcCodegen {
         };
         let receiver = descriptor.source_receiver.as_ref().map(|ty| super::ImplReceiverWitness { ty: ty.clone(), semantic: true });
         let declaration = super::formal_parameters::DeclarationTypeScope { owner, substitution: &substitution, receiver: receiver.as_ref() };
-        self.bind_associated_equations(&locals, source.generic_where_clause.as_ref(), &scope, &declaration, bindings)
+        self.bind_signature_equations(function, descriptor, &declaration, bindings)
+    }
+
+    fn bind_signature_equations(
+        &self, function: &super::FunctionInfo, descriptor: &crate::module::FunctionDescriptor,
+        declaration: &super::formal_parameters::DeclarationTypeScope<'_>,
+        bindings: &mut crate::mono::TypeSubstitution,
+    ) -> Maybe<()> {
+        let source = descriptor.source_signature.as_ref()?;
+        if source.generics.is_empty() && source.generic_where_clause.is_none() { return Some(()); }
+        let locals = Self::descriptor_generic_roster(descriptor, |id| self.ctx.strings.get(id.0 as usize).map(String::as_str))?;
+        let mut scope = self.callable_owner_generic_scope(function, descriptor)?;
+        for parameter in &locals {
+            if let Some(slot) = parameter.witness_slot { scope.insert(parameter.name.clone(), slot.0); }
+        }
+        self.bind_associated_equations(&locals, source.generic_where_clause.as_ref(), &scope, declaration, bindings)
     }
 
     pub(super) fn forward_protocol_method_output(

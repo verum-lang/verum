@@ -142,6 +142,42 @@ fn another_protocol_or_specialization_cannot_supply_a_parameter() {
 }
 
 #[test]
+fn factory_method_closures_receive_the_selected_associated_witness() {
+    let methods = r#"
+        mount fixture.families.{First, Second};
+        type Runner is {};
+        fn packet() -> Packet<Int> { Packet { item: 23 } }
+        implement Runner {
+            fn first<F, T>(&self, make: fn() -> F) -> Int where type F: First<Part = T> {
+                let observe = move || -> Int { let _ = make(); T.size };
+                observe()
+            }
+            fn second<F: Second<Part = T>, T>(&self, make: fn() -> F) -> Int {
+                let observe = move || -> Int { let _ = make(); T.size };
+                observe()
+            }
+        }
+    "#;
+    let program = format!("{methods} fn probe() -> Int {{
+        let runner = Runner {{}};
+        runner.first(packet) * 10 + runner.second(packet)
+    }}");
+    let source = compile_client(&program).unwrap();
+    let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    for module in [source, wire] {
+        let entry = module.find_function_by_name("fixture.app.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(81));
+    }
+
+    let conflict = format!("{methods} fn probe() -> Int {{
+        let runner = Runner {{}};
+        runner.first<Packet<Int>, Bool>(packet)
+    }}");
+    assert!(compile_client(&conflict).is_err());
+}
+
+#[test]
 fn generic_cleanup_uses_only_the_matching_concrete_receiver_equation() {
     let source = compile_client(
         r#"fn probe() -> Int {
