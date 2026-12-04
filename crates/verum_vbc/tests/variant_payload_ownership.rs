@@ -10,6 +10,46 @@ use verum_vbc::{
     interpreter::Interpreter,
 };
 
+#[test]
+fn a_retiring_variant_transfers_its_nested_record_field() {
+    run(concat!(
+        "mount core.base.protocols.Drop;\n",
+        include_str!("fixtures/nested_record_field.vr")
+    ));
+}
+
+#[test]
+fn observed_records_and_records_with_destructors_keep_their_affine_field() {
+    let declarations = r#"
+        mount core.base.protocols.Drop;
+        type affine Ticket is { number: Int };
+        type Slot is { held: Ticket };
+        type Message is Present(Slot) | Absent;
+        fn inspect(ticket: &Ticket) -> Bool { ticket.number > 0 }
+    "#;
+    for (argument, guard, destructor) in [
+        ("&Message", "", ""),
+        ("Message", " if inspect(&ticket)", ""),
+        ("Message", "", "implement Drop for Slot { fn drop(&mut self) {} }"),
+        ("Message", "", "implement Drop for Message { fn drop(&mut self) {} }"),
+    ] {
+        let source = format!(r#"
+            {declarations} {destructor}
+            fn extract(input: {argument}) -> Ticket {{
+                match input {{
+                    Message.Present(Slot {{ held: ticket }}){guard} => ticket,
+                    _ => panic("missing ticket"),
+                }}
+            }}
+        "#);
+        for unit in [false, true] {
+            let error = compile(&source, unit).expect_err("the observed or Drop-bearing parent retains the field");
+            let message = error.to_string();
+            assert!(message.contains("owned") || message.contains("borrow"), "{message}");
+        }
+    }
+}
+
 fn compile(source: &str, unit: bool) -> CodegenResult<VbcModule> {
     let ast = Parser::new(source).parse_module().expect("source grammar");
     let mut codegen = VbcCodegen::with_config(CodegenConfig::new("payload"));
@@ -31,7 +71,9 @@ fn run(source: &str) {
         for (route, module) in [("source", module), ("wire", decoded)] {
             verum_vbc::validate::validate_module(&module).expect("declaration validation");
             let entry = module.find_function_by_name("payload.probe").unwrap();
-            let result = Interpreter::new(module.into()).execute_function(entry);
+            let mut interpreter = Interpreter::new(module.into());
+            interpreter.run_global_ctors().expect("program initialization");
+            let result = interpreter.execute_function(entry);
             assert_eq!(result.unwrap().try_as_i64(), Some(73), "unit={unit}, {route}");
         }
     }

@@ -1,0 +1,34 @@
+type affine Ticket is { number: Int };
+type Envelope<T> is { value: T, remaining: Ticket };
+type Delivery<T> is Received(T) | Empty;
+
+fn total(delta: Int) -> Int {
+    static mut DROPS: Int = 0;
+    DROPS += delta;
+    DROPS
+}
+
+implement Drop for Ticket {
+    fn drop(&mut self) { let _ = total(self.number); }
+}
+
+fn receive<T>(input: Delivery<Envelope<T>>) -> Delivery<T> {
+    match input {
+        Delivery.Received(Envelope { value, remaining: _ }) => Delivery.Received(value),
+        Delivery.Empty => Delivery.Empty,
+    }
+}
+
+fn probe() -> Int {
+    {
+        let kept = receive<Ticket>(Delivery.Received(Envelope {
+            value: Ticket { number: 9 }, remaining: Ticket { number: 64 },
+        }));
+        if total(0) != 64 { return -1; }
+        match &kept {
+            Delivery.Received(ticket) if ticket.number == 9 => (),
+            _ => return -2,
+        }
+    }
+    total(0)
+}

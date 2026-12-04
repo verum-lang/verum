@@ -19920,7 +19920,7 @@ impl VbcCodegen {
                     if parts.len() != elements.len() { continue; }
                     for (index, (part, element)) in parts.iter().zip(elements).enumerate() {
                         let mut child = path.clone();
-                        child.push(PatternProjection::Tuple(index as u32));
+                        child.push(PatternProjection::Field(index as u32));
                         pending.push((part, element, child));
                     }
                 }
@@ -19941,20 +19941,33 @@ impl VbcCodegen {
                     }
                 }
                 PatternKind::Record { path: tag, fields, .. }
-                | PatternKind::Variant { path: tag, data: Some(VariantPatternData::Record { fields, .. }) }
-                    if self.can_extract_sum_field(&ty) =>
-                {
-                    let Some(verum_ast::PathSegment::Name(name)) = tag.segments.last() else { continue };
+                | PatternKind::Variant { path: tag, data: Some(VariantPatternData::Record { fields, .. }) } => {
                     let Some(descriptor) = ty.base_type_id().and_then(|id| self.type_by_id(id)) else { continue };
-                    let Some(variant) = self.descriptor_variant(descriptor, name.as_str()) else { continue };
+                    let (slots, variant_tag) = if self.can_extract_sum_field(&ty) {
+                        let Some(verum_ast::PathSegment::Name(name)) = tag.segments.last() else { continue };
+                        let Some(variant) = self.descriptor_variant(descriptor, name.as_str()) else { continue };
+                        (&variant.fields, Some(variant.tag))
+                    } else if matches!(pattern.kind, PatternKind::Record { .. })
+                        && descriptor.kind == crate::types::TypeKind::Record
+                        && descriptor.drop_fn.is_none()
+                        && !descriptor.is_transparent_wrapper
+                        && !self.ffi_record_layouts.get(&descriptor.id).is_some_and(|layout| layout.declared_repr_c)
+                        && self.source_nominal_type_id(&tag.to_string()) == Some(Some(descriptor.id))
+                    {
+                        (&descriptor.fields, None)
+                    } else { continue };
                     for field in fields {
-                        let Some(index) = variant.fields.iter().position(|slot| {
+                        let Some(index) = slots.iter().position(|slot| {
                             self.ctx.strings.get(slot.name.0 as usize).is_some_and(|name| name == field.name.as_str())
                         }) else { continue };
-                        let index = index as u32;
-                        let Some(declaration) = self.projected_variant_field(&ty, variant.tag, index) else { continue };
+                        let (declaration, projection) = if let Some(tag) = variant_tag {
+                            (self.projected_variant_field(&ty, tag, index as u32), PatternProjection::Variant(index as u32))
+                        } else {
+                            (self.declared_field_at(&ty, index), PatternProjection::Field(index as u32))
+                        };
+                        let Some(declaration) = declaration else { continue };
                         let mut child = path.clone();
-                        child.push(PatternProjection::Variant(index));
+                        child.push(projection);
                         if let Some(nested) = &field.pattern {
                             pending.push((nested, declaration, child));
                         } else {

@@ -95,21 +95,21 @@ impl verum_ast::Visitor for BorrowedCallableScan {
 #[derive(Debug, Clone, Copy)]
 pub(super) enum PatternProjection {
     Variant(u32),
-    Tuple(u32),
+    Field(u32),
 }
 
 impl PatternProjection {
     pub(super) fn read(self, owner: Reg, dst: Reg) -> Instruction {
         match self {
             Self::Variant(field) => Instruction::GetVariantData { dst, variant: owner, field },
-            Self::Tuple(field_idx) => Instruction::GetF { dst, obj: owner, field_idx },
+            Self::Field(field_idx) => Instruction::GetF { dst, obj: owner, field_idx },
         }
     }
 
     pub(super) fn clear(self, owner: Reg, value: Reg) -> Instruction {
         match self {
             Self::Variant(field) => Instruction::SetVariantData { variant: owner, field, value },
-            Self::Tuple(field_idx) => Instruction::SetF { obj: owner, field_idx, value },
+            Self::Field(field_idx) => Instruction::SetF { obj: owner, field_idx, value },
         }
     }
 }
