@@ -1,0 +1,32 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, future, select, ownership
+// @expected-error: E312
+// @description: A selected result cannot borrow the context used to poll its child.
+
+module verification.select_temporary_context;
+mount core.async.future.{Future, SelectResult, select as race};
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, Waker};
+
+type ContextReading is ();
+implement Future for ContextReading {
+    type Output = &Waker;
+    fn poll(&mut self, cx: &mut Context) -> Poll<&Waker> { Poll.Ready(cx.waker()) }
+}
+
+type Number is { value: Int };
+implement Future for Number {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> { Poll.Ready(self.value) }
+}
+
+async fn escape(reading: ContextReading) -> &Waker {
+    match race(reading, Number { value: 1 }).await {
+        SelectResult.Left(waker) => waker,
+        SelectResult.Right(_) => panic("the number was ready"),
+    }
+}
+
+fn main() {}
