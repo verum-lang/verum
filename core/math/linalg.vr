@@ -1048,11 +1048,13 @@ public fn lu_solve<T: Field>(decomp: &LUDecomposition<T>, b: &Vector<T>) -> Vect
     assert(decomp.lu.cols == n && b.len == n, "dimension mismatch");
     let coefficients: List<T> = [decomp.lu.data[i] for i in 0..decomp.lu.data.len()];
     let order: List<Int> = [decomp.pivots[i] for i in 0..n];
-    substitute_ordered(coefficients, order, n, b)
+    substitute_ordered(coefficients, order, n, b, TriangularFactors.LU)
 }
 
+type TriangularFactors is LU | Cholesky;
+
 fn substitute_ordered<T: Field>(
-    coefficients: List<T>, order: List<Int>, n: Int, b: &Vector<T>,
+    coefficients: List<T>, order: List<Int>, n: Int, b: &Vector<T>, factors: TriangularFactors,
 ) -> Vector<T> {
     assert(b.len == n, "dimension mismatch");
     let mut forward: List<T> = List.with_capacity(n);
@@ -1063,6 +1065,10 @@ fn substitute_ordered<T: Field>(
             let coefficient = coefficients[i * n + j];
             sum = sum - coefficient * forward[j];
         }
+        if factors is TriangularFactors.Cholesky {
+            let diagonal = coefficients[i * n + i];
+            sum = sum / diagonal;
+        }
         forward.insert(i, sum);
     }
     let mut backward: List<T> = List.with_capacity(n);
@@ -1070,7 +1076,8 @@ fn substitute_ordered<T: Field>(
         let i = n - 1 - step;
         let mut sum = forward.remove(i);
         for j in (i + 1)..n {
-            let coefficient = coefficients[i * n + j];
+            let offset = if factors is TriangularFactors.Cholesky { j * n + i } else { i * n + j };
+            let coefficient = coefficients[offset];
             sum = sum - coefficient * backward[n - 1 - j];
         }
         let diagonal = coefficients[i * n + i];
@@ -1191,62 +1198,37 @@ public type CholeskyDecomposition<T> is {
 // Cholesky decomposition for symmetric positive definite matrices
 // Returns Maybe.None if matrix is not positive definite
 public fn cholesky<T: RealField>(a: &Matrix<T>) -> Maybe<CholeskyDecomposition<T>> {
-    let n = a.rows;
-    assert(a.rows == a.cols, "matrix must be square");
-
-    let mut l = Matrix.zeros(n, n);
-
+    let n: Int = a.rows;
+    assert(n == a.cols, "matrix must be square");
+    let mut lower: List<T> = List.with_capacity(a.data.len());
     for i in 0..n {
-        for j in 0..=i {
-            let mut sum = a.get(i, j);
-            for k in 0..j {
-                sum = sum - l.get(i, k) * l.get(j, k);
-            }
-
-            if i == j {
-                if sum <= T.zero() {
-                    return Maybe.None;  // Not positive definite
+        for j in 0..n {
+            let mut value = T.zero();
+            if j <= i {
+                let mut sum = a.data[i * n + j];
+                for k in 0..j {
+                    sum = sum - lower[i * n + k] * lower[j * n + k];
                 }
-                l.set(i, j, sum.sqrt());
-            } else {
-                let diag = l.get(j, j);
-                if diag.abs() < T.epsilon() {
-                    return Maybe.None;
+                if i == j {
+                    if sum <= T.zero() { return Maybe.None; }
+                    value = sum.sqrt();
+                } else {
+                    value = sum / lower[j * n + j];
                 }
-                l.set(i, j, sum / diag);
             }
+            lower.insert(i * n + j, value);
         }
     }
-
-    Maybe.Some(CholeskyDecomposition { l })
+    Maybe.Some(CholeskyDecomposition { l: Matrix.from_data(lower, n, n) })
 }
 
-// Solve Ax = b using Cholesky (A = LLᵀ)
+// Solve Ly = b and Lᵀx = y using the same lower factor.
 public fn cholesky_solve<T: Field>(decomp: &CholeskyDecomposition<T>, b: &Vector<T>) -> Vector<T> {
-    let n = decomp.l.rows;
-    assert(n == b.len(), "dimension mismatch");
-
-    let mut x = b.clone();
-
-    // Forward substitution: Ly = b
-    for i in 0..n {
-        let mut sum = x.get(i);
-        for j in 0..i {
-            sum = sum - decomp.l.get(i, j) * x.get(j);
-        }
-        x.set(i, sum / decomp.l.get(i, i));
-    }
-
-    // Backward substitution: Lᵀx = y
-    for i in (0..n).rev() {
-        let mut sum = x.get(i);
-        for j in (i + 1)..n {
-            sum = sum - decomp.l.get(j, i) * x.get(j);
-        }
-        x.set(i, sum / decomp.l.get(i, i));
-    }
-
-    x
+    let n: Int = decomp.l.rows;
+    assert(b.len == n, "dimension mismatch");
+    let coefficients: List<T> = [decomp.l.data[i] for i in 0..decomp.l.data.len()];
+    let order: List<Int> = [i for i in 0..n];
+    substitute_ordered(coefficients, order, n, b, TriangularFactors.Cholesky)
 }
 
 // =============================================================================
@@ -1405,7 +1387,7 @@ public fn solve<T: Field + Normed<R>, R: RealField>(a: &Matrix<T>, b: &Vector<T>
     }
 
     let n: Int = decomp.lu.rows;
-    Maybe.Some(substitute_ordered(decomp.lu.data, decomp.pivots, n, b))
+    Maybe.Some(substitute_ordered(decomp.lu.data, decomp.pivots, n, b, TriangularFactors.LU))
 }
 
 // Matrix condition number (2-norm) approximation

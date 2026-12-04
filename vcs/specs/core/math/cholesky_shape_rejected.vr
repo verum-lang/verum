@@ -1,0 +1,14 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: matrix must be square
+// @tags: math, linalg, cholesky
+module cholesky_shape;
+mount core.math.linalg.{Matrix, cholesky};
+
+fn probe_shape() -> Int {
+    let input = Matrix.from_data([1.0, 0.0], 1, 2);
+    if cholesky<Float>(&input) is Maybe.None { 1 } else { 2 }
+}
+
+fn main() -> Int { probe_shape() }

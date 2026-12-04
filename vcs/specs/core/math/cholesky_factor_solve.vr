@@ -1,0 +1,37 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, linalg, cholesky
+module example.cholesky_client;
+mount core.math.linalg.{Matrix, Vector, cholesky, cholesky_solve};
+
+fn probe_positive_factors() -> Int {
+    let a: Matrix<Float> = Matrix.from_data([4.0, 2.0, 2.0, 5.0], 2, 2);
+    let b = Vector.from_list([2.0, -3.0]);
+    let second = Vector.from_list([10.0, 9.0]);
+    match cholesky<Float>(&a) {
+        Maybe.Some(factors) => {
+            let x = cholesky_solve<Float>(&factors, &b);
+            let y = cholesky_solve<Float>(&factors, &second);
+            if x.get(0) != 1.0 || x.get(1) != -1.0 || y.get(0) != 2.0 || y.get(1) != 1.0 { return 1; }
+            for i in 0..2 {
+                if a.get(i, 0) * x.get(0) + a.get(i, 1) * x.get(1) != b.get(i) { return 2; }
+            }
+            73
+        },
+        Maybe.None => 3,
+    }
+}
+
+fn probe_indefinite_or_semidefinite() -> Int {
+    let indefinite = Matrix.from_data([1.0, 2.0, 2.0, 1.0], 2, 2);
+    let semidefinite = Matrix.from_data([4.0, 2.0, 2.0, 1.0], 2, 2);
+    if cholesky<Float>(&indefinite) is Maybe.Some(_) || cholesky<Float>(&semidefinite) is Maybe.Some(_) { 1 } else { 73 }
+}
+
+fn main() -> Int {
+    assert(probe_positive_factors() == 73);
+    assert(probe_indefinite_or_semidefinite() == 73);
+    0
+}
