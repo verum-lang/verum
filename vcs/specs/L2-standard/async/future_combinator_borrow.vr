@@ -1,0 +1,34 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, future, join, select, borrow
+// @description: Joined and selected future results retain the callers' external references.
+
+module app.combinator_borrow;
+mount core.async.future.{Future, SelectResult, join, select as race};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type Reading is { source: &Int };
+implement Future for Reading {
+    type Output = &Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<&Int> { Poll.Ready(self.source) }
+}
+
+fn probe_join() -> Int {
+    let a = 41;
+    let b = 32;
+    let (left, right) = async { join(Reading { source: &a }, Reading { source: &b }).await };
+    *left + *right
+}
+
+fn probe_select() -> Int {
+    let a = 73;
+    let b = 12;
+    let result = async { race(Reading { source: &a }, Reading { source: &b }).await };
+    match result { SelectResult.Left(reading) => *reading, SelectResult.Right(_) => -1, }
+}
+fn main() {
+    assert_eq(probe_join(), 73);
+    assert_eq(probe_select(), 73);
+}

@@ -164,43 +164,82 @@ implement<A, Fut: Future<Output = A>, F: fn(A) -> T, T> Future for MapFuture<Fut
 // AndThen<Fut, F> - Chain futures
 // =============================================================================
 
-// State for AndThen combinator.
-type AndThenState<Fut1, Fut2> is
-    | First(Fut1)
-    | Second(Fut2);
-
 // A future that chains another future after completion.
 public type AndThenFuture<Fut1, F, Fut2> is {
-    state: AndThenState<Fut1, Fut2>,
+    first: Maybe<Fut1>,
     f: Maybe<F>,
+    second: Maybe<Fut2>,
 };
 
-fn poll_chain<Fut1: Future, F: fn(Fut1.Output) -> Fut2, Fut2: Future>(
-    state: &mut AndThenState<Fut1, Fut2>, callback: &mut Maybe<F>, cx: &mut Context
-) -> Poll<Fut2.Output> {
-    loop {
-        match state {
-            First(fut1) => {
-                match fut1.poll(cx) {
-                    Poll.Ready(v) => {
-                        let f = callback.take().expect("AndThen polled after completion");
-                        *state = Second(f(v));
-                    }
-                    Poll.Pending => return Poll.Pending,
-                }
+type Step<F, T> is Waiting(F) | Finished(T);
+
+type Driver is protocol {
+    type Output;
+    fn poll_inner(&mut self) -> Poll<Self.Output>;
+    fn step(mut self) -> Step<Self, Self.Output> {
+        match self.poll_inner() {
+            Poll.Pending => Step.Waiting(self),
+            Poll.Ready(value) => Step.Finished(value),
+        }
+    }
+};
+
+// Polling owns the child and its context until a pending child moves back into its slot.
+type PollFrame<F> is { future: F, cx: Context };
+implement<F: Future> Driver for PollFrame<F> {
+    type Output = F.Output;
+    fn poll_inner(&mut self) -> Poll<F.Output> { self.future.poll(&mut self.cx) }
+}
+
+fn poll_woken<F: Future>(future: F, wake: &Waker) -> Step<F, F.Output> {
+    let frame = PollFrame { future, cx: Context.from_waker(wake) };
+    match frame.step() {
+        Step.Waiting(PollFrame { future, cx: _ }) => Step.Waiting(future),
+        Step.Finished(value) => Step.Finished(value),
+    }
+}
+
+fn poll_slot<F: Future>(slot: &mut Maybe<F>, wake: &Waker) -> Maybe<F.Output> {
+    match slot.take() {
+        Maybe.None => Maybe.None,
+        Maybe.Some(future) => match poll_woken(future, wake) {
+            Step.Waiting(pending) => {
+                let previous = core.base.memory.replace(slot, Maybe.Some(pending));
+                core.base.memory.drop(previous);
+                Maybe.None
             }
-            Second(fut2) => {
-                return fut2.poll(cx);
-            }
+            Step.Finished(value) => Maybe.Some(value),
         }
     }
 }
 
-implement<Fut1: Future, F: fn(Fut1.Output) -> Fut2, Fut2: Future> Future for AndThenFuture<Fut1, F, Fut2> {
+fn poll_chain<A, Fut1: Future<Output = A>, F: fn(A) -> Fut2, Fut2: Future>(
+    first: &mut Maybe<Fut1>, callback: &mut Maybe<F>, second: &mut Maybe<Fut2>, wake: &Waker
+) -> Poll<Fut2.Output> {
+    if !first.is_none() {
+        let value = match poll_slot(first, wake) {
+            Maybe.Some(value) => value,
+            Maybe.None => return Poll.Pending,
+        };
+        let next: Maybe<Fut2> = match callback.take() {
+            Maybe.Some(apply) => Maybe.Some(apply(value)),
+            Maybe.None => unreachable(),
+        };
+        let previous = core.base.memory.replace(second, next);
+        core.base.memory.drop(previous);
+    }
+    if second.is_none() { panic("AndThen polled after completion"); }
+    match poll_slot(second, wake) {
+        Maybe.Some(value) => Poll.Ready(value),
+        Maybe.None => Poll.Pending,
+    }
+}
+
+implement<A, Fut1: Future<Output = A>, F: fn(A) -> Fut2, Fut2: Future> Future for AndThenFuture<Fut1, F, Fut2> {
     type Output = Fut2.Output;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Fut2.Output> {
-        poll_chain(&mut self.state, &mut self.f, cx)
+        poll_chain(&mut self.first, &mut self.f, &mut self.second, cx.waker())
     }
 }
 
@@ -218,7 +257,8 @@ public type FutureExt is protocol extends Future {
     // Chain with another future.
     fn and_then<Fut2: Future, F: fn(Self.Output) -> Fut2>(self, f: F) -> AndThenFuture<Self, F, Fut2> {
         AndThenFuture {
-            state: First(self),
+            first: Maybe.Some(self),
+            second: Maybe.None,
             f: Maybe.Some(f),
         }
     }
@@ -275,12 +315,6 @@ implement<F: Future> FutureExt for F {}
 // Join - Wait for multiple futures
 // =============================================================================
 
-// State for Join2.
-type Join2State<A, B> is {
-    a: Maybe<A>,
-    b: Maybe<B>,
-};
-
 // Join two futures, returning when both complete.
 public type Join2<Fut1: Future, Fut2: Future> is {
     fut1: Maybe<Fut1>,
@@ -289,41 +323,39 @@ public type Join2<Fut1: Future, Fut2: Future> is {
     result2: Maybe<Fut2.Output>,
 };
 
+fn poll_join2<F1: Future, F2: Future>(
+    pending1: &mut Maybe<F1>, done1: &mut Maybe<F1.Output>,
+    pending2: &mut Maybe<F2>, done2: &mut Maybe<F2.Output>,
+    waker: &Waker,
+) -> Poll<(F1.Output, F2.Output)> {
+    if let Maybe.Some(value) = poll_slot(pending1, waker) {
+        let ready: Maybe<F1.Output> = Maybe.Some(value);
+        let previous = core.base.memory.replace(done1, ready);
+        core.base.memory.drop(previous);
+    }
+    if let Maybe.Some(value) = poll_slot(pending2, waker) {
+        let ready: Maybe<F2.Output> = Maybe.Some(value);
+        let previous = core.base.memory.replace(done2, ready);
+        core.base.memory.drop(previous);
+    }
+    if done1.is_none() || done2.is_none() { return Poll.Pending; }
+    let result1 = done1.take();
+    let result2 = done2.take();
+    match (result1, result2) {
+        (Maybe.Some(value1), Maybe.Some(value2)) => Poll.Ready((value1, value2)),
+        _ => unreachable(),
+    }
+}
+
 implement<Fut1: Future, Fut2: Future> Future for Join2<Fut1, Fut2> {
     type Output = (Fut1.Output, Fut2.Output);
 
     fn poll(&mut self, cx: &mut Context) -> Poll<(Fut1.Output, Fut2.Output)> {
-        // Poll first future if !done
-        if self.result1.is_none() {
-            if let Maybe.Some(ref mut fut) = self.fut1 {
-                if let Poll.Ready(v) = fut.poll(cx) {
-                    self.result1 = Maybe.Some(v);
-                    self.fut1 = Maybe.None;
-                }
-            }
-        }
-
-        // Poll second future if !done
-        if self.result2.is_none() {
-            if let Maybe.Some(ref mut fut) = self.fut2 {
-                if let Poll.Ready(v) = fut.poll(cx) {
-                    self.result2 = Maybe.Some(v);
-                    self.fut2 = Maybe.None;
-                }
-            }
-        }
-
-        // Check if both complete
-        if self.result1.is_some() && self.result2.is_some() {
-            Poll.Ready((
-                self.result1.take()
-                    .expect("Join2: result1 is_some by outer && guard"),
-                self.result2.take()
-                    .expect("Join2: result2 is_some by outer && guard"),
-            ))
-        } else {
-            Poll.Pending
-        }
+        poll_join2(
+            &mut self.fut1, &mut self.result1,
+            &mut self.fut2, &mut self.result2,
+            cx.waker(),
+        )
     }
 }
 
@@ -352,29 +384,25 @@ public type Select2<Fut1: Future, Fut2: Future> is {
     fut2: Maybe<Fut2>,
 };
 
+fn poll_select<F: Future, G: Future>(
+    first: &mut Maybe<F>, second: &mut Maybe<G>, wake: &Waker
+) -> Poll<SelectResult<F.Output, G.Output>> {
+    if let Maybe.Some(value) = poll_slot(first, wake) {
+        core.base.memory.drop(second.take());
+        return Poll.Ready(SelectResult.Left(value));
+    }
+    if let Maybe.Some(value) = poll_slot(second, wake) {
+        core.base.memory.drop(first.take());
+        return Poll.Ready(SelectResult.Right(value));
+    }
+    Poll.Pending
+}
+
 implement<Fut1: Future, Fut2: Future> Future for Select2<Fut1, Fut2> {
     type Output = SelectResult<Fut1.Output, Fut2.Output>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<SelectResult<Fut1.Output, Fut2.Output>> {
-        // Poll first future
-        if let Maybe.Some(ref mut fut) = self.fut1 {
-            if let Poll.Ready(v) = fut.poll(cx) {
-                self.fut1 = Maybe.None;
-                self.fut2 = Maybe.None;
-                return Poll.Ready(Left(v));
-            }
-        }
-
-        // Poll second future
-        if let Maybe.Some(ref mut fut) = self.fut2 {
-            if let Poll.Ready(v) = fut.poll(cx) {
-                self.fut1 = Maybe.None;
-                self.fut2 = Maybe.None;
-                return Poll.Ready(Right(v));
-            }
-        }
-
-        Poll.Pending
+        poll_select(&mut self.fut1, &mut self.fut2, cx.waker())
     }
 }
 
@@ -400,52 +428,47 @@ public type Join3<Fut1: Future, Fut2: Future, Fut3: Future> is {
     result3: Maybe<Fut3.Output>,
 };
 
+fn poll_join3<F1: Future, F2: Future, F3: Future>(
+    pending1: &mut Maybe<F1>, done1: &mut Maybe<F1.Output>,
+    pending2: &mut Maybe<F2>, done2: &mut Maybe<F2.Output>,
+    pending3: &mut Maybe<F3>, done3: &mut Maybe<F3.Output>,
+    waker: &Waker,
+) -> Poll<(F1.Output, F2.Output, F3.Output)> {
+    if let Maybe.Some(value) = poll_slot(pending1, waker) {
+        let ready: Maybe<F1.Output> = Maybe.Some(value);
+        let previous = core.base.memory.replace(done1, ready);
+        core.base.memory.drop(previous);
+    }
+    if let Maybe.Some(value) = poll_slot(pending2, waker) {
+        let ready: Maybe<F2.Output> = Maybe.Some(value);
+        let previous = core.base.memory.replace(done2, ready);
+        core.base.memory.drop(previous);
+    }
+    if let Maybe.Some(value) = poll_slot(pending3, waker) {
+        let ready: Maybe<F3.Output> = Maybe.Some(value);
+        let previous = core.base.memory.replace(done3, ready);
+        core.base.memory.drop(previous);
+    }
+    if done1.is_none() || done2.is_none() || done3.is_none() { return Poll.Pending; }
+    let result1 = done1.take();
+    let result2 = done2.take();
+    let result3 = done3.take();
+    match (result1, result2, result3) {
+        (Maybe.Some(value1), Maybe.Some(value2), Maybe.Some(value3)) => Poll.Ready((value1, value2, value3)),
+        _ => unreachable(),
+    }
+}
+
 implement<Fut1: Future, Fut2: Future, Fut3: Future> Future for Join3<Fut1, Fut2, Fut3> {
     type Output = (Fut1.Output, Fut2.Output, Fut3.Output);
 
     fn poll(&mut self, cx: &mut Context) -> Poll<(Fut1.Output, Fut2.Output, Fut3.Output)> {
-        // Poll first future if !done
-        if self.result1.is_none() {
-            if let Maybe.Some(ref mut fut) = self.fut1 {
-                if let Poll.Ready(v) = fut.poll(cx) {
-                    self.result1 = Maybe.Some(v);
-                    self.fut1 = Maybe.None;
-                }
-            }
-        }
-
-        // Poll second future if !done
-        if self.result2.is_none() {
-            if let Maybe.Some(ref mut fut) = self.fut2 {
-                if let Poll.Ready(v) = fut.poll(cx) {
-                    self.result2 = Maybe.Some(v);
-                    self.fut2 = Maybe.None;
-                }
-            }
-        }
-
-        // Poll third future if !done
-        if self.result3.is_none() {
-            if let Maybe.Some(ref mut fut) = self.fut3 {
-                if let Poll.Ready(v) = fut.poll(cx) {
-                    self.result3 = Maybe.Some(v);
-                    self.fut3 = Maybe.None;
-                }
-            }
-        }
-
-        // Check if all done
-        if self.result1.is_some() && self.result2.is_some() && self.result3.is_some() {
-            let r1 = self.result1.take()
-                .expect("Join3: result1 is_some by outer && guard");
-            let r2 = self.result2.take()
-                .expect("Join3: result2 is_some by outer && guard");
-            let r3 = self.result3.take()
-                .expect("Join3: result3 is_some by outer && guard");
-            Poll.Ready((r1, r2, r3))
-        } else {
-            Poll.Pending
-        }
+        poll_join3(
+            &mut self.fut1, &mut self.result1,
+            &mut self.fut2, &mut self.result2,
+            &mut self.fut3, &mut self.result3,
+            cx.waker(),
+        )
     }
 }
 
