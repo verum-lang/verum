@@ -1,0 +1,21 @@
+mod.vr
+base/mod.vr Clone Drop Index Maybe
+collections/list.vr ListIter ListIterMut Drain List list_max_len List<T>.from List<T>.of List<T>.with_capacity List<T>.new List<T>.push List<T>.len List<T>.as_slice List<T>.reserve List<T>.grow List<T>.next_cap List<T>.resize_buffer List<T>.clear List<T>.truncate List<T>.pop List<T>.free_buffer List<T>.get Index<Int>@List<T>.index Index@List<T>.index Drop@List<T>.drop IntoList IntoIterator@List<T>.into_iter Iterator@IntoList<T>.next Iterator@IntoList<T>.size_hint ConsumingIterator@IntoList<T>.remaining_lower_bound ConsumingIterator@IntoList<T>.into_next Drop@IntoList<T>.drop List<T>.from_slice List<T>.extend_from_slice List<T>.insert List<T>.as_mut_slice Clone@List<T>.clone List<T>.capacity List<T>.remove List<T>.remove_unchecked
+base/protocols.vr Neg Neg#neg PartialEq PartialEq#eq PartialOrd PartialOrd#partial_cmp Index Index#index Drop Drop#drop Clone Clone#clone Add Div Mul Sub Zero Zero#zero One One#one
+base/iterator.vr Iterator Iterator#next Iterator#size_hint IntoIterator IntoIterator#into_iter ConsumingIterator ConsumingIterator#remaining_lower_bound ConsumingIterator#into_next Range range Iterator@Range<Int>.next IntoIterator@Range<Int>.into_iter Range<Int>.rev DoubleEndedIterator DoubleEndedIterator#next_back Rev Iterator@Rev<I>.next
+base/maybe.vr Maybe Maybe<T>.expect Maybe<T>.unwrap Maybe<T>.as_ref Maybe<T>.as_mut
+base/primitives.vr Add@Float.add Sub@Float.sub Mul@Float.mul Div@Float.div Neg@Float.neg mount:checked_mul Int.checked_mul Int.MAX Zero@Float.zero One@Float.one Zero@Float32.zero One@Float32.one Clone@UInt64.clone Clone@Int.clone USize.min mount:checked_add USize.checked_mul USize.checked_add
+intrinsics/arithmetic.vr div neg add sub mul eq checked_mul checked_add
+intrinsics/memory.vr mount:alloc null_ptr_mut list_storage_stride list_storage_read list_storage_write list_storage_resize list_storage_move
+mem/allocator.vr AllocError
+math/gpu.vr mount:List ComputeDevice ComputeDevice#device ComputeDevice#is_gpu ComputeDevice#device_type CPUDevice ComputeDevice@CPUDevice.device ComputeDevice@CPUDevice.is_gpu ComputeDevice@CPUDevice.device_type DeviceId DeviceId.cpu DeviceId.raw CPU_BASE DeviceInfo CpuInfo GpuInfo GPUBackend ComputeCapability Vendor CPU_DEVICE_INFO mount:Text mount:device DeviceId.is_gpu DeviceId.device_index TYPE_MASK INDEX_MASK GPU_BASE
+math/tensor.vr mount:RealField mount:DeviceId mount:ComputeDevice DynTensor TensorHandle TensorStorage DType Device TensorLayout from_storage filled_on dtype_of real_dtype_tag storage_dtype shape_element_count coordinate_index DynTensor<T>.shape DynTensor<T>.rank DynTensor<T>.dim DynTensor<T>.numel DynTensor<T>.device DynTensor<T>.get DynTensor<T>.item DynTensor<T>.clone DynTensor<T>.reshape DynTensor<T>.from_slice Device.current Device.from_device_id from_list data_on_cpu reshape full_like ones_like zeros_like add sub mul div neg binary BinaryOp unary UnaryOp tensor_pow tensor_log tensor_exp tensor_sqrt tensor_sin tensor_cos tensor_tanh sum_axis sum_keepdim mean_axis unsqueeze ReduceOp axis_reduction normalize_axis require_same_shape
+math/algebra.vr mount:List RealField RealField#sqrt Field IntegralDomain CommutativeRing Ring Semiring Normed
+collections/mod.vr List
+base/memory.vr Heap Shared SharedInner
+intrinsics/tensor.vr DTYPE_F32 DTYPE_F64 DTYPE_F16 DTYPE_BF16 DTYPE_I64 DTYPE_I32 DTYPE_I16 DTYPE_I8 DTYPE_U64 DTYPE_U32 DTYPE_U16 DTYPE_U8 DTYPE_BOOL DTYPE_COMPLEX64 DTYPE_COMPLEX128
+math/autodiff.vr mount:ComputeDevice mount:CPUDevice mount:DynTensor mount:RealField mount:AutodiffScalar mount:add mount:sub mount:mul mount:div mount:neg mount:full_like mount:ones_like mount:tensor_pow mount:tensor_log mount:tensor_exp mount:tensor_sqrt mount:tensor_sin mount:tensor_cos mount:tensor_tanh mount:sum_axis mount:sum_keepdim mount:require_same_shape mount:mean_axis mount:unsqueeze pow_vjp exp_vjp sqrt_vjp sin_vjp cos_vjp tanh_vjp gelu_vjp layer_norm_vjp reduce_to_shape
+math/differentiable.vr AutodiffScalar AutodiffScalar#from_float AutodiffScalar@Float.from_float mount:RealField
+math/mod.vr mount:ComputeDevice
+text/text.vr Text mount:text_as_bytes Text.as_bytes
+intrinsics/runtime/text.vr text_as_bytes

@@ -28,16 +28,12 @@ module core.math.autodiff;
 
 mount super.tensor.{DynTensor, Tensor, zeros, ones, full, zeros_like, ones_like, full_like};
 mount super.tensor.{add, sub, mul, div, neg, tensor_pow, tensor_exp, tensor_log, tensor_sqrt, tensor_sin, tensor_cos, tensor_tanh};
-mount super.tensor.{matmul, transpose, softmax, sum_axis, mean_axis, var_axis};
+mount super.tensor.{matmul, transpose, softmax, sum_axis, sum_keepdim, mean_axis, unsqueeze, require_same_shape};
 mount super.linalg.{Vector, Matrix};
 mount super.algebra.RealField;
 public mount core.math.differentiable.{AutodiffScalar, Differentiable};
 
 mount core.collections.graph.Edge;
-// Mounted rather than inherited: the prelude used to publish math's
-// 28 names into every file, which §4ter forbids — the language does
-// not name `sqrt` or Euler's number.
-mount core.math.elementary.{sin, cos, exp, log, sqrt, pow};
 
 // =============================================================================
 // Differentiation Mode
@@ -379,11 +375,11 @@ fn div_vjp<T: RealField>(x: &DynTensor<T>, y: &DynTensor<T>, grad_z: &DynTensor<
 fn pow_vjp<T: RealField>(x: &DynTensor<T>, y: &DynTensor<T>, grad_z: &DynTensor<T>) -> (DynTensor<T>, DynTensor<T>) {
     let one = ones_like(y);
     let y_minus_one = sub(y, &one);
-    let x_pow_y_minus_one = pow(x, &y_minus_one);
+    let x_pow_y_minus_one = tensor_pow(x, &y_minus_one);
     let grad_x = mul(grad_z, &mul(y, &x_pow_y_minus_one));
 
-    let z = pow(x, y);
-    let log_x = log(x);
+    let z = tensor_pow(x, y);
+    let log_x = tensor_log(x);
     let grad_y = mul(grad_z, &mul(&z, &log_x));
 
     (reduce_to_shape(&grad_x, x.shape()), reduce_to_shape(&grad_y, y.shape()))
@@ -404,7 +400,7 @@ fn neg_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T
 // ∂L/∂x = ∂L/∂z * e^x
 @vjp_rule(exp)
 fn exp_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T> {
-    mul(grad_z, &exp(x))
+    mul(grad_z, &tensor_exp(x))
 }
 
 // VJP rule for logarithm: z = ln(x)
@@ -419,7 +415,7 @@ fn log_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T
 @vjp_rule(sqrt)
 fn sqrt_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T> {
     let two = full_like(x, T.one() + T.one());
-    let two_sqrt_x = mul(&two, &sqrt(x));
+    let two_sqrt_x = mul(&two, &tensor_sqrt(x));
     div(grad_z, &two_sqrt_x)
 }
 
@@ -427,21 +423,21 @@ fn sqrt_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<
 // ∂L/∂x = ∂L/∂z * cos(x)
 @vjp_rule(sin)
 fn sin_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T> {
-    mul(grad_z, &cos(x))
+    mul(grad_z, &tensor_cos(x))
 }
 
 // VJP rule for cosine: z = cos(x)
 // ∂L/∂x = -∂L/∂z * sin(x)
 @vjp_rule(cos)
 fn cos_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T> {
-    neg(&mul(grad_z, &sin(x)))
+    neg(&mul(grad_z, &tensor_sin(x)))
 }
 
-// VJP rule for hyperbolic tangent: z = tanh(x)
+// VJP rule for hyperbolic tangent: z = tensor_tanh(x)
 // ∂L/∂x = ∂L/∂z * (1 - tanh²(x))
 @vjp_rule(tanh)
 fn tanh_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T> {
-    let t = tanh(x);
+    let t = tensor_tanh(x);
     let one = ones_like(&t);
     let t_sq = mul(&t, &t);
     let one_minus_t_sq = sub(&one, &t_sq);
@@ -557,13 +553,13 @@ fn sigmoid_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTens
 fn gelu_vjp<T: AutodiffScalar>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T> {
     // d/dx GELU(x) = 0.5 * (1 + tanh(k)) + 0.5 * x * sech²(k) * k'
     // where k = sqrt(2/π) * (x + 0.044715 * x³)
-    let sqrt_2_pi = T.from_float(0.7978845608);  // sqrt(2/π)
+    let sqrt_2_pi = full_like(x, T.from_float(0.7978845608028654));
     let c = T.from_float(0.044715);
 
     let x_cubed = mul(x, &mul(x, x));
     let inner = add(x, &mul(&full_like(x, c), &x_cubed));
-    let k = mul(&full_like(x, sqrt_2_pi), &inner);
-    let tanh_k = tanh(&k);
+    let k = mul(&sqrt_2_pi, &inner);
+    let tanh_k = tensor_tanh(&k);
 
     // sech²(k) = 1 - tanh²(k)
     let one = ones_like(x);
@@ -572,14 +568,11 @@ fn gelu_vjp<T: AutodiffScalar>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTe
     // k' = sqrt(2/π) * (1 + 3 * 0.044715 * x²)
     let three_c = T.from_float(3.0 * 0.044715);
     let x_sq = mul(x, x);
-    let k_prime = mul(&full_like(x, sqrt_2_pi), &add(&one, &mul(&full_like(x, three_c), &x_sq)));
+    let k_prime = mul(&sqrt_2_pi, &add(&one, &mul(&full_like(x, three_c), &x_sq)));
 
     // Final gradient
-    let half = T.from_float(0.5);
-    let term1 = mul(&full_like(x, half), &add(&one, &tanh_k));
-    let term2 = mul(&full_like(x, half), &mul(x, &mul(&sech_sq, &k_prime)));
-
-    mul(grad_z, &add(&term1, &term2))
+    let slope_twice = add(&add(&one, &tanh_k), &mul(x, &mul(&sech_sq, &k_prime)));
+    mul(grad_z, &mul(&full_like(x, T.from_float(0.5)), &slope_twice))
 }
 
 // =============================================================================
@@ -608,50 +601,22 @@ fn layer_norm_vjp<T: AutodiffScalar>(
     bias: &DynTensor<T>,
     grad_out: &DynTensor<T>,
 ) -> (DynTensor<T>, DynTensor<T>, DynTensor<T>) {
-    let eps = T.from_float(1e-5);
-    let axis = x.rank() - 1;
-    let n = x.shape()[axis] as Float;
+    assert(x.rank() > 0 && x.dim(x.rank() - 1) > 0, "layer norm requires a nonempty feature axis");
+    require_same_shape(x, grad_out);
+    let mean = unsqueeze(&mean_axis(x, -1), -1);
+    let centered = sub(x, &mean);
+    let variance = mean_axis(&mul(&centered, &centered), -1);
+    let std = tensor_sqrt(&add(&variance, &full_like(&variance, T.from_float(1e-5))));
+    let feature_std = unsqueeze(&std, -1);
+    let normalized = div(&centered, &feature_std);
 
-    // Recompute normalized value
-    let mean = mean_axis(x, axis);
-    let var = var_axis(x, axis);
-    let std = sqrt(&add(&var, &full_like(&var, eps)));
-    let mean_expanded = unsqueeze(&mean, axis);
-    let std_expanded = unsqueeze(&std, axis);
-    let x_norm = div(&sub(x, &mean_expanded), &std_expanded);
-
-    // Gradients for weight and bias
-    let grad_bias = sum_axis(grad_out, 0);
-    let grad_weight = sum_axis(&mul(grad_out, &x_norm), 0);
-
-    // Input gradient
-    let dx_norm = mul(grad_out, weight);
-    let inv_std = div(&ones_like(&std), &std_expanded);
-
-    // Variance gradient
-    let x_centered = sub(x, &mean_expanded);
-    let neg_half_inv_std_cubed = neg(&mul(
-        &full_like(&std, T.from_float(0.5)),
-        &div(&inv_std, &mul(&std_expanded, &std_expanded)),
-    ));
-    let dvar = sum_axis(&mul(&mul(&dx_norm, &x_centered), &neg_half_inv_std_cubed), axis);
-
-    // Mean gradient
-    let dmean = sum_axis(&mul(&dx_norm, &neg(&inv_std)), axis);
-
-    // Final input gradient
-    let inv_n = T.from_float(1.0 / n);
-    let dvar_expanded = unsqueeze(&dvar, axis);
-    let dmean_expanded = unsqueeze(&dmean, axis);
-
-    let grad_x = add(
-        &add(
-            &mul(&dx_norm, &inv_std),
-            &mul(&mul(&full_like(x, T.from_float(2.0 / n)), &dvar_expanded), &x_centered),
-        ),
-        &mul(&full_like(x, inv_n), &dmean_expanded),
-    );
-
+    let grad_bias = reduce_to_shape(grad_out, bias.shape());
+    let grad_weight = reduce_to_shape(&mul(grad_out, &normalized), weight.shape());
+    let weighted = mul(grad_out, weight);
+    let mean_weighted = unsqueeze(&mean_axis(&weighted, -1), -1);
+    let mean_product = unsqueeze(&mean_axis(&mul(&weighted, &normalized), -1), -1);
+    let residual = sub(&sub(&weighted, &mean_weighted), &mul(&normalized, &mean_product));
+    let grad_x = div(&residual, &feature_std);
     (grad_x, grad_weight, grad_bias)
 }
 
@@ -1134,50 +1099,27 @@ fn binomial_checkpoint_selection(nodes: &[GraphNode], memory_budget: USize) -> L
 
 // Reduce gradient to match input shape (for broadcasting)
 fn reduce_to_shape<T: RealField>(grad: &DynTensor<T>, target_shape: &[USize]) -> DynTensor<T> {
-    if grad.shape() == target_shape {
-        return grad.clone();
-    }
-
-    // Sum along broadcast dimensions
-    let grad_rank = grad.rank();
     let target_rank = target_shape.len();
-
+    let mut rank = grad.rank();
+    assert(target_rank <= rank, "gradient rank must cover the operand rank");
     let mut result = grad.clone();
-
-    // Handle rank difference
-    if grad_rank > target_rank {
-        let extra_dims = grad_rank - target_rank;
-        for _ in 0..extra_dims {
-            let tmp = result.clone();
-            let reduced = sum_axis(&tmp, 0);
-            result = reduced;
+    while rank > target_rank {
+        result = sum_axis(&result, 0);
+        rank -= 1;
+    }
+    for axis in 0..target_rank {
+        let extent = result.dim(axis);
+        if target_shape[axis] != extent {
+            assert(target_shape[axis] == 1, "gradient shape cannot be reduced to the operand");
+            result = sum_keepdim(&result, axis as ISize);
         }
     }
-
-    // Handle size-1 dimensions
-    let mut dim_idx: USize = 0;
-    while dim_idx < target_shape.len() as USize {
-        let target_dim = target_shape[dim_idx as Int];
-        let current = result.clone();
-        let grad_dim = current.shape()[dim_idx as Int];
-        if target_dim == 1 && grad_dim > 1 {
-            let summed = sum_axis(&current, dim_idx as Int);
-            result = unsqueeze(&summed, dim_idx);
-        }
-        dim_idx = dim_idx + 1;
-    }
-
     result
 }
 
 // Broadcast tensor to target shape
 fn broadcast_to<T: RealField>(x: &DynTensor<T>, target_shape: &[USize]) -> DynTensor<T> {
     @vbc(TENSOR_BROADCAST_TO, x, target_shape)
-}
-
-// Unsqueeze tensor at specified axis
-fn unsqueeze<T: RealField>(x: &DynTensor<T>, axis: USize) -> DynTensor<T> {
-    @vbc(TENSOR_UNSQUEEZE, x, axis)
 }
 
 // Backward pass (computes gradients)

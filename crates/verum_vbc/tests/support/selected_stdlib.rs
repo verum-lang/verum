@@ -47,6 +47,7 @@ pub fn source_unit(path: &str, symbols: &str, index: usize) -> Module {
             true
         }
         ItemKind::Module(decl) => decl.items.is_none(),
+        ItemKind::Context(decl) => selected(decl.name.as_str()),
         ItemKind::Mount(decl) if !mounts.is_empty() => retain_selected_mounts(&mut decl.tree, &mounts),
         ItemKind::Mount(decl) if matches!(path, "base/mod.vr" | "intrinsics/mod.vr") => {
             match &decl.tree.kind {
