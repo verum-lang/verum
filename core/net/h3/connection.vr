@@ -433,10 +433,12 @@ implement H3Connection {
     fn drain_control_stream(&mut self, sid: UInt64) -> Result<(), H3Error> {
         // Parse as many frames as we can from the control buffer.
         loop {
-            let st = self.find_or_create_uni(sid);
-            let buf = match &st.kind {
-                PeerUniKind.ControlStream { buf: b } => b.clone(),
-                _ => return Result.Ok(()),
+            let buf = {
+                let stream = self.find_or_create_uni(sid);
+                match &stream.kind {
+                    PeerUniKind.ControlStream { buf: bytes } => bytes.clone(),
+                    _ => return Result.Ok(()),
+                }
             };
             if buf.len() == 0 { return Result.Ok(()); }
             match decode_frame(buf.as_slice(), 0) {
