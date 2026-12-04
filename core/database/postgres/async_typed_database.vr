@@ -101,15 +101,19 @@ implement<C: CanTx> Database<AsyncPgPool, C> {
     public async fn begin(&self)
         -> Result<AsyncPgTxScope, DbError>
     {
-        self.begin_with_opts(&pg_tx_opts_default()).await
+        self.begin_with_owned_opts(pg_tx_opts_default()).await
     }
 
     /// Begin with explicit opts.
     public async fn begin_with_opts(&self, opts: &PgTxOpts)
         -> Result<AsyncPgTxScope, DbError>
     {
+        self.begin_with_owned_opts(opts.clone()).await
+    }
+
+    async fn begin_with_owned_opts(&self, opts: PgTxOpts) -> Result<AsyncPgTxScope, DbError> {
         let guard: AsyncPgPoolGuard = self.adapter_pool().acquire().await?;
-        let tx = begin_tx_with_async(guard.conn_ref(), opts.clone()).await?;
+        let tx = begin_tx_with_async(guard.conn_ref(), opts).await?;
         Result.Ok(AsyncPgTxScope { guard: guard, tx: tx })
     }
 }

@@ -150,21 +150,7 @@ implement AsyncPgPool {
         }
         let (tx, rx) = bounded_channel<AsyncPgConnection>(pool_cfg.max_size);
 
-        let mut opened: Int = 0;
-        let mut i: Int = 0;
-        while i < pool_cfg.min_size {
-            let h = open_and_warm(&config, &pool_cfg).await?;
-            match tx.send_async(h).await {
-                Result.Ok(())  => { opened = opened + 1; }
-                Result.Err(_)  => {
-                    // Should never happen — channel cap == max_size,
-                    // and we've opened ≤ min_size ≤ max_size.
-                    return Result.Err(pool_err("failed to seat freshly-opened connection"));
-                }
-            }
-            i = i + 1;
-        }
-
+        let opened = warm_idle_connections(&tx, &config, &pool_cfg).await?;
         Result.Ok(AsyncPgPool {
             config: config,
             pool_cfg: pool_cfg,
@@ -444,6 +430,26 @@ fn pool_err(what: &Text) -> DbError {
         f"async pool error: {what}",
         false,
     ))
+}
+
+async fn warm_idle_connections(
+    sender: &Sender<AsyncPgConnection>,
+    config: &PgConfig,
+    pool_cfg: &AsyncPoolConfig,
+) -> Result<Int, DbError> {
+    let mut opened: Int = 0;
+    while opened < pool_cfg.min_size {
+        let h = open_and_warm(config, pool_cfg).await?;
+        match sender.send_async(h).await {
+            Result.Ok(())  => { opened = opened + 1; }
+            Result.Err(_)  => {
+                // Should never happen — channel cap == max_size,
+                // and we've opened ≤ min_size ≤ max_size.
+                return Result.Err(pool_err("failed to seat freshly-opened connection"));
+            }
+        }
+    }
+    Result.Ok(opened)
 }
 
 /// Open a fresh `AsyncPgConnection` and run the warmup hot-list

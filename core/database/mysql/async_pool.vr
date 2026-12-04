@@ -101,17 +101,7 @@ implement AsyncMysqlPool {
         }
         let (tx, rx) = bounded_channel<AsyncMysqlConnection>(pool_cfg.max_size);
 
-        let mut opened: Int = 0;
-        let mut i: Int = 0;
-        while i < pool_cfg.min_size {
-            let h = open_and_warm(&config, &pool_cfg).await?;
-            match tx.send_async(h).await {
-                Result.Ok(())  => { opened = opened + 1; }
-                Result.Err(_)  => { return Result.Err(pool_err("seat fresh connection failed")); }
-            }
-            i = i + 1;
-        }
-
+        let opened = warm_idle_connections(&tx, &config, &pool_cfg).await?;
         Result.Ok(AsyncMysqlPool {
             config: config,
             pool_cfg: pool_cfg,
@@ -216,6 +206,22 @@ fn pool_err(what: &Text) -> DbError {
         f"async MySQL pool error: {what}",
         false,
     ))
+}
+
+async fn warm_idle_connections(
+    sender: &Sender<AsyncMysqlConnection>,
+    config: &MysqlConfig,
+    pool_cfg: &AsyncMysqlPoolConfig,
+) -> Result<Int, DbError> {
+    let mut opened: Int = 0;
+    while opened < pool_cfg.min_size {
+        let h = open_and_warm(config, pool_cfg).await?;
+        match sender.send_async(h).await {
+            Result.Ok(())  => { opened = opened + 1; }
+            Result.Err(_)  => { return Result.Err(pool_err("seat fresh connection failed")); }
+        }
+    }
+    Result.Ok(opened)
 }
 
 /// Open a fresh `AsyncMysqlConnection` and run the warmup
