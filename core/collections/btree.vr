@@ -426,16 +426,19 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn append(&mut self, other: &mut BTreeMap<K, V>)
     where K: Clone, V: Clone
     {
-        // Collect all entries from other
-        let mut entries: List<(K, V)> = List.new();
-        for (k, v) in other.iter() {
-            entries.push((k.clone(), v.clone()));
-        }
-        // Clear other
-        other.clear();
-        // Insert into self
-        for entry in entries.iter() {
-            self.insert(entry.0.clone(), entry.1.clone());
+        let owned = replace(other, BTreeMap<K, V>.new());
+        let BTreeMapDrain { keys, values } = owned.into_columns(true);
+        BTreeMap<K, V>.insert_columns(self, keys, values);
+    }
+
+    fn insert_columns(destination: &mut BTreeMap<K, V>, mut keys: List<K>, mut values: List<V>)
+    where K: Clone, V: Clone
+    {
+        while !keys.is_empty() {
+            let at = keys.len() - 1;
+            let key = keys.remove(at);
+            let value = values.remove(at);
+            destination.insert(key, value);
         }
     }
 
@@ -638,22 +641,18 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn into_keys(self) -> List<K>
     where K: Clone
     {
-        let mut result: List<K> = List.new();
-        for (k, _v) in self.iter() {
-            result.push(k.clone());
-        }
-        result
+        let BTreeMapDrain { keys, values } = self.into_columns(false);
+        drop(values);
+        keys
     }
 
     /// Consume this map and return all values in key-sorted order.
     public fn into_values(self) -> List<V>
     where V: Clone
     {
-        let mut result: List<V> = List.new();
-        for (_k, v) in self.iter() {
-            result.push(v.clone());
-        }
-        result
+        let BTreeMapDrain { keys, values } = self.into_columns(false);
+        drop(keys);
+        values
     }
 
     /// Convert map to a list of key-value pairs in sorted key order.
@@ -737,9 +736,18 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn drain(&mut self) -> BTreeMapDrain<K, V>
     where K: Clone, V: Clone
     {
-        let entries = self.to_entries();
-        self.clear();
-        BTreeMapDrain { entries: entries, idx: 0 }
+        let owned = replace(self, BTreeMap<K, V>.new());
+        let result: BTreeMapDrain<K, V> = owned.into_columns(true);
+        result
+    }
+
+    fn into_columns(self, descending: Bool) -> BTreeMapDrain<K, V> {
+        let mut map = self;
+        let output: BTreeMapDrain<K, V> = BTreeMapDrain { keys: List.with_capacity(map.len), values: List.with_capacity(map.len) };
+        if map.root.is_none() { return output; }
+        let root: Heap<BTreeNode<K, V>> = map.root.take().expect("BTree root");
+        let result: BTreeMapDrain<K, V> = BTreeNode<K, V>.collect_owned(root, output, descending);
+        result
     }
 
     /// Returns true if the map contains the given value.
@@ -961,6 +969,27 @@ implement<K: Ord, V> BTreeMap<K, V> {
 }
 
 implement<K: Ord, V> BTreeNode<K, V> {
+    fn collect_owned(mut owner: Heap<BTreeNode<K, V>>, mut output: BTreeMapDrain<K, V>,
+                     descending: Bool) -> BTreeMapDrain<K, V> {
+        // Each internal node has one more child than separator. Visit the
+        // remaining edge before returning, including in an empty root.
+        loop {
+            if !owner.children.is_empty() {
+                let at = if descending { owner.children.len() - 1 } else { 0 };
+                let edge: Heap<BTreeNode<K, V>> = owner.as_mut().children.remove(at);
+                let empty: BTreeMapDrain<K, V> = BTreeMapDrain { keys: List.new(), values: List.new() };
+                output = BTreeNode<K, V>.collect_owned(edge, replace(&mut output, empty), descending);
+            }
+            if owner.keys.is_empty() { return output; }
+            let at = if descending { owner.keys.len() - 1 } else { 0 };
+            let node = owner.as_mut();
+            let key = node.keys.remove(at);
+            let value = node.values.remove(at);
+            output.keys.push(key);
+            output.values.push(value);
+        }
+    }
+
     fn empty(leaf: Bool) -> BTreeNode<K, V> {
         BTreeNode {
             keys: List.with_capacity(MAX_KEYS),
@@ -2500,25 +2529,23 @@ implement<T: Ord> IntoIterator for BTreeSetRange<T> {
 /// Drain iterator for BTreeMap. Yields (K, V) pairs in sorted key order.
 /// The map is already empty when this iterator is created.
 public type BTreeMapDrain<K: Ord, V> is {
-    entries: List<(K, V)>,
-    idx: Int,
+    keys: List<K>,
+    values: List<V>,
 };
 
 implement<K: Ord, V> Iterator for BTreeMapDrain<K, V> {
     type Item = (K, V);
 
     fn next(&mut self) -> Maybe<(K, V)> {
-        if self.idx < self.entries.len() {
-            let i = self.idx;
-            self.idx = self.idx + 1;
-            Maybe.Some(self.entries[i].clone())
-        } else {
-            Maybe.None
-        }
+        if self.keys.is_empty() { return Maybe.None; }
+        let at = self.keys.len() - 1;
+        let key = self.keys.remove(at);
+        let value = self.values.remove(at);
+        Maybe.Some((key, value))
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
-        let remaining = self.entries.len() - self.idx;
+        let remaining = self.keys.len();
         (remaining, Maybe.Some(remaining))
     }
 }
@@ -2655,7 +2682,7 @@ implement<T: Ord> ExactSizeIterator for BTreeSetIter<T> {
 }
 
 implement<K: Ord, V> ExactSizeIterator for BTreeMapDrain<K, V> {
-    fn len(&self) -> Int { self.entries.len() - self.idx }
+    fn len(&self) -> Int { self.keys.len() }
 }
 
 implement<T: Ord> ExactSizeIterator for BTreeSetDrain<T> {

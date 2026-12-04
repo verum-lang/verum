@@ -1,0 +1,130 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, btree, ordering
+// @expected-exit: 0
+
+module btree_ordered_drain;
+mount core.collections.btree.BTreeMap;
+mount core.base.protocols.{Clone, Eq, Ord, PartialEq};
+mount core.base.ordering.Ordering;
+mount core.base.iterator.{Iterator, ExactSizeIterator};
+
+type Key is { order: Int, serial: Int };
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Self) -> Bool { self.order == other.order }
+}
+
+implement Eq for Key {}
+
+implement Clone for Key {
+    fn clone(&self) -> Self { Key { order: self.order, serial: self.serial + 100000 } }
+}
+
+implement Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering {
+        if self.order > other.order { Ordering.Less }
+        else if self.order < other.order { Ordering.Greater }
+        else { Ordering.Equal }
+    }
+}
+
+fn probe_drain_identity() -> Int {
+    let mut tree: BTreeMap<Key, Key> = BTreeMap.new();
+    let mut i = 0;
+    while i < 89 {
+        let k = (37 * i) % 89;
+        tree.insert(Key { order: k, serial: k + 500 }, Key { order: -k, serial: k + 900 });
+        i = i + 1;
+    }
+    let mut rows = tree.drain();
+    i = 89;
+    while i > 0 {
+        i = i - 1;
+        let (key, value) = rows.next().expect("next");
+        if key.order != i || key.serial != 500 + i { return 1; }
+        if value.order != -i || value.serial != 900 + i { return 2; }
+    }
+    if rows.next().is_some() || !tree.is_empty() { return 3; }
+    tree.insert(Key { order: 6, serial: 40 }, Key { order: 8, serial: 9 });
+    let abandoned = tree.drain();
+    drop(abandoned);
+    if tree.is_empty() { 73 } else { 4 }
+}
+
+fn probe_drain() -> Int {
+    let mut tree: BTreeMap<Int, Int> = BTreeMap.new();
+    let mut empty = tree.drain();
+    if empty.len() != 0 || empty.next().is_some() { return 6; }
+    let mut i = 0;
+    while i < 137 {
+        let k = (53 * i) % 137;
+        tree.insert(k, k + 400);
+        i = i + 1;
+    }
+    let mut cursor = tree.drain();
+    if tree.len() != 0 { return 1; }
+    tree.insert(500, 33);
+    i = 0;
+    while i < 137 {
+        if cursor.len() != 137 - i { return 2; }
+        let (low, high) = cursor.size_hint();
+        if low != 137 - i || high.expect("remaining") != low { return 3; }
+        let (key, value) = cursor.next().expect("next");
+        if key != i || value != 400 + i { return 4; }
+        i = i + 1;
+    }
+    if cursor.next().is_some() || cursor.next().is_some() || tree.get(&500).expect("reused") != 33 { return 5; }
+    73
+}
+
+fn probe_consumed_fields() -> Int {
+    let mut keys: BTreeMap<Key, Int> = BTreeMap.new();
+    let mut values: BTreeMap<Int, Key> = BTreeMap.new();
+    let mut i = 0;
+    while i < 89 {
+        keys.insert(Key { order: i, serial: i + 700 }, i);
+        values.insert(i, Key { order: -i, serial: i + 900 });
+        i = i + 1;
+    }
+    let names = keys.into_keys();
+    let cells = values.into_values();
+    if names.len() != 89 || cells.len() != 89 { return 1; }
+    i = 0;
+    while i < 89 {
+        if names[i].order != 88 - i || names[i].serial != 788 - i { return 2; }
+        if cells[i].order != -i || cells[i].serial != 900 + i { return 3; }
+        i = i + 1;
+    }
+    73
+}
+
+fn probe_appended_identity() -> Int {
+    let mut dst: BTreeMap<Key, Key> = BTreeMap.new();
+    let mut src: BTreeMap<Key, Key> = BTreeMap.new();
+    let mut i = 0;
+    while i < 40 {
+        dst.insert(Key { order: i, serial: i + 10 }, Key { order: i, serial: i + 20 });
+        src.insert(Key { order: i + 20, serial: i + 100 }, Key { order: -i, serial: 200 + i });
+        i = i + 1;
+    }
+    dst.append(&mut src);
+    if !src.is_empty() || dst.len() != 60 { return 1; }
+    let mut drained = dst.drain();
+    i = 59;
+    while i >= 0 {
+        let (key, value) = drained.next().expect("next");
+        let key_id = if i < 40 { i + 10 } else { i + 80 };
+        let value_id = if i < 20 { i + 20 } else { i + 180 };
+        if key.order != i || key.serial != key_id || value.serial != value_id { return 2; }
+        i = i - 1;
+    }
+    if drained.next().is_some() { 3 } else { 73 }
+}
+
+fn main() -> Int {
+    if probe_drain() != 73 || probe_drain_identity() != 73 { return 1; }
+    if probe_consumed_fields() != 73 || probe_appended_identity() != 73 { return 2; }
+    0
+}
