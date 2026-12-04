@@ -1,0 +1,95 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, predicate, ownership
+module public_cursor_observers;
+mount core.base.iterator.{Iterator, DoubleEndedIterator};
+mount core.base.maybe.Maybe;
+mount core.base.memory.drop;
+mount core.base.protocols.Drop;
+
+static mut TESTED: Int = 0;
+static mut RETIRED: Int = 0;
+static mut POLLED: Int = 0;
+
+type affine Token is { id: Int };
+implement Drop for Token {
+    fn drop(&mut self) { unsafe { RETIRED = RETIRED * 10 + self.id; } }
+}
+
+type Pulse is { turn: Int };
+implement Iterator for Pulse {
+    type Item = Token;
+    fn next(&mut self) -> Maybe<Token> {
+        self.turn += 1;
+        unsafe { POLLED = POLLED * 10 + self.turn; }
+        if self.turn < 3 || self.turn == 4 || self.turn == 5 {
+            Maybe.Some(Token { id: self.turn })
+        } else { Maybe.None }
+    }
+}
+
+fn observe(value: Maybe<Token>, expected_before: Int) -> Int {
+    let before = unsafe { RETIRED };
+    let id = match value.as_ref() {
+        Maybe.Some(token) => token.id,
+        Maybe.None => 0,
+    };
+    drop(value);
+    if before == expected_before { id } else { -1 }
+}
+
+fn probe_stride() -> Int {
+    unsafe { RETIRED = 0; POLLED = 0; }
+    let mut cursor = (Pulse { turn: 0 }).step_by(2);
+    let mut step = 0;
+    let mut values = 0;
+    while step < 4 {
+        let before = if step == 0 { 0 } else if step == 1 { 12 } else if step == 2 { 124 } else { 1245 };
+        let item = observe(cursor.next(), before);
+        if item < 0 { return 0; }
+        values = values * 10 + item;
+        step += 1;
+    }
+    if values == 1050 && unsafe { RETIRED == 1245 && POLLED == 123456 } { 73 } else { 0 }
+}
+
+type Edges is { front: Int, back: Int };
+implement Iterator for Edges {
+    type Item = Token;
+    fn next(&mut self) -> Maybe<Token> {
+        if self.front == self.back { return Maybe.None; }
+        let id = self.front;
+        self.front += 1;
+        Maybe.Some(Token { id })
+    }
+}
+implement DoubleEndedIterator for Edges {
+    fn next_back(&mut self) -> Maybe<Token> {
+        if self.front == self.back { return Maybe.None; }
+        self.back -= 1;
+        Maybe.Some(Token { id: self.back })
+    }
+}
+fn record(item: &Token) {
+    unsafe { TESTED = TESTED * 10 + item.id; }
+}
+fn probe_observer() -> Int {
+    unsafe { TESTED = 0; RETIRED = 0; }
+    let mut cursor = (Edges { front: 1, back: 4 }).inspect(record);
+    let mut step = 0;
+    let mut values = 0;
+    while step < 4 {
+        let before = if step == 0 { 0 } else if step == 1 { 1 } else if step == 2 { 13 } else { 132 };
+        let value = if step == 1 { observe(cursor.next_back(), before) } else { observe(cursor.next(), before) };
+        if value < 0 { return 0; }
+        values = values * 10 + value;
+        step += 1;
+    }
+    if values == 1320 && unsafe { TESTED == 132 && RETIRED == 132 } { 73 } else { 0 }
+}
+fn main() {
+    assert_eq(probe_stride(), 73);
+    assert_eq(probe_observer(), 73);
+}

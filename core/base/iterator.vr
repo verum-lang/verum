@@ -2207,15 +2207,18 @@ implement<I: Iterator> Iterator for StepByIter<I> {
     type Item = I.Item;
 
     fn next(&mut self) -> Maybe<I.Item> {
+        let mut skip = 0;
         if self.first {
             self.first = false;
-            return self.iter.next();
+        } else if self.step > 1 {
+            skip = self.step - 1;
         }
-        // Skip step-1 elements
-        for _ in range(1, self.step) {
-            self.iter.next()?;
+        loop {
+            let item = self.iter.next();
+            if skip == 0 || item.is_none() { return item; }
+            core.base.memory.drop(item);
+            skip -= 1;
         }
-        self.iter.next()
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -2234,14 +2237,20 @@ implement<I: Iterator> Iterator for StepByIter<I> {
     }
 }
 
+fn observe_present<T, F: fn(&T)>(observer: &F, item: &Maybe<T>) {
+    if let Maybe.Some(value) = item.as_ref() {
+        (*observer)(value);
+    }
+}
+
 implement<I: Iterator, F: fn(&I.Item)> Iterator for InspectIter<I, F> {
     type Item = I.Item;
 
     @inline(always)
     fn next(&mut self) -> Maybe<I.Item> {
-        let item = self.iter.next()?;
-        (self.f)(&item);
-        Maybe.Some(item)
+        let item = self.iter.next();
+        observe_present<I.Item, F>(&self.f, &item);
+        item
     }
 
     @inline(always)
@@ -2252,9 +2261,9 @@ implement<I: Iterator, F: fn(&I.Item)> Iterator for InspectIter<I, F> {
 
 implement<I: DoubleEndedIterator, F: fn(&I.Item)> DoubleEndedIterator for InspectIter<I, F> {
     fn next_back(&mut self) -> Maybe<I.Item> {
-        let item = self.iter.next_back()?;
-        (self.f)(&item);
-        Maybe.Some(item)
+        let item = self.iter.next_back();
+        observe_present<I.Item, F>(&self.f, &item);
+        item
     }
 }
 
