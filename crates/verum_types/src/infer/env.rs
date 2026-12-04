@@ -645,9 +645,23 @@ impl TypeChecker {
         }
     }
 
-    /// Source and archive consumers admit the same complete telescope. The
-    /// lexical scope owns parameter kinds, defaults, bounds and dependencies.
+    /// A module function keeps its own declaration when first resolved inside
+    /// a method. The caller's implementation receiver belongs to the caller.
     pub(super) fn scheme_from_source_function(
+        &mut self,
+        source: &verum_ast::FunctionDecl,
+        owner: &str,
+    ) -> crate::Result<crate::context::TypeScheme> {
+        let receiver = self.current_self_type.take();
+        self.set_current_self_type(None);
+        let result = self.scheme_from_source_callable(source, owner);
+        self.set_current_self_type(receiver);
+        result
+    }
+
+    /// Admit the declaration's parameter kinds, defaults, bounds and
+    /// dependencies with the receiver selected by the calling lookup.
+    pub(super) fn scheme_from_source_callable(
         &mut self,
         source: &verum_ast::FunctionDecl,
         owner: &str,

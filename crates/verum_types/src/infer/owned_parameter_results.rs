@@ -304,7 +304,7 @@ impl TypeChecker {
             || function.body.is_none() && possible_method_await(function)
                 && !verum_ast::source_signature::has_checked_parameter_await(function)
         {
-            let mut scheme = self.scheme_from_source_function(function, owner.as_str())?;
+            let mut scheme = self.scheme_from_source_callable(function, owner.as_str())?;
             // A bound method's value has already supplied its self parameter.
             // A source declaration restored in isolation still includes it.
             if function.is_method() && let Type::Function { params, .. } = &mut scheme.ty

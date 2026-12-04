@@ -217,6 +217,102 @@ fn check_clients(metadata: &CoreMetadata, associated: bool, explicit: bool) {
 }
 
 #[test]
+fn a_module_function_called_inside_an_implementation_keeps_its_own_result_conditions() {
+    use verum_ast::FileId;
+    use verum_fast_parser::FastParser;
+    use verum_modules::{
+        ModuleId, ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module,
+    };
+
+    let source = format!(
+        "{}\n{}",
+        super::associated_consumption_source(),
+        super::borrowed_slot_applications::provider("F.Value", false)
+    );
+    let file = FileId::new(1);
+    let module = FastParser::new().parse_module_str(&source, file).unwrap();
+    let id = ModuleId::new(1);
+    let path = ModulePath::from_str(OWNER);
+    let mut entry = ModuleInfo::new(id, path.clone(), module.clone(), file, source.into());
+    entry.exports = extract_exports_from_module(&module, id, &path).unwrap();
+    let mut registry = ModuleRegistry::new();
+    registry.register(entry);
+
+    let ast = checked_producer(true, false);
+    let mut generator = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+    let image = generator.collect_declaration_interface(&[&ast]).unwrap();
+    let wire = verum_vbc::serialize::serialize_module(&image).unwrap();
+    let reopened = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+    let metadata = publish(&reopened).unwrap();
+
+    for (fields, read, allowed) in [
+        ("outside: &Int", "self.outside", true),
+        ("inline: Int", "&self.inline", false),
+    ] {
+        for (import, call) in [
+            ("mount archive.equalities.by_slot;", "by_slot"),
+            ("", "archive.equalities.by_slot"),
+        ] {
+            let client = format!(
+                r#"
+                mount archive.equalities.{{MaybeValue,Completion,Tick,Work}};
+                {import}
+                type Reading is {{ {fields} }};
+                implement Work for Reading {{
+                    type Value = &Int;
+                    fn read(&mut self, clock: &mut Tick) -> MaybeValue<&Int> {{
+                        MaybeValue.Ready({read})
+                    }}
+                }}
+                type Holder is {{ slot: MaybeValue<Reading> }};
+                implement Holder {{
+                    fn pull(&mut self) -> MaybeValue<&Int> {{
+                        match {call}(&mut self.slot) {{
+                            MaybeValue.Ready(Completion.Finished(n)) => MaybeValue.Ready(n),
+                            _ => MaybeValue.Pending,
+                        }}
+                    }}
+                }}
+                fn examine(slot: &mut Holder) {{ let result = slot.pull(); }}
+            "#
+            );
+            let mut checker = TypeChecker::with_minimal_context();
+            checker.register_primitives();
+            checker.set_current_cog("archive");
+            checker.set_current_module_path("archive.client");
+            checker.set_module_registry_direct(registry.clone());
+            checker.register_stdlib_types_for_module(&parse(&client));
+            let mut from_source = errors(&mut checker, &client);
+            for diagnostic in checker.diagnostics().iter().filter(|d| d.is_error()) {
+                from_source.push(
+                    format!(
+                        "{} {}",
+                        diagnostic.code().unwrap_or("unclassified"),
+                        diagnostic.message()
+                    )
+                    .into(),
+                );
+            }
+            for (tier, diagnostics) in [
+                ("source", from_source),
+                ("lazy", consumer_errors(&metadata, &client, false)),
+                ("eager", consumer_errors(&metadata, &client, true)),
+            ] {
+                if allowed {
+                    assert!(diagnostics.is_empty(), "{tier} {call}: {diagnostics:#?}");
+                } else {
+                    assert!(
+                        !diagnostics.is_empty()
+                            && diagnostics.iter().all(|d| d.starts_with("E312 ")),
+                        "{tier} {call}: {diagnostics:#?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn selected_mutable_receiver_applications_survive_a_body_free_import() {
     let condition = cursor_condition();
     for (associated, interface_only, explicit) in [
