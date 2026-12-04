@@ -1,0 +1,46 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: supervisor, restart, cancellation
+// @timeout: 15000
+// @expected-exit: 0
+module app.supervisor_generations;
+
+mount core.async.future.{ReadyFuture, ready};
+mount core.async.timer.sleep_ms;
+mount core.runtime.supervisor.{ChildSpec, SupervisorConfig, SupervisorError, SupervisorHandle};
+mount core.sync.{AtomicInt, MemoryOrdering, Send};
+
+static ATTEMPTS: AtomicInt = AtomicInt.new(0);
+
+fn counted() -> ReadyFuture<Int> {
+    ATTEMPTS.fetch_add(1, MemoryOrdering.SeqCst);
+    ready(73)
+}
+
+async fn wait_for_attempt(wanted: Int) {
+    let mut remaining = 1000;
+    while ATTEMPTS.load(MemoryOrdering.SeqCst) < wanted && remaining > 0 {
+        sleep_ms(1).await;
+        remaining -= 1;
+    }
+    assert_eq(ATTEMPTS.load(MemoryOrdering.SeqCst), wanted);
+}
+
+async fn probe_generation() -> Int {
+    ATTEMPTS.store(0, MemoryOrdering.SeqCst);
+    let supervisor = SupervisorHandle.new(SupervisorConfig.one_for_one("counter"));
+    let child = supervisor.supervise(counted, ChildSpec.temporary("child")).await.unwrap();
+    wait_for_attempt(1).await;
+    supervisor.restart(child).await.unwrap();
+    wait_for_attempt(2).await;
+    supervisor.terminate(child).await.unwrap();
+    supervisor.shutdown().await.unwrap();
+    assert(supervisor.supervise(counted, ChildSpec.temporary("closed")).await is Err(SupervisorError.ShuttingDown));
+    assert_eq(ATTEMPTS.load(MemoryOrdering.SeqCst), 2);
+    73
+}
+
+async fn main() -> Int {
+    if probe_generation().await == 73 { 0 } else { 1 }
+}

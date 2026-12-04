@@ -1,0 +1,31 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: supervisor, restart, ownership
+// @expected-exit: 0
+module app.supervisor_parent_links;
+
+mount core.runtime.supervisor.{SupervisorConfig, SupervisorError, SupervisorHandle};
+
+fn root(name: Text) -> SupervisorHandle {
+    SupervisorHandle.root(SupervisorConfig.one_for_one(name))
+}
+
+fn probe_parent_links() -> Int {
+    let first = root("first");
+    let second = root("second");
+    let leaf = SupervisorHandle.new(SupervisorConfig.one_for_one("leaf"));
+    assert_eq(first.id().raw(), second.id().raw());
+    assert(second.set_parent(&first).is_ok());
+    assert(leaf.set_parent(&second).is_ok());
+    assert(first.set_parent(&leaf) is Err(SupervisorError.InvalidSpec(_)));
+    assert(second.set_parent(&second) is Err(SupervisorError.InvalidSpec(_)));
+    assert(leaf.set_parent(&first).is_ok());
+    assert(second.set_parent(&leaf).is_ok());
+    assert(first.set_parent(&second) is Err(SupervisorError.InvalidSpec(_)));
+    73
+}
+
+fn main() {
+    assert_eq(probe_parent_links(), 73);
+}

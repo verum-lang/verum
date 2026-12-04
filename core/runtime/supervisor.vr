@@ -4,8 +4,7 @@
 /// Spec: 20-error-handling.md §3.1
 ///
 
-/// Production-grade fault-tolerance infrastructure with hierarchical process supervision.
-/// Provides automatic restart on failure with three supervision strategies:
+/// Child tasks can be restarted with three supervision strategies:
 /// - OneForOne: Restart only the failed child
 /// - OneForAll: Restart all children if one fails
 /// - RestForOne: Restart failed child and all started after it
@@ -41,24 +40,9 @@
 /// ```
 ///
 
-/// ## Zero-Allocation Design
-///
-
-/// - Inline child storage (up to 16 children, covers 95% of supervisors)
-/// - Lock-free restart intensity tracking with atomic operations
-/// - Inline restart history (last 100 events with bounded growth)
-/// - Avoids tokio/runtime allocation overhead through VBC intrinsics
-///
-
-/// ## Performance Targets
-///
-
-/// | Metric | Target | V-LLSI |
-/// |-----------------------|------------|-----------|
-/// | Child supervision add | < 100ns | ~80ns |
-/// | Restart decision | < 50ns | ~30ns |
-/// | Escalation notify | < 500ns | ~300ns |
-/// | Shutdown all children | < 10ms | ~5ms |
+/// Supervisors share their registered children. Each running generation owns
+/// its cancellation and completion notifications. The supervisor retains the
+/// latest 100 restart events and holds a weak reference to its parent.
 
 @arch_module(
     exposes: [Capability.Spawn(TaskLifetime.Detached)],
@@ -71,20 +55,17 @@ module core.runtime.supervisor;
 
 mount sys.{monotonic_nanos, monotonic_millis};
 mount core.async.timer.{sleep_ms};
-mount core.intrinsics.{
-    supervisor_log_escalation,
-    supervisor_set_parent,
-};
+mount core.io.stdio.eprintln;
 mount core.sync.{AtomicBool, AtomicU8, AtomicU16, AtomicU64, MemoryOrdering, Mutex, RwLock};
 mount core.sync.once.OnceLock;
-mount core.base.memory.Shared;
+mount core.base.memory.{Shared, Weak};
 mount core.base.maybe.Maybe;
 mount core.base.result.Result;
 mount core.collections.list.List;
+mount core.collections.deque.Deque;
 mount core.async.future.Future;
-mount core.async.cancellation.{CancellationToken, CancelledFuture, CancelReason};
-mount core.async.select.{Either, select_either};
-mount core.intrinsics.control.{catch_unwind};
+mount core.async.cancellation.CancellationToken;
+mount core.base.panic.{catch_unwind_async, PanicInfo};
 
 // =============================================================================
 // Type Definitions
@@ -101,6 +82,9 @@ static mut SUPERVISOR_ID_COUNTER: AtomicU64 = AtomicU64.new(1);
 
 /// Global child ID counter
 static mut CHILD_ID_COUNTER: AtomicU64 = AtomicU64.new(1);
+
+// Parent changes and escalation snapshots must see the same acyclic hierarchy.
+static SUPERVISOR_HIERARCHY: Mutex<()> = Mutex.new(());
 
 implement SupervisorId {
     /// Generate new unique supervisor ID
@@ -532,7 +516,7 @@ public type RestartEvent is {
     /// Padding
     _padding: [Byte; 4],
 
-    /// Short error message (inline, max 20 chars)
+    /// First 20 message bytes. A shorter message is zero-padded.
     error_msg: [Byte; 20],
 };
 
@@ -562,7 +546,11 @@ implement RestartEvent {
             ErrorExit(msg) | Panic(msg) => {
                 let bytes = msg.as_bytes();
                 let len = bytes.len().min(20);
-                error_msg[..len].copy_from_slice(&bytes[..len]);
+                let mut i = 0;
+                while i < len {
+                    error_msg[i] = bytes[i];
+                    i += 1;
+                }
             }
             _ => {}
         }
@@ -1105,15 +1093,26 @@ implement SupervisorHandle {
         let inner = &*self.inner;
 
         // Close admission while taking the snapshot, then sort and wait outside the lock.
-        let mut children: List<Shared<ChildState>> = {
+        let children: List<Shared<ChildState>> = {
             let registered = inner.children.write().unwrap();
             inner.is_running.store(false, MemoryOrdering.Release);
             (*registered).clone()
         };
-        children.sort_by(|a, b| a.get().spec.priority.cmp(&b.get().spec.priority));
+        let mut order: List<(UInt8, Int)> = [];
+        let mut index = 0;
+        while index < children.len() {
+            order.push((children[index].get().spec.priority, index));
+            index += 1;
+        }
+        order.sort_by(|left: &(UInt8, Int), right: &(UInt8, Int)| match left.0.cmp(&right.0) {
+            Ordering.Less => Ordering.Less,
+            Ordering.Greater => Ordering.Greater,
+            Ordering.Equal => left.1.cmp(&right.1),
+        });
 
         let mut result = Result.Ok(());
-        for child in children.iter() {
+        for (_, pos) in order {
+            let child = &children[pos];
             if let Result.Err(error) = child.stop(child.get().spec.shutdown_timeout_ms).await {
                 result = Result.Err(error);
             }
@@ -1127,14 +1126,7 @@ implement SupervisorHandle {
 
         let (child, run): (Shared<ChildState>, Shared<ChildRun>) = inner.prepare_run(child_id)?;
         let supervisor = self.clone();
-        let _ = spawn {
-            let reason = match catch_unwind(|| (child.get().factory)(run.stop.clone())) {
-                Result.Ok(reason) => reason,
-                Result.Err(info) => FailureReason.Panic(info.message),
-            };
-            run.finished.cancel();
-            supervisor.child_exited(child, run, reason).await;
-        };
+        let _ = spawn run_supervised_child(supervisor, child, run);
         Result.Ok(())
     }
 
@@ -1187,8 +1179,10 @@ implement SupervisorHandle {
 
         let child = inner.find_child(child_id);
 
-        let child_name = child.map(|c| c.get().spec.name.clone())
-            .unwrap_or_else(|| "unknown");
+        let child_name = match child {
+            Maybe.Some(c) => c.get().spec.name.clone(),
+            Maybe.None => "unknown",
+        };
 
         let escalation_reason = EscalationReason.RestartLimitExceeded {
             child_id: child_id,
@@ -1198,28 +1192,25 @@ implement SupervisorHandle {
             last_failure: reason.clone(),
         };
 
-        match inner.config.escalation {
+        let (node, ancestors) = self.escalation_destination();
+        let forwarded = !ancestors.is_empty();
+        let mut detail = escalation_reason.description();
+        for id in ancestors {
+            detail = f"sub-supervisor {id.raw()} escalated: {detail}";
+        }
+        match node.inner.config.escalation {
             EscalationPolicy.RestartSubtree => {
-                // Restart all children
-                self.restart_all_children(reason).await;
-            }
-            EscalationPolicy.EscalateToParent => {
-                // Notify parent (if any)
-                if let Maybe.Some(parent) = &inner.parent {
-                    parent.handle_child_escalation(self.id, escalation_reason).await;
+                if forwarded {
+                    node.restart_all_children(&FailureReason.ErrorExit(detail)).await;
                 } else {
-                    // No parent - log and terminate
-                    supervisor_log_escalation(&escalation_reason);
-                    self.shutdown().await.ok();
+                    node.restart_all_children(reason).await;
                 }
             }
-            EscalationPolicy.Terminate => {
-                // Shutdown entire tree
-                self.shutdown().await.ok();
-            }
-            EscalationPolicy.LogAndIgnore => {
-                // Just log
-                supervisor_log_escalation(&escalation_reason);
+            EscalationPolicy.Terminate => { let _ = node.shutdown().await; }
+            EscalationPolicy.LogAndIgnore => eprintln(&detail),
+            EscalationPolicy.EscalateToParent => {
+                eprintln(&detail);
+                let _ = node.shutdown().await;
             }
         }
     }
@@ -1228,106 +1219,102 @@ implement SupervisorHandle {
     async fn restart_all_children(&self, reason: &FailureReason) {
         let inner = &*self.inner;
 
-        // Get all children
-        let children = {
-            let children = inner.children.read().unwrap();
-            (*children).clone()
-        };
-
-        // Stop all in reverse order
-        for child in children.iter().rev() {
-            if child.stop(child.get().spec.shutdown_timeout_ms).await.is_err() {
-                return;
-            }
-            child.set_status(ChildStatus.Restarting);
-        }
-
-        // Restart all in original order; persist each event.
-        for child in children.iter() {
-            let event = child.record_restart(reason);
-            inner.append_restart_event(event);
-            if let Result.Err(_) = self.spawn_child(child.id).await {
-                child.set_status(ChildStatus.Failed);
-            }
-        }
+        self.restart_children(inner.child_snapshot(), 0, reason).await;
     }
 
     /// Internal: Restart failed child and all started after (RestForOne)
     async fn restart_rest_for_one(&self, failed_id: ChildId, reason: &FailureReason) {
         let inner = &*self.inner;
 
-        // Get children from failed onwards
-        let children_to_restart = {
-            let children = inner.children.read().unwrap();
-            let idx = children.position_by(|c| c.get().id == failed_id).unwrap_or(children.len());
-            children.slice(idx, children.len())
-        };
+        let children = inner.child_snapshot();
+        let mut first = 0;
+        while first < children.len() && children[first].get().id != failed_id {
+            first += 1;
+        }
+        self.restart_children(children, first, reason).await;
+    }
 
-        // Stop in reverse order
-        for child in children_to_restart.iter().rev() {
+    async fn restart_children(&self, children: List<Shared<ChildState>>, first: Int, reason: &FailureReason) {
+        let mut index = children.len();
+        while index > first {
+            index -= 1;
+            let child = &children[index];
             if child.stop(child.get().spec.shutdown_timeout_ms).await.is_err() {
                 return;
             }
             child.set_status(ChildStatus.Restarting);
         }
 
-        // Restart in original order; persist each event.
-        for child in children_to_restart.iter() {
+        while index < children.len() {
+            let child = &children[index];
             let event = child.record_restart(reason);
-            inner.append_restart_event(event);
+            self.inner.append_restart_event(event);
             if let Result.Err(_) = self.spawn_child(child.id).await {
                 child.set_status(ChildStatus.Failed);
             }
+            index += 1;
         }
     }
 
-    /// Handle escalation from a child supervisor
-    async fn handle_child_escalation(&self, child_sup_id: SupervisorId, reason: EscalationReason) {
-        let wrapped_reason = EscalationReason.SubSupervisorEscalation {
-            supervisor_id: child_sup_id,
-            reason: Heap.new(reason),
+    fn into_parent(self) -> Result<SupervisorHandle, SupervisorHandle> {
+        let saved: Maybe<Weak<SupervisorInner>> = {
+            let link = self.inner.parent.lock_recover();
+            (*link).clone()
         };
-
-        // Recursively apply our escalation policy
-        match self.inner.config.escalation {
-            EscalationPolicy.RestartSubtree => {
-                self.restart_all_children(&FailureReason.ErrorExit(
-                    wrapped_reason.description()
-                )).await;
-            }
-            EscalationPolicy.EscalateToParent => {
-                if let Maybe.Some(parent) = &self.inner.parent {
-                    parent.handle_child_escalation(self.id, wrapped_reason).await;
-                } else {
-                    supervisor_log_escalation(&wrapped_reason);
-                    self.shutdown().await.ok();
-                }
-            }
-            EscalationPolicy.Terminate => {
-                self.shutdown().await.ok();
-            }
-            EscalationPolicy.LogAndIgnore => {
-                supervisor_log_escalation(&wrapped_reason);
-            }
+        match saved {
+            Maybe.Some(weak) => match weak.upgrade() {
+                Maybe.Some(inner) => Result.Ok(SupervisorHandle { id: inner.get().id, inner }),
+                Maybe.None => Result.Err(self),
+            },
+            Maybe.None => Result.Err(self),
         }
     }
 
-    /// Link to parent supervisor (for hierarchical supervision)
-    public fn set_parent(&self, parent: SupervisorHandle) {
-        // Note: This requires interior mutability pattern
-        // In production, use a proper sync mechanism
-        let _ = parent;  // parent info stored separately via inner state
-        // SupervisorHandleOpaque is `is (Int)` per runtime/async_ops.vr:13
-        // — pass the address as an Int (no `*const Byte` round-trip).
-        // Pre-fix this used `as *const Byte` which mismatched the
-        // newtype's payload type (E400 on type-check).
-        unsafe {
-            supervisor_set_parent(
-                SupervisorHandleOpaque(self as Int),
-                SupervisorHandleOpaque(0),
-            );
+    /// Resolve the policy and keep its destination alive before releasing the hierarchy lock.
+    fn escalation_destination(&self) -> (SupervisorHandle, List<SupervisorId>) {
+        let _hierarchy = SUPERVISOR_HIERARCHY.lock_recover();
+        let mut path: List<SupervisorId> = [];
+        let mut node = self.clone();
+        loop {
+            if !(node.inner.config.escalation is EscalationPolicy.EscalateToParent) {
+                return (node, path);
+            }
+            let id = node.id;
+            node = match node.into_parent() {
+                Result.Ok(parent) => parent,
+                Result.Err(last) => return (last, path),
+            };
+            path.push(id);
         }
     }
+
+    /// Link to a live parent. A cycle is rejected before the existing link changes.
+    public fn set_parent(&self, parent: &SupervisorHandle) -> Result<(), SupervisorError> {
+        let _hierarchy = SUPERVISOR_HIERARCHY.lock_recover();
+        let mut node = parent.clone();
+        loop {
+            if node.inner.ptr_eq(&self.inner) {
+                return Result.Err(SupervisorError.InvalidSpec("supervisor parent cycle"));
+            }
+            node = match node.into_parent() {
+                Result.Ok(next) => next, Result.Err(_) => break,
+            };
+        }
+        let _ = self.inner.parent.replace_recover(Maybe.Some(parent.inner.downgrade()));
+        Result.Ok(())
+    }
+}
+
+async fn run_supervised_child(supervisor: SupervisorHandle, child: Shared<ChildState>, run: Shared<ChildRun>) {
+    let task: Result<FailureReason, PanicInfo> = catch_unwind_async(async || -> FailureReason {
+        (child.get().factory)(run.stop.clone()).await
+    }).await;
+    let reason = match task {
+        Result.Ok(reason) => reason,
+        Result.Err(info) => FailureReason.Panic(info.message().clone()),
+    };
+    run.finished.cancel();
+    supervisor.child_exited(child, run, reason).await;
 }
 
 // =============================================================================
@@ -1349,16 +1336,21 @@ public type SupervisorInner is {
     intensity: RestartIntensity,
 
     /// Restart history (circular buffer)
-    restart_history: RwLock<List<RestartEvent>>,
+    restart_history: Mutex<Deque<RestartEvent>>,
 
     /// Is supervisor running
     is_running: AtomicBool,
 
     /// Parent supervisor (for escalation)
-    parent: Maybe<SupervisorHandle>,
+    parent: Mutex<Maybe<Weak<SupervisorInner>>>,
 };
 
 implement SupervisorInner {
+    fn child_snapshot(&self) -> List<Shared<ChildState>> {
+        let children = self.children.read().unwrap();
+        (*children).clone()
+    }
+
     fn register(&self, child: Shared<ChildState>) -> Bool {
         let mut children = self.children.write().unwrap();
         let admitted = self.is_running.load(MemoryOrdering.Acquire);
@@ -1367,23 +1359,25 @@ implement SupervisorInner {
     }
 
     fn prepare_run(&self, id: ChildId) -> Result<(Shared<ChildState>, Shared<ChildRun>), SupervisorError> {
+        // Shutdown takes the write lock before closing admission; it must
+        // observe this generation or prevent it from starting.
         let children = self.children.read().unwrap();
-        if self.is_running.load(MemoryOrdering.Acquire) {
-            match children.find(|state| state.get().id == id) {
-                Maybe.Some(child) => match child.begin_run() {
-                    Result.Ok(run) => Result.Ok((child, run)),
-                    Result.Err(error) => Result.Err(error),
-                },
-                Maybe.None => Result.Err(SupervisorError.ChildNotFound(id)),
-            }
-        } else {
-            Result.Err(SupervisorError.ShuttingDown)
+        if !self.is_running.load(MemoryOrdering.Acquire) {
+            return Result.Err(SupervisorError.ShuttingDown);
         }
+        let index = child_index(&*children, id).ok_or(SupervisorError.ChildNotFound(id))?;
+        let child = children[index].clone();
+        let run = Shared.new(ChildRun { stop: CancellationToken.new(), finished: CancellationToken.new() });
+        child.begin_run(run.clone())?;
+        Result.Ok((child, run))
     }
 
     fn find_child(&self, id: ChildId) -> Maybe<Shared<ChildState>> {
         let children = self.children.read().unwrap();
-        children.find(|child| child.get().id == id)
+        match child_index(&*children, id) {
+            Maybe.Some(index) => Maybe.Some(children[index].clone()),
+            Maybe.None => Maybe.None,
+        }
     }
 
     public fn new(id: SupervisorId, config: SupervisorConfig) -> Self {
@@ -1392,33 +1386,31 @@ implement SupervisorInner {
             intensity: RestartIntensity.new(config.max_restarts, config.restart_window_secs),
             config: config,
             children: RwLock.new(List.new()),
-            restart_history: RwLock.new(List.new()),
+            restart_history: Mutex.new(Deque.new()),
             is_running: AtomicBool.new(true),
-            parent: Maybe.None,
+            parent: Mutex.new(Maybe.None),
         }
     }
 
-    /// Append a `RestartEvent` to the supervisor's history. Caps
-    /// the history at `RestartEvent.MAX_HISTORY` (100) by evicting
-    /// the oldest entry when full — matches the documented
-    /// "circular buffer" semantics on the field.
-    ///
-
-    /// Holds the write lock for the duration of the append; the
-    /// critical section is O(1) on average and does not perform
-    /// allocation when the cap is reached (the eviction is an
-    /// in-place rotation, not a re-allocation).
+    /// Append an event, evicting the oldest entry when the history is full.
     public fn append_restart_event(&self, event: RestartEvent) {
-        let mut history = self.restart_history.write().unwrap();
-        if history.len() >= RestartEvent.MAX_HISTORY {
-            // Evict oldest entry. remove(0) is O(n) but n is
-            // bounded by MAX_HISTORY (100); the absolute cost is
-            // ~100 element copies, negligible compared to the
-            // surrounding fault-handling work.
-            let _ = history.remove(0);
-        }
-        history.push(event);
+        let mut history = self.restart_history.lock_recover();
+        append_history(&mut *history, event);
     }
+}
+
+fn append_history(history: &mut Deque<RestartEvent>, event: RestartEvent) {
+    if history.len() == RestartEvent.MAX_HISTORY { let _ = history.pop_front(); }
+    history.push_back(event);
+}
+
+fn child_index(children: &List<Shared<ChildState>>, id: ChildId) -> Maybe<Int> {
+    let mut i = 0;
+    while i < children.len() {
+        if children[i].get().id == id { return Maybe.Some(i); }
+        i += 1;
+    }
+    Maybe.None
 }
 
 // =============================================================================
@@ -1440,7 +1432,7 @@ public type ChildState is {
     spec: ChildSpec,
 
     run: Mutex<Maybe<Shared<ChildRun>>>,
-    factory: fn(CancellationToken) -> FailureReason,
+    factory: async fn(CancellationToken) -> FailureReason,
 
     /// Current status (atomic)
     status: AtomicU8,
@@ -1470,12 +1462,8 @@ implement ChildState {
             spec.restart_window_secs,
         );
 
-        let wrapped: fn(CancellationToken) -> FailureReason = move |stop: CancellationToken| -> FailureReason {
-            if stop.is_cancelled() { return FailureReason.Cancelled; }
-            match select_either<CancelReason, T, CancelledFuture, F>(stop.cancelled(), factory()).await {
-                Either.Left(_) => FailureReason.Cancelled,
-                Either.Right(_) => FailureReason.NormalExit,
-            }
+        let wrapped: async fn(CancellationToken) -> FailureReason = async move |stop: CancellationToken| -> FailureReason {
+            supervise_attempt(factory, stop).await
         };
 
         Shared.new(Self {
@@ -1505,8 +1493,8 @@ implement ChildState {
         self.status.store(status.to_u8(), MemoryOrdering.Release);
     }
 
-    fn begin_run(&self) -> Result<Shared<ChildRun>, SupervisorError> {
-        let mut current = self.run.lock().unwrap_or_else(|p| p.into_inner());
+    fn begin_run(&self, run: Shared<ChildRun>) -> Result<(), SupervisorError> {
+        let mut current = self.run.lock_recover();
         let running = match &*current {
             Maybe.Some(previous) => !previous.finished.is_cancelled(),
             Maybe.None => false,
@@ -1514,17 +1502,14 @@ implement ChildState {
         if running {
             Result.Err(SupervisorError.SpawnFailed("child is still running"))
         } else {
-            let run = Shared.new(ChildRun {
-                stop: CancellationToken.new(), finished: CancellationToken.new(),
-            });
-            *current = Maybe.Some(run.clone());
+            *current = Maybe.Some(run);
             self.set_status(ChildStatus.Running);
-            Result.Ok(run)
+            Result.Ok(())
         }
     }
 
     fn should_monitor(&self, run: &Shared<ChildRun>) -> Bool {
-        let current = self.run.lock().unwrap_or_else(|p| p.into_inner());
+        let current = self.run.lock_recover();
         match &*current {
             Maybe.Some(active) => active.ptr_eq(run) && !run.stop.is_cancelled(),
             Maybe.None => false,
@@ -1532,9 +1517,9 @@ implement ChildState {
     }
 
     async fn stop(&self, timeout_ms: UInt32) -> Result<(), SupervisorError> {
-        let current = {
-            let slot = self.run.lock().unwrap_or_else(|p| p.into_inner());
-            slot.clone()
+        let current: Maybe<Shared<ChildRun>> = {
+            let slot = self.run.lock_recover();
+            (*slot).clone()
         };
         if let Maybe.Some(run) = current {
             run.stop.cancel();
@@ -1551,7 +1536,7 @@ implement ChildState {
             if !acknowledged && !finished.is_cancelled() {
                 return Result.Err(SupervisorError.ShutdownTimedOut(self.id));
             }
-            let slot = self.run.lock().unwrap_or_else(|p| p.into_inner());
+            let slot = self.run.lock_recover();
             if let Maybe.Some(ref active) = *slot {
                 if active.ptr_eq(&run) { self.set_status(ChildStatus.Stopped); }
             }
@@ -1603,23 +1588,35 @@ implement ChildState {
 // Global Supervisor Registry
 // =============================================================================
 
+async fn supervise_attempt<F: Future<Output = T>, T>(factory: fn() -> F, stop: CancellationToken) -> FailureReason {
+    if stop.is_cancelled() { return FailureReason.Cancelled; }
+    let operation = factory();
+    select biased {
+        _ = stop.cancelled().await => FailureReason.Cancelled,
+        _ = operation.await => FailureReason.NormalExit,
+    }
+}
+
 /// Global root supervisor (lazily initialized)
 static ROOT_SUPERVISOR: OnceLock<SupervisorHandle> = OnceLock.new();
 
 /// Get the global root supervisor
 public fn root_supervisor() -> &SupervisorHandle {
-    ROOT_SUPERVISOR.get_or_init(|| {
-        SupervisorHandle.root(SupervisorConfig.one_for_one("root"))
-    })
+    if let Maybe.Some(root) = ROOT_SUPERVISOR.get() { return root; }
+    let root = SupervisorHandle.root(SupervisorConfig.one_for_one("root"));
+    match ROOT_SUPERVISOR.try_get_or_set(root) {
+        Result.Ok(published) => published,
+        Result.Err(_) => ROOT_SUPERVISOR.get().expect("root supervisor was published"),
+    }
 }
 
-/// Spawn a supervised task with default specification
-public async fn spawn_supervised<F, T>(future: F) -> Result<ChildId, SupervisorError>
+/// Run a fresh task on the first attempt and on each transient restart.
+public async fn spawn_supervised<F, T>(future_factory: fn() -> F) -> Result<ChildId, SupervisorError>
 where type
     F: Future<Output = T> + Send,
     T: Send,
 {
-    root_supervisor().supervise(|| future, ChildSpec.default()).await
+    root_supervisor().supervise(future_factory, ChildSpec.default()).await
 }
 
 /// Spawn a permanent worker (always restarts)
@@ -1640,15 +1637,11 @@ where type
 /// Spawn a temporary task (never restarts)
 public async fn spawn_temporary<F, T>(
     name: Text,
-    future: F,
+    future_factory: fn() -> F,
 ) -> Result<ChildId, SupervisorError>
 where type
     F: Future<Output = T> + Send,
     T: Send,
 {
-    root_supervisor().supervise(|| future, ChildSpec.temporary(name)).await
+    root_supervisor().supervise(future_factory, ChildSpec.temporary(name)).await
 }
-
-// =============================================================================
-// Async Helper
-// =============================================================================
