@@ -22,7 +22,9 @@ mount core.sys.linux.signal_watch.SignalWatch;
 mount core.sys.darwin.signal_watch.SignalWatch;
 
 @cfg(target_os = "linux")
-mount super.linux.syscall.{kill, getpid, syscall_raw, SYS_RT_SIGACTION};
+mount core.sys.linux.arch.SYS_RT_SIGACTION;
+@cfg(target_os = "linux")
+mount core.sys.linux.syscall.{kill, getpid, syscall_raw};
 
 // =============================================================================
 // Signal Types
@@ -407,7 +409,7 @@ pub(in core) fn register_signal_guard(sig: Signal, handler: fn()) -> Result<UInt
         return Result.Ok(generation);
     }
     @cfg(not(any(target_os = "linux", target_os = "macos")))
-    { Result.Err(SignalError.Unsupported(sig)) }
+    { return Result.Err(SignalError.Unsupported(sig)); }
 }
 
 /// Restore the previous OS disposition only if this generation still owns it.
@@ -424,7 +426,7 @@ pub(in core) fn close_signal_guard(sig: Signal, generation: UInt64) -> Result<()
         return Result.Ok(());
     }
     @cfg(not(any(target_os = "linux", target_os = "macos")))
-    { Result.Err(SignalError.Unsupported(sig)) }
+    { return Result.Err(SignalError.Unsupported(sig)); }
 }
 
 @cfg(any(target_os = "linux", target_os = "macos"))
@@ -512,7 +514,7 @@ fn set_disposition(sig: Signal, ignored: Bool) -> Result<(), SignalError> {
         return Result.Ok(());
     }
     @cfg(not(any(target_os = "linux", target_os = "macos")))
-    { Result.Err(SignalError.Unsupported(sig)) }
+    { return Result.Err(SignalError.Unsupported(sig)); }
 }
 
 /// Send a signal to the current process.
@@ -535,7 +537,7 @@ public fn raise_signal(sig: Signal) -> Result<(), SignalError> {
         };
     }
     @cfg(not(any(target_os = "linux", target_os = "macos")))
-    { Result.Err(SignalError.Unsupported(sig)) }
+    { return Result.Err(SignalError.Unsupported(sig)); }
 }
 
 // =============================================================================
