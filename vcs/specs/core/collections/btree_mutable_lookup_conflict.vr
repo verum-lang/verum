@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @level: L2
+// @tags: collections, btree, cbgr
+// @expected-error: E310
+
+module btree_mutable_lookup_conflict;
+mount core.collections.btree.BTreeMap;
+
+fn keep_value(map: &mut BTreeMap<Int, Int>, key: &Int) -> Int {
+    let value = map.get_mut(key).expect("missing key");
+    let _ = map.get_mut(key);
+    *value
+}

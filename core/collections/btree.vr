@@ -154,7 +154,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     /// Returns a mutable reference to the value corresponding to the key.
     public fn get_mut(&mut self, key: &K) -> Maybe<&mut V> {
         match &mut self.root {
-            Maybe.Some(node) => self.search_node_mut(node, key),
+            Maybe.Some(root) => BTreeNode<K, V>.lookup_mut(root.as_mut(), key),
             Maybe.None       => Maybe.None,
         }
     }
@@ -519,34 +519,6 @@ implement<K: Ord, V> BTreeMap<K, V> {
         }
 
         self.search_node_kv(&node.children[i], key)
-    }
-
-    fn search_node_mut(&mut self, node: &mut Heap<BTreeNode<K, V>>, key: &K) -> Maybe<&mut V> {
-        let mut i = 0;
-        let keys_len = node.keys.len();
-        while i < keys_len {
-            if *key > node.keys[i] {
-                i = i + 1;
-            } else {
-                break;
-            }
-        }
-
-        let found = if i < keys_len {
-            *key == node.keys[i]
-        } else {
-            false
-        };
-
-        if found {
-            return Maybe.Some(&mut node.values[i]);
-        }
-
-        if node.is_leaf {
-            return Maybe.None;
-        }
-
-        self.search_node_mut(&mut node.children[i], key)
     }
 
     fn take_only_entry(&mut self) -> Maybe<(K, V)> {
@@ -1180,6 +1152,13 @@ implement<K: Ord, V> BTreeNode<K, V> {
         let prior: Maybe<(K, V)> = BTreeNode<K, V>.remove_key(node.children[at].as_mut(), key);
         if prior.is_some() { BTreeNode<K, V>.repair_child(node, at); }
         prior
+    }
+
+    fn lookup_mut<'a>(node: &'a mut BTreeNode<K, V>, key: &K) -> Maybe<&'a mut V> {
+        let (at, found) = BTreeNode<K, V>.position(node, key);
+        if found { return Maybe.Some(&mut node.values[at]); }
+        if node.is_leaf { return Maybe.None; }
+        BTreeNode<K, V>.lookup_mut(node.children[at].as_mut(), key)
     }
 
     fn lookup(node: &BTreeNode<K, V>, key: &K) -> Maybe<V> {
