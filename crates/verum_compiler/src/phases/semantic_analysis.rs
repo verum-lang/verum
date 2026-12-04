@@ -324,8 +324,12 @@ impl SemanticAnalysisPhase {
                 .thread_name(|index| format!("verum-source-{index}"))
                 .build()?;
             let mut outcomes: List<_> = selected.iter().map(|_| SourceCheckOutcome::default()).collect();
+            // Pull one owner at a time so an expensive source cannot strand
+            // the rest of a worker's partition. Outcomes retain catalogue order.
+            let mut work: List<_> = selected.iter_mut().zip(outcomes.iter_mut()).collect();
+            work.sort_unstable_by_key(|(source, _)| std::cmp::Reverse(source.2.span.len()));
             pool.install(|| {
-                selected.par_iter_mut().zip(outcomes.par_iter_mut())
+                work.into_iter().par_bridge()
                     .for_each(|(source, outcome)| *outcome = check(source));
             });
             outcomes
