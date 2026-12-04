@@ -185,31 +185,44 @@ type Driver is protocol {
 };
 
 // Polling owns the child and its context until a pending child moves back into its slot.
-type PollFrame<F> is { future: F, cx: Context };
+type affine PendingSlot<F> is { child: Maybe<F> };
+implement<F> PendingSlot<F> {
+    fn into_future(self) -> F {
+        match self {
+            PendingSlot { child: Maybe.Some(value) } => value,
+            PendingSlot { child: Maybe.None } => unreachable(),
+        }
+    }
+}
+
+type affine PollFrame<F> is { future: F, cx: Context };
+implement<F> PollFrame<F> {
+    fn into_future(self) -> F {
+        let PollFrame { future, cx: _ } = self;
+        future
+    }
+}
+
 implement<F: Future> Driver for PollFrame<F> {
     type Output = F.Output;
     fn poll_inner(&mut self) -> Poll<F.Output> { self.future.poll(&mut self.cx) }
 }
 
-fn poll_woken<F: Future>(future: F, wake: &Waker) -> Step<F, F.Output> {
-    let frame = PollFrame { future, cx: Context.from_waker(wake) };
-    match frame.step() {
-        Step.Waiting(PollFrame { future, cx: _ }) => Step.Waiting(future),
-        Step.Finished(value) => Step.Finished(value),
-    }
+fn poll_woken<F: Future>(pending: PendingSlot<F>, wake: &Waker) -> Step<PollFrame<F>, F.Output> {
+    let frame = PollFrame { future: pending.into_future(), cx: Context.from_waker(wake) };
+    frame.step()
 }
 
-fn poll_slot<F: Future>(slot: &mut Maybe<F>, wake: &Waker) -> Maybe<F.Output> {
-    match slot.take() {
-        Maybe.None => Maybe.None,
-        Maybe.Some(future) => match poll_woken(future, wake) {
-            Step.Waiting(pending) => {
-                let previous = core.base.memory.replace(slot, Maybe.Some(pending));
-                core.base.memory.drop(previous);
-                Maybe.None
-            }
-            Step.Finished(value) => Maybe.Some(value),
+public(in super) fn poll_slot<F: Future>(slot: &mut Maybe<F>, wake: &Waker) -> Maybe<F.Output> {
+    if slot.is_none() { return Maybe.None; }
+    let pending: PendingSlot<F> = PendingSlot { child: slot.take() };
+    match poll_woken(pending, wake) {
+        Step.Waiting(frame) => {
+            let old: Maybe<F> = @intrinsic("replace", slot, Maybe.Some(frame.into_future()));
+            core.base.memory.drop(old);
+            Maybe.None
         }
+        Step.Finished(value) => Maybe.Some(value),
     }
 }
 

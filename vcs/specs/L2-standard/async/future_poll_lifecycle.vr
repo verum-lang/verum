@@ -1,0 +1,84 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, future, join, select, ownership
+// @description: Pending children remain live until they finish or lose a race.
+// @expected-exit: 0
+module verification.future_poll_lifecycle;
+
+mount core.async.future.{Future, Join2, SelectResult, join, select as race};
+mount core.async.poll.Poll;
+mount core.async.waker.{Context, noop_waker};
+mount core.sync.{AtomicInt, MemoryOrdering};
+
+static DROPS: AtomicInt = AtomicInt.new(0);
+
+type Job is { waiting: Bool, value: Int, weight: Int };
+
+implement Drop for Job {
+    fn drop(&mut self) { let _ = DROPS.fetch_add(self.weight, MemoryOrdering.SeqCst); }
+}
+
+implement Future for Job {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if self.waiting {
+            self.waiting = false;
+            Poll.Pending
+        } else { Poll.Ready(self.value) }
+    }
+}
+
+type Cursor is { both: Join2<Job, Job>, cx: Context };
+
+fn advance(cursor: &mut Cursor) -> Poll<(Int, Int)> { cursor.both.poll(&mut cursor.cx) }
+
+fn probe_pending() -> Int {
+    DROPS.store(0, MemoryOrdering.SeqCst);
+    let wake = noop_waker();
+    let mut cursor = Cursor {
+        cx: Context.from_waker(&wake),
+        both: join(Job { waiting: true, value: 41, weight: 1 }, Job { waiting: true, value: 32, weight: 10 }),
+    };
+    let constructed = DROPS.load(MemoryOrdering.SeqCst);
+    assert(advance(&mut cursor) is Poll.Pending);
+    assert_eq(DROPS.load(MemoryOrdering.SeqCst), constructed);
+    let total = match advance(&mut cursor) {
+        Poll.Ready((left, right)) => left + right,
+        Poll.Pending => return -1,
+    };
+    assert_eq(DROPS.load(MemoryOrdering.SeqCst) - constructed, 11);
+    total
+}
+
+fn probe_cancel() -> Int {
+    DROPS.store(0, MemoryOrdering.SeqCst);
+    let first = race(Job { waiting: true, value: 10, weight: 1 }, Job { waiting: false, value: 73, weight: 10 });
+    let constructed = DROPS.load(MemoryOrdering.SeqCst);
+    let ready: SelectResult<Int, Int> = async { first.await };
+    assert_eq(DROPS.load(MemoryOrdering.SeqCst) - constructed, 11);
+    match ready { SelectResult.Right(value) => value, SelectResult.Left(_) => -1 }
+}
+
+type Readout is { amount: Int };
+
+implement Future for Readout {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> { Poll.Ready(self.amount) }
+}
+
+fn probe_copy() -> Int {
+    let pair = join(Readout { amount: 40 }, Readout { amount: 33 });
+    let second = pair;
+    let (a, b) = async { pair.await };
+    let (c, d) = async { second.await };
+    assert_eq(a, c);
+    assert_eq(b, d);
+    a + b
+}
+
+fn main() {
+    assert_eq(probe_pending(), 73);
+    assert_eq(probe_cancel(), 73);
+    assert_eq(probe_copy(), 73);
+}
