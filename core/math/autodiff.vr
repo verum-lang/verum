@@ -313,7 +313,10 @@ where
         let tape: Int = @vbc(GRAD_END, value);
         @vbc(GRAD_BACKWARD, tape, 1.0)
     };
-    move |point: &Vector<Float>| -> Matrix<Float> { jacobian(gradient, point) }
+    move |point: &Vector<Float>| -> Matrix<Float> {
+        let transform = &gradient;
+        jacobian(|probe: &Vector<Float>| -> Vector<Float> { (*transform)(probe) }, point)
+    }
 }
 
 // Compute Hessian-vector product efficiently
