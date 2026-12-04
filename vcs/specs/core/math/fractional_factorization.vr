@@ -1,0 +1,44 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, linalg, lu, qr, cholesky
+module external.fractional_factors;
+mount core.math.linalg.{Matrix, Vector, solve, qr, qr_solve, cholesky, cholesky_solve};
+fn near(a: Float, b: Float) -> Bool { (a - b).abs() < 1e-12 }
+
+fn probe_lu_subunit_pivot() -> Int {
+    let a = Matrix.from_data([0.0, 0.5, 0.25, 0.25], 2, 2);
+    let b = Vector.from_list([-0.5, 0.25]);
+    match solve<Float,Float>(&a, &b) {
+        Maybe.Some(x) => if near(x.get(0), 2.0) && near(x.get(1), -1.0) { 73 } else { 1 },
+        Maybe.None => 2,
+    }
+}
+
+fn probe_negative_householder_direction() -> Int {
+    let a = Matrix.from_data([-0.125, 0.0, 0.5, 0.25, 0.25, 0.25], 3, 2);
+    let b = Vector.from_list([-0.25, 0.75, 0.25]);
+    let factors = qr<Float>(&a);
+    let x = qr_solve<Float>(&factors, &b);
+    if near(x.get(0), 2.0) && near(x.get(1), -1.0) { 73 } else { 1 }
+}
+
+fn probe_positive_subunit_cholesky() -> Int {
+    let a = Matrix.from_data([0.25, 0.125, 0.125, 0.3125], 2, 2);
+    let b = Vector.from_list([0.375, -0.0625]);
+    match cholesky<Float>(&a) {
+        Maybe.Some(factors) => {
+            let x = cholesky_solve<Float>(&factors, &b);
+            if near(x.get(0), 2.0) && near(x.get(1), -1.0) { 73 } else { 1 }
+        },
+        Maybe.None => 2,
+    }
+}
+
+fn main() -> Int {
+    assert(probe_lu_subunit_pivot() == 73);
+    assert(probe_negative_householder_direction() == 73);
+    assert(probe_positive_subunit_cholesky() == 73);
+    0
+}

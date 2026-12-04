@@ -1012,7 +1012,7 @@ public fn lu<T: Field + Normed<R>, R: RealField>(a: &Matrix<T>) -> LUDecompositi
         let mut largest = factors[k * n + k].abs();
         for row in (k + 1)..m {
             let norm = factors[row * n + k].abs();
-            if norm > largest { largest = norm; pivot_row = row; }
+            if real_greater(&norm, &largest) { largest = norm; pivot_row = row; }
         }
         let pivot = factors[pivot_row * n + k];
         if pivot.is_zero() { continue; }
@@ -1133,7 +1133,7 @@ public fn qr<T: RealField>(a: &Matrix<T>) -> QRDecomposition<T> {
         }
         if length.is_zero() { continue; }
         let first = work[k * width + k];
-        let sign = if first >= T.zero() { T.one() } else { -T.one() };
+        let sign = if real_greater(&T.zero(), &first) { -T.one() } else { T.one() };
         let direction: List<T> = [
             if i == k { first / length + sign } else { work[i * width + k] / length }
             for i in k..rows
@@ -1193,7 +1193,7 @@ public fn qr_solve<T: RealField>(decomp: &QRDecomposition<T>, b: &Vector<T>) -> 
         }
         let diagonal = decomp.r.data[i * n + i];
         let mut solution = T.zero();
-        if diagonal.abs() > T.epsilon() { solution = sum / diagonal; }
+        if real_greater(&diagonal.abs(), &T.epsilon()) { solution = sum / diagonal; }
         backward.insert(step, solution);
     }
     let answer: List<T> = [backward[n - 1 - i] for i in 0..n];
@@ -1220,7 +1220,7 @@ public fn cholesky<T: RealField>(a: &Matrix<T>) -> Maybe<CholeskyDecomposition<T
                     sum = sum - lower[i * n + k] * lower[j * n + k];
                 }
                 if i == j {
-                    if sum <= T.zero() { return Maybe.None; }
+                    if !real_greater(&sum, &T.zero()) { return Maybe.None; }
                     value = sum.sqrt();
                 } else {
                     value = sum / lower[j * n + j];
