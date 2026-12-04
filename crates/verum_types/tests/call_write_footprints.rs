@@ -3040,3 +3040,50 @@ fn a_closed_generic_field_is_checked_at_the_callers_instantiation() {
         }
     }
 }
+
+#[test]
+fn consuming_a_cursor_moves_stored_elements_without_lending_its_allocation() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    let read = declaration(include_str!("../../../core/intrinsics/memory.vr"), "list_storage_read");
+    let common = "mount core.collections.list.List;
+        type Samples is protocol { type Item; fn next(&mut self)->Self.Item; };
+        fn finish<S:Samples>(mut source:S)->S.Item {source.next()}";
+    let stored = "mount core.intrinsics.memory.{list_storage_read as load_item};
+        type Shelf<T> is {items:List<T>, index:Int};
+        implement<T> Samples for Shelf<T> {
+            type Item=T;
+            fn next(&mut self)->T {
+                let item=unsafe {load_item(&self.items,self.index)};
+                self.index+=1; item
+            }
+        }";
+    let spelling = "type Shelf is {items:List<Int>, index:Int};
+        unsafe fn load_item(items:&List<Int>, pos:Int)->&Int { &items[pos] }
+        implement Samples for Shelf {
+            type Item=&Int;
+            fn next(&mut self)->&Int {
+                let item=unsafe {load_item(&self.items,self.index)};
+                self.index+=1; item
+            }
+        }";
+    for (provider, client, expected) in [
+        (stored, "fn keep(outside:&Int)->(Int,&Int) {
+             let items:List<(Int,&Int)> = [(7,outside)]; finish(Shelf{items,index:0})
+         }", None),
+        (stored, "fn expired()->(Int,&Int) {
+             let short=9; let items:List<(Int,&Int)> = [(7,&short)]; finish(Shelf{items,index:0})
+         }", Some("`short` does not live long enough")),
+        (spelling, "fn expired()->&Int {let items:List<Int> = [17]; finish(Shelf{items,index:0})}",
+         Some("returns without borrowing the consumed receiver")),
+    ] {
+        let errors = registered_errors([
+            ("core.collections.list", list.into()),
+            ("core.intrinsics.memory", format!("mount core.collections.list.List; {read}").into()),
+            ("consumer", format!("{common} {provider} {client}").into()),
+        ]);
+        match expected {
+            Some(message) => assert!(errors.iter().any(|error| error.contains(message)), "{errors:?}"),
+            None => assert!(errors.is_empty(), "{errors:?}"),
+        }
+    }
+}

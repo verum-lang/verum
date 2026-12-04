@@ -2631,6 +2631,18 @@ impl TypeChecker {
         Some((operation, positions))
     }
 
+    /// Interpret a selected, non-destructive read in its caller's declaration.
+    pub(super) fn selected_owned_slot_read(
+        &self,
+        span: verum_ast::Span,
+    ) -> Option<(verum_common::well_known_types::WellKnownType, [usize; 2])> {
+        let Type::Function { params, return_type, .. } = self.type_registry.lookup_call_target(span)?
+        else { return None };
+        let (carrier, false, positions, _) = self.slot_read_signature(span, params, return_type)?
+        else { return None };
+        Some((carrier, positions))
+    }
+
     pub(super) fn direct_owned_slot_write(
         &self,
         span: verum_ast::Span,
@@ -2870,7 +2882,7 @@ impl TypeChecker {
         self.ctx.env.collection_element_origins(&backing)
     }
 
-    fn stored_slot_origins(&mut self, backing: &RecordReceiver, element: &Type, span: verum_ast::Span) -> Option<List<RecordReceiver>> {
+    pub(super) fn stored_slot_origins(&mut self, backing: &RecordReceiver, element: &Type, span: verum_ast::Span) -> Option<List<RecordReceiver>> {
         if !self.carries_stored_loan(element) {
             return Some(List::new());
         }
@@ -2894,6 +2906,21 @@ impl TypeChecker {
         self.ctx.env.collection_element_origins(backing)
     }
 
+    fn slot_read_signature(
+        &self,
+        span: verum_ast::Span,
+        params: &[Type],
+        result: &Type,
+    ) -> Option<(verum_common::well_known_types::WellKnownType, bool, [usize; 2], Type)> {
+        let (operation, positions) = self.direct_slot_operation(span, 2)?;
+        let (carrier, take) = operation.owned_slot_read_carrier()?;
+        let [owner, index] = positions.as_slice() else { return None };
+        let element = self.owned_slot_element(params.get(*owner)?, carrier, take, span)?;
+        (self.types_equivalent(&element, result)
+            && self.types_equivalent(params.get(*index)?, &Type::Int))
+            .then_some((carrier, take, [*owner, *index], element))
+    }
+
     pub(super) fn imported_slot_read_origins(
         &mut self,
         span: verum_ast::Span,
@@ -2901,24 +2928,11 @@ impl TypeChecker {
         params: &[Type],
         result: &Type,
     ) -> Option<List<RecordReceiver>> {
-        let (operation, positions) = self.direct_slot_operation(span, 2)?;
-        let (carrier, take) = operation.owned_slot_read_carrier()?;
-        let [owner, index] = positions.as_slice() else {
-            return None;
-        };
-        if args
-            .iter()
-            .any(|argument| self.deref_adjustments.contains_key(&argument.span))
-        {
+        if args.iter().any(|argument| self.deref_adjustments.contains_key(&argument.span)) {
             return None;
         }
-        let element = self.owned_slot_element(params.get(*owner)?, carrier, take, span)?;
-        if !self.types_equivalent(&element, result)
-            || !self.types_equivalent(params.get(*index)?, &Type::Int)
-        {
-            return None;
-        }
-        self.slot_value_origins(args.get(*owner)?, &element, take)
+        let (_, take, [owner, _], element) = self.slot_read_signature(span, params, result)?;
+        self.slot_value_origins(args.get(owner)?, &element, take)
     }
 
     /// A registered exchange returns the old value already present in its

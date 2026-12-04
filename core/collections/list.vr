@@ -3229,11 +3229,9 @@ implement<T> Iterator for IntoList<T> {
         if self.idx >= self.back {
             return Maybe.None;
         }
-        unsafe {
-            let item: T = list_storage_read(&self.list, self.idx);
-            self.idx = self.idx + 1;
-            Maybe.Some(item)
-        }
+        let item = unsafe { list_storage_read(&self.list, self.idx) };
+        self.idx = self.idx + 1;
+        Maybe.Some(item)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {

@@ -794,6 +794,7 @@ fn append_value(
         Binary(BinOp),
         Choice,
         Index,
+        StoredElement(usize, List<Text>, verum_common::well_known_types::WellKnownType),
         BorrowIndex { bounds: usize, range: bool, mutable: bool },
     }
     let mut pending = List::from_iter([Step::Enter(value)]);
@@ -864,8 +865,21 @@ fn append_value(
                     ReturnedValueNode::Literal(checker.infer_literal(literal))
                 }
                 ExprKind::Unsafe(block) if block.stmts.is_empty() => {
+                    let returned = unparen(block.expr.as_deref()?);
+                    if let ExprKind::Call { args, .. } = &returned.kind
+                        && let Some((carrier, [owner, index])) = checker.selected_owned_slot_read(returned.span)
+                    {
+                        if args.len() != 2 || args.iter().any(|arg| checker.deref_adjustments.contains_key(&arg.span)) {
+                            return None;
+                        }
+                        let (input, fields, mutable) = borrowed_input_path(args.get(owner)?, bindings, nodes)?;
+                        if mutable || fields.is_empty() { return None; }
+                        pending.push(Step::StoredElement(input, fields, carrier));
+                        pending.push(Step::Enter(args.get(index)?));
+                        continue;
+                    }
                     let ExprKind::MetaFunction { name, args, parenthesized: true } =
-                        &unparen(block.expr.as_deref()?).kind else { return None; };
+                        &returned.kind else { return None; };
                     let operation = super::callable_properties::intrinsic_operation_name(&name.name, args)?;
                     let operation = verum_vbc::intrinsics::lookup_intrinsic(&operation)?;
                     if !matches!(operation.intrinsic.strategy, verum_vbc::intrinsics::registry::CodegenStrategy::RetainCopy) {
@@ -1038,6 +1052,9 @@ fn append_value(
                 let bounds = values.split_off(start);
                 ReturnedValueNode::BorrowedIndex { source: values.pop()?, bounds, range, mutable }
             }
+            Step::StoredElement(input, fields, carrier) => ReturnedValueNode::StoredElement {
+                input, fields, index: values.pop()?, carrier,
+            },
             Step::Index => {
                 let index = values.pop()?;
                 let source = values.pop()?;
@@ -1630,6 +1647,7 @@ impl TypeChecker {
                 | ReturnedValueNode::BorrowedIndex { source, .. } => mark(*source)?,
                 ReturnedValueNode::RetainedCopy { handle, .. } => mark(*handle)?,
                 ReturnedValueNode::BorrowedField { input, .. }
+                | ReturnedValueNode::StoredElement { input, .. }
                 | ReturnedValueNode::BorrowedVariant { input, .. } => mark(*input)?,
                 ReturnedValueNode::Choice { arms, .. } => {
                     for arm in arms { mark(*arm)?; }
@@ -1678,6 +1696,20 @@ impl TypeChecker {
                     self.read_value_origins(
                         facts.nodes.get(*handle)?.clone(), values.get(*handle)?.clone(), span, true,
                     )?.1
+                }
+                ReturnedValueNode::StoredElement { input, fields, .. } => {
+                    if needed[index] {
+                        let bases = values.get(*input)?;
+                        if bases.is_empty() { return None; }
+                        for base in bases {
+                            let mut backing = base.clone();
+                            backing.fields.extend(fields.iter().cloned());
+                            for origin in self.stored_slot_origins(&backing, ty, span)? {
+                                if !origins.contains(&origin) { origins.push(origin); }
+                            }
+                        }
+                    }
+                    origins
                 }
                 ReturnedValueNode::BorrowedIndex { source, .. } => values.get(*source)?.clone(),
                 ReturnedValueNode::BorrowedField { input, fields, .. } => {
@@ -1960,6 +1992,8 @@ impl TypeChecker {
             let known = |part: &usize| outside.get(*part) == Some(&true);
             let independent = !self.carries_stored_loan(ty) || match node {
                 Node::Parameter(input) => matches!(allowed, ResultInputs::ExcludingArgument(arg) if arg != *input),
+                Node::StoredElement { input, .. } => matches!(allowed, ResultInputs::ReceiverPayload | ResultInputs::ReceiverAndPayload)
+                    && matches!(body.nodes.get(*input), Some(Node::Receiver)),
                 Node::BorrowedField { input, .. } => matches!(allowed, ResultInputs::ReceiverPlace | ResultInputs::ReceiverAndPayload)
                     && matches!(body.nodes.get(*input), Some(Node::Receiver)),
                 Node::Field {source, ..} | Node::TupleIndex {source, ..} => {
@@ -2362,6 +2396,13 @@ impl TypeChecker {
                     };
                     let place = if *range { Type::Slice { element } } else { *element };
                     Type::reference(*mutable, place)
+                }
+                ReturnedValueNode::StoredElement { input, fields, index, carrier } => {
+                    if nodes.get(*index)? != &Type::Int { return None; }
+                    let field = self.borrowed_input_field_type(nodes.get(*input)?, false, fields, span)?;
+                    let (owner, [value]) = self.conversion_nominal_head(&field)? else { return None; };
+                    if self.declared_runtime_storage_carrier(&owner)? != *carrier { return None; }
+                    value.clone()
                 }
                 ReturnedValueNode::Index { source, index } => {
                     if nodes.get(*index)? != &Type::Int { return None; }

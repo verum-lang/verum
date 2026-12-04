@@ -1,0 +1,15 @@
+module core.collections.tests.list_owning_cursor;
+mount core.base.iterator.{FromIterator, IntoIterator};
+
+@test
+fn test_collecting_external_references_from_an_owned_list() {
+    let left = 31;
+    let right = 42;
+    let pairs: List<(Int, &Int)> = [(4, &left), (9, &right)];
+    let result: List<(Int, &Int)> = List.from_iter(pairs.into_iter());
+    assert(result.len() == 2);
+    let a = result[0];
+    let b = result[1];
+    assert(a.0 == 4 && *a.1 == left);
+    assert(b.0 == 9 && *b.1 == right);
+}
