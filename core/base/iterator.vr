@@ -1987,17 +1987,38 @@ implement<I: Iterator, P: fn(&I.Item) -> Bool> Iterator for SkipWhileIter<I, P> 
     }
 }
 
+fn advance_chain<T, A: Iterator<Item = T>, B: Iterator<Item = T>>(
+    first: &mut Maybe<A>, second: &mut B,
+) -> Maybe<T> {
+    match advance_fused<A>(first) {
+        Maybe.Some(item) => return Maybe.Some(item),
+        Maybe.None => {},
+    };
+    second.next()
+}
+
+fn poll_inner_cursor_back<I: DoubleEndedIterator>(slot: &mut Maybe<I>) -> Maybe<I.Item> {
+    match slot.as_mut() {
+        Maybe.Some(cursor) => cursor.next_back(),
+        Maybe.None => Maybe.None,
+    }
+}
+
+fn advance_chain_back<T, A: DoubleEndedIterator<Item = T>, B: DoubleEndedIterator<Item = T>>(
+    first: &mut Maybe<A>, second: &mut B,
+) -> Maybe<T> {
+    match second.next_back() {
+        Maybe.Some(item) => return Maybe.Some(item),
+        Maybe.None => {},
+    };
+    poll_inner_cursor_back<A>(first)
+}
+
 implement<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for ChainIter<A, B> {
     type Item = T;
 
     fn next(&mut self) -> Maybe<T> {
-        if let Maybe.Some(ref mut first) = self.first {
-            if let Maybe.Some(x) = first.next() {
-                return Maybe.Some(x);
-            }
-            self.first = Maybe.None;
-        }
-        self.second.next()
+        advance_chain<T, A, B>(&mut self.first, &mut self.second)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -2019,13 +2040,7 @@ implement<T, A: Iterator<Item = T>, B: Iterator<Item = T>> Iterator for ChainIte
 
 implement<T, A: DoubleEndedIterator<Item = T>, B: DoubleEndedIterator<Item = T>> DoubleEndedIterator for ChainIter<A, B> {
     fn next_back(&mut self) -> Maybe<T> {
-        match self.second.next_back() {
-            Maybe.Some(x) => Maybe.Some(x),
-            Maybe.None => match self.first {
-                Maybe.Some(ref mut first) => first.next_back(),
-                Maybe.None => Maybe.None,
-            },
-        }
+        advance_chain_back<T, A, B>(&mut self.first, &mut self.second)
     }
 }
 
@@ -2270,18 +2285,21 @@ implement<I: Iterator> Iterator for FuseIter<I> {
     }
 }
 
+fn advance_fused_back<I: DoubleEndedIterator>(slot: &mut Maybe<I>) -> Maybe<I.Item> {
+    match slot.as_mut() {
+        Maybe.Some(cursor) => match cursor.next_back() {
+            Maybe.Some(item) => return Maybe.Some(item),
+            Maybe.None => {},
+        },
+        Maybe.None => return Maybe.None,
+    };
+    core.base.memory.drop(slot.take());
+    Maybe.None
+}
+
 implement<I: DoubleEndedIterator> DoubleEndedIterator for FuseIter<I> {
     fn next_back(&mut self) -> Maybe<I.Item> {
-        match self.iter {
-            Maybe.Some(ref mut inner) => match inner.next_back() {
-                Maybe.None => {
-                    self.iter = Maybe.None;
-                    Maybe.None
-                }
-                x => x,
-            },
-            Maybe.None => Maybe.None,
-        }
+        advance_fused_back<I>(&mut self.iter)
     }
 }
 

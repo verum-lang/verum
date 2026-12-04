@@ -1,0 +1,141 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, double-ended, ownership
+module public_chain_ends;
+mount core.base.iterator.{Iterator, DoubleEndedIterator};
+mount core.base.memory.drop;
+mount core.base.protocols.Drop;
+mount core.base.maybe.Maybe;
+
+static mut RETIRED: Int = 0;
+static mut VISITS: Int = 0;
+
+type affine Pulse is { id: Int, front: Int, back: Int };
+implement Drop for Pulse {
+    fn drop(&mut self) { unsafe { RETIRED = RETIRED * 10 + self.id; } }
+}
+implement Iterator for Pulse {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        self.front += 1;
+        unsafe { VISITS = VISITS * 10 + self.id; }
+        if self.front == 2 { Maybe.None } else { Maybe.Some(self.id * 10 + self.front) }
+    }
+}
+implement DoubleEndedIterator for Pulse {
+    fn next_back(&mut self) -> Maybe<Int> {
+        self.back += 1;
+        unsafe { VISITS = VISITS * 10 + self.id; }
+        if self.back == 2 { Maybe.None } else { Maybe.Some(self.id * 10 + 10 - self.back) }
+    }
+}
+
+fn read(step: Maybe<Int>) -> Int {
+    match step { Maybe.Some(value) => value, Maybe.None => -1 }
+}
+
+fn probe_chain() -> Int {
+    unsafe { RETIRED = 0; VISITS = 0; }
+    let first = Pulse { id: 1, front: 0, back: 0 };
+    let second = Pulse { id: 2, front: 0, back: 0 };
+    let mut cursor = first.chain(second);
+    let far = read(cursor.next_back());
+    let near = read(cursor.next_back());
+    let front = read(cursor.next());
+    let before = unsafe { RETIRED };
+    let resumed = read(cursor.next());
+    let after = unsafe { RETIRED };
+    let gap = read(cursor.next());
+    let rear = read(cursor.next_back());
+    let again = read(cursor.next());
+    drop(cursor);
+    if far == 29 && near == 19 && front == 11 && resumed == 21 && gap == -1 &&
+        rear == 27 && again == 23 && before == 0 && after == 1 &&
+        unsafe { RETIRED == 12 && VISITS == 221112222 }
+    { 73 } else { 0 }
+}
+
+fn probe_fuse() -> Int {
+    unsafe { RETIRED = 0; VISITS = 0; }
+    let mut cursor = (Pulse { id: 7, front: 0, back: 0 }).fuse();
+    let far = read(cursor.next_back());
+    let before = unsafe { RETIRED };
+    let terminal = read(cursor.next_back());
+    let after = unsafe { RETIRED };
+    let front = read(cursor.next());
+    let back = read(cursor.next_back());
+    drop(cursor);
+    if far == 79 && terminal == -1 && front == -1 && back == -1 && before == 0 &&
+        after == 7 && unsafe { RETIRED == 7 && VISITS == 77 }
+    { 73 } else { 0 }
+}
+
+type Outside is { value: &Int };
+implement Iterator for Outside {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> { Maybe.Some(self.value) }
+}
+implement DoubleEndedIterator for Outside {
+    fn next_back(&mut self) -> Maybe<&Int> { Maybe.Some(self.value) }
+}
+fn read_live(step: Maybe<&Int>) -> Int {
+    match step { Maybe.Some(value) => *value, Maybe.None => -1 }
+}
+fn probe_live() -> Int {
+    let a = 34;
+    let b = 39;
+    let mut chain = (Outside { value: &a }).chain(Outside { value: &b });
+    let front = read_live(chain.next());
+    let mut fused = (Outside { value: &b }).fuse();
+    let back = read_live(fused.next_back());
+    if front + back == 73 { 73 } else { 0 }
+}
+type affine Token is { id: Int };
+static mut ITEMS: Int = 0;
+implement Drop for Token {
+    fn drop(&mut self) { unsafe { ITEMS = ITEMS * 10 + self.id; } }
+}
+type Portion is { front: Int, back: Int };
+implement Iterator for Portion {
+    type Item = Token;
+    fn next(&mut self) -> Maybe<Token> {
+        if self.front == self.back { return Maybe.None; }
+        let id = self.front;
+        self.front += 1;
+        Maybe.Some(Token { id })
+    }
+}
+implement DoubleEndedIterator for Portion {
+    fn next_back(&mut self) -> Maybe<Token> {
+        if self.front == self.back { return Maybe.None; }
+        self.back -= 1;
+        Maybe.Some(Token { id: self.back })
+    }
+}
+fn consume(step: Maybe<Token>, before: Int) -> Int {
+    let count = unsafe { ITEMS };
+    let id = match step.as_ref() { Maybe.Some(token) => token.id, Maybe.None => 0 };
+    drop(step);
+    if before == count { id } else { -1 }
+}
+fn probe_items() -> Int {
+    unsafe { ITEMS = 0; }
+    let mut cursor = (Portion { front: 1, back: 2 }).chain(Portion { front: 2, back: 4 });
+    let front = consume(cursor.next(), 0);
+    let far = consume(cursor.next_back(), 1);
+    let second = consume(cursor.next(), 13);
+    let end = consume(cursor.next(), 132);
+    let mut fused = (Portion { front: 4, back: 5 }).fuse();
+    let last = consume(fused.next_back(), 132);
+    let reset = consume(fused.next_back(), 1324);
+    if front == 1 && far == 3 && second == 2 && end == 0 && last == 4 && reset == 0 &&
+        unsafe { ITEMS == 1324 } { 73 } else { 0 }
+}
+fn main() {
+    assert_eq(probe_chain(), 73);
+    assert_eq(probe_fuse(), 73);
+    assert_eq(probe_live(), 73);
+    assert_eq(probe_items(), 73);
+}
