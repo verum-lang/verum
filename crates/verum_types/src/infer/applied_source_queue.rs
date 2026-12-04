@@ -237,10 +237,10 @@ impl TypeChecker {
                         "the default accumulator method has no checked declaration or source body",
                     )
                 })?;
-        self.selected_mutator_header(&owner, &function, Some(&protocol.name), site)
+        self.selected_source_method_header(&owner, &function, Some(&protocol.name), site)
     }
 
-    pub(in crate::infer) fn selected_mutator_header(
+    pub(in crate::infer) fn selected_source_method_header(
         &mut self,
         owner: &Text,
         method: &FunctionDecl,
@@ -258,7 +258,7 @@ impl TypeChecker {
                     || known.default_owner.as_ref() != declared_by
                     || !same_consuming_declaration(owner, &known.original, method, site)?
                 {
-                    return Err(invalid(site, "conflicting selected mutator declarations"));
+                    return Err(invalid(site, "conflicting selected method declarations"));
                 }
                 return Ok(Some(known.header.clone()));
             }
@@ -430,11 +430,15 @@ impl TypeChecker {
             }
             let result_mutators = super::result_mutators::needs_result_mutator_evidence(&entry.source);
             let unary_mutator = entry.static_member && verum_ast::source_signature::unary_mutator(&entry.source);
+            let consuming_default = entry.default_owner.is_some()
+                && verum_ast::source_signature::needs_checked_consumed_default(&entry.source);
             let needs_body = result_mutators || unary_mutator || needs_checked_consumed_results(&entry.source)
                 || verum_ast::source_signature::needs_checked_parameter_writes(&entry.source)
                 || entry.static_member && super::owned_parameter_results::possible_method_await(&entry.source)
                 || !entry.static_member && needs_checked_slot_applications(&entry.source);
-            if !entry.receiver_member && (!needs_body || checked_inputs(&entry.source, entry.static_member)) {
+            if !entry.receiver_member && !consuming_default
+                && (!needs_body || checked_inputs(&entry.source, entry.static_member))
+            {
                 active.remove(&key);
                 known.insert(
                     key,
@@ -579,6 +583,11 @@ impl TypeChecker {
                 Some(List::from(checker.type_registry.checked_consumed_applications(entry.source.span)
                     .ok_or_else(|| invalid_at("the selected implementation method was not checked"))?))
             } else { None };
+            if consuming_default {
+                let conditions = checker.type_registry.consumed_result_conditions(entry.source.span)
+                    .ok_or_else(|| invalid_at("the selected consuming default has no verified result requirements"))?;
+                set_checked_consumed_results(&mut function, conditions);
+            }
             if result_mutators || unary_mutator {
                 let contract=checker.type_registry.receiver_write_contract(&entry.source.name)
                     .ok_or_else(||invalid_at("the result's selected receiver writes were not verified"))?;

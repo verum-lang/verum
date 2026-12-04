@@ -254,3 +254,38 @@ fn nominal_callback_protocols_need_implementation_evidence() {
         "{refused:?}"
     );
 }
+
+#[test]
+fn consuming_an_associated_output_checks_the_selected_default_in_its_declaring_module() {
+    let declarations = r#"module demo.api;
+        public type Ticket is { public n: STORED_TYPE };
+        public type Render is protocol {
+            fn value(&self) -> STORED_TYPE;
+            fn finish(self) -> Ticket { Ticket { n: self.value() } }
+        };
+        public type Source is protocol { type Item: Render; fn extract(&self) -> Self.Item; };
+    "#;
+    let adapter = r#"module demo.adapter;
+        mount demo.api.{Ticket, Source, Render};
+        public fn finish_source<F: Source>(source: F) -> Ticket { source.extract().finish() }
+    "#;
+    let consumer = r#"module demo.main;
+        mount demo.api.{Ticket, Source, Render};
+        mount demo.adapter.finish_source;
+        fn use_source<F: Source>(source: F) -> Ticket { finish_source(source) }
+    "#;
+    for (result, valid) in [("Int", true), ("&Int", false)] {
+        let provider = declarations.replace("STORED_TYPE", result);
+        let diagnostics = errors(consumer, &[("demo.api", &provider), ("demo.adapter", adapter)]);
+        if valid {
+            assert!(diagnostics.is_empty(), "owned result: {diagnostics:#?}");
+        } else {
+            assert!(
+                !diagnostics.is_empty() && diagnostics.iter().all(|d| {
+                    d.contains("E312") && d.contains("demo.api.Render.finish")
+                }),
+                "borrow from the consumed receiver: {diagnostics:#?}"
+            );
+        }
+    }
+}

@@ -369,7 +369,7 @@ impl TypeChecker {
             else {
                 return Err(missing());
             };
-            let Some(header) = self.selected_mutator_header(&impl_owner, function, None, site)?
+            let Some(header) = self.selected_source_method_header(&impl_owner, function, None, site)?
             else {
                 return Ok(());
             };
@@ -491,7 +491,7 @@ impl TypeChecker {
         if !unary_mutator(function) {
             return Err(invalid());
         }
-        let Some(checked) = self.selected_mutator_header(&owner, function, None, site)? else {
+        let Some(checked) = self.selected_source_method_header(&owner, function, None, site)? else {
             return Ok(());
         };
         match checked_receiver_writes(&checked) {

@@ -463,6 +463,22 @@ impl TypeChecker {
             if !verum_ast::source_signature::needs_checked_consumed_default(&declaration) {
                 return Ok(None);
             }
+            if self.source_type_registration.consume_discovery.is_some()
+                && self.type_registry.consumed_result_conditions(declaration.span).is_none()
+            {
+                let Some(header) = self.selected_source_method_header(
+                    &owner, &declaration, Some(&member.protocol), span,
+                )? else {
+                    // The surrounding discovery pass retries the caller after checking
+                    // the default's body in its own declaring scope.
+                    return Ok(None);
+                };
+                if verum_ast::source_signature::has_checked_consumed_receiver_borrows(&header)
+                    && verum_ast::source_signature::checked_consumed_results(&header).is_some_and(<[_]>::is_empty)
+                {
+                    return Ok(None);
+                }
+            }
             if self
                 .type_registry
                 .consumed_result_conditions(declaration.span)
