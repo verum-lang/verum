@@ -1,0 +1,57 @@
+// @test: run
+// @level: L0
+// @tier: 0
+// @tags: references, ownership
+// @expected-exit: 0
+
+module heap_element_loan;
+mount core.base.memory.Heap;
+mount core.collections.list.List;
+
+type Node<T> is { entries: List<T> };
+type Bucket<T> is { keys: List<T>, children: List<Heap<Node<T>>> };
+
+fn append_after_reading<T>(bucket: &mut Bucket<T>, value: T) -> Int {
+    let count = {
+        let child = bucket.children[0].as_mut();
+        child.entries.len()
+    };
+    bucket.keys.push(value);
+    count
+}
+
+fn probe_read_and_append() -> Int {
+    let from_child = 31;
+    let from_key = 42;
+    let mut bucket: Bucket<&Int> = Bucket {
+        keys: List.new(),
+        children: [Heap.new(Node { entries: [&from_child] })],
+    };
+    {
+        let child = bucket.children[0].as_mut();
+        if child.entries.len() != 1 { return 1; }
+    }
+    bucket.keys.push(&from_key);
+    let from_node = *bucket.children[0].as_ref().entries[0];
+    let from_list = *bucket.keys[0];
+    if append_after_reading(&mut bucket, &from_child) == 1 { from_node + from_list } else { 2 }
+}
+
+fn probe_child_values() -> Int {
+    let first = 31;
+    let second = 42;
+    let mut bucket: Bucket<&Int> = Bucket {
+        keys: List.new(),
+        children: [Heap.new(Node { entries: [&first] })],
+    };
+    {
+        let child = bucket.children[0].as_mut();
+        child.entries.push(&second);
+    }
+    let child = bucket.children[0].as_ref();
+    *child.entries[0] + *child.entries[1]
+}
+
+fn main() -> Int {
+    if probe_read_and_append() == 73 && probe_child_values() == 73 { 0 } else { 1 }
+}

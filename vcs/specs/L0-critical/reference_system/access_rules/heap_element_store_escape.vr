@@ -1,0 +1,18 @@
+// @test: typecheck-fail
+// @level: L0
+// @tags: references, ownership
+// @expected-error: E312
+// @expected-error-count: 1
+
+module heap_element_store_escape;
+mount core.base.memory.Heap;
+mount core.collections.list.List;
+
+type Node<T> is { entries: List<T> };
+type Bucket<T> is { children: List<Heap<Node<T>>> };
+
+fn store_local(bucket: &mut Bucket<&Int>) {
+    let short = 73;
+    let child = bucket.children[0].as_mut();
+    child.entries.push(&short);
+}

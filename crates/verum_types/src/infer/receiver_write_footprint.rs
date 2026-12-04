@@ -3,6 +3,8 @@
 //! whole exclusive receiver must supply its own checked write footprint.
 #[path = "receiver_write_footprint/reborrow.rs"]
 mod reborrow;
+#[path = "receiver_write_footprint/slot_borrow.rs"]
+mod slot_borrow;
 
 use super::*;
 use verum_ast::expr::{ArrayExpr, ConditionKind, UnOp};
@@ -142,11 +144,13 @@ impl std::fmt::Debug for ReceiverProofs {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum ReceiverOperation {
     Ordinary,
     TransferElement,
     ReborrowClosedStorage,
+    BorrowSlot,
+    ReadGuard,
 }
 
 struct PreparedReceiver {
@@ -224,6 +228,16 @@ fn direct_field_inputs(declaration: &FunctionDecl, writes: &[Text], remaining: &
 }
 
 impl TypeChecker {
+    pub(in crate::infer) fn borrows_owned_receiver_storage(&mut self, span: Span) -> bool {
+        if self.returns_unmodified_receiver_field(span) {
+            return true;
+        }
+        self.type_registry.callable_declaration(span)
+            .is_some_and(|(_, declaration)| slot_borrow::projection(declaration).is_some())
+            && matches!(self.selected_receiver_loan_writes(span),
+                Some(ReceiverLoanWrites::Fields(writes)) if writes.is_empty())
+    }
+
     pub(in crate::infer) fn selected_receiver_loan_writes(
         &mut self,
         span: Span,
@@ -244,6 +258,11 @@ impl TypeChecker {
         else {
             return None;
         };
+        // Taking a field's address leaves its stored loans intact. The call's
+        // result still borrows its receiver, including an indexed receiver.
+        if self.returns_unmodified_receiver_field(span) {
+            return Some(ReceiverLoanWrites::Fields(List::new()));
+        }
         let (record, arguments) = self.conversion_nominal_head(&inner)?;
         if !matches!(
             self.source_type_registration
@@ -259,7 +278,9 @@ impl TypeChecker {
                 ([element], Some(Type::Function { params, return_type, .. }))
                     if matches!(params.as_slice(), [input] if self.types_equivalent(element, input))
                         && self.unifier.apply(return_type) == Type::Unit);
-        if carrier.is_none() {
+        let borrowed_slot = self.type_registry.callable_declaration(span)
+            .is_some_and(|(_, declaration)| slot_borrow::projection(declaration).is_some());
+        if carrier.is_none() && !borrowed_slot {
             let fields = self.resolve_to_record_type(&inner)?;
             if !fields.values().any(|field| match field {
                 Type::Reference { mutable: true, inner } => matches!(inner.as_ref(), Type::DynProtocol { .. })
@@ -330,7 +351,7 @@ impl PreparedReceiver {
                 receiver: Type,
                 inside_field: bool,
             },
-            Leave { source: SourceFunction, inside_field: bool },
+            Leave { source: SourceFunction, inside_field: bool, operation: ReceiverOperation },
         }
         let root = source.identity();
         let root_source = source.clone();
@@ -353,13 +374,13 @@ impl PreparedReceiver {
                 Visit::Enter { source, operation, owner, receiver, inside_field } => {
                     (source, operation, owner, receiver, inside_field)
                 }
-                Visit::Leave { source, inside_field } => {
+                Visit::Leave { source, inside_field, operation } => {
                     active.remove(&source.identity());
-                    proved.insert((source.identity(), inside_field), source);
+                    proved.insert((source.identity(), inside_field, operation), source);
                     continue;
                 }
             };
-            if proved.contains_key(&(selected.identity(), inside_field)) {
+            if proved.contains_key(&(selected.identity(), inside_field, operation)) {
                 continue;
             }
             if !active.insert(selected.identity()) {
@@ -422,14 +443,30 @@ impl PreparedReceiver {
             } else {
                 None
             };
+            if operation == ReceiverOperation::BorrowSlot {
+                let guards = checker.slot_borrow_guards(selected.declaration(), &mut remaining)?;
+                pending.push(Visit::Leave { source: selected, inside_field, operation });
+                for (site, guard_receiver) in guards {
+                    let (guard_owner, guard, _) = checker.receiver_forwarding_target(site, &guard_receiver, false)?;
+                    if guard_owner != selected_owner { return None; }
+                    pending.push(Visit::Enter { source: guard, owner: guard_owner, receiver: guard_receiver,
+                        inside_field, operation: ReceiverOperation::ReadGuard });
+                }
+                continue;
+            }
+            if operation == ReceiverOperation::ReadGuard {
+                checker.slot_guard_reads_only(selected.declaration(), &mut remaining)?;
+                pending.push(Visit::Leave { source: selected, inside_field, operation });
+                continue;
+            }
             if operation == ReceiverOperation::ReborrowClosedStorage {
                 checker.isolated_reborrow_body(selected.declaration(), None, &mut remaining)?;
-                pending.push(Visit::Leave { source: selected, inside_field });
+                pending.push(Visit::Leave { source: selected, inside_field, operation });
                 continue;
             }
             if let Some(referent) = checker.dynamic_field_reborrow(&receiver, selected.declaration()) {
                 checker.isolated_reborrow_body(selected.declaration(), Some(&referent), &mut remaining)?;
-                pending.push(Visit::Leave { source: selected, inside_field });
+                pending.push(Visit::Leave { source: selected, inside_field, operation });
                 continue;
             }
             let mut transform_sites = List::new();
@@ -460,7 +497,7 @@ impl PreparedReceiver {
                     transforms.insert(source.identity(), (owner.clone(), source));
                 }
             }
-            pending.push(Visit::Leave { source: selected, inside_field });
+            pending.push(Visit::Leave { source: selected, inside_field, operation });
             for (call, receiver, on_field) in calls {
                 let (nested_owner, nested, operation) =
                     checker.receiver_forwarding_target(call, &receiver, false)?;
@@ -538,6 +575,10 @@ impl TypeChecker {
         }
         let owner = owner.clone();
         let selected = self.selected_callable_source(span, &owner, declaration)?;
+        if params.is_empty() && matches!(return_type.as_ref(), Type::Reference { mutable: true, .. })
+            && slot_borrow::projection(selected.declaration()).is_some() {
+            return Some((owner, selected, ReceiverOperation::BorrowSlot));
+        }
         if self.closed_storage_reborrow(receiver, selected.declaration(), &params, &return_type, span) {
             return Some((owner, selected, ReceiverOperation::ReborrowClosedStorage));
         }

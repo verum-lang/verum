@@ -838,6 +838,20 @@ impl TypeChecker {
             }
             return Ok(Some(ReferenceOrigin::Exact(origin)));
         }
+        if !shared
+            && let ExprKind::MethodCall { receiver, args, .. } = &unparen(value).kind
+            && args.is_empty() && self.type_registry.explicit_input_target(value.span).is_none()
+            && !self.deref_adjustments.contains_key(&receiver.span)
+            && let Some(carrier) = self.call_input_place(receiver).map(|(place, _)| place)
+                .or_else(|| self.interior_storage_of_place(receiver))
+            && self.borrows_owned_receiver_storage(value.span)
+        {
+            // A runtime index or heap slot has no exact record identity. Its
+            // owner still bounds both this handle and later writes through it.
+            self.check_temporary_binding(std::slice::from_ref(&carrier), value.span)?;
+            self.retain_call_result_place(&carrier, holder, true, value.span, std::iter::once(receiver.as_ref()))?;
+            return Ok(Some(ReferenceOrigin::Interior(carrier)));
+        }
         if !shared {
             self.retain_exclusive_callback_inputs(value, holder)?;
         }
@@ -3168,13 +3182,27 @@ impl TypeChecker {
         element: &Type,
         span: verum_ast::Span,
     ) -> crate::Result<bool> {
-        let Some(destination) = self
+        if let Some(destination) = self
             .reference_result_origin(owner)
             .or_else(|| self.call_input_place(owner).map(|place| place.0))
-        else {
+        {
+            return self.retain_slot_payload_at(destination, value, element, span);
+        }
+
+        // A proven interior borrow identifies its backing allocation without
+        // identifying the selected element. Retain the write on that carrier.
+        let (root, fields) = field_root(owner);
+        let Some(name) = lexical_place_root(root) else { return Ok(false) };
+        let Some(scheme) = self.ctx.env.lookup(name) else { return Ok(false) };
+        let head = self.place_reference_head(&scheme.ty, root.span)?;
+        let Type::Reference { mutable: true, inner } = head else { return Ok(false) };
+        if fields.is_empty()
+            || self.project_inline_fields(*inner, fields, &mut [], FieldProjection::Value).is_none()
+        {
             return Ok(false);
-        };
-        self.retain_slot_payload_at(destination, value, element, span)
+        }
+        let Some(carrier) = self.ctx.env.interior_borrow_storage(name) else { return Ok(false) };
+        self.retain_slot_payload_at(carrier, value, element, span)
     }
 
     pub(super) fn retain_field_inputs(

@@ -912,6 +912,64 @@ fn list_with_push() -> Text {
 }
 
 #[test]
+fn an_exclusive_slot_borrow_checks_the_selected_guard() {
+    let atomics = include_str!("../../../core/intrinsics/atomic.vr");
+    for (guard, preserves_payload) in [
+        ("let observed = read(self.marker as *const UInt32, ORDERING_ACQUIRE);", true),
+        ("write(self.marker, 1, ORDERING_RELEASE);", false),
+    ] {
+        let client = format!(r#"
+            mount core.collections.list.List;
+            mount core.intrinsics.atomic.{{atomic_load_u32 as read, atomic_store_u32 as write,
+                ORDERING_ACQUIRE, ORDERING_RELEASE}};
+            type Slot<T> is {{ data: &unsafe mut T, marker: *mut UInt32 }};
+            implement<T> Slot<T> {{
+                fn inspect(&self) {{ {guard} }}
+                fn contents(&mut self) -> &mut T {{
+                    self.inspect();
+                    unsafe {{ @intrinsic("heap_slot_mut", self.data) }}
+                }}
+            }}
+            type Bin<T> is {{ slots: List<Slot<T>>, other: List<T> }};
+            fn transfer<T>(bin: &mut Bin<T>, value: T) {{
+                {{ let item = bin.slots[0].contents(); }}
+                bin.other.push(value);
+            }}
+        "#);
+        let diagnostics = registered_errors([
+            ("core.collections.list", list_with_push()),
+            ("core.intrinsics.atomic", atomics.into()),
+            ("consumer", client.into()),
+        ]);
+        if preserves_payload {
+            assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        } else {
+            assert!(diagnostics.iter().any(|e| e.contains("cannot establish the lifetime") && e.contains("bin.other")),
+                "{diagnostics:?}");
+        }
+    }
+}
+
+#[test]
+fn lending_an_exclusive_field_preserves_an_earlier_write() {
+    let diagnostics = module_errors("consumer", r#"
+        type Holder is { entry: &Int };
+        implement Holder {
+            fn replace_and_lend(&mut self, fresh: &Int) -> &mut &Int {
+                self.entry = fresh;
+                &mut self.entry
+            }
+        }
+        fn persist(holder: &mut Holder) {
+            let short = 73;
+            { let handle = holder.replace_and_lend(&short); }
+        }
+    "#);
+    assert!(diagnostics.iter().any(|e| e.contains("`short` does not live long enough")),
+        "{diagnostics:?}");
+}
+
+#[test]
 fn a_cursor_can_update_its_position_and_append_a_previously_stored_reference() {
     let list = list_with_push();
     let maybe = declaration(include_str!("../../../core/base/maybe.vr"), "Maybe");

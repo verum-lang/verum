@@ -1478,6 +1478,13 @@ impl TypeChecker {
         }
     }
 
+    pub(super) fn returns_unmodified_receiver_field(&mut self, span: verum_ast::Span) -> bool {
+        matches!(self.type_registry.lookup_call_target(span),
+            Some(Type::Function { params, return_type, .. }) if params.is_empty()
+                && matches!(return_type.as_ref(), Type::Reference { .. }))
+            && self.forwarded_receiver_field(span, ReceiverProjection::Address).is_some()
+    }
+
     pub(super) fn forwarded_receiver_place(
         &mut self,
         span: verum_ast::Span,
