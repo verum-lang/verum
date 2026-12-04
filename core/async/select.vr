@@ -147,28 +147,9 @@ public type SelectAllResult<T, F> is {
     public remaining: List<F>,
 };
 
-/// Select from a collection of futures, completing when any one finishes.
-///
-
-/// Returns the result along with the index && remaining futures.
-/// Returns `Result.Err(SelectError.EmptyInput)` when the input list is empty
-/// (instead of panicking, which the previous implementation did).
-///
-
-/// # Example
-///
-
-/// ```verum
-/// let futures = List.from([
-///  fetch_server_1(),
-///  fetch_server_2(),
-///  fetch_server_3(),
-/// ]);
-///
-
-/// let res = select_all(futures).await?;
-/// println(f"Server {res.index} responded first");
-/// ```
+/// Poll futures in input order until one completes. Return its value and
+/// original index with the other futures, still owned and in input order.
+/// An empty list returns `SelectError.EmptyInput`.
 public async fn select_all<T, F: Future<Output = T>>(
     futures: List<F>,
 ) -> Result<SelectAllResult<T, F>, SelectError> {
@@ -178,6 +159,7 @@ public async fn select_all<T, F: Future<Output = T>>(
 }
 
 type SelectAll<T, F: Future<Output = T>> is { pending: List<Maybe<F>> };
+
 // Exactly one slot is empty when a child has completed.
 fn remaining_children<F>(pending: List<Maybe<F>>) -> List<F> {
     let mut remaining: List<F> = List.with_capacity(pending.len() - 1);
@@ -189,21 +171,24 @@ fn remaining_children<F>(pending: List<Maybe<F>>) -> List<F> {
     remaining
 }
 
+fn first_ready<T, F: Future<Output = T>>(
+    pending: &mut List<Maybe<F>>, wake: &Waker,
+) -> Maybe<(Int, T)> {
+    let count = pending.len();
+    for index in range(0, count) {
+        if let Maybe.Some(value) = poll_slot(&mut pending[index], wake) {
+            return Maybe.Some((index, value));
+        }
+    }
+    Maybe.None
+}
+
 fn poll_selected_group<T, F: Future<Output = T>>(
     pending: &mut List<Maybe<F>>, wake: &Waker,
 ) -> Poll<Result<SelectAllResult<T, F>, SelectError>> {
     let count = pending.len();
     if count == 0 { return Poll.Ready(Result.Err(SelectError.EmptyInput)); }
-    let mut selected: Maybe<(Int, T)> = Maybe.None;
-    for index in range(0, count) {
-        if let Maybe.Some(value) = poll_slot(&mut pending[index], wake) {
-            let won: Maybe<(Int, T)> = Maybe.Some((index, value));
-            let old: Maybe<(Int, T)> = replace(&mut selected, won);
-            core.base.memory.drop(old);
-            break;
-        }
-    }
-    match selected {
+    match first_ready(pending, wake) {
         Maybe.None => Poll.Pending,
         Maybe.Some((index, value)) => {
             let slots: List<Maybe<F>> = replace(pending, List.new());

@@ -1,0 +1,44 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, future, select, ownership
+
+module verification.select_all_affine_result;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.{select_all, SelectAllResult, SelectError};
+mount core.async.waker.Context;
+mount core.collections.list.List;
+static mut VALUES: Int = 0;
+static mut CHILDREN: Int = 0;
+type affine Ticket is { number: Int };
+implement Drop for Ticket { fn drop(&mut self) { VALUES += self.number; } }
+type affine Child is { id: Int };
+implement Drop for Child { fn drop(&mut self) { CHILDREN = CHILDREN | self.id; } }
+implement Future for Child {
+    type Output = Ticket;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Ticket> {
+        if self.id == 2 { Poll.Ready(Ticket { number: 7 }) } else { Poll.Pending }
+    }
+}
+fn observe() -> Int {
+    let mut group: List<Child> = List.new();
+    group.push(Child { id: 1 });
+    group.push(Child { id: 2 });
+    group.push(Child { id: 4 });
+    let picked: Result<SelectAllResult<Ticket, Child>, SelectError> = async { select_all(group).await };
+    match picked {
+        Result.Ok(winner) => {
+            if winner.index == 1 && winner.value.number == 7 && winner.remaining.len() == 2 &&
+               winner.remaining[0].id == 1 && winner.remaining[1].id == 4 && VALUES == 0 && CHILDREN == 2 { 73 } else { 1 }
+        },
+        Result.Err(_) => 2,
+    }
+}
+fn probe_ticket() -> Int {
+    VALUES = 0; CHILDREN = 0;
+    let observed = observe();
+    if observed == 73 && VALUES == 7 && CHILDREN == 7 { 73 } else { 3 }
+}
+fn main() { assert(probe_ticket() == 73); }
