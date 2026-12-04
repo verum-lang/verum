@@ -124,7 +124,31 @@ impl TypeChecker {
                 )
             };
             active.push((subject.clone(), constraint.clone()));
-            pending.push(Step::Loaded(subject, constraint));
+            pending.push(Step::Loaded(subject.clone(), constraint.clone()));
+            if prerequisites.is_some()
+                && let Some(declaration) = registry.lookup_protocol(&constraint.protocol)
+                && !declaration.super_protocols.is_empty()
+            {
+                let scope = match &declaration.constraints {
+                    crate::protocol::ProtocolConstraints::Declared { .. } => declaration.constraints
+                        .application(&subject, &constraint.args).map_err(|why| TypeError::OtherWithCodeSpanned {
+                            code: "E312".into(), msg: why, span: site,
+                        })?,
+                    _ if declaration.type_params.is_empty() && constraint.args.is_empty() => Default::default(),
+                    _ => return Err(invalid("an inherited result requires its protocol parameter bindings")),
+                };
+                if declaration.super_protocols.len() > budget.saturating_sub(pending.len()) {
+                    return Err(invalid("too many inherited receiver implementation prerequisites"));
+                }
+                for parent in &declaration.super_protocols {
+                    if !parent.is_negative {
+                        let parent = parent.try_apply_subst(&scope).map_err(|why| TypeError::OtherWithCodeSpanned {
+                            code: "E312".into(), msg: why, span: site,
+                        })?;
+                        pending.push(Step::Check(subject.clone(), parent));
+                    }
+                }
+            }
             if let Some((implementation, substitution)) = prerequisites {
                 for clause in &implementation.where_clauses {
                     if clause.bounds.len() > budget.saturating_sub(pending.len()) {

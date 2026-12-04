@@ -1,0 +1,34 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, associated-types
+module public_parent_item;
+mount core.base.iterator.{Iterator, DoubleEndedIterator};
+mount core.base.maybe.Maybe;
+
+type Ends is { start:Int, end:Int };
+type Other is protocol { type Item; };
+implement Other for Ends { type Item=&Int; }
+implement Iterator for Ends {
+    type Item=Int;
+    fn next(&mut self)->Maybe<Int> {
+        if self.start >= self.end { return Maybe.None; }
+        let item=self.start;
+        self.start += 1;
+        Maybe.Some(item)
+    }
+}
+implement DoubleEndedIterator for Ends {
+    fn next_back(&mut self)->Maybe<Int> {
+        if self.start >= self.end { return Maybe.None; }
+        self.end -= 1;
+        Maybe.Some(self.end)
+    }
+}
+fn decimal(acc:Int,item:Int)->Int {acc*10+item}
+fn probe_parent()->Int {
+    let order=(Ends{start:1,end:4}).rfold(0,decimal);
+    if order == 321 {73} else {1}
+}
+fn main() { assert_eq(probe_parent(),73); }
