@@ -27159,11 +27159,7 @@ impl VbcCodegen {
         let poll_label = self.ctx.new_label("await_poll");
         let ready_label = self.ctx.new_label("await_ready");
         self.ctx.define_label(&poll_label);
-        if poll.type_args.is_empty() {
-            self.ctx.emit(Instruction::Call { dst: polled, func_id: poll.function, args: RegRange::new(args, 2) });
-        } else {
-            self.ctx.emit(Instruction::CallG { dst: polled, func_id: poll.function, args: RegRange::new(args, 2), type_args: poll.type_args.to_vec() });
-        }
+        self.emit_future_poll(&poll, polled, args);
         self.ctx.emit(Instruction::IsVar {
             dst: ready,
             value: polled,

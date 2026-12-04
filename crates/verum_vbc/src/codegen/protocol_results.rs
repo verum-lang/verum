@@ -660,10 +660,16 @@ impl VbcCodegen {
     pub(super) fn bounded_binary_method(
         &self, left: &TypeRef, protocol: &str, method: &str, right: &TypeRef,
     ) -> Maybe<CodegenResult<ProtocolMethod>> {
-        let subject = self.protocol_bound_subject(left)?;
-        let protocols = self.current_protocol_bounds.get(&subject)?.clone();
         let owner = self.nominal_type_id(protocol)?;
-        self.applied_operator_method(left, owner, method, std::slice::from_ref(right), protocols)
+        self.bounded_protocol_operation(left, owner, method, std::slice::from_ref(right))
+    }
+
+    pub(super) fn bounded_protocol_operation(
+        &self, receiver: &TypeRef, owner: TypeId, method: &str, inputs: &[TypeRef],
+    ) -> Maybe<CodegenResult<ProtocolMethod>> {
+        let subject = self.protocol_bound_subject(receiver)?;
+        let protocols = self.current_protocol_bounds.get(&subject)?.clone();
+        self.applied_operator_method(receiver, owner, method, inputs, protocols)
     }
 
     pub(super) fn declared_negation_method(&self, operand: &TypeRef) -> Maybe<CodegenResult<ProtocolMethod>> {

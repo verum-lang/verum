@@ -5,7 +5,7 @@ use std::sync::Arc;
 use verum_fast_parser::Parser;
 use verum_vbc::{
     codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen},
-    deserialize::deserialize_module,
+    deserialize::deserialize_module_validated,
     interpreter::Interpreter,
     module::VbcModule,
     serialize::serialize_module,
@@ -44,9 +44,13 @@ implement<T> Future for Ready<T> {
 "#;
 
 fn compile(body: &str, bootstrap: bool) -> Result<VbcModule, String> {
-    let source = format!("{ENV}\n{body}");
+    compile_in("future_declarations", body, bootstrap)
+}
+
+fn compile_in(owner: &str, body: &str, bootstrap: bool) -> Result<VbcModule, String> {
+    let source = format!("module {owner};\n{ENV}\n{body}");
     let ast = Parser::new(&source).parse_module().expect("source grammar");
-    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("future_declarations"));
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new(owner));
     if bootstrap {
         compiler
             .collect_unit_declarations(&[&ast])
@@ -65,12 +69,16 @@ fn compile(body: &str, bootstrap: bool) -> Result<VbcModule, String> {
 }
 
 fn run(body: &str, expected: i64) {
+    run_in("future_declarations", body, expected);
+}
+
+fn run_in(owner: &str, body: &str, expected: i64) {
     for bootstrap in [false, true] {
-        let module = compile(body, bootstrap)
+        let module = compile_in(owner, body, bootstrap)
             .unwrap_or_else(|error| panic!("bootstrap={bootstrap}: {error}"));
-        let decoded = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+        let decoded = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
         for (route, module) in [("source", module), ("serialized", decoded)] {
-            let entry = module.find_function_by_name("future_declarations.probe").unwrap();
+            let entry = module.find_function_by_name(&format!("{owner}.probe")).unwrap();
             let result = Interpreter::new(Arc::new(module))
                 .execute_function(entry)
                 .unwrap_or_else(|error| panic!("{route} bootstrap={bootstrap}: {error}"));
@@ -78,6 +86,44 @@ fn run(body: &str, expected: i64) {
             assert_eq!(result.as_i64(), expected, "{route} bootstrap={bootstrap}");
         }
     }
+}
+
+#[test]
+fn await_and_select_poll_the_future_bound_of_the_actual_operand() {
+    run_in("core.async.future", r#"
+type Count is { wait: Int, result: Int };
+implement Future for Count {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        if self.wait > 0 {
+            self.wait = self.wait - 1;
+            Poll.Pending
+        } else { Poll.Ready(self.result) }
+    }
+}
+async fn finish<F: Future>(job: F) -> F.Output { job.await }
+async fn relay<G: Future>(job: G) -> G.Output { finish(job) }
+async fn pick<A: Future<Output = Int>, B: Future<Output = Int>>(left: A, right: B) -> Int {
+    select biased { a = left.await => a, b = right.await => b }
+}
+async fn probe() -> Int {
+    relay(Count { wait: 2, result: 41 }) +
+        pick(Count { wait: 2, result: 101 }, Count { wait: 0, result: 32 })
+}
+"#, 73);
+}
+
+#[test]
+fn an_unrelated_poll_method_does_not_make_an_await_operand_a_future() {
+    run_in("core.async.future", r#"
+type Readout is protocol { fn poll(&mut self, cx: &mut Context) -> Poll<Int>; };
+type Meter is { reading: Int };
+implement Readout for Meter {
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> { panic("not a Future"); }
+}
+async fn carry<T: Readout>(value: T) -> T { value.await }
+async fn probe() -> Int { carry(Meter { reading: 73 }).reading }
+"#, 73);
 }
 
 fn refuse(body: &str, message: &str) {
@@ -222,7 +268,7 @@ async fn probe() -> Int {
     for bootstrap in [false, true] {
         let module = compile(body, bootstrap)
             .unwrap_or_else(|error| panic!("bootstrap={bootstrap}: {error}"));
-        let module = deserialize_module(&serialize_module(&module).unwrap()).unwrap();
+        let module = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
         let pair = module
             .types
             .iter()

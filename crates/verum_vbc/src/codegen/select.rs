@@ -2,16 +2,21 @@
 //! preparing the others. The same polling loop lowers to VBC and native code.
 
 use super::*;
+use crate::types::{CbgrTier, Mutability, TypeId, TypeRef};
 use verum_ast::{Span, expr::SelectArm};
-use verum_common::{List, Maybe};
+use verum_common::{List, Maybe, well_known_types::WellKnownProtocol};
+
+enum PollTarget {
+    Function { id: u32, arguments: List<TypeRef> },
+    Protocol { selector: u32 },
+}
 
 pub(super) struct PollCall {
-    pub(super) function: u32,
+    target: PollTarget,
     pub(super) ready_tag: u32,
     pub(super) pending_tag: u32,
-    pub(super) type_args: List<crate::types::TypeRef>,
-    pub(super) future_type: crate::types::TypeRef,
-    pub(super) output_type: crate::types::TypeRef,
+    pub(super) future_type: TypeRef,
+    pub(super) output_type: TypeRef,
 }
 
 struct Operand {
@@ -47,6 +52,12 @@ impl VbcCodegen {
         let declaration = self
             .constructor_declaration(inner, None, expected, 0)
             .or_else(|| self.source_expression_declaration(inner, None, 0));
+        if let Some(subject) = &declaration
+            && let Some((owner, output)) =
+                self.bounded_protocol_member(subject, WellKnownProtocol::Future, "Output")
+        {
+            return self.bound_future_poll(subject, owner, output, expected).map(Some);
+        }
         let Some(name) = self
             .extract_expr_type_name(inner)
             .or_else(|| self.infer_expr_type_name(inner))
@@ -130,13 +141,6 @@ impl VbcCodegen {
                     "Future `{name}` has no callable poll declaration for its instantiated receiver"
                 ))
             })?;
-        let ready_tag = self.lookup_stdlib_variant_tag(
-            "Ready",
-            "Poll.Ready",
-            "poll result",
-            Some(nominal),
-            "select",
-        )?;
         // With open arguments the implementation declares which protocol owns
         // each nested member. Discharge its bounds in the caller's scope.
         let output_type = if crate::mono::is_concrete_type(&future_type) {
@@ -149,11 +153,6 @@ impl VbcCodegen {
                 &mut remaining,
             ))
         }.ok_or_else(|| CodegenError::internal("Future.Output has no ownership declaration"))?;
-        if expected.is_some_and(|expected| expected != &output_type) {
-            return Err(CodegenError::internal(
-                "Future.Output conflicts with its contextual declaration",
-            ));
-        }
         let type_args = method
             .type_param_ids
             .iter()
@@ -162,11 +161,51 @@ impl VbcCodegen {
             .ok_or_else(|| {
                 CodegenError::internal("Future.poll generic declaration is incomplete")
             })?;
-        Ok(Some(PollCall {
+        let target = PollTarget::Function { id: method.id.0, arguments: type_args };
+        self.declared_poll_call(future_type, output_type, expected, nominal, target).map(Some)
+    }
+
+    fn bound_future_poll(
+        &mut self, subject: &TypeRef, owner: TypeId, output: TypeRef, expected: Option<&TypeRef>,
+    ) -> CodegenResult<PollCall> {
+        let context = self.ctx.lookup_function_in_scope("core.async.waker.Context.from_waker")
+            .or_else(|| self.ctx.lookup_function_in_scope("Context.from_waker"))
+            .and_then(|method| method.return_type.clone())
+            .or_internal("Future.poll requires the driver's Context declaration")?;
+        let input = TypeRef::reference(context, Mutability::Mutable, CbgrTier::Tier0);
+        let method = self.bounded_protocol_operation(subject, owner, "poll", &[input])
+            .transpose()?.or_internal("Future.poll has no synchronous method taking this Context")?;
+        let TypeRef::Instantiated { base, args } = method.output else {
+            return Err(CodegenError::internal("Future.poll has no declared Poll payload"));
+        };
+        if method.receiver != verum_ast::method_dispatch::ReceiverKind::SelfMut
+            || args.len() != 1
+            || self.runtime_member_witness(args[0].clone()) != self.runtime_member_witness(output.clone())
+        {
+            return Err(CodegenError::internal("Future.poll requires &mut self and Poll<Self.Output>"));
+        }
+        let identity = self.type_by_id(owner).and_then(|ty| self.type_declaration_identity(ty))
+            .or_internal("Future protocol has no declared identity")?;
+        let selector = self.intern_string(&format!("dyn:{identity}.poll"));
+        self.declared_poll_call(subject.clone(), output, expected, base, PollTarget::Protocol { selector })
+    }
+
+    fn declared_poll_call(
+        &mut self, future_type: TypeRef, output_type: TypeRef, expected: Option<&TypeRef>,
+        nominal: TypeId, target: PollTarget,
+    ) -> CodegenResult<PollCall> {
+        if let Some(expected) = expected
+            && self.runtime_member_witness(expected.clone()) != self.runtime_member_witness(output_type.clone())
+        {
+            return Err(CodegenError::internal("Future.Output conflicts with its contextual declaration"));
+        }
+        Ok(PollCall {
             future_type,
             output_type,
-            function: method.id.0,
-            ready_tag,
+            target,
+            ready_tag: self.lookup_stdlib_variant_tag(
+                "Ready", "Poll.Ready", "poll result", Some(nominal), "Future poll",
+            )?,
             pending_tag: self.lookup_stdlib_variant_tag(
                 "Pending",
                 "Poll.Pending",
@@ -174,8 +213,25 @@ impl VbcCodegen {
                 Some(nominal),
                 "Future poll",
             )?,
-            type_args: type_args.into(),
-        }))
+        })
+    }
+
+    pub(super) fn emit_future_poll(&mut self, poll: &PollCall, dst: Reg, receiver: Reg) {
+        let args = RegRange::new(receiver, 2);
+        match &poll.target {
+            PollTarget::Function { id, arguments } if arguments.is_empty() => {
+                self.ctx.emit(Instruction::Call { dst, func_id: *id, args });
+            }
+            PollTarget::Function { id, arguments } => {
+                self.ctx.emit(Instruction::CallG { dst, func_id: *id, args, type_args: arguments.to_vec() });
+            }
+            PollTarget::Protocol { selector } => {
+                self.ctx.emit(Instruction::BindMethodReceiver { type_ref: poll.future_type.clone() });
+                self.ctx.emit(Instruction::CallM {
+                    dst, receiver, method_id: *selector, args: RegRange::new(Reg(receiver.0 + 1), 1),
+                });
+            }
+        }
     }
 
     pub(super) fn compile_select(
@@ -403,21 +459,7 @@ impl VbcCodegen {
                         src: operand.future,
                     });
                 }
-                let call_args = RegRange::new(args, 2);
-                if poll.type_args.is_empty() {
-                    self.ctx.emit(Instruction::Call {
-                        dst: polled,
-                        func_id: poll.function,
-                        args: call_args,
-                    });
-                } else {
-                    self.ctx.emit(Instruction::CallG {
-                        dst: polled,
-                        func_id: poll.function,
-                        args: call_args,
-                        type_args: poll.type_args.to_vec(),
-                    });
-                }
+                self.emit_future_poll(poll, polled, args);
                 self.ctx.emit(Instruction::IsVar {
                     dst: ready,
                     value: polled,

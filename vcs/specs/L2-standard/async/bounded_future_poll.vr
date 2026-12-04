@@ -1,0 +1,51 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, future, select, generics
+// @description: Generic await and select drive the selected Future through Pending and Ready.
+
+module app.bounded_future_poll;
+mount core.async.future.{Future, IntoFuture};
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+
+type Cursor is { remaining: Int, result: &Int };
+implement Future for Cursor {
+    type Output = &Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<&Int> {
+        if self.remaining > 0 {
+            self.remaining = self.remaining - 1;
+            cx.waker().wake_by_ref();
+            Poll.Pending
+        } else {
+            Poll.Ready(self.result)
+        }
+    }
+}
+
+async fn finish<F: Future>(job: F) -> F.Output { job.await }
+async fn relay<G: Future>(job: G) -> G.Output { finish(job) }
+
+async fn pick<A: Future<Output = &Int>, B: Future<Output = &Int>>(left: A, right: B) -> Int {
+    select biased { a = left.await => *a, b = right.await => *b }
+}
+
+fn probe_forwarded() -> Int {
+    let first = 41;
+    let second = 32;
+    async {
+        *finish(Cursor { remaining: 1, result: &first }) +
+            *relay(Cursor { remaining: 2, result: &second })
+    }
+}
+
+fn probe_selection() -> Int {
+    let later = 41;
+    let ready = 73;
+    async { pick(Cursor { remaining: 1, result: &later }, Cursor { remaining: 0, result: &ready }) }
+}
+
+fn main() {
+    assert_eq(probe_forwarded(), 73);
+    assert_eq(probe_selection(), 73);
+}
