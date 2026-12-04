@@ -1,0 +1,41 @@
+// @test: run
+// @level: L2
+// @tier: 0
+// @tags: rag, unicode, text
+
+module rag_chunk_characters;
+mount core.collections.list.List;
+mount core.math.rag.TextChunker;
+mount core.text.text.Text;
+
+fn probe_unicode_overlap() -> Int {
+    let chunks = TextChunker.with_separator(4, 1, "|").chunk(&"A🙂|λ|界");
+    if chunks.len() == 2 && chunks[0] == "A🙂|λ" && chunks[1] == "λ|界" { 73 } else { 1 }
+}
+
+fn probe_separator_width() -> Int {
+    let chunks = TextChunker.with_separator(4, 0, "λ🙂").chunk(&"aλ🙂bλ🙂c");
+    if chunks.len() == 2 && chunks[0] == "aλ🙂b" && chunks[1] == "c" { 73 } else { 2 }
+}
+
+fn probe_empty() -> Int {
+    if TextChunker.new(4, 1).chunk(&"").is_empty() { 73 } else { 3 }
+}
+
+fn probe_ascii_paragraphs() -> Int {
+    let chunks = TextChunker.with_separator(5, 0, "|").chunk(&"alpha|beta|gamma");
+    if chunks.len() == 3 && chunks[0] == "alpha" && chunks[1] == "beta" && chunks[2] == "gamma" { 73 } else { 4 }
+}
+
+fn probe_short_overlap() -> Int {
+    let chunks = TextChunker.with_separator(3, 2, "|").chunk(&"🙂|abcd");
+    if chunks.len() == 2 && chunks[0] == "🙂" && chunks[1] == "🙂|abcd" { 73 } else { 5 }
+}
+
+fn main() {
+    assert_eq(probe_unicode_overlap(), 73);
+    assert_eq(probe_separator_width(), 73);
+    assert_eq(probe_empty(), 73);
+    assert_eq(probe_short_overlap(), 73);
+    assert_eq(probe_ascii_paragraphs(), 73);
+}

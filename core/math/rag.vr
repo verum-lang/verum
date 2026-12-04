@@ -599,37 +599,41 @@ implement TextChunker {
         }
     }
 
-    // Split text into chunks
+    // Split at paragraph boundaries, measuring the budget and overlap in Unicode scalars.
     public fn chunk(&self, text: &Text) -> List<Text> {
         let mut chunks = List.new();
         let paragraphs = text.split(&self.separator);
-
-        let mut current_chunk = "".to_text();
+        let separator_len = self.separator.char_count() as USize;
+        let mut current_chunk = Text.new();
+        let mut current_len: USize = 0;
 
         for para in &paragraphs {
-            // If adding this paragraph exceeds chunk size
-            if current_chunk.len() + para.len() > self.chunk_size && !current_chunk.is_empty() {
-                chunks.push(current_chunk.trim().to_text());
-
-                // Keep overlap from end of current chunk
-                if self.chunk_overlap > 0 {
-                    let overlap_start = current_chunk.len().saturating_sub(self.chunk_overlap);
-                    current_chunk = current_chunk.chars().skip(overlap_start).collect<Text>();
-                } else {
-                    current_chunk = "".to_text();
+            let paragraph_len = para.char_count() as USize;
+            if current_len > 0 && current_len + separator_len + paragraph_len > self.chunk_size {
+                chunks.push(current_chunk.trim());
+                if self.chunk_overlap == 0 {
+                    current_chunk = Text.new();
+                    current_len = 0;
+                } else if self.chunk_overlap < current_len {
+                    let skip = (current_len - self.chunk_overlap) as Int;
+                    let first_byte = current_chunk.byte_index_of_char(skip).expect("invalid chunk overlap");
+                    current_chunk = current_chunk.slice(first_byte, current_chunk.len());
+                    current_len = self.chunk_overlap;
                 }
             }
 
-            if !current_chunk.is_empty() {
+            if current_len > 0 {
                 current_chunk.push_str(&self.separator);
+                current_len += separator_len;
             }
             current_chunk.push_str(para);
+            current_len += paragraph_len;
         }
 
-        if !current_chunk.trim().is_empty() {
-            chunks.push(current_chunk.trim().to_text());
+        let last = current_chunk.trim();
+        if !last.is_empty() {
+            chunks.push(last);
         }
-
         chunks
     }
 
