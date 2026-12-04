@@ -1,0 +1,42 @@
+module segment_slice_lifetimes;
+
+mount core.mem.segment.{MemSegment, SEGMENT_SIZE, SLICE_SIZE};
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.{mmap_ffi, munmap, PROT_READ, PROT_WRITE, MAP_PRIVATE, MAP_ANON};
+
+@cfg(target_os = "macos")
+@repr(C)
+type MappedByte is { value: Byte };
+
+@cfg(target_os = "macos")
+@test
+fn shared_slice_addresses_remain_live_together() {
+    let count = SEGMENT_SIZE * 2;
+    let mapping = unsafe {
+        mmap_ffi(0, count, (PROT_READ | PROT_WRITE) as Int32,
+            (MAP_PRIVATE | MAP_ANON) as Int32, -1_i32, 0)
+    };
+    assert(mapping != -1);
+    let aligned = (mapping + SEGMENT_SIZE - 1) & !(SEGMENT_SIZE - 1);
+    let base_ptr = aligned as *mut MemSegment;
+    let observed = {
+        let header = unsafe { &*base_ptr };
+        let first = header.slice_ptr(1);
+        let second = header.slice_ptr(2);
+        let a = first as Int;
+        let b = second as Int;
+        if a == aligned + SLICE_SIZE && b == aligned + 2 * SLICE_SIZE
+            && header.slice_index(first) == 1 && header.slice_index(second) == 2 {
+            let first_byte = a as *mut MappedByte;
+            let second_byte = b as *mut MappedByte;
+            unsafe {
+                (*first_byte).value = 31_u8;
+                (*second_byte).value = 42_u8;
+                (*first_byte).value as Int + (*second_byte).value as Int
+            }
+        } else { 0 }
+    };
+    let released = unsafe { munmap(mapping, count) };
+    assert(released == 0);
+    assert(observed == 73);
+}

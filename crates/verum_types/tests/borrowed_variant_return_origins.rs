@@ -197,6 +197,44 @@ fn consuming_a_wrapper_retains_the_extracted_exclusive_loan() {
 }
 
 #[test]
+fn returned_shared_references_keep_read_permission_at_each_tier() {
+    for (tier, body) in [
+        ("checked", "&checked self.value"),
+        ("unsafe", "unsafe { &unsafe self.value }"),
+    ] {
+        let declaration = format!(
+            "type Sample is {{ value: Int }};
+             implement Sample {{ fn observe(&self) -> &{tier} Int {{ {body} }} }}"
+        );
+        for caller in [
+            "fn read(owner: Sample) -> Int {
+                let first = owner.observe(); let second = owner.observe();
+                unsafe { *first + *second }
+            }",
+            "fn read(owner: Sample, inputs: &[Int]) {
+                let _ = [unsafe { *first + *second } for item in inputs
+                         let first = owner.observe() let second = owner.observe()];
+            }",
+        ] {
+            let errors = check_module(&format!("{declaration} {caller}"), None);
+            assert!(errors.is_empty(), "{tier}: {errors:?}");
+        }
+        let write = "fn write(mut owner: Sample) -> Int {
+            let loan = owner.observe(); owner.value = 9; unsafe { *loan }
+        }";
+        let errors = check_module(&format!("{declaration} {write}"), None);
+        assert!(errors.iter().any(|error| error.contains("borrow") && error.contains("owner")),
+            "{tier}: {errors:?}");
+        let escape = format!(
+            "fn escape() -> &{tier} Int {{ let local = Sample {{ value: 1 }}; local.observe() }}"
+        );
+        let errors = check_module(&format!("{declaration} {escape}"), None);
+        assert!(errors.iter().any(|error| error.contains("local") && error.contains("long enough")),
+            "{tier}: {errors:?}");
+    }
+}
+
+#[test]
 fn exhaustive_returns_from_different_payload_positions_work_with_a_source_prelude() {
     let shapes = SHAPES.replace("Empty | ", "");
     let declaration = method("panic(\"empty\")").replace("Slot.Empty => panic(\"empty\"),", "");

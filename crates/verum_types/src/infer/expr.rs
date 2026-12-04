@@ -10987,9 +10987,8 @@ impl TypeChecker {
         // statement. Retain the evaluated loan before a later clause mutates
         // the owner or shadows the source name.
         if let verum_ast::PatternKind::Ident { name, by_ref: false, subpattern: None, .. } = &pattern.kind {
-            let origin = if self.reference_mode(ty, value.span)?.is_some() {
-                let shared = self.is_shared_reference_head(ty, value.span)?;
-                self.bind_reference_result(value, &name.name, shared)?
+            let origin = if let Some(mutable) = self.reference_mode(ty, value.span)? {
+                self.bind_reference_result(value, &name.name, !mutable)?
             } else {
                 self.bind_aggregate_result(value, ty)?
             };

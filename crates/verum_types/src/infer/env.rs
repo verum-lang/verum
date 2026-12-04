@@ -9876,9 +9876,8 @@ impl TypeChecker {
                     // Resolve an alias while its initializer's lexical bindings
                     // are still visible (the new pattern may shadow one).
                     let origin = if let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind {
-                        if self.reference_mode(&scheme.ty, val.span)?.is_some() {
-                            let shared = self.is_shared_reference_head(&scheme.ty, val.span)?;
-                            self.bind_reference_result(val, &name.name, shared)?
+                        if let Some(mutable) = self.reference_mode(&scheme.ty, val.span)? {
+                            self.bind_reference_result(val, &name.name, !mutable)?
                         } else if !is_mutable_binding
                             && let Some(element) = self.writable_raw_element(&scheme.ty, val.span)
                         {

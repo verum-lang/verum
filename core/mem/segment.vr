@@ -519,9 +519,7 @@ implement MemSegment {
             for bit in 0..64 {
                 if (mask & (1 << bit)) != 0 {
                     let slice_idx = word * 64 + bit;
-                    let addr = self.slice_ptr(slice_idx);
-
-                    purge_memory(addr, SLICE_SIZE);
+                    purge_memory(self.slice_ptr(slice_idx), SLICE_SIZE);
                     self.clear_committed(slice_idx);
                 }
             }
