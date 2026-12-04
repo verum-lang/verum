@@ -1001,10 +1001,12 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// Insert only when the key is absent. Success borrows the inserted value.
     /// An occupied key preserves the existing value and returns the supplied value.
     public fn insert_if_absent(&mut self, key: K, value: V) -> Result<&mut V, V> {
-        match self.entry(key) {
-            Occupied(_) => Result.Err(value),
-            Vacant(entry) => Result.Ok(entry.insert(value)),
+        self.ensure_capacity();
+        let hash = self.make_hash_val(&key);
+        if self.find_index(&key, hash).is_some() {
+            return Result.Err(value);
         }
+        Result.Ok(self.insert_vacant_value(key, value, hash))
     }
 
     /// Check if the map contains a given value. O(n) linear scan.

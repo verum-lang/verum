@@ -75,6 +75,37 @@ implement Drop for OwnedKey {
 }
 
 @test
+fn test_insert_if_absent_returns_the_supplied_value_or_borrows_the_bucket() {
+    unsafe { KEY_DROPS = 0; VALUE_DROPS = 0; }
+    {
+        let mut table: Map<OwnedKey, Guard> = Map.new();
+        for id in range(0, 20) {
+            match table.insert_if_absent(OwnedKey { id, weight: 1 }, Guard { weight: 2 }) {
+                Result.Ok(slot) => { slot.weight = slot.weight + 1; }
+                Result.Err(_) => panic("missing vacant slot"),
+            }
+        }
+        assert(table.len() == 20);
+        assert(unsafe { KEY_DROPS == 0 && VALUE_DROPS == 0 });
+        {
+            let duplicate = table.insert_if_absent(OwnedKey { id: 8, weight: 10 }, Guard { weight: 70 });
+            match &duplicate {
+                Result.Ok(_) => panic("duplicate key was inserted"),
+                Result.Err(rejected) => assert(rejected.weight == 70),
+            }
+            assert(unsafe { KEY_DROPS == 10 && VALUE_DROPS == 0 });
+        }
+        assert(unsafe { VALUE_DROPS } == 70);
+        let query = OwnedKey { id: 8, weight: 0 };
+        assert(match table.get_key_value(&query) {
+            Maybe.Some(pair) => pair.0.weight == 1 && pair.1.weight == 3,
+            Maybe.None => false,
+        });
+    }
+    assert(unsafe { KEY_DROPS == 30 && VALUE_DROPS == 130 });
+}
+
+@test
 fn test_shared_iterator_references_affine_buckets_until_the_map_drops() {
     unsafe { KEY_DROPS = 0; VALUE_DROPS = 0; }
     {
