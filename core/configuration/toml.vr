@@ -1092,16 +1092,27 @@ fn table_mut(value: &mut TomlValue) -> Maybe<&mut Map<Text, TomlValue>> {
     }
 }
 
-fn array_mut(value: &mut TomlValue) -> Maybe<&mut List<TomlValue>> {
-    match *value {
-        TomlValue.TomlArray(ref mut items) => Maybe.Some(items),
-        _ => Maybe.None,
-    }
-}
-
 fn last_table_mut(items: &mut List<TomlValue>) -> Maybe<&mut Map<Text, TomlValue>> {
     let index = items.len() - 1;
     table_mut(&mut items[index])
+}
+
+fn nested_table_mut(
+    value: &mut TomlValue,
+    position: (Int, Int),
+) -> Result<&mut Map<Text, TomlValue>, TomlError> {
+    match *value {
+        TomlValue.TomlTable(ref mut table) => Result.Ok(table),
+        TomlValue.TomlArray(ref mut items) => {
+            if items.is_empty() {
+                return Result.Err(error_at(position, RedefineSuperTable, &"path traverses empty array-of-tables"));
+            }
+            last_table_mut(items).ok_or_else(|| {
+                error_at(position, RedefineSuperTable, &"non-table element in array-of-tables")
+            })
+        }
+        _ => Result.Err(error_at(position, RedefineSuperTable, &"path traverses non-table")),
+    }
 }
 
 // Walk root by current_path; create intermediate tables as needed.
@@ -1115,24 +1126,12 @@ fn resolve_target<'a>(
     let mut cur = root;
     let mut i = 0;
     while i < path.len() {
-        let key = &path[i];
-        if !cur.contains_key(*key) {
+        let key = path[i];
+        if !cur.contains_key(key.clone()) {
             cur.insert(key.clone(), TomlValue.TomlTable(Map.new()));
         }
-        let value = cur.get_mut(key).unwrap();
-        if let Maybe.Some(table) = table_mut(value) {
-            cur = table;
-        } else if let Maybe.Some(items) = array_mut(value) {
-            if items.is_empty() {
-                return Result.Err(error_at(position, RedefineSuperTable, &"path traverses empty array-of-tables"));
-            }
-            match last_table_mut(items) {
-                Maybe.Some(table) => { cur = table; }
-                _ => return Result.Err(error_at(position, RedefineSuperTable, &"non-table element in array-of-tables")),
-            }
-        } else {
-            return Result.Err(error_at(position, RedefineSuperTable, &"path traverses non-table"));
-        }
+        let value = cur.get_mut_by_owned_key(key).unwrap();
+        cur = nested_table_mut(value, position)?;
         i = i + 1;
     }
     Result.Ok(cur)
