@@ -89,6 +89,28 @@ pub fn encode(
     encode_input(&input, b"callable", limits, sink)
 }
 
+/// Compare two selected declarations in one owner using the complete callable
+/// encoding. A resource error leaves their relationship undetermined.
+pub fn equal_in_owner(
+    left: &FunctionDecl,
+    right: &FunctionDecl,
+    owner: &str,
+    limits: Limits,
+) -> std::result::Result<bool, Error> {
+    if std::ptr::eq(left, right) {
+        return Ok(true);
+    }
+    let mut original = List::new();
+    encode(left, owner, None, None, &[], limits, &mut |chunk| {
+        original.extend_from_slice(chunk)
+    })?;
+    let mut remaining = Some(original.as_slice());
+    encode(right, owner, None, None, &[], limits, &mut |chunk| {
+        remaining = remaining.and_then(|tail| tail.strip_prefix(chunk));
+    })?;
+    Ok(remaining == Some(&[]))
+}
+
 #[derive(verum_ast_derive::DefinitionNode)]
 struct ImplementationInput<'a> {
     owner: &'a str,

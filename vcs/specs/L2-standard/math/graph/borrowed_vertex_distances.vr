@@ -1,0 +1,28 @@
+// @test: typecheck-pass
+// @level: L2
+// @tier: 0
+// @description: Shortest-path results can preserve vertex keys borrowed from the caller.
+
+module case.borrowed_vertex_distances;
+mount core.math.graph.{Graph, dijkstra};
+mount core.base.protocols.{Clone, Eq, PartialEq, Hash, Hasher};
+
+type Key is { token: &Int };
+
+implement Clone for Key {
+    fn clone(&self) -> Key { Key { token: self.token } }
+}
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Key) -> Bool { *self.token == *other.token }
+}
+
+implement Eq for Key {}
+
+implement Hash for Key {
+    fn hash(&self, hasher: &mut Hasher) { hasher.write_int(*self.token); }
+}
+
+fn distances<G: Graph<Key, Int>>(graph: &G, token: &Int) -> Map<Key, Int> {
+    dijkstra<Key, Int, G>(graph, Key { token: token })
+}

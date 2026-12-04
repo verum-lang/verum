@@ -48,48 +48,12 @@ pub(super) fn same_consuming_declaration(
     owner: &Text,
     left: &FunctionDecl,
     right: &FunctionDecl,
-) -> bool {
-    if std::ptr::eq(left, right) {
-        return true;
-    }
-    // Generated declarations can share a span and spelling. Use the same
-    // bounded structural encoding that identifies a compiled callable.
-    let limits = verum_ast::source_definition::Limits {
-        nodes: super::MAX_SOURCE_CALL_STEPS,
-        bytes: 256 * 1024,
-    };
-    let mut original = List::new();
-    if verum_ast::source_definition::encode(
-        left,
-        owner.as_str(),
-        None,
-        None,
-        &[],
-        limits,
-        &mut |bytes| original.extend_from_slice(bytes),
-    )
-    .is_err()
-    {
-        return false;
-    }
-    let mut remaining = original.as_slice();
-    let mut equal = true;
-    let verified = verum_ast::source_definition::encode(
-        right,
-        owner.as_str(),
-        None,
-        None,
-        &[],
-        limits,
-        &mut |bytes| {
-            if let Some(tail) = remaining.strip_prefix(bytes) {
-                remaining = tail;
-            } else {
-                equal = false;
-            }
-        },
-    );
-    verified.is_ok() && equal && remaining.is_empty()
+    site: Span,
+) -> crate::Result<bool> {
+    use verum_ast::source_definition::{Limits, equal_in_owner};
+    equal_in_owner(left, right, owner.as_str(), Limits::default()).map_err(|error| {
+        invalid(site, &format!("cannot verify the source identity of {owner}.{}: {error}", left.name.name))
+    })
 }
 
 impl TypeChecker {
@@ -111,7 +75,7 @@ impl TypeChecker {
         }
         let key = (owner.clone(), declaration.span);
         let source = if let Some(known) = discovery.known.get(&key) {
-            if known.static_member != static_member || !same_consuming_declaration(owner, &known.original, declaration) {
+            if known.static_member != static_member || !same_consuming_declaration(owner, &known.original, declaration, site)? {
                 return Err(invalid(
                     site,
                     "another consuming declaration shares the selected source location",
@@ -132,7 +96,7 @@ impl TypeChecker {
                 .iter()
                 .find(|entry| entry.owner == *owner && entry.source.span == declaration.span)
             {
-                if prior.static_member != static_member || !same_consuming_declaration(owner, &prior.source, declaration) {
+                if prior.static_member != static_member || !same_consuming_declaration(owner, &prior.source, declaration, site)? {
                     return Err(invalid(
                         site,
                         "ambiguous consuming declaration at the selected source location",
@@ -198,7 +162,7 @@ impl TypeChecker {
             if let Some(prior) = known.get(&key) {
                 let prior: &VerifiedConsumptionSource = prior;
                 if prior.static_member != entry.static_member
-                    || !same_consuming_declaration(&entry.owner, &prior.original, &entry.source) {
+                    || !same_consuming_declaration(&entry.owner, &prior.original, &entry.source, site)? {
                     return Err(invalid_at(
                         "ambiguous consuming declaration in the evidence graph",
                     ));
@@ -243,17 +207,23 @@ impl TypeChecker {
                 // The caller already selected the declaring method and instantiated
                 // its implementation receiver. This fresh checker has only the
                 // declaration module. Match the complete source, including its body.
-                let mut blocks = lexical.module().items.iter().filter_map(|item| {
-                    let verum_ast::ItemKind::Impl(block) = &item.kind else { return None };
-                    if !checker.cfg_evaluator.should_include(&item.attributes) { return None; }
-                    block.items.iter().any(|member| matches!(&member.kind,
-                        verum_ast::decl::ImplItemKind::Function(function) if function.span == entry.source.span
+                let mut selected = None;
+                for item in &lexical.module().items {
+                    let verum_ast::ItemKind::Impl(block) = &item.kind else { continue };
+                    if !checker.cfg_evaluator.should_include(&item.attributes) { continue; }
+                    for member in &block.items {
+                        let verum_ast::decl::ImplItemKind::Function(function) = &member.kind else { continue };
+                        if function.span == entry.source.span
                             && checker.cfg_evaluator.should_include(&member.attributes)
-                            && same_consuming_declaration(&entry.owner, function, &entry.source)))
-                        .then_some(block)
-                });
-                let block = blocks.next().filter(|_| blocks.next().is_none())
-                    .ok_or_else(|| invalid_at("cannot identify the declaring implementation of the selected static method"))?;
+                            && same_consuming_declaration(&entry.owner, function, &entry.source, site)?
+                        {
+                            if selected.replace(block).is_some() {
+                                return Err(invalid_at("multiple implementations contain the selected static method"));
+                            }
+                        }
+                    }
+                }
+                let block = selected.ok_or_else(|| invalid_at("cannot identify the declaring implementation of the selected static method"))?;
                 selected_protocol = matches!(block.kind, verum_ast::decl::ImplKind::Protocol { .. });
                 checker.check_selected_impl_member(block, &entry.source)
             } else {

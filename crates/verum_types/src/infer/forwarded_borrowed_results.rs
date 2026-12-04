@@ -43,42 +43,26 @@ impl TypeChecker {
                 .source_type_registration
                 .proof_environment(&premises, &callables);
             let catalogue = self.protocol_checker.read();
-            let mut candidates = catalogue
-                .get_implementations_in_environment(&subject, environment)
-                .into_iter()
-                .filter_map(|implementation| {
-                    if !implementation.protocol_args.is_empty() {
-                        return None;
-                    }
-                    let (actual_owner, block, index) = catalogue
-                        .method_source_for_implementation(implementation, &method.name.name)?;
-                    if actual_owner != owner {
-                        return None;
-                    }
-                    let verum_ast::decl::ImplItemKind::Function(selected) =
-                        &block.items.get(index)?.kind
-                    else {
-                        return None;
-                    };
-                    if selected.span != method.span
-                        || !super::applied_source_queue::same_consuming_declaration(
-                            &owner, selected, &method,
-                        )
-                    {
-                        return None;
-                    }
-                    let actual = catalogue
-                        .find_impl_for_instantiation(&subject, &implementation.protocol, &[])?
-                        .0;
-                    if !std::ptr::eq(actual, implementation) {
-                        return None;
-                    }
-                    Some(catalogue.lookup_protocol(&actual.protocol)?.name.clone())
-                });
-            let protocol = candidates.next()?;
-            if candidates.next().is_some() {
-                return None;
+            let mut selected_protocol = None;
+            for implementation in catalogue.get_implementations_in_environment(&subject, environment) {
+                if !implementation.protocol_args.is_empty() { continue; }
+                let Some((actual_owner, block, index)) = catalogue
+                    .method_source_for_implementation(implementation, &method.name.name) else { continue };
+                if actual_owner != owner { continue; }
+                let Some(verum_ast::decl::ImplItemKind::Function(selected)) =
+                    block.items.get(index).map(|item| &item.kind) else { continue };
+                if selected.span != method.span
+                    || !super::applied_source_queue::same_consuming_declaration(&owner, selected, &method, span).ok()?
+                {
+                    continue;
+                }
+                let Some((actual, _)) = catalogue
+                    .find_impl_for_instantiation(&subject, &implementation.protocol, &[]) else { continue };
+                if !std::ptr::eq(actual, implementation) { continue; }
+                let protocol = catalogue.lookup_protocol(&actual.protocol)?.name.clone();
+                if selected_protocol.replace(protocol).is_some() { return None; }
             }
+            let protocol = selected_protocol?;
             (protocol, method.name.name.clone())
         };
         let mut budget = super::MAX_SOURCE_CALL_STEPS;

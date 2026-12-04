@@ -186,6 +186,29 @@ fn resource_exhaustion_refuses_before_unbounded_work_or_output() {
 }
 
 #[test]
+fn comparing_separate_declarations_distinguishes_changed_input_from_resource_exhaustion() {
+    let mut left = function();
+    for index in 0..1024 {
+        left.requires.push(integer(index));
+    }
+    let mut right = left.clone();
+    let bytes = encoded(&left, "owner").len();
+    let exact = Limits { bytes, ..Limits::default() };
+    assert_eq!(source_definition::equal_in_owner(&left, &right, "owner", exact), Ok(true));
+
+    let short = Limits { bytes: bytes - 1, ..exact };
+    assert_eq!(source_definition::equal_in_owner(&left, &right, "owner", short),
+        Err(Error::ByteLimit { limit: bytes - 1 }));
+    let limited = Limits { nodes: 4096, ..exact };
+    assert_eq!(source_definition::equal_in_owner(&left, &right, "owner", limited),
+        Err(Error::NodeLimit { limit: 4096 }));
+
+    right.requires[1023] = integer(1001);
+    assert_eq!(left.span, right.span);
+    assert_eq!(source_definition::equal_in_owner(&left, &right, "owner", Limits::default()), Ok(false));
+}
+
+#[test]
 fn lexical_imports_are_part_of_the_definition_input() {
     use source_definition::LexicalScope;
     let mut function = function();
