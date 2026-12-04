@@ -220,6 +220,9 @@ fn saved_for_unop(op: TapeOp, xv: f64, result: f64) -> Option<Option<SavedValue>
     }
 }
 
+const SCALAR_TAPE_STORAGE: &str = "scalar gradient tape storage exhausted";
+const SCALAR_TAPE_OPERATIONS: &str = "scalar gradient tape operation limit exceeded";
+
 /// Records a binary float operation when a gradient scope is active.
 #[inline(always)]
 #[allow(clippy::too_many_arguments)]
@@ -236,7 +239,9 @@ pub(crate) fn record_binop(
     if !state.grad_recording {
         return;
     }
-    record_binop_cold(state, op, dst, a, b, av, bv, result);
+    if let Err(reason) = record_binop_cold(state, op, dst, a, b, av, bv, result) {
+        note_unsupported_cold(state, reason);
+    }
 }
 
 #[cold]
@@ -251,30 +256,15 @@ fn record_binop_cold(
     av: f64,
     bv: f64,
     result: f64,
-) {
-    let Some(lhs) = node_for(state, a, av) else {
-        return;
-    };
-    let Some(rhs) = node_for(state, b, bv) else {
-        return;
-    };
-    let Some(out_value) = scalar_node_value(result) else {
-        return;
-    };
-    let Some(out) = state.grad_tape.track_tensor(out_value) else {
-        return;
-    };
-    let Some(saved) = saved_for_binop(op, av, bv, result) else {
-        return;
-    };
-
-    if state
-        .grad_tape
-        .record_op(op, &[lhs, rhs], out, saved)
-        .is_some()
-    {
-        bind(state, dst, out, result);
-    }
+) -> Result<(), &'static str> {
+    let lhs = node_for(state, a, av).ok_or(SCALAR_TAPE_STORAGE)?;
+    let rhs = node_for(state, b, bv).ok_or(SCALAR_TAPE_STORAGE)?;
+    let tensor = scalar_node_value(result).ok_or("cannot allocate the scalar gradient output")?;
+    let out = state.grad_tape.track_tensor(tensor).ok_or(SCALAR_TAPE_STORAGE)?;
+    let saved = saved_for_binop(op, av, bv, result).ok_or("cannot save the binary gradient activations")?;
+    state.grad_tape.record_op(op, &[lhs, rhs], out, saved).ok_or(SCALAR_TAPE_OPERATIONS)?;
+    bind(state, dst, out, result);
+    Ok(())
 }
 
 /// Records a unary float operation when a gradient scope is active.
@@ -290,7 +280,9 @@ pub(crate) fn record_unop(
     if !state.grad_recording {
         return;
     }
-    record_unop_cold(state, op, dst, src, xv, result);
+    if let Err(reason) = record_unop_cold(state, op, dst, src, xv, result) {
+        note_unsupported_cold(state, reason);
+    }
 }
 
 #[cold]
@@ -302,27 +294,14 @@ fn record_unop_cold(
     src: Reg,
     xv: f64,
     result: f64,
-) {
-    let Some(input) = node_for(state, src, xv) else {
-        return;
-    };
-    let Some(out_value) = scalar_node_value(result) else {
-        return;
-    };
-    let Some(out) = state.grad_tape.track_tensor(out_value) else {
-        return;
-    };
-    let Some(saved_slot) = saved_for_unop(op, xv, result) else {
-        return;
-    };
-    let saved = match saved_slot {
-        Some(s) => vec![s],
-        None => Vec::new(),
-    };
-
-    if state.grad_tape.record_op(op, &[input], out, saved).is_some() {
-        bind(state, dst, out, result);
-    }
+) -> Result<(), &'static str> {
+    let input = node_for(state, src, xv).ok_or(SCALAR_TAPE_STORAGE)?;
+    let tensor = scalar_node_value(result).ok_or("cannot allocate the scalar gradient output")?;
+    let out = state.grad_tape.track_tensor(tensor).ok_or(SCALAR_TAPE_STORAGE)?;
+    let saved = saved_for_unop(op, xv, result).ok_or("cannot save the unary gradient activation")?;
+    state.grad_tape.record_op(op, &[input], out, saved.into_iter().collect()).ok_or(SCALAR_TAPE_OPERATIONS)?;
+    bind(state, dst, out, result);
+    Ok(())
 }
 
 /// Notes that a float operation with no VJP rule ran inside a gradient scope.

@@ -1,0 +1,46 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: scalar gradient tape storage exhausted
+// @tags: math, autodiff, gradient
+
+module autodiff_tape_capacity;
+
+mount core.math.autodiff.{JVPResult, VJPResult, jvp, vjp};
+
+fn alternate(x: Float) -> Float {
+    let mut y = x;
+    let mut i = 0;
+    while i < 65_536 {
+        y = -y;
+        i = i + 1;
+    }
+    y
+}
+
+fn add_steps(x: Float) -> Float {
+    let mut y = x;
+    let mut i = 0;
+    while i < 70_000 {
+        y = y + 1.0;
+        i = i + 1;
+    }
+    y
+}
+
+fn probe_forward() -> Int {
+    let trace: JVPResult<Float> = jvp(alternate, 2.0, -3.0);
+    if *trace.tangent() == -3.0 { 73 } else { 41 }
+}
+
+fn probe_reverse() -> Int {
+    let trace: VJPResult<Float, Float> = vjp(alternate, 2.0);
+    if trace.pullback(3.0) == 3.0 { 73 } else { 41 }
+}
+
+fn probe_binary() -> Int {
+    let trace: VJPResult<Float, Float> = vjp(add_steps, 2.0);
+    if trace.pullback(1.0) == 1.0 { 73 } else { 41 }
+}
+
+fn main() -> Int { probe_binary() }
