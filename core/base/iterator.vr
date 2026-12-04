@@ -1854,27 +1854,28 @@ implement<I: Iterator> Iterator for TakeIter<I> {
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
         let (lower, upper) = self.iter.size_hint();
-        (lower.min(self.remaining), upper.map(|u| u.min(self.remaining)))
+        let lower_bound: Int = lower.min(self.remaining);
+        match upper {
+            Maybe.Some(limit) => (lower_bound, Maybe.Some(limit.min(self.remaining))),
+            Maybe.None => (lower_bound, Maybe.None),
+        }
     }
 }
 
 implement<I: DoubleEndedIterator + ExactSizeIterator> DoubleEndedIterator for TakeIter<I> {
     fn next_back(&mut self) -> Maybe<I.Item> {
         if self.remaining == 0 {
-            Maybe.None
-        } else {
-            // Skip excess elements from back of inner
-            let inner_len = self.iter.len();
-            if inner_len > self.remaining {
-                let excess = inner_len - self.remaining;
-                let mut i = 0;
-                while i < excess {
-                    self.iter.next_back();
-                    i = i + 1;
-                }
-            }
-            self.remaining = self.remaining - 1;
-            self.iter.next_back()
+            return Maybe.None;
+        }
+        let length = self.iter.len();
+        let mut excess = if length > self.remaining { length - self.remaining } else { 0 };
+        loop {
+            let yield_item = excess == 0;
+            if yield_item { self.remaining = self.remaining - 1; }
+            let next_item = self.iter.next_back();
+            if yield_item { return next_item; }
+            core.base.memory.drop(next_item);
+            excess = excess - 1;
         }
     }
 }
@@ -1883,13 +1884,14 @@ implement<I: Iterator> Iterator for SkipIter<I> {
     type Item = I.Item;
 
     fn next(&mut self) -> Maybe<I.Item> {
-        while self.remaining > 0 {
-            self.remaining = self.remaining - 1;
-            if self.iter.next().is_none() {
-                return Maybe.None;
-            }
+        loop {
+            let skipping = self.remaining > 0;
+            if skipping { self.remaining = self.remaining - 1; }
+            let next_item = self.iter.next();
+            if !skipping { return next_item; }
+            if next_item.is_none() { return Maybe.None; }
+            core.base.memory.drop(next_item);
         }
-        self.iter.next()
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {

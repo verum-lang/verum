@@ -1,0 +1,123 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, ownership, double-ended
+module public_cursor_limits;
+mount core.base.iterator.{Iterator, DoubleEndedIterator, ExactSizeIterator};
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Drop;
+mount core.base.memory.drop;
+
+static mut RETIRED: Int = 0;
+static mut FRONT: Int = 0;
+static mut BACK: Int = 0;
+static mut LENGTHS: Int = 0;
+static mut SHORTCUTS: Int = 0;
+
+type affine Token is { id: Int };
+implement Drop for Token {
+    fn drop(&mut self) { unsafe { RETIRED = RETIRED * 10 + self.id; } }
+}
+
+type Edges is { front: Int, back: Int };
+implement Iterator for Edges {
+    type Item = Token;
+    fn next(&mut self) -> Maybe<Token> {
+        if self.front == self.back { return Maybe.None; }
+        let value = self.front;
+        self.front += 1;
+        unsafe { FRONT = FRONT * 10 + value; }
+        Maybe.Some(Token { id: value })
+    }
+    fn size_hint(&self) -> (Int, Maybe<Int>) {
+        let length = self.back - self.front;
+        (length, Maybe.Some(length))
+    }
+    fn nth(&mut self, n: Int) -> Maybe<Token> {
+        unsafe { SHORTCUTS += 1; }
+        Maybe.None
+    }
+}
+implement DoubleEndedIterator for Edges {
+    fn next_back(&mut self) -> Maybe<Token> {
+        if self.front == self.back { return Maybe.None; }
+        self.back -= 1;
+        unsafe { BACK = BACK * 10 + self.back; }
+        Maybe.Some(Token { id: self.back })
+    }
+    fn nth_back(&mut self, n: Int) -> Maybe<Token> {
+        unsafe { SHORTCUTS += 1; }
+        Maybe.None
+    }
+}
+implement ExactSizeIterator for Edges {
+    fn len(&self) -> Int {
+        unsafe { LENGTHS += 1; }
+        self.back - self.front
+    }
+}
+
+fn retire(value: Maybe<Token>, before: Int) -> Int {
+    let intact = unsafe { RETIRED == before };
+    let id = match value.as_ref() {
+        Maybe.Some(token) => token.id,
+        Maybe.None => 0,
+    };
+    drop(value);
+    if intact { id } else { -1 }
+}
+
+fn matches_hint(hint: (Int, Maybe<Int>), expected: Int) -> Bool {
+    let (lower, upper) = hint;
+    lower == expected && match upper {
+        Maybe.Some(limit) => limit == expected,
+        Maybe.None => false,
+    }
+}
+
+fn probe_limits() -> Int {
+    unsafe { RETIRED = 0; FRONT = 0; BACK = 0; LENGTHS = 0; SHORTCUTS = 0; }
+    let mut limited = (Edges { front: 1, back: 6 }).take(3);
+    let start_hint = matches_hint(limited.size_hint(), 3);
+    let third = retire(limited.next_back(), 54);
+    let rest_hint = matches_hint(limited.size_hint(), 2);
+    let first = retire(limited.next(), 543);
+    let second = retire(limited.next_back(), 5431);
+    let end = retire(limited.next_back(), 54312);
+    if start_hint && rest_hint && third == 3 && first == 1 && second == 2 && end == 0 &&
+        unsafe { FRONT == 1 && BACK == 5432 && LENGTHS == 2 && RETIRED == 54312 && SHORTCUTS == 0 }
+    { 73 } else { 0 }
+}
+
+type Gapped is { turn: Int };
+implement Iterator for Gapped {
+    type Item = Token;
+    fn next(&mut self) -> Maybe<Token> {
+        self.turn += 1;
+        unsafe { FRONT = FRONT * 10 + self.turn; }
+        if self.turn == 1 || self.turn == 3 || self.turn == 4 {
+            Maybe.Some(Token { id: self.turn })
+        } else { Maybe.None }
+    }
+    fn nth(&mut self, n: Int) -> Maybe<Token> {
+        unsafe { SHORTCUTS += 1; }
+        Maybe.None
+    }
+}
+
+fn probe_skipped() -> Int {
+    unsafe { RETIRED = 0; FRONT = 0; SHORTCUTS = 0; }
+    let mut cursor = (Gapped { turn: 0 }).skip(3);
+    let gap = retire(cursor.next(), 1);
+    let fourth = retire(cursor.next(), 13);
+    let end = retire(cursor.next(), 134);
+    if gap == 0 && fourth == 4 && end == 0 &&
+        unsafe { RETIRED == 134 && FRONT == 12345 && SHORTCUTS == 0 }
+    { 73 } else { 0 }
+}
+
+fn main() {
+    assert_eq(probe_limits(), 73);
+    assert_eq(probe_skipped(), 73);
+}

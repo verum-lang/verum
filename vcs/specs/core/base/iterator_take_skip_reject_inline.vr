@@ -1,0 +1,25 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, references
+module public_cursor_limits_escape;
+mount core.base.iterator.{Iterator, DoubleEndedIterator, ExactSizeIterator};
+mount core.base.maybe.Maybe;
+type Leaf is { value: Int };
+implement Iterator for Leaf {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> { Maybe.Some(&self.value) }
+}
+implement DoubleEndedIterator for Leaf {
+    fn next_back(&mut self) -> Maybe<&Int> { Maybe.Some(&self.value) }
+}
+implement ExactSizeIterator for Leaf { fn len(&self) -> Int { 1 } }
+fn escaped_skip() -> &Int {
+    let mut cursor = (Leaf { value: 7 }).skip(0);
+    match cursor.next() { Maybe.Some(value) => value, Maybe.None => unreachable() }
+}
+fn escaped_take() -> &Int {
+    let mut cursor = (Leaf { value: 3 }).take(1);
+    match cursor.next_back() { Maybe.Some(value) => value, Maybe.None => unreachable() }
+}
