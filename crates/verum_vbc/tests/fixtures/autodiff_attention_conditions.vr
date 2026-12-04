@@ -1,0 +1,75 @@
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.autodiff.{memory_efficient_attention, memory_efficient_attention_pullback};
+
+fn attention_wrong_axes() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let xs: [Float; 2] = [1.0, 3.0];
+    let q: DynTensor<Float> = DynTensor<Float>.from_slice(&xs[..], &[1,1,1,2]);
+    let k: DynTensor<Float> = DynTensor<Float>.from_slice(&xs[..], &[1,1,2,1]);
+    let _out = memory_efficient_attention(&q, &k, &k);
+    73
+}
+
+fn attention_missing_value() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let xs: [Float; 2] = [1.0, 3.0];
+    let k: DynTensor<Float> = DynTensor<Float>.from_slice(&xs[..], &[1,1,2,1]);
+    let v: DynTensor<Float> = DynTensor<Float>.from_slice(&xs[0..1], &[1,1,1,1]);
+    let _out = memory_efficient_attention(&k, &k, &v);
+    73
+}
+
+fn attention_empty_queries() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let xs: [Float; 2] = [2.0, 6.0];
+    let q: DynTensor<Float> = DynTensor<Float>.from_slice(&xs[0..0], &[1,1,0,1]);
+    let k: DynTensor<Float> = DynTensor<Float>.from_slice(&xs[0..1], &[1,1,1,1]);
+    let v: DynTensor<Float> = DynTensor<Float>.from_slice(&xs[..], &[1,1,1,2]);
+    let out = memory_efficient_attention(&q, &k, &v);
+    let (dq, dk, dv) = memory_efficient_attention_pullback(&q, &k, &v, &out);
+    assert(out.numel() == 0 && out.dim(2) == 0 && out.dim(3) == 2);
+    assert(dq.numel() == 0 && dq.dim(3) == 1);
+    assert(dk.get(&[0,0,0,0]) == 0.0);
+    assert(dv.get(&[0,0,0,0]) == 0.0 && dv.get(&[0,0,0,1]) == 0.0);
+    73
+}
+
+fn attention_empty_keys() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let xs: [Float; 1] = [2.0];
+    let q: DynTensor<Float> = DynTensor<Float>.from_slice(&xs[..], &[1,1,1,1]);
+    let k: DynTensor<Float> = DynTensor<Float>.from_slice(&xs[0..0], &[1,1,0,1]);
+    let _out = memory_efficient_attention(&q, &k, &k);
+    73
+}
+
+fn attention_wrong_seed() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let xs: [Float; 2] = [2.0, 6.0];
+    let q: DynTensor<Float> = DynTensor<Float>.from_slice(&xs[..], &[1,1,1,2]);
+    let v: DynTensor<Float> = DynTensor<Float>.from_slice(&xs[0..1], &[1,1,1,1]);
+    let _grads = memory_efficient_attention_pullback(&q, &q, &v, &q);
+    73
+}
+
+fn attention_different_placement_metadata() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let xs: [Float; 1] = [2.0];
+    let q: DynTensor<Float> = DynTensor<Float>.from_slice(&xs[..], &[1,1,1,1]);
+    // Deliberately inconsistent descriptor. Shape/device checking must run
+    // before any kernel can use the CPU allocation as an accelerator tensor.
+    let mismatched = from_storage<Float>(q.data.storage, Device.GPU(0));
+    let _out = memory_efficient_attention(&q, &mismatched, &q);
+    73
+}
+
+fn attention_legacy_forward() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let qs: [Float; 2] = [0.0, 0.0];
+    let vs: [Float; 2] = [2.0, 6.0];
+    let q: DynTensor<Float> = DynTensor<Float>.from_slice(&qs[..], &[2,1]);
+    let v: DynTensor<Float> = DynTensor<Float>.from_slice(&vs[..], &[2,1]);
+    let storage: TensorStorage = @vbc(TENSOR_FLASH_ATTENTION, q.data.storage, q.data.storage, v.data.storage);
+    let out = from_storage<Float>(storage, Device.CPU);
+    if out.get(&[0,0]) == 4.0 && out.get(&[1,0]) == 4.0 { 73 } else { 41 }
+}

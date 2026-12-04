@@ -22,6 +22,10 @@ pub fn module_from_units(manifest: &str, path_to_probe: &str, probe: &str, extra
 }
 
 pub fn module_with_source_probes(manifest: &str, probes: &[(&str, &str)], extra: &[(&str, &str)]) -> verum_vbc::VbcModule {
+    module_with_source_clients(manifest, probes, extra, &[])
+}
+
+pub fn module_with_source_clients(manifest: &str, probes: &[(&str, &str)], extra: &[(&str, &str)], clients: &[&str]) -> verum_vbc::VbcModule {
     use verum_ast::{FileId, cfg::TargetConfig};
     use verum_fast_parser::FastParser;
     use verum_vbc::codegen::{CodegenConfig, ItemFailurePolicy, VbcCodegen};
@@ -45,6 +49,10 @@ pub fn module_with_source_probes(manifest: &str, probes: &[(&str, &str)], extra:
             unit.items.extend(child.items);
         }
         units.push(unit);
+    }
+    for (index, client) in clients.iter().enumerate() {
+        let client_id = FileId::new(10_000 + (probes.len() + index) as u32);
+        units.push(FastParser::new().parse_module_str(client, client_id).unwrap());
     }
     let inputs: verum_common::List<_> = units.iter().collect();
     let config = CodegenConfig::new("").with_target(TargetConfig::macos_aarch64());

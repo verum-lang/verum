@@ -28,7 +28,7 @@ module core.math.autodiff;
 
 mount super.tensor.{DynTensor, Tensor, zeros, ones, full, zeros_like, ones_like, full_like};
 mount super.tensor.{add, sub, mul, div, neg, tensor_pow, tensor_exp, tensor_log, tensor_sqrt, tensor_sin, tensor_cos, tensor_tanh};
-mount super.tensor.{matmul, transpose, softmax, sum_axis, sum_keepdim, mean_axis, unsqueeze, require_same_shape};
+mount super.tensor.{matmul, transpose, softmax, sum_axis, sum_keepdim, mean_axis, unsqueeze, require_same_shape, narrow, cat, mul_scalar};
 mount super.linalg.{Vector, Matrix};
 mount super.algebra.RealField;
 public mount core.math.differentiable.{AutodiffScalar, Differentiable};
@@ -637,15 +637,41 @@ fn conv2d_vjp<T: RealField>(
     (grad_input, grad_weight)
 }
 
-// VJP rule for attention mechanism
-@vjp_rule(attention)
-fn attention_vjp<T: RealField>(
+// Recompute the softmax row used by each output. The seed has one row per
+// query and one component per value channel.
+@vjp_rule(memory_efficient_attention)
+public fn memory_efficient_attention_pullback<T: AutodiffScalar>(
     q: &DynTensor<T>,
     k: &DynTensor<T>,
     v: &DynTensor<T>,
     grad_output: &DynTensor<T>,
 ) -> (DynTensor<T>, DynTensor<T>, DynTensor<T>) {
-    @vbc(TENSOR_ATTENTION_BACKWARD, q, k, v, grad_output)
+    require_attention_inputs(q, k, v);
+    assert(grad_output.rank() == 4, "attention cotangent must have rank four");
+    assert(grad_output.device() == q.device(), "attention cotangent must be on the input device");
+    assert(grad_output.dim(0) == q.dim(0) && grad_output.dim(1) == q.dim(1)
+        && grad_output.dim(2) == q.dim(2) && grad_output.dim(3) == v.dim(3),
+        "attention cotangent must match the output shape");
+    let mut dk: DynTensor<T> = zeros_like(k);
+    let mut dv: DynTensor<T> = zeros_like(v);
+    if grad_output.numel() == 0 { return (zeros_like(q), dk, dv); }
+    let scale: Float = 1.0 / (q.dim(3) as Float).sqrt();
+    let keys_t: DynTensor<T> = transpose(k);
+    let values_t: DynTensor<T> = transpose(v);
+    let mut dq_rows: List<DynTensor<T>> = List.with_capacity(q.dim(2) as Int);
+    for i in 0..q.dim(2) {
+        let query: DynTensor<T> = narrow(q, 2, i, 1);
+        let seed: DynTensor<T> = narrow(grad_output, 2, i, 1);
+        let p: DynTensor<T> = attention_row_probabilities(&query, &keys_t, scale);
+        let dp: DynTensor<T> = matmul(&seed, &values_t);
+        let mean_dp: DynTensor<T> = sum_keepdim(&mul(&p, &dp), -1);
+        let ds: DynTensor<T> = mul(&p, &sub(&dp, &mean_dp));
+        let ds_scaled: DynTensor<T> = mul_scalar(&ds, T.from_float(scale));
+        dq_rows.push(matmul(&ds_scaled, k));
+        dk = add(&dk, &matmul(&transpose(&ds_scaled), &query));
+        dv = add(&dv, &matmul(&transpose(&p), &seed));
+    }
+    (join_attention_rows(dq_rows.as_slice()), dk, dv)
 }
 
 // =============================================================================
@@ -810,29 +836,51 @@ public fn compute_checkpoint_schedule(n: USize, memory_budget: USize) -> List<US
     }
 }
 
-// Memory-efficient attention with recomputation
-//
+fn require_attention_inputs<T: RealField>(q: &DynTensor<T>, k: &DynTensor<T>, v: &DynTensor<T>) {
+    assert(q.rank() == 4 && k.rank() == 4 && v.rank() == 4, "attention inputs must have rank four");
+    assert(q.device() == k.device() && q.device() == v.device(), "attention inputs require one device");
+    assert(q.dim(0) == k.dim(0) && q.dim(0) == v.dim(0)
+        && q.dim(1) == k.dim(1) && q.dim(1) == v.dim(1), "attention batch and head counts must match");
+    assert(q.dim(3) == k.dim(3) && q.dim(3) > 0, "attention requires matching nonzero query and key widths");
+    assert(k.dim(2) == v.dim(2), "attention requires one value per key");
+    assert(q.dim(2) == 0 || k.dim(2) > 0, "nonempty attention queries require keys");
+}
 
-// Avoids storing the full attention matrix by recomputing
-// it during the backward pass.
-//
+fn attention_row_probabilities<T: AutodiffScalar>(
+    query: &DynTensor<T>, keys_t: &DynTensor<T>, scale: Float,
+) -> DynTensor<T> {
+    let scores: DynTensor<T> = matmul(query, keys_t);
+    let scaled: DynTensor<T> = mul_scalar(&scores, T.from_float(scale));
+    softmax(&scaled, -1)
+}
 
-// Memory: O(batch * heads * seq_len * head_dim)
-// Compute: 2x attention cost during backward
+fn join_attention_rows<T: RealField>(rows: &[DynTensor<T>]) -> DynTensor<T> {
+    let mut inputs: List<&DynTensor<T>> = List.with_capacity(rows.len() as Int);
+    for i in 0..rows.len() { inputs.push(&rows[i]); }
+    cat(inputs.as_slice(), 2)
+}
+
+// Scaled dot-product attention for queries [B,H,Q,D], keys [B,H,K,D] and
+// values [B,H,K,V]. Only one query's [B,H,1,K] probabilities are needed at
+// a time. The pullback recomputes that row from the original query and keys.
 @differentiable
 public fn memory_efficient_attention<T: AutodiffScalar>(
-    q: &DynTensor<T>,  // [batch, heads, seq_len, head_dim]
-    k: &DynTensor<T>,  // [batch, heads, seq_len, head_dim]
-    v: &DynTensor<T>,  // [batch, heads, seq_len, head_dim]
+    q: &DynTensor<T>, k: &DynTensor<T>, v: &DynTensor<T>,
 ) -> DynTensor<T> {
-    let head_dim = q.shape()[q.rank() - 1];
-    let scale = T.from_float(1.0 / (head_dim as Float).sqrt());
-
-    // Mark attention weights for recomputation
-    let scores = recompute(&mul(&matmul(q, &transpose(k)), &full_like(q, scale)));
-    let weights = recompute(&softmax(&scores, -1));
-
-    matmul(&weights, v)
+    require_attention_inputs(q, k, v);
+    if q.numel() == 0 || v.dim(3) == 0 {
+        let empty: DynTensor<T> = narrow(v, 2, 0, 0);
+        return empty.reshape(&[q.dim(0), q.dim(1), q.dim(2), v.dim(3)]);
+    }
+    let scale: Float = 1.0 / (q.dim(3) as Float).sqrt();
+    let keys_t: DynTensor<T> = transpose(k);
+    let mut rows: List<DynTensor<T>> = List.with_capacity(q.dim(2) as Int);
+    for i in 0..q.dim(2) {
+        let query: DynTensor<T> = narrow(q, 2, i, 1);
+        let p: DynTensor<T> = attention_row_probabilities(&query, &keys_t, scale);
+        rows.push(matmul(&p, v));
+    }
+    join_attention_rows(rows.as_slice())
 }
 
 // =============================================================================

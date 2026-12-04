@@ -1,0 +1,103 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 73
+// @tags: math, tensor, autodiff
+
+module autodiff_attention;
+
+mount core.math.autodiff.{memory_efficient_attention, memory_efficient_attention_pullback};
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.DynTensor;
+
+fn near(a: Float, b: Float, tolerance: Float) -> Bool {
+    let delta = a - b;
+    delta >= -tolerance && delta <= tolerance
+}
+
+fn probe_cross_attention() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let qs: [Float; 2] = [0.0, 1.0986122886681098];
+    let ks: [Float; 2] = [0.0, 1.0];
+    let vs: [Float; 4] = [2.0, -1.0, 6.0, 3.0];
+    let q: DynTensor<Float> = DynTensor<Float>.from_slice(&qs[..], &[1, 1, 2, 1]);
+    let k: DynTensor<Float> = DynTensor<Float>.from_slice(&ks[..], &[1, 1, 2, 1]);
+    let v: DynTensor<Float> = DynTensor<Float>.from_slice(&vs[..], &[1, 1, 2, 2]);
+    let out = memory_efficient_attention(&q, &k, &v);
+    let seeds: [Float; 4] = [2.0, -1.0, -3.0, 2.0];
+    let dy: DynTensor<Float> = DynTensor<Float>.from_slice(&seeds[..], &[1, 1, 2, 2]);
+    let (dq, dk, dv) = memory_efficient_attention_pullback(&q, &k, &v, &dy);
+    // The second row assigns probabilities (1/4, 3/4) to the two keys.
+    assert(near(dq.get(&[0, 0, 0, 0]), 1.0, 1e-10));
+    assert(near(dq.get(&[0, 0, 1, 0]), -0.75, 1e-10));
+    assert(near(dk.get(&[0, 0, 0, 0]), 0.8239592165010823, 1e-10));
+    assert(near(dk.get(&[0, 0, 1, 0]), -0.8239592165010823, 1e-10));
+    assert(near(dv.get(&[0, 0, 0, 0]), 0.25, 1e-10));
+    assert(near(dv.get(&[0, 0, 0, 1]), 0.0, 1e-10));
+    assert(near(dv.get(&[0, 0, 1, 0]), -1.25, 1e-10));
+    assert(near(dv.get(&[0, 0, 1, 1]), 1.0, 1e-10));
+    if out.rank() == 4 && out.dim(2) == 2 && out.dim(3) == 2
+        && near(out.get(&[0, 0, 0, 0]), 4.0, 1e-10)
+        && near(out.get(&[0, 0, 0, 1]), 1.0, 1e-10)
+        && near(out.get(&[0, 0, 1, 0]), 5.0, 1e-10)
+        && near(out.get(&[0, 0, 1, 1]), 2.0, 1e-10) { 73 } else { 41 }
+}
+
+fn probe_batched_large_logits() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let qs: [Float32; 16] = [2.0,0.0,0.0,0.0, 2.0,0.0,0.0,0.0,
+        2.0,0.0,0.0,0.0, 2.0,0.0,0.0,0.0];
+    let ks: [Float32; 48] = [
+        1000.0,-1.0,0.0,3.0, 1001.0,2.0,-1.0,2.0, 1000.0,4.0,1.0,-2.0,
+        1000.0,-1.0,0.0,3.0, 1001.0,2.0,-1.0,2.0, 1000.0,4.0,1.0,-2.0,
+        1000.0,-1.0,0.0,3.0, 1001.0,2.0,-1.0,2.0, 1000.0,4.0,1.0,-2.0,
+        1000.0,-1.0,0.0,3.0, 1001.0,2.0,-1.0,2.0, 1000.0,4.0,1.0,-2.0,
+    ];
+    let vs: [Float32; 12] = [1.0,6.0,-1.0, 2.0,0.0,3.0, -4.0,4.0,0.0, 5.0,-5.0,10.0];
+    let q: DynTensor<Float32> = DynTensor<Float32>.from_slice(&qs[..], &[2, 2, 1, 4]);
+    let k: DynTensor<Float32> = DynTensor<Float32>.from_slice(&ks[..], &[2, 2, 3, 4]);
+    let v: DynTensor<Float32> = DynTensor<Float32>.from_slice(&vs[..], &[2, 2, 3, 1]);
+    let out = memory_efficient_attention(&q, &k, &v);
+    let seeds: [Float32; 4] = [-2.0, 3.0, 0.0, 1.0];
+    let dy: DynTensor<Float32> = DynTensor<Float32>.from_slice(&seeds[..], &[2, 2, 1, 1]);
+    let (dq, dk, dv) = memory_efficient_attention_pullback(&q, &k, &v, &dy);
+    // Central differences of the independently evaluated scalar loss sum(out * dy).
+    let expected_q: [Float; 16] = [
+        -1.4652373154,0.3270891276,2.4097975302,-3.2575637586,
+        -0.9157733221,0.3368941780,1.5326161510,-2.1684408223,
+        0.0,0.0,0.0,0.0, -1.5262888702,0.5614902966,2.5543602517,-3.6140680371,
+    ];
+    let expected_k: [Float; 12] = [1.0413542012,-2.9304746307,1.8891204295,
+        0.5978609865,-1.8315466443,1.2336856578, 0.0,0.0,0.0, 0.9964349775,-3.0525777404,2.0561427629];
+    let expected_v: [Float; 12] = [-0.4238831152,-1.1522337695,-0.4238831152,
+        0.6358246729,1.7283506543,0.6358246729, 0.0,0.0,0.0, 0.2119415576,0.5761168848,0.2119415576];
+    for batch_index in 0..q.dim(0) {
+        let batch: USize = batch_index as USize;
+        for head_index in 0..q.dim(1) {
+            let head: USize = head_index as USize;
+            let group: USize = batch * q.dim(1) + head;
+            for axis in 0..q.dim(3) {
+                let d: USize = axis as USize;
+                assert(near(dq.get(&[batch,head,0,d]) as Float, expected_q[4*group+d], 4e-4));
+            }
+            for key in 0..k.dim(2) {
+                let j: USize = key as USize;
+                assert(near(dk.get(&[batch,head,j,0]) as Float, expected_k[3*group+j], 1e-5));
+                assert(near(dv.get(&[batch,head,j,0]) as Float, expected_v[3*group+j], 1e-5));
+                for axis in 1..k.dim(3) {
+                    let d: USize = axis as USize;
+                    assert(dk.get(&[batch,head,j,d]) as Float == 0.0);
+                }
+            }
+        }
+    }
+    if out.rank() == 4 && out.dim(0) == 2 && out.dim(1) == 2 && out.dim(2) == 1 && out.dim(3) == 1
+        && near(out.get(&[0, 0, 0, 0]) as Float, 3.4567013085949747, 1e-5)
+        && near(out.get(&[0, 1, 0, 0]) as Float, 1.0597077880854273, 1e-5)
+        && near(out.get(&[1, 0, 0, 0]) as Float, 1.4567013085949747, 1e-5)
+        && near(out.get(&[1, 1, 0, 0]) as Float, 0.29853894042713636, 1e-5) { 73 } else { 42 }
+}
+
+fn main() -> Int {
+    if probe_cross_attention() == 73 { probe_batched_large_logits() } else { 41 }
+}

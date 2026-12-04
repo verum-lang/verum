@@ -11942,7 +11942,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         name: "TENSOR_FLASH_ATTENTION",
         category: IntrinsicCategory::Tensor,
         hints: &[IntrinsicHint::Pure],
-        param_count: 4, // q, k, v, mask
+        param_count: 3, // q, k, v
         return_count: 1,
         strategy: CodegenStrategy::TensorExtExtendedOpcode(TensorExtSubOpcode::FlashAttention),
         mlir_op: Some("verum.tensor_flash_attention"),
@@ -12886,16 +12886,6 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::Cmp),
         mlir_op: Some("verum.tensor_compare"),
         doc: "Element-wise comparison operation",
-    },
-    Intrinsic {
-        name: "TENSOR_ATTENTION_BACKWARD",
-        category: IntrinsicCategory::Tensor,
-        hints: &[IntrinsicHint::Alloc],
-        param_count: 4,  // q, k, v, grad_output
-        return_count: 3, // grad_q, grad_k, grad_v
-        strategy: CodegenStrategy::TensorExtExtendedOpcode(TensorExtSubOpcode::FlashAttention),
-        mlir_op: Some("verum.tensor_attention_backward"),
-        doc: "Backward pass for attention",
     },
     Intrinsic {
         name: "TENSOR_CONV2D_BACKWARD_INPUT",
