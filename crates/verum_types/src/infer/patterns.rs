@@ -580,7 +580,9 @@ impl TypeChecker {
                 // transfers. They can be used multiple times without being consumed.
                 // Only register affine tracking for non-ref (owning) bindings.
                 if !*by_ref {
-                    if self.linear_result_owner(&binding_scheme.ty, pattern.span)?.is_some() {
+                    // A finite layout proof is needed to discard the value.
+                    // An opaque large layout can still be transferred intact.
+                    if self.declared_linear_obligation(&binding_scheme.ty, pattern.span)? != Some(false) {
                         self.affine_tracker.bind_with_kind(
                             name.name.as_str(), binding_scheme.ty.clone(),
                             crate::affine::ResourceKind::Linear, pattern.span,

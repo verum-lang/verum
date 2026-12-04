@@ -190,6 +190,40 @@ fn discarded_results_keep_the_declared_consumption_obligation() {
     }
 }
 
+#[test]
+fn owned_fields_preserve_linear_obligations_and_phantom_arguments_do_not() {
+    let alpha = "public type linear Token is { public id: Int };";
+    let beta = "public type Token is { public id: Int };";
+    let shapes = "type Parcel<T> is { item:T };
+        type Borrower<T> is { item:&T };
+        type Phantom<T> is { number:Int };
+        type Nested<T> is { inner:Parcel<T> };
+        type Fixed is { item:alpha.Token };
+        fn make() -> alpha.Token { alpha.Token { id:4 } }";
+    for reverse in [false, true] {
+        for body in [
+            "fn probe() { (make(), 5); }",
+            "fn probe() { let unused = [make()]; }",
+            "fn probe() { let _ = Fixed { item:make() }; }",
+            "fn probe() { let unused = Nested { inner:Parcel { item:make() } }; }",
+        ] {
+            let errors = errors_with_declarations(reverse, alpha, beta, &format!("{shapes} {body}"));
+            assert!(!errors.is_empty() && errors.iter().all(|e| e.contains("LinearNotConsumed")),
+                "reverse={reverse} {body}: {errors:?}");
+        }
+        for body in [
+            "fn probe(input:&alpha.Token) { Borrower { item:input }; }",
+            "fn probe() { let phantom:Phantom<alpha.Token> = Phantom { number:2 }; }",
+            "fn probe() { Parcel { item:beta.Token { id:4 } }; }",
+            "fn probe() -> Parcel<alpha.Token> { let owned = Parcel { item:make() }; owned }",
+            "fn probe() -> alpha.Token { let wrapped = Parcel { item:make() }; let Parcel { item } = wrapped; item }",
+        ] {
+            let errors = errors_with_declarations(reverse, alpha, beta, &format!("{shapes} {body}"));
+            assert!(errors.is_empty(), "reverse={reverse} {body}: {errors:?}");
+        }
+    }
+}
+
 fn inline_errors(source: &str) -> Vec<String> {
     let mut checker = TypeChecker::new();
     let module = parse(source);

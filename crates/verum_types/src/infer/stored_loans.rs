@@ -36,42 +36,54 @@ fn queue<'a>(
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum LoanInspection {
+enum StorageInspection {
     Stored,
     Exposable,
     ReturnedFromOwnedInput,
     Writable,
     SharedRetention,
     ReachableExclusive,
+    DeclaredLinear,
 }
 
-fn immediate(ty: &Type, inspection: LoanInspection) -> Option<bool> {
+fn immediate(ty: &Type, inspection: StorageInspection) -> Option<bool> {
+    if inspection == StorageInspection::DeclaredLinear {
+        // Borrowing a value or retaining a callable signature does not transfer
+        // ownership of the referent or of the signature's input/output types.
+        return match ty {
+            Type::Named { .. } | Type::Generic { .. } | Type::Var(_)
+            | Type::Tuple(_) | Type::Record(_) | Type::Variant(_) | Type::ExtensibleRecord { .. }
+            | Type::Array { .. } | Type::Refined { .. } | Type::CapabilityRestricted { .. }
+            | Type::Ownership { .. } => None,
+            _ => Some(false),
+        };
+    }
     match ty {
         Type::Reference { mutable, .. }
         | Type::CheckedReference { mutable, .. }
         | Type::UnsafeReference { mutable, .. } => {
-            if inspection == LoanInspection::ReachableExclusive {
+            if inspection == StorageInspection::ReachableExclusive {
                 // A shared reference cannot provide exclusive access to its
                 // slot. Its contents can still hold an independent capability.
                 return (*mutable).then_some(true);
             }
-            if inspection == LoanInspection::SharedRetention && *mutable {
+            if inspection == StorageInspection::SharedRetention && *mutable {
                 // An exclusive slot cannot hold a shared loan. Its referent
                 // may itself have writable fields that can hold one, however.
                 None
             } else {
-                Some(inspection != LoanInspection::Writable || *mutable)
+                Some(inspection != StorageInspection::Writable || *mutable)
             }
         }
         Type::GenRef { .. } => Some(true),
-        Type::Tensor { .. } if inspection == LoanInspection::ReachableExclusive => Some(true),
+        Type::Tensor { .. } if inspection == StorageInspection::ReachableExclusive => Some(true),
         Type::Pointer { mutable, .. } | Type::VolatilePointer { mutable, .. }
-            if matches!(inspection, LoanInspection::Writable | LoanInspection::SharedRetention) =>
+            if matches!(inspection, StorageInspection::Writable | StorageInspection::SharedRetention) =>
         {
             Some(*mutable)
         }
         Type::Pointer { .. } | Type::VolatilePointer { .. } | Type::Slice { .. }
-            if matches!(inspection, LoanInspection::Exposable | LoanInspection::ReturnedFromOwnedInput | LoanInspection::ReachableExclusive) =>
+            if matches!(inspection, StorageInspection::Exposable | StorageInspection::ReturnedFromOwnedInput | StorageInspection::ReachableExclusive) =>
         {
             Some(true)
         }
@@ -160,29 +172,29 @@ impl TypeChecker {
     /// A callable signature does not describe its captures, so callable storage
     /// remains unknown, like any other missing layout evidence.
     pub(super) fn carries_stored_loan(&self, ty: &Type) -> bool {
-        self.stored_loan_shape(ty, LoanInspection::Stored)
+        self.stored_loan_shape(ty, StorageInspection::Stored)
     }
 
     /// An opaque call can re-expose a raw address or a borrowed view even if
     /// reading its elements would yield only scalars.
     pub(super) fn may_supply_call_borrow(&self, ty: &Type) -> bool {
-        self.stored_loan_shape(ty, LoanInspection::Exposable)
+        self.stored_loan_shape(ty, StorageInspection::Exposable)
     }
 
     /// A safe function cannot return a reference to backing storage that it
     /// owns by value. References inside that storage, raw address inputs,
     /// borrowed slices and opaque closures can still reach caller storage.
     pub(super) fn may_return_input_loan(&self, ty: &Type) -> bool {
-        self.stored_loan_shape(ty, LoanInspection::ReturnedFromOwnedInput)
+        self.stored_loan_shape(ty, StorageInspection::ReturnedFromOwnedInput)
     }
 
     pub(super) fn may_store_writable_reference(&self, ty: &Type) -> bool {
-        self.stored_loan_shape(ty, LoanInspection::Writable)
+        self.stored_loan_shape(ty, StorageInspection::Writable)
     }
 
     /// Can an existing payload expose writable storage outside its own place?
     pub(super) fn may_expose_external_exclusive(&self, ty: &Type) -> bool {
-        self.stored_loan_shape(ty, LoanInspection::ReachableExclusive)
+        self.stored_loan_shape(ty, StorageInspection::ReachableExclusive)
     }
 
     /// A shared loan cannot be installed in an exclusively borrowed slot.
@@ -190,7 +202,7 @@ impl TypeChecker {
     /// unknown layouts still admit either permission conservatively. This is
     /// only a disjointness proof, not proof that two referent types coincide.
     pub(super) fn may_retain_shared_loan(&self, destination: &Type) -> bool {
-        self.stored_loan_shape(destination, LoanInspection::SharedRetention)
+        self.stored_loan_shape(destination, StorageInspection::SharedRetention)
     }
 
     /// Use the same exact runtime declaration authority as VBC. A short name,
@@ -243,11 +255,11 @@ impl TypeChecker {
     /// A sum's payload and its positional binders come from the same
     /// declaration. An importer may never have installed a flat type binding
     /// for the qualified name used in a method's return type.
-    fn declared_loan_layout(
-        &self,
+    fn declared_loan_layout<'a>(
+        &'a self,
         name: &Text,
         arity: usize,
-    ) -> Option<(&Type, impl Iterator<Item = &Type>, bool)> {
+    ) -> Option<(&'a Type, impl Iterator<Item = &'a Type> + use<'a>, bool)> {
         let fields = self.ctx.lookup_type(&format!("__struct_fields_{name}"))
             .or_else(|| self.ctx.lookup_type(&format!("__newtype_inner_{name}")))
             .or_else(|| self.ctx.lookup_type(&format!("__tuple_fields_{name}")))
@@ -276,9 +288,22 @@ impl TypeChecker {
         Some((body, parameters, is_declared_sum))
     }
 
-    fn stored_loan_shape(&self, ty: &Type, inspection: LoanInspection) -> bool {
+    fn stored_loan_shape(&self, ty: &Type, inspection: StorageInspection) -> bool {
+        self.storage_shape(ty, inspection).unwrap_or(true)
+    }
+
+    /// A declaration can require consumption through its actual unique fields,
+    /// even if its own handle is affine or unrestricted. A free type variable
+    /// does not supply a declaration. Exhausting the traversal is a distinct
+    /// outcome and cannot authorize discarding the value.
+    pub(super) fn contains_declared_linear(&self, ty: &Type) -> Option<bool> {
+        self.storage_shape(ty, StorageInspection::DeclaredLinear)
+    }
+
+    fn storage_shape(&self, ty: &Type, inspection: StorageInspection) -> Option<bool> {
+        let linear = inspection == StorageInspection::DeclaredLinear;
         if let Some(present) = immediate(ty, inspection) {
-            return present;
+            return Some(present);
         }
         let mut pending = List::from_iter([Node { ty, scope: 0 }]);
         let mut scopes: List<Bindings<'_>> = List::from_iter([List::new()]);
@@ -290,14 +315,14 @@ impl TypeChecker {
         let mut remaining = MAX_LOAN_SHAPE_STEPS;
         while let Some(node) = pending.pop() {
             let Some(node) = self.loan_node(node, &scopes, &mut remaining) else {
-                return true;
+                return None;
             };
             if !visited.insert(node.key()) {
                 continue;
             }
             if let Some(present) = immediate(node.ty, inspection) {
                 if present {
-                    return true;
+                    return Some(true);
                 }
                 continue;
             }
@@ -308,30 +333,32 @@ impl TypeChecker {
             match node.ty {
                 Type::Var(var) if self.has_integer_representation_bound(*var) => continue,
                 Type::Reference { mutable: false, inner } | Type::CheckedReference { mutable: false, inner }
-                    if inspection == LoanInspection::ReachableExclusive => pending.push(child(inner)),
+                    if inspection == StorageInspection::ReachableExclusive => pending.push(child(inner)),
                 Type::Reference { mutable: true, inner }
                 | Type::CheckedReference { mutable: true, inner }
                 | Type::UnsafeReference { mutable: true, inner }
-                    if inspection == LoanInspection::SharedRetention =>
+                    if inspection == StorageInspection::SharedRetention =>
                 {
                     pending.push(child(inner));
                 }
+                Type::Var(_) if linear => continue,
+                Type::Array { size: Some(crate::ty::ArrayLength::Known(0)), .. } if linear => continue,
                 Type::Tuple(parts) => {
                     if !queue(&mut pending, parts, node.scope, remaining) {
-                        return true;
+                        return None;
                     }
                 }
                 Type::Record(fields) | Type::Variant(fields) => {
                     if !queue(&mut pending, fields.values(), node.scope, remaining) {
-                        return true;
+                        return None;
                     }
                 }
                 Type::ExtensibleRecord { fields, row_var } => {
-                    if row_var.is_some() {
-                        return true;
+                    if row_var.is_some() && !linear {
+                        return None;
                     }
                     if !queue(&mut pending, fields.values(), node.scope, remaining) {
-                        return true;
+                        return None;
                     }
                 }
                 Type::Array { element, .. }
@@ -346,7 +373,7 @@ impl TypeChecker {
                 | Type::Forall { body: inner, .. } => pending.push(child(inner)),
                 Type::Named { .. } | Type::Generic { .. } => {
                     let Some((mut name, args)) = self.conversion_nominal_head(node.ty) else {
-                        return true;
+                        return None;
                     };
                     if let Some(owner) = &sum_owners[node.scope]
                         && !name.contains(".")
@@ -354,7 +381,7 @@ impl TypeChecker {
                         // Compact archive payloads may spell a sibling type
                         // without its module. The flat alias can belong to a
                         // different module in the importing program.
-                        let Some((module, _)) = owner.rsplit_once('.') else { return true };
+                        let Some((module, _)) = owner.rsplit_once('.') else { return None };
                         let declared = |key: &Text| {
                             self.source_type_registration.completed_declaration(key).is_some()
                                 || self.core_metadata.as_ref().is_some_and(|metadata|
@@ -368,20 +395,29 @@ impl TypeChecker {
                             .and_then(|bindings| bindings.get(&name))
                         {
                             let Some(target) = binding.as_ref().filter(|target| declared(target)) else {
-                                return true;
+                                return None;
                             };
                             name = target.clone();
                         } else if self.has_registered_scalar_storage(node.ty) {
                             continue;
                         } else {
-                            return true;
+                            return None;
                         }
                     } else if self.has_registered_scalar_storage(node.ty) {
                         continue;
                     }
-                    let Some((body, parameters, is_declared_sum)) = self.declared_loan_layout(&name, args.len()) else {
-                        return true;
-                    };
+                    if linear && !name.contains(".") {
+                        if let Some((declaration, owner)) = self.declaring_source_type_declaration(&name) {
+                            name = Self::source_type_declaration_key(&owner, &declaration.name.name);
+                        } else if let Some((_, key)) = self.lookup_type_mount_scoped_with_key(&name, "") {
+                            name = key;
+                        }
+                    }
+                    if linear && self.affine_tracker.is_linear_type(&name) {
+                        return Some(true);
+                    }
+                    let layout = self.declared_loan_layout(&name, args.len());
+                    if !linear && layout.is_none() { return None; }
                     if let Some(carrier) = self.declared_runtime_storage_carrier(&name)
                         && let positions = carrier.retained_storage_parameters()
                         && positions.len() == args.len()
@@ -392,25 +428,30 @@ impl TypeChecker {
                         // nested references; allocation ownership erases none.
                         // Its buffer can be exposed by an opaque call even when
                         // the elements themselves contain no references.
-                        if matches!(inspection, LoanInspection::Exposable | LoanInspection::ReachableExclusive) {
-                            return true;
+                        if matches!(inspection, StorageInspection::Exposable | StorageInspection::ReachableExclusive) {
+                            return Some(true);
                         }
+                        let positions = if linear { carrier.structural_child_parameters() } else { positions };
                         if !queue(
                             &mut pending,
                             positions.iter().map(|position| &args[*position]),
                             node.scope,
                             remaining,
                         ) {
-                            return true;
+                            return None;
                         }
                         continue;
                     }
+                    let Some((body, parameters, is_declared_sum)) = layout else {
+                        if linear { continue; }
+                        return None;
+                    };
                     let mut bindings = List::new();
                     let mut key = List::new();
                     for (parameter, argument) in parameters.zip(args) {
                         let Some(argument) = self.loan_node(child(argument), &scopes, &mut remaining)
                         else {
-                            return true;
+                            return None;
                         };
                         key.push((std::ptr::from_ref(parameter).addr(), argument.key()));
                         bindings.push((parameter, argument));
@@ -429,13 +470,14 @@ impl TypeChecker {
                         id
                     };
                     if !queue(&mut pending, [body], scope, remaining) {
-                        return true;
+                        return None;
                     }
                 }
-                _ => return true,
+                _ if linear => continue,
+                _ => return None,
             }
         }
-        false
+        Some(false)
     }
 }
 

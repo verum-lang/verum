@@ -16,34 +16,31 @@ pub(super) enum StructuralUse {
 }
 
 impl TypeChecker {
-    pub(super) fn linear_result_owner(&self, ty: &Type, span: Span) -> Result<Option<Type>> {
-        if !matches!(ty, Type::Var(_) | Type::Named { .. } | Type::Generic { .. }
-            | Type::Refined { .. } | Type::CapabilityRestricted { .. }) {
-            return Ok(None);
+    pub(super) fn declared_linear_obligation(&self, ty: &Type, span: Span) -> Result<Option<bool>> {
+        if !matches!(ty, Type::Var(_) | Type::Named { .. } | Type::Generic { .. } | Type::Tuple(_)
+            | Type::Record(_) | Type::Variant(_) | Type::ExtensibleRecord { .. } | Type::Array { .. }
+            | Type::Refined { .. } | Type::Ownership { .. } | Type::CapabilityRestricted { .. }) {
+            return Ok(Some(false));
         }
         let value = self.unifier.try_apply(ty, span)?;
-        if self.affine_tracker.is_type_linear(&value) {
-            return Ok(Some(value));
-        }
-        if !matches!(value, Type::Refined { .. } | Type::CapabilityRestricted { .. })
-            && !self.conversion_nominal_head(&value)
-                .is_some_and(|(name, _)| self.ctx.type_aliases.contains_key(&name)) {
-            return Ok(None);
-        }
-        let head = self.place_reference_head(&value, span)?;
-        Ok(self.affine_tracker.is_type_linear(&head).then_some(head))
+        Ok(self.contains_declared_linear(&value))
     }
 
     /// Dropping an anonymous result owes the same consumption as binding it.
     pub(super) fn check_discarded_linear_result(&self, ty: &Type, span: Span) -> Result<()> {
-        if let Some(value) = self.linear_result_owner(ty, span)? {
-            return Err(TypeError::LinearNotConsumed {
-                name: value.to_string().into(),
+        match self.declared_linear_obligation(ty, span)? {
+            Some(false) => Ok(()),
+            Some(true) => Err(TypeError::LinearNotConsumed {
+                name: self.unifier.try_apply(ty, span)?.to_string().into(),
                 binding_span: span,
                 scope_end: span,
-            });
+            }),
+            None => Err(TypeError::OtherWithCodeSpanned {
+                code: "E303".into(),
+                msg: "cannot establish the consumption obligation within the type layout limit".into(),
+                span,
+            }),
         }
-        Ok(())
     }
 
     pub(super) fn check_structural_clone(&self, ty: &Type, span: Span) -> Result<()> {
