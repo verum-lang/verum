@@ -1,0 +1,27 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: expected a Float primal
+// @tags: math, autodiff, vector
+
+module autodiff_vector_product_carrier;
+
+mount core.math.autodiff.gnvp;
+mount core.math.linalg.Vector;
+
+fn residual(p: &Vector<Float>) -> Vector<Float> {
+    Vector<Float>.from_list([1.0, 2.0])
+}
+
+fn probe_nonempty() -> Int {
+    let x = Vector<Float>.from_list([2.0, -3.0]);
+    let direction = Vector<Float>.from_list([-1.0, 4.0]);
+    let product = gnvp(residual, &x, &direction);
+    if product.len() == 2 && product.get(0) == 0.0 && product.get(1) == 0.0 {
+        73
+    } else {
+        41
+    }
+}
+
+fn main() -> Int { probe_nonempty() }

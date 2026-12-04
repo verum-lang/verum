@@ -340,7 +340,8 @@ where
     let apply: fn(Vector<Float>) -> Vector<Float> = |point: Vector<Float>| f(&point);
     let forward: JVPResult<Vector<Float>> = jvp(apply, x.clone(), v.clone());
     let reverse: VJPResult<Vector<Float>, Vector<Float>> = vjp(apply, x.clone());
-    reverse.pullback(forward.tangent)
+    let direction: Vector<Float> = forward.tangent;
+    reverse.pullback(direction)
 }
 
 // =============================================================================
