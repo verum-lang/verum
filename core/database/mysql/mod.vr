@@ -141,7 +141,7 @@ public mount .async_transaction.{
     rollback_to_savepoint_async as mysql_rollback_to_savepoint_async,
 };
 public mount .async_typed_database.{
-    AsyncMysqlTxScope,
+    AsyncMysqlReadDatabase, AsyncMysqlWriteDatabase, AsyncMysqlTransactions, AsyncMysqlTxScope,
     async_mysql_database_from_pool,
     async_mysql_admin_database_from_pool,
     async_mysql_readonly_database_from_pool,

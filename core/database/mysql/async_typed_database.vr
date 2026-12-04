@@ -39,7 +39,11 @@ mount core.database.mysql.async_transaction.{
 };
 mount core.database.mysql.transaction.{MyTxOpts, my_tx_opts_default};
 
-implement<C: CanRead> Database<AsyncMysqlPool, C> {
+public type AsyncMysqlReadDatabase is protocol {
+    async fn query_simple(&self, sql: &Text) -> Result<MySimpleQueryResult, DbError>;
+};
+
+implement<C: CanRead> AsyncMysqlReadDatabase for Database<AsyncMysqlPool, C> {
     public async fn query_simple(&self, sql: &Text)
         -> Result<MySimpleQueryResult, DbError>
     {
@@ -48,7 +52,11 @@ implement<C: CanRead> Database<AsyncMysqlPool, C> {
     }
 }
 
-implement<C: CanWrite> Database<AsyncMysqlPool, C> {
+public type AsyncMysqlWriteDatabase is protocol {
+    async fn execute_simple(&self, sql: &Text) -> Result<Int, DbError>;
+};
+
+implement<C: CanWrite> AsyncMysqlWriteDatabase for Database<AsyncMysqlPool, C> {
     /// Returns affected rows.
     public async fn execute_simple(&self, sql: &Text)
         -> Result<Int, DbError>
@@ -58,24 +66,29 @@ implement<C: CanWrite> Database<AsyncMysqlPool, C> {
     }
 }
 
-implement<C: CanTx> Database<AsyncMysqlPool, C> {
+public type AsyncMysqlTransactions is protocol {
+    async fn begin(&self) -> Result<AsyncMysqlTxScope, DbError>;
+    async fn begin_with_opts(&self, opts: &MyTxOpts) -> Result<AsyncMysqlTxScope, DbError>;
+};
+
+implement<C: CanTx> AsyncMysqlTransactions for Database<AsyncMysqlPool, C> {
     public async fn begin(&self)
         -> Result<AsyncMysqlTxScope, DbError>
     {
-        self.begin_with_owned_opts(my_tx_opts_default()).await
+        begin_with_owned_opts(self, my_tx_opts_default()).await
     }
 
     public async fn begin_with_opts(&self, opts: &MyTxOpts)
         -> Result<AsyncMysqlTxScope, DbError>
     {
-        self.begin_with_owned_opts(opts.clone()).await
+        begin_with_owned_opts(self, opts.clone()).await
     }
+}
 
-    async fn begin_with_owned_opts(&self, opts: MyTxOpts) -> Result<AsyncMysqlTxScope, DbError> {
-        let guard: AsyncMysqlPoolGuard = self.adapter_pool().acquire().await?;
-        let tx = begin_tx_with_async(guard.conn_ref(), opts).await?;
-        Result.Ok(AsyncMysqlTxScope { guard: guard, tx: tx })
-    }
+async fn begin_with_owned_opts<C: CanTx>(db: &Database<AsyncMysqlPool, C>, opts: MyTxOpts) -> Result<AsyncMysqlTxScope, DbError> {
+    let guard: AsyncMysqlPoolGuard = db.adapter_pool().acquire().await?;
+    let tx = begin_tx_with_async(guard.conn_ref(), opts).await?;
+    Result.Ok(AsyncMysqlTxScope { guard: guard, tx: tx })
 }
 
 public type affine AsyncMysqlTxScope is {
@@ -90,14 +103,16 @@ implement AsyncMysqlTxScope {
     }
 
     public async fn commit(self) -> Result<(), DbError> {
-        let result = commit_tx_async(self.guard.conn_ref(), self.tx).await;
-        drop(self.guard);
+        let AsyncMysqlTxScope { guard, tx } = self;
+        let result = commit_tx_async(guard.conn_ref(), tx).await;
+        drop(guard);
         result
     }
 
     public async fn rollback(self) -> Result<(), DbError> {
-        let result = rollback_tx_async(self.guard.conn_ref(), self.tx).await;
-        drop(self.guard);
+        let AsyncMysqlTxScope { guard, tx } = self;
+        let result = rollback_tx_async(guard.conn_ref(), tx).await;
+        drop(guard);
         result
     }
 }

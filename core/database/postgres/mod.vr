@@ -176,7 +176,7 @@ public mount .async_transaction.{
     with_transaction_async,
 };
 public mount .async_typed_database.{
-    AsyncPgTxScope,
+    AsyncPgReadDatabase, AsyncPgWriteDatabase, AsyncPgTransactions, AsyncPgTxScope,
     async_database_from_pool, async_admin_database_from_pool,
     async_readonly_database_from_pool,
 };

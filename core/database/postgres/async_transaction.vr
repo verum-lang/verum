@@ -83,14 +83,8 @@ public async fn begin_tx_with_async(
     let mut sql: Text = "BEGIN".clone();
     sql.push_str(&opts.render_sql());
     let (rs, rr) = oneshot<Result<(), DbError>>();
-    let request = ReqBeginTx {
-        begin_sql: sql,
-        reply: rs,
-    };
-    match submit(conn, request, rr, "begin_tx").await {
-        Result.Ok(()) => Result.Ok(make_tx(opts)),
-        Result.Err(e) => Result.Err(e),
-    }
+    submit(conn, ReqBeginTx { begin_sql: sql, reply: rs }, rr, "begin_tx").await?;
+    Result.Ok(make_tx(opts))
 }
 
 public async fn begin_tx_serializable_async(conn: &AsyncPgConnection)
@@ -119,7 +113,7 @@ public async fn commit_tx_async(
     conn: &AsyncPgConnection,
     tx: AsyncPgTransaction,
 ) -> Result<(), DbError> {
-    let _ = tx;
+    drop(tx);
     let (rs, rr) = oneshot<Result<(), DbError>>();
     submit(conn, ReqCommitTx { reply: rs }, rr, "commit_tx").await
 }
@@ -128,7 +122,7 @@ public async fn rollback_tx_async(
     conn: &AsyncPgConnection,
     tx: AsyncPgTransaction,
 ) -> Result<(), DbError> {
-    let _ = tx;
+    drop(tx);
     let (rs, rr) = oneshot<Result<(), DbError>>();
     submit(conn, ReqRollbackTx { reply: rs }, rr, "rollback_tx").await
 }

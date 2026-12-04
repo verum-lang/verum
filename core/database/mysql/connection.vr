@@ -121,6 +121,11 @@ public type MySimpleQueryResult is {
 };
 
 implement MySimpleQueryResult {
+    /// Borrow the result rows in the order returned by the server.
+    public fn rows(&self) -> &List<List<MysqlTextValue>> {
+        &self.rows
+    }
+
     fn into_first_row(mut self) -> Maybe<List<MysqlTextValue>> {
         if self.rows.is_empty() {
             Maybe.None

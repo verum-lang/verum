@@ -1,0 +1,25 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: database, async, capability
+// @expected-error: E400 "no method named `begin`"
+// @expected-error: E400 "no method named `execute_simple`"
+// @expected-error-count: 2
+
+module async_readonly_operations;
+
+mount core.database.common.capability.DbRead;
+mount core.database.common.db_handle.Database;
+mount core.database.common.error.DbError;
+mount core.database.mysql.{AsyncMysqlPool, AsyncMysqlTransactions};
+mount core.database.postgres.{AsyncPgPool, AsyncPgWriteDatabase};
+
+async fn transaction(db: &Database<AsyncMysqlPool, DbRead>) -> Result<(), DbError> {
+    db.begin().await?;
+    Result.Ok(())
+}
+
+async fn update(db: &Database<AsyncPgPool, DbRead>, statement: &Text) -> Result<(), DbError> {
+    db.execute_simple(statement).await?;
+    Result.Ok(())
+}

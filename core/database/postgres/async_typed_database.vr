@@ -62,7 +62,11 @@ mount core.database.postgres.transaction.{PgTxOpts, pg_tx_opts_default};
 // Read-bound surface — every capability that satisfies CanRead.
 // -----------------------------------------------------------------------------
 
-implement<C: CanRead> Database<AsyncPgPool, C> {
+public type AsyncPgReadDatabase is protocol {
+    async fn query_simple(&self, sql: &Text) -> Result<PgSimpleQueryResult, DbError>;
+};
+
+implement<C: CanRead> AsyncPgReadDatabase for Database<AsyncPgPool, C> {
     /// Acquire a guard and dispatch simple_query through the actor. This
     /// body relies on scope-exit Drop for the return attempt; it does not
     /// await explicit release or acknowledge successful pool return.
@@ -78,7 +82,11 @@ implement<C: CanRead> Database<AsyncPgPool, C> {
 // Write-bound surface — DbReadWriteTx / DbAdmin / DbCopy / DbUnsafe.
 // -----------------------------------------------------------------------------
 
-implement<C: CanWrite> Database<AsyncPgPool, C> {
+public type AsyncPgWriteDatabase is protocol {
+    async fn execute_simple(&self, sql: &Text) -> Result<Text, DbError>;
+};
+
+implement<C: CanWrite> AsyncPgWriteDatabase for Database<AsyncPgPool, C> {
     /// Run a single non-SELECT statement (INSERT / UPDATE /
     /// DELETE) and return the command tag.
     public async fn execute_simple(&self, sql: &Text)
@@ -93,7 +101,12 @@ implement<C: CanWrite> Database<AsyncPgPool, C> {
 // Tx-bound surface — DbReadWriteTx / DbAdmin / DbUnsafe.
 // -----------------------------------------------------------------------------
 
-implement<C: CanTx> Database<AsyncPgPool, C> {
+public type AsyncPgTransactions is protocol {
+    async fn begin(&self) -> Result<AsyncPgTxScope, DbError>;
+    async fn begin_with_opts(&self, opts: &PgTxOpts) -> Result<AsyncPgTxScope, DbError>;
+};
+
+implement<C: CanTx> AsyncPgTransactions for Database<AsyncPgPool, C> {
     /// Begin a transaction with default opts. Returns an affine
     /// scope `AsyncPgTxScope<AsyncPgPool>` that owns the pooled
     /// connection guard for the tx lifetime — commit / rollback
@@ -101,21 +114,21 @@ implement<C: CanTx> Database<AsyncPgPool, C> {
     public async fn begin(&self)
         -> Result<AsyncPgTxScope, DbError>
     {
-        self.begin_with_owned_opts(pg_tx_opts_default()).await
+        begin_with_owned_opts(self, pg_tx_opts_default()).await
     }
 
     /// Begin with explicit opts.
     public async fn begin_with_opts(&self, opts: &PgTxOpts)
         -> Result<AsyncPgTxScope, DbError>
     {
-        self.begin_with_owned_opts(opts.clone()).await
+        begin_with_owned_opts(self, opts.clone()).await
     }
+}
 
-    async fn begin_with_owned_opts(&self, opts: PgTxOpts) -> Result<AsyncPgTxScope, DbError> {
-        let guard: AsyncPgPoolGuard = self.adapter_pool().acquire().await?;
-        let tx = begin_tx_with_async(guard.conn_ref(), opts).await?;
-        Result.Ok(AsyncPgTxScope { guard: guard, tx: tx })
-    }
+async fn begin_with_owned_opts<C: CanTx>(db: &Database<AsyncPgPool, C>, opts: PgTxOpts) -> Result<AsyncPgTxScope, DbError> {
+    let guard: AsyncPgPoolGuard = db.adapter_pool().acquire().await?;
+    let tx = begin_tx_with_async(guard.conn_ref(), opts).await?;
+    Result.Ok(AsyncPgTxScope { guard: guard, tx: tx })
 }
 
 // -----------------------------------------------------------------------------
@@ -136,14 +149,16 @@ implement AsyncPgTxScope {
     }
 
     public async fn commit(self) -> Result<(), DbError> {
-        let result = commit_tx_async(self.guard.conn_ref(), self.tx).await;
-        drop(self.guard);
+        let AsyncPgTxScope { guard, tx } = self;
+        let result = commit_tx_async(guard.conn_ref(), tx).await;
+        drop(guard);
         result
     }
 
     public async fn rollback(self) -> Result<(), DbError> {
-        let result = rollback_tx_async(self.guard.conn_ref(), self.tx).await;
-        drop(self.guard);
+        let AsyncPgTxScope { guard, tx } = self;
+        let result = rollback_tx_async(guard.conn_ref(), tx).await;
+        drop(guard);
         result
     }
 }
