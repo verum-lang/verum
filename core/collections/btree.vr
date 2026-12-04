@@ -990,6 +990,14 @@ implement<K: Ord, V> BTreeNode<K, V> {
         }
     }
 
+    fn child_at(&self, index: Int) -> &Heap<BTreeNode<K, V>> {
+        &self.children[index]
+    }
+
+    fn entry_at(&self, index: Int) -> (&K, &V) {
+        (&self.keys[index], &self.values[index])
+    }
+
     fn empty(leaf: Bool) -> BTreeNode<K, V> {
         BTreeNode {
             keys: List.with_capacity(MAX_KEYS),
@@ -1428,22 +1436,18 @@ implement<K: Ord, V> Index<K> for BTreeMap<K, V> {
 
 /// Iterator over BTreeMap entries in sorted order.
 public type BTreeMapIter<K: Ord, V> is {
-    stack: List<(&Heap<BTreeNode<K, V>>, Int)>,
+    // Each frame records the next key and whether its preceding child is unvisited.
+    stack: List<(&Heap<BTreeNode<K, V>>, Int, Bool)>,
     len: Int,
 };
 
 implement<K: Ord, V> BTreeMapIter<K, V> {
     fn new(map: &BTreeMap<K, V>) -> BTreeMapIter<K, V> {
-        let mut iter = BTreeMapIter {
-            stack: List.new(),
-            len: map.len,
+        let stack: List<(&Heap<BTreeNode<K, V>>, Int, Bool)> = match map.root.as_ref() {
+            Maybe.Some(root) => [(root, 0, true)],
+            Maybe.None => [],
         };
-
-        if let Maybe.Some(ref root) = map.root {
-            iter.push_left(root);
-        }
-
-        iter
+        BTreeMapIter { stack: stack, len: map.len }
     }
 
     /// Create an iterator that starts at the first key >= start_key.
@@ -1452,47 +1456,19 @@ implement<K: Ord, V> BTreeMapIter<K, V> {
     /// This is O(log n) instead of O(n) for range queries.
     /// Spec: audit1.md §13.2 (BTreeMap range optimization)
     fn seek_from(map: &BTreeMap<K, V>, start_key: &K) -> BTreeMapIter<K, V> {
-        let mut iter = BTreeMapIter {
-            stack: List.new(),
-            len: 0,
-        };
-
-        if let Maybe.Some(ref root) = map.root {
-            iter.seek_to_key(root, start_key);
-            // Estimate remaining length (upper bound is map.len)
-            iter.len = map.len;
-        }
-
-        iter
-    }
-
-    /// Seek to the first key >= target in the subtree rooted at node.
-    ///
-
-    /// Uses binary search within each node for O(log n) total time.
-    fn seek_to_key(&mut self, node: &Heap<BTreeNode<K, V>>, target: &K) {
-        // Use a stack-based iteration to avoid reassignment type issues
-        let mut to_visit: List<&Heap<BTreeNode<K, V>>> = List.new();
-        to_visit.push(node);
-
-        while let Maybe.Some(current) = to_visit.pop() {
-            // Binary search for position in current node
-            let pos = BTreeMapIter.find_key_position(current, target);
-
-            if current.is_leaf {
-                // At leaf: push with position where target would be
-                self.stack.push((current, pos));
-            } else {
-                // Internal node: push current position and descend
-                self.stack.push((current, pos));
-
-                if pos < current.children.len() {
-                    let child: &Heap<BTreeNode<K, V>> = &current.children[pos];
-                    to_visit.push(child);
+        let mut stack: List<(&Heap<BTreeNode<K, V>>, Int, Bool)> = [];
+        if let Maybe.Some(root) = map.root.as_ref() {
+            let mut node: &Heap<BTreeNode<K, V>> = root;
+            loop {
+                let index = BTreeMapIter.find_key_position(node, start_key);
+                if index < node.keys.len() {
+                    stack.push((node, index, false));
                 }
-                // else: No more children, we're done
+                if node.is_leaf { break; }
+                node = node.as_ref().child_at(index);
             }
         }
+        BTreeMapIter { stack: stack, len: map.len }
     }
 
     /// Binary search to find the index of the first key >= target.
@@ -1516,40 +1492,26 @@ implement<K: Ord, V> BTreeMapIter<K, V> {
         low
     }
 
-    fn push_left(&mut self, start_node: &Heap<BTreeNode<K, V>>) {
-        // Use stack-based iteration to avoid reassignment type issues
-        let mut to_visit: List<&Heap<BTreeNode<K, V>>> = List.new();
-        to_visit.push(start_node);
-
-        while let Maybe.Some(node) = to_visit.pop() {
-            self.stack.push((node, 0));
-            if !node.is_leaf {
-                let child: &Heap<BTreeNode<K, V>> = &node.children[0];
-                to_visit.push(child);
-            }
-        }
-    }
 }
 
 implement<K: Ord, V> Iterator for BTreeMapIter<K, V> {
     type Item = (&K, &V);
 
     fn next(&mut self) -> Maybe<(&K, &V)> {
-        while let Maybe.Some((node, idx)) = self.stack.pop() {
-            if idx < node.keys.len() {
-                // Return current key/value
-                let res = (&node.keys[idx], &node.values[idx]);
-
-                // Push back with incremented index
-                self.stack.push((node, idx + 1));
-
-                // If internal node, push left path of next child
-                if !node.is_leaf && idx + 1 < node.children.len() {
-                    self.push_left(&node.children[idx + 1]);
+        while !self.stack.is_empty() {
+            let last = self.stack.len() - 1;
+            let frame: (&Heap<BTreeNode<K, V>>, Int, Bool) = self.stack.remove(last);
+            let node: &Heap<BTreeNode<K, V>> = frame.0;
+            let idx: Int = frame.1;
+            if frame.2 && !node.is_leaf && idx < node.children.len() {
+                if idx < node.keys.len() {
+                    self.stack.push((node, idx, false));
                 }
-
+                self.stack.push((node.as_ref().child_at(idx), 0, true));
+            } else if idx < node.keys.len() {
+                self.stack.push((node, idx + 1, true));
                 self.len = self.len - 1;
-                return Maybe.Some(res);
+                return Maybe.Some(node.as_ref().entry_at(idx));
             }
         }
 

@@ -1,0 +1,41 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, btree, iterator
+// @expected-exit: 0
+module app.btree_cursor;
+
+mount core.collections.btree.BTreeMap;
+
+fn ordered(tree: &BTreeMap<Int, Int>, length: Int) -> Bool {
+    let mut entries = tree.iter();
+    let mut keys = tree.keys();
+    let mut count = 0;
+    while count < length + 3 {
+        match entries.next() {
+            Maybe.Some(pair) => {
+                if count >= length || *pair.0 != count || *pair.1 != count * 3 + 7 { return false; }
+            }
+            Maybe.None => if count < length { return false; },
+        }
+        match keys.next() {
+            Maybe.Some(key) => if count >= length || *key != count { return false; },
+            Maybe.None => if count < length { return false; },
+        }
+        count += 1;
+    }
+    true
+}
+
+fn probe_cursor() -> Int {
+    let mut tree: BTreeMap<Int, Int> = BTreeMap.new();
+    if !ordered(&tree, 0) { return 1; }
+    let mut count = 137;
+    while count > 0 {
+        count -= 1;
+        tree.insert(count, count * 3 + 7);
+    }
+    if ordered(&tree, 137) { 73 } else { 2 }
+}
+
+fn main() -> Int { if probe_cursor() == 73 { 0 } else { 1 } }
