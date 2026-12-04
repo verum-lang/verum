@@ -1,0 +1,23 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @description: A timeout cannot return a reference to its consumed child.
+
+module select_timeout_consumed_child;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.{SelectTimeoutError, timeout};
+mount core.async.waker.Context;
+mount core.time.duration.Duration;
+
+type Child is { value: Int };
+
+implement Future for Child {
+    type Output = &Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<&Int> { Poll.Ready(&self.value) }
+}
+
+async fn escape(child: Child) -> Result<&Int, SelectTimeoutError> {
+    timeout(Duration.from_millis(100), child).await
+}

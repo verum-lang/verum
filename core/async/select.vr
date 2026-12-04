@@ -35,6 +35,7 @@ mount core.base.memory.replace;
 mount core.collections.List;
 mount super.future.{Future, FutureExt, SelectResult, select as select_pair, join as join_pair, join3 as join_triple};
 mount super.poll.Poll;
+mount super.timer.sleep_until;
 mount super.waker.Context;
 mount time.{Duration, Instant};
 
@@ -488,8 +489,8 @@ implement Eq for SelectTimeoutError {}
 
 /// ```verum
 /// match timeout(Duration.from_secs(5), slow_operation()).await {
-///  Result.Ok(res) => println(f"Got: {result}"),
-///  Result.Err(_) => println("Operation timed out"),
+///  Result.Ok(value) => print(f"Got: {value}"),
+///  Result.Err(_) => print("Operation timed out"),
 /// }
 /// ```
 public async fn timeout<T, F: Future<Output = T>>(
@@ -498,40 +499,9 @@ public async fn timeout<T, F: Future<Output = T>>(
 ) -> Result<T, SelectTimeoutError> {
     let now = Instant.now();
     let deadline = now.checked_add(duration).unwrap_or(now);
-    SelectTimeout {
-        future: Maybe.Some(future),
-        deadline: deadline,
-    }.await
-}
-
-type SelectTimeout<T, F: Future<Output = T>> is {
-    future: Maybe<F>,
-    deadline: Instant,
-};
-
-implement<T, F: Future<Output = T>> Future for SelectTimeout<T, F> {
-    type Output = Result<T, SelectTimeoutError>;
-
-    fn poll(&mut self, cx: &mut Context) -> Poll<Result<T, SelectTimeoutError>> {
-        // Check timeout first
-        if Instant.now() >= self.deadline {
-            return Poll.Ready(Result.Err(SelectTimeoutError()));
-        }
-
-        // Poll the inner future
-        if let Maybe.Some(ref mut fut) = self.future {
-            match fut.poll(cx) {
-                Poll.Ready(val) => {
-                    self.future = Maybe.None;
-                    return Poll.Ready(Result.Ok(val));
-                }
-                Poll.Pending => {}
-            }
-        }
-
-        // Register wake at deadline
-        // Note: Real implementation would use timer registration
-        Poll.Pending
+    select biased {
+        _ = sleep_until(deadline).await => Result.Err(SelectTimeoutError()),
+        value = future.await => Result.Ok(value),
     }
 }
 

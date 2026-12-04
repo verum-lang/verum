@@ -1,0 +1,96 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, select, timeout
+
+module select_timeout_wake;
+mount core.async.executor.{AsyncRuntime, current_runtime};
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.{SelectTimeoutError, timeout};
+mount core.async.waker.{Context, noop_waker};
+mount core.intrinsics.runtime.time.monotonic_nanos;
+mount core.sync.Send;
+mount core.time.duration.Duration;
+
+static mut POLLS: Int = 0;
+static mut DROPS: Int = 0;
+
+type affine Child is { ready: Bool, polls: Int };
+
+implement Future for Child {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        self.polls += 1;
+        if self.ready { Poll.Ready(73) } else { Poll.Pending }
+    }
+}
+
+implement Drop for Child {
+    fn drop(&mut self) {
+        POLLS += self.polls;
+        DROPS += 1;
+    }
+}
+
+fn probe_ready() -> Int {
+    let before = DROPS;
+    let result: Result<Int, SelectTimeoutError> = async {
+        timeout(Duration.from_millis(500), Child { ready: true, polls: 0 }).await
+    };
+    match result {
+        Result.Ok(value) => if DROPS == before + 1 { value } else { 1 },
+        Result.Err(_) => 2,
+    }
+}
+
+fn probe_deadline_priority() -> Int {
+    let before = DROPS;
+    let polls = POLLS;
+    let result: Result<Int, SelectTimeoutError> = async {
+        timeout(Duration.from_millis(0), Child { ready: true, polls: 0 }).await
+    };
+    if result.is_err() && POLLS == polls && DROPS == before + 1 { 73 } else { 3 }
+}
+
+fn probe_quiet_child() -> Int {
+    let before = DROPS;
+    let polls = POLLS;
+    let start = monotonic_nanos();
+    let result: Result<Int, SelectTimeoutError> = async {
+        timeout(Duration.from_millis(12), Child { ready: false, polls: 0 }).await
+    };
+    if result.is_err() && monotonic_nanos() >= start + 12_000_000 &&
+        POLLS > polls && DROPS == before + 1 { 73 } else { 4 }
+}
+
+type RegisteredObserver is {};
+implement Send for RegisteredObserver {}
+
+implement Future for RegisteredObserver {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        if current_runtime().is_none() { return Poll.Ready(5); }
+        Poll.Ready(probe_quiet_child())
+    }
+}
+
+fn probe_registered_parent() -> Int {
+    let runtime = AsyncRuntime.new();
+    let mut handle = runtime.spawn(RegisteredObserver {});
+    runtime.run_until_idle();
+    let waker = noop_waker();
+    let mut cx = Context.from_waker(&waker);
+    match handle.poll(&mut cx) {
+        Poll.Ready(Result.Ok(value)) => value,
+        _ => 6,
+    }
+}
+
+fn main() {
+    assert(probe_ready() == 73);
+    assert(probe_deadline_priority() == 73);
+    assert(probe_quiet_child() == 73);
+    assert(probe_registered_parent() == 73);
+}
