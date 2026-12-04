@@ -1,0 +1,32 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @description: Chaining distinct matching streams transfers both cursors to their common owner.
+// @expected-exit: 0
+module verification.chain_inputs;
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt, StreamChain};
+mount core.async.waker.Context;
+mount core.base.maybe.Maybe;
+static mut retired: Int = 0;
+type affine First is { mark: Int };
+type affine Second is { mark: Int };
+implement Stream for First {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> { Poll.Pending }
+}
+implement Stream for Second {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> { Poll.Pending }
+}
+implement Drop for First { fn drop(&mut self) { unsafe { retired += self.mark; } } }
+implement Drop for Second { fn drop(&mut self) { unsafe { retired += self.mark; } } }
+fn probe_owners() -> Int {
+    unsafe { retired = 0; }
+    let pair: StreamChain<First, Second> = First { mark: 41 }.chain(Second { mark: 32 });
+    assert(unsafe { retired } == 0);
+    core.base.memory.drop(pair);
+    unsafe { retired }
+}
+fn main() { assert(probe_owners() == 73); }

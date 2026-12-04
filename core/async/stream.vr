@@ -243,7 +243,9 @@ public type StreamExt is protocol extends Stream {
     }
 
     /// Chain another stream after this one.
-    fn chain<S: Stream<Item = Self.Item>>(self, other: S) -> StreamChain<Self, S> {
+    fn chain<S: Stream>(self, other: S) -> StreamChain<Self, S>
+    where S.Item = Self.Item
+    {
         StreamChain {
             first: Maybe.Some(self),
             second: other,

@@ -1,0 +1,27 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, stream
+// @description: Chained streams must yield the same item type.
+// @expected-error: E400
+module verification.chain_item_mismatch;
+
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt};
+mount core.async.waker.Context;
+mount core.base.maybe.Maybe;
+
+type Numbers is {};
+type Flags is {};
+
+implement Stream for Numbers {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> { Poll.Pending }
+}
+
+implement Stream for Flags {
+    type Item = Bool;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Bool>> { Poll.Pending }
+}
+
+fn main() { let mixed = Numbers {}.chain(Flags {}); }
