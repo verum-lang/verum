@@ -821,19 +821,32 @@ public fn optimal_checkpoint<T: RealField>(
 // Compute optimal checkpoint schedule
 //
 
-// Returns checkpoint positions for given layer count
-// and memory budget.
+// The initial layer is always available. The budget limits additional
+// checkpoints, with square-root spacing when enough slots are available.
 public fn compute_checkpoint_schedule(n: USize, memory_budget: USize) -> List<USize> {
-    let sqrt_n = ((n as Float).sqrt().ceil()) as USize;
+    let mut positions: List<USize> = List.new();
+    if n == 0 { return positions; }
 
-    if memory_budget >= sqrt_n {
-        // Can achieve O(√n) memory
-        (0..n).step_by(sqrt_n).collect()
-    } else {
-        // Need to checkpoint more frequently
-        let segment = n / (memory_budget + 1);
-        (0..n).step_by(segment.max(1)).collect()
+    // Find the least spacing whose square covers n without overflowing USize.
+    let mut low: USize = 1;
+    let mut high: USize = n;
+    while low < high {
+        let mid: USize = low + (high - low) / 2;
+        if 1 + (n - 1) / mid <= mid { high = mid; }
+        else { low = mid + 1; }
     }
+    let stride: USize = if memory_budget >= low {
+        low
+    } else {
+        1 + (n - 1) / (memory_budget + 1)
+    };
+    let mut position: USize = 0;
+    loop {
+        positions.push(position);
+        if n - position <= stride { break; }
+        position += stride;
+    }
+    positions
 }
 
 fn require_attention_inputs<T: RealField>(q: &DynTensor<T>, k: &DynTensor<T>, v: &DynTensor<T>) {
@@ -1106,9 +1119,11 @@ implement ComputeGraph {
     fn auto_checkpoint(&mut self, memory_budget: USize) {
         let memory_usage = self.memory_tracker.current_usage();
         if memory_usage > memory_budget {
-            let checkpoint_nodes = binomial_checkpoint_selection(&self.nodes, memory_budget);
-            for node_id in checkpoint_nodes {
-                self.mark_checkpoint(node_id);
+            let count = self.nodes.len() as USize;
+            let positions = compute_checkpoint_schedule(count, count);
+            // Position zero is the graph input.
+            for index in 1..positions.len() {
+                self.mark_checkpoint(NodeId(positions[index]));
             }
         }
     }
@@ -1130,20 +1145,6 @@ implement ComputeGraph {
             NodeId(0)
         }
     }
-}
-
-// Binomial checkpointing selection algorithm
-fn binomial_checkpoint_selection(nodes: &[GraphNode], memory_budget: USize) -> List<NodeId> {
-    let n = nodes.len();
-    let sqrt_n = ((n as Float).sqrt().ceil()) as USize;
-
-    let mut checkpoints = List.new();
-    let mut i = sqrt_n;
-    while i < n {
-        checkpoints.push(NodeId(i));
-        i += sqrt_n;
-    }
-    checkpoints
 }
 
 // =============================================================================
