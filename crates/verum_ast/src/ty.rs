@@ -1487,6 +1487,9 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     /// Parameters address its nominal receiver's type arguments in source order.
     ImplementationReceiverApplications(List<ConsumedApplicationCondition>),
 
+    /// Checked lifetimes of callback results used within this declaration,
+    /// including results kept after the lifetime of their borrowed operand.
+    RetainedCallbackResults(List<crate::source_signature::BorrowedCallbackResult>),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

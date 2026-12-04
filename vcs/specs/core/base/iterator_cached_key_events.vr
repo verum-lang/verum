@@ -1,0 +1,79 @@
+// @test: run
+// @level: L2
+// @tags: iterator, ownership, ordering
+
+module iterator_cached_key_events;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.protocols.{Clone, Drop};
+
+// Each base-four digit records an operation. Drop contributes 0, next 1, mapper 2 and clone 3.
+static mut EVENTS: Int = 0;
+static mut NEXT_IDS: Int = 0;
+static mut KEY_IDS: Int = 0;
+static mut CLONE_IDS: Int = 0;
+static mut DROP_IDS: Int = 0;
+
+type Feed is { position: Int, limit: Int };
+type affine Entry is { id: Int, rank: Int };
+
+implement Iterator for Feed {
+    type Item = Entry;
+    fn next(&mut self) -> Maybe<Entry> {
+        let n = self.position;
+        unsafe { EVENTS = EVENTS * 4 + 1; NEXT_IDS = NEXT_IDS * 10 + n + 1; }
+        if n == self.limit { return Maybe.None; }
+        self.position = n + 1;
+        let rank: Int = match n { 0 => 5, 1 => 2, 2 => 7, _ => 2 };
+        Maybe.Some(Entry { id: n + 1, rank })
+    }
+}
+implement Clone for Entry {
+    fn clone(&self) -> Entry {
+        unsafe { EVENTS = EVENTS * 4 + 3; CLONE_IDS = CLONE_IDS * 10 + self.id; }
+        Entry { id: self.id, rank: self.rank }
+    }
+}
+implement Drop for Entry {
+    fn drop(&mut self) {
+        unsafe { EVENTS = EVENTS * 4; DROP_IDS = DROP_IDS * 10 + self.id; }
+    }
+}
+fn cached_rank(item: &Entry) -> Int {
+    unsafe { EVENTS = EVENTS * 4 + 2; KEY_IDS = KEY_IDS * 10 + item.id; }
+    item.rank
+}
+fn reset_trace() {
+    unsafe { EVENTS = 0; NEXT_IDS = 0; KEY_IDS = 0; CLONE_IDS = 0; DROP_IDS = 0; }
+}
+fn probe_empty() -> Int {
+    reset_trace();
+    let result = (Feed { position: 0, limit: 0 }).min_max_by_key(cached_rank);
+    if result is Maybe.None && unsafe { EVENTS == 1 && NEXT_IDS == 1 && KEY_IDS == 0 && CLONE_IDS == 0 && DROP_IDS == 0 } { 73 } else { 0 }
+}
+fn probe_single() -> Int {
+    reset_trace();
+    {
+        let result = (Feed { position: 0, limit: 1 }).min_max_by_key(cached_rank);
+        let same = match &result { Maybe.Some(pair) => pair.0.id == 1 && pair.1.id == 1, Maybe.None => false };
+        if !same || unsafe { EVENTS != 429 || NEXT_IDS != 12 || KEY_IDS != 11 || CLONE_IDS != 1 || DROP_IDS != 0 } { return 1; }
+    }
+    if unsafe { DROP_IDS == 11 } { 73 } else { 2 }
+}
+fn probe_ties() -> Int {
+    reset_trace();
+    {
+        let result = (Feed { position: 0, limit: 4 }).min_max_by_key(cached_rank);
+        let winners = match &result { Maybe.Some(pair) => pair.0.id == 2 && pair.1.id == 3, Maybe.None => false };
+        if !winners || unsafe { NEXT_IDS != 12345 || KEY_IDS != 11234 || CLONE_IDS != 12 } { return 3; }
+        if unsafe { EVENTS != 1802246241 || DROP_IDS != 1214 } { return 4; }
+    }
+    let final_drops = unsafe { DROP_IDS };
+    if final_drops == 121423 || final_drops == 121432 { 73 } else { 5 }
+}
+
+fn main() {
+    assert_eq(probe_empty(), 73);
+    assert_eq(probe_single(), 73);
+    assert_eq(probe_ties(), 73);
+}

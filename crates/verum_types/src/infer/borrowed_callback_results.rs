@@ -1,3 +1,4 @@
+mod scoped_cache;
 use super::{TypeChecker, callable_properties::MAX_SOURCE_CALL_STEPS, write_places::unparen};
 use crate::Type;
 use verum_ast::source_signature::{BorrowedCallbackResult, borrowed_callback_parameters};
@@ -189,10 +190,15 @@ impl BorrowedCallbackSites {
             else {
                 continue;
             };
-            let mut work = match body {
-                FunctionBody::Block(block) => block_outputs(block, callback, &mut remaining),
-                FunctionBody::Expr(value) => List::from_single(value),
-            };
+            let mut work = if verum_ast::source_signature::returns_callback_parameter(function, condition) {
+                match body {
+                    FunctionBody::Block(block) => block_outputs(block, callback, &mut remaining),
+                    FunctionBody::Expr(value) => List::from_single(value),
+                }
+            } else { List::new() };
+            if let Some(retained) = scoped_cache::retained_calls(body, callback, usize::from(condition.argument), &mut remaining) {
+                work.extend(retained);
+            }
             while let Some(value) = work.pop() {
                 let Some(left) = remaining.checked_sub(1) else {
                     return Self::default();

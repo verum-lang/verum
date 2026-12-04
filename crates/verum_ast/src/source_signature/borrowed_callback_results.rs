@@ -51,7 +51,8 @@ fn collect_bound<'a>(bounds: &'a [TypeBound], slot: &mut Option<Option<&'a Type>
 /// callback and the generic result type on which this requirement depends.
 pub fn borrowed_callback_parameters(function: &FunctionDecl) -> List<BorrowedCallbackResult> {
     let mut subjects = List::new();
-    if function.is_async
+    if function.generics.is_empty()
+        || function.is_async
         || function.is_generator
         || function.is_unsafe
         || function.is_variadic
@@ -60,24 +61,18 @@ pub fn borrowed_callback_parameters(function: &FunctionDecl) -> List<BorrowedCal
     {
         return subjects;
     }
-    let Some(result) = function.return_type.as_ref().and_then(identifier) else {
-        return subjects;
-    };
-    let mut result_parameter = None;
+    let mut result_parameters = Map::new();
     let mut callbacks = Map::new();
     for (index, parameter) in function.generics.iter().enumerate() {
         if let GenericParamKind::Type { name, bounds, .. } = &parameter.kind {
-            if &name.name == result {
-                result_parameter = u16::try_from(index).ok();
+            if let Ok(index) = u16::try_from(index) {
+                result_parameters.insert(name.name.clone(), index);
             }
             let mut selected = None;
             collect_bound(bounds, &mut selected);
             callbacks.insert(name.name.clone(), selected);
         }
     }
-    let Some(result_parameter) = result_parameter else {
-        return subjects;
-    };
     for predicate in function
         .generic_where_clause
         .iter()
@@ -135,7 +130,7 @@ pub fn borrowed_callback_parameters(function: &FunctionDecl) -> List<BorrowedCal
             calling_convention: None,
         } = &signature.kind
             && contexts.is_empty()
-            && identifier(return_type) == Some(result)
+            && let Some(result_parameter) = identifier(return_type).and_then(|name| result_parameters.get(name)).copied()
         {
             for (index, ty) in params.iter().enumerate() {
                 let Ok(argument) = u16::try_from(index) else {
@@ -151,7 +146,21 @@ pub fn borrowed_callback_parameters(function: &FunctionDecl) -> List<BorrowedCal
             }
         }
     }
+    subjects.sort_unstable();
     subjects
+}
+
+/// Earlier headers examined only callbacks producing the enclosing function's
+/// declared result. A body can also retain a result through a local binding.
+pub fn returns_callback_parameter(function: &FunctionDecl, condition: BorrowedCallbackResult) -> bool {
+    let Some(GenericParamKind::Type { name, .. }) = function.generics.get(usize::from(condition.result_parameter)).map(|parameter| &parameter.kind) else {
+        return false;
+    };
+    function.return_type.as_ref().and_then(identifier) == Some(&name.name)
+}
+
+fn checks_retained_results(function: &FunctionDecl) -> bool {
+    borrowed_callback_parameters(function).iter().any(|condition| !returns_callback_parameter(function, *condition))
 }
 
 pub fn checked_borrowed_callback_results(
@@ -162,7 +171,8 @@ pub fn checked_borrowed_callback_results(
         .iter()
         .flat_map(|clause| &clause.predicates)
         .find_map(|predicate| match &predicate.kind {
-            WherePredicateKind::BorrowedCallbackResults(conditions) => Some(conditions.as_slice()),
+            WherePredicateKind::RetainedCallbackResults(conditions) => Some(conditions.as_slice()),
+            WherePredicateKind::BorrowedCallbackResults(conditions) if !checks_retained_results(function) => Some(conditions.as_slice()),
             _ => None,
         })
 }
@@ -175,14 +185,18 @@ pub fn set_checked_borrowed_callback_results(
     let mut conditions = List::from(conditions);
     conditions.sort_unstable();
     conditions.dedup();
+    let kind = if checks_retained_results(function) {
+        WherePredicateKind::RetainedCallbackResults(conditions)
+    } else {
+        WherePredicateKind::BorrowedCallbackResults(conditions)
+    };
     let clause = function
         .generic_where_clause
         .get_or_insert_with(|| WhereClause::empty(span));
-    let kind = WherePredicateKind::BorrowedCallbackResults(conditions);
     if let Some(predicate) = clause.predicates.iter_mut().find(|predicate| {
         matches!(
             predicate.kind,
-            WherePredicateKind::BorrowedCallbackResults(_)
+            WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_)
         )
     }) {
         predicate.kind = kind;
@@ -191,8 +205,13 @@ pub fn set_checked_borrowed_callback_results(
     }
 }
 
-pub(super) fn valid(function: &FunctionDecl, conditions: &[BorrowedCallbackResult]) -> bool {
-    let possible = borrowed_callback_parameters(function);
+pub(super) fn valid(function: &FunctionDecl, conditions: &[BorrowedCallbackResult], retained: bool) -> bool {
+    let mut possible = borrowed_callback_parameters(function);
+    if retained {
+        if possible.iter().all(|condition| returns_callback_parameter(function, *condition)) { return false; }
+    } else {
+        possible.retain(|condition| returns_callback_parameter(function, *condition));
+    }
     !possible.is_empty()
         && conditions.windows(2).all(|pair| pair[0] < pair[1])
         && conditions

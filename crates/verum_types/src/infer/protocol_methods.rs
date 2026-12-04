@@ -278,7 +278,7 @@ impl TypeChecker {
                     // Implementation input conditions are applied from the selected
                     // declaration, with its own method parameters in scope.
                     if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ImplementationParameterResults(_)
-                        | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_)) {
+                        | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_) | verum_ast::ty::WherePredicateKind::RetainedCallbackResults(_)) {
                         continue;
                     }
                     // A field-forwarding summary is consumed only after selecting this
@@ -422,9 +422,11 @@ impl TypeChecker {
             }
         }
         if let Some(scope) = applied.scope {
-            if let Type::Function { return_type, .. } = &scheme.ty {
-                scheme.callable_results.extend(scope.borrowed_callback_results.iter().map(|condition|
-                    super::borrowed_callback_results::mapper_requirement(*condition, return_type.as_ref().clone())));
+            for condition in &scope.borrowed_callback_results {
+                let Some(variable) = locals.get(usize::from(condition.result_parameter)) else {
+                    return Err(TypeError::Other("borrowed mapper result is outside its method telescope".into()));
+                };
+                scheme.callable_results.push(super::borrowed_callback_results::mapper_requirement(*condition, Type::Var(*variable)));
             }
             scheme.var_protocol_bounds = scope.protocol_bounds;
             scheme.where_clauses = scope.where_clauses;

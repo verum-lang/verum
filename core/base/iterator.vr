@@ -642,8 +642,7 @@ public type Iterator is protocol {
     fn min_max_by_key<B: Ord, F: fn(&Self.Item) -> B>(mut self, f: F) -> Maybe<(Self.Item, Self.Item)>
     where Self.Item: Clone
     {
-        let first = self.next();
-        match first {
+        match self.next() {
             Maybe.None => Maybe.None,
             Maybe.Some(val) => {
                 let mut min_key = f(&val);

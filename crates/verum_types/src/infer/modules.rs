@@ -18387,9 +18387,7 @@ impl TypeChecker {
                         }
                         let impl_vc = scheme.impl_var_count;
                         let instance = scheme.try_instantiate().map_err(|message| TypeError::UniverseBinding { message, span })?;
-                        let ty = instance.ty;
-                        let fresh_vars = instance.fresh_vars;
-                        let type_bounds = instance.type_bounds;
+                        let ty = &instance.ty;
                         if crate::ctor_trace_enabled() {
                             eprintln!(
                                 "[ctor-trace] early-inherent HIT {}.{} impl_vc={} inst={:?}",
@@ -18460,14 +18458,7 @@ impl TypeChecker {
                             ));
                             return Ok(None);
                         }
-                        self.retain_instance_domains(
-                            instance.value_parameters,
-                            instance.nominal_applications,
-                            instance.referent_overwrites,
-                            span,
-                        )?;
-                        let explicit_vars = instance.explicit_method_vars;
-                        Ok(Some(((ty, fresh_vars, impl_vc, explicit_vars), type_bounds, scheme.receiver_kind, instance.impl_self_type, instance.protocol_bounds, instance.where_clauses, instance.type_equalities, scheme)))
+                        Ok(Some((instance, scheme)))
                     }).transpose()?.flatten()
                 };
                 if crate::ctor_trace_enabled() && early_method_info.is_none() {
@@ -18477,9 +18468,15 @@ impl TypeChecker {
                     );
                 }
 
-                if let Some(((method_ty, ordered_fresh_vars, impl_var_count, explicit_vars), type_bounds, receiver_kind, impl_self_type, protocol_bounds, where_clauses, type_equalities, source_scheme)) =
-                    early_method_info
-                {
+                if let Some((instance, source_scheme)) = early_method_info {
+                    let crate::context::InstantiatedScheme {
+                        ty: method_ty, fresh_vars: ordered_fresh_vars,
+                        explicit_method_vars: explicit_vars, type_bounds, impl_self_type,
+                        protocol_bounds, where_clauses, type_equalities, value_parameters,
+                        nominal_applications, referent_overwrites, callable_results, ..
+                    } = instance;
+                    let impl_var_count = source_scheme.impl_var_count;
+                    let receiver_kind = source_scheme.receiver_kind;
                     // Register type bounds for fresh type variables
                     for (fresh_var, bounds) in &type_bounds {
                         for bound in bounds {
@@ -18594,6 +18591,10 @@ impl TypeChecker {
                                 }
                             }
                             if !signature_mismatch {
+                                self.retain_instance_domains(
+                                    value_parameters, nominal_applications, referent_overwrites,
+                                    callable_results, span,
+                                )?;
                                 // Type check each argument with substituted param types
                                 for (arg, param_ty) in args.iter().zip(params_cloned.iter()) {
                                     let subst_param_ty = param_ty.apply_subst(&combined_subst);

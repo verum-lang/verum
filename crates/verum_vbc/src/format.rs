@@ -208,7 +208,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.107 returns the tangent of an explicit primal output in a forward scope.
 /// VBC 2.108 records consuming calls on the selected implementation receiver.
 /// VBC 2.109 retains the selected poll of a future supplied by a factory.
-pub const VERSION_MINOR: u16 = 109;
+/// VBC 2.110 preserves the input loan condition for a callback result retained inside a declaration.
+pub const VERSION_MINOR: u16 = 110;
+pub const RETAINED_CALLBACK_RESULTS_VERSION: u16 = 110;
 pub const AWAITED_FACTORY_RESULTS_VERSION: u16 = 109;
 /// Checked consuming calls bound to the chosen nominal protocol implementation.
 pub const IMPLEMENTATION_RECEIVER_APPLICATIONS_VERSION: u16 = 108;

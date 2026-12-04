@@ -1,0 +1,42 @@
+// @test: typecheck-fail
+// @level: L2
+// @tags: iterator, ownership
+// @expected-error: E312
+// @expected-error-count: 1
+
+module iterator_cached_key_lending;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{Clone, Eq, Ord, PartialEq};
+
+type Reading is { score: Int };
+type Readings is { remaining: Int };
+type Key is { score: &Int };
+
+implement Clone for Reading {
+    fn clone(&self) -> Self { Reading { score: self.score } }
+}
+
+implement Iterator for Readings {
+    type Item = Reading;
+    fn next(&mut self) -> Maybe<Reading> {
+        if self.remaining == 0 { return Maybe.None; }
+        self.remaining -= 1;
+        Maybe.Some(Reading { score: self.remaining })
+    }
+}
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Self) -> Bool { *self.score == *other.score }
+}
+implement Eq for Key {}
+implement Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering { (*self.score).cmp(other.score) }
+}
+
+fn field_key(reading: &Reading) -> Key { Key { score: &reading.score } }
+
+fn find_extremes() -> Maybe<(Reading, Reading)> {
+    Readings { remaining: 3 }.min_max_by_key(field_key)
+}
