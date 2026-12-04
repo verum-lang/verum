@@ -1,0 +1,72 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, tensor, distributed, linear
+
+module external.local_linear_shards;
+mount core.context.random.Random;
+mount core.base.env.set_var;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.DynTensor;
+mount core.math.nn.Module;
+mount core.math.distributed.{ProcessGroup, ColumnParallelLinear, RowParallelLinear};
+
+type Center is ();
+implement Center {
+    public fn float(&self) -> Float { 0.5 }
+    public fn int(&self, max: Int) -> Int { max / 2 }
+    public fn int_range(&self, low: Int, high: Int) -> Int { low + (high - low) / 2 }
+    public fn bool(&self) -> Bool { false }
+    public fn bytes(&self, count: Int) -> List<Byte> {
+        let mut data: List<Byte> = List.new();
+        for _ in 0..count { data.push(0); }
+        data
+    }
+}
+
+fn replace_shard(params: List<&mut DynTensor<Float>>, values: &[Float]) using [ComputeDevice] {
+    let mut list = params;
+    let weight: &mut DynTensor<Float> = list.remove(0);
+    assert(weight.dim(0) == 1 && weight.dim(1) == 2);
+    *weight = DynTensor<Float>.from_slice(values, &[1,2]);
+}
+
+fn probe_rank_shards() -> Int {
+    provide ComputeDevice = CPUDevice;
+    provide Random = Center;
+    let group = ProcessGroup.world();
+    assert(group.size() == 2);
+    let rank = group.rank();
+    let mut layer = RowParallelLinear.new(4, 1, group, false);
+    let row_weight: [Float; 2] = if rank == 0 { [1.0,2.0] } else { [3.0,4.0] };
+    replace_shard(layer.parameters_mut(), &row_weight[..]);
+    let values: [Float; 4] = [1.0,2.0,3.0,4.0];
+    let partial = layer.local_contribution(DynTensor<Float>.from_slice(&values[..], &[4]));
+    let expected = if rank == 0 { 5.0 } else { 25.0 };
+    if partial.rank() != 1 || partial.dim(0) != 1 || partial.get(&[0]) != expected { return 1; }
+    let mut column = ColumnParallelLinear.new(2, 2, ProcessGroup.world(), false);
+    let column_weight: [Float; 2] = if rank == 0 { [2.0,1.0] } else { [-1.0,3.0] };
+    replace_shard(column.parameters_mut(), &column_weight[..]);
+    let features: [Float; 2] = [2.0,1.0];
+    let local = column.forward(DynTensor<Float>.from_slice(&features[..], &[2]));
+    if local.get(&[0]) == (if rank == 0 { 5.0 } else { 1.0 }) { 73 } else { 2 }
+}
+fn probe_both_rank_settings() -> Int {
+    let size_key: Text = "WORLD_SIZE";
+    let rank_key: Text = "RANK";
+    let mpi_size_key: Text = "OMPI_COMM_WORLD_SIZE";
+    let mpi_rank_key: Text = "OMPI_COMM_WORLD_RANK";
+    let two: Text = "2";
+    let zero: Text = "0";
+    let one: Text = "1";
+    set_var(&size_key, &two);
+    set_var(&mpi_size_key, &two);
+    set_var(&rank_key, &zero);
+    set_var(&mpi_rank_key, &zero);
+    assert(probe_rank_shards() == 73);
+    set_var(&rank_key, &one);
+    set_var(&mpi_rank_key, &one);
+    probe_rank_shards()
+}
+fn main() -> Int { assert(probe_both_rank_settings() == 73); 0 }

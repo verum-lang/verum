@@ -1,0 +1,56 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, tensor, distributed, linear
+
+module external.tensor_parallel_linear;
+mount core.context.random.Random;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.DynTensor;
+mount core.math.nn.Module;
+mount core.math.distributed.{ProcessGroup, ColumnParallelLinear, RowParallelLinear};
+
+type Center is ();
+implement Center {
+    public fn float(&self) -> Float { 0.5 }
+    public fn int(&self, max: Int) -> Int { max / 2 }
+    public fn int_range(&self, low: Int, high: Int) -> Int { low + (high - low) / 2 }
+    public fn bool(&self) -> Bool { false }
+    public fn bytes(&self, count: Int) -> List<Byte> {
+        let mut data: List<Byte> = List.new();
+        for _ in 0..count { data.push(0); }
+        data
+    }
+}
+
+fn set_weights(params: List<&mut DynTensor<Float>>) using [ComputeDevice] {
+    let mut list = params;
+    let weight = list.remove(0);
+    let values: [Float; 4] = [1.0, 2.0, -1.0, 3.0];
+    *weight = DynTensor<Float>.from_slice(&values[..], &[2,2]);
+    let bias = list.remove(0);
+    let shifts: [Float; 2] = [0.5, -2.0];
+    *bias = DynTensor<Float>.from_slice(&shifts[..], &[2]);
+}
+
+fn matches_dense(result: &DynTensor<Float>) -> Bool {
+    result.rank() == 2 && result.dim(0) == 2 && result.dim(1) == 2 &&
+        result.get(&[0,0]) == 4.5 && result.get(&[0,1]) == -1.0 &&
+        result.get(&[1,0]) == 5.5 && result.get(&[1,1]) == 8.0
+}
+
+fn probe_linear_layers() -> Int {
+    provide ComputeDevice = CPUDevice;
+    provide Random = Center;
+    let mut column = ColumnParallelLinear.new(2, 2, ProcessGroup.world(), true).with_bias();
+    let mut row = RowParallelLinear.new(2, 2, ProcessGroup.world(), false).with_bias();
+    let values: [Float; 4] = [2.0,1.0,-1.0,3.0];
+    set_weights(column.parameters_mut());
+    if row.parameters().len() != 2 || row.parameters()[0].get(&[0,1]) != 0.0 { return 1; }
+    set_weights(row.parameters_mut());
+    let col_result = column.forward(DynTensor<Float>.from_slice(&values[..], &[2,2]));
+    let row_result = row.forward(DynTensor<Float>.from_slice(&values[..], &[2,2]));
+    if matches_dense(&col_result) && matches_dense(&row_result) { 73 } else { 2 }
+}
+fn main() -> Int { assert(probe_linear_layers() == 73); 0 }

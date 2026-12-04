@@ -155,6 +155,8 @@ public type Parameter is {
 };
 
 implement Parameter {
+    public(in core.math) fn as_tensor(&self) -> &DynTensor<Float> { &self.data }
+
     // Create zero-initialized parameter with given shape
     public fn new(shape: &[USize]) -> Self using [ComputeDevice] {
         Parameter {
@@ -233,14 +235,14 @@ public type Linear is {
     out_features: USize,
 };
 
-fn weight_and_bias_tensors(weight: &Parameter, bias: &Maybe<Parameter>) -> List<&DynTensor<Float>> {
+public(in core.math) fn weight_and_bias_tensors(weight: &Parameter, bias: &Maybe<Parameter>) -> List<&DynTensor<Float>> {
     match bias.as_ref() {
         Maybe.Some(extra) => List.from([&weight.data, &extra.data]),
         Maybe.None => List.of(&weight.data),
     }
 }
 
-fn weight_and_bias_tensors_mut(weight: &mut Parameter, bias: &mut Maybe<Parameter>) -> List<&mut DynTensor<Float>> {
+public(in core.math) fn weight_and_bias_tensors_mut(weight: &mut Parameter, bias: &mut Maybe<Parameter>) -> List<&mut DynTensor<Float>> {
     match bias.as_mut() {
         Maybe.Some(extra) => List.from([&mut weight.data, &mut extra.data]),
         Maybe.None => List.of(&mut weight.data),

@@ -1,0 +1,36 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: row-parallel input shard width must match the weight
+// @tags: math, tensor, distributed, linear
+
+module external.invalid_shard_width;
+mount core.context.random.Random;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.DynTensor;
+mount core.math.nn.Module;
+mount core.math.distributed.{ProcessGroup, RowParallelLinear, current_rank};
+
+type Center is ();
+implement Center {
+    public fn float(&self) -> Float { 0.5 }
+    public fn int(&self, max: Int) -> Int { max / 2 }
+    public fn int_range(&self, low: Int, high: Int) -> Int { low + (high - low) / 2 }
+    public fn bool(&self) -> Bool { false }
+    public fn bytes(&self, count: Int) -> List<Byte> {
+        let mut data: List<Byte> = List.new();
+        for _ in 0..count { data.push(0); }
+        data
+    }
+}
+
+fn probe_wrong_width() -> Int {
+    provide ComputeDevice = CPUDevice;
+    provide Random = Center;
+    let layer = RowParallelLinear.new(3, 1, ProcessGroup.from_ranks(List.of(current_rank())), true);
+    let vals: [Float; 2] = [2.0,1.0];
+    let input = DynTensor<Float>.from_slice(&vals[..], &[2]);
+    let local = layer.local_contribution(input);
+    local.item() as Int
+}
+fn main() -> Int { probe_wrong_width() }
