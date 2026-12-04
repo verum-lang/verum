@@ -133,6 +133,10 @@ impl InstructionFlow {
                     invalidate(slots, released);
                     let (dst, value) = match op.assignment {
                         Assignment::None => continue,
+                        Assignment::OverwriteRange(range) => {
+                            for dst in range.iter() { slots.remove(&dst); }
+                            continue;
+                        }
                         Assignment::Overwrite(dst) => (dst, Origins::default()),
                         Assignment::Move(dst, src) => {
                             (dst, slots.get(&src).copied().unwrap_or_default())

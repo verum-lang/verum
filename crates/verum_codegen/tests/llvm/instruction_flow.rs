@@ -244,6 +244,21 @@ fn array_projections_require_one_live_allocation_on_every_path() {
         I::Panic { message_id: 0 },
     ];
     assert_eq!(origin(&aggregate, 11), Some((Reg(11), Some(geometry))));
+    let spawn = |source| I::Spawn {
+        dst: Reg(19), func_id: 42, lexical_types: vec![], args: RegRange::new(Reg(source), 1),
+    };
+    let asynchronous = [
+        I::Unpack { dst_start: Reg(13), tuple: Reg(0), count: 2 },
+        I::MemExtended { sub_op: MemSubOpcode::NewByteList.to_byte(), operands: vec![15, 1] },
+        I::ListPush { list: Reg(15), val: Reg(13) },
+        spawn(14), I::AsyncYield, I::Await { dst: Reg(17), task: Reg(19) },
+        I::Assert { cond: Reg(17), message_id: 0 },
+    ];
+    assert_eq!(origin(&asynchronous, 11), Some((Reg(11), Some(geometry))));
+    let unpack = I::Unpack { dst_start: Reg(10), tuple: Reg(0), count: 2 };
+    assert_eq!(origin(&[unpack], 11), None);
+    let overflow = I::Unpack { dst_start: Reg(u16::MAX), tuple: Reg(0), count: 2 };
+    assert_eq!(origin(&[overflow], 11), None);
     let branch = I::JmpIf { cond: Reg(0), offset: 3 };
     let opaque = |reg| I::Call { dst: Reg(19), func_id: 42, args: RegRange { start: Reg(reg), count: 1 } };
     let receiver = I::BindMethodReceiver { type_ref: verum_vbc::TypeRef::Concrete(verum_vbc::TypeId::INT) };
@@ -267,6 +282,7 @@ fn array_projections_require_one_live_allocation_on_every_path() {
         I::RefMut { dst: Reg(14), src: Reg(11) },
         I::SetF { obj: Reg(14), field_idx: 0, value: Reg(10) },
         I::SetVariantData { variant: Reg(15), field: 0, value: Reg(11) },
+        I::ListPush { list: Reg(14), val: Reg(10) }, spawn(10),
         opaque(10),
     ] {
         assert_eq!(origin(&[exposure], 11), Some((Reg(11), None)));

@@ -3,7 +3,7 @@ use smallvec::{SmallVec, smallvec};
 use verum_common::{Maybe, Set};
 use verum_vbc::{
     encoding::{PackedArrayLayout, SliceProjectionLayout, decode_reg},
-    instruction::{CbgrSubOpcode, Instruction as I, MemSubOpcode, Reg},
+    instruction::{CbgrSubOpcode, Instruction as I, MemSubOpcode, Reg, RegRange},
 };
 
 #[derive(Clone, Copy, Default)]
@@ -11,6 +11,7 @@ pub(in crate::llvm) enum Assignment {
     #[default]
     None,
     Overwrite(Reg),
+    OverwriteRange(RegRange),
     Move(Reg, Reg),
     Allocate(Reg),
 }
@@ -30,6 +31,7 @@ impl Operands {
         let writes_input = match self.assignment {
             Assignment::None => false,
             Assignment::Overwrite(dst) | Assignment::Allocate(dst) => inputs.contains(&dst),
+            Assignment::OverwriteRange(range) => range.iter().any(|dst| inputs.contains(&dst)),
             Assignment::Move(dst, src) => inputs.contains(&dst) || inputs.contains(&src),
         };
         !writes_input
@@ -56,6 +58,23 @@ impl Operands {
             | I::MakeVariantTyped { dst, .. }
             | I::Len { dst, .. } => Overwrite(*dst),
             I::Mov { dst, src } => Move(*dst, *src),
+            I::Unpack { dst_start, tuple, count } => {
+                dst_start.0.checked_add(u16::from(count.saturating_sub(1)))?;
+                escapes.push(*tuple);
+                OverwriteRange(RegRange::new(*dst_start, *count))
+            }
+            I::ListPush { list, val } => {
+                escapes = smallvec![*list, *val];
+                None
+            }
+            I::Assert { cond, .. } => {
+                escapes.push(*cond);
+                None
+            }
+            I::Await { dst, task } => {
+                escapes.push(*task);
+                Overwrite(*dst)
+            }
             I::CloneTyped { dst, src, .. }
             | I::UnaryI { dst, src, .. }
             | I::Not { dst, src }
@@ -105,7 +124,8 @@ impl Operands {
                 escapes.push(*src);
                 None
             }
-            I::Call { dst, args, .. } | I::CallG { dst, args, .. } | I::CallM { dst, args, .. } => {
+            I::Call { dst, args, .. } | I::CallG { dst, args, .. }
+            | I::CallM { dst, args, .. } | I::Spawn { dst, args, .. } => {
                 args.start
                     .0
                     .checked_add(u16::from(args.count.saturating_sub(1)))?;
@@ -119,6 +139,14 @@ impl Operands {
             I::MemExtended { sub_op, operands } if *sub_op == MemSubOpcode::X25519ScalarMult.to_byte() => {
                 let (dst, _) = verum_vbc::encoding::decode_x25519_operands(operands, &mut 0).ok()?;
                 Allocate(dst)
+            }
+            I::MemExtended { sub_op, operands } if *sub_op == MemSubOpcode::NewByteList.to_byte() => {
+                let mut cursor = 0;
+                let dst = decode_reg(operands, &mut cursor).ok()?;
+                let capacity = decode_reg(operands, &mut cursor).ok()?;
+                if cursor != operands.len() { return Option::None; }
+                escapes.push(capacity);
+                Overwrite(dst)
             }
             I::MemExtended { sub_op, operands } => {
                 let array = PackedArrayLayout::for_subopcode(*sub_op)?
@@ -176,6 +204,7 @@ impl Operands {
             I::BindMethodReceiver { .. }
             | I::BindProtocolReceiver { .. }
             | I::SetCallWitness { .. }
+            | I::AsyncYield
             | I::Jmp { .. }
             | I::JmpIf { .. }
             | I::JmpNot { .. }
