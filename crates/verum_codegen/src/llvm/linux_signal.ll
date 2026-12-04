@@ -4,6 +4,8 @@
 %slot = type { i8, i64, i64, %action } ; control lock, signed ticket, pending, saved action
 @"verum#linux.signal.slots.v1" = linkonce_odr hidden global [64 x %slot] zeroinitializer, align 8
 @observer_action = external constant %action
+@default_action = private constant %action zeroinitializer, align 8
+@ignored_action = private constant %action { ptr inttoptr (i64 1 to ptr), i64 0, ptr null, i64 0 }, align 8
 declare i64 @exchange_action(i64, ptr, ptr)
 
 ; Asynchronous entry from the kernel. No allocation, calls or locks.
@@ -36,7 +38,7 @@ entry:
   %positive = icmp sgt i64 %value, 0
   %too_high = icmp ugt i64 %value, 64
   %bad_signal = and i1 %install, %too_high
-  %bad_op = icmp ugt i8 %op, 2
+  %bad_op = icmp ugt i8 %op, 4
   %invalid = or i1 %bad_signal, %bad_op
   %valid_range = xor i1 %invalid, true
   %valid = and i1 %positive, %valid_range
@@ -89,7 +91,11 @@ drain:
   %result = select i1 %overflow, i64 -75, i64 %count
   br label %unlock
 restore:
-  %restored = call i64 @exchange_action(i64 %signal, ptr %saved, ptr null)
+  %original = icmp eq i8 %op, 2
+  %reset = icmp eq i8 %op, 3
+  %specified = select i1 %reset, ptr @default_action, ptr @ignored_action
+  %disposition = select i1 %original, ptr %saved, ptr %specified
+  %restored = call i64 @exchange_action(i64 %signal, ptr %disposition, ptr null)
   %ok = icmp eq i64 %restored, 0
   %inactive = sub i64 0, %ticket
   %after = select i1 %ok, i64 %inactive, i64 %ticket

@@ -8,6 +8,8 @@ mount core.sys.signal.{reserve_disposition, release_disposition};
 @intrinsic("linux_signal_install") unsafe fn reserve(number: Int) -> Int;
 @intrinsic("linux_signal_take") unsafe fn drain(ticket: Int) -> Int;
 @intrinsic("linux_signal_restore") unsafe fn release(ticket: Int) -> Int;
+@intrinsic("linux_signal_reset") unsafe fn reset(ticket: Int) -> Int;
+@intrinsic("linux_signal_ignore") unsafe fn ignore(ticket: Int) -> Int;
 
 /// Owns one process disposition. Counts completed handler invocations across
 /// threads; ordinary Linux signals may coalesce before delivery.
@@ -47,6 +49,17 @@ implement SignalWatch {
     public fn restore(&mut self) -> Result<(), OSError> {
         if self.ticket == 0 { return Result.Ok(()); }
         let result = unsafe { release(self.ticket) };
+        self.finish(result)
+    }
+
+    /// Change the disposition in the same authenticated kernel exchange that releases this watch.
+    pub(in core) fn set_disposition(&mut self, ignored: Bool) -> Result<(), OSError> {
+        if self.ticket == 0 { return Result.Err(OSError.from_code(EBADF)); }
+        let result = if ignored { unsafe { ignore(self.ticket) } } else { unsafe { reset(self.ticket) } };
+        self.finish(result)
+    }
+
+    fn finish(&mut self, result: Int) -> Result<(), OSError> {
         if result < 0 { return Result.Err(OSError.from_code(-result)); }
         release_disposition(((self.ticket - 1) % 64) + 1);
         self.ticket = 0;

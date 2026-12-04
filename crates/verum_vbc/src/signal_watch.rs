@@ -3,7 +3,7 @@ use crate::encoding::{decode_reg, encode_reg};
 use crate::instruction::{Instruction, Reg, SysSubOpcode};
 
 /// Install takes a signal number and returns a positive ownership ticket.
-/// Take and Restore accept that ticket. Negative results are Linux errors.
+/// All subsequent operations require that ticket. Negative results are Linux errors.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum SignalWatchOp {
@@ -13,6 +13,10 @@ pub enum SignalWatchOp {
     Take = 1,
     /// Restore the complete disposition saved at installation.
     Restore = 2,
+    /// Replace the observed disposition with SIG_DFL and retire the ticket.
+    Reset = 3,
+    /// Replace the observed disposition with SIG_IGN and retire the ticket.
+    Ignore = 4,
 }
 
 impl SignalWatchOp {
@@ -31,6 +35,8 @@ impl SignalWatchOp {
             0 => Some(Self::Install),
             1 => Some(Self::Take),
             2 => Some(Self::Restore),
+            3 => Some(Self::Reset),
+            4 => Some(Self::Ignore),
             _ => None,
         }
     }

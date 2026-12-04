@@ -1,4 +1,7 @@
 #![cfg(feature = "codegen")]
+
+#[path = "support/selected_stdlib.rs"]
+mod selected_stdlib;
 use std::sync::Arc;
 use verum_fast_parser::Parser;
 use verum_vbc::{
@@ -14,6 +17,10 @@ const GUEST: &str = r#"
     @intrinsic("linux_signal_install") fn acquire(signal: Int) -> Int;
     @intrinsic("linux_signal_take") fn drain(ticket: Int) -> Int;
     @intrinsic("linux_signal_restore") fn release(ticket: Int) -> Int;
+    @intrinsic("linux_signal_reset") fn reset_ticket(ticket: Int) -> Int;
+    @intrinsic("linux_signal_ignore") fn ignore_ticket(ticket: Int) -> Int;
+    fn set_default(n: Int) -> Int { reset_ticket(n) }
+    fn set_ignore(n: Int) -> Int { let replace = ignore_ticket; replace(n) }
     fn start(n: Int) -> Int { acquire(n) }
     fn read(n: Int) -> Int { let operation = drain; operation(n) }
     fn close(n: Int) -> Int { release(n) }
@@ -49,9 +56,30 @@ fn incorrect_signal_declaration_is_rejected_before_inlining() {
 }
 
 #[test]
+fn new_dispositions_need_their_wire_minor_and_prior_operations_remain_usable() {
+    for (name, minimum) in [("linux_signal_restore", 49), ("linux_signal_reset", 120), ("linux_signal_ignore", 120)] {
+        let source = format!("@intrinsic(\"{name}\") fn action(t: Int) -> Int; fn main() -> Int {{ action(28) }}");
+        let image = VbcCodegen::new().compile_module(&Parser::new(&source).parse_module().unwrap()).unwrap();
+        let mut wire = deserialize_module(&serialize_module(&image).unwrap()).unwrap();
+        if minimum == 49 {
+            // These scalar-only functions need no owned-parameter convention.
+            // The producer did not emit that descriptor flag until minor 60.
+            for function in &mut wire.functions {
+                function.owned_value_parameters = false;
+            }
+        }
+        wire.header.version_minor = minimum;
+        verum_vbc::validate::validate_module(&wire).unwrap();
+        wire.header.version_minor -= 1;
+        let error = verum_vbc::validate::validate_module(&wire).unwrap_err();
+        assert!(error.to_string().contains(&format!("requires VBC minor {minimum}")), "{error}");
+    }
+}
+
+#[test]
 fn direct_and_callable_wire_operations_gate_the_signal_not_the_ticket() {
     use verum_vbc::interpreter::permission::{PermissionDecision, PermissionScope};
-    for (name, operand) in [("start", 10), ("read", 74), ("close", 138)] {
+    for (name, operand) in [("start", 10), ("read", 74), ("close", 138), ("set_default", 202), ("set_ignore", 266)] {
         let mut vm = Interpreter::new(guest());
         vm.state.set_permission_policy(|scope, signal| {
             assert_eq!((scope, signal), (PermissionScope::Process, 10));
@@ -140,6 +168,23 @@ fn real_delivery_ownership_and_exact_disposition_restoration() {
     }
     assert_eq!(unsafe { libc::raise(SIG) }, 0);
     assert_eq!(PRIOR.load(Ordering::Relaxed), 1);
+    let mut vm = Interpreter::new(guest());
+    let mut other = Interpreter::new(vm.state.module.clone());
+    let ignored = call(&mut vm, "start", SIG.into()).unwrap();
+    assert!(ignored > third);
+    assert_eq!(call(&mut other, "set_ignore", ignored).unwrap(), -9);
+    assert_eq!(call(&mut vm, "set_ignore", ignored).unwrap(), 0);
+    assert_eq!(unsafe { current() }.sa_sigaction, libc::SIG_IGN);
+    assert_eq!(unsafe { libc::raise(SIG) }, 0);
+    assert_eq!(PRIOR.load(Ordering::Relaxed), 1);
+    let reset = call(&mut vm, "start", SIG.into()).unwrap();
+    assert!(reset > ignored);
+    assert_eq!(call(&mut vm, "set_default", ignored).unwrap(), -9);
+    assert_eq!(call(&mut other, "set_default", reset).unwrap(), -9);
+    assert_eq!(call(&mut vm, "set_default", reset).unwrap(), 0);
+    drop(vm);
+    assert_eq!(unsafe { current() }.sa_sigaction, libc::SIG_DFL);
+
     assert_eq!(
         unsafe { libc::sigaction(SIG, &original, std::ptr::null_mut()) },
         0
@@ -205,7 +250,16 @@ fn public_watch_and_its_real_errno_path_run_from_wire() {
         ItemKind::Module(m) => m.items.is_none(),
         _ => false,
     });
+    let dispositions = selected_stdlib::source_unit("sys/signal.vr",
+        "OWNED_DISPOSITIONS reserve_disposition release_disposition mount:AtomicU64 mount:MemoryOrdering", 10);
+    let atomics = selected_stdlib::source_unit("sync/atomic.vr",
+        "MemoryOrdering ordering_to_u8 AtomicU64 AtomicU64.new AtomicU64.fetch_and AtomicU64.fetch_or mount:atomic_fetch_and_u64 mount:atomic_fetch_or_u64 mount:ORDERING_RELAXED mount:ORDERING_ACQUIRE mount:ORDERING_RELEASE mount:ORDERING_ACQ_REL mount:ORDERING_SEQ_CST", 11);
+    let ops = selected_stdlib::source_unit("intrinsics/atomic.vr",
+        "atomic_fetch_and_u64 atomic_fetch_or_u64 ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST", 12);
     let files = [
+        ("core.intrinsics.atomic", &ops),
+        ("core.sync.atomic", &atomics),
+        ("core.sys.signal", &dispositions),
         ("core.base.result", &result),
         ("core.sys.linux.errno", &errno),
         ("core.sys.error", &classification),
@@ -215,6 +269,7 @@ fn public_watch_and_its_real_errno_path_run_from_wire() {
     let mut codegen = VbcCodegen::with_config(config);
     codegen.initialize();
     codegen.collect_owned_unit_declarations(&files).unwrap();
+    codegen.resolve_pending_imports();
     codegen
         .compile_owned_unit_items(&files, verum_vbc::codegen::ItemFailurePolicy::Strict)
         .unwrap();

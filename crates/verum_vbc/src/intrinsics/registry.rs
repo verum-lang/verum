@@ -14152,6 +14152,8 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
     signal_watch("linux_signal_install", crate::signal_watch::SignalWatchOp::Install),
     signal_watch("linux_signal_take", crate::signal_watch::SignalWatchOp::Take),
     signal_watch("linux_signal_restore", crate::signal_watch::SignalWatchOp::Restore),
+    signal_watch("linux_signal_reset", crate::signal_watch::SignalWatchOp::Reset),
+    signal_watch("linux_signal_ignore", crate::signal_watch::SignalWatchOp::Ignore),
     Intrinsic {
         name: "sys_getpid",
         category: IntrinsicCategory::Platform,

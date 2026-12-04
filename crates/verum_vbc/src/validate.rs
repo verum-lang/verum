@@ -1096,6 +1096,28 @@ impl<'a> Validator<'a> {
                     Err(error) => self.errors.push(error),
                 }
             }
+            Instruction::SysExtended { sub_op, operands }
+                if *sub_op == crate::instruction::SysSubOpcode::LinuxSignalWatch.to_byte() =>
+            {
+                use crate::signal_watch::SignalWatchOp;
+                let Some((op, dst, arg)) = SignalWatchOp::decode_operands(operands) else {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start, reason: "invalid Linux signal watch operands".into(),
+                    });
+                    return;
+                };
+                self.check_reg(dst, max_reg, &func_name);
+                self.check_reg(arg, max_reg, &func_name);
+                let required = if matches!(op, SignalWatchOp::Reset | SignalWatchOp::Ignore) {
+                    crate::format::LINUX_SIGNAL_DISPOSITION_VERSION
+                } else { 49 };
+                if self.module.header.version_minor < required {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start,
+                        reason: format!("Linux signal watch {op:?} requires VBC minor {required} or newer"),
+                    });
+                }
+            }
             Instruction::SysExtended { sub_op, operands } => {
                 use crate::instruction::SysSubOpcode;
                 let Some(operation) = SysSubOpcode::from_byte(*sub_op) else { return };

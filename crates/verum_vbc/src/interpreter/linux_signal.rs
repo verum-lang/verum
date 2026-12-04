@@ -142,7 +142,13 @@ fn apply(op: SignalWatchOp, value: i64, cleanup: bool) -> i64 {
     if op == SignalWatchOp::Take {
         return i64::try_from(slot.pending.swap(0, Relaxed)).unwrap_or(-75);
     }
-    let result = exchange(signal, &owner.previous, None);
+    let replacement = match op {
+        SignalWatchOp::Restore => owner.previous,
+        SignalWatchOp::Reset => Action::default(),
+        SignalWatchOp::Ignore => Action { handler: 1, ..Action::default() },
+        SignalWatchOp::Install | SignalWatchOp::Take => unreachable!(),
+    };
+    let result = exchange(signal, &replacement, None);
     if result == 0 {
         owner.ticket = -value;
     }
@@ -173,7 +179,7 @@ impl OwnedWatches {
                 SignalWatchOp::Install => {
                     self.0.get_or_insert_with(|| Heap::new([0; 64]))[index] = result
                 }
-                SignalWatchOp::Restore => {
+                SignalWatchOp::Restore | SignalWatchOp::Reset | SignalWatchOp::Ignore => {
                     if let Some(t) = &mut self.0 {
                         t[index] = 0;
                     }

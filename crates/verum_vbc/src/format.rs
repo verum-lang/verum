@@ -216,7 +216,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.115 records the checked origins retained by a selected shared receiver method.
 /// VBC 2.116 checks borrowed calls through exclusive references stored in fields.
 /// VBC 2.117 records borrow checks for consuming defaults with closed results.
-pub const VERSION_MINOR: u16 = 119;
+pub const VERSION_MINOR: u16 = 120;
+/// Authenticated Linux watch transitions to SIG_DFL and SIG_IGN.
+pub const LINUX_SIGNAL_DISPOSITION_VERSION: u16 = 120;
 pub const NESTED_CALLBACK_RESULTS_VERSION: u16 = 119;
 pub const DELEGATED_RECEIVER_RESULTS_VERSION: u16 = 118;
 pub const CONSUMED_RECEIVER_BORROWS_VERSION: u16 = 117;
