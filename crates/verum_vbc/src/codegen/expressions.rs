@@ -18246,6 +18246,10 @@ impl VbcCodegen {
         // route through the record-construction path because the
         // resolved TypeDescriptor pins the record shape.
 
+        if let Some(value) = self.try_compile_flat_record_rw(func_info, args)? {
+            return Ok(Some(value));
+        }
+
         // Check if this function is an intrinsic — resolve inline instead of emitting Call
         if let Some(intrinsic_name) = func_info.external_intrinsic()
             && let Some(intrinsic_info) = lookup_intrinsic(intrinsic_name)
@@ -36485,21 +36489,9 @@ impl VbcCodegen {
         }
     }
 
-    /// Compiles a call to an intrinsic function imported via `import sys.intrinsics.*`.
-    ///
-    /// This handles the case where intrinsic functions declared with `@intrinsic("name")`
-    /// are called through normal import syntax rather than `@intrinsic("name", args...)`.
-    /// **FLAT-RECORD-RW-1 (T1160)** — emit `ptr_read` / `ptr_write` for a
-    /// MULTI-FIELD record here, where the pointee type is known, instead
-    /// of calling the stdlib wrapper whose baked width is 8.
-    ///
-    /// Returns `None` for every other shape, so the existing emission is
-    /// untouched wherever it works today.
-    ///
-    /// The pointee is read off the POINTER argument (`&unsafe T`,
-    /// `*mut T`, `*const T`); the record's payload is `fields * 8` — the
-    /// same model `T.size` compiles to, and the same one
-    /// `cbgr_alloc(T.size)` already asks for at every call site.
+    /// Raw multi-field records need their full inline payload. Resolve the actual
+    /// pointer declaration for both preselected calls and ordinary named calls.
+    /// The field of a record and a reference to the record have different pointees.
     fn try_compile_flat_record_rw(
         &mut self,
         function: &FunctionInfo,
@@ -36515,83 +36507,33 @@ impl VbcCodegen {
         if (is_read && args.len() != 1) || (is_write && args.len() != 2) {
             return Ok(None);
         }
-        // Pointee type name, with the reference/pointer spelling stripped.
-        let Some(ptr_expr) = args.first() else {
+        let ptr_expr = &args[0];
+        let Some(crate::types::TypeRef::Reference { inner, .. }) =
+            self.projection_operand_declaration(ptr_expr)
+        else {
             return Ok(None);
         };
-        let Some(ptr_ty) = self.infer_expr_type_name(ptr_expr) else {
+        let Some(pointee) = self.expand_declared_alias(*inner) else {
             return Ok(None);
         };
-        let pointee = ptr_ty
-            .trim_start_matches('&')
-            .trim_start_matches("unsafe ")
-            .trim_start_matches("checked ")
-            .trim_start_matches("mut ")
-            .trim_start_matches("*mut ")
-            .trim_start_matches("*const ")
-            .split('<')
-            .next()
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        if pointee.is_empty() {
-            return Ok(None);
-        }
-        // THE POINTEE IS THE FIELD, NOT ITS OWNER (T1474).
-        //
-        // `infer_expr_type_name` answers the OWNER's type for `&p.a`:
-        // measured with a tracer in the 0x1A handler, `ptr_read(&p.a)` on
-        // `type Pair is { a: Int, b: Int }` arrived with size=16 — the whole
-        // record — so this function had classified a field read as a
-        // two-field record read. The value came back as `{41, 99}` where 41
-        // was owed, and `&p.b` answered `{99, …}`: the same record, one slot
-        // along, which is how the address was shown to be right and only the
-        // WIDTH wrong.
-        //
-        // The type system disagrees with that classification and is correct:
-        // in the same programme `takes_int_ref(&p.a)` typechecks against
-        // `fn takes_int_ref(x: &Int)`, and `let r: &Int = &p.a; *r` answers
-        // 41. So the record spelling is this codegen helper's own inference,
-        // not the language's.
-        //
-        // A reference taken AT A FIELD therefore leaves this fast path: the
-        // flat-record emission exists for reading a record through a pointer
-        // to that record, which is a different operation. Falling through
-        // keeps the scalar 8-byte wrapper path, the one `ptr_read` was
-        // designed around (`PtrReadRaw` pushes width 8).
-        //
-        // Callers this reaches: `Shared.try_unwrap` reads its payload with
-        // `ptr_read(&(*self.ptr).value)` (core/base/memory.vr:762) and
-        // answered `Ok(nil)` for a `Shared.new(41)` whose `*s` was 41 one
-        // line earlier (T1285).
-        if matches!(
-            &ptr_expr.kind,
-            verum_ast::expr::ExprKind::Unary { op, expr: inner }
-                if matches!(
-                    op,
-                    verum_ast::expr::UnOp::Ref | verum_ast::expr::UnOp::RefMut
-                ) && matches!(inner.kind, verum_ast::expr::ExprKind::Field { .. })
-        ) {
-            return Ok(None);
-        }
-        // ONLY multi-field records. A single-field record and every
-        // scalar keep the wrapper path byte-for-byte: for them the
-        // baked 8-byte width IS the whole payload, so today's emission
-        // is already correct and rerouting it is how the rolled-back
-        // T0108 attempt broke working sites.
-        let Some(field_count) = self.type_field_count(&pointee) else {
+        let Some(type_id) = pointee.base_type_id() else {
             return Ok(None);
         };
-        if field_count < 2 {
-            return Ok(None);
-        }
-        let size = (field_count as usize) * 8;
-        if size > u8::MAX as usize {
-            return Ok(None); // width is one operand byte; fall back
-        }
-        let Some(type_id) = self.type_name_to_id.get(&pointee).copied() else {
+        let Some(record) = self.type_by_id(type_id) else {
             return Ok(None);
         };
+        if record.kind != crate::types::TypeKind::Record || record.fields.len() < 2 {
+            return Ok(None);
+        }
+        let size = record.fields.len() * 8;
+        if is_read && size > u8::MAX as usize {
+            return Err(CodegenError::with_span(
+                CodegenErrorKind::InvalidSourceSignature(
+                    "raw record read exceeds the inline record width".into(),
+                ),
+                ptr_expr.span,
+            ));
+        }
 
         let ptr_reg = match self.compile_expr(ptr_expr)? {
             Some(r) => r,
@@ -36623,7 +36565,7 @@ impl VbcCodegen {
             self.ctx.emit(Instruction::PtrWriteRecord {
                 address: ptr_reg,
                 value: owned,
-                type_ref: crate::types::TypeRef::Concrete(type_id),
+                type_ref: pointee,
             });
             self.ctx.emit(Instruction::LoadUnit { dst: dest });
         }

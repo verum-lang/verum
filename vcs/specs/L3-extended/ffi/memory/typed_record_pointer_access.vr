@@ -1,0 +1,32 @@
+// @test: run
+// @tier: 0
+// @level: L3
+// @tags: memory, raw-pointer, records, generics
+// @expected-exit: 0
+
+module typed_record_pointer_access;
+
+mount core.base.memory.{alloc, dealloc};
+mount core.intrinsics.memory.{ptr_read, ptr_write};
+
+type Entry<T> is { first: Int, value: T, last: Int };
+
+unsafe fn read_entry<T>(entries: *const Entry<T>, index: Int) -> Entry<T> {
+    ptr_read<Entry<T>>(entries.offset(index))
+}
+
+fn main() -> Int {
+    let bytes = 2 * Entry<Int>.stride;
+    let raw = alloc(bytes, Entry<Int>.alignment);
+    let entries = raw as *mut Entry<Int>;
+    unsafe {
+        ptr_write(entries.offset(0), Entry { first: 3, value: 5, last: 7 });
+        ptr_write(entries.offset(1), Entry { first: 11, value: 13, last: 17 });
+    }
+    let first = unsafe { read_entry<Int>(entries as *const Entry<Int>, 0) };
+    let second = unsafe { read_entry<Int>(entries as *const Entry<Int>, 1) };
+    dealloc(raw, bytes, Entry<Int>.alignment);
+    assert(first.first == 3 && first.value == 5 && first.last == 7);
+    assert(second.first == 11 && second.value == 13 && second.last == 17);
+    0
+}
