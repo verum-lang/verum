@@ -2101,23 +2101,26 @@ implement<I: Iterator> IntoIterator for EnumerateIter<I> {
     }
 }
 
+fn fill_peeked<I: Iterator>(source: &mut I, cached: &mut Maybe<Maybe<I.Item>>) {
+    if cached.is_none() {
+        let old: Maybe<Maybe<I.Item>> = @intrinsic("replace", cached, Maybe.Some(source.next()));
+        core.base.memory.drop(old);
+    }
+}
+
 implement<I: Iterator> PeekableIter<I> {
-    fn peek(&mut self) -> Maybe<&I.Item> {
-        if self.peeked.is_none() {
-            self.peeked = Maybe.Some(self.iter.next());
-        }
-        match self.peeked {
-            Maybe.Some(Maybe.Some(ref x)) => Maybe.Some(x),
+    public fn peek(&mut self) -> Maybe<&I.Item> {
+        fill_peeked<I>(&mut self.iter, &mut self.peeked);
+        match &self.peeked {
+            Maybe.Some(Maybe.Some(item)) => Maybe.Some(item),
             _ => Maybe.None,
         }
     }
 
-    fn peek_mut(&mut self) -> Maybe<&mut I.Item> {
-        if self.peeked.is_none() {
-            self.peeked = Maybe.Some(self.iter.next());
-        }
-        match self.peeked {
-            Maybe.Some(Maybe.Some(ref mut x)) => Maybe.Some(x),
+    public fn peek_mut(&mut self) -> Maybe<&mut I.Item> {
+        fill_peeked<I>(&mut self.iter, &mut self.peeked);
+        match &mut self.peeked {
+            Maybe.Some(Maybe.Some(item)) => Maybe.Some(item),
             _ => Maybe.None,
         }
     }
@@ -2127,9 +2130,13 @@ implement<I: Iterator> Iterator for PeekableIter<I> {
     type Item = I.Item;
 
     fn next(&mut self) -> Maybe<I.Item> {
-        match self.peeked.take() {
-            Maybe.Some(v) => v,
-            Maybe.None => self.iter.next(),
+        if self.peeked.is_some() {
+            match self.peeked.take() {
+                Maybe.Some(step) => step,
+                Maybe.None => Maybe.None,
+            }
+        } else {
+            self.iter.next()
         }
     }
 

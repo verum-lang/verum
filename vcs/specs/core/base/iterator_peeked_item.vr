@@ -1,0 +1,92 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, predicate, ownership
+module public_peeked_items;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.memory.drop;
+mount core.base.protocols.Drop;
+
+static mut TESTED: Int = 0;
+static mut RETIRED: Int = 0;
+static mut POLLED: Int = 0;
+
+type affine Token is { id: Int };
+implement Drop for Token {
+    fn drop(&mut self) { unsafe { RETIRED = RETIRED * 10 + self.id; } }
+}
+
+type Pulse is { turn: Int };
+implement Iterator for Pulse {
+    type Item = Token;
+    fn next(&mut self) -> Maybe<Token> {
+        self.turn += 1;
+        unsafe { POLLED = POLLED * 10 + self.turn; }
+        if self.turn < 3 || self.turn == 4 || self.turn == 5 {
+            Maybe.Some(Token { id: self.turn })
+        } else { Maybe.None }
+    }
+}
+
+fn observe(value: Maybe<Token>, expected_before: Int) -> Int {
+    let before = unsafe { RETIRED };
+    let id = match value.as_ref() {
+        Maybe.Some(token) => token.id,
+        Maybe.None => 0,
+    };
+    drop(value);
+    if before == expected_before { id } else { -1 }
+}
+
+fn peek_id(step: Maybe<&Token>) -> Int {
+    match step { Maybe.Some(token) => token.id, Maybe.None => 0 }
+}
+fn edit(step: Maybe<&mut Token>) {
+    if let Maybe.Some(token) = step { token.id += 3; }
+}
+fn probe_peek() -> Int {
+    unsafe { RETIRED = 0; POLLED = 0; }
+    let mut cursor = (Pulse { turn: 0 }).peekable();
+    let first = peek_id(cursor.peek());
+    edit(cursor.peek_mut());
+    let again = peek_id(cursor.peek());
+    let count = unsafe { POLLED };
+    let delivered = observe(cursor.next(), 0);
+    let next = observe(cursor.next(), 4);
+    let gap = peek_id(cursor.peek());
+    let repeated = peek_id(cursor.peek());
+    let before = unsafe { POLLED };
+    let consumed = observe(cursor.next(), 42);
+    let resumed = observe(cursor.next(), 42);
+    if first == 1 && again == 4 && count == 1 && delivered == 4 && next == 2 &&
+        gap == 0 && repeated == 0 && before == 123 && consumed == 0 && resumed == 4 &&
+        unsafe { RETIRED == 424 && POLLED == 1234 } { 73 } else { 0 }
+}
+fn probe_drop_cached() -> Int {
+    unsafe { RETIRED = 0; POLLED = 0; }
+    let mut cursor = (Pulse { turn: 0 }).peekable();
+    let id = peek_id(cursor.peek());
+    let before = unsafe { RETIRED };
+    drop(cursor);
+    if id == 1 && before == 0 && unsafe { RETIRED == 1 && POLLED == 1 } { 73 } else { 0 }
+}
+type Outside is { value: &Int };
+implement Iterator for Outside {
+    type Item = &Int;
+    fn next(&mut self) -> Maybe<&Int> { Maybe.Some(self.value) }
+}
+fn read_existing(item: Maybe<&&Int>) -> Int {
+    match item { Maybe.Some(pointer) => **pointer, Maybe.None => 0 }
+}
+fn probe_external() -> Int {
+    let n = 73;
+    let mut cursor = (Outside { value: &n }).peekable();
+    read_existing(cursor.peek())
+}
+fn main() {
+    assert_eq(probe_peek(), 73);
+    assert_eq(probe_drop_cached(), 73);
+    assert_eq(probe_external(), 73);
+}

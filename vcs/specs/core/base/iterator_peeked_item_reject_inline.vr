@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, references
+module public_peeked_escape;
+mount core.base.iterator.{Iterator, once};
+mount core.base.maybe.Maybe;
+fn escape() -> &Int {
+    let mut cursor = once(7).peekable();
+    match cursor.peek() { Maybe.Some(item) => item, Maybe.None => unreachable() }
+}

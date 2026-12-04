@@ -7,6 +7,8 @@ mod delegated_receiver_results;
 mod consumed_static_factory;
 #[path = "fixtures/retained_cursor_items.rs"]
 mod retained_cursor_items;
+#[path = "fixtures/projected_field_storage.rs"]
+mod projected_field_storage;
 #[path = "fixtures/nominal_prefix_defaults.rs"]
 mod nominal_prefix_defaults;
 #[path = "fixtures/method_callback_projections.rs"]

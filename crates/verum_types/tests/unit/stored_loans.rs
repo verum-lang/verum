@@ -1,4 +1,4 @@
-use super::{Bindings, MAX_LOAN_SHAPE_STEPS, Node, Type, TypeChecker};
+use super::{StorageScope, MAX_LOAN_SHAPE_STEPS, Node, Type, TypeChecker};
 use verum_common::List;
 
 #[test]
@@ -44,22 +44,10 @@ fn wide_storage_cannot_bypass_the_work_budget() {
 fn cyclic_bindings_cannot_prove_reference_free_storage() {
     let checker = TypeChecker::with_minimal_context();
     let slot = Type::Var(crate::ty::TypeVar::fresh());
-    let scopes: List<Bindings<'_>> = List::from_iter([
-        List::from_iter([(
-            &slot,
-            Node {
-                ty: &slot,
-                scope: 1,
-            },
-        )]),
-        List::from_iter([(
-            &slot,
-            Node {
-                ty: &slot,
-                scope: 0,
-            },
-        )]),
-    ]);
+    let scopes: List<_> = [1, 0].into_iter().map(|scope| StorageScope {
+        bindings: List::from_single((&slot, Node { ty: &slot, scope })),
+        ..StorageScope::default()
+    }).collect();
     let mut remaining = MAX_LOAN_SHAPE_STEPS;
     assert!(
         checker

@@ -18,7 +18,31 @@ impl Node<'_> {
     }
 }
 
-type Bindings<'a> = List<(&'a Type, Node<'a>)>;
+#[derive(Default)]
+struct StorageScope<'a> {
+    bindings: List<(&'a Type, Node<'a>)>,
+    declaration: Option<Text>,
+    namespace: Option<Text>,
+}
+
+type ScopeKey = (Option<Text>, Option<Text>, List<(usize, (usize, usize))>);
+
+impl<'a> StorageScope<'a> {
+    fn intern(self, scopes: &mut List<Self>, ids: &mut Map<ScopeKey, usize>) -> usize {
+        if self.bindings.is_empty() && self.declaration.is_none() && self.namespace.is_none() {
+            return 0;
+        }
+        let parameters = self.bindings.iter().map(|(slot, argument)| {
+            (std::ptr::from_ref(*slot).addr(), argument.key())
+        }).collect();
+        let key = (self.declaration.clone(), self.namespace.clone(), parameters);
+        *ids.entry(key).or_insert_with(|| {
+            let id = scopes.len();
+            scopes.push(self);
+            id
+        })
+    }
+}
 
 fn queue<'a>(
     pending: &mut List<Node<'a>>,
@@ -128,12 +152,12 @@ impl TypeChecker {
     fn loan_node<'a>(
         &'a self,
         mut node: Node<'a>,
-        scopes: &[Bindings<'a>],
+        scopes: &[StorageScope<'a>],
         remaining: &mut usize,
     ) -> Option<Node<'a>> {
         loop {
             *remaining = remaining.checked_sub(1)?;
-            let bound = scopes[node.scope]
+            let bound = scopes[node.scope].bindings
                 .iter()
                 .find(|(parameter, _)| same_parameter(parameter, node.ty))
                 .map(|(_, value)| *value)
@@ -240,16 +264,24 @@ impl TypeChecker {
     /// integer carrier. A lexical premise about this exact binder extends
     /// that fact to its generic body.
     pub(super) fn has_integer_representation_bound(&self, var: crate::ty::TypeVar) -> bool {
+        self.integer_representation_bound(var, None)
+    }
+
+    fn integer_representation_bound(
+        &self, var: crate::ty::TypeVar, active: Option<&crate::protocol::ProtocolChecker>,
+    ) -> bool {
         use crate::protocol::{MACHINE_INTEGER_PROTOCOL, ProtocolBound, WhereClause};
         if !self.unifier.is_rigid(var) { return false; }
         let Some(bounds) = self.type_var_bounds.get(&var) else { return false; };
         let ty = Type::Var(var);
         let premise = WhereClause { ty: ty.clone(), bounds: bounds.clone() };
         let integer = ProtocolBound::object(MACHINE_INTEGER_PROTOCOL);
-        self.protocol_checker.read()
-            .bound_follows_from_assumptions(&ty, &integer,
+        let entails = |protocols: &crate::protocol::ProtocolChecker| {
+            protocols.bound_follows_from_assumptions(&ty, &integer,
                 self.source_type_registration.proof_environment(std::slice::from_ref(&premise), &Default::default()))
-            .unwrap_or(false)
+                .unwrap_or(false)
+        };
+        active.map_or_else(|| entails(&self.protocol_checker.read()), entails)
     }
 
     /// A sum's payload and its positional binders come from the same
@@ -300,14 +332,75 @@ impl TypeChecker {
         self.storage_shape(ty, StorageInspection::DeclaredLinear)
     }
 
+    /// A record's parameter bound selects the associated field type, even if a
+    /// different protocol on that same concrete receiver uses the same member.
+    fn closed_storage_projection<'a>(
+        &'a self,
+        protocols: &'a crate::protocol::ProtocolChecker,
+        input: Node<'a>,
+        member: &str,
+        declaration_key: &Text,
+        scopes: &[StorageScope<'a>],
+        budget: &mut usize,
+    ) -> Option<(Text, &'a Type)> {
+        use verum_ast::ty::{GenericParamKind, TypeBoundKind};
+        let declaration = self.source_type_registration.completed_declaration(declaration_key)?;
+        if declaration.generic_where_clause.is_some() || declaration.meta_where_clause.is_some() {
+            return None;
+        }
+        let Type::Record(slots) = self.ctx.lookup_type(&format!("__type_params_{declaration_key}"))? else {
+            return None;
+        };
+        let mut names = slots.iter().filter(|(_, slot)| same_parameter(slot, input.ty));
+        let parameter = names.next()?.0;
+        if names.next().is_some() {
+            return None;
+        }
+        let bounds = declaration.generics.iter().find_map(|parameter_decl| {
+            match &parameter_decl.kind {
+                GenericParamKind::Type { name, bounds, .. } if &name.name == parameter => Some(bounds),
+                _ => None,
+            }
+        })?;
+        let [bound] = bounds.as_slice() else { return None };
+        let TypeBoundKind::Protocol(path) = &bound.kind else { return None };
+        let (module, _) = declaration_key.rsplit_once('.')?;
+        let key = if let Some(short) = path.as_ident() {
+            Self::source_type_declaration_key(module, &short.name)
+        } else {
+            self.path_to_string(path)
+        };
+        let source = self.source_type_registration.completed_declaration(&key)?;
+        if !matches!(&source.body, verum_ast::TypeDeclBody::Protocol(_)) {
+            return None;
+        }
+        let actual = self.loan_node(input, scopes, budget)?;
+        let (owner, args) = self.conversion_nominal_head(actual.ty)?;
+        if !owner.contains(".") || !args.is_empty() {
+            return None;
+        }
+        let path = Self::text_to_path(&key);
+        let member = Text::from(member);
+        if !protocols.lookup_protocol(&path)?.associated_types.contains_key(&member) {
+            return None;
+        }
+        let (selected, _) = protocols.find_impl_for_instantiation(actual.ty, &path, &[])?;
+        if !selected.parameters.is_empty() || !selected.where_clauses.is_empty() {
+            return None;
+        }
+        let (module, _) = protocols.source_for_selected_implementation(selected)?;
+        Some((module, selected.ordinary_associated_type(&member).ok()??))
+    }
+
     fn storage_shape(&self, ty: &Type, inspection: StorageInspection) -> Option<bool> {
         let linear = inspection == StorageInspection::DeclaredLinear;
         if let Some(present) = immediate(ty, inspection) {
             return Some(present);
         }
         let mut pending = List::from_iter([Node { ty, scope: 0 }]);
-        let mut scopes: List<Bindings<'_>> = List::from_iter([List::new()]);
-        let mut sum_owners: List<Option<Text>> = List::from_single(None);
+        let mut scopes = List::from_single(StorageScope::default());
+        let protocols: std::cell::OnceCell<parking_lot::RwLockReadGuard<'_, crate::protocol::ProtocolChecker>> =
+            std::cell::OnceCell::new();
         let mut scope_ids = Map::new();
         let mut visited = Set::new();
         // Non-regular recursive applications can keep constructing distinct
@@ -331,7 +424,7 @@ impl TypeChecker {
                 scope: node.scope,
             };
             match node.ty {
-                Type::Var(var) if self.has_integer_representation_bound(*var) => continue,
+                Type::Var(var) if self.integer_representation_bound(*var, protocols.get().map(|guard| &**guard)) => continue,
                 Type::Reference { mutable: false, inner } | Type::CheckedReference { mutable: false, inner }
                     if inspection == StorageInspection::ReachableExclusive => pending.push(child(inner)),
                 Type::Reference { mutable: true, inner }
@@ -371,17 +464,35 @@ impl TypeChecker {
                 | Type::Quantified { inner, .. }
                 | Type::Exists { body: inner, .. }
                 | Type::Forall { body: inner, .. } => pending.push(child(inner)),
+                Type::Generic { name, args } if name.starts_with("::") && args.len() == 1 => {
+                    let result = scopes[node.scope].declaration.as_ref().and_then(|owner| {
+                        self.closed_storage_projection(
+                            protocols.get_or_init(|| self.protocol_checker.read()),
+                            child(&args[0]), &name[2..], owner, &scopes, &mut remaining,
+                        )
+                    });
+                    if let Some((module, result)) = result {
+                        // An imported associated assignment may use a sibling
+                        // type's local spelling. Resolve it in the implementation.
+                        let scope = StorageScope {
+                            namespace: Some(module),
+                            ..StorageScope::default()
+                        }.intern(&mut scopes, &mut scope_ids);
+                        pending.push(Node { ty: result, scope });
+                    } else if !linear {
+                        return None;
+                    }
+                }
                 Type::Named { .. } | Type::Generic { .. } => {
                     let Some((mut name, args)) = self.conversion_nominal_head(node.ty) else {
                         return None;
                     };
-                    if let Some(owner) = &sum_owners[node.scope]
+                    if let Some(module) = &scopes[node.scope].namespace
                         && !name.contains(".")
                     {
                         // Compact archive payloads may spell a sibling type
                         // without its module. The flat alias can belong to a
                         // different module in the importing program.
-                        let Some((module, _)) = owner.rsplit_once('.') else { return None };
                         let declared = |key: &Text| {
                             self.source_type_registration.completed_declaration(key).is_some()
                                 || self.core_metadata.as_ref().is_some_and(|metadata|
@@ -391,7 +502,7 @@ impl TypeChecker {
                         if declared(&qualified) {
                             name = qualified;
                         } else if let Some(binding) = self.core_metadata.as_ref()
-                            .and_then(|metadata| metadata.declaration_type_bindings.get(&Text::from(module)))
+                            .and_then(|metadata| metadata.declaration_type_bindings.get(module))
                             .and_then(|bindings| bindings.get(&name))
                         {
                             let Some(target) = binding.as_ref().filter(|target| declared(target)) else {
@@ -447,28 +558,18 @@ impl TypeChecker {
                         return None;
                     };
                     let mut bindings = List::new();
-                    let mut key = List::new();
                     for (parameter, argument) in parameters.zip(args) {
                         let Some(argument) = self.loan_node(child(argument), &scopes, &mut remaining)
                         else {
                             return None;
                         };
-                        key.push((std::ptr::from_ref(parameter).addr(), argument.key()));
                         bindings.push((parameter, argument));
                     }
-                    let owner = is_declared_sum.then_some(name);
-                    let key = (owner.clone(), key);
-                    let scope = if key.0.is_none() && key.1.is_empty() {
-                        0
-                    } else if let Some(id) = scope_ids.get(&key) {
-                        *id
-                    } else {
-                        let id = scopes.len();
-                        scopes.push(bindings);
-                        sum_owners.push(owner);
-                        scope_ids.insert(key, id);
-                        id
-                    };
+                    let namespace = is_declared_sum.then(|| name.rsplit_once('.'))
+                        .flatten().map(|(module, _)| Text::from(module));
+                    let declaration = (!bindings.is_empty()).then_some(name);
+                    let scope = StorageScope { bindings, declaration, namespace }
+                        .intern(&mut scopes, &mut scope_ids);
                     if !queue(&mut pending, [body], scope, remaining) {
                         return None;
                     }
