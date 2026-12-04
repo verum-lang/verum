@@ -188,44 +188,144 @@ impl CallerReceiver<'_> {
 
 pub(in crate::infer) enum ReceiverLoanWrites {
     Fields(List<Text>),
-    ArgumentFields(List<(Text, usize)>),
+    ArgumentFields(List<ReceiverFieldInput>),
     StoreElement,
 }
 
-/// A checked setter can transfer the caller's actual shared references into
-/// named fields. Keep source order so repeated writes to one slot stay ordered.
-fn direct_field_inputs(declaration: &FunctionDecl, writes: &[Text], remaining: &mut usize) -> Option<List<(Text, usize)>> {
-    let FunctionBody::Block(body) = declaration.body.as_ref()? else { return None };
-    let (receiver, inputs) = declaration.params.split_first()?;
-    if !matches!(receiver.kind, verum_ast::FunctionParamKind::SelfRefMut)
-        || !receiver.attributes.is_empty() || body.expr.is_some() || body.stmts.is_empty()
-    {
-        return None;
-    }
-    *remaining = remaining.checked_sub(inputs.len())?.checked_sub(body.stmts.len())?;
-    let mut positions = Map::new();
-    for (index, input) in inputs.iter().enumerate() {
-        let verum_ast::FunctionParamKind::Regular { pattern, ty, default_value: None } = &input.kind
-            else { return None };
-        let PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None } = &pattern.kind
-            else { return None };
-        if !input.attributes.is_empty() || !matches!(ty.kind, TypeKind::Reference { mutable: false, .. })
-            || positions.insert(name.name.clone(), index).is_some()
+pub(in crate::infer) struct ReceiverFieldInput {
+    pub field: Text,
+    pub input: usize,
+    /// The selected single-payload data constructor's operand and result.
+    pub construction: Option<(Type, Type)>,
+}
+
+impl TypeChecker {
+    /// A setter can store a shared input directly or inside a checked data
+    /// constructor. Disposing of the previous field must not run user code.
+    /// Keep writes in source order so repeated writes to one slot are bounded.
+    fn direct_field_inputs(
+        &mut self,
+        receiver: &Type,
+        declaration: &FunctionDecl,
+        remaining: usize,
+    ) -> Option<List<ReceiverFieldInput>> {
+        let FunctionBody::Block(body) = declaration.body.as_ref()? else {
+            return None;
+        };
+        let (target, inputs) = declaration.params.split_first()?;
+        if !matches!(target.kind, verum_ast::FunctionParamKind::SelfRefMut)
+            || !target.attributes.is_empty()
+            || inputs.is_empty()
+            || body.expr.is_some()
+            || body.stmts.is_empty()
         {
             return None;
         }
+        if inputs.len().checked_add(body.stmts.len())? > remaining {
+            return None;
+        }
+        let mut positions = Map::new();
+        for (index, input) in inputs.iter().enumerate() {
+            let verum_ast::FunctionParamKind::Regular {
+                pattern,
+                ty,
+                default_value: None,
+            } = &input.kind
+            else {
+                return None;
+            };
+            let PatternKind::Ident {
+                name,
+                mutable: false,
+                by_ref: false,
+                subpattern: None,
+            } = &pattern.kind
+            else {
+                return None;
+            };
+            if !input.attributes.is_empty()
+                || !matches!(ty.kind, TypeKind::Reference { mutable: false, .. })
+                || positions.insert(name.name.clone(), index).is_some()
+            {
+                return None;
+            }
+        }
+        let fields = self.resolve_to_record_type(receiver)?;
+        let mut transfers = List::new();
+        for statement in &body.stmts {
+            let StmtKind::Expr { expr, .. } = &statement.kind else {
+                return None;
+            };
+            let ExprKind::Binary {
+                op: verum_ast::BinOp::Assign,
+                left,
+                right,
+            } = &expr.kind
+            else {
+                return None;
+            };
+            let ExprKind::Field {
+                expr: target,
+                field,
+            } = &left.kind
+            else {
+                return None;
+            };
+            if !statement.attributes.is_empty()
+                || !is_receiver(target)
+                || self.deref_adjustments.contains_key(&target.span)
+                || self.deref_adjustments.contains_key(&left.span)
+            {
+                return None;
+            }
+            let storage = fields.get(&field.name)?;
+            let (argument, construction) = match &right.kind {
+                ExprKind::Path(_) if matches!(storage, Type::Reference { mutable: false, .. }) => {
+                    (right.as_ref(), None)
+                }
+                ExprKind::Call { func, args, .. }
+                | ExprKind::MethodCall {
+                    receiver: func,
+                    args,
+                    ..
+                } if matches!(func.kind, ExprKind::Path(_)) => {
+                    if !self.footprint_cleanup(storage, left.span) {
+                        return None;
+                    }
+                    let result = self.type_registry.constructed_value(right.span)?;
+                    let Type::Function { params, .. } =
+                        self.type_registry.lookup_call_target(right.span)?
+                    else {
+                        return None;
+                    };
+                    let ([argument], [payload]) = (args.as_slice(), params.as_slice()) else {
+                        return None;
+                    };
+                    if !self.types_equivalent(storage, result)
+                        || !self.types_equivalent(
+                            self.type_registry.lookup_expr(argument.span)?,
+                            payload,
+                        )
+                        || self.deref_adjustments.contains_key(&argument.span)
+                    {
+                        return None;
+                    }
+                    (argument, Some((payload.clone(), result.clone())))
+                }
+                _ => return None,
+            };
+            let ExprKind::Path(path) = &argument.kind else {
+                return None;
+            };
+            let index = *positions.get(&path.as_ident()?.name)?;
+            transfers.push(ReceiverFieldInput {
+                field: field.name.clone(),
+                input: index,
+                construction,
+            });
+        }
+        Some(transfers)
     }
-    let writable: Set<_> = writes.iter().collect();
-    let mut transfers = List::new();
-    for stmt in &body.stmts {
-        let StmtKind::Expr { expr, .. } = &stmt.kind else { return None };
-        let ExprKind::Binary { op: verum_ast::BinOp::Assign, left, right } = &expr.kind else { return None };
-        let ExprKind::Field { expr: target, field } = &left.kind else { return None };
-        let ExprKind::Path(path) = &right.kind else { return None };
-        if !stmt.attributes.is_empty() || !is_receiver(target) || !writable.contains_borrowed(&field.name) { return None; }
-        transfers.push((field.name.clone(), *positions.get(&path.as_ident()?.name)?));
-    }
-    Some(transfers)
 }
 
 impl TypeChecker {
@@ -353,7 +453,6 @@ impl PreparedReceiver {
             Leave { source: SourceFunction, inside_field: bool, operation: ReceiverOperation },
         }
         let root = source.identity();
-        let root_source = source.clone();
         let mut pending = List::from_single(Visit::Enter {
             source,
             operation,
@@ -441,6 +540,11 @@ impl PreparedReceiver {
                 if root_module {
                     self.last_checked = Some(selected.clone());
                 }
+            }
+            if selected.identity() == root && operation == ReceiverOperation::Ordinary
+                && let Some(transfers) = checker.direct_field_inputs(&receiver, selected.declaration(), remaining)
+            {
+                return Some(ReceiverLoanWrites::ArgumentFields(transfers));
             }
             let store = if selected.identity() == root && element_parameter {
                 let store =
@@ -544,10 +648,6 @@ impl PreparedReceiver {
             writes
                 .is_empty()
                 .then_some(ReceiverLoanWrites::StoreElement)
-        } else if !writes.is_empty()
-            && let Some(transfers) = direct_field_inputs(root_source.declaration(), &writes, &mut remaining)
-        {
-            Some(ReceiverLoanWrites::ArgumentFields(transfers))
         } else {
             Some(ReceiverLoanWrites::Fields(writes))
         }

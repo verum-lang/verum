@@ -364,7 +364,7 @@ mod callable_cleanup;
 use callable_cleanup::ScopeCleanup;
 #[path = "receiver_write_footprint.rs"]
 mod receiver_write_footprint;
-pub(super) use receiver_write_footprint::{ReceiverLoanWrites, ReceiverProofs};
+pub(super) use receiver_write_footprint::{ReceiverFieldInput, ReceiverLoanWrites, ReceiverProofs};
 #[path = "guarded_reference.rs"]
 mod guarded_reference;
 

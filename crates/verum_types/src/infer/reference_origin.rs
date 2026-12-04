@@ -3309,7 +3309,7 @@ impl TypeChecker {
         owner: &Expr,
         args: &[Expr],
         params: &[Type],
-        transfers: &[(Text, usize)],
+        transfers: &[super::callable_properties::ReceiverFieldInput],
         span: verum_ast::Span,
     ) -> crate::Result<bool> {
         let Some(Type::Reference { mutable: true, inner }) = self.type_registry.declared_receiver(span) else {
@@ -3320,19 +3320,24 @@ impl TypeChecker {
                 || self.deref_adjustments.contains_key(&arg.span)
                 || !self.type_registry.lookup_expr(arg.span)
                     .is_some_and(|ty| self.types_equivalent(ty, param))
-        }) || transfers.iter().any(|(field, index)| {
-            params.get(*index).zip(self.lookup_field_type(inner, field))
-                .is_none_or(|(param, ty)| !self.types_equivalent(param, &ty))
+        }) || transfers.iter().any(|transfer| {
+            let Some(parameter) = params.get(transfer.input) else { return true };
+            let Some(field) = self.lookup_field_type(inner, &transfer.field) else { return true };
+            match &transfer.construction {
+                None => !self.types_equivalent(parameter, &field),
+                Some((payload, result)) => !self.types_equivalent(parameter, payload)
+                    || !self.types_equivalent(&field, result),
+            }
         }) {
             return Ok(false);
         }
         let Some(place) = self.reference_result_origin(owner)
             .or_else(|| self.call_input_place(owner).map(|p| p.0))
         else { return Ok(false) };
-        for (field, index) in transfers {
+        for transfer in transfers {
             let mut slot = place.clone();
-            slot.fields.push(field.clone());
-            self.retain_slot_payload_at(slot, &args[*index], &params[*index], span)?;
+            slot.fields.push(transfer.field.clone());
+            self.retain_slot_payload_at(slot, &args[transfer.input], &params[transfer.input], span)?;
         }
         Ok(true)
     }

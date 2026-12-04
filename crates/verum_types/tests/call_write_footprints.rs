@@ -3087,3 +3087,83 @@ fn consuming_a_cursor_moves_stored_elements_without_lending_its_allocation() {
         }
     }
 }
+
+#[test]
+fn shared_input_stored_in_a_data_constructor_keeps_its_referent() {
+    let declarations = r#"
+        type Slot is Empty | Held(&Int);
+        type Accumulator is { inline: Int, slot: Slot };
+        implement Accumulator {
+            fn add(&mut self, value: &Int) { self.slot = Slot.Held(value); }
+        }
+        fn build(value: &Int) -> Accumulator {
+            let mut out = Accumulator { inline: 7, slot: Slot.Empty };
+            out.add(value);
+            out
+        }
+    "#;
+    let valid = module_errors("good_slot", declarations);
+    assert!(valid.is_empty(), "{valid:?}");
+    let short =
+        format!("{declarations} fn escape() -> Accumulator {{ let local = 73; build(&local) }}");
+    let failures = module_errors("short_slot", &short);
+    assert!(
+        failures
+            .iter()
+            .any(|message| message.contains("local")
+                && message.contains("does not live long enough")),
+        "{failures:?}"
+    );
+
+    let inline = declarations.replace("Slot.Held(value)", "Slot.Held(&self.inline)");
+    let failures = module_errors("inline_slot", &inline);
+    assert!(
+        failures.iter().any(|message| message.contains("out")
+            && (message.contains("possible write")
+                || message.contains("does not live long enough"))),
+        "{failures:?}"
+    );
+
+    let user_function = declarations.replace(
+        "type Slot is Empty | Held(&Int);",
+        "type Slot is Empty | Value(&Int); implement Slot {
+            fn Held(value:&Int)->Slot { Slot.Value(value) }
+        }",
+    );
+    let short =
+        format!("{user_function} fn escape() -> Accumulator {{ let local = 8; build(&local) }}");
+    let failures = module_errors("user_call", &short);
+    assert!(
+        failures.iter().any(|message| message.contains("out")
+            && message.contains("possible write")
+            || message.contains("local") && message.contains("does not live long enough")),
+        "{failures:?}"
+    );
+
+    let active_cleanup = declarations.replace(
+        "type Slot is Empty | Held(&Int);",
+        "type Cell is { pointer:&Int };
+         type Drop is protocol {fn drop(&mut self);};
+         type affine Ticket is {target:&mut Cell, saved:&Int};
+         implement Drop for Ticket {fn drop(&mut self){self.target.pointer=self.saved;}}
+         type Slot is Empty | Held(&Int) | Armed(Ticket);",
+    );
+    let program = format!(
+        "{active_cleanup}
+        fn replace(mut previous:Accumulator, value:&Int)->Accumulator {{
+            previous.add(value); previous
+        }}
+        fn expire(cell:&mut Cell, live:&Int) {{
+            let local=7;
+            let out=Accumulator {{inline:0, slot:Slot.Armed(Ticket{{target:cell,saved:&local}})}};
+            let retired=replace(out, live);
+        }}"
+    );
+    let failures = module_errors("retired_slot", &program);
+    assert!(
+        failures
+            .iter()
+            .any(|message| message.contains("previous") && message.contains("possible write")),
+        "{failures:?}"
+    );
+}
