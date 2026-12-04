@@ -1508,22 +1508,19 @@ public type StreamFuse<S> is {
     stream: Maybe<S>,
 };
 
+fn poll_fused<S: Stream>(slot: &mut Maybe<S>, cx: &mut Context) -> Poll<Maybe<S.Item>> {
+    match poll_next_with_waker(slot, cx.waker()) {
+        Poll.Ready(Maybe.None) => {},
+        other => return other,
+    }
+    core.base.memory.drop(slot.take());
+    Poll.Ready(Maybe.None)
+}
+
 implement<S: Stream> Stream for StreamFuse<S> {
     type Item = S.Item;
-
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        match &mut self.stream {
-            Maybe.Some(stream) => {
-                match stream.poll_next(cx) {
-                    Poll.Ready(Maybe.None) => {
-                        self.stream = Maybe.None;
-                        Poll.Ready(Maybe.None)
-                    }
-                    other => other,
-                }
-            }
-            Maybe.None => Poll.Ready(Maybe.None),
-        }
+        poll_fused(&mut self.stream, cx)
     }
 }
 

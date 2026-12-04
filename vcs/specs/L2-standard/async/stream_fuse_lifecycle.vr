@@ -1,0 +1,55 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @description: Fusing a stream retires its source at EOF and on cancellation.
+// @expected-exit: 0
+module verification.stream_fuse;
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt, StreamFuse};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.maybe.Maybe;
+
+static mut retired: Int = 0;
+type affine Feed is { position: Int, item: Int, weight: Int };
+implement Drop for Feed { fn drop(&mut self) { unsafe { retired += self.weight; } } }
+implement Stream for Feed {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> {
+        if self.position == 0 { self.position = 1; return Poll.Pending; }
+        if self.position == 1 { self.position = 2; return Poll.Ready(Maybe.Some(self.item)); }
+        if self.position == 2 { self.position = 3; return Poll.Ready(Maybe.None); }
+        Poll.Ready(Maybe.Some(99))
+    }
+}
+type Cursor is { stream: StreamFuse<Feed>, cx: Context };
+
+fn next(c: &mut Cursor) -> Poll<Maybe<Int>> { c.stream.poll_next(&mut c.cx) }
+
+fn probe_lifecycle() -> Int {
+    let wake = noop_waker();
+    let baseline = unsafe { retired };
+    {
+        let mut c = Cursor {
+            stream: Feed { position: 0, item: 73, weight: 1 }.fuse(),
+            cx: Context.from_waker(&wake),
+        };
+        assert(next(&mut c) is Poll.Pending);
+        assert(next(&mut c) is Poll.Ready(Maybe.Some(73)));
+        assert(unsafe { retired } == baseline);
+        assert(next(&mut c) is Poll.Ready(Maybe.None));
+        assert(unsafe { retired } == baseline + 1);
+        assert(next(&mut c) is Poll.Ready(Maybe.None));
+    }
+    {
+        let mut cancelled = Cursor {
+            stream: Feed { position: 0, item: 7, weight: 10 }.fuse(),
+            cx: Context.from_waker(&wake),
+        };
+        assert(next(&mut cancelled) is Poll.Pending);
+        assert(unsafe { retired } == baseline + 1);
+    }
+    if unsafe { retired } == baseline + 11 { 73 } else { -1 }
+}
+
+fn main() { assert(probe_lifecycle() == 73); }
