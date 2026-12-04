@@ -1,0 +1,60 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, select, ownership
+
+module race_three_children;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.race3;
+mount core.async.waker.Context;
+
+static mut polls: Int = 0;
+static mut drops: Int = 0;
+
+type affine Reading is { value: &Int, ready: Bool, weight: Int, polled: Int };
+
+implement Future for Reading {
+    type Output = &Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<&Int> {
+        self.polled += 1;
+        if self.ready { Poll.Ready(self.value) } else { Poll.Pending }
+    }
+}
+
+implement Drop for Reading {
+    fn drop(&mut self) {
+        polls += self.polled * self.weight;
+        drops += self.weight;
+    }
+}
+
+fn probe_selection() -> Int {
+    let first = 41;
+    let second = 17;
+    let third = 15;
+    let initial_drops = drops;
+    let initial_polls = polls;
+    let left: &Int = async {
+        race3(Reading { value: &first, ready: true, weight: 1, polled: 0 },
+              Reading { value: &second, ready: true, weight: 10, polled: 0 },
+              Reading { value: &third, ready: true, weight: 100, polled: 0 }).await
+    };
+    if *left != 41 || polls != initial_polls + 1 || drops != initial_drops + 111 { return 1; }
+    let middle: &Int = async {
+        race3(Reading { value: &first, ready: false, weight: 1, polled: 0 },
+              Reading { value: &second, ready: true, weight: 10, polled: 0 },
+              Reading { value: &third, ready: true, weight: 100, polled: 0 }).await
+    };
+    if *middle != 17 || polls != initial_polls + 12 || drops != initial_drops + 222 { return 2; }
+    let right: &Int = async {
+        race3(Reading { value: &first, ready: false, weight: 1, polled: 0 },
+              Reading { value: &second, ready: false, weight: 10, polled: 0 },
+              Reading { value: &third, ready: true, weight: 100, polled: 0 }).await
+    };
+    if *right != 15 || polls != initial_polls + 123 || drops != initial_drops + 333 { return 3; }
+    *left + *middle + *right
+}
+
+fn main() { assert(probe_selection() == 73); }

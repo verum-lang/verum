@@ -1,0 +1,28 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @expected-error: E312
+// @description: The third result of a race cannot borrow a field of its consumed future.
+
+module invalid_three_race;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.race3;
+mount core.async.waker.Context;
+
+type External is { value: &Int };
+type Child is { value: Int };
+
+implement Future for External {
+    type Output = &Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<&Int> { Poll.Ready(self.value) }
+}
+
+implement Future for Child {
+    type Output = &Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<&Int> { Poll.Ready(&self.value) }
+}
+
+async fn escape(first: External, second: External, third: Child) -> &Int {
+    race3(first, second, third).await
+}

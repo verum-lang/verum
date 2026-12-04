@@ -33,7 +33,7 @@ module core.async.select;
 mount core.base.{Maybe, Result};
 mount core.base.memory.replace;
 mount core.collections.List;
-mount super.future.{Future, FutureExt, SelectResult, select as select_pair, join as join_pair, join3 as join_triple};
+mount super.future.{Future, FutureExt, join as join_pair, join3 as join_triple};
 mount super.poll.Poll;
 mount super.timer.sleep_until;
 mount super.waker.Context;
@@ -277,7 +277,7 @@ public async fn join5<A, B, C, D, E,
     (a, b, c, d, e)
 }
 
-/// Race three futures — returns the first one to complete.
+/// Poll in argument order and release all three futures when one completes.
 public async fn race3<T,
     FA: Future<Output = T>,
     FB: Future<Output = T>,
@@ -286,10 +286,10 @@ public async fn race3<T,
     fut_b: FB,
     fut_c: FC,
 ) -> T {
-    match select_pair(select_pair(fut_a, fut_b), fut_c).await {
-        SelectResult.Left(SelectResult.Left(a)) => a,
-        SelectResult.Left(SelectResult.Right(b)) => b,
-        SelectResult.Right(c) => c,
+    select biased {
+        value = fut_a.await => value,
+        value = fut_b.await => value,
+        value = fut_c.await => value,
     }
 }
 
