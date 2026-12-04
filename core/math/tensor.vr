@@ -177,6 +177,18 @@ public type Device is
     | CPU
     | GPU(USize);  // GPU device index
 
+implement PartialEq for Device {
+    fn eq(&self, other: &Self) -> Bool {
+        match (self, other) {
+            (Device.CPU, Device.CPU) => true,
+            (Device.GPU(left), Device.GPU(right)) => *left == *right,
+            _ => false,
+        }
+    }
+}
+
+implement Eq for Device {}
+
 implement Device {
     /// Resolve a registry identifier to a placement supported by tensors.
     public fn from_device_id(id: DeviceId) -> Maybe<Device> {

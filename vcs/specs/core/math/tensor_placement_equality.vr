@@ -1,0 +1,13 @@
+// @test: differential
+// @level: L2
+// @tier: all
+// @expected-exit: 0
+module tensor_placement_identity;
+mount core.math.tensor.Device;
+fn equal_placements(left: Device, right: Device) -> Bool { left == right }
+fn probe_placements() -> Int {
+    if equal_placements(Device.CPU, Device.CPU) && !equal_placements(Device.CPU, Device.GPU(0))
+        && !equal_placements(Device.GPU(0), Device.CPU) && equal_placements(Device.GPU(4), Device.GPU(4))
+        && !equal_placements(Device.GPU(4), Device.GPU(7)) { 73 } else { 1 }
+}
+fn main() { assert_eq(probe_placements(), 73); }
