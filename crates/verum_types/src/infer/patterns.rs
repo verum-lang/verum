@@ -483,6 +483,36 @@ impl TypeChecker {
         self.bind_place_pattern(pattern, scheme, false)
     }
 
+    /// Match the exact subject accepted by the declaration's where equations.
+    /// Keep reference grants and the nominal head for the ordinary field and
+    /// case visibility checks in both binding passes.
+    fn pattern_subject(&self, pattern: &Pattern, ty: &Type) -> Result<Option<Type>> {
+        use verum_ast::pattern::PatternKind;
+
+        let destructures = matches!(
+            pattern.kind,
+            PatternKind::Tuple(_) | PatternKind::Variant { .. } | PatternKind::Record { .. }
+        );
+        if !destructures || self.source_type_registration.type_equalities.is_empty() {
+            return Ok(None);
+        }
+        let subject = self.type_under_caller_equalities(ty, pattern.span)?;
+        let head = pattern_referent(&subject);
+        if super::associated_family_applications::checked_projection_parts(head).is_none() {
+            return Ok(Some(subject));
+        }
+        let mut premises = self.caller_protocol_premises();
+        self.equality_projection_premises(&mut premises, pattern.span)?;
+        let substitution = self.unifier.save_substitution();
+        let scope = super::call_obligations::CallProjectionScope {
+            declaration: &premises,
+            caller: Some(&premises),
+            arguments: &substitution,
+            span: pattern.span,
+        };
+        self.resolve_call_output_projections(&subject, &scope).map(Some)
+    }
+
     /// Both pattern passes project the same fields from the selected declaration.
     /// A rest pattern skips the middle of the product without changing the
     /// suffix positions. The caller applies the subject's reference permissions.
@@ -537,9 +567,13 @@ impl TypeChecker {
         )
     }
 
-    fn bind_place_pattern(&mut self, pattern: &Pattern, scheme: TypeScheme, projected: bool) -> Result<()> {
+    fn bind_place_pattern(&mut self, pattern: &Pattern, mut scheme: TypeScheme, projected: bool) -> Result<()> {
         let _global_guard = GlobalDepthGuard::enter()?;
         use verum_ast::pattern::PatternKind;
+
+        if let Some(subject) = self.pattern_subject(pattern, &scheme.ty)? {
+            scheme.ty = subject;
+        }
 
         #[cfg(debug_assertions)]
         if let PatternKind::Variant { path, .. } = &pattern.kind {
@@ -2738,6 +2772,9 @@ impl TypeChecker {
 
     fn collect_place_bindings(&mut self, pattern: &Pattern, ty: &Type, projected: bool) -> Result<List<(Text, Type)>> {
         use verum_ast::pattern::PatternKind;
+
+        let subject = self.pattern_subject(pattern, ty)?;
+        let ty = subject.as_ref().unwrap_or(ty);
 
         match &pattern.kind {
             PatternKind::Wildcard => Ok(List::new()),

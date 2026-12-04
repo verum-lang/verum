@@ -412,3 +412,17 @@ fn missing_decoded_payload_policy_does_not_authorize_public_construction() {
         }
     }
 }
+
+#[test]
+fn a_projected_pattern_preserves_field_visibility_and_shared_access() {
+    let reader = "type Source is protocol {
+        type Content;
+        fn read(&self) -> &Self.Content;
+        fn inspect(&self) -> Int where Self.Content = B {
+            match self.read() { B.Data { stamp, .. } => *stamp, B.Empty => 0 }
+        }
+    };";
+    accepted(reader, false);
+    let hidden = reader.replace("B", "A").replace("stamp", "body");
+    private(&hidden, false);
+}

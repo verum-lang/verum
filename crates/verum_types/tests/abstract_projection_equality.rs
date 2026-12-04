@@ -184,3 +184,44 @@ fn inherited_member_equalities_keep_the_declaring_protocol() {
     );
     assert!(errors(&source).is_empty(), "{:?}", errors(&source));
 }
+
+#[test]
+fn destructuring_uses_the_subjects_declared_associated_equality() {
+    let source = r#"
+        type Choice<T> is Value(T) | Empty;
+        type Feed is protocol {
+            type Piece;
+            fn read(&mut self) -> Self.Piece;
+            fn pair(&mut self) -> Int where Self.Piece = (Int, Int) {
+                let (left, right) = self.read();
+                left + right
+            }
+            fn value(&mut self) -> Int where Self.Piece = Choice<Int> {
+                match self.read() { Choice.Value(value) => value, Choice.Empty => 0 }
+            }
+        };
+        type Other is protocol { type Piece; };
+        type Pair is { left: Int, right: Int };
+        implement Feed for Pair {
+            type Piece = (Int, Int);
+            fn read(&mut self) -> (Int, Int) { (self.left, self.right) }
+        }
+        implement Other for Pair { type Piece = Choice<Int>; }
+        type Scalar is { value: Int };
+        implement Feed for Scalar {
+            type Piece = Choice<Int>;
+            fn read(&mut self) -> Choice<Int> { Choice.Value(self.value) }
+        }
+        implement Other for Scalar { type Piece = (Int, Int); }
+    "#;
+    let valid = format!("{source} fn total(mut a: Pair, mut b: Scalar) -> Int {{ a.pair() + b.value() }}");
+    let failures = errors(&valid);
+    assert!(failures.is_empty(), "{failures:#?}");
+    for invalid in [
+        "fn wrong(mut a: Pair) -> Int { a.value() }",
+        "fn wrong(mut b: Scalar) -> Int { b.pair() }",
+    ] {
+        let failures = errors(&format!("{source} {invalid}"));
+        assert!(failures.iter().any(|message| message.contains("Type mismatch")), "{failures:#?}");
+    }
+}
