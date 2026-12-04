@@ -272,6 +272,20 @@ impl InstructionFlow {
                             }
                         }
                         I::DropTyped { src, .. } | I::DropRef { src } => discard(slots, *src),
+                        I::CloneTyped {
+                            dst,
+                            src,
+                            type_ref: TypeRef::Concrete(ty),
+                        } if ty.is_integer()
+                            && ty.builtin_value_storage()
+                                == Some(verum_vbc::types::BuiltinValueStorage::Immediate) =>
+                        {
+                            // Copying a built-in integer cannot expose a separate
+                            // allocation. An object used as that integer, however,
+                            // can no longer identify storage at a later C call.
+                            discard(slots, *src);
+                            slots.remove(dst);
+                        }
                         I::LoadI { dst, .. }
                         | I::LoadSmallI { dst, .. }
                         | I::LoadK { dst, .. }

@@ -107,3 +107,34 @@ fn mismatched_foreign_field_names_reject_an_otherwise_matching_record() {
         .to_string();
     assert!(error.contains("KEvent field 1 does not match"), "{error}");
 }
+
+#[test]
+fn copied_integer_fields_preserve_a_local_sigaction_record() {
+    let image = stdlib_client::module(
+        "sys/darwin/libsystem.vr Sigaction sigaction",
+        r#"module copied_signal_disposition;
+        mount core.sys.darwin.libsystem.{Sigaction, sigaction};
+        type Saved is { handler: USize, mask: UInt32, flags: Int32 };
+        fn restore(saved: &Saved) -> Int32 {
+            let previous = Sigaction {
+                sa_handler: saved.handler, sa_mask: saved.mask, sa_flags: saved.flags,
+            };
+            let mut replaced = Sigaction { sa_handler: 0, sa_mask: 0, sa_flags: 0 };
+            unsafe { sigaction(28, &previous, &mut replaced) }
+        }
+        fn main() -> Int {
+            let saved = Saved { handler: 0, mask: 16, flags: -1 };
+            restore(&saved) as Int
+        }"#,
+    );
+    let bytes = verum_vbc::serialize::serialize_module(&image).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let context = Context::create();
+    for candidate in [image, wire] {
+        let mut native = VbcToLlvmLowering::new(&context, LoweringConfig::debug("copied_fields"));
+        native
+            .lower_module(&source_image::specialize(candidate))
+            .unwrap();
+        native.module().verify().unwrap();
+    }
+}
