@@ -269,6 +269,7 @@ impl ModuleMerger {
         // same function compaction as lifecycle roots.
         output.ffi_libraries = std::mem::take(&mut self.user_module.ffi_libraries);
         output.ffi_layouts = std::mem::take(&mut self.user_module.ffi_layouts);
+        output.field_id_to_name = std::mem::take(&mut self.user_module.field_id_to_name);
         output.ffi_symbols = std::mem::take(&mut self.user_module.ffi_symbols);
         for symbol in &mut output.ffi_symbols {
             if let Some(wrapper) = symbol.wrapper_fn {
