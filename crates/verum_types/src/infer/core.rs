@@ -427,7 +427,7 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                 }
             }
             ItemKind::Function(func) => {
-                if let Some((registry,_)) = table.inferred && let Some(contract) = registry.receiver_write_contract(func.span) {
+                if let Some((registry,_)) = table.inferred && let Some(contract) = registry.receiver_write_contract(&func.name) {
                     verum_ast::source_signature::set_checked_receiver_writes(func,contract.clone());
                 }
                 if let Some((registry, _)) = table.inferred
@@ -505,7 +505,7 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                                     verum_ast::source_signature::set_checked_implementation_parameter_results(func, conditions),
                             }
                         }
-                        if let Some((registry,_)) = table.inferred && let Some(contract) = registry.receiver_write_contract(func.span) {
+                        if let Some((registry,_)) = table.inferred && let Some(contract) = registry.receiver_write_contract(&func.name) {
                             verum_ast::source_signature::set_checked_receiver_writes(func,contract.clone());
                         }
                         if matches!(impl_decl.kind, verum_ast::decl::ImplKind::Inherent(_)) && func.is_method() && func.body.is_some()
@@ -546,7 +546,7 @@ fn commit_resolved_in_protocol_items(
 ) {
     for item in items {
         if let verum_ast::decl::ProtocolItemKind::Function { decl, default_impl } = &mut item.kind {
-            if let Some((registry,_)) = table.inferred && let Some(contract) = registry.receiver_write_contract(decl.span) {
+            if let Some((registry,_)) = table.inferred && let Some(contract) = registry.receiver_write_contract(&decl.name) {
                 verum_ast::source_signature::set_checked_receiver_writes(decl,contract.clone());
             }
             if let Some((registry, _)) = table.inferred

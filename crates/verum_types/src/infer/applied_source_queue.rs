@@ -477,7 +477,7 @@ impl TypeChecker {
                     .ok_or_else(|| invalid_at("the selected implementation method was not checked"))?))
             } else { None };
             if result_mutators || unary_mutator {
-                let contract=checker.type_registry.receiver_write_contract(entry.source.span)
+                let contract=checker.type_registry.receiver_write_contract(&entry.source.name)
                     .ok_or_else(||invalid_at("the result's selected receiver writes were not verified"))?;
                 verum_ast::source_signature::set_checked_receiver_writes(&mut function,contract.clone());
             }

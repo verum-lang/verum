@@ -1,0 +1,21 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L3
+// @tags: meta, derive, clone
+// @expected-exit: 0
+// @description: A derived clone checks its nested generic field helper independently.
+
+module conformance.clone_nested_member;
+
+@derive(Clone)
+type Pair is { left: Int, right: Int };
+
+fn probe_nested_clone() -> Int {
+    let original = Pair { left: 31, right: 42 };
+    let copied = original.clone();
+    copied.left + copied.right
+}
+
+fn main() -> Int {
+    if probe_nested_clone() == 73 { 0 } else { 1 }
+}

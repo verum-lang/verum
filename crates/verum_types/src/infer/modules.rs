@@ -9408,7 +9408,7 @@ impl TypeChecker {
             !verum_ast::source_signature::result_mutator_parameters(func).is_empty();
         let mut pending_mutator_contract = None;
         if func.body.is_some() && (unary_mutator || result_mutator) {
-            self.type_registry.finish_receiver_writes(func.span, None);
+            self.type_registry.finish_receiver_writes(&func.name, None);
         }
         let previous_catch = self.source_type_registration.catch_unwind_body.take();
         let assumption_depth = self.source_type_registration.projection_assumptions.len();
@@ -9481,7 +9481,7 @@ impl TypeChecker {
             let complete = result.is_ok() && self.deferred_soundness_errors.len() == deferred_before
                 && !self.diagnostics.iter().skip(diagnostics_before).any(|entry| entry.is_error());
             if unary_mutator || result_mutator {
-                self.type_registry.finish_receiver_writes(func.span, pending_mutator_contract.filter(|_|complete));
+                self.type_registry.finish_receiver_writes(&func.name, pending_mutator_contract.filter(|_|complete));
             }
             if verum_ast::source_signature::needs_checked_receiver_results(func) {
                 self.type_registry.complete_receiver_result_check(func.span, complete);

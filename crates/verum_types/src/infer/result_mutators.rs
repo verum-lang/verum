@@ -214,7 +214,7 @@ impl TypeChecker {
             function
                 .body
                 .is_some()
-                .then(|| self.type_registry.receiver_write_contract(function.span))
+                .then(|| self.type_registry.receiver_write_contract(&function.name))
                 .flatten()
         }) else {
             return Ok(required);
