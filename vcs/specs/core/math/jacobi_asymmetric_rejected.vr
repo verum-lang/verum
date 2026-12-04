@@ -1,0 +1,14 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: matrix must be symmetric
+// @tags: math, linalg, eigenvalues
+module external.asymmetric_input;
+mount core.math.linalg.{Matrix, eigh};
+
+fn probe_asymmetric() -> Int {
+    let a = Matrix.from_data([0.0, 1.0, -1.0, 0.0], 2, 2);
+    eigh<Float>(&a).into_eigenvalues().len()
+}
+
+fn main() -> Int { probe_asymmetric() }

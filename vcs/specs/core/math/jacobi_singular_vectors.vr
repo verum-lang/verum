@@ -1,0 +1,71 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, linalg, svd
+module external.singular_vectors;
+mount core.math.linalg.{Matrix, Vector, svd};
+
+fn near(a: Float, b: Float) -> Bool { (a - b).abs() < 1e-12 }
+
+fn check_factors(a: &Matrix<Float>, expected: &Vector<Float>) -> Bool {
+    let (u, values, vt) = svd<Float>(a).into_factors();
+    let m = a.rows();
+    let n = a.cols();
+    let count = m.min(n);
+    if u.rows() != m || u.cols() != count || vt.rows() != n || vt.cols() != n || values.len() != count { return false; }
+    for i in 0..count {
+        if !near(values.get(i), expected.get(i)) { return false; }
+        for j in 0..count {
+            let mut gram = 0.0;
+            for k in 0..m { gram = gram + u.get(k, i) * u.get(k, j); }
+            if !near(gram, if i == j { 1.0 } else { 0.0 }) { return false; }
+        }
+    }
+    for i in 0..n {
+        for j in 0..n {
+            let mut gram = 0.0;
+            for k in 0..n { gram = gram + vt.get(i, k) * vt.get(j, k); }
+            if !near(gram, if i == j { 1.0 } else { 0.0 }) { return false; }
+        }
+    }
+    for i in 0..m {
+        for j in 0..n {
+            let mut product = 0.0;
+            for k in 0..count { product = product + u.get(i, k) * values.get(k) * vt.get(k, j); }
+            if !near(product, a.get(i, j)) { return false; }
+        }
+    }
+    true
+}
+
+fn probe_wide_and_rank_deficient() -> Int {
+    let wide = Matrix.from_data([0.0, 3.0, 0.0, 0.0, 0.0, 4.0], 2, 3);
+    let values = Vector.from_list([4.0, 3.0]);
+    if !check_factors(&wide, &values) { return 1; }
+    let tall = Matrix.from_data([3.0, 0.0, 0.0, 0.0, 0.0, 0.0], 3, 2);
+    let single = Vector.from_list([3.0, 0.0]);
+    if check_factors(&tall, &single) { 73 } else { 2 }
+}
+
+fn probe_rotated_and_empty() -> Int {
+    let rotated = Matrix.from_data([1.0, 2.0, 2.0, 1.0], 2, 2);
+    let values = Vector.from_list([3.0, 1.0]);
+    if !check_factors(&rotated, &values) { return 1; }
+    let empty: Matrix<Float> = Matrix.from_data([], 0, 3);
+    let none: Vector<Float> = Vector.from_list([]);
+    if check_factors(&empty, &none) { 73 } else { 2 }
+}
+
+fn probe_nondiagonal_fractional_spectrum() -> Int {
+    let a = Matrix.from_data([0.0, -0.25, 0.0, -0.25, 0.125, 0.25, 0.0, 0.25, 0.25], 3, 3);
+    let values = Vector.from_list([0.5, 0.25, 0.125]);
+    if check_factors(&a, &values) { 73 } else { 6 }
+}
+
+fn main() -> Int {
+    assert(probe_nondiagonal_fractional_spectrum() == 73);
+    assert(probe_wide_and_rank_deficient() == 73);
+    assert(probe_rotated_and_empty() == 73);
+    0
+}

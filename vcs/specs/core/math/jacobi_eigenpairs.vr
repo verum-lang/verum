@@ -1,0 +1,33 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, linalg, eigenvalues
+module external.symmetric_spectrum;
+mount core.math.linalg.{Matrix, eigh};
+
+fn near(a: Float, b: Float) -> Bool { (a - b).abs() < 1e-12 }
+
+fn probe_symmetric_eigenpairs() -> Int {
+    let a = Matrix.from_data([0.0, -2.0, 0.0, -2.0, 1.0, 2.0, 0.0, 2.0, 2.0], 3, 3);
+    let (values, vectors) = eigh<Float>(&a).into_eigenpairs();
+    if values.len() != 3 || vectors.rows() != 3 || vectors.cols() != 3 { return 1; }
+    if !near(values.get(0), 4.0) || !near(values.get(1), 1.0) || !near(values.get(2), -2.0) { return 2; }
+    for i in 0..3 {
+        for j in 0..3 {
+            let mut action = 0.0;
+            let mut inner = 0.0;
+            for k in 0..3 {
+                action = action + a.get(i, k) * vectors.get(k, j);
+                inner = inner + vectors.get(k, i) * vectors.get(k, j);
+            }
+            if !near(action, vectors.get(i, j) * values.get(j)) { return 3; }
+            if !near(inner, if i == j { 1.0 } else { 0.0 }) { return 4; }
+        }
+    }
+    let zero = Matrix.from_data([0.0], 1, 1);
+    let single = eigh<Float>(&zero).into_eigenvalues();
+    if single.len() == 1 && single[0] == 0.0 { 73 } else { 5 }
+}
+
+fn main() -> Int { assert(probe_symmetric_eigenpairs() == 73); 0 }

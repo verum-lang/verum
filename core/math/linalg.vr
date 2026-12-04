@@ -40,6 +40,7 @@
 )
 module core.math.linalg;
 
+mount core.base.ordering.Ordering;
 mount core.base.coercion.{IntCoercible, TensorLike, Indexable};
 mount super.ieee754.{is_nan, copysign};
 mount super.elementary.{hypot};
@@ -1253,6 +1254,9 @@ public type EigenDecomposition<T> is {
 implement<T> EigenDecomposition<T> {
     /// Take the ordered eigenvalues when the eigenvectors are no longer needed.
     public fn into_eigenvalues(self) -> List<T> { self.values.data }
+
+    /// Return the ordered eigenvalues and the corresponding columns of eigenvectors.
+    public fn into_eigenpairs(self) -> (Vector<T>, Matrix<T>) { (self.values, self.vectors) }
 }
 
 // Power iteration to find dominant eigenvalue/eigenvector
@@ -1461,7 +1465,7 @@ public fn null_space<T: RealField>(a: &Matrix<T>, tol: T) -> Matrix<T> {
 // =============================================================================
 
 // SVD decomposition result: A = U * Σ * Vᵀ
-// - U: m×m orthogonal matrix (left singular vectors)
+// - U: m×min(m,n) matrix with orthonormal columns (left singular vectors)
 // - s: min(m,n) vector of non-negative singular values (descending)
 // - Vt: n×n orthogonal matrix (right singular vectors, transposed)
 public type SVDDecomposition<T> is {
@@ -1470,264 +1474,259 @@ public type SVDDecomposition<T> is {
     vt: Matrix<T>,
 };
 
-// Singular Value Decomposition via Jacobi method
-// Returns A = U * diag(s) * Vᵀ where s contains non-negative singular values
-// in descending order
-//
+implement<T> SVDDecomposition<T> {
+    /// Return the thin left factor, descending singular values and transposed right factor.
+    public fn into_factors(self) -> (Matrix<T>, Vector<T>, Matrix<T>) { (self.u, self.s, self.vt) }
+}
 
-// # Algorithm
-// Uses one-sided Jacobi rotations for numerical stability.
-// Complexity: O(m*n*min(m,n)) for m×n matrix
-//
+fn real_greater<T: RealField>(left: &T, right: &T) -> Bool {
+    left.partial_cmp(right) is Maybe.Some(Ordering.Greater)
+}
 
-// # Example
-// ```verum
-// let a = Matrix.from_data(list![3.0, 2.0, 2.0, 3.0], 2, 2);
-// let decomp = svd(&a);
-// // decomp.s contains [5.0, 1.0] (singular values)
-// ```
+// Tangent and orthogonal rotation for a real symmetric two-by-two block.
+fn jacobi_rotation<T: RealField>(left: T, right: T, cross: T) -> (T, T, T) {
+    let half = T.one() / (T.one() + T.one());
+    let gap = (right - left) * half;
+    let length = gap.hypot(cross);
+    let denominator = if real_greater(&T.zero(), &gap) { gap - length } else { gap + length };
+    let t = cross / denominator;
+    let c = T.one() / (T.one() + t * t).sqrt();
+    (t, c, t * c)
+}
+
+// Keep one position fixed and rotate the remaining columns to visit every pair
+// once per sweep. With an odd number of columns one position is idle.
+fn jacobi_partner(column: Int, center: Int, rotating_count: Int) -> (Int, Int, Bool) {
+    if column == rotating_count { return (0, center, true); }
+    if column == center { return (0, rotating_count, false); }
+    let distance = (column + rotating_count - center) % rotating_count;
+    let left = distance <= rotating_count / 2;
+    let slot = if left { distance } else { rotating_count - distance };
+    (slot, (2 * center + rotating_count - column) % rotating_count, left)
+}
+
+fn jacobi_column_round<T: RealField>(
+    entries: List<T>, rows: Int, cols: Int, height: Int, center: Int, rotating_count: Int,
+) -> (List<T>, Bool) {
+    let pairs: Int = (rotating_count + 1) / 2;
+    let mut rotations: List<(T, T)> = List.with_capacity(pairs);
+    let mut changed = false;
+    for slot in 0..pairs {
+        let p = if slot == 0 { rotating_count } else { (center + slot) % rotating_count };
+        let q = if slot == 0 { center } else { (center + rotating_count - slot) % rotating_count };
+        let mut c = T.one();
+        let mut s = T.zero();
+        if p < cols && q < cols {
+            let mut scale = T.zero();
+            for i in 0..rows {
+                let left = entries[i * cols + p].abs();
+                let right = entries[i * cols + q].abs();
+                if real_greater(&left, &scale) { scale = left; }
+                if real_greater(&right, &scale) { scale = right; }
+            }
+            if !scale.is_zero() {
+                let mut xx = T.zero();
+                let mut yy = T.zero();
+                let mut xy = T.zero();
+                for i in 0..rows {
+                    let x = entries[i * cols + p] / scale;
+                    let y = entries[i * cols + q] / scale;
+                    xx = xx + x * x;
+                    yy = yy + y * y;
+                    xy = xy + x * y;
+                }
+                if real_greater(&xy.abs(), &(T.epsilon() * xx.sqrt() * yy.sqrt())) {
+                    let (_, cosine, sine) = jacobi_rotation(xx, yy, xy);
+                    c = cosine;
+                    s = sine;
+                    changed = true;
+                }
+            }
+        }
+        rotations.insert(slot, (c, s));
+    }
+    if !changed { return (entries, false); }
+    let plan: List<(Int, Int, Bool)> = [jacobi_partner(j, center, rotating_count) for j in 0..cols];
+    let rotated: List<T> = [
+        if other >= cols { entries[i * cols + j] }
+        else if left { cosine * entries[i * cols + j] - sine * entries[i * cols + other] }
+        else { sine * entries[i * cols + other] + cosine * entries[i * cols + j] }
+        for i in 0..height for j in 0..cols
+        let (slot, other, left) = plan[j]
+        let (cosine, sine) = rotations[slot]
+    ];
+    (rotated, true)
+}
+
+// A zero singular value leaves its left vector free. Project coordinate
+// vectors onto the complement of the left singular vectors already stored.
+fn append_left_vector<T: RealField>(basis: List<T>, rows: Int, column: Maybe<List<T>>) -> List<T> {
+    let count: Int = basis.len();
+    if let Maybe.Some(normalized) = column {
+        let extended: List<T> = [
+            if index < count { basis[index] } else { normalized[index - count] }
+            for index in 0..(count + rows)
+        ];
+        return extended;
+    }
+    for axis in 0..rows {
+        let mut candidate: List<T> = [if i == axis { T.one() } else { T.zero() } for i in 0..rows];
+        for j in 0..(count / rows) {
+            let mut component = T.zero();
+            for i in 0..rows { component = component + candidate[i] * basis[j * rows + i]; }
+            let previous = candidate;
+            candidate = [previous[i] - component * basis[j * rows + i] for i in 0..rows];
+        }
+        let mut norm = T.zero();
+        for i in 0..rows { norm = norm.hypot(candidate[i]); }
+        if real_greater(&norm, &T.epsilon().sqrt()) {
+            let extended: List<T> = [
+                if index < count { basis[index] } else { candidate[index - count] / norm }
+                for index in 0..(count + rows)
+            ];
+            return extended;
+        }
+    }
+    panic("cannot complete singular vector basis")
+}
+
+fn descending_indices<T: RealField>(values: &List<T>) -> List<Int> {
+    let n: Int = values.len();
+    let mut order: List<Int> = [i for i in 0..n];
+    for i in 0..n {
+        let mut largest = i;
+        for j in (i + 1)..n {
+            if real_greater(&values[order[j]], &values[order[largest]]) { largest = j; }
+        }
+        if largest != i { order.swap(i, largest); }
+    }
+    order
+}
+
+/// Factor a finite real matrix by one-sided Jacobi rotations on disjoint column pairs.
 public fn svd<T: RealField>(a: &Matrix<T>) -> SVDDecomposition<T> {
-    let m = a.rows;
-    let n = a.cols;
-    let k = m.min(n);
-
-    // Initialize V as identity
-    let mut v = Matrix.eye(n);
-    let mut b = a.clone();
-
-    // Jacobi iteration on BᵀB
-    let max_iter = 100 * k * k;
-    let tol = T.epsilon() * T.epsilon();
-
-    for _ in 0..max_iter {
-        let mut converged = true;
-
-        // Sweep through all pairs
-        for i in 0..(n-1) {
-            for j in (i+1)..n {
-                // Compute Gram matrix elements
-                let mut aii = T.zero();
-                let mut ajj = T.zero();
-                let mut aij = T.zero();
-
-                for l in 0..m {
-                    let bi = b.get(l, i);
-                    let bj = b.get(l, j);
-                    aii = aii + bi * bi;
-                    ajj = ajj + bj * bj;
-                    aij = aij + bi * bj;
-                }
-
-                // Check for convergence
-                if aij.abs() * aij.abs() > tol * aii * ajj {
-                    converged = false;
-
-                    // Compute Jacobi rotation angle
-                    let tau = (ajj - aii) / (aij + aij);
-                    let t = if tau.abs() < T.one() / T.epsilon() {
-                        copysign(T.one(), tau) / (tau.abs() + (T.one() + tau * tau).sqrt())
-                    } else {
-                        T.one() / (tau + tau)
-                    };
-                    let c = T.one() / (T.one() + t * t).sqrt();
-                    let s = c * t;
-
-                    // Apply rotation to B (B = B * J)
-                    for l in 0..m {
-                        let bi = b.get(l, i);
-                        let bj = b.get(l, j);
-                        b.set(l, i, c * bi - s * bj);
-                        b.set(l, j, s * bi + c * bj);
-                    }
-
-                    // Apply rotation to V (V = V * J)
-                    for l in 0..n {
-                        let vi = v.get(l, i);
-                        let vj = v.get(l, j);
-                        v.set(l, i, c * vi - s * vj);
-                        v.set(l, j, s * vi + c * vj);
-                    }
-                }
-            }
-        }
-
-        if converged { break; }
+    let m: Int = a.rows;
+    let n: Int = a.cols;
+    let k: Int = m.min(n);
+    if n == 0 {
+        return SVDDecomposition { u: Matrix.from_data([], m, 0), s: Vector.from_list([]), vt: Matrix.from_data([], 0, 0) };
     }
-
-    // Extract singular values and form U
-    let mut singular_values = Vector.zeros(k);
-    let mut u = Matrix.zeros(m, k);
-
-    for j in 0..k {
-        let mut sigma = T.zero();
-        for i in 0..m {
-            sigma = sigma + b.get(i, j) * b.get(i, j);
-        }
-        sigma = sigma.sqrt();
-        singular_values.set(j, sigma);
-
-        // U column j = B column j / sigma
-        if sigma > T.epsilon() {
-            for i in 0..m {
-                u.set(i, j, b.get(i, j) / sigma);
+    let height: Int = m.checked_add(n).expect("matrix dimensions overflow");
+    let _ = matrix_element_count(height, n);
+    let mut work: List<T> = [
+        if i < m { a.data[i * n + j] } else if i - m == j { T.one() } else { T.zero() }
+        for i in 0..height for j in 0..n
+    ];
+    if k > 0 && n > 1 {
+        let rotating_count: Int = if n % 2 == 0 { n - 1 } else { n };
+        let mut converged = false;
+        for _ in 0..100 {
+            let mut changed = false;
+            for center in 0..rotating_count {
+                let previous = work;
+                let (next, rotated) = jacobi_column_round(previous, m, n, height, center, rotating_count);
+                work = next;
+                if rotated { changed = true; }
             }
+            if !changed { converged = true; break; }
         }
+        assert(converged, "Jacobi SVD did not converge");
     }
-
-    // Sort singular values in descending order
-    for i in 0..(k-1) {
-        let mut max_idx = i;
-        for j in (i+1)..k {
-            if singular_values.get(j) > singular_values.get(max_idx) {
-                max_idx = j;
-            }
-        }
-        if max_idx != i {
-            // Swap singular values
-            let tmp = singular_values.get(i);
-            singular_values.set(i, singular_values.get(max_idx));
-            singular_values.set(max_idx, tmp);
-
-            // Swap U columns
-            for l in 0..m {
-                let ui = u.get(l, i);
-                u.set(l, i, u.get(l, max_idx));
-                u.set(l, max_idx, ui);
-            }
-
-            // Swap V columns
-            for l in 0..n {
-                let vi = v.get(l, i);
-                v.set(l, i, v.get(l, max_idx));
-                v.set(l, max_idx, vi);
-            }
-        }
+    let mut magnitudes: List<T> = List.with_capacity(n);
+    for j in 0..n {
+        let mut norm = T.zero();
+        for i in 0..m { norm = norm.hypot(work[i * n + j]); }
+        magnitudes.insert(j, norm);
     }
-
-    SVDDecomposition {
-        u: u,
-        s: singular_values,
-        vt: v.transpose(),
+    let order = descending_indices(&magnitudes);
+    let mut left: List<T> = List.new();
+    for index in 0..k {
+        let j = order[index];
+        let norm = magnitudes[j];
+        let normalized: Maybe<List<T>> = if norm.is_zero() { Maybe.None }
+            else { Maybe.Some([work[i * n + j] / norm for i in 0..m]) };
+        let previous = left;
+        left = append_left_vector(previous, m, normalized);
     }
+    let u: List<T> = [left[j * m + i] for i in 0..m for j in 0..k];
+    let singular: List<T> = [magnitudes[order[i]] for i in 0..k];
+    let vt: List<T> = [work[(m + j) * n + order[i]] for i in 0..n for j in 0..n];
+    SVDDecomposition { u: Matrix.from_data(u, m, k), s: Vector.from_list(singular), vt: Matrix.from_data(vt, n, n) }
 }
 
 // =============================================================================
 // Full Eigenvalue Decomposition
 // =============================================================================
 
-// Compute eigenvalues and eigenvectors of a symmetric matrix via Jacobi method
-// Returns eigenvalues in descending order with corresponding eigenvectors
-//
+// A Jacobi step rotates both stored eigenvector columns and the symmetric matrix.
+fn rotate_symmetric<T: RealField>(
+    entries: List<T>, n: Int, p: Int, q: Int, t: T, c: T, s: T,
+) -> List<T> {
+    let app = entries[p * n + p];
+    let aqq = entries[q * n + q];
+    let cross = entries[p * n + q];
+    let next: List<T> = [
+        if i == p && j == p { app - t * cross }
+        else if i == q && j == q { aqq + t * cross }
+        else if (i == p && j == q) || (i == q && j == p) { T.zero() }
+        else if i == p { c * entries[p * n + j] - s * entries[q * n + j] }
+        else if i == q { s * entries[p * n + j] + c * entries[q * n + j] }
+        else if j == p { c * entries[i * n + p] - s * entries[i * n + q] }
+        else if j == q { s * entries[i * n + p] + c * entries[i * n + q] }
+        else { entries[i * n + j] }
+        for i in 0..(2 * n) for j in 0..n
+    ];
+    next
+}
 
-// # Requirements
-// Input matrix must be symmetric (A = Aᵀ)
-//
-
-// # Example
-// ```verum
-// let a = Matrix.from_data([4.0, 1.0, 1.0, 3.0], 2, 2);
-// let values = eigh(&a).into_eigenvalues();
-// ```
+/// Diagonalize a finite, real symmetric matrix and order its eigenpairs by descending eigenvalue.
 public fn eigh<T: RealField>(a: &Matrix<T>) -> EigenDecomposition<T> {
-    let n = a.rows;
+    let n: Int = a.rows;
     assert(n == a.cols, "Matrix must be square");
-
-    // Initialize: A -> working matrix, V -> eigenvectors (starts as identity)
-    let mut d = a.clone();
-    let mut v = Matrix.eye(n);
-
-    let max_iter = 100 * n * n;
-    let tol = T.epsilon() * a.norm_frobenius();
-
-    for _ in 0..max_iter {
-        // Find largest off-diagonal element
-        let mut max_val = T.zero();
-        let mut p = 0;
-        let mut q = 1;
-
-        for i in 0..(n-1) {
-            for j in (i+1)..n {
-                let val = d.get(i, j).abs();
-                if val > max_val {
-                    max_val = val;
-                    p = i;
-                    q = j;
+    let _ = matrix_element_count(n.checked_add(n).expect("matrix dimensions overflow"), n);
+    let mut scale = T.zero();
+    for i in 0..n {
+        for j in 0..n {
+            let value = a.data[i * n + j];
+            assert(value == a.data[j * n + i], "matrix must be symmetric");
+            let magnitude = value.abs();
+            if real_greater(&magnitude, &scale) { scale = magnitude; }
+        }
+    }
+    let tolerance = T.epsilon() * scale;
+    // The lower square block starts as I and accumulates the same rotations.
+    let mut work: List<T> = [
+        if i < n { a.data[i * n + j] } else if i - n == j { T.one() } else { T.zero() }
+        for i in 0..(2 * n) for j in 0..n
+    ];
+    if n > 1 {
+        let mut converged = false;
+        let limit: Int = matrix_element_count(n, n).checked_mul(100).expect("matrix dimensions overflow");
+        for _ in 0..limit {
+            let mut largest = T.zero();
+            let mut p: Int = 0;
+            let mut q: Int = 1;
+            for i in 0..n {
+                for j in (i + 1)..n {
+                    let magnitude = work[i * n + j].abs();
+                    if real_greater(&magnitude, &largest) { largest = magnitude; p = i; q = j; }
                 }
             }
+            if !real_greater(&largest, &tolerance) { converged = true; break; }
+            let xx = work[p * n + p] / scale;
+            let yy = work[q * n + q] / scale;
+            let xy = work[p * n + q] / scale;
+            let (t, c, s) = jacobi_rotation(xx, yy, xy);
+            let previous = work;
+            work = rotate_symmetric(previous, n, p, q, t, c, s);
         }
-
-        // Check convergence
-        if max_val < tol { break; }
-
-        // Compute rotation angle for Jacobi
-        let app = d.get(p, p);
-        let aqq = d.get(q, q);
-        let apq = d.get(p, q);
-
-        let theta = (aqq - app) / (apq + apq);
-        let t = copysign(T.one(), theta) / (theta.abs() + (T.one() + theta * theta).sqrt());
-        let c = T.one() / (T.one() + t * t).sqrt();
-        let s = c * t;
-
-        // Apply rotation: D' = JᵀDJ
-        d.set(p, p, app - t * apq);
-        d.set(q, q, aqq + t * apq);
-        d.set(p, q, T.zero());
-        d.set(q, p, T.zero());
-
-        for i in 0..n {
-            if i != p && i != q {
-                let dip = d.get(i, p);
-                let diq = d.get(i, q);
-                d.set(i, p, c * dip - s * diq);
-                d.set(p, i, c * dip - s * diq);
-                d.set(i, q, s * dip + c * diq);
-                d.set(q, i, s * dip + c * diq);
-            }
-        }
-
-        // Update eigenvector matrix: V' = VJ
-        for i in 0..n {
-            let vip = v.get(i, p);
-            let viq = v.get(i, q);
-            v.set(i, p, c * vip - s * viq);
-            v.set(i, q, s * vip + c * viq);
-        }
+        assert(converged, "Jacobi eigenvalue iteration did not converge");
     }
-
-    // Extract eigenvalues from diagonal
-    let mut eigenvalues = Vector.zeros(n);
-    for i in 0..n {
-        eigenvalues.set(i, d.get(i, i));
-    }
-
-    // Sort eigenvalues in descending order (with eigenvectors)
-    for i in 0..(n-1) {
-        let mut max_idx = i;
-        for j in (i+1)..n {
-            if eigenvalues.get(j) > eigenvalues.get(max_idx) {
-                max_idx = j;
-            }
-        }
-        if max_idx != i {
-            // Swap eigenvalues
-            let tmp = eigenvalues.get(i);
-            eigenvalues.set(i, eigenvalues.get(max_idx));
-            eigenvalues.set(max_idx, tmp);
-
-            // Swap eigenvector columns
-            for l in 0..n {
-                let vi = v.get(l, i);
-                v.set(l, i, v.get(l, max_idx));
-                v.set(l, max_idx, vi);
-            }
-        }
-    }
-
-    EigenDecomposition {
-        values: eigenvalues,
-        vectors: v,
-    }
+    let values: List<T> = [work[i * n + i] for i in 0..n];
+    let order = descending_indices(&values);
+    let sorted: List<T> = [values[order[i]] for i in 0..n];
+    let vectors: List<T> = [work[(n + i) * n + order[j]] for i in 0..n for j in 0..n];
+    EigenDecomposition { values: Vector.from_list(sorted), vectors: Matrix.from_data(vectors, n, n) }
 }
 
 // Compute eigenvalues of a general (non-symmetric) matrix via QR algorithm
