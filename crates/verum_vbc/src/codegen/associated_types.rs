@@ -70,7 +70,8 @@ impl ConcreteImplType {
     }
 }
 
-enum MemberEquation {
+enum ImplementationEvidence {
+    UnconditionalHead,
     Known(TypeRef),
     Conditional {
         source: verum_ast::source_implementation::AssociatedImplementationSource,
@@ -129,12 +130,13 @@ impl VbcCodegen {
     ) -> Option<(Option<crate::module::FunctionId>, TypeRef)> {
         *remaining = remaining.checked_sub(1)?;
         if depth >= crate::types::MAX_TYPE_REF_DEPTH { return None; }
-        let (row, equation) = self.implementation_member_candidate(actual, protocol, args, member)?;
+        let (row, equation) = self.implementation_evidence(actual, protocol, args, Some(member))?;
         let method = method_slot.and_then(|slot| row.methods.get(slot)).copied()
             .filter(|id| *id != u32::MAX).map(crate::module::FunctionId);
         let value = match equation {
-            MemberEquation::Known(value) => Some(value),
-            MemberEquation::Conditional { source, target, carried } => {
+            ImplementationEvidence::UnconditionalHead => None,
+            ImplementationEvidence::Known(value) => Some(value),
+            ImplementationEvidence::Conditional { source, target, carried } => {
                 let proof = self.proven_member_bounds(&source, actual, protocol, args).ok()??;
                 if let Some(carried) = carried && carried != proof.bindings.apply(&target).ok()? {
                     return None;
@@ -206,9 +208,9 @@ impl VbcCodegen {
     pub(super) fn selected_protocol_implementation_member(
         &self, actual: &TypeRef, protocol: TypeId, protocol_arguments: &[TypeRef], member: &str,
     ) -> Option<TypeRef> {
-        match self.implementation_member_candidate(actual, protocol, protocol_arguments, member)?.1 {
-            MemberEquation::Known(value) => Some(value),
-            MemberEquation::Conditional { .. } => None,
+        match self.implementation_evidence(actual, protocol, protocol_arguments, Some(member))?.1 {
+            ImplementationEvidence::Known(value) => Some(value),
+            ImplementationEvidence::UnconditionalHead | ImplementationEvidence::Conditional { .. } => None,
         }
     }
 
@@ -217,15 +219,25 @@ impl VbcCodegen {
     pub(super) fn projected_protocol_member(
         &self, receiver: &TypeRef, protocol: TypeId, arguments: &[TypeRef], name: &str,
     ) -> Option<TypeRef> {
-        match self.implementation_member_candidate(receiver, protocol, arguments, name)?.1 {
-            MemberEquation::Known(output) => Some(output),
-            MemberEquation::Conditional { carried, .. } => carried.filter(|ty| self.declared_type_in_scope(ty)),
+        match self.implementation_evidence(receiver, protocol, arguments, Some(name))?.1 {
+            ImplementationEvidence::UnconditionalHead => None,
+            ImplementationEvidence::Known(output) => Some(output),
+            ImplementationEvidence::Conditional { carried, .. } => carried.filter(|ty| self.declared_type_in_scope(ty)),
         }
     }
 
-    fn implementation_member_candidate(
-        &self, actual: &TypeRef, protocol: TypeId, protocol_arguments: &[TypeRef], member: &str,
-    ) -> Option<(&crate::types::ProtocolImpl, MemberEquation)> {
+    /// Establish the constrained child before reading a member from its
+    /// declaring parent. Both use the complete application selected by source.
+    pub(super) fn has_unconditional_implementation(
+        &self, subject: &TypeRef, protocol: TypeId, arguments: &[TypeRef],
+    ) -> bool {
+        self.implementation_evidence(subject, protocol, arguments, None)
+            .is_some_and(|(_, evidence)| matches!(evidence, ImplementationEvidence::UnconditionalHead))
+    }
+
+    fn implementation_evidence(
+        &self, actual: &TypeRef, protocol: TypeId, protocol_arguments: &[TypeRef], member: Option<&str>,
+    ) -> Option<(&crate::types::ProtocolImpl, ImplementationEvidence)> {
         use super::{formal_parameters::DeclarationTypeScope, source_substitution::SourceTypeSubstitution};
         use crate::{mono::match_declared_types, types::TypeParamId};
         use verum_ast::{decl::{ImplItemKind, ImplKind}, ty::GenericParamKind};
@@ -319,14 +331,19 @@ impl VbcCodegen {
                 || implementation.meta_where_clause.as_ref().is_some_and(|clause| !clause.predicates.is_empty());
             if implementation.specialize_attr.is_some() || (!conditional && ids.iter().any(|id| bindings.get(*id).is_none()))
             { return None; }
+            if selected.is_some() && !repeated_source { return None; }
+            let Some(member) = member else {
+                if conditional { return None; }
+                selected = Some((row, ImplementationEvidence::UnconditionalHead));
+                continue;
+            };
             let mut assignments = implementation.items.iter().filter_map(|item| match &item.kind {
                 ImplItemKind::Type { name, ty, type_params } if name.name.as_str() == member =>
                     Some((ty, type_params)),
                 _ => None,
             });
             let (body, family) = assignments.next()?;
-            if !family.is_empty() || assignments.next().is_some()
-                || (selected.is_some() && !repeated_source) { return None; }
+            if !family.is_empty() || assignments.next().is_some() { return None; }
             let body = self.semantic_formal_type_in_declaration(
                 body, &parameters, &ids, &Default::default(), &lexical,
             )?;
@@ -341,11 +358,11 @@ impl VbcCodegen {
                 None => None,
             };
             selected = Some((row, if conditional {
-                MemberEquation::Conditional { source: source.clone(), target: body, carried }
+                ImplementationEvidence::Conditional { source: source.clone(), target: body, carried }
             } else {
                 let value = bindings.apply(&body).ok()?;
                 if !self.declared_type_in_scope(&value) || carried.is_some_and(|other| other != value) { return None; }
-                MemberEquation::Known(value)
+                ImplementationEvidence::Known(value)
             }));
         }
         selected

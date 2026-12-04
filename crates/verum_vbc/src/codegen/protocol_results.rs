@@ -530,7 +530,21 @@ impl VbcCodegen {
             }
         }
         if selected.is_some() { return selected; }
-        self.selected_protocol_implementation_member(&subject, owner, args, member)
+        let inherited = self.selected_protocol_implementation_member(&subject, owner, args, member);
+        if member_owner == application { return inherited; }
+        if inherited.is_none() && !self.has_unconditional_implementation(&subject, owner, args) {
+            return None;
+        }
+        let (declaring, arguments) = match &member_owner {
+            TypeRef::Concrete(id) => (*id, &[][..]),
+            TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
+            _ => return None,
+        };
+        let parent = self.selected_protocol_implementation_member(&subject, declaring, arguments, member);
+        match (inherited, parent) {
+            (Some(child), Some(parent)) if child != parent => None,
+            (child, parent) => parent.or(child),
+        }
     }
 
     /// A retained implementation equation can identify a projected subject

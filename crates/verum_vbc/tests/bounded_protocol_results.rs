@@ -1795,3 +1795,53 @@ fn an_open_static_implementation_unifies_both_sides_of_its_protocol_application(
         assert!(wrong.contains("no static implementation") && wrong.contains("Build.build"), "{wrong}");
     }
 }
+
+#[test]
+fn concrete_child_bounds_select_the_implemented_parent_equation() {
+    let provider = parse(r#"
+        module provider;
+        public type Family<Tag> is protocol { type Item; };
+        public type Child<Tag> is protocol extends Family<Tag> { fn number(&self)->Int { 0 } };
+        public fn read<C:Child<Int, Item=Int>>(value:C)->Int { value.number() }
+        public fn read_external<C:Child<Int, Item=&Int>>(value:C)->Int { value.number() }
+        public fn choose<T,C:Child<Int, Item=T>>(value:C, sample:T)->T { sample }
+    "#);
+    let consumer = |family: &str, child: &str| parse(&format!(r#"
+        module consumer;
+        mount provider.{{Family, Child, read}};
+        type Other is protocol {{ type Item; }};
+        type Word is {{ value:Int }};
+        implement Other for Word {{ type Item=Int; }}
+        implement Family<Bool> for Word {{ type Item=Bool; }}
+        {family}
+        {child}
+        fn run()->Int {{ read(Word{{value:73}}) }}
+    "#));
+    let correct = "implement Family<Int> for Word { type Item=Int; }";
+    let selected = "implement Child<Int> for Word { fn number(&self)->Int { self.value } }";
+    execute_source_and_wire(compile(&[&provider, &consumer(correct, selected)]).unwrap(), 73);
+    let borrowed = parse(r#"
+        module consumer;
+        mount provider.{Family, Child, read_external, choose};
+        type Word is { value:&Int };
+        implement Family<Int> for Word { type Item=&Int; }
+        implement Child<Int> for Word { fn number(&self)->Int { *self.value } }
+        fn run()->Int {
+            let n=41;
+            let same=choose(Word{value:&n}, &n);
+            if *same==41 { read_external(Word{value:same}) } else { 0 }
+        }
+    "#);
+    execute_source_and_wire(compile(&[&provider, &borrowed]).unwrap(), 41);
+    for (family, child) in [
+        (correct, ""),
+        (correct, "implement Child<Bool> for Word {}"),
+        ("", selected),
+        ("implement Family<Int> for Word { type Item=Bool; }", selected),
+        (correct, "implement Child<Int> for Word { type Item=Bool; }"),
+    ] {
+        let module = consumer(family, child);
+        let error = compile(&[&provider, &module]).err().expect("unproved child or parent equality");
+        assert!(matches!(error.kind, verum_vbc::codegen::CodegenErrorKind::TypeInference(_)), "{error}");
+    }
+}
