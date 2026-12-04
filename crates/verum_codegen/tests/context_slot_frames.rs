@@ -6,6 +6,41 @@ mod fixture;
 mod source_image;
 
 #[test]
+fn leaving_either_provider_branch_restores_the_callers_binding() {
+    let source = r#"
+        context Counter { fn number() -> Int; }
+        type Reading is { value: Int };
+        implement Reading { fn number(&self) -> Int { self.value } }
+        fn observe() -> Int using [Counter] { Counter.number() }
+        fn scoped(early: Bool) -> Int {
+            provide Counter = Reading { value: 11 };
+            if early { return observe(); }
+            observe() + 1
+        }
+        fn main() -> Int {
+            provide Counter = Reading { value: 50 };
+            let first = scoped(true);
+            let second = scoped(false);
+            first + second + observe()
+        }
+    "#;
+    let mut ast = verum_fast_parser::Parser::new(source).parse_module().unwrap();
+    let mut checker = verum_types::infer::TypeChecker::new();
+    checker.set_current_module_path("branch");
+    checker.register_primitives();
+    assert!(checker.prepare_module_declarations(&ast).is_empty());
+    for item in &ast.items { checker.check_item(item).unwrap(); }
+    checker.commit_resolved_call_targets(&mut ast);
+    let mut compiler = verum_vbc::codegen::VbcCodegen::with_config(
+        verum_vbc::codegen::CodegenConfig::new("branch"),
+    );
+    let image = compiler.compile_module(&ast).unwrap();
+    let bytes = verum_vbc::serialize::serialize_module(&image).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    source_image::run_module(wire, |_| {});
+}
+
+#[test]
 fn slots_and_lexical_providers_share_native_inherited_context_frames() {
     let bytes = verum_vbc::serialize::serialize_module(&fixture::module()).unwrap();
     let module = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();

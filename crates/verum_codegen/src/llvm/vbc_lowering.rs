@@ -2994,6 +2994,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // Block boundaries and executable reachability use one bounded graph of
         // decoded instruction offsets, including recovery and comparison branches.
         let flow = InstructionFlow::build(vbc_module, &vbc_func.instructions)?;
+        flow.check_context_scopes(&vbc_func.instructions)?;
         let packed_projections = flow.packed_projections(&vbc_func.instructions)?;
         let callable_inputs = flow.callable_inputs(vbc_module, &vbc_func.instructions, inputs, places)?;
         let entry_is_jump_target = flow.entry_is_target;

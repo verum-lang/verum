@@ -10724,14 +10724,13 @@ impl<'ctx> RuntimeLowering<'ctx> {
     /// Lower CtxProvide instruction.
     ///
     /// Pushes a context value onto the thread-local context stack.
-    /// The value will be active until ctx_end is called with the same depth.
+    /// The final ABI word is reserved. The executing context stack owns nesting.
     pub fn lower_ctx_provide(
         &self,
         builder: &Builder<'ctx>,
         module: &Module<'ctx>,
         ctx_type: u32,
         value: IntValue<'ctx>,
-        stack_depth: IntValue<'ctx>,
     ) -> Result<()> {
         let ctx_provide_fn = self.get_or_declare_ctx_provide(module)?;
         let i32_type = self.context.i32_type();
@@ -10741,7 +10740,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
         builder
             .build_call(
                 ctx_provide_fn,
-                &[ctx_type_val.into(), value.into(), stack_depth.into()],
+                &[ctx_type_val.into(), value.into(), self.context.i64_type().const_zero().into()],
                 "",
             )
             .or_llvm_err()?;
@@ -10751,17 +10750,16 @@ impl<'ctx> RuntimeLowering<'ctx> {
 
     /// Lower CtxEnd instruction.
     ///
-    /// Removes all context entries at or above the specified stack depth.
+    /// Remove the innermost lexical binding in the current context frame.
     pub fn lower_ctx_end(
         &self,
         builder: &Builder<'ctx>,
         module: &Module<'ctx>,
-        stack_depth: IntValue<'ctx>,
     ) -> Result<()> {
         let ctx_end_fn = self.get_or_declare_ctx_end(module)?;
 
         builder
-            .build_call(ctx_end_fn, &[stack_depth.into()], "")
+            .build_call(ctx_end_fn, &[self.context.i64_type().const_zero().into()], "")
             .or_llvm_err()?;
 
         Ok(())

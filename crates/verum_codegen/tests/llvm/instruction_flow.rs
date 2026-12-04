@@ -292,3 +292,29 @@ fn a_rethrow_only_owner_cleanup_preserves_the_normal_packed_projection() {
     body[8] = I::RetV;
     assert!(flow(&body).unwrap().packed_projections(&body).unwrap().is_empty());
 }
+
+#[test]
+fn lexical_context_cleanup_uses_reachable_paths() {
+    let provide = I::CtxProvide { ctx_type: 1, value: Reg(0), body_offset: 0 };
+    let early = [
+        provide.clone(), I::JmpIf { cond: Reg(0), offset: 3 }, I::CtxEnd,
+        I::RetV, I::CtxEnd, I::RetV, I::CtxEnd,
+    ];
+    flow(&early).unwrap().check_context_scopes(&early).unwrap();
+    let loop_body = [
+        provide.clone(), I::JmpIf { cond: Reg(0), offset: 2 },
+        I::Jmp { offset: -1 }, I::CtxEnd, I::RetV,
+    ];
+    flow(&loop_body).unwrap().check_context_scopes(&loop_body).unwrap();
+
+    let underflow = [I::CtxEnd, I::RetV];
+    let err = flow(&underflow).unwrap().check_context_scopes(&underflow).unwrap_err();
+    assert!(err.to_string().contains("without a reachable CtxProvide"));
+    let other = I::CtxProvide { ctx_type: 2, value: Reg(0), body_offset: 0 };
+    let join = [
+        I::JmpIf { cond: Reg(0), offset: 3 }, provide,
+        I::Jmp { offset: 2 }, other, I::CtxEnd, I::RetV,
+    ];
+    let err = flow(&join).unwrap().check_context_scopes(&join).unwrap_err();
+    assert!(err.to_string().contains("incompatible lexical context scopes"));
+}

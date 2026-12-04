@@ -181,6 +181,57 @@ pub(in crate::llvm) fn has_linear_fallthrough(body: &[Instruction]) -> bool {
 }
 
 impl InstructionFlow {
+    /// One instruction may end the same lexical provide on several mutually
+    /// exclusive paths. Intern the active scopes so each reachable program
+    /// counter is visited once, even with loops or deeply nested providers.
+    pub fn check_context_scopes(&self, instructions: &[Instruction]) -> Result<()> {
+        if !instructions.iter().any(|op| matches!(op, Instruction::CtxEnd)) {
+            return Ok(());
+        }
+        let count = instructions.len();
+        let mut entries = List::from_elem(None, self.reachable.len());
+        let mut pending = List::from_iter([0usize]);
+        let mut parents = List::from_iter([0usize]);
+        let mut scopes = verum_common::Map::new();
+        entries[0] = Some(0usize);
+        while let Some(pc) = pending.pop() {
+            if pc == count { continue; }
+            let incoming = entries[pc].expect("queued context entry");
+            let active = match &instructions[pc] {
+                Instruction::CtxProvide { ctx_type, .. }
+                | Instruction::ProvideContextMethods { ctx_type, .. } => {
+                    *scopes.entry((incoming, *ctx_type)).or_insert_with(|| {
+                        let id = parents.len();
+                        parents.push(incoming);
+                        id
+                    })
+                }
+                Instruction::CtxEnd if incoming == 0 => return Err(
+                    LlvmLoweringError::unsupported(format!("CtxEnd without a reachable CtxProvide at instruction {pc}"))
+                ),
+                Instruction::CtxEnd => parents[incoming],
+                _ => incoming,
+            };
+            let mut mismatch = None;
+            Edges::of(&instructions[pc]).successors(pc, count, |next| {
+                match entries[next] {
+                    Some(previous) if previous != active => mismatch = Some(next),
+                    Some(_) => (),
+                    None => {
+                        entries[next] = Some(active);
+                        pending.push(next);
+                    }
+                }
+            })?;
+            if let Some(next) = mismatch {
+                return Err(LlvmLoweringError::unsupported(format!(
+                    "incompatible lexical context scopes reach instruction {next}"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Propagate facts through the same reachable blocks used by the emitter.
     /// Recovery has a separate entry state: the throwing instruction can be
     /// anywhere inside the protected body.

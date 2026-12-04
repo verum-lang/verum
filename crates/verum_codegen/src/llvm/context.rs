@@ -461,18 +461,6 @@ pub struct FunctionContext<'a, 'ctx> {
     /// The return value register is excluded (ownership transfers to caller).
     heap_alloc_registers: std::collections::HashSet<u16>,
 
-    /// Stack of DENSE context slot ids for the lexically-open `provide`
-    /// scopes (CTX-AOT-INCOHERENCE-1 leg 1). `CtxProvide` pushes the slot
-    /// it installed; `CtxEnd` pops it so the bridge `env_ctx_end(slot_id)`
-    /// clears the SAME slot the matching provide set — symmetric with
-    /// `env_ctx_get`/`env_ctx_set`. VBC emits CtxProvide/CtxEnd as
-    /// lexically-nested matched pairs in the linear instruction stream
-    /// (provide-scope emits one CtxEnd at its end label; unscoped provide
-    /// defers exactly one CtxEnd to scope exit — `compile_return` does NOT
-    /// materialize defers), so a compile-time LIFO stack is sound.
-    /// `len()` doubles as the legacy provide nesting depth for the
-    /// C-runtime fallback path.
-    ctx_provide_slots: Vec<u32>,
 
     /// Lazily-built dense per-module context slot table
     /// (CTX-AOT-INCOHERENCE-1 leg 2): VBC `ctx_type` operands are raw
@@ -975,7 +963,6 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             element_stride_registers: HashMap::new(),
             pending_call_witness: None,
             pending_method_receiver: None,
-            ctx_provide_slots: Vec::new(),
             ctx_slot_map: None,
             ctx_provider_map: None,
             struct_list_fields: HashMap::new(),
@@ -1110,7 +1097,6 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
             element_stride_registers: HashMap::new(),
             pending_call_witness: None,
             pending_method_receiver: None,
-            ctx_provide_slots: Vec::new(),
             ctx_slot_map: None,
             ctx_provider_map: None,
             struct_list_fields: HashMap::new(),
@@ -2713,27 +2699,6 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     /// Get the object type name for a register, if tracked.
     pub fn get_obj_register_type(&self, reg: u16) -> Option<&str> {
         self.obj_register_types.get(&reg).map(|s| s.as_str())
-    }
-
-    /// Get the current context provide nesting depth (number of
-    /// lexically-open provide scopes at this lowering point). Retained
-    /// for the C-runtime fallback path, whose `verum_ctx_provide` still
-    /// carries a stack-depth argument.
-    pub fn ctx_provide_depth(&self) -> u64 {
-        self.ctx_provide_slots.len() as u64
-    }
-
-    /// Record the dense slot installed by a `CtxProvide` (called during
-    /// lower_ctx_provide, both strategies).
-    pub fn push_ctx_provide_slot(&mut self, slot: u32) {
-        self.ctx_provide_slots.push(slot);
-    }
-
-    /// Pop the dense slot of the innermost open provide scope (called
-    /// during lower_ctx_end). `None` means an unbalanced CtxEnd — a VBC
-    /// codegen invariant break the caller must surface loudly.
-    pub fn pop_ctx_provide_slot(&mut self) -> Option<u32> {
-        self.ctx_provide_slots.pop()
     }
 
     /// Map a VBC `ctx_type` (context-type string-table id) to its dense

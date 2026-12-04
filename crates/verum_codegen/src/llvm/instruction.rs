@@ -8043,8 +8043,7 @@ fn lower_instruction_impl<'ctx>(
         Instruction::PushContext { name, handler } => {
             let slot = ctx_bridge_slot(ctx, *name)?;
             let value = as_i64(ctx, ctx.get_register(handler.0)?, "named_context")?;
-            let depth = ctx.types().i64_type().const_zero();
-            RuntimeLowering::new(ctx.llvm_context()).lower_ctx_provide(ctx.builder(), ctx.get_module(), slot, value, depth)
+            RuntimeLowering::new(ctx.llvm_context()).lower_ctx_provide(ctx.builder(), ctx.get_module(), slot, value)
         }
 
         Instruction::PopContext { name } => {
@@ -36563,82 +36562,21 @@ fn lower_ctx_get<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, dst: Reg, ctx_type: 
     Ok(())
 }
 
-/// Lower CtxProvide instruction.
-///
-/// Pushes a context value onto the thread-local context stack.
-/// The value remains active until CtxEnd is called.
-/// The dense slot installed here is pushed on the FunctionContext
-/// provide-slot stack so the matching CtxEnd clears the SAME slot.
+/// Install the selected binding in the executing thread's context stack.
 fn lower_ctx_provide<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     ctx_type: u32,
     value: Reg,
 ) -> Result<()> {
-    let module = ctx.get_module();
-    let i64_type = ctx.types().i64_type();
     let slot = ctx_bridge_slot(ctx, ctx_type)?;
-
-    // Get the value to provide
-    let value_val = as_i64(ctx, ctx.get_register(value.0)?, "value_val")?;
-
-    // Track the provide for the matching CtxEnd: CtxEnd carries no
-    // ctx_type operand, so the slot travels via this compile-time LIFO
-    // stack (VBC emits provide/end as lexically-nested matched pairs in
-    // the linear instruction stream).
-    ctx.push_ctx_provide_slot(slot);
-
-    // Emit LLVM IR directly via RuntimeLowering (the ONE canonical Tier-1
-    // opcode store — see lower_ctx_get for why the dormant ctx_bridge
-    // strategy was retired).
-    // Depth AFTER push is len; the depth associated with THIS provide is
-    // len-1 (the pre-push depth), matching the previous increment-after
-    // ordering.
-    let depth = ctx.ctx_provide_depth().saturating_sub(1);
-    let stack_depth = i64_type.const_int(depth, false);
-    let runtime = RuntimeLowering::new(ctx.llvm_context());
-    runtime.lower_ctx_provide(ctx.builder(), &module, slot, value_val, stack_depth)?;
-
-    Ok(())
+    let value = as_i64(ctx, ctx.get_register(value.0)?, "context_value")?;
+    RuntimeLowering::new(ctx.llvm_context())
+        .lower_ctx_provide(ctx.builder(), ctx.get_module(), slot, value)
 }
 
-/// Lower CtxEnd instruction.
-///
-/// Ends the innermost open provide scope. The bridge `env_ctx_end`
-/// takes the SLOT id to clear (slot-flat TLS semantics) — NOT a provide
-/// nesting depth. Before CTX-AOT-INCOHERENCE-1 leg 1 this passed the
-/// provide DEPTH (0, 1, …) as the slot argument, clearing the wrong
-/// slot — depth 0 aliased EXEC_ENV_SLOT=0. The slot now comes from the
-/// provide-slot stack pushed by the matching lower_ctx_provide.
+/// The validated path ends its innermost lexical provider at runtime.
 fn lower_ctx_end<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>) -> Result<()> {
-    let module = ctx.get_module();
-    let i64_type = ctx.types().i64_type();
-
-    // Pop the innermost provide's slot — the one this CtxEnd closes.
-    let slot = ctx.pop_ctx_provide_slot().ok_or_else(|| {
-        LlvmLoweringError::internal(
-            "CtxEnd without matching CtxProvide in the linear instruction stream \
-             (unbalanced provide/end pairing) — VBC codegen invariant break, \
-             see CTX-AOT-INCOHERENCE-1 leg 1"
-                .to_string(),
-        )
-    })?;
-
-    // `slot` is popped to keep the provide-slot LIFO stack balanced with
-    // lower_ctx_provide even though the emitted verum_ctx_end body pops by
-    // count (see below); an unbalanced pair is a codegen invariant break.
-    let _ = slot;
-
-    // Emit LLVM IR directly via RuntimeLowering (the ONE canonical Tier-1
-    // opcode store — see lower_ctx_get). The C-runtime verum_ctx_end pops
-    // the topmost context entry (LIFO, matching the interpreter's
-    // pop_one); its argument is carried for ABI compatibility and ignored
-    // by the emitted body.
-    let depth = ctx.ctx_provide_depth();
-    let stack_depth = i64_type.const_int(depth, false);
-    let runtime = RuntimeLowering::new(ctx.llvm_context());
-    runtime.lower_ctx_end(ctx.builder(), &module, stack_depth)?;
-
-    Ok(())
+    RuntimeLowering::new(ctx.llvm_context()).lower_ctx_end(ctx.builder(), ctx.get_module())
 }
 
 /// Lower CtxCheckNegative instruction.
