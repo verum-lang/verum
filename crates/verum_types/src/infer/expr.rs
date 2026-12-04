@@ -8630,6 +8630,13 @@ impl TypeChecker {
             && let Some(scheme) = self.ctx.env.lookup(&format!("{owner}.{}", field.name)).cloned()
         {
             let ty = self.instantiate_value_scheme(&scheme, expr.span)?;
+            if !matches!(ty, Type::Function { .. })
+                && scheme.value_declaration.as_ref().is_some_and(|declaration|
+                    matches!(declaration.constructor, Some(crate::context::ConstructorIdentity::Case(_))))
+            {
+                // A selected case without a constructor argument has no stored loan.
+                self.record_owned_value_origins(expr.span, Some(List::new()), true);
+            }
             return Ok(InferResult::new(ty));
         }
 

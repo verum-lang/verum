@@ -880,6 +880,66 @@ fn exchanging_a_list_element_preserves_neighboring_and_incoming_loans() {
 }
 
 #[test]
+fn exchanging_a_field_of_a_list_element_preserves_stored_loans() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    let replace = declaration(include_str!("../../../core/base/memory.vr"), "replace");
+    let header = "mount core.collections.list.List; mount core.base.memory.replace;
+        type Node<T> is {work:T, other:Int}; type Plan<T> is {nodes:List<Node<T>>};
+        type Job is Idle | Run(fn()->Int);";
+    for (client, expected) in [
+        ("fn take<T>(mut plan:Plan<T>, next:T)->T {replace(&mut plan.nodes[0].work,next)}", None),
+        ("fn take(input:&Int)->Job {
+            let job=Job.Run(move || *input);
+            let mut list:List<Node<Job>> = [Node {work:job,other:7}];
+            let old=replace(&mut list[0].work,Job.Idle);
+            list[0].other=3; old
+        }", None),
+        ("fn take()->Job {
+            let short=41; let at=&short;
+            let mut list:List<Node<Job>> = [Node {work:Job.Run(move || *at),other:7}];
+            replace(&mut list[0].work,Job.Idle)
+        }", Some("short")),
+        ("type Holder is {Idle:Job};
+          fn take()->Job {
+            let short=19; let at=&short; let source=Holder {Idle:Job.Run(move || *at)};
+            let mut list:List<Node<Job>> = [Node {work:Job.Idle,other:7}];
+            let old=replace(&mut list[0].work,source.Idle);
+            replace(&mut list[0].work,Job.Idle)
+        }", Some("short")),
+        ("fn store(list:&mut List<Node<&Int>>) {
+            let short=7; let previous=replace(&mut list[0].work,&short);
+        }", Some("short")),
+        ("type Pair is {item:&Int,other:&Int};
+          fn keep(first:&Int, replacement:&Int)->List<Pair> {
+            let short=11; let mut list:List<Pair> = [Pair {item:first,other:&short}];
+            let previous=replace(&mut list[0].item,replacement); list
+        }", Some("short")),
+        ("fn keep(first:&Int,next:&Int)->List<Node<&Int>> {
+            let short=17;
+            let mut list:List<Node<&Int>> = [Node {work:first,other:5},Node {work:&short,other:9}];
+            let previous=replace(&mut list[0].work,next); list
+        }", Some("short")),
+        ("fn take(mut items:List<Node<&Int>>,alter:fn(&mut List<Node<&Int>>),next:&Int)->&Int {
+            alter(&mut items); replace(&mut items[0].work,next)
+        }", Some("cannot establish the lifetime")),
+        ("fn overlap(mut items:List<Node<&Int>>,alter:fn(&mut List<Node<&Int>>)->&Int)->&Int {
+            replace(&mut items[0].work,alter(&mut items))
+        }", Some("borrow")),
+    ] {
+        let errors = registered_errors([
+            ("core.collections.list", list.into()),
+            ("core.base.memory", replace.into()),
+            ("consumer", format!("{header} {client}").into()),
+        ]);
+        if let Some(message) = expected {
+            assert!(errors.iter().any(|error| error.contains(message)), "{client}: {errors:?}");
+        } else {
+            assert!(errors.is_empty(), "{client}: {errors:?}");
+        }
+    }
+}
+
+#[test]
 fn taking_a_slot_requires_its_exclusive_owner_and_retains_the_moved_values_loans() {
     let ring = include_str!("../../../core/collections/deque.vr");
     let take = declaration(ring, "deque_storage_take");

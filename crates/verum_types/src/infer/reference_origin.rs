@@ -25,7 +25,7 @@ enum FieldProjection {
 
 enum ExchangeDestination {
     Place(RecordReceiver),
-    ListElement(RecordReceiver),
+    ListElement { backing: RecordReceiver, item: Type },
 }
 
 enum InlineField<'a> {
@@ -2935,6 +2935,38 @@ impl TypeChecker {
         self.slot_value_origins(args.get(owner)?, &element, take)
     }
 
+    /// An exchange into an inline field of a List element can displace any
+    /// loan already held by the element. References and user-defined indexers
+    /// need evidence for the separate storage they select.
+    fn indexed_exchange(&mut self, place: &Expr, result: &Type) -> Option<ExchangeDestination> {
+        let (indexed, field) = match &place.kind {
+            ExprKind::Field { expr, field } => (unparen(expr), Some(field)),
+            _ => (place, None),
+        };
+        let ExprKind::Index { expr: owner, index } = &indexed.kind else { return None };
+        if !matches!(unparen(index).kind, ExprKind::Path(_) | ExprKind::Literal(_))
+            || [owner.span, indexed.span, place.span].iter().any(|span| self.deref_adjustments.contains_key(span))
+            || !self.types_equivalent(self.type_registry.lookup_expr(index.span)?, &Type::Int)
+        {
+            return None;
+        }
+        let owner_ty = self.type_registry.lookup_expr(owner.span)?;
+        let head = self.place_reference_head(owner_ty, owner.span).ok()?;
+        let storage = match head.reference_parts() {
+            Some((referent, true, _)) => self.place_reference_head(referent, owner.span).ok()?,
+            Some(_) => return None,
+            None => head,
+        };
+        let item = self.declared_list_element(&storage)?;
+        let slot = if let Some(field) = field {
+            self.lookup_field_type(&item, &field.name)?
+        } else {
+            item.clone()
+        };
+        if !self.types_equivalent(&slot, result) { return None; }
+        Some(ExchangeDestination::ListElement { backing: self.slot_backing_place(owner)?, item })
+    }
+
     /// A registered exchange returns the old value already present in its
     /// destination. A reference in that value keeps its original referent.
     /// The mutable borrow of the slot itself lasts only through the call.
@@ -2959,31 +2991,10 @@ impl TypeChecker {
         let argument = unparen(args.get(slot)?);
         let origin = if let ExprKind::Unary { op: UnOp::RefMut, expr } = &argument.kind {
             let place = unparen(expr);
+            if let Some(destination) = self.indexed_exchange(place, &inner) {
+                return Some((destination, *inner, replacement));
+            }
             match &place.kind {
-                ExprKind::Index { expr: owner, index } => {
-                    // The declared runtime List uses its backing allocation for
-                    // an Int subscript. A custom indexer can select other state.
-                    // A computed key may also change the backing during evaluation.
-                    if !matches!(unparen(index).kind, ExprKind::Path(_) | ExprKind::Literal(_))
-                        || self.deref_adjustments.contains_key(&owner.span)
-                        || self.deref_adjustments.contains_key(&place.span)
-                        || !self.types_equivalent(self.type_registry.lookup_expr(index.span)?, &Type::Int)
-                    {
-                        return None;
-                    }
-                    let owner_ty = self.type_registry.lookup_expr(owner.span)?;
-                    let head = self.place_reference_head(owner_ty, owner.span).ok()?;
-                    let storage = match head.reference_parts() {
-                        Some((referent, true, _)) => self.place_reference_head(referent, owner.span).ok()?,
-                        Some(_) => return None,
-                        None => head,
-                    };
-                    if !self.types_equivalent(&self.declared_list_element(&storage)?, &inner) {
-                        return None;
-                    }
-                    let backing = self.slot_backing_place(owner)?;
-                    return Some((ExchangeDestination::ListElement(backing), *inner, replacement));
-                }
                 ExprKind::Path(path) => self.ctx.env.record_source(path.as_ident()?.as_str(), false)?,
                 ExprKind::Unary { op: UnOp::Deref, expr: reference } => {
                     // A built-in exclusive reborrow designates the same slot.
@@ -3024,8 +3035,13 @@ impl TypeChecker {
         };
         // Capture the old contents before retaining any loan in the new value.
         let (destination, old) = match destination {
-            ExchangeDestination::ListElement(backing) => {
-                let Some(old) = self.stored_slot_origins(&backing, &element, span) else { return Ok(None) };
+            ExchangeDestination::ListElement { backing, item } => {
+                let old = if self.carries_stored_loan(&element) {
+                    let Some(old) = self.stored_slot_origins(&backing, &item, span) else { return Ok(None) };
+                    old
+                } else {
+                    List::new()
+                };
                 (backing, old)
             }
             ExchangeDestination::Place(place) => {

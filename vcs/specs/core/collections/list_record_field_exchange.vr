@@ -1,0 +1,47 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, ownership
+// @expected-exit: 0
+
+module list_record_field_exchange;
+mount core.base.memory.replace;
+mount core.collections.list.List;
+
+type Node<T> is { work: T, mark: Int };
+type Job is Idle | Run(fn() -> Int);
+
+fn update(index: Int) -> Bool {
+    let mut nodes: List<Node<Int>> = [Node { work: 31, mark: 11 }, Node { work: 59, mark: 17 }];
+    let prior = replace(&mut nodes[index].work, 37);
+    let again = replace(&mut nodes[index].work, 41);
+    if again != 37 || nodes[index].work != 41 { return false; }
+    if nodes[0].mark != 11 || nodes[1].mark != 17 { return false; }
+    if index == 0 { prior == 31 && nodes[1].work == 59 }
+    else { prior == 59 && nodes[0].work == 31 }
+}
+
+fn take(first: &Int, second: &Int, index: Int) -> Job {
+    let left: Job = Job.Run(move || *first);
+    let right: Job = Job.Run(move || *second);
+    let mut nodes: List<Node<Job>> = [Node { work: left, mark: 11 }, Node { work: right, mark: 17 }];
+    let prior = replace(&mut nodes[index].work, Job.Idle);
+    nodes[index].mark = 19;
+    prior
+}
+
+fn run_job(job: Job) -> Int {
+    match job { Job.Idle => 0, Job.Run(action) => action() }
+}
+
+fn probe_field_exchange() -> Int {
+    let first = 31;
+    let second = 42;
+    let left = run_job(take(&first, &second, 0));
+    let right = run_job(take(&first, &second, 1));
+    if update(0) && update(1) && left == 31 && right == 42 { left + right } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_field_exchange() == 73 { 0 } else { 1 }
+}
