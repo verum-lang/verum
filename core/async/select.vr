@@ -344,16 +344,15 @@ fn poll_fallible_group<T, E, F: Future<Output = Result<T, E>>>(
 ) -> Poll<Result<List<T>, E>> {
     let count = pending.len();
     for index in range(0, count) {
-        if let Maybe.Some(outcome) = poll_slot(&mut pending[index], wake) {
-            match outcome {
-                Result.Err(error) => return Poll.Ready(Result.Err(error)),
-                Result.Ok(value) => {
-                    let ready: Maybe<T> = Maybe.Some(value);
-                    let previous: Maybe<T> = replace(&mut results[index], ready);
-                    core.base.memory.drop(previous);
-                    *completed += 1;
-                },
-            }
+        match poll_slot(&mut pending[index], wake) {
+            Maybe.Some(Result.Err(error)) => return Poll.Ready(Result.Err(error)),
+            Maybe.Some(Result.Ok(value)) => {
+                let ready: Maybe<T> = Maybe.Some(value);
+                let previous: Maybe<T> = replace(&mut results[index], ready);
+                core.base.memory.drop(previous);
+                *completed += 1;
+            },
+            Maybe.None => (),
         }
     }
     if *completed == count {
@@ -453,8 +452,8 @@ type GroupSlots<T, F> is {
 fn take_group_results<T>(slots: &mut List<Maybe<T>>) -> List<T> {
     let filled: List<Maybe<T>> = replace(slots, List.new());
     let mut output: List<T> = List.with_capacity(filled.len());
-    for slot in filled {
-        match slot {
+    for mut slot in filled {
+        match replace(&mut slot, Maybe.None) {
             Maybe.Some(value) => output.push(value),
             Maybe.None => unreachable(),
         }

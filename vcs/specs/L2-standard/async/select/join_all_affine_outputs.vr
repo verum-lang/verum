@@ -1,0 +1,87 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, future, join, ownership
+
+module verification.join_all_affine_outputs;
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.select.{join_all, try_join_all};
+mount core.async.waker.Context;
+mount core.collections.list.List;
+
+static mut RELEASED: Int = 0;
+static mut DROPS: Int = 0;
+
+type affine Ticket is { id: Int };
+implement Drop for Ticket {
+    fn drop(&mut self) {
+        RELEASED = RELEASED | self.id;
+        DROPS += 1;
+    }
+}
+
+type Number is { id: Int };
+implement Future for Number {
+    type Output = Ticket;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Ticket> {
+        Poll.Ready(Ticket { id: self.id })
+    }
+}
+
+type Trial is { id: Int, succeeds: Bool };
+implement Future for Trial {
+    type Output = Result<Ticket, Ticket>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<Ticket, Ticket>> {
+        if self.succeeds { Poll.Ready(Result.Ok(Ticket { id: self.id })) }
+        else { Poll.Ready(Result.Err(Ticket { id: self.id })) }
+    }
+}
+
+fn probe_join() -> Int {
+    RELEASED = 0;
+    DROPS = 0;
+    let mut jobs: List<Number> = List.new();
+    jobs.push(Number { id: 1 });
+    jobs.push(Number { id: 4 });
+    let values: List<Ticket> = async { join_all(jobs).await };
+    if values.len() != 2 || values[0].id != 1 || values[1].id != 4 || DROPS != 0 { return 1; }
+    drop(values);
+    if DROPS == 2 && RELEASED == 5 { 73 } else { 2 }
+}
+
+fn observe_fallible(second_succeeds: Bool) -> Int {
+    let mut jobs: List<Trial> = List.new();
+    jobs.push(Trial { id: 1, succeeds: true });
+    jobs.push(Trial { id: 4, succeeds: second_succeeds });
+    let result: Result<List<Ticket>, Ticket> = async { try_join_all(jobs).await };
+    match result {
+        Result.Ok(values) => {
+            if second_succeeds && values.len() == 2 && values[0].id == 1 && values[1].id == 4 && DROPS == 0 { 73 } else { 3 }
+        },
+        Result.Err(error) => {
+            if !second_succeeds && error.id == 4 && DROPS == 1 && RELEASED == 1 { 73 } else { 4 }
+        },
+    }
+}
+
+fn probe_success() -> Int {
+    RELEASED = 0;
+    DROPS = 0;
+    let observed = observe_fallible(true);
+    if observed == 73 && DROPS == 2 && RELEASED == 5 { 73 } else { 5 }
+}
+
+fn probe_error() -> Int {
+    RELEASED = 0;
+    DROPS = 0;
+    let observed = observe_fallible(false);
+    if observed == 73 && DROPS == 2 && RELEASED == 5 { 73 } else { 6 }
+}
+
+fn main() {
+    assert(probe_join() == 73);
+    assert(probe_success() == 73);
+    assert(probe_error() == 73);
+}
