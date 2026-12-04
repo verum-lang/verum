@@ -49,6 +49,8 @@ pub(crate) struct SourceTypeRegistration {
     pub(super) concrete_consuming_result: bool,
     pub(super) consume_discovery:
         Option<super::callable_properties::applied_source_queue::ConsumptionDiscovery>,
+    pub(super) module_consumption_proofs:
+        Option<verum_common::Heap<super::callable_properties::applied_source_queue::ModuleConsumptionProofs>>,
     /// A source evidence query checks its obligations on an iterative worklist.
     pub(super) checking_callable_evidence: bool,
     /// Dependencies of callbacks checked inside a selected declaration. Only

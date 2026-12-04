@@ -43,6 +43,43 @@ impl TypeChecker {
         errors
     }
 
+    /// Check the selected file's top-level items while preserving source order
+    /// and isolating successful declaration proofs to this body pass.
+    #[must_use]
+    pub fn check_prepared_module_bodies(&mut self, module: &Module) -> List<TypeError> {
+        use super::callable_properties::applied_source_queue::ModuleConsumptionProofs;
+        let proofs = self.source_type_registration.local_declarations.last().map(
+            |(owner, lexical)| verum_common::Heap::new(ModuleConsumptionProofs::new(
+                owner.clone(),
+                lexical.clone(),
+                self.module_registry.read().clone(),
+            )),
+        );
+        let previous = std::mem::replace(
+            &mut self.source_type_registration.module_consumption_proofs,
+            proofs,
+        );
+        let mut errors = List::new();
+        let header = module.file_header_index();
+        for (index, item) in module.items.iter().enumerate() {
+            if Some(index) == header {
+                continue;
+            }
+            if let Err(error) = self.check_item(item) {
+                errors.push(error);
+                // A named function restores its body scope on every exit.
+                // Other declarations can leave partial module-level bindings.
+                if !matches!(&item.kind, ItemKind::Function(_))
+                    || self.check_analysis_control().is_err()
+                {
+                    break;
+                }
+            }
+        }
+        self.source_type_registration.module_consumption_proofs = previous;
+        errors
+    }
+
     /// Establish inline modules and mounts before resolving local declarations.
     ///
     /// The staged entry points let the compiler retain its stdlib registration and

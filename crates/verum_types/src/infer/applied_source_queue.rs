@@ -19,7 +19,7 @@ pub(in crate::infer) struct CheckedConsumptionSource {
     default_owner: Option<Text>,
 }
 
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 struct VerifiedConsumptionSource {
     original: verum_common::Shared<FunctionDecl>,
     header: verum_common::Shared<FunctionDecl>,
@@ -77,6 +77,43 @@ pub(super) fn same_consuming_declaration(
     equal_in_owner(left, right, owner.as_str(), Limits::default()).map_err(|error| {
         invalid(site, &format!("cannot verify the source identity of {owner}.{}: {error}", left.name.name))
     })
+}
+
+/// Completed free-function proofs retained during the ordinary body pass of
+/// one immutable lexical module. The registry also identifies the observer
+/// that recorded dependencies when the proof was made.
+#[derive(Debug)]
+pub(in crate::infer) struct ModuleConsumptionProofs {
+    owner: Text,
+    module: verum_common::Shared<verum_ast::Module>,
+    registry: verum_modules::ModuleRegistry,
+    verified: Map<Span, VerifiedConsumptionSource>,
+}
+
+impl ModuleConsumptionProofs {
+    pub(in crate::infer) fn new(
+        owner: Text,
+        module: verum_common::Shared<verum_ast::Module>,
+        registry: verum_modules::ModuleRegistry,
+    ) -> Self {
+        Self {
+            owner,
+            module,
+            registry,
+            verified: Map::new(),
+        }
+    }
+
+    fn matches(
+        &self,
+        owner: &Text,
+        lexical: &super::CallableSource,
+        registry: &verum_modules::ModuleRegistry,
+    ) -> bool {
+        &self.owner == owner
+            && std::ptr::eq(&*self.module, lexical.module())
+            && self.registry.shares_read_context(registry)
+    }
 }
 
 struct PreparedConsumptionScope {
@@ -413,6 +450,25 @@ impl TypeChecker {
             let lexical = self.callable_source_module(&entry.owner).ok_or_else(|| {
                 invalid_at("the declaring source of a consuming function is unavailable")
             })?;
+            if !recheck && !entry.static_member && !entry.receiver_member
+                && entry.default_owner.is_none()
+                && let Some(cache) = &self.source_type_registration.module_consumption_proofs
+                && cache.matches(&entry.owner, &lexical, &graph.read())
+                && let Some(verified) = cache.verified.get(&entry.source.span)
+                && (std::ptr::eq(&*verified.original, &*entry.source)
+                    || matches!(
+                        same_consuming_declaration(&entry.owner, &verified.original, &entry.source, site),
+                        Ok(true)
+                    ))
+            {
+                self.check_analysis_control()?;
+                *budget = budget
+                    .checked_sub(1)
+                    .ok_or_else(|| invalid_at("too many pending consuming declarations"))?;
+                active.remove(&key);
+                known.insert(key, verified.clone());
+                continue;
+            }
             *budget = budget
                 .checked_sub(1)
                 .ok_or_else(|| invalid_at("too many pending consuming declarations"))?;
@@ -572,8 +628,29 @@ impl TypeChecker {
                 },
             );
         }
-        known
-            .remove(&root)
-            .ok_or_else(|| invalid_at("the consuming declaration has no completed proof"))
+        let result = known
+            .get(&root)
+            .cloned()
+            .ok_or_else(|| invalid_at("the consuming declaration has no completed proof"))?;
+        if self.source_type_registration.module_consumption_proofs.is_some()
+            && let Some(lexical) = self.callable_source_module(owner)
+            && let Some(cache) = &mut self.source_type_registration.module_consumption_proofs
+            && cache.matches(owner, &lexical, &graph.read())
+        {
+            for ((declaring, span), verified) in known {
+                if cache.verified.len() >= MAX_SOURCE_CALL_STEPS {
+                    break;
+                }
+                if declaring == *owner
+                    && !verified.static_member
+                    && verified.receiver_applications.is_none()
+                    && verified.default_owner.is_none()
+                    && !std::ptr::eq(&*verified.original, &*verified.header)
+                {
+                    cache.verified.entry(span).or_insert(verified);
+                }
+            }
+        }
+        Ok(result)
     }
 }

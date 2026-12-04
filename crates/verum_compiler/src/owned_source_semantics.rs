@@ -255,22 +255,9 @@ pub(crate) fn check_source_types(
     {
         verum_ast::prelude::inject_implicit_prelude_mount(body.to_mut());
     }
-    let header = body.file_header_index();
     let mut errors = List::new();
     let declarations = checker.with_prepared_module(&body, |checker| {
-        for (index, item) in body.items.iter().enumerate() {
-            if Some(index) == header { continue; }
-            if let Err(error) = checker.check_item(item) {
-                errors.push(render(&error));
-                // A named function restores its body scope on every exit.
-                // Other declarations can leave partial module-level bindings.
-                if !matches!(&item.kind, ItemKind::Function(_))
-                    || checker.check_analysis_control().is_err()
-                {
-                    break;
-                }
-            }
-        }
+        errors.extend(checker.check_prepared_module_bodies(&body).iter().map(&render));
     });
     errors.extend(declarations.iter().map(&render));
     errors.extend(checker.take_deferred_errors().iter().map(&render));

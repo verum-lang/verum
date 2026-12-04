@@ -1199,3 +1199,70 @@ fn a_mounted_implementation_can_determine_its_element_from_a_concrete_member() {
         assert_eq!(diagnostics.is_empty(), accepted, "{bindings}: {diagnostics:?}");
     }
 }
+
+#[test]
+fn a_valid_consuming_proof_cannot_authorize_another_body_with_the_same_span() {
+    let source = "
+        type Package<T> is { value:T };
+        fn use_good<T>(p:Package<T>)->Package<T> { good(p) }
+        fn use_bad<T>(p:Package<T>)->Package<T> { wrong(p) }
+        fn use_good_again<T>(p:Package<T>)->Package<T> { good(p) }
+        fn good<T>(p:Package<T>)->Package<T> { p }
+        fn wrong<T>(p:Package<T>)->Package<T> { false }
+    ";
+    let mut module = VerumParser::new().parse_module_str(source, FileId::new(8)).unwrap();
+    let repeated = verum_ast::Span::new(0, 0, FileId::new(8));
+    for item in &mut module.items {
+        if let ItemKind::Function(function) = &mut item.kind
+            && matches!(function.name.as_str(), "good" | "wrong")
+        {
+            function.span = repeated;
+        }
+    }
+    let mut clients = module.clone();
+    clients.items.retain(|item| matches!(&item.kind, ItemKind::Function(function) if function.name.as_str().starts_with("use_")));
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_builtins();
+    checker.set_current_module_path("owner");
+    let mut checks = verum_common::List::new();
+    let declarations = checker.with_prepared_module(&module, |checker| {
+        checks = checker.check_prepared_module_bodies(&clients);
+    });
+    assert!(declarations.is_empty(), "{declarations:?}");
+    checks.extend(checker.take_deferred_errors());
+    let errors: verum_common::List<_> = checks.iter().chain(checker.diagnostic_sources()).collect();
+    let bad = source.find("false").unwrap() as u32;
+    assert!(errors.iter().any(|e| matches!(e, verum_types::TypeError::Mismatch { actual, span, .. } if actual.as_str() == "Bool" && span.start == bad)), "{errors:?}");
+    for good in source.match_indices("good(p)").map(|(offset, _)| offset as u32) {
+        assert!(!errors.iter().any(|e| e.span().start == good), "{errors:?}");
+    }
+}
+
+#[test]
+fn consuming_proofs_end_with_the_module_body_pass_that_observed_the_source() {
+    let nominal = "public type Parcel<T> is {value:T};";
+    let dependency = "mount parcels.Parcel; public fn give<T>(p:Parcel<T>)->Parcel<T> { p }";
+    let module_text = "mount parcels.Parcel; mount foreign.give;
+        fn local<T>(p:Parcel<T>)->Parcel<T>{give(p)}
+        fn first<T>(p:Parcel<T>)->Parcel<T>{local(p)}
+        fn second<T>(p:Parcel<T>)->Parcel<T>{local(p)}";
+    let bad = dependency.replace("{ p }", "{ 1 }");
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_builtins();
+    checker.set_current_module_path("consumer");
+    let mut errors = verum_common::List::new();
+    let module = VerumParser::new().parse_module_str(module_text, FileId::new(14)).unwrap();
+    let graph = registry(&[("parcels", nominal), ("foreign", dependency)]);
+    checker.set_module_registry_direct(graph);
+    let declarations = checker.with_prepared_module(&module, |checker| {
+        let passed = checker.check_prepared_module_bodies(&module);
+        assert!(passed.is_empty() && checker.take_deferred_errors().is_empty()
+            && checker.diagnostic_sources().is_empty(), "{passed:?}");
+        checker.set_module_registry_direct(registry(&[("parcels", nominal), ("foreign", &bad)]));
+        errors = checker.check_prepared_module_bodies(&module);
+    });
+    assert!(declarations.is_empty(), "{declarations:?}");
+    errors.extend(checker.take_deferred_errors());
+    let errors: verum_common::List<_> = errors.iter().chain(checker.diagnostic_sources()).collect();
+    assert!(errors.iter().any(|e| matches!(e.to_diagnostic().code(), Some("E312" | "E400"))), "{errors:?}");
+}
