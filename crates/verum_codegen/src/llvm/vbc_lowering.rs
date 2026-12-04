@@ -3400,18 +3400,16 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                                 | TypeId::PTR
                                 | TypeId::NEVER
                         );
+                        // A primitive can have a descriptor for its inherent
+                        // methods. Its parameter still carries the scalar word.
                         if !known_builtin
                             && ctx.get_obj_register_type(i as u16).is_none()
+                            && let Some(descriptor) = vbc_module.get_type(*tid)
+                            && let Some(name) = vbc_module.get_string(descriptor.name)
+                            && descriptor.canonical_scalar_type_id(name).is_none()
+                            && name.starts_with(|c: char| c.is_ascii_uppercase())
                         {
-                            if let Some(tname) = vbc_module.get_type_name(*tid) {
-                                if tname
-                                    .chars()
-                                    .next()
-                                    .is_some_and(|c| c.is_ascii_uppercase())
-                                {
-                                    ctx.set_obj_register_type(i as u16, tname.to_string());
-                                }
-                            }
+                            ctx.set_obj_register_type(i as u16, name.to_owned());
                         }
                     }
                     let is_list = match effective_type {
