@@ -1110,7 +1110,7 @@ implement SupervisorHandle {
             Ordering.Equal => left.1.cmp(&right.1),
         });
 
-        let mut result = Result.Ok(());
+        let mut result: Result<(), SupervisorError> = Result.Ok(());
         for (_, pos) in order {
             let child = &children[pos];
             if let Result.Err(error) = child.stop(child.get().spec.shutdown_timeout_ms).await {

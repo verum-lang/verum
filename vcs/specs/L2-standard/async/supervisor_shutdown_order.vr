@@ -1,0 +1,62 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: supervisor, shutdown, cancellation
+// @timeout: 15000
+// @expected-exit: 0
+module app.supervisor_shutdown_order;
+
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
+mount core.async.timer.sleep_ms;
+mount core.base.protocols.Drop;
+mount core.runtime.supervisor.{ChildSpec, SupervisorConfig, SupervisorHandle};
+mount core.sync.{AtomicInt, MemoryOrdering, Send};
+
+static POLLED: AtomicInt = AtomicInt.new(0);
+static STOPPED: AtomicInt = AtomicInt.new(0);
+type affine Waiting is { number: Int, polled: Bool };
+implement Send for Waiting {}
+implement Future for Waiting {
+    type Output = Int;
+    fn poll(&mut self, _cx: &mut Context) -> Poll<Int> {
+        if !self.polled {
+            self.polled = true;
+            POLLED.fetch_add(1, MemoryOrdering.SeqCst);
+        }
+        Poll.Pending
+    }
+}
+implement Drop for Waiting {
+    fn drop(&mut self) {
+        let before = STOPPED.load(MemoryOrdering.SeqCst);
+        STOPPED.store(before * 10 + self.number, MemoryOrdering.SeqCst);
+    }
+}
+fn first() -> Waiting { Waiting { number: 1, polled: false } }
+fn second() -> Waiting { Waiting { number: 2, polled: false } }
+fn third() -> Waiting { Waiting { number: 3, polled: false } }
+
+async fn probe_order() -> Int {
+    POLLED.store(0, MemoryOrdering.SeqCst);
+    STOPPED.store(0, MemoryOrdering.SeqCst);
+    let node = SupervisorHandle.new(SupervisorConfig.one_for_one("ordered"));
+    node.supervise<Waiting, Int>(first, ChildSpec.temporary("first").with_priority(90_u8)).await.unwrap();
+    node.supervise<Waiting, Int>(second, ChildSpec.temporary("second").with_priority(5_u8)).await.unwrap();
+    node.supervise<Waiting, Int>(third, ChildSpec.temporary("third").with_priority(90_u8)).await.unwrap();
+    let mut budget = 500;
+    while budget > 0 && POLLED.load(MemoryOrdering.SeqCst) != 3 {
+        sleep_ms(1).await;
+        budget -= 1;
+    }
+    assert_eq(POLLED.load(MemoryOrdering.SeqCst), 3);
+    assert_eq(STOPPED.load(MemoryOrdering.SeqCst), 0);
+    node.shutdown().await.unwrap();
+    assert_eq(STOPPED.load(MemoryOrdering.SeqCst), 213);
+    73
+}
+
+async fn main() -> Int {
+    if probe_order().await == 73 { 0 } else { 1 }
+}
