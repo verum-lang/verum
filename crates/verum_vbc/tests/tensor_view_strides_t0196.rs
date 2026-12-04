@@ -9,7 +9,7 @@
 //! returned the wrong value.
 
 use verum_vbc::dtype::DType;
-use verum_vbc::interpreter::tensor::{TensorFlags, TensorHandle, tensor_concat, tensor_one_hot, tensor_stack};
+use verum_vbc::interpreter::tensor::{TensorFlags, TensorHandle, tensor_concat, tensor_one_hot, tensor_stack, tensor_where};
 
 /// Contiguous row-major base tensor filled with `vals`.
 fn tensor_from(vals: &[f64], shape: &[usize]) -> TensorHandle {
@@ -52,6 +52,34 @@ fn view_over(
 
 fn read_all(t: &TensorHandle) -> Vec<f64> {
     (0..t.numel).map(|i| t.get_element_f64(i).unwrap()).collect()
+}
+
+#[test]
+fn where_reads_boolean_and_value_views_in_logical_order() {
+    let mut flags = TensorHandle::zeros(&[2, 2], DType::Bool).unwrap();
+    assert!(flags.set_element_f64(0, 1.0));
+    assert!(flags.set_element_f64(2, 1.0));
+    let mask = view_over(&flags, &[2, 2], &[-2, -1], 3, false);
+    let nan = f64::from_bits(0x7ff8_0000_0000_002a);
+    let a = tensor_from(&[-0.0, 9.0, nan, 16.0], &[2, 2]);
+    let b = tensor_from(&[100.0, 101.0, 102.0, 103.0], &[2, 2]);
+    let x = view_over(&a, &[2, 2], &[2, -1], 1, false);
+    let y = view_over(&b, &[2, 2], &[1, 2], 0, false);
+    let result = tensor_where(&mask, &x, &y).unwrap();
+    let expected = [100.0, -0.0, 101.0, nan].map(f64::to_bits);
+    for (index, bits) in expected.into_iter().enumerate() {
+        assert_eq!(result.get_element_f64(index).unwrap().to_bits(), bits);
+    }
+
+    let flat = TensorHandle::zeros(&[4], DType::Bool).unwrap();
+    assert!(tensor_where(&flat, &x, &y).is_none());
+    assert!(tensor_where(&x, &x, &y).is_none());
+    assert!(tensor_where(&mask, &x, &flags).is_none());
+    let empty = TensorHandle::zeros(&[2, 0], DType::F32).unwrap();
+    let empty_mask = TensorHandle::zeros(&[2, 0], DType::Bool).unwrap();
+    let result = tensor_where(&empty_mask, &empty, &empty).unwrap();
+    assert_eq!(&result.shape[..usize::from(result.ndim)], &[2, 0]);
+    assert_eq!((result.dtype, result.numel), (DType::F32, 0));
 }
 
 #[test]

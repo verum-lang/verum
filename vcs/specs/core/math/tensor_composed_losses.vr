@@ -1,0 +1,29 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+module tensor_consuming_values;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, mish, smooth_l1_loss};
+
+fn probe_mish() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let a: [Float; 3] = [-1.0, 0.0, 1.5];
+    let input = DynTensor<Float>.from_slice(&a[..], &[3]);
+    let result = mish(&input);
+    let negative = result.get(&[0]);
+    let positive = result.get(&[2]);
+    if result.rank() == 1 && result.dim(0) == 3 && result.get(&[1]) == 0.0
+        && negative > -0.3035 && negative < -0.3033
+        && positive > 1.4033 && positive < 1.4035 { 73 } else { 1 }
+}
+fn probe_huber() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let p: [Float; 4] = [1.0, 0.0, 4.0, -4.0];
+    let y: [Float; 4] = [1.0, -0.5, 2.0, -1.0];
+    let pred = DynTensor<Float>.from_slice(&p[..], &[4]);
+    let target = DynTensor<Float>.from_slice(&y[..], &[4]);
+    let loss = smooth_l1_loss(&pred, &target);
+    if loss > 1.03124 && loss < 1.03126 { 73 } else { 2 }
+}
+fn main() { assert_eq(probe_mish(), 73); assert_eq(probe_huber(), 73); }

@@ -2879,7 +2879,12 @@ public fn where_tensor<T: RealField>(
     x: &DynTensor<T>,
     y: &DynTensor<T>,
 ) -> DynTensor<T> {
-    @vbc(TENSOR_WHERE, condition.data, x.data, y.data)
+    require_same_shape(condition, x);
+    require_same_shape(x, y);
+    let device = x.device();
+    assert(condition.device() == device && y.device() == device, "tensor operands require the same device");
+    let storage: TensorStorage = @vbc(TENSOR_WHERE, condition.data.storage, x.data.storage, y.data.storage);
+    from_storage<T>(storage, device)
 }
 
 // Get indices of nonzero elements

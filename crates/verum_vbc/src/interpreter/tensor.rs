@@ -849,6 +849,15 @@ impl TensorHandle {
         (physical < capacity).then_some(physical)
     }
 
+    fn storage_device(&self) -> Option<DeviceId> {
+        match self.data {
+            // SAFETY: this handle retains its backing allocation.
+            Some(storage) => Some(unsafe { storage.as_ref() }.device()),
+            None if self.numel == 0 => Some(DeviceId::CPU),
+            None => None,
+        }
+    }
+
     /// Copy the logical element range into fresh contiguous byte storage.
     fn copy_elements_into(&self, first: usize, target: &mut [u8]) -> Option<()> {
         let width = self.dtype.size();
@@ -2025,14 +2034,7 @@ pub fn tensor_transpose(src: &TensorHandle) -> Option<TensorHandle> {
 /// Clones a tensor (deep copy).
 pub fn tensor_clone(src: &TensorHandle) -> Option<TensorHandle> {
     let shape = src.shape.get(..usize::from(src.ndim))?;
-    let device = match src.data {
-        // SAFETY: the source holds a live reference to its backing allocation.
-        Some(storage) => unsafe { storage.as_ref() }.device(),
-        // Only the CPU accepts an empty allocation without a storage handle.
-        None if src.numel == 0 => DeviceId::CPU,
-        None => return None,
-    };
-    let mut result = TensorHandle::zeros_on(shape, src.dtype, device)?;
+    let mut result = TensorHandle::zeros_on(shape, src.dtype, src.storage_device()?)?;
     if result.numel != src.numel {
         return None;
     }
@@ -2782,64 +2784,34 @@ pub fn tensor_where(
     x: &TensorHandle,
     y: &TensorHandle,
 ) -> Option<TensorHandle> {
-    // All tensors must have same shape
-    if cond.ndim != x.ndim || x.ndim != y.ndim {
+    let shape = x.shape.get(..usize::from(x.ndim))?;
+    let device = x.storage_device()?;
+    if cond.dtype != DType::Bool
+        || x.dtype != y.dtype
+        || cond.shape.get(..usize::from(cond.ndim))? != shape
+        || y.shape.get(..usize::from(y.ndim))? != shape
+        || cond.storage_device()? != device
+        || y.storage_device()? != device
+    {
         return None;
     }
-    for i in 0..cond.ndim as usize {
-        if cond.shape[i] != x.shape[i] || x.shape[i] != y.shape[i] {
-            return None;
-        }
-    }
-    if x.dtype != y.dtype {
+    let mut result = TensorHandle::zeros_on(shape, x.dtype, device)?;
+    if [cond, x, y].iter().any(|input| input.numel != result.numel) {
         return None;
     }
-
-    let result = TensorHandle::zeros(&x.shape[..x.ndim as usize], x.dtype)?;
-
-    let cond_data = cond.data.as_ref()?;
-    let x_data = x.data.as_ref()?;
-    let y_data = y.data.as_ref()?;
-    let dst_data = result.data.as_ref()?;
-
-    // SAFETY: all pointers are valid
-    unsafe {
-        let cond_ptr = (*cond_data.as_ptr()).as_ptr();
-        let x_ptr = (*x_data.as_ptr()).as_ptr();
-        let y_ptr = (*y_data.as_ptr()).as_ptr();
-        let dst_ptr = (*dst_data.as_ptr()).as_mut_ptr();
-
-        match x.dtype {
-            DType::F32 => {
-                let c = cond_ptr as *const f32;
-                let xp = x_ptr as *const f32;
-                let yp = y_ptr as *const f32;
-                let d = dst_ptr as *mut f32;
-                for i in 0..result.numel {
-                    *d.add(i) = if *c.add(i) != 0.0 {
-                        *xp.add(i)
-                    } else {
-                        *yp.add(i)
-                    };
-                }
-            }
-            DType::F64 => {
-                let c = cond_ptr as *const f64;
-                let xp = x_ptr as *const f64;
-                let yp = y_ptr as *const f64;
-                let d = dst_ptr as *mut f64;
-                for i in 0..result.numel {
-                    *d.add(i) = if *c.add(i) != 0.0 {
-                        *xp.add(i)
-                    } else {
-                        *yp.add(i)
-                    };
-                }
-            }
-            _ => return None,
-        }
+    if result.numel == 0 {
+        return Some(result);
     }
-
+    // SAFETY: zeros_on allocated these bytes for this result alone.
+    let storage = unsafe { result.data.as_mut()?.as_mut() };
+    // SAFETY: the retained allocation contains exactly capacity initialized bytes.
+    let output = unsafe { std::slice::from_raw_parts_mut(storage.as_mut_ptr(), storage.capacity()) };
+    for (index, element) in output.chunks_exact_mut(x.dtype.size()).enumerate() {
+        let mut flag = [0];
+        cond.copy_elements_into(index, &mut flag)?;
+        let selected = if flag[0] != 0 { x } else { y };
+        selected.copy_elements_into(index, element)?;
+    }
     Some(result)
 }
 

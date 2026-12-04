@@ -1,0 +1,25 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+module tensor_mask_values;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.tensor.{DynTensor, ge, zeros_like, where_tensor};
+
+fn probe_mixed_mask() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let scores: [Float; 4] = [-1.0, 3.0, 0.0, -2.0];
+    let left: [Float; 4] = [13.0, 17.0, 19.0, 23.0];
+    let right: [Float; 4] = [31.0, 37.0, 41.0, 43.0];
+    let scores_tensor = DynTensor<Float>.from_slice(&scores[..], &[2, 2]);
+    let x = DynTensor<Float>.from_slice(&left[..], &[2, 2]);
+    let y = DynTensor<Float>.from_slice(&right[..], &[2, 2]);
+    let zero = zeros_like(&scores_tensor);
+    let mask = ge(&scores_tensor, &zero);
+    let output = where_tensor(&mask, &x, &y);
+    if output.rank() == 2 && output.dim(0) == 2 && output.dim(1) == 2
+        && output.get(&[0, 0]) == 31.0 && output.get(&[0, 1]) == 17.0
+        && output.get(&[1, 0]) == 19.0 && output.get(&[1, 1]) == 43.0 { 73 } else { 1 }
+}
+
+fn main() { assert_eq(probe_mixed_mask(), 73); }
