@@ -48,6 +48,7 @@ mod bound_callable_loans;
 mod callable_result_conditions;
 mod borrowed_callback_results;
 mod result_factories;
+mod result_mutators;
 mod owned_parameter_results;
 mod returned_values;
 mod stored_loans;

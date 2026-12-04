@@ -329,6 +329,119 @@ impl TypeChecker {
 }
 
 impl TypeChecker {
+    pub(in crate::infer) fn unary_input_writes_are_bounded(
+        &mut self,
+        receiver: &Type,
+        function: &FunctionDecl,
+    ) -> bool {
+        use verum_ast::source_signature::unary_mutator;
+        if !unary_mutator(function) || !super::has_explicit_source_semantics(function) {
+            return false;
+        }
+        let Some((owner, _)) = self.conversion_nominal_head(receiver) else {
+            return false;
+        };
+        // A registered storage operation may execute without a Verum body.
+        if self.declared_runtime_storage_carrier(&owner).is_some() {
+            return false;
+        }
+        if self
+            .direct_field_inputs(receiver, function, MAX_SOURCE_CALL_STEPS)
+            .is_some()
+        {
+            return true;
+        }
+        let [_, input] = function.params.as_slice() else {
+            return false;
+        };
+        let verum_ast::FunctionParamKind::Regular { pattern, ty, .. } = &input.kind else {
+            return false;
+        };
+        let PatternKind::Ident {
+            name,
+            by_ref: false,
+            subpattern: None,
+            ..
+        } = &pattern.kind
+        else {
+            return false;
+        };
+        let Ok(input_type) = self.declared_type(ty) else {
+            return false;
+        };
+        if !self.footprint_cleanup(&input_type, input.span) {
+            return false;
+        }
+        let Some(FunctionBody::Block(body)) = &function.body else {
+            return false;
+        };
+        if body.expr.is_none() && body.stmts.is_empty() {
+            return true;
+        }
+        // Every operation is an assignment to an inline scalar and reads either
+        // the source parameter or a literal. The ordinary expression checker
+        // distinguishes primitive compound assignments from protocol operators.
+        if !self.forwarding_scalar(&input_type) || body.stmts.len() >= MAX_SOURCE_CALL_STEPS {
+            return false;
+        }
+        let statements = body
+            .stmts
+            .iter()
+            .map(|statement| match &statement.kind {
+                StmtKind::Expr { expr, .. } if statement.attributes.is_empty() => Some(expr),
+                _ => None,
+            })
+            .chain(body.expr.iter().map(|value| Some(value.as_ref())));
+        for expression in statements {
+            let Some(expression) = expression else {
+                return false;
+            };
+            let ExprKind::Binary { op, left, right } = &expression.kind else {
+                return false;
+            };
+            let ExprKind::Field { expr: base, field } = &left.kind else {
+                return false;
+            };
+            if !op.is_assignment()
+                || !is_receiver(base)
+                || self.deref_adjustments.contains_key(&base.span)
+                || self.deref_adjustments.contains_key(&left.span)
+                || self.deref_adjustments.contains_key(&right.span)
+            {
+                return false;
+            }
+            if !matches!(op, verum_ast::BinOp::Assign)
+                && self
+                    .source_type_registration
+                    .scalar_binary_operands
+                    .get(&expression.span)
+                    != Some(&true)
+            {
+                return false;
+            }
+            let Some(storage) = self.lookup_field_type(receiver, &field.name) else {
+                return false;
+            };
+            let Some(value) = self.type_registry.lookup_expr(right.span) else {
+                return false;
+            };
+            if !self.forwarding_scalar(&storage) || !self.types_equivalent(&storage, value) {
+                return false;
+            }
+            match &right.kind {
+                ExprKind::Path(path)
+                    if path.as_ident().is_some_and(|id| id.name == name.name)
+                        && self.types_equivalent(value, &input_type) =>
+                {
+                    ()
+                }
+                ExprKind::Literal(_) => (),
+                _ => return false,
+            }
+        }
+        true
+    }
+
     pub(in crate::infer) fn borrows_owned_receiver_storage(&mut self, span: Span) -> bool {
         if self.returns_unmodified_receiver_field(span) {
             return true;

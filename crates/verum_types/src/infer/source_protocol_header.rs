@@ -111,7 +111,11 @@ impl TypeChecker {
         supers: &[ProtocolBound],
         items: &[ProtocolItem],
         declared_default_methods: &[Text],
-    ) -> Result<(Map<Text, ProtocolMethod>, Map<Text, AssociatedType>, DynObligations)> {
+    ) -> Result<(
+        Map<Text, ProtocolMethod>,
+        Map<Text, AssociatedType>,
+        DynObligations,
+    )> {
         let span = items.first().map(|item| item.span).unwrap_or_default();
         let owner = match constraints {
             ProtocolConstraints::Declared { parameters, .. } => Some(
@@ -191,8 +195,9 @@ impl TypeChecker {
             for (item, _) in methods.clone().filter(|(_, decl)| universe_result(decl))
                 .chain(methods.filter(|(_, decl)| !universe_result(decl))) {
                 if let ProtocolItemKind::Function { decl, default_impl } = &item.kind {
+                    let identity = self.source_type_registration.headers.last().unwrap().identity.clone();
                     let method = self.elaborate_protocol_method(
-                        parameters,
+                        parameters, Some(&identity),
                         constraints,
                         decl,
                         decl.body.is_some() || default_impl.is_some() || declared_default_methods.contains(&decl.name.name),

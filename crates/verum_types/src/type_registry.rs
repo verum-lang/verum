@@ -136,6 +136,7 @@ pub struct TypeRegistry {
     consumed_result_conditions: Map<Span, List<verum_ast::ty::ConsumedResultCondition>>,
     checked_consumed_result_bodies: Set<Span>,
     checked_result_factories: Map<Span, Option<verum_ast::source_signature::ResultFactory>>,
+    receiver_writes: Map<Span, verum_ast::source_signature::ReceiverWriteContract>,
     checked_consumed_application_bodies: Set<Span>,
     consumed_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
     implementation_applications: Map<Span, List<verum_ast::ty::ConsumedApplicationCondition>>,
@@ -241,6 +242,25 @@ impl TypeRegistry {
         self.checked_consumed_application_bodies
             .contains(&function)
             .then(|| self.inferred_consumed_applications(function))
+    }
+
+    pub(crate) fn finish_receiver_writes(
+        &mut self,
+        function: Span,
+        contract: Option<verum_ast::source_signature::ReceiverWriteContract>,
+    ) {
+        if let Some(contract) = contract {
+            self.receiver_writes.insert(function, contract);
+        } else {
+            self.receiver_writes.remove(&function);
+        }
+    }
+
+    pub(crate) fn receiver_write_contract(
+        &self,
+        function: Span,
+    ) -> Option<&verum_ast::source_signature::ReceiverWriteContract> {
+        self.receiver_writes.get(&function)
     }
 
     pub(crate) fn set_result_factory(&mut self, function: Span, fact: verum_ast::source_signature::ResultFactory) {

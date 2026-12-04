@@ -414,11 +414,22 @@ pub struct TypeEquality {
 /// A conditional use of a selected shared receiver method, instantiated in
 /// the same substitution as the function's parameter and result types.
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum ReceiverResultBinding {
-    Parameter(u16),
+pub(crate) enum ReceiverResultBinding {    Parameter(u16),
     BorrowedParameter(u16),
+    Mutator {
+        arguments: List<Type>,
+    },
+    DefaultMutator {
+        parameter: u16,
+        receiver: Type,
+        arguments: List<Type>,
+        bounds: List<crate::protocol::ProtocolBound>,
+    },
     /// The selected static method consumes this input, under the declared protocol arguments.
-    StaticFactory { input: Type, arguments: List<Type> },
+    StaticFactory {
+        input: Type,
+        arguments: List<Type>,
+    },
     Application(List<verum_ast::ty::ConsumedApplicationPart>),
 }
 
@@ -442,6 +453,14 @@ impl ReceiverResultRequirement {
         let binding = match &self.binding {
             ReceiverResultBinding::StaticFactory { input, arguments } => ReceiverResultBinding::StaticFactory {
                 input: input.try_apply_subst(substitution)?,
+                arguments: arguments.iter().map(|arg| arg.try_apply_subst(substitution)).collect::<Result<_, _>>()?,
+            },
+            ReceiverResultBinding::DefaultMutator { parameter, receiver, arguments, bounds } => ReceiverResultBinding::DefaultMutator {
+                parameter: *parameter, receiver: receiver.try_apply_subst(substitution)?,
+                arguments: arguments.iter().map(|arg|arg.try_apply_subst(substitution)).collect::<Result<_, _>>()?,
+                bounds: bounds.iter().map(|bound|bound.try_apply_subst(substitution)).collect::<Result<_, _>>()?,
+            },
+            ReceiverResultBinding::Mutator { arguments } => ReceiverResultBinding::Mutator {
                 arguments: arguments.iter().map(|arg| arg.try_apply_subst(substitution)).collect::<Result<_, _>>()?,
             },
             other => other.clone(),
@@ -648,6 +667,7 @@ impl TypeScheme {
                     || self.callable_source.as_ref().is_some_and(|(_, source)|
                         crate::TypeChecker::returns_captured_protocol_call(source)
                             || (source.body.is_some() && verum_ast::source_signature::needs_checked_consumed_results(source))
+                            || !verum_ast::source_signature::result_mutator_parameters(source).is_empty()
                             || verum_ast::source_signature::needs_checked_slot_applications(source))))
                 .then(|| self.callable_source.clone()).flatten(),
             ty: self.ty.try_apply_subst(&subst)?,

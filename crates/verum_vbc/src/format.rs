@@ -212,7 +212,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.111 carries the selected static factory of a consuming method.
 /// VBC 2.112 admits a lexical nursery joining its children before rethrowing the original exception.
 /// VBC 2.113 destroys erased Heap values with their allocating declaration.
-pub const VERSION_MINOR: u16 = 113;
+/// VBC 2.114 carries checked write bounds for unary mutable receiver methods.
+pub const VERSION_MINOR: u16 = 114;
+pub const RECEIVER_WRITES_VERSION: u16 = 114;
 pub const HEAP_SLOT_DROP_VERSION: u16 = 113;
 /// Minimum reader for structured nursery cleanup at a dedicated exception entry.
 pub const NURSERY_UNWIND_CLEANUP_VERSION: u16 = 112;

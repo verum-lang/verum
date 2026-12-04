@@ -438,7 +438,10 @@ impl VbcCodegen {
     /// Prove the method's own requirements after instantiating both its
     /// protocol and method binders. The caller's bounds remain the premises.
     pub(super) fn prove_method_type_arguments(
-        &mut self, member: &super::protocol_results::ProtocolMethod, receiver: &TypeRef, span: Span,
+        &mut self,
+        member: &super::protocol_results::ProtocolMethod,
+        receiver: &TypeRef,
+        span: Span,
     ) -> CodegenResult<()> {
         if member.method_arguments.is_empty() { return Ok(()); }
         let missing = || invalid("missing source declaration for generic protocol method", span);
@@ -482,7 +485,7 @@ impl VbcCodegen {
             if let Some(clause) = &mut generic_where {
                 clause.predicates.retain(|predicate| !matches!(
                     predicate.kind,
-                    WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::ConsumedFactoryResult(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) | WherePredicateKind::ForwardedBorrowedCall(_)
+                    WherePredicateKind::ConsumedResults(_) | WherePredicateKind::ConsumedReceiverResults(_) | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::ConsumedFactoryResult(_) | WherePredicateKind::ReceiverWrites(_) | WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::AwaitedParameterResults { .. } | WherePredicateKind::StaticBorrowedParameterResults(_) | WherePredicateKind::ImplementationParameterResults(_) | WherePredicateKind::ForwardedBorrowedCall(_)
                 ));
             }
         }

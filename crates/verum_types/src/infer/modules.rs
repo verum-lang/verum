@@ -9403,6 +9403,13 @@ impl TypeChecker {
         // and a leaked parameter would arrive at the next function as a var
         // that refuses to bind to anything.
         let saved_rigid = self.unifier.rigid_snapshot();
+        let unary_mutator = verum_ast::source_signature::unary_mutator(func);
+        let result_mutator =
+            !verum_ast::source_signature::result_mutator_parameters(func).is_empty();
+        let mut pending_mutator_contract = None;
+        if func.body.is_some() && (unary_mutator || result_mutator) {
+            self.type_registry.finish_receiver_writes(func.span, None);
+        }
         let previous_catch = self.source_type_registration.catch_unwind_body.take();
         let assumption_depth = self.source_type_registration.projection_assumptions.len();
         let callable_depth = self.source_type_registration.callable_assumptions.len();
@@ -9431,7 +9438,21 @@ impl TypeChecker {
                         let owned_scope = checker.source_type_registration.owned_parameter_scope.take();
                         let forwarder = checker.source_type_registration.receiver_result_forwarder.take();
                         let applied = checker.source_type_registration.applied_consumption.take();
+                        let previous_mutators = checker.source_type_registration.result_mutators.take();
+                        let previous_input_check = std::mem::replace(
+                            &mut checker.source_type_registration.checking_mutator_input,
+                            unary_mutator,
+                        );
                         let result = checker.check_function_inner(func);
+                        checker.source_type_registration.checking_mutator_input = previous_input_check;
+                        if result.is_ok() && (unary_mutator || result_mutator) {
+                            let required = checker.source_type_registration.result_mutators.take()
+                                .map(|scope| scope.requirements).unwrap_or_default();
+                            let input_bounded = unary_mutator && checker.current_self_type.clone()
+                                .is_some_and(|receiver| checker.unary_input_writes_are_bounded(&receiver, func));
+                            pending_mutator_contract = Some(verum_ast::source_signature::ReceiverWriteContract {input_bounded,required});
+                        }
+                        checker.source_type_registration.result_mutators = previous_mutators;
                         if result.is_ok() {
                             checker.finish_accumulated_result();
                         }
@@ -9459,6 +9480,9 @@ impl TypeChecker {
         if func.body.is_some() {
             let complete = result.is_ok() && self.deferred_soundness_errors.len() == deferred_before
                 && !self.diagnostics.iter().skip(diagnostics_before).any(|entry| entry.is_error());
+            if unary_mutator || result_mutator {
+                self.type_registry.finish_receiver_writes(func.span, pending_mutator_contract.filter(|_|complete));
+            }
             if verum_ast::source_signature::needs_checked_receiver_results(func) {
                 self.type_registry.complete_receiver_result_check(func.span, complete);
             }
@@ -9905,6 +9929,7 @@ impl TypeChecker {
         {
             self.type_registry.begin_awaited_parameter_check(func.span);
         }
+        self.source_type_registration.result_mutators = self.result_mutator_scope(func);
         self.source_type_registration.owned_parameter_scope = self.owned_parameter_scope(func);
         self.source_type_registration.applied_consumption = self.applied_consumption_scope(func);
         self.resolve_owned_parameter_site(func, &scheme)?;
@@ -17338,7 +17363,8 @@ impl TypeChecker {
             if !preserves_input_payloads && !preserves_conditional_self && indexed_list_transfer.is_none() {
                 let appended = borrowed_deref_target.is_none()
                     && kind.is_some_and(|kind| kind.meta().is_borrowed && kind.meta().allows_mutation)
-                    && tc.retain_runtime_append(span, receiver, method, args)?;
+                    && (tc.retain_runtime_append(span, receiver, method, args)?
+                        || tc.accumulate_result_input(receiver, args, parameters, &result.ty, selected_member.as_ref(), span)?);
                 if !appended {
                     let writes = if borrowed_deref_target.is_none()
                         && borrow.is_some_and(|(_, mutable, _)| mutable)
@@ -18570,8 +18596,9 @@ impl TypeChecker {
                                 }
                             }
                             if !signature_mismatch {
-                                let factories: List<_> = receiver_results.into_iter().filter(|fact| fact.is_static_factory()).collect();
-                                let selected_factory = !factories.is_empty();
+                                let selected_factory = receiver_results.iter().any(|fact| fact.is_static_factory());
+                                let factories: List<_> = receiver_results.into_iter().filter(|fact| fact.is_static_factory() || matches!(fact.binding,
+                                    crate::context::ReceiverResultBinding::DefaultMutator { .. } | crate::context::ReceiverResultBinding::Mutator { .. })).collect();
                                 self.retain_instance_domains(
                                     value_parameters, nominal_applications, referent_overwrites,
                                     callable_results, factories, span,

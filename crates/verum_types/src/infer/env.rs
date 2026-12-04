@@ -12086,7 +12086,8 @@ with .to_float() or .to_int() (at {:?})",
     /// Record the operands used by the selected operation. Its result may only
     /// describe a comparison (Bool) or a write (Unit).
     pub(super) fn observe_binary_operands(&mut self, span: Span, left: &Type, right: Option<&Type>) {
-        if self.source_type_registration.checking_callable_evidence && !span.is_empty() {
+        if (self.source_type_registration.checking_callable_evidence || self.source_type_registration.checking_mutator_input)
+            && !span.is_empty() {
             let scalar = right.is_some_and(|right| [left, right].into_iter().all(|ty|
                 self.place_reference_head(ty, span).is_ok_and(|base| self.forwarding_scalar(&base))));
             self.source_type_registration.scalar_binary_operands.entry(span)

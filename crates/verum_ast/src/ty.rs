@@ -1492,6 +1492,8 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     RetainedCallbackResults(List<crate::source_signature::BorrowedCallbackResult>),
     /// A selected static factory consumes this method's receiver to form its result.
     ConsumedFactoryResult(Option<crate::source_signature::ResultFactory>),
+    /// Methods selected on a locally accumulated result must bound the loans written by their input.
+    ReceiverWrites(crate::source_signature::ReceiverWriteContract),
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

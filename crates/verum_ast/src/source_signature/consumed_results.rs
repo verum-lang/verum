@@ -157,7 +157,7 @@ pub fn needs_checked_consumed_default(function: &FunctionDecl) -> bool {
     // A generic value operand has the same lifetime boundary as a move into
     // an ordinary function. Any loan it carries is still tracked at the call.
     let values = if arguments.is_empty() {
-        function.generics.is_empty()
+        function.generics.is_empty() || !super::result_mutator_parameters(function).is_empty()
     } else {
         function.generics.iter().all(|binder| matches!(binder.kind, GenericParamKind::Type { .. }))
             && arguments.iter().all(|parameter| {

@@ -27,12 +27,19 @@ pub use forwarded_borrow::{
     set_checked_forwarded_borrowed_call,
 };
 mod consumed_results;
+mod receiver_writes;
 mod result_factory;
-pub use result_factory::{ResultFactory, result_factory_parameter, checked_result_factory, set_checked_result_factory};
 pub use consumed_applications::{checked_consumed_applications, set_checked_consumed_applications};
 pub use consumed_results::{
     checked_consumed_results, needs_checked_consumed_default, needs_checked_consumed_results,
     needs_checked_slot_applications, protocol_type_parameters, set_checked_consumed_results,
+};
+pub use receiver_writes::{
+    ReceiverWriteContract, checked_receiver_writes, result_mutator_parameters,
+    set_checked_receiver_writes, unary_mutator,
+};
+pub use result_factory::{
+    ResultFactory, checked_result_factory, result_factory_parameter, set_checked_result_factory,
 };
 
 use crate::decl::{FunctionDecl, FunctionParamKind};
@@ -67,6 +74,7 @@ pub struct SourceConstraintFeatures {
     pub borrowed_callback_results: bool,
     pub retained_callback_results: bool,
     pub consumed_factory_result: bool,
+    pub receiver_writes: bool,
     pub borrowed_parameter_results: bool,
     pub static_borrowed_parameter_results: bool,
     pub implementation_parameter_results: bool,
@@ -133,6 +141,16 @@ pub fn validate_published_source_signature(function: &FunctionDecl, is_method: b
     }
     if !is_method && needs_checked_consumed_results(function) && checked_borrowed_parameter_results(function).is_none() {
         return Err(format!("{} lacks checked borrowed parameter-result evidence; rebuild from its declaring source", function.name.name).into());
+    }
+    if !is_method
+        && !result_mutator_parameters(function).is_empty()
+        && checked_receiver_writes(function).is_none()
+    {
+        return Err(format!(
+            "{} lacks checked result mutator requirements; rebuild from its declaring source",
+            function.name.name
+        )
+        .into());
     }
     Ok(())
 }
@@ -382,6 +400,8 @@ pub fn validate_published_source_type_declaration(declaration: &crate::TypeDecl)
                 } else if !decl.generic_where_clause.iter().flat_map(|clause| &clause.predicates)
                     .any(|predicate| matches!(predicate.kind, WherePredicateKind::ConsumedReceiverResults(_))) {
                     "projected receiver-result"
+                } else if !result_mutator_parameters(decl).is_empty() && checked_receiver_writes(decl).is_none() {
+                    "result mutator"
                 } else {
                     continue;
                 };
@@ -512,7 +532,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
                 if bounds.iter().any(|bound| matches!(bound.kind, crate::ty::TypeBoundKind::Equality(_))))));
     if !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
-        && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_consumed_factory_result && !needs.uses_borrowed_parameter_results
+        && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_consumed_factory_result && !needs.uses_receiver_writes && !needs.uses_borrowed_parameter_results
         && !needs.uses_static_borrowed_parameter_results && !needs.uses_implementation_parameter_results && !needs.uses_forwarded_borrowed_call
     {
         return Ok(None);
@@ -613,6 +633,7 @@ struct SignatureScan {
     uses_borrowed_callback_results: bool,
     uses_retained_callback_results: bool,
     uses_consumed_factory_result: bool,
+    uses_receiver_writes: bool,
     uses_borrowed_parameter_results: bool,
     uses_static_borrowed_parameter_results: bool,
     uses_implementation_parameter_results: bool,
@@ -643,6 +664,7 @@ impl SignatureScan {
             borrowed_callback_results: self.uses_borrowed_callback_results,
             retained_callback_results: self.uses_retained_callback_results,
             consumed_factory_result: self.uses_consumed_factory_result,
+            receiver_writes: self.uses_receiver_writes,
             borrowed_parameter_results: self.uses_borrowed_parameter_results,
             static_borrowed_parameter_results: self.uses_static_borrowed_parameter_results,
             implementation_parameter_results: self.uses_implementation_parameter_results,
@@ -670,6 +692,7 @@ impl SignatureScan {
             uses_borrowed_callback_results: false,
             uses_retained_callback_results: false,
             uses_consumed_factory_result: false,
+            uses_receiver_writes: false,
             uses_borrowed_parameter_results: false,
             uses_static_borrowed_parameter_results: false,
             uses_implementation_parameter_results: false,
@@ -925,6 +948,7 @@ impl Visitor for SignatureScan {
             WherePredicateKind::CallableResults(_) => {
                 self.fail("a callable-result requirement belongs to a function's generic where clause");
             }
+            WherePredicateKind::ReceiverWrites(_) => self.fail("a receiver write contract belongs to its callable declaration"),
             WherePredicateKind::ConsumedFactoryResult(_) => self.fail("a selected static factory belongs to a method declaration"),
             WherePredicateKind::ForwardedBorrowedCall(_) => {
                 self.fail("a forwarded borrowed call belongs to the method's generic where clause");
@@ -1052,6 +1076,7 @@ impl Visitor for SignatureScan {
             let mut saw_consumed_applications = false;
             let mut saw_borrowed_callback_results = false;
             let mut saw_factory_result = false;
+        let mut saw_receiver_writes = false;
             let mut saw_borrowed_parameter_results = false;
             let mut saw_forwarded_borrowed_call = false;
             for predicate in &clause.predicates {
@@ -1099,6 +1124,12 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate applied consuming receiver in a function declaration");
                     }
                     saw_consumed_applications = true;
+                } else if let WherePredicateKind::ReceiverWrites(contract) = &predicate.kind {
+                    self.uses_receiver_writes = true;
+                    if self.validate && (saw_receiver_writes || !receiver_writes::valid(function, contract)) {
+                        self.fail("invalid or duplicate receiver write contract in the function telescope");
+                    }
+                    saw_receiver_writes = true;
                 } else if let WherePredicateKind::ConsumedFactoryResult(fact) = &predicate.kind {
                     self.uses_consumed_factory_result = true;
                     if self.validate && (saw_factory_result || !result_factory::valid(function, fact)) {

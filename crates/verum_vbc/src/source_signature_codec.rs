@@ -52,11 +52,11 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::CONSUMED_FACTORY_RESULT_VERSION {
+    if minor >= crate::format::RECEIVER_WRITES_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
-    if features.consumed_factory_result {
+    if minor < crate::format::CONSUMED_FACTORY_RESULT_VERSION && features.consumed_factory_result {
         return Err(VbcError::Deserialization("static result factory requires VBC 2.111; rebuild from source".into()));
     }
     if minor < crate::format::RETAINED_CALLBACK_RESULTS_VERSION && features.retained_callback_results {
@@ -140,6 +140,11 @@ fn check_constraint_version(
         return Err(VbcError::Deserialization(
             "source constraint classification is ambiguous before VBC 2.64; rebuild from source"
                 .into(),
+        ));
+    }
+    if features.receiver_writes {
+        return Err(VbcError::Deserialization(
+            "receiver write bounds require VBC 2.114; rebuild from source".into(),
         ));
     }
     Ok(())

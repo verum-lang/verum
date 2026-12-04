@@ -1093,7 +1093,9 @@ impl TypeChecker {
         }
         let signature = self.unifier.apply(signature);
         let Type::Function { params, return_type, .. } = &signature else { return Ok(()) };
-        let writes_input_results = verum_ast::source_signature::needs_checked_parameter_writes(declaration)
+        let result_mutators =
+            !verum_ast::source_signature::result_mutator_parameters(declaration).is_empty();
+        let writes_input_results = result_mutators || verum_ast::source_signature::needs_checked_parameter_writes(declaration)
             || super::owned_parameter_results::possible_method_await(declaration)
             || !static_member && verum_ast::source_signature::needs_checked_slot_applications(declaration);
         if !writes_input_results && !self.carries_stored_loan(return_type) { return Ok(()) }
@@ -1115,6 +1117,31 @@ impl TypeChecker {
             return self.check_static_input_results(&owner, &checked, params, return_type, site);
         }
         loop {
+            let may_accumulate =
+                !verum_ast::source_signature::result_mutator_parameters(&declaration).is_empty();
+            if may_accumulate {
+                if declaration.body.is_some()
+                    && verum_ast::source_signature::checked_receiver_writes(&declaration).is_none()
+                {
+                    declaration = self.checked_applied_source_signature(
+                        &owner,
+                        &declaration,
+                        false,
+                        &graph,
+                        &mut remaining,
+                        site,
+                    )?;
+                }
+                if verum_ast::source_signature::checked_receiver_writes(&declaration).is_none() {
+                    return Err(TypeError::OtherWithCodeSpanned {
+                        code: "E312".into(),
+                        msg: "the accumulator function lacks checked receiver writes".into(),
+                        span: site,
+                    });
+                }
+                let scheme = self.scheme_from_source_callable(&declaration, owner.as_str())?;
+                self.check_forwarded_receiver_requirements(&scheme, &arguments, return_type, site)?;
+            }
             let slot_applications = verum_ast::source_signature::needs_checked_slot_applications(&declaration);
             let missing_application = verum_ast::source_signature::checked_consumed_applications(&declaration).is_none();
             if declaration.body.is_none() && slot_applications && missing_application {
@@ -1315,7 +1342,7 @@ impl TypeChecker {
         // A method-generic default was checked for every value operand. Its
         // universal judgement and the selected receiver premises can be reused
         // without assigning a fresh, unrelated type to its local accumulator.
-        if declaration.params.len() == 1 && !closed_output {
+        if declaration.params.len() == 1 && declaration.generics.is_empty() && !closed_output {
             checker.check_concrete_protocol_default(&protocol, &declaration, receiver)?;
         }
         // The default body can carry a borrowed result into a record beside

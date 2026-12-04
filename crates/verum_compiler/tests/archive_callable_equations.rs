@@ -1,6 +1,8 @@
 //! A current sidecar must not turn absent archive call obligations into none.
 #[path = "fixtures/consumed_static_factory.rs"]
 mod consumed_static_factory;
+#[path = "fixtures/accumulator_mutators.rs"]
+mod accumulator_mutators;
 #[path = "fixtures/retained_callback_results.rs"]
 mod retained_callback_results;
 #[path = "fixtures/awaited_parameter_results.rs"]
@@ -639,7 +641,8 @@ fn selected_borrowed_results_of_owned_parameters_reach_independent_importers() {
         let mut prior = reopened;
         for function in &mut prior.functions {
             if let Some(clause) = function.source_signature.as_mut().and_then(|header| header.generic_where_clause.as_mut()) {
-                clause.predicates.retain(|predicate| !matches!(predicate.kind, WherePredicateKind::BorrowedParameterResults(_)));
+                // A real 2.100 executable predates both kinds of evidence.
+                clause.predicates.retain(|predicate| !matches!(predicate.kind, WherePredicateKind::BorrowedParameterResults(_) | WherePredicateKind::ReceiverWrites(_)));
             }
         }
         let mut legacy = verum_vbc::serialize::serialize_module(&prior).unwrap();

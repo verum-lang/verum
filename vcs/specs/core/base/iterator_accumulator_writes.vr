@@ -1,0 +1,71 @@
+// @test: run
+// @level: L2
+// @tags: iterator, ownership
+
+module iterator_accumulator_writes;
+mount core.base.iterator.{Extend, Iterator};
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Default;
+mount core.base.result.Result;
+
+type Total is { sum: Int, count: Int };
+
+implement Default for Total {
+    fn default() -> Total { Total { sum: 0, count: 0 } }
+}
+
+implement Extend<Int> for Total {
+    fn extend<I: Iterator<Item = Int>>(&mut self, mut cursor: I) {
+        while let Maybe.Some(item) = cursor.next() { self.extend_one(item); }
+    }
+
+    fn extend_one(&mut self, item: Int) {
+        self.sum += item;
+        self.count += 1;
+    }
+}
+
+type Pairs is { index: Int };
+
+implement Iterator for Pairs {
+    type Item = (Int, Int);
+
+    fn next(&mut self) -> Maybe<(Int, Int)> {
+        self.index += 1;
+        match self.index {
+            1 => Maybe.Some((7, 10)),
+            2 => Maybe.Some((13, 43)),
+            _ => Maybe.None,
+        }
+    }
+}
+
+type Checks is { index: Int, fail: Bool };
+
+implement Iterator for Checks {
+    type Item = Result<Int, Int>;
+
+    fn next(&mut self) -> Maybe<Result<Int, Int>> {
+        self.index += 1;
+        match self.index {
+            1 => Maybe.Some(Result.Ok(31)),
+            2 => if self.fail { Maybe.Some(Result.Err(73)) } else { Maybe.Some(Result.Ok(42)) },
+            _ => if self.fail { panic("read after the error") } else { Maybe.None },
+        }
+    }
+}
+
+fn probe_accumulated() -> Int {
+    let (left, right): (Total, Total) = (Pairs { index: 0 }).unzip<Int, Int, Total, Total>();
+    let full: Result<Total, Int> = (Checks { index: 0, fail: false }).try_collect<Int, Int, Total>();
+    let failed: Result<Total, Int> = (Checks { index: 0, fail: true }).try_collect<Int, Int, Total>();
+    match (full, failed) {
+        (Result.Ok(batch), Result.Err(73)) => {
+            if left.count == 2 && left.sum == 20 && right.count == 2 && right.sum == 53
+                && batch.count == 2 { batch.sum } else { 0 }
+        }
+        _ => 0,
+    }
+}
+
+fn main() { assert_eq(probe_accumulated(), 73); }

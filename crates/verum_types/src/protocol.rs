@@ -590,8 +590,18 @@ pub struct FactoryForward {
     pub site: verum_ast::Span,
 }
 
+#[derive(Debug, Clone)]
+pub struct ProtocolResultMutators {
+    pub protocol: Text,
+    pub site: verum_ast::Span,
+    pub arguments: List<Type>,
+    pub parameters: List<u16>,
+    pub checked: Option<verum_ast::source_signature::ReceiverWriteContract>,
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ProtocolMethodScope {
+    pub result_mutators: Option<ProtocolResultMutators>,
     /// The source signature accounts for a consumed receiver and its value operands.
     pub checks_consumed_result: bool,
     /// An implementation of this static member can impose obligations on its owned arguments.
@@ -657,6 +667,9 @@ impl ProtocolMethod {
             })
             .collect::<std::result::Result<_, Text>>()?;
         if let Some(scope) = &mut applied.scope {
+            if let Some(body) = &mut scope.result_mutators {
+                for arg in &mut body.arguments { *arg = apply(arg)?; }
+            }
             for equality in &mut scope.type_equalities {
                 equality.subject = apply(&equality.subject)?;
                 equality.expected = apply(&equality.expected)?;

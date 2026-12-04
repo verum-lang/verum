@@ -199,7 +199,7 @@ impl TypeChecker {
                     continue;
                 }
                 let actual = self.elaborate_protocol_method(
-                    &[],
+                    &[], None,
                     &ProtocolConstraints::Unknown,
                     function,
                     true,

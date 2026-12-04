@@ -168,6 +168,7 @@ impl TypeChecker {
     pub(super) fn elaborate_protocol_method(
         &mut self,
         owner: &[GenericParam],
+        declaring_protocol: Option<&Text>,
         constraints: &ProtocolConstraints,
         method: &FunctionDecl,
         has_default: bool,
@@ -207,6 +208,30 @@ impl TypeChecker {
             };
             frame.insert(name.name.clone(), binder.declaration_type().map_err(|message| invalid(parameter.span, message))?);
             scope.binders.owner.push((position, binder));
+        }
+        let parameters = verum_ast::source_signature::result_mutator_parameters(method);
+        if has_default
+            && verum_ast::source_signature::needs_checked_consumed_default(method)
+            && !parameters.is_empty()
+            && let Some(declaring) = declaring_protocol
+        {
+            let arguments = scope
+                .binders
+                .owner
+                .iter()
+                .map(|(_, binder)| {
+                    binder
+                        .declaration_type()
+                        .map_err(|why| invalid(method.span, why))
+                })
+                .collect::<Result<_>>()?;
+            scope.result_mutators = Some(crate::protocol::ProtocolResultMutators {
+                protocol: declaring.clone(),
+                site: method.span,
+                arguments,
+                parameters,
+                checked: verum_ast::source_signature::checked_receiver_writes(method).cloned(),
+            });
         }
         let mut names = List::new();
         for parameter in &method.generics {
@@ -304,7 +329,7 @@ impl TypeChecker {
                     // Implementation input conditions are applied from the selected
                     // declaration, with its own method parameters in scope.
                     if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ImplementationParameterResults(_)
-                        | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_) | verum_ast::ty::WherePredicateKind::RetainedCallbackResults(_) | verum_ast::ty::WherePredicateKind::ConsumedFactoryResult(_)) {
+                        | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_) | verum_ast::ty::WherePredicateKind::RetainedCallbackResults(_) | verum_ast::ty::WherePredicateKind::ConsumedFactoryResult(_) | verum_ast::ty::WherePredicateKind::ReceiverWrites(_)) {
                         continue;
                     }
                     // A field-forwarding summary is consumed only after selecting this
@@ -454,22 +479,26 @@ impl TypeChecker {
                 };
                 scheme.callable_results.push(super::borrowed_callback_results::mapper_requirement(*condition, Type::Var(*variable)));
             }
-            if let Some(fact) = &scope.result_factory {
-                if !receiver.is_declared_self() && receiver.free_vars().is_empty() {
+            let projection_site = scope.result_factory.as_ref().map(|fact|fact.site)
+                .or_else(||scope.result_mutators.as_ref().map(|source|source.site));
+            if let Some(site) = projection_site
+                && !receiver.is_declared_self() && receiver.free_vars().is_empty() {
                     let substitution = crate::ty::Substitution::new();
                     let proof = super::call_obligations::CallProjectionScope {
-                        declaration: &scope.where_clauses, caller: None, arguments: &substitution, span: fact.site,
+                        declaration: &scope.where_clauses, caller: None, arguments: &substitution, span: site,
                     };
                     for bound in scope.protocol_bounds.values_mut().flat_map(|bounds| bounds.iter_mut()) {
                         for argument in bound.args.iter_mut().chain(bound.associated_types.values_mut()) {
                             *argument = self.resolve_call_output_projections(argument, &proof)?;
                         }
                     }
-                }
+            }
+            if let Some(fact) = &scope.result_factory {
                 if let Some(requirement) = self.result_factory_requirement(&scope, receiver, fact)? {
                     scheme.receiver_results.push(requirement);
                 }
             }
+            scheme.receiver_results.extend(self.default_mutator_requirements(&scope, receiver, &method.name)?);
             scheme.var_protocol_bounds = scope.protocol_bounds;
             scheme.where_clauses = scope.where_clauses;
             scheme.type_equalities = scope.type_equalities;

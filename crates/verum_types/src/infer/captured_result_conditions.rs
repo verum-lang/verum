@@ -472,6 +472,7 @@ impl TypeChecker {
         use crate::context::ReceiverResultRequirement;
         let mut requirements = self.applied_receiver_requirements(function)?;
         requirements.extend(self.borrowed_parameter_requirements(function, scheme)?);
+        requirements.extend(self.result_mutator_requirements(function, scheme)?);
         let mut selections: List<_> =
             verum_ast::source_signature::checked_receiver_results(function)
                 .unwrap_or_default()
@@ -606,6 +607,21 @@ impl TypeChecker {
         site: Span,
     ) -> crate::Result<()> {
         let subject = self.unifier.try_apply(&requirement.subject, site)?;
+        if matches!(
+            requirement.binding,
+            crate::context::ReceiverResultBinding::DefaultMutator { .. }
+        ) {
+            return self.check_default_mutator_parameter(requirement, &subject, site);
+        }
+        if let crate::context::ReceiverResultBinding::Mutator { arguments } = &requirement.binding {
+            return self.prove_result_mutator(
+                &subject,
+                &requirement.protocol,
+                &requirement.method,
+                arguments,
+                site,
+            );
+        }
         if let crate::context::ReceiverResultBinding::StaticFactory { input, arguments } = &requirement.binding {
             return self.prove_result_factory(requirement, &subject, input, arguments, site);
         }
@@ -799,6 +815,9 @@ impl TypeChecker {
         }
         for mut condition in instance.receiver_results {
             condition.subject = matcher.try_apply(&condition.subject, site)?;
+            if let crate::context::ReceiverResultBinding::Mutator{arguments} = &mut condition.binding {
+                for arg in arguments { *arg = matcher.try_apply(arg, site)?; }
+            }
             self.prove_receiver_result(&condition, site)?;
         }
         Ok(())
