@@ -499,8 +499,8 @@ fn shortest_distances<V, W>(vertices: List<V>, edges: List<Edge<V, W>>, start: V
         }
     }
 
-    let distances: List<(V, W)> = [(vertices[i], costs[slot_for[i]]) for i in reached];
-    Map.from_iter(distances.into_iter())
+    let distances: Map<V, W> = {vertices[i]: costs[slot_for[i]] for i in reached};
+    distances
 }
 
 // =============================================================================
