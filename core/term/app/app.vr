@@ -187,9 +187,13 @@ type AppPlan<Msg> is {
 
 implement<Msg> AppPlan<Msg> {
     fn new(work: AppWork<Msg>) -> AppPlan<Msg> {
-        let mut plan = AppPlan { nodes: List.new(), ready: Deque.new(), complete: false };
-        plan.add(-1, -1, work);
-        plan
+        let mut ready = Deque.new();
+        ready.push_back(0);
+        AppPlan {
+            nodes: [AppNode { parent: -1, successor: -1, children: 0, work: work }],
+            ready: ready,
+            complete: false,
+        }
     }
 
     fn add(&mut self, parent: Int, previous: Int, work: AppWork<Msg>) -> Int {
@@ -216,11 +220,10 @@ implement<Msg> AppPlan<Msg> {
         }
     }
 
-    fn commands(&mut self, id: Int, mut children: List<Command<Msg>>, sequential: Bool) {
+    fn commands(&mut self, id: Int, children: List<Command<Msg>>, sequential: Bool) {
         if children.is_empty() { self.finish(id); return; }
-        children.reverse();
         let mut previous = -1;
-        while let Maybe.Some(child) = children.pop() {
+        for child in children {
             let added = self.add(id, previous, AppWork.Cmd(child));
             if sequential { previous = added; }
         }

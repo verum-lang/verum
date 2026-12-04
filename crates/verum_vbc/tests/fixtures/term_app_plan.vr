@@ -1,0 +1,49 @@
+module core.term.app.app;
+
+fn first_message() -> Int { 4 }
+fn second_message() -> Int { 9 }
+
+fn children() -> List<Command<Int>> {
+    let first: Command<Int> = Command.Perform(first_message);
+    let second: Command<Int> = Command.Perform(second_message);
+    [first, second]
+}
+
+fn ready_message(plan: &mut AppPlan<Int>) -> Int {
+    let id = plan.ready.pop_front().unwrap_or(-1);
+    if id < 0 { return -1; }
+    match &plan.nodes[id].work {
+        AppWork.Cmd(Command.Perform(f)) => f(),
+        _ => -2,
+    }
+}
+
+fn check_plans(sequence: &mut AppPlan<Int>, batch: &mut AppPlan<Int>, empty: &mut AppPlan<Int>) -> Int {
+    if sequence.ready.pop_front().unwrap_or(-1) != 0 { return 1; }
+    sequence.commands(0, children(), true);
+    if ready_message(sequence) != 4 || !sequence.ready.is_empty() { return 2; }
+    sequence.finish(1);
+    if sequence.complete || ready_message(sequence) != 9 { return 3; }
+    sequence.finish(2);
+    if !sequence.complete || !sequence.ready.is_empty() { return 4; }
+
+    if batch.ready.pop_front().unwrap_or(-1) != 0 { return 5; }
+    batch.commands(0, children(), false);
+    if ready_message(batch) != 4 || ready_message(batch) != 9 { return 6; }
+    batch.finish(2);
+    if batch.complete { return 7; }
+    batch.finish(1);
+    if !batch.complete || !batch.ready.is_empty() { return 8; }
+
+    if empty.ready.pop_front().unwrap_or(-1) != 0 { return 9; }
+    let none: List<Command<Int>> = List.new();
+    empty.commands(0, none, true);
+    if empty.complete && empty.ready.is_empty() { 73 } else { 10 }
+}
+
+fn verify_child_order() -> Int {
+    let mut sequence: AppPlan<Int> = AppPlan.new(AppWork.Cmd(Command.Noop));
+    let mut batch: AppPlan<Int> = AppPlan.new(AppWork.Cmd(Command.Noop));
+    let mut empty: AppPlan<Int> = AppPlan.new(AppWork.Cmd(Command.Noop));
+    check_plans(&mut sequence, &mut batch, &mut empty)
+}

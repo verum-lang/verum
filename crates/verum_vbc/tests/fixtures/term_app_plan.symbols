@@ -1,0 +1,24 @@
+term/app/app.vr AppWork AppNode AppPlan AppPlan<Msg>.new AppPlan<Msg>.add AppPlan<Msg>.finish AppPlan<Msg>.commands
+term/app/command.vr Command
+term/app/subscription.vr Subscription
+mod.vr prelude
+base/mod.vr mount:List mount:Maybe
+collections/mod.vr mount:List
+time/mod.vr Instant Duration
+time/instant.vr Instant
+time/duration.vr Duration
+base/memory.vr Heap
+base/maybe.vr Maybe<T>.unwrap_or
+async/future.vr Future Future#poll
+async/stream.vr Stream Stream#poll_next
+async/poll.vr Poll
+async/waker.vr Context Waker RawWaker RawWakerVTable
+base/iterator.vr Iterator Iterator#next IntoIterator IntoIterator#into_iter
+base/protocols.vr Index Index#index IndexMut IndexMut#index_mut
+collections/deque.vr Deque<T>.len Deque<T>.is_empty
+collections/list.vr List List<T>.new List<T>.push List<T>.len List<T>.is_empty List<T>.grow List<T>.next_cap List<T>.resize_buffer list_max_len List<T>.index List<T>.index_mut Index<Int>@List<T>.index IndexMut<Int>@List<T>.index_mut
+collections/list.vr IntoList IntoIterator@List<T>.into_iter Iterator@IntoList<T>.next Drop@IntoList<T>.drop Drop@List<T>.drop List<T>.clear List<T>.truncate List<T>.free_buffer
+intrinsics/memory.vr list_storage_read list_storage_write list_storage_resize list_storage_stride ptr_read ptr_write
+base/primitives.vr Int.checked_mul
+base/protocols.vr Integer Numeric
+intrinsics/arithmetic.vr checked_mul mount:Integer mount:Maybe
