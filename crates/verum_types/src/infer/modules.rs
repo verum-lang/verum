@@ -17435,7 +17435,7 @@ impl TypeChecker {
         self.ctx.env.incoming_referent_parameter(source.binding)
     }
 
-    fn register_selected_protocol_member(
+    pub(super) fn register_selected_protocol_member(
         &mut self, span: Span, signature: &Type, method: &crate::protocol::ProtocolMethod,
         protocol: &Text, arguments: &[Type], receiver: &Type, expression: &Expr,
     ) -> Option<crate::type_registry::BoundMember> {

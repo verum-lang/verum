@@ -1,0 +1,38 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L1
+// @expected-exit: 73
+// @tags: types, protocol, closure
+
+module static_member_specialization;
+
+mount core.base.protocols.Zero;
+mount core.math.algebra.Semiring;
+
+type Seed is protocol { fn seed(x: Float) -> Self; };
+type Positive is { value: Float };
+type Negative is { value: Float };
+
+implement Seed for Positive { fn seed(x: Float) -> Positive { Positive { value: x } } }
+implement Seed for Negative { fn seed(x: Float) -> Negative { Negative { value: -x } } }
+
+fn zero<T: Zero>() -> T { T.zero() }
+fn inherited_zero<T: Semiring>() -> T { T.zero() }
+fn construct<T: Seed>(x: Float) -> T { T.seed(x) }
+
+fn make_zero() -> fn() -> Float { || -> Float { zero<Float>() } }
+fn make_inherited_zero() -> fn() -> Float { || -> Float { inherited_zero<Float>() } }
+fn make_positive() -> fn(Float) -> Positive { |x: Float| -> Positive { construct<Positive>(x) } }
+fn make_negative() -> fn(Float) -> Negative { |x: Float| -> Negative { construct<Negative>(x) } }
+
+fn probe_static_results() -> Int {
+    let first = make_positive();
+    let second = make_negative();
+    let identity = make_zero();
+    let inherited = make_inherited_zero();
+    if first(3.0).value == 3.0 && second(7.0).value == -7.0 && identity() == 0.0 && inherited() == 0.0 {
+        73
+    } else { 41 }
+}
+
+fn main() -> Int { probe_static_results() }

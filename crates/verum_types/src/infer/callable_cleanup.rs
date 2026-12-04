@@ -431,19 +431,20 @@ impl TypeChecker {
                 self.protocol_default_source(protocol, name)?
             }
         };
-        if declaration.params.len() != instance.parameters.len() + 1 || kind.is_some_and(|kind|
-            kind != crate::core_metadata::ReceiverKind::from_declaration(&declaration)) {
+        let declared_kind = crate::core_metadata::ReceiverKind::from_declaration(&declaration);
+        let static_call = kind == Some(crate::core_metadata::ReceiverKind::None);
+        if kind.is_some_and(|kind| kind != declared_kind)
+            || declaration.params.len() != instance.parameters.len() + usize::from(!static_call) {
             return None;
         }
-        let receiver = match declaration.params.first()?.kind {
-            Param::SelfValue | Param::SelfValueMut | Param::SelfOwn | Param::SelfOwnMut => {
-                receiver.clone()
-            }
-            Param::SelfRef => Type::reference(false, receiver.clone()),
-            Param::SelfRefMut => Type::reference(true, receiver.clone()),
-            _ => return None,
-        };
-        instance.receiver = Some(receiver);
+        if !static_call {
+            instance.receiver = Some(match declaration.params.first()?.kind {
+                Param::SelfValue | Param::SelfValueMut | Param::SelfOwn | Param::SelfOwnMut => receiver.clone(),
+                Param::SelfRef => Type::reference(false, receiver.clone()),
+                Param::SelfRefMut => Type::reference(true, receiver.clone()),
+                _ => return None,
+            });
+        }
         Some(CallObligation {
             span: site,
             target: (owner, Shared::new(declaration)),

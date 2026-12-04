@@ -1,0 +1,21 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L1
+// @expected-error: E400
+// @expected-error-count: 2
+// @tags: types, protocol, closure
+
+module static_member_specialization_fail;
+
+type Seed is protocol { fn seed() -> Self; };
+type Delayed is { value: Int };
+
+async fn suspend_call() {}
+implement Seed for Delayed {
+    fn seed() -> Delayed { suspend_call(); Delayed { value: 7 } }
+}
+
+fn construct<T: Seed>() -> T { T.seed() }
+
+fn selected() -> fn() -> Delayed { || -> Delayed { construct<Delayed>() } }
+fn unknown<T: Seed>() -> fn() -> T { || -> T { construct<T>() } }

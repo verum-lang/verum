@@ -157,8 +157,9 @@ impl TypeChecker {
                 span,
             });
         }
-        let signature = self.unifier.apply(&signature);
-        let _ = self.type_registry.register_bound_member_target(span, signature, &selected.method, None, None);
+        self.register_selected_protocol_member(
+            span, &signature, &selected.method, &selected.owner, &selected.arguments, &ty, receiver,
+        );
         Ok(Some(super::InferResult {
             verified_consumed_payload: verified_factory,
             ..super::InferResult::method(result, Some(crate::core_metadata::ReceiverKind::None))
