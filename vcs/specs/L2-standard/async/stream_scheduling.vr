@@ -1,0 +1,92 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, stream, ownership
+// @description: Pending mapped work and skipped prefixes preserve source order and completion.
+// @expected-exit: 0
+module verification.stream_scheduling;
+
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt, StreamThen, StreamSkip, StreamSkipWhile};
+mount core.async.waker.{Context, noop_waker};
+mount core.base.maybe.Maybe;
+
+static mut created: Int = 0;
+static mut retired: Int = 0;
+static mut tested: Int = 0;
+
+type Feed is { position: Int };
+implement Stream for Feed {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> {
+        let position = self.position;
+        self.position += 1;
+        match position {
+            0 => Poll.Pending,
+            1 => Poll.Ready(Maybe.Some(3)),
+            2 => Poll.Ready(Maybe.Some(5)),
+            3 => Poll.Ready(Maybe.Some(7)),
+            4 => Poll.Ready(Maybe.Some(9)),
+            _ => Poll.Ready(Maybe.None),
+        }
+    }
+}
+
+type Step is { value: Int, polled: Bool };
+fn twice(value: Int) -> Step {
+    unsafe { created += 1; }
+    Step { value, polled: false }
+}
+implement Drop for Step {
+    fn drop(&mut self) { unsafe { retired += 1; } }
+}
+implement Future for Step {
+    type Output = Int;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+        if !self.polled { self.polled = true; return Poll.Pending; }
+        Poll.Ready(self.value * 2)
+    }
+}
+fn below_six(value: &Int) -> Bool { unsafe { tested += 1; } return *value < 6; }
+
+type Cursor<S> is { stream: S, cx: Context };
+fn next_mapped(c: &mut Cursor<StreamThen<Feed, fn(Int) -> Step, Step>>) -> Poll<Maybe<Int>> {
+    c.stream.poll_next(&mut c.cx)
+}
+fn next_skipped(c: &mut Cursor<StreamSkip<Feed>>) -> Poll<Maybe<Int>> { c.stream.poll_next(&mut c.cx) }
+fn next_suffix(c: &mut Cursor<StreamSkipWhile<Feed, fn(&Int) -> Bool>>) -> Poll<Maybe<Int>> {
+    c.stream.poll_next(&mut c.cx)
+}
+
+fn exercise(mapping: fn(Int) -> Step, predicate: fn(&Int) -> Bool) -> Int {
+    unsafe { created = 0; retired = 0; tested = 0; }
+    let wake = noop_waker();
+    {
+        let mut mapped = Cursor { stream: Feed { position: 0 }.then(mapping), cx: Context.from_waker(&wake) };
+        assert(next_mapped(&mut mapped) is Poll.Pending);
+        assert(unsafe { created } == 0);
+        assert(next_mapped(&mut mapped) is Poll.Pending);
+        assert(unsafe { created } == 1 && unsafe { retired } == 0);
+        assert(next_mapped(&mut mapped) is Poll.Ready(Maybe.Some(6)));
+        assert(unsafe { retired } == 1);
+        assert(next_mapped(&mut mapped) is Poll.Pending);
+        assert(unsafe { created } == 2 && unsafe { retired } == 1);
+    }
+    assert(unsafe { retired } == 2);
+    let mut skipped = Cursor { stream: Feed { position: 0 }.skip(2), cx: Context.from_waker(&wake) };
+    assert(next_skipped(&mut skipped) is Poll.Pending);
+    assert(next_skipped(&mut skipped) is Poll.Ready(Maybe.Some(7)));
+    assert(next_skipped(&mut skipped) is Poll.Ready(Maybe.Some(9)));
+    assert(next_skipped(&mut skipped) is Poll.Ready(Maybe.None));
+    let mut suffix = Cursor { stream: Feed { position: 0 }.skip_while(predicate), cx: Context.from_waker(&wake) };
+    assert(next_suffix(&mut suffix) is Poll.Pending);
+    assert(unsafe { tested } == 0);
+    assert(next_suffix(&mut suffix) is Poll.Ready(Maybe.Some(7)));
+    assert(next_suffix(&mut suffix) is Poll.Ready(Maybe.Some(9)));
+    assert(next_suffix(&mut suffix) is Poll.Ready(Maybe.None));
+    assert(unsafe { tested } == 3);
+    73
+}
+fn probe_order() -> Int { exercise(twice, below_six) }
+fn main() { assert_eq(probe_order(), 73); }

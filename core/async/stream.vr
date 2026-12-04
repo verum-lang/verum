@@ -1063,29 +1063,42 @@ public type StreamThen<S, F, Fut> is {
     pending: Maybe<Fut>,
 };
 
-implement<S: Stream, Fut: Future, F: fn(S.Item) -> Fut> Stream for StreamThen<S, F, Fut> {
+fn start_then<A, S: Stream<Item = A>, F: fn(A) -> Fut, Fut>(
+    source: &mut S, make: &F, pending: &mut Maybe<Fut>, cx: &mut Context,
+) -> Poll<Maybe<()>> {
+    match source.poll_next(cx) {
+        Poll.Ready(Maybe.Some(item)) => {
+            let previous: Maybe<Fut> = @intrinsic("replace", pending, Maybe.Some((*make)(item)));
+            core.base.memory.drop(previous);
+            Poll.Ready(Maybe.Some(()))
+        }
+        Poll.Ready(Maybe.None) => Poll.Ready(Maybe.None),
+        Poll.Pending => Poll.Pending,
+    }
+}
+
+fn poll_then<A, S: Stream<Item = A>, F: fn(A) -> Fut, Fut: Future>(
+    source: &mut S, make: &F, pending: &mut Maybe<Fut>, cx: &mut Context,
+) -> Poll<Maybe<Fut.Output>> {
+    let wake = cx.waker();
+    if pending.is_none() {
+        match start_then(source, make, pending, cx) {
+            Poll.Ready(Maybe.Some(_)) => {},
+            Poll.Ready(Maybe.None) => return Poll.Ready(Maybe.None),
+            Poll.Pending => return Poll.Pending,
+        }
+    }
+    match poll_slot(pending, wake) {
+        Maybe.Some(value) => Poll.Ready(Maybe.Some(value)),
+        Maybe.None => Poll.Pending,
+    }
+}
+
+implement<A, S: Stream<Item = A>, Fut: Future, F: fn(A) -> Fut> Stream for StreamThen<S, F, Fut> {
     type Item = Fut.Output;
 
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Fut.Output>> {
-        loop {
-            if let Maybe.Some(ref mut fut) = self.pending {
-                match fut.poll(cx) {
-                    Poll.Ready(output) => {
-                        self.pending = Maybe.None;
-                        return Poll.Ready(Maybe.Some(output));
-                    }
-                    Poll.Pending => return Poll.Pending,
-                }
-            }
-
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    self.pending = Maybe.Some((self.f)(item));
-                }
-                Poll.Ready(Maybe.None) => return Poll.Ready(Maybe.None),
-                Poll.Pending => return Poll.Pending,
-            }
-        }
+        poll_then(&mut self.stream, &self.f, &mut self.pending, cx)
     }
 }
 
@@ -1211,21 +1224,19 @@ public type StreamSkip<S> is {
     remaining: Int,
 };
 
+fn poll_skipped<S: Stream>(source: &mut S, remaining: &mut Int, cx: &mut Context) -> Poll<Maybe<S.Item>> {
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(_)) if *remaining > 0 => { *remaining -= 1; }
+            result => return result,
+        }
+    }
+}
+
 implement<S: Stream> Stream for StreamSkip<S> {
     type Item = S.Item;
-
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        while self.remaining > 0 {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(_)) => {
-                    self.remaining = self.remaining - 1;
-                }
-                Poll.Ready(Maybe.None) => return Poll.Ready(Maybe.None),
-                Poll.Pending => return Poll.Pending,
-            }
-        }
-
-        self.stream.poll_next(cx)
+        poll_skipped(&mut self.stream, &mut self.remaining, cx)
     }
 }
 
@@ -1235,25 +1246,30 @@ public type StreamSkipWhile<S, F> is {
     pred: Maybe<F>,
 };
 
-implement<S: Stream, F: fn(&S.Item) -> Bool> Stream for StreamSkipWhile<S, F> {
-    type Item = S.Item;
-
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    if let Maybe.Some(ref pred) = self.pred {
-                        if pred(&item) {
-                            continue;
-                        }
-                        self.pred = Maybe.None;
-                    }
-                    return Poll.Ready(Maybe.Some(item));
-                }
-                Poll.Ready(Maybe.None) => return Poll.Ready(Maybe.None),
-                Poll.Pending => return Poll.Pending,
+fn poll_after_prefix<A, S: Stream<Item = A>, F: fn(&A) -> Bool>(
+    source: &mut S, predicate: &mut Maybe<F>, cx: &mut Context,
+) -> Poll<Maybe<A>> {
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                let skip = match predicate {
+                    Maybe.Some(ref pred) => accepts_item(pred, &item),
+                    Maybe.None => false,
+                };
+                if skip { continue; }
+                core.base.memory.drop(predicate.take());
+                return Poll.Ready(Maybe.Some(item));
             }
+            Poll.Ready(Maybe.None) => return Poll.Ready(Maybe.None),
+            Poll.Pending => return Poll.Pending,
         }
+    }
+}
+
+implement<A, S: Stream<Item = A>, F: fn(&A) -> Bool> Stream for StreamSkipWhile<S, F> {
+    type Item = A;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
+        poll_after_prefix(&mut self.stream, &mut self.pred, cx)
     }
 }
 
