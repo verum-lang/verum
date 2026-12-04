@@ -132,6 +132,23 @@ implement TransportParams {
         TransportParams.endpoint_advertisement(10_485_760_u64, 1_048_576_u64, 128_u64, 4_u64)
     }
 
+    /// Advertise the server's idle deadline and peer-initiated bidirectional stream limit.
+    pub(in core.net) fn set_server_receive_limits(
+        &mut self, idle_timeout: &Duration, peer_bidi_streams: Int,
+    ) -> Result<(), TpError> {
+        let nanos = idle_timeout.as_nanos();
+        if nanos < 0 { return Result.Err(TpError.InvalidValue("negative idle timeout")); }
+        if peer_bidi_streams < 0 || (peer_bidi_streams as UInt64) > MAX_STREAMS_LIMIT {
+            return Result.Err(TpError.InvalidValue("bidirectional stream limit out of range"));
+        }
+        // QUIC encodes milliseconds. Round a positive fraction up so that a
+        // sub-millisecond deadline cannot accidentally disable the timer.
+        let millis = nanos / 1_000_000;
+        self.max_idle_timeout_ms = (millis + (if nanos % 1_000_000 == 0 { 0 } else { 1 })) as UInt64;
+        self.initial_max_streams_bidi = peer_bidi_streams as UInt64;
+        Result.Ok(())
+    }
+
     fn endpoint_advertisement(
         connection_bytes: UInt64, stream_bytes: UInt64, stream_count: UInt64, cid_limit: UInt64,
     ) -> TransportParams {

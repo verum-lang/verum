@@ -43,6 +43,9 @@ module core.net.h3.server;
 mount core.collections.list.{List};
 mount core.time.duration.{Duration};
 mount core.net.addr.{SocketAddr};
+mount core.net.quic.transport.abstraction.RealUdpTransport;
+mount core.net.quic.transport.listener.ServerListener;
+mount core.net.quic.transport_params.TransportParams;
 mount core.net.h3.{
     H3Connection, H3Settings, H3Request, H3Response, H3Error, StreamWrite,
     H3Role,
@@ -148,11 +151,8 @@ public type H3Handler is protocol {
 // =============================================================================
 
 public type H3Server is {
-    local_addr: SocketAddr,
-    opts:       ServerOptions,
-    /// Alive connections keyed by peer CID — the integration layer
-    /// manages this against QuicListener in the full wire-up.
-    active:     List<H3Connection>,
+    listener: ServerListener,
+    settings: H3Settings,
 };
 
 public type H3ServerError is
@@ -201,17 +201,27 @@ implement H3Server {
     /// Bind a UDP socket + prepare the accept loop. The returned
     /// server is idle until `run` / `run_with` drives it.
     pub async fn bind(addr_text: &Text, opts: ServerOptions) -> Result<H3Server, H3ServerError> {
-        let addr = SocketAddr.from_text(addr_text.clone())
-            .map_err(|_| H3ServerError.Bind(Text.from(f"parse addr {addr_text}")))?;
-        // UDP socket creation + QUIC listener attach are in the
-        // transport integration layer (wires through `core.net.quic.
-        // connection.QuicListener` once the pure-Verum transport
-        // fully lands). The server value is ready to `run`.
-        Result.Ok(H3Server {
-            local_addr: addr,
-            opts:       opts,
-            active:     [],
-        })
+        let addr = SocketAddr.from_text(addr_text)
+            .map_err(|_| H3ServerError.Bind(f"parse addr {addr_text}"))?;
+        let ServerOptions { cert_chain, signer, alpn_prefs, accepted_groups, suites, dhe_pool,
+                            idle_timeout, max_concurrent_requests, settings } = opts;
+        let mut params = TransportParams.server_defaults();
+        params.set_server_receive_limits(&idle_timeout, max_concurrent_requests)
+            .map_err(|error| H3ServerError.Bind(f"{error}"))?;
+        let config = ServerConfig.new(cert_chain, signer, dhe_pool, accepted_groups, alpn_prefs, suites);
+        let transport = RealUdpTransport.bind(&addr).await
+            .map_err(|error| H3ServerError.Bind(f"{error}"))?;
+        let listener = ServerListener.from_transport(transport, config, params, 0_u64);
+        Result.Ok(H3Server { listener, settings })
+    }
+
+    /// Return the bound UDP address, including the port assigned for port zero.
+    public fn local_addr(&self) -> SocketAddr { self.listener.local_addr() }
+
+    /// Release the listening endpoint and all of its connections.
+    pub async fn close(self) -> Result<(), H3ServerError> {
+        let H3Server { listener, settings: _ } = self;
+        listener.close().await.map_err(|error| H3ServerError.Transport(f"{error}"))
     }
 
     /// Run the accept loop with a closure-based handler. Each request
@@ -251,7 +261,7 @@ implement H3Server {
         // Integration layer: block on QUIC listener accept, then wrap
         // the settled connection in `H3Connection.new_server`. Full
         // wire-up lands with the end-to-end pipeline.
-        Result.Ok(H3Connection.new_server(self.opts.settings))
+        Result.Ok(H3Connection.new_server(self.settings.clone()))
     }
 
     async fn drive_connection<F>(

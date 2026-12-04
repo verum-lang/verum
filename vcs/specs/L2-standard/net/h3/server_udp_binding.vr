@@ -1,0 +1,53 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: http3, quic, udp, loopback
+// @expected-exit: 0
+module app.h3_binding;
+
+mount core.base.memory.Heap;
+mount core.net.h3.server.{H3Server, H3ServerError, ServerOptions};
+mount core.net.quic.transport.{RealUdpTransport, UdpTransport};
+mount core.net.tls13.error.TlsError;
+mount core.net.tls13.handshake.server_sm.CertSigner;
+mount core.net.tls13.sig_scheme.SignatureScheme;
+mount core.time.duration.Duration;
+
+type BindSigner is ();
+
+implement CertSigner for BindSigner {
+    fn scheme(&self) -> SignatureScheme { panic("binding must not start a TLS handshake") }
+    fn sign(&self, _scheme: SignatureScheme, _data: &[Byte]) -> Result<List<Byte>, TlsError> {
+        panic("binding must not sign a message")
+    }
+}
+
+fn options() -> ServerOptions {
+    ServerOptions.from_cert([], Heap.new(BindSigner()) as Heap<dyn CertSigner>)
+}
+
+async fn probe_port() -> Int {
+    let any: Text = "127.0.0.1:0";
+    let server = H3Server.bind(&any, options()).await.unwrap();
+    let address = server.local_addr();
+    assert(address.port() > 0);
+    assert(RealUdpTransport.bind(&address).await.is_err());
+    server.close().await.unwrap();
+    let rebound = RealUdpTransport.bind(&address).await.unwrap();
+    assert_eq(rebound.local_addr().port(), address.port());
+    rebound.close().await.unwrap();
+    73
+}
+
+async fn probe_invalid() -> Int {
+    let invalid: Text = "127.0.0.1:70000";
+    assert(H3Server.bind(&invalid, options()).await is Result.Err(H3ServerError.Bind(_)));
+    let any: Text = "127.0.0.1:0";
+    let opts = options().with_idle_timeout(Duration.from_nanos(-1));
+    assert(H3Server.bind(&any, opts).await is Result.Err(H3ServerError.Bind(_)));
+    73
+}
+
+async fn main() -> Int {
+    if probe_port().await == 73 && probe_invalid().await == 73 { 0 } else { 1 }
+}

@@ -178,10 +178,17 @@ implement ServerListener {
         max_connections: UInt64,
     ) -> Result<ServerListener, ListenerError> {
         let transport = RealUdpTransport.bind(addr).await.map_err(|e| ListenerError.Bind(e))?;
-        Result.Ok(ServerListener {
+        Result.Ok(ServerListener.from_transport(transport, tls_config, transport_params, max_connections))
+    }
+
+    pub(in core.net) fn from_transport(
+        transport: RealUdpTransport, tls_config: ServerConfig,
+        transport_params: TransportParams, max_connections: UInt64,
+    ) -> ServerListener {
+        ServerListener {
             transport: transport, credentials: Shared.new(tls_config), transport_params: transport_params,
             connections: [], pending_accepts: [], max_connections: max_connections,
-        })
+        }
     }
 
     /// Drive the shared socket until a previously unaccepted TLS session is ready.
