@@ -193,6 +193,83 @@ impl TypeChecker {
         Ok(())
     }
 
+    /// Expand each omitted argument in the lexical scope of its declaration.
+    /// Two slots may have the same actual type but select different protocols.
+    pub(super) fn fill_nominal_defaults(
+        &mut self,
+        key: &Text,
+        defaults: &[Type],
+        arguments: &mut List<Type>,
+        span: Span,
+    ) -> Result<()> {
+        use crate::ty::{Substitution, TypeVar, ValueTerm};
+
+        let mut names = indexmap::IndexMap::new();
+        let slots: List<Type> = match self.ctx.lookup_type(&format!("__type_params_{key}")) {
+            Some(Type::Record(parameters)) => parameters.iter().map(|(name, role)| {
+                let slot = match role {
+                    Type::Var(_) | Type::Meta { value: ValueTerm::Parameter(_), .. } => role.clone(),
+                    _ => Type::Var(TypeVar::fresh()),
+                };
+                names.insert(name.clone(), slot.clone());
+                slot
+            }).collect(),
+            _ => match self.ctx.lookup_type(&format!("__type_var_order_{key}")) {
+                Some(Type::Tuple(slots)) => slots.clone(),
+                _ => return Err(refusal(span, "nominal defaults lack a declaration parameter roster")),
+            },
+        };
+
+        let mut supplied = arguments.iter().filter(|ty| !matches!(ty, Type::Lifetime { .. }));
+        let projected = defaults.iter().skip(supplied.clone().count())
+            .any(|ty| self.has_associated_projection(ty));
+        let requirements = if projected { self.nominal_application_requirements(key, &slots, span)? } else { None };
+        let declaration = requirements.as_ref().map(|req| req.protocols.as_slice()).unwrap_or_default();
+        let caller = projected.then(|| self.caller_protocol_premises());
+        let mut prefix = Substitution::new();
+        let mut inferred = List::new();
+
+        for (index, slot) in slots.iter().enumerate() {
+            let actual = if let Some(argument) = supplied.next() {
+                argument.clone()
+            } else {
+                let template = self.substitute_declared_named_slots(&defaults[index], &names)
+                    .map_err(|error| refusal(span, error))?;
+                let used_types = template.free_vars();
+                let used_values = template.value_ids();
+                if slots.iter().skip(index).any(|slot| match slot {
+                    Type::Var(id) => used_types.contains(id),
+                    Type::Meta { value: ValueTerm::Parameter(id), .. } => used_values.contains(id),
+                    _ => false,
+                }) {
+                    return Err(refusal(span, "a nominal type default requires an earlier parameter"));
+                }
+                let actual = if self.has_associated_projection(&template) {
+                    self.resolve_call_output_projections(
+                        &template,
+                        &super::call_obligations::CallProjectionScope {
+                            declaration, caller: caller.as_ref().map(|premises| premises.as_slice()),
+                            arguments: &prefix, span,
+                        },
+                    )?
+                } else {
+                    template.try_apply_subst(&prefix).map_err(|error| refusal(span, error))?
+                };
+                inferred.push(actual.clone());
+                actual
+            };
+            match slot {
+                Type::Var(id) => { prefix.insert(*id, actual); }
+                Type::Meta { value: ValueTerm::Parameter(id), .. } => {
+                    prefix.value_bindings.insert(*id, actual);
+                }
+                _ => {}
+            }
+        }
+        arguments.extend(inferred);
+        Ok(())
+    }
+
     fn nominal_application_requirements(
         &mut self, key: &Text, arguments: &[Type], span: Span,
     ) -> Result<Option<NominalPremises>> {

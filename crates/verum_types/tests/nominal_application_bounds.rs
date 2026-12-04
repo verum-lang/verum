@@ -589,3 +589,20 @@ fn a_concrete_prerequisite_can_exclude_a_competing_associated_assignment() {
         }
     }
 }
+
+#[test]
+fn sum_defaults_only_refer_to_completed_parameters() {
+    accepted("type Choice<A,B=A> is Empty | Known(B);
+        fn read(x:Choice<Int>)->Int { match x { Choice.Empty=>0, Choice.Known(n)=>n } }");
+    for declaration in [
+        "type Bad<A,B=C,C=Int> is { value:B };",
+        "type Bad<A,B=B> is { value:B };",
+    ] {
+        let source = format!("{declaration} fn read(x:Bad<Int>)->Int {{ x.value }}");
+        for owner in [None, Some("demo")] {
+            let diagnostics = errors(&source, owner);
+            assert!(diagnostics.iter().any(|issue| issue.contains("requires an earlier parameter")),
+                "{owner:?}: {diagnostics:?}");
+        }
+    }
+}

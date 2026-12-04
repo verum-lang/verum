@@ -3,6 +3,8 @@
 mod consumed_static_factory;
 #[path = "fixtures/retained_cursor_items.rs"]
 mod retained_cursor_items;
+#[path = "fixtures/nominal_prefix_defaults.rs"]
+mod nominal_prefix_defaults;
 #[path = "fixtures/reborrowed_field_calls.rs"]
 mod reborrowed_field_calls;
 #[path = "fixtures/shared_receiver_results.rs"]

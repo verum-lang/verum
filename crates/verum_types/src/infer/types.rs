@@ -1312,9 +1312,8 @@ fn substitute_refinement_binder(
                             .skip(supplied)
                             .all(|d| !matches!(d, Type::Unknown))
                     {
-                        for d in defaults.iter().skip(supplied) {
-                            type_args.push(d.clone());
-                        }
+                        let defaults = defaults.clone();
+                        self.fill_nominal_defaults(type_name, &defaults, &mut type_args, ast_ty.span)?;
                     }
                 }
                 if let Some(expected_count) = expected {
