@@ -1,0 +1,30 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, distributed, process
+module external.ordered_process_members;
+mount core.base.env.set_var;
+mount core.math.distributed.{ProcessGroup, current_rank, world_size};
+fn probe_world_participant() -> Int {
+    let group = ProcessGroup.world();
+    if world_size() != 2 || group.size() != 2 || current_rank() != 1 || group.rank() != 1 { return 1; }
+    let ranks: List<USize> = [1,0];
+    let reversed = ProcessGroup.from_ranks(ranks);
+    if reversed.size() == 2 && reversed.rank() == 0 && reversed.is_root() { 73 } else { 2 }
+}
+fn probe_configured_launch() -> Int {
+    let size_key: Text = "WORLD_SIZE";
+    let rank_key: Text = "RANK";
+    let mpi_size_key: Text = "OMPI_COMM_WORLD_SIZE";
+    let mpi_rank_key: Text = "OMPI_COMM_WORLD_RANK";
+    let size: Text = "2";
+    let rank: Text = "1";
+    set_var(&size_key, &size);
+    set_var(&rank_key, &rank);
+    set_var(&mpi_size_key, &size);
+    set_var(&mpi_rank_key, &rank);
+    probe_world_participant()
+}
+
+fn main() -> Int { assert(probe_configured_launch() == 73); 0 }

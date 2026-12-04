@@ -1,0 +1,29 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: math, distributed, collectives
+module external.local_collectives;
+mount core.math.distributed.{ProcessGroup, CollectiveReduceOp, current_rank, world_size, all_reduce, all_gather, reduce_scatter, broadcast, scatter, gather, barrier};
+mount core.math.tensor.DynTensor;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+
+fn probe_local_member() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let global: USize = current_rank();
+    let group = ProcessGroup.from_ranks(List.of(global));
+    if group.size() != 1 || group.rank() != 0 || !group.is_root() || world_size() <= global { return 1; }
+    let vals: [Float; 2] = [-1.25, 7.5];
+    let mut t = DynTensor<Float>.from_slice(&vals[..], &[2]);
+    all_reduce(&mut t, &group, CollectiveReduceOp.Sum);
+    broadcast(&mut t, global, &group);
+    if t.rank() != 1 || t.get(&[0]) != -1.25 || t.get(&[1]) != 7.5 { return 2; }
+    let stacked = all_gather(&t, &group);
+    if stacked.rank() != 2 || stacked.dim(0) != 1 || stacked.dim(1) != 2 || stacked.get(&[0,1]) != 7.5 { return 3; }
+    let root = gather(&t, global, &group).unwrap();
+    let part = scatter(&t, &group);
+    let reduced = reduce_scatter(&t, &group, CollectiveReduceOp.Max);
+    barrier(&group);
+    if root.get(&[0,0]) == -1.25 && part.get(&[1]) == 7.5 && reduced.get(&[0]) == -1.25 { 73 } else { 4 }
+}
+fn main() -> Int { assert(probe_local_member() == 73); 0 }

@@ -1,0 +1,18 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: multi-process collective transport is unavailable
+// @tags: math, distributed, collectives
+module external.missing_group_transport;
+mount core.base.env.set_var;
+mount core.math.distributed.{ProcessGroup, barrier};
+fn probe_remote() -> Int { let group = ProcessGroup.world(); barrier(&group); 73 }
+fn main() -> Int {
+    let size_key: Text = "WORLD_SIZE";
+    let rank_key: Text = "RANK";
+    let size: Text = "2";
+    let rank: Text = "1";
+    set_var(&size_key, &size);
+    set_var(&rank_key, &rank);
+    probe_remote()
+}

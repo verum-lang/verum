@@ -1,0 +1,14 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: duplicate process-group rank
+// @tags: math, distributed, process
+module external.duplicate_group_members;
+mount core.math.distributed.{ProcessGroup, current_rank};
+fn probe_duplicate_members() -> Int {
+    let current = current_rank();
+    let members: List<USize> = [current, current];
+    let group = ProcessGroup.from_ranks(members);
+    group.rank() as Int
+}
+fn main() -> Int { probe_duplicate_members() }

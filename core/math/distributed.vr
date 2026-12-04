@@ -47,7 +47,7 @@ mount core.time.{Duration};
 mount core.time.instant.{Instant};
 mount core.async.channel.{Channel};
 mount core.collections.slice.*;
-mount core.base.coercion.{IntCoercible};
+mount core.base.env.{var_opt};
 
 // =============================================================================
 // Process Group and Communication Backend
@@ -62,61 +62,105 @@ public type CommBackend is
     // DistributedMessage Passing Interface
     | MPI;
 
-// Process group for distributed communication
+// A world group can be large without allocating a contiguous list of rank IDs.
+type GroupMembership is World(USize) | Members(List<USize>);
+
 public type ProcessGroup is {
-    // Ranks in this group
-    ranks: List<USize>,
-    // Communication backend
-    backend: CommBackend,
-    // Group handle
-    handle: ProcessGroupHandle,
+    membership: GroupMembership,
+    world_rank: USize,
 };
 
-// IntCoercible (core.base.coercion) — ProcessGroup carries
-// rank-id integers (USize) and an opaque U64 handle that flow
-// through distributed-runtime call boundaries as Int values;
-// the marker opts the type into Int-context coercion.
-implement IntCoercible for ProcessGroup {}
+fn launch_number(text: &Text) -> USize {
+    let digits = text.as_bytes();
+    assert(digits.len() > 0, "invalid process-group rank or size");
+    let mut value: USize = 0;
+    for i in 0..digits.len() {
+        let byte = digits[i];
+        assert(byte >= (48 as Byte) && byte <= (57 as Byte), "invalid process-group rank or size");
+        let digit = (byte - (48 as Byte)) as USize;
+        let product: Maybe<USize> = value.checked_mul(10);
+        let shifted: USize = product.expect("process-group rank or size overflows USize");
+        let sum: Maybe<USize> = shifted.checked_add(digit);
+        value = sum.expect("process-group rank or size overflows USize");
+    }
+    value
+}
 
-// Opaque process group handle
-type ProcessGroupHandle is (U64);
+fn launch_pair(size_key: Text, rank_key: Text) -> Maybe<(USize, USize)> {
+    let size_value = var_opt(&size_key);
+    let rank_value = var_opt(&rank_key);
+    match (size_value, rank_value) {
+        (Maybe.None, Maybe.None) => Maybe.None,
+        (Maybe.Some(size), Maybe.Some(rank)) => {
+            let count = launch_number(&size);
+            let process = launch_number(&rank);
+            assert(count > 0 && process < count, "process rank is outside the configured world");
+            Maybe.Some((count, process))
+        },
+        _ => panic("process-group size and rank must both be set"),
+    }
+}
+
+fn launch_group() -> (USize, USize) {
+    let worker = launch_pair("WORLD_SIZE", "RANK");
+    let mpi = launch_pair("OMPI_COMM_WORLD_SIZE", "OMPI_COMM_WORLD_RANK");
+    match (worker, mpi) {
+        (Maybe.Some((a, b)), Maybe.Some((c, d))) => {
+            assert(a == c && b == d, "conflicting process-group launcher settings");
+            (a, b)
+        },
+        (Maybe.Some(pair), Maybe.None) => pair,
+        (Maybe.None, Maybe.Some(pair)) => pair,
+        (Maybe.None, Maybe.None) => (1, 0),
+    }
+}
 
 implement ProcessGroup {
-    // Create a new process group from all ranks
     public fn world() -> Self {
-        @vbc(DIST_WORLD_GROUP)
+        let (size, rank) = launch_group();
+        ProcessGroup { membership: GroupMembership.World(size), world_rank: rank }
     }
 
-    // Create a process group from specific ranks
     public fn from_ranks(ranks: List<USize>) -> Self {
-        @vbc(DIST_NEW_GROUP, ranks)
+        let (size, rank) = launch_group();
+        assert(ranks.len() > 0, "process group must contain a rank");
+        for i in 0..ranks.len() {
+            assert(ranks[i] < size, "group rank is outside the configured world");
+            for j in 0..i { assert(ranks[i] != ranks[j], "duplicate process-group rank"); }
+        }
+        ProcessGroup { membership: GroupMembership.Members(ranks), world_rank: rank }
     }
 
-    // Get the number of processes in this group
     public fn size(&self) -> USize {
-        self.ranks.len()
+        match &self.membership {
+            GroupMembership.World(count) => *count,
+            GroupMembership.Members(ranks) => ranks.len() as USize,
+        }
     }
 
-    // Get the rank of the current process in this group
+    // Return the position of this process in the ordered group.
     public fn rank(&self) -> USize {
-        @vbc(DIST_GET_RANK, self)
+        match &self.membership {
+            GroupMembership.World(_) => self.world_rank,
+            GroupMembership.Members(ranks) => {
+                for i in 0..ranks.len() { if ranks[i] == self.world_rank { return i as USize; } }
+                panic("current process is outside this group")
+            },
+        }
     }
 
-    // Check if this process is the root (rank 0)
-    public fn is_root(&self) -> Bool {
-        self.rank() == 0
+    public fn is_root(&self) -> Bool { self.rank() == 0 }
+
+    // Inter-process tensor transfer requires a transport. The local execution
+    // path has exactly the calling process's contribution at this point.
+    fn require_local_collective(&self) {
+        let _ = self.rank();
+        assert(self.size() == 1, "multi-process collective transport is unavailable");
     }
 }
 
-// Get the current process rank in the world group
-public fn current_rank() -> USize {
-    ProcessGroup.world().rank()
-}
-
-// Get the world size (total number of processes)
-public fn world_size() -> USize {
-    ProcessGroup.world().size()
-}
+public fn current_rank() -> USize { ProcessGroup.world().rank() }
+public fn world_size() -> USize { ProcessGroup.world().size() }
 
 // =============================================================================
 // Reduction Operations
@@ -148,59 +192,42 @@ public type CollectiveReduceOp is
 // Collective Operations
 // =============================================================================
 
-// All-reduce: reduce across all ranks, result on all ranks
-// T_out[i] = op(T_0[i], T_1[i], ..., T_{n-1}[i]) for all ranks
-public fn all_reduce<T>(
-    t: &mut DynTensor<T>,
-    group: &ProcessGroup,
-    op: CollectiveReduceOp,
-) {
-    @vbc(COLLECTIVE_ALL_REDUCE, t, group, op)
+// In a singleton group all reductions keep the one supplied value.
+public fn all_reduce<T>(t: &mut DynTensor<T>, group: &ProcessGroup, op: CollectiveReduceOp) {
+    group.require_local_collective();
 }
 
-// All-gather: gather tensors from all ranks to all ranks
-// Result: concatenated tensors from all ranks
-public fn all_gather<T>(
-    t: &DynTensor<T>,
-    group: &ProcessGroup,
-) -> DynTensor<T> {
-    @vbc(COLLECTIVE_ALL_GATHER, t, group)
+// Gather adds the participant axis even when it has just one member.
+fn one_gathered_tensor<T>(t: &DynTensor<T>) -> DynTensor<T> {
+    let mut shape: List<USize> = List.of(1 as USize);
+    for i in 0..t.rank() { shape.push(t.dim(i)); }
+    t.reshape(shape.as_slice())
 }
 
-// Reduce-scatter: reduce then scatter result
-// Each rank gets a different portion of the reduced result
-public fn reduce_scatter<T>(
-    t: &DynTensor<T>,
-    group: &ProcessGroup,
-    op: CollectiveReduceOp,
-) -> DynTensor<T> {
-    @vbc(COLLECTIVE_REDUCE_SCATTER, t, group, op)
+public fn all_gather<T>(t: &DynTensor<T>, group: &ProcessGroup) -> DynTensor<T> {
+    group.require_local_collective();
+    one_gathered_tensor(t)
 }
 
-// Broadcast: send tensor from src to all ranks
-public fn broadcast<T>(
-    t: &mut DynTensor<T>,
-    src: USize,
-    group: &ProcessGroup,
-) {
-    @vbc(COLLECTIVE_BROADCAST, t, src, group)
+public fn reduce_scatter<T>(t: &DynTensor<T>, group: &ProcessGroup, op: CollectiveReduceOp) -> DynTensor<T> {
+    group.require_local_collective();
+    t.reshape(t.shape())
 }
 
-// Scatter: send chunks from src to each rank
-public fn scatter<T>(
-    t: &DynTensor<T>,
-    group: &ProcessGroup,
-) -> DynTensor<T> {
-    @vbc(COLLECTIVE_SCATTER, t, group)
+public fn broadcast<T>(t: &mut DynTensor<T>, src: USize, group: &ProcessGroup) {
+    group.require_local_collective();
+    assert(src == group.world_rank, "broadcast source is outside the group");
 }
 
-// Gather: collect chunks from each rank to dst
-public fn gather<T>(
-    t: &DynTensor<T>,
-    dst: USize,
-    group: &ProcessGroup,
-) -> Maybe<DynTensor<T>> {
-    @vbc(COLLECTIVE_GATHER, t, dst, group)
+public fn scatter<T>(t: &DynTensor<T>, group: &ProcessGroup) -> DynTensor<T> {
+    group.require_local_collective();
+    t.reshape(t.shape())
+}
+
+public fn gather<T>(t: &DynTensor<T>, dst: USize, group: &ProcessGroup) -> Maybe<DynTensor<T>> {
+    group.require_local_collective();
+    assert(dst == group.world_rank, "gather destination is outside the group");
+    Maybe.Some(one_gathered_tensor(t))
 }
 
 // Point-to-point send
@@ -225,7 +252,7 @@ public fn recv_from<T>(src: USize) -> DynTensor<T> {
 
 // Barrier synchronization
 public fn barrier(group: &ProcessGroup) {
-    @vbc(COLLECTIVE_BARRIER, group)
+    group.require_local_collective()
 }
 
 // =============================================================================
@@ -856,7 +883,6 @@ public type DistributedMessage<A> is (A);
 public type ActorMesh<A, DIMS: meta MeshDims> is {
     actors: List<ActorHandle<A>>,
     topology: MeshTopology<DIMS>,
-    process_group: ProcessGroup,
 };
 
 // Actor protocol
@@ -888,7 +914,6 @@ implement<A: Actor, DIMS: meta MeshDims> ActorMesh<A, DIMS> {
         ActorMesh {
             actors,
             topology: MeshTopology.new(),
-            process_group: ProcessGroup.from_ranks((0..total).collect()),
         }
     }
 
@@ -898,7 +923,6 @@ implement<A: Actor, DIMS: meta MeshDims> ActorMesh<A, DIMS> {
         ActorMesh {
             actors: indices.iter().map(|&i| self.actors[i].clone()).collect(),
             topology: self.topology.clone(),
-            process_group: ProcessGroup.from_ranks(indices),
         }
     }
 
