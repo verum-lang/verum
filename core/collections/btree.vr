@@ -180,7 +180,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     /// assert_eq(map.insert(37, "a"), Maybe.None);
     /// assert_eq(map.insert(37, "b"), Maybe.Some("a"));
     /// ```
-    public fn insert(&mut self, key: K, value: V) -> Maybe<V> {
+    public fn insert(@noescape &mut self, key: K, value: V) -> Maybe<V> {
         if self.root.is_none() {
             self.root = Maybe.Some(BTreeNode<K, V>.allocate(true));
         }
@@ -940,7 +940,7 @@ implement<K: Ord, V> BTreeNode<K, V> {
     }
 
     /// Split a full child and continue in the half containing the incoming key.
-    fn split_child(parent: &mut BTreeNode<K, V>, at: Int, order: Ordering,
+    fn split_child(@noescape parent: &mut BTreeNode<K, V>, at: Int, order: Ordering,
                    mut storage: Heap<BTreeNode<K, V>>, incoming: K, entry: V) -> Maybe<V> {
         let right = storage.as_mut();
         {
@@ -974,7 +974,7 @@ implement<K: Ord, V> BTreeNode<K, V> {
         prior
     }
 
-    fn insert_root(root: &mut Heap<BTreeNode<K, V>>, key: K, value: V) -> Maybe<V> {
+    fn insert_root(@noescape root: &mut Heap<BTreeNode<K, V>>, key: K, value: V) -> Maybe<V> {
         if root.keys.len() == MAX_KEYS {
             let order = key.cmp(&root.keys[MIN_KEYS]);
             let sibling = BTreeNode<K, V>.allocate(root.is_leaf);
@@ -1164,7 +1164,7 @@ implement<K: Ord, V> BTreeNode<K, V> {
         }
     }
 
-    fn insert_node(node: &mut BTreeNode<K, V>, key: K, value: V) -> Maybe<V> {
+    fn insert_node(@noescape node: &mut BTreeNode<K, V>, key: K, value: V) -> Maybe<V> {
         let (at, found) = BTreeNode<K, V>.position(node, &key);
         if found {
             let prior = node.values.remove(at);
@@ -1698,9 +1698,7 @@ implement<T: Ord> BTreeSet<T> {
 
     /// Returns true if the value was newly inserted.
     /// Returns false if the set already contained this value.
-    public fn insert(&mut self, value: T) -> Bool
-    where T: Clone
-    {
+    public fn insert(&mut self, value: T) -> Bool {
         self.map.insert(value, ()).is_none()
     }
 
@@ -2177,12 +2175,9 @@ implement<T: Ord> BTreeSet<T> {
     /// // drain yields 1, 2, 3 in sorted order
     /// assert_eq(set.len(), 0);
     /// ```
-    public fn drain(&mut self) -> BTreeSetDrain<T>
-    where T: Clone
-    {
-        let elements = self.to_list();
-        self.clear();
-        BTreeSetDrain { elements: elements, idx: 0 }
+    public fn drain(&mut self) -> BTreeSetDrain<T> {
+        let owned = replace(self, BTreeSet<T>.new());
+        owned.into_iter()
     }
 
     /// Returns true if any element satisfies the predicate.
@@ -2424,7 +2419,7 @@ public type BTreeMapDrain<K: Ord, V> is {
 implement<K: Ord, V> Iterator for BTreeMapDrain<K, V> {
     type Item = (K, V);
 
-    fn next(&mut self) -> Maybe<(K, V)> {
+    fn next(@noescape &mut self) -> Maybe<(K, V)> {
         if self.keys.is_empty() { return Maybe.None; }
         let at = self.keys.len() - 1;
         let key = self.keys.remove(at);
@@ -2455,24 +2450,19 @@ implement<K: Ord, V> IntoIterator for BTreeMapDrain<K, V> {
 /// The set is already empty when this iterator is created.
 public type BTreeSetDrain<T: Ord> is {
     elements: List<T>,
-    idx: Int,
 };
 
 implement<T: Ord> Iterator for BTreeSetDrain<T> {
     type Item = T;
 
-    fn next(&mut self) -> Maybe<T> {
-        if self.idx < self.elements.len() {
-            let i = self.idx;
-            self.idx = self.idx + 1;
-            Maybe.Some(self.elements[i].clone())
-        } else {
-            Maybe.None
-        }
+    fn next(@noescape &mut self) -> Maybe<T> {
+        if self.elements.is_empty() { return Maybe.None; }
+        let at = self.elements.len() - 1;
+        Maybe.Some(self.elements.remove(at))
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
-        let remaining = self.elements.len() - self.idx;
+        let remaining = self.elements.len();
         (remaining, Maybe.Some(remaining))
     }
 }
@@ -2590,7 +2580,7 @@ implement<K: Ord, V> ExactSizeIterator for BTreeMapDrain<K, V> {
 }
 
 implement<T: Ord> ExactSizeIterator for BTreeSetDrain<T> {
-    fn len(&self) -> Int { self.elements.len() - self.idx }
+    fn len(&self) -> Int { self.elements.len() }
 }
 
 // =============================================================================
@@ -2656,11 +2646,11 @@ implement<T: Ord> FromIterator<T> for BTreeSet<T> {
 
 /// Allows `for (k, v) in map { ... }` usage.
 implement<K: Ord, V> IntoIterator for BTreeMap<K, V> {
-    type Item = (&K, &V);
-    type IntoIter = BTreeMapIter<K, V>;
+    type Item = (K, V);
+    type IntoIter = BTreeMapDrain<K, V>;
 
-    fn into_iter(self) -> BTreeMapIter<K, V> {
-        self.iter()
+    fn into_iter(self) -> BTreeMapDrain<K, V> {
+        self.into_columns(true)
     }
 }
 
@@ -2676,11 +2666,14 @@ implement<K: Ord, V> IntoIterator for &BTreeMap<K, V> {
 
 /// Allows `for x in set { ... }` usage.
 implement<T: Ord> IntoIterator for BTreeSet<T> {
-    type Item = &T;
-    type IntoIter = BTreeSetIter<T>;
+    type Item = T;
+    type IntoIter = BTreeSetDrain<T>;
 
-    fn into_iter(self) -> BTreeSetIter<T> {
-        self.iter()
+    fn into_iter(self) -> BTreeSetDrain<T> {
+        let BTreeSet { map } = self;
+        let BTreeMapDrain { keys, values } = map.into_columns(true);
+        drop(values);
+        BTreeSetDrain { elements: keys }
     }
 }
 

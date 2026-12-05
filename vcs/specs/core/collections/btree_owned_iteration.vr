@@ -1,0 +1,120 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, ownership
+
+module btree_owned_iteration;
+mount core.base.iterator.{IntoIterator, Iterator, ExactSizeIterator};
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{Drop, Eq, Ord, PartialEq};
+mount core.collections.btree.{BTreeMap, BTreeMapDrain, BTreeSet};
+
+// SAFETY: the single-threaded parcel probe resets and reads this counter around one traversal.
+static mut retired: Int = 0;
+type affine Key is { order: Int, serial: Int };
+type affine Parcel is { weight: Int };
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Self) -> Bool { self.order == other.order }
+}
+implement Eq for Key {}
+implement Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering { other.order.cmp(&self.order) }
+}
+implement Drop for Parcel {
+    fn drop(&mut self) { unsafe { retired = retired + self.weight; } }
+}
+
+fn probe_map_items() -> Int {
+    unsafe { retired = 0; };
+    let mut tree: BTreeMap<Key, Parcel> = BTreeMap.new();
+    let mut at = 0;
+    while at < 29 {
+        let n = (at * 13) % 29;
+        tree.insert(Key { order: n, serial: n + 100 }, Parcel { weight: n + 1 });
+        at = at + 1;
+    }
+    {
+        let mut items = tree.into_iter();
+        if items.len() != 29 { return 1; }
+        let mut n = 28;
+        while n >= 23 {
+            let (key, value) = items.next().unwrap();
+            if key.order != n || key.serial != n + 100 || value.weight != n + 1 { return 2; }
+            drop(value);
+            n = n - 1;
+        }
+        if items.len() != 23 { return 3; }
+    }
+    if (unsafe { retired }) != 435 { return 4; }
+    73
+}
+
+fn probe_set_items() -> Int {
+    let mut tree: BTreeSet<Key> = BTreeSet.new();
+    let mut i = 0;
+    while i < 29 {
+        let n = (i * 13) % 29;
+        tree.insert(Key { order: n, serial: n + 100 });
+        i = i + 1;
+    }
+    {
+        let mut items = tree.drain();
+        let mut n = 29;
+        let mut ends = 0;
+        while ends < 2 {
+            match items.next() {
+                Maybe.Some(key) => {
+                    if ends != 0 || n == 0 { return 1; }
+                    n = n - 1;
+                    if key.order != n || key.serial != n + 100 { return 2; }
+                }
+                Maybe.None => {
+                    if n != 0 || items.len() != 0 { return 3; }
+                    ends = ends + 1;
+                }
+            }
+        }
+    }
+    if !tree.is_empty() { return 4; }
+    tree.insert(Key { order: 1, serial: 73 });
+    let mut fresh = tree.into_iter();
+    fresh.next().unwrap().serial
+}
+
+fn probe_shared_tree() -> Int {
+    let mut tree: BTreeMap<Int, Int> = BTreeMap.new();
+    tree.insert(20, 68);
+    tree.insert(5, 73);
+    let answer = {
+        let mut borrowed = tree.iter();
+        let (key, value) = borrowed.next().unwrap();
+        if *key != 5 { return 1; }
+        *value
+    };
+    if tree.get(&20) != Maybe.Some(&68) { return 2; }
+    answer
+}
+
+fn first_value(mut items: BTreeMapDrain<Int, &Int>) -> &Int {
+    let (key, value) = items.next().unwrap();
+    assert_eq(key, 5);
+    value
+}
+
+fn probe_stored_reference() -> Int {
+    let outside = 73;
+    let saved = {
+        let mut tree: BTreeMap<Int, &Int> = BTreeMap.new();
+        tree.insert(5, &outside);
+        first_value(tree.into_iter())
+    };
+    *saved
+}
+
+fn main() {
+    assert_eq(probe_stored_reference(), 73);
+    assert_eq(probe_map_items(), 73);
+    assert_eq(probe_set_items(), 73);
+    assert_eq(probe_shared_tree(), 73);
+}

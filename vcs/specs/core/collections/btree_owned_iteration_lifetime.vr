@@ -1,0 +1,22 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: collections, ownership
+// @expected-error: E312
+
+module btree_owned_iteration_lifetime;
+
+mount core.base.iterator.{IntoIterator, Iterator};
+mount core.collections.btree.{BTreeMap, BTreeMapDrain};
+
+fn first_value(mut items: BTreeMapDrain<Int, &Int>) -> &Int {
+    let (_, value) = items.next().unwrap();
+    value
+}
+
+fn leaked() -> &Int {
+    let short = 73;
+    let mut tree: BTreeMap<Int, &Int> = BTreeMap.new();
+    tree.insert(5, &short);
+    first_value(tree.into_iter())
+}
