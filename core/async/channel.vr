@@ -383,25 +383,36 @@ implement<T> ChannelInner<T> {
         }
     }
 
-    fn poll_shared(&self, ticket: &Shared<AtomicBool>, cx: &mut Context) -> Poll<Maybe<T>> {
-        if ticket.get().load(MemoryOrdering.Relaxed) { panic("receive future polled after completion"); }
-        let watch = ChannelWatch { ticket: ticket.clone(), waker: cx.waker().clone() };
+    fn arm_reader(&self, watch: ChannelWatch) {
         let mut previous: Maybe<ChannelWatch> = Maybe.None;
-        let item: Maybe<T> = {
+        {
             let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
-            if let Maybe.Some(i) = pending_watcher(&state.readers, ticket) { previous = state.readers.remove(i); }
-            let item: Maybe<T> = state.queue.pop_front();
-            if item.is_some() || self.closed.load(MemoryOrdering.Acquire) {
-                ticket.get().store(true, MemoryOrdering.Relaxed);
-            } else {
-                state.readers.push_back(watch);
+            if let Maybe.Some(i) = pending_watcher(&state.readers, &watch.ticket) {
+                previous = state.readers.remove(i);
             }
-            item
+            if state.queue.is_empty() && !self.closed.load(MemoryOrdering.Acquire) {
+                state.readers.push_back(watch);
+                return;
+            }
+        }
+        // Publication or close won the race between try_take and registration.
+        // Waking here schedules another poll after the queue lock was released.
+        watch.waker.wake_by_ref();
+    }
+
+    fn arm_close(&self, ticket: Shared<AtomicBool>, waker: Waker) -> Poll<()> {
+        let previous: Maybe<ChannelWatch> = {
+            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
+            if self.closed.load(MemoryOrdering.Acquire) { return Poll.Ready(()); }
+            let previous: Maybe<ChannelWatch> = match state.close_watcher(&ticket) {
+                Maybe.Some(i) => Maybe.Some(state.close_waiters.swap_remove(i)),
+                Maybe.None => Maybe.None,
+            };
+            state.close_waiters.push(ChannelWatch { ticket, waker });
+            previous
         };
         drop(previous);
-        if !ticket.get().load(MemoryOrdering.Relaxed) { return Poll.Pending; }
-        if item.is_some() { self.slots_freed(1); }
-        Poll.Ready(item)
+        Poll.Pending
     }
 
     fn cancel_reader(&self, ticket: &Shared<AtomicBool>) {
@@ -732,12 +743,8 @@ implement<T> Receiver<T> {
 
     // Explicit awaitable recv future (same semantics as using Receiver as
     // a Future directly, but more readable in select-bodies).
-    public fn recv_fut(&mut self) -> RecvFut<T> {
-        self.receive_future()
-    }
-
-    fn receive_future(&self) -> RecvFut<T> {
-        RecvFut { inner: self.inner.clone() }
+    public fn recv_fut(&self) -> RecvFut<T> {
+        receive_future(self.inner.clone())
     }
 
     // Async recv honouring a cancellation token.
@@ -881,31 +888,53 @@ implement<T> SerializedReceiver<T> {
         self.receiver.inner.get().try_take()
     }
 
-    public(in core) fn recv(&self) -> SerializedRecvFut<T> {
-        SerializedRecvFut { inner: self.receiver.inner.clone(), ticket: Shared.new(AtomicBool.new(false)) }
+    public(in core) fn recv(&self) -> RecvFut<T> {
+        receive_future(self.receiver.inner.clone())
     }
 }
 
-public(in core) type affine SerializedRecvFut<T> is { inner: Shared<ChannelInner<T>>, ticket: Shared<AtomicBool> };
-
-implement<T> Future for SerializedRecvFut<T> {
-    type Output = Maybe<T>;
-    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<T>> { self.inner.get().poll_shared(&self.ticket, cx) }
-}
-
-implement<T> Drop for SerializedRecvFut<T> {
-    fn drop(&mut self) { self.inner.get().cancel_reader(&self.ticket); }
-}
-
-public type RecvFut<T> is {
+// A pending receive owns its registration even if the caller creates another
+// receive from the same endpoint before this one completes.
+public type affine RecvFut<T> is {
     inner: Shared<ChannelInner<T>>,
+    ticket: Shared<AtomicBool>,
 };
+
+fn receive_future<T>(inner: Shared<ChannelInner<T>>) -> RecvFut<T> {
+    RecvFut { inner, ticket: Shared.new(AtomicBool.new(false)) }
+}
+
+implement<T> RecvFut<T> {
+    fn try_ready(&self) -> Poll<Maybe<T>> {
+        if self.ticket.get().load(MemoryOrdering.Relaxed) { panic("receive future polled after completion"); }
+        let value: Maybe<T> = match self.inner.get().try_take() {
+            Result.Ok(message) => Maybe.Some(message),
+            Result.Err(TryRecvError.Disconnected) => Maybe.None,
+            Result.Err(TryRecvError.Empty) => return Poll.Pending,
+        };
+        self.ticket.get().store(true, MemoryOrdering.Relaxed);
+        self.inner.get().cancel_reader(&self.ticket);
+        Poll.Ready(value)
+    }
+}
 
 implement<T> Future for RecvFut<T> {
     type Output = Maybe<T>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<T>> {
-        self.inner.get().poll_receive(cx.waker().clone())
+        match self.try_ready() {
+            Poll.Ready(value) => Poll.Ready(value),
+            Poll.Pending => {
+                self.inner.get().arm_reader(ChannelWatch { ticket: self.ticket.clone(), waker: cx.waker().clone() });
+                Poll.Pending
+            }
+        }
+    }
+}
+
+implement<T> Drop for RecvFut<T> {
+    fn drop(&mut self) {
+        if !self.ticket.get().load(MemoryOrdering.Relaxed) { self.inner.get().cancel_reader(&self.ticket); }
     }
 }
 
@@ -919,24 +948,8 @@ implement<T> Future for ChannelClosed<T> {
     type Output = ();
 
     fn poll(&mut self, cx: &mut Context) -> Poll<()> {
-        let next = ChannelWatch { ticket: self.ticket.clone(), waker: cx.waker().clone() };
-        let previous: Maybe<ChannelWatch> = {
-            let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.inner.state);
-            if self.inner.closed.load(MemoryOrdering.Acquire) { return Poll.Ready(()); }
-            match state.close_watcher(&self.ticket) {
-                Maybe.Some(i) => {
-                    let previous = state.close_waiters.swap_remove(i);
-                    state.close_waiters.push(next);
-                    Maybe.Some(previous)
-                },
-                Maybe.None => {
-                    state.close_waiters.push(next);
-                    Maybe.None
-                }
-            }
-        };
-        drop(previous);
-        Poll.Pending
+        if self.inner.closed.load(MemoryOrdering.Acquire) { return Poll.Ready(()); }
+        self.inner.get().arm_close(self.ticket.clone(), cx.waker().clone())
     }
 }
 

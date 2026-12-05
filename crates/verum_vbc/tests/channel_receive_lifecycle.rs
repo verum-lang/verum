@@ -24,3 +24,13 @@ fn cancelled_readers_release_the_next_waiter_and_deliver_each_item_once() {
     );
     joined_task::check_both_images(module, "core.async.channel.probe_serialized_receive", 73);
 }
+
+#[test]
+fn public_receive_futures_own_their_registrations_and_skip_ready_waker_clones() {
+    let module = joined_task::module_with_rosters(
+        "async/channel.vr",
+        &joined_task::probe_source("distinct_receiver_wakes.vr"),
+        &["deque_operations.symbols", "mpsc_receive.symbols"],
+    );
+    joined_task::check_both_images(module, "core.async.channel.probe_pending_readers", 73);
+}

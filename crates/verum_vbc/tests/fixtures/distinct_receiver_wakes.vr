@@ -1,0 +1,63 @@
+mount core.async.waker.{RawWaker, RawWakerVTable, noop_drop};
+static mut FIRST_WAKES: Int = 0;
+static mut SECOND_WAKES: Int = 0;
+static mut CLONES: Int = 0;
+
+fn first_wake(_data: &unsafe Byte) { unsafe { FIRST_WAKES += 1; } }
+fn second_wake(_data: &unsafe Byte) { unsafe { SECOND_WAKES += 1; } }
+fn first_raw(data: &unsafe Byte) -> RawWaker {
+    RawWaker.new(data, RawWakerVTable.new(first_clone, first_wake, first_wake, noop_drop))
+}
+fn first_clone(data: &unsafe Byte) -> RawWaker { unsafe { CLONES += 1; } first_raw(data) }
+fn second_raw(data: &unsafe Byte) -> RawWaker {
+    RawWaker.new(data, RawWakerVTable.new(second_clone, second_wake, second_wake, noop_drop))
+}
+fn second_clone(data: &unsafe Byte) -> RawWaker { unsafe { CLONES += 1; } second_raw(data) }
+
+fn receive_during_registration(close: Bool) -> Int {
+    let (tx, rx) = bounded<Int>(1);
+    let mut request = rx.recv_fut();
+    if !request.try_ready().is_pending() { return -10; }
+    if close {
+        drop(tx);
+    } else if !(tx.try_send(42) is Result.Ok(())) {
+        return -11;
+    }
+    // Publication happened after the empty check and before the waiter was armed.
+    let before = unsafe { FIRST_WAKES };
+    let waker = unsafe { Waker.from_raw(first_raw(0 as &unsafe Byte)) };
+    request.inner.get().arm_reader(ChannelWatch { ticket: request.ticket.clone(), waker: waker.clone() });
+    if unsafe { FIRST_WAKES != before + 1 } { return -12; }
+    let mut cx = Context.from_waker(&waker);
+    match request.poll(&mut cx) {
+        Poll.Ready(Maybe.None) => if close { 73 } else { -13 },
+        Poll.Ready(Maybe.Some(42)) => if close { -14 } else { 73 },
+        _ => -15,
+    }
+}
+
+fn probe_pending_readers() -> Int {
+    if receive_during_registration(false) != 73 || receive_during_registration(true) != 73 { return -16; }
+    unsafe { FIRST_WAKES = 0; SECOND_WAKES = 0; CLONES = 0; }
+    let (tx, rx) = bounded<Int>(1);
+    // The callbacks access static counters and never dereference their data.
+    let first_waker = unsafe { Waker.from_raw(first_raw(0 as &unsafe Byte)) };
+    let second_waker = unsafe { Waker.from_raw(second_raw(0 as &unsafe Byte)) };
+    let mut first = Context.from_waker(&first_waker);
+    let mut second = Context.from_waker(&second_waker);
+    let mut survivor = rx.recv_fut();
+    let mut cancelled = rx.recv_fut();
+    if !survivor.poll(&mut first).is_pending() { return -1; }
+    if !cancelled.poll(&mut second).is_pending() { return -2; }
+    drop(cancelled);
+    if !(tx.try_send(31) is Result.Ok(())) { return -3; }
+    if unsafe { FIRST_WAKES != 1 || SECOND_WAKES != 0 } { return -4; }
+    let before = unsafe { CLONES };
+    if !(survivor.poll(&mut first) is Poll.Ready(Maybe.Some(31))) { return -5; }
+    if unsafe { CLONES != before } { return -6; }
+    let mut end = rx.recv_fut();
+    if !end.poll(&mut first).is_pending() || !end.poll(&mut second).is_pending() { return -7; }
+    drop(tx);
+    if unsafe { FIRST_WAKES != 1 || SECOND_WAKES != 1 } { return -8; }
+    if end.poll(&mut second) is Poll.Ready(Maybe.None) { 73 } else { -9 }
+}
