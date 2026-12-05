@@ -796,7 +796,7 @@ impl TypeChecker {
                 &requirement.method,
                 &graph,
                 &mut remaining,
-            ) && self.receiver_result_only_uses_payloads(&body, &subject, &subject, site)
+            ) && self.borrowed_method_returns_payload(&body, &subject, &[], &subject, false, site)
             {
                 return Ok(());
             }
@@ -931,7 +931,7 @@ impl TypeChecker {
             }
             if let Some(body) =
                 self.checked_shared_method_result(actual, protocol, name, graph, remaining)
-                && returns_receiver_field_address(self, &body, actual, site)
+                && returns_receiver_field_address(self, &body.body, actual, site)
             {
                 return Err(TypeError::OtherWithCodeSpanned {
                     code: "E312".into(),
@@ -950,14 +950,14 @@ impl TypeChecker {
         name: &Text,
         graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
         remaining: &mut usize,
-    ) -> Option<Shared<ReturnedValue>> {
+    ) -> Option<super::returned_values::CheckedBorrowedMethod> {
         self.checked_borrowed_method_result(actual, protocol, name, ReceiverKind::SelfRef, 0, graph, remaining)
     }
 
     pub(in crate::infer) fn checked_borrowed_method_result(
         &self, actual: &Type, protocol: &Text, name: &Text, kind: ReceiverKind, arity: usize,
         graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>, remaining: &mut usize,
-    ) -> Option<Shared<ReturnedValue>> {
+    ) -> Option<super::returned_values::CheckedBorrowedMethod> {
         let (owner, block, index) = {
             let protocols = self.protocol_checker.read();
             let (implementation, _) = protocols.find_impl_for_instantiation(
@@ -988,10 +988,11 @@ impl TypeChecker {
         {
             return None;
         }
-        if arity == 0 {
+        let body = if arity == 0 {
             super::returned_values::returned_value(&checker, method)
         } else {
             super::returned_values::borrowed_operand_body(&mut checker, method)
-        }
+        }?;
+        Some(checker.checked_borrowed_calls(body))
     }
 }

@@ -1076,9 +1076,10 @@ impl TypeChecker {
             if selected.kind != ReceiverKind::SelfRef || !params.is_empty() || !selected.arguments.is_empty()
                 || !checker.types_equivalent(&checker.unifier.apply(&selected.receiver), subject)
             { return None }
-            let mut body = (*self.checked_shared_method_result(
+            let method = self.checked_shared_method_result(
                 &inner, &selected.protocol, &selected.name, &graph, &mut remaining,
-            )?).clone();
+            )?;
+            let mut body = (*method.body).clone();
             if !body.writes.is_empty() || body.nodes.iter().any(|node| matches!(node,
                 ReturnedValueNode::Parameter(_) | ReturnedValueNode::SelectedCall { .. }))
             { return None }

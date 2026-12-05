@@ -44,6 +44,14 @@ struct ScalarCallProof {
     writes_through_borrow: bool,
 }
 
+/// Call spans in an imported body belong to its declaring type checker.
+/// Keep their verified signatures with the body until the caller supplies
+/// the concrete receiver and operand types.
+pub(super) struct CheckedBorrowedMethod {
+    pub(super) body: Shared<ReturnedValue>,
+    calls: Option<Map<verum_ast::Span, ScalarCallProof>>,
+}
+
 struct ReturnedBodyTypes {
     nodes: List<Type>,
     writes: List<Type>,
@@ -2032,7 +2040,9 @@ impl TypeChecker {
     pub(super) fn receiver_result_only_uses_payloads(
         &mut self, body: &ReturnedValue, subject: &Type, output: &Type, span: verum_ast::Span,
     ) -> bool {
-        self.borrowed_method_returns_payload(body, subject, &[], output, false, span)
+        let Some(calls) = self.scalar_call_proofs(body) else { return false };
+        self.borrowed_result_facts(body, subject, &[], output, false, span, &calls)
+            .is_some_and(|facts| self.result_uses_payloads(body, &facts, ResultInputs::ReceiverPayload))
     }
 
     /// Reading a shared reference from a field copies its referent. The
@@ -2056,17 +2066,23 @@ impl TypeChecker {
             && self.returned_body_types(&body, &[], Some(receiver), Some(result), site).is_some()
     }
 
+    pub(super) fn checked_borrowed_calls(&mut self, body: Shared<ReturnedValue>) -> CheckedBorrowedMethod {
+        CheckedBorrowedMethod { calls: self.scalar_call_proofs(&body), body }
+    }
+
     pub(super) fn borrowed_method_returns_payload(
-        &mut self, body: &ReturnedValue, subject: &Type, operands: &[Type], output: &Type, mutable: bool, span: verum_ast::Span,
+        &mut self, method: &CheckedBorrowedMethod, subject: &Type, operands: &[Type], output: &Type, mutable: bool, span: verum_ast::Span,
     ) -> bool {
-        self.borrowed_result_facts(body, subject, operands, output, mutable, span)
-            .is_some_and(|facts| self.result_uses_payloads(body, &facts, ResultInputs::ReceiverPayload))
+        let Some(calls) = &method.calls else { return false };
+        self.borrowed_result_facts(&method.body, subject, operands, output, mutable, span, calls)
+            .is_some_and(|facts| self.result_uses_payloads(&method.body, &facts, ResultInputs::ReceiverPayload))
     }
 
     pub(super) fn borrowed_result_receiver_loan(
-        &mut self, body: &ReturnedValue, subject: &Type, operands: &[Type], output: &Type, span: verum_ast::Span,
+        &mut self, method: &CheckedBorrowedMethod, subject: &Type, operands: &[Type], output: &Type, span: verum_ast::Span,
     ) -> Option<ReceiverLoan> {
-        let facts = self.borrowed_result_facts(body, subject, operands, output, true, span)?;
+        let body = &method.body;
+        let facts = self.borrowed_result_facts(body, subject, operands, output, true, span, method.calls.as_ref()?)?;
         [
             (ResultInputs::None, ReceiverLoan::None),
             (ResultInputs::ReceiverPayload, ReceiverLoan::Payload),
@@ -2077,11 +2093,12 @@ impl TypeChecker {
     }
 
     fn borrowed_result_facts(
-        &mut self, body: &ReturnedValue, subject: &Type, operands: &[Type], output: &Type, mutable: bool, span: verum_ast::Span,
+        &mut self, body: &ReturnedValue, subject: &Type, operands: &[Type], output: &Type, mutable: bool,
+        span: verum_ast::Span, calls: &Map<verum_ast::Span, ScalarCallProof>,
     ) -> Option<ReturnedBodyTypes> {
         if !mutable && !body.writes.is_empty() { return None; }
         let receiver = Type::Reference { mutable, inner: Box::new(subject.clone()) };
-        let facts = self.returned_body_types(body, operands, Some(&receiver), Some(output), span)?;
+        let facts = self.returned_body_types_with_calls(body, operands, Some(&receiver), Some(output), span, calls)?;
         if facts.writes_through_borrow || facts.writes.iter().any(|field| self.carries_stored_loan(field)) {
             return None;
         }

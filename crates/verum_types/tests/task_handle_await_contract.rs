@@ -607,6 +607,52 @@ fn a_published_generic_await_requires_a_selected_poll_for_reference_payloads() {
 }
 
 #[test]
+fn imported_poll_uses_its_own_checked_call_targets() {
+    let job = r#"
+        public type Delivery is { public stored: &Int, public ready: Bool, public number: Int };
+        fn available(ready: Bool) -> Bool { ready }
+        implement Future for Delivery {
+            type Output = &Int;
+            fn poll(&mut self, clock: &mut Context) -> Poll<&Int> {
+                if available(self.ready) { return Poll.Ready(RETURNED); }
+                Poll.Pending
+            }
+        }
+    "#;
+    let client = r#"
+        mount demo.tasks.Delivery;
+        fn available(_ready: Bool) -> Bool { false }
+        async fn read(input: &Int) -> &Int {
+            Delivery { stored: input, ready: true, number: 0 }.await
+        }
+    "#;
+    for (result, accepted) in [("self.stored", true), ("&self.number", false)] {
+        let tasks = format!("{TASKS}\n{}", job.replace("RETURNED", result));
+        for reverse in [false, true] {
+            let (_, errors) = check_with_tasks(client, reverse, &tasks);
+            if accepted {
+                assert!(errors.is_empty(), "{errors:?}");
+            } else {
+                assert!(!errors.is_empty() && errors.iter().all(|e| e.contains("E312")), "{errors:?}");
+            }
+        }
+    }
+
+    let storing = job
+        .replace("fn available(ready: Bool) -> Bool { ready }",
+            "fn available(clock: &mut Context, value: &Int) -> Bool { clock.saved = value; true }")
+        .replace("available(self.ready)", "available(clock, &self.number)")
+        .replace("RETURNED", "self.stored");
+    let tasks = format!("{TASKS}\n{storing}");
+    let future = FUTURE.replace("public type Context is ();",
+        "public type Context is { public saved: &Int };");
+    for reverse in [false, true] {
+        let (_, errors) = check_with_providers(client, reverse, &tasks, &future);
+        assert!(!errors.is_empty() && errors.iter().all(|e| e.contains("E312")), "{errors:?}");
+    }
+}
+
+#[test]
 fn concrete_await_tracks_loans_inside_aggregate_outputs() {
     for (output, make) in [
         ("Packet", "Packet { reference: ORIGIN }"),
