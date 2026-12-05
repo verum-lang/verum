@@ -353,6 +353,7 @@ pub fn type_declaration_needs_semantic_carrier(declaration: &crate::TypeDecl) ->
     scan.visit_type_decl(declaration);
     scan.finish()?;
     Ok(universes
+        || !matches!(declaration.visibility, crate::Visibility::Public | crate::Visibility::Private)
         || scan.uses_applied_projection
         || scan.uses_rank_two
         || scan.uses_callable_inputs

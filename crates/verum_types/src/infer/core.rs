@@ -2570,9 +2570,9 @@ impl TypeChecker {
             .map(|(ty, _)| ty)
     }
 
-    /// Importing a declaration requires public visibility. Internal field and
-    /// signature resolution uses the same loader without exporting private types.
-    pub(super) fn ensure_public_mounted_type_loaded_qualified(
+    /// A mount obeys the declaration's visibility from the importing module.
+    /// Field and signature replay use the declaring module's authority.
+    pub(super) fn ensure_visible_mounted_type_loaded_qualified(
         &mut self,
         name: &str,
         canonical_module: &str,
@@ -2605,7 +2605,7 @@ impl TypeChecker {
         &mut self,
         name: &str,
         canonical_module: &str,
-        public_only: bool,
+        require_visible: bool,
     ) -> Option<(Type, Text)> {
         let metadata = match &self.core_metadata {
             Maybe::Some(m) => m.clone(),
@@ -2621,8 +2621,8 @@ impl TypeChecker {
             .unwrap_or_else(|| (name.into(), canonical_module.into()));
         let owning_key: Text = format!("{declared_module}.{declared_name}").into();
         let desc = Self::metadata_type_with_declaring_key(&metadata, &owning_key)?.clone();
-        if public_only && !desc.is_public {
-            return None;
+        if require_visible {
+            self.check_archived_type_visibility(&desc, &declared_module, &declared_name, Span::dummy()).ok()?;
         }
         if desc.source_declaration.is_some() {
             let loaded = self.register_metadata_source_type(&direct_key, &desc);

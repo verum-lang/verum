@@ -133,8 +133,8 @@ pub fn project_modules(
             .and_then(|_| metadata.context_decl_nodes.get(&name_key));
         let declared_visibility = context
             .map(|decl| decl.visibility.clone())
-            .unwrap_or_else(|| visibility(descriptor.is_public));
-        if declared_visibility != Visibility::Public {
+            .unwrap_or_else(|| descriptor.declared_visibility());
+        if declared_visibility == Visibility::Private {
             continue;
         }
         insert(
@@ -164,7 +164,8 @@ pub fn project_modules(
         let TypeDescriptorKind::Variant { cases } = &descriptor.kind else {
             continue;
         };
-        if !descriptor.is_public {
+        let declared_visibility = descriptor.declared_visibility();
+        if declared_visibility == Visibility::Private {
             continue;
         }
         for case in cases {
@@ -187,7 +188,7 @@ pub fn project_modules(
                 name,
                 Declaration {
                     kind: ExportKind::Function,
-                    visibility: visibility(descriptor.is_public),
+                    visibility: declared_visibility.clone(),
                     owner: module.clone(),
                     original: name.into(),
                 },

@@ -697,6 +697,19 @@ pub struct GenericParam {
     pub pid: Maybe<u16>,
 }
 
+impl TypeDescriptor {
+    /// A public bit cannot encode a path-restricted declaration. Honor the
+    /// original scope when present; ABI-only entries retain their public bit.
+    pub(crate) fn declared_visibility(&self) -> verum_ast::Visibility {
+        use verum_ast::Visibility;
+        match self.source_declaration.as_ref().map(|decl| &decl.visibility) {
+            Some(Visibility::Public) | None if self.is_public => Visibility::Public,
+            Some(Visibility::Public) | None => Visibility::Private,
+            Some(scope) => scope.clone(),
+        }
+    }
+}
+
 /// Kind of type descriptor
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum TypeDescriptorKind {

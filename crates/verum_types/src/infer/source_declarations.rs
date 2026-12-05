@@ -422,6 +422,18 @@ impl TypeChecker {
         })
     }
 
+    pub(super) fn check_archived_type_visibility(
+        &self,
+        descriptor: &crate::core_metadata::TypeDescriptor,
+        owner: &Text,
+        name: &Text,
+        span: Span,
+    ) -> Result<()> {
+        self.check_declared_member_visibility(owner, name, &Some(descriptor.declared_visibility()), span, || {
+            self.registered_type_declaration(owner, name).map(|(_, declaration)| declaration.name.span)
+        })
+    }
+
     /// A retained namespace binding selects a declaration; it does not widen
     /// that declaration's visibility. Its own source may still name private types.
     fn load_declaring_archive_type(
@@ -433,13 +445,8 @@ impl TypeChecker {
         let key: Text = format!("{declared_owner}.{declared_name}").into();
         if let Some(descriptor) = self.core_metadata.as_ref()
             .and_then(|metadata| Self::metadata_type_with_declaring_key(metadata, &key))
-            && !descriptor.is_public && declared_owner != self.current_module_path
         {
-            return Err(TypeError::VisibilityError {
-                declaration_span: None,
-                name: declared_name, visibility: "private".into(),
-                module_path: declared_owner, span,
-            });
+            self.check_archived_type_visibility(descriptor, &declared_owner, &declared_name, span)?;
         }
         Ok(self.ensure_mounted_type_loaded_with_parameter_key(name, owner))
     }
@@ -507,7 +514,7 @@ impl TypeChecker {
                     .unwrap_or_else(|| (head.into(), module.into()));
                 let key: Text = format!("{declared_owner}.{leaf}").into();
                 if Self::metadata_type_with_declaring_key(metadata, &key)
-                    .is_some_and(|descriptor| descriptor.is_public)
+                    .is_some_and(|descriptor| self.check_archived_type_visibility(descriptor, &declared_owner, &leaf, span).is_ok())
                 {
                     // The language injector prepends a synthetic prelude mount.
                     // User-written mounts have priority, independent of source order.
@@ -582,12 +589,7 @@ impl TypeChecker {
         let key: Text = format!("{owner}.{declared}").into();
         let descriptor = Self::metadata_type_with_declaring_key(metadata, &key)
             .ok_or_else(|| TypeError::TypeNotFound { name: path.clone(), span })?;
-        if !descriptor.is_public {
-            return Err(TypeError::VisibilityError {
-                declaration_span: None,
-                name: declared, visibility: "private".into(), module_path: owner, span,
-            });
-        }
+        self.check_archived_type_visibility(descriptor, &owner, &declared, span)?;
         if let Some(resolved) =
             self.resolve_qualified_source_type_with_parameter_key(&path, span)?
         {
@@ -716,17 +718,9 @@ impl TypeChecker {
         // Require the descriptor's declaring identity, not an index spelling
         // or same-leaf entry, before loading its exact parameter registration.
         let key: Text = format!("{module_owner}.{type_name}").into();
-        let is_public = self.core_metadata.as_ref().and_then(|metadata| {
-            Self::metadata_type_with_declaring_key(metadata, &key)
-                .map(|descriptor| descriptor.is_public)
-        }).ok_or_else(|| TypeError::TypeNotFound { name: qualified.clone(), span })?;
-        if !is_public && module_owner != self.current_module_path {
-            return Err(TypeError::VisibilityError {
-                declaration_span: None,
-                name: type_name.into(), visibility: "private".into(),
-                module_path: module_owner, span,
-            });
-        }
+        let descriptor = self.core_metadata.as_ref().and_then(|metadata| Self::metadata_type_with_declaring_key(metadata, &key))
+            .ok_or_else(|| TypeError::TypeNotFound { name: qualified.clone(), span })?;
+        self.check_archived_type_visibility(descriptor, &module_owner, &type_name.into(), span)?;
         self.ensure_mounted_type_loaded_with_parameter_key(type_name, module_owner.as_str())
             .map(Some)
             .ok_or_else(|| TypeError::TypeNotFound { name: qualified.clone(), span })

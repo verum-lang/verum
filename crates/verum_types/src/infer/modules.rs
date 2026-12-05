@@ -2623,7 +2623,7 @@ impl TypeChecker {
                         module_path.as_str(),
                     )?;
                     let type_bound_from_metadata = self
-                        .ensure_public_mounted_type_loaded_qualified(
+                        .ensure_visible_mounted_type_loaded_qualified(
                             item_name,
                             module_path.as_str(),
                         )
@@ -3720,7 +3720,7 @@ impl TypeChecker {
                         }
                     }
                     if let Some(ty) =
-                        self.ensure_public_mounted_type_loaded_qualified(&load_name, &canonical)
+                        self.ensure_visible_mounted_type_loaded_qualified(&load_name, &canonical)
                     {
                         let bind = local_name.unwrap_or(item_name);
                         self.ctx.define_type(bind, ty);
@@ -4458,7 +4458,7 @@ impl TypeChecker {
                         // with the leaf would discard declaration/field authority.
                         // A failed source declaration keeps its own error path.
                         if !registered_successfully && !has_source_declaration {
-                            if let Some(ty) = self.ensure_public_mounted_type_loaded_qualified(
+                            if let Some(ty) = self.ensure_visible_mounted_type_loaded_qualified(
                                 item_name,
                                 resolved_module_path.as_str(),
                             ) {
@@ -24395,19 +24395,10 @@ impl TypeChecker {
                 // constructor by falling through to a same-leaf inherent bucket.
                 if let Some(metadata) = &self.core_metadata
                     && let Some(descriptor) = metadata.types.get(&Text::from(type_name))
-                    && !descriptor.is_public
                 {
                     let owner = descriptor.origin_module_path.as_ref()
                         .filter(|module| !module.is_empty()).unwrap_or(&descriptor.module_path);
-                    if owner != &self.current_module_path {
-                        return Err(TypeError::VisibilityError {
-                            declaration_span: None,
-                            name: Text::from(type_name),
-                            visibility: "private".into(),
-                            module_path: owner.clone(),
-                            span,
-                        });
-                    }
+                    self.check_archived_type_visibility(descriptor, owner, &descriptor.name, span)?;
                 }
                 let method_name = method.name.as_str();
                 let qualified_name = format!("{}.{}", type_name, method_name);

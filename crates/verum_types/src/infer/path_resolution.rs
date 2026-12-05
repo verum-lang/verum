@@ -579,12 +579,7 @@ impl TypeChecker {
                 Self::metadata_type_with_declaring_key(metadata, &qualified))
             && descriptor.source_declaration.is_some()
         {
-            if !descriptor.is_public && owner != self.current_module_path.as_str() {
-                return Err(TypeError::VisibilityError {
-                    declaration_span: None,
-                    name: name.into(), visibility: "private".into(), module_path: owner.into(), span,
-                });
-            }
+            self.check_archived_type_visibility(descriptor, &owner.into(), &name.into(), span)?;
             return self.ensure_mounted_type_loaded_with_parameter_key(name, owner)
                 .map(|(ty, key)| (ty, Some(key)))
                 .ok_or_else(|| TypeError::TypeNotFound { name: qualified, span });

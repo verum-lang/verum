@@ -104,10 +104,16 @@ fn errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<Text> {
 fn errors_in_registry(
     metadata: &CoreMetadata, source: &str, eager: bool, registry: verum_modules::ModuleRegistry,
 ) -> List<Text> {
+    errors_in_module(metadata, source, eager, registry, "reader")
+}
+
+fn errors_in_module(
+    metadata: &CoreMetadata, source: &str, eager: bool, registry: verum_modules::ModuleRegistry, owner: &str,
+) -> List<Text> {
     let metadata = Shared::new(metadata.clone()).into_arc();
     let mut checker = TypeChecker::with_minimal_context();
     checker.set_module_registry_direct(registry);
-    checker.set_current_module_path("reader");
+    checker.set_current_module_path(owner);
     if eager {
         checker.load_core_eager(metadata);
     } else {
@@ -139,6 +145,38 @@ fn errors_in_registry(
             .map(|e| format!("{e:?}").into()),
     );
     errors
+}
+
+#[test]
+fn archived_nominal_access_uses_the_declared_module_scope() {
+    let provider = Parser::new(r#"module core.provider;
+        public(in core) type Inside is { public value: Int };
+        type Private is { public value: Int };
+        public(in core) type Count is Int;
+    "#).parse_module().unwrap();
+    let module = VbcCodegen::with_config(CodegenConfig::new("core.provider"))
+        .collect_owned_declaration_interface(&[("core.provider", &provider)]).unwrap();
+    let metadata = round_trip_metadata(&module);
+    for eager in [false, true] {
+        for (owner, name, accept) in [("core.sibling", "Inside", true), ("outside", "Inside", false),
+                                      ("core.sibling", "Private", false), ("core.sibling", "Count", true),
+                                      ("outside", "Count", false)] {
+            for source in [format!("fn read(value: core.provider.{name}) {{ }}"),
+                           format!("mount core.provider.{name} as Local; fn read(value: Local) {{ }}")] {
+                let mut registry = verum_modules::ModuleRegistry::new();
+                for module in verum_types::module_projection::project_modules(&metadata, None, |_| registry.allocate_id()).unwrap() {
+                    registry.register(module);
+                }
+                let diagnostics = errors_in_module(&metadata, &source, eager, registry, owner);
+                if accept {
+                    assert!(diagnostics.is_empty(), "{owner}, {source}, eager={eager}: {diagnostics:?}");
+                } else {
+                    assert!(diagnostics.iter().any(|e| e.contains("VisibilityError") || e.contains("ImportItemNotFound")),
+                        "{owner}, {source}, eager={eager}: {diagnostics:?}");
+                }
+            }
+        }
+    }
 }
 
 #[test]
