@@ -2337,13 +2337,13 @@ implement<K: Hash + Eq, V> Iterator for MapDrain<K, V> {
 
     fn next(&mut self) -> Maybe<(K, V)> {
         while self.idx < self.map.cap {
-            let entry = unsafe { &mut *self.map.entries.offset(self.idx) };
-            self.idx = self.idx + 1;
-
-            if (entry.hash > 0) {
-                let removed = unsafe { take_slot(self.map.entries, self.idx - 1, EMPTY) };
+            let index = self.idx;
+            self.idx = index + 1;
+            let entries = self.map.entries;
+            // SAFETY: index is in bounds. A positive hash identifies a live pair.
+            if unsafe { (*entries.offset(index)).hash } > 0 {
                 self.map.len = self.map.len - 1;
-                return Maybe.Some(removed);
+                return Maybe.Some(unsafe { take_slot(entries, index, EMPTY) });
             }
         }
         Maybe.None
@@ -2399,13 +2399,13 @@ implement<K: Hash + Eq, V> Iterator for MapIntoIter<K, V> {
 
     fn next(&mut self) -> Maybe<(K, V)> {
         while self.idx < self.map.cap {
-            let entry = unsafe { &*self.map.entries.offset(self.idx) };
-            self.idx = self.idx + 1;
-
-            if (entry.hash > 0) {
-                let removed = unsafe { take_slot(self.map.entries, self.idx - 1, EMPTY) };
+            let index = self.idx;
+            self.idx = index + 1;
+            let entries = self.map.entries;
+            // SAFETY: index is in bounds. A positive hash identifies a live pair.
+            if unsafe { (*entries.offset(index)).hash } > 0 {
                 self.map.len = self.map.len - 1;
-                return Maybe.Some(removed);
+                return Maybe.Some(unsafe { take_slot(entries, index, EMPTY) });
             }
         }
         Maybe.None

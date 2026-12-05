@@ -1,0 +1,80 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, ownership
+
+module map_owned_drains;
+
+mount core.base.iterator.{IntoIterator, Iterator};
+mount core.base.protocols.Drop;
+mount core.collections.map.Map;
+mount core.collections.set.Set;
+
+static mut dropped_weight: Int = 0;
+
+type affine Parcel is { weight: Int };
+
+implement Drop for Parcel {
+    fn drop(&mut self) {
+        unsafe { dropped_weight = dropped_weight + self.weight; }
+    }
+}
+
+fn probe_map_drain() -> Int {
+    unsafe { dropped_weight = 0; };
+    let mut table: Map<Int, Parcel> = Map.with_capacity(42);
+    let capacity = table.capacity();
+    let mut i = 1;
+    while i <= 17 {
+        table.insert(i * 32, Parcel { weight: i });
+        i = i + 1;
+    }
+    drop(table.remove(96));
+    {
+        let mut drain = table.drain();
+        let mut seen = 0;
+        while seen < 4 {
+            let (key, value) = drain.next().unwrap();
+            if key != value.weight * 32 { return 1; }
+            drop(value);
+            seen = seen + 1;
+        }
+    }
+    if !table.is_empty() || table.capacity() != capacity || (unsafe { dropped_weight }) != 153 {
+        return 2;
+    }
+    table.insert(4, Parcel { weight: 73 });
+    let mut owned = table.into_iter();
+    let (key, value) = owned.next().unwrap();
+    if key != 4 || owned.next().is_some() { return 3; }
+    value.weight
+}
+
+fn probe_set_drain() -> Int {
+    let mut keys: Set<Int> = Set.new();
+    keys.insert(31);
+    keys.insert(11);
+    keys.insert(42);
+    keys.remove(11);
+    let mut total = 0;
+    {
+        let mut drain = keys.drain();
+        let mut exhausted = 0;
+        while exhausted < 2 {
+            match drain.next() {
+                Maybe.Some(value) => {
+                    if exhausted > 0 { return 1; }
+                    total = total + value;
+                }
+                Maybe.None => { exhausted = exhausted + 1; }
+            }
+        }
+    }
+    if !keys.is_empty() || !keys.insert(3) { return 2; }
+    total
+}
+
+fn main() {
+    assert_eq(probe_map_drain(), 73);
+    assert_eq(probe_set_drain(), 73);
+}
