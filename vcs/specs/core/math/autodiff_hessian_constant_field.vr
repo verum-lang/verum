@@ -1,0 +1,22 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+module hessian_constant;
+mount core.math.autodiff.hessian;
+mount core.math.linalg.{Vector, Matrix};
+mount core.collections.list.List;
+
+type Coefficients is { scale: Float };
+fn quadratic(point: &Vector<Float>) -> Float {
+    let coordinate = point.get_or(0, 0.0);
+    let coefficients = Coefficients { scale: 2.0 * 3.0 };
+    coefficients.scale * coordinate * coordinate
+}
+fn probe_constant() -> Int {
+    let point = Vector.from_list(List.of(4.5));
+    let result: Matrix<Float> = hessian(quadratic)(&point);
+    if result.get(0, 0) == 12.0 { 73 } else { 41 }
+}
+fn main() -> Int { if probe_constant() == 73 { 0 } else { 1 } }

@@ -1,0 +1,21 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: no second-order rule
+
+module hessian_kink;
+mount core.math.autodiff.hessian;
+mount core.math.linalg.{Vector, Matrix};
+mount core.collections.list.List;
+
+fn corner(point: &Vector<Float>) -> Float {
+    let coordinate = point.get_or(0, 0.0);
+    (coordinate * coordinate) / coordinate
+}
+
+fn probe_kink() -> Int {
+    let point = Vector.from_list(List.of(0.0));
+    let result: Matrix<Float> = hessian(corner)(&point);
+    result.rows()
+}
+fn main() -> Int { probe_kink() }

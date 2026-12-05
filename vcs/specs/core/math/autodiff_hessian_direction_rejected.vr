@@ -1,0 +1,17 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: expected one Hessian direction per input coordinate
+
+module bad_direction;
+mount core.math.autodiff.hvp;
+mount core.math.linalg.Vector;
+mount core.collections.list.List;
+fn value(point: &Vector<Float>) -> Float { point.get_or(0, 0.0) }
+fn probe_length() -> Int {
+    let p = Vector.from_list(List.of(-4.0));
+    let v = Vector.from_list(List<Float>.new());
+    let h = hvp(value, &p, &v);
+    h.len()
+}
+fn main() -> Int { probe_length() }

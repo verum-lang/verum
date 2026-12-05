@@ -1,0 +1,18 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: Hessian coordinates and directions must be finite Floats
+
+module hessian_nonfinite;
+mount core.math.autodiff.hessian;
+mount core.math.linalg.{Vector, Matrix};
+mount core.collections.list.List;
+mount core.intrinsics.float.infinity;
+
+fn identity(point: &Vector<Float>) -> Float { point.get_or(0, 0.0) }
+fn probe_nonfinite() -> Int {
+    let point = Vector.from_list(List.of(infinity()));
+    let result: Matrix<Float> = hessian(identity)(&point);
+    result.rows()
+}
+fn main() -> Int { probe_nonfinite() }

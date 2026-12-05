@@ -1,0 +1,36 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+module hessian_product;
+mount core.math.autodiff.hvp;
+mount core.math.linalg.Vector;
+mount core.collections.list.List;
+
+fn polynomial(point: &Vector<Float>) -> Float {
+    let x = point.get_or(0, 0.0);
+    let y = point.get_or(1, 0.0);
+    x * x * x + 2.0 * x * y + x * y * y
+}
+fn pair(x: Float, y: Float) -> Vector<Float> {
+    let mut seq = List.of(x);
+    seq.push(y);
+    Vector.from_list(seq)
+}
+fn probe_product() -> Int {
+    let p = pair(-2.0, 3.0);
+    let q = pair(4.0, -1.0);
+    let v = pair(2.0, -3.0);
+    let w = pair(-0.5, 1.5);
+    let z = pair(0.0, 0.0);
+    let empty: Vector<Float> = Vector.from_list(List<Float>.new());
+    let a = hvp(polynomial, &p, &v);
+    let b = hvp(polynomial, &q, &w);
+    let c = hvp(polynomial, &p, &z);
+    let d = hvp(polynomial, &empty, &empty);
+    let first = a.len() == 2 && a.get(0) == -48.0 && a.get(1) == 28.0;
+    let second = b.get(0) == -12.0 && b.get(1) == 12.0;
+    if first && second && c.get(0) == 0.0 && c.get(1) == 0.0 && d.len() == 0 { 73 } else { 41 }
+}
+fn main() -> Int { if probe_product() == 73 { 0 } else { 1 } }

@@ -1,0 +1,24 @@
+// @test: run-interpreter-panic
+// @tier: 0
+// @level: L2
+// @expected-panic: cannot carry a differentiated Float through this storage operation
+
+module hessian_aggregate;
+mount core.math.autodiff.hessian;
+mount core.math.linalg.{Vector, Matrix};
+mount core.collections.list.List;
+
+type Pair is { coordinate: Float, offset: Float };
+
+fn using_pair(p: &Vector<Float>) -> Float {
+    let a = p.get_or(0, 0.0);
+    let pair = Pair { coordinate: a, offset: 2.0 };
+    pair.coordinate * pair.coordinate + pair.offset * pair.coordinate
+}
+
+fn probe_record() -> Int {
+    let p = Vector.from_list(List.of(-3.0));
+    let h: Matrix<Float> = hessian(using_pair)(&p);
+    if h.get(0, 0) == 2.0 { 73 } else { 41 }
+}
+fn main() -> Int { if probe_record() == 73 { 0 } else { 1 } }

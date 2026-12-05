@@ -180,6 +180,13 @@ implement<T> Vector<T> {
         self.data[i]
     }
 
+    /// Return the stored coordinate or the supplied value outside the vector.
+    public fn get_or(&self, i: Int, default: T) -> T where T: Copy {
+        if i >= 0 && i < self.len && i < self.data.len() {
+            unsafe { core.intrinsics.memory.list_storage_read(&self.data, i) }
+        } else { default }
+    }
+
     /// Borrow the stored element without copying it.
     @inline(always)
     public fn get_ref(&self, i: Int) -> &T {
@@ -2102,4 +2109,22 @@ implement<T> Length for Vector<T> {
     fn len(&self) -> Int {
         self.data.len()
     }
+}
+
+public(in core.math) fn recorded_hessian<F>(f: &F, point: &Vector<Float>) -> Matrix<Float>
+where F: fn(&Vector<Float>) -> Float,
+{
+    let scope: Int = @vbc(HESSIAN_BEGIN, &point.data);
+    let value: Float = (*f)(point);
+    let data: List<Float> = @vbc(HESSIAN_FINISH, scope, value);
+    Matrix { data, rows: point.len, cols: point.len }
+}
+
+public(in core.math) fn recorded_hvp<F>(f: &F, point: &Vector<Float>, direction: &Vector<Float>) -> Vector<Float>
+where F: fn(&Vector<Float>) -> Float,
+{
+    let scope: Int = @vbc(HESSIAN_BEGIN, &point.data);
+    let value = (*f)(point);
+    let data: List<Float> = @vbc(HESSIAN_PRODUCT, scope, value, &direction.data);
+    Vector.from_list(data)
 }

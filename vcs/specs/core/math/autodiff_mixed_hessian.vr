@@ -1,0 +1,37 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+
+module vector_hessian;
+mount core.math.autodiff.hessian;
+mount core.math.linalg.{Vector, Matrix};
+mount core.collections.list.List;
+
+fn polynomial(point: &Vector<Float>) -> Float {
+    let x = point.get_or(0, 0.0);
+    let y = point.get_or(1, 0.0);
+    x * x * x + 2.0 * x * y + x * y * y
+}
+
+fn point(x: Float, y: Float) -> Vector<Float> {
+    let mut data = List.of(x);
+    data.push(y);
+    Vector.from_list(data)
+}
+
+fn probe_mixed() -> Int {
+    let evaluate = hessian(polynomial);
+    let p = point(-2.0, 3.0);
+    let q = point(4.0, -1.0);
+    let r = point(2.0, 2.0);
+    let a: Matrix<Float> = evaluate(&p);
+    let b: Matrix<Float> = evaluate(&q);
+    let c: Matrix<Float> = evaluate(&r);
+    let first = a.rows() == 2 && a.cols() == 2 && a.get(0, 0) == -12.0 && a.get(0, 1) == 8.0 && a.get(1, 0) == 8.0 && a.get(1, 1) == -4.0;
+    let second = b.get(0, 0) == 24.0 && b.get(0, 1) == 0.0 && b.get(1, 0) == 0.0 && b.get(1, 1) == 8.0;
+    let equal_values = c.get(0, 0) == 12.0 && c.get(0, 1) == 6.0 && c.get(1, 0) == 6.0 && c.get(1, 1) == 4.0;
+    if first && second && equal_values { 73 } else { 41 }
+}
+
+fn main() -> Int { if probe_mixed() == 73 { 0 } else { 1 } }

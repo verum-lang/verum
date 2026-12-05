@@ -301,21 +301,13 @@ where
 //
 
 // For f: R^n -> R, returns the n x n Hessian matrix.
-// Computed as Jacobian of gradient.
+// Differentiate the scalar operations reached by the callback once.
 public fn hessian<F>(f: F) -> fn(&Vector<Float>) -> Matrix<Float>
 where
     F: fn(&Vector<Float>) -> Float,
 {
-    let gradient: fn(&Vector<Float>) -> Vector<Float> = move |point: &Vector<Float>| -> Vector<Float> {
-        let input: Vector<Float> = *point;
-        @vbc(GRAD_BEGIN, input);
-        let value = f(&input);
-        let tape: Int = @vbc(GRAD_END, value);
-        @vbc(GRAD_BACKWARD, tape, 1.0)
-    };
     move |point: &Vector<Float>| -> Matrix<Float> {
-        let transform = &gradient;
-        jacobian(|probe: &Vector<Float>| -> Vector<Float> { (*transform)(probe) }, point)
+        core.math.linalg.recorded_hessian(&f, point)
     }
 }
 
@@ -329,9 +321,7 @@ public fn hvp<F>(f: F, x: &Vector<Float>, v: &Vector<Float>) -> Vector<Float>
 where
     F: fn(&Vector<Float>) -> Float,
 {
-    // H*v = grad(grad(f)(x) · v)
-    // Use VBC intrinsic for Hessian-vector product
-    @vbc(AUTODIFF_HVP, f, x, v)
+    core.math.linalg.recorded_hvp(&f, x, v)
 }
 
 // Compute Gauss-Newton matrix-vector product
