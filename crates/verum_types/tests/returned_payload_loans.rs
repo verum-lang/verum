@@ -468,6 +468,34 @@ const EXCHANGING_CELL: &str = r#"
     "#;
 
 #[test]
+fn exchanging_an_exclusive_records_only_field_preserves_its_existing_loans() {
+    let record = "type Slot is { entry: Cell<&Int> };";
+    let positive = "fn extract(slot: &mut Slot) -> Cell<&Int> {
+        let previous = exchange(&mut slot.entry, Cell.Vacant);
+        slot.entry = Cell.Vacant;
+        previous
+    }";
+    let result = imported_diagnostics([("consumer", format!("{EXCHANGING_CELL} {record} {positive}").into())]);
+    assert!(result.is_empty(), "{result:?}");
+
+    for (declarations, source, shorter) in [
+        (record, "fn escape(slot: &mut Slot) -> Cell<&Int> {
+            let local = 73; slot.entry = Cell.Occupied(&local);
+            exchange(&mut slot.entry, Cell.Vacant)
+        }", "local"),
+        ("type Slot is { entry: Cell<&Int>, adjacent: Int };",
+         "fn escape() -> Cell<&Int> {
+             let mut slot = Slot { entry: Cell.Vacant, adjacent: 73 };
+             slot.entry = Cell.Occupied(&slot.adjacent);
+             exchange(&mut slot.entry, Cell.Vacant)
+         }", "slot"),
+    ] {
+        let result = imported_diagnostics([("consumer", format!("{EXCHANGING_CELL} {declarations} {source}").into())]);
+        assert!(result.iter().any(|e| e.contains(shorter) && e.contains("does not live long enough")), "{result:?}");
+    }
+}
+
+#[test]
 fn moving_a_slots_contents_back_does_not_keep_its_address_borrowed() {
     for (params, ty) in [("<T>", "T"), ("", "&Int"), ("", "Int")] {
         for operation in ["slot.take()", "exchange(slot,Cell.Vacant)"] {

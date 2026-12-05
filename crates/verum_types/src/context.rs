@@ -2466,12 +2466,18 @@ impl TypeEnv {
     pub(crate) fn exchanged_value_origins(
         &mut self, source: &crate::ty::RecordReceiver,
     ) -> Option<List<crate::ty::RecordReceiver>> {
+        self.exchanged_place_origins(source, source.fields.is_empty())
+    }
+
+    pub(crate) fn exchanged_place_origins(
+        &mut self, source: &crate::ty::RecordReceiver, complete_input: bool,
+    ) -> Option<List<crate::ty::RecordReceiver>> {
         let mut scope = self;
         loop {
             let input = scope.record_places.values().find(|place| place.id == Some(source.binding))
                 .map(|place| (matches!(place.reference, Some(ReferenceOrigin::Parameter(_))), place.loan_region));
             if let Some((is_input, region)) = input {
-                if !is_input || !source.fields.is_empty() {
+                if !is_input || !complete_input {
                     return scope.referent_value_origins(source);
                 }
                 let key = format!("<input payload {}>", source.binding).into();

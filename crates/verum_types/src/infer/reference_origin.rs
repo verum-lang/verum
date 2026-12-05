@@ -24,7 +24,7 @@ enum FieldProjection {
 }
 
 enum ExchangeDestination {
-    Place(RecordReceiver),
+    Place { location: RecordReceiver, complete_input: bool },
     ListElement { backing: RecordReceiver, item: Type },
 }
 
@@ -3091,6 +3091,7 @@ impl TypeChecker {
             return None;
         }
         let argument = unparen(args.get(slot)?);
+        let mut sole_input_field = false;
         let origin = if let ExprKind::Unary { op: UnOp::RefMut, expr } = &argument.kind {
             let place = unparen(expr);
             if let Some(destination) = self.indexed_exchange(place, &inner) {
@@ -3110,9 +3111,21 @@ impl TypeChecker {
                 }
                 ExprKind::Field { expr: owner, field } => {
                     let (mut origin, ty) = self.call_input_place(owner)?;
-                    let field_ty = self.lookup_field_type(&self.record_conversion_head(&ty), &field.name)?;
+                    let head = self.record_conversion_head(&ty);
+                    let field_ty = self.lookup_field_type(&head, &field.name)?;
                     let field_ty = self.unifier.try_apply(&field_ty, field.span).ok()?;
                     if !self.types_equivalent(&field_ty, &inner) { return None; }
+                    // Moving the only direct field of an incoming record transfers its
+                    // entire contents. A nested projection or a second field can
+                    // still contain storage borrowed by the old value.
+                    sole_input_field = origin.fields.is_empty()
+                        && lexical_place_root(unparen(owner)).is_some()
+                        && !self.deref_adjustments.contains_key(&owner.span)
+                        && !self.deref_adjustments.contains_key(&place.span)
+                        && matches!(self.place_reference_head(&ty, owner.span).ok()?,
+                            Type::Reference { mutable: true, .. })
+                        && self.resolve_to_record_type(&head).is_some_and(|fields|
+                            fields.len() == 1 && fields.contains_key(&field.name));
                     origin.fields.push(field.name.clone());
                     origin
                 }
@@ -3126,7 +3139,8 @@ impl TypeChecker {
         {
             return None;
         }
-        Some((ExchangeDestination::Place(origin), *inner, replacement))
+        let complete_input = origin.fields.is_empty() || sole_input_field;
+        Some((ExchangeDestination::Place { location: origin, complete_input }, *inner, replacement))
     }
 
     pub(super) fn observe_value_exchange(
@@ -3146,9 +3160,9 @@ impl TypeChecker {
                 };
                 (backing, old)
             }
-            ExchangeDestination::Place(place) => {
+            ExchangeDestination::Place { location: place, complete_input } => {
                 let old = if self.carries_stored_loan(&element) {
-                    let Some(old) = self.ctx.env.exchanged_value_origins(&place) else { return Ok(None) };
+                    let Some(old) = self.ctx.env.exchanged_place_origins(&place, complete_input) else { return Ok(None) };
                     old
                 } else {
                     List::new()
