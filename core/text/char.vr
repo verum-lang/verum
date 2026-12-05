@@ -264,6 +264,7 @@ implement Char {
         if self.is_ascii_graphic() || self == ' ' {
             let mut buf = [0_u8; 1];
             buf[0] = self as Byte;
+            // SAFETY: the branch accepts only an ASCII graphic or space.
             unsafe { Text.from_utf8_unchecked(&buf) }
         } else {
             self.escape_debug()

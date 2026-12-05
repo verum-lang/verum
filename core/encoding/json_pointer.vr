@@ -147,7 +147,8 @@ public fn parse(s: &Text) -> Result<JsonPointer, JsonPointerError> {
     while i < b.len() {
         let c = b[i];
         if c == ('/' as Byte) {
-            tokens.push(Text.from_utf8_unchecked(cur.as_slice()));
+            // SAFETY: The ASCII delimiter ends a complete token. Unescaping changes only ASCII pairs.
+            tokens.push(unsafe { Text.from_utf8_unchecked(cur.as_slice()) });
             cur = [];
             i = i + 1;
             continue;
@@ -171,7 +172,8 @@ public fn parse(s: &Text) -> Result<JsonPointer, JsonPointerError> {
         cur.push(c);
         i = i + 1;
     }
-    tokens.push(Text.from_utf8_unchecked(cur.as_slice()));
+    // SAFETY: The input ends at a scalar boundary, and unescaping changes only ASCII pairs.
+    tokens.push(unsafe { Text.from_utf8_unchecked(cur.as_slice()) });
     Result.Ok(JsonPointer { tokens: tokens })
 }
 
@@ -202,7 +204,8 @@ public fn format_json_pointer(p: &JsonPointer) -> Text {
         }
         i = i + 1;
     }
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: Escaping slash and tilde preserves every other byte of each complete Text token.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 // =============================================================================

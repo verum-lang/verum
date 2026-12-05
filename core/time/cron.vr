@@ -247,7 +247,7 @@ fn parse_field(
         i = i + 1;
     }
     if mask == 0_u64 {
-        return Result.Err(CronError.InvalidField(Text.from_utf8_unchecked(field.as_slice())));
+        return Result.Err(CronError.InvalidField(Text.from_utf8_lossy(field.as_slice())));
     }
     Result.Ok(mask)
 }
@@ -264,7 +264,7 @@ fn parse_part(
         parse_int(&step_text)?
     } else { 1 };
     if step < 1 {
-        return Result.Err(CronError.InvalidField(Text.from_utf8_unchecked(part.as_slice())));
+        return Result.Err(CronError.InvalidField(Text.from_utf8_lossy(part.as_slice())));
     }
 
     let (start, end) = if range_text.len() == 1 && range_text[0] == ('*' as Byte) {
@@ -285,7 +285,7 @@ fn parse_part(
             let b = resolve_value(&halves.1, min_val, max_val, aliases)?;
             if a > b {
                 return Result.Err(CronError.InvalidField(
-                    Text.from_utf8_unchecked(part.as_slice())));
+                    Text.from_utf8_lossy(part.as_slice())));
             }
             (a, b)
         }
@@ -317,7 +317,7 @@ fn resolve_value(
     let n = parse_int(text)?;
     if n < min_val || n > max_val {
         return Result.Err(CronError.ValueOutOfRange(
-            Text.from_utf8_unchecked(text.as_slice())));
+            Text.from_utf8_lossy(text.as_slice())));
     }
     Result.Ok(n)
 }
@@ -506,19 +506,19 @@ fn parse_int(src: &List<Byte>) -> Result<Int, CronError> {
     // hostile-input recipe as #71 (pbkdf2 iter), #72 (json_pointer),
     // #73 (duration_parse).
     if src.len() > 6 {  // 5 digits + optional leading '-'
-        return Result.Err(CronError.InvalidField(Text.from_utf8_unchecked(src.as_slice())));
+        return Result.Err(CronError.InvalidField(Text.from_utf8_lossy(src.as_slice())));
     }
     let mut i: Int = 0;
     let mut negative = false;
     if src[0] == ('-' as Byte) { negative = true; i = 1; }
     if i >= src.len() {
-        return Result.Err(CronError.InvalidField(Text.from_utf8_unchecked(src.as_slice())));
+        return Result.Err(CronError.InvalidField(Text.from_utf8_lossy(src.as_slice())));
     }
     let mut v: Int = 0;
     while i < src.len() {
         let c = src[i];
         if c < ('0' as Byte) || c > ('9' as Byte) {
-            return Result.Err(CronError.InvalidField(Text.from_utf8_unchecked(src.as_slice())));
+            return Result.Err(CronError.InvalidField(Text.from_utf8_lossy(src.as_slice())));
         }
         v = v * 10 + ((c - ('0' as Byte)) as Int);
         i = i + 1;

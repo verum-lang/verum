@@ -146,7 +146,7 @@ public fn parse_range_header(value: &Text) -> Result<RangeSet, RangeError> {
     let (unit, rest) = split_equals(b);
     if !bytes_eq_ci(unit.as_slice(), b"bytes") {
         return Result.Err(RangeError.Malformed(
-            Text.from_utf8_unchecked(unit.as_slice())));
+            Text.from_utf8_lossy(unit.as_slice())));
     }
     let mut specs: List<RangeSpec> = [];
     let parts = split_commas(rest.as_slice());
@@ -183,7 +183,7 @@ fn parse_one(seg: &List<Byte>) -> Result<RangeSpec, RangeError> {
     }
     if dash_pos < 0 {
         return Result.Err(RangeError.Malformed(
-            Text.from_utf8_unchecked(seg.as_slice())));
+            Text.from_utf8_lossy(seg.as_slice())));
     }
     let lhs = slice_range(seg.as_slice(), 0, dash_pos);
     let rhs = slice_range(seg.as_slice(), dash_pos + 1, seg.len());
@@ -303,7 +303,8 @@ public fn encode_content_range(r: &ResolvedRange, total: UInt64) -> Text {
     push_u64(&mut out, r.end);
     out.push('/' as Byte);
     push_u64(&mut out, total);
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: The range contains ASCII decimal digits and fixed HTTP punctuation.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 /// Emit the 416-response form: `bytes */<total>`.
@@ -321,7 +322,8 @@ public fn encode_unsatisfiable(total: UInt64) -> Text {
     out.push('*' as Byte);
     out.push('/' as Byte);
     push_u64(&mut out, total);
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: The prefix is ASCII and push_u64 emits only decimal digits.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 // =============================================================================
@@ -405,7 +407,7 @@ fn parse_u64(src: &List<Byte>) -> Result<UInt64, RangeError> {
     // post-add wrap-around check.
     if src.len() > 20 {
         return Result.Err(RangeError.Malformed(
-            Text.from_utf8_unchecked(src.as_slice())));
+            Text.from_utf8_lossy(src.as_slice())));
     }
     let mut v: UInt64 = 0_u64;
     let mut i: Int = 0;
@@ -413,16 +415,16 @@ fn parse_u64(src: &List<Byte>) -> Result<UInt64, RangeError> {
         let c = src[i];
         if c < ('0' as Byte) || c > ('9' as Byte) {
             return Result.Err(RangeError.Malformed(
-                Text.from_utf8_unchecked(src.as_slice())));
+                Text.from_utf8_lossy(src.as_slice())));
         }
         if v > 1_844_674_407_370_955_161_u64 {        // UInt64.MAX / 10
             return Result.Err(RangeError.Malformed(
-                Text.from_utf8_unchecked(src.as_slice())));
+                Text.from_utf8_lossy(src.as_slice())));
         }
         let next = v * 10_u64 + ((c - ('0' as Byte)) as UInt64);
         if next < v {
             return Result.Err(RangeError.Malformed(
-                Text.from_utf8_unchecked(src.as_slice())));
+                Text.from_utf8_lossy(src.as_slice())));
         }
         v = next;
         i = i + 1;

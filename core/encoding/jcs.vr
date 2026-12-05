@@ -132,7 +132,8 @@ public fn canonicalize(v: &JsonValue) -> Result<List<Byte>, JcsError> {
 
 public fn canonicalize_value(v: &JsonValue) -> Result<Text, JcsError> {
     let out = canonicalize(v)?;
-    Result.Ok(Text.from_utf8_unchecked(out.as_slice()))
+    // SAFETY: The encoder emits ASCII JSON syntax and escaped, complete UTF-8 strings.
+    Result.Ok(unsafe { Text.from_utf8_unchecked(out.as_slice()) })
 }
 
 /// Parse `input` as JSON then canonicalise — the "canonicalise a

@@ -232,7 +232,8 @@ implement Ulid {
             out.push(ULID_ALPHABET[idx as Int]);
             j = j + 1;
         }
-        Text.from_utf8_unchecked(out.as_slice())
+        // SAFETY: Each byte comes from the ASCII Crockford base32 alphabet.
+        unsafe { Text.from_utf8_unchecked(out.as_slice()) }
     }
 }
 

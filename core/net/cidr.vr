@@ -122,8 +122,8 @@ public fn parse(text: &Text) -> Result<Cidr, CidrError> {
     if slash < 0 {
         return Result.Err(CidrError.Malformed(Text.from("no '/' in CIDR")));
     }
-    let addr_text = slice_text(b, 0, slash);
-    let len_text = slice_text(b, slash + 1, b.len());
+    let addr_text = text.slice(0, slash);
+    let len_text = text.slice(slash + 1, b.len());
 
     // Parse prefix length — closure-free dispatch. The previous
     // `.ok_or_else(|| ...)?` chain triggered the CIDR-1 precompile-
@@ -454,24 +454,6 @@ fn mask_equal(a: &[Byte], b: &[Byte], prefix_len: Int) -> Bool {
 // =============================================================================
 // Helpers
 // =============================================================================
-
-fn slice_text(src: &[Byte], start: Int, end: Int) -> Text {
-    // Eager byte-by-byte push instead of extend_from_slice — CIDR-1
-    // root cause: extend_from_slice(&src[start..end]) followed by
-    // from_utf8_unchecked(out.as_slice()) chains through three
-    // List-payload intrinsic dispatch paths and triggers the LLVM
-    // SmallVector.grow_pod SIGSEGV in cidr.parse precompile cascade.
-    // The byte-by-byte push pattern uses the canonical push codegen
-    // that works for all other stdlib parsers.
-    let len = end - start;
-    let mut out: List<Byte> = List.with_capacity(len);
-    let mut i = start;
-    while i < end {
-        out.push(src[i]);
-        i = i + 1;
-    }
-    Text.from_utf8_unchecked(out.as_slice())
-}
 
 fn parse_int(src: &[Byte]) -> Maybe<Int> {
     if src.len() == 0 { return Maybe.None; }

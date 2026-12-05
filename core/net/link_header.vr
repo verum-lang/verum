@@ -162,7 +162,7 @@ fn parse_entry(b: &[Byte], from: Int) -> Result<(LinkEntry, Int), LinkHeaderErro
     if i >= b.len() {
         return Result.Err(LinkHeaderError.Malformed(Text.from("missing '>'")));
     }
-    let uri = slice_text(b, uri_start, i);
+    let uri = slice_text(b, uri_start, i)?;
     i = i + 1;  // skip '>'
 
     let mut params: List<(Text, Text)> = [];
@@ -180,7 +180,7 @@ fn parse_entry(b: &[Byte], from: Int) -> Result<(LinkEntry, Int), LinkHeaderErro
         while i < b.len() && !is_param_delim(b[i]) && b[i] != ('=' as Byte) {
             i = i + 1;
         }
-        let name = slice_text(b, name_start, i);
+        let name = slice_text(b, name_start, i)?;
         let value: Text = if i < b.len() && b[i] == ('=' as Byte) {
             i = i + 1;
             let (v, vi) = parse_param_value(b, i)?;
@@ -213,11 +213,13 @@ fn parse_param_value(b: &[Byte], from: Int) -> Result<(Text, Int), LinkHeaderErr
             return Result.Err(LinkHeaderError.Malformed(Text.from("unclosed quote")));
         }
         i = i + 1;  // skip closing '"'
-        Result.Ok((Text.from_utf8_unchecked(out.as_slice()), i))
+        let value = Text.from_utf8(out.as_slice())
+            .map_err(|_| LinkHeaderError.Malformed(Text.from("invalid UTF-8 in quoted value")))?;
+        Result.Ok((value, i))
     } else {
         let start = i;
         while i < b.len() && !is_param_delim(b[i]) { i = i + 1; }
-        Result.Ok((slice_text(b, start, i), i))
+        Result.Ok((slice_text(b, start, i)?, i))
     }
 }
 
@@ -321,7 +323,8 @@ public fn format_link_header(entries: &List<LinkEntry>) -> Text {
         }
         i = i + 1;
     }
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: each field is complete Text and quoted-value escaping changes only ASCII characters.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 fn write_param_value(out: &mut List<Byte>, value: &Text) {
@@ -371,17 +374,9 @@ fn is_param_delim(c: Byte) -> Bool {
         || c == ('\t' as Byte) || c == ('\r' as Byte) || c == ('\n' as Byte)
 }
 
-fn slice_text(b: &[Byte], start: Int, end: Int) -> Text {
-    // Byte-by-byte push instead of extend_from_slice — LINKHDR-1
-    // fix family (cidr / uri_template / http_range / http_cache /
-    // content_negotiation shared).
-    let mut out: List<Byte> = List.with_capacity(end - start);
-    let mut i = start;
-    while i < end {
-        out.push(b[i]);
-        i = i + 1;
-    }
-    Text.from_utf8_unchecked(out.as_slice())
+fn slice_text(b: &[Byte], start: Int, end: Int) -> Result<Text, LinkHeaderError> {
+    Text.from_utf8(&b[start..end])
+        .map_err(|_| LinkHeaderError.Malformed(Text.from("invalid UTF-8 in link field")))
 }
 
 fn bytes_eq_ci(a: &[Byte], b: &[Byte]) -> Bool {

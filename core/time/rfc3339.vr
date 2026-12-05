@@ -266,7 +266,8 @@ public fn format_iso8601_basic(t: &Rfc3339Time) -> Text {
     push_padded(&mut out, minute, 2);
     push_padded(&mut out, second, 2);
     out.push('Z' as Byte);
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: The calendar fields, separators and UTC suffix are ASCII.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 fn format_impl(unix: Int, nanos: Int, offset_minutes: Int, with_nanos: Bool) -> Text {
@@ -301,7 +302,8 @@ fn format_impl(unix: Int, nanos: Int, offset_minutes: Int, with_nanos: Bool) -> 
         out.push(':' as Byte);
         push_padded(&mut out, off % 60, 2);
     }
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: The date, time, fraction and UTC offset are written with ASCII digits and punctuation.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 // =============================================================================

@@ -128,7 +128,8 @@ public fn format_ipv6(addr: &Ipv6Addr) -> Text {
         push_hex_group(&mut out, groups[g]);
         g = g + 1;
     }
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: Every group uses ASCII hex digits separated by colons.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 /// Parse `text` into an Ipv6Addr. Shorthand alias over
@@ -219,7 +220,8 @@ fn format_v4_mapped(_: &[UInt16; 8], octets: &[Byte; 16]) -> Text {
     push_decimal_byte(&mut out, octets[14]);
     out.push('.' as Byte);
     push_decimal_byte(&mut out, octets[15]);
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: The mapped prefix, decimal octets and separators are ASCII.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 fn push_hex_group(out: &mut List<Byte>, g: UInt16) {

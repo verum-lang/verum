@@ -121,7 +121,10 @@ fn parse_coded(header: &Text) -> List<CodedPreference> {
         // Split on ';' — first part is the value, rest are params.
         let parts = split_semicolons(seg.as_slice());
         if parts.len() == 0 { i = i + 1; continue; }
-        let value = Text.from_utf8_unchecked(trim_ws(parts[0].as_slice()).as_slice());
+        let value = match Text.from_utf8(trim_ws(parts[0].as_slice()).as_slice()) {
+            Result.Ok(value) => value,
+            Result.Err(_) => { i = i + 1; continue; },
+        };
         let q = q_from_params(&parts, 1);
         out.push(CodedPreference { value: value, q: q });
         i = i + 1;
@@ -136,9 +139,11 @@ fn parse_media_range(seg: &List<Byte>) -> Maybe<MediaRangeSpec> {
     let (t, s) = split_slash(trim_ws(parts[0].as_slice()).as_slice());
     if t.len() == 0 || s.len() == 0 { return Maybe.None; }
     let q = q_from_params(&parts, 1);
+    let type_main = Text.from_utf8(t.as_slice()).ok()?;
+    let subtype = Text.from_utf8(s.as_slice()).ok()?;
     Maybe.Some(MediaRangeSpec {
-        type_main: Text.from_utf8_unchecked(t.as_slice()),
-        subtype:   Text.from_utf8_unchecked(s.as_slice()),
+        type_main: type_main,
+        subtype: subtype,
         q:         q,
     })
 }
@@ -370,8 +375,8 @@ fn is_ws(b: Byte) -> Bool {
 
 fn split_media_type(s: &Text) -> (Text, Text) {
     let (t, st) = split_slash(s.as_bytes());
-    (Text.from_utf8_unchecked(t.as_slice()),
-     Text.from_utf8_unchecked(st.as_slice()))
+    // SAFETY: split_slash partitions a Text at the first ASCII slash.
+    unsafe { (Text.from_utf8_unchecked(t.as_slice()), Text.from_utf8_unchecked(st.as_slice())) }
 }
 
 fn text_eq(a: &Text, b: &Text) -> Bool {

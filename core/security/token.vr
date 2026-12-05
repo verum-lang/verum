@@ -117,7 +117,8 @@ public fn generate_numeric(digits: Int) -> Text {
         out.push(('0' as Byte) + uniform_digit());
         i = i + 1;
     }
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: Each generated digit is in the ASCII range 0 through 9.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 // =============================================================================

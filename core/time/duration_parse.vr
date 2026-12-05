@@ -393,7 +393,7 @@ fn slice_text(b: &[Byte], start: Int, end: Int) -> Text {
     let mut out: List<Byte> = [];
     let mut i: Int = start;
     while i < end { out.push(b[i]); i = i + 1; }
-    Text.from_utf8_unchecked(out.as_slice())
+    Text.from_utf8_lossy(out.as_slice())
 }
 
 // =============================================================================

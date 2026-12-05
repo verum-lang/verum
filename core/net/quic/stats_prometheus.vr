@@ -261,7 +261,8 @@ implement TextBuilder {
             }
             i = i + 1;
         }
-        self.parts.push(Text.from_utf8_unchecked(esc.as_slice()));
+        // SAFETY: Escaping replaces only ASCII characters in a complete Text label.
+        self.parts.push(unsafe { Text.from_utf8_unchecked(esc.as_slice()) });
     }
 
     fn push_u64(&mut self, v: UInt64) {
@@ -277,7 +278,8 @@ implement TextBuilder {
         let mut rev: List<Byte> = [];
         let mut i: Int = digits.len() - 1;
         while i >= 0 { rev.push(digits[i]); i = i - 1; }
-        self.parts.push(Text.from_utf8_unchecked(rev.as_slice()));
+        // SAFETY: Reversing decimal ASCII digits preserves UTF-8.
+        self.parts.push(unsafe { Text.from_utf8_unchecked(rev.as_slice()) });
     }
 
     fn finish(self) -> Text {
@@ -291,6 +293,7 @@ implement TextBuilder {
             }
             i = i + 1;
         }
-        Text.from_utf8_unchecked(all.as_slice())
+        // SAFETY: Each part is copied in full from Text.
+        unsafe { Text.from_utf8_unchecked(all.as_slice()) }
     }
 }

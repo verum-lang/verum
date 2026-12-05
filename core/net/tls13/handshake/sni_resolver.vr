@@ -183,7 +183,7 @@ implement ExactMatchResolver {
     public fn with_wildcard(mut self, pattern: Text, ident: ServerIdentity) -> ExactMatchResolver {
         let b = pattern.as_bytes();
         if b.len() < 3 || b[0] != ('*' as Byte) || b[1] != ('.' as Byte) { return self; }
-        let tail = Text.from_utf8_unchecked(&b[2..]);
+        let tail = pattern.slice(2, b.len());
         self.wildcard.insert(tail, ident);
         self
     }
@@ -205,7 +205,7 @@ implement ExactMatchResolver {
             i = i + 1;
         }
         if dot_at <= 0 || dot_at + 1 >= b.len() { return Maybe.None; }
-        let tail = Text.from_utf8_unchecked(&b[(dot_at + 1)..]);
+        let tail = hostname.slice(dot_at + 1, b.len());
         match self.wildcard.get_ref_by_owned_key(tail) {
             Maybe.Some(ident) => Maybe.Some(ident.clone()),
             Maybe.None        => Maybe.None,

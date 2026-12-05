@@ -263,7 +263,8 @@ fn header_to_json(h: &JwtHeader) -> Text {
         Maybe.None => {},
     }
     push_bytes(&mut out, b"}");
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: The header joins complete Text fields with ASCII JSON syntax.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 // =============================================================================
@@ -301,7 +302,8 @@ public fn sign_compact(
     token.extend_from_slice(signing_input.as_slice());
     token.push('.' as Byte);
     token.extend_from_slice(sig_b64.as_bytes());
-    Result.Ok(Text.from_utf8_unchecked(token.as_slice()))
+    // SAFETY: The three base64url segments and their dot separators are ASCII.
+    Result.Ok(unsafe { Text.from_utf8_unchecked(token.as_slice()) })
 }
 
 // =============================================================================
@@ -356,8 +358,8 @@ public fn decode_header_only(token: &Text) -> Result<JwtHeader, JwtError> {
         return Result.Err(JwtError.TokenTooLong);
     }
     let (h_end, _p_end) = find_two_dots(bytes)?;
-    let header_b64 = &bytes[..h_end];
-    let header_bytes = core.encoding.base64.decode_url(&Text.from_utf8_unchecked(header_b64))
+    let header_b64 = token.slice(0, h_end);
+    let header_bytes = core.encoding.base64.decode_url(&header_b64)
         .map_err(|_| JwtError.Base64Decode)?;
     parse_header(header_bytes.as_slice())
 }
@@ -381,13 +383,12 @@ public fn verify_compact(
     let (h_end, p_end) = find_two_dots(bytes)?;
     let header_b64  = &bytes[..h_end];
     let payload_b64 = &bytes[(h_end + 1)..p_end];
-    let sig_b64     = &bytes[(p_end + 1)..];
 
-    let header_bytes = core.encoding.base64.decode_url(&Text.from_utf8_unchecked(header_b64))
+    let header_bytes = core.encoding.base64.decode_url(&token.slice(0, h_end))
         .map_err(|_| JwtError.Base64Decode)?;
-    let payload_bytes = core.encoding.base64.decode_url(&Text.from_utf8_unchecked(payload_b64))
+    let payload_bytes = core.encoding.base64.decode_url(&token.slice(h_end + 1, p_end))
         .map_err(|_| JwtError.Base64Decode)?;
-    let sig_bytes = core.encoding.base64.decode_url(&Text.from_utf8_unchecked(sig_b64))
+    let sig_bytes = core.encoding.base64.decode_url(&token.slice(p_end + 1, bytes.len()))
         .map_err(|_| JwtError.Base64Decode)?;
 
     // Parse header and verify alg.

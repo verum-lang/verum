@@ -200,7 +200,8 @@ public fn encode_block(label: &Text, contents: &[Byte]) -> Text {
     push_bytes(&mut out, b"-----END ");
     push_bytes(&mut out, label.as_bytes());
     push_bytes(&mut out, b"-----\n");
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: both labels are copied in full between ASCII markers and base64 lines.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 /// Emit multiple blocks back-to-back (the typical certificate-
@@ -216,7 +217,8 @@ public fn encode_bundle(blocks: &List<PemBlock>) -> Text {
         push_bytes(&mut out, block_text.as_bytes());
         i = i + 1;
     }
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: the buffer concatenates complete encoded Text blocks.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 // =============================================================================
@@ -288,7 +290,8 @@ implement PemReader {
             return Result.Err(PemError.Malformed(
                 Text.from("BEGIN label exceeds PEM_MAX_LABEL_BYTES")));
         }
-        let label_begin = slice_text(bytes, label_start, label_end_pos);
+        let label_begin = Text.from_utf8(&bytes[label_start..label_end_pos])
+            .map_err(|_| PemError.Malformed(Text.from("invalid UTF-8 in BEGIN label")))?;
         let body_start = label_end_pos + dashes.len();
 
         // Find -----END <label>-----
@@ -315,7 +318,8 @@ implement PemReader {
             return Result.Err(PemError.Malformed(
                 Text.from("END label exceeds PEM_MAX_LABEL_BYTES")));
         }
-        let end_label = slice_text(bytes, end_label_start, end_label_end_pos);
+        let end_label = Text.from_utf8(&bytes[end_label_start..end_label_end_pos])
+            .map_err(|_| PemError.Malformed(Text.from("invalid UTF-8 in END label")))?;
 
         if !text_eq(&label_begin, &end_label) {
             return Result.Err(PemError.MismatchedLabels(label_begin));
@@ -323,7 +327,7 @@ implement PemReader {
 
         // Extract base64 body between `body_start` and `end_pos`.
         let body_slice = trim_base64_bytes(bytes, body_start, end_pos);
-        let body_text = Text.from_utf8_unchecked(body_slice.as_slice());
+        let body_text = Text.from_utf8(body_slice.as_slice()).map_err(|_| PemError.Base64Failed)?;
         let decoded = b64_decode(&body_text)
             .map_err(|_| PemError.Base64Failed)?;
 
@@ -351,19 +355,6 @@ fn find_sub(haystack: &[Byte], needle: &[Byte], from: Int) -> Maybe<Int> {
         i = i + 1;
     }
     Maybe.None
-}
-
-fn slice_text(bytes: &[Byte], start: Int, end: Int) -> Text {
-    // Output is exactly `end - start` bytes.
-    // Byte-by-byte push to avoid extend_from_slice intrinsic chain
-    // — same SIGSEGV-trigger pattern as net/* parsers.
-    let mut out: List<Byte> = List.with_capacity(end - start);
-    let mut i = start;
-    while i < end {
-        out.push(bytes[i]);
-        i = i + 1;
-    }
-    Text.from_utf8_unchecked(out.as_slice())
 }
 
 fn trim_base64_bytes(bytes: &[Byte], start: Int, end: Int) -> List<Byte> {

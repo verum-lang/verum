@@ -326,7 +326,8 @@ public fn provisioning_uri(
     push_int(&mut buf, digits);
     push_bytes(&mut buf, b"&period=");
     push_u64(&mut buf, step_sec);
-    Text.from_utf8_unchecked(buf.as_slice())
+    // SAFETY: The label and issuer are complete Text values. The URI syntax, base32 and numbers are ASCII.
+    unsafe { Text.from_utf8_unchecked(buf.as_slice()) }
 }
 
 // =============================================================================
@@ -396,7 +397,8 @@ fn format_padded(value: UInt64, digits: Int) -> Text {
     let mut rev: List<Byte> = List.with_capacity(buf.len());
     let mut i: Int = buf.len() - 1;
     while i >= 0 { rev.push(buf[i]); i = i - 1; }
-    Text.from_utf8_unchecked(rev.as_slice())
+    // SAFETY: All the bytes in rev are decimal ASCII digits.
+    unsafe { Text.from_utf8_unchecked(rev.as_slice()) }
 }
 
 fn push_bytes(dst: &mut List<Byte>, src: &[Byte]) {

@@ -419,7 +419,8 @@ fn render(v: &SemVer) -> Text {
         out.push('+' as Byte);
         join_into(&mut out, &v.build_meta, '.' as Byte);
     }
-    Text.from_utf8_unchecked(out.as_slice())
+    // SAFETY: Identifiers are complete Text values joined by ASCII digits and separators.
+    unsafe { Text.from_utf8_unchecked(out.as_slice()) }
 }
 
 // =============================================================================
@@ -534,7 +535,7 @@ fn slice_text(b: &[Byte], start: Int, end: Int) -> Text {
     let mut out: List<Byte> = [];
     let mut i: Int = start;
     while i < end { out.push(b[i]); i = i + 1; }
-    Text.from_utf8_unchecked(out.as_slice())
+    Text.from_utf8_lossy(out.as_slice())
 }
 
 fn push_u64(dst: &mut List<Byte>, n: UInt64) {
