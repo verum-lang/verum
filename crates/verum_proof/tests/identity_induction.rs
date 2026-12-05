@@ -135,6 +135,7 @@ fn battery() -> Vec<(&'static str, Certificate, bool)> {
         ),
     ];
     cases.push(("transport_recovers_path", transport_recovers_path(), true));
+    cases.extend(inverse_transport_roundtrip_cases());
     let mut distinct_paths = ds.to_vec();
     distinct_paths.push(Term::id_ty(Term::var(5), Term::var(4), Term::var(1)));
     cases.push((
@@ -264,6 +265,62 @@ fn dependent_identity_induction_and_adversarial_rules_agree() {
         eprintln!("{name}");
         verdict(&cert, expected);
     }
+}
+
+fn inverse_transport_roundtrip_cases() -> [(&'static str, Certificate, bool); 3] {
+    let universe = || Term::universe(0);
+    let transport = |path, point| Term::j(Term::lam(universe(), Term::var(0)), point, path);
+    // Γ ⊢ p : Id(Type, A, B), b : B. The inverse's motive at Y is Id(Type, Y, A).
+    let roundtrip = |origin, target, path, point| {
+        let inverse = Term::j(
+            Term::lam(
+                universe(),
+                Term::id_ty(universe(), Term::var(0), Term::var(origin + 1)),
+            ),
+            Term::refl(Term::var(origin)),
+            Term::var(path),
+        );
+        let carried = transport(Term::var(path), transport(inverse, Term::var(point)));
+        Term::id_ty(Term::var(target), carried, Term::var(point))
+    };
+    let bindings = [
+        universe(),
+        universe(),
+        Term::id_ty(universe(), Term::var(1), Term::var(0)),
+    ];
+    let claim = Term::pi(Term::var(1), roundtrip(3, 2, 1, 0));
+    // In the motive, the telescope is A, B, p, Y, q : Id(Type, A, Y), z : Y.
+    let motive = Term::lam(
+        universe(),
+        Term::lam(
+            Term::id_ty(universe(), Term::var(3), Term::var(0)),
+            Term::pi(Term::var(1), roundtrip(5, 2, 1, 0)),
+        ),
+    );
+    let proof = Term::id_elim(
+        motive,
+        Term::lam(Term::var(2), Term::refl(Term::var(0))),
+        Term::var(0),
+    );
+    let reflexivity = Term::lam(Term::var(1), Term::refl(Term::var(0)));
+    let wrong_source = Term::pi(Term::var(2), roundtrip(3, 2, 1, 0));
+    [
+        (
+            "inverse_transport_roundtrip",
+            certificate(&bindings, proof.clone(), claim.clone()),
+            true,
+        ),
+        (
+            "roundtrip_reflexivity_at_neutral_path",
+            certificate(&bindings, reflexivity, claim),
+            false,
+        ),
+        (
+            "roundtrip_from_other_endpoint",
+            certificate(&bindings, proof, wrong_source),
+            false,
+        ),
+    ]
 }
 
 #[test]
