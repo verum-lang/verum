@@ -77,3 +77,26 @@ fn postcondition_computation_is_not_replaced_by_the_body_footprint() {
     "#);
     assert!(errors.iter().any(|error| error.contains("ImpurePureFunction")), "{errors:#?}");
 }
+
+#[test]
+fn a_scalar_store_preserves_the_callback_returned_to_the_caller() {
+    let errors = check(r#"
+        fn factory() -> fn(fn(Int) -> Int, &mut Int, &mut Bool) -> fn(Int) -> Int {
+            |operation, count, started| { *count = 7; *started = true; operation }
+        }
+    "#);
+    assert!(errors.is_empty(), "{errors:#?}");
+}
+
+#[test]
+fn a_store_does_not_hide_an_early_exit_or_a_reachable_async_call() {
+    for prefix in ["if stop { return |n: Int| n; }", "pause();"] {
+        let errors = check(&format!(r#"
+            async fn pause() {{}}
+            fn factory(stop: Bool) -> fn(fn(Int) -> Int, &mut Int) -> fn(Int) -> Int {{
+                move |operation, count| {{ {prefix} *count = 7; operation }}
+            }}
+        "#));
+        assert!(errors.iter().any(|error| error.contains("Mismatch")), "{prefix}: {errors:#?}");
+    }
+}

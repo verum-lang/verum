@@ -69,6 +69,16 @@ impl CallInstance {
     }
 }
 
+fn primitive_scalar_literal(literal: &verum_ast::LiteralKind, ty: &Type) -> bool {
+    use verum_ast::LiteralKind;
+    match (literal, ty) {
+        (LiteralKind::Int(value), Type::Int) => value.suffix.is_none(),
+        (LiteralKind::Float(value), Type::Float) => value.suffix.is_none(),
+        (LiteralKind::Bool(_), Type::Bool) | (LiteralKind::Char(_), Type::Char) => true,
+        _ => false,
+    }
+}
+
 impl TypeChecker {
     pub(super) fn call_obligation(
         &self,
@@ -633,7 +643,6 @@ impl TypeChecker {
     pub(super) fn returned_tuple_owner<'a>(
         &self, value: &Expr, result: &'a Type,
     ) -> Option<(Text, &'a Type)> {
-        use verum_ast::LiteralKind;
         let ExprKind::Tuple(items) = &value.kind else { return None };
         let Type::Tuple(types) = result else { return None };
         if items.len() != types.len() || items.len() > MAX_SOURCE_CALL_STEPS { return None; }
@@ -643,12 +652,7 @@ impl TypeChecker {
                 ExprKind::Path(path) if owner.is_none() => {
                     owner = Some((path.as_ident()?.name.clone(), ty));
                 }
-                ExprKind::Literal(literal) => match (&literal.kind, ty) {
-                    (LiteralKind::Int(n), Type::Int) if n.suffix.is_none() => (),
-                    (LiteralKind::Float(n), Type::Float) if n.suffix.is_none() => (),
-                    (LiteralKind::Bool(_), Type::Bool) | (LiteralKind::Char(_), Type::Char) => (),
-                    _ => return None,
-                },
+                ExprKind::Literal(literal) if primitive_scalar_literal(&literal.kind, ty) => (),
                 _ => return None,
             }
         }
@@ -697,6 +701,40 @@ impl TypeChecker {
         true
     }
 
+    /// A store of a built-in scalar literal through a distinct incoming borrow
+    /// cannot divert control or release an owner before the tail is reached.
+    fn parameter_after_scalar_stores<'a>(
+        &self, body: &'a Expr, params: &[verum_ast::expr::ClosureParam], inputs: &[Type],
+    ) -> Option<&'a Text> {
+        use verum_ast::{BinOp, StmtKind, UnOp};
+        let ExprKind::Block(block) = &body.kind else { return None; };
+        if block.stmts.is_empty() || block.stmts.len().checked_mul(params.len())? > MAX_SOURCE_CALL_STEPS {
+            return None;
+        }
+        let tail = super::callable_cleanup::plain_tail(block.expr.as_deref()?);
+        let ExprKind::Path(returned) = &tail.kind else { return None; };
+        let returned = &returned.as_ident()?.name;
+        for statement in &block.stmts {
+            if !statement.attributes.is_empty() { return None; }
+            let StmtKind::Expr { expr, has_semi: true } = &statement.kind else { return None; };
+            let ExprKind::Binary { op: BinOp::Assign, left, right } = &expr.kind else { return None; };
+            let ExprKind::Unary { op: UnOp::Deref, expr: address } = &left.kind else { return None; };
+            let ExprKind::Path(address) = &address.kind else { return None; };
+            let address = &address.as_ident()?.name;
+            if address == returned { return None; }
+            let (_, input) = params.iter().zip(inputs).find(|(p, _)| matches!(&p.pattern.kind,
+                PatternKind::Ident { name, by_ref: false, subpattern: None, .. } if &name.name == address))?;
+            let inner = match self.unifier.apply(input) {
+                Type::Reference { mutable: true, inner }
+                | Type::CheckedReference { mutable: true, inner } => inner,
+                _ => return None,
+            };
+            let ExprKind::Literal(literal) = &right.kind else { return None; };
+            if !primitive_scalar_literal(&literal.kind, &inner) { return None; }
+        }
+        Some(returned)
+    }
+
     /// Checked closure inputs belong to the invocation just like named
     /// parameters. An unknown capture environment or destructor can run when
     /// an unused input reaches this boundary.
@@ -716,6 +754,7 @@ impl TypeChecker {
             }
         }
         let tail = super::callable_cleanup::plain_tail(body);
+        let transferred_after_stores = self.parameter_after_scalar_stores(body, params, inputs);
         let result = self.unifier.apply(result);
         let stored = self.returned_record_bindings(tail, &result, params.iter().filter_map(|p| binding(&p.pattern)));
         let tuple_owner = self.returned_tuple_owner(tail, &result);
@@ -731,6 +770,8 @@ impl TypeChecker {
             if let Some(binding) = binding(&parameter.pattern) {
                 if matches!(&tail.kind, ExprKind::Path(path) if path.as_ident().is_some_and(|id| &id.name == binding))
                     && self.returned_input_type_matches(&ty, &result) { continue; }
+                if transferred_after_stores == Some(binding)
+                    && self.returned_copy_keeps_callables(&ty, &result, site) { continue; }
                 if self.tuple_transfers_input(tuple_owner.as_ref(), binding, &ty) { continue; }
                 if let Some(field) = stored.as_ref().and_then(|fields| fields.get(binding))
                     && self.returned_copy_keeps_callables(&ty, field, site) { continue; }
