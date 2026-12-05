@@ -271,6 +271,9 @@ impl SpecializationVerifier {
         use verum_ast::ty::TypeKind;
 
         match &ty.kind {
+            TypeKind::CallableInput { domain, .. } | TypeKind::PureCallable(domain) => {
+                self.extract_type_params_from_type(domain, params);
+            }
             // Path types that are single identifiers starting with uppercase
             // are likely type parameters (T, U, K, V, etc.)
             TypeKind::Path(path) => {
@@ -629,6 +632,9 @@ impl SpecializationVerifier {
         use verum_ast::ty::TypeKind;
 
         match &ty.kind {
+            TypeKind::CallableInput { domain, .. } | TypeKind::PureCallable(domain) => {
+                self.is_generic_with_context(domain, impl_idx)
+            }
             // Named type with generic arguments
             TypeKind::Generic { base, args } => {
                 !args.is_empty()

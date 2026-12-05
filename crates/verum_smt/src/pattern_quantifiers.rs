@@ -59,6 +59,10 @@ use crate::translate::Translator;
 /// Translates Verum types to Z3 sorts for pattern generation.
 pub fn type_to_sort(ty: &Type) -> Sort {
     match &ty.kind {
+        // Names and computational properties do not change the Z3 value sort.
+        TypeKind::CallableInput { domain, .. } | TypeKind::PureCallable(domain) => {
+            type_to_sort(domain)
+        }
         TypeKind::Unit => Sort::bool(),
         TypeKind::Bool => Sort::bool(),
         TypeKind::Int => Sort::int(),

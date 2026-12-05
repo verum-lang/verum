@@ -2076,25 +2076,10 @@ impl CodeGenerator {
             // Slice types: [T]
             TypeKind::Slice(inner) => format!("[{}]", self.format_type(inner)),
 
-            // Function types: fn(A, B) -> C
-            TypeKind::Function {
-                params,
-                return_type,
-                ..
-            }
-            | TypeKind::Rank2Function {
-                type_params: _,
-                params,
-                return_type,
-                ..
-            } => {
-                let param_strs: Vec<String> = params.iter().map(|t| self.format_type(t)).collect();
-                format!(
-                    "fn({}) -> {}",
-                    param_strs.join(", "),
-                    self.format_type(return_type)
-                )
-            }
+            TypeKind::Function { .. }
+            | TypeKind::Rank2Function { .. }
+            | TypeKind::CallableInput { .. }
+            | TypeKind::PureCallable(_) => verum_ast::pretty::format_type(ty).to_string(),
 
             // Reference types
             TypeKind::Reference { mutable, inner } => {

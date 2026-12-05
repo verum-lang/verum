@@ -102,8 +102,11 @@ impl PiType {
                 if self.type_references_name(base, name) {
                     return true;
                 }
-                // Check if predicate references the name
-                self.expr_references_name(&predicate.expr, name)
+                let bound = predicate
+                    .binding
+                    .as_ref()
+                    .map_or("it", |binder| binder.as_str());
+                bound != name.as_str() && self.expr_references_name(&predicate.expr, name)
             }
             TypeKind::Function {
                 params,
@@ -120,10 +123,16 @@ impl PiType {
                     if self.type_references_name(param, name) {
                         return true;
                     }
+                    // A value input starts binding after its own domain.
+                    if matches!(&param.kind, TypeKind::CallableInput { name: binder, .. } if binder.name == *name) {
+                        return false;
+                    }
                 }
                 self.type_references_name(return_type, name)
             }
-            TypeKind::Reference { inner, .. }
+            TypeKind::CallableInput { domain: inner, .. }
+            | TypeKind::PureCallable(inner)
+            | TypeKind::Reference { inner, .. }
             | TypeKind::CheckedReference { inner, .. }
             | TypeKind::UnsafeReference { inner, .. }
             | TypeKind::Pointer { inner, .. }
@@ -188,15 +197,11 @@ impl PiType {
             TypeKind::Record { fields, .. } => fields
                 .iter()
                 .any(|f| self.type_references_name(&f.ty, name)),
-            // Path equality type: check the carrier type for name references.
-            //
-            // DependentApp deliberately does NOT share this arm. It used to,
-            // and because that arm came first it shadowed the dedicated one
-            // below — so the value indices were never examined and this
-            // function answered "does not reference" for any name occurring
-            // only in an index. rustc flags it as an unreachable pattern; the
-            // warning was simply never read.
-            TypeKind::PathType { carrier, .. } => self.type_references_name(carrier, name),
+            TypeKind::PathType { carrier, lhs, rhs } => {
+                self.type_references_name(carrier, name)
+                    || self.expr_references_name(lhs, name)
+                    || self.expr_references_name(rhs, name)
+            }
             // Dependent type application `T<A>(v..)`: check the carrier
             // and each value index for references to the bound name.
             TypeKind::DependentApp {
@@ -246,6 +251,10 @@ impl PiType {
                     return true;
                 }
                 args.iter().any(|arg| self.expr_references_name(arg, name))
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                self.expr_references_name(receiver, name)
+                    || args.iter().any(|arg| self.expr_references_name(arg, name))
             }
             ExprKind::Index { expr, index } => {
                 self.expr_references_name(expr, name) || self.expr_references_name(index, name)
@@ -919,8 +928,9 @@ impl DependentTypeBackend {
                 let var = Bool::new_const(name);
                 Ok(Dynamic::from_ast(&var))
             }
-            TypeKind::Refined { base, .. } => {
-                // For refined types, create variable of base type
+            TypeKind::Refined { base, .. }
+            | TypeKind::CallableInput { domain: base, .. }
+            | TypeKind::PureCallable(base) => {
                 self.create_fresh_var(name, base)
             }
             TypeKind::Generic { .. } | TypeKind::Path(_) | TypeKind::Unit => {
@@ -1011,6 +1021,29 @@ impl DependentTypeBackend {
         translator: &Translator<'_>,
     ) -> Result<(), VerificationError> {
         match &ty.kind {
+            TypeKind::CallableInput { domain, .. } => {
+                self.check_type_well_formed(domain, translator)
+            }
+            TypeKind::PureCallable(signature) => {
+                if !signature.kind.permits_callable_purity() {
+                    return Err(VerificationError::SolverError(
+                        "purity requires a synchronous Verum function type".into(),
+                    ));
+                }
+                self.check_type_well_formed(signature, translator)
+            }
+            TypeKind::Function { params, return_type, .. }
+            | TypeKind::Rank2Function { params, return_type, .. } => {
+                let mut scope = translator.clone_for_scope();
+                for param in params {
+                    self.check_type_well_formed(param, &scope)?;
+                    if let TypeKind::CallableInput { name, domain } = &param.kind {
+                        let value = self.create_fresh_var(name.as_str(), domain)?;
+                        scope.bind(name.name.clone(), value);
+                    }
+                }
+                self.check_type_well_formed(return_type, &scope)
+            }
             TypeKind::Int | TypeKind::Float | TypeKind::Bool | TypeKind::Unit => {
                 // Primitive types are always well-formed
                 Ok(())
@@ -1020,7 +1053,10 @@ impl DependentTypeBackend {
                 self.check_type_well_formed(base, translator)?;
 
                 // Check predicate is a valid boolean expression
-                let pred_z3 = translator.translate_expr(&predicate.expr)?;
+                let name = predicate.binding.as_ref().map_or("it", |binder| binder.as_str());
+                let mut scope = translator.clone_for_scope();
+                scope.bind(name.into(), self.create_fresh_var(name, base)?);
+                let pred_z3 = scope.translate_expr(&predicate.expr)?;
                 if pred_z3.as_bool().is_none() {
                     return Err(VerificationError::SolverError(
                         "refinement predicate must be boolean".to_text(),
@@ -1043,8 +1079,6 @@ impl DependentTypeBackend {
             | TypeKind::Text
             | TypeKind::Inferred
             | TypeKind::Generic { .. }
-            | TypeKind::Function { .. }
-            | TypeKind::Rank2Function { .. }
             | TypeKind::Tuple(_)
             | TypeKind::Array { .. }
             | TypeKind::Slice(_)
@@ -1075,6 +1109,9 @@ impl DependentTypeBackend {
     /// Compute quantifier depth in a type
     fn compute_quantifier_depth(&self, ty: &Type) -> usize {
         match &ty.kind {
+            TypeKind::CallableInput { domain, .. } | TypeKind::PureCallable(domain) => {
+                self.compute_quantifier_depth(domain)
+            }
             TypeKind::Refined { base, predicate } => {
                 let base_depth = self.compute_quantifier_depth(base);
                 let pred_depth = self.compute_expr_quantifier_depth(&predicate.expr);
@@ -1354,6 +1391,9 @@ impl DependentTypeBackend {
 
     fn extract_type_names_recursive(ty: &Type, names: &mut List<Text>) {
         match &ty.kind {
+            TypeKind::CallableInput { domain, .. } | TypeKind::PureCallable(domain) => {
+                Self::extract_type_names_recursive(domain, names);
+            }
             TypeKind::Path(path) => {
                 if path.segments.len() == 1
                     && let verum_ast::ty::PathSegment::Name(ident) = &path.segments[0]
@@ -1603,6 +1643,9 @@ impl TypeDependencyGraph {
 
     fn collect_dependencies_recursive(&mut self, ty: &Type, parent: Maybe<usize>) {
         match &ty.kind {
+            TypeKind::CallableInput { domain, .. } | TypeKind::PureCallable(domain) => {
+                self.collect_dependencies_recursive(domain, parent);
+            }
             TypeKind::Path(path) => {
                 if path.segments.len() == 1
                     && let verum_ast::ty::PathSegment::Name(ident) = &path.segments[0]
@@ -3298,6 +3341,9 @@ impl InductiveType {
 
     fn check_positivity_in_type(&self, ty: &Type, positive: bool) -> Result<(), Text> {
         match &ty.kind {
+            TypeKind::CallableInput { domain, .. } | TypeKind::PureCallable(domain) => {
+                self.check_positivity_in_type(domain, positive)
+            }
             TypeKind::Path(path) => {
                 // Check if this is a reference to the type being defined
                 if path.segments.len() == 1
