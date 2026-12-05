@@ -242,6 +242,63 @@ def cubical_type_markers() -> set[str]:
     return set(re.findall(r'"@(builtin_[a-z_0-9]+)"\s*=>\s*Some\(Self::', text))
 
 
+FUNCTION_HEAD = re.compile(r"\bfn\s+[A-Za-z_]\w*\s*")
+# Bare attributes before a named parameter or a managed self receiver. Their
+# spelling alone cannot distinguish them from expression-position meta-calls.
+PARAMETER_ATTRIBUTE = re.compile(
+    r"@[A-Za-z_]\w*(?=\s+(?:(?:mut\s+)?[A-Za-z_]\w*\s*:|"
+    r"(?:&\s*(?:(?:checked|unsafe|mut)\s+)*)?self\s*[,)]))"
+)
+DELIMITER = re.compile(r"->|=>|[(){}\[\]<>]")
+PARAMETER_DELIMITER = re.compile(r"[(){},\[\]]")
+
+
+def parameter_attribute_sites(text: str) -> set[int]:
+    candidates = {m.start() for m in PARAMETER_ATTRIBUTE.finditer(text)}
+    if not candidates:
+        return set()
+    sites = set()
+    for head in FUNCTION_HEAD.finditer(text):
+        start = head.end()
+        if text.startswith("<", start):
+            # The function telescope can itself contain a function type. Its
+            # result arrow or a comparison within a refinement does not close it.
+            closing = [">"]
+            for token in DELIMITER.finditer(text, start + 1):
+                value = token.group()
+                if value == closing[-1]:
+                    closing.pop()
+                    if not closing:
+                        start = token.end()
+                        break
+                elif value in ("(", "[", "{") or value == "<" and closing[-1] == ">":
+                    closing.append({"(": ")", "[": "]", "{": "}", "<": ">"}[value])
+        while start < len(text) and text[start].isspace():
+            start += 1
+        if not text.startswith("(", start):
+            continue
+        # Only the start of a formal parameter can carry its attribute. A
+        # default value (including a nested call) still contains expressions.
+        depth = 1
+        formal_start = start + 1
+        for token in PARAMETER_DELIMITER.finditer(text, start + 1):
+            pos = token.start()
+            value = token.group()
+            if depth == 1 and value in (",", ")"):
+                while formal_start < pos and text[formal_start].isspace():
+                    formal_start += 1
+                if formal_start in candidates:
+                    sites.add(formal_start)
+                formal_start = pos + 1
+            if value in ("(", "[", "{"):
+                depth += 1
+            elif value in (")", "]", "}"):
+                depth -= 1
+                if depth == 0:
+                    break
+    return sites
+
+
 def scan(root: pathlib.Path, accepted: set[str], type_markers: set[str]) -> dict[str, list[str]]:
     """Expression-position `@name` occurrences whose name is in neither roster."""
     found: dict[str, list[str]] = {}
@@ -256,6 +313,7 @@ def scan(root: pathlib.Path, accepted: set[str], type_markers: set[str]) -> dict
             {m.start("name") - 1 for m in TYPE_MARKER_ALIAS.finditer(scrubbed)}
             if "@builtin_" in scrubbed else set()
         )
+        parameter_sites = parameter_attribute_sites(scrubbed)
         src = scrubbed.split("\n")
         next_line_offset = 0
         for lineno, line in enumerate(src, 1):
@@ -267,6 +325,8 @@ def scan(root: pathlib.Path, accepted: set[str], type_markers: set[str]) -> dict
                     continue
                 in_type_alias = line_offset + m.start() in marker_sites
                 if in_type_alias and m.group(1) in type_markers:
+                    continue
+                if line_offset + m.start() in parameter_sites:
                     continue
                 before = code[: m.start()].strip()
                 # A VARIANT attribute in a sum-type declaration:
@@ -348,6 +408,12 @@ def self_test() -> int:
         ("public type I\n    is\n    @builtin_intervaal;", True, "misspelled multiline type marker"),
         ("type I is @builtin_interval;\nfn f() -> Int { @builtin_interval() }", True,
          "an accepted declaration does not admit a later expression"),
+        ("fn read(@nosuch x: &Int) -> Int { *x }", False, "named parameter attribute"),
+        ("fn read(x: Int, @nosuch &mut self) {}", False, "receiver attribute"),
+        ("fn read<F: fn(Int) -> Int>(\n @nosuch x: &Int) {}", False, "generic function parameter"),
+        ("fn read(x: Int = f(@nosuch & self)) {}", True, "expression in a parameter default"),
+        ("fn read() { f(@nosuch & self) }", True, "expression in the body"),
+        ("fn read(@nosuch x: &Int) { f(@nosuch & self) }", True, "one spelling in both positions"),
         ("f(\n    @nosuch(9),\n    1)", True, "first argument of a multiline call"),
         ("f(g(9,\n    @nosuch(7)),\n    1)", True, "last argument of a nested call"),
     ]
