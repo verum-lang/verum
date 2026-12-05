@@ -381,29 +381,23 @@ implement<T> List<T> {
         if self.len == self.cap {
             self.grow();
         }
+        self.append_within_capacity(value);
+    }
+
+    // Both append paths establish len < cap before publishing a new element.
+    fn append_within_capacity(&mut self, value: T) {
         unsafe {
             list_storage_write(self, self.len, value);
         }
         self.len = self.len + 1;
     }
 
-    // Fallible counterpart to push. Returns
-    // `Result.Err(AllocError.OutOfMemory)` on growth failure — never
-    // mutates `self` in that case (the buffer pointer / len / cap
-    // are untouched if try_grow returns Err).
+    /// Grow before changing the initialized prefix. An allocation error preserves the list.
     public fn try_push(&mut self, value: T) -> Result<Unit, AllocError> {
-        // Safe-operation try_push: ensure capacity first, then delegate to
-        // the runtime-intercepted `push` (which honors canonical
-        // [len@0, cap@1, backing_ptr@2] layout). Historical raw
-        // `ptr_write(self.ptr.offset(self.len), value)` wrote into the
-        // backing heap object's ObjectHeader bytes because codegen
-        // resolves `self.ptr` to header-start (not past
-        // `OBJECT_HEADER_SIZE`). Same defect class as get_mut /
-        // pop_front / split_off / binary_search migrations.
         if self.len == self.cap {
-            try { self.try_grow()? };
+            self.try_grow()?;
         }
-        self.push(value);
+        self.append_within_capacity(value);
         Result.Ok(())
     }
 
@@ -615,6 +609,9 @@ implement<T> List<T> {
     // the doubling formula stay safe.
     fn grow(&mut self) {
         let new_cap = self.next_cap();
+        if new_cap <= self.cap {
+            panic(f"List buffer resize: capacity overflow (requested {self.cap + 1}, max {self.cap})");
+        }
         self.resize_buffer(new_cap);
     }
 
@@ -624,6 +621,9 @@ implement<T> List<T> {
     // doubling would exceed `max_len()`) instead of crashing.
     fn try_grow(&mut self) -> Result<Unit, AllocError> {
         let new_cap = self.next_cap();
+        if new_cap <= self.cap {
+            return Result.Err(AllocError.CapacityOverflow { requested: self.cap + 1 });
+        }
         self.try_resize_buffer(new_cap)
     }
 

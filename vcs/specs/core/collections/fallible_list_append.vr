@@ -1,0 +1,50 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: list, allocation, drop
+module fallible_list_append;
+
+mount core.base.protocols.Drop;
+mount core.mem.allocator.AllocError;
+
+fn append_number(mut values: List<Int>, item: Int) -> Result<List<Int>, (List<Int>, AllocError)> {
+    match values.try_push(item) {
+        Result.Ok(()) => Result.Ok(values),
+        Result.Err(error) => Result.Err((values, error)),
+    }
+}
+
+fn probe_growth() -> Int {
+    let append: fn(List<Int>, Int) -> Result<List<Int>, (List<Int>, AllocError)> = append_number;
+    let inputs: List<Int> = [2, 5, 11, 19];
+    match append(inputs, 36) {
+        Result.Ok(values) => values[0] + values[1] + values[2] + values[3] + values[4],
+        Result.Err(_) => 1,
+    }
+}
+
+type affine Ticket is { number: Int };
+static mut TOTAL: Int = 0;
+implement Drop for Ticket {
+    fn drop(&mut self) { unsafe { TOTAL += self.number; } }
+}
+
+fn fill() -> Int {
+    let mut tickets: List<Ticket> = List.with_capacity(1);
+    if let Result.Err(_) = tickets.try_push(Ticket { number: 31 }) { return 1; }
+    if let Result.Err(_) = tickets.try_push(Ticket { number: 42 }) { return 2; }
+    if tickets.len() != 2 || unsafe { TOTAL } != 0 { return 3; }
+    tickets[0].number + tickets[1].number
+}
+
+fn probe_owned() -> Int {
+    unsafe { TOTAL = 0; }
+    if fill() != 73 { return 1; }
+    unsafe { TOTAL }
+}
+
+fn main() {
+    assert_eq(probe_growth(), 73);
+    assert_eq(probe_owned(), 73);
+}
