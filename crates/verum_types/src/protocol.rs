@@ -614,6 +614,8 @@ pub struct ProtocolMethodScope {
     pub result_factory: Option<FactoryForward>,
     /// Body-free requirements of an inherited consuming method in its declaration.
     pub consumed_results: Option<List<verum_ast::ty::ConsumedResultCondition>>,
+    /// An abstract selection can return a closure supplied by any implementation.
+    pub checks_pure_callable_results: bool,
     /// Requirements on the declared method's ordinary mapper operands.
     pub borrowed_callback_results: List<verum_ast::source_signature::BorrowedCallbackResult>,
     /// These callback operands yield a composite that must be checked as a whole.

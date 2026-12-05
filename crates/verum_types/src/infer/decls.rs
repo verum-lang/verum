@@ -5107,6 +5107,9 @@ impl TypeChecker {
 
                                     publish_domain(&mut func_scheme);
                                     func_scheme.receiver_results = checker.borrowed_parameter_requirements(func, &func_scheme)?;
+                                    if verum_ast::source_signature::needs_pure_callable_results(func) {
+                                        func_scheme.callable_results = checker.signature_callable_results(func, &func_scheme)?;
+                                    }
                                     func_scheme.static_result_forwarder = Self::is_static_result_forwarder(func);
 
                                     checker.register_static_method(
@@ -5739,6 +5742,9 @@ impl TypeChecker {
 
                                 // Clean up method-level generic type parameters
                                 method_scheme.receiver_results.extend(self.borrowed_parameter_requirements(func, &method_scheme)?);
+                                if verum_ast::source_signature::needs_pure_callable_results(func) {
+                                    method_scheme.callable_results = self.signature_callable_results(func, &method_scheme)?;
+                                }
                                 method_scheme.static_result_forwarder = verum_ast::source_signature::needs_checked_consumed_results(func);
                                 method_scheme.protocol_implementation = Some(impl_decl.span);
                                 for param_name in method_type_param_names {

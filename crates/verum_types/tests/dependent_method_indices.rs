@@ -650,3 +650,18 @@ fn nested_tuple_binders_keep_their_identity_without_source_locations() {
         assert_eq!(result.is_ok(), accepted, "{source}: {:?}", result.err());
     }
 }
+
+#[test]
+fn capturing_a_pure_generic_mapper_preserves_its_result_lifetimes_and_properties() {
+    let wrap = "fn wrap<R>(f:pure fn(Int)->R)->pure fn(Int)->R { move |n:Int|->R { f(n) } }";
+    for (declaration, accepted) in [
+        ("pure fn plus(n:Int)->Int{n+3} fn build()->pure fn(Int)->Int{wrap(plus)}", true),
+        ("fn build(f:fn(Int)->Int)->pure fn(Int)->Int{wrap(f)}", false),
+        ("fn build(f:async fn(Int)->Int)->pure fn(Int)->Int{wrap(f)}", false),
+        ("fn build()->pure fn(Int)->&Int{let n=27;wrap(move |_:Int|->&Int {&n})}", false),
+    ] {
+        let source = format!("{wrap} {declaration}");
+        let result = register(&source);
+        assert_eq!(result.is_ok(), accepted, "{source}, {:?}", result.err());
+    }
+}

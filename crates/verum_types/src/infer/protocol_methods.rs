@@ -192,6 +192,7 @@ impl TypeChecker {
             scoped_inputs: verum_ast::source_signature::scoped_borrow_operands(method)
                 .map_err(super::scoped_inputs::invalid)?,
             borrowed_callback_results,
+            checks_pure_callable_results: verum_ast::source_signature::needs_pure_callable_results(method),
             nested_callback_inputs: verum_ast::source_signature::nested_callback_parameters(method)
                 .into_iter().map(|condition|(condition.callback,method.span)).collect(),
             checks_consumed_result: verum_ast::source_signature::needs_checked_consumed_default(method),
@@ -340,6 +341,8 @@ impl TypeChecker {
                     // Implementation input conditions are applied from the selected
                     // declaration, with its own method parameters in scope.
                     if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ImplementationParameterResults(_)
+                        | verum_ast::ty::WherePredicateKind::PureCallableResults(_)
+                        | verum_ast::ty::WherePredicateKind::ProtocolPureCallableResults
                         | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_) | verum_ast::ty::WherePredicateKind::RetainedCallbackResults(_) | verum_ast::ty::WherePredicateKind::NestedCallbackResults(_) | verum_ast::ty::WherePredicateKind::CapturedCallbackResults { .. } | verum_ast::ty::WherePredicateKind::ConsumedFactoryResult(_) | verum_ast::ty::WherePredicateKind::ReceiverWrites(_)) {
                         continue;
                     }
@@ -488,6 +491,30 @@ impl TypeChecker {
         if let Some(mut scope) = applied.scope {
             if !scope.scoped_inputs.is_empty() {
                 scheme.inherited_scoped_inputs = Some(verum_common::Shared::new(scope.scoped_inputs.clone()));
+            }
+            if scope.checks_pure_callable_results
+                && let Type::Function { return_type, .. } = &scheme.ty
+            {
+                // A protocol default can be overridden. A bound call cannot
+                // assume that its selected factory has an empty environment.
+                // A returned function's input stays independent of that storage.
+                let result = match return_type.as_ref() {
+                    Type::Function { return_type, .. } => return_type.as_ref(),
+                    other => other,
+                };
+                let variables = result.free_vars();
+                for (position, variable) in locals.iter().enumerate() {
+                    if variables.contains(variable) {
+                        let parameter = u16::try_from(position).map_err(|_| TypeError::Other(
+                            "captured result outside its method telescope".into()))?;
+                        scheme.callable_results.push(crate::context::CallableResultRequirement {
+                            condition: verum_ast::ty::CallableResultCondition { parameter, source: None },
+                            subject: Type::Var(*variable),
+                            borrowed_argument: None,
+                            check_environment: false,
+                        });
+                    }
+                }
             }
             for condition in &scope.borrowed_callback_results {
                 let Some(variable) = locals.get(usize::from(condition.result_parameter)) else {

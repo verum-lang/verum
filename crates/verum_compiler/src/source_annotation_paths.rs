@@ -634,7 +634,7 @@ impl Visitor for Paths {
             WherePredicateKind::Meta { constraint } => self.visit_expr(constraint),
             // The checker has already selected the declaring protocol.
             WherePredicateKind::ReceiverResults(_)
-            | WherePredicateKind::CallableResults(_)
+            | WherePredicateKind::CallableResults(_) | WherePredicateKind::PureCallableResults(_) | WherePredicateKind::ProtocolPureCallableResults
             | WherePredicateKind::ConsumedResults(_)
             | WherePredicateKind::ConsumedReceiverResults(_)
             | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::DelegatedReceiverResults(_)

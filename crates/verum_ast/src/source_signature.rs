@@ -9,7 +9,7 @@ pub use semantic_identity::semantically_equal_signatures;
 mod scoped_borrows;
 pub use scoped_borrows::{ScopedBorrowOperands, scoped_borrow_operands, scoped_borrow_positions};
 mod callable_results;
-pub use callable_results::{checked_callable_results, needs_checked_callable_results, set_checked_callable_results};
+pub use callable_results::{checked_callable_results, needs_checked_callable_results, needs_pure_callable_results, has_protocol_pure_callable_results, mark_protocol_pure_callable_results, set_checked_callable_results};
 mod borrowed_callback_results;
 pub use borrowed_callback_results::{
     BorrowedCallbackResult, borrowed_callback_parameters, checked_borrowed_callback_results,
@@ -79,6 +79,7 @@ pub struct SourceConstraintFeatures {
     pub classified_predicates: bool,
     pub receiver_results: bool,
     pub callable_results: bool,
+    pub pure_callable_results: bool,
     pub consumed_results: bool,
     pub consumed_call_arguments: bool,
     pub consumed_applications: bool,
@@ -147,7 +148,10 @@ pub fn validate_published_source_signature(function: &FunctionDecl, is_method: b
         )
         .into());
     }
-    if !is_method && needs_checked_callable_results(function) && checked_callable_results(function).is_none() {
+    if ((!is_method && needs_checked_callable_results(function))
+        || (needs_pure_callable_results(function) && !has_protocol_pure_callable_results(function)))
+        && checked_callable_results(function).is_none()
+    {
         return Err(format!("{} lacks checked callable-result evidence; rebuild from its declaring source", function.name.name).into());
     }
     if !is_method && needs_checked_consumed_results(function) && checked_consumed_results(function).is_none() {
@@ -398,10 +402,25 @@ pub fn validate_source_type_declaration(declaration: &crate::TypeDecl) -> Result
         .map_err(|message| type_declaration_error(declaration, message))
 }
 
+/// A protocol's callable-result contract belongs to the selecting declaration.
+pub fn validate_protocol_pure_callable_results(declaration: &crate::TypeDecl) -> Result<()> {
+    if let crate::TypeDeclBody::Protocol(body) | crate::TypeDeclBody::Coinductive(body) = &declaration.body {
+        for item in &body.items {
+            if let crate::decl::ProtocolItemKind::Function { decl, .. } = &item.kind
+                && needs_pure_callable_results(decl) != has_protocol_pure_callable_results(decl)
+            {
+                return Err(format!("{} lacks its declared protocol callable-result contract; rebuild from source", decl.name.name).into());
+            }
+        }
+    }
+    Ok(())
+}
+
 /// A checked library must distinguish an unconditional default from a missing
 /// result contract. Older executable modules can still be decoded on their own.
 pub fn validate_published_source_type_declaration(declaration: &crate::TypeDecl) -> Result<()> {
     validate_source_type_declaration(declaration)?;
+    validate_protocol_pure_callable_results(declaration)?;
     if let crate::TypeDeclBody::Protocol(body) | crate::TypeDeclBody::Coinductive(body) = &declaration.body
     {
         for item in &body.items {
@@ -623,6 +642,9 @@ fn copy_function_signature(function: &FunctionDecl) -> FunctionDecl {
 /// kind bound, or budget failure is an error; it must not activate a lossy
 /// metadata fallback.
 pub fn validate_source_signature(function: &FunctionDecl, is_method: bool) -> Result<()> {
+    if !is_method && has_protocol_pure_callable_results(function) {
+        return Err("a protocol callable-result contract requires a protocol member".into());
+    }
     if function.body.is_some() {
         return Err("source signature must not contain a function body".into());
     }
@@ -661,6 +683,7 @@ struct SignatureScan {
     requires_constraint_classification: bool,
     uses_receiver_result: bool,
     uses_callable_result: bool,
+    uses_pure_callable_result: bool,
     uses_consumed_result: bool,
     uses_consumed_call_arguments: bool,
     uses_consumed_applications: bool,
@@ -706,6 +729,7 @@ impl SignatureScan {
             classified_predicates: self.requires_constraint_classification,
             receiver_results: self.uses_receiver_result,
             callable_results: self.uses_callable_result,
+            pure_callable_results: self.uses_pure_callable_result,
             consumed_results: self.uses_consumed_result,
             consumed_call_arguments: self.uses_consumed_call_arguments,
             consumed_applications: self.uses_consumed_applications,
@@ -748,6 +772,7 @@ impl SignatureScan {
             requires_constraint_classification: false,
             uses_receiver_result: false,
             uses_callable_result: false,
+            uses_pure_callable_result: false,
             uses_consumed_result: false,
             uses_consumed_call_arguments: false,
             uses_consumed_applications: false,
@@ -1036,7 +1061,8 @@ impl Visitor for SignatureScan {
             WherePredicateKind::ReceiverResults(_) => {
                 self.fail("a receiver-result requirement belongs to a function's generic where clause");
             }
-            WherePredicateKind::CallableResults(_) => {
+            WherePredicateKind::CallableResults(_) | WherePredicateKind::PureCallableResults(_)
+            | WherePredicateKind::ProtocolPureCallableResults => {
                 self.fail("a callable-result requirement belongs to a function's generic where clause");
             }
             WherePredicateKind::ReceiverWrites(_) => self.fail("a receiver write contract belongs to its callable declaration"),
@@ -1128,6 +1154,7 @@ impl Visitor for SignatureScan {
         self.nominal_depth -= 1;
     }
     fn visit_function(&mut self, function: &FunctionDecl) {
+        self.uses_pure_callable_result |= needs_pure_callable_results(function);
         match scoped_borrow_operands(function) {
             Ok(operands) => {
                 self.uses_scoped_borrows |= !operands.is_empty();
@@ -1205,9 +1232,20 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate receiver-result requirement in the function telescope");
                     }
                     saw_receiver_results = true;
-                } else if let WherePredicateKind::CallableResults(conditions) = &predicate.kind {
+                } else if matches!(predicate.kind, WherePredicateKind::ProtocolPureCallableResults) {
+                    if saw_callable_results || !needs_pure_callable_results(function) {
+                        self.fail("invalid or duplicate protocol callable-result contract");
+                    }
+                    saw_callable_results = true;
+                } else if let WherePredicateKind::CallableResults(conditions)
+                    | WherePredicateKind::PureCallableResults(conditions) = &predicate.kind
+                {
                     self.uses_callable_result = true;
-                    if self.validate && (saw_callable_results || !callable_results::valid_callable_results(function, conditions)) {
+                    let pure_contract = matches!(predicate.kind, WherePredicateKind::PureCallableResults(_));
+                    self.uses_pure_callable_result |= pure_contract;
+                    if self.validate && (saw_callable_results
+                        || pure_contract != needs_pure_callable_results(function)
+                        || !callable_results::valid_callable_results(function, conditions)) {
                         self.fail("invalid or duplicate callable-result requirement in the function telescope");
                     }
                     saw_callable_results = true;
@@ -1921,6 +1959,9 @@ fn scan_source_associated_implementation(
                 }
                 let nominal_depth = scan.nominal_depth;
                 let inherent = matches!(declaration.kind, ImplKind::Inherent(_));
+                if has_protocol_pure_callable_results(function) {
+                    return Err("a selected implementation cannot publish a protocol-selection contract".into());
+                }
                 let forwarded = checked_forwarded_borrowed_call(function).is_some();
                 let shared_origin = checked_shared_receiver_origin(function).is_some();
                 if shared_origin && (inherent || !declaration.generics.is_empty() || declaration.is_unsafe) {

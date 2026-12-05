@@ -52,10 +52,15 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::DEPENDENT_TUPLE_INPUTS_VERSION {
+    if minor >= crate::format::PURE_CALLABLE_RESULTS_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
+    if features.pure_callable_results {
+        return Err(VbcError::Deserialization(
+            "pure callable result requirements require VBC 2.134; rebuild from source".into(),
+        ));
+    }
     if minor < crate::format::SCOPED_RECEIVER_VERSION && features.scoped_receiver {
         return Err(VbcError::Deserialization("scoped receiver borrows require VBC 2.132; rebuild from source".into()));
     }
@@ -204,6 +209,20 @@ pub(crate) fn decode(bytes: &[u8], is_method: bool, minor: u16) -> VbcResult<Fun
     let signature = decode_payload(bytes, |signature| {
         verum_ast::source_signature::validate_source_signature(signature, is_method)
     })?;
+    if verum_ast::source_signature::needs_pure_callable_results(&signature) {
+        if minor < crate::format::PURE_CALLABLE_RESULTS_VERSION {
+            return Err(VbcError::Deserialization(
+                "pure callable result requirements require VBC 2.134; rebuild from source".into(),
+            ));
+        }
+        if verum_ast::source_signature::checked_callable_results(&signature).is_none()
+            && !verum_ast::source_signature::has_protocol_pure_callable_results(&signature)
+        {
+            return Err(VbcError::Deserialization(
+                "pure callable result requirements missing; rebuild from the checked declaration".into(),
+            ));
+        }
+    }
     check_constraint_version(minor, || {
         verum_ast::source_signature::signature_constraint_features(&signature)
     })?;
@@ -227,6 +246,8 @@ pub(crate) fn decode_type(bytes: &[u8], minor: u16) -> VbcResult<TypeDecl> {
             &declaration,
         )
     })?;
+    verum_ast::source_signature::validate_protocol_pure_callable_results(&declaration)
+        .map_err(|error| VbcError::Deserialization(error.to_string()))?;
     Ok(declaration)
 }
 

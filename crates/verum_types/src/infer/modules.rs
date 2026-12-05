@@ -5541,6 +5541,9 @@ impl TypeChecker {
                         if !method_type_bounds.is_empty() {
                             method_scheme = method_scheme.with_type_bounds(method_type_bounds);
                         }
+                        if verum_ast::source_signature::needs_pure_callable_results(func) {
+                            method_scheme.callable_results = self.signature_callable_results(func, &method_scheme)?;
+                        }
                         method_scheme.static_result_forwarder = verum_ast::source_signature::needs_checked_consumed_results(func);
                         method_scheme.protocol_implementation = Some(impl_decl.span);
                         // Collect for later registration (after scope exit)

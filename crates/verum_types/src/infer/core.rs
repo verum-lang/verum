@@ -519,6 +519,12 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                 }
                 for impl_item in impl_decl.items.iter_mut() {
                     if let verum_ast::decl::ImplItemKind::Function(func) = &mut impl_item.kind {
+                        if verum_ast::source_signature::needs_pure_callable_results(func)
+                            && let Some((registry, _)) = table.inferred
+                            && let Some(conditions) = registry.checked_callable_results(func.span)
+                        {
+                            verum_ast::source_signature::set_checked_callable_results(func, conditions);
+                        }
                         if matches!(impl_decl.kind, verum_ast::decl::ImplKind::Protocol { .. })
                             && let Some((registry, _)) = table.inferred
                             && let Some(origin) = registry.shared_receiver_origin(func.span)
@@ -599,6 +605,9 @@ fn commit_resolved_in_protocol_items(
 ) {
     for item in items {
         if let verum_ast::decl::ProtocolItemKind::Function { decl, default_impl } = &mut item.kind {
+            if table.inferred.is_some() {
+                verum_ast::source_signature::mark_protocol_pure_callable_results(decl);
+            }
             if let Some((registry,_)) = table.inferred && let Some(contract) = registry.receiver_write_contract(&decl.name) {
                 verum_ast::source_signature::set_checked_receiver_writes(decl,contract.clone());
             }

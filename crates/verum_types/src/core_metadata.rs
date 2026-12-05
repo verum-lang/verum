@@ -43,7 +43,8 @@ mod source_signature_wire;
 // Schema 38 retains explicit purity contracts of first-class callable types.
 // Schema 39 enforces scoped input borrows when replaying protocol declarations.
 // Schema 40 checks receiver borrow contracts when replaying declarations.
-pub const CORE_METADATA_VERSION: u32 = 40;
+// Schema 41 enforces result storage requirements inferred for pure callbacks.
+pub const CORE_METADATA_VERSION: u32 = 41;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";

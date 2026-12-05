@@ -1532,6 +1532,12 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
         borrowed: List<crate::source_signature::BorrowedCallbackResult>,
         captured: List<crate::source_signature::BorrowedCallbackResult>,
     },
+    /// A pure callback or a pure returned function makes these storage
+    /// obligations part of the interface. Older readers skipped this case.
+    PureCallableResults(List<CallableResultCondition>),
+    /// The concrete implementation of this protocol factory is selected by
+    /// the caller. Its result may depend on the selected callback's storage.
+    ProtocolPureCallableResults,
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

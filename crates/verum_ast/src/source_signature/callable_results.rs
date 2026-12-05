@@ -11,9 +11,38 @@ pub fn checked_callable_results(function: &FunctionDecl) -> Option<&[CallableRes
         .iter()
         .flat_map(|clause| &clause.predicates)
         .find_map(|predicate| match &predicate.kind {
-            WherePredicateKind::CallableResults(conditions) => Some(conditions.as_slice()),
+            WherePredicateKind::CallableResults(conditions)
+            | WherePredicateKind::PureCallableResults(conditions) => Some(conditions.as_slice()),
             _ => None,
         })
+}
+
+pub fn has_protocol_pure_callable_results(function: &FunctionDecl) -> bool {
+    function
+        .generic_where_clause
+        .iter()
+        .flat_map(|clause| &clause.predicates)
+        .any(|predicate| {
+            matches!(
+                predicate.kind,
+                WherePredicateKind::ProtocolPureCallableResults
+            )
+        })
+}
+
+pub fn mark_protocol_pure_callable_results(function: &mut FunctionDecl) {
+    if !needs_pure_callable_results(function) || has_protocol_pure_callable_results(function) {
+        return;
+    }
+    let span = function.span;
+    function
+        .generic_where_clause
+        .get_or_insert_with(|| WhereClause::empty(span))
+        .predicates
+        .push(WherePredicate {
+            kind: WherePredicateKind::ProtocolPureCallableResults,
+            span,
+        });
 }
 
 pub fn set_checked_callable_results(
@@ -24,20 +53,23 @@ pub fn set_checked_callable_results(
     let mut conditions = List::from(conditions);
     conditions.sort();
     conditions.dedup();
+    let kind = if needs_pure_callable_results(function) {
+        WherePredicateKind::PureCallableResults(conditions)
+    } else {
+        WherePredicateKind::CallableResults(conditions)
+    };
     let clause = function
         .generic_where_clause
         .get_or_insert_with(|| WhereClause::empty(span));
-    if let Some(predicate) = clause
-        .predicates
-        .iter_mut()
-        .find(|predicate| matches!(predicate.kind, WherePredicateKind::CallableResults(_)))
-    {
-        predicate.kind = WherePredicateKind::CallableResults(conditions);
+    if let Some(predicate) = clause.predicates.iter_mut().find(|predicate| {
+        matches!(
+            predicate.kind,
+            WherePredicateKind::CallableResults(_) | WherePredicateKind::PureCallableResults(_)
+        )
+    }) {
+        predicate.kind = kind;
     } else {
-        clause.predicates.push(WherePredicate {
-            kind: WherePredicateKind::CallableResults(conditions),
-            span,
-        });
+        clause.predicates.push(WherePredicate { kind, span });
     }
 }
 
@@ -45,13 +77,24 @@ pub fn set_checked_callable_results(
 /// function, including a function stored inside a generic record. Primitive
 /// results cannot themselves contain such a value.
 pub fn needs_checked_callable_results(function: &FunctionDecl) -> bool {
+    needs_callable_results_with(function, TypeKind::callable_form)
+}
+
+/// These declarations first acquired a checked result contract when purity
+/// qualifiers became transparent to the classifier. Older importers ignored
+/// even an explicitly retained ordinary requirement for this signature.
+pub fn needs_pure_callable_results(function: &FunctionDecl) -> bool {
+    needs_checked_callable_results(function) && !needs_callable_results_with(function, |ty| ty)
+}
+
+fn needs_callable_results_with(function: &FunctionDecl, shape: fn(&TypeKind) -> &TypeKind) -> bool {
     !function.is_method()
         && function.extern_abi.is_none()
         && function.params.iter().any(|param| {
             let FunctionParamKind::Regular { ty, .. } = &param.kind else {
                 return false;
             };
-            match &ty.kind {
+            match shape(&ty.kind) {
                 TypeKind::Function { .. } | TypeKind::Generic { .. } => true,
                 TypeKind::Path(path) => path.as_ident().is_some_and(|input| {
                     function.generics.iter().any(|generic| {
@@ -69,7 +112,7 @@ pub fn needs_checked_callable_results(function: &FunctionDecl) -> bool {
             .any(|generic| matches!(generic.kind, GenericParamKind::Type { .. }))
         && function.return_type.as_ref().is_some_and(|ty| {
             matches!(
-                ty.kind,
+                shape(&ty.kind),
                 TypeKind::Function { .. } | TypeKind::Generic { .. } | TypeKind::Tuple(_)
             )
         })
