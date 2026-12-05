@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: shell, transducer, reducer, references
+module local_state;
+
+mount core.base.iterator.{Reducer, ReduceResult};
+mount core.shell.transducer.transduce_stateful;
+
+fn choose(_prior: &Int, input: &Int) -> ReduceResult<&Int> { ReduceResult.Reduced(input) }
+
+fn invalid(seed: &Int) -> &Int {
+    let inner = 73;
+    let mut state: &Int = &inner;
+    let items: List<&Int> = [state];
+    let sink: Reducer<&Int, &Int> = choose;
+    transduce_stateful<&Int, &Int, &Int, &Int>(items, |out, _state| out, &mut state, seed, sink)
+}

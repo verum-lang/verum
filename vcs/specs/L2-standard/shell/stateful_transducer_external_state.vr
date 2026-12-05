@@ -1,0 +1,84 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: shell, transducer, reducer, references
+module stateful_pipeline;
+
+mount core.base.iterator.{Reducer, ReduceResult, StatefulTransducer};
+mount core.base.protocols.Drop;
+mount core.shell.transducer.transduce_stateful;
+
+static mut CALLS: Int = 0;
+static mut RETIRED: Int = 0;
+
+type affine Ticket is { amount: Int };
+
+implement Drop for Ticket {
+    fn drop(&mut self) { unsafe { RETIRED += self.amount; } }
+}
+
+fn digits(acc: Int, item: Int) -> ReduceResult<Int> {
+    unsafe { CALLS += 1; }
+    if item == 9 { ReduceResult.Reduced(acc) } else { ReduceResult.Continue(acc * 10 + item) }
+}
+
+fn stop(found: Bool, item: Int) -> ReduceResult<Bool> {
+    unsafe { CALLS += 1; }
+    if item == 7 { ReduceResult.Reduced(true) } else { ReduceResult.Continue(found) }
+}
+
+fn probe_digits() -> Int {
+    unsafe { CALLS = 0; }
+    let inputs: List<Int> = [7, 3, 9, 8];
+    let stage: StatefulTransducer<Int, Int, Int> =
+        StatefulTransducer.new(17, |sink, active: &mut Int| { *active = 73; sink });
+    let (mut state, operation) = stage.into_parts();
+    let result = transduce_stateful<Int, Int, Int, Int>(inputs, operation, &mut state, 0, digits);
+    if state == 73 && unsafe { CALLS == 3 } { result } else { 1 }
+}
+
+fn probe_stop_at_start() -> Int {
+    unsafe { CALLS = 0; }
+    let inputs: List<Int> = [7, 3];
+    let stage: StatefulTransducer<Int, Int, Int> =
+        StatefulTransducer.new(0, |sink, active: &mut Int| { *active = 73; sink });
+    let (mut state, operation) = stage.into_parts();
+    let result = transduce_stateful<Int, Int, Int, Bool>(inputs, operation, &mut state, false, stop);
+    if result && state == 73 && unsafe { CALLS == 1 } { 73 } else { 1 }
+}
+
+fn choose(_prior: &Int, input: &Int) -> ReduceResult<&Int> { ReduceResult.Reduced(input) }
+
+fn fold(state: &mut &Int, seed: &Int) -> &Int {
+    let items: List<&Int> = [*state];
+    let sink: Reducer<&Int, &Int> = choose;
+    transduce_stateful<&Int, &Int, &Int, &Int>(items, |out, _state| out, state, seed, sink)
+}
+
+fn probe_reference() -> Int {
+    let original = 73;
+    let seed = 3;
+    let mut state = &original;
+    *fold(&mut state, &seed)
+}
+
+fn probe_owned_state() -> Int {
+    unsafe { RETIRED = 0; }
+    {
+        let stage: StatefulTransducer<Int, Int, Ticket> =
+            StatefulTransducer.new(Ticket { amount: 73 }, |sink, _state| sink);
+        let (mut state, operation) = stage.into_parts();
+        let inputs: List<Int> = [7, 3];
+        let result = transduce_stateful<Int, Int, Ticket, Int>(inputs, operation, &mut state, 0, digits);
+        if result != 73 || state.amount != 73 || unsafe { RETIRED != 0 } { return 1; }
+    }
+    unsafe { RETIRED }
+}
+
+fn main() {
+    assert_eq(probe_digits(), 73);
+    assert_eq(probe_stop_at_start(), 73);
+    assert_eq(probe_reference(), 73);
+    assert_eq(probe_owned_state(), 73);
+}

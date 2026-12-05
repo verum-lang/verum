@@ -4072,6 +4072,23 @@ public type StatefulTransducer<A, B, S> is {
     pub(in core.base.iterator) transform: fn<R>(Reducer<B, R>, &mut S) -> Reducer<A, R>,
 };
 
+implement<A, B, S> StatefulTransducer<A, B, S> {
+    /// Pair the initial state with a transformation that works for any accumulator.
+    public fn new(
+        initial: S,
+        transform: fn<R>(Reducer<B, R>, &mut S) -> Reducer<A, R>,
+    ) -> StatefulTransducer<A, B, S> {
+        StatefulTransducer { initial_state: initial, transform: transform }
+    }
+
+    /// Move the state and transformation to the caller that will drive the fold.
+    public fn into_parts(self) -> (S, fn<R>(Reducer<B, R>, &mut S) -> Reducer<A, R>) {
+        match self {
+            StatefulTransducer { initial_state, transform } => (initial_state, transform),
+        }
+    }
+}
+
 /// Iterator adapter for transduced iteration.
 ///
 

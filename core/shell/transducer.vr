@@ -347,35 +347,16 @@ public fn transduce_into<A, B, R>(
     xs.into_iter().reduce_with<R, fn(R, A) -> ReduceResult<R>>(initial, step)
 }
 
-// =============================================================================
-// StatefulTransducer — when the state must outlive the reducer's lifetime
-// =============================================================================
-//
-
-// Use this when the state is large enough that you don't want it captured
-// by the closure (e.g. windowing buffers, debounce trackers). The state is
-// supplied externally and threaded through.
-//
-
-// `StatefulTransducer` is mounted from `core.base.iterator` above; the factories
-// that build one (`take`, `drop`, `drop_while`, `dedupe`, `enumerate`) live
-// there too.  This module contributes only the list driver below.
-
-/// Drive a stateful transducer.
+/// Drive the transformation with caller-owned state until the list ends or the
+/// reducer returns `Reduced`. The caller can retain state borrowed by the result.
 public fn transduce_stateful<A, B, S, R>(
     xs: List<A>,
-    t: StatefulTransducer<A, B, S>,
+    operation: fn<X>(Reducer<B, X>, &mut S) -> Reducer<A, X>,
+    state: &mut S,
     initial: R,
     sink: Reducer<B, R>,
 ) -> R {
-    let mut state = t.initial_state;
-    let stream_reducer: Reducer<A, R> = (t.transform)(sink, &mut state);
-    let mut acc = initial;
-    for x in xs.into_iter() {
-        match stream_reducer(acc, x) {
-            ReduceResult.Continue(next) => acc = next,
-            ReduceResult.Reduced(final_acc) => return final_acc,
-        }
-    }
-    acc
+    let transform: fn(Reducer<B, R>, &mut S) -> Reducer<A, R> = operation;
+    let step: Reducer<A, R> = transform(sink, state);
+    xs.into_iter().reduce_with<R, fn(R, A) -> ReduceResult<R>>(initial, step)
 }
