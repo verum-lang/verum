@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: collections, list, methods
+// @expected-error: E400
+
+module list_flatten_receiver;
+
+mount core.collections.list.List;
+
+fn flatten_integers(numbers: &List<Int>) -> List<Int> {
+    numbers.flatten()
+}

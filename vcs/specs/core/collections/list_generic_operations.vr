@@ -1,0 +1,70 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, list, protocols, clone
+// @expected-exit: 0
+
+module verification.list_operations;
+mount core.collections.list.List;
+mount core.base.protocols.{Add, Mul, Zero, One, Clone, Display, Formatter, FormatError};
+mount core.base.result.Result;
+
+// The encoded origin is 10, so machine zero and one are observably different.
+type Number is { n: Int };
+implement Clone for Number { fn clone(&self) -> Number { Number { n: self.n } } }
+implement Zero for Number {
+    fn zero() -> Number { Number { n: 10 } }
+    fn is_zero(&self) -> Bool { self.n == 10 }
+}
+implement One for Number {
+    fn one() -> Number { Number { n: 11 } }
+    fn is_one(&self) -> Bool { self.n == 11 }
+}
+implement Add for Number {
+    type Output = Number;
+    fn add(self, rhs: Number) -> Number { Number { n: self.n + rhs.n - 10 } }
+}
+implement Mul for Number {
+    type Output = Number;
+    fn mul(self, rhs: Number) -> Number { Number { n: (self.n - 10) * (rhs.n - 10) + 10 } }
+}
+implement Display for Number {
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
+        if self.n == 12 { f.write_str(&"two") } else { f.write_str(&"three") }
+    }
+}
+type Stamp is { serial: Int };
+implement Clone for Stamp {
+    fn clone(&self) -> Stamp { Stamp { serial: self.serial + 1 } }
+}
+
+fn probe_list_operations() -> Int {
+    let mut numbers: List<Number> = List.new();
+    if numbers.sum().n != 10 || numbers.product().n != 11 { return 1; }
+    if numbers.join(",") != "" { return 2; }
+    numbers.push(Number { n: 12 });
+    numbers.push(Number { n: 13 });
+    if numbers.sum().n != 15 || numbers.product().n != 16 { return 3; }
+    if numbers.join(",") != "two,three" || numbers[0].n != 12 { return 4; }
+    let mut values: List<Int> = List.new();
+    values.push(3);
+    values.push(7);
+    if values.sum() != 10 || values.product() != 21 { return 5; }
+    let mut rows: List<List<Int>> = List.new();
+    rows.push(values);
+    rows.push(List.new());
+    let mut last: List<Int> = List.new();
+    last.push(19);
+    rows.push(last);
+    let flat: List<Int> = rows.flatten();
+    if flat.len() != 3 || flat[0] != 3 || flat[1] != 7 || flat[2] != 19 { return 6; }
+    if rows[0].len() != 2 { return 7; }
+    let mut stamps: List<Stamp> = List.new();
+    stamps.push(Stamp { serial: 40 });
+    let mut batches: List<List<Stamp>> = List.new();
+    batches.push(stamps);
+    let copied: List<Stamp> = batches.flatten();
+    if copied[0].serial != 41 || batches[0][0].serial != 40 { return 8; }
+    73
+}
+fn main() { assert(probe_list_operations() == 73); }

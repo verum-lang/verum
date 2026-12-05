@@ -32,6 +32,8 @@ module core.collections.list;
 mount core.collections.slice.*;
 
 mount core.base.iterator.{ConsumingIterator, FromIterator, Extend};
+mount core.base.protocols.{Add, Mul, Zero, One};
+mount core.text.format.format_display;
 mount core.mem.allocator.AllocError;
 mount core.base.coercion.{IntCoercible, Indexable, ArrayCoercible};
 // Allocator primitives for typed-OOM (#65, #68). `mount core.*`
@@ -2592,25 +2594,16 @@ implement<T> List<T> {
         }
     }
 
-    // Join list elements into a Text with a separator.
-    // Works for List<Text> — concatenates all strings with sep between them.
+    /// Format each element and place the separator between adjacent elements.
     public fn join(&self, separator: Text) -> Text
     where T: Display
     {
-        if self.len == 0 {
-            let empty_result: Text = "";
-            empty_result
-        } else {
-            let mut result: Text = "";
-            for i in range(0, self.len) {
-                if i > 0 {
-                    result = result + &separator;
-                }
-                let item: &T = &self[i];
-                result = result + &item.to_text();
-            }
-            result
+        let mut result = Text.new();
+        for i in range(0, self.len) {
+            if i > 0 { result.push_str(&separator); }
+            result.push_str(&format_display(&self[i]));
         }
+        result
     }
 
     // =========================================================================
@@ -2627,12 +2620,12 @@ implement<T> List<T> {
     /// assert_eq(nums.sum(), 10);
     /// ```
     public fn sum(&self) -> T
-    where T: Add + Default
+    where T: Add<Output = T> + Zero + Clone
     {
-        let mut acc: T = 0;
+        let mut acc = T.zero();
         for i in range(0, self.len) {
             let item: &T = &self[i];
-            acc = acc + *item;
+            acc = acc + item.clone();
         }
         acc
     }
@@ -2647,19 +2640,12 @@ implement<T> List<T> {
     /// assert_eq(nums.product(), 24);
     /// ```
     public fn product(&self) -> T
-    where T: Mul + One
+    where T: Mul<Output = T> + One + Clone
     {
-        // Indexing, not `unsafe { &*self.ptr.offset(i) }`. The pointer
-        // form returns uninitialised memory here — a different value on
-        // every run — while the IDENTICAL form in `sum` directly above
-        // is correct. Three probes ruled out the generic machinery:
-        // `gen_mul<T: Mul + One>` = 24, the same with `Add + Default` =
-        // 10, and a generic multiply-fold over `&List<T>` using `xs[i]`
-        // = 24. What is left is the deref under `*`, and `self[i]` is
-        // the form the passing probe used. (A67)
-        let mut acc: T = 1;
+        let mut acc = T.one();
         for i in range(0, self.len) {
-            acc = acc * self[i];
+            let item: &T = &self[i];
+            acc = acc * item.clone();
         }
         acc
     }
@@ -2780,22 +2766,6 @@ implement<T> List<T> {
         result
     }
 
-    /// Flatten a list of lists into a single list.
-    ///
-
-    /// # Example
-    /// ```verum
-    /// let nested: List<List<Int>> = list([list([1, 2]), list([3, 4])]);
-    /// assert_eq(nested.flatten(), list([1, 2, 3, 4]));
-    /// ```
-    public fn flatten(&self) -> List<T>
-    where T: Clone
-    {
-        // This method works on List<List<U>> — at runtime T = List<U>.
-        // We use the standalone flatten_list helper.
-        flatten_list(self)
-    }
-
     /// Get element by index, returning a default value if out of bounds.
     ///
 
@@ -2858,6 +2828,13 @@ implement<T> List<T> {
         result
     }
 
+}
+
+implement<T: Clone> List<List<T>> {
+    /// Flatten the inner lists in order, cloning their elements.
+    public fn flatten(&self) -> List<T> {
+        flatten_list(self)
+    }
 }
 
 // =============================================================================

@@ -1771,6 +1771,24 @@ fn execute_method_call(
     if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCallmFlow) {
         eprintln!("[callm-flow] B-pre-array method={}", method_name);
     }
+    // A qualified List method has the element type and its protocol witnesses.
+    // A raw array operation has only the storage and cannot implement those
+    // semantics (for example, a user-defined additive identity or formatter).
+    if dispatch_receiver.is_regular_ptr()
+        && let Some((target, function)) = declared_instance_method(state, &method_name, args.count)
+        && function.has_definition()
+        && function.parent_type.and_then(|id| state.module.declared_runtime_carrier(id))
+            == Some(WKT::List)
+        && !crate::intrinsics::registry::appends_owned_element(
+            WKT::List, &bare_method_name, usize::from(args.count),
+        )
+        && crate::intrinsics::registry::IndexedListOperation::select(
+            WKT::List, &bare_method_name, usize::from(args.count),
+        ).is_none()
+    {
+        let witness = take_witness(&state.module, target)?;
+        return enter_resolved_method(state, target, receiver, receiver_reg, args, dst, witness);
+    }
     // Try built-in array/list methods (map, filter, fold, etc.)
     if dispatch_receiver.is_ptr()
         && !dispatch_receiver.is_nil()
