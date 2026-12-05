@@ -118,6 +118,9 @@ pub struct TypeRegistry {
     /// A source site consumes its receiver only if every resolution at that
     /// span agrees. Expanded expressions can share a source location.
     consuming_receivers: Map<Span, bool>,
+    /// A projected assignment is local only when every checked expansion of
+    /// that source site selected storage owned by the current value.
+    projected_writes: Map<Span, bool>,
 
     /// Variable types indexed by (span, name)
     ///
@@ -500,6 +503,18 @@ impl TypeRegistry {
                 .and_modify(|previous| *previous &= consumes)
                 .or_insert(consumes);
         }
+    }
+
+    pub(crate) fn record_projected_write(&mut self, span: Span, observable: bool) {
+        if !span.is_empty() {
+            self.projected_writes.entry(span)
+                .and_modify(|previous| *previous |= observable)
+                .or_insert(observable);
+        }
+    }
+
+    pub(crate) fn projected_write_may_mutate(&self, span: Span) -> bool {
+        self.projected_writes.get(&span).copied().unwrap_or(true)
     }
 
     pub(crate) fn consumes_receiver(&self, span: Span) -> bool {
@@ -914,6 +929,7 @@ impl TypeRegistry {
         self.call_targets.clear();
         self.context_providers.clear();
         self.consuming_receivers.clear();
+        self.projected_writes.clear();
         self.var_types.clear();
         self.func_return_types.clear();
     }

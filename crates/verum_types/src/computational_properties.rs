@@ -1093,14 +1093,9 @@ pub struct PropertyInferrer {
 /// `*p = v` and `(*p).field = v` write through a reference — the caller
 /// observes the change. `local = v`, `local.field = v` and `local[i] = v`
 /// write memory that came into being inside the function, which no caller
-/// can observe, so they are not an effect (T0792).
-///
-/// Deliberately conservative in one direction: a target rooted in a bare
-/// path is treated as local. Proving that a path names a `&mut` parameter
-/// needs the type environment, which the property inferrer does not carry;
-/// until it does, the syntactic `*` is the honest signal, and the
-/// alternative — flagging every assignment — would make `pure fn` unable
-/// to hold a loop counter.
+/// can observe. Implicit dereferences in field, tuple, and indexed writes
+/// also depend on the receiver types. The checked callable analysis adds
+/// those writes using the selected operands.
 fn writes_through_a_reference(target: &verum_ast::expr::Expr) -> bool {
     use verum_ast::expr::{ExprKind, UnOp};
     match &target.kind {

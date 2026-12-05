@@ -486,6 +486,12 @@ impl Visitor for Calls<'_> {
     fn visit_expr(&mut self, expression: &Expr) {
         match &expression.kind {
             ExprKind::Closure { .. } => return,
+            ExprKind::Binary { op, left, .. } if op.is_assignment()
+                && self.checker.assignment_may_write_borrowed_storage(left) => {
+                self.bound = self.bound.join(&PropertyRequirement::AtMost(
+                    PropertySet::single(ComputationalProperty::Mutates),
+                ));
+            }
             ExprKind::InlineAsm { .. } => self.bound = PropertyRequirement::Unrestricted,
             ExprKind::ForAwait { .. } => {
                 self.bound = self.bound.join(&PropertyRequirement::AtMost(

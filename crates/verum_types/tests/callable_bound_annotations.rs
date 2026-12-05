@@ -191,3 +191,52 @@ fn unit_discard_keeps_the_actual_annotated_callable_result() {
         assert_eq!(**return_type, Type::Int);
     }
 }
+
+#[test]
+fn purity_tracks_the_selected_storage_of_projected_assignments() {
+    let values = "type Counter is {value:Int}; type Nested is {counter:Counter};
+        type Borrowed is {counter:&mut Counter}; type Alias is &mut Counter;";
+    for (body, accepted) in [
+        ("pure fn change(c:&mut Counter,n:Int)->Int{c.value=n;n}", false),
+        ("pure fn change(c:Alias,n:Int)->Int{(c).value+=n;n}", false),
+        ("pure fn change(c:&mut Nested,n:Int)->Int{c.counter.value=n;n}", false),
+        ("pure fn change(mut c:Borrowed,n:Int)->Int{c.counter.value=n;n}", false),
+        ("pure fn change(c:&mut (Int,Int),n:Int)->Int{c.1=n;n}", false),
+        ("pure fn change(c:&mut [Int;2],n:Int)->Int{c[0]=n;n}", false),
+        ("fn change(c:&mut Counter,n:Int)->Int{c.value=n;n}
+          fn select()->pure fn(&mut Counter,Int)->Int{change}", false),
+        ("fn select()->pure fn(&mut Counter,Int)->Int{|c:&mut Counter,n:Int|{c.value=n;n}}", false),
+        ("implement Counter {public pure fn change(&mut self,n:Int)->Int{self.value=n;n}}", false),
+        ("pure fn read(c:&mut Counter,n:Int)->Int{c.value+n}", true),
+        ("pure fn local(mut c:Nested,n:Int)->Int{c.counter.value=n;c.counter.value}", true),
+        ("pure fn local(n:Int)->Int{let mut c=Counter{value:11};c.value=n;c.value}", true),
+        ("fn change(c:&mut Counter,n:Int)->Int{c.value=n;n}
+          fn select()->fn(&mut Counter,Int)->Int{change}", true),
+        ("pure fn local()->Int{let deferred=|c:&mut Counter|{c.value=19;1};17}", true),
+    ] {
+        let (errors, _, _) = check(&format!("{values} {body}"));
+        assert_eq!(errors.is_empty(), accepted, "{body}: {errors:?}");
+    }
+}
+
+#[test]
+fn a_selected_mutable_deref_keeps_projected_writes_observable() {
+    let declarations = r#"
+        type Counter is { value:Int };
+        type Proxy is { target:&mut Counter };
+        type Deref is protocol { type Target; fn deref(&self)->&Self.Target; };
+        type DerefMut is protocol { type Target; fn deref_mut(&mut self)->&mut Self.Target; };
+        implement Deref for Proxy { type Target=Counter; fn deref(&self)->&Counter{&*self.target} }
+        implement DerefMut for Proxy { type Target=Counter; fn deref_mut(&mut self)->&mut Counter{&mut *self.target} }
+    "#;
+    for (function, accepted) in [
+        ("fn change(mut p:Proxy,n:Int)->Int{p.value=n;n}", true),
+        ("pure fn change(mut p:Proxy,n:Int)->Int{p.value=n;n}", false),
+        ("fn change(mut p:Proxy,n:Int)->Int{p.value=n;n}
+          fn select()->pure fn(Proxy,Int)->Int{change}", false),
+        ("pure fn read(p:&Proxy)->Int{p.value}", true),
+    ] {
+        let (errors, _, _) = check(&format!("{declarations} {function}"));
+        assert_eq!(errors.is_empty(), accepted, "{function}: {errors:?}");
+    }
+}

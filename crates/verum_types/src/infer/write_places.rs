@@ -54,6 +54,11 @@ fn place_operand(expr: &Expr) -> Option<(&Expr, bool)> {
 }
 
 impl TypeChecker {
+    pub(super) fn assignment_may_write_borrowed_storage(&self, place: &Expr) -> bool {
+        place_operand(unparen(place)).is_some()
+            && self.type_registry.projected_write_may_mutate(place.span)
+    }
+
     pub(super) fn check_resource_copy(&self, ty: &Type, span: Span) -> Result<()> {
         let ty = self.unifier.try_apply(ty, span)?;
         if self.type_contains_affine(&ty) {
@@ -359,6 +364,7 @@ impl TypeChecker {
         let mut target = true;
         let mut projects_through_reference = false;
         let mut replaces_referent = false;
+        let mut uses_custom_storage = false;
         while let Some((operand, auto_deref)) = place_operand(step) {
             // A selected member of a declared type is a produced value, not
             // storage reached through that type name. Receiver borrows may
@@ -385,11 +391,11 @@ impl TypeChecker {
             let crossed_reference = self.check_write_through_reference(&ty, auto_deref, operand.span)?;
             replaces_referent |= crossed_reference || !auto_deref;
             if auto_deref {
-                self.check_write_deref_adjustment(&ty, operand.span)?;
+                uses_custom_storage |= self.check_write_deref_adjustment(&ty, operand.span)?;
             }
             if let ExprKind::Index { index, .. } = &step.kind {
                 let key = self.observed_operand_type(index).map_or_else(|| self.place_operand_type(index), Ok)?;
-                self.require_mutable_index(&ty, &key, step.span)?;
+                uses_custom_storage |= self.require_mutable_index(&ty, &key, step.span)?;
             }
             if auto_deref && self.projection_carrier(&ty, operand.span)?.refined {
                 return Err(TypeError::OtherWithCodeSpanned {
@@ -440,6 +446,10 @@ impl TypeChecker {
         }
         if replaces_referent && let Some(ty) = replacement {
             self.check_referent_overwrite(ty, write_site)?;
+        }
+        if !target && method_receiver.is_none() {
+            let observable = replaces_referent || uses_custom_storage || self.protocol_store_receiver(place)?.is_some();
+            self.type_registry.record_projected_write(place.span, observable);
         }
         self.refinement_evidence.invalidate_write(&written);
         Ok(())
@@ -575,17 +585,19 @@ impl TypeChecker {
 
     /// An exclusive projection needs the same key on its own storage. The
     /// input types were observed while evaluating the path and its keys.
-    fn require_mutable_index(&mut self, owner: &Type, key: &Type, span: Span) -> Result<()> {
+    /// Returns whether a selected view or user callback supplies the storage.
+    fn require_mutable_index(&mut self, owner: &Type, key: &Type, span: Span) -> Result<bool> {
         use crate::protocol::ProtocolBound;
         use verum_common::well_known_types::WellKnownProtocol;
 
         let mut current = self.place_reference_head(owner, span)?;
         let mut required_key = key.clone();
+        let mut custom_deref = false;
         for _ in 0..=16 {
             let referent = self.unwrap_reference_type(&current);
             current = self.place_reference_head(referent, span)?;
             if current.sequence_domain().is_some() || self.declared_list_element(&current).is_some() {
-                return Ok(());
+                return Ok(custom_deref || matches!(current, Type::Slice { .. }));
             }
             self.load_source_index_methods(&current, key)?;
             if let Some(selected) = self.direct_place_index(&current, key, span)? {
@@ -594,6 +606,7 @@ impl TypeChecker {
             }
             let Some(target) = self.find_deref_target_type(&current, span)? else { break };
             self.require_mutable_deref(&current, span)?;
+            custom_deref = true;
             current = target;
         }
         let protocol_owner = WellKnownProtocol::Index.canonical_archive_modules()[0];
@@ -601,6 +614,7 @@ impl TypeChecker {
         let bound = ProtocolBound::positive(Self::text_to_path(&name), List::from_single(required_key.clone()));
         let (premises, callables) = self.method_dispatch_premises(span)?;
         self.prove_associated_bounds(&current, &[bound], &premises, &callables, span)
+            .map(|_| true)
             .map_err(|cause| TypeError::InvalidIndex {
                 message: format!("writing through an index of {current} requires {name}<{required_key}>: {cause}").into(),
                 span,
@@ -641,8 +655,8 @@ impl TypeChecker {
 
     /// The field or index may have been resolved before the call selected an
     /// exclusive receiver. Use the same projection path for the emitted borrow.
-    fn check_write_deref_adjustment(&mut self, ty: &Type, span: Span) -> Result<()> {
-        let Some(adjustment) = self.deref_adjustments.get(&span).copied() else { return Ok(()) };
+    fn check_write_deref_adjustment(&mut self, ty: &Type, span: Span) -> Result<bool> {
+        let Some(adjustment) = self.deref_adjustments.get(&span).copied() else { return Ok(false) };
         let mut current = ty.clone();
         for _ in 0..adjustment.hops {
             self.check_write_through_reference(&current, true, span)?;
@@ -660,7 +674,7 @@ impl TypeChecker {
         if let Some(projection) = self.deref_adjustments.get_mut(&span) {
             projection.mutable = true;
         }
-        Ok(())
+        Ok(adjustment.hops > 0)
     }
 
     pub(super) fn require_mutable_deref(&mut self, receiver: &Type, span: Span) -> Result<()> {
