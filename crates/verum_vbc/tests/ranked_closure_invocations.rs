@@ -114,6 +114,24 @@ fn concrete_activations_come_from_the_selected_formation_and_the_call_type() {
 }
 
 #[test]
+fn specializing_a_ranked_field_into_two_locals_retains_its_environment() {
+    for source in [SOURCE.to_owned(), SOURCE.replace("async fn", "fn")] {
+        let module = compile(&source);
+        let wire = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+        for module in [module, wire] {
+            let entry = module
+                .find_function_by_name("ranked.probe_local_copies")
+                .unwrap();
+            let result = Interpreter::try_new_validated(module.into())
+                .unwrap()
+                .execute_function(entry)
+                .unwrap();
+            assert_eq!(result.try_as_i64(), Some(73));
+        }
+    }
+}
+
+#[test]
 fn a_ranked_field_requires_a_universal_producer_and_a_consistent_specialization() {
     let module = compile(SOURCE);
     let int = TypeRef::Concrete(TypeId::INT);

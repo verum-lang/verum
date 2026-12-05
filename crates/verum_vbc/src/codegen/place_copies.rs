@@ -657,7 +657,8 @@ impl VbcCodegen {
             // A callable read from a field or element is still a place. Its
             // declared signature selects the copy operation; the actual
             // environment producer supplies the lifecycle permission.
-            TypeRef::Tuple(_) | TypeRef::Array { .. } | TypeRef::Function { .. } => true,
+            TypeRef::Tuple(_) | TypeRef::Array { .. }
+            | TypeRef::Function { .. } | TypeRef::Rank2Function { .. } => true,
             _ => false,
         }
     }

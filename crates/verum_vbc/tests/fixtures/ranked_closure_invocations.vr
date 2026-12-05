@@ -15,3 +15,14 @@ fn probe() -> Int {
     if numbers(61, 12) == 73 && flags(false, 7) && unsafe { CALLS == 14 } { 73 } else { 0 }
 }
 fn main() -> Int { probe() }
+
+fn probe_local_copies() -> Int {
+    unsafe { CALLS = 0; }
+    let both = family<Int>(7);
+    let copy = both;
+    let first: async fn(Reducer<Int, Int>) -> Reducer<Int, Int> = both.step;
+    let second: async fn(Reducer<Int, Bool>) -> Reducer<Int, Bool> = copy.step;
+    let numbers = first(sum);
+    let flags = second(flip);
+    if numbers(61, 12) == 73 && flags(false, 7) && unsafe { CALLS == 14 } { 73 } else { 0 }
+}
