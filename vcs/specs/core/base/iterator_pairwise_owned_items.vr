@@ -1,0 +1,47 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, clone, destruction
+module public_pairwise_items;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.protocols.{Clone, Drop};
+mount core.base.memory.drop;
+static mut RETIRED: Int = 0;
+static mut COUNT: Int = 0;
+type affine Mark is { tag: Int, stored: &Int };
+implement Clone for Mark { fn clone(&self) -> Mark { Mark { tag: self.tag + 10, stored: self.stored } } }
+implement Drop for Mark { fn drop(&mut self) { unsafe { RETIRED += self.tag; COUNT += 1; } } }
+type Source is { turn: Int, stored: &Int };
+implement Iterator for Source {
+    type Item = Mark;
+    fn next(&mut self) -> Maybe<Mark> {
+        if self.turn == 4 {return Maybe.None;}
+        self.turn += 1;
+        Maybe.Some(Mark { tag: self.turn, stored: self.stored })
+    }
+}
+fn probe_pairs() -> Int {
+    unsafe { RETIRED = 0; COUNT = 0; }
+    let outside = 73;
+    let sum = {
+        let mut pairs = (Source {turn: 0, stored: &outside}).pairwise();
+        let mut count = 0;
+        let mut sum = 0;
+        while count < 5 {
+            match pairs.next() {
+                Maybe.Some((first, second)) => {
+                    if *first.stored != 73 || *second.stored != 73 {return 0;}
+                    sum += (count + 1) * (first.tag * 100 + second.tag);
+                    drop(first); drop(second);
+                },
+                Maybe.None => {},
+            };
+            count += 1;
+        }
+        sum
+    };
+    if sum == 6420 && unsafe {RETIRED == 49 && COUNT == 7} {73} else {0}
+}
+fn main() {assert_eq(probe_pairs(),73);}

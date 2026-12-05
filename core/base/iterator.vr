@@ -2723,30 +2723,27 @@ implement<T: IntoIterator<IntoIter = U>, I: Iterator<Item = T>, U: Iterator> Int
 // PairwiseIter Implementation
 // =============================================================================
 
-implement<I: Iterator> Iterator for PairwiseIter<I>
-where I.Item: Clone {
-    type Item = (I.Item, I.Item);
-
-    fn next(&mut self) -> Maybe<(I.Item, I.Item)> {
-        if self.prev is None {
-            Maybe.None
-        } else {
-            match self.iter.next() {
-                Maybe.None => {
-                    self.prev = Maybe.None;
-                    Maybe.None
-                },
-                Maybe.Some(next_val) => {
-                    // Take old prev, set new prev
-                    let old_prev = self.prev;
-                    self.prev = Maybe.Some(next_val.clone());
-                    match old_prev {
-                        Maybe.Some(p) => Maybe.Some((p, next_val)),
-                        Maybe.None => Maybe.None,
-                    }
-                },
+fn advance_pair<T: Clone, I: Iterator<Item = T>>(previous: &mut Maybe<T>, source: &mut I) -> Maybe<(T, T)> {
+    if previous.is_none() { return Maybe.None; }
+    match source.next() {
+        Maybe.Some(item) => {
+            let (original, cloned) = clone_and_keep<T>(item);
+            match previous.replace(cloned) {
+                Maybe.Some(old) => Maybe.Some((old, original)),
+                Maybe.None => Maybe.None,
             }
-        }
+        },
+        Maybe.None => {
+            core.base.memory.drop(previous.take());
+            Maybe.None
+        },
+    }
+}
+
+implement<T: Clone, I: Iterator<Item = T>> Iterator for PairwiseIter<I> {
+    type Item = (T, T);
+    fn next(&mut self) -> Maybe<(T, T)> {
+        advance_pair<T, I>(&mut self.prev, &mut self.iter)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {

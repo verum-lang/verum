@@ -1,0 +1,28 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, clone, references
+module short_pairwise_items;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.protocols.{Clone, Drop};
+mount core.base.memory.drop;
+static mut RETIRED: Int = 0;
+static mut COUNT: Int = 0;
+type affine Mark is { tag: Int, stored: &Int };
+implement Clone for Mark { fn clone(&self) -> Mark { Mark { tag: self.tag + 10, stored: &self.tag } } }
+implement Drop for Mark { fn drop(&mut self) { unsafe { RETIRED += self.tag; COUNT += 1; } } }
+type Source is { turn: Int, stored: &Int };
+implement Iterator for Source {
+    type Item = Mark;
+    fn next(&mut self) -> Maybe<Mark> {
+        if self.turn == 4 {return Maybe.None;}
+        self.turn += 1;
+        Maybe.Some(Mark { tag: self.turn, stored: self.stored })
+    }
+}
+fn check(outside:&Int) -> Int {
+    let mut pairs=(Source {turn:0,stored:outside}).pairwise();
+    match pairs.next() {Maybe.Some((a,b)) => *a.stored + *b.stored, Maybe.None => 0}
+}

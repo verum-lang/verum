@@ -1,0 +1,39 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, size-hint, ownership
+module public_adjacent_boundaries;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.memory.drop;
+static mut POLLS:Int = 0;
+type Repeated is { count:Int };
+implement Iterator for Repeated {
+    type Item = Int;
+    fn next(&mut self) -> Maybe<Int> {
+        unsafe { POLLS += 1; }
+        if self.count == 0 { return Maybe.None; }
+        self.count -= 1;
+        Maybe.Some(8)
+    }
+    fn size_hint(&self) -> (Int,Maybe<Int>) { (self.count,Maybe.Some(self.count)) }
+}
+fn probe_seeds() -> Int {
+    unsafe {POLLS=0;}
+    let mut empty = (Repeated{count:0}).pairwise();
+    if unsafe {POLLS != 1} { return -1; }
+    if empty.next().is_some() || empty.next().is_some() || unsafe {POLLS != 1} {return -2;}
+    let mut single = (Repeated{count:1}).pairwise();
+    if unsafe {POLLS != 2} { return -3; }
+    if single.next().is_some() || single.next().is_some() || unsafe {POLLS != 3} {return -4;}
+    let mut longer = (Repeated{count:3}).dedup();
+    let (lo,hi) = longer.size_hint();
+    if lo != 1 || (match hi {Maybe.Some(n) => n != 3, Maybe.None => true}) {return -5;}
+    if (match longer.next() {Maybe.Some(n) => n != 8, Maybe.None => true}) {return -6;}
+    let (lo2,hi2) = longer.size_hint();
+    if lo2 != 0 || (match hi2 {Maybe.Some(n) => n != 2, Maybe.None => true}) {return -7;}
+    if longer.next().is_some() {return -8;}
+    if unsafe {POLLS == 7} {73} else {-9}
+}
+fn main() {assert_eq(probe_seeds(),73);}
