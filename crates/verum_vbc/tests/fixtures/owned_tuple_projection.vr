@@ -53,3 +53,33 @@ fn probe_tuple_projection() -> Int {
     if nested_selection(true) != 73 || nested_selection(false) != 73 { return -10; }
     on_discard_failure(13)
 }
+
+type RowCount is { total: Int };
+
+implement RowCount {
+    fn record(&mut self, value: Int) { self.total = value; }
+}
+
+fn selected_count<'a>(rows: &'a mut List<(Int, RowCount)>, which: Int) -> &'a mut RowCount {
+    &mut rows[which].1
+}
+
+fn named_count<'a>(row: &'a mut (Int, RowCount)) -> Maybe<&'a mut RowCount> {
+    Maybe.Some(&mut row.1)
+}
+
+fn shared_count<'a>(rows: &'a List<(Int, RowCount)>, which: Int) -> &'a RowCount {
+    &rows[which].1
+}
+
+fn probe_borrowed_tuple_storage() -> Int {
+    let mut rows: List<(Int, RowCount)> = [(11, RowCount { total: 17 }), (33, RowCount { total: 42 })];
+    selected_count(&mut rows, 1).record(73);
+    if shared_count(&rows, 1).total != 73 { return 1; }
+    match named_count(&mut rows[0]) {
+        Maybe.Some(count) => count.record(19),
+        Maybe.None => return 2,
+    }
+    if shared_count(&rows, 0).total != 19 || rows[0].0 != 11 || rows[1].0 != 33 { return 3; }
+    shared_count(&rows, 1).total
+}

@@ -5171,6 +5171,54 @@ impl VbcCodegen {
                 .is_some_and(|(descriptor, _)| descriptor.is_transparent_wrapper)
     }
 
+    fn borrow_tuple_field(&mut self, base: &Expr, index: u32, op: UnOp) -> CodegenResult<Option<Reg>> {
+        use crate::types::TypeRef;
+        let Some(declaration) = self.projection_operand_declaration(base) else { return Ok(None) };
+        let mut owner = &declaration;
+        let mut references = 0;
+        while let TypeRef::Reference { inner, tier: CbgrTier::Tier0 | CbgrTier::Tier1, .. } = owner {
+            owner = inner;
+            references += 1;
+        }
+        if self.positional_field(owner, index as usize).is_none()
+            || owner.base_type_id().and_then(|id| self.type_by_id(id)).is_some_and(|ty| ty.is_transparent_wrapper)
+        {
+            return Ok(None);
+        }
+        let place = Self::normalized_place(base);
+        let projected = matches!(place.kind, ExprKind::Index { .. } | ExprKind::Field { .. }
+            | ExprKind::TupleIndex { .. } | ExprKind::Unary { op: UnOp::Deref, .. });
+        if op == UnOp::RefMut && (references != 0 || projected || matches!(place.kind, ExprKind::Path(_)))
+            && !self.mutable_projection_place(place, 0)
+        {
+            return Err(CodegenError::with_span(CodegenErrorKind::TypeInference(
+                "a tuple field requires writable storage for a mutable borrow".into()), place.span));
+        }
+        // Nested places must retain their selected address and its access rights.
+        // A fresh tuple instead owns its remaining fields until scope cleanup.
+        let mut tuple = if projected && references == 0 {
+            self.compile_unary(op, place)?.or_internal("tuple place has no address")?
+        } else {
+            let value = self.compile_expr(base)?.or_internal("tuple operand has no value")?;
+            if references == 0 && self.observation_owns_temporary(base, value) {
+                self.own_pattern_subject(value, owner)
+            } else { value }
+        };
+        for _ in 1..references {
+            let inner = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::Deref { dst: inner, ref_reg: tuple });
+            self.ctx.free_temp(tuple);
+            tuple = inner;
+        }
+        let field = self.ctx.alloc_temp();
+        self.emit_field_reference(field, tuple, index);
+        if op == UnOp::Ref {
+            self.emit_reference_attenuation(field, field, crate::value::Capabilities::READ_ONLY);
+        }
+        self.ctx.free_temp(tuple);
+        Ok(Some(field))
+    }
+
     fn compile_unary(&mut self, op: UnOp, inner: &Expr) -> CodegenResult<Option<Reg>> {
         if matches!(op, UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut | UnOp::RefUnsafe | UnOp::RefUnsafeMut)
             && let Some(slot) = self.declared_static_place(inner)
@@ -5198,6 +5246,12 @@ impl VbcCodegen {
                 return self.reborrow_managed_place(base, op == UnOp::RefMut, mutability);
             }
             return self.compile_unary(op, base);
+        }
+        if matches!(op, UnOp::Ref | UnOp::RefMut)
+            && let ExprKind::TupleIndex { expr: base, index } = &Self::normalized_place(inner).kind
+            && let Some(field) = self.borrow_tuple_field(base, *index, op)?
+        {
+            return Ok(Some(field));
         }
         if std::env::var("VERUM_TRACE_UNARY_REF").is_ok()
             && matches!(op, UnOp::Ref | UnOp::RefMut)

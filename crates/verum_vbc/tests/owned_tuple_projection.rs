@@ -14,5 +14,6 @@ fn fresh_tuple_members_transfer_and_borrows_keep_their_owner() {
             "oneshot OneshotInner OneshotSender OneshotReceiver close_oneshot OneshotSender<T>.send Drop@OneshotSender<T>.drop Drop@OneshotReceiver<T>.drop",
         )],
     );
-    joined_task::check_both_images(module, "core.async.channel.probe_tuple_projection", 73);
+    joined_task::check_both_images(module.clone(), "core.async.channel.probe_tuple_projection", 73);
+    joined_task::check_both_images(module, "core.async.channel.probe_borrowed_tuple_storage", 73);
 }
