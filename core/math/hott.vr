@@ -291,14 +291,14 @@ public axiom equiv_inv_coherence_law<A, B>(
     e: &Equiv<A, B>,
     b: B,
 ) -> HottPath<HottPath<A>(
-    e.proof.inverse(e.forward(e.proof.inverse(b))),
-    e.proof.inverse(b),
+    (e.proof.inverse)((e.forward)((e.proof.inverse)(b))),
+    (e.proof.inverse)(b),
 )>(
     ap(e.proof.inverse,
-       e.forward(e.proof.inverse(b)),
+       (e.forward)((e.proof.inverse)(b)),
        b,
-       e.proof.section(b)),
-    e.proof.retraction(e.proof.inverse(b)),
+       (e.proof.section)(b)),
+    (e.proof.retraction)((e.proof.inverse)(b)),
 );
 
 /// **HoTT Book §4.2.5**: composing equivalences preserves IsEquiv.
@@ -318,31 +318,31 @@ public axiom equiv_compose_coherence_law<A, B, C>(
     e2: &Equiv<B, C>,
     a: A,
 ) -> HottPath<HottPath<C>(
-    e2.forward(e1.forward(e1.proof.inverse(e2.proof.inverse(e2.forward(e1.forward(a)))))),
-    e2.forward(e1.forward(a)),
+    (e2.forward)((e1.forward)((e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))))),
+    (e2.forward)((e1.forward)(a)),
 )>(
-    ap(|x: A| e2.forward(e1.forward(x)),
-       e1.proof.inverse(e2.proof.inverse(e2.forward(e1.forward(a)))),
+    ap(|x: A| (e2.forward)((e1.forward)(x)),
+       (e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))),
        a,
        trans(
-           e1.proof.inverse(e2.proof.inverse(e2.forward(e1.forward(a)))),
-           e1.proof.inverse(e1.forward(a)),
+           (e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))),
+           (e1.proof.inverse)((e1.forward)(a)),
            a,
            ap(e1.proof.inverse,
-              e2.proof.inverse(e2.forward(e1.forward(a))),
-              e1.forward(a),
-              e2.proof.retraction(e1.forward(a))),
-           e1.proof.retraction(a),
+              (e2.proof.inverse)((e2.forward)((e1.forward)(a))),
+              (e1.forward)(a),
+              (e2.proof.retraction)((e1.forward)(a))),
+           (e1.proof.retraction)(a),
        )),
     trans(
-        e2.forward(e1.forward(e1.proof.inverse(e2.proof.inverse(e2.forward(e1.forward(a)))))),
-        e2.forward(e2.proof.inverse(e2.forward(e1.forward(a)))),
-        e2.forward(e1.forward(a)),
+        (e2.forward)((e1.forward)((e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))))),
+        (e2.forward)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))),
+        (e2.forward)((e1.forward)(a)),
         ap(e2.forward,
-           e1.forward(e1.proof.inverse(e2.proof.inverse(e2.forward(e1.forward(a))))),
-           e2.proof.inverse(e2.forward(e1.forward(a))),
-           e1.proof.section(e2.proof.inverse(e2.forward(e1.forward(a))))),
-        e2.proof.section(e2.forward(e1.forward(a))),
+           (e1.forward)((e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a))))),
+           (e2.proof.inverse)((e2.forward)((e1.forward)(a))),
+           (e1.proof.section)((e2.proof.inverse)((e2.forward)((e1.forward)(a))))),
+        (e2.proof.section)((e2.forward)((e1.forward)(a))),
     ),
 );
 
@@ -379,8 +379,8 @@ public fn equiv_inv<A, B>(e: Equiv<A, B>) -> Equiv<B, A> {
 /// coherence requires the framework-axiom IOU until the kernel
 /// dispatches `kernel_equiv_compose_coherence`.
 public fn equiv_compose<A, B, C>(e1: Equiv<A, B>, e2: Equiv<B, C>) -> Equiv<A, C> {
-    let f = |a: A| e2.forward(e1.forward(a));
-    let g = |c: C| e1.proof.inverse(e2.proof.inverse(c));
+    let f = |a: A| (e2.forward)((e1.forward)(a));
+    let g = |c: C| (e1.proof.inverse)((e2.proof.inverse)(c));
     Equiv {
         forward: f,
         backward: g,
@@ -390,20 +390,20 @@ public fn equiv_compose<A, B, C>(e1: Equiv<A, B>, e2: Equiv<B, C>) -> Equiv<A, C
             forward: f,
             inverse: g,
             section: fn(c: C) -> trans(
-                e2.forward(e1.forward(g(c))),
-                e2.forward(e2.proof.inverse(c)),
+                (e2.forward)((e1.forward)(g(c))),
+                (e2.forward)((e2.proof.inverse)(c)),
                 c,
-                ap(e2.forward, e1.forward(g(c)), e2.proof.inverse(c),
-                   e1.proof.section(e2.proof.inverse(c))),
-                e2.proof.section(c),
+                ap(e2.forward, (e1.forward)(g(c)), (e2.proof.inverse)(c),
+                   (e1.proof.section)((e2.proof.inverse)(c))),
+                (e2.proof.section)(c),
             ),
             retraction: fn(a: A) -> trans(
                 g(f(a)),
-                e1.proof.inverse(e1.forward(a)),
+                (e1.proof.inverse)((e1.forward)(a)),
                 a,
-                ap(e1.proof.inverse, e2.proof.inverse(e2.forward(e1.forward(a))), e1.forward(a),
-                   e2.proof.retraction(e1.forward(a))),
-                e1.proof.retraction(a),
+                ap(e1.proof.inverse, (e2.proof.inverse)((e2.forward)((e1.forward)(a))), (e1.forward)(a),
+                   (e2.proof.retraction)((e1.forward)(a))),
+                (e1.proof.retraction)(a),
             ),
             coherence: fn(a: A) -> equiv_compose_coherence_law(&e1, &e2, a),
         },
@@ -496,34 +496,34 @@ public axiom contr_fiber_coherence_law<A, B>(
     cm: &IsContrMap<A, B>(f),
     a: A,
 ) -> HottPath<HottPath<B>(
-    f(cm.fibers_contractible(f(a)).center.point),
+    f((cm.fibers_contractible)(f(a)).center.point),
     f(a),
 )>(
     ap(f,
-       cm.fibers_contractible(f(a)).center.point,
+       (cm.fibers_contractible)(f(a)).center.point,
        a,
        ap(fn(fib: Fiber<A, B>(f, f(a))) -> fib.point,
-          cm.fibers_contractible(f(a)).center,
+          (cm.fibers_contractible)(f(a)).center,
           Fiber { point: a, path: refl(f(a)) },
-          cm.fibers_contractible(f(a)).contraction(Fiber { point: a, path: refl(f(a)) }))),
-    cm.fibers_contractible(f(a)).center.path,
+          ((cm.fibers_contractible)(f(a)).contraction)(Fiber { point: a, path: refl(f(a)) }))),
+    (cm.fibers_contractible)(f(a)).center.path,
 );
 
 /// Equivalence via contractible fibers (alternative characterization).
 public fn equiv_from_contr_map<A, B>(f: fn(A) -> B, cm: IsContrMap<A, B>(f)) -> Equiv<A, B> {
     Equiv {
         forward: f,
-        backward: fn(b: B) -> cm.fibers_contractible(b).center.point,
+        backward: fn(b: B) -> (cm.fibers_contractible)(b).center.point,
         fwd: f,
-        bwd: fn(b: B) -> cm.fibers_contractible(b).center.point,
+        bwd: fn(b: B) -> (cm.fibers_contractible)(b).center.point,
         proof: IsEquiv {
             forward: f,
-            inverse: fn(b: B) -> cm.fibers_contractible(b).center.point,
-            section: fn(b: B) -> cm.fibers_contractible(b).center.path,
+            inverse: fn(b: B) -> (cm.fibers_contractible)(b).center.point,
+            section: fn(b: B) -> (cm.fibers_contractible)(b).center.path,
             retraction: fn(a: A) -> {
-                let fiber_contr = cm.fibers_contractible(f(a));
+                let fiber_contr = (cm.fibers_contractible)(f(a));
                 let canonical = fiber_contr.center;
-                let path_to_a = fiber_contr.contraction(Fiber { point: a, path: refl(f(a)) });
+                let path_to_a = (fiber_contr.contraction)(Fiber { point: a, path: refl(f(a)) });
                 ap(fn(fib: Fiber<A, B>(f, f(a))) -> fib.point,
                    canonical, Fiber { point: a, path: refl(f(a)) },
                    path_to_a)
@@ -643,8 +643,8 @@ public axiom prop_equiv_coherence_law<P, Q>(
     q_prop: &IsProp<Q>,
     p: P,
 ) -> HottPath<HottPath<Q>(f(g(f(p))), f(p))>(
-    ap(f, g(f(p)), p, p_prop.all_paths(g(f(p)), p)),
-    q_prop.all_paths(f(g(f(p))), f(p)),
+    ap(f, g(f(p)), p, (p_prop.all_paths)(g(f(p)), p)),
+    (q_prop.all_paths)(f(g(f(p))), f(p)),
 );
 
 /// Univalence for propositions: logically equivalent props are equal.
@@ -669,8 +669,8 @@ public fn propext<P, Q>(
         proof: IsEquiv {
             forward: f,
             inverse: g,
-            section: fn(q: Q) -> q_prop.all_paths(f(g(q)), q),
-            retraction: fn(p: P) -> p_prop.all_paths(g(f(p)), p),
+            section: fn(q: Q) -> (q_prop.all_paths)(f(g(q)), q),
+            retraction: fn(p: P) -> (p_prop.all_paths)(g(f(p)), p),
             coherence: fn(p: P) -> prop_equiv_coherence_law(f, g, &p_prop, &q_prop, p),
         },
     })
@@ -772,7 +772,7 @@ public theorem prop_has_decidable_eq<A>(h: IsProp<A>, x: A, y: A)
     -> Result<HottPath<A>(x, y), fn(HottPath<A>(x, y)) -> Void>
 proof {
     // A proposition always has a path between any two elements.
-    exact Result.Ok(h.all_paths(x, y));
+    exact Result.Ok((h.all_paths)(x, y));
 };
 
 // =============================================================================
@@ -932,8 +932,8 @@ proof {
     let result = IsProp {
         all_paths: fn(a: A, b: A) -> trans(
             a, h.center, b,
-            sym(h.center, a, h.contraction(a)),
-            h.contraction(b),
+            sym(h.center, a, (h.contraction)(a)),
+            (h.contraction)(b),
         ),
     };
     exact result;
@@ -950,7 +950,7 @@ public theorem set_is_groupoid<A>(h: IsSet<A>) -> IsGroupoid<A>
 proof {
     exact IsGroupoid {
         groupoid_witness: fn(a: A, b: A) -> prop_is_set(IsProp {
-            all_paths: fn(p: HottPath<A>(a, b), q: HottPath<A>(a, b)) -> h.uip(a, b, p, q),
+            all_paths: fn(p: HottPath<A>(a, b), q: HottPath<A>(a, b)) -> (h.uip)(a, b, p, q),
         }),
     };
 };
