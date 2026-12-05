@@ -136,7 +136,7 @@ implement Clone for BufferPoolConfig {
 // =============================================================================
 
 /// Owns a fixed byte allocation for the pool and its outstanding leases.
-type BufferSlab is {
+type affine BufferSlab is {
     base: &unsafe Byte,
     size: Int,
     write_gate: Mutex<()>,
@@ -168,7 +168,10 @@ implement BufferSlab {
 }
 
 implement Drop for BufferSlab {
-    fn drop(&mut self) { dealloc(self.base, self.size, 1); }
+    fn drop(&mut self) {
+        // SAFETY: all pool leases have released their shared ownership of this slab.
+        unsafe { dealloc(self.base, self.size, 1); }
+    }
 }
 
 /// Pre-allocated slab: one contiguous byte block holding `count`

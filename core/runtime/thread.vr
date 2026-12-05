@@ -152,7 +152,8 @@ implement<T> ThreadStart<T> {
             // SAFETY: the worker initialized this slot before publishing RETURNED.
             return Result.Ok(unsafe { Heap.from_raw(packet.output) }.into_inner());
         }
-        let _ = cbgr_dealloc(packet.output as &unsafe Byte);
+        // SAFETY: the joined worker left its exclusively owned output slot uninitialized.
+        let _ = unsafe { cbgr_dealloc(packet.output as &unsafe Byte) };
         if outcome == PANICKED { Result.Err(ThreadError.Panicked) }
         else { Result.Err(ThreadError.SpawnFailed) }
     }
@@ -325,7 +326,8 @@ implement ThreadBuilder {
         }) {
             Result.Ok(packet) => packet,
             Result.Err(_) => {
-                let _ = cbgr_dealloc(output as &unsafe Byte);
+                // SAFETY: the spawn attempt never transferred the output slot to a worker.
+                let _ = unsafe { cbgr_dealloc(output as &unsafe Byte) };
                 return Result.Err(ThreadError.SpawnFailed);
             }
         };
@@ -339,7 +341,8 @@ implement ThreadBuilder {
             Result.Err(error) => {
                 // No OS thread received either allocation.
                 drop(unsafe { Heap.from_raw(address) });
-                let _ = cbgr_dealloc(output as &unsafe Byte);
+                // SAFETY: the spawn attempt never transferred the output slot to a worker.
+                let _ = unsafe { cbgr_dealloc(output as &unsafe Byte) };
                 Result.Err(error)
             }
         }

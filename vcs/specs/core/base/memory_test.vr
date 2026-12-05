@@ -581,15 +581,15 @@ fn test_shared_with_maybe() {
 @test
 fn test_alloc_dealloc() {
     let ptr = alloc(64, 8);
-    dealloc(ptr, 64, 8);
+    unsafe { dealloc(ptr, 64, 8) };
     assert(!false); // Runtime-only: memory/pointer operation
 }
 
 @test
 fn test_realloc() {
     let ptr = alloc(32, 8);
-    let new_ptr = realloc(ptr, 32, 64, 8);
-    dealloc(new_ptr, 64, 8);
+    let new_ptr = unsafe { realloc(ptr, 32, 64, 8) };
+    unsafe { dealloc(new_ptr, 64, 8) };
     assert(!false); // Runtime-only: memory/pointer operation
 }
 

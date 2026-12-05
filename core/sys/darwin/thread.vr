@@ -163,7 +163,7 @@ type ThreadEntryData is { callback: *mut Byte, arg: *mut Byte };
 fn take_thread_entry(data: *mut Byte) -> ThreadEntryData {
     // SAFETY: this entry alone owns the allocated and initialized packet.
     let packet: ThreadEntryData = unsafe { @intrinsic("heap_slot_take", data as &unsafe mut ThreadEntryData) };
-    let _ = cbgr_dealloc(data as &unsafe Byte);
+    let _ = unsafe { cbgr_dealloc(data as &unsafe Byte) };
     packet
 }
 
@@ -174,7 +174,8 @@ fn release_callback<I, O>(slot: &unsafe mut fn(I) -> O) {
     // A changed formation violates the exclusive transfer. No user cleanup
     // or panic hook can safely cross the foreign entry in this case.
     if !released { unsafe { _exit(70_i32); } }
-    let _ = cbgr_dealloc(slot as &unsafe Byte);
+    // SAFETY: the callback carrier was retired from this exclusive slot.
+    let _ = unsafe { cbgr_dealloc(slot as &unsafe Byte) };
 }
 
 fn thread_entry(data: *mut Byte) -> *mut Byte {
@@ -395,7 +396,8 @@ implement DarwinMutex {
         };
         let code = unsafe { pthread_mutex_init(address, 0 as *const PthreadMutexAttr) };
         if code != 0 {
-            let _ = cbgr_dealloc(address as &unsafe Byte);
+            // SAFETY: initialization failed before any handle received the allocation.
+            let _ = unsafe { cbgr_dealloc(address as &unsafe Byte) };
             return Result.Err(DarwinThreadError.MutexInitFailed { code: code as Int });
         }
         Result.Ok(DarwinMutex { inner: address })
@@ -436,7 +438,8 @@ implement DarwinMutex {
 implement Drop for DarwinMutex {
     fn drop(&mut self) {
         if unsafe { pthread_mutex_destroy(self.inner) } == 0 {
-            let _ = cbgr_dealloc(self.inner as &unsafe Byte);
+            // SAFETY: pthread destruction succeeded and this handle owns the storage.
+            let _ = unsafe { cbgr_dealloc(self.inner as &unsafe Byte) };
         }
     }
 }
@@ -460,7 +463,8 @@ implement DarwinCondvar {
         };
         let code = unsafe { pthread_cond_init(address, 0 as *const PthreadCondAttr) };
         if code != 0 {
-            let _ = cbgr_dealloc(address as &unsafe Byte);
+            // SAFETY: initialization failed before any handle received the allocation.
+            let _ = unsafe { cbgr_dealloc(address as &unsafe Byte) };
             return Result.Err(DarwinThreadError.CondInitFailed { code: code as Int });
         }
         Result.Ok(DarwinCondvar { inner: address })
@@ -522,7 +526,8 @@ implement DarwinCondvar {
 implement Drop for DarwinCondvar {
     fn drop(&mut self) {
         if unsafe { pthread_cond_destroy(self.inner) } == 0 {
-            let _ = cbgr_dealloc(self.inner as &unsafe Byte);
+            // SAFETY: pthread destruction succeeded and this handle owns the storage.
+            let _ = unsafe { cbgr_dealloc(self.inner as &unsafe Byte) };
         }
     }
 }

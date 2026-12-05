@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @level: L1
+// @tier: all
+// @expected-error: E310 "used after move"
+
+mount core.mem.allocator.MemStackAllocator;
+
+fn after_move(arena: MemStackAllocator) -> Int {
+    let mut owner = arena;
+    owner.shutdown();
+    arena.bytes_used()
+}

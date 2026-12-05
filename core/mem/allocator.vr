@@ -993,18 +993,11 @@ public fn cbgr_alloc(size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32,
 @intrinsic("cbgr_alloc_zeroed")
 public fn cbgr_alloc_zeroed(size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError>;
 
-/// Deallocate memory.
-///
-
-/// Forwards the underlying heap-side error verbatim instead
-/// of collapsing every failure to `InvalidPointer`. The
-/// previous `Result.Err(e) => Result.Err(AllocError.InvalidPointer)` arm
-/// silently lost the actual root cause (could have been
-/// `OutOfMemory` from a return-page-to-OS munmap, an
-/// allocator-state corruption signal, etc.) — a debuggability
-/// gap on the dealloc fast path.
+/// Release a live block returned by the CBGR allocator. Null returns InvalidPointer.
+/// The caller owns the entire block, has retired its values, and has ended
+/// all uses of references and pointers into it.
 @inline
-public fn cbgr_dealloc(ptr: &unsafe Byte) -> Result<(), AllocError> {
+public unsafe fn cbgr_dealloc(ptr: &unsafe Byte) -> Result<(), AllocError> {
     if (ptr as Int) == 0 {
         return Result.Err(AllocError.InvalidPointer);
     }
@@ -1021,39 +1014,12 @@ public fn cbgr_dealloc(ptr: &unsafe Byte) -> Result<(), AllocError> {
     Result.Ok(())
 }
 
-/// Reallocate memory to new size.
-///
-
-/// Two improvements over the earlier per-byte implementation:
-///
-
-///  * Copy via `memcpy_addr(new_ptr, ptr, copy_size)` instead of
-///  a per-byte `ptr_write(ptr_offset(ptr, i), byte_val)`
-///  loop. Same 50-100× speedup story as
-///  `cbgr_alloc_zeroed`'s memset switch — `memcpy` lowers
-///  to LLVM's memcpy intrinsic and the OS gets to use
-///  `rep movsb` / NEON / SVE for optimal bandwidth. Every
-///  `List.push` past initial capacity, every `Text` grow,
-///  every `Map` rehash funnels through this path.
-///
-
-///  * Strong-guarantee semantics on dealloc-failure: if the
-///  new allocation succeeds but freeing the old block
-///  fails, we now `cbgr_dealloc(new_result.0)` to release
-///  the freshly-allocated block and surface the original
-///  error. Earlier revisions returned `Err` on
-///  dealloc-failure but **leaked the new block** —
-///  callers got back an error AND lost the new
-///  allocation, doubling the impact of any rare
-///  dealloc-side failure.
-/// Mapped to the `cbgr_realloc` intrinsic (FfiSubOpcode 0xA4) exactly like
-/// `cbgr_alloc` → 0xA0: the body below is the SEMANTIC specification and
-/// the sub-op is the execution path, so allocation, reallocation and
-/// deallocation all run on the ONE header-model allocator (T0463). The arm
-/// matches this contract: copy min(old, new) bytes, release the tracked
-/// old block once its contents are safe, package Ok((ptr, gen, epoch)).
+/// Resize an exclusively owned CBGR block while preserving its first
+/// min(old_size, new_size) bytes. Supply the original live size and the
+/// required alignment. On success the old pointer and its aliases expire.
+/// On error the caller still owns the old block.
 @intrinsic("cbgr_realloc")
-public fn cbgr_realloc(
+public unsafe fn cbgr_realloc(
     ptr: &unsafe Byte,
     old_size: Int,
     new_size: Int,
@@ -1112,11 +1078,11 @@ public type Allocator is protocol {
     /// Allocate zeroed memory with CBGR tracking.
     fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(&unsafe mut Byte, UInt32, UInt16), AllocError>;
 
-    /// Deallocate memory.
-    fn dealloc(&self, ptr: &unsafe Byte) -> Result<(), AllocError>;
+    /// Release a live block exclusively owned by the caller and issued by this allocator.
+    unsafe fn dealloc(&self, ptr: &unsafe Byte) -> Result<(), AllocError>;
 
-    /// Reallocate memory.
-    fn realloc(
+    /// Resize an exclusively owned block from this allocator using its live size.
+    unsafe fn realloc(
         &self,
         ptr: &unsafe Byte,
         old_size: Int,
@@ -1141,11 +1107,11 @@ implement Allocator for GlobalAllocator {
     }
 
     @inline
-    fn dealloc(&self, ptr: &unsafe Byte) -> Result<(), AllocError> {
+    unsafe fn dealloc(&self, ptr: &unsafe Byte) -> Result<(), AllocError> {
         cbgr_dealloc(ptr)
     }
 
-    fn realloc(
+    unsafe fn realloc(
         &self,
         ptr: &unsafe Byte,
         old_size: Int,
@@ -1161,8 +1127,8 @@ implement Allocator for GlobalAllocator {
 public context AllocationContext {
     fn alloc(size: Int, align: Int) -> Result<(*mut Byte, UInt32, UInt16), AllocError>;
     fn alloc_zeroed(size: Int, align: Int) -> Result<(*mut Byte, UInt32, UInt16), AllocError>;
-    fn dealloc(ptr: *mut Byte) -> Result<(), AllocError>;
-    fn realloc(ptr: *mut Byte, old_size: Int, new_size: Int, align: Int)
+    unsafe fn dealloc(ptr: *mut Byte) -> Result<(), AllocError>;
+    unsafe fn realloc(ptr: *mut Byte, old_size: Int, new_size: Int, align: Int)
         -> Result<(*mut Byte, UInt32, UInt16), AllocError>;
 }
 
@@ -1188,10 +1154,10 @@ implement AllocationProvider {
     public fn alloc_zeroed(&self, size: Int, align: Int) -> Result<(*mut Byte, UInt32, UInt16), AllocError> {
         allocation_address(self.allocator.alloc_zeroed(size, align))
     }
-    public fn dealloc(&self, ptr: *mut Byte) -> Result<(), AllocError> {
+    public unsafe fn dealloc(&self, ptr: *mut Byte) -> Result<(), AllocError> {
         self.allocator.dealloc(ptr as &unsafe Byte)
     }
-    public fn realloc(&self, ptr: *mut Byte, old_size: Int, new_size: Int, align: Int)
+    public unsafe fn realloc(&self, ptr: *mut Byte, old_size: Int, new_size: Int, align: Int)
         -> Result<(*mut Byte, UInt32, UInt16), AllocError> {
         allocation_address(self.allocator.realloc(ptr as &unsafe Byte, old_size, new_size, align))
     }
@@ -1261,11 +1227,11 @@ implement Allocator for TieredAllocator {
     }
 
     @inline
-    fn dealloc(&self, ptr: &unsafe Byte) -> Result<(), AllocError> {
+    unsafe fn dealloc(&self, ptr: &unsafe Byte) -> Result<(), AllocError> {
         cbgr_dealloc(ptr)
     }
 
-    fn realloc(
+    unsafe fn realloc(
         &self,
         ptr: &unsafe Byte,
         old_size: Int,
@@ -1345,7 +1311,7 @@ implement Allocator for SimpleAllocator {
         result
     }
 
-    fn dealloc(&self, ptr: &unsafe Byte) -> Result<(), AllocError> {
+    unsafe fn dealloc(&self, ptr: &unsafe Byte) -> Result<(), AllocError> {
         let result = cbgr_dealloc(ptr);
         if result is Result.Ok(()) {
             self.active_allocs.fetch_sub(1, MemoryOrdering.Relaxed);
@@ -1353,7 +1319,7 @@ implement Allocator for SimpleAllocator {
         result
     }
 
-    fn realloc(
+    unsafe fn realloc(
         &self,
         ptr: &unsafe Byte,
         old_size: Int,
@@ -1399,7 +1365,7 @@ implement Allocator for SimpleAllocator {
 /// - Cannot free individual allocations
 /// - A request that exceeds the remaining capacity returns OutOfMemory.
 /// - Reset and shutdown require exclusive access to the arena.
-public type MemStackAllocator is {
+public type affine MemStackAllocator is {
     /// Base pointer to the backing memory region.
     base: *mut Byte,
     /// Current bump offset from base.
@@ -1487,12 +1453,17 @@ implement MemStackAllocator {
     /// Shutdown the allocator and release the backing memory.
     public fn shutdown(&mut self) {
         if self.capacity > 0 {
-            let _ = cbgr_dealloc(self.base as &unsafe Byte);
+            // SAFETY: the arena owns its backing allocation until shutdown.
+            let _ = unsafe { cbgr_dealloc(self.base as &unsafe Byte) };
             self.base = 0 as *mut Byte;
             self.capacity = 0;
             self.offset.store(0, MemoryOrdering.Relaxed);
         }
     }
+}
+
+implement Drop for MemStackAllocator {
+    fn drop(&mut self) { self.shutdown(); }
 }
 
 implement Allocator for MemStackAllocator {
@@ -1532,13 +1503,13 @@ implement Allocator for MemStackAllocator {
         }
     }
 
-    fn dealloc(&self, _ptr: &unsafe Byte) -> Result<(), AllocError> {
+    unsafe fn dealloc(&self, _ptr: &unsafe Byte) -> Result<(), AllocError> {
         // Bump allocator: individual deallocation is a no-op.
         // All memory is released on reset() or shutdown().
         Result.Ok(())
     }
 
-    fn realloc(
+    unsafe fn realloc(
         &self,
         ptr: &unsafe Byte,
         old_size: Int,

@@ -699,7 +699,7 @@ fn test_alloc_dealloc() {
     let ptr = alloc(64, 8);
     assert(!is_null(ptr));
 
-    dealloc(ptr, 64, 8);
+    unsafe { dealloc(ptr, 64, 8) };
 }
 
 @test
@@ -717,7 +717,7 @@ fn test_alloc_zeroed_returns_zeros() {
         }
     }
 
-    dealloc(ptr, 64, 8);
+    unsafe { dealloc(ptr, 64, 8) };
 }
 
 @test
@@ -735,7 +735,7 @@ fn test_realloc_grow() {
     }
 
     // Grow
-    let new_ptr = realloc(ptr, 32, 64, 8);
+    let new_ptr = unsafe { realloc(ptr, 32, 64, 8) };
     assert(!is_null(new_ptr));
 
     // Original data should be preserved
@@ -748,7 +748,7 @@ fn test_realloc_grow() {
         }
     }
 
-    dealloc(new_ptr, 64, 8);
+    unsafe { dealloc(new_ptr, 64, 8) };
 }
 
 @test
@@ -766,7 +766,7 @@ fn test_realloc_shrink() {
     }
 
     // Shrink
-    let new_ptr = realloc(ptr, 64, 32, 8);
+    let new_ptr = unsafe { realloc(ptr, 64, 32, 8) };
     assert(!is_null(new_ptr));
 
     // First 32 bytes should be preserved
@@ -779,7 +779,7 @@ fn test_realloc_shrink() {
         }
     }
 
-    dealloc(new_ptr, 32, 8);
+    unsafe { dealloc(new_ptr, 32, 8) };
 }
 
 // =============================================================================
@@ -793,7 +793,7 @@ fn test_null_ptr_detection() {
 
     let valid = alloc(8, 8);
     assert(!is_null(valid));
-    dealloc(valid, 8, 8);
+    unsafe { dealloc(valid, 8, 8) };
 }
 
 // =============================================================================
@@ -895,7 +895,7 @@ fn test_large_allocation() {
     let size = 1024 * 1024;  // 1 MB
     let ptr = alloc(size, 8);
     assert(!is_null(ptr));
-    dealloc(ptr, size, 8);
+    unsafe { dealloc(ptr, size, 8) };
 }
 
 @test
@@ -912,7 +912,7 @@ fn test_many_small_allocations() {
 
     i = 0;
     while i < 100 {
-        dealloc(allocations[i], 64, 8);
+        unsafe { dealloc(allocations[i], 64, 8) };
         i = i + 1;
     }
 }
@@ -936,11 +936,11 @@ fn test_allocation_alignment() {
     assert((align8 as Int) % 8 == 0);
     assert((align16 as Int) % 16 == 0);
 
-    dealloc(align1, 16, 1);
-    dealloc(align2, 16, 2);
-    dealloc(align4, 16, 4);
-    dealloc(align8, 16, 8);
-    dealloc(align16, 16, 16);
+    unsafe { dealloc(align1, 16, 1) };
+    unsafe { dealloc(align2, 16, 2) };
+    unsafe { dealloc(align4, 16, 4) };
+    unsafe { dealloc(align8, 16, 8) };
+    unsafe { dealloc(align16, 16, 16) };
 }
 
 fn main() {

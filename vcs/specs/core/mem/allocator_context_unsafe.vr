@@ -1,0 +1,11 @@
+// @test: typecheck-fail
+// @level: L1
+// @tier: all
+// @expected-error: E707 "dealloc"
+
+mount core.base.result.Result;
+mount core.mem.allocator.{AllocationContext, AllocError};
+
+fn release(pointer: *mut Byte) -> Result<(), AllocError> using [AllocationContext] {
+    AllocationContext.dealloc(pointer)
+}

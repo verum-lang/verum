@@ -1040,7 +1040,10 @@ public type TransferDirection is
 type affine HostTransfer is { data: &unsafe Byte, bytes: Int };
 
 implement Drop for HostTransfer {
-    fn drop(&mut self) { dealloc(self.data, self.bytes, 8); }
+    fn drop(&mut self) {
+        // SAFETY: the transfer owns this staging allocation until drop.
+        unsafe { dealloc(self.data, self.bytes, 8); }
+    }
 }
 
 fn numeric_transfer_bytes<T>(count: USize) -> Int {

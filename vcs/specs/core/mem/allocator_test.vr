@@ -552,7 +552,7 @@ fn test_page_header_size() {
 @test
 fn test_page_header_init() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     unsafe { PageHeader.init(header, 0, 12345, 100) };  // size_class=0 (16 bytes), thread_id=12345, epoch=100
@@ -570,7 +570,7 @@ fn test_page_header_init() {
 @test
 fn test_page_header_slot_count() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     // For size class 0 (16 bytes), should have many slots
@@ -590,7 +590,7 @@ fn test_page_header_slot_count() {
 @test
 fn test_page_header_empty_full_states() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     unsafe { PageHeader.init(header, 0, 1, 1) };
@@ -604,7 +604,7 @@ fn test_page_header_empty_full_states() {
 @test
 fn test_page_header_alloc_slot() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     unsafe { PageHeader.init(header, 0, 1, 1) };
@@ -622,7 +622,7 @@ fn test_page_header_alloc_slot() {
 @test
 fn test_page_header_alloc_slot_sequential() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     unsafe { PageHeader.init(header, 6, 1, 1) };  // Size class 6 (128 bytes)
@@ -648,7 +648,7 @@ fn test_page_header_alloc_slot_sequential() {
 @test
 fn test_page_header_dealloc_slot() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     unsafe { PageHeader.init(header, 0, 1, 1) };
@@ -672,7 +672,7 @@ fn test_page_header_dealloc_slot() {
 @test
 fn test_page_header_cbgr_generation_on_dealloc() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     unsafe { PageHeader.init(header, 0, 1, 1) };
@@ -694,7 +694,7 @@ fn test_page_header_cbgr_generation_on_dealloc() {
 @test
 fn test_page_header_validate_reference() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     unsafe { PageHeader.init(header, 0, 1, 1) };
@@ -714,7 +714,7 @@ fn test_page_header_validate_reference() {
 @test
 fn test_page_header_use_after_free_detection() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     unsafe { PageHeader.init(header, 0, 1, 1) };
@@ -734,7 +734,7 @@ fn test_page_header_use_after_free_detection() {
 @test
 fn test_page_header_slot_ptr_distinct() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     unsafe { PageHeader.init(header, 3, 1, 1) };  // Size class 3 (64 bytes)
@@ -759,7 +759,7 @@ fn test_page_header_slot_ptr_distinct() {
 @test
 fn test_page_header_slot_ptr_spacing() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     unsafe { PageHeader.init(header, 3, 1, 1) };  // Size class 3 (64 bytes)
@@ -775,7 +775,7 @@ fn test_page_header_slot_ptr_spacing() {
 @test
 fn test_page_header_slot_index_roundtrip() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     unsafe { PageHeader.init(header, 5, 1, 1) };  // Size class 5 (96 bytes)
@@ -791,7 +791,7 @@ fn test_page_header_slot_index_roundtrip() {
 @test
 fn test_page_header_remote_free() {
     let backing = cbgr_alloc_zeroed(PAGE_SIZE, 64).unwrap().0;
-    defer { let _ = cbgr_dealloc(backing); }
+    defer { let _ = unsafe { cbgr_dealloc(backing) }; }
     let header = backing as *mut PageHeader;
 
     unsafe { PageHeader.init(header, 0, 1, 1) };
@@ -915,7 +915,7 @@ fn test_cbgr_alloc_rejects_negative_alignment() {
 /// Test cbgr_dealloc rejects null pointer
 @test
 fn test_cbgr_dealloc_rejects_null() {
-    let result = cbgr_dealloc(0 as &unsafe Byte);
+    let result = unsafe { cbgr_dealloc(0 as &unsafe Byte) };
     assert(result.is_err());
     match result {
         Err(AllocError.InvalidPointer) => {},
@@ -934,7 +934,7 @@ fn test_cbgr_alloc_dealloc_cycle() {
     assert((ptr as Int) != 0);
     assert(gen > 0);
 
-    let dealloc_result = cbgr_dealloc(ptr);
+    let dealloc_result = unsafe { cbgr_dealloc(ptr) };
     assert(dealloc_result.is_ok());
 }
 
@@ -953,7 +953,7 @@ fn test_cbgr_alloc_zeroed() {
         assert_eq(slice[i], 0 as Byte, f"Byte {i} should be zero");
     }
 
-    cbgr_dealloc(ptr).unwrap();
+    unsafe { cbgr_dealloc(ptr) }.unwrap();
 }
 
 /// Test cbgr_alloc returns unique pointers
@@ -975,7 +975,7 @@ fn test_cbgr_alloc_unique_pointers() {
 
     // Cleanup
     for ptr_ref in ptrs.iter() {
-        cbgr_dealloc(*ptr_ref as &unsafe Byte).unwrap();
+        unsafe { cbgr_dealloc(*ptr_ref as &unsafe Byte) }.unwrap();
     }
 }
 
@@ -992,7 +992,7 @@ fn test_cbgr_realloc_grow() {
     }
 
     // Reallocate larger
-    let result = cbgr_realloc(old_ptr, 64, 256, 8);
+    let result = unsafe { cbgr_realloc(old_ptr, 64, 256, 8) };
     assert(result.is_ok());
 
     let (new_ptr, _, _) = result.unwrap();
@@ -1003,7 +1003,7 @@ fn test_cbgr_realloc_grow() {
         assert_eq(new_slice[i], (i % 256) as Byte, f"Byte {i} should be preserved");
     }
 
-    cbgr_dealloc(new_ptr).unwrap();
+    unsafe { cbgr_dealloc(new_ptr) }.unwrap();
 }
 
 /// Test cbgr_realloc shrinks allocation
@@ -1019,7 +1019,7 @@ fn test_cbgr_realloc_shrink() {
     }
 
     // Reallocate smaller
-    let result = cbgr_realloc(old_ptr, 256, 64, 8);
+    let result = unsafe { cbgr_realloc(old_ptr, 256, 64, 8) };
     assert(result.is_ok());
 
     let (new_ptr, _, _) = result.unwrap();
@@ -1030,7 +1030,7 @@ fn test_cbgr_realloc_shrink() {
         assert_eq(new_slice[i], (i % 256) as Byte, f"Byte {i} should be preserved");
     }
 
-    cbgr_dealloc(new_ptr).unwrap();
+    unsafe { cbgr_dealloc(new_ptr) }.unwrap();
 }
 
 // =============================================================================
@@ -1043,19 +1043,19 @@ fn test_cbgr_realloc_shrink() {
 fn test_allocation_size_class_routing() {
     // Size 10 should use size class 0 (16 bytes)
     let (ptr1, _, _) = cbgr_alloc(10, 1).unwrap();
-    cbgr_dealloc(ptr1).unwrap();
+    unsafe { cbgr_dealloc(ptr1) }.unwrap();
 
     // Size 50 should use size class 3 (64 bytes)
     let (ptr2, _, _) = cbgr_alloc(50, 1).unwrap();
-    cbgr_dealloc(ptr2).unwrap();
+    unsafe { cbgr_dealloc(ptr2) }.unwrap();
 
     // Size 200 should use size class 7 (256 bytes)
     let (ptr3, _, _) = cbgr_alloc(200, 1).unwrap();
-    cbgr_dealloc(ptr3).unwrap();
+    unsafe { cbgr_dealloc(ptr3) }.unwrap();
 
     // Size 1500 should use size class 10 (2048 bytes)
     let (ptr4, _, _) = cbgr_alloc(1500, 1).unwrap();
-    cbgr_dealloc(ptr4).unwrap();
+    unsafe { cbgr_dealloc(ptr4) }.unwrap();
 }
 
 /// Test large allocation bypasses size classes
@@ -1067,7 +1067,7 @@ fn test_large_allocation_direct_mmap() {
 
     assert((ptr as Int) != 0);
 
-    cbgr_dealloc(ptr).unwrap();
+    unsafe { cbgr_dealloc(ptr) }.unwrap();
 }
 
 /// Test allocation respects alignment
@@ -1080,7 +1080,7 @@ fn test_allocation_alignment() {
 
         assert_eq(ptr_val % align, 0, f"Pointer should be {align}-byte aligned");
 
-        cbgr_dealloc(ptr).unwrap();
+        unsafe { cbgr_dealloc(ptr) }.unwrap();
     }
 }
 
@@ -1110,7 +1110,7 @@ fn test_global_allocator_allocation() {
     let (ptr, gen, epoch) = result.unwrap();
     assert((ptr as Int) != 0);
 
-    let dealloc_result = global.dealloc(ptr);
+    let dealloc_result = unsafe { global.dealloc(ptr) };
     assert(dealloc_result.is_ok());
 }
 
@@ -1131,7 +1131,7 @@ fn test_global_allocator_alloc_zeroed() {
         assert_eq(slice[i], 0 as Byte);
     }
 
-    global.dealloc(ptr).unwrap();
+    unsafe { global.dealloc(ptr) }.unwrap();
 }
 
 /// Test TieredAllocator initialization
@@ -1155,7 +1155,7 @@ fn test_tiered_allocator_allocation() {
     assert(result.is_ok());
 
     let (ptr, _, _) = result.unwrap();
-    tiered.dealloc(ptr).unwrap();
+    unsafe { tiered.dealloc(ptr) }.unwrap();
 
     tiered.shutdown();
 }
@@ -1184,7 +1184,7 @@ fn test_simple_allocator_allocation() {
     assert_eq(simple.total_bytes_allocated(), 64);
 
     let (ptr, _, _) = result.unwrap();
-    simple.dealloc(ptr).unwrap();
+    unsafe { simple.dealloc(ptr) }.unwrap();
     assert_eq(simple.active_allocations(), 0);
 
     simple.shutdown();
@@ -1203,11 +1203,11 @@ fn test_simple_allocator_tracking() {
     assert_eq(simple.active_allocations(), 3);
     assert_eq(simple.total_bytes_allocated(), 224);
 
-    simple.dealloc(ptr2).unwrap();
+    unsafe { simple.dealloc(ptr2) }.unwrap();
     assert_eq(simple.active_allocations(), 2);
 
-    simple.dealloc(ptr1).unwrap();
-    simple.dealloc(ptr3).unwrap();
+    unsafe { simple.dealloc(ptr1) }.unwrap();
+    unsafe { simple.dealloc(ptr3) }.unwrap();
     assert_eq(simple.active_allocations(), 0);
 
     simple.shutdown();
@@ -1262,7 +1262,7 @@ fn check_stack_dealloc(stack: &StackAllocator) {
     let (ptr, _, _) = stack.alloc(64, 8).unwrap();
 
     // Stack allocator dealloc should succeed but do nothing
-    let result = stack.dealloc(ptr);
+    let result = unsafe { stack.dealloc(ptr) };
     assert(result.is_ok());
 
     // Bytes used should not decrease after dealloc (bump allocator)
@@ -1343,7 +1343,7 @@ fn check_ctx_alloc_functions() using [AllocationContext] {
 
     let (ptr, _, _) = result.unwrap();
 
-    let result2 = AllocationContext.dealloc(ptr);
+    let result2 = unsafe { AllocationContext.dealloc(ptr) };
     assert(result2.is_ok());
 }
 
@@ -1368,7 +1368,7 @@ fn check_ctx_alloc_zeroed() using [AllocationContext] {
         assert_eq(slice[i], 0 as Byte);
     }
 
-    AllocationContext.dealloc(ptr).unwrap();
+    unsafe { AllocationContext.dealloc(ptr) }.unwrap();
 }
 
 /// Test ctx_realloc
@@ -1389,7 +1389,7 @@ fn check_ctx_realloc() using [AllocationContext] {
     old_slice[63] = 99 as Byte;
 
     // Reallocate
-    let result = AllocationContext.realloc(old_ptr, 64, 128, 8);
+    let result = unsafe { AllocationContext.realloc(old_ptr, 64, 128, 8) };
     assert(result.is_ok());
 
     let (new_ptr, _, _) = result.unwrap();
@@ -1399,7 +1399,7 @@ fn check_ctx_realloc() using [AllocationContext] {
     assert_eq(new_slice[0], 42 as Byte);
     assert_eq(new_slice[63], 99 as Byte);
 
-    AllocationContext.dealloc(new_ptr).unwrap();
+    unsafe { AllocationContext.dealloc(new_ptr) }.unwrap();
 }
 
 // =============================================================================
@@ -1464,7 +1464,7 @@ fn test_cbgr_generation_uniqueness() {
     for _ in 0..10 {
         let (ptr, gen, _) = cbgr_alloc(64, 8).unwrap();
         generations.push(gen);
-        cbgr_dealloc(ptr).unwrap();
+        unsafe { cbgr_dealloc(ptr) }.unwrap();
     }
 
     // All generations should be unique (after dealloc increments)
@@ -1484,7 +1484,7 @@ fn test_cbgr_epoch_valid() {
     // Epoch should be non-zero after some allocations
     // (it starts at EPOCH_INITIAL which may be non-zero)
 
-    cbgr_dealloc(ptr).unwrap();
+    unsafe { cbgr_dealloc(ptr) }.unwrap();
 }
 
 /// Test get_header_from_ptr returns header
@@ -1499,7 +1499,7 @@ fn test_get_header_from_ptr() {
     assert_eq(header.load_generation(), gen);
     assert_eq(header.load_epoch(), epoch);
 
-    cbgr_dealloc(ptr).unwrap();
+    unsafe { cbgr_dealloc(ptr) }.unwrap();
 }
 
 /// Test large allocation header access
@@ -1514,7 +1514,7 @@ fn test_large_allocation_header() {
     assert_eq(header.get_size(), 10000);
     assert_eq(header.load_generation(), gen);
     assert_eq(header.load_epoch(), epoch);
-    cbgr_dealloc(ptr).unwrap();
+    unsafe { cbgr_dealloc(ptr) }.unwrap();
 }
 
 // =============================================================================
@@ -1535,7 +1535,7 @@ fn test_alloc_one_byte() {
     slice[0] = 42 as Byte;
     assert_eq(slice[0], 42 as Byte);
 
-    cbgr_dealloc(ptr).unwrap();
+    unsafe { cbgr_dealloc(ptr) }.unwrap();
 }
 
 /// Test allocation at size class boundary
@@ -1544,15 +1544,15 @@ fn test_alloc_one_byte() {
 fn test_alloc_at_boundary() {
     // Exactly 16 bytes - first size class
     let (ptr16, _, _) = cbgr_alloc(16, 8).unwrap();
-    cbgr_dealloc(ptr16).unwrap();
+    unsafe { cbgr_dealloc(ptr16) }.unwrap();
 
     // Exactly 2048 bytes - last size class
     let (ptr2048, _, _) = cbgr_alloc(2048, 8).unwrap();
-    cbgr_dealloc(ptr2048).unwrap();
+    unsafe { cbgr_dealloc(ptr2048) }.unwrap();
 
     // Just over 2048 - should be large allocation
     let (ptr_large, _, _) = cbgr_alloc(2049, 8).unwrap();
-    cbgr_dealloc(ptr_large).unwrap();
+    unsafe { cbgr_dealloc(ptr_large) }.unwrap();
 }
 
 /// Test multiple large allocations
@@ -1568,7 +1568,7 @@ fn test_multiple_large_allocations() {
 
     // Free in reverse order
     for i in (0..5).rev() {
-        cbgr_dealloc(ptrs[i] as &unsafe Byte).unwrap();
+        unsafe { cbgr_dealloc(ptrs[i] as &unsafe Byte) }.unwrap();
     }
 }
 
@@ -1582,7 +1582,7 @@ fn test_alloc_max_alignment() {
     let ptr_val = ptr as Int;
     assert_eq(ptr_val % PAGE_SIZE, 0);
 
-    cbgr_dealloc(ptr).unwrap();
+    unsafe { cbgr_dealloc(ptr) }.unwrap();
 }
 
 /// Test rapid alloc/dealloc cycle
@@ -1591,7 +1591,7 @@ fn test_alloc_max_alignment() {
 fn test_rapid_alloc_dealloc_cycle() {
     for _ in 0..100 {
         let (ptr, _, _) = cbgr_alloc(64, 8).unwrap();
-        cbgr_dealloc(ptr).unwrap();
+        unsafe { cbgr_dealloc(ptr) }.unwrap();
     }
 }
 
@@ -1601,12 +1601,12 @@ fn test_rapid_alloc_dealloc_cycle() {
 fn test_interleaved_alloc_dealloc() {
     let (ptr1, _, _) = cbgr_alloc(32, 8).unwrap();
     let (ptr2, _, _) = cbgr_alloc(64, 8).unwrap();
-    cbgr_dealloc(ptr1).unwrap();
+    unsafe { cbgr_dealloc(ptr1) }.unwrap();
     let (ptr3, _, _) = cbgr_alloc(48, 8).unwrap();
-    cbgr_dealloc(ptr2).unwrap();
+    unsafe { cbgr_dealloc(ptr2) }.unwrap();
     let (ptr4, _, _) = cbgr_alloc(96, 8).unwrap();
-    cbgr_dealloc(ptr3).unwrap();
-    cbgr_dealloc(ptr4).unwrap();
+    unsafe { cbgr_dealloc(ptr3) }.unwrap();
+    unsafe { cbgr_dealloc(ptr4) }.unwrap();
 }
 
 /// Test allocation of all size classes
@@ -1622,7 +1622,7 @@ fn test_alloc_all_size_classes() {
     }
 
     for ptr in ptrs.iter() {
-        cbgr_dealloc(*ptr as &unsafe Byte).unwrap();
+        unsafe { cbgr_dealloc(*ptr as &unsafe Byte) }.unwrap();
     }
 }
 
@@ -1693,7 +1693,7 @@ fn test_complete_allocation_workflow() {
     }
 
     // 4. Reallocate larger
-    let (new_ptr, new_gen, new_epoch) = cbgr_realloc(ptr, 100, 200, 16).unwrap();
+    let (new_ptr, new_gen, new_epoch) = unsafe { cbgr_realloc(ptr, 100, 200, 16) }.unwrap();
 
     // 5. Verify data preserved
     let new_slice: &[Byte] = unsafe { slice_from_raw_parts(new_ptr, 200) };
@@ -1702,7 +1702,7 @@ fn test_complete_allocation_workflow() {
     }
 
     // 6. Deallocate
-    cbgr_dealloc(new_ptr).unwrap();
+    unsafe { cbgr_dealloc(new_ptr) }.unwrap();
 }
 
 /// Test allocator under memory pressure
@@ -1719,7 +1719,7 @@ fn test_allocator_memory_pressure() {
 
     // Free half
     for i in 0..50 {
-        cbgr_dealloc(ptrs[i] as &unsafe Byte).unwrap();
+        unsafe { cbgr_dealloc(ptrs[i] as &unsafe Byte) }.unwrap();
     }
 
     // Allocate more
@@ -1730,7 +1730,7 @@ fn test_allocator_memory_pressure() {
 
     // Free remaining
     for i in 50..ptrs.len() {
-        cbgr_dealloc(ptrs[i] as &unsafe Byte).unwrap();
+        unsafe { cbgr_dealloc(ptrs[i] as &unsafe Byte) }.unwrap();
     }
 }
 
@@ -1750,7 +1750,7 @@ fn test_mixed_allocation_sizes() {
 
     // Verify and free - dereference ptr since iter() yields references
     for (ptr, size) in ptrs.iter() {
-        cbgr_dealloc(*ptr as &unsafe Byte).unwrap();
+        unsafe { cbgr_dealloc(*ptr as &unsafe Byte) }.unwrap();
     }
 }
 

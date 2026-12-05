@@ -24,7 +24,7 @@ implement Page {
         let scratch = alloc(count, 8);
         assert(!scratch.is_null() && self.last >= 0);
         self.attach(count);
-        dealloc(scratch, count, 8);
+        unsafe { dealloc(scratch, count, 8) };
     }
 
     fn ensure(&mut self) {
@@ -45,7 +45,7 @@ fn probe_forwarded_record() -> Int {
     page.ensure();
     let sum = total(page);
     let stored = unsafe { ptr_read<Int>((raw as *const Int).add(1)) };
-    dealloc(raw, 16, 8);
+    unsafe { dealloc(raw, 16, 8) };
     if stored == 32 && sum == 73 { 0 } else { 1 }
 }
 

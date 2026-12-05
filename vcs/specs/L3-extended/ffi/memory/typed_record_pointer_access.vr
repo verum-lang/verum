@@ -30,7 +30,7 @@ fn main() -> Int {
     }
     let first = unsafe { read_entry<Int>(entries as *const Entry<Int>, 0) };
     let second = unsafe { read_entry<Int>(entries as *const Entry<Int>, 1) };
-    dealloc(raw, bytes, Entry<Int>.alignment);
+    unsafe { dealloc(raw, bytes, Entry<Int>.alignment) };
     assert(first.first == 3 && first.value == 5 && first.last == 7);
     assert(second.first == 11 && second.value == 19 && second.last == 17);
     0

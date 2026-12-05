@@ -10,9 +10,9 @@ mount core.intrinsics.memory.{ptr_read, ptr_write};
 fn probe_resize() -> Int {
     let first = match try_alloc(8, 8) { Result.Ok(slot) => slot, Result.Err(_) => return 1, };
     unsafe { ptr_write(first as *mut Byte, 73_u8); }
-    let second = match try_realloc(first, 8, 16, 8) { Result.Ok(slot) => slot, Result.Err(_) => return 2, };
+    let second = match unsafe { try_realloc(first, 8, 16, 8) } { Result.Ok(slot) => slot, Result.Err(_) => return 2, };
     let kept: Byte = unsafe { ptr_read(second as *const Byte) };
-    match try_realloc(second, 16, 0, 8) {
+    match unsafe { try_realloc(second, 16, 0, 8) } {
         Result.Ok(empty) => if is_null(empty) && kept == 73_u8 { 73 } else { 3 },
         Result.Err(_) => 4,
     }
@@ -21,11 +21,11 @@ fn probe_resize() -> Int {
 fn probe_failed_resize() -> Int {
     let first = match try_alloc(8, 8) { Result.Ok(slot) => slot, Result.Err(_) => return 5, };
     unsafe { ptr_write(first as *mut Byte, 73_u8); }
-    match try_realloc(first, 8, -1, 8) {
-        Result.Ok(slot) => { dealloc(slot, 8, 8); 6 },
+    match unsafe { try_realloc(first, 8, -1, 8) } {
+        Result.Ok(slot) => { unsafe { dealloc(slot, 8, 8) }; 6 },
         Result.Err(_) => {
             let kept: Byte = unsafe { ptr_read(first as *const Byte) };
-            dealloc(first, 8, 8);
+            unsafe { dealloc(first, 8, 8) };
             if kept == 73_u8 { 73 } else { 7 }
         },
     }

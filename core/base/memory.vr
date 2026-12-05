@@ -295,8 +295,8 @@ implement<T> Heap<T> {
     public fn into_inner(self) -> T {
         let value = unsafe { @intrinsic("heap_slot_take", self.ptr) };
 
-        // Deallocate the memory (increments generation for CBGR)
-        match cbgr_dealloc(self.ptr as &unsafe Byte) {
+        // SAFETY: into_inner consumed the owning heap and moved its value out.
+        match unsafe { cbgr_dealloc(self.ptr as &unsafe Byte) } {
             Result.Ok(()) => {}
             Result.Err(e) => panic(f"Deallocation failed: {e.message()}"),
         }
@@ -1802,8 +1802,8 @@ public fn try_alloc_zeroed(size: Int, align: Int) -> Result<&unsafe Byte, AllocE
 /// # Safety
 ///
 
-/// The pointer must have been allocated by alloc/alloc_zeroed.
-public fn dealloc(ptr: &unsafe Byte, _size: Int, _align: Int) {
+/// The caller exclusively owns this live allocation and has ended all uses of its contents.
+public unsafe fn dealloc(ptr: &unsafe Byte, _size: Int, _align: Int) {
     match cbgr_dealloc(ptr) {
         Result.Ok(()) => {}
         Result.Err(_) => {
@@ -1820,7 +1820,7 @@ public fn dealloc(ptr: &unsafe Byte, _size: Int, _align: Int) {
 ///
 
 /// For a fallible counterpart see `try_realloc`.
-public fn realloc(ptr: &unsafe Byte, old_size: Int, new_size: Int, align: Int) -> &unsafe Byte {
+public unsafe fn realloc(ptr: &unsafe Byte, old_size: Int, new_size: Int, align: Int) -> &unsafe Byte {
     if new_size == 0 {
         dealloc(ptr, old_size, align);
         return null_ptr<Byte>();
@@ -1858,7 +1858,7 @@ public fn realloc(ptr: &unsafe Byte, old_size: Int, new_size: Int, align: Int) -
 
 /// `new_size == 0` is treated as deallocation: returns `Result.Ok(null)` and
 /// frees the old buffer (matching the behaviour of `realloc`).
-public fn try_realloc(
+public unsafe fn try_realloc(
     ptr: &unsafe Byte,
     old_size: Int,
     new_size: Int,

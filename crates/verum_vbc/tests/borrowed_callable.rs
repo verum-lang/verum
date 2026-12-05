@@ -106,7 +106,7 @@ fn borrowed_callback_initializes_the_declared_generic_slot() {
                 let increment: fn() -> Int = || first + extra;
                 fill_implicit(slot, &increment);
                 let second: Int = unsafe { @intrinsic("heap_slot_take", slot) };
-                let _ = cbgr_dealloc(raw as &unsafe Byte);
+                let _ = unsafe { cbgr_dealloc(raw as &unsafe Byte) };
                 first + second
             }
         "#,

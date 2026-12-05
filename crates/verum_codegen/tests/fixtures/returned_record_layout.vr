@@ -40,7 +40,7 @@ fn probe_record() -> Int {
     unsafe { (*at_record(base, 1)).first = 47; };
     let changed = unsafe { (*base.offset(1)).first };
     let neighbour = unsafe { (*base.offset(2)).first };
-    dealloc(raw, bytes, Reading.alignment);
+    unsafe { dealloc(raw, bytes, Reading.alignment) };
     let boxed = boxed_record(Reading { first: 53, middle: 59, last: 61 });
     if boxed.first != 53 || boxed.middle != 59 || boxed.last != 61 { return 2; }
     if initial != 17 || adjacent != 29 { return 7; }

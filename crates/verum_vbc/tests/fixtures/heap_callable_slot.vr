@@ -30,7 +30,7 @@ fn release_unary(slot: &unsafe mut fn(Int) -> Int) -> Bool {
 }
 
 fn retire(slot: &unsafe mut fn() -> Int) -> Bool {
-    match cbgr_dealloc(slot as &unsafe Byte) { Result.Ok(()) => true, _ => false }
+    match unsafe { cbgr_dealloc(slot as &unsafe Byte) } { Result.Ok(()) => true, _ => false }
 }
 
 fn captured() -> Int {

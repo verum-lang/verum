@@ -27,7 +27,7 @@ fn main() {
                 print(f"DISAGREE alloc: returned={g} observed={observed}");
                 panic("header observation diverged from the allocator");
             }
-            match cbgr_realloc(p, 64, 256, 8) {
+            match unsafe { cbgr_realloc(p, 64, 256, 8) } {
                 Result.Ok(t2) => {
                     let (p2, g2, _e2) = t2;
                     let observed2 = unsafe { cbgr_get_generation(p2 as *const Byte) };
@@ -37,7 +37,7 @@ fn main() {
                         print(f"DISAGREE realloc: returned={g2} observed={observed2}");
                         panic("header observation diverged after realloc");
                     }
-                    match cbgr_dealloc(p2) {
+                    match unsafe { cbgr_dealloc(p2) } {
                         Result.Ok(_) => print("dealloc ok"),
                         Result.Err(_) => panic("dealloc must succeed"),
                     }

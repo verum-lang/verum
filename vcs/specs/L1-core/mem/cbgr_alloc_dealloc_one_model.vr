@@ -17,7 +17,7 @@ fn main() {
     match cbgr_alloc(64, 8) {
         Result.Ok(t) => {
             let (p, _gen, _ep) = t;
-            match cbgr_dealloc(p) {
+            match unsafe { cbgr_dealloc(p) } {
                 Result.Ok(_) => print("dealloc ok"),
                 Result.Err(_) => panic("dealloc must succeed"),
             }
@@ -31,10 +31,10 @@ fn main() {
     match cbgr_alloc(32, 8) {
         Result.Ok(t2) => {
             let (p2, _g2, _e2) = t2;
-            match cbgr_realloc(p2, 32, 128, 8) {
+            match unsafe { cbgr_realloc(p2, 32, 128, 8) } {
                 Result.Ok(t3) => {
                     let (p3, _g3, _e3) = t3;
-                    match cbgr_dealloc(p3) {
+                    match unsafe { cbgr_dealloc(p3) } {
                         Result.Ok(_) => print("realloc chain ok"),
                         Result.Err(_) => panic("dealloc of realloc'd block must succeed"),
                     }
@@ -48,7 +48,7 @@ fn main() {
     // Null-pointer honesty: dealloc(0) reports InvalidPointer, never a
     // crash.
     let zero: Int = 0;
-    match cbgr_dealloc(zero as &unsafe Byte) {
+    match unsafe { cbgr_dealloc(zero as &unsafe Byte) } {
         Result.Ok(_) => panic("dealloc(0) must not succeed"),
         Result.Err(_) => print("null dealloc rejected"),
     }

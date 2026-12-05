@@ -14,11 +14,11 @@ fn write_in_context(size: Int) -> Int using [AllocationContext] {
     };
     if load_byte(first as Int + size - 1) != 0 { return 1; }
     store_byte(first as Int + size - 1, 73);
-    let resized = match AllocationContext.realloc(first, size, size + 8, 8) {
+    let resized = match unsafe { AllocationContext.realloc(first, size, size + 8, 8) } {
         Result.Ok((ptr, _, _)) => ptr, Result.Err(_) => return 2,
     };
     let last = load_byte(resized as Int + size - 1);
-    if AllocationContext.dealloc(resized) is Result.Err(_) { return 3; }
+    if unsafe { AllocationContext.dealloc(resized) } is Result.Err(_) { return 3; }
     last
 }
 

@@ -41,7 +41,7 @@ fn probe_stride() -> Int {
             }
         };
     }
-    dealloc(storage, 16, 8);
+    unsafe { dealloc(storage, 16, 8) };
     result
 }
 

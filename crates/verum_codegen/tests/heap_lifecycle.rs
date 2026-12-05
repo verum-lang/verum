@@ -232,7 +232,7 @@ fn raw_transfers_preserve_the_source_heap_initializer() {
         fn resize(ptr: &unsafe mut Int, size: Int) -> Int {
             unsafe { @intrinsic("cbgr_realloc_user", ptr as Int, size) }
         }
-        fn retire(ptr: &unsafe mut Int) { let _ = cbgr_dealloc(ptr as &unsafe Byte); }
+        unsafe fn retire(ptr: &unsafe mut Int) { let _ = cbgr_dealloc(ptr as &unsafe Byte); }
     "#);
     let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
     let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();

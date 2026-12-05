@@ -28,7 +28,7 @@ fn main() {
                 ptr_write_volatile(mp, -12345);
                 assert_eq(ptr_read_volatile(mp as *const Int), -12345);
             }
-            let _ = cbgr_dealloc(p);
+            let _ = unsafe { cbgr_dealloc(p) };
             print("volatile round trip ok");
         }
         Result.Err(_) => panic("alloc must succeed"),

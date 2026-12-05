@@ -1583,7 +1583,8 @@ implement<T> Deque<T> {
 
     fn drop_buffer(&mut self) {
         if self.cap > 0 {
-            dealloc(self.data as &unsafe Byte, self.cap * UInt64.size, UInt64.alignment);
+            // SAFETY: the empty ring exclusively owns its allocation of cap words.
+            unsafe { dealloc(self.data as &unsafe Byte, self.cap * UInt64.size, UInt64.alignment); }
         }
         self.data = null_ptr_mut();
         self.cap = 0;
