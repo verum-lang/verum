@@ -1,0 +1,18 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, references, ownership
+module map_while_expired;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+type Inline is { n:Int };
+implement Iterator for Inline {
+    type Item=&Int;
+    fn next(&mut self)->Maybe<&Int>{Maybe.Some(&self.n)}
+}
+fn keep(n:&Int)->Maybe<&Int>{Maybe.Some(n)}
+fn expired()->Maybe<&Int> {
+    let mut cursor=(Inline{n:42}).map_while(keep);
+    cursor.next()
+}

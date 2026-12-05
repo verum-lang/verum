@@ -1,0 +1,48 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, ownership, evaluation-order
+module public_map_while;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Drop;
+
+static mut POLLS:Int=0;
+static mut CALLS:Int=0;
+static mut DROPS:Int=0;
+type affine Item is { n:Int };
+implement Drop for Item { fn drop(&mut self) { unsafe { DROPS+=1; } } }
+type Pulse is { turn:Int, gap:Int };
+implement Iterator for Pulse {
+    type Item=Item;
+    fn next(&mut self)->Maybe<Item> {
+        unsafe { POLLS+=1; }
+        self.turn+=1;
+        if self.turn==self.gap { Maybe.None } else { Maybe.Some(Item{n:self.turn}) }
+    }
+}
+fn accept_first(item:Item)->Maybe<Int> {
+    unsafe { CALLS+=1; }
+    if item.n<2 { Maybe.Some(item.n) } else { Maybe.None }
+}
+fn run(gap:Int)->Int {
+    unsafe { POLLS=0; CALLS=0; DROPS=0; }
+    let mut cursor=(Pulse{turn:0,gap:gap}).map_while(accept_first);
+    let mut trace=0;
+    let mut last_upper=-1;
+    let mut index=0;
+    while index<4 {
+        let (_, upper) = cursor.size_hint();
+        last_upper=match upper { Maybe.Some(n)=>n, Maybe.None=>-1 };
+        let step=match cursor.next() { Maybe.Some(n)=>n, Maybe.None=>0 };
+        trace=10*trace+step;
+        index+=1;
+    }
+    if trace==1000 && last_upper==0 && unsafe { POLLS==2 && CALLS==DROPS } {
+        unsafe { CALLS }
+    } else { -1 }
+}
+fn probe_mapper_stops()->Int { if run(5)==2 {73} else {0} }
+fn probe_source_stops()->Int { if run(2)==1 {73} else {0} }
+fn main(){assert_eq(probe_mapper_stops(),73);assert_eq(probe_source_stops(),73);}

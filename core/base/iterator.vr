@@ -99,7 +99,7 @@ public type FlattenIter<I, U> is { outer: I, inner: Maybe<U> };
 
 /// MapWhile iterator adapter (forward declaration).
 /// Like take_while + map combined: maps while the function returns Some.
-public type MapWhileIter<I, F> is { iter: I, f: F };
+public type MapWhileIter<I, F> is { iter: I, f: F, done: Bool };
 
 /// IntersperseWith iterator adapter (forward declaration).
 /// Like intersperse but generates separator lazily via closure.
@@ -891,7 +891,7 @@ public type Iterator is protocol {
     /// Returns an iterator that maps while the function returns `Some`,
     /// stopping at the first `Maybe.None`.
     fn map_while<B, F: fn(Self.Item) -> Maybe<B>>(self, f: F) -> MapWhileIter<Self, F> {
-        MapWhileIter { iter: self, f: f }
+        MapWhileIter { iter: self, f: f, done: false }
     }
 
     /// Returns an iterator that inserts separators between elements,
@@ -1316,7 +1316,7 @@ implement<I: FusedIterator, P: fn(&I.Item) -> Bool> FusedIterator for SkipWhileI
 implement<I: Iterator, St, B, F: fn(&mut St, I.Item) -> Maybe<B>> FusedIterator for ScanIter<I, St, F> {}
 
 /// MapWhileIter is always fused (returns Maybe.None when f returns Maybe.None).
-implement<I: Iterator, B, F: fn(I.Item) -> Maybe<B>> FusedIterator for MapWhileIter<I, F> {}
+implement<T, B, I: Iterator<Item = T>, F: fn(T) -> Maybe<B>> FusedIterator for MapWhileIter<I, F> {}
 
 /// PeekableIter is fused if the inner iterator is fused.
 implement<I: FusedIterator> FusedIterator for PeekableIter<I> {}
@@ -2597,19 +2597,32 @@ implement<T: Clone, I: Iterator<Item = T>> Iterator for IntersperseIter<I> {
     }
 }
 
-implement<I: Iterator, B, F: fn(I.Item) -> Maybe<B>> Iterator for MapWhileIter<I, F> {
+fn map_while_step<T, B, F: fn(T) -> Maybe<B>>(mapper: &F, item: T) -> Maybe<B> {
+    (*mapper)(item)
+}
+
+fn advance_map_while<T, B, I: Iterator<Item = T>, F: fn(T) -> Maybe<B>>(
+    mapper: &F, done: &mut Bool, source: &mut I,
+) -> Maybe<B> {
+    if *done { return Maybe.None; }
+    let result = match source.next() {
+        Maybe.Some(item) => map_while_step<T, B, F>(mapper, item),
+        Maybe.None => Maybe.None,
+    };
+    if result is None { *done = true; }
+    result
+}
+
+implement<T, B, I: Iterator<Item = T>, F: fn(T) -> Maybe<B>> Iterator for MapWhileIter<I, F> {
     type Item = B;
 
     fn next(&mut self) -> Maybe<B> {
-        match self.iter.next() {
-            Maybe.Some(item) => (self.f)(item),
-            Maybe.None => Maybe.None,
-        }
+        advance_map_while<T, B, I, F>(&self.f, &mut self.done, &mut self.iter)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
+        if self.done { return (0, Maybe.Some(0)); }
         let (_, upper) = self.iter.size_hint();
-        // MapWhile stops when f returns Maybe.None, so lower is 0
         (0, upper)
     }
 }
@@ -4294,7 +4307,7 @@ implement<T: Clone, I: Iterator<Item = T>> IntoIterator for IntersperseIter<I> {
     fn into_iter(self) -> IntersperseIter<I> { self }
 }
 
-implement<I: Iterator, B, F: fn(I.Item) -> Maybe<B>> IntoIterator for MapWhileIter<I, F> {
+implement<T, B, I: Iterator<Item = T>, F: fn(T) -> Maybe<B>> IntoIterator for MapWhileIter<I, F> {
     type Item = B;
     type IntoIter = MapWhileIter<I, F>;
     fn into_iter(self) -> MapWhileIter<I, F> { self }
