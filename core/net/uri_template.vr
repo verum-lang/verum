@@ -161,18 +161,9 @@ implement UriTemplate {
                 parts.push(expr);
                 i = close + 1;
             } else {
-                // Gather literal up to next '{'. Byte-by-byte push to
-                // avoid extend_from_slice intrinsic chain (CIDR-1 fix
-                // family — same trigger profile).
                 let start = i;
                 while i < b.len() && b[i] != ('{' as Byte) { i = i + 1; }
-                let mut buf: List<Byte> = List.with_capacity(i - start);
-                let mut j = start;
-                while j < i {
-                    buf.push(b[j]);
-                    j = j + 1;
-                }
-                parts.push(TemplatePart.Literal(Text.from_utf8_unchecked(buf.as_slice())));
+                parts.push(TemplatePart.Literal(template.slice(start, i)));
             }
         }
         Result.Ok(UriTemplate { parts: parts })
@@ -190,7 +181,8 @@ implement UriTemplate {
             }
             i = i + 1;
         }
-        Text.from_utf8_unchecked(out.as_slice())
+        // SAFETY: literals are complete Text values and URI expansions emit ASCII escapes or Text names.
+        unsafe { Text.from_utf8_unchecked(out.as_slice()) }
     }
 }
 
@@ -281,12 +273,10 @@ fn parse_var_spec(b: &[Byte], start: Int, end: Int) -> Result<VarSpec, UriTempla
         }
     }
 
-    // EXTSLICE-1 discipline: byte-by-byte push.
-    let mut name_bytes: List<Byte> = List.with_capacity(name_end - start);
-    let mut __i = start;
-    while __i < name_end { name_bytes.push(b[__i]); __i = __i + 1; }
+    let name = Text.from_utf8(&b[start..name_end])
+        .map_err(|_| UriTemplateError.Malformed(Text.from("invalid UTF-8 in variable name")))?;
     Result.Ok(VarSpec {
-        name: Text.from_utf8_unchecked(name_bytes.as_slice()),
+        name: name,
         max_len: max_len,
         explode: explode,
     })
@@ -312,8 +302,8 @@ fn expand_into(
     let mut any_defined: Bool = false;
     let mut i: Int = 0;
     while i < specs.len() {
-        match vars.get(&specs[i].name) {
-            Maybe.Some(v) => if !omits_expansion(v) { any_defined = true; break; },
+        match vars.get_key_value(&specs[i].name) {
+            Maybe.Some((_, v)) => if !omits_expansion(v) { any_defined = true; break; },
             Maybe.None    => {},
         }
         i = i + 1;
@@ -344,8 +334,8 @@ fn expand_into(
     let mut k: Int = 0;
     while k < specs.len() {
         let spec = &specs[k];
-        match vars.get(&spec.name) {
-            Maybe.Some(v) => {
+        match vars.get_key_value(&spec.name) {
+            Maybe.Some((_, v)) => {
                 // Empty LIST contributes nothing (treated as undefined
                 // for expansion). An empty STRING is a defined value —
                 // route it through emit_spec, which for named ops emits
@@ -370,8 +360,8 @@ fn emit_spec(out: &mut List<Byte>, op: &ExprOp, spec: &VarSpec, v: &TemplateValu
             let bytes = s.as_bytes();
             let truncated = match &spec.max_len {
                 Maybe.Some(n) => {
-                    let take = if *n < bytes.len() { *n } else { bytes.len() };
-                    slice_vec(bytes, 0, take)
+                    let end = s.byte_index_of_char(*n).unwrap_or(bytes.len());
+                    slice_vec(bytes, 0, end)
                 },
                 Maybe.None => slice_vec(bytes, 0, bytes.len()),
             };

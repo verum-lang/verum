@@ -1,0 +1,20 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: net, uri-template, utf8
+module uri_template_unicode_prefix;
+mount core.collections.map.Map;
+mount core.net.uri_template.{TemplateValue, UriTemplate};
+
+fn probe_unicode_prefix() -> Int {
+    let template = match UriTemplate.parse(&"π/{word:2}") {
+        Result.Ok(template) => template,
+        Result.Err(_) => return 0,
+    };
+    let mut vars: Map<Text, TemplateValue> = Map.new();
+    vars.insert("word", TemplateValue.Str("é€z"));
+    if template.expand(&vars) == "π/%C3%A9%E2%82%AC" { 73 } else { 0 }
+}
+
+fn main() { assert_eq(probe_unicode_prefix(), 73); }
