@@ -1,0 +1,51 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: shell, transducer, reducer
+module shell_list_reduction;
+mount core.base.iterator.ReduceResult;
+mount core.collections.list.List;
+mount core.shell.transducer.{identity, transduce_into};
+
+static mut CALLS: Int = 0;
+
+fn ordered(acc: Int, item: Int) -> ReduceResult<Int> {
+    unsafe { CALLS += 1; }
+    if item == 3 { ReduceResult.Reduced(acc) }
+    else { ReduceResult.Continue(acc * 10 + item) }
+}
+
+fn stop_on_three(found: Bool, item: Int) -> ReduceResult<Bool> {
+    unsafe { CALLS += 1; }
+    if item == 3 { ReduceResult.Reduced(true) } else { ReduceResult.Continue(found) }
+}
+
+fn probe_early_stop() -> Int {
+    unsafe { CALLS = 0; }
+    let digits: List<Int> = [7, 3, 9];
+    let before_stop = transduce_into(digits, identity<Int>(), 0, ordered);
+    if unsafe { CALLS == 2 } { before_stop * 10 + 3 } else { 0 }
+}
+
+fn probe_other_accumulator() -> Int {
+    unsafe { CALLS = 0; }
+    let digits: List<Int> = [4, 3, 9];
+    let found = transduce_into(digits, identity<Int>(), false, stop_on_three);
+    if found && unsafe { CALLS == 2 } { 73 } else { 0 }
+}
+
+fn probe_exhaustion() -> Int {
+    unsafe { CALLS = 0; }
+    let empty: List<Int> = [];
+    let digits: List<Int> = [7, 1];
+    let seed = transduce_into(empty, identity<Int>(), 2, ordered);
+    let value = transduce_into(digits, identity<Int>(), 0, ordered);
+    if unsafe { CALLS == 2 } { seed + value } else { 0 }
+}
+
+fn main() {
+    assert_eq(probe_early_stop(), 73);
+    assert_eq(probe_other_accumulator(), 73);
+    assert_eq(probe_exhaustion(), 73);
+}

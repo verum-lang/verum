@@ -309,11 +309,7 @@ public fn compose3<A, B, C, D>(
 /// `identity` — the unit element for `compose`. `compose(identity, t) == t`,
 /// `compose(t, identity) == t`.
 public fn identity<A>() -> Transducer<A, A> {
-    Transducer {
-        transform: |reducer: Reducer<A, R>| -> Reducer<A, R> {
-            |acc: R, x: A| reducer(acc, x)
-        },
-    }
+    Transducer.identity<A>()
 }
 
 // =============================================================================
@@ -347,15 +343,8 @@ public fn transduce_into<A, B, R>(
     initial: R,
     sink: Reducer<B, R>,
 ) -> R {
-    let stream_reducer: Reducer<A, R> = (t.transform)(sink);
-    let mut acc = initial;
-    for x in xs.into_iter() {
-        match stream_reducer(acc, x) {
-            ReduceResult.Continue(next) => acc = next,
-            ReduceResult.Reduced(final_acc) => return final_acc,
-        }
-    }
-    acc
+    let step: Reducer<A, R> = t.apply(sink);
+    xs.into_iter().reduce_with<R, fn(R, A) -> ReduceResult<R>>(initial, step)
 }
 
 // =============================================================================
