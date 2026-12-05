@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: lifetime, variant
+// @expected-error: E312
+// @description: A named variant constructor keeps the lifetime of each transferred field.
+
+module verification.short_case;
+
+type Envelope is Mark { token: Int, reading: &Int } | End;
+implement Envelope {
+    fn build(reading: &Int, token: Int) -> Envelope { Mark { token, reading } }
+}
+
+fn escape() -> Envelope {
+    let short = 41;
+    Envelope.build(&short, 73)
+}
+
+fn main() {}

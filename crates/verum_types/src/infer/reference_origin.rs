@@ -2103,6 +2103,17 @@ impl TypeChecker {
                     || lexical_place_root(value)
                         .is_some_and(|name| self.ctx.env.binding_has_payload_origins(name))
             }
+            ExprKind::TupleIndex { expr, index }
+                if matches!(unparen(expr).kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. })
+                    && !self.deref_adjustments.contains_key(&expr.span)
+                    && !self.deref_adjustments.contains_key(&value.span)
+                    && matches!(self.type_registry.lookup_expr(expr.span),
+                        Some(Type::Tuple(items)) if (*index as usize) < items.len()) =>
+            {
+                // Taking a member of a fresh tuple can carry any of the tuple's
+                // stored loans. It does not borrow the field's temporary slot.
+                self.complete_slot_value_origins(expr)
+            }
             ExprKind::Field { expr, .. } | ExprKind::TupleIndex { expr, .. } => {
                 // Moving an inline field carries its owner's stored loans. An
                 // implicit dereference or an opaque earlier write needs its own proof.

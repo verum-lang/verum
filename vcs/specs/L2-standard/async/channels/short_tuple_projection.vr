@@ -1,0 +1,17 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: lifetime, tuple
+// @expected-error: E312
+// @description: A selected member of a fresh returned tuple keeps its original referent.
+
+module verification.short_tuple;
+
+fn pair<T>(first: T, second: Int) -> (T, Int) { (first, second) }
+
+fn escape() -> &Int {
+    let short = 37;
+    pair(&short, 73).0
+}
+
+fn main() {}

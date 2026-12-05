@@ -792,7 +792,7 @@ fn selected_record_field(
         return None;
     }
     let body = checker.type_registry.returned_value(span)?;
-    let [ReturnedValueNode::Parameter(0), ReturnedValueNode::Record { owner, fields }] =
+    let [ReturnedValueNode::Parameter(0), ReturnedValueNode::Record { owner, case: None, fields }] =
         body.nodes.as_slice() else { return None; };
     let [(field, 0)] = fields.as_slice() else { return None; };
     (body.result == 1 && body.locals.is_empty() && body.writes.is_empty())
@@ -813,7 +813,7 @@ fn append_value(
         Field(&'a Text),
         TupleIndex(usize),
         Tuple(usize),
-        Record(Text, List<Text>),
+        Record(Text, Option<Text>, List<Text>),
         Variant(Text, Text, usize),
         Call(verum_ast::Span, bool, usize),
         Binary(BinOp),
@@ -1039,7 +1039,7 @@ fn append_value(
                     } else if expand_match_constructors && let [argument] = args.as_slice()
                         && let Some((owner, field)) = selected_record_field(checker, receiver, expression.span, bindings)
                     {
-                        pending.push(Step::Record(owner, List::from_single(field)));
+                        pending.push(Step::Record(owner, None, List::from_single(field)));
                         pending.push(Step::Enter(argument));
                     } else {
                         pending.push(Step::Call(expression.span, true, args.len()));
@@ -1077,29 +1077,40 @@ fn append_value(
                     // Every field must be explicit. A default initializer can
                     // execute a user function before the result is returned.
                     let name = checker.path_to_string(path);
-                    let (declaration, owner) = checker.declaring_source_type_declaration(&name)?;
-                    let TypeDeclBody::Record(record) = &declaration.body else {
-                        return None;
-                    };
-                    if record.len() != fields.len()
-                        || record.iter().any(|declared| {
-                            fields
-                                .iter()
-                                .filter(|field| field.name.name == declared.name.name)
-                                .count()
-                                != 1
-                        })
+                    let (declaration, owner, case) = if let Some((declaration, owner)) =
+                        checker.declaring_source_type_declaration(&name)
                     {
-                        return None;
-                    }
-                    let owner = if owner.is_empty() {
-                        declaration.name.name.clone()
+                        (declaration, owner, None)
                     } else {
-                        format!("{owner}.{}", declaration.name.name).into()
+                        let (selected, case) = if let Some((prefix, case)) = name.rsplit_once('.') {
+                            (Text::from(prefix), Text::from(case))
+                        } else {
+                            let case = &path.as_ident()?.name;
+                            (checker.select_constructor_parent(case, None, None)?, case.clone())
+                        };
+                        let (declaration, owner) = checker.declaring_source_type_declaration(&selected)?;
+                        (declaration, owner, Some(case))
                     };
+                    let declared = match (&declaration.body, &case) {
+                        (TypeDeclBody::Record(fields), None) => fields,
+                        (TypeDeclBody::Variant(cases), Some(name)) => {
+                            let variant = cases.iter().find(|case| &case.name.name == name)?;
+                            if !variant.generic_params.is_empty() || variant.where_clause.is_some()
+                                || !variant.attributes.is_empty() || variant.path_endpoints.is_some()
+                            { return None; }
+                            let Some(verum_ast::decl::VariantData::Record(fields)) = &variant.data
+                                else { return None };
+                            fields
+                        }
+                        _ => return None,
+                    };
+                    let names: Set<_> = fields.iter().map(|field| field.name.as_str()).collect();
+                    if names.len() != fields.len() || names.len() != declared.len()
+                        || !declared.iter().all(|field| names.contains(&field.name.as_str()))
+                    { return None; }
+                    let owner = TypeChecker::source_type_declaration_key(&owner, &declaration.name.name);
                     pending.push(Step::Record(
-                        owner,
-                        fields.iter().map(|field| field.name.name.clone()).collect(),
+                        owner, case, fields.iter().map(|field| field.name.name.clone()).collect(),
                     ));
                     for field in fields.iter().rev() {
                         pending.push(match &field.value {
@@ -1162,10 +1173,10 @@ fn append_value(
                 let start = values.len().checked_sub(count)?;
                 ReturnedValueNode::Variant { owner, name, fields: values.split_off(start) }
             }
-            Step::Record(owner, fields) => {
+            Step::Record(owner, case, fields) => {
                 let start = values.len().checked_sub(fields.len())?;
                 ReturnedValueNode::Record {
-                    owner,
+                    owner, case,
                     fields: fields.into_iter().zip(values.split_off(start)).collect(),
                 }
             }
@@ -1456,7 +1467,7 @@ impl TypeChecker {
                     }
                     return Some(fields);
                 }
-                if let ReturnedValueNode::Record { owner, fields } = body.nodes.get(tail_index)? {
+                if let ReturnedValueNode::Record { owner, case: None, fields } = body.nodes.get(tail_index)? {
                     let [(field, value)] = fields.as_slice() else {
                         return None;
                     };
@@ -2371,11 +2382,19 @@ impl TypeChecker {
                     };
                     fields.iter().copied().zip(types).collect()
                 }
-                ReturnedValueNode::Record { owner, fields } => {
+                ReturnedValueNode::Record { owner, case, fields } => {
                     if self.conversion_nominal_head(ty)?.0 != *owner {
                         return None;
                     }
-                    let declared = self.resolve_to_record_type(ty)?;
+                    let declared = if let Some(name) = case {
+                        let Type::Variant(mut cases) = self.expand_generic_to_variant(ty).ok()? else {
+                            return None;
+                        };
+                        let Type::Record(declared) = cases.shift_remove(name)? else { return None; };
+                        declared
+                    } else {
+                        self.resolve_to_record_type(ty)?
+                    };
                     let mut seen = Set::new();
                     if declared.len() != fields.len() || !fields.iter().all(|(name, _)| seen.insert(name)) {
                         return None;
@@ -2837,7 +2856,9 @@ impl TypeChecker {
         if self.deref_adjustments.contains_key(&argument.span) {
             return None;
         }
-        if !matches!(usage, CallInputUse::Transferred) && !self.return_value_has_trivial_cleanup(ty) {
+        let moves_whole_value = matches!(usage, CallInputUse::Transferred)
+            || matches!(usage, CallInputUse::Enclosed) && self.type_contains_affine(ty);
+        if !moves_whole_value && !self.return_value_has_trivial_cleanup(ty) {
             if matches!(usage, CallInputUse::Observed) && self.may_supply_call_borrow(ty) {
                 return None;
             }

@@ -1,0 +1,53 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, channel, ownership
+// @description: A named request variant delivers its original reply endpoint and a fresh tuple retains its external value.
+
+module verification.named_request;
+
+mount core.async.channel.{Sender, OneshotSender, RecvError, bounded, oneshot};
+mount core.base.result.Result;
+
+type Request is Move { reply: OneshotSender<Int>, number: Int } | Done;
+
+implement Request {
+    fn complete(number: Int, address: OneshotSender<Int>) -> Request {
+        Move { number, reply: address }
+    }
+}
+
+async fn enqueue(tx: &Sender<Request>, reply: OneshotSender<Int>) -> Int {
+    match tx.send_async(Request.complete(31, reply)).await {
+        Result.Ok(()) => 31,
+        Result.Err(_) => 0,
+    }
+}
+
+fn probe_reply() -> Int {
+    let (tx, rx) = bounded<Request>(1);
+    let (reply, response) = oneshot<Int>();
+    if async { enqueue(&tx, reply).await } != 31 { return 0; }
+    let tag = match rx.try_recv() {
+        Result.Ok(Move { reply: answer_to, number }) => match answer_to.send(number + 42) {
+            Result.Ok(()) => number,
+            Result.Err(_) => 0,
+        },
+        _ => 0,
+    };
+    if tag != 31 { return 0; }
+    let received: Result<Int, RecvError> = async { response.await };
+    match received { Result.Ok(answer) => answer + 0, Result.Err(_) => 0 }
+}
+
+fn pair<T>(first: T, marker: Int) -> (T, Int) { (first, marker) }
+
+fn probe_project() -> Int {
+    let number = 73;
+    *pair(&number, 31).0
+}
+
+fn main() {
+    assert_eq(probe_reply(), 73);
+    assert_eq(probe_project(), 73);
+}

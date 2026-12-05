@@ -220,7 +220,7 @@ pub(crate) enum ReturnedValueNode {
     Field { source: usize, name: Text },
     TupleIndex { source: usize, index: usize },
     Tuple(List<usize>),
-    Record { owner: Text, fields: List<(Text, usize)> },
+    Record { owner: Text, case: Option<Text>, fields: List<(Text, usize)> },
     Variant { owner: Text, name: Text, fields: List<usize> },
     /// A direct, typed borrow of inline fields of a borrowed input.
     BorrowedField { input: usize, fields: List<Text>, mutable: bool },
