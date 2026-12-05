@@ -839,6 +839,7 @@ pub(in super::super) fn handle_set_field(
     let obj = read_reg(state)?;
     let field_idx = read_varint(state)? as usize;
     let val = read_reg(state)?;
+    super::super::super::autodiff_record::reject_hessian_store(state, val);
 
     // Retain the actual write authority while resolving the receiver. A field
     // ticket is a checked Value slot, not an ObjectHeader or an untracked
@@ -1456,6 +1457,9 @@ pub(in super::super) fn handle_get_index(
                 let data_ptr = unsafe { backing.add(elem_offset) };
                 let value = unsafe { *(data_ptr as *const Value) };
                 state.set_reg(dst, value);
+                if state.hessian_input.is_some() {
+                    super::list_storage::bind_hessian_address(state,dst,data_ptr,value)?;
+                }
             } else if header.type_id == TypeId::BYTE_LIST {
                 // BYTE_LIST layout: same 3-Value header but the backing
                 // is packed `[u8; cap]` — read 1 byte and zero-extend
@@ -1502,6 +1506,7 @@ pub(in super::super) fn handle_set_index(
     let arr = read_reg(state)?;
     let idx = read_reg(state)?;
     let val = read_reg(state)?;
+    super::super::super::autodiff_record::reject_hessian_store(state, val);
 
     let place = super::cbgr_helpers::resolve_receiver_place(state, state.get_reg(arr))?;
     if state.heap.projection_len(place.value)?.is_some() {
@@ -2032,6 +2037,7 @@ pub(in super::super) fn handle_list_push(
 ) -> InterpreterResult<DispatchResult> {
     let list_reg = read_reg(state)?;
     let val_reg = read_reg(state)?;
+    super::super::super::autodiff_record::reject_hessian_store(state, val_reg);
 
     let ptr = state.get_reg(list_reg).as_ptr::<u8>();
     if ptr.is_null() {

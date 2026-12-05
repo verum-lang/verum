@@ -948,6 +948,23 @@ impl<'a> Validator<'a> {
                 }
             }
             Instruction::Raw { opcode: crate::instruction::Opcode::MlExtended, data }
+                if matches!(data.first().copied().and_then(crate::instruction::MlSubOpcode::from_byte),
+                    Some(crate::instruction::MlSubOpcode::HessianBegin | crate::instruction::MlSubOpcode::HessianFinish | crate::instruction::MlSubOpcode::HessianProduct)) =>
+            {
+                if self.module.header.version_minor < crate::format::VECTOR_HESSIAN_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start,
+                        reason: "vector Hessian operations require VBC 2.125".into() });
+                }
+                match crate::encoding::decode_hessian_operands(data) {
+                    Ok((dst, source, output,direction)) => {
+                        self.check_reg(dst, max_reg, &func_name);
+                        self.check_reg(source, max_reg, &func_name);
+                        for operand in [output,direction].into_iter().flatten() { self.check_reg(operand,max_reg,&func_name); }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::Raw { opcode: crate::instruction::Opcode::MlExtended, data }
                 if data.first().copied().and_then(crate::instruction::MlSubOpcode::from_byte).is_none() =>
             {
                 self.errors.push(VbcError::InvalidInstructionEncoding {

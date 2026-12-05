@@ -3,7 +3,7 @@
 //! result area hands those values across existing native calling conventions.
 use super::{
     context::FunctionContext,
-    error::{BuildExt, LlvmLoweringError, Result},
+    error::{BuildExt, CallSiteExt, LlvmLoweringError, Result},
     instruction::{as_f64, emit_runtime_abort},
 };
 use verum_llvm::{
@@ -32,7 +32,19 @@ pub(super) fn operation(data: &[u8]) -> Option<MlSubOpcode> {
         .filter(|op| matches!(op, MlSubOpcode::JvpSeed | MlSubOpcode::JvpFinish))
 }
 
-fn cell_type(context: &Context) -> StructType<'_> {
+fn cell_type(context: &Context, hessian: bool) -> StructType<'_> {
+    if hessian {
+        return context.struct_type(
+            &[
+                context.f64_type().into(),
+                context.i64_type().into(),
+                context.bool_type().into(),
+                context.i64_type().into(),
+                context.i64_type().into(),
+            ],
+            false,
+        );
+    }
     context.struct_type(
         &[
             context.f64_type().into(),
@@ -62,10 +74,12 @@ pub(super) fn install<'ctx>(
     }
     let mut needed = false;
     let mut guards = false;
+    let mut hessian = false;
     for function in source.functions.iter().filter(|f| reachable(f.id.0)) {
         let mut observe = |instruction: &Instruction| {
             if let Instruction::Raw { opcode: Opcode::MlExtended, data } = instruction {
                 needed |= operation(data).is_some();
+                hessian |= super::dense_hessian::operation(data);
                 guards |= super::recording_guards::operation(data);
             }
         };
@@ -91,14 +105,22 @@ pub(super) fn install<'ctx>(
         }
         super::recording_guards::install(context, module)?;
     }
-    if needed {
+    if hessian {
+        if source.header.version_minor < verum_vbc::format::VECTOR_HESSIAN_VERSION {
+            return Err(LlvmLoweringError::unsupported(
+                "vector Hessian operations require VBC 2.125",
+            ));
+        }
+        super::dense_hessian::install(context, module)?;
+    }
+    if needed || hessian {
         let word = context.i64_type();
         for name in [ACTIVE, LAST] {
             let global = module.add_global(word, None, name);
             global.set_initializer(&word.const_zero());
             local_to_thread(module, global);
         }
-        let cells = cell_type(context).array_type(CALL_CELLS);
+        let cells = cell_type(context, hessian).array_type(CALL_CELLS);
         let global = module.add_global(cells, None, CALL);
         global.set_initializer(&cells.const_zero());
         local_to_thread(module, global);
@@ -120,7 +142,7 @@ pub(super) fn install<'ctx>(
 #[derive(Clone, Copy)]
 pub(super) struct Frame<'ctx> {
     active: PointerValue<'ctx>,
-    owned: PointerValue<'ctx>,
+    pub(super) owned: PointerValue<'ctx>,
     last: PointerValue<'ctx>,
     call: PointerValue<'ctx>,
     local: PointerValue<'ctx>,
@@ -128,10 +150,17 @@ pub(super) struct Frame<'ctx> {
     cell: StructType<'ctx>,
 }
 
-pub(super) enum Transfer<'ctx> {
-    None,
+pub(super) enum Transfer<'ctx> {    None,
     Register(Reg, StructValue<'ctx>),
     Returned(Reg),
+    HessianIndexed(Reg, PointerValue<'ctx>, IntValue<'ctx>),
+    HessianUnary(
+        Reg,
+        UnaryFloatOp,
+        IntValue<'ctx>,
+        FloatValue<'ctx>,
+        StructValue<'ctx>,
+    ),
 }
 
 impl<'ctx> Frame<'ctx> {
@@ -143,7 +172,10 @@ impl<'ctx> Frame<'ctx> {
         let Some(active) = m.get_global(ACTIVE) else {
             return Ok(None);
         };
-        let cell = cell_type(ctx.llvm_context());
+        let cell = cell_type(
+            ctx.llvm_context(),
+            m.get_global("__verum_hessian_id").is_some(),
+        );
         let cells = cell.array_type(u32::from(desc.register_count.max(1)));
         let local = ctx
             .builder()
@@ -394,6 +426,10 @@ impl<'ctx> Frame<'ctx> {
     ) -> Result<()> {
         let word = ctx.types().i64_type();
         if op == MlSubOpcode::JvpSeed {
+            if ctx.get_module().get_global("__verum_hessian_id").is_some() {
+                let h=self.hessian_scope(ctx)?;
+                guard(ctx,ctx.builder().build_int_compare(IntPredicate::EQ,h,word.const_zero(),"jvp_outside_hessian").or_llvm_err()?,"nested numerical recording is unsupported for a vector Hessian")?;
+            }
             guard(ctx, super::recording_guards::enabled(ctx)?, "numerical differentiation is disabled in this recording scope")?;
             self.refuse_active(
                 ctx,
@@ -619,13 +655,376 @@ impl<'ctx> Frame<'ctx> {
         }
         Ok(())
     }
+    fn hessian_scope(&self, ctx: &FunctionContext<'_, 'ctx>) -> Result<IntValue<'ctx>> {
+        let id = ctx.get_module().get_global("__verum_hessian_id").unwrap();
+        Ok(ctx
+            .builder()
+            .build_load(
+                ctx.types().i64_type(),
+                id.as_pointer_value(),
+                "hessian_active",
+            )
+            .or_llvm_err()?
+            .into_int_value())
+    }
+
+    fn hessian_id(&self, ctx: &FunctionContext<'_, 'ctx>, reg: Reg) -> Result<IntValue<'ctx>> {
+        let b = ctx.builder();
+        let value = self.reg(ctx, reg)?;
+        let stamp = b
+            .build_extract_value(value, 4, "hessian_stamp")
+            .or_llvm_err()?
+            .into_int_value();
+        let id = b
+            .build_extract_value(value, 3, "hessian_node")
+            .or_llvm_err()?
+            .into_int_value();
+        let scope = self.hessian_scope(ctx)?;
+        let same = b
+            .build_int_compare(IntPredicate::EQ, scope, stamp, "same_hessian")
+            .or_llvm_err()?;
+        let open = b
+            .build_int_compare(
+                IntPredicate::NE,
+                scope,
+                scope.get_type().const_zero(),
+                "open_hessian",
+            )
+            .or_llvm_err()?;
+        let live = b.build_and(same, open, "hessian_current").or_llvm_err()?;
+        let recording = b
+            .build_and(
+                live,
+                super::recording_guards::enabled(ctx)?,
+                "hessian_enabled",
+            )
+            .or_llvm_err()?;
+        Ok(
+            b.build_select(recording, id, id.get_type().const_zero(), "hessian_operand")
+                .or_llvm_err()?
+                .into_int_value(),
+        )
+    }
+
+    fn hessian_cell(
+        &self,
+        ctx: &FunctionContext<'_, 'ctx>,
+        cell: StructValue<'ctx>,
+        id: IntValue<'ctx>,
+    ) -> Result<StructValue<'ctx>> {
+        let good = ctx
+            .builder()
+            .build_int_compare(
+                IntPredicate::NE,
+                id,
+                id.get_type().const_all_ones(),
+                "hessian_rule_available",
+            )
+            .or_llvm_err()?;
+        guard(
+            ctx,
+            good,
+            "no second-order rule or storage for the reached scalar operation",
+        )?;
+        let b = ctx.builder();
+        let cell = b
+            .build_insert_value(cell, id, 3, "hessian_node")
+            .or_llvm_err()?
+            .into_struct_value();
+        Ok(
+            b.build_insert_value(cell, self.hessian_scope(ctx)?, 4, "hessian_generation")
+                .or_llvm_err()?
+                .into_struct_value(),
+        )
+    }
+
+    fn hessian_binary(
+        &self,
+        ctx: &FunctionContext<'_, 'ctx>,
+        op: BinaryFloatOp,
+        a: Reg,
+        b: Reg,
+        cell: StructValue<'ctx>,
+    ) -> Result<StructValue<'ctx>> {
+        let Some(function) = ctx.get_module().get_function("__verum_hessian_binary") else {
+            return Ok(cell);
+        };
+        let opcode = match op {
+            BinaryFloatOp::Add => 0,
+            BinaryFloatOp::Sub => 1,
+            BinaryFloatOp::Mul => 2,
+            BinaryFloatOp::Div => 3,
+            _ => 255,
+        };
+        let op = ctx.llvm_context().i32_type().const_int(opcode, false);
+        let x = as_f64(ctx, ctx.get_register(a.0)?, "hess_x")?;
+        let y = as_f64(ctx, ctx.get_register(b.0)?, "hess_y")?;
+        let args = [
+            op.into(),
+            self.hessian_id(ctx, a)?.into(),
+            self.hessian_id(ctx, b)?.into(),
+            x.into(),
+            y.into(),
+        ];
+        let node = ctx
+            .builder()
+            .build_call(function, &args, "hessian_binary")
+            .or_llvm_err()?
+            .basic_value_or("Hessian rule returned void")?
+            .into_int_value();
+        self.hessian_cell(ctx, cell, node)
+    }
+
+    pub(super) fn hessian_load(
+        &self,
+        ctx: &FunctionContext<'_, 'ctx>,
+        dst: u16,
+        owner: PointerValue<'ctx>,
+        index: IntValue<'ctx>,
+    ) -> Result<()> {
+        let Some(function) = ctx.get_module().get_function("__verum_hessian_coordinate") else {
+            return Ok(());
+        };
+        let id = ctx
+            .builder()
+            .build_call(
+                function,
+                &[owner.into(), index.into()],
+                "hessian_coordinate",
+            )
+            .or_llvm_err()?
+            .basic_value_or("missing Hessian coordinate")?
+            .into_int_value();
+        let zero = ctx.types().i64_type().const_zero();
+        let id = ctx
+            .builder()
+            .build_select(
+                super::recording_guards::enabled(ctx)?,
+                id,
+                zero,
+                "hessian_load_enabled",
+            )
+            .or_llvm_err()?
+            .into_int_value();
+        let dynamic_float = ctx
+            .builder()
+            .build_int_compare(IntPredicate::NE, id, zero, "hessian_coordinate_is_float")
+            .or_llvm_err()?;
+        let declared_float = ctx.is_float_register(dst) || ctx.is_prescan_float_register(dst);
+        let float = if declared_float {
+            ctx.types().bool_type().const_int(1, false)
+        } else {
+            dynamic_float
+        };
+        let cell = ctx
+            .builder()
+            .build_insert_value(self.cell.const_zero(), float, 2, "hessian_slot_float")
+            .or_llvm_err()?
+            .into_struct_value();
+        let cell = self.hessian_cell(ctx, cell, id)?;
+        self.write(ctx, self.local, u32::from(dst), cell)
+    }
+
+    pub(super) fn lower_hessian(
+        &self,
+        ctx: &mut FunctionContext<'_, 'ctx>,
+        data: &[u8],
+    ) -> Result<()> {
+        let (dst, arg, output, direction) = verum_vbc::encoding::decode_hessian_operands(data)
+            .map_err(|e| LlvmLoweringError::unsupported(e.to_string()))?;
+        let word = ctx.types().i64_type();
+        if let Some(output) = output {
+            let token = super::instruction::as_i64(ctx, ctx.get_register(arg.0)?, "hessian_token")?;
+            let owned = ctx
+                .builder()
+                .build_load(word, self.owned, "hessian_owned")
+                .or_llvm_err()?
+                .into_int_value();
+            guard(
+                ctx,
+                ctx.builder()
+                    .build_int_compare(IntPredicate::EQ, token, owned, "owns_hessian")
+                    .or_llvm_err()?,
+                "expected the matching live Hessian scope",
+            )?;
+            self.require_float(ctx, output)?;
+            let value = as_f64(ctx, ctx.get_register(output.0)?, "hessian_output")?;
+            let finite = ctx
+                .get_module()
+                .get_function("hess_finite")
+                .ok_or_else(|| LlvmLoweringError::internal("missing finite Float check"))?;
+            let finite = ctx
+                .builder()
+                .build_call(finite, &[value.into()], "finite_hessian_output")
+                .or_llvm_err()?
+                .basic_value_or("missing Float check")?
+                .into_int_value();
+            guard(ctx, finite, "expected a finite Hessian output")?;
+            let id = self.hessian_id(ctx, output)?;
+            let mut args = verum_common::List::<verum_llvm::values::BasicMetadataValueEnum>::new();
+            args.push(token.into());
+            args.push(id.into());
+            let symbol = if let Some(direction) = direction {
+                let source =
+                    ctx.reference_value_view(direction.0, ctx.get_register(direction.0)?)?;
+                let owner = super::instruction::as_ptr(ctx, source, "hessian_direction_list")?;
+                let shape = ctx
+                    .get_module()
+                    .get_function("__verum_hessian_direction_shape")
+                    .ok_or_else(|| LlvmLoweringError::internal("missing Hessian direction layout check"))?;
+                let valid = ctx
+                    .builder()
+                    .build_call(shape, &[owner.into()], "hessian_direction_matches")
+                    .or_llvm_err()?
+                    .basic_value_or("missing Hessian direction shape")?
+                    .into_int_value();
+                guard(
+                    ctx,
+                    valid,
+                    "expected one Hessian direction per input coordinate",
+                )?;
+                args.push(owner.into());
+                "__verum_hessian_product"
+            } else {
+                "__verum_hessian_end"
+            };
+            let function = ctx.get_module().get_function(symbol).unwrap();
+            let list = ctx
+                .builder()
+                .build_call(function, &args, "hessian_matrix_storage")
+                .or_llvm_err()?
+                .basic_value_or("missing Hessian matrix")?
+                .into_pointer_value();
+            guard(
+                ctx,
+                ctx.builder()
+                    .build_is_not_null(list, "valid_hessian_matrix")
+                    .or_llvm_err()?,
+                "invalid Hessian result or scope",
+            )?;
+            ctx.builder()
+                .build_store(self.owned, word.const_zero())
+                .or_llvm_err()?;
+            ctx.set_register(dst.0, list.into());
+            ctx.mark_list_register(dst.0);
+        } else {
+            self.refuse_active(
+                ctx,
+                "nested numerical recording is unsupported for a vector Hessian",
+            )?;
+            guard(
+                ctx,
+                super::recording_guards::enabled(ctx)?,
+                "numerical differentiation is disabled in this recording scope",
+            )?;
+            let src = ctx.reference_value_view(arg.0, ctx.get_register(arg.0)?)?;
+            let owner = super::instruction::as_ptr(ctx, src, "hessian_list_owner")?;
+            let function = ctx
+                .get_module()
+                .get_function("__verum_hessian_begin")
+                .unwrap();
+            let token = ctx
+                .builder()
+                .build_call(function, &[owner.into()], "hessian_open")
+                .or_llvm_err()?
+                .basic_value_or("missing Hessian scope")?
+                .into_int_value();
+            guard(
+                ctx,
+                ctx.builder()
+                    .build_int_compare(
+                        IntPredicate::NE,
+                        token,
+                        word.const_zero(),
+                        "valid_hessian_point",
+                    )
+                    .or_llvm_err()?,
+                "invalid Hessian input, scope or allocation",
+            )?;
+            ctx.builder().build_store(self.owned, token).or_llvm_err()?;
+            ctx.set_register(dst.0, token.into());
+        }
+        Ok(())
+    }
+
+    pub(super) fn reject_hessian_store(
+        &self,
+        ctx: &FunctionContext<'_, 'ctx>,
+        src: Reg,
+    ) -> Result<()> {
+        if ctx.get_module().get_global("__verum_hessian_id").is_none() {
+            return Ok(());
+        }
+        let id = self.hessian_id(ctx, src)?;
+        let safe = ctx
+            .builder()
+            .build_int_compare(
+                IntPredicate::EQ,
+                id,
+                id.get_type().const_zero(),
+                "independent_storage_value",
+            )
+            .or_llvm_err()?;
+        guard(
+            ctx,
+            safe,
+            "cannot carry a differentiated Float through this storage operation",
+        )
+    }
+
     pub(super) fn before(
         &self,
         ctx: &mut FunctionContext<'_, 'ctx>,
         op: &Instruction,
     ) -> Result<Transfer<'ctx>> {
         use Instruction::*;
+        if ctx.get_module().get_global("__verum_hessian_id").is_some() {
+            match op {
+                SetF { value, .. }
+                | SetE { value, .. }
+                | ProgramStaticSet { value, .. }
+                | SetFieldNamed { value, .. }
+                | SetVariantData { value, .. }
+                | ListPush { val: value, .. } => self.reject_hessian_store(ctx, *value)?,
+                NewClosure { captures, .. } => {
+                    for reg in captures {
+                        self.reject_hessian_store(ctx, *reg)?;
+                    }
+                }
+                MathExtended { sub_op, operands }
+                    if super::dense_hessian::unary(*sub_op).is_none() =>
+                {
+                    let mut pos = 0;
+                    let _dst = verum_vbc::encoding::decode_reg(operands, &mut pos)
+                        .map_err(|e| LlvmLoweringError::unsupported(e.to_string()))?;
+                    while pos < operands.len() {
+                        let reg = verum_vbc::encoding::decode_reg(operands, &mut pos)
+                            .map_err(|e| LlvmLoweringError::unsupported(e.to_string()))?;
+                        let id = self.hessian_id(ctx, reg)?;
+                        guard(
+                            ctx,
+                            ctx.builder()
+                                .build_int_compare(
+                                    IntPredicate::EQ,
+                                    id,
+                                    id.get_type().const_zero(),
+                                    "hessian_missing_rule",
+                                )
+                                .or_llvm_err()?,
+                            "no second-order rule for the reached scalar operation",
+                        )?;
+                    }
+                }
+                _ => {}
+            }
+        }
         Ok(match op {
+            GetE{dst,arr,idx} if ctx.get_module().get_global("__verum_hessian_id").is_some() => {
+                let receiver=ctx.reference_value_view(arr.0,ctx.get_register(arr.0)?)?;
+                let owner=super::instruction::as_ptr(ctx,receiver,"hessian_index_owner")?;
+                let index=super::instruction::as_i64(ctx,ctx.get_register(idx.0)?,"hessian_index")?;
+                Transfer::HessianIndexed(*dst,owner,index)
+            }
             Mov { dst, src } | Clone { dst, src } | CloneTyped { dst, src, .. } => {
                 Transfer::Register(*dst, self.reg(ctx, *src)?)
             }
@@ -639,8 +1038,24 @@ impl<'ctx> Frame<'ctx> {
             {
                 Transfer::Register(*dst, self.constant(ctx)?)
             }
-            BinaryF { op, dst, a, b } => Transfer::Register(*dst, self.binary(ctx, *op, *a, *b)?),
+            BinaryF { op, dst, a, b } => Transfer::Register(*dst,self.hessian_binary(ctx,*op,*a,*b,self.binary(ctx,*op,*a,*b)?)?),
+            UnaryF { op, dst, src } if ctx.get_module().get_function("__verum_hessian_unary").is_some() => {
+                let cell=self.unary(ctx,*op,*src)?;
+                let id=self.hessian_id(ctx,*src)?;
+                let primal=as_f64(ctx,ctx.get_register(src.0)?,"hess_unary_input")?;
+                Transfer::HessianUnary(*dst,*op,id,primal,cell)
+            }
             UnaryF { op, dst, src } => Transfer::Register(*dst, self.unary(ctx, *op, *src)?),
+            MathExtended { sub_op, operands }
+                if ctx.get_module().get_function("__verum_hessian_unary").is_some() && super::dense_hessian::unary(*sub_op).is_some() => {
+                let op=super::dense_hessian::unary(*sub_op).unwrap();
+                let mut pos=0;
+                let dst=verum_vbc::encoding::decode_reg(operands,&mut pos).map_err(|e|LlvmLoweringError::unsupported(e.to_string()))?;
+                let src=verum_vbc::encoding::decode_reg(operands,&mut pos).map_err(|e|LlvmLoweringError::unsupported(e.to_string()))?;
+                if pos!=operands.len() { return Err(LlvmLoweringError::unsupported("invalid unary numeric operand count")); }
+                let cell=self.unary(ctx,op,src)?;
+                Transfer::HessianUnary(dst,op,self.hessian_id(ctx,src)?,as_f64(ctx,ctx.get_register(src.0)?,"hess_unary_input")?,cell)
+            }
             Call { dst, args, .. }
             | CallG { dst, args, .. }
             | CallClosure { dst, args, .. }
@@ -675,7 +1090,7 @@ impl<'ctx> Frame<'ctx> {
             Raw {
                 opcode: Opcode::MlExtended,
                 data,
-            } if operation(data).is_some() || super::recording_guards::operation(data) => Transfer::None,
+            } if operation(data).is_some() || super::recording_guards::operation(data) || super::dense_hessian::operation(data) => Transfer::None,
             NewClosure { captures, .. } if captures.is_empty() => Transfer::None,
             ProgramStaticGet { slot, .. } | ProgramStaticSet { slot, .. }
                 if ctx
@@ -720,6 +1135,16 @@ impl<'ctx> Frame<'ctx> {
     ) -> Result<()> {
         match transfer {
             Transfer::None => {}
+            Transfer::HessianIndexed(dst,owner,index) => self.hessian_load(ctx,dst.0,owner,index)?,
+            Transfer::HessianUnary(dst,op,input,x,cell) => {
+                let y=as_f64(ctx,ctx.get_register(dst.0)?,"hess_primal_output")?;
+                let func=ctx.get_module().get_function("__verum_hessian_unary").unwrap();
+                let opcode=ctx.llvm_context().i32_type().const_int(u64::from(op as u8),false);
+                let args=[opcode.into(),input.into(),x.into(),y.into()];
+                let id=ctx.builder().build_call(func,&args,"hessian_unary").or_llvm_err()?.basic_value_or("missing Hessian unary result")?.into_int_value();
+                let attached=self.hessian_cell(ctx,cell,id)?;
+                self.write(ctx,self.local,u32::from(dst.0),attached)?;
+            }
             Transfer::Register(dst, value) => {
                 self.write(ctx, self.local, u32::from(dst.0), value)?
             }

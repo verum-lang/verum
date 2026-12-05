@@ -2102,7 +2102,7 @@ fn deref_marked_receiver<'ctx>(
     }
 }
 
-fn as_ptr<'ctx>(
+pub(super) fn as_ptr<'ctx>(
     ctx: &FunctionContext<'_, 'ctx>,
     val: BasicValueEnum<'ctx>,
     name: &str,
@@ -8729,6 +8729,11 @@ fn lower_instruction_impl<'ctx>(
         // ==================================================================
         Instruction::Extended { sub_op, operands } => lower_extended(ctx, *sub_op, operands),
 
+        Instruction::Raw { opcode: verum_vbc::instruction::Opcode::MlExtended, data }
+            if super::dense_hessian::operation(data) => {
+                let frame=ctx.forward_tangents.or_internal("missing Hessian frame")?;
+                frame.lower_hessian(ctx,data)
+            }
         Instruction::Raw { opcode: verum_vbc::instruction::Opcode::MlExtended, data }
             if super::recording_guards::operation(data) => super::recording_guards::lower(ctx, data),
         Instruction::Raw { opcode: verum_vbc::instruction::Opcode::MlExtended, data }
@@ -27293,6 +27298,9 @@ fn lower_mem_extended<'ctx>(
                 let reg = read_reg_varlen(operands, &mut pos)?;
                 let value = ctx.get_register(reg)?;
                 let operand = if sub_op == 0x09 {
+                    if let Some(frame) = ctx.forward_tangents {
+                        frame.reject_hessian_store(ctx, verum_vbc::Reg(reg))?;
+                    }
                     if value_is_i128(&value) {
                         return Err(LlvmLoweringError::internal(
                             "List storage write requires a supported 64-bit value carrier; native i128 is not boxed",
@@ -27320,6 +27328,7 @@ fn lower_mem_extended<'ctx>(
                 .or_llvm_err()?;
             if sub_op == 0x08 {
                 ctx.set_register(dst, call.basic_value_or("storage read returned void")?);
+                if let Some(frame)=ctx.forward_tangents { frame.hessian_load(ctx,dst,owner,index)?; }
             } else {
                 ctx.set_register(dst, ctx.types().i64_type().const_zero().into());
             }

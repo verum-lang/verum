@@ -217,8 +217,11 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.116 checks borrowed calls through exclusive references stored in fields.
 /// VBC 2.117 records borrow checks for consuming defaults with closed results.
 /// VBC 2.122 carries checked F64/Complex128 tensor component conversions.
+/// VBC 2.125 records second derivatives of scalar callbacks over Float coordinates.
+pub const VERSION_MINOR: u16 = 125;
+/// First version with physically tracked vector Hessian operations.
+pub const VECTOR_HESSIAN_VERSION: u16 = 125;
 /// VBC 2.124 carries the selected borrowed member of a temporary input.
-pub const VERSION_MINOR: u16 = 124;
 pub const BORROWED_INPUT_APPLICATIONS_VERSION: u16 = 124;
 /// First format admitting lexical gradient recording policies and their tokens.
 pub const GRAD_RECORDING_GUARD_VERSION: u16 = 123;

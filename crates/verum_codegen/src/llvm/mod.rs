@@ -165,10 +165,11 @@ pub mod permissions;
 // sockaddr layout, socket-option constants, errno function names,
 // …) routes through these helpers — using `#[cfg(target_os)]` HOST
 // gates miscompiles cross builds.
-mod element_reference;
 mod callable_entries;
-mod local_borrow_grants;
+mod dense_hessian;
+mod element_reference;
 mod forward_tangents;
+mod local_borrow_grants;
 mod recording_guards;
 pub mod slice_cell;
 pub mod target_triple;

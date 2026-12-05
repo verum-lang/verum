@@ -310,6 +310,7 @@ pub(in super::super) fn handle_extended(
         Some(ExtendedSubOpcode::ProgramStaticSet) => {
             let src = read_reg(state)?;
             let slot = read_u16(state)?;
+            super::super::super::autodiff_record::reject_hessian_store(state, src);
             state.write_program_slot(slot, state.get_reg(src))?;
             Ok(DispatchResult::Continue)
         }
@@ -388,6 +389,7 @@ pub(in super::super) fn handle_extended(
             )?.into_record(state)?;
             receiver.require_write()?;
             let obj_val = receiver.value;
+            super::super::super::autodiff_record::reject_hessian_store(state, value_reg);
             let (tid, base_ptr) = field_named_object(state, obj_val, "SetFieldNamed")?;
             let idx = field_named_index(&state.module, tid, name_sid, "SetFieldNamed")?;
             let value = state.get_reg(value_reg);

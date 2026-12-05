@@ -181,6 +181,7 @@ pub(in super::super) fn unwind_to_handler(
     handler: super::super::super::state::ExceptionHandler,
 ) -> InterpreterResult<()> {
     state.grad_guards.unwind(handler.grad_guard_watermark);
+    super::super::super::autodiff_record::restore_hessian(state, handler.hessian_watermark);
     super::super::super::autodiff_record::unwind_recording(state, handler.stack_depth);
     while state.call_stack.depth() > handler.stack_depth {
         let depth = state.call_stack.depth();
@@ -220,6 +221,7 @@ pub(in super::super) fn handle_try_begin(
     // Push exception handler
     let handler = super::super::super::state::ExceptionHandler {
         grad_guard_watermark: state.grad_guard_sequence,
+        hessian_watermark: super::super::super::autodiff_record::hessian_watermark(state),
         handler_pc,
         stack_depth,
         reg_base,

@@ -48,7 +48,38 @@ fn ml_extended_body(
     {
         return Err(super::super::super::autodiff_record::guard_error("gradient recording guards require VBC 2.123"));
     }
+    if matches!(
+        sub_op,
+        Some(MlSubOpcode::HessianBegin | MlSubOpcode::HessianFinish | MlSubOpcode::HessianProduct)
+    ) && state.module.header.version_minor < crate::format::VECTOR_HESSIAN_VERSION
+    {
+        return Err(super::super::super::autodiff_record::guard_error(
+            "vector Hessian operations require VBC 2.125",
+        ));
+    }
     match sub_op {
+        Some(MlSubOpcode::HessianBegin) => {
+            let dst = read_reg(state)?;
+            let point = read_reg(state)?;
+            let scope = super::list_storage::begin_hessian(state, state.get_reg(point))?;
+            state.set_reg(dst, Value::from_i64(i64::from(scope)));
+            Ok(DispatchResult::Continue)
+        }
+        Some(op @ (MlSubOpcode::HessianFinish | MlSubOpcode::HessianProduct)) => {
+            let dst = read_reg(state)?;
+            let scope = read_reg(state)?;
+            let output = read_reg(state)?;
+            let scope = state.get_reg(scope).try_as_i64().ok_or_else(|| super::super::super::autodiff_record::guard_error("expected a Hessian scope handle"))?;
+            let direction=if op==MlSubOpcode::HessianProduct {
+                let direction=read_reg(state)?;
+                Some(super::list_storage::hessian_direction(state,state.get_reg(direction))?)
+            } else {None};
+            let values = super::super::super::autodiff_record::finish_hessian(state,scope,output,direction.as_ref().map(|d|d.as_slice()))?;
+            let values: verum_common::List<_> = values.into_iter().map(Value::from_f64).collect();
+            let result = super::super::alloc_list_from_values(state, values.as_slice())?;
+            state.set_reg(dst, result);
+            Ok(DispatchResult::Continue)
+        }
         Some(op @ (MlSubOpcode::GradScopePush | MlSubOpcode::GradScopeInference)) => {
             use super::super::super::autodiff_record::{RecordingPolicy, guard_error};
             let dst = read_reg(state)?;

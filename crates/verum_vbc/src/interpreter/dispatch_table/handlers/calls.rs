@@ -1287,7 +1287,11 @@ pub(in super::super) fn handle_new_closure_witnessed(
     create_closure(state, true, true)
 }
 
-fn create_closure(state: &mut InterpreterState, typed: bool, witnessed: bool) -> InterpreterResult<DispatchResult> {
+fn create_closure(
+    state: &mut InterpreterState,
+    typed: bool,
+    witnessed: bool,
+) -> InterpreterResult<DispatchResult> {
     let dst = read_reg(state)?;
     let func_id = read_varint(state)? as u32;
     let capture_count = read_varint(state)?;
@@ -1297,7 +1301,9 @@ fn create_closure(state: &mut InterpreterState, typed: bool, witnessed: bool) ->
     let capture_count = capture_count as usize;
     let mut capture_regs = Vec::with_capacity(capture_count.min(16));
     for _ in 0..capture_count {
-        capture_regs.push(read_reg(state)?);
+        let reg=read_reg(state)?;
+        super::super::super::autodiff_record::reject_hessian_store(state,reg);
+        capture_regs.push(reg);
     }
 
     let flags = if witnessed { read_u8(state)? } else { u8::from(typed) };

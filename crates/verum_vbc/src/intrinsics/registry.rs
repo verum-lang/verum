@@ -1574,12 +1574,13 @@ pub enum StorageLayoutOp {
 
 /// Exact argument and result types of system operations callable through VBC declarations.
 #[derive(Copy, Clone)]
-pub enum OpcodeType {
-    ByteArray32,
+pub enum OpcodeType {    ByteArray32,
     Scalar(crate::types::TypeId),
     MutableText,
     ByteSlice,
     ByteList,
+    FloatList,
+    BorrowedFloatList,
     RawBytePointer,
 }
 
@@ -1591,7 +1592,8 @@ pub(crate) enum SignaturePart {
 
 impl OpcodeType {
     fn accepts(
-        self, result: Option<&crate::types::TypeRef>,
+        self,
+        result: Option<&crate::types::TypeRef>,
         carrier: impl Fn(crate::types::TypeId) -> Option<verum_common::well_known_types::WellKnownType>,
     ) -> bool {
         use crate::types::{CbgrTier, Mutability, TypeId, TypeRef};
@@ -1606,6 +1608,12 @@ impl OpcodeType {
             (Self::ByteList, Some(TypeRef::Instantiated { base, args })) =>
                 (*base == TypeId::LIST || carrier(*base) == Some(verum_common::well_known_types::WellKnownType::List))
                     && args.as_slice() == [TypeRef::Concrete(TypeId::BYTE)],
+            (Self::FloatList, Some(TypeRef::Instantiated { base, args })) =>
+                (*base == TypeId::LIST || carrier(*base) == Some(verum_common::well_known_types::WellKnownType::List))
+                    && args.as_slice() == [TypeRef::Concrete(TypeId::F64)],
+            (Self::BorrowedFloatList, Some(TypeRef::Reference {
+                inner, mutability: Mutability::Immutable, tier: CbgrTier::Tier0,
+            })) => Self::FloatList.accepts(Some(inner), carrier),
             (Self::RawBytePointer, Some(TypeRef::Reference {
                 inner, mutability: Mutability::Immutable, tier: CbgrTier::Tier2,
             })) => **inner == TypeRef::Concrete(TypeId::BYTE),
@@ -1623,6 +1631,8 @@ impl OpcodeType {
             Self::MutableText => "&mut Text",
             Self::ByteSlice => "&[Byte]",
             Self::ByteList => "List<Byte>",
+            Self::FloatList => "List<Float>",
+            Self::BorrowedFloatList => "&List<Float>",
             Self::RawBytePointer => "&unsafe Byte",
         }
     }
@@ -1638,6 +1648,9 @@ impl Intrinsic {
         match self.strategy {
             CodegenStrategy::X25519ScalarMult =>
                 Some((&[Scalar(TypeId::U32); crate::encoding::X25519_INPUT_WORDS], OpcodeType::ByteArray32)),
+            CodegenStrategy::MlExtendedOpcode(MlSubOpcode::HessianBegin) => Some((&[OpcodeType::BorrowedFloatList], INT)),
+            CodegenStrategy::MlExtendedOpcode(MlSubOpcode::HessianProduct) => Some((&[INT, Scalar(TypeId::F64), OpcodeType::BorrowedFloatList], OpcodeType::FloatList)),
+            CodegenStrategy::MlExtendedOpcode(MlSubOpcode::HessianFinish) => Some((&[INT, Scalar(TypeId::F64)], OpcodeType::FloatList)),
             CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopePush) => Some((&[Scalar(TypeId::BOOL)], INT)),
             CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopeInference) => Some((&[], INT)),
             CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopePop) => Some((&[INT], Scalar(TypeId::UNIT))),
@@ -1915,7 +1928,8 @@ impl Intrinsic {
             // caller's stack. They may allocate, change tape state or fail.
             | CodegenStrategy::DirectOpcode(Opcode::GradBegin | Opcode::GradEnd)
             | CodegenStrategy::MlExtendedOpcode(MlSubOpcode::JvpSeed | MlSubOpcode::JvpFinish
-                | MlSubOpcode::GradScopePush | MlSubOpcode::GradScopeInference | MlSubOpcode::GradScopePop)
+                | MlSubOpcode::GradScopePush | MlSubOpcode::GradScopeInference | MlSubOpcode::GradScopePop
+                | MlSubOpcode::HessianBegin | MlSubOpcode::HessianFinish | MlSubOpcode::HessianProduct)
             | CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::ModuleBackward)
             | CodegenStrategy::DirectOpcode(Opcode::Panic | Opcode::AtomicFence) => IntrinsicCallBound::Synchronous,
             _ => IntrinsicCallBound::Unknown,
@@ -12717,6 +12731,36 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::DirectOpcode(Opcode::GradEnd),
         mlir_op: Some("verum.grad_sync"),
         doc: "Synchronize gradient computation",
+    },
+    Intrinsic {
+        name: "HESSIAN_BEGIN",
+        category: IntrinsicCategory::Autodiff,
+        hints: &[IntrinsicHint::SideEffect],
+        param_count: 1,
+        return_count: 1,
+        strategy: CodegenStrategy::MlExtendedOpcode(MlSubOpcode::HessianBegin),
+        mlir_op: Some("verum.hessian_begin"),
+        doc: "Record scalar operations on the coordinates of a borrowed Float list",
+    },
+    Intrinsic {
+        name: "HESSIAN_PRODUCT",
+        category: IntrinsicCategory::Autodiff,
+        hints: &[IntrinsicHint::SideEffect],
+        param_count: 3,
+        return_count: 1,
+        strategy: CodegenStrategy::MlExtendedOpcode(MlSubOpcode::HessianProduct),
+        mlir_op: Some("verum.hessian_product"),
+        doc: "Close the selected tape and apply its Hessian to a Float direction",
+    },
+    Intrinsic {
+        name: "HESSIAN_FINISH",
+        category: IntrinsicCategory::Autodiff,
+        hints: &[IntrinsicHint::SideEffect],
+        param_count: 2,
+        return_count: 1,
+        strategy: CodegenStrategy::MlExtendedOpcode(MlSubOpcode::HessianFinish),
+        mlir_op: Some("verum.hessian_finish"),
+        doc: "Close the selected second-order tape and return its row-major Hessian",
     },
     Intrinsic {
         name: "GRAD_SCOPE_PUSH",

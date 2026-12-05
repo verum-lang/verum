@@ -542,6 +542,18 @@ pub(super) fn branch_to_handler<'ctx>(
     let ptr_type = ctx.types().ptr_type();
     let i32_type = ctx.types().context().i32_type();
 
+    let hessian_mark = module
+        .get_global("__verum_hessian_id")
+        .map(|id| {
+            ctx.builder()
+                .build_load(
+                    ctx.types().i64_type(),
+                    id.as_pointer_value(),
+                    "hessian_watermark",
+                )
+                .or_llvm_err()
+        })
+        .transpose()?;
     let gradient_mark = module.get_function("__verum_grad_guard_mark").map(|mark| {
         ctx.builder().build_call(mark, &[], "grad_guard_watermark").or_llvm_err()?
             .basic_value_or("missing recording guard watermark")
@@ -642,13 +654,18 @@ pub(super) fn branch_to_handler<'ctx>(
         )
         .or_llvm_err()?;
 
-    let handler_block = if let Some(mark) = gradient_mark {
+    let handler_block = if gradient_mark.is_some() || hessian_mark.is_some() {
         let landing = ctx.llvm_context().append_basic_block(ctx.function(), "grad_guard_unwind");
         let builder = ctx.llvm_context().create_builder();
         builder.position_at_end(landing);
-        let unwind = module.get_function("__verum_grad_guard_unwind")
-            .ok_or_else(|| LlvmLoweringError::internal("recording guard unwind operation missing"))?;
-        builder.build_call(unwind, &[mark.into()], "").or_llvm_err()?;
+        if let Some(mark)=gradient_mark {
+            let unwind=module.get_function("__verum_grad_guard_unwind").or_internal("recording guard unwinder missing")?;
+            builder.build_call(unwind,&[mark.into()],"").or_llvm_err()?;
+        }
+        if let (Some(mark),Some(frame))=(hessian_mark,ctx.forward_tangents) {
+            let unwind=module.get_function("__verum_hessian_unwind").or_internal("Hessian unwinder missing")?;
+            builder.build_call(unwind,&[mark.into(),frame.owned.into()],"").or_llvm_err()?;
+        }
         builder.build_unconditional_branch(handler_block).or_llvm_err()?;
         landing
     } else { handler_block };

@@ -68,15 +68,15 @@ pub(crate) fn guard_error(reason: &str) -> InterpreterError {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ScalarRecording {
-    Forward { depth: usize },
+pub(crate) enum ScalarRecording {    Forward { depth: usize },
     Reverse { depth: usize, scope: u32 },
+    Hessian { depth: usize, scope: u32 },
 }
 
 impl ScalarRecording {
     fn depth(self) -> usize {
         match self {
-            Self::Forward { depth } | Self::Reverse { depth, .. } => depth,
+            Self::Forward { depth } | Self::Reverse { depth, .. } | Self::Hessian { depth, .. } => depth,
         }
     }
 }
@@ -169,6 +169,8 @@ fn discard_recording(state: &mut InterpreterState) {
 fn clear_recording(state: &mut InterpreterState) {
     state.grad_recording = false;
     state.scalar_recording = None;
+    state.hessian_input = None;
+    state.hessian_dependencies.clear();
     state.grad_reg_nodes.clear();
     state.grad_pending_return = None;
     state.grad_unsupported = None;
@@ -187,6 +189,7 @@ pub(crate) fn check_recording_return(state: &mut InterpreterState) -> Interprete
         return Err(match scope {
             ScalarRecording::Forward { .. } => forward_error("forward scope left its owning frame before completion"),
             ScalarRecording::Reverse { .. } => reverse_error("reverse scope left its owning frame before completion"),
+            ScalarRecording::Hessian { .. } => reverse_error("Hessian scope left its owning frame before completion"),
         });
     }
     Ok(())
@@ -311,10 +314,23 @@ fn record_binop_cold(
 ) -> Result<(), &'static str> {
     let lhs = node_for(state, a, av).ok_or(SCALAR_TAPE_STORAGE)?;
     let rhs = node_for(state, b, bv).ok_or(SCALAR_TAPE_STORAGE)?;
+    if state.hessian_input.is_some() {
+        if !(state.hessian_dependencies.contains(&lhs) || state.hessian_dependencies.contains(&rhs))
+        {
+            clear_register(state, dst);
+            return Ok(());
+        }
+        if !super::dense_hessian::supports_second_order(op, av, bv, result) {
+            return Err("no second-order rule for the reached scalar operation at this point");
+        }
+    }
     let tensor = scalar_node_value(result).ok_or("cannot allocate the scalar gradient output")?;
     let out = state.grad_tape.track_tensor(tensor).ok_or(SCALAR_TAPE_STORAGE)?;
     let saved = saved_for_binop(op, av, bv, result).ok_or("cannot save the binary gradient activations")?;
     state.grad_tape.record_op(op, &[lhs, rhs], out, saved).ok_or(SCALAR_TAPE_OPERATIONS)?;
+    if state.hessian_input.is_some() {
+        state.hessian_dependencies.insert(out);
+    }
     bind(state, dst, out, result);
     Ok(())
 }
@@ -352,10 +368,22 @@ fn record_unop_cold(
     result: f64,
 ) -> Result<(), &'static str> {
     let input = node_for(state, src, xv).ok_or(SCALAR_TAPE_STORAGE)?;
+    if state.hessian_input.is_some() {
+        if !(state.hessian_dependencies.contains(&input)) {
+            clear_register(state, dst);
+            return Ok(());
+        }
+        if !super::dense_hessian::supports_second_order(op, xv, 0.0, result) {
+            return Err("no second-order rule for the reached scalar operation at this point");
+        }
+    }
     let tensor = scalar_node_value(result).ok_or("cannot allocate the scalar gradient output")?;
     let out = state.grad_tape.track_tensor(tensor).ok_or(SCALAR_TAPE_STORAGE)?;
     let saved = saved_for_unop(op, xv, result).ok_or("cannot save the unary gradient activation")?;
     state.grad_tape.record_op(op, &[input], out, saved.into_iter().collect()).ok_or(SCALAR_TAPE_OPERATIONS)?;
+    if state.hessian_input.is_some() {
+        state.hessian_dependencies.insert(out);
+    }
     bind(state, dst, out, result);
     Ok(())
 }
@@ -721,3 +749,196 @@ pub(crate) fn unary_float_tape_op(sub_op: u8) -> Option<TapeOp> {
 #[cfg(test)]
 #[path = "../../tests/interpreter/argument_tape_boundary.rs"]
 mod call_boundary_tests;
+
+/// Identity and extent of the initialized slots borrowed by a Hessian callback.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct HessianInput {
+    pub owner: usize,
+    pub generation: u32,
+    pub epoch: u16,
+    pub data: usize,
+    pub len: usize,
+}
+
+pub(crate) fn begin_hessian(
+    state: &mut InterpreterState,
+    input: HessianInput,
+    coordinates: &[f64],
+) -> InterpreterResult<u32> {
+    if state.grad_guards.policy() != RecordingPolicy::Enabled {
+        return Err(guard_error(
+            "numerical differentiation is disabled in this recording scope",
+        ));
+    }
+    if state.scalar_recording.is_some() || state.grad_tape.current_scope().is_some() {
+        return Err(reverse_error(
+            "nested numerical recording is unsupported for a vector Hessian",
+        ));
+    }
+    let scope = state
+        .grad_tape
+        .begin_scope(GradMode::Reverse)
+        .ok_or_else(|| reverse_error("Hessian scope limit exceeded"))?;
+    let seeded = (|| {
+        let mut ids = verum_common::List::with_capacity(coordinates.len());
+        for &coordinate in coordinates {
+            let tensor = scalar_node_value(coordinate)
+                .ok_or_else(|| reverse_error("cannot allocate a Hessian coordinate"))?;
+            let id = state
+                .grad_tape
+                .track_tensor(tensor)
+                .ok_or_else(|| reverse_error(SCALAR_TAPE_STORAGE))?;
+            state.hessian_dependencies.insert(id);
+            ids.push(id);
+        }
+        state
+            .grad_tape
+            .set_wrt(ids.into())
+            .ok_or_else(|| reverse_error("cannot seed the Hessian coordinates"))
+    })();
+    if let Err(error) = seeded {
+        discard_recording(state);
+        return Err(error);
+    }
+    state.scalar_recording = Some(ScalarRecording::Hessian {
+        depth: state.call_stack.depth(),
+        scope: scope.0,
+    });
+    state.hessian_input = Some(input);
+    state.grad_reg_nodes.clear();
+    state.grad_pending_return = None;
+    state.grad_unsupported = None;
+    state.grad_recording = true;
+    Ok(scope.0)
+}
+
+pub(crate) fn bind_hessian_coordinate(
+    state: &mut InterpreterState,
+    dst: Reg,
+    index: usize,
+    value: f64,
+) -> InterpreterResult<()> {
+    let scope = state
+        .grad_tape
+        .current_scope()
+        .ok_or_else(|| reverse_error("missing Hessian scope for coordinate"))?;
+    let id = *scope
+        .wrt
+        .get(index)
+        .ok_or_else(|| reverse_error("invalid Hessian coordinate index"))?;
+    let captured = scope
+        .tensors
+        .get(&id)
+        .and_then(|v| v.get_scalar_f64())
+        .ok_or_else(|| reverse_error("missing Hessian coordinate value"))?;
+    if captured.to_bits() != value.to_bits() {
+        return Err(reverse_error(
+            "the recorded Hessian input changed during its callback",
+        ));
+    }
+    if state.grad_guards.policy() == RecordingPolicy::Enabled {
+        bind(state, dst, id, value);
+    }
+    Ok(())
+}
+
+pub(crate) fn finish_hessian(
+    state: &mut InterpreterState,
+    scope: i64,
+    output: Reg,
+    direction: Option<&[f64]>,
+) -> InterpreterResult<verum_common::List<f64>> {
+    let token = u32::try_from(scope).map_err(|_| reverse_error("invalid Hessian scope handle"))?;
+    if state.scalar_recording
+        != Some(ScalarRecording::Hessian {
+            depth: state.call_stack.depth(),
+            scope: token,
+        })
+    {
+        return Err(reverse_error("expected the matching live Hessian scope"));
+    }
+    let result = (|| {
+        if let Some(reason) = state.grad_unsupported {
+            return Err(reverse_error(reason));
+        }
+        let value = state
+            .get_reg(output)
+            .try_as_f64()
+            .ok_or_else(|| reverse_error("expected a Float Hessian output"))?;
+        if !value.is_finite() {
+            return Err(reverse_error("expected a finite Hessian output"));
+        }
+        let output = state
+            .grad_reg_nodes
+            .get(&slot_of(state, output))
+            .filter(|(_, stamp)| *stamp == value.to_bits())
+            .map(|(id, _)| *id);
+        let tape = state
+            .grad_tape
+            .current_scope()
+            .filter(|s| s.id.0 == token)
+            .ok_or_else(|| reverse_error("missing Hessian recording"))?;
+        match direction {
+            Some(d) => super::dense_hessian::differentiate(tape, output, Some(d)),
+            None => super::dense_hessian::dense_hessian(tape, output),
+        }
+        .map_err(reverse_error)
+    })();
+    discard_recording(state);
+    result
+}
+
+fn hessian_operand_depends(state: &InterpreterState, reg: Reg) -> bool {
+    let Some(value) = state.get_reg(reg).try_as_f64() else {
+        return false;
+    };
+    let Some(&(id, stamp)) = state.grad_reg_nodes.get(&slot_of(state, reg)) else {
+        return false;
+    };
+    if stamp != value.to_bits() {
+        return false;
+    }
+    let Some(scope) = state.grad_tape.current_scope() else {
+        return false;
+    };
+    state.hessian_dependencies.contains(&id) && !scope.stopped.contains(&id)
+}
+
+pub(crate) fn require_hessian_scalar_rule(state: &mut InterpreterState, reg: Reg) {
+    if state.hessian_input.is_some()
+        && state.grad_guards.policy() == RecordingPolicy::Enabled
+        && hessian_operand_depends(state, reg)
+    {
+        note_unsupported_cold(
+            state,
+            "no second-order rule for the reached scalar operation",
+        );
+    }
+}
+
+pub(crate) fn reject_hessian_store(state: &mut InterpreterState, reg: Reg) {
+    if state.hessian_input.is_some()
+        && state.grad_guards.policy() == RecordingPolicy::Enabled
+        && hessian_operand_depends(state, reg)
+    {
+        note_unsupported_cold(
+            state,
+            "cannot carry a differentiated Float through this storage operation",
+        );
+    }
+}
+
+pub(crate) fn hessian_watermark(state: &InterpreterState) -> Option<u32> {
+    match state.scalar_recording {
+        Some(ScalarRecording::Hessian { scope, .. }) => Some(scope),
+        _ => None,
+    }
+}
+
+pub(crate) fn restore_hessian(state: &mut InterpreterState, watermark: Option<u32>) {
+    if let Some(current) = hessian_watermark(state) {
+        if Some(current) != watermark {
+            discard_recording(state);
+        }
+    }
+}

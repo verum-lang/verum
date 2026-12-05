@@ -432,7 +432,8 @@ pub struct InterpreterState {
     /// Stable across moves, invalidated when this state's heap is reset or dropped.
     pub(crate) host_callable_lifetime: Arc<()>,
     /// Opaque script engine owners. IDs never repeat across interpreter lifetimes.
-    pub(crate) script_engines: HashMap<u64, Arc<std::sync::Mutex<super::script_engine::ScriptEngine>>>,
+    pub(crate) script_engines:
+        HashMap<u64, Arc<std::sync::Mutex<super::script_engine::ScriptEngine>>>,
 
     /// Owned snapshots of the values a script wrote via `script_set_*`,
     /// captured AT WRITE TIME (while the heap value is valid). A `ScriptWorld`
@@ -532,13 +533,13 @@ pub struct InterpreterState {
 
     /// Async task queue for spawned tasks.
     pub tasks: TaskQueue,
-    pub(super) task_continuations: verum_common::Map<TaskId, super::dispatch_table::task_turn::TaskContinuation>,
+    pub(super) task_continuations:
+        verum_common::Map<TaskId, super::dispatch_table::task_turn::TaskContinuation>,
     pub(super) executing_task: Option<TaskId>,
     pub(super) task_may_suspend: bool,
     pub(super) turn_yielded: bool,
     pub(super) waiting_for: Option<TaskId>,
     pub(super) dispatch_deadline: Option<std::time::Instant>,
-
 
     /// Generator registry for fn* functions.
     ///
@@ -576,6 +577,8 @@ pub struct InterpreterState {
 
     /// Invocation that owns the active scalar recording.
     pub(crate) scalar_recording: Option<super::autodiff_record::ScalarRecording>,
+    pub(crate) hessian_input: Option<super::autodiff_record::HessianInput>,
+    pub(crate) hessian_dependencies: verum_common::Set<super::autodiff::TensorId>,
 
     /// Maps a physical register slot to the tape node the
     /// slot currently holds, stamped with the value bits recorded at the time.
@@ -627,7 +630,8 @@ pub struct InterpreterState {
     /// operands don't rescan the function table on every element op).
     /// Same never-stale lifecycle as `method_cache`: modules are
     /// Arc-shared and immutable post-load.
-    pub operator_method_cache: HashMap<(u32, Option<crate::types::TypeId>, &'static str), Option<crate::FunctionId>>,
+    pub operator_method_cache:
+        HashMap<(u32, Option<crate::types::TypeId>, &'static str), Option<crate::FunctionId>>,
 
     /// **Type-name → TypeId index** built once per loaded module so the
     /// 163 `wrap_in_variant` / `alloc_record_n_fields` callsites in
@@ -992,6 +996,7 @@ pub struct PendingPanic {
 pub struct ExceptionHandler {
     /// Last policy token issued before entering the protected region.
     pub grad_guard_watermark: u32,
+    pub(crate) hessian_watermark: Option<u32>,
     /// Program counter to jump to when an exception is caught.
     pub handler_pc: usize,
     /// Call stack depth when the try block was entered.
@@ -2879,6 +2884,8 @@ impl InterpreterState {
             grad_guards: Default::default(),
             grad_guard_sequence: 0,
             scalar_recording: None,
+            hessian_input: None,
+            hessian_dependencies: verum_common::Set::new(),
             grad_reg_nodes: std::collections::HashMap::new(),
             grad_pending_return: None,
             grad_unsupported: None,
@@ -3404,6 +3411,8 @@ impl InterpreterState {
         self.grad_guards.unwind(0);
         self.grad_recording = false;
         self.scalar_recording = None;
+        self.hessian_input = None;
+        self.hessian_dependencies.clear();
         self.grad_reg_nodes.clear();
         self.grad_unsupported = None;
         self.grad_pending_return = None;

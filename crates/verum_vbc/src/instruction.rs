@@ -3835,8 +3835,7 @@ impl TensorSubOpcode {
 /// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[repr(u8)]
-pub enum MlSubOpcode {
-    // ========================================================================
+pub enum MlSubOpcode {    // ========================================================================
     // Tokenizer Operations (0x00-0x0F)
     // ========================================================================
     /// Load BPE tokenizer from files.
@@ -4145,6 +4144,12 @@ pub enum MlSubOpcode {
     GradScopeInference = 0x6E,
     /// Restore the previous recording policy using the innermost guard's token.
     GradScopePop = 0x6F,
+    /// Open a second-order tape for the coordinates of a borrowed Float list.
+    HessianBegin = 0x90,
+    /// Read the exact row-major Hessian and retire the matching tape.
+    HessianFinish = 0x91,
+    /// Apply the recorded Hessian to one Float direction without allocating a matrix.
+    HessianProduct = 0x92,
 
     // ========================================================================
     // Actor/Mesh Operations (0x70-0x7F)
@@ -4353,6 +4358,9 @@ impl MlSubOpcode {
             0x6D => Some(Self::GradScopePush),
             0x6E => Some(Self::GradScopeInference),
             0x6F => Some(Self::GradScopePop),
+            0x90 => Some(Self::HessianBegin),
+            0x91 => Some(Self::HessianFinish),
+            0x92 => Some(Self::HessianProduct),
             // Actor/Mesh Operations
             0x70 => Some(Self::MeshSelect),
             0x71 => Some(Self::ActorNewId),
@@ -4470,6 +4478,9 @@ impl MlSubOpcode {
             Self::JvpFinish               => m!("ML_JVP_FINISH",                GradientOperations,    coll=false, p2p=false),
             Self::GradScopePush           => m!("ML_GRAD_SCOPE_PUSH",           GradientOperations,    coll=false, p2p=false),
             Self::GradScopeInference      => m!("ML_GRAD_SCOPE_INFERENCE",      GradientOperations,    coll=false, p2p=false),
+            Self::HessianBegin            => m!("ML_HESSIAN_BEGIN",             GradientOperations,    coll=false, p2p=false),
+            Self::HessianProduct          => m!("ML_HESSIAN_PRODUCT",           GradientOperations,    coll=false, p2p=false),
+            Self::HessianFinish           => m!("ML_HESSIAN_FINISH",            GradientOperations,    coll=false, p2p=false),
             Self::GradScopePop            => m!("ML_GRAD_SCOPE_POP",            GradientOperations,    coll=false, p2p=false),
 
             // ===== Actor/Mesh (0x70-0x7F) =====

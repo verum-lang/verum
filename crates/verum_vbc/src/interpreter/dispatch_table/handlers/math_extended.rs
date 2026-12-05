@@ -67,6 +67,34 @@ fn math_extended_body(
 ) -> InterpreterResult<DispatchResult> {
     let sub_op = MathSubOpcode::from_byte(sub_op_byte);
 
+    if state.hessian_input.is_some() {
+        if let Some(op) = MathSubOpcode::from_byte(sub_op_byte) {
+            if !matches!(
+                op,
+                MathSubOpcode::SinF64
+                    | MathSubOpcode::CosF64
+                    | MathSubOpcode::TanF64
+                    | MathSubOpcode::ExpF64
+                    | MathSubOpcode::LogF64
+                    | MathSubOpcode::SqrtF64
+                    | MathSubOpcode::AbsF64
+                    | MathSubOpcode::SinhF64
+                    | MathSubOpcode::CoshF64
+                    | MathSubOpcode::TanhF64
+                    | MathSubOpcode::AtanhF64
+            ) {
+                let pc = state.pc();
+                let _dst = read_reg(state)?;
+                for _ in 0..op.operand_count() {
+                    let source = read_reg(state)?;
+                    super::super::super::autodiff_record::require_hessian_scalar_rule(
+                        state, source,
+                    );
+                }
+                state.set_pc(pc);
+            }
+        }
+    }
     match sub_op {
         // ================================================================
         // Trigonometric F64 (0x00-0x07)

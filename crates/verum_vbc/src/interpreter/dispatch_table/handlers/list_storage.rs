@@ -397,6 +397,105 @@ impl Storage {
     }
 }
 
+pub(super) fn begin_hessian(state: &mut InterpreterState, point: Value) -> InterpreterResult<u32> {
+    use super::super::super::autodiff_record::{self, HessianInput};
+    let storage = Storage::resolve(state, point)?;
+    if storage.encoding != crate::TypeId::LIST {
+        return Err(invalid("Hessian input requires Float slots"));
+    }
+    if storage.len > super::super::super::autodiff::MAX_TRACKED_TENSORS {
+        return Err(invalid("too many Hessian coordinates"));
+    }
+    let coordinates = read_coordinates(&storage)?;
+    // SAFETY: Storage::resolve verified this exact owner is a live List in the local heap.
+    let header = unsafe { &*(storage.owner as *const heap::ObjectHeader) };
+    let input = HessianInput {
+        owner: storage.owner,
+        generation: header.generation,
+        epoch: header.epoch,
+        data: storage.data as usize,
+        len: storage.len,
+    };
+    autodiff_record::begin_hessian(state, input, &coordinates)
+}
+
+pub(super) fn bind_hessian_address(
+    state: &mut InterpreterState,
+    dst: crate::instruction::Reg,
+    address: *mut u8,
+    value: Value,
+) -> InterpreterResult<()> {
+    let Some(input) = state.hessian_input else {
+        return Ok(());
+    };
+    super::super::super::autodiff_record::clear_register(state, dst);
+    let Some(offset) = (address as usize).checked_sub(input.data) else {
+        return Ok(());
+    };
+    let stride = size_of::<Value>();
+    if offset % stride != 0 || offset / stride >= input.len {
+        return Ok(());
+    }
+    let owner = input.owner as *mut heap::ObjectHeader;
+    if !state.heap.contains(owner) {
+        return Err(invalid("Hessian input owner was released"));
+    }
+    // SAFETY: exact membership in the local heap precedes header access.
+    let header = unsafe { &*owner };
+    if (header.generation, header.epoch) != (input.generation, input.epoch) {
+        return Err(invalid("Hessian input generation changed"));
+    }
+    let storage = Storage::resolve(state, Value::from_ptr(owner.cast::<u8>()))?;
+    if storage.data as usize != input.data || storage.len != input.len {
+        return Err(invalid("Hessian input storage changed"));
+    }
+    let value = value
+        .try_as_f64()
+        .ok_or_else(|| invalid("Hessian coordinate no longer contains a Float"))?;
+    super::super::super::autodiff_record::bind_hessian_coordinate(
+        state,
+        dst,
+        offset / stride,
+        value,
+    )
+}
+
+fn read_coordinates(storage: &Storage) -> InterpreterResult<verum_common::List<f64>> {
+    if storage.encoding != crate::TypeId::LIST {
+        return Err(invalid("Hessian recording requires Float slots"));
+    }
+    let mut coordinates = verum_common::List::with_capacity(storage.len);
+    for index in 0..storage.len {
+        let value = storage
+            .read(index as i64)?
+            .try_as_f64()
+            .ok_or_else(|| invalid("Hessian input requires initialized Float coordinates"))?;
+        if !value.is_finite() {
+            return Err(invalid(
+                "Hessian coordinates and directions must be finite Floats",
+            ));
+        }
+        coordinates.push(value);
+    }
+    Ok(coordinates)
+}
+
+pub(super) fn hessian_direction(
+    state: &InterpreterState,
+    value: Value,
+) -> InterpreterResult<verum_common::List<f64>> {
+    let storage = Storage::resolve(state, value)?;
+    if state
+        .hessian_input
+        .is_none_or(|point| point.len != storage.len)
+    {
+        return Err(invalid(
+            "expected one Hessian direction per input coordinate",
+        ));
+    }
+    read_coordinates(&storage)
+}
+
 pub(super) fn access(
     state: &mut InterpreterState,
     opcode: u8,
@@ -413,9 +512,14 @@ pub(super) fn access(
         0x08 => {
             let value = storage.read(index)?;
             state.set_reg(dst, value);
+            if state.hessian_input.is_some() {
+                let (address, _) = storage.range(index, 1)?;
+                bind_hessian_address(state, dst, address, value)?;
+            }
         }
         0x09 => {
             let value = read_reg(state)?;
+            super::super::super::autodiff_record::reject_hessian_store(state,value);
             let value = state.get_reg(value);
             let (address, _) = storage.range(index, 1)?;
             if storage.width == 1 {

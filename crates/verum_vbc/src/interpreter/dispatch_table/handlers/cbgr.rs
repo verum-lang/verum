@@ -679,6 +679,12 @@ pub(super) fn load_referent_into(
             state.heap.read_projected_element(ref_val)?
         };
         state.set_reg(dst, value);
+        if state.hessian_input.is_some() {super::super::super::autodiff_record::clear_register(state,dst);}
+        if state.hessian_input.is_some() && value.try_as_f64().is_some() {
+            if let Some((address, _)) = state.heap.projection_storage(ref_val, crate::value::Capabilities::READ)? {
+                super::list_storage::bind_hessian_address(state,dst,address,value)?;
+            }
+        }
         return Ok(DispatchResult::Continue);
     }
 

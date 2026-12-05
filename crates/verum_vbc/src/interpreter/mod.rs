@@ -49,20 +49,21 @@
 //! let result = interp.execute_function(FunctionId(0))?;
 //! ```
 
-pub(crate) mod env_flags;
 pub mod autodiff;
 mod autodiff_record;
 mod cbgr_heap;
+mod dense_hessian;
 pub mod diagnostics;
-mod method_profile;
-mod task_diagnostics;
 mod dispatch_table;
+pub(crate) mod env_flags;
 mod error;
 pub mod gpu_simulator;
 mod heap;
 /// Numeric coercions for the enveloped handlers — and the count of how
 /// often the interpreter answers with a zero it invented.
 pub mod lenient;
+mod method_profile;
+mod task_diagnostics;
 /// Re-exported for integration tests (`crates/verum_vbc/tests/`) that assert a
 /// heap variant's discriminant: there is no public `Value` API for the sum-type
 /// tag (`Value::tag()` is the NaN-box tag, not the variant tag).

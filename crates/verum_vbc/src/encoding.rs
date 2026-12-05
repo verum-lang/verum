@@ -335,6 +335,46 @@ pub fn decode_grad_guard(data: &[u8]) -> VbcResult<(crate::instruction::MlSubOpc
     Ok((op, dst, src))
 }
 
+/// Ordered destination, scope or point, and optional scalar result of a Hessian operation.
+pub fn decode_hessian_operands(data: &[u8]) -> VbcResult<(Reg, Reg, Option<Reg>, Option<Reg>)> {
+    use crate::instruction::MlSubOpcode;
+    let invalid = || VbcError::InvalidInstructionEncoding {
+        offset: 0,
+        reason: "invalid vector Hessian operands".into(),
+    };
+    let op = data
+        .first()
+        .and_then(|v| MlSubOpcode::from_byte(*v))
+        .ok_or_else(invalid)?;
+    let mut pos = 1;
+    let bytes = &data[decode_payload_range(data, &mut pos)?];
+    let mut offset = 0;
+    let dst = decode_reg(bytes, &mut offset)?;
+    let first = decode_reg(bytes, &mut offset)?;
+    let output = match op {
+        MlSubOpcode::HessianBegin => None,
+        MlSubOpcode::HessianFinish | MlSubOpcode::HessianProduct => {
+            Some(decode_reg(bytes, &mut offset)?)
+        }
+        _ => return Err(invalid()),
+    };
+    let direction = if op == MlSubOpcode::HessianProduct {
+        Some(decode_reg(bytes, &mut offset)?)
+    } else {
+        None
+    };
+    if pos != data.len()
+        || offset != bytes.len()
+        || [Some(dst), Some(first), output, direction]
+            .into_iter()
+            .flatten()
+            .any(|r| r.0 > Reg::MAX)
+    {
+        return Err(invalid());
+    }
+    Ok((dst, first, output, direction))
+}
+
 /// Eight little-endian 32-bit words each for the scalar and u-coordinate.
 pub const X25519_INPUT_WORDS: usize = 16;
 

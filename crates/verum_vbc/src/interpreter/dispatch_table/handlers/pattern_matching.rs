@@ -317,6 +317,7 @@ pub(in super::super) fn handle_set_variant_data(
     let field = read_varint(state)? as usize;
     let value_reg = read_reg(state)?;
 
+    super::super::super::autodiff_record::reject_hessian_store(state, value_reg);
     let variant = peel_heap_cell(state, state.get_reg(variant_reg));
     let value = state.get_reg(value_reg);
 
