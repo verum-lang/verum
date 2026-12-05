@@ -1,0 +1,34 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: math, tensor, contexts
+
+module simple_normalization_layers;
+mount core.math.gpu.{ComputeDevice, CPUDevice};
+mount core.math.nn.{LayerNorm, RMSNorm, Module};
+mount core.math.simple.{layer_norm, rms_norm};
+
+fn probe_layer_norm() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let layer: LayerNorm = layer_norm(&[2, 3]);
+    let params = layer.parameters();
+    let scale = params[0];
+    let bias = params[1];
+    if params.len() == 2 && scale.rank() == 2 && scale.dim(0) == 2 && scale.dim(1) == 3
+        && scale.get(&[1, 2]) == 1.0 && bias.get(&[1, 2]) == 0.0 { 73 } else { 1 }
+}
+
+fn probe_rms_norm() -> Int {
+    provide ComputeDevice = CPUDevice;
+    let layer: RMSNorm = rms_norm(4);
+    let params = layer.parameters();
+    let scale = params[0];
+    if params.len() == 1 && scale.rank() == 1 && scale.dim(0) == 4
+        && scale.get(&[3]) == 1.0 { 73 } else { 1 }
+}
+
+fn main() {
+    assert(probe_layer_norm() == 73);
+    assert(probe_rms_norm() == 73);
+}

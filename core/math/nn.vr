@@ -581,8 +581,8 @@ implement LayerNorm {
     // Create LayerNorm with ones/zeros initialization
     public fn new(normalized_shape: &[USize]) -> Self using [ComputeDevice] {
         LayerNorm {
-            weight: Parameter.from_tensor(ones(normalized_shape)),
-            bias: Parameter.from_tensor(zeros(normalized_shape)),
+            weight: Parameter.from_tensor(ones<Float>(normalized_shape)),
+            bias: Parameter.from_tensor(zeros<Float>(normalized_shape)),
             normalized_shape: List.from_slice(normalized_shape),
             eps: 1e-5,
         }
