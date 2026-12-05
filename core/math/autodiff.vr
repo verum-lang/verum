@@ -281,14 +281,14 @@ where
     let n = x.len();
     let fx = f(x);
     let m = fx.len();
-    let mut jac = Matrix.zeros(m, n);
+    let mut jac: Matrix<Float> = Matrix<Float>.zeros(m, n);
 
     // Use forward mode for each column
     for j in 0..n {
-        let mut tangent = Vector.zeros(n);
+        let mut tangent: Vector<Float> = Vector<Float>.zeros(n);
         tangent.set(j, 1.0);
         let result: JVPResult<Vector<Float>> =
-            jvp(|point: Vector<Float>| f(&point), x.clone(), tangent);
+            jvp(|point: Vector<Float>| f(&point), *x, tangent);
         let column: Vector<Float> = result.tangent;
         for i in 0..m {
             jac.set(i, j, column.get(i));
