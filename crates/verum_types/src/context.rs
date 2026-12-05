@@ -1645,6 +1645,9 @@ struct RecordPlace {
     /// Lexical slot observed by path conditions, stable across replacement of its value.
     flow_id: Option<u64>,
     loan_region: Option<usize>,
+    /// The address lent to this invocation expires on return. A copied value
+    /// from the input still carries the caller's independent payload bound.
+    scoped_input_payload: Option<u64>,
     mutable: bool,
     /// Private immutable callable slot that bounds a captured exclusive loan.
     /// Invoking its contents may write into the environment, not this slot.
@@ -2061,6 +2064,23 @@ impl TypeEnv {
 
     pub(crate) fn set_reference_origin(&mut self, name: &str, source: ReferenceOrigin) {
         self.record_places.entry(name.into()).or_default().reference = Some(source);
+    }
+
+    pub(crate) fn scope_parameter_borrow(&mut self, name: &Text) -> Option<()> {
+        let place = self.record_places.get_mut(name)?;
+        if !matches!(place.reference, Some(ReferenceOrigin::Parameter(_))) { return None; }
+        let binding = place.identity()?;
+        let region = place.loan_region;
+        let payload = self.input_payload_identity(binding, region)?;
+        self.record_places.get_mut(name)?.scoped_input_payload = Some(payload);
+        Some(())
+    }
+
+    pub(crate) fn scoped_input_address(&self, binding: u64) -> Option<&Text> {
+        std::iter::successors(Some(self), |scope| scope.parent.as_deref())
+            .flat_map(|scope| scope.record_places.iter())
+            .find(|(_, place)| place.id == Some(binding))
+            .and_then(|(name, place)| place.scoped_input_payload.map(|_| name))
     }
 
     pub(crate) fn pair_split_slices(&mut self, left: &Text, right: &Text) {
@@ -2564,17 +2584,20 @@ impl TypeEnv {
                 if !is_input || !complete_input {
                     return scope.referent_value_origins(source);
                 }
-                let key = format!("<input payload {}>", source.binding).into();
-                let payload = scope.record_places.entry(key).or_insert_with(|| RecordPlace {
-                    loan_region: region,
-                    reference: Some(ReferenceOrigin::InputPayload(source.binding)),
-                    ..Default::default()
-                });
-                let read = StoredRead::Exchanged(payload.identity()?);
+                let read = StoredRead::Exchanged(scope.input_payload_identity(source.binding, region)?);
                 return scope.stored_value_origins(source, read);
             }
             scope = scope.parent.as_deref_mut()?;
         }
+    }
+
+    fn input_payload_identity(&mut self, binding: u64, region: Option<usize>) -> Option<u64> {
+        let key = format!("<input payload {binding}>").into();
+        self.record_places.entry(key).or_insert_with(|| RecordPlace {
+            loan_region: region,
+            reference: Some(ReferenceOrigin::InputPayload(binding)),
+            ..Default::default()
+        }).identity()
     }
 
     /// Attribute a returned payload loan to the original input when a checked
@@ -2624,7 +2647,7 @@ impl TypeEnv {
                     Some(ReferenceOrigin::OwnedRecord { origins, fields }) => source.fields.first()
                         .and_then(|field| fields.get(field)).map(|field| field.origins.clone())
                         .unwrap_or_else(|| origins.clone()),
-                    Some(ReferenceOrigin::Parameter(_)) => match read {
+                    Some(ReferenceOrigin::Parameter(_)) => match place.scoped_input_payload.map(StoredRead::Exchanged).unwrap_or(read) {
                         StoredRead::CollectionElement => List::new(),
                         StoredRead::Referent => List::from_single(source.clone()),
                         StoredRead::Exchanged(binding) => List::from_single(crate::ty::RecordReceiver {
@@ -2661,7 +2684,7 @@ impl TypeEnv {
                 .iter()
                 .find(|(_, place)| place.id == Some(id))
             {
-                return (!returning
+                return (!returning || place.scoped_input_payload.is_some()
                     || !matches!(place.reference, Some(ReferenceOrigin::Parameter(_) | ReferenceOrigin::InputPayload(_))))
                 .then(|| if scope.expression_temporaries.contains(&id) { "<temporary value>".into() } else { name.clone() });
             }

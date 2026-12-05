@@ -766,10 +766,16 @@ impl TypeChecker {
                 return false;
             }
             let Some((place, owner_ty)) = self.call_input_place(owner) else { return false };
-            if !matches!(self.reference_mode(&owner_ty, owner.span), Ok(None)) || !place.fields.is_empty() {
+            if !place.fields.is_empty() {
                 return false;
             }
-            (place, owner_ty, self.complete_slot_value_origins(value))
+            let complete = match self.reference_mode(&owner_ty, owner.span) {
+                Ok(None) => self.complete_slot_value_origins(value),
+                Ok(Some(_)) => self.ctx.env.is_incoming_referent(place.binding)
+                    && self.ctx.env.storage_has_payload_origins(place.binding),
+                Err(_) => false,
+            };
+            (place, owner_ty, complete)
         };
         let Some(declared) = self.lookup_field_type(&self.record_conversion_head(&owner_ty), &field.name) else { return false };
         place.fields.push(field.name.clone());
@@ -1661,6 +1667,7 @@ impl TypeChecker {
         }).unwrap_or_default();
         let mut found = List::new();
         let mut returned_parameters = None;
+        let scoped = self.selected_scoped_inputs(span)?;
         for (index, argument) in args.iter().enumerate() {
             let mut argument_origins = List::new();
             if u16::try_from(index).is_ok_and(|index| payload_inputs.contains(&index))
@@ -1689,6 +1696,14 @@ impl TypeChecker {
                 }
             } else {
                 self.collect_evaluated_operand_origins(argument, &mut argument_origins);
+            }
+            if scoped.contains(&index) {
+                let parameter = params.and_then(|parameters| parameters.get(index))
+                    .ok_or(crate::TypeError::UnknownRecordOrigin { span: argument.span })?;
+                let head = self.place_reference_head(parameter, argument.span)?;
+                let (payload, _, _) = head.reference_parts()
+                    .ok_or(crate::TypeError::UnknownRecordOrigin { span: argument.span })?;
+                argument_origins = self.scoped_argument_loans(&argument_origins, payload, argument.span)?;
             }
             // An incoming reference already outlives the caller's local storage.
             // Ask for the selected implementation when an argument could lend
@@ -3750,22 +3765,9 @@ impl TypeChecker {
             // The reference to the input cannot escape a scoped call. A value
             // copied from the referent can carry other, independently borrowed
             // storage. Keep those lifetime bounds in every writable destination.
-            let mut payload_origins = List::new();
+            let payload_origins;
             let retained = if scoped_input {
-                if self.carries_stored_loan(payload) {
-                    if origins.is_empty() {
-                        return Err(crate::TypeError::UnknownRecordOrigin { span: argument.span });
-                    }
-                    for place in &origins {
-                        let known = self.ctx.env.storage_has_payload_origins(place.binding)
-                            && self.check_payload_origin_observation(place, argument.span);
-                        if known && let Some(loans) = self.ctx.env.referent_value_origins(place) {
-                            payload_origins.extend(loans);
-                        } else {
-                            payload_origins.push(place.clone());
-                        }
-                    }
-                }
+                payload_origins = self.scoped_argument_loans(&origins, payload, argument.span)?;
                 &payload_origins
             } else {
                 &origins
@@ -3876,6 +3878,11 @@ impl TypeChecker {
             }
         }
         if let Some(span) = unknown_write {
+            if bounds.is_none()
+                && let Some(var) = sources.iter().find_map(|(source, _)| self.ctx.env.scoped_input_address(source.binding))
+            {
+                return Err(crate::TypeError::DanglingReference { var: var.clone(), ref_span: span, drop_span: None });
+            }
             self.ctx.env.invalidate_unknown_referent_write(span, bounds);
         }
         if let Some(span) = unknown_raw_write {
@@ -3890,7 +3897,8 @@ impl TypeChecker {
             let fields = if inline { destination.fields.as_slice() } else { &[] };
             self.ctx.env.invalidate_payload_origins(&destination, fields, span);
             let incoming: List<_> = sources.iter()
-                .filter(|(source, writable)| source.binding != destination.binding
+                .filter(|(source, writable)| (source.binding != destination.binding
+                    || self.ctx.env.scoped_input_address(source.binding).is_some())
                     && (*writable || retains_shared))
                 .map(|(source, _)| source.clone()).collect();
             if incoming.is_empty() { continue; }

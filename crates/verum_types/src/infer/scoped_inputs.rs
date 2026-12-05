@@ -1,4 +1,5 @@
 use super::TypeChecker;
+use crate::ty::{RecordReceiver, Type};
 use crate::{Result, TypeError};
 use verum_ast::{Pattern, PatternKind, Span, source_signature};
 use verum_common::{List, Text};
@@ -14,11 +15,10 @@ impl TypeChecker {
         let PatternKind::Ident { name, .. } = &pattern.kind else {
             return Err(TypeError::UnknownRecordOrigin { span });
         };
-        let binding = self.ctx.env.flow_binding(&name.name).ok_or(TypeError::UnknownRecordOrigin { span })?;
+        if self.ctx.env.scope_parameter_borrow(&name.name).is_none() {
+            return Err(TypeError::UnknownRecordOrigin { span });
+        }
         self.current_function_params.remove(&name.name);
-        self.ctx.env.set_reference_origin(&name.name, crate::context::ReferenceOrigin::Exact(
-            crate::ty::RecordReceiver { binding, fields: List::new() },
-        ));
         Ok(())
     }
 
@@ -46,5 +46,25 @@ impl TypeChecker {
             }
         }
         Ok(scoped)
+    }
+
+    /// A scoped callee can return or store loans already held by the input.
+    /// Results and writes use the same observed bound for each possible referent.
+    pub(super) fn scoped_argument_loans(
+        &mut self, places: &[RecordReceiver], payload: &Type, span: Span,
+    ) -> Result<List<RecordReceiver>> {
+        let mut origins = List::new();
+        if !self.carries_stored_loan(payload) { return Ok(origins); }
+        if places.is_empty() { return Err(TypeError::UnknownRecordOrigin { span }); }
+        for place in places {
+            let known = self.ctx.env.storage_has_payload_origins(place.binding)
+                && self.check_payload_origin_observation(place, span);
+            if known && let Some(loans) = self.ctx.env.referent_value_origins(place) {
+                origins.extend(loans);
+            } else {
+                origins.push(place.clone());
+            }
+        }
+        Ok(origins)
     }
 }
