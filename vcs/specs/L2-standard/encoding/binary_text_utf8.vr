@@ -1,0 +1,67 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: encoding, utf8, cbor, msgpack
+module binary_text_utf8;
+mount core.encoding.cbor.{CborError, CborValue};
+mount core.encoding.msgpack.{MsgPackError, MsgPackValue};
+
+fn probe_cbor_invalid() -> Int {
+    let surrogate: [Byte; 4] = [0x63, 0xED, 0xA0, 0x80];
+    let split: [Byte; 6] = [0x7F, 0x61, 0xC3, 0x61, 0xA9, 0xFF];
+    let nested: [Byte; 4] = [0x7F, 0x7F, 0xFF, 0xFF];
+    match core.encoding.cbor.decode(&surrogate) {
+        Result.Err(CborError.InvalidUtf8) => {},
+        _ => return 0,
+    }
+    match core.encoding.cbor.decode(&split) {
+        Result.Err(CborError.InvalidUtf8) => {},
+        _ => return 0,
+    }
+    match core.encoding.cbor.decode(&nested) {
+        Result.Err(CborError.InvalidIndefinite) => 73,
+        _ => 0,
+    }
+}
+
+fn probe_cbor_text() -> Int {
+    let chunks: [Byte; 8] = [0x7F, 0x61, 0x61, 0x63, 0xE2, 0x82, 0xAC, 0xFF];
+    match core.encoding.cbor.decode(&chunks) {
+        Result.Ok(CborValue.CborText(text)) => if text == "a€" { 73 } else { 0 },
+        _ => 0,
+    }
+}
+
+fn probe_msgpack_invalid() -> Int {
+    let invalid: [Byte; 3] = [0xA2, 0xC0, 0xAF];
+    let incomplete: [Byte; 2] = [0xA1, 0xE2];
+    match core.encoding.msgpack.decode(&invalid) {
+        Result.Err(MsgPackError.InvalidUtf8) => {},
+        _ => return 0,
+    }
+    match core.encoding.msgpack.decode(&incomplete) {
+        Result.Err(MsgPackError.InvalidUtf8) => 73,
+        _ => 0,
+    }
+}
+
+fn probe_msgpack_text_and_bytes() -> Int {
+    let valid: [Byte; 3] = [0xA2, 0xC3, 0xA9];
+    let binary: [Byte; 3] = [0xC4, 1, 0xFF];
+    match core.encoding.msgpack.decode(&valid) {
+        Result.Ok(MsgPackValue.Str(text)) => if text != "é" { return 0; },
+        _ => return 0,
+    }
+    match core.encoding.msgpack.decode(&binary) {
+        Result.Ok(MsgPackValue.Bin(bytes)) => if bytes.len() == 1 && bytes[0] == 0xFF { 73 } else { 0 },
+        _ => 0,
+    }
+}
+
+fn main() {
+    assert_eq(probe_cbor_invalid(), 73);
+    assert_eq(probe_cbor_text(), 73);
+    assert_eq(probe_msgpack_invalid(), 73);
+    assert_eq(probe_msgpack_text_and_bytes(), 73);
+}

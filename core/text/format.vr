@@ -553,7 +553,8 @@ fn float_to_exp(value: Float, precision: Int, uppercase: Bool) -> Text {
 public fn int_to_text(n: Int) -> Text {
     let mut buf: [Byte; 20] = [0; 20];
     let len = int_to_string(n, &mut buf);
-    Text.from_utf8_unchecked(&buf[..len])
+    // SAFETY: int_to_string writes decimal digits and an optional ASCII minus sign.
+    unsafe { Text.from_utf8_unchecked(&buf[..len]) }
 }
 
 /// Format `n` in the given `radix` (2..=36) as `Text`, math
@@ -583,7 +584,8 @@ public fn int_to_text_radix(n: Int, radix: Int) -> Text {
     let mut out = Text.new();
     if negative { out.push('-'); }
     let start = i + 1;
-    let digit_str = Text.from_utf8_unchecked(&buf[start..64]);
+    // SAFETY: every byte in the populated suffix comes from the ASCII digit alphabet.
+    let digit_str = unsafe { Text.from_utf8_unchecked(&buf[start..64]) };
     out.push_str(&digit_str);
     out
 }

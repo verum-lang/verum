@@ -376,15 +376,8 @@ fn decode_item(bytes: &[Byte], pos: &mut Int, depth: Int) -> Result<CborValue, C
         },
         3_u8 => {
             if minor == 31_u8 { return decode_indef_text(bytes, pos); }
-            let len = read_arg(bytes, pos, minor)? as Int;
-            if *pos + len > bytes.len() { return Result.Err(CborError.Truncated(*pos)); }
-            let mut buf: List<Byte> = List.with_capacity(len);
-            let start = *pos;
-            let end = *pos + len;
-            let mut __i = start;
-            while __i < end { buf.push(bytes[__i]); __i = __i + 1; }
-            *pos = end;
-            Result.Ok(CborValue.CborText(Text.from_utf8_unchecked(buf.as_slice())))
+            let text = decode_text_chunk(bytes, pos, minor)?;
+            Result.Ok(CborValue.CborText(text))
         },
         4_u8 => {
             if minor == 31_u8 { return decode_indef_array(bytes, pos, depth); }
@@ -500,20 +493,30 @@ fn decode_indef_bytes(bytes: &[Byte], pos: &mut Int) -> Result<CborValue, CborEr
     }
 }
 
+fn decode_text_chunk(bytes: &[Byte], pos: &mut Int, minor: Byte) -> Result<Text, CborError> {
+    let size = read_arg(bytes, pos, minor)?;
+    let start = *pos;
+    if size > (bytes.len() - start) as UInt64 { return Result.Err(CborError.Truncated(start)); }
+    let end = start + (size as Int);
+    let text = match Text.from_utf8(&bytes[start..end]) {
+        Result.Ok(text) => text,
+        Result.Err(_) => return Result.Err(CborError.InvalidUtf8),
+    };
+    *pos = end;
+    Result.Ok(text)
+}
+
 fn decode_indef_text(bytes: &[Byte], pos: &mut Int) -> Result<CborValue, CborError> {
-    let mut acc: List<Byte> = [];
+    let mut acc = Text.new();
     loop {
         if *pos >= bytes.len() { return Result.Err(CborError.Truncated(*pos)); }
-        if bytes[*pos] == 0xFF_u8 { *pos = *pos + 1; return Result.Ok(CborValue.CborText(Text.from_utf8_unchecked(acc.as_slice()))); }
-        let chunk = decode_item(bytes, pos, 1)?;
-        match chunk {
-            CborValue.CborText(t) => {
-                let tb = t.as_bytes();
-                let mut __i = 0;
-                while __i < tb.len() { acc.push(tb[__i]); __i = __i + 1; }
-            },
-            _ => return Result.Err(CborError.InvalidIndefinite),
-        }
+        let header = bytes[*pos];
+        *pos = *pos + 1;
+        if header == 0xFF_u8 { return Result.Ok(CborValue.CborText(acc)); }
+        let minor = header & 0x1F_u8;
+        if (header >> 5_u8) != 3_u8 || minor == 31_u8 { return Result.Err(CborError.InvalidIndefinite); }
+        let chunk = decode_text_chunk(bytes, pos, minor)?;
+        acc.push_str(&chunk);
     }
 }
 

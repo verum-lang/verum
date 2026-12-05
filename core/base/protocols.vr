@@ -873,9 +873,8 @@ implement Formatter {
         let mut buf = [0_u8; 32];
         let len = int_to_string(n, &mut buf);
 
-        let s = unsafe {
-            Text.from_utf8_unchecked(&buf[..len])
-        };
+        // SAFETY: int_to_string writes decimal digits and an optional ASCII minus sign.
+        let s = unsafe { Text.from_utf8_unchecked(&buf[..len]) };
 
         // Handle sign
         let (sign_str, value_str) = if n < 0 {
@@ -927,7 +926,8 @@ implement Formatter {
             start = start - 1;
             bytes[start] = sign as Byte;
         }
-        let text = Text.from_utf8_unchecked(&bytes[start..67]);
+        // SAFETY: the populated suffix contains only ASCII digits, base prefixes and a sign.
+        let text = unsafe { Text.from_utf8_unchecked(&bytes[start..67]) };
         self.write_str(&text)
     }
 

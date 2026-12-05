@@ -1477,6 +1477,7 @@ implement Float {
     public fn to_precision(self, n: Int) -> Text {
         let mut buf = [0_u8; 64];
         let len = float_to_string(self, &mut buf, n);
+        // SAFETY: float_to_string writes an ASCII number or a special floating-point spelling.
         if len < buf.len() { return unsafe { Text.from_utf8_unchecked(&buf[..len]) }; }
         float_precision_extended(self, n)
     }
@@ -1488,6 +1489,7 @@ fn float_precision_extended(value: Float, places: Int) -> Text {
     let exact = if places > 1074 { 1074 } else { places };
     let mut bytes = [0_u8; 1385];
     let len = float_to_string(value, &mut bytes, exact);
+    // SAFETY: float_to_string writes an ASCII number or a special floating-point spelling.
     let mut out = unsafe { Text.from_utf8_unchecked(&bytes[..len]) };
     let mut i = exact;
     while i < places { out.push_byte(48_u8); i = i + 1; }
@@ -1954,7 +1956,8 @@ implement Char {
     public fn to_text(self) -> Text {
         let mut buf: [Byte; 4] = [0, 0, 0, 0];
         let n = self.encode_utf8(&mut buf);
-        Text.from_utf8_unchecked(buf[0..n])
+        // SAFETY: encode_utf8 wrote exactly the first n bytes for this Unicode scalar.
+        unsafe { Text.from_utf8_unchecked(&buf[..n]) }
     }
 }
 

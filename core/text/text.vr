@@ -356,7 +356,8 @@ implement Text {
             return Result.Err(Utf8Error.new(valid));
         }
 
-        Result.Ok(Text.from_utf8_unchecked(bytes))
+        // SAFETY: the UTF-8 validator consumed the entire input slice.
+        Result.Ok(unsafe { Text.from_utf8_unchecked(bytes) })
     }
 
     /// Compatibility alias for `from_utf8` — the canonical
@@ -407,6 +408,7 @@ implement Text {
         let len = bytes.len();
         let first_invalid = utf8_valid_prefix_len(bytes);
         if first_invalid == len {
+            // SAFETY: every byte belongs to a valid UTF-8 scalar.
             return unsafe { Text.from_utf8_unchecked(bytes) };
         }
         let mut buf: List<Byte> = List.with_capacity(len);
@@ -430,6 +432,7 @@ implement Text {
                 pos = end;
             }
         }
+        // SAFETY: buf contains complete validated scalars and the UTF-8 encoding of U+FFFD.
         unsafe { Text.from_utf8_unchecked(buf.as_slice()) }
     }
 

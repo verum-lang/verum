@@ -460,12 +460,15 @@ fn decode_str(bytes: &[Byte], pos: &mut Int, n: Int) -> Result<MsgPackValue, Msg
     if n < 0 || n > MAX_MSGPACK_STRING_BYTES {
         return Result.Err(MsgPackError.StringTooLong { declared: n, limit: MAX_MSGPACK_STRING_BYTES });
     }
-    if *pos + n > bytes.len() { return Result.Err(MsgPackError.Truncated(*pos)); }
-    let mut buf: List<Byte> = [];
-    let mut i: Int = 0;
-    while i < n { buf.push(bytes[*pos + i]); i = i + 1; }
-    *pos = *pos + n;
-    Result.Ok(MsgPackValue.Str(Text.from_utf8_unchecked(buf.as_slice())))
+    let start = *pos;
+    if n > bytes.len() - start { return Result.Err(MsgPackError.Truncated(start)); }
+    let end = start + n;
+    let text = match Text.from_utf8(&bytes[start..end]) {
+        Result.Ok(text) => text,
+        Result.Err(_) => return Result.Err(MsgPackError.InvalidUtf8),
+    };
+    *pos = end;
+    Result.Ok(MsgPackValue.Str(text))
 }
 
 fn decode_bin(bytes: &[Byte], pos: &mut Int, n: Int) -> Result<MsgPackValue, MsgPackError> {
