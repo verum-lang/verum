@@ -10932,26 +10932,6 @@ impl VbcCodegen {
                 }
             }
 
-            "@transport_roundtrip" => {
-                // transport roundtrip: transport(p, transport(sym(p), x)) ≡ x
-                // This is a proof term — at runtime it's the identity
-                if !args.is_empty() {
-                    let x = self
-                        .compile_expr(&args[args.len() - 1])?
-                        .or_internal("roundtrip arg has no value")?;
-                    let dst = self.ctx.alloc_temp();
-                    self.ctx.emit(Instruction::CubicalExtended {
-                        sub_op: crate::instruction::CubicalSubOpcode::PathRefl.to_byte(),
-                        dst,
-                        args: vec![x],
-                    });
-                    self.ctx.free_temp(x);
-                    Ok(Some(Some(dst)))
-                } else {
-                    Ok(None)
-                }
-            }
-
             // **Architectural rule — primitive poly-arith bare-call direct
             // intrinsic emission (closes task #20 §A / §B class for binary
             // ops; mirrors `compile_unary::Neg` direct-opcode rule)**.
@@ -36047,6 +36027,13 @@ impl VbcCodegen {
                 //
                 // `try_compile_builtin` ends in `_ => Ok(None)`, so asking it
                 // about a name it does not know is free.
+                // Standalone VBC generation must honor the same expression-name
+                // authority as source checking before selecting an intrinsic.
+                if !verum_ast::meta_fn::is_recognised(unknown) {
+                    return Err(CodegenError::undefined_function(format!(
+                        "unknown meta-function `@{unknown}` has no checked implementation"
+                    )));
+                }
                 let qualified = format!("@{}", unknown);
                 let no_type_args = verum_common::List::new();
                 if let Some(result) = self.try_compile_builtin(&qualified, args, &no_type_args)? {
