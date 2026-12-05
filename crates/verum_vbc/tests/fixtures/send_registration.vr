@@ -1,0 +1,106 @@
+mount core.async.waker.{RawWaker, RawWakerVTable, noop_drop};
+
+static mut SEND_CLONES: Int = 0;
+static mut SEND_WAKES: Int = 0;
+
+fn send_wake(_data: &unsafe Byte) { unsafe { SEND_WAKES += 1; } }
+
+fn send_raw(data: &unsafe Byte) -> RawWaker {
+    RawWaker.new(data, RawWakerVTable.new(send_clone, send_wake, send_wake, noop_drop))
+}
+
+fn send_clone(data: &unsafe Byte) -> RawWaker {
+    unsafe { SEND_CLONES += 1; }
+    send_raw(data)
+}
+
+fn ready_send() -> Int {
+    unsafe { SEND_CLONES = 0; SEND_WAKES = 0; }
+    let waker = unsafe { Waker.from_raw(send_raw(0 as &unsafe Byte)) };
+    let mut cx = Context.from_waker(&waker);
+    let (tx, mut rx) = bounded<Int>(1);
+    let mut accepted = tx.send_async(31);
+    if !(accepted.poll(&mut cx) is Poll.Ready(Result.Ok(()))) { return -1; }
+    if !(rx.try_recv() is Result.Ok(31)) { return -2; }
+    rx.close();
+    let mut closed = tx.send_async(73);
+    match closed.poll(&mut cx) {
+        Poll.Ready(Result.Err(error)) => {
+            if unsafe { SEND_CLONES == 0 && SEND_WAKES == 0 } { error.0 } else { -3 }
+        },
+        _ => -4,
+    }
+}
+
+fn registration_after_change(close_receiver: Bool) -> Int {
+    unsafe { SEND_CLONES = 0; SEND_WAKES = 0; }
+    let (tx, mut rx) = bounded<Int>(1);
+    if !(tx.try_send(31) is Result.Ok(())) { return -5; }
+    let mut send = tx.send_async(73);
+    if !send.try_ready().is_pending() { return -6; }
+    if close_receiver {
+        rx.close();
+    } else if !(rx.try_recv() is Result.Ok(31)) {
+        return -7;
+    }
+    let waker = unsafe { Waker.from_raw(send_raw(0 as &unsafe Byte)) };
+    send.register(waker);
+    if unsafe { SEND_WAKES != 1 } { return -8; }
+    match send.try_ready() {
+        Poll.Ready(Result.Err(error)) => {
+            if !close_receiver || !(rx.try_recv() is Result.Ok(31)) { return -9; }
+            error.0
+        },
+        Poll.Ready(Result.Ok(())) => {
+            if close_receiver { return -10; }
+            match rx.try_recv() { Result.Ok(original) => original, _ => -11 }
+        },
+        Poll.Pending => -12,
+    }
+}
+
+type affine SendParcel is { number: Int, drops: Shared<AtomicInt> };
+
+implement Drop for SendParcel {
+    fn drop(&mut self) { self.drops.get().fetch_add(self.number, MemoryOrdering.Relaxed); }
+}
+
+fn recover_waiting_parcel() -> Int {
+    let drops = Shared.new(AtomicInt.new(0));
+    let (tx, mut rx) = bounded<SendParcel>(1);
+    if !(tx.try_send(SendParcel { number: 19, drops: drops.clone() }) is Result.Ok(())) { return -13; }
+    let mut send = tx.send_async(SendParcel { number: 54, drops: drops.clone() });
+    let waker = unsafe { Waker.from_raw(send_raw(0 as &unsafe Byte)) };
+    let mut cx = Context.from_waker(&waker);
+    if !send.poll(&mut cx).is_pending() { return -14; }
+    rx.close();
+    {
+        let settled = send.poll(&mut cx);
+        match settled {
+            Poll.Ready(Result.Err(error)) => {
+                if error.0.number != 54 || !error.0.drops.ptr_eq(&drops) { return -15; }
+                if drops.get().load(MemoryOrdering.Relaxed) != 0 { return -16; }
+            },
+            _ => return -17,
+        }
+    }
+    if drops.get().load(MemoryOrdering.Relaxed) != 54 { return -18; }
+    {
+        let received = rx.try_recv();
+        match received {
+            Result.Ok(value) => if value.number != 19 || !value.drops.ptr_eq(&drops) { return -19; },
+            _ => return -20,
+        }
+    }
+    drops.get().load(MemoryOrdering.Relaxed)
+}
+
+fn probe_send_registration() -> Int {
+    let ready = ready_send();
+    if ready != 73 { return ready; }
+    let closed = registration_after_change(true);
+    if closed != 73 { return closed; }
+    let available = registration_after_change(false);
+    if available != 73 { return available; }
+    recover_waiting_parcel()
+}

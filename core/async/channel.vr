@@ -19,6 +19,7 @@
     lifecycle: Lifecycle.Definition
 )
 module core.async.channel;
+mount core.base.memory.replace as replace_value;
 mount core.collections.*;
 mount core.sync.*;
 mount super.poll.*;
@@ -199,8 +200,6 @@ implement Channel<T> {
 // =============================================================================
 // Channel Core (Internal MPSC implementation)
 // =============================================================================
-
-type ChannelOffer is Sent | Full | Closed;
 
 type ChannelWatch is { ticket: Shared<AtomicBool>, waker: Waker };
 
@@ -413,24 +412,23 @@ implement<T> ChannelInner<T> {
         drop(removed);
     }
 
-    fn offer(&self, message: &mut Maybe<T>, next: ChannelWatch) -> ChannelOffer {
+    fn register_sender(&self, next: ChannelWatch) {
         let mut previous: Maybe<ChannelWatch> = Maybe.None;
-        let waiter: Maybe<Waker> = {
+        let wake: Maybe<ChannelWatch> = {
             let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&self.state);
             if let Maybe.Some(i) = pending_watcher(&state.senders, &next.ticket) { previous = state.senders.remove(i); }
-            if self.closed.load(MemoryOrdering.Acquire) { return ChannelOffer.Closed; }
-            if let Maybe.Some(cap) = self.capacity {
-                if state.queue.len() >= cap { state.senders.push_back(next); return ChannelOffer.Full; }
+            let full = match self.capacity { Maybe.Some(cap) => state.queue.len() >= cap, Maybe.None => false };
+            if full && !self.closed.load(MemoryOrdering.Acquire) {
+                state.senders.push_back(next);
+                Maybe.None
+            } else {
+                Maybe.Some(next)
             }
-            match message.take() {
-                Maybe.Some(value) => state.queue.push_back(value),
-                Maybe.None => panic("send future polled after completion"),
-            }
-            state.reader.take()
         };
+        // A consumer can release the slot while the caller clones its waker.
+        // Schedule another poll if registration missed that transition.
         drop(previous);
-        self.data_published(waiter);
-        ChannelOffer.Sent
+        if let Maybe.Some(ready) = &wake { ready.waker.wake_by_ref(); }
     }
 
     fn cancel_sender(&self, ticket: &Shared<AtomicBool>) {
@@ -489,11 +487,9 @@ implement<T> Sender<T> {
     // Async send — returns a Future. On bounded-full, yields (Pending) and
     // registers caller waker; wakes when receiver pops.
     public fn send_async(&self, value: T) -> SendFut<T> {
-        SendFut {
-            inner: self.inner.clone(),
-            value: Maybe.Some(value),
-            ticket: Shared.new(AtomicBool.new(false)),
-        }
+        SendFut { pending: Maybe.Some(SendAttempt {
+            inner: self.inner.clone(), value, ticket: Shared.new(AtomicBool.new(false)),
+        }) }
     }
 
     // Send honouring a cancellation token — resolves to Result.Err(Cancelled) if
@@ -784,32 +780,90 @@ implement<T> AsyncIterator for Receiver<T> {
 // SendFut<T> — async-backpressure future for bounded channels
 // =============================================================================
 
-public type affine SendFut<T> is {
+type affine SendAttempt<T> is {
     inner: Shared<ChannelInner<T>>,
-    value: Maybe<T>,
+    value: T,
     ticket: Shared<AtomicBool>,
 };
+
+public type affine SendFut<T> is { pending: Maybe<SendAttempt<T>> };
+
+type affine ChannelProgress<A, T> is { next: Maybe<A>, outcome: Poll<T> };
+
+fn advance_send<T>(pending: Maybe<SendAttempt<T>>) -> ChannelProgress<SendAttempt<T>, Result<(), SendError<T>>> {
+    match pending {
+        Maybe.Some(SendAttempt { inner, value, ticket }) => advance_attempt(inner, value, ticket),
+        Maybe.None => panic("send future polled after completion"),
+    }
+}
+
+fn advance_attempt<T>(
+    inner: Shared<ChannelInner<T>>, value: T, ticket: Shared<AtomicBool>,
+) -> ChannelProgress<SendAttempt<T>, Result<(), SendError<T>>> {
+    let mut previous: Maybe<ChannelWatch> = Maybe.None;
+    let reader: Maybe<Waker> = {
+        let mut state: MutexGuard<ChannelState<T>> = lock_channel_state(&inner.get().state);
+        let closed = inner.get().closed.load(MemoryOrdering.Acquire);
+        if !closed {
+            if let Maybe.Some(cap) = inner.get().capacity {
+                if state.queue.len() >= cap {
+                    drop(state);
+                    return ChannelProgress { next: Maybe.Some(SendAttempt { inner, value, ticket }), outcome: Poll.Pending };
+                }
+            }
+        }
+        if let Maybe.Some(i) = pending_watcher(&state.senders, &ticket) { previous = state.senders.remove(i); }
+        if closed {
+            return ChannelProgress { next: Maybe.None, outcome: Poll.Ready(Result.Err(SendError(value))) };
+        }
+        state.queue.push_back(value);
+        state.reader.take()
+    };
+    let channel = inner.get();
+    drop(previous);
+    channel.data_published(reader);
+    ChannelProgress { next: Maybe.None, outcome: Poll.Ready(Result.Ok(())) }
+}
+
+fn register_send<T>(pending: Maybe<SendAttempt<T>>, waker: Waker) -> Maybe<SendAttempt<T>> {
+    if let Maybe.Some(attempt) = &pending {
+        let watch = ChannelWatch { ticket: attempt.ticket.clone(), waker };
+        attempt.inner.get().register_sender(watch);
+    }
+    pending
+}
+
+implement<T> SendFut<T> {
+    fn try_ready(&mut self) -> Poll<Result<(), SendError<T>>> {
+        let ChannelProgress { next, outcome } = advance_send(replace_value(&mut self.pending, Maybe.None));
+        let _empty = replace_value(&mut self.pending, next);
+        outcome
+    }
+
+    fn register(&mut self, waker: Waker) {
+        let next = register_send(replace_value(&mut self.pending, Maybe.None), waker);
+        let _empty = replace_value(&mut self.pending, next);
+    }
+}
 
 implement<T> Future for SendFut<T> {
     type Output = Result<(), SendError<T>>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Result<(), SendError<T>>> {
-        let SendFut { inner, value, ticket } = self;
-        if value.is_none() { panic("send future polled after completion"); }
-        let watch = ChannelWatch { ticket: ticket.clone(), waker: cx.waker().clone() };
-        match inner.get().offer(value, watch) {
-            ChannelOffer.Sent => Poll.Ready(Result.Ok(())),
-            ChannelOffer.Full => Poll.Pending,
-            ChannelOffer.Closed => match value.take() {
-                Maybe.Some(value) => Poll.Ready(Result.Err(SendError(value))),
-                Maybe.None => unreachable(),
-            },
+        match self.try_ready() {
+            Poll.Ready(result) => Poll.Ready(result),
+            Poll.Pending => {
+                self.register(cx.waker().clone());
+                Poll.Pending
+            }
         }
     }
 }
 
 implement<T> Drop for SendFut<T> {
-    fn drop(&mut self) { if self.value.is_some() { self.inner.get().cancel_sender(&self.ticket); } }
+    fn drop(&mut self) {
+        if let Maybe.Some(attempt) = &self.pending { attempt.inner.get().cancel_sender(&attempt.ticket); }
+    }
 }
 
 // =============================================================================
