@@ -922,6 +922,34 @@ fn a_temporary_receiver_transfers_an_affine_field_to_its_consumer() {
 }
 
 #[test]
+fn a_closure_can_pass_two_transferred_fields_to_its_callback() {
+    let drop_protocol = "public type Drop is protocol { fn drop(&mut self); };";
+    for (fields, take, destructor, sink, body, accepted) in [
+        ("field: T", "let Packet { field } = self; field", "", "fn", "(*sink)(acc.take(), item.take())", true),
+        ("field: T", "let Packet { field } = self; field", "", "async fn", "(*sink)(acc.take(), item.take())", false),
+        ("field: T", "let Packet { field } = self; field", "", "fn", "acc.take()", false),
+        ("field: T", "let Packet { field } = self; field", "", "fn", "(*sink)((return acc.take()), item.take())", false),
+        ("field: T", "let Packet { field } = self; field",
+            "implement<T> Drop for Packet<T> { fn drop(&mut self) { pause_here(); } }",
+            "fn", "(*sink)(acc.take(), item.take())", false),
+        ("field: T, other: T", "let Packet { field, other } = self; field", "", "fn",
+            "(*sink)(acc.take(), item.take())", false),
+    ] {
+        let source = format!("mount core.base.protocols.Drop;
+            type affine Packet<T> is {{ {fields} }};
+            async fn pause_here() {{}}
+            {destructor}
+            implement<T> Packet<T> {{ fn take(self) -> T {{ {take} }} }}
+            fn bind<A,R>(sink: &{sink}(R,A)->R) -> fn(Packet<R>,Packet<A>)->R {{
+                move |acc:Packet<R>, item:Packet<A>| {{ {body} }}
+            }}");
+        assert_callback_check(registry(&[("core.base.protocols", drop_protocol), ("client", &source)]),
+            accepted, &source);
+    }
+}
+
+
+#[test]
 fn a_matched_temporary_retires_only_the_payload_that_stays_in_the_callback() {
     let protocol = "public type Drop is protocol { fn drop(&mut self); };";
     for (drop_body, can_retire) in [("", true), ("@intrinsic(\"syscall0\", self.n);", false), ("later();", false)] {

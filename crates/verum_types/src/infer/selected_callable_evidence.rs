@@ -568,8 +568,8 @@ impl TypeChecker {
         true
     }
 
-    /// Destructuring an owned record with one affine field transfers that
-    /// field into the return value. The selected body has no remaining owner
+    /// Destructuring an affine record can transfer its sole field into
+    /// the return value. The selected body has no remaining owner
     /// to retire until the returned value's own consumer reaches its boundary.
     fn returns_entire_affine_field(&mut self, function: &FunctionDecl, instance: &CallInstance) -> bool {
         let [parameter] = function.params.as_slice() else { return false; };
@@ -594,7 +594,13 @@ impl TypeChecker {
         let Some(Expr { kind: ExprKind::Path(result), .. }) = block.expr.as_deref() else { return false; };
         let Some(Type::Record(members)) = self.expand_generic_to_record(receiver) else { return false; };
         result.as_ident().is_some_and(|binding| &binding.name == name)
-            && members.len() == 1 && members.get(&field.name.name).is_some_and(|ty| self.type_contains_affine(ty))
+            && members.len() == 1 && members.get(&field.name.name).is_some_and(|ty| {
+                self.type_contains_affine(ty)
+                    || self.conversion_nominal_head(receiver).and_then(|(name, _)|
+                        self.source_type_registration.completed_declaration(&name))
+                        .is_some_and(|decl| decl.resource_modifier == Some(verum_ast::ResourceModifier::Affine))
+                        && instance.result.as_ref().is_some_and(|result| self.returned_input_type_matches(ty, result))
+            })
     }
 
     /// Parameters stored directly in the fresh result of a record constructor.
@@ -755,6 +761,7 @@ impl TypeChecker {
         }
         let tail = super::callable_cleanup::plain_tail(body);
         let transferred_after_stores = self.parameter_after_scalar_stores(body, params, inputs);
+        let transferred_call = self.transferred_call_parameters(tail);
         let result = self.unifier.apply(result);
         let stored = self.returned_record_bindings(tail, &result, params.iter().filter_map(|p| binding(&p.pattern)));
         let tuple_owner = self.returned_tuple_owner(tail, &result);
@@ -770,6 +777,7 @@ impl TypeChecker {
             if let Some(binding) = binding(&parameter.pattern) {
                 if matches!(&tail.kind, ExprKind::Path(path) if path.as_ident().is_some_and(|id| &id.name == binding))
                     && self.returned_input_type_matches(&ty, &result) { continue; }
+                if transferred_call.as_ref().is_some_and(|names| names.contains(binding)) { continue; }
                 if transferred_after_stores == Some(binding)
                     && self.returned_copy_keeps_callables(&ty, &result, site) { continue; }
                 if self.tuple_transfers_input(tuple_owner.as_ref(), binding, &ty) { continue; }
@@ -802,6 +810,50 @@ impl TypeChecker {
         } else {
             *bound = PropertyRequirement::Unrestricted;
         }
+    }
+
+    /// The call takes each field by value. A projection cannot divert control
+    /// while a later parameter is still waiting to be transferred.
+    fn transferred_call_parameters(&mut self, value: &Expr) -> Option<Set<Text>> {
+        use super::write_places::unparen;
+        let ExprKind::Call { func, args, .. } = &value.kind else { return None; };
+        let operation = unparen(func);
+        let base = match &operation.kind {
+            ExprKind::Path(_) => operation,
+            ExprKind::Unary { op: UnOp::Deref, expr } => {
+                let target = unparen(expr);
+                let ty = self.type_registry.lookup_expr(target.span)?;
+                if !matches!(self.place_reference_head(ty, target.span).ok()?,
+                    Type::Reference { mutable: false, .. } | Type::CheckedReference { mutable: false, .. })
+                    || self.deref_adjustments.contains_key(&operation.span)
+                { return None; }
+                target
+            }
+            _ => return None,
+        };
+        if !matches!(&base.kind, ExprKind::Path(path) if path.as_ident().is_some())
+            || args.is_empty() || args.len() > MAX_SOURCE_CALL_STEPS
+        { return None; }
+        let signature = self.type_registry.lookup_call_target(value.span)
+            .or_else(|| self.type_registry.lookup_expr(operation.span))?.clone();
+        let Type::Function { params, .. } = self.normalize_type(&signature) else { return None; };
+        if params.len() != args.len() { return None; }
+        let mut owners = Set::new();
+        for (arg, expected) in args.iter().zip(params) {
+            let arg = unparen(arg);
+            let ExprKind::MethodCall { receiver, args, type_args, .. } = &arg.kind else { return None; };
+            if !args.is_empty() || !type_args.is_empty() || self.deref_adjustments.contains_key(&arg.span)
+                || self.deref_adjustments.contains_key(&receiver.span)
+            { return None; }
+            let ExprKind::Path(path) = &receiver.kind else { return None; };
+            let name = &path.as_ident()?.name;
+            let call = self.consuming_parameter_call(arg, name)?;
+            if !self.returned_input_type_matches(call.instance.result.as_ref()?, &expected)
+                || !owners.insert(name.clone()) || !has_explicit_source_semantics(&call.target.1)
+                || !self.returns_entire_affine_field(&call.target.1, &call.instance)
+            { return None; }
+        }
+        Some(owners)
     }
 
     fn consuming_parameter_call(&self, tail: &Expr, binding: &Text) -> Option<CallObligation> {
