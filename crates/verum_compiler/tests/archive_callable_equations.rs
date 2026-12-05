@@ -17,6 +17,8 @@ mod retained_cursor_items;
 mod projected_field_storage;
 #[path = "fixtures/nominal_prefix_defaults.rs"]
 mod nominal_prefix_defaults;
+#[path = "fixtures/archived_scalar_protocols.rs"]
+mod archived_scalar_protocols;
 #[path = "fixtures/method_callback_projections.rs"]
 mod method_callback_projections;
 #[path = "fixtures/reborrowed_field_calls.rs"]

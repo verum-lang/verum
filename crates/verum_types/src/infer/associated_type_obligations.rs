@@ -515,6 +515,22 @@ impl TypeChecker {
             seen.push((subject.clone(), bound.clone()));
             let name = self.path_to_string(&bound.protocol);
             self.ensure_stdlib_type_loaded_transitive(&name);
+            // Scalars have no nominal declaration to trigger lazy loading of
+            // their published implementations. The obligation still needs
+            // the same selected implementation as an eager import.
+            let scalar = self.core_metadata.as_ref().and_then(|_| {
+                self.protocol_checker.read().builtin_source_receiver_name(&subject)
+            });
+            if let Some(scalar) = scalar {
+                let spellings = verum_common::well_known_types::type_names::primitive_identity_spellings(&scalar);
+                let names = std::iter::once(scalar.as_str())
+                    .chain(spellings.iter().copied().filter(|name| *name != scalar.as_str()));
+                for name in names {
+                    for dependency in self.register_stdlib_impls_for_target(&name.into()) {
+                        self.ensure_stdlib_type_loaded_transitive(&dependency);
+                    }
+                }
+            }
             self.load_source_bound_implementations(&subject, &bound, assumptions, callables, span)?;
             let expanded = self.staged_proof_receiver(&subject, span)?;
             let proof_receiver = expanded.as_ref().unwrap_or(&subject);
