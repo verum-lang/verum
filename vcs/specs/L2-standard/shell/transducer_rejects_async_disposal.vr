@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E400
+// @tags: shell, transducer, reducer, drop, async
+module shell_async_disposal;
+
+mount core.base.iterator.{Reducer, ReduceResult};
+mount core.base.protocols.Drop;
+mount core.shell.transducer.drain;
+
+type Handle is { value: Int };
+async fn pause() {}
+implement Drop for Handle {
+    fn drop(&mut self) { pause(); }
+}
+
+fn discard(acc: (), item: Handle) -> ReduceResult<()> { drain(acc, item) }
+fn invalid() -> Reducer<Handle, ()> { discard }

@@ -71,7 +71,9 @@ fn exercise_identity_law() {
 fn exercise_endpoints() {
     // transduce_into with a counter sink — counts elements that survive
     let t: Transducer<Int, Int> = filtering(|x| *x > 0);
-    let total: Int = transduce_into([1, -1, 2, -3, 4], t, 0, counter());
+    let inputs: List<Int> = [1, -1, 2, -3, 4];
+    let count: Reducer<Int, Int> = counter;
+    let total: Int = transduce_into(inputs, t, 0, count);
     let _ = total;
 }
 

@@ -1,0 +1,42 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: shell, transducer, reducer, drop
+module shell_discarding_sinks;
+
+mount core.base.iterator.{Reducer, ReduceResult};
+mount core.base.protocols.Drop;
+mount core.shell.transducer.{counter, drain, identity, transduce_into};
+
+static mut DROPS: Int = 0;
+
+type Ticket is { weight: Int };
+implement Drop for Ticket {
+    fn drop(&mut self) { unsafe { DROPS += self.weight; } }
+}
+
+fn probe_count() -> Int {
+    let inputs: List<Int> = [4, 8, 3];
+    let step: Reducer<Int, Int> = counter;
+    transduce_into(inputs, identity<Int>(), 70, step)
+}
+
+fn probe_drain() -> Int {
+    unsafe { DROPS = 0; }
+    let step: Reducer<Int, ()> = drain;
+    let number: ReduceResult<()> = step((), 73);
+    let first: ReduceResult<()> = drain((), Ticket { weight: 7 });
+    let second: ReduceResult<()> = drain((), Ticket { weight: 3 });
+    match (number, first, second) {
+        (ReduceResult.Continue(_), ReduceResult.Continue(_), ReduceResult.Continue(_)) => {
+            if unsafe { DROPS == 10 } { 73 } else { 1 }
+        },
+        _ => 2,
+    }
+}
+
+fn main() {
+    assert_eq(probe_count(), 73);
+    assert_eq(probe_drain(), 73);
+}

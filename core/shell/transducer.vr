@@ -86,14 +86,14 @@ public fn list_appender<A>() -> Reducer<A, List<A>> {
     |acc: List<A>, x: A| { acc.push(x); ReduceResult.Continue(acc) }
 }
 
-/// Counting reducer — discards values, returns the count.
-public fn counter<A>() -> Reducer<A, Int> {
-    |acc: Int, _x: A| ReduceResult.Continue(acc + 1)
+/// Count one item and release it. Pass `counter` as the sink of a numeric fold.
+public fn counter<A>(acc: Int, _item: A) -> ReduceResult<Int> {
+    ReduceResult.Continue(acc + 1)
 }
 
-/// Identity-discard reducer — used as the unit element for compose() proofs.
-public fn drain<A>() -> Reducer<A, ()> {
-    |acc: (), _x: A| ReduceResult.Continue(acc)
+/// Release one item and continue with the unit accumulator.
+public fn drain<A>(acc: (), _item: A) -> ReduceResult<()> {
+    ReduceResult.Continue(acc)
 }
 
 // =============================================================================
