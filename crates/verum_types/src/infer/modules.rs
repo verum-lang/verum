@@ -17467,7 +17467,8 @@ impl TypeChecker {
                             let scoped = tc.selected_scoped_inputs(span)?;
                             let bounded = borrowed_deref_target.is_none()
                                 && parameters.is_some_and(|params| params.len() == args.len())
-                                && tc.scoped_receiver_has_no_other_loans(span, parameters, &scoped)?;
+                                && (tc.scoped_receiver_has_no_other_loans(span, parameters, &scoped)?
+                                    || tc.scoped_receiver_has_observed_inputs(span, args, parameters.unwrap_or_default(), &scoped)?);
                             let receiver_writes = borrow.map(|(expr, mutable, ty)| (expr, mutable, ty, fields, bounded));
                             tc.retain_possible_call_writes(args, parameters, None, receiver_writes, &scoped)?;
                         }

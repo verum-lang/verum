@@ -78,6 +78,31 @@ impl TypeChecker {
         Ok(true)
     }
 
+    /// A scoped mutation may put any of its evaluated inputs into the receiver.
+    /// The write pass retains their complete bounds in every possible destination.
+    pub(super) fn scoped_receiver_has_observed_inputs(
+        &self, call: Span, arguments: &[verum_ast::Expr], parameters: &[Type], scoped: &ScopedBorrowOperands,
+    ) -> Result<bool> {
+        if !scoped.receiver || arguments.len() != parameters.len()
+            || !matches!(self.type_registry.lookup_call_target(call),
+                Some(Type::Function { contexts, .. }) if contexts.as_ref().is_none_or(|inputs| inputs.is_empty()))
+        {
+            return Ok(false);
+        }
+        for (argument, parameter) in arguments.iter().zip(parameters) {
+            let head = self.place_reference_head(parameter, argument.span)?;
+            if matches!(head, Type::Pointer { .. } | Type::VolatilePointer { .. }
+                | Type::UnsafeReference { .. } | Type::DynProtocol { .. })
+                || self.is_callable_value(&head)
+                || self.deref_adjustments.contains_key(&argument.span)
+                || self.may_supply_call_borrow(&head) && !self.observed_known_owned_payload(argument)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     /// A scoped callee can return or store loans already held by the input.
     /// Results and writes use the same observed bound for each possible referent.
     pub(super) fn scoped_argument_loans(

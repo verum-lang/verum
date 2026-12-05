@@ -3339,3 +3339,43 @@ fn shared_input_stored_in_a_data_constructor_keeps_its_referent() {
         "{failures:?}"
     );
 }
+
+#[test]
+fn scoped_receivers_preserve_both_checked_owned_inputs() {
+    let memory = include_str!("../../../core/base/memory.vr");
+    let replace = declaration(memory, "replace");
+    let pair = "mount core.base.memory.replace;
+        type Pair<A,B> is {first:A, last:B};
+        implement<A,B> Pair<A,B> {
+            fn exchange(@noescape &mut self, a:A, b:B)->(A,B) {
+                let old_a=replace(&mut self.first,a);
+                let old_b=replace(&mut self.last,b);
+                (old_a,old_b)
+            }
+        }";
+    for (client, error) in [
+        ("fn preserve<A,B>(a:A,b:B,c:A,d:B)->Pair<A,B> {
+            let mut out=Pair{first:a,last:b};drop(out.exchange(c,d));out
+        }", None),
+        ("fn borrow(a:&Int,b:&Int,c:&Int,d:&Int)->(&Int,&Int) {
+            let mut out=Pair{first:a,last:b};let old=out.exchange(c,d);(old.0,out.last)
+        }", None),
+        ("fn bad_first(a:&Int,b:&Int)->&Int {
+            let mut out=Pair{first:a,last:b};{let short=3;out.exchange(&short,b);};out.first
+        }", Some("short")),
+        ("fn bad_last(a:&Int,b:&Int)->&Int {
+            let mut out=Pair{first:a,last:b};{let short=3;out.exchange(a,&short);};out.last
+        }", Some("short")),
+        ("fn alias(mut a:Int,b:&Int)->Int {
+            let mut out=Pair{first:&a,last:b};out.exchange(&a,b);a=12;*out.first
+        }", Some("borrow")),
+    ] {
+        let source = format!("{pair} {client}");
+        let found = registered_errors([("core.base.memory", replace.into()), ("consumer", source.into())]);
+        if let Some(expected) = error {
+            assert!(found.iter().any(|message| message.contains(expected)), "{client}: {found:?}");
+        } else {
+            assert!(found.is_empty(), "{client}: {found:?}");
+        }
+    }
+}

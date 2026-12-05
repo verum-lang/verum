@@ -1,0 +1,37 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, references
+module held_pair_inputs;
+
+type Pair<A, B> is { first: A, last: B };
+
+implement<A, B> Pair<A, B> {
+    fn exchange(@noescape &mut self, new_first: A, new_last: B) -> (A, B) {
+        let old_first = replace(&mut self.first, new_first);
+        let old_last = replace(&mut self.last, new_last);
+        (old_first, old_last)
+    }
+}
+
+fn replaced<A, B>(a: A, b: B, c: A, d: B) -> Pair<A, B> {
+    let mut output = Pair { first: a, last: b };
+    let old = output.exchange(c, d);
+    drop(old);
+    output
+}
+
+fn probe_transfer() -> Int {
+    let first = 10;
+    let last = 20;
+    let one = 31;
+    let two = 42;
+    let mut pair = Pair { first: &first, last: &last };
+    let old = pair.exchange(&one, &two);
+    if *old.0 != 10 || *old.1 != 20 { return 1; }
+    if *pair.first != 31 || *pair.last != 42 { return 2; }
+    let wrapper = replaced(&first, &last, &one, &two);
+    *wrapper.first + *wrapper.last
+}
+
+fn main() { assert_eq(probe_transfer(), 73); }

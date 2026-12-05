@@ -3704,7 +3704,7 @@ impl TypeChecker {
         Ok(true)
     }
 
-    fn is_callable_value(&self, ty: &Type) -> bool {
+    pub(super) fn is_callable_value(&self, ty: &Type) -> bool {
         match ty {
             Type::Function { .. } => true,
             Type::Var(var) => self.unifier.rigid_fn_bound_ref(*var).is_some(),
@@ -3788,6 +3788,7 @@ impl TypeChecker {
         let mut destinations = List::new();
         let mut unknown_write = None;
         let mut unknown_raw_write = None;
+        let mut unknown_write_can_alias_local = false;
         let bound_receiver = receiver.is_some_and(|(_, _, _, _, bounded)| bounded);
         let mut bounded_place = None;
         for (argument, receiver_mode, declared, is_callee, fields, scoped_input) in receiver.into_iter()
@@ -3914,6 +3915,7 @@ impl TypeChecker {
                     || !self.ctx.env.is_copied_callable_slot(origin.binding));
                 if origins.len() != count {
                     unknown_write = Some(argument.span);
+                    unknown_write_can_alias_local = true;
                     self.refinement_evidence.invalidate_write(&[]);
                 }
             }
@@ -3935,6 +3937,12 @@ impl TypeChecker {
                 let retains_shared = !writes_payload || self.may_retain_shared_loan(storage);
                 if origins.is_empty() {
                     unknown_write = Some(argument.span);
+                    // An owned generic input can mutate caller storage. With an
+                    // empty observed bound it cannot reach an inline local being
+                    // initialized in this activation.
+                    let independent = bound_receiver && mode.is_none() && !is_callee
+                        && self.owned_generic_bounds(argument, &head).is_some_and(|loans| loans.is_empty());
+                    unknown_write_can_alias_local |= !independent;
                     // The argument's own opaque payload was actually passed.
                     // It may share writable backing storage after ordinary
                     // value-copy. A callable's environment is separate from
@@ -4012,7 +4020,8 @@ impl TypeChecker {
         // Even when only particular fields are written, the method can copy a
         // loan from a sibling. Preserve the whole receiver's old payload once.
         let bounded_place = bounded_place.filter(|owner| {
-            unknown_write.is_none() && unknown_raw_write.is_none()
+            (unknown_write.is_none() || !unknown_write_can_alias_local && !self.ctx.env.is_incoming_referent(owner.binding))
+                && unknown_raw_write.is_none()
                 && destinations.iter().any(|(target, _, _, exact)| *exact && target.binding == owner.binding
                     && target.fields.starts_with(&owner.fields))
                 && self.ctx.env.preserve_scoped_receiver_bounds(owner)
@@ -4029,6 +4038,7 @@ impl TypeChecker {
                 .map(|(source, _)| source.clone()).collect();
             if incoming.is_empty() { continue; }
             self.check_input_storage_retention(&incoming, &destination, span)?;
+            if bounded { self.ctx.env.insert_owned_slot_origins(&destination, &incoming); }
             let region = self.ctx.env.storage_loan_region(destination.binding)
                 .ok_or(crate::TypeError::UnknownRecordOrigin { span })?;
             self.retain_origins_in_region(&incoming, region, span)?;
