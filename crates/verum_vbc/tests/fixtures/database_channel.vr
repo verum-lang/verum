@@ -5,7 +5,7 @@ fn counted_wake(data: &unsafe Byte) { unsafe { WAKE_COUNT += 1; } }
 fn counted_clone(data: &unsafe Byte) -> RawWaker {
     RawWaker.new(data, RawWakerVTable.new(counted_clone, counted_wake, counted_wake, noop_drop))
 }
-fn counted_waker() -> Waker { Waker.from_raw(counted_clone(0 as &unsafe Byte)) }
+fn counted_waker() -> Waker { unsafe { Waker.from_raw(counted_clone(0 as &unsafe Byte)) } }
 
 async fn one_reply() -> Result<Int, RecvError> {
     let (sender, receiver) = oneshot<Int>();

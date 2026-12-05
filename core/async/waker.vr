@@ -113,26 +113,12 @@ public type affine Waker is {
 };
 
 implement Waker {
-    // Create waker from raw waker.  `unsafe` because the caller is
-    // responsible for the data-pointer convention encoded in the
-    // vtable's clone/wake/drop slots.
-    //
-    // **Inlined record construction**: the historical
-    // `unsafe fn from_raw(raw: RawWaker) -> Waker { Waker { raw: raw } }`
-    // form crashed downstream `.will_wake` / `.clone` /
-    // `.wake_by_ref` callers because the `from_raw` body's record-
-    // construction-then-return path materialised the Waker into a
-    // register that the caller's frame-merge step then over-wrote
-    // with Unit before reading the field.  The
-    // `public fn from_raw(raw: RawWaker) -> Waker` form below — same
-    // logical body, no `unsafe` block wrapping the literal — produces
-    // the correct record value at the call site.  The `unsafe`
-    // wrapper was historically retained on the assumption that the
-    // raw-pointer convention demanded explicit acknowledgement; the
-    // contract still does, but the convention is enforced via the
-    // RawWaker's `&unsafe Byte` data field type at the type system
-    // layer, not the function modifier.
-    public fn from_raw(raw: RawWaker) -> Waker {
+    /// Takes ownership of one raw notification handle.
+    /// The caller guarantees the data and callbacks remain valid for every
+    /// live handle, including handles retained after the creating poll returns.
+    /// Clone supplies an independent handle, wake_by_ref preserves it, and
+    /// either wake or drop consumes one handle.
+    public unsafe fn from_raw(raw: RawWaker) -> Waker {
         Waker { raw: raw }
     }
 

@@ -9,9 +9,9 @@ fn observed_clone(data: &unsafe Byte) -> RawWaker {
 async fn probe_permits() -> Int {
     let sem = AsyncSemaphore.new(1);
     let held = match sem.acquire().await { Result.Ok(permit) => permit, Result.Err(_) => return -1 };
-    let w1 = Waker.from_raw(observed_clone(1 as &unsafe Byte));
-    let w2 = Waker.from_raw(observed_clone(2 as &unsafe Byte));
-    let w3 = Waker.from_raw(observed_clone(3 as &unsafe Byte));
+    let w1 = unsafe { Waker.from_raw(observed_clone(1 as &unsafe Byte)) };
+    let w2 = unsafe { Waker.from_raw(observed_clone(2 as &unsafe Byte)) };
+    let w3 = unsafe { Waker.from_raw(observed_clone(3 as &unsafe Byte)) };
     let mut cx1 = Context.from_waker(&w1);
     let mut cx2 = Context.from_waker(&w2);
     let mut cx3 = Context.from_waker(&w3);

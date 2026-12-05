@@ -6976,10 +6976,12 @@ impl TypeChecker {
         let previous = self.source_type_registration.direct_callee.replace(callee.span);
         let prepared = self.prepare_expr_call(expr);
         self.source_type_registration.direct_callee = previous;
-        match prepared? {
+        let result = match prepared? {
             CallPreparation::Inferred(result) => Ok(result),
             CallPreparation::Apply(prepared) => self.apply_expr_call(expr, prepared),
-        }
+        }?;
+        self.check_selected_unsafe_call(expr.span)?;
+        Ok(result)
     }
 
     fn prepare_expr_call(&mut self, expr: &Expr) -> Result<CallPreparation> {

@@ -1521,7 +1521,7 @@ impl<'s> CompilationPipeline<'s> {
                 return_type: Text::from("()"),
                 contexts: List::new(),
                 is_async: false,
-                is_unsafe: false,
+                is_unsafe: declaration.is_unsafe,
                 intrinsic_id: if cached_func.is_intrinsic {
                     Maybe::Some(0) // Placeholder - actual ID would come from intrinsic_name
                 } else {

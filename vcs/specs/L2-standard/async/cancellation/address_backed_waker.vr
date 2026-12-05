@@ -31,7 +31,7 @@ fn clone_different_ref(data: &unsafe Byte) -> RawWaker { RawWaker.new(data, DIFF
 static DIFFERENT_WAKE: RawWakerVTable = RawWakerVTable.new(clone_different_wake, record_alternate, NOTIFY, release);
 static DIFFERENT_REF: RawWakerVTable = RawWakerVTable.new(clone_different_ref, CONSUME, record_alternate, release);
 
-fn make(data: &unsafe Byte, table: RawWakerVTable) -> Waker { Waker.from_raw(RawWaker.new(data, table)) }
+fn make(data: &unsafe Byte, table: RawWakerVTable) -> Waker { unsafe { Waker.from_raw(RawWaker.new(data, table)) } }
 static ORIGINAL: Waker = make(&FIRST as &unsafe Byte, CALLBACKS);
 static CLONED: Waker = ORIGINAL.clone();
 static SAME: Waker = make(&FIRST as &unsafe Byte, CALLBACKS);

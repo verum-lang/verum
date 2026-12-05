@@ -1121,8 +1121,11 @@ public unsafe fn fill<T>(ptr: &mut T, val: Byte, count: Int) {
     core.intrinsics.memory.memset(ptr as *mut Byte, val, size);
 }
 
-/// Zero memory.
-public fn zero<T>(ptr: &mut T, count: Int) {
+/// Write zero bytes to `count` consecutive values. The caller supplies an
+/// exclusively writable allocation of that extent and guarantees the resulting
+/// bit pattern is valid for T. The count must be nonnegative and its byte
+/// count must fit in Int. Replaced values are not dropped.
+public unsafe fn zero<T>(ptr: &mut T, count: Int) {
     fill(ptr, 0, count);
 }
 

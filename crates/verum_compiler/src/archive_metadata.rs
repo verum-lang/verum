@@ -1860,7 +1860,7 @@ fn register_module_metadata(
             is_async: fn_desc
                 .properties
                 .contains(verum_vbc::types::PropertySet::ASYNC),
-            is_unsafe: false,
+            is_unsafe: fn_desc.source_signature.as_ref().is_some_and(|source| source.is_unsafe),
             intrinsic_id: Maybe::None,
             parent_type: declaring_parent.clone(),
             impl_generic_names,

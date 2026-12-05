@@ -16999,7 +16999,9 @@ impl TypeChecker {
             if let Some(name) = receiver_name {
                 checker.borrow_tracker.end_two_phase_borrow(name);
             }
-            result
+            let result = result?;
+            checker.check_selected_unsafe_call(span)?;
+            Ok(result)
         })
     }
 
@@ -17438,7 +17440,10 @@ impl TypeChecker {
     pub(super) fn register_selected_protocol_member(
         &mut self, span: Span, signature: &Type, method: &crate::protocol::ProtocolMethod,
         protocol: &Text, arguments: &[Type], receiver: &Type, expression: &Expr,
-    ) -> Option<crate::type_registry::BoundMember> {
+    ) -> Result<Option<crate::type_registry::BoundMember>> {
+        if method.scope.as_ref().is_some_and(|scope| scope.requires_unsafe) {
+            self.require_unsafe_callable(&method.name, span)?;
+        }
         let selected = method.receiver_kind().map(|kind| crate::type_registry::BoundMember {
             protocol: protocol.clone(),
             arguments: arguments.iter().map(|argument| self.unifier.apply(argument)).collect(),
@@ -17447,8 +17452,8 @@ impl TypeChecker {
             kind,
             parameter: self.incoming_protocol_parameter(expression),
         });
-        self.type_registry.register_bound_member_target(span, self.unifier.apply(signature),
-            method, Some(receiver), selected)
+        Ok(self.type_registry.register_bound_member_target(span, self.unifier.apply(signature),
+            method, Some(receiver), selected))
     }
 
     fn resolve_method_from_bounds(
@@ -17502,7 +17507,7 @@ impl TypeChecker {
         let result = self.unifier.apply(return_type);
         let kind = selected.method.receiver_kind();
         let member = self.register_selected_protocol_member(span, &signature, &selected.method,
-            &selected.owner, &selected.arguments, receiver, object);
+            &selected.owner, &selected.arguments, receiver, object)?;
         Ok(Some(InferResult::method(result, kind).with_bound_member(member)))
     }
 
@@ -19601,7 +19606,7 @@ impl TypeChecker {
                                     declaration, &recv_ty, bound, &bounds, type_args, receiver, args, span,
                                 )?;
                                 let member = self.register_selected_protocol_member(span, &instantiated_method_ty,
-                                    declaration, &selected.owner, &selected.arguments, &recv_ty, receiver);
+                                    declaration, &selected.owner, &selected.arguments, &recv_ty, receiver)?;
 
                                 // Check arguments against parameter types
                                 if let Type::Function {
@@ -21355,7 +21360,7 @@ impl TypeChecker {
                                         &applied, &subject, bound, &receiver_bounds, type_args, object, args, span,
                                     )?;
                                     let member = self.register_selected_protocol_member(span, &method_ty, &applied,
-                                        &protocol.name, &bound.args, &subject, object);
+                                        &protocol.name, &bound.args, &subject, object)?;
 
                                     // Type check arguments against method signature
                                     if let Type::Function {
@@ -21989,7 +21994,7 @@ impl TypeChecker {
                             let resolved_return = self.unifier.apply(return_type);
                             let kind = proto_method.receiver_kind();
                             let member = self.register_selected_protocol_member(span, &method_ty, proto_method,
-                                &protocol.name, owner_arguments, &protocol_lookup_ty, object);
+                                &protocol.name, owner_arguments, &protocol_lookup_ty, object)?;
                             return Ok(Some(InferResult::method(resolved_return, kind).with_bound_member(member)));
                         }
                     }

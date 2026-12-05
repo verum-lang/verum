@@ -1,0 +1,10 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E707
+// @tags: async, waker, memory-safety
+
+module unchecked_raw_waker;
+mount core.async.waker.{RawWaker, Waker};
+
+fn unchecked(raw: RawWaker) -> Waker { Waker.from_raw(raw) }
+fn main() {}

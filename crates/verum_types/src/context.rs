@@ -289,6 +289,8 @@ impl ReturnedValue {
 pub struct TypeScheme {
     /// Source identity is retained independently of fresh generic variables.
     pub(crate) callable_source: Option<(Text, Shared<verum_ast::FunctionDecl>)>,
+    /// Older descriptors can carry the unsafe obligation without a source header.
+    pub(crate) unsafe_descriptor_name: Option<Text>,
     /// A directly declared receiver method takes precedence over protocol entries in the dispatch cache.
     pub(crate) declared_inherent: bool,
     /// The lexical protocol implementation that supplied this callable. Its
@@ -520,6 +522,13 @@ impl InstantiatedScheme {
 }
 
 impl TypeScheme {
+    pub(crate) fn unsafe_callable_name(&self) -> Option<&Text> {
+        self.callable_source.as_ref()
+            .filter(|(_, declaration)| declaration.is_unsafe)
+            .map(|(_, declaration)| &declaration.name.name)
+            .or(self.unsafe_descriptor_name.as_ref())
+    }
+
     /// Only a source-selected free function or inherent method can impose
     /// body-derived obligations on its caller. A protocol owns its own contract.
     pub(crate) fn referent_overwrites(&self, inherent: bool) -> List<ReferentOverwrite> {
@@ -752,6 +761,7 @@ impl TypeScheme {
             value_parameters: List::new(),
             universe_params: List::new(),
             callable_source: None,
+            unsafe_descriptor_name: None,
             declared_inherent: false,
             protocol_implementation: None,
             receiver_writes: List::new(),

@@ -60,7 +60,7 @@ fn poll_count(future: &mut WriteFuture<Writer>, waker: &Waker) -> Int {
 
 fn probe_partial_write() -> Int {
     let before = WAKES.load(MemoryOrdering.SeqCst);
-    let waker = Waker.from_raw(RawWaker.new(&BYTE as &unsafe Byte, CALLBACKS));
+    let waker = unsafe { Waker.from_raw(RawWaker.new(&BYTE as &unsafe Byte, CALLBACKS)) };
     let mut future = write_async(Writer {attempt:0, first:List.new()}, bytes());
     if poll_count(&mut future, &waker) != -1 { return 11; }
     if poll_count(&mut future, &waker) != -1 { return 12; }

@@ -79,6 +79,7 @@ enum StaticInputs {
 #[derive(Debug, Clone)]
 struct CallTarget {
     ty: Type,
+    unsafe_name: Option<Text>,
     declaration: Option<CallableDeclaration>,
     explicit_inputs: StaticInputs,
     declared_receiver: Option<Type>,
@@ -552,6 +553,7 @@ impl TypeRegistry {
             });
         let inputs = if explicit_inputs { StaticInputs::Explicit } else { StaticInputs::Unknown };
         self.record_call_target(span, ty, scheme.callable_source.clone(), inputs, None, scheme.returned_value.clone(), None, constructed_value, None);
+        self.record_callable_safety(span, scheme);
     }
 
     /// A source protocol is an open family. Its checked calling convention
@@ -623,6 +625,7 @@ impl TypeRegistry {
             Some(Type::Reference { inner: Box::new(receiver), mutable })
         });
         self.record_call_target(span, ty, scheme.callable_source.clone(), StaticInputs::Unknown, declared_receiver, scheme.returned_value.clone(), None, None, None);
+        self.record_callable_safety(span, scheme);
         if let Some(target) = self.call_targets.get_mut(&span) {
             target.consuming_source_receiver = consuming_receiver.filter(|_| target.declaration.is_some());
         }
@@ -683,6 +686,7 @@ impl TypeRegistry {
         let bound_member = bound_member.filter(|selected| !span.is_empty()
             && previous.is_none_or(|target| target.ty == ty && target.bound_member.as_ref() == Some(selected)));
         self.call_targets.insert(span, CallTarget {
+            unsafe_name: previous.and_then(|selected| selected.unsafe_name.clone()),
             ty,
             declaration,
             explicit_inputs: agreed,
@@ -697,6 +701,18 @@ impl TypeRegistry {
 
     pub(crate) fn callable_declaration(&self, span: Span) -> Option<&CallableDeclaration> {
         self.call_targets.get(&span)?.declaration.as_ref()
+    }
+
+    fn record_callable_safety(&mut self, span: Span, scheme: &crate::TypeScheme) {
+        if let Some(name) = scheme.unsafe_callable_name()
+            && let Some(target) = self.call_targets.get_mut(&span)
+        {
+            target.unsafe_name = Some(name.clone());
+        }
+    }
+
+    pub(crate) fn unsafe_callable_name(&self, span: Span) -> Option<&Text> {
+        self.call_targets.get(&span)?.unsafe_name.as_ref()
     }
 
     pub(crate) fn bound_member(&self, span: Span) -> Option<&BoundMember> {

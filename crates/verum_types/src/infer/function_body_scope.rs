@@ -5,6 +5,29 @@ use verum_ast::{FunctionDecl, ty::GenericParamKind};
 use verum_common::List;
 
 impl TypeChecker {
+    pub(super) fn allows_unsafe_operation(&self) -> bool {
+        self.in_unsafe_context || self.source_type_registration.unsafe_function_body
+            == Some(self.borrow_tracker.current_closure_id())
+    }
+
+    pub(super) fn require_unsafe_callable(&self, name: &str, span: verum_ast::Span) -> Result<()> {
+        if self.allows_unsafe_operation() {
+            return Ok(());
+        }
+        Err(crate::TypeError::OtherWithCodeSpanned {
+            code: "E707".into(),
+            msg: format!("using unsafe function `{name}` requires an unsafe block").into(),
+            span,
+        })
+    }
+
+    pub(super) fn check_selected_unsafe_call(&self, span: verum_ast::Span) -> Result<()> {
+        if let Some(name) = self.type_registry.unsafe_callable_name(span) {
+            self.require_unsafe_callable(name, span)?;
+        }
+        Ok(())
+    }
+
     /// Named bodies have independent move/borrow and callable state. Moving
     /// this state preserves the enclosing body without cloning its trackers.
     /// Declaration registries and the unifier remain shared across the check.

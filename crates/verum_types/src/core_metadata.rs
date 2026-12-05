@@ -113,6 +113,9 @@ fn validate_metadata_descriptors(metadata: &CoreMetadata) -> Result<(), Text> {
     NominalSourceOwners::default().admit(metadata)?;
     for descriptor in metadata.functions.values() {
         if let Some(signature) = &descriptor.source_signature {
+            if descriptor.is_unsafe && !signature.is_unsafe {
+                return Err("unsafe function descriptor has a safe source signature".into());
+            }
             if descriptor.parent_type.is_none()
                 && verum_ast::source_signature::checked_shared_receiver_origin(signature).is_some()
             {

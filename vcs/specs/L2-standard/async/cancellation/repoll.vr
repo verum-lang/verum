@@ -41,7 +41,7 @@ fn counted_vtable() -> RawWakerVTable {
     CALLBACKS
 }
 fn counted_waker(identity: Int) -> Waker {
-    Waker.from_raw(RawWaker.new(identity as &unsafe Byte, counted_vtable()))
+    unsafe { Waker.from_raw(RawWaker.new(identity as &unsafe Byte, counted_vtable())) }
 }
 
 fn reentrant_clone(data: &unsafe Byte) -> RawWaker {
@@ -125,7 +125,7 @@ fn main() {
 
     let reentrant_token = CancellationToken.new();
     REENTRANT_TOKEN = Maybe.Some(reentrant_token.clone());
-    let reentrant = Waker.from_raw(RawWaker.new(3 as &unsafe Byte, REENTRANT_CALLBACKS));
+    let reentrant = unsafe { Waker.from_raw(RawWaker.new(3 as &unsafe Byte, REENTRANT_CALLBACKS)) };
     let mut reentrant_cx = Context.from_waker(&reentrant);
     let mut reentrant_future = reentrant_token.cancelled();
     assert(reentrant_future.poll(&mut reentrant_cx).is_pending());

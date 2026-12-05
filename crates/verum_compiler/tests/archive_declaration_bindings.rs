@@ -37,8 +37,12 @@ fn metadata_with_alias(generic: bool, imported: &str, alias: bool) -> CoreMetada
             ("core", &consumer),
         ])
         .unwrap();
+    round_trip_metadata(&module)
+}
+
+fn round_trip_metadata(module: &verum_vbc::VbcModule) -> CoreMetadata {
     let module = verum_vbc::deserialize::deserialize_module(
-        &verum_vbc::serialize::serialize_module(&module).unwrap(),
+        &verum_vbc::serialize::serialize_module(module).unwrap(),
     )
     .unwrap();
     let mut builder = ArchiveBuilder::new();
@@ -51,6 +55,33 @@ fn metadata_with_alias(generic: bool, imported: &str, alias: bool) -> CoreMetada
         &verum_types::core_metadata::encode_metadata(&metadata).unwrap(),
     )
     .unwrap()
+}
+
+#[test]
+fn archived_unsafe_calls_and_function_values_keep_their_declaration_scope() {
+    let provider = Parser::new(r#"module core.provider;
+        public unsafe fn raw(value: Int) -> Int { value }
+        public type Handle is { public value: Int };
+        implement Handle { public unsafe fn build(value: Int) -> Handle { Handle { value } } }
+    "#).parse_module().unwrap();
+    let module = VbcCodegen::with_config(CodegenConfig::new("core.provider"))
+        .collect_owned_declaration_interface(&[("core.provider", &provider)]).unwrap();
+    let metadata = round_trip_metadata(&module);
+    let descriptor = metadata.functions.values().find(|fd| fd.name == "raw").unwrap();
+    assert!(descriptor.is_unsafe);
+    let mut conflicting = metadata.clone();
+    let function = conflicting.functions.values_mut().find(|fd| fd.name == "raw").unwrap();
+    function.source_signature.as_mut().unwrap().is_unsafe = false;
+    assert!(verum_types::core_metadata::encode_metadata(&conflicting).is_err());
+    for eager in [false, true] {
+        for expression in ["raw(73)", "let f = raw; f(73)", "Handle.build(73).value"] {
+            let imports = "mount core.provider.{raw, Handle};";
+            let refused = errors(&metadata, &format!("{imports} fn probe() -> Int {{ {expression} }}"), eager);
+            assert!(refused.iter().any(|e| e.contains("requires an unsafe block")), "{expression}: {refused:?}");
+            let allowed = errors(&metadata, &format!("{imports} fn probe() -> Int {{ unsafe {{ {expression} }} }}"), eager);
+            assert!(allowed.is_empty(), "{expression}: {allowed:?}");
+        }
+    }
 }
 
 fn errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<Text> {

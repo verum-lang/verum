@@ -32,7 +32,7 @@ implement Future for CallerWaker {
 }
 
 fn main() {
-    let waker = Waker.from_raw(RawWaker.new(&DATA as &unsafe Byte, CALLBACKS));
+    let waker = unsafe { Waker.from_raw(RawWaker.new(&DATA as &unsafe Byte, CALLBACKS)) };
     let mut state = yield_now();
     {
         let mut cx = Context.from_waker(&waker);

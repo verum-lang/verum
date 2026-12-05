@@ -14,7 +14,7 @@ fn charge(remaining: &mut usize, amount: usize) -> Option<()> {
 
 // A checked shared accessor that returns its stored reference is the same
 // projection as reading that field in the caller's borrowed-result proof.
-fn stored_field(checker: &TypeChecker, span: Span, result: &Type, subject: &Type) -> Option<Text> {
+pub(super) fn stored_field(checker: &TypeChecker, span: Span, result: &Type, subject: &Type) -> Option<Text> {
     if !matches!(result, Type::Reference { mutable: false, .. }) {
         return None;
     }
@@ -271,4 +271,213 @@ pub(super) fn observe(checker: &mut TypeChecker, body: &mut ReturnedValue) {
             body.nodes[index] = Node::Tuple(List::new());
         }
     }
+}
+
+impl TypeChecker {
+    /// A raw notification's owner supplies callbacks which retain and retire
+    /// the backing data. An independently retained handle can outlive the
+    /// original Waker and the Context from which it was read.
+    pub(in crate::infer) fn retains_owned_waker(&mut self, site: Span, result: &Type) -> bool {
+        self.check_owned_waker_clone(site, result).is_some()
+    }
+
+    fn check_owned_waker_clone(&mut self, site: Span, result: &Type) -> Option<()> {
+        let (name, []) = self.conversion_nominal_head(result)? else {
+            return None;
+        };
+        if name != "core.async.waker.Waker" {
+            return None;
+        }
+        let (owner, selected) = self.type_registry.callable_declaration(site)?.clone();
+        if owner != "core.async.waker"
+            || selected.name.name != "clone"
+            || !selected.generics.is_empty()
+            || !crate::infer::callable_properties::has_explicit_source_semantics(&selected)
+            || !matches!(selected.params.as_slice(), [p] if matches!(p.kind, FunctionParamKind::SelfRef))
+        {
+            return None;
+        }
+        let Type::Reference {
+            mutable: false,
+            inner,
+        } = self.type_registry.declared_receiver(site)?
+        else {
+            return None;
+        };
+        if !self.types_equivalent(inner, result) {
+            return None;
+        }
+        let (module, declaration) = self.source_receiver_declaration(result)?;
+        if module.path.to_string() != owner.as_str() || declaration.name.name != "Waker" {
+            return None;
+        }
+        let verum_ast::decl::TypeDeclBody::Record(fields) = &declaration.body else {
+            return None;
+        };
+        let [raw_slot] = fields.as_slice() else {
+            return None;
+        };
+        if raw_slot.name.name != "raw"
+            || !matches!(raw_slot.visibility, verum_ast::decl::Visibility::Private)
+        {
+            return None;
+        }
+        let mut remaining = MAX_RETURNED_VALUE_STEPS.checked_sub(module.ast.items.len())?;
+        let mut boundaries = 0;
+        for implementation in self.find_impl_blocks_for_type(&module.ast, "Waker") {
+            if !matches!(implementation.kind, verum_ast::decl::ImplKind::Inherent(_)) {
+                continue;
+            }
+            charge(&mut remaining, implementation.items.len())?;
+            for item in &implementation.items {
+                if let verum_ast::decl::ImplItemKind::Function(f) = &item.kind
+                    && f.name.name == "from_raw"
+                {
+                    if !f.is_unsafe {
+                        return None;
+                    }
+                    boundaries += 1;
+                }
+            }
+        }
+        if boundaries != 1 {
+            return None;
+        }
+        let FunctionBody::Block(block) = selected.body.as_ref()? else {
+            return None;
+        };
+        let (invoke, bindings) = block.stmts.split_last()?;
+        let [read_raw, read_table, read_callback] = bindings else {
+            return None;
+        };
+        let (raw_name, raw) = plain_local(read_raw)?;
+        let (table_name, table) = plain_local(read_table)?;
+        let (callback_name, callback) = plain_local(read_callback)?;
+        if !reads_waker_field(raw, None, "raw")
+            || !reads_waker_field(table, Some(raw_name), "vtable")
+            || !reads_waker_field(callback, Some(table_name), "clone")
+        {
+            return None;
+        }
+        charge(&mut remaining, block.stmts.len())?;
+        let mut locals = Map::new();
+        for stmt in bindings {
+            let (binding, value) = plain_local(stmt)?;
+            let ty = field_value(self, value, result, &locals, &mut remaining)?;
+            if !scoped_copy(self, &ty, site, &mut remaining)
+                || locals.insert(binding.clone(), ty).is_some()
+            {
+                return None;
+            }
+        }
+        let (fresh, value) = plain_local(invoke)?;
+        let ExprKind::Call {
+            func,
+            args,
+            type_args,
+        } = &unparen(value).kind
+        else {
+            return None;
+        };
+        let ExprKind::Path(callback) = &unparen(func).kind else {
+            return None;
+        };
+        if &callback.as_ident()?.name != callback_name {
+            return None;
+        }
+        if !type_args.is_empty() || locals.contains_key(fresh) {
+            return None;
+        }
+        let Type::Function {
+            params,
+            return_type,
+            contexts,
+            type_params,
+            ..
+        } = field_value(self, func, result, &locals, &mut remaining)?
+        else {
+            return None;
+        };
+        let ([argument], [formal]) = (args.as_slice(), params.as_slice()) else {
+            return None;
+        };
+        if !reads_waker_field(argument, Some(raw_name), "data") {
+            return None;
+        }
+        let input = field_value(self, argument, result, &locals, &mut remaining)?;
+        if !type_params.is_empty()
+            || contexts.as_ref().is_some_and(|c| !c.is_empty())
+            || !matches!(&input, Type::UnsafeReference {mutable: false, inner} if self.has_registered_scalar_storage(inner))
+            || !self.types_equivalent(&input, formal)
+        {
+            return None;
+        }
+        let ExprKind::Record {
+            path: record,
+            fields,
+            base: None,
+        } = &unparen(block.expr.as_deref()?).kind
+        else {
+            return None;
+        };
+        let [field] = fields.as_slice() else {
+            return None;
+        };
+        let ExprKind::Path(path) = &unparen(field.value.as_ref()?).kind else {
+            return None;
+        };
+        if !field.attributes.is_empty()
+            || &path.as_ident()?.name != fresh
+            || field.name.name != "raw"
+            || record.as_ident()?.name != "Waker"
+        {
+            return None;
+        }
+        self.types_equivalent(
+            &self.lookup_field_type(result, &field.name.name)?,
+            &return_type,
+        )
+        .then_some(())
+    }
+}
+
+fn reads_waker_field(expr: &Expr, local: Option<&Text>, field_name: &str) -> bool {
+    let ExprKind::Field { expr: base, field } = &unparen(expr).kind else {
+        return false;
+    };
+    let ExprKind::Path(base) = &unparen(base).kind else {
+        return false;
+    };
+    field.name == field_name
+        && match local {
+            Some(local) => base.as_ident().is_some_and(|name| &name.name == local),
+            None => matches!(
+                base.segments.as_slice(),
+                [verum_ast::PathSegment::SelfValue]
+            ),
+        }
+}
+
+pub(super) fn plain_local(stmt: &verum_ast::Stmt) -> Option<(&Text, &Expr)> {
+    if !stmt.attributes.is_empty() {
+        return None;
+    }
+    let StmtKind::Let {
+        pattern,
+        value: Some(value),
+        ..
+    } = &stmt.kind
+    else {
+        return None;
+    };
+    let PatternKind::Ident {
+        name,
+        mutable: false,
+        by_ref: false,
+        subpattern: None,
+    } = &pattern.kind
+    else {
+        return None;
+    };
+    Some((&name.name, value))
 }

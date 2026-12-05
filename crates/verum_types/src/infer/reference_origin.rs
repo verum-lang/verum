@@ -1504,6 +1504,12 @@ impl TypeChecker {
             self.record_evaluated_origins(span, Some(List::new()));
             return Ok(());
         }
+        if callable.is_none() && receiver.is_some() && args.is_empty()
+            && self.retains_owned_waker(span, result)
+        {
+            self.record_owned_value_origins(span, Some(List::new()), true);
+            return Ok(());
+        }
         // The same declared result type is read again in this invocation.
         // When the completed factory requires that type to have no stored
         // loan, its actual clone cannot lend the source slot into another call.
@@ -2855,10 +2861,7 @@ impl TypeChecker {
     }
 
     fn require_slot_access(&self, operation: &str, span: verum_ast::Span) -> crate::Result<()> {
-        if self.in_unsafe_context
-            || self.source_type_registration.unsafe_function_body
-                == Some(self.borrow_tracker.current_closure_id())
-        {
+        if self.allows_unsafe_operation() {
             Ok(())
         } else {
             Err(crate::TypeError::OtherWithCodeSpanned {

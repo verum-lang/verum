@@ -159,7 +159,7 @@ impl TypeChecker {
         }
         self.register_selected_protocol_member(
             span, &signature, &selected.method, &selected.owner, &selected.arguments, &ty, receiver,
-        );
+        )?;
         Ok(Some(super::InferResult {
             verified_consumed_payload: verified_factory,
             ..super::InferResult::method(result, Some(crate::core_metadata::ReceiverKind::None))

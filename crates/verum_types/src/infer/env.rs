@@ -852,6 +852,7 @@ impl TypeChecker {
         // order, `__opaque_type_N` existentials marked implicit so a caller's
         // positional `<A, B>` type arguments bind ONLY to the real generics.
         let mut scheme = crate::infer::helpers::build_metadata_function_scheme(fn_ty, &scope_vars, &declared_names);
+        scheme.unsafe_descriptor_name = fd.is_unsafe.then(|| fd.name.clone());
         Self::record_metadata_explicit_slots(fd, &scope_vars, &mut scheme);
         scheme
     }

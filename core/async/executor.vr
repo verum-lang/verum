@@ -2435,7 +2435,8 @@ public(in core) fn service_protocol_await(signal: &Maybe<Shared<AtomicBool>>) ->
 
 fn local_waker(notified: Shared<AtomicBool>) -> Waker {
     let owner = Heap.new(LocalWakeData { notified, handles: AtomicInt.new(1) });
-    Waker.from_raw(RawWaker.new(owner.into_raw() as &unsafe Byte, LOCAL_WAKE_VTABLE))
+    // SAFETY: the static callbacks retain and release this heap allocation once per handle.
+    unsafe { Waker.from_raw(RawWaker.new(owner.into_raw() as &unsafe Byte, LOCAL_WAKE_VTABLE)) }
 }
 
 unsafe fn local_wake_data(data: &unsafe Byte) -> &LocalWakeData {

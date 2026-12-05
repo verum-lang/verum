@@ -28,7 +28,7 @@ fn notify(data: &unsafe Byte) {
     unsafe { WAKES = WAKES * 10 + (data as Int); }
 }
 fn wake(data: &unsafe Byte) { unsafe { CONSUMED_WAKES += 1; } notify(data); }
-fn counted_waker(data: &unsafe Byte) -> Waker { Waker.from_raw(RawWaker.new(data, CALLBACKS)) }
+fn counted_waker(data: &unsafe Byte) -> Waker { unsafe { Waker.from_raw(RawWaker.new(data, CALLBACKS)) } }
 
 static FIRST: Waker = counted_waker(1 as &unsafe Byte);
 static EQUIVALENT: Waker = FIRST.clone();

@@ -132,7 +132,7 @@ const PROBE: &str = r#"
     }
     fn probe(fd: Int, write_ready: Bool) -> Int {
         let mut wakes = 0;
-        let waker = Waker.from_raw(clone_waker((&mut wakes) as &unsafe Byte));
+        let waker = unsafe { Waker.from_raw(clone_waker((&mut wakes) as &unsafe Byte)) };
         let mut context = Context.from_waker(&waker);
         let mut ready = if write_ready { AsyncIoReady.writable(FileDesc(fd)) }
             else { AsyncIoReady.readable(FileDesc(fd)) };

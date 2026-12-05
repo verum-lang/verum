@@ -1,0 +1,36 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, waker, ownership
+
+module retained_waker;
+mount core.async.waker.{Waker, RawWaker, RawWakerVTable};
+
+static mut LIVE: Int = 0;
+static mut NOTIFIED: Int = 0;
+
+fn retain(data: &unsafe Byte) -> RawWaker {
+    unsafe { LIVE += 1; }
+    RawWaker.new(data, RawWakerVTable.new(retain, wake, notify, release))
+}
+fn release(_data: &unsafe Byte) { unsafe { LIVE -= 1; } }
+fn notify(_data: &unsafe Byte) { unsafe { NOTIFIED += 1; } }
+fn wake(data: &unsafe Byte) { notify(data); release(data); }
+
+fn probe_retained_waker() -> Int {
+    let raw = retain(0 as &unsafe Byte);
+    // The callbacks use static counters and never dereference the data pointer.
+    let original = unsafe { Waker.from_raw(raw) };
+    let first: Waker = original.clone();
+    let second: Waker = original.clone();
+    drop(original);
+    if unsafe { LIVE != 2 } { return -1; }
+    first.wake_by_ref();
+    drop(first);
+    if unsafe { LIVE != 1 } { return -2; }
+    second.wake();
+    if unsafe { LIVE == 0 && NOTIFIED == 2 } { 73 } else { -3 }
+}
+
+fn main() { assert(probe_retained_waker() == 73); }

@@ -339,6 +339,9 @@ impl TypeChecker {
         value: &mut crate::context::InstantiatedScheme,
         receiver: Option<&Type>,
     ) -> crate::Result<()> {
+        if let Some(name) = scheme.unsafe_callable_name() {
+            self.require_unsafe_callable(name, span)?;
+        }
         if receiver.is_none() && !span.is_empty() && self.source_type_registration.direct_callee != Some(span)
             && (scheme.value_declaration.as_ref().is_some_and(|value| value.constructor.is_some())
                 || scheme.callable_source.as_ref().is_some_and(|(_, declaration)| declaration.params.iter().all(

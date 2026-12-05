@@ -25,7 +25,7 @@ fn release_waker(_data: &unsafe Byte) {}
 static CALLBACKS: RawWakerVTable = RawWakerVTable.new(copy_waker, notify, notify, release_waker);
 
 fn main() {
-    let waker = Waker.from_raw(RawWaker.new(&DATA as &unsafe Byte, CALLBACKS));
+    let waker = unsafe { Waker.from_raw(RawWaker.new(&DATA as &unsafe Byte, CALLBACKS)) };
     let mut cx = Context.from_waker(&waker);
     let mut receive = CHANNEL.1.recv();
     assert(receive.poll(&mut cx) is Poll.Pending);

@@ -14,7 +14,7 @@ fn receive_once() -> Int {
     let mut next = shared.recv();
     let quiet = noop_waker();
     let mut first_cx = Context.from_waker(&quiet);
-    let loud = Waker.from_raw(note_clone(0 as &unsafe Byte));
+    let loud = unsafe { Waker.from_raw(note_clone(0 as &unsafe Byte)) };
     let mut next_cx = Context.from_waker(&loud);
     if !active.poll(&mut first_cx).is_pending() { return -1; }
     if !cancelled.poll(&mut first_cx).is_pending() { return -2; }
@@ -36,7 +36,7 @@ fn waiting_senders() -> Int {
     let (tx, mut rx) = bounded<Int>(1);
     if !(tx.try_send(41) is Result.Ok(())) { return -11; }
     let quiet = noop_waker();
-    let loud = Waker.from_raw(note_clone(0 as &unsafe Byte));
+    let loud = unsafe { Waker.from_raw(note_clone(0 as &unsafe Byte)) };
     let mut first = Context.from_waker(&quiet);
     let mut current = Context.from_waker(&loud);
     let mut send = tx.send_async(73);
