@@ -46,3 +46,27 @@ fn unsafe_functions_and_explicit_blocks_grant_permission() {
         assert!(diagnostics.is_empty(), "{client}: {diagnostics:?}");
     }
 }
+
+#[test]
+fn unsafe_context_operations_require_permission_for_each_selected_member() {
+    for declaration in [
+        "context Device { unsafe fn take(slot: Int) -> Int; fn size() -> Int; }",
+        "context protocol Device { unsafe fn take(slot: Int) -> Int; fn size() -> Int; }",
+    ] {
+        for body in [
+            "Device.take(73)",
+            "let f = Device.take; f(73)",
+            "let _first = unsafe { Device.take(0) }; Device.take(73)",
+        ] {
+            let client = format!("{declaration} fn read() -> Int using [Device] {{ {body} }}");
+            let diagnostics = errors(&client);
+            assert!(diagnostics.iter().any(|error| error.contains("requires an unsafe block")),
+                "{client}: {diagnostics:?}");
+        }
+        for body in ["unsafe { Device.take(73) }", "Device.size()"] {
+            let client = format!("{declaration} fn read() -> Int using [Device] {{ {body} }}");
+            let diagnostics = errors(&client);
+            assert!(diagnostics.is_empty(), "{client}: {diagnostics:?}");
+        }
+    }
+}

@@ -6587,8 +6587,8 @@ impl<'a> RecursiveParser<'a> {
     ) -> ParseResult<FunctionDecl> {
         let start_pos = self.stream.position();
 
-        // Check for optional async keyword
         let is_async = self.stream.consume(&TokenKind::Async).is_some();
+        let is_unsafe = self.stream.consume(&TokenKind::Unsafe).is_some();
 
         self.stream.expect(TokenKind::Fn)?;
 
@@ -6677,7 +6677,7 @@ impl<'a> RecursiveParser<'a> {
             is_pure: false,
             is_generator: false,
             is_cofix: false,
-            is_unsafe: false,
+            is_unsafe,
             is_transparent: false, // Closures cannot be transparent
             extern_abi: Maybe::None,
             is_variadic: false,

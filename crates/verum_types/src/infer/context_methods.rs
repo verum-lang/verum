@@ -312,6 +312,9 @@ impl TypeChecker {
                     method: method.name.clone(),
                     span,
                 })?;
+            if selected.scope.as_ref().is_some_and(|scope| scope.requires_unsafe) {
+                self.require_unsafe_callable(&selected.name, span)?;
+            }
             return self
                 .instantiate_applied_protocol_method(&selected, &receiver, type_args, span)
                 .map(Some);
@@ -346,6 +349,9 @@ impl TypeChecker {
             .ok_or_else(|| TypeError::UndefinedContextMethod {
                 context: context_name.clone(), method: method.name.clone(), span,
             })?;
+        if function.is_unsafe {
+            self.require_unsafe_callable(&function.name.name, span)?;
+        }
         let scheme = self.context_method_scheme(&context_name, &declaration, function)?;
         let instance = self.instantiate_value_instance(&scheme, span)?;
         if let Some(slots) = &instance.explicit_method_vars {

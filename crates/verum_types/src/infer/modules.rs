@@ -4609,8 +4609,19 @@ impl TypeChecker {
             .and_then(|export| {
                 let source = registry.get(export.source_module)?;
                 let name = export.original_name.as_ref().unwrap_or(&export.name);
-                let declaration = self.find_context_declaration_in_module(&source.ast, name)?;
-                Some((declaration, Text::from(source.path.to_string())))
+                let owner = Text::from(source.path.to_string());
+                let declaration = self.find_context_declaration_in_module(&source.ast, name)
+                    .or_else(|| {
+                        // An archive projects the export surface without source items.
+                        // Its sidecar retains the defining context and method signatures.
+                        if !source.ast.items.is_empty() { return None; }
+                        let metadata = self.core_metadata.as_ref()?;
+                        if metadata.context_declaring_modules.get(name)? != &owner { return None; }
+                        let context = metadata.context_decl_nodes.get(name)?;
+                        (context.name.name == *name && context.visibility == verum_ast::Visibility::Public)
+                            .then(|| context.clone())
+                    })?;
+                Some((declaration, owner))
             });
         if let Some((declaration, owner)) = declared_context {
             let identity = verum_common::qualified_name::qualify_module_name(&owner, &declaration.name.name);

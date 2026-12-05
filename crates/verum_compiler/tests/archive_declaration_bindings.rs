@@ -98,6 +98,12 @@ fn errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<Text> {
             Text::new(),
         ));
     }
+    errors_in_registry(metadata, source, eager, registry)
+}
+
+fn errors_in_registry(
+    metadata: &CoreMetadata, source: &str, eager: bool, registry: verum_modules::ModuleRegistry,
+) -> List<Text> {
     let metadata = Shared::new(metadata.clone()).into_arc();
     let mut checker = TypeChecker::with_minimal_context();
     checker.set_module_registry_direct(registry);
@@ -133,6 +139,45 @@ fn errors(metadata: &CoreMetadata, source: &str, eager: bool) -> List<Text> {
             .map(|e| format!("{e:?}").into()),
     );
     errors
+}
+
+#[test]
+fn imported_contexts_retain_unsafe_methods_in_the_metadata_sidecar() {
+    let mut sidecar = metadata(false, "mount core.provider.Carrier;");
+    let provider = Parser::new(
+        "module core.provider; public context Device { unsafe fn take(slot: Int) -> Int; fn size() -> Int; }",
+    ).parse_module().unwrap();
+    let device = provider.items.iter().find_map(|item| match &item.kind {
+        verum_ast::ItemKind::Context(decl) => Some(decl.clone()),
+        _ => None,
+    }).unwrap();
+    let name = device.name.name.clone();
+    sidecar.context_declarations.push(name.clone());
+    sidecar.context_declaring_modules.insert(name.clone(), "core.provider".into());
+    sidecar.context_decl_nodes.insert(name, device);
+    let sidecar = verum_types::core_metadata::decode_metadata(
+        &verum_types::core_metadata::encode_metadata(&sidecar).unwrap(),
+    ).unwrap();
+    for eager in [false, true] {
+        for (body, permitted) in [
+            ("Device.take(73)", false),
+            ("let read = Device.take; read(73)", false),
+            ("unsafe { Device.take(73) }", true),
+            ("Device.size()", true),
+        ] {
+            let mut registry = verum_modules::ModuleRegistry::new();
+            for module in verum_types::module_projection::project_modules(&sidecar, None, |_| registry.allocate_id()).unwrap() {
+                registry.register(module);
+            }
+            let source = format!("mount core.provider.Device; fn probe() -> Int using [Device] {{ {body} }}");
+            let diagnostics = errors_in_registry(&sidecar, &source, eager, registry);
+            if permitted {
+                assert!(diagnostics.is_empty(), "{body}: {diagnostics:?}");
+            } else {
+                assert!(diagnostics.iter().any(|e| e.contains("requires an unsafe block")), "{body}: {diagnostics:?}");
+            }
+        }
+    }
 }
 
 fn replay(generic: bool, imported: &str, eager: bool) {
