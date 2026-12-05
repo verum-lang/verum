@@ -1609,6 +1609,7 @@ fn execute_drop_plan(state: &mut InterpreterState, value: Value, plan: &crate::d
     use crate::drop_plan::DropPlan;
     let mut work = verum_common::List::new();
     let mut budget = state.config.typed_copy_limits.max_work;
+    let mut first_failure = None;
     push_drop_work(&mut work, DropWork::Value(value, plan.clone()), &mut budget)?;
     while let Some(item) = work.pop() {
         let (value, plan) = match item {
@@ -1696,8 +1697,14 @@ fn execute_drop_plan(state: &mut InterpreterState, value: Value, plan: &crate::d
             // after the call, including when the destructor raises an exception.
             release_drop_owner(state, value, generation)?;
             if let Err(error) = result {
-                if !unwinding || super::panic_runtime::panic_class_message(&error).is_none() {
+                if super::panic_runtime::panic_class_message(&error).is_none() {
                     return Err(error);
+                }
+                // The remaining fields and the enclosing allocation are still
+                // owned by this plan when a field's destructor raises.
+                if !unwinding && first_failure.is_none() {
+                    first_failure = Some(error);
+                    continue;
                 }
                 let name = state.module.display_type_ref(&crate::TypeRef::Concrete(*owner));
                 state.writeln_stderr(&format!("Exception in Drop for {name} during unwind: {error}"));
@@ -1716,8 +1723,7 @@ fn execute_drop_plan(state: &mut InterpreterState, value: Value, plan: &crate::d
             }
         }
     }
-    Ok(())
-
+    first_failure.map_or(Ok(()), Err)
 }
 /// DropRef (0x77) - Drop a value/reference.
 ///

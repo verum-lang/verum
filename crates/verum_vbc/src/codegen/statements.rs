@@ -379,7 +379,7 @@ impl VbcCodegen {
         &self, init: &verum_ast::Expr, reg: Reg, ty: Option<&crate::types::TypeRef>,
     ) -> CodegenResult<bool> {
         use verum_ast::{ExprKind, UnOp};
-        if self.is_produced_member_value(init, ty) {
+        if self.is_produced_member_value(init, ty) || self.owns_detached_tuple_member(init, reg) {
             return Ok(false);
         }
         match &Self::normalized_place(init).kind {

@@ -1,0 +1,55 @@
+type affine Ticket is { amount: Int, totals: Shared<AtomicInt>, fail: Bool };
+
+implement Drop for Ticket {
+    fn drop(&mut self) {
+        self.totals.get().fetch_add(self.amount, MemoryOrdering.Relaxed);
+        if self.fail { throw 37; }
+    }
+}
+
+fn issue(totals: &Shared<AtomicInt>, failing_sibling: Int) -> (Ticket, Ticket, Ticket) {
+    (Ticket { amount: 7, totals: totals.clone(), fail: failing_sibling == 7 },
+     Ticket { amount: 53, totals: totals.clone(), fail: false },
+     Ticket { amount: 13, totals: totals.clone(), fail: failing_sibling == 13 })
+}
+
+fn live_ticket(ticket: &Ticket, totals: &Shared<AtomicInt>) -> Bool {
+    ticket.amount == 53 && ticket.totals.ptr_eq(totals) && totals.get().load(MemoryOrdering.Relaxed) == 0
+}
+
+fn on_discard_failure(failing_sibling: Int) -> Int {
+    let totals = Shared.new(AtomicInt.new(0));
+    let observed: Int = try { let selected = issue(&totals, failing_sibling).1; selected.amount }
+        recover |_cause| { 31 };
+    if observed != 31 { return -1; }
+    totals.get().load(MemoryOrdering.Relaxed)
+}
+
+fn nested_selection(choose: Bool) -> Int {
+    let totals = Shared.new(AtomicInt.new(0));
+    {
+        let selected = (if choose { (issue(&totals, 0), 5).0 } else { issue(&totals, 0) }).1;
+        if selected.amount != 53 || totals.get().load(MemoryOrdering.Relaxed) != 20 { return -9; }
+    }
+    totals.get().load(MemoryOrdering.Relaxed)
+}
+
+fn probe_tuple_projection() -> Int {
+    let sender = oneshot<Int>().0;
+    if !(sender.send(73) is Result.Err(73)) { return -2; }
+    let totals = Shared.new(AtomicInt.new(0));
+    {
+        let selected = issue(&totals, 0).1;
+        if selected.amount != 53 || !selected.totals.ptr_eq(&totals) { return -3; }
+        if totals.get().load(MemoryOrdering.Relaxed) != 20 { return -4; }
+    }
+    if totals.get().load(MemoryOrdering.Relaxed) != 73 { return -5; }
+    let borrowed = Shared.new(AtomicInt.new(0));
+    {
+        if !live_ticket(&issue(&borrowed, 0).1, &borrowed) { return -6; }
+    }
+    if borrowed.get().load(MemoryOrdering.Relaxed) != 73 { return -7; }
+    if on_discard_failure(7) != 73 { return -8; }
+    if nested_selection(true) != 73 || nested_selection(false) != 73 { return -10; }
+    on_discard_failure(13)
+}

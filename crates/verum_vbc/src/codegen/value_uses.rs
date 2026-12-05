@@ -820,6 +820,11 @@ impl super::VbcCodegen {
         self.ctx.free_temp(empty);
     }
 
+    pub(super) fn owns_detached_tuple_member(&self, expr: &verum_ast::Expr, reg: Reg) -> bool {
+        matches!(Self::normalized_place(expr).kind, verum_ast::ExprKind::TupleIndex { .. })
+            && self.ctx.registers.value_uses.detached_payloads.contains(&reg)
+    }
+
     pub(super) fn record_detached_payload(&mut self, reg: Reg) {
         self.ctx.registers.value_uses.detached_payloads.insert(reg);
     }
@@ -1054,6 +1059,7 @@ impl super::VbcCodegen {
         let named = Self::named_place_binding(expr)
             .is_some_and(|name| self.ctx.lookup_var(name).is_some() || self.static_place_slot(name).is_some());
         let projection = !self.is_produced_member_value(expr, None)
+            && !self.owns_detached_tuple_member(expr, reg)
             && matches!(&Self::normalized_place(expr).kind,
             ExprKind::Field { .. } | ExprKind::TupleIndex { .. } | ExprKind::Index { .. }
                 | ExprKind::Unary { op: UnOp::Deref, .. });

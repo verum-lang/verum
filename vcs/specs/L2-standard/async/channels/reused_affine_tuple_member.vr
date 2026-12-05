@@ -1,0 +1,18 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E310
+// @description: A one-shot sender moved out of a named tuple cannot be moved again.
+
+module verification.repeated_tuple_move;
+
+mount core.async.channel.oneshot;
+
+fn invalid() {
+    let pair = oneshot<Int>();
+    let first = pair.0;
+    let second = pair.0;
+    drop(first);
+    drop(second);
+}
+
+fn main() {}

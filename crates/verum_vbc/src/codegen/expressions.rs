@@ -1644,7 +1644,9 @@ impl VbcCodegen {
                     self.compile_field_access(base, &field.name)
                 }
             }
-            ExprKind::TupleIndex { expr: base, index } => self.compile_tuple_index(base, *index),
+            ExprKind::TupleIndex { expr: base, index } => {
+                self.compile_tuple_index(base, *index, true)
+            }
             ExprKind::Index { expr: base, index } => self.compile_index(base, index),
 
             // === Record/Struct Creation ===
@@ -5847,9 +5849,17 @@ impl VbcCodegen {
         }
 
         let operand_start = self.ctx.instructions.len();
-        let produced = self
-            .compile_expr(inner)?
-            .or_internal("unary operand has no value")?;
+        let produced = if matches!(
+            op, UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut
+                | UnOp::RefUnsafe | UnOp::RefUnsafeMut
+        )
+            && let ExprKind::TupleIndex { expr: base, index } = &Self::normalized_place(inner).kind
+        {
+            self.compile_tuple_index(base, *index, false)?
+        } else {
+            self.compile_expr(inner)?
+        }
+        .or_internal("unary operand has no value")?;
         // A borrowed closure literal owns its environment until the end of
         // the full expression, including an unwind from a consuming call.
         let inner_reg = if super::value_uses::BorrowedCallableScan::operand(op, inner)
@@ -25350,7 +25360,9 @@ impl VbcCodegen {
         Some((self.type_by_id(owner.base_type_id()?)?, borrowed))
     }
 
-    fn compile_tuple_index(&mut self, base: &Expr, index: u32) -> CodegenResult<Option<Reg>> {
+    fn compile_tuple_index(
+        &mut self, base: &Expr, index: u32, by_value: bool,
+    ) -> CodegenResult<Option<Reg>> {
         if std::env::var("VERUM_TRACE_TUPLE_IDX").is_ok() {
             let inferred = self.infer_expr_type_name(base);
             eprintln!(
@@ -25393,9 +25405,21 @@ impl VbcCodegen {
             return Ok(Some(result));
         }
 
+        let start = self.ctx.instructions.len();
         let base_reg = self
             .compile_expr(base)?
             .or_internal("tuple base has no value")?;
+        let owned_tuple = if self.observation_owns_temporary(base, base_reg) {
+            self.declared_expression_result(base, Some(base_reg), start, self.ctx.instructions.len())
+                .filter(|ty| matches!(ty, crate::TypeRef::Tuple(parts) if (index as usize) < parts.len()))
+        } else {
+            None
+        };
+        let base_reg = if !by_value && let Some(declaration) = &owned_tuple {
+            self.own_pattern_subject(base_reg, declaration)
+        } else {
+            base_reg
+        };
 
         let result = self.ctx.alloc_temp();
 
@@ -25407,6 +25431,28 @@ impl VbcCodegen {
             obj: base_reg,
             field_idx: index,
         });
+
+        if by_value && let Some(crate::TypeRef::Tuple(parts)) = &owned_tuple {
+            // The result takes exactly this slot. The tuple still owns every
+            // sibling until its ordinary declaration-driven cleanup runs.
+            let empty = self.ctx.alloc_temp();
+            self.ctx.emit(Instruction::LoadUnit { dst: empty });
+            self.ctx.emit(Instruction::SetF {
+                obj: base_reg, field_idx: index, value: empty,
+            });
+            self.ctx.free_temp(empty);
+            let selected = &parts[index as usize];
+            let guard_result = self.declaration_requires_drop(selected)
+                && parts.iter().enumerate().any(|(i, sibling)| {
+                    i != index as usize && self.declaration_requires_drop(sibling)
+                });
+            let unwind = guard_result.then(|| self.begin_initialized_unwind([result].into_iter().collect()));
+            self.emit_local_drop(base_reg, owned_tuple.as_ref());
+            if let Some(unwind) = unwind {
+                self.end_local_unwind(unwind, [(result, selected.clone())].into_iter().collect());
+            }
+            self.record_detached_payload(result);
+        }
 
         // TUPLE-ELEM-HEAP-HINT (task #22 leg 2): tuples carry no VBC type
         // descriptor, so the AOT lowering cannot recover the element's

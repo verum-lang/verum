@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E310
+// @expected-error-count: 2
+// @description: A reference to a one-shot pair cannot transfer ownership of its sender.
+
+module verification.borrowed_tuple_move;
+
+mount core.async.channel.{OneshotSender, OneshotReceiver};
+
+fn from_shared(pair: &(OneshotSender<Int>, OneshotReceiver<Int>)) -> OneshotSender<Int> {
+    pair.0
+}
+
+fn from_exclusive(pair: &mut (OneshotSender<Int>, OneshotReceiver<Int>)) -> OneshotSender<Int> {
+    pair.0
+}
+
+fn main() {}
