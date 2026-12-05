@@ -360,3 +360,45 @@ fn omitted_associated_assignments_use_the_selected_protocols_own_default() {
         assert_eq!(resolve_projection(&module, &specialized, Some(&family), "Part", &[]).unwrap(), None);
     }
 }
+
+#[test]
+fn a_checked_receiver_method_preserves_its_implementations_associated_item() {
+    fn compile(premise: &str, component: &str) -> Result<VbcModule, CodegenError> {
+        let source = format!(r#"
+            module fixture.selected;
+            type Allowed is protocol {{}};
+            type Source is protocol {{ type Element; fn observe(&mut self) -> Int; }};
+            type Packet<T> is {{ item: T }};
+            implement<T> Source for Packet<T> {premise} {{
+                type Element = T;
+                fn observe(&mut self) -> Int {{ 0 }}
+            }}
+            fn selected<T, S: Source<Element = T>>(source: S) -> Int {{ 73 }}
+            fn probe() -> Int {{
+                let packet: Packet<Int> = Packet {{ item: 7 }};
+                selected<{component}, Packet<Int>>(packet)
+            }}
+        "#);
+        let mut module = Parser::new(&source).parse_module().unwrap();
+        let implementation = module.items.iter_mut().find_map(|item| match &mut item.kind {
+            verum_ast::ItemKind::Impl(implementation) => Some(implementation),
+            _ => None,
+        }).unwrap();
+        verum_ast::source_signature::set_checked_implementation_applications(
+            implementation, Default::default(),
+        );
+        VbcCodegen::with_config(CodegenConfig::new("fixture.selected")).compile_module(&module)
+    }
+    let source = compile("", "Int").expect("the selected item's declaration applies to every T");
+    let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    for module in [source, wire] {
+        let probe = module.find_function_by_name("fixture.selected.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        assert_eq!(vm.execute_function(probe).unwrap().try_as_i64(), Some(73));
+    }
+    for (premise, component) in [("", "Bool"), ("where type T: Allowed", "Int")] {
+        let error = compile(premise, component)
+            .expect_err("a method contract cannot override a different item or a missing prerequisite");
+        assert!(error.to_string().contains("argument"), "{premise} {component}: {error}");
+    }
+}

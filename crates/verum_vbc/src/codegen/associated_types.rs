@@ -327,8 +327,7 @@ impl VbcCodegen {
                     match_declared_types(pattern, expected, &mut bindings)
                         && bindings.apply(pattern).ok().as_ref() == Some(expected))
             { continue; }
-            conditional |= implementation.generic_where_clause.as_ref().is_some_and(|clause| !clause.predicates.is_empty())
-                || implementation.meta_where_clause.as_ref().is_some_and(|clause| !clause.predicates.is_empty());
+            conditional |= verum_ast::source_implementation::has_applicability_predicates(&implementation);
             if implementation.specialize_attr.is_some() || (!conditional && ids.iter().any(|id| bindings.get(*id).is_none()))
             { return None; }
             if selected.is_some() && !repeated_source { return None; }

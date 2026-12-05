@@ -89,6 +89,17 @@ pub fn unconstrained_receiver(declaration: &ImplDecl) -> Option<(usize, &str)> {
     selected
 }
 
+/// Returns whether a where clause restricts selection of the implementation.
+/// Receiver contracts are checked when invoking the selected method.
+pub fn has_applicability_predicates(declaration: &ImplDecl) -> bool {
+    use crate::ty::WherePredicateKind;
+    declaration.generic_where_clause.iter().chain(&declaration.meta_where_clause)
+        .flat_map(|clause| &clause.predicates)
+        .any(|predicate| !matches!(predicate.kind,
+            WherePredicateKind::ImplementationReceiverApplications(_)
+                | WherePredicateKind::DelegatedReceiverResults(_)))
+}
+
 impl AssociatedImplementationSource {
     /// Capture the real implementation header and declarations, removing method
     /// bodies. Constants and proof obligations remain exact source; this is
@@ -161,9 +172,7 @@ impl AssociatedImplementationSource {
         use crate::ty::{GenericParamKind, PathSegment, TypeBoundKind, TypeKind};
         let ImplKind::Protocol { protocol_args, for_type, .. } = &declaration.kind else { return None; };
         if !protocol_args.is_empty() || declaration.specialize_attr.is_some()
-            || declaration.generic_where_clause.iter().chain(&declaration.meta_where_clause)
-                .flat_map(|clause| &clause.predicates).any(|p|
-                    !matches!(p.kind, crate::ty::WherePredicateKind::ImplementationReceiverApplications(_) | crate::ty::WherePredicateKind::DelegatedReceiverResults(_)))
+            || has_applicability_predicates(declaration)
         { return None; }
         let mut parameters = Map::new();
         for parameter in &declaration.generics {

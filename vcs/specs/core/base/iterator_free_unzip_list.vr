@@ -1,0 +1,32 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, ownership, unzip
+module split_owned_list;
+mount core.base.iterator.{IntoIterator, unzip};
+mount core.collections.list.{IntoList, List};
+
+fn probe_inferred() -> Int {
+    let outside = 36;
+    let mut pairs: List<(Int, &Int)> = List.new();
+    pairs.push((1, &outside));
+    pairs.push((0, &outside));
+    let (left, right): (List<Int>, List<&Int>) = unzip(pairs.into_iter());
+    if left.len() == 2 && right.len() == 2 && left[1] == 0 {
+        left[0] + *right[0] + *right[1]
+    } else { 0 }
+}
+
+fn probe_explicit() -> Int {
+    let outside = 70;
+    let mut pairs: List<(Int, &Int)> = List.new();
+    pairs.push((3, &outside));
+    let (left, right) = unzip<Int, &Int, IntoList<(Int, &Int)>>(pairs.into_iter());
+    left[0] + *right[0]
+}
+
+fn main() {
+    assert_eq(probe_inferred(), 73);
+    assert_eq(probe_explicit(), 73);
+}
