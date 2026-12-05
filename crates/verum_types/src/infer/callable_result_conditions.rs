@@ -1,4 +1,6 @@
 //! Loan requirements for a computation kept in a returned, reusable closure.
+mod composed;
+
 use super::{TypeChecker, callable_properties::MAX_SOURCE_CALL_STEPS, write_places::unparen};
 use crate::{Type, TypeError};
 use verum_ast::ty::{CallableResultCondition, CallableResultInput, GenericParamKind, TypeKind};
@@ -138,6 +140,12 @@ impl CaptureResultSites {
             .collect();
         let mut sites = Self::default();
         let mut remaining = MAX_SOURCE_CALL_STEPS;
+        if sites
+            .composed_calls(function, value, &inputs, &binders, &mut remaining)
+            .is_none()
+        {
+            return Self::default();
+        }
         let mut work = List::from_single(value);
         while let Some(value) = work.pop() {
             let Some(left) = remaining.checked_sub(1) else {
@@ -917,6 +925,10 @@ impl TypeChecker {
         let selected = self
             .observed_operand_type(operation)
             .or_else(|| self.type_registry.lookup_expr(operation.span).cloned());
+        let selected = match selected {
+            Some(Type::Var(variable)) => self.unifier.rigid_fn_bound_ref(variable).cloned(),
+            signature => signature,
+        };
         if !matches!(selected, Some(Type::Function { return_type, contexts, .. })
             if self.types_equivalent(&return_type,result) && contexts.as_ref().is_none_or(|cs|cs.is_empty()))
         {
