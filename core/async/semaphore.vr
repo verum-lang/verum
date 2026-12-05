@@ -12,8 +12,7 @@
 //
 
 //  * Waiters are awoken by Futures / Wakers (no thread blocking).
-//  * `acquire()` returns `SemaphoreFuture` that completes when a
-//  permit frees up.
+//  * `acquire().await` waits for a permit to become available.
 //  * The returned `SemaphorePermit` releases on drop (RAII —
 //  no manual `release` calls, no leaks on panic).
 //
@@ -156,11 +155,20 @@ implement AsyncSemaphore {
     /// releases on drop. Errors with `SemaphoreError.Closed` if
     /// `close()` was called before a permit was granted.
     public async fn acquire(&self) -> Result<SemaphorePermit, SemaphoreError> {
-        self.acquire_future().await
+        let shared = self.inner.clone();
+        let wait = self.wait_for_permit();
+        match wait.await {
+            Result.Ok(()) => Result.Ok(SemaphorePermit { sem: shared }),
+            Result.Err(error) => Result.Err(error),
+        }
+    }
+
+    fn wait_for_permit(&self) -> PermitWait {
+        PermitWait { sem: self.inner.clone(), ticket: Maybe.None }
     }
 
     fn acquire_future(&self) -> SemaphoreFuture {
-        SemaphoreFuture { sem: self.inner.clone(), ticket: Maybe.None }
+        SemaphoreFuture { sem: self.inner.clone(), wait: self.wait_for_permit() }
     }
 
     /// Non-blocking try-acquire. Returns `Maybe.None` when no permits
@@ -232,6 +240,13 @@ implement Drop for SemaphorePermit {
 
 public type affine SemaphoreFuture is {
     sem: Shared<Mutex<SemaphoreInner>>,
+    wait: PermitWait,
+};
+
+// The waiter owns its queue ticket. Its success transfers the grant before
+// the caller turns its semaphore handle into a permit.
+type affine PermitWait is {
+    sem: Shared<Mutex<SemaphoreInner>>,
     // A stable ticket is allocated only if this future has to wait.
     ticket: Maybe<Shared<SemaphoreWaiter>>,
 };
@@ -265,8 +280,8 @@ implement PartialEq for SemaphoreError {
 
 implement Eq for SemaphoreError {}
 
-implement SemaphoreFuture {
-    fn poll_registered(&self, cx: &mut Context) -> Poll<Result<SemaphorePermit, SemaphoreError>> {
+implement PermitWait {
+    fn poll_registered(&self, cx: &mut Context) -> Poll<Result<(), SemaphoreError>> {
         let ticket = match &self.ticket { Maybe.Some(ticket) => ticket, Maybe.None => unreachable() };
         let shared = self.sem.clone();
         let next: Maybe<Shared<SemaphoreWaiter>> = {
@@ -285,12 +300,12 @@ implement SemaphoreFuture {
             if inner.permits > 0 { inner.waiters.front() } else { Maybe.None }
         };
         if let Maybe.Some(waiter) = next { waiter.get().wake(); }
-        Poll.Ready(Result.Ok(SemaphorePermit { sem: shared }))
+        Poll.Ready(Result.Ok(()))
     }
 }
 
-implement Future for SemaphoreFuture {
-    type Output = Result<SemaphorePermit, SemaphoreError>;
+implement Future for PermitWait {
+    type Output = Result<(), SemaphoreError>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Self.Output> {
         if self.ticket.is_some() { return self.poll_registered(cx); }
@@ -299,7 +314,7 @@ implement Future for SemaphoreFuture {
         if inner.closed { return Poll.Ready(Result.Err(SemaphoreError.Closed)); }
         if inner.permits > 0 && inner.waiters.is_empty() {
             inner.permits -= 1;
-            return Poll.Ready(Result.Ok(SemaphorePermit { sem: self.sem.clone() }));
+            return Poll.Ready(Result.Ok(()));
         }
         let ticket = Shared.new(SemaphoreWaiter {
             registration: Mutex.new(SemaphoreRegistration { waiter: Maybe.Some(cx.waker().clone()) }),
@@ -310,7 +325,7 @@ implement Future for SemaphoreFuture {
     }
 }
 
-implement Drop for SemaphoreFuture {
+implement Drop for PermitWait {
     fn drop(&mut self) {
         let ticket = match self.ticket.take() { Maybe.Some(ticket) => ticket, Maybe.None => return };
         let next: Maybe<Shared<SemaphoreWaiter>> = {
@@ -320,5 +335,16 @@ implement Drop for SemaphoreFuture {
             if index == 0 && inner.permits > 0 { inner.waiters.front() } else { Maybe.None }
         };
         if let Maybe.Some(waiter) = next { waiter.get().wake(); }
+    }
+}
+
+implement Future for SemaphoreFuture {
+    type Output = Result<SemaphorePermit, SemaphoreError>;
+    fn poll(&mut self, cx: &mut Context) -> Poll<Self.Output> {
+        match self.wait.poll(cx) {
+            Poll.Pending => Poll.Pending,
+            Poll.Ready(Result.Err(error)) => Poll.Ready(Result.Err(error)),
+            Poll.Ready(Result.Ok(())) => Poll.Ready(Result.Ok(SemaphorePermit { sem: self.sem.clone() })),
+        }
     }
 }

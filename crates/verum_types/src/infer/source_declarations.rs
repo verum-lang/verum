@@ -1083,7 +1083,8 @@ impl TypeChecker {
             self.check_instantiated_receiver_conditions(receiver, std::slice::from_ref(&bound), site)?;
         }
 
-        if matches!(receiver, Type::Var(_)) && self.carries_stored_loan(output) {
+        let result_may_borrow = self.carries_stored_loan(output);
+        if matches!(receiver, Type::Var(_)) && result_may_borrow {
             let origins = self.awaited_parameter_payload(operand, receiver)
                 .ok_or_else(|| TypeError::OtherWithCodeSpanned {
                     code: "E312".into(),
@@ -1094,7 +1095,7 @@ impl TypeChecker {
             return Ok(());
         }
         if matches!(receiver, Type::DynProtocol { .. } | Type::Exists { .. })
-            && self.carries_stored_loan(output)
+            && result_may_borrow
         {
             return Err(TypeError::OtherWithCodeSpanned {
                 code: "E312".into(),
@@ -1104,7 +1105,7 @@ impl TypeChecker {
         }
         // A consumer of this header will only see the recorded requirements.
         // Every other awaited borrow in its body needs an actual poll witness.
-        let certify_payload = self.publishing_awaited_parameters() && self.carries_stored_loan(output);
+        let certify_payload = self.publishing_awaited_parameters() && result_may_borrow;
         if matches!(receiver, Type::Future { .. } | Type::DynProtocol { .. } | Type::Exists { .. })
             || !self.protocol_dispatch_type_is_known(receiver)
         {
@@ -1129,10 +1130,9 @@ impl TypeChecker {
         if self.borrow_place(operand).is_some() {
             self.check_write_access(operand, None, site)?;
         }
-        // This proof classifies the referent of a reference result. An
-        // owned permit, for example, can retain a waker through a shared
-        // allocation without being a reference to the polled future.
-        if !certify_payload && self.reference_mode(output, site)?.is_none() {
+        // A reference stored in an aggregate can outlive the polled future
+        // or its temporary Context just like a directly returned reference.
+        if !result_may_borrow {
             return Ok(());
         }
         let unavailable = |reason: &str| TypeError::OtherWithCodeSpanned {

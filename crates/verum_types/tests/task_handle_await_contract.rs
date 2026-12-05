@@ -605,6 +605,43 @@ fn a_published_generic_await_requires_a_selected_poll_for_reference_payloads() {
         assert!(!diagnostics.is_empty() && diagnostics.iter().all(|d| d.contains("E312")), "{diagnostics:?}");
     }
 }
+
+#[test]
+fn concrete_await_tracks_loans_inside_aggregate_outputs() {
+    for (output, make) in [
+        ("Packet", "Packet { reference: ORIGIN }"),
+        ("(Int, &Int)", "(1, ORIGIN)"),
+        ("Envelope<&Int>", "Envelope.Present(ORIGIN)"),
+    ] {
+        for (origin, permitted) in [("self.external", true), ("&self.inline", false)] {
+            let make = make.replace("ORIGIN", origin);
+            let source = format!(r#"
+                mount core.async.future.{{Poll, Context}};
+                type Packet is {{ reference: &Int }};
+                type Envelope<A> is Missing | Present(A);
+                type Job is {{ inline: Int, external: &Int }};
+                implement Future for Job {{
+                    type Output = {output};
+                    fn poll(&mut self, clock: &mut Context) -> Poll<{output}> {{
+                        Poll.Ready({make})
+                    }}
+                }}
+                async fn read(input: &Int) -> {output} {{
+                    Job {{ inline: 7, external: input }}.await
+                }}
+            "#);
+            for reverse in [false, true] {
+                let (_, diagnostics) = check(&source, reverse);
+                if permitted {
+                    assert!(diagnostics.is_empty(), "{output} from {origin}: {diagnostics:?}");
+                } else {
+                    assert!(!diagnostics.is_empty() && diagnostics.iter().all(|d| d.contains("E312")),
+                        "{output} from {origin}: {diagnostics:?}");
+                }
+            }
+        }
+    }
+}
 #[test]
 fn factory_future_checks_the_selected_poll_and_keeps_captured_loans() {
     let program = r#"
