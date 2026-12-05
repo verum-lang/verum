@@ -527,6 +527,7 @@ impl TypeChecker {
         }
         if let Type::Var(binder) = member.receiver
             && let Some(forwarder) = &self.source_type_registration.receiver_result_forwarder
+            && !forwarder.shared_factory_argument
             && forwarder.call == span
             && let Some(parameter) = forwarder.parameters.get(&binder)
             && let Ok(arguments) = u16::try_from(argument_count)

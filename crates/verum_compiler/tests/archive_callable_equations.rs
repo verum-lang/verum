@@ -305,6 +305,9 @@ fn a_factory_checks_duplicate_on_the_owned_input_of_its_returned_function() {
         }
         public fn relay<B:Duplicate>()->async fn(B)->(B,B) { duplicate_pair<B>() }
         public fn make<T:Duplicate>()->async fn(T)->(T,T) { relay<T>() }
+        public type Wrapped<A> is { run: async fn(A)->(A,A) };
+        fn store<A>(run: async fn(A)->(A,A))->Wrapped<A> { Wrapped { run } }
+        public fn wrapped<T:Duplicate>()->Wrapped<T> { store<T>(make<T>()) }
     "#;
     let mut ast = parse(source);
     let mut checker = TypeChecker::with_minimal_context();
@@ -326,7 +329,7 @@ fn a_factory_checks_duplicate_on_the_owned_input_of_its_returned_function() {
         }
         .expect("checked computation");
         let metadata = publish(&module).expect("validated archive and sidecar");
-        for factory in ["duplicate_pair", "relay", "make"] {
+        for factory in ["duplicate_pair", "relay", "make", "wrapped"] {
             let signature = metadata
                 .functions
                 .get(&format!("{OWNER}.{factory}").into())
@@ -344,27 +347,32 @@ fn a_factory_checks_duplicate_on_the_owned_input_of_its_returned_function() {
         }
         for eager in [false, true] {
             for (field, allowed) in [("self.link", true), ("&self.value", false)] {
-                let client = format!(
-                    "mount archive.equalities.{{Duplicate,make}};
+                let provider = format!(
+                    "mount archive.equalities.{{Duplicate,make,Wrapped,wrapped}};
                     type Payload is {{ link:&Int, value:Int }};
                     implement Duplicate for Payload {{fn duplicate(&self)->Self {{
                         Payload {{link:{field}, value:self.value}}
                     }} }}
-                    fn build()->async fn(Payload)->(Payload,Payload) {{ make<Payload>() }}"
+                    "
                 );
-                let errors = consumer_errors(&metadata, &client, eager);
-                if allowed {
-                    assert!(
-                        errors.is_empty(),
-                        "interface={interface} eager={eager}: {errors:?}"
-                    );
-                } else {
-                    assert!(
-                        errors
-                            .iter()
-                            .any(|e| e.contains("E312") && e.contains("duplicate")),
-                        "interface={interface} eager={eager}: {errors:?}"
-                    );
+                for caller in [
+                    "fn build()->async fn(Payload)->(Payload,Payload) { make<Payload>() }",
+                    "fn build()->Wrapped<Payload> { wrapped<Payload>() }",
+                ] {
+                    let errors = consumer_errors(&metadata, &format!("{provider}{caller}"), eager);
+                    if allowed {
+                        assert!(
+                            errors.is_empty(),
+                            "interface={interface} eager={eager}: {errors:?}"
+                        );
+                    } else {
+                        assert!(
+                            errors
+                                .iter()
+                                .any(|e| e.contains("E312") && e.contains("duplicate")),
+                            "interface={interface} eager={eager}: {errors:?}"
+                        );
+                    }
                 }
             }
         }

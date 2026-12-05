@@ -288,7 +288,23 @@ impl TypeChecker {
             || function.generics.is_empty() {
             return None;
         }
-        let call = Self::source_forwarding_expression(function)?;
+        let value = Self::source_forwarding_expression(function)?;
+        // A constructor can take the result of a zero-argument generic factory.
+        // The inner call has already selected its own receiver-result obligations.
+        let factory = if function.params.is_empty()
+            && verum_ast::source_signature::needs_checked_receiver_results(function)
+            && let ExprKind::Call { func, args, .. } = &value.kind
+            && matches!(func.kind, ExprKind::Path(_))
+            && let [argument] = args.as_slice()
+            && let argument = super::write_places::unparen(argument)
+            && matches!(&argument.kind, ExprKind::Call { func, args, .. }
+                if matches!(func.kind, ExprKind::Path(_)) && args.is_empty())
+        {
+            Some(argument)
+        } else {
+            None
+        };
+        let call = factory.unwrap_or(value);
         let callee = match &call.kind {
             ExprKind::Call {func, args, ..} if matches!(func.kind, ExprKind::Path(_))
                 && args.len() <= MAX_SOURCE_CALL_STEPS
@@ -316,6 +332,7 @@ impl TypeChecker {
             function: function.span,
             call: call.span,
             callee,
+            shared_factory_argument: factory.is_some(),
             parameters,
             owned_parameters,
         })
@@ -703,6 +720,8 @@ impl TypeChecker {
         if !self.in_impl_block && let Type::Var(variable) = &subject
             && self.unifier.is_rigid(*variable)
             && let Some(forwarder) = &self.source_type_registration.receiver_result_forwarder
+            && (!forwarder.shared_factory_argument || requirement.consuming_arguments.is_none()
+                && matches!(requirement.binding, crate::context::ReceiverResultBinding::Parameter(_)))
             && (site == forwarder.call || site == forwarder.callee)
             && self
                 .type_registry

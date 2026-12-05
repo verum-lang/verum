@@ -19,6 +19,7 @@ pub(super) struct ReceiverResultForwarder {
     pub function: verum_ast::Span,
     pub call: verum_ast::Span,
     pub callee: verum_ast::Span,
+    pub shared_factory_argument: bool,
     pub parameters: Map<crate::ty::TypeVar, u16>,
     pub owned_parameters: verum_common::Set<crate::ty::TypeVar>,
 }

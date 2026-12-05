@@ -749,6 +749,7 @@ impl TypeChecker {
         if let Type::Var(variable) = subject
             && self.unifier.is_rigid(*variable)
             && let Some(forwarder) = &self.source_type_registration.receiver_result_forwarder
+            && !forwarder.shared_factory_argument
             && forwarder.owned_parameters.contains(variable)
             && (site == forwarder.call || site == forwarder.callee)
             && self
