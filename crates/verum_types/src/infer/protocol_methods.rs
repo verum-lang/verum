@@ -135,6 +135,10 @@ impl TypeChecker {
             _ => return Err(invalid(span, format!("multiple bounds on `{ty}` declare static member `{method}`"))),
         };
         let signature = self.instantiate_applied_protocol_method(&selected.method, &ty, arguments, span)?;
+        let signature = match selected.method.scope.as_ref().and_then(|scope| scope.term_owner.as_ref()) {
+            Some(owner) => self.apply_term_inputs(&signature, owner, None, operands, span)?,
+            None => signature,
+        };
         let Type::Function { params, return_type, contexts, .. } = &signature else {
             return Err(TypeError::NotAFunction { ty: signature.to_string().into(), span });
         };

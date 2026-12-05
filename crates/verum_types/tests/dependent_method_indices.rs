@@ -36,6 +36,28 @@ fn register(source: &str) -> Result<TypeChecker, String> {
 }
 
 #[test]
+fn bounded_static_calls_substitute_only_the_selected_methods_value_inputs() {
+    let family = "type Family is protocol {
+        pure fn at(first:Int, second:Int) -> Type;
+        fn value(first:Int, second:Int) -> Self.at(first,second);
+    };";
+    for (parameters, actuals, output, accepted) in [
+        ("a:Int,b:Int", "a,b", "a,b", true),
+        ("a:Int,b:Int", "a,b", "b,a", false),
+        ("", "11,27", "11,27", true),
+        ("", "11,27", "27,11", false),
+        ("b:Int", "true,b", "11,b", false),
+    ] {
+        let source = format!("{family} fn get<C:Family>({parameters}) -> C.at({output}) {{ C.value({actuals}) }}");
+        let result = register(&source);
+        assert_eq!(result.is_ok(), accepted, "{source}: {:?}", result.err());
+    }
+    let unstable = format!("{family} fn opaque(a:Int)->Int {{a}}
+        fn get<C:Family>(a:Int,b:Int)->C.at(a,b) {{ C.value(opaque(a),b) }}");
+    assert!(register(&unstable).is_err());
+}
+
+#[test]
 fn checked_telescope_keeps_the_method_object_and_each_index() {
     let checker = register(
         "
