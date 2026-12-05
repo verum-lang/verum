@@ -118,3 +118,23 @@ fn accept<n: meta USize {n > 1}>(value: Wrapped<n>) {}
         "{found:?}"
     );
 }
+
+#[test]
+fn interval_operations_require_the_declared_domain_and_arity() {
+    let source = |body: &str| format!("type I is @builtin_interval; {body}");
+    let valid = source("fn test(x: I) -> Bool { @builtin_interval_eq(@builtin_interval_rev(x), @builtin_i1) }");
+    let found = errors(&valid);
+    assert!(found.is_empty(), "{found:?}");
+    for body in [
+        "fn test() -> I { 17 }",
+        "fn test() -> I { @builtin_interval_rev(17) }",
+        "fn test() -> Bool { @builtin_interval_eq(true, @builtin_i1) }",
+        "fn test() -> Int { @builtin_interval_join(@builtin_i0, @builtin_i1) }",
+        "type Coordinate is { point: Int }; fn test(x: Coordinate) -> I { @builtin_interval_meet(x, @builtin_i0) }",
+        "fn test() -> I { @builtin_interval_rev() }",
+        "fn test() -> I { @builtin_interval_rev }",
+        "fn test() -> I { @builtin_i0(1) }",
+    ] {
+        assert!(!errors(&source(body)).is_empty(), "accepted {body}");
+    }
+}

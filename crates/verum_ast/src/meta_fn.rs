@@ -100,6 +100,8 @@ pub enum ArgKind {
     Numeric,
     /// A `Float`-valued expression (integers coerce).
     Float,
+    /// An expression with the cubical interval type.
+    Interval,
     /// A literal `Text` — checked syntactically, so `@intrinsic(name)` with
     /// a bare identifier is caught at the call rather than inside lowering.
     TextLiteral,
@@ -198,6 +200,13 @@ const fn row(
 pub static REGISTRY: &[MetaFn] = &[
     // ---- compile-time evaluation -------------------------------------
     row("const", AtLeast(1), &[Any], Implemented, true),
+    // Interval operations have exact operands in the cubical kernel.
+    row("builtin_i0", Exact(0), &[], Implemented, false),
+    row("builtin_i1", Exact(0), &[], Implemented, false),
+    row("builtin_interval_rev", Exact(1), &[Interval], Implemented, false),
+    row("builtin_interval_meet", Exact(2), &[Interval, Interval], Implemented, false),
+    row("builtin_interval_join", Exact(2), &[Interval, Interval], Implemented, false),
+    row("builtin_interval_eq", Exact(2), &[Interval, Interval], Implemented, false),
     // ---- compile-time diagnostics ------------------------------------
     row("error", Exact(1), &[TextLiteral], Implemented, true),
     row("warning", Exact(1), &[TextLiteral], Implemented, true),

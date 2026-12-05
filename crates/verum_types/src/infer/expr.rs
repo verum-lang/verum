@@ -11743,10 +11743,10 @@ impl TypeChecker {
 
         let n = name.name.as_str();
 
-        // The open namespace. `@builtin_*` carries its semantics and its
-        // return type at the stdlib DECLARATION site, so there is no arity
-        // to state here and nothing to check.
-        if meta_fn::is_builtin_namespace(n) {
+        // Registered primitives own their domain and arity. Other names in
+        // the builtin namespace obtain their result from their declaration.
+        let registered = meta_fn::lookup(n);
+        if meta_fn::is_builtin_namespace(n) && registered.is_none() {
             return Ok(());
         }
 
@@ -11768,7 +11768,7 @@ impl TypeChecker {
             });
         }
 
-        let Some(spec) = meta_fn::lookup(n) else {
+        let Some(spec) = registered else {
             let hint = match meta_fn::similar(n) {
                 Some(s) => format!(" — did you mean `@{s}`?"),
                 // No enumeration here. The parser's `E0410` warning fires on
@@ -11813,7 +11813,7 @@ impl TypeChecker {
         // must be refused, while `integrate(@sin, 0.0, 3.14, 100000)` names
         // the meta-function and must not be. `args.len()` is 0 for both;
         // only the parser knows which was written.
-        if !parenthesized {
+        if !parenthesized && !meta_fn::is_builtin_namespace(n) {
             return Ok(());
         }
 
@@ -11833,6 +11833,7 @@ impl TypeChecker {
         for (i, arg) in args.iter().enumerate() {
             match spec.arg_kind(i) {
                 ArgKind::Any | ArgKind::CfgPredicate | ArgKind::TypeName => {}
+                ArgKind::Interval => { self.check_expr(arg, &Type::Interval)?; }
 
                 // Syntactic, so it can be checked with certainty and
                 // without running inference on the argument.
@@ -12656,6 +12657,9 @@ impl TypeChecker {
             // Argument expressions are still synthesised for their
             // side-effects on the checker state (diagnostic
             // accumulation, constraint generation).
+            "builtin_i0" | "builtin_i1" | "builtin_interval_rev" | "builtin_interval_meet"
+            | "builtin_interval_join" => Type::Interval,
+            "builtin_interval_eq" => Type::bool(),
             n if n.starts_with("builtin_") => {
                 for arg in args.iter() {
                     let _ = self.synth_expr(arg);
