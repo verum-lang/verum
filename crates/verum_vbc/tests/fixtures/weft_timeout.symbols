@@ -54,7 +54,7 @@ async/timer.vr Sleep Sleep.new sleep_ms Future@Sleep.poll poll_deadline sleep
 async/executor.vr current_runtime AsyncRuntime AsyncRuntimeConfig TimerEntry TimerQueue TimerQueue.register AsyncRuntime.register_timer SLOT_RUNTIME TaskQueues WorkerPool LocalExecutor WorkerSlot ChaseLevDeque TaskEntry LocalTask
 async/task.vr TaskId Task TaskCompletion JoinError TaskOutcome SetCompletion ChildControl ChildPhase RetiredTasks
 net/weft/service.vr Layer Layer#wrap ServiceBuilder ServiceBuilder<S>.new ServiceBuilder<S>.layer ServiceBuilder<S>.build
-runtime/thread.vr ThreadJoinHandle
+runtime/thread.vr ThreadJoinHandle ThreadStart
 net/weft/timeout.vr TimeoutLayer TimeoutLayer.ms TimeoutLayer.secs TimeoutLayer.new Layer<H>@TimeoutLayer.wrap Layer@TimeoutLayer.wrap TimeoutHandler invoke Handler@TimeoutHandler<H>.handle
 text/binary64.vr extended_decimal_magnitude adjusted_decimal_point multiply_add bit_length shift_left compare_limbs subtract_limbs
 async/nursery.vr NurseryError

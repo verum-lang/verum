@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: stdlib, runtime, threads, async
+// @description: A native thread entry must complete without suspending.
+// @expected-error: E400
+// @expected-error-count: 1
+
+module thread_async_entry;
+mount core.runtime.thread.Thread;
+
+async fn suspended() -> Int { 73 }
+fn main() { let _ = Thread.builder().spawn(suspended); }

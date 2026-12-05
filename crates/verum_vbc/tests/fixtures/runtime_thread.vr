@@ -1,0 +1,114 @@
+module thread_lifecycle_client;
+mount core.sys.common.get_thread_id;
+mount core.runtime.thread.{Thread, ThreadBuilder, ThreadError};
+mount core.sync.Send;
+mount core.sync.atomic.{AtomicU64, MemoryOrdering};
+mount core.sys.darwin.libsystem.{pthread_self, pthread_detach};
+
+static CALLS: AtomicU64 = AtomicU64.new(0);
+static CHILD_ID: AtomicU64 = AtomicU64.new(0);
+fn calculate() -> Int {
+    let _ = CALLS.fetch_add(1, MemoryOrdering.Relaxed);
+    CHILD_ID.store(get_thread_id(), MemoryOrdering.Release);
+    19 * 4 - 3
+}
+public fn probe_join() -> Int {
+    let parent = get_thread_id();
+    let handle = match Thread.builder().name("sum").spawn(calculate) {
+        Result.Ok(handle) => handle, Result.Err(_) => return 1,
+    };
+    match handle.name() { Maybe.Some(_) => {}, Maybe.None => return 2, };
+    let answer = match handle.join() { Result.Ok(n) => n, Result.Err(_) => return 3, };
+    let child = CHILD_ID.load(MemoryOrdering.Acquire);
+    if child == 0 || child == parent || CALLS.load(MemoryOrdering.Acquire) != 1 { return 4; }
+    answer
+}
+
+fn failing() -> Int { throw 37; }
+public fn probe_panic() -> Int {
+    let child = match Thread.builder().spawn(failing) { Result.Ok(handle) => handle, Result.Err(_) => return 1, };
+    match child.join() { Result.Err(ThreadError.Panicked) => 73, _ => 2, }
+}
+
+public fn probe_rejections() -> Int {
+    let invalid = ThreadBuilder.new().stack_size(-1).spawn(calculate);
+    if !(invalid is Result.Err(ThreadError.SpawnFailed)) { return 1; }
+    let increment = 29;
+    let capture: fn() -> Int = || { let _ = CALLS.fetch_add(1, MemoryOrdering.Relaxed); increment };
+    let ineligible = Thread.builder().spawn(capture);
+    if !(ineligible is Result.Err(ThreadError.SpawnFailed)) { return 2; }
+    if CALLS.load(MemoryOrdering.Acquire) != 0 { return 3; }
+    73
+}
+
+static STARTED: AtomicU64 = AtomicU64.new(0);
+static RELEASE: AtomicU64 = AtomicU64.new(0);
+static DROPPED: AtomicU64 = AtomicU64.new(0);
+
+type affine Ticket is { weight: UInt64 };
+implement Send for Ticket {}
+implement Drop for Ticket {
+    fn drop(&mut self) {
+        let _ = DROPPED.fetch_add(self.weight, MemoryOrdering.AcqRel);
+    }
+}
+
+fn observe(cell: &AtomicU64, target: UInt64) -> Bool {
+    let mut tries = 0;
+    while tries < 1000000 {
+        if cell.load(MemoryOrdering.Acquire) == target { return true; }
+        Thread.yield_now();
+        tries += 1;
+    }
+    false
+}
+
+fn immediate_ticket() -> Ticket { Ticket { weight: 7 } }
+fn delayed_ticket() -> Ticket {
+    STARTED.store(1, MemoryOrdering.Release);
+    if observe(&RELEASE, 1) { Ticket { weight: 11 } } else { Ticket { weight: 113 } }
+}
+fn detached_ticket() -> Ticket {
+    let status = unsafe { pthread_detach(pthread_self()) };
+    STARTED.store(if status == 0 { 2 } else { 127 }, MemoryOrdering.Release);
+    if observe(&RELEASE, 2) { Ticket { weight: 13 } } else { Ticket { weight: 131 } }
+}
+
+public fn probe_detached() -> Int {
+    let regular = Thread.spawn(immediate_ticket);
+    let ticket = match regular.join() { Result.Ok(t) => t, Result.Err(_) => return 1, };
+    if DROPPED.load(MemoryOrdering.Acquire) != 0 || ticket.weight != 7 { return 2; }
+    drop(ticket);
+    if DROPPED.load(MemoryOrdering.Acquire) != 7 { return 3; }
+
+    let completed = Thread.spawn(immediate_ticket);
+    let mut tries = 0;
+    while !completed.is_finished() && tries < 1000000 {
+        Thread.yield_now();
+        tries += 1;
+    }
+    if !completed.is_finished() { return 4; }
+    drop(completed);
+    if !observe(&DROPPED, 14) { return 5; }
+
+    let pending = Thread.spawn(delayed_ticket);
+    if !observe(&STARTED, 1) || pending.is_finished() { return 6; }
+    drop(pending);
+    if DROPPED.load(MemoryOrdering.Acquire) != 14 { return 7; }
+    RELEASE.store(1, MemoryOrdering.Release);
+    if !observe(&DROPPED, 25) { return 8; }
+
+    let unjoinable = Thread.spawn(detached_ticket);
+    if !observe(&STARTED, 2) { return 9; }
+    let result = unjoinable.join();
+    if !(result is Result.Err(ThreadError.JoinFailed)) { return 10; }
+    RELEASE.store(2, MemoryOrdering.Release);
+    if observe(&DROPPED, 38) { 73 } else { 11 }
+}
+
+fn main() -> Int {
+    if probe_rejections() != 73 { return 21; }
+    if probe_join() != 73 { return 22; }
+    if probe_panic() != 73 { return 23; }
+    probe_detached()
+}

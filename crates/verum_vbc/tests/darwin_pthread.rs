@@ -68,3 +68,22 @@ fn darwin_mutex_condition_and_once_use_independent_live_storage() {
         assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
     }
 }
+
+#[test]
+fn runtime_thread_validates_the_callback_before_requesting_a_native_thread() {
+    for image in images(
+        include_str!("fixtures/runtime_thread.symbols"),
+        include_str!("fixtures/runtime_thread.vr"),
+    ) {
+        let invalid = image.find_function_by_name("thread_lifecycle_client.probe_rejections").unwrap();
+        let joined = image.find_function_by_name("thread_lifecycle_client.probe_join").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(invalid).unwrap().try_as_i64(), Some(73));
+        assert!(matches!(
+            vm.execute_function(joined),
+            Err(InterpreterError::UnsupportedRuntimeOperation { operation, reason })
+                if operation == "pthread_create" && reason.contains("isolated concurrent VM execution")
+        ));
+    }
+}

@@ -13,10 +13,8 @@
 // # Architecture
 //
 
-// Thread primitives delegate to platform-specific implementations:
-// - Linux: clone + futex (via sys/linux/thread)
-// - macOS: pthread (via sys/darwin/thread)
-// - Windows: CreateThread (via sys/windows/thread)
+// Current-thread operations use the platform API. On Darwin the native builder
+// starts an owned callback with pthread_create and joins its result.
 //
 
 // Stack traces record active VBC frames or native return addresses on Darwin.
@@ -33,6 +31,15 @@
 )
 module core.runtime.thread;
 
+mount core.sync.atomic.{AtomicU32, AtomicU64, MemoryOrdering};
+mount core.mem.allocator.{cbgr_alloc, cbgr_dealloc};
+mount core.runtime.pool.dispatch_async_worker;
+@cfg(target_os = "macos")
+mount core.sys.darwin.tls.{create_thread_tls, cleanup_thread_tls};
+
+@intrinsic("callable_is_environment_free")
+fn callback_can_cross_thread<T>(callback: &fn() -> T) -> Bool;
+
 mount core.base.error.Backtrace;
 @cfg(target_os = "macos")
 mount core.sys.darwin.libsystem.backtrace;
@@ -48,21 +55,18 @@ mount core.intrinsics.runtime.time.num_cpus;
 @cfg(target_os = "linux")
 mount core.sys.linux.thread.{
     LinuxThread as PlatformThread,
-    spawn as platform_spawn,
     yield_now as platform_yield,
 };
 
 @cfg(target_os = "macos")
 mount core.sys.darwin.thread.{
     DarwinThread as PlatformThread,
-    spawn as platform_spawn,
     yield_now as platform_yield,
 };
 
 @cfg(target_os = "windows")
 mount core.sys.windows.thread.{
     WindowsThread as PlatformThread,
-    spawn as platform_spawn,
     yield_now as platform_yield,
 };
 
@@ -124,93 +128,135 @@ implement Copy for ThreadId {}
 // Thread Handle
 // =============================================================================
 
-/// A handle to a spawned thread.
-///
+// The worker owns the result slot until publication. A joined or abandoned
+// handle retires the stored value on a managed call stack.
+const RUNNING: UInt32 = 0;
+const DETACHED: UInt32 = 1;
+const RETURNED: UInt32 = 2;
+const PANICKED: UInt32 = 3;
+const START_FAILED: UInt32 = 4;
 
-/// The handle can be used to wait for the thread to finish (join)
-/// or to detach the thread so it runs independently.
-///
+type ThreadStart<T> is {
+    action: fn() -> T,
+    output: &unsafe mut T,
+    tid: AtomicU64,
+    state: AtomicU32,
+};
 
-/// # Example
-/// ```verum
-/// let handle = Thread.spawn(fn() {
-///  print("Hello from spawned thread");
-/// });
-///
+implement<T> ThreadStart<T> {
+    /// Exactly one owner calls this after publication or after pthread_join.
+    fn take(address: &unsafe mut ThreadStart<T>) -> Result<T, ThreadError> {
+        let packet = unsafe { Heap.from_raw(address) }.into_inner();
+        let outcome = packet.state.load(MemoryOrdering.Acquire);
+        if outcome == RETURNED {
+            // SAFETY: the worker initialized this slot before publishing RETURNED.
+            return Result.Ok(unsafe { Heap.from_raw(packet.output) }.into_inner());
+        }
+        let _ = cbgr_dealloc(packet.output as &unsafe Byte);
+        if outcome == PANICKED { Result.Err(ThreadError.Panicked) }
+        else { Result.Err(ThreadError.SpawnFailed) }
+    }
 
-/// handle.join().expect("Thread panicked");
-/// ```
-public type ThreadJoinHandle<T> is {
-    /// Platform-specific thread handle
+    async fn retire(address: Int) {
+        // The queue owns the packet. Its result may have an asynchronous destructor.
+        drop(ThreadStart<T>.take(address as &unsafe mut ThreadStart<T>));
+    }
+
+    @cfg(target_os = "macos")
+    fn invoke(data: *mut Byte) -> UInt32 {
+        if create_thread_tls().is_err() { return START_FAILED; }
+        // SAFETY: the handle keeps this packet alive until the worker publishes.
+        let packet: &ThreadStart<T> = unsafe {
+            @intrinsic("heap_slot_ref", data as &unsafe mut ThreadStart<T>)
+        };
+        packet.tid.store(get_thread_id(), MemoryOrdering.Release);
+        let callback: &fn() -> T = &packet.action;
+        let outcome = try {
+            // SAFETY: the worker exclusively initializes this fresh result slot.
+            unsafe { @intrinsic("heap_slot_init", packet.output, (*callback)()); }
+            RETURNED
+        } recover |_| { PANICKED };
+        let _ = cleanup_thread_tls();
+        outcome
+    }
+
+    @cfg(target_os = "macos")
+    fn enter(data: *mut Byte) -> *mut Byte {
+        let outcome = ThreadStart<T>.invoke(data);
+        // SAFETY: exactly one worker publishes the result. Its final exchange
+        // transfers the right to retire the packet to the handle or the queue.
+        let packet: &ThreadStart<T> = unsafe {
+            @intrinsic("heap_slot_ref", data as &unsafe mut ThreadStart<T>)
+        };
+        if packet.state.swap(outcome, MemoryOrdering.SeqCst) == DETACHED {
+            dispatch_async_worker(ThreadStart<T>.retire, data as Int);
+        }
+        0 as *mut Byte
+    }
+
+    @cfg(target_os = "macos")
+    fn launch(data: *mut Byte, stack_size: USize) -> Result<PlatformThread, ThreadError> {
+        match PlatformThread.start_native(ThreadStart<T>.enter, data, stack_size) {
+            Result.Ok(thread) => Result.Ok(thread),
+            Result.Err(_) => Result.Err(ThreadError.SpawnFailed),
+        }
+    }
+
+    @cfg(any(target_os = "linux", target_os = "windows"))
+    fn launch(_data: *mut Byte, _stack_size: USize) -> Result<PlatformThread, ThreadError> {
+        Result.Err(ThreadError.SpawnFailed)
+    }
+}
+
+/// A joinable native thread and the right to take its result.
+/// Dropping the handle detaches the worker and releases its eventual result.
+public type affine ThreadJoinHandle<T> is {
     platform: PlatformThread,
-    /// Result storage (set when thread completes)
-    result: Shared<Maybe<T>>,
-    /// Spawned-thread ID, captured inside the spawn wrapper before
-    /// the user function runs. Stored as 0 until the wrapper runs;
-    /// `id()` returns 0 in that pre-start window. The previous
-    /// implementation hardcoded 0 forever — every spawned thread
-    /// collided on the same ID, breaking any caller that used
-    /// `handle.id()` as a map key or unpark target.
-    tid: Shared<UInt64>,
-    /// Thread name (for debugging)
+    packet: Maybe<Heap<ThreadStart<T>>>,
     name: Maybe<Text>,
 };
 
-implement ThreadJoinHandle<T> {
-    /// Wait for the thread to finish and return its result.
-    ///
-
-    /// Returns Err if the thread panicked.
+implement<T> ThreadJoinHandle<T> {
+    /// Wait for the native thread and take its owned result exactly once.
     public fn join(mut self) -> Result<T, ThreadError> {
-        // Platform join blocks until thread exits
-        @cfg(target_os = "linux")
-        {
-            sys.linux.thread.join(self.platform)
-                .map_err(|_| ThreadError.JoinFailed)?;
-        }
-
-        @cfg(target_os = "macos")
-        {
-            sys.darwin.thread.join(self.platform)
-                .map_err(|_| ThreadError.JoinFailed)?;
-        }
-
-        @cfg(target_os = "windows")
-        {
-            // `thread_join` was declared NOWHERE (T1320), and the reason
-            // is a shape difference rather than a spelling one: on linux
-            // and darwin the join is a FREE function taking the platform
-            // handle, while windows/thread.vr:281 declares it as a METHOD
-            // on WindowsThread with a `&mut self` receiver. Hence the
-            // `mut self` on this function — the receiver has to own a
-            // mutable place to call it through.
-            self.platform.join()
-                .map_err(|_| ThreadError.JoinFailed)?;
-        }
-
-        // Extract result
-        match self.result.take() {
-            Maybe.Some(value) => Result.Ok(value),
-            Maybe.None => Result.Err(ThreadError.Panicked),
+        if self.platform.join().is_err() { return Result.Err(ThreadError.JoinFailed); }
+        match self.packet.take() {
+            Maybe.Some(packet) => ThreadStart<T>.take(packet.into_raw()),
+            Maybe.None => Result.Err(ThreadError.JoinFailed),
         }
     }
 
-    /// Get the thread's name, if set.
-    public fn name(&self) -> Maybe<&Text> {
-        self.name.as_ref()
-    }
+    public fn name(&self) -> Maybe<&Text> { self.name.as_ref() }
 
-    /// Get the spawned thread's ID. Returns `ThreadId { id: 0 }` in
-    /// the narrow window between `spawn()` returning the handle and
-    /// the wrapper running its first instruction; once the wrapper
-    /// captures its thread ID the real value is visible.
+    /// The identifier is zero until the worker publishes it before the callback.
     public fn id(&self) -> ThreadId {
-        ThreadId { id: *self.tid.get_ref() }
+        match self.packet.as_ref() {
+            Maybe.Some(packet) => ThreadId { id: packet.as_ref().tid.load(MemoryOrdering.Acquire) },
+            Maybe.None => ThreadId { id: 0 },
+        }
     }
 
-    /// Check if the thread has finished.
     public fn is_finished(&self) -> Bool {
-        self.result.is_some()
+        match self.packet.as_ref() {
+            Maybe.Some(packet) => packet.as_ref().state.load(MemoryOrdering.Acquire) >= RETURNED,
+            Maybe.None => true,
+        }
+    }
+}
+
+implement<T> Drop for ThreadJoinHandle<T> {
+    fn drop(&mut self) {
+        let address = match self.packet.take() {
+            Maybe.Some(packet) => packet.into_raw(),
+            Maybe.None => return,
+        };
+        @cfg(target_os = "macos")
+        { let _ = self.platform.detach(); }
+        let packet: &ThreadStart<T> = unsafe { @intrinsic("heap_slot_ref", address) };
+        if packet.state.compare_exchange(RUNNING, DETACHED, MemoryOrdering.AcqRel, MemoryOrdering.Acquire).is_err() {
+            // The worker finished its last access before the failed exchange.
+            drop(ThreadStart<T>.take(address));
+        }
     }
 }
 
@@ -257,32 +303,46 @@ implement ThreadBuilder {
         ThreadBuilder { stack_size: Maybe.Some(size), ..self }
     }
 
-    /// Spawn a thread with this configuration.
+    /// Start a synchronous, environment-free callback on a native Darwin thread.
+    /// An unavailable target or invalid stack size gives SpawnFailed.
     public fn spawn<T: Send>(self, f: fn() -> T) -> Result<ThreadJoinHandle<T>, ThreadError> {
-        let result_storage = Shared.new(Maybe.None);
-        let result_ref = result_storage.clone();
-        // Pre-publish a tid cell that the spawned thread fills in
-        // with its own kernel TID before running the user function.
-        // Caller-side `handle.id()` reads this cell — non-zero once
-        // the wrapper has executed at least one instruction.
-        let tid_storage: Shared<UInt64> = Shared.new(0_u64);
-        let tid_ref = tid_storage.clone();
-
-        let wrapper = fn() {
-            *tid_ref.get_mut() = get_thread_id();
-            let value = f();
-            *result_ref.get_mut() = Maybe.Some(value);
+        let stack_size: USize = match self.stack_size {
+            Maybe.Some(size) => {
+                if size <= 0 { return Result.Err(ThreadError.SpawnFailed); }
+                size as USize
+            }
+            Maybe.None => 0,
         };
-
-        let platform_thread = platform_spawn(wrapper)
-            .map_err(|_| ThreadError.SpawnFailed)?;
-
-        Result.Ok(ThreadJoinHandle {
-            platform: platform_thread,
-            result: result_storage,
-            tid: tid_storage,
-            name: self.name,
-        })
+        if !callback_can_cross_thread(&f) { return Result.Err(ThreadError.SpawnFailed); }
+        let size = if T.size < UInt64.size { UInt64.size } else { T.size };
+        let align = if T.alignment < UInt64.alignment { UInt64.alignment } else { T.alignment };
+        let output = match cbgr_alloc(size, align) {
+            Result.Ok((ptr, _, _)) => ptr as &unsafe mut T,
+            Result.Err(_) => return Result.Err(ThreadError.SpawnFailed),
+        };
+        let packet: Heap<ThreadStart<T>> = match Heap.try_new(ThreadStart {
+            action: f, output, tid: AtomicU64.new(0), state: AtomicU32.new(RUNNING),
+        }) {
+            Result.Ok(packet) => packet,
+            Result.Err(_) => {
+                let _ = cbgr_dealloc(output as &unsafe Byte);
+                return Result.Err(ThreadError.SpawnFailed);
+            }
+        };
+        let address = packet.into_raw();
+        match ThreadStart<T>.launch(address as *mut Byte, stack_size) {
+            Result.Ok(platform) => {
+                // The worker borrows until publication. The parent owns the packet while attached.
+                let owner: Heap<ThreadStart<T>> = unsafe { Heap.from_raw(address) };
+                Result.Ok(ThreadJoinHandle { platform, packet: Maybe.Some(owner), name: self.name })
+            }
+            Result.Err(error) => {
+                // No OS thread received either allocation.
+                drop(unsafe { Heap.from_raw(address) });
+                let _ = cbgr_dealloc(output as &unsafe Byte);
+                Result.Err(error)
+            }
+        }
     }
 }
 
@@ -309,9 +369,10 @@ implement Thread {
     /// assert_eq(result, 42);
     /// ```
     public fn spawn<T: Send>(f: fn() -> T) -> ThreadJoinHandle<T> {
-        ThreadBuilder.new()
-            .spawn(f)
-            .expect("Failed to spawn thread")
+        match ThreadBuilder.new().spawn(f) {
+            Result.Ok(handle) => handle,
+            Result.Err(_) => panic("Failed to spawn thread"),
+        }
     }
 
     /// Create a thread builder for custom configuration.

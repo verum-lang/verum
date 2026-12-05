@@ -10,5 +10,5 @@ sync/mutex.vr Mutex<T>.replace_recover
 base/ops.vr Try FromResidual ControlFlow Never
 base/protocols.vr From From@T.from
 base/result.vr Try@Result<T,E>.branch FromResidual@Result<T,E>.from_residual Result<T,E>.map_err Result<T,E>.unwrap Result<T,E>.is_err
-runtime/thread.vr ThreadCompletion ThreadError mount:AtomicBool mount:AtomicU64 mount:Mutex mount:PlatformThread
-sync/atomic.vr AtomicU64
+runtime/thread.vr ThreadStart ThreadError mount:AtomicU32 mount:AtomicU64 mount:PlatformThread
+sync/atomic.vr AtomicU64 AtomicU32

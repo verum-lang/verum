@@ -69,10 +69,10 @@ net/tcp.vr Drop@TcpStream.drop MSG_NOSIGNAL Read@TcpStream.read SOCKADDR_IN6_SIZ
 net/tls.vr CertVerifyMode LegacyTlsError TlsConfig TlsConfig.client TlsConfig.is_server TlsConfig.with_system_certs TlsConfig.with_verify_mode TlsSession TlsStream TlsStream.connect TlsStream.peer_cert_hash_sha256 TlsStream.read TlsStream.read_into TlsStream.write TlsVersion negotiate
 net/udp.vr Drop@UdpSocket.drop UdpSocket UdpSocket.bind UdpSocket.bind_addr UdpSocket.recv_from UdpSocket.send_to UdpSocket.set_read_timeout deserialize_socket_addr serialize_socket_addr
 random/secure.vr fill_secure fill_secure_array
-runtime/thread.vr ThreadCompletion ThreadError mount:AtomicBool mount:AtomicU64 mount:Mutex mount:PlatformThread
+runtime/thread.vr ThreadStart ThreadError mount:AtomicU32 mount:AtomicU64 mount:PlatformThread
 security/kdf/pbkdf2.vr MAX_OUT_LEN MAX_PBKDF2_ITERATIONS PRF Pbkdf2Error bytes_of clone_bytes hlen pbkdf2_hmac_sha256 pbkdf2_inner prf_eval xor_into
 security/x509/credential.vr Certificate KeyType PrivateKey
-sync/atomic.vr AtomicU32.load AtomicU32.new AtomicU32.park_if_equal AtomicU32.park_if_equal_for AtomicU32.store AtomicU64
+sync/atomic.vr AtomicU32.load AtomicU32.new AtomicU32.park_if_equal AtomicU32.park_if_equal_for AtomicU32.store AtomicU64 AtomicU32
 sync/condvar.vr Condvar.new Condvar.notify_all Condvar.wait Condvar.wait_inner Condvar.wait_timeout Condvar.waiter_count PoisonError WaitTimeoutResult mount:AtomicInt mount:AtomicU32 mount:LockResult mount:MemoryOrdering mount:Mutex mount:MutexGuard mount:PoisonError
 sync/mod.vr mount:AtomicBool mount:AtomicInt mount:AtomicU32 mount:Condvar mount:MemoryOrdering mount:Mutex mount:MutexGuard mount:Send mount:Sync
 sync/mutex.vr FutexLock MutexGuard<T>.unlock_for_wait TryLockError TryLockResult

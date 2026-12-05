@@ -22,7 +22,7 @@ async/future.vr Future Future#poll
 async/poll.vr Poll Poll<T>.is_pending Poll<T>.is_ready
 async/waker.vr RawWakerVTable RawWakerVTable.new RawWaker RawWaker.new Waker Waker.wake_by_ref Clone@Waker.clone Drop@Waker.drop Context Context.from_waker Context.waker noop_clone noop_wake noop_wake_by_ref noop_drop noop_vtable noop_waker Waker.wake
 async/executor.vr current_runtime AsyncRuntime AsyncRuntime.register_timer TimerEntry SLOT_RUNTIME AsyncRuntimeConfig TaskQueues WorkerPool WorkerSlot ChaseLevDeque TaskEntry TimerQueue TimerQueue.new TimerQueue.register TimerQueue.next_deadline TimerQueue.pop_due
-sync/atomic.vr AtomicBool AtomicBool.new AtomicBool.load AtomicBool.store MemoryOrdering AtomicInt FutexLock AtomicU32 ordering_to_u8 FutexLock.lock FutexLock.try_lock AtomicInt.compare_exchange FUTEX_UNLOCKED FUTEX_LOCKED FutexLock.lock_slow AtomicInt.load AtomicInt.swap FUTEX_LOCKED_CONTENDED
+sync/atomic.vr AtomicBool AtomicBool.new AtomicBool.load AtomicBool.store MemoryOrdering AtomicInt FutexLock AtomicU32 ordering_to_u8 FutexLock.lock FutexLock.try_lock AtomicInt.compare_exchange FUTEX_UNLOCKED FUTEX_LOCKED FutexLock.lock_slow AtomicInt.load AtomicInt.swap FUTEX_LOCKED_CONTENDED AtomicU64
 time/instant.vr Instant Instant.now Instant.elapsed Instant.as_nanos Instant.duration_since
 intrinsics/runtime/time.vr sleep_ns monotonic_nanos
 sys/process_native.vr read_pipe_bytes PipePair child_close SpawnResult native_spawn native_kill native_fd_read_chunk native_wait make_pipe close_pipe build_argv_blob ArgvBlob do_fork child_setup_stdio child_execve child_exit duplicate_child_fd PIPE_CHUNK_SIZE
@@ -32,7 +32,7 @@ base/mod.vr Maybe Result Text Into From
 sync/mutex.vr Mutex Mutex<T>.lock MutexGuard PoisonError PoisonError<T>.into_inner Deref@MutexGuard<T>.deref DerefMut@MutexGuard<T>.deref_mut MutexGuard<T>.data MutexGuard<T>.data_mut PoisonError<T>.new
 async/timer.vr Sleep
 sys/io_engine.vr CompletionResult
-runtime/thread.vr ThreadJoinHandle
+runtime/thread.vr ThreadJoinHandle ThreadStart
 sync/condvar.vr Condvar
 collections/map.vr Map Slot
 async/task.vr TaskId Task TaskCompletion TaskOutcome JoinError

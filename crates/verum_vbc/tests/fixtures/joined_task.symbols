@@ -9,7 +9,7 @@ mod.vr
 base/mod.vr Maybe Result
 base/protocols.vr Drop Clone Deref DerefMut Send Sync PartialEq Eq Hash Hash#hash Hash#hash_value Hasher#write Hasher#write_byte Hasher#write_int DefaultHasher DefaultHasher.new Hasher@DefaultHasher.write Hasher@DefaultHasher.write_byte Hasher@DefaultHasher.write_int Hasher@DefaultHasher.finish Hasher Hasher#finish Index Index#index IndexMut IndexMut#index_mut Integer Numeric Copy Sized
 sync/mutex.vr LockResult PoisonError<T>.get_mut Mutex MutexGuard PoisonError Mutex<T>.new Mutex<T>.into_inner Mutex<T>.poison Mutex<T>.lock PoisonError<T>.into_inner Drop@MutexGuard<T>.drop lock_contended Deref@MutexGuard<T>.deref DerefMut@MutexGuard<T>.deref_mut MutexGuard<T>.data MutexGuard<T>.data_mut PoisonError<T>.new Mutex<T>.lock_recover Mutex<T>.replace_recover
-sync/atomic.vr AtomicInt AtomicInt.new AtomicInt.fetch_add MemoryOrdering ordering_to_u8 FutexLock AtomicBool AtomicBool.new FutexLock.lock AtomicBool.load FutexLock.new FutexLock.unlock AtomicU32 FUTEX_UNLOCKED FutexLock.try_lock AtomicInt.compare_exchange FUTEX_LOCKED FutexLock.lock_slow AtomicInt.load AtomicInt.swap FUTEX_LOCKED_CONTENDED AtomicBool.store AtomicInt.store AtomicInt.fetch_sub AtomicU32.fetch_add AtomicU32.wake_waiters AtomicBool.swap
+sync/atomic.vr AtomicInt AtomicInt.new AtomicInt.fetch_add MemoryOrdering ordering_to_u8 FutexLock AtomicBool AtomicBool.new FutexLock.lock AtomicBool.load FutexLock.new FutexLock.unlock AtomicU32 FUTEX_UNLOCKED FutexLock.try_lock AtomicInt.compare_exchange FUTEX_LOCKED FutexLock.lock_slow AtomicInt.load AtomicInt.swap FUTEX_LOCKED_CONTENDED AtomicBool.store AtomicInt.store AtomicInt.fetch_sub AtomicU32.fetch_add AtomicU32.wake_waiters AtomicBool.swap AtomicU64
 sync/mod.vr Condvar Mutex MutexGuard AtomicInt MemoryOrdering Send Sync AtomicBool Send@Int
 intrinsics/atomic.vr atomic_store_u32 ORDERING_RELAXED ORDERING_ACQUIRE ORDERING_RELEASE ORDERING_ACQ_REL ORDERING_SEQ_CST atomic_fetch_add_u64 atomic_load_u8 atomic_cas_u64 atomic_load_u64 atomic_load_u32 atomic_fetch_add_u32 atomic_fetch_sub_u32 atomic_fence MemoryOrder fence_order atomic_store_u8 atomic_cas_u32 atomic_store_u64 atomic_fetch_sub_u64 atomic_exchange_u8
 intrinsics/memory.vr forget ptr_read ptr_write drop_in_place null_ptr ptr_offset ptr_is_null list_storage_write slice_from_raw_parts list_storage_read list_storage_move list_storage_resize slice_from_raw_parts_mut null_ptr_mut ptr_offset_mut
@@ -29,7 +29,7 @@ collections/map.vr Map Slot Map<K,V>.new Map<K,V>.remove Map<K,V>.remove_slot Ma
 base/iterator.vr range Range Iterator Iterator#next IntoIterator IntoIterator#into_iter Iterator@Range<Int>.next IntoIterator@Range<Int>.into_iter
 time/duration.vr Duration Duration.zero Duration.from_millis Duration.as_millis Duration.millis NANOS_PER_MILLI Duration.from_nanos Duration.nanos
 sys/io_engine.vr CompletionResult CompletionResult.zeroed DEFAULT_SQ_ENTRIES
-runtime/thread.vr ThreadJoinHandle
+runtime/thread.vr ThreadJoinHandle ThreadStart
 base/ops.vr ControlFlow
 intrinsics/arithmetic.vr checked_add wrapping_mul eq normalize_wrapping_word mount:Integer mount:Maybe mount:shl mount:ashr mount:lshr
 intrinsics/runtime/mem_raw.vr memset_addr memcpy_addr __load_byte __store_byte

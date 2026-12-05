@@ -1,0 +1,22 @@
+base/protocols.vr Drop Send
+base/result.vr Result Result<T,E>.is_err Result<T,E>.is_ok
+base/mod.vr Bool Err From Int Into Maybe None Ok Result Some Text alloc is_null mount:Heap null_ptr
+base/maybe.vr Maybe Maybe<T>.as_ref Maybe<T>.take
+base/memory.vr Drop@Heap<T>.drop EPOCH_CAPS_OFFSET GEN_OFFSET Heap Heap<T>.as_mut Heap<T>.as_ref Heap<T>.current_epoch Heap<T>.from_raw Heap<T>.header_generation Heap<T>.into_inner Heap<T>.into_raw Heap<T>.try_new Heap<T>.validate_cbgr alloc drop is_null null_ptr null_ptr_mut replace
+mem/allocator.vr AllocError AllocError.message cbgr_alloc cbgr_dealloc
+mem/header.vr EPOCH_CAPS_OFFSET GEN_OFFSET HEADER_SIZE
+intrinsics/atomic.vr MemoryOrder ORDERING_ACQUIRE ORDERING_ACQ_REL ORDERING_RELAXED ORDERING_RELEASE ORDERING_SEQ_CST atomic_cas_u32 atomic_cas_u64 atomic_cmpxchg_int atomic_compare_exchange_i64 atomic_compare_exchange_u64 atomic_exchange_u8 atomic_fence atomic_fetch_add_i64 atomic_fetch_add_int atomic_fetch_add_u32 atomic_fetch_add_u64 atomic_fetch_and_u64 atomic_fetch_or_u64 atomic_fetch_sub_u32 atomic_fetch_sub_u64 atomic_load_i64 atomic_load_int atomic_load_u16 atomic_load_u32 atomic_load_u64 atomic_load_u8 atomic_store_i64 atomic_store_int atomic_store_u16 atomic_store_u32 atomic_store_u64 atomic_store_u8 fence_order
+intrinsics/runtime/cbgr.vr cbgr_deallocate
+intrinsics/memory.vr Ptr __field_address drop_in_place forget list_storage_move list_storage_read list_storage_resize list_storage_stride list_storage_write memcmp memcpy memmove memset null_ptr null_ptr_mut ptr_is_null ptr_offset ptr_offset_mut ptr_read ptr_write replace size_of slice_from_raw_parts slice_from_raw_parts_mut transmute_offset uninit
+sys/darwin/thread.vr DarwinThread DarwinThread.create DarwinThread.detach DarwinThread.id DarwinThread.is_finished DarwinThread.join DarwinThread.spawn DarwinThread.start_native DarwinThread.start_packet DarwinThreadError DarwinThreadFn Drop@DarwinThread.drop ThreadEntryData callback_can_cross_thread create_pthread current_tid join_pthread native_thread_entry release_callback take_thread_entry thread_entry yield_now
+sys/darwin/libsystem.vr MAP_ANON MAP_PRIVATE PROT_NONE PROT_READ PROT_WRITE PthreadAttr PthreadKey PthreadT __error _exit arc4random errno getpagesize getpid mmap_ffi mprotect munmap pthread_attr_destroy pthread_attr_init pthread_attr_setstacksize pthread_create pthread_detach pthread_getspecific pthread_join pthread_key_create pthread_self pthread_setspecific pthread_threadid_np random_u64 safe_getpid safe_gettid safe_page_size sched_yield
+sys/darwin/tls.vr CONTEXT_STACK_DEPTH CREATING DarwinContextEntry DarwinContextSlots DarwinThreadControlBlock MAX_CONTEXT_SLOTS READY SysTlsError TCB_MAGIC TLS_KEY TLS_KEY_STATE cleanup_thread_tls create_thread_tls current_tcb_for_access get_current_tcb get_current_tcb_raw get_tid_fast guard_page_size init_tls_key tcb_destructor
+sys/darwin/errno.vr ENOMEM
+sync/mod.vr Send Send@Int mount:Send
+sync/atomic.vr AtomicU32 AtomicU32.compare_exchange AtomicU32.load AtomicU32.new AtomicU32.store AtomicU32.swap AtomicU64 AtomicU64.fetch_add AtomicU64.load AtomicU64.new AtomicU64.store MemoryOrdering ordering_to_u8
+sys/common.vr get_thread_id
+runtime/pool.vr dispatch_async_worker
+runtime/thread.vr DETACHED Drop@ThreadJoinHandle<T>.drop PANICKED RETURNED RUNNING START_FAILED Thread Thread.builder Thread.spawn Thread.yield_now ThreadBuilder ThreadBuilder.name ThreadBuilder.new ThreadBuilder.spawn ThreadBuilder.stack_size ThreadError ThreadId ThreadJoinHandle ThreadJoinHandle<T>.id ThreadJoinHandle<T>.is_finished ThreadJoinHandle<T>.join ThreadJoinHandle<T>.name ThreadStart ThreadStart<T>.enter ThreadStart<T>.invoke ThreadStart<T>.launch ThreadStart<T>.retire ThreadStart<T>.take callback_can_cross_thread mount:AtomicU32 mount:AtomicU64 mount:MemoryOrdering mount:PlatformThread mount:cbgr_alloc mount:cbgr_dealloc mount:cleanup_thread_tls mount:create_thread_tls mount:dispatch_async_worker mount:get_thread_id mount:platform_yield
+mod.vr prelude
+collections/list.vr List
+collections/mod.vr List mount:List

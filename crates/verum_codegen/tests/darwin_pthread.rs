@@ -40,6 +40,14 @@ fn an_owned_empty_closure_returns_its_worker_argument() {
 }
 
 #[test]
+fn runtime_threads_join_and_retire_each_owned_result_once() {
+    run(
+        include_str!("../../verum_vbc/tests/fixtures/runtime_thread.symbols"),
+        include_str!("../../verum_vbc/tests/fixtures/runtime_thread.vr"),
+    );
+}
+
+#[test]
 fn pthread_timed_wait_observes_the_deadline_and_returns_with_the_mutex_locked() {
     run(
         include_str!("../../verum_vbc/tests/fixtures/darwin_condition_timeout.symbols"),
