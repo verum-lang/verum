@@ -74,7 +74,17 @@ fn probe_set_drain() -> Int {
     total
 }
 
+fn probe_stored_reference() -> Int {
+    let outside = 73;
+    let table: Map<Int, &Int> = Map.from([(17, &outside)]);
+    let mut entries = table.into_iter();
+    let (key, value) = entries.next().unwrap();
+    if key != 17 { return 1; }
+    *value
+}
+
 fn main() {
     assert_eq(probe_map_drain(), 73);
     assert_eq(probe_set_drain(), 73);
+    assert_eq(probe_stored_reference(), 73);
 }
