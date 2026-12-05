@@ -1,0 +1,32 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, channel, borrow
+// @description: A shared connection can send a request with an owned reply endpoint.
+
+module verification.channel_db;
+mount core.async.channel.{Sender, OneshotSender, oneshot, bounded};
+mount core.base.result.Result;
+
+type Request is Ping { reply: OneshotSender<Int> } | Done;
+type Source is { sender: Sender<Request> };
+
+implement Source {
+    async fn ping(&self) -> Int {
+        let (rs, rr) = oneshot<Int>();
+        let sender: &Sender<Request> = &self.sender;
+        match sender.send_async(Ping { reply: rs }).await {
+            Result.Err(_) => 73,
+            Result.Ok(()) => 0,
+        }
+    }
+}
+
+fn probe_closed() -> Int {
+    let (tx, rx) = bounded<Request>(1);
+    drop(rx);
+    let source = Source { sender: tx };
+    async { source.ping().await }
+}
+
+fn main() { assert_eq(probe_closed(), 73); }

@@ -2509,10 +2509,24 @@ impl TypeChecker {
         match &expr.kind {
             ExprKind::Path(_) => self.ctx.env.record_source(lexical_place_root(expr)?, true),
             ExprKind::Unary {
-                op: UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut,
+                op: op @ (UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut),
                 expr,
             } => {
-                let (origin, ty) = self.borrowed_record_place(expr)?;
+                let (origin, ty) = self.borrowed_record_place(expr).or_else(|| {
+                    // An ordinary field of the incoming shared receiver has a
+                    // stable address. Do not cross another reference or Deref.
+                    if *op != UnOp::Ref { return None; }
+                    let ExprKind::Field { expr: root, .. } = &unparen(expr).kind else { return None };
+                    let ExprKind::Path(path) = &unparen(root).kind else { return None };
+                    if !matches!(path.segments.as_slice(), [verum_ast::PathSegment::SelfValue])
+                        || self.deref_adjustments.contains_key(&root.span)
+                        || self.deref_adjustments.contains_key(&expr.span)
+                        || !matches!(&self.ctx.env.lookup("self")?.ty, Type::Reference { mutable: false, .. })
+                    { return None; }
+                    let (place, ty) = self.call_input_place(expr)?;
+                    (place.fields.len() == 1 && self.ctx.env.is_incoming_referent(place.binding))
+                        .then_some((place, ty))
+                })?;
                 // &r borrows the slot holding r. Reusing r's referent as the
                 // identity of that slot would lose one level of indirection.
                 self.reference_mode(&ty, expr.span)

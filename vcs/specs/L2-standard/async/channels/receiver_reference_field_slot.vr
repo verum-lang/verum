@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: borrow, lifetime
+// @expected-error: E312
+// @description: The address of a reference field expires with the object that contains it.
+
+module verification.ref_field_slot;
+
+type Holder is { reading: &Int };
+implement Holder {
+    fn slot(&self) -> &(&Int) { &self.reading }
+}
+
+fn escape(external: &Int) -> &(&Int) {
+    let holder = Holder { reading: external };
+    holder.slot()
+}
+
+fn main() {}
