@@ -245,6 +245,7 @@ pub(crate) enum ReturnedValueNode {
         fields: List<Text>,
         index: usize,
         carrier: verum_common::well_known_types::WellKnownType,
+        take: bool,
     },
     /// A reborrow of an element or range in pre-existing borrowed storage.
     BorrowedIndex { source: usize, bounds: List<usize>, range: bool, mutable: bool },

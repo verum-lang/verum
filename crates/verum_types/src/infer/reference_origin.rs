@@ -2763,16 +2763,15 @@ impl TypeChecker {
         Some((operation, positions))
     }
 
-    /// Interpret a selected, non-destructive read in its caller's declaration.
+    /// Keep a destructive read distinct from an observation of the same slot.
     pub(super) fn selected_owned_slot_read(
         &self,
         span: verum_ast::Span,
-    ) -> Option<(verum_common::well_known_types::WellKnownType, [usize; 2])> {
+    ) -> Option<(verum_common::well_known_types::WellKnownType, bool, [usize; 2])> {
         let Type::Function { params, return_type, .. } = self.type_registry.lookup_call_target(span)?
         else { return None };
-        let (carrier, false, positions, _) = self.slot_read_signature(span, params, return_type)?
-        else { return None };
-        Some((carrier, positions))
+        let (carrier, take, positions, _) = self.slot_read_signature(span, params, return_type)?;
+        Some((carrier, take, positions))
     }
 
     pub(super) fn direct_owned_slot_write(
@@ -3004,7 +3003,7 @@ impl TypeChecker {
     /// Read a stored value, independently of how long the reference to its
     /// backing owner lives. An unknown prior mutation keeps the observed
     /// contents unproved. Taking a slot also invalidates structural facts.
-    fn slot_value_origins(
+    pub(super) fn slot_value_origins(
         &mut self,
         owner: &Expr,
         element: &Type,

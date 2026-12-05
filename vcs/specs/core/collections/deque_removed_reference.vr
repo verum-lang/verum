@@ -1,0 +1,29 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, deque, borrowing
+// @expected-exit: 0
+// @description: Removing a stored reference retains its original referent across deque destruction.
+module verification.deque_removed_reference;
+
+mount core.base.maybe.Maybe;
+mount core.collections.deque.Deque;
+
+fn second(first: &Int, last: &Int) -> &Int {
+    let mut queue: Deque<&Int> = Deque.new();
+    queue.push_back(first);
+    queue.push_back(last);
+    match queue.pop_front() {
+        Maybe.Some(number) => { if *number != 19 { return first; } }
+        Maybe.None => return first,
+    }
+    match queue.pop_front() { Maybe.Some(number) => number, Maybe.None => first }
+}
+
+fn probe_removed() -> Int {
+    let first = 19;
+    let last = 73;
+    *second(&first, &last)
+}
+
+fn main() { assert_eq(probe_removed(), 73); }

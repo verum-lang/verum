@@ -17368,10 +17368,14 @@ impl TypeChecker {
             let preserves_conditional_self = conditional.is_some()
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfMut)
                 && borrowed_deref_target.is_none();
-            let indexed_list_transfer = if borrowed_deref_target.is_none()
+            let element_transfer = if borrowed_deref_target.is_none()
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfMut)
             {
-                tc.observe_indexed_list_transfer(span, receiver, method, args)?
+                if args.is_empty() {
+                    tc.observe_removed_element(span, receiver)
+                } else {
+                    tc.observe_indexed_list_transfer(span, receiver, method, args)?
+                }
             } else { None };
             if let Some(origins) = conditional {
                 tc.record_owned_value_origins(span, Some(origins), true);
@@ -17382,7 +17386,7 @@ impl TypeChecker {
                 && let Some(origins) = tc.verified_consuming_operand_origins(receiver, args, &result.ty, span, consumed_self)
             {
                 tc.record_owned_value_origins(span, Some(origins), true);
-            } else if !consumed_parameter && indexed_list_transfer != Some(true) {
+            } else if !consumed_parameter && element_transfer != Some(true) {
                 // A selected static call has no runtime receiver. Its type
                 // qualifier cannot lend a temporary to the result.
                 let result_receiver = tc.type_registry.explicit_input_target(span).is_none()
@@ -17394,7 +17398,7 @@ impl TypeChecker {
             if preserves_conditional_self && borrowed_inputs {
                 tc.retain_possible_call_writes(args, parameters, None, None)?;
             }
-            if !preserves_input_payloads && !preserves_conditional_self && indexed_list_transfer.is_none() {
+            if !preserves_input_payloads && !preserves_conditional_self && element_transfer.is_none() {
                 let appended = borrowed_deref_target.is_none()
                     && kind.is_some_and(|kind| kind.meta().is_borrowed && kind.meta().allows_mutation)
                     && (tc.retain_runtime_append(span, receiver, method, args)?

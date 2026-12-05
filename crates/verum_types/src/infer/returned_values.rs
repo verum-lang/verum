@@ -26,6 +26,7 @@ enum ResultInputs {
     ReceiverPayload,
     ReceiverPlace,
     ReceiverAndPayload,
+    RemovedElement,
     ExcludingArgument(usize),
 }
 
@@ -159,7 +160,7 @@ pub(super) fn returned_value(
 }
 
 fn returned_source_body(checker: &TypeChecker, function: &FunctionDecl) -> Option<ReturnedValue> {
-    returned_body_with_conditional_writes(checker, function, false)
+    returned_body(checker, function, BodyUse::Value)
 }
 
 #[path = "returned_values/scoped_observers.rs"]
@@ -172,14 +173,22 @@ mod ready_poll;
 /// The selected borrowed-method proof checks every possible destination before
 /// admitting a result. Conditional writes are possible writes in that proof.
 pub(super) fn borrowed_operand_body(checker: &mut TypeChecker, function: &FunctionDecl) -> Option<Shared<ReturnedValue>> {
-    let mut body = returned_body_with_conditional_writes(checker, function, true)?;
+    let mut body = returned_body(checker, function, BodyUse::BorrowedOperands)?;
     scoped_observers::observe(checker, &mut body);
     Some(Shared::new(body))
 }
 
-fn returned_body_with_conditional_writes(
-    checker: &TypeChecker, function: &FunctionDecl, allow_conditional_writes: bool,
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyUse {
+    Value,
+    BorrowedOperands,
+    RemovedElement,
+}
+
+fn returned_body(
+    checker: &TypeChecker, function: &FunctionDecl, usage: BodyUse,
 ) -> Option<ReturnedValue> {
+    let allow_conditional_writes = usage == BodyUse::BorrowedOperands;
     if !super::callable_properties::has_explicit_source_semantics(function) {
         return None;
     }
@@ -305,6 +314,9 @@ fn returned_body_with_conditional_writes(
         nodes.push(ReturnedValueNode::Choice { condition, arms: [early, result] });
         result = joined;
     }
+    if usage != BodyUse::RemovedElement
+        && nodes.iter().any(|node| matches!(node, ReturnedValueNode::StoredElement { take: true, .. }))
+    { return None; }
     Some(ReturnedValue { nodes, result, locals, writes })
 }
 
@@ -821,7 +833,7 @@ fn append_value(
         BooleanNot,
         Choice,
         Index,
-        StoredElement(usize, List<Text>, verum_common::well_known_types::WellKnownType),
+        StoredElement(usize, List<Text>, verum_common::well_known_types::WellKnownType, bool),
         BorrowIndex { bounds: usize, range: bool, mutable: bool },
     }
     let mut pending = List::from_iter([Step::Enter(value)]);
@@ -957,14 +969,23 @@ fn append_value(
                 ExprKind::Unsafe(block) if block.stmts.is_empty() => {
                     let returned = unparen(block.expr.as_deref()?);
                     if let ExprKind::Call { args, .. } = &returned.kind
-                        && let Some((carrier, [owner, index])) = checker.selected_owned_slot_read(returned.span)
+                        && let Some((carrier, take, [owner, index])) = checker.selected_owned_slot_read(returned.span)
                     {
                         if args.len() != 2 || args.iter().any(|arg| checker.deref_adjustments.contains_key(&arg.span)) {
                             return None;
                         }
-                        let (input, fields, mutable) = borrowed_input_path(args.get(owner)?, bindings, nodes)?;
-                        if mutable || fields.is_empty() { return None; }
-                        pending.push(Step::StoredElement(input, fields, carrier));
+                        let source = unparen(args.get(owner)?);
+                        let (input, fields) = match borrowed_input_path(source, bindings, nodes) {
+                            Some((input, fields, false)) if !take && !fields.is_empty() => (input, fields),
+                            None if take && matches!(&source.kind, ExprKind::Path(path)
+                                if matches!(path.segments.as_slice(), [verum_ast::PathSegment::SelfValue])) => {
+                                let input = *bindings.get(&Text::from("self"))?;
+                                if !matches!(nodes.get(input)?, ReturnedValueNode::Receiver) { return None; }
+                                (input, List::new())
+                            }
+                            _ => return None,
+                        };
+                        pending.push(Step::StoredElement(input, fields, carrier, take));
                         pending.push(Step::Enter(args.get(index)?));
                         continue;
                     }
@@ -1155,8 +1176,8 @@ fn append_value(
                 let bounds = values.split_off(start);
                 ReturnedValueNode::BorrowedIndex { source: values.pop()?, bounds, range, mutable }
             }
-            Step::StoredElement(input, fields, carrier) => ReturnedValueNode::StoredElement {
-                input, fields, index: values.pop()?, carrier,
+            Step::StoredElement(input, fields, carrier, take) => ReturnedValueNode::StoredElement {
+                input, fields, index: values.pop()?, carrier, take,
             },
             Step::Index => {
                 let index = values.pop()?;
@@ -1818,7 +1839,8 @@ impl TypeChecker {
                         facts.nodes.get(*handle)?.clone(), values.get(*handle)?.clone(), span, true,
                     )?.1
                 }
-                ReturnedValueNode::StoredElement { input, fields, .. } => {
+                ReturnedValueNode::StoredElement { take: true, .. } => return None,
+                ReturnedValueNode::StoredElement { input, fields, take: false, .. } => {
                     if needed[index] {
                         let bases = values.get(*input)?;
                         if bases.is_empty() { return None; }
@@ -1906,6 +1928,73 @@ impl TypeChecker {
             self.invalidate_input_referent_refinements(mutable_inputs);
         }
         Some(origins)
+    }
+
+    /// A checked, argument-free removal transfers an existing element. Scalar
+    /// updates to the ring do not install new loans in the remaining slots.
+    pub(super) fn observe_removed_element(&mut self, span: verum_ast::Span, receiver: &Expr) -> Option<bool> {
+        if self.source_type_registration.checking_callable_evidence {
+            return None;
+        }
+        let Type::Reference { mutable: true, inner } = self.type_registry.declared_receiver(span)?.clone()
+        else {
+            return None;
+        };
+        let (owner, [element]) = self.conversion_nominal_head(&inner)? else {
+            return None;
+        };
+        self.declared_runtime_storage_carrier(&owner)?;
+        let element = element.clone();
+        if !self.carries_stored_loan(&element) || !self.return_value_has_trivial_cleanup(&element) {
+            return None;
+        }
+        let Type::Function {
+            return_type,
+            params,
+            contexts,
+            ..
+        } = self.type_registry.lookup_call_target(span)?.clone()
+        else {
+            return None;
+        };
+        if !params.is_empty()
+            || contexts.as_ref().is_some_and(|inputs| !inputs.is_empty())
+            || !self.carries_stored_loan(&return_type)
+        {
+            return None;
+        }
+        let (_, method) = self.type_registry.callable_declaration(span)?.clone();
+        let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        let mut budget = super::callable_properties::MAX_SOURCE_CALL_STEPS;
+        let mut checker = self.checked_projection_owner(span, &graph, &mut budget, false)?;
+        let body = returned_body(&checker, &method, BodyUse::RemovedElement)?;
+        if !body
+            .nodes
+            .iter()
+            .any(|node| matches!(node, ReturnedValueNode::StoredElement { take: true, .. }))
+        {
+            return None;
+        }
+        let calls = checker.scalar_call_proofs(&body)?;
+        let facts = self.borrowed_result_facts(&body, &inner, &[], &return_type, true, span, &calls)?;
+        if !facts.writes.iter().all(|field| self.forwarding_scalar(field))
+            || body.locals.iter().any(|local| {
+                facts
+                    .nodes
+                    .get(*local)
+                    .is_none_or(|ty| !self.return_value_has_trivial_cleanup(ty))
+            })
+            || !self.result_uses_payloads(&body, &facts, ResultInputs::RemovedElement)
+        {
+            return None;
+        }
+
+        let origins = self.slot_value_origins(receiver, &element, true);
+        let complete = origins.is_some();
+        if complete {
+            self.record_owned_value_origins(span, origins, true);
+        }
+        Some(complete)
     }
 
     /// Every returned reference in this selected body addresses an element
@@ -2140,8 +2229,9 @@ impl TypeChecker {
             let known = |part: &usize| outside.get(*part) == Some(&true);
             let independent = !self.carries_stored_loan(ty) || match node {
                 Node::Parameter(input) => matches!(allowed, ResultInputs::ExcludingArgument(arg) if arg != *input),
-                Node::StoredElement { input, .. } => matches!(allowed, ResultInputs::ReceiverPayload | ResultInputs::ReceiverAndPayload)
-                    && matches!(body.nodes.get(*input), Some(Node::Receiver)),
+                Node::StoredElement { input, fields, take, .. } => matches!(body.nodes.get(*input), Some(Node::Receiver))
+                    && if *take { allowed == ResultInputs::RemovedElement && fields.is_empty() }
+                       else { matches!(allowed, ResultInputs::ReceiverPayload | ResultInputs::ReceiverAndPayload) },
                 Node::BorrowedField { input, .. } => matches!(allowed, ResultInputs::ReceiverPlace | ResultInputs::ReceiverAndPayload)
                     && matches!(body.nodes.get(*input), Some(Node::Receiver)),
                 Node::Field {source, ..} | Node::TupleIndex {source, ..} => {
@@ -2598,9 +2688,9 @@ impl TypeChecker {
                     let place = if *range { Type::Slice { element } } else { *element };
                     Type::reference(*mutable, place)
                 }
-                ReturnedValueNode::StoredElement { input, fields, index, carrier } => {
+                ReturnedValueNode::StoredElement { input, fields, index, carrier, take } => {
                     if nodes.get(*index)? != &Type::Int { return None; }
-                    let field = self.borrowed_input_field_type(nodes.get(*input)?, false, fields, span)?;
+                    let field = self.borrowed_input_field_type(nodes.get(*input)?, *take, fields, span)?;
                     let (owner, [value]) = self.conversion_nominal_head(&field)? else { return None; };
                     if self.declared_runtime_storage_carrier(&owner)? != *carrier { return None; }
                     value.clone()
@@ -2634,6 +2724,8 @@ impl TypeChecker {
                     match op {
                         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => Type::Bool,
                         BinOp::And | BinOp::Or if *left == Type::Bool => Type::Bool,
+                        BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::Shl | BinOp::Shr
+                            if *left == Type::Int => Type::Int,
                         BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem
                             if !matches!(left, Type::Bool | Type::Char) => left.clone(),
                         _ => return None,
@@ -2745,8 +2837,9 @@ impl TypeChecker {
         &self, proof: &ScalarCallProof, span: verum_ast::Span, arguments: &[Type], receiver: Option<&Type>,
     ) -> Option<Type> {
         if proof.parameters.len() != arguments.len() || receiver.is_some() != proof.receiver.is_some() { return None; }
-        for (actual, declared) in arguments.iter().zip(&proof.parameters)
-            .chain(receiver.zip(proof.receiver.as_ref()))
+        for (actual, declared, receiver_input) in arguments.iter().zip(&proof.parameters)
+            .map(|(actual, declared)| (actual, declared, false))
+            .chain(receiver.zip(proof.receiver.as_ref()).map(|(actual, declared)| (actual, declared, true)))
         {
             let mut actual = self.place_reference_head(actual, span).ok()?;
             let declared = self.place_reference_head(declared, span).ok()?;
@@ -2767,7 +2860,20 @@ impl TypeChecker {
                 _ => false,
             };
             if actual != declared && !autoref && !is_shared_reborrow(&actual, &declared) {
-                return None;
+                // A method proved in its generic owner's module can read fields
+                // of that same owner at a concrete instantiation. The call's
+                // independent scalar parameters and result stay exactly typed.
+                let (Type::Reference { inner: actual, .. }, Type::Reference { mutable: false, inner: generic }) =
+                    (&actual, &declared) else { return None; };
+                if !receiver_input || proof.structural || proof.writes_through_borrow
+                    || !actual.is_monotype() || generic.is_monotype()
+                    || !self.forwarding_scalar(&proof.result)
+                    || !proof.parameters.iter().all(|parameter| self.forwarding_scalar(parameter))
+                    || self.conversion_nominal_head(actual)?.0 != self.conversion_nominal_head(generic)?.0
+                { return None; }
+                let mut matcher = crate::unify::Unifier::new();
+                matcher.unify(generic, actual, span).ok()?;
+                if matcher.apply(generic) != **actual { return None; }
             }
         }
         Some(proof.result.clone())

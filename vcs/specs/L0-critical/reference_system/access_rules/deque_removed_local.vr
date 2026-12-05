@@ -1,0 +1,22 @@
+// @test: typecheck-fail
+// @level: L0
+// @tier: 0
+// @tags: collections, deque, borrowing
+// @expected-error: E312
+// @expected-error-count: 1
+// @description: An earlier removal does not extend the lifetime of a remaining element.
+module verification.deque_removed_local;
+
+mount core.base.maybe.Maybe;
+mount core.collections.deque.Deque;
+
+fn escape(outside: &Int) -> &Int {
+    let local = 31;
+    let mut queue: Deque<&Int> = Deque.new();
+    queue.push_back(outside);
+    queue.push_back(&local);
+    drop(queue.pop_front());
+    match queue.pop_front() { Maybe.Some(number) => number, Maybe.None => outside }
+}
+
+fn main() {}
