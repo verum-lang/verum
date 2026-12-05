@@ -178,6 +178,46 @@ fn structural_reference_conversions_cannot_upgrade_a_shared_outer_borrow() {
 }
 
 #[test]
+fn raw_pointer_arithmetic_preserves_the_containing_records_loans() {
+    let records = "type Entry<T> is { value:T };
+        type Table<T> is { entries:*mut Entry<T>, held:&Int };";
+    for receiver in ["&Table<T>", "&mut Table<T>"] {
+        for shift in ["offset", "add", "byte_offset", "sub"] {
+            let source = format!("{records}
+                fn held<T>(table:{receiver}, index:Int)->&Int {{
+                    let address = unsafe {{ table.entries.{shift}(index) }};
+                    let _ = address;
+                    table.held
+                }}");
+            let observed = errors(&source, &[]);
+            assert!(observed.is_empty(), "{source}: {observed:?}");
+        }
+    }
+    let user_method = "type Table is { held:&Int };
+        implement Table { fn offset(&mut self, next:&Int) { self.held = next; } }
+        fn changed(outer:&Int)->&Int {
+            let mut table = Table { held:outer };
+            let short = 4;
+            table.offset(&short);
+            table.held
+        }";
+    let observed = errors(user_method, &[]);
+    assert!(observed.iter().any(|error| error.contains("short")), "{observed:?}");
+
+    let raw_store = "type Entry is { held:&Int };
+        fn changed(outer:&Int)->&Int {
+            let short = 4;
+            let mut row = Entry { held:outer };
+            let ptr = unsafe { (&mut row) as *mut Entry };
+            unsafe { (*ptr.offset(0)).held = &short; };
+            row.held
+        }";
+    let observed = errors(raw_store, &[]);
+    assert!(observed.iter().any(|error| error.contains("UnknownRecordOrigin")
+        || error.contains("short")), "{observed:?}");
+}
+
+#[test]
 fn declared_protocol_receiver_permissions_are_not_erased_by_a_metadata_spelling() {
     for (generics, parameter) in [("", "&dyn Inspect"), ("<T:Inspect>", "&T")] {
         let source = format!("type Inspect is protocol {{fn capabilities(&mut self)->Int;}}; fn probe{generics}(value:{parameter})->Int {{value.capabilities()}}");

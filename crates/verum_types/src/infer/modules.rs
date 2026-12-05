@@ -21009,7 +21009,14 @@ impl TypeChecker {
                 // These intrinsics inspect a reference or reborrow its target.
                 // Returning a mutable handle retains the receiver's write authority.
                 use crate::core_metadata::ReceiverKind;
+                // Shifting an existing raw pointer reads its address. The
+                // mutability of the pointee is independent of this read.
+                let reads_raw_pointer = matches!(
+                    self.type_registry.structural_call_target(span),
+                    Some((_, Type::Pointer { .. })),
+                );
                 r.receiver_kind = Some(match &r.ty {
+                    _ if reads_raw_pointer => ReceiverKind::SelfValue,
                     Type::Reference { mutable: true, .. }
                     | Type::CheckedReference { mutable: true, .. }
                     | Type::UnsafeReference { mutable: true, .. }
