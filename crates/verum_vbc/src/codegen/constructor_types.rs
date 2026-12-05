@@ -1217,14 +1217,20 @@ impl VbcCodegen {
         let ExprKind::Call { func, args, .. } = &expr.kind else { return None };
         let callee = Self::normalized_place(func);
         let mut root = callee;
-        while let ExprKind::Field { expr: base, .. } = &root.kind {
+        while let ExprKind::Field { expr: base, .. }
+            | ExprKind::Unary { op: verum_ast::UnOp::Deref, expr: base } = &root.kind
+        {
             root = Self::normalized_place(base);
         }
         self.ctx.lookup_var(Self::named_place_binding(root)?)?;
         let result = self.declared_expression_result(callee, None, 0, 0).and_then(|ty| {
-            let signature = match &ty {
-                TypeRef::Generic(id) => self.ctx.registers.callable_bound_signatures.get(id)?,
+            let callable = match &ty {
+                TypeRef::Reference { inner, tier: crate::types::CbgrTier::Tier0 | crate::types::CbgrTier::Tier1, .. } => inner.as_ref(),
                 _ => &ty,
+            };
+            let signature = match callable {
+                TypeRef::Generic(id) => self.ctx.registers.callable_bound_signatures.get(id)?,
+                _ => callable,
             };
             let TypeRef::Function { is_async, params, return_type, .. } = signature else { return None };
             (params.len() == args.len() && (!awaited || *is_async)).then(|| (**return_type).clone())

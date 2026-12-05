@@ -2,6 +2,8 @@
 #![cfg(feature = "codegen")]
 
 use verum_fast_parser::Parser;
+#[path = "support/stdlib_client.rs"]
+mod stdlib_client;
 use verum_vbc::{
     Instruction, VbcModule,
     bytecode::decode_instructions,
@@ -76,5 +78,66 @@ fn borrowed_function_and_captured_closure_keep_their_callable_signature() {
         let wire = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
         check(image);
         check(wire);
+    }
+}
+
+#[test]
+fn borrowed_callback_initializes_the_declared_generic_slot() {
+    let image = stdlib_client::module(
+        include_str!("fixtures/heap_callable_slot.symbols"),
+        r#"
+            module callback_slot;
+            mount core.mem.allocator.{cbgr_alloc, cbgr_dealloc};
+            fn fill<T>(out: &unsafe mut T, callback: &fn() -> T) {
+                unsafe { @intrinsic("heap_slot_init", out, (*callback)()); }
+            }
+            fn fill_implicit<T>(out: &unsafe mut T, callback: &fn() -> T) {
+                unsafe { @intrinsic("heap_slot_init", out, callback()); }
+            }
+            fn read_number() -> Int { 36 }
+            fn probe() -> Int {
+                let raw = match cbgr_alloc(8, 8) {
+                    Result.Ok((address, _, _)) => address, Result.Err(_) => return 1,
+                };
+                let slot = raw as &unsafe mut Int;
+                fill(slot, &read_number);
+                let first: Int = unsafe { @intrinsic("heap_slot_take", slot) };
+                let extra = 1;
+                let increment: fn() -> Int = || first + extra;
+                fill_implicit(slot, &increment);
+                let second: Int = unsafe { @intrinsic("heap_slot_take", slot) };
+                let _ = cbgr_dealloc(raw as &unsafe Byte);
+                first + second
+            }
+        "#,
+    );
+    let wire = deserialize_module_validated(&serialize_module(&image).unwrap()).unwrap();
+    for module in [image, wire] {
+        let probe = module.find_function_by_name("callback_slot.probe").unwrap();
+        let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(probe).unwrap().try_as_i64(), Some(73));
+    }
+}
+
+#[test]
+fn a_borrowed_call_cannot_initialize_an_unrelated_slot() {
+    for (name, callback, call) in [
+        ("wrong_result", "&fn() -> Bool", "(*callback)()"),
+        ("wrong_arity", "&fn(Int) -> Int", "callback()"),
+        ("not_callable", "&Int", "(*callback)()"),
+    ] {
+        let source = format!(r#"
+            module {name};
+            fn initialize(out: &unsafe mut Int, callback: {callback}) {{
+                unsafe {{ @intrinsic("heap_slot_init", out, {call}); }}
+            }}
+        "#);
+        let module = Parser::new(&source).parse_module().unwrap();
+        let units = [(name, &module)];
+        let mut compiler = VbcCodegen::with_config(CodegenConfig::new(name));
+        compiler.initialize();
+        compiler.collect_owned_unit_declarations(&units).unwrap();
+        assert!(compiler.compile_owned_unit_items(&units, ItemFailurePolicy::Strict).is_err(), "{name}");
     }
 }
