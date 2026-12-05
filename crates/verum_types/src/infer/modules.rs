@@ -17445,7 +17445,7 @@ impl TypeChecker {
             }
             if preserves_conditional_self && borrowed_inputs {
                 let scoped = tc.selected_scoped_inputs(span)?;
-                tc.retain_possible_call_writes(args, parameters, None, None, &scoped)?;
+                tc.retain_possible_call_writes(span, args, parameters, None, None, &scoped)?;
             }
             if !preserves_input_payloads && !preserves_conditional_self && element_transfer.is_none() {
                 let appended = borrowed_deref_target.is_none()
@@ -17489,7 +17489,7 @@ impl TypeChecker {
                                 && (tc.scoped_receiver_has_no_other_loans(span, parameters, &scoped)?
                                     || tc.scoped_receiver_has_observed_inputs(span, args, parameters.unwrap_or_default(), &scoped)?);
                             let receiver_writes = borrow.map(|(expr, mutable, ty)| (expr, mutable, ty, fields, bounded));
-                            tc.retain_possible_call_writes(args, parameters, None, receiver_writes, &scoped)?;
+                            tc.retain_possible_call_writes(span, args, parameters, None, receiver_writes, &scoped)?;
                         }
                     }
                 }

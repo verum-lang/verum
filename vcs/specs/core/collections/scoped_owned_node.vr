@@ -1,0 +1,62 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: references, ownership, collections
+
+module scoped_owned_node;
+mount core.base.memory.Heap;
+mount core.collections.list.List;
+
+type Row<T> is { entries: List<T> };
+type Surgery is ();
+
+implement Surgery {
+    fn take<T>(@noescape row: &mut Row<T>, index: Int) -> T {
+        row.entries.remove(index)
+    }
+
+    fn rotate<T>(@noescape row: &mut Row<T>) {
+        if row.entries.len() > 1 {
+            let item = row.entries.remove(0);
+            row.entries.push(item);
+        }
+    }
+
+    fn take_root<T>(@noescape root: &mut Heap<Row<T>>, index: Int) -> T {
+        let retired: T = Surgery.take(root.as_mut(), index);
+        Surgery.rotate(root.as_mut());
+        retired
+    }
+}
+
+fn take_first(mut root: Heap<Row<&Int>>) -> &Int {
+    Surgery.take_root(&mut root, 0)
+}
+
+fn read_two(root: &mut Heap<Row<&Int>>) -> Int {
+    let first = Surgery.take_root(root, 0);
+    let next: &Int = root.as_ref().entries[0];
+    *first + *next
+}
+
+fn probe_retired_node() -> Int {
+    let first = 38;
+    let second = 35;
+    let row: Row<&Int> = Row { entries: [&first, &second] };
+    let root: Heap<Row<&Int>> = Heap.new(row);
+    *take_first(root) + second
+}
+
+fn probe_rotated_node() -> Int {
+    let first = 38;
+    let middle = 1;
+    let last = 35;
+    let row: Row<&Int> = Row { entries: [&first, &middle, &last] };
+    let mut root: Heap<Row<&Int>> = Heap.new(row);
+    read_two(&mut root)
+}
+
+fn main() {
+    assert_eq(probe_retired_node(), 73);
+    assert_eq(probe_rotated_node(), 73);
+}

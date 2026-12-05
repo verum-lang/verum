@@ -1,0 +1,47 @@
+// @test: typecheck-fail
+// @expected-error: E312
+// @level: L2
+// @tier: 0
+// @tags: references, ownership, collections
+
+module scoped_short_row;
+mount core.base.memory.Heap;
+mount core.collections.list.List;
+
+type Row<T> is { entries: List<T> };
+type Surgery is ();
+
+implement Surgery {
+    fn take<T>(@noescape row: &mut Row<T>, index: Int) -> T {
+        row.entries.remove(index)
+    }
+
+    fn rotate<T>(@noescape row: &mut Row<T>) {
+        if row.entries.len() > 1 {
+            let item = row.entries.remove(0);
+            row.entries.push(item);
+        }
+    }
+
+    fn take_root<T>(@noescape root: &mut Heap<Row<T>>, index: Int) -> T {
+        let retired: T = Surgery.take(root.as_mut(), index);
+        Surgery.rotate(root.as_mut());
+        retired
+    }
+}
+
+fn take_first(mut root: Heap<Row<&Int>>) -> &Int {
+    Surgery.take_root(&mut root, 0)
+}
+
+fn read_two(root: &mut Heap<Row<&Int>>) -> Int {
+    let first = Surgery.take_root(root, 0);
+    let next: &Int = root.as_ref().entries[0];
+    *first + *next
+}
+
+fn escape(other: &Int) -> &Int {
+    let short = 38;
+    take_first(Heap.new(Row { entries: [&short, other] }))
+}
+fn main() {}

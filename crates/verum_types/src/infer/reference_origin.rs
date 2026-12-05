@@ -1617,6 +1617,14 @@ impl TypeChecker {
             self.record_owned_value_origins(span, Some(origins), true);
             return Ok(());
         }
+        if receiver.is_none()
+            && let Some(parameters) = params
+            && let Some(destination) = self.scoped_static_mutable_input(span, args, parameters, &scoped)?
+            && let Some(origins) = self.scoped_static_result_bounds(span, destination, args, parameters)
+        {
+            self.record_owned_value_origins(span, Some(origins), true);
+            return Ok(());
+        }
         if callable.is_none() && args.is_empty() && let Some((owner, true)) = receiver
             && let Some((name, address)) = self.returned_receiver_slot(span, owner, result)
         {
@@ -2008,6 +2016,33 @@ impl TypeChecker {
         (!bounds.is_empty()).then_some(bounds)
     }
 
+    /// A selected static call can return old values from its exclusive input
+    /// and stored references from its scoped shared operands.
+    fn scoped_static_result_bounds(
+        &mut self, span: verum_ast::Span, destination: usize, args: &[Expr], params: &[Type],
+    ) -> Option<List<RecordReceiver>> {
+        let mut origins = List::new();
+        for (index, (arg, param)) in args.iter().zip(params).enumerate() {
+            let head = self.place_reference_head(param, arg.span).ok()?;
+            if !self.may_supply_call_borrow(&head) { continue; }
+            let (inner, mutable, _) = head.reference_parts()?;
+            if !self.carries_stored_loan(inner) { continue; }
+            let bounds = if index == destination {
+                let places = self.borrowed_call_input_origins(arg, AutoBorrowRoot::IncludeExclusive)
+                    .or_else(|| self.observed_operand_origins(arg))?;
+                self.exchanged_input_bounds(&places, span)?
+            } else if !mutable {
+                self.shared_input_origins(arg, inner, span, false)?
+            } else {
+                return None;
+            };
+            for source in bounds {
+                if !origins.contains(&source) { origins.push(source); }
+            }
+        }
+        Some(origins)
+    }
+
     /// The scoped receiver cannot lend its address. Other scoped references may
     /// contribute their stored loans, and owned arguments contribute their
     /// evaluated contents. A callable, raw address or context can add sources.
@@ -2056,16 +2091,48 @@ impl TypeChecker {
         let payload = head.reference_parts().map_or(&head, |(inner, _, _)| inner);
         if !self.carries_stored_loan(payload) { return Some(List::new()); }
         let places = self.borrowed_call_input_origins(receiver, AutoBorrowRoot::IncludeExclusive)?;
+        self.exchanged_input_bounds(&places, span)
+    }
+
+    fn exchanged_input_bounds(
+        &mut self, places: &[RecordReceiver], span: verum_ast::Span,
+    ) -> Option<List<RecordReceiver>> {
         if places.is_empty() { return None; }
         let mut origins = List::new();
         for place in places {
             if !self.ctx.env.storage_has_payload_origins(place.binding)
-                || !self.check_payload_origin_observation(&place, span) { return None; }
-            for source in self.ctx.env.exchanged_value_origins(&place)? {
+                || !self.check_payload_origin_observation(place, span) { return None; }
+            for source in self.ctx.env.exchanged_value_origins(place)? {
                 if !origins.contains(&source) { origins.push(source); }
             }
         }
         Some(origins)
+    }
+
+    /// The selected exclusive loan points into one owned allocation. The whole
+    /// carrier bounds writes through it, including writes at a dynamic list index.
+    fn bounded_heap_owner(&mut self, input: &Expr) -> Option<RecordReceiver> {
+        let input = unparen(input);
+        let ExprKind::MethodCall { receiver, args, .. } = &input.kind else { return None };
+        if !args.is_empty() || self.deref_adjustments.contains_key(&receiver.span)
+            || self.type_registry.explicit_input_target(input.span).is_some()
+        {
+            return None;
+        }
+        let declared = self.type_registry.declared_receiver(input.span)?.clone();
+        let element = self.owned_slot_element(
+            &declared, verum_common::well_known_types::WellKnownType::Heap, true, input.span,
+        )?;
+        let Type::Function { return_type, contexts, .. } = self.type_registry.lookup_call_target(input.span)?
+            else { return None };
+        if contexts.as_ref().is_some_and(|contexts| !contexts.is_empty()) { return None; }
+        let Type::Reference { mutable: true, inner } = self.place_reference_head(return_type, input.span).ok()?
+            else { return None };
+        if !self.types_equivalent(&inner, &element) || !self.borrows_validated_storage_slot(input.span) {
+            return None;
+        }
+        self.call_input_place(receiver).map(|(place, _)| place)
+            .or_else(|| self.interior_storage_of_place(receiver))
     }
 
     fn shared_input_bounds(
@@ -3527,7 +3594,7 @@ impl TypeChecker {
             checker.check_call_loans(operands, Some(&parameters), None)?;
             checker.consume_affine_call_args(operands, &parameters)?;
             if !checker.retain_slot_payload(owner, value, &parameters[2], span)? {
-                checker.retain_possible_call_writes(operands, Some(&parameters), None, None, &Default::default())?;
+                checker.retain_possible_call_writes(span, operands, Some(&parameters), None, None, &Default::default())?;
             }
             Ok(Type::Unit)
         })
@@ -3777,6 +3844,7 @@ impl TypeChecker {
     /// reuse its payload facts. Scalar-only destinations cannot retain loans.
     pub(super) fn retain_possible_call_writes(
         &mut self,
+        span: verum_ast::Span,
         args: &[Expr],
         params: Option<&[Type]>,
         callable: Option<&Expr>,
@@ -3785,7 +3853,12 @@ impl TypeChecker {
     ) -> crate::Result<()> {
         let bounds = callable.zip(params).and_then(|(operation, parameters)|
             self.callback_shared_write_bounds(operation, args, parameters));
-        self.retain_input_writes(args, params, callable, receiver, bounds.as_deref().map(IndirectWriteBounds::Shared), scoped)
+        let bounded = if receiver.is_none() {
+            self.scoped_static_mutable_input(span, args, params.unwrap_or_default(), scoped)?
+        } else {
+            None
+        };
+        self.retain_input_writes(args, params, callable, receiver, bounded, bounds.as_deref().map(IndirectWriteBounds::Shared), scoped)
     }
 
     /// Consuming the inputs can mutate their shared backing, but a safe
@@ -3811,7 +3884,7 @@ impl TypeChecker {
             .filter(|origins| origins.iter().all(|origin| self.ctx.env.is_incoming_referent(origin.binding)))
             .cloned();
         let scoped = self.selected_scoped_inputs(call)?;
-        self.retain_input_writes(args, params, Some(receiver), None, bounds.as_deref().map(IndirectWriteBounds::Consumed), &scoped)
+        self.retain_input_writes(args, params, Some(receiver), None, None, bounds.as_deref().map(IndirectWriteBounds::Consumed), &scoped)
     }
 
     /// If a checked element transfer fails before installing the value, its
@@ -3820,13 +3893,13 @@ impl TypeChecker {
         let bounds = self.owned_generic_bounds(input, element).filter(|origins|
             origins.iter().all(|origin| self.ctx.env.is_incoming_referent(origin.binding)));
         self.retain_input_writes(std::slice::from_ref(input), Some(std::slice::from_ref(element)),
-            None, None, bounds.as_deref().map(IndirectWriteBounds::Shared), &Default::default())
+            None, None, None, bounds.as_deref().map(IndirectWriteBounds::Shared), &Default::default())
     }
 
     fn retain_input_writes(
         &mut self, args: &[Expr], params: Option<&[Type]>, callable: Option<&Expr>,
         receiver: Option<(&Expr, bool, Option<&Type>, Option<&[Text]>, bool)>,
-        bounds: Option<IndirectWriteBounds<'_>>,
+        bounded_parameter: Option<usize>, bounds: Option<IndirectWriteBounds<'_>>,
         scoped: &verum_ast::source_signature::ScopedBorrowOperands,
     ) -> crate::Result<()> {
         let shared_bounds = bounds.map(IndirectWriteBounds::origins);
@@ -3835,13 +3908,14 @@ impl TypeChecker {
         let mut unknown_write = None;
         let mut unknown_raw_write = None;
         let mut unknown_write_can_alias_local = false;
-        let bound_receiver = receiver.is_some_and(|(_, _, _, _, bounded)| bounded);
+        let bounded_call = bounded_parameter.is_some() || receiver.is_some_and(|(_, _, _, _, bounded)| bounded);
         let mut bounded_place = None;
-        for (argument, receiver_mode, declared, is_callee, fields, scoped_input) in receiver.into_iter()
-            .map(|(value, mode, ty, fields, _)| (value, Some(mode), ty, false, fields, scoped.receiver))
-            .chain(callable.into_iter().map(|value| (value, None, None, true, None, false)))
+        for (argument, receiver_mode, declared, is_callee, fields, scoped_input, bounded_input) in receiver.into_iter()
+            .map(|(value, mode, ty, fields, bounded)| (value, Some(mode), ty, false, fields, scoped.receiver, bounded))
+            .chain(callable.into_iter().map(|value| (value, None, None, true, None, false, false)))
             .chain(args.iter().enumerate().map(|(index, value)|
-                (value, None, params.and_then(|params| params.get(index)), false, None, scoped.arguments.contains(&index))))
+                (value, None, params.and_then(|params| params.get(index)), false, None,
+                 scoped.arguments.contains(&index), bounded_parameter == Some(index))))
         {
             let observed = self.observed_operand_type(argument)
                 .or_else(|| self.type_registry.lookup_expr(argument.span).cloned());
@@ -3986,7 +4060,7 @@ impl TypeChecker {
                     // An owned generic input can mutate caller storage. With an
                     // empty observed bound it cannot reach an inline local being
                     // initialized in this activation.
-                    let independent = bound_receiver && mode.is_none() && !is_callee
+                    let independent = bounded_call && mode.is_none() && !is_callee
                         && self.owned_generic_bounds(argument, &head).is_some_and(|loans| loans.is_empty());
                     unknown_write_can_alias_local |= !independent;
                     // The argument's own opaque payload was actually passed.
@@ -4025,13 +4099,14 @@ impl TypeChecker {
                         self.forwarded_receiver_place(value.span, receiver)
                     })
                 } else { None };
-                if bound_receiver && receiver_mode == Some(true)
+                if bounded_input && mode == Some(true)
                     && let [origin] = origins.as_slice()
-                    && inline.as_ref() == Some(origin)
+                    && (inline.as_ref() == Some(origin)
+                        || inline.is_none() && self.bounded_heap_owner(argument).as_ref() == Some(origin))
                     && self.ctx.env.storage_has_payload_origins(origin.binding)
                     && self.ctx.env.unverified_payload_write(origin).is_none()
                 {
-                    bounded_place = Some(origin.clone());
+                    bounded_place = Some((origin.clone(), inline.is_none()));
                 }
                 for origin in origins {
                     let exact = inline.as_ref() == Some(&origin);
@@ -4065,17 +4140,19 @@ impl TypeChecker {
         }
         // Even when only particular fields are written, the method can copy a
         // loan from a sibling. Preserve the whole receiver's old payload once.
-        let bounded_place = bounded_place.filter(|owner| {
+        let bounded_place = bounded_place.filter(|(owner, allocation)| {
             (unknown_write.is_none() || !unknown_write_can_alias_local && !self.ctx.env.is_incoming_referent(owner.binding))
                 && unknown_raw_write.is_none()
-                && destinations.iter().any(|(target, _, _, exact)| *exact && target.binding == owner.binding
-                    && target.fields.starts_with(&owner.fields))
+                && destinations.iter().any(|(target, _, _, exact)|
+                    *allocation && target == owner
+                        || *exact && target.binding == owner.binding && target.fields.starts_with(&owner.fields))
                 && self.ctx.env.preserve_scoped_receiver_bounds(owner)
         });
         for (destination, span, retains_shared, inline) in destinations {
             let fields = if inline { destination.fields.as_slice() } else { &[] };
-            let bounded = inline && bounded_place.as_ref().is_some_and(|place| place.binding == destination.binding
-                && destination.fields.starts_with(&place.fields));
+            let bounded = bounded_place.as_ref().is_some_and(|(place, allocation)|
+                *allocation && place == &destination
+                    || inline && place.binding == destination.binding && destination.fields.starts_with(&place.fields));
             if !bounded { self.ctx.env.invalidate_payload_origins(&destination, fields, span); }
             let incoming: List<_> = sources.iter()
                 .filter(|(source, writable)| (source.binding != destination.binding

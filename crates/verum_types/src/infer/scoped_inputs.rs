@@ -103,6 +103,35 @@ impl TypeChecker {
         Ok(true)
     }
 
+    /// Identify an explicit exclusive argument whose address cannot escape.
+    /// A second exclusive argument, hidden context or unrestricted loan source
+    /// leaves the ordinary conservative write analysis in charge.
+    pub(super) fn scoped_static_mutable_input(
+        &self, call: Span, arguments: &[verum_ast::Expr], parameters: &[Type], scoped: &ScopedBorrowOperands,
+    ) -> Result<Option<usize>> {
+        if scoped.arguments.is_empty() || arguments.len() != parameters.len()
+            || !matches!(self.type_registry.explicit_input_target(call), Some(Type::Function { contexts, .. })
+                if contexts.as_ref().is_none_or(|inputs| inputs.is_empty()))
+        {
+            return Ok(None);
+        }
+        let mut destination = None;
+        for (index, (parameter, argument)) in parameters.iter().zip(arguments).enumerate() {
+            if self.deref_adjustments.contains_key(&argument.span) { return Ok(None); }
+            let head = self.place_reference_head(parameter, argument.span)?;
+            match head {
+                Type::Reference { mutable: true, .. } | Type::CheckedReference { mutable: true, .. }
+                    if scoped.arguments.contains(&index) && destination.is_none() => destination = Some(index),
+                Type::Reference { mutable: false, ref inner } | Type::CheckedReference { mutable: false, ref inner }
+                    if scoped.arguments.contains(&index) && (!self.carries_stored_loan(inner)
+                        || self.observed_known_owned_payload(argument)) => {}
+                _ if !self.may_supply_call_borrow(&head) => {}
+                _ => return Ok(None),
+            }
+        }
+        Ok(destination)
+    }
+
     /// A scoped callee can return or store loans already held by the input.
     /// Results and writes use the same observed bound for each possible referent.
     pub(super) fn scoped_argument_loans(

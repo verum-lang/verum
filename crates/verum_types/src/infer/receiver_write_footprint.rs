@@ -449,6 +449,10 @@ impl TypeChecker {
         if self.returns_unmodified_receiver_field(span) {
             return true;
         }
+        self.borrows_validated_storage_slot(span)
+    }
+
+    pub(in crate::infer) fn borrows_validated_storage_slot(&mut self, span: Span) -> bool {
         self.type_registry.callable_declaration(span)
             .is_some_and(|(_, declaration)| slot_borrow::projection(declaration).is_some())
             && matches!(self.selected_receiver_loan_writes(span),

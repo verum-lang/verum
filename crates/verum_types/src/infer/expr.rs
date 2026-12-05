@@ -8111,7 +8111,7 @@ impl TypeChecker {
         };
         if !preserves_input_payloads && !known_writes && !self.retain_known_slot_write(expr.span, args, &params)? {
             let scoped = self.selected_scoped_inputs(expr.span)?;
-            self.retain_possible_call_writes(args, Some(&params), Some(func), None, &scoped)?;
+            self.retain_possible_call_writes(expr.span, args, Some(&params), Some(func), None, &scoped)?;
         }
         Ok(InferResult::new(resolved_return))
     }
