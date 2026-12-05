@@ -3373,7 +3373,7 @@ impl TypeChecker {
             checker.check_call_loans(operands, Some(&parameters), None)?;
             checker.consume_affine_call_args(operands, &parameters)?;
             if !checker.retain_slot_payload(owner, value, &parameters[2], span)? {
-                checker.retain_possible_call_writes(operands, Some(&parameters), None, None)?;
+                checker.retain_possible_call_writes(operands, Some(&parameters), None, None, &[])?;
             }
             Ok(Type::Unit)
         })
@@ -3627,10 +3627,11 @@ impl TypeChecker {
         params: Option<&[Type]>,
         callable: Option<&Expr>,
         receiver: Option<(&Expr, bool, Option<&Type>, Option<&[Text]>)>,
+        scoped: &[usize],
     ) -> crate::Result<()> {
         let bounds = callable.zip(params).and_then(|(operation, parameters)|
             self.callback_shared_write_bounds(operation, args, parameters));
-        self.retain_input_writes(args, params, callable, receiver, bounds.as_deref().map(IndirectWriteBounds::Shared))
+        self.retain_input_writes(args, params, callable, receiver, bounds.as_deref().map(IndirectWriteBounds::Shared), scoped)
     }
 
     /// Consuming the inputs can mutate their shared backing, but a safe
@@ -3655,7 +3656,8 @@ impl TypeChecker {
             .and_then(|value| value.origins.as_ref())
             .filter(|origins| origins.iter().all(|origin| self.ctx.env.is_incoming_referent(origin.binding)))
             .cloned();
-        self.retain_input_writes(args, params, Some(receiver), None, bounds.as_deref().map(IndirectWriteBounds::Consumed))
+        let scoped = self.selected_scoped_inputs(call)?;
+        self.retain_input_writes(args, params, Some(receiver), None, bounds.as_deref().map(IndirectWriteBounds::Consumed), &scoped)
     }
 
     /// If a checked element transfer fails before installing the value, its
@@ -3664,24 +3666,25 @@ impl TypeChecker {
         let bounds = self.owned_generic_bounds(input, element).filter(|origins|
             origins.iter().all(|origin| self.ctx.env.is_incoming_referent(origin.binding)));
         self.retain_input_writes(std::slice::from_ref(input), Some(std::slice::from_ref(element)),
-            None, None, bounds.as_deref().map(IndirectWriteBounds::Shared))
+            None, None, bounds.as_deref().map(IndirectWriteBounds::Shared), &[])
     }
 
     fn retain_input_writes(
         &mut self, args: &[Expr], params: Option<&[Type]>, callable: Option<&Expr>,
         receiver: Option<(&Expr, bool, Option<&Type>, Option<&[Text]>)>,
         bounds: Option<IndirectWriteBounds<'_>>,
+        scoped: &[usize],
     ) -> crate::Result<()> {
         let shared_bounds = bounds.map(IndirectWriteBounds::origins);
         let mut sources = List::new();
         let mut destinations = List::new();
         let mut unknown_write = None;
         let mut unknown_raw_write = None;
-        for (argument, receiver_mode, declared, is_callee, fields) in receiver.into_iter()
-            .map(|(value, mode, ty, fields)| (value, Some(mode), ty, false, fields))
-            .chain(callable.into_iter().map(|value| (value, None, None, true, None)))
+        for (argument, receiver_mode, declared, is_callee, fields, scoped_input) in receiver.into_iter()
+            .map(|(value, mode, ty, fields)| (value, Some(mode), ty, false, fields, false))
+            .chain(callable.into_iter().map(|value| (value, None, None, true, None, false)))
             .chain(args.iter().enumerate().map(|(index, value)|
-                (value, None, params.and_then(|params| params.get(index)), false, None)))
+                (value, None, params.and_then(|params| params.get(index)), false, None, scoped.contains(&index))))
         {
             let observed = self.observed_operand_type(argument)
                 .or_else(|| self.type_registry.lookup_expr(argument.span).cloned());
@@ -3744,8 +3747,32 @@ impl TypeChecker {
             // Classify the permission once per operand, not once per origin
             // pair. A shared reborrow never grants exclusive retention.
             let writable_source = mode.unwrap_or_else(|| self.may_store_writable_reference(&head));
-            for origin in &origins {
-                let source = (origin.clone(), writable_source);
+            // The reference to the input cannot escape a scoped call. A value
+            // copied from the referent can carry other, independently borrowed
+            // storage. Keep those lifetime bounds in every writable destination.
+            let mut payload_origins = List::new();
+            let retained = if scoped_input {
+                if self.carries_stored_loan(payload) {
+                    if origins.is_empty() {
+                        return Err(crate::TypeError::UnknownRecordOrigin { span: argument.span });
+                    }
+                    for place in &origins {
+                        let known = self.ctx.env.storage_has_payload_origins(place.binding)
+                            && self.check_payload_origin_observation(place, argument.span);
+                        if known && let Some(loans) = self.ctx.env.referent_value_origins(place) {
+                            payload_origins.extend(loans);
+                        } else {
+                            payload_origins.push(place.clone());
+                        }
+                    }
+                }
+                &payload_origins
+            } else {
+                &origins
+            };
+            let writable = writable_source || (scoped_input && !retained.is_empty() && self.may_store_writable_reference(payload));
+            for origin in retained {
+                let source = (origin.clone(), writable);
                 if !sources.contains(&source) { sources.push(source); }
             }
             // Coercing &mut T to &mut dyn Protocol changes dispatch, while the

@@ -297,6 +297,8 @@ pub struct TypeScheme {
     /// The lexical protocol implementation that supplied this callable. Its
     /// declaring module is retained by `callable_source`.
     pub(crate) protocol_implementation: Option<Span>,
+    /// Explicit argument slots guaranteed by the selected protocol declaration.
+    pub(crate) inherited_scoped_inputs: Option<Shared<List<usize>>>,
     /// Writes through the declared mutable receiver, in this callable's own body.
     pub(crate) receiver_writes: List<(Span, OverwriteProjection)>,
     /// Conditional overwrites of named arguments forwarded by this source function.
@@ -765,6 +767,7 @@ impl TypeScheme {
             unsafe_descriptor_name: None,
             declared_inherent: false,
             protocol_implementation: None,
+            inherited_scoped_inputs: None,
             receiver_writes: List::new(),
             forwarded_overwrites: List::new(),
             value_declaration: None,

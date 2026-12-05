@@ -189,6 +189,8 @@ impl TypeChecker {
             verum_ast::source_signature::borrowed_callback_parameters(method)
         };
         let mut scope = ProtocolMethodScope {
+            scoped_inputs: verum_ast::source_signature::scoped_borrow_operands(method)
+                .map_err(super::scoped_inputs::invalid)?,
             borrowed_callback_results,
             nested_callback_inputs: verum_ast::source_signature::nested_callback_parameters(method)
                 .into_iter().map(|condition|(condition.callback,method.span)).collect(),
@@ -484,6 +486,9 @@ impl TypeChecker {
             }
         }
         if let Some(mut scope) = applied.scope {
+            if !scope.scoped_inputs.is_empty() {
+                scheme.inherited_scoped_inputs = Some(verum_common::Shared::new(scope.scoped_inputs.clone()));
+            }
             for condition in &scope.borrowed_callback_results {
                 let Some(variable) = locals.get(usize::from(condition.result_parameter)) else {
                     return Err(TypeError::Other("borrowed mapper result is outside its method telescope".into()));
@@ -537,6 +542,9 @@ impl TypeChecker {
         let Some(scope) = applied.scope else {
             return Ok(());
         };
+        if !scope.scoped_inputs.is_empty() {
+            scheme.inherited_scoped_inputs = Some(verum_common::Shared::new(scope.scoped_inputs.clone()));
+        }
         let slots = scheme.explicit_method_vars.as_ref().ok_or_else(|| {
             invalid(
                 span,

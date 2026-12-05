@@ -611,6 +611,7 @@ impl AttributeValidator {
             "unreachable" => {
                 target.contains(AttributeTarget::MatchArm) || target.contains(AttributeTarget::Expr)
             }
+            "noescape" => target.contains(AttributeTarget::Param),
             "no_alias" => {
                 target.contains(AttributeTarget::Loop)
                     || target.contains(AttributeTarget::Function)

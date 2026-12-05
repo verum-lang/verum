@@ -139,7 +139,7 @@ implement Clone for Document {
 // nearest neighbor search.
 public type VectorStore is protocol {
     // Submit a batch borrowed from its caller.
-    fn add(&mut self, docs: &[Document]);
+    fn add(&mut self, @noescape docs: &[Document]);
 
     // Search for k nearest documents to query embedding
     // Returns (document, similarity_score) pairs sorted by score descending

@@ -222,7 +222,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.127 checks captured callback environments together with their borrowed arguments.
 /// VBC 2.129 retains scoped value inputs in first-class function types.
 /// VBC 2.130 retains explicit purity contracts on first-class functions.
-pub const VERSION_MINOR: u16 = 130;
+/// VBC 2.131 checks scoped parameter borrows on declarations and overrides.
+pub const VERSION_MINOR: u16 = 131;
+pub const SCOPED_BORROWS_VERSION: u16 = 131;
 pub const PURE_CALLABLES_VERSION: u16 = 130;
 pub const DEPENDENT_CALLABLE_INPUTS_VERSION: u16 = 129;
 

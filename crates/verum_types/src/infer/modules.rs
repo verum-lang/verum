@@ -9404,6 +9404,12 @@ impl TypeChecker {
         &mut self,
         func: &verum_ast::FunctionDecl,
     ) -> Result<Option<Type>> {
+        self.check_function_with_scoped_inputs(func, &[])
+    }
+
+    pub(super) fn check_function_with_scoped_inputs(
+        &mut self, func: &verum_ast::FunctionDecl, inherited: &[usize],
+    ) -> Result<Option<Type>> {
         // Skip functions gated by @cfg predicates that don't match the current platform.
         if !self.cfg_evaluator.should_include(&func.attributes) {
             return Ok(None);
@@ -9413,6 +9419,13 @@ impl TypeChecker {
         // the error paths too — the inner function exits through many `?`,
         // and a leaked parameter would arrive at the next function as a var
         // that refuses to bind to anything.
+        let scoped_inputs = verum_ast::source_signature::scoped_borrow_positions(func, inherited)
+            .map_err(super::scoped_inputs::invalid)?;
+        if !scoped_inputs.is_empty() && func.body.is_none() {
+            return Err(super::scoped_inputs::invalid((
+                func.span, "a scoped input requires a checked Verum implementation".into(),
+            )));
+        }
         let saved_rigid = self.unifier.rigid_snapshot();
         let unary_mutator = verum_ast::source_signature::unary_mutator(func);
         let result_mutator =
@@ -9454,7 +9467,7 @@ impl TypeChecker {
                             &mut checker.source_type_registration.checking_mutator_input,
                             unary_mutator,
                         );
-                        let result = checker.check_function_inner(func);
+                        let result = checker.check_function_inner(func, &scoped_inputs);
                         checker.source_type_registration.checking_mutator_input = previous_input_check;
                         if result.is_ok() && (unary_mutator || result_mutator) {
                             let required = checker.source_type_registration.result_mutators.take()
@@ -9581,7 +9594,7 @@ impl TypeChecker {
             .find_map(|member| self.positive_leaf_context(member.name.as_str(), depth + 1))
     }
 
-    fn check_function_inner(&mut self, func: &verum_ast::FunctionDecl) -> Result<Type> {
+    fn check_function_inner(&mut self, func: &verum_ast::FunctionDecl, scoped_inputs: &[usize]) -> Result<Type> {
         let _global_guard = GlobalDepthGuard::enter()?;
 
 
@@ -10495,6 +10508,9 @@ impl TypeChecker {
                     }
 
                     self.bind_parameter_pattern(pattern, &param_ty)?;
+                    if scoped_inputs.contains(&i) {
+                        self.bind_scoped_parameter(pattern, param.span)?;
+                    }
                     if let Some(owner) = &term_owner
                         && let verum_ast::PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None } = &pattern.kind {
                         self.bind_body_term(&name.name, owner, i, param_ty);
@@ -17396,7 +17412,8 @@ impl TypeChecker {
                 )?;
             }
             if preserves_conditional_self && borrowed_inputs {
-                tc.retain_possible_call_writes(args, parameters, None, None)?;
+                let scoped = tc.selected_scoped_inputs(span)?;
+                tc.retain_possible_call_writes(args, parameters, None, None, &scoped)?;
             }
             if !preserves_input_payloads && !preserves_conditional_self && element_transfer.is_none() {
                 let appended = borrowed_deref_target.is_none()
@@ -17435,7 +17452,8 @@ impl TypeChecker {
                         if consumed_parameter {
                             tc.retain_consumed_parameter_writes(span, receiver, args, parameters)?;
                         } else {
-                            tc.retain_possible_call_writes(args, parameters, None, receiver_writes)?;
+                            let scoped = tc.selected_scoped_inputs(span)?;
+                            tc.retain_possible_call_writes(args, parameters, None, receiver_writes, &scoped)?;
                         }
                     }
                 }

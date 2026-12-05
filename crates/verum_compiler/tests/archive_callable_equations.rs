@@ -2554,3 +2554,6 @@ mod named_callable_inputs;
 
 #[path = "fixtures/pure_callable_indices.rs"]
 mod pure_callable_indices;
+
+#[path = "fixtures/scoped_parameter_borrows.rs"]
+mod scoped_parameter_borrows;

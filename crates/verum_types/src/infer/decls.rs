@@ -6724,7 +6724,7 @@ impl TypeChecker {
         // Inline bounds and where clauses can constrain the same parameter.
         // Install all of its proved premises together for body method lookup.
         let (clauses, mut callables) = self.enter_source_impl_conditions(impl_decl, owner)?;
-        if let ImplKind::Protocol { protocol, for_type, .. } = &impl_decl.kind {
+        let protocol = if let ImplKind::Protocol { protocol, for_type, .. } = &impl_decl.kind {
             let identity = self.resolve_protocol_conformance_identity(protocol)?;
             if Self::resource_protocol_role(&identity).is_some() {
                 // A selected opposite implementation can preload this signature.
@@ -6732,7 +6732,10 @@ impl TypeChecker {
                 let receiver = self.checked_impl_receiver(for_type)?;
                 self.check_resource_protocol_declaration(&identity, &receiver, &clauses, &callables, impl_decl.span)?;
             }
-        }
+            Some(identity)
+        } else {
+            None
+        };
         let mut bounds_by_variable: Map<TypeVar, List<crate::protocol::ProtocolBound>> = Map::new();
         for clause in clauses {
             if let Type::Var(variable) = clause.ty {
@@ -6755,9 +6758,8 @@ impl TypeChecker {
 
         let (receiver, inherent) = match &impl_decl.kind {
             ImplKind::Inherent(target) => (self.declared_type(target)?, true),
-            ImplKind::Protocol { protocol, for_type, .. } => {
+            ImplKind::Protocol { for_type, .. } => {
                 let ty = self.declared_type(for_type)?;
-                self.resolve_protocol_conformance_identity(protocol)?;
                 // A nominal record keeps its declaration identity. Older source
                 // registrations can carry the structural record itself.
                 let receiver = match &ty {
@@ -6778,7 +6780,7 @@ impl TypeChecker {
         let previous_mode = (self.in_impl_block, self.in_inherent_impl);
         self.set_current_self_type(Some(receiver));
         (self.in_impl_block, self.in_inherent_impl) = (true, inherent);
-        let result = self.check_method_sequence(impl_decl, owner, selected);
+        let result = self.check_method_sequence(impl_decl, owner, selected, protocol.as_ref());
         self.set_current_self_type(previous_self);
         (self.in_impl_block, self.in_inherent_impl) = previous_mode;
         result
@@ -6789,6 +6791,7 @@ impl TypeChecker {
         implementation: &verum_ast::decl::ImplDecl,
         owner: &indexmap::IndexMap<Text, Type>,
         selected: Option<&FunctionDecl>,
+        protocol: Option<&Text>,
     ) -> Result<()> {
         use verum_ast::decl::ImplItemKind;
 
@@ -6802,7 +6805,9 @@ impl TypeChecker {
             // type parameters on every exit. After a failure the remaining
             // bodies may supply diagnostics, but cannot publish inferred contracts.
             let before = self.diagnostics.len();
-            let result = self.check_function(method).and_then(|checked| {
+            let inherited = protocol.map(|identity| self.protocol_scoped_inputs(identity, &method.name.name))
+                .unwrap_or_default();
+            let result = self.check_function_with_scoped_inputs(method, &inherited).and_then(|checked| {
                 if let Some(checked) = checked
                     && first_failure.is_none()
                     && !self.diagnostics.as_slice()[before..].iter().any(|diagnostic| diagnostic.is_error())

@@ -6,6 +6,8 @@
 
 mod semantic_identity;
 pub use semantic_identity::semantically_equal_signatures;
+mod scoped_borrows;
+pub use scoped_borrows::{scoped_borrow_operands, scoped_borrow_positions};
 mod callable_results;
 pub use callable_results::{checked_callable_results, needs_checked_callable_results, set_checked_callable_results};
 mod borrowed_callback_results;
@@ -86,6 +88,7 @@ pub struct SourceConstraintFeatures {
     pub captured_callback_results: bool,
     pub callable_inputs: bool,
     pub pure_callables: bool,
+    pub scoped_borrows: bool,
     pub consumed_factory_result: bool,
     pub receiver_writes: bool,
     pub borrowed_parameter_results: bool,
@@ -359,6 +362,7 @@ pub fn type_declaration_needs_semantic_carrier(declaration: &crate::TypeDecl) ->
         || scan.uses_rank_two
         || scan.uses_callable_inputs
         || scan.uses_pure_callables
+        || scan.uses_scoped_borrows
         || scan.uses_callable_contexts
         || scan.uses_refinements
         || matches!(&declaration.body, crate::TypeDeclBody::Protocol(_) | crate::TypeDeclBody::Coinductive(_)
@@ -553,7 +557,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
         clause.predicates.iter().any(|predicate| matches!(&predicate.kind,
             crate::ty::WherePredicateKind::Type { bounds, .. }
                 if bounds.iter().any(|bound| matches!(bound.kind, crate::ty::TypeBoundKind::Equality(_))))));
-    if !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
+    if !needs.uses_scoped_borrows && !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
         && !needs.uses_callable_inputs && !needs.uses_pure_callables && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_nested_callback_results && !needs.uses_captured_callback_results && !needs.uses_consumed_factory_result && !needs.uses_receiver_writes && !needs.uses_borrowed_parameter_results
         && !needs.uses_static_borrowed_parameter_results && !needs.uses_implementation_parameter_results && !needs.uses_forwarded_borrowed_call
@@ -663,6 +667,7 @@ struct SignatureScan {
     uses_captured_callback_results: bool,
     uses_callable_inputs: bool,
     uses_pure_callables: bool,
+    uses_scoped_borrows: bool,
     uses_consumed_factory_result: bool,
     uses_receiver_writes: bool,
     uses_borrowed_parameter_results: bool,
@@ -705,6 +710,7 @@ impl SignatureScan {
             captured_callback_results: self.uses_captured_callback_results,
             callable_inputs: self.uses_callable_inputs,
             pure_callables: self.uses_pure_callables,
+            scoped_borrows: self.uses_scoped_borrows,
             consumed_factory_result: self.uses_consumed_factory_result,
             receiver_writes: self.uses_receiver_writes,
             borrowed_parameter_results: self.uses_borrowed_parameter_results,
@@ -744,6 +750,7 @@ impl SignatureScan {
             uses_captured_callback_results: false,
             uses_callable_inputs: false,
             uses_pure_callables: false,
+            uses_scoped_borrows: false,
             uses_consumed_factory_result: false,
             uses_receiver_writes: false,
             uses_borrowed_parameter_results: false,
@@ -1112,6 +1119,10 @@ impl Visitor for SignatureScan {
         self.nominal_depth -= 1;
     }
     fn visit_function(&mut self, function: &FunctionDecl) {
+        match scoped_borrow_positions(function, &[]) {
+            Ok(positions) => self.uses_scoped_borrows |= !positions.is_empty(),
+            Err((_, message)) => self.fail(message),
+        }
         let direct_nominal_method = std::mem::take(&mut self.direct_nominal_method);
         if self.validate
             && self.nominal_depth != 0

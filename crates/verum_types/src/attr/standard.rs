@@ -625,6 +625,18 @@ fn register_documentation_attributes(registry: &mut AttributeRegistry) {
         )
         .expect("todo registration");
 
+    registry
+        .register(
+            AttributeMetadata::new("noescape")
+                .targets(AttributeTarget::Param)
+                .args(ArgSpec::None)
+                .category(AttributeCategory::Safety)
+                .doc("Limit a managed parameter borrow to the synchronous call")
+                .builtin()
+                .build(),
+        )
+        .expect("noescape registration");
+
     // @unused
     registry
         .register(

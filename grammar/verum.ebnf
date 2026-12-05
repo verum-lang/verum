@@ -1099,7 +1099,10 @@ copattern_arm   = '.' , identifier , '=>' , expression ;
 
 param_list      = [ param , { ',' , param } , [ ',' ] ] ;
 param           = param_pattern | self_param ;
-(* Parameters can have attributes for unused marking, optimization hints *)
+(* Parameter attributes include @noescape on a named managed reference.
+   It scopes the borrow to a synchronous call. An override inherits the
+   protocol operand's promise. References stored in the referent retain
+   their own lifetimes. *)
 (* Example: fn process(@unused x: Int, @must_use result: &mut Out) *)
 param_pattern   = { attribute } , pattern , ':' , type_expr ;
 (* In a parameter, an unqualified identifier immediately before ':' binds a *)

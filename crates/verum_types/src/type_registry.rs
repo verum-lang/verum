@@ -81,6 +81,7 @@ struct CallTarget {
     ty: Type,
     unsafe_name: Option<Text>,
     declaration: Option<CallableDeclaration>,
+    inherited_scoped_inputs: Option<Shared<List<usize>>>,
     explicit_inputs: StaticInputs,
     declared_receiver: Option<Type>,
     /// Concrete type on which the resolver selected the consuming source method.
@@ -552,7 +553,7 @@ impl TypeRegistry {
                 _ => None,
             });
         let inputs = if explicit_inputs { StaticInputs::Explicit } else { StaticInputs::Unknown };
-        self.record_call_target(span, ty, scheme.callable_source.clone(), inputs, None, scheme.returned_value.clone(), None, constructed_value, None);
+        self.record_call_target(span, ty, Some(scheme), inputs, None, scheme.returned_value.clone(), None, constructed_value, None);
         self.record_callable_safety(span, scheme);
     }
 
@@ -624,7 +625,7 @@ impl TypeRegistry {
             };
             Some(Type::Reference { inner: Box::new(receiver), mutable })
         });
-        self.record_call_target(span, ty, scheme.callable_source.clone(), StaticInputs::Unknown, declared_receiver, scheme.returned_value.clone(), None, None, None);
+        self.record_call_target(span, ty, Some(scheme), StaticInputs::Unknown, declared_receiver, scheme.returned_value.clone(), None, None, None);
         self.record_callable_safety(span, scheme);
         if let Some(target) = self.call_targets.get_mut(&span) {
             target.consuming_source_receiver = consuming_receiver.filter(|_| target.declaration.is_some());
@@ -660,7 +661,7 @@ impl TypeRegistry {
         &mut self,
         span: Span,
         ty: Type,
-        declaration: Option<CallableDeclaration>,
+        scheme: Option<&crate::TypeScheme>,
         explicit_inputs: StaticInputs,
         declared_receiver: Option<Type>,
         returned_value: Option<Shared<crate::context::ReturnedValue>>,
@@ -681,14 +682,19 @@ impl TypeRegistry {
                 && previous.returned_value == returned_value
                 && previous.structural_receiver == structural_receiver
                 && previous.constructed_value == constructed_value);
-        let declaration = declaration.filter(|selected| !span.is_empty()
+        let declaration = scheme.and_then(|scheme| scheme.callable_source.clone()).filter(|selected| !span.is_empty()
             && previous.is_none_or(|target| target.ty == ty && target.declaration.as_ref() == Some(selected)));
+        let inherited_scoped_inputs = scheme.and_then(|scheme| scheme.inherited_scoped_inputs.as_ref())
+            .filter(|slots| !span.is_empty() && previous.is_none_or(|target| {
+                target.ty == ty && target.inherited_scoped_inputs.as_ref() == Some(*slots)
+            })).cloned();
         let bound_member = bound_member.filter(|selected| !span.is_empty()
             && previous.is_none_or(|target| target.ty == ty && target.bound_member.as_ref() == Some(selected)));
         self.call_targets.insert(span, CallTarget {
             unsafe_name: previous.and_then(|selected| selected.unsafe_name.clone()),
             ty,
             declaration,
+            inherited_scoped_inputs,
             explicit_inputs: agreed,
             declared_receiver: same_rule.then_some(declared_receiver).flatten(),
             consuming_source_receiver: None,
@@ -701,6 +707,11 @@ impl TypeRegistry {
 
     pub(crate) fn callable_declaration(&self, span: Span) -> Option<&CallableDeclaration> {
         self.call_targets.get(&span)?.declaration.as_ref()
+    }
+
+    pub(crate) fn inherited_scoped_inputs(&self, span: Span) -> &[usize] {
+        self.call_targets.get(&span).and_then(|target| target.inherited_scoped_inputs.as_ref())
+            .map_or(&[], |slots| slots.as_slice())
     }
 
     fn record_callable_safety(&mut self, span: Span, scheme: &crate::TypeScheme) {

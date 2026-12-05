@@ -46,6 +46,7 @@ mod dependent_records;
 mod dependent_methods;
 mod raw_storage_owner;
 mod reference_origin;
+mod scoped_inputs;
 mod bound_callable_loans;
 mod callable_result_conditions;
 mod borrowed_callback_results;
