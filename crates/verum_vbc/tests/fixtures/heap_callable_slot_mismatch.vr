@@ -1,0 +1,12 @@
+module callable_slot_mismatch;
+mount core.base.memory.Heap;
+
+fn answer() -> Int { 73 }
+
+fn main() -> Int {
+    let value: fn() -> Int = answer;
+    let slot = Heap.new(value).into_raw();
+    let other = slot as &unsafe mut fn(Int) -> Int;
+    let released: Bool = unsafe { @intrinsic("heap_slot_try_release_callable", other) };
+    if released { 1 } else { 2 }
+}

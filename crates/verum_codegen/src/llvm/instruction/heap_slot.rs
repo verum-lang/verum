@@ -29,7 +29,7 @@ fn element_tag<'ctx>(ctx: &FunctionContext<'_, 'ctx>, ty: &TypeRef) -> Result<In
         .vbc_module()
         .or_internal("Heap requires its issuing module")?;
     let id = declarations
-        .type_identity(ty)
+        .heap_element_identity(ty)
         .map_err(LlvmLoweringError::UnprovenOwnedDestruction)?;
     let name = format!("verum.heap.element.{id:016x}");
     let word = ctx.types().i64_type();

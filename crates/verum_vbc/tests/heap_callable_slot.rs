@@ -24,6 +24,17 @@ fn conditional_release_preserves_captures_and_other_owners() {
 }
 
 #[test]
+fn a_different_callable_signature_is_refused_before_release() {
+    for image in both(fixture::mismatch_module()) {
+        let entry = image.find_function_by_name("callable_slot_mismatch.main").unwrap();
+        let mut vm = Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        let error = vm.execute_function(entry).unwrap_err();
+        assert!(error.to_string().contains("differs from the allocating constructor"), "{error}");
+    }
+}
+
+#[test]
 fn only_the_live_initialized_slot_of_its_declared_function_can_be_emptied() {
     for image in both(fixture::module()) {
         let id = |suffix: &str| image.find_function_by_name(&format!("callable_slot.{suffix}")).unwrap();

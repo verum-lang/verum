@@ -100,6 +100,54 @@ fn well_known_generic_records_require_their_declaration_and_arguments() {
 }
 
 #[test]
+fn heap_callables_retain_the_declared_signature_without_publishing_a_reflection_id() {
+    use verum_vbc::{VbcModule, types::{ContextRef, TypeId, TypeParamId, TypeRef}};
+    let mut module = VbcModule::new("heap_contract".into());
+    let logger = module.intern_string("Logger");
+    module.context_names.push(logger);
+    let int = TypeRef::Concrete(TypeId::INT);
+    let boolean = TypeRef::Concrete(TypeId::BOOL);
+    let signature = |is_async, params, result, contexts| TypeRef::Function {
+        is_async, params, return_type: verum_common::Heap::new(result), contexts,
+    };
+    let plain = signature(false, vec![int.clone()], int.clone(), Default::default());
+    let tag = module.heap_element_identity(&plain).unwrap();
+    assert_eq!(tag, module.heap_element_identity(&plain).unwrap());
+    assert!(module.type_identity(&plain).is_err());
+    for other in [
+        signature(false, vec![], int.clone(), Default::default()),
+        signature(false, vec![boolean.clone()], int.clone(), Default::default()),
+        signature(false, vec![int.clone()], boolean, Default::default()),
+        signature(true, vec![int.clone()], int.clone(), Default::default()),
+        signature(false, vec![int.clone()], int.clone(), [ContextRef(0)].as_slice().into()),
+    ] {
+        assert_ne!(module.heap_element_identity(&other).unwrap(), tag);
+    }
+    let missing_context = signature(false, vec![], int.clone(), [ContextRef(1)].as_slice().into());
+    assert!(module.heap_element_identity(&missing_context).is_err());
+    let generic = TypeRef::Generic(TypeParamId(0));
+    let mut quantified = TypeRef::Rank2Function {
+        type_param_count: 1,
+        is_async: false,
+        params: vec![generic.clone()],
+        return_type: verum_common::Heap::new(generic.clone()),
+        contexts: Default::default(),
+    };
+    assert_ne!(module.heap_element_identity(&quantified).unwrap(), tag);
+    assert!(module.type_identity(&quantified).is_err());
+    let TypeRef::Rank2Function { type_param_count, .. } = &mut quantified else { unreachable!() };
+    *type_param_count = 0;
+    assert!(module.heap_element_identity(&quantified).is_err());
+    let unresolved = signature(false, vec![generic], int.clone(), Default::default());
+    assert!(module.heap_element_identity(&unresolved).is_err());
+    let mut nested = plain;
+    for _ in 0..80 {
+        nested = signature(false, vec![], nested, Default::default());
+    }
+    assert!(module.heap_element_identity(&nested).unwrap_err().contains("resource limit"));
+}
+
+#[test]
 fn incomplete_and_excessively_nested_identity_never_becomes_a_number() {
     use verum_vbc::{
         VbcModule,

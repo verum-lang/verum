@@ -24,12 +24,30 @@ impl VbcModule {
     /// Query identity against collision evidence shared by every executor of
     /// this immutable, assembled program. Clones and archives start fresh scopes.
     pub fn type_identity(&self, ty: &TypeRef) -> Result<u64, Text> {
+        self.identity_for(ty, IdentityUse::Reflection)
+    }
+
+    /// Program-local descriptor of the element carried by an initialized Heap slot.
+    /// A callable slot retains its VBC signature. Invoking or releasing the value
+    /// still requires the callable's own checked contract and live formation.
+    pub fn heap_element_identity(&self, ty: &TypeRef) -> Result<u64, Text> {
+        self.identity_for(ty, IdentityUse::HeapElement)
+    }
+
+    fn identity_for(&self, ty: &TypeRef, purpose: IdentityUse) -> Result<u64, Text> {
+        let normalized = normalized_type(self, ty, purpose)?;
         self.type_identities
             .0
             .lock()
             .map_err(|_| Text::from("type identity registry poisoned"))?
-            .query(self, ty)
+            .intern(&normalized)
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum IdentityUse {
+    Reflection,
+    HeapElement,
 }
 
 /// Collision guard shared by all queries in one execution/lowering context.
@@ -58,8 +76,12 @@ impl TypeIdentities {
     /// local to the linked program; they are not persistent schema identifiers.
     pub fn query(&mut self, module: &VbcModule, ty: &TypeRef) -> Result<u64, Text> {
         let ty = canonical_type(module, ty)?;
+        self.intern(&ty)
+    }
+
+    fn intern(&mut self, ty: &TypeRef) -> Result<u64, Text> {
         let mut encoded = Default::default();
-        crate::bytecode::encode_type_ref(&ty, &mut encoded);
+        crate::bytecode::encode_type_ref(ty, &mut encoded);
         let key = List::from(encoded);
         let hash = blake3::hash(&key);
         let id = u64::from_le_bytes(hash.as_bytes()[..8].try_into().expect("fixed digest width"));
@@ -69,14 +91,18 @@ impl TypeIdentities {
 
 /// Normalize only explicit type facts. No spelling or object-layout inference.
 pub fn canonical_type(module: &VbcModule, ty: &TypeRef) -> Result<TypeRef, Text> {
-    check_shape(ty)?;
+    normalized_type(module, ty, IdentityUse::Reflection)
+}
+
+fn normalized_type(module: &VbcModule, ty: &TypeRef, purpose: IdentityUse) -> Result<TypeRef, Text> {
+    check_shape(ty, purpose)?;
     let mut remaining = MAX_NODES;
-    normalize(module, ty, 0, 0, false, &mut remaining)
+    normalize(module, ty, 0, 0, false, &mut remaining, purpose)
 }
 
 // Validate before cloning/substitution. The recursive construction below only
 // handles this small bounded shape, including each introduced alias target.
-fn check_shape(ty: &TypeRef) -> Result<(), Text> {
+fn check_shape(ty: &TypeRef, purpose: IdentityUse) -> Result<(), Text> {
     let mut pending = List::from_iter([(ty, 0)]);
     let mut remaining = MAX_NODES;
     while let Some((ty, depth)) = pending.pop() {
@@ -98,10 +124,17 @@ fn check_shape(ty: &TypeRef) -> Result<(), Text> {
             TypeRef::Dynamic(object) => {
                 pending.extend(object.types().map(|ty| (ty, depth + 1)));
             }
-            TypeRef::Function { .. } | TypeRef::Rank2Function { .. } => {
-                return Err(
-                    "callable type identity requires its full computational contract".into(),
-                );
+            TypeRef::Function { params, return_type, contexts, .. }
+            | TypeRef::Rank2Function { params, return_type, contexts, .. } => {
+                if purpose == IdentityUse::Reflection {
+                    return Err("callable type identity requires its full computational contract".into());
+                }
+                if contexts.len() > remaining || params.len() >= remaining - contexts.len() {
+                    return Err("type reflection resource limit exceeded".into());
+                }
+                remaining -= contexts.len();
+                pending.extend(params.iter().map(|ty| (ty, depth + 1)));
+                pending.push((return_type, depth + 1));
             }
             TypeRef::AssociatedProjection { .. } | TypeRef::RecordFieldProjection { .. } => {
                 return Err("type reflection requires a resolved projection witness".into());
@@ -131,13 +164,14 @@ fn normalize(
     binders: u32,
     value_argument: bool,
     remaining: &mut usize,
+    purpose: IdentityUse,
 ) -> Result<TypeRef, Text> {
     if depth >= MAX_DEPTH || *remaining == 0 {
         return Err("type reflection resource limit exceeded".into());
     }
     *remaining -= 1;
     let child =
-        |ty, remaining: &mut usize| normalize(module, ty, depth + 1, binders, false, remaining);
+        |ty, remaining: &mut usize| normalize(module, ty, depth + 1, binders, false, remaining, purpose);
     Ok(match ty {
         TypeRef::Concrete(id) | TypeRef::Instantiated { base: id, .. } => {
             let args = match ty {
@@ -171,11 +205,11 @@ fn normalize(
                         .alias_target
                         .as_ref()
                         .ok_or_else(|| Text::from("type alias has no declared target"))?;
-                    check_shape(target)?;
+                    check_shape(target, purpose)?;
                     let target = TypeSubstitution::new(&declaration.type_params, args)
                         .apply(target)
                         .map_err(|error| Text::from(error.to_string()))?;
-                    check_shape(&target)?;
+                    check_shape(&target, purpose)?;
                     child(&target, remaining)?
                 } else if args.is_empty() {
                     TypeRef::Concrete(*id)
@@ -184,7 +218,7 @@ fn normalize(
                         base: *id,
                         args: args
                             .iter()
-                            .map(|arg| normalize(module, arg, depth + 1, binders, true, remaining))
+                            .map(|arg| normalize(module, arg, depth + 1, binders, true, remaining, purpose))
                             .collect::<Result<_, _>>()?,
                     }
                 }
@@ -193,7 +227,26 @@ fn normalize(
         TypeRef::Dynamic(object) => {
             crate::dynamic_protocol::validate(object, &|id| module.get_type(id))?;
             let binders = binders.checked_add(1).ok_or_else(|| Text::from("type binder scope overflow"))?;
-            TypeRef::Dynamic(object.try_map(|ty| normalize(module, ty, depth + 1, binders, true, remaining))?)
+            TypeRef::Dynamic(object.try_map(|ty| normalize(module, ty, depth + 1, binders, true, remaining, purpose))?)
+        }
+        TypeRef::Function { contexts, .. } | TypeRef::Rank2Function { contexts, .. }
+            if purpose == IdentityUse::HeapElement => {
+            for context in contexts {
+                if module.context_names.get(context.0 as usize).and_then(|name| module.get_string(*name)).is_none() {
+                    return Err("callable Heap element requires its declared contexts".into());
+                }
+            }
+            let bound = match ty {
+                TypeRef::Rank2Function { type_param_count, .. } => u32::from(*type_param_count),
+                _ => 0,
+            };
+            let scope = binders.checked_add(bound).ok_or_else(|| Text::from("type binder scope overflow"))?;
+            let mut signature = ty.clone();
+            signature.try_for_each_child_mut(|part| -> Result<(), Text> {
+                *part = normalize(module, part, depth + 1, scope, false, remaining, purpose)?;
+                Ok(())
+            })?;
+            signature
         }
         TypeRef::Generic(id) if u32::from(id.0) < binders => ty.clone(),
         TypeRef::Reference {
