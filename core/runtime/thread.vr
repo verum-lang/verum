@@ -19,8 +19,7 @@
 // - Windows: CreateThread (via sys/windows/thread)
 //
 
-// Stack traces use frame pointer walking on debug builds and
-// .eh_frame-based unwinding on release builds (via VBC intrinsics).
+// Stack traces record active VBC frames or native return addresses on Darwin.
 //
 
 // =============================================================================
@@ -34,6 +33,13 @@
 )
 module core.runtime.thread;
 
+mount core.base.error.Backtrace;
+@cfg(target_os = "macos")
+mount core.sys.darwin.libsystem.backtrace;
+@cfg(target_os = "macos")
+mount core.intrinsics.runtime.tier.is_interpreted;
+@cfg(target_os = "macos")
+mount core.intrinsics.memory.{ptr_offset, ptr_read};
 mount core.time.{Duration, Time};
 mount core.sys.common.get_thread_id;
 mount core.intrinsics.runtime.time.num_cpus;
@@ -460,15 +466,15 @@ implement Eq for ThreadError {}
 /// A captured stack frame.
 public type ThreadStackFrame is {
     /// Instruction pointer (return address)
-    ip: UInt64,
+    public ip: UInt64,
     /// Symbol name (if available)
-    symbol: Maybe<Text>,
+    public symbol: Maybe<Text>,
     /// Source file (if available)
-    file: Maybe<Text>,
+    public file: Maybe<Text>,
     /// Line number (if available)
-    line: Maybe<Int>,
+    public line: Maybe<Int>,
     /// Column number (if available)
-    column: Maybe<Int>,
+    public column: Maybe<Int>,
 };
 
 implement ThreadStackFrame {
@@ -528,43 +534,51 @@ public type StackTrace is {
     frames: List<ThreadStackFrame>,
 };
 
+@cfg(target_os = "macos")
+fn native_stack_frames() -> List<ThreadStackFrame> {
+    let mut addresses: [USize; 64] = [0; 64];
+    let start = &mut addresses[0] as *mut USize;
+    // SAFETY: libSystem writes at most 64 pointers to this aligned array.
+    let count = unsafe { backtrace(start as *mut *mut Byte, 64_i32) };
+    let mut frames: List<ThreadStackFrame> = List.new();
+    let mut index = 0;
+    while index < count as Int && index < 64 {
+        // SAFETY: this element was initialized by backtrace, and the array is live.
+        let ip = unsafe { ptr_read(ptr_offset(start as *const USize, index as ISize)) };
+        frames.push(ThreadStackFrame.from_ip(ip as UInt64));
+        index += 1;
+    }
+    frames
+}
+
 implement StackTrace {
-    /// Capture the current stack trace.
-    ///
-
-    /// Walks the call stack from the current frame upward, collecting
-    /// return addresses. Symbol resolution is deferred until display.
-    ///
-
-    /// # Performance
-    /// - Frame walking: ~100ns per frame
-    /// - Symbol resolution: ~1us per frame (deferred)
+    /// Capture up to 64 frames, from the innermost call outwards.
+    /// The interpreter records function and source locations. A native Darwin
+    /// frame contains its return address. Unsupported native targets can return
+    /// an empty trace.
     public fn capture() -> StackTrace {
-        let mut frames = List.new();
-        let max_frames = 64;
-
-        // Use intrinsic to walk frame pointers
-        let mut frame_ptr = @frame_address(0);
-        let mut count = 0;
-
-        while !frame_ptr.is_null() && count < max_frames {
-            // Return address is at frame_ptr + 8 (on 64-bit)
-            let return_addr = unsafe {
-                *(frame_ptr.offset(8) as *const UInt64)
-            };
-
-            if return_addr == 0 {
-                break;
+        @cfg(target_os = "macos")
+        {
+            if !is_interpreted() {
+                return StackTrace { frames: native_stack_frames() };
             }
-
-            frames.push(ThreadStackFrame.from_ip(return_addr));
-
-            // Next frame pointer is at *frame_ptr
-            frame_ptr = unsafe { *(frame_ptr as *const *const Byte) };
-            count = count + 1;
         }
-
-        StackTrace { frames: frames }
+        let mut frames: List<ThreadStackFrame> = List.new();
+        let trace = Backtrace.capture();
+        let captured = trace.frames();
+        let mut index: Int = 0;
+        while index < captured.len() && index < 64 {
+            let frame = &captured[index];
+            frames.push(ThreadStackFrame {
+                ip: 0,
+                symbol: Maybe.Some(frame.function.clone()),
+                file: if frame.file.is_empty() || frame.file == "<unknown>" { Maybe.None } else { Maybe.Some(frame.file.clone()) },
+                line: if frame.line > 0 { Maybe.Some(frame.line) } else { Maybe.None },
+                column: if frame.column > 0 { Maybe.Some(frame.column) } else { Maybe.None },
+            });
+            index += 1;
+        }
+        StackTrace { frames }
     }
 
     /// Create an empty stack trace.

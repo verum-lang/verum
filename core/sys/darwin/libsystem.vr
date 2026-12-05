@@ -51,6 +51,9 @@ extern {
     fn cfmakeraw(attributes: &unsafe mut Byte);
 
 
+    /// Fill at most capacity pointers with the current call stack, innermost first.
+    public fn backtrace(addresses: *mut *mut Byte, capacity: Int32) -> Int32;
+
     /// Read from file descriptor. C: `ssize_t read(int fd, void *buf, size_t nbyte)`.
     /// fd is `int` (i32); nbyte is `size_t` (i64 on 64-bit); return is `ssize_t` (i64). T0.4 fix.
     public fn read(fd: Int32, buf: &unsafe Byte, nbyte: Int) -> Int;

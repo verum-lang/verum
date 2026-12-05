@@ -17,15 +17,15 @@
 //   * StackTrace record + .capture/.empty/.frames/.len/.is_empty +
 //     Debug/Display
 //
-// Tests pin the DATA-only subset.  Live spawn/join require the platform
-// thread intrinsic to be bound under --interp — covered at
-// vcs/specs/L2-standard/runtime/thread/.
+// These tests cover the public data and active stack. Native thread creation
+// and joining are exercised separately at the platform boundary.
 // =============================================================================
 
 mount core.runtime.thread.{
     ThreadId, ThreadError, ThreadStackFrame, StackTrace,
     ThreadBuilder,
 };
+mount core.intrinsics.runtime.tier.is_interpreted;
 
 // =============================================================================
 // Section 1: ThreadId — record + Eq + Hash
@@ -171,6 +171,27 @@ fn test_stack_trace_empty_frames_list_is_empty() {
     let st = StackTrace.empty();
     let frames = st.frames();
     assert(frames.is_empty());
+}
+
+fn capture_innermost() -> StackTrace { StackTrace.capture() }
+fn capture_middle() -> StackTrace { capture_innermost() }
+fn capture_outermost() -> StackTrace { capture_middle() }
+
+@test
+fn test_stack_trace_records_active_calls() {
+    let trace = capture_outermost();
+    assert(trace.len() <= 64);
+    if is_interpreted() {
+        assert(trace.len() > 0);
+        assert(trace.frames()[0].symbol is Maybe.Some(_));
+    }
+    @cfg(target_os = "macos")
+    {
+        if !is_interpreted() {
+            assert(trace.len() > 0);
+            assert(trace.frames()[0].ip != 0);
+        }
+    }
 }
 
 // =============================================================================
