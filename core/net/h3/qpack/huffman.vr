@@ -62,7 +62,11 @@ implement Eq for HuffError {}
 /// Number of Huffman-encoded bits in `input`.
 public fn encoded_bit_length(input: &[Byte]) -> Int {
     let mut bits = 0;
-    for symbol in input { bits = bits + HUFFMAN_CODES[*symbol as Int].1; }
+    let mut i = 0;
+    while i < input.len() {
+        bits = bits + HUFFMAN_CODES[input[i] as Int].1;
+        i = i + 1;
+    }
     bits
 }
 
@@ -113,11 +117,14 @@ public fn decode(input: &[Byte]) -> Result<List<Byte>, HuffError> {
     let mut node = 0;
     let mut tail_bits = 0;
     let mut all_ones = true;
-    for byte in input {
+    let mut i = 0;
+    while i < input.len() {
+        let byte = input[i];
+        i = i + 1;
         let mut shift = 8;
         while shift > 0 {
             shift = shift - 1;
-            let bit = ((*byte >> (shift as UInt8)) & 1_u8) as Int;
+            let bit = ((byte >> (shift as UInt8)) & 1_u8) as Int;
             tail_bits = tail_bits + 1;
             all_ones = all_ones && bit == 1;
             let edge = edges[2 * node + bit];
