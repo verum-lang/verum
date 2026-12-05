@@ -13,6 +13,34 @@ fn native_borrowed_list_positions_survive_the_next_cursor_call() {
 }
 
 #[test]
+fn indexing_a_shared_list_field_reads_the_selected_element() {
+    let source = fixture::module_with_client(r#"
+        type Entry is { prefix: Int, value: Int };
+        type Page is { marker: Int, entries: List<Entry> };
+        implement Page {
+            fn entries(&self) -> &List<Entry> { &self.entries }
+        }
+        fn read(page: &Page) -> Int {
+            if page.entries().len() != 2 { return 1; }
+            page.entries()[0].value * 10 + page.entries()[1].value
+        }
+        fn main() -> Int {
+            let entries: List<Entry> = [Entry { prefix: 5, value: 7 }, Entry { prefix: 11, value: 3 }];
+            read(&Page { marker: 19, entries })
+        }
+    "#);
+    let bytes = verum_vbc::serialize::serialize_module(&source).unwrap();
+    let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    for image in [source, wire.clone()] {
+        let entry = image.find_function_by_name("core.collections.list.main").unwrap();
+        let mut vm = verum_vbc::interpreter::Interpreter::try_new_validated(image.into()).unwrap();
+        vm.run_global_ctors().unwrap();
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+    }
+    source_image::run_module(wire, |_| {});
+}
+
+#[test]
 fn packed_byte_constructor_uses_the_declared_storage_allocator() {
     let module = fixture::module_with_client(r#"
         fn main() -> Int {

@@ -813,7 +813,8 @@ impl<'a, 'ctx> Analysis<'a, 'ctx> {
                 if demand == 1 && state.registers.get(&reg.0).is_some_and(|value| {
                     value.permits_object_view()
                         || (matches!(value, R::ReadOnlyFieldSlot | R::SharedLocalSlot)
-                            && (reads_text_object || matches!(instruction, I::Deref { .. } | I::GetF { .. } | I::IsVar { .. }
+                            && (reads_text_object || matches!(instruction, I::Deref { .. } | I::GetF { .. }
+                                | I::GetE { .. } | I::Len { .. } | I::IsVar { .. }
                                 | I::GetVariantData { .. } | I::GetVariantDataRef { .. } | I::AsVar { .. })))
                 }) {
                     let indexed = matches!(state.registers.get(&reg.0), Some(R::IndexedSlot));

@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: stdlib, collections, borrowing
+// @description: Reading a list through its owner preserves the shared borrow.
+// @expected-error: E400
+// @expected-error-count: 1
+
+module shared_list_input;
+
+type Page is { entries: List<Int> };
+implement Page {
+    fn entries(&self) -> &List<Int> { &self.entries }
+}
+
+fn update(items: &mut List<Int>) { items[0] = 11; }
+fn main() {
+    let page = Page { entries: [7, 3] };
+    update(page.entries());
+}
