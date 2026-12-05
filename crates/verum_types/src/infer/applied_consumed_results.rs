@@ -207,6 +207,17 @@ impl TypeChecker {
         Ok(())
     }
 
+    /// Only the primitive registration can publish a builtin leaf. A user
+    /// declaration with the same leaf name retains its qualified identity.
+    fn application_builtin_name<'a>(&self, ty: &'a Type) -> Option<&'a str> {
+        let name = ty.primitive_name().or_else(|| match ty {
+            Type::Named { path, args } if args.is_empty() => Some(path.as_ident()?.name.as_str()),
+            _ => None,
+        })?;
+        (verum_ast::source_signature::application_builtin(name)
+            && self.ctx.builtin_type_definition(name) == Some(ty)).then_some(name)
+    }
+
     pub(super) fn receiver_application(
         &self,
         subject: &Type,
@@ -222,6 +233,12 @@ impl TypeChecker {
         let mut binder = false;
         while let Some(step) = pending.pop() {
             remaining = remaining.checked_sub(1)?;
+            if let Work::Type(ty, _) = &step
+                && let Some(name) = self.application_builtin_name(ty)
+            {
+                parts.push(ConsumedApplicationPart::Builtin(name.into()));
+                continue;
+            }
             match step {
                 Work::Nominal(owner, arguments) => {
                     parts.push(ConsumedApplicationPart::Nominal { owner, arguments })
@@ -486,6 +503,11 @@ impl TypeChecker {
         let mut values = List::new();
         for part in parts {
             let value = match part {
+                ConsumedApplicationPart::Builtin(name) => {
+                    let builtin = self.ctx.builtin_type_definition(name)?;
+                    if self.application_builtin_name(builtin)? != name.as_str() { return None; }
+                    builtin.clone()
+                }
                 ConsumedApplicationPart::BorrowedInput { parameter, .. } if parts.len() == 1 => {
                     parameter_value(*parameter)?
                 }

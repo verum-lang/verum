@@ -288,3 +288,66 @@ fn polling_a_future_from_an_owned_record_preserves_its_obligation_after_import()
         }
     }
 }
+
+#[test]
+fn primitive_arguments_of_an_awaited_receiver_survive_a_body_free_import() {
+    use verum_ast::ty::ConsumedApplicationPart;
+
+    let source = format!(r#"{DECLARATIONS}
+        public type Tagged<F, T> is {{ public child: F, public mark: T, public prior: &Int, public inline: Int }};
+        implement<F: Future, T> Future for Tagged<F, T> {{
+            type Output = &Int;
+            fn poll(&mut self, clock: &mut Context) -> Poll<&Int> {{ Poll.Pending }}
+        }}
+        public async fn marked<F: Future>(child: F, prior: &Int) -> &Int {{
+            Tagged {{ child, mark: true, prior, inline: 17 }}.await
+        }}
+    "#);
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path(FUTURES);
+    let diagnostics = errors(&mut checker, &source);
+    assert!(diagnostics.is_empty(), "{diagnostics:?}");
+    let mut ast = parse(&source);
+    checker.commit_resolved_call_targets(&mut ast);
+    let function = ast.items.iter().find_map(|item| match &item.kind {
+        ItemKind::Function(f) if f.name.as_str() == "marked" => Some(f),
+        _ => None,
+    }).unwrap();
+    let conditions = verum_ast::source_signature::awaited_applications(function);
+    assert_eq!(conditions.len(), 1);
+    assert!(conditions[0].receiver.contains(&ConsumedApplicationPart::Builtin("Bool".into())));
+    for name in ["()", "bool", "realm.Bool", "Unknown", "Int{it > 0}", "Int8{}"] {
+        assert!(!verum_ast::source_signature::application_builtin(name));
+    }
+    for name in ["Unit", "Bool", "Text", "Never", "Int64", "Byte", "Float"] {
+        assert!(verum_ast::source_signature::application_builtin(name));
+    }
+    for interface in [true, false] {
+        let mut codegen = VbcCodegen::with_config(CodegenConfig::new(FUTURES));
+        let module = if interface { codegen.collect_declaration_interface(&[&ast]) } else { codegen.compile_module(&ast) }.unwrap();
+        let mut wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let decoded = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+        let metadata = publish_in(FUTURES, &decoded).unwrap();
+        wire[6..8].copy_from_slice(&(verum_vbc::format::BUILTIN_RECEIVER_ARGUMENTS_VERSION - 1).to_le_bytes());
+        assert!(verum_vbc::deserialize::deserialize_module(&wire).unwrap_err().to_string().contains("builtin receiver arguments require VBC"));
+        for eager in [false, true] {
+            for (result, permitted) in [("self.prior", true), ("&self.inline", false)] {
+                let client = format!(r#"
+                    mount core.async.future.{{Future, Poll, Context, marked, Tagged}};
+                    type Work is {{ n: Int }};
+                    implement Future for Work {{ type Output = Int;
+                        fn poll(&mut self, clock: &mut Context) -> Poll<Int> {{ Poll.Ready(self.n) }}
+                    }}
+                    @specialize implement Future for core.async.future.Tagged<Work, Bool> {{ type Output = &Int;
+                        fn poll(&mut self, clock: &mut Context) -> Poll<&Int> {{ Poll.Ready({result}) }}
+                    }}
+                    async fn run(input: &Int) -> &Int {{ marked(Work {{ n: 1 }}, input) }}
+                "#);
+                let diagnostics = consumer_errors_in(FUTURES, &metadata, &client, eager);
+                if permitted { assert!(diagnostics.is_empty(), "{eager}/{interface}: {diagnostics:?}"); }
+                else { assert!(!diagnostics.is_empty() && diagnostics.iter().all(|d| d.starts_with("E312 ")), "{eager}/{interface}: {diagnostics:?}"); }
+            }
+        }
+    }
+}

@@ -39,7 +39,7 @@ mod source_signature_wire;
 // Schema 24 retains poll obligations for futures produced by an input factory.
 // Schema 28 preserves the origin of the result of a selected shared receiver method.
 // Schema 33 retains poll obligations for futures moved out of owned nominal inputs.
-pub const CORE_METADATA_VERSION: u32 = 34;
+pub const CORE_METADATA_VERSION: u32 = 35;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";

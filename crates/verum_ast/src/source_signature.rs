@@ -37,7 +37,7 @@ pub use receiver_origin::{
 };
 mod receiver_writes;
 mod result_factory;
-pub use consumed_applications::{checked_consumed_applications, set_checked_consumed_applications};
+pub use consumed_applications::{application_builtin, checked_consumed_applications, set_checked_consumed_applications};
 pub use consumed_results::{
     checked_consumed_results, has_checked_consumed_receiver_borrows, has_consuming_input, needs_checked_consumed_default, needs_checked_consumed_results,
     needs_checked_slot_applications, protocol_type_parameters, set_checked_consumed_results,
@@ -97,6 +97,7 @@ pub struct SourceConstraintFeatures {
     pub implementation_receiver_applications: bool,
     pub awaited_factory_results: bool,
     pub nominal_awaited_results: bool,
+    pub builtin_receiver_arguments: bool,
     pub consumed_receiver_results: bool,
 }
 
@@ -667,6 +668,7 @@ struct SignatureScan {
     uses_implementation_receiver_applications: bool,
     uses_awaited_factory_results: bool,
     uses_nominal_awaited_results: bool,
+    uses_builtin_receiver_arguments: bool,
     uses_consumed_receiver_results: bool,
     uses_refinements: bool,
     universe_in_rank_two: bool,
@@ -705,6 +707,7 @@ impl SignatureScan {
             implementation_receiver_applications: self.uses_implementation_receiver_applications,
             awaited_factory_results: self.uses_awaited_factory_results,
             nominal_awaited_results: self.uses_nominal_awaited_results,
+            builtin_receiver_arguments: self.uses_builtin_receiver_arguments,
             consumed_receiver_results: self.uses_consumed_receiver_results,
         }
     }
@@ -740,6 +743,7 @@ impl SignatureScan {
             uses_implementation_receiver_applications: false,
             uses_awaited_factory_results: false,
             uses_nominal_awaited_results: false,
+            uses_builtin_receiver_arguments: false,
             uses_consumed_receiver_results: false,
             uses_refinements: false,
             universe_in_rank_two: false,
@@ -1177,6 +1181,7 @@ impl Visitor for SignatureScan {
                     saw_consumed_receiver_borrows = true;
                 } else if let WherePredicateKind::ConsumedApplications(conditions) = &predicate.kind {
                     self.uses_consumed_applications = true;
+                    self.uses_builtin_receiver_arguments |= consumed_applications::has_builtin(conditions);
                     self.uses_borrowed_input_applications |= consumed_applications::has_borrowed_input(conditions);
                     if self.validate && (saw_consumed_applications || !consumed_applications::valid(function, conditions)) {
                         self.fail("invalid or duplicate applied consuming receiver in a function declaration");
@@ -1222,6 +1227,7 @@ impl Visitor for SignatureScan {
                     | WherePredicateKind::ImplementationParameterResults(conditions) = &predicate.kind {
                     if let WherePredicateKind::AwaitedParameterResults { applications, .. } = &predicate.kind {
                         self.uses_awaited_parameter_results = true;
+                        self.uses_builtin_receiver_arguments |= consumed_applications::has_builtin(applications);
                         self.uses_awaited_factory_results |= borrowed_parameter_results::has_factory_await_condition(function, conditions);
                         self.uses_nominal_awaited_results |= borrowed_parameter_results::uses_nominal_await(function, conditions);
                         if self.validate && (!needs_checked_parameter_await(function)
@@ -1810,6 +1816,7 @@ fn scan_source_associated_implementation(
                 }
                 scan.uses_borrowed_input_applications |= consumed_applications::has_borrowed_input(conditions);
                 scan.uses_implementation_receiver_applications = true;
+                scan.uses_builtin_receiver_arguments |= consumed_applications::has_builtin(conditions);
             } else {
                 scan.requires_constraint_classification |= matches!(predicate.kind, WherePredicateKind::Value { .. });
                 scan.visit_where_predicate(predicate);

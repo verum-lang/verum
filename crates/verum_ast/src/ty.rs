@@ -1532,6 +1532,8 @@ pub enum ConsumedApplicationPart {
         projection: Option<(Text, Text)>,
         implementation_method: Option<Text>,
     },
+    /// A closed leaf resolved by the language's primitive type registry.
+    Builtin(Text),
 }
 
 #[derive(

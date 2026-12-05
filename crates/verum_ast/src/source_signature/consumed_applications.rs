@@ -68,6 +68,17 @@ pub(super) fn valid_receivers(
     valid_function_parts(function, conditions, false)
 }
 
+pub fn application_builtin(name: &str) -> bool {
+    use verum_common::well_known_types::type_names;
+    matches!(name, type_names::TEXT | type_names::UNIT | type_names::NEVER)
+        || (name.as_bytes().first().is_some_and(u8::is_ascii_uppercase)
+            && !type_names::primitive_identity_spellings(name).is_empty())
+}
+
+pub(super) fn has_builtin(conditions: &[ConsumedApplicationCondition]) -> bool {
+    conditions.iter().any(|condition| condition.receiver.iter().any(|part| matches!(part, ConsumedApplicationPart::Builtin(_))))
+}
+
 pub(super) fn has_borrowed_input(conditions: &[ConsumedApplicationCondition]) -> bool {
     conditions.iter().any(|condition| {
         condition
@@ -207,6 +218,10 @@ fn valid_application_parts(
         for part in &condition.receiver {
             let depth = match part {
                 ConsumedApplicationPart::BorrowedInput { .. } => return false,
+                ConsumedApplicationPart::Builtin(name) => {
+                    if !application_builtin(name) { return false; }
+                    1usize
+                }
                 ConsumedApplicationPart::Parameter(index) => {
                     if !valid_parameter(*index) {
                         return false;

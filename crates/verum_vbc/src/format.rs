@@ -218,7 +218,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.117 records borrow checks for consuming defaults with closed results.
 /// VBC 2.122 carries checked F64/Complex128 tensor component conversions.
 /// VBC 2.125 records second derivatives of scalar callbacks over Float coordinates.
-pub const VERSION_MINOR: u16 = 125;
+/// VBC 2.126 retains builtin arguments of a checked receiver application.
+pub const VERSION_MINOR: u16 = 126;
+pub const BUILTIN_RECEIVER_ARGUMENTS_VERSION: u16 = 126;
 /// First version with physically tracked vector Hessian operations.
 pub const VECTOR_HESSIAN_VERSION: u16 = 125;
 /// VBC 2.124 carries the selected borrowed member of a temporary input.
