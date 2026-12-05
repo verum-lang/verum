@@ -510,7 +510,8 @@ public type Read is protocol {
     where Self: Sized
     {
         Chain {
-            first: Maybe.Some(self),
+            first: self,
+            first_done: false,
             second: next,
         }
     }
@@ -631,24 +632,25 @@ public type BufRead is protocol extends Read {
     fn read_until(&mut self, delim: Byte, buf: &mut List<Byte>) -> IoResult<Int> {
         let mut total = 0;
         loop {
-            let available = self.fill_buf()?;
-            if available.is_empty() {
+            let (consumed, found) = {
+                let available = self.fill_buf()?;
+                let mut count = 0;
+                let mut found = false;
+                while count < available.len() {
+                    let byte = available[count];
+                    buf.push(byte);
+                    count += 1;
+                    if byte == delim {
+                        found = true;
+                        break;
+                    }
+                }
+                (count, found)
+            };
+            if consumed == 0 {
                 break;
             }
-
-            // Find delimiter
-            let mut found = false;
-            let mut consumed = 0;
-            for (i, b) in available.iter().enumerate() {
-                consumed = i + 1;
-                buf.push(*b);
-                total = total + 1;
-                if *b == delim {
-                    found = true;
-                    break;
-                }
-            }
-
+            total += consumed;
             self.consume(consumed);
 
             if found {
@@ -769,24 +771,24 @@ implement<R: BufRead> Iterator for SplitIter<R> {
 
 // Chain reader.
 public type Chain<T: Read, U: Read> is {
-    first: Maybe<T>,
+    first: T,
+    first_done: Bool,
     second: U,
 };
 
 implement<T: Read, U: Read> Read for Chain<T, U> {
     fn read(&mut self, buf: &mut [Byte]) -> IoResult<Int> {
-        match &mut self.first {
-            Maybe.Some(first) => {
-                let n = first.read(buf)?;
-                if n == 0 {
-                    self.first = Maybe.None;
-                    self.second.read(buf)
-                } else {
-                    Result.Ok(n)
-                }
-            }
-            Maybe.None => self.second.read(buf),
+        if buf.is_empty() {
+            return Result.Ok(0);
         }
+        if !self.first_done {
+            let n = self.first.read(buf)?;
+            if n != 0 {
+                return Result.Ok(n);
+            }
+            self.first_done = true;
+        }
+        self.second.read(buf)
     }
 }
 
@@ -849,9 +851,11 @@ implement Read for EmptyReader {
     }
 }
 
+static EMPTY_BYTES: [Byte; 0] = [];
+
 implement BufRead for EmptyReader {
     fn fill_buf(&mut self) -> IoResult<&[Byte]> {
-        Result.Ok(&[])
+        Result.Ok(&EMPTY_BYTES[..])
     }
 
     fn consume(&mut self, _amt: Int) {}

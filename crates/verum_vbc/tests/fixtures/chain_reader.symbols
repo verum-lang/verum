@@ -1,0 +1,1 @@
+io/protocols.vr IoResult StreamError IoErrorKind StreamError.kind StreamError.new Read Read#read Read#chain Chain Read@Chain<T,U>.read BufRead BufRead#fill_buf BufRead#consume BufRead#read_until EmptyReader Read@EmptyReader.read BufRead@EmptyReader.fill_buf BufRead@EmptyReader.consume empty_reader EMPTY_BYTES

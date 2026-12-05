@@ -1,0 +1,78 @@
+module verification.chain_reader;
+mount core.io.protocols.{Read, BufRead, IoResult, IoErrorKind, StreamError, empty_reader};
+mount core.base.result.Result;
+mount core.collections.list.List;
+
+type FirstReader is { step: Int };
+type SecondReader is { next_byte: Byte };
+type WindowReader is { data: [Byte; 5], pos: Int };
+
+implement Read for WindowReader {
+    fn read(&mut self, dst: &mut [Byte]) -> IoResult<Int> {
+        let mut n = 0;
+        while self.pos < self.data.len() && n < dst.len() {
+            dst[n] = self.data[self.pos];
+            self.pos += 1;
+            n += 1;
+        }
+        Result.Ok(n)
+    }
+}
+
+implement BufRead for WindowReader {
+    fn fill_buf(&mut self) -> IoResult<&[Byte]> {
+        let end = if self.pos + 2 < 5 { self.pos + 2 } else { 5 };
+        Result.Ok(&self.data[self.pos..end])
+    }
+    fn consume(&mut self, n: Int) { self.pos += n; }
+}
+
+implement Read for FirstReader {
+    fn read(&mut self, dst: &mut [Byte]) -> IoResult<Int> {
+        self.step += 1;
+        if dst.is_empty() { return Result.Ok(0); }
+        if self.step == 1 { return Result.Err(StreamError.new(IoErrorKind.Interrupted)); }
+        if self.step == 3 { return Result.Ok(0); }
+        dst[0] = if self.step == 2 { 17_u8 } else { 99_u8 };
+        Result.Ok(1)
+    }
+}
+
+implement Read for SecondReader {
+    fn read(&mut self, dst: &mut [Byte]) -> IoResult<Int> {
+        if dst.is_empty() { return Result.Ok(0); }
+        dst[0] = self.next_byte;
+        self.next_byte += 1_u8;
+        Result.Ok(1)
+    }
+}
+
+fn run_chain() -> Int {
+    let mut reader = FirstReader { step: 0 }.chain(SecondReader { next_byte: 43_u8 });
+    let mut dst = [0_u8; 2];
+    if !(reader.read(&mut dst[0..0]) is Result.Ok(0)) { return -1; }
+    let failure = match reader.read(&mut dst[..]) {
+        Result.Err(error) => error.kind(),
+        Result.Ok(_) => return -2,
+    };
+    if !(failure is IoErrorKind.Interrupted) { return -3; }
+    if !(reader.read(&mut dst[..]) is Result.Ok(1)) || dst[0] != 17_u8 { return -4; }
+    if !(reader.read(&mut dst[..]) is Result.Ok(1)) || dst[0] != 43_u8 { return -5; }
+    if !(reader.read(&mut dst[..]) is Result.Ok(1)) || dst[0] != 44_u8 { return -6; }
+    let mut empty = empty_reader();
+    let remaining = match empty.fill_buf() {
+        Result.Ok(bytes) => bytes.len(),
+        Result.Err(_) => return -7,
+    };
+    if remaining != 0 { return -8; }
+    let mut windows = WindowReader { data: [17, 31, 10, 43, 59], pos: 0 };
+    let mut collected: List<Byte> = List.new();
+    collected.push(71_u8);
+    if !(windows.read_until(10_u8, &mut collected) is Result.Ok(3)) { return -9; }
+    if collected.len() != 4 || collected[0] != 71_u8 || collected[1] != 17_u8
+        || collected[2] != 31_u8 || collected[3] != 10_u8 { return -10; }
+    if !(windows.read_until(10_u8, &mut collected) is Result.Ok(2)) { return -11; }
+    if collected[4] != 43_u8 || collected[5] != 59_u8 { return -12; }
+    if !(windows.read_until(10_u8, &mut collected) is Result.Ok(0)) { return -13; }
+    73
+}
