@@ -1,0 +1,15 @@
+// @test: run-interpreter-panic
+// @level: L2
+// @tier: 0
+// @expected-panic: NanoID alphabet must be valid UTF-8
+// @tags: nanoid, utf8
+module nanoid_invalid_utf8;
+mount core.id.nanoid.generate_with_alphabet;
+
+fn probe_invalid_alphabet() -> Int {
+    let alphabet: [Byte; 2] = [0xC3, 0x41];
+    let _ = generate_with_alphabet(&alphabet, 4);
+    0
+}
+
+fn main() { let _ = probe_invalid_alphabet(); }

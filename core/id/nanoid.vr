@@ -34,8 +34,8 @@
 // let short: Text = nanoid.generate_len(10);
 //
 
-// // Custom alphabet (must be ≤ 256 distinct bytes; each output
-// // character is a uniformly-sampled element).
+// // Custom UTF-8 alphabet with at most 256 symbols. Each character
+// // in the output is sampled uniformly from the alphabet positions.
 // let hex_id: Text = nanoid.generate_with_alphabet(
 //  b"0123456789abcdef", 16,
 // );
@@ -132,20 +132,31 @@ public fn generate_with_length(n: Int) -> Text {
     generate_len(n)
 }
 
+/// Generate n Unicode scalars from a UTF-8 alphabet of up to 256 symbols.
+/// An empty alphabet or a nonpositive length produces empty text.
+/// A malformed or oversized alphabet is rejected before requesting entropy.
 public fn generate_with_alphabet(alphabet: &[Byte], n: Int) -> Text {
-    let alpha_size = alphabet.len();
-    if alpha_size == 0 || n <= 0 { return Text.new(); }
+    if alphabet.len() == 0 || n <= 0 { return Text.new(); }
+    if alphabet.len() > 1024 { panic("NanoID alphabet exceeds 256 Unicode scalars"); }
+    let text = match Text.from_utf8(alphabet) {
+        Result.Ok(value) => value,
+        Result.Err(_) => panic("NanoID alphabet must be valid UTF-8"),
+    };
+    let symbols = text.to_chars();
+    let alpha_size = symbols.len();
+    if alpha_size > 256 { panic("NanoID alphabet exceeds 256 Unicode scalars"); }
 
     // Pick smallest mask that covers alpha_size — power-of-two
     // boundary for rejection sampling.
     let mask = smallest_covering_mask(alpha_size);
 
-    let mut out: List<Byte> = [];
+    let mut out = Text.new();
+    let mut count = 0;
     // Over-sample 1.6× to absorb typical rejection rate.
     let step = ((1.6 * (mask as Float) * (n as Float)) / (alpha_size as Float)) as Int;
     let chunk_size = if step < 16 { 16 } else { step };
 
-    while out.len() < n {
+    while count < n {
         let mut buf: List<Byte> = [];
         let mut b: [Byte; 32] = [0_u8; 32];
         let mut produced: Int = 0;
@@ -158,15 +169,16 @@ public fn generate_with_alphabet(alphabet: &[Byte], n: Int) -> Text {
         }
         // Accept any byte & mask ≤ alpha_size - 1.
         let mut j: Int = 0;
-        while j < buf.len() && out.len() < n {
+        while j < buf.len() && count < n {
             let idx = (buf[j] as Int) & mask;
             if idx < alpha_size {
-                out.push(alphabet[idx]);
+                out.push(symbols[idx]);
+                count = count + 1;
             }
             j = j + 1;
         }
     }
-    Text.from_utf8_unchecked(out.as_slice())
+    out
 }
 
 // =============================================================================

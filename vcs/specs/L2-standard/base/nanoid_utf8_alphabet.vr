@@ -1,0 +1,17 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: nanoid, utf8
+module nanoid_utf8_alphabet;
+mount core.id.nanoid.generate_with_alphabet;
+
+fn probe_unicode_alphabet() -> Int {
+    let alphabet: [Byte; 2] = [0xC3, 0xA9];
+    let id = generate_with_alphabet(&alphabet, 4);
+    if id == "éééé" { 73 } else { 0 }
+}
+
+fn main() {
+    assert_eq(probe_unicode_alphabet(), 73);
+}
