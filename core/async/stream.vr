@@ -51,6 +51,7 @@ module core.async.stream;
 
 mount core.collections.*;
 mount core.base.iterator.FromIterator;
+mount core.base.memory.replace;
 mount super.poll.*;
 mount super.waker.*;
 mount super.future.*;
@@ -1618,24 +1619,28 @@ public type StreamFold<S, B, F> is {
     f: F,
 };
 
-implement<S: Stream, B, F: fn(B, S.Item) -> B> Future for StreamFold<S, B, F> {
+fn poll_folded<A, B, S: Stream<Item = A>, F: fn(B, A) -> B>(
+    source: &mut S, acc: &mut Maybe<B>, fold: &F, cx: &mut Context,
+) -> Poll<B> {
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                let current: B = replace(acc, Maybe.None).expect("polled a completed fold");
+                let updated: Maybe<B> = Maybe.Some((*fold)(current, item));
+                let previous: Maybe<B> = replace(acc, updated);
+                core.base.memory.drop(previous);
+            },
+            Poll.Ready(Maybe.None) => return Poll.Ready(replace(acc, Maybe.None).expect("polled a completed fold")),
+            Poll.Pending => return Poll.Pending,
+        }
+    }
+}
+
+implement<A, B, S: Stream<Item = A>, F: fn(B, A) -> B> Future for StreamFold<S, B, F> {
     type Output = B;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<B> {
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    let acc = self.acc.take()
-                        .expect("StreamFold: acc is_some — set by constructor and re-stored after every fold step");
-                    self.acc = Maybe.Some((self.f)(acc, item));
-                }
-                Poll.Ready(Maybe.None) => {
-                    return Poll.Ready(self.acc.take()
-                        .expect("StreamFold: acc is_some at end-of-stream (constructor + every step re-stores)"));
-                }
-                Poll.Pending => return Poll.Pending,
-            }
-        }
+        poll_folded<A, B, S, F>(&mut self.stream, &mut self.acc, &self.f, cx)
     }
 }
 
@@ -1671,28 +1676,30 @@ public type StreamReduce<S, F> is {
     f: F,
 };
 
-implement<S: Stream, F: fn(S.Item, S.Item) -> S.Item> Future for StreamReduce<S, F> {
-    type Output = Maybe<S.Item>;
-
-    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    match self.acc.take() {
-                        Maybe.Some(acc) => {
-                            self.acc = Maybe.Some((self.f)(acc, item));
-                        }
-                        Maybe.None => {
-                            self.acc = Maybe.Some(item);
-                        }
-                    }
-                }
-                Poll.Ready(Maybe.None) => {
-                    return Poll.Ready(self.acc.take());
-                }
-                Poll.Pending => return Poll.Pending,
-            }
+fn poll_reduced<A, S: Stream<Item = A>, F: fn(A, A) -> A>(
+    source: &mut S, acc: &mut Maybe<A>, reduce: &F, cx: &mut Context,
+) -> Poll<Maybe<A>> {
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                let updated: Maybe<A> = match replace(acc, Maybe.None) {
+                    Maybe.Some(current) => Maybe.Some((*reduce)(current, item)),
+                    Maybe.None => Maybe.Some(item),
+                };
+                let previous: Maybe<A> = replace(acc, updated);
+                core.base.memory.drop(previous);
+            },
+            Poll.Ready(Maybe.None) => return Poll.Ready(replace(acc, Maybe.None)),
+            Poll.Pending => return Poll.Pending,
         }
+    }
+}
+
+implement<A, S: Stream<Item = A>, F: fn(A, A) -> A> Future for StreamReduce<S, F> {
+    type Output = Maybe<A>;
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
+        poll_reduced<A, S, F>(&mut self.stream, &mut self.acc, &self.f, cx)
     }
 }
 

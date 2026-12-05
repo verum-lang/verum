@@ -1,0 +1,70 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, stream, ownership
+
+module verification.stream_terminal_ownership;
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt};
+mount core.async.future.Future;
+mount core.async.waker.Context;
+mount core.base.maybe.Maybe;
+
+static mut RELEASED: Int = 0;
+static mut DROPS: Int = 0;
+type affine Ticket is { number: Int };
+implement Drop for Ticket {
+    fn drop(&mut self) {
+        RELEASED += self.number;
+        DROPS += 1;
+    }
+}
+
+type Feed is { position: Int };
+implement Stream for Feed {
+    type Item = Ticket;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Ticket>> {
+        let next = self.position;
+        self.position += 1;
+        match next {
+            0 => Poll.Ready(Maybe.Some(Ticket { number: 1 })),
+            1 => { cx.waker().wake_by_ref(); Poll.Pending },
+            2 => Poll.Ready(Maybe.Some(Ticket { number: 4 })),
+            _ => Poll.Ready(Maybe.None),
+        }
+    }
+}
+
+fn keep_left(first: Ticket, next: Ticket) -> Ticket { first }
+fn keep_right(first: Ticket, next: Ticket) -> Ticket { next }
+
+fn fold_tickets(f: fn(Ticket, Ticket) -> Ticket) -> Int {
+    RELEASED = 0;
+    DROPS = 0;
+    let winner: Ticket = async { Feed { position: 0 }.fold(Ticket { number: 8 }, f).await };
+    if winner.number != 8 || DROPS != 2 || RELEASED != 5 { return 1; }
+    drop(winner);
+    if DROPS == 3 && RELEASED == 13 { 73 } else { 2 }
+}
+
+fn observe_reduction(f: fn(Ticket, Ticket) -> Ticket) -> Int {
+    let result: Maybe<Ticket> = async { Feed { position: 0 }.reduce(f).await };
+    match result {
+        Maybe.Some(winner) => if winner.number == 4 && DROPS == 1 && RELEASED == 1 { 73 } else { 3 },
+        Maybe.None => 4,
+    }
+}
+
+fn probe_fold() -> Int { fold_tickets(keep_left) }
+fn probe_reduce() -> Int {
+    RELEASED = 0;
+    DROPS = 0;
+    let observed = observe_reduction(keep_right);
+    if observed == 73 && DROPS == 2 && RELEASED == 5 { 73 } else { 5 }
+}
+
+fn main() {
+    assert(probe_fold() == 73);
+    assert(probe_reduce() == 73);
+}

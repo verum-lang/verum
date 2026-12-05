@@ -1,0 +1,48 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @expected-exit: 0
+// @tags: async, stream, scheduling
+
+module verification.stream_terminal_order;
+mount core.async.poll.Poll;
+mount core.async.stream.{Stream, StreamExt};
+mount core.async.future.Future;
+mount core.async.waker.Context;
+mount core.base.maybe.Maybe;
+
+type Feed is { position: Int };
+static mut POLLS: Int = 0;
+implement Stream for Feed {
+    type Item = Int;
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<Int>> {
+        POLLS += 1;
+        let next = self.position;
+        self.position += 1;
+        match next {
+            0 => Poll.Ready(Maybe.Some(2)),
+            1 => { cx.waker().wake_by_ref(); Poll.Pending },
+            2 => Poll.Ready(Maybe.Some(3)),
+            3 => Poll.Ready(Maybe.Some(5)),
+            _ => Poll.Ready(Maybe.None),
+        }
+    }
+}
+fn append(acc: Int, item: Int) -> Int { acc * 10 + item }
+fn fold_stream(f: fn(Int, Int) -> Int) -> Int {
+    POLLS = 0;
+    let value: Int = async { Feed { position: 0 }.fold(1, f).await };
+    if value != 1235 || POLLS != 5 { return 1; }
+    let empty: Int = async { Feed { position: 4 }.fold(73, f).await };
+    if POLLS == 6 { empty } else { 2 }
+}
+fn reduce_stream(f: fn(Int, Int) -> Int) -> Int {
+    POLLS = 0;
+    let value: Maybe<Int> = async { Feed { position: 0 }.reduce(f).await };
+    if !(value is Maybe.Some(235)) || POLLS != 5 { return 3; }
+    let empty: Maybe<Int> = async { Feed { position: 4 }.reduce(f).await };
+    if empty is Maybe.None && POLLS == 6 { 73 } else { 4 }
+}
+fn probe_fold() -> Int { fold_stream(append) }
+fn probe_reduce() -> Int { reduce_stream(append) }
+fn main() { assert(probe_fold() == 73); assert(probe_reduce() == 73); }
