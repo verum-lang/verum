@@ -1,0 +1,27 @@
+// @test: typecheck-fail
+// @level: L0
+// @tier: 0
+// @tags: collections, deque, borrowing
+// @expected-error: E312
+// @expected-error-count: 1
+// @description: A reference removed through two owning fields still borrows its original local.
+module verification.nested_removed_local;
+
+mount core.base.maybe.Maybe;
+mount core.collections.deque.Deque;
+
+type Buffer<T> is { items: Deque<T> };
+type Store<T> is { data: Buffer<T> };
+
+fn escape(fallback: &Int) -> &Int {
+    let local = 31;
+    let queue: Deque<&Int> = Deque.new();
+    let mut store: Store<&Int> = Store { data: Buffer { items: queue } };
+    store.data.items.push_back(&local);
+    match store.data.items.pop_front() {
+        Maybe.Some(item) => item,
+        Maybe.None => fallback,
+    }
+}
+
+fn main() {}

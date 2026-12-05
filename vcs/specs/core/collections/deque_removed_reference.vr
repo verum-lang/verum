@@ -20,10 +20,24 @@ fn second(first: &Int, last: &Int) -> &Int {
     match queue.pop_front() { Maybe.Some(number) => number, Maybe.None => first }
 }
 
+type Buffer<T> is { items: Deque<T> };
+type Store<T> is { data: Buffer<T> };
+
+fn from_nested(input: &Int, fallback: &Int) -> &Int {
+    let queue: Deque<&Int> = Deque.new();
+    let mut store: Store<&Int> = Store { data: Buffer { items: queue } };
+    store.data.items.push_back(input);
+    match store.data.items.pop_front() {
+        Maybe.Some(item) => item,
+        Maybe.None => fallback,
+    }
+}
+
 fn probe_removed() -> Int {
     let first = 19;
     let last = 73;
-    *second(&first, &last)
+    if *second(&first, &last) != 73 { return 1; }
+    *from_nested(&last, &first)
 }
 
 fn main() { assert_eq(probe_removed(), 73); }

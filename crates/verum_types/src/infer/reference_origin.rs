@@ -3044,11 +3044,13 @@ impl TypeChecker {
         if !backing.fields.is_empty() {
             // An inline collection owns its elements. A field containing a
             // reference to some other collection needs that referent's facts.
-            let [field] = backing.fields.as_slice() else { return None; };
             let name = self.ctx.env.record_storage_name(backing.binding)?;
             if self.ctx.env.record_source(&name, false)?.binding != backing.binding { return None; }
-            let record = self.record_conversion_head(&self.ctx.env.lookup(&name)?.ty);
-            let stored = self.lookup_field_type(&record, field)?;
+            let mut stored = self.record_conversion_head(&self.ctx.env.lookup(&name)?.ty);
+            for field in &backing.fields {
+                stored = self.lookup_field_type(&stored, field)?;
+                if self.reference_mode(&stored, span).ok()?.is_some() { return None; }
+            }
             let (carrier, [item]) = self.conversion_nominal_head(&stored)? else { return None; };
             self.declared_runtime_storage_carrier(&carrier)?;
             if !self.types_equivalent(item, element) { return None; }
