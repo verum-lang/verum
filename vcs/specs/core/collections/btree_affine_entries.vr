@@ -1,0 +1,48 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, btree, affine
+
+module btree_affine_entries;
+
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{Eq, Ord, PartialEq};
+mount core.collections.btree.BTreeMap;
+
+type affine Key is { number: Int, serial: Int };
+type affine Parcel is { weight: Int };
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Self) -> Bool { self.number == other.number }
+}
+implement Eq for Key {}
+implement Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering { self.number.cmp(&other.number) }
+}
+
+fn probe_affine_entries() -> Int {
+    let mut tree: BTreeMap<Key, Parcel> = BTreeMap.new();
+    let mut i = 0;
+    while i < 137 {
+        let n = (37 * i) % 137;
+        if tree.insert(Key { number: n, serial: 1000 + n }, Parcel { weight: 2000 + n }).is_some() { return 1; }
+        i = i + 1;
+    }
+    let old = tree.insert(Key { number: 68, serial: 1 }, Parcel { weight: 73 }).unwrap();
+    if old.weight != 2068 || tree.len() != 137 { return 2; }
+    let (stored, replacement) = tree.remove_entry(&Key { number: 68, serial: 2 }).unwrap();
+    if stored.serial != 1068 || replacement.weight != 73 { return 3; }
+    if tree.remove(&Key { number: 68, serial: 3 }).is_some() { return 4; }
+    i = 0;
+    while i < 137 {
+        if i != 68 {
+            let parcel = tree.remove(&Key { number: i, serial: 0 }).unwrap();
+            if parcel.weight != 2000 + i { return 5; }
+        }
+        i = i + 1;
+    }
+    if tree.len() != 0 { return 6; }
+    73
+}
+
+fn main() { assert_eq(probe_affine_entries(), 73); }

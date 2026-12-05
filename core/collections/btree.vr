@@ -180,9 +180,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     /// assert_eq(map.insert(37, "a"), Maybe.None);
     /// assert_eq(map.insert(37, "b"), Maybe.Some("a"));
     /// ```
-    public fn insert(&mut self, key: K, value: V) -> Maybe<V>
-    where K: Clone, V: Clone
-    {
+    public fn insert(&mut self, key: K, value: V) -> Maybe<V> {
         if self.root.is_none() {
             self.root = Maybe.Some(BTreeNode<K, V>.allocate(true));
         }
@@ -203,9 +201,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     /// assert_eq(map.remove(&1), Maybe.Some("a"));
     /// assert_eq(map.remove(&1), Maybe.None);
     /// ```
-    public fn remove(&mut self, key: &K) -> Maybe<V>
-    where K: Clone, V: Clone
-    {
+    public fn remove(&mut self, key: &K) -> Maybe<V> {
         match self.remove_entry(key) {
             Maybe.Some((stored, value)) => { drop(stored); Maybe.Some(value) },
             Maybe.None => Maybe.None,
@@ -355,9 +351,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     /// assert_eq(map.remove_entry(&1), Maybe.Some((1, "one")));
     /// assert_eq(map.remove_entry(&1), Maybe.None);
     /// ```
-    public fn remove_entry(&mut self, key: &K) -> Maybe<(K, V)>
-    where K: Clone, V: Clone
-    {
+    public fn remove_entry(&mut self, key: &K) -> Maybe<(K, V)> {
         if self.len == 0 { return Maybe.None; }
         if self.len == 1 {
             let (_, found) = BTreeNode<K, V>.position(self.root.as_ref().expect("BTreeMap root").as_ref(), key);
