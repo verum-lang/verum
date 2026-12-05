@@ -147,6 +147,7 @@ pub(super) struct BorrowedCallbackSite {
     callback: Text,
     result: Text,
     nested: bool,
+    captured: bool,
     condition: BorrowedCallbackResult,
 }
 
@@ -198,7 +199,8 @@ impl BorrowedCallbackSites {
                     FunctionBody::Expr(value) => List::from_single(value),
                 }
             } else { List::new() };
-            if let Some(retained) = scoped_cache::retained_calls(body, callback, usize::from(condition.argument), &mut remaining) {
+            let mut captured = verum_common::Set::new();
+            if let Some(retained) = scoped_cache::retained_calls(body, callback, usize::from(condition.argument), &mut remaining, &mut captured) {
                 work.extend(retained);
             }
             while let Some(value) = work.pop() {
@@ -221,6 +223,8 @@ impl BorrowedCallbackSites {
                                     callback: callback.clone(),
                                     result: result.name.clone(),
                                     nested: nested.as_slice().binary_search(&condition).is_ok(),
+                                    captured: !function.is_method() && captured.contains(&value.span)
+                                        && nested.as_slice().binary_search(&condition).is_ok(),
                                     condition,
                                 });
                         }
@@ -338,6 +342,12 @@ impl TypeChecker {
             return Ok(required);
         }
         let mut conditions = verum_common::Set::new();
+        let mut captured = verum_common::Set::new();
+        if let Some(header) =
+            verum_ast::source_signature::checked_captured_callback_results(function)
+        {
+            captured.extend(header.iter().copied());
+        }
         if let Some(header) =
             verum_ast::source_signature::checked_borrowed_callback_results(function)
         {
@@ -348,7 +358,10 @@ impl TypeChecker {
             conditions.extend(possible.iter().copied());
         }
         if function.body.is_some() {
-            conditions.extend(BorrowedCallbackSites::for_function(function).conditions());
+            let sites = BorrowedCallbackSites::for_function(function);
+            conditions.extend(sites.conditions());
+            captured.extend(sites.calls.values().flatten().filter(|site| site.captured).map(|site| site.condition));
+            captured.extend(self.type_registry.captured_callback_results(function.span).iter().copied());
             conditions.extend(
                 self.type_registry
                     .inferred_borrowed_callback_results(function.span)
@@ -383,7 +396,9 @@ impl TypeChecker {
             } else {
                 subject
             };
-            required.push(mapper_requirement(condition, subject));
+            let mut requirement = mapper_requirement(condition, subject);
+            requirement.check_environment = captured.contains(&condition);
+            required.push(requirement);
         }
         Ok(required)
     }
@@ -395,8 +410,9 @@ impl TypeChecker {
         call: Span,
         operation: &Expr,
         result: &Type,
-    ) -> List<u16> {
+    ) -> (List<u16>, Option<crate::ty::RecordReceiver>) {
         let mut inputs = List::new();
+        let mut copied = None;
         let Some(sites) = self
             .source_type_registration
             .borrowed_callback_sites
@@ -404,16 +420,16 @@ impl TypeChecker {
             .get(&call)
             .cloned()
         else {
-            return inputs;
+            return (inputs, None);
         };
         let Some(selected) = name(operation) else {
-            return inputs;
+            return (inputs, None);
         };
         let Some(actual) = self
             .observed_operand_type(operation)
             .or_else(|| self.type_registry.lookup_expr(operation.span).cloned())
         else {
-            return inputs;
+            return (inputs, None);
         };
         let target = match &actual {
             Type::Var(variable) => self.unifier.rigid_fn_bound_ref(*variable),
@@ -425,14 +441,14 @@ impl TypeChecker {
             ..
         }) = target
         else {
-            return inputs;
+            return (inputs, None);
         };
         if contexts
             .as_ref()
             .is_some_and(|contexts| !contexts.is_empty())
             || !self.types_equivalent(return_type, result)
         {
-            return inputs;
+            return (inputs, None);
         }
         for site in sites {
             if selected != &site.callback
@@ -444,9 +460,16 @@ impl TypeChecker {
             }
             self.type_registry
                 .retain_borrowed_callback_result(site.function, site.condition);
+            if site.captured
+                && let Some(slot) = self.ctx.env.record_source(selected, false)
+                && self.closure_return_scope.as_ref().is_some_and(|scope| scope.copied_slots.contains(&slot.binding))
+            {
+                self.type_registry.retain_captured_callback_result(site.function, site.condition);
+                copied = Some(slot);
+            }
             inputs.push(site.condition.argument);
         }
-        inputs
+        (inputs, copied)
     }
 }
 
@@ -464,5 +487,6 @@ pub(super) fn mapper_requirement(
             }),
         },
         borrowed_argument: Some(condition.argument),
+        check_environment: false,
     }
 }

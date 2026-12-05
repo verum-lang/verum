@@ -334,7 +334,7 @@ impl TypeChecker {
                     // Implementation input conditions are applied from the selected
                     // declaration, with its own method parameters in scope.
                     if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ImplementationParameterResults(_)
-                        | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_) | verum_ast::ty::WherePredicateKind::RetainedCallbackResults(_) | verum_ast::ty::WherePredicateKind::NestedCallbackResults(_) | verum_ast::ty::WherePredicateKind::ConsumedFactoryResult(_) | verum_ast::ty::WherePredicateKind::ReceiverWrites(_)) {
+                        | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_) | verum_ast::ty::WherePredicateKind::RetainedCallbackResults(_) | verum_ast::ty::WherePredicateKind::NestedCallbackResults(_) | verum_ast::ty::WherePredicateKind::CapturedCallbackResults { .. } | verum_ast::ty::WherePredicateKind::ConsumedFactoryResult(_) | verum_ast::ty::WherePredicateKind::ReceiverWrites(_)) {
                         continue;
                     }
                     // A field-forwarding summary is consumed only after selecting this

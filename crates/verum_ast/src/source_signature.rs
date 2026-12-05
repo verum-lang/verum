@@ -12,6 +12,7 @@ mod borrowed_callback_results;
 pub use borrowed_callback_results::{
     BorrowedCallbackResult, borrowed_callback_parameters, checked_borrowed_callback_results,
     nested_callback_parameters, returns_callback_parameter, set_checked_borrowed_callback_results,
+    checked_captured_callback_results, set_checked_captured_callback_results,
 };
 mod delegated_receiver;
 pub use delegated_receiver::{DelegatedReceiverResult, can_delegate_receiver_result, checked_delegated_results,
@@ -82,6 +83,7 @@ pub struct SourceConstraintFeatures {
     pub borrowed_callback_results: bool,
     pub retained_callback_results: bool,
     pub nested_callback_results: bool,
+    pub captured_callback_results: bool,
     pub consumed_factory_result: bool,
     pub receiver_writes: bool,
     pub borrowed_parameter_results: bool,
@@ -548,7 +550,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
                 if bounds.iter().any(|bound| matches!(bound.kind, crate::ty::TypeBoundKind::Equality(_))))));
     if !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
-        && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_nested_callback_results && !needs.uses_consumed_factory_result && !needs.uses_receiver_writes && !needs.uses_borrowed_parameter_results
+        && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_nested_callback_results && !needs.uses_captured_callback_results && !needs.uses_consumed_factory_result && !needs.uses_receiver_writes && !needs.uses_borrowed_parameter_results
         && !needs.uses_static_borrowed_parameter_results && !needs.uses_implementation_parameter_results && !needs.uses_forwarded_borrowed_call
         && !needs.uses_shared_receiver_origin
     {
@@ -653,6 +655,7 @@ struct SignatureScan {
     uses_borrowed_callback_results: bool,
     uses_retained_callback_results: bool,
     uses_nested_callback_results: bool,
+    uses_captured_callback_results: bool,
     uses_consumed_factory_result: bool,
     uses_receiver_writes: bool,
     uses_borrowed_parameter_results: bool,
@@ -692,6 +695,7 @@ impl SignatureScan {
             borrowed_callback_results: self.uses_borrowed_callback_results,
             retained_callback_results: self.uses_retained_callback_results,
             nested_callback_results: self.uses_nested_callback_results,
+            captured_callback_results: self.uses_captured_callback_results,
             consumed_factory_result: self.uses_consumed_factory_result,
             receiver_writes: self.uses_receiver_writes,
             borrowed_parameter_results: self.uses_borrowed_parameter_results,
@@ -728,6 +732,7 @@ impl SignatureScan {
             uses_borrowed_callback_results: false,
             uses_retained_callback_results: false,
             uses_nested_callback_results: false,
+            uses_captured_callback_results: false,
             uses_consumed_factory_result: false,
             uses_receiver_writes: false,
             uses_borrowed_parameter_results: false,
@@ -1000,7 +1005,7 @@ impl Visitor for SignatureScan {
             WherePredicateKind::ForwardedBorrowedCall(_) | WherePredicateKind::ConsumedReceiverBorrows | WherePredicateKind::ReborrowedFieldCall(_) => {
                 self.fail("a forwarded borrowed call belongs to the method's generic where clause");
             }
-            WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::NestedCallbackResults(_) => {
+            WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::NestedCallbackResults(_) | WherePredicateKind::CapturedCallbackResults { .. } => {
                 self.fail("a borrowed callback result belongs to a function's generic where clause");
             }
             WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::DelegatedReceiverResults(_) => {
@@ -1250,6 +1255,14 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate borrowed parameter result in the function telescope");
                     }
                     saw_borrowed_parameter_results = true;
+                } else if let WherePredicateKind::CapturedCallbackResults { borrowed, captured } = &predicate.kind {
+                    self.uses_captured_callback_results = true;
+                    if self.validate && (self.nominal_depth != 0 || saw_borrowed_callback_results
+                        || !borrowed_callback_results::valid_captured(function, borrowed, captured))
+                    {
+                        self.fail("invalid or duplicate captured callback result in the function telescope");
+                    }
+                    saw_borrowed_callback_results = true;
                 } else if let WherePredicateKind::BorrowedCallbackResults(conditions) | WherePredicateKind::RetainedCallbackResults(conditions) | WherePredicateKind::NestedCallbackResults(conditions) = &predicate.kind {
                     let retained = matches!(predicate.kind, WherePredicateKind::RetainedCallbackResults(_));
                     let nested = matches!(predicate.kind, WherePredicateKind::NestedCallbackResults(_));

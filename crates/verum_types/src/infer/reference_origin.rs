@@ -1587,11 +1587,14 @@ impl TypeChecker {
             self.record_owned_value_origins(span, Some(origins), true);
             return Ok(());
         }
+        let mut copied_callback = None;
         let payload_inputs = callable.and_then(|operation| {
             let signature = self.observed_operand_type(operation)
                 .or_else(|| self.type_registry.lookup_expr(operation.span).cloned())?;
             let mut inputs = self.callback_payload_inputs(operation, &signature);
-            inputs.extend(self.conditional_mapper_inputs(span, operation, result));
+            let (retained, copied) = self.conditional_mapper_inputs(span, operation, result);
+            inputs.extend(retained);
+            copied_callback = copied;
             Some(inputs)
         }).unwrap_or_default();
         let mut found = List::new();
@@ -1639,9 +1642,17 @@ impl TypeChecker {
             }
         }
         if let Some(callable) = callable {
-            self.collect_evaluated_operand_origins(callable, &mut found);
+            // An argument can independently borrow this binding. Discharge only
+            // the origin contributed by evaluating the captured callable itself.
+            let mut environment = List::new();
+            self.collect_evaluated_operand_origins(callable, &mut environment);
+            for origin in environment {
+                if copied_callback.as_ref().is_none_or(|slot| slot.binding != origin.binding)
+                    && !found.contains(&origin) { found.push(origin); }
+            }
             if self.reference_mode(result, span)?.is_some()
                 && let Some(storage) = self.callable_storage_loan(callable)
+                && copied_callback.as_ref().is_none_or(|slot| slot.binding != storage.binding)
                 && !found.contains(&storage)
             {
                 found.push(storage);

@@ -239,10 +239,69 @@ pub fn checked_borrowed_callback_results(
         .iter()
         .flat_map(|clause| &clause.predicates)
         .find_map(|predicate| match &predicate.kind {
+            WherePredicateKind::CapturedCallbackResults { borrowed, .. } => Some(borrowed.as_slice()),
             WherePredicateKind::NestedCallbackResults(conditions) if !nested_callback_parameters(function).is_empty() => Some(conditions.as_slice()),
             WherePredicateKind::RetainedCallbackResults(conditions) if nested_callback_parameters(function).is_empty() => Some(conditions.as_slice()),
             WherePredicateKind::BorrowedCallbackResults(conditions) if !checks_retained_results(function) && nested_callback_parameters(function).is_empty() => Some(conditions.as_slice()),
             _ => None,
+        })
+}
+
+pub fn checked_captured_callback_results(
+    function: &FunctionDecl,
+) -> Option<&[BorrowedCallbackResult]> {
+    function
+        .generic_where_clause
+        .iter()
+        .flat_map(|clause| &clause.predicates)
+        .find_map(|predicate| match &predicate.kind {
+            WherePredicateKind::CapturedCallbackResults { captured, .. } => {
+                Some(captured.as_slice())
+            }
+            _ => None,
+        })
+}
+
+/// Add only the captures established by checking this declaration. Each
+/// captured row refers to a result whose borrowed argument was checked too.
+pub fn set_checked_captured_callback_results(
+    function: &mut FunctionDecl,
+    captures: &[BorrowedCallbackResult],
+) {
+    if captures.is_empty() {
+        return;
+    }
+    let Some(clause) = &mut function.generic_where_clause else {
+        return;
+    };
+    for predicate in &mut clause.predicates {
+        if let WherePredicateKind::NestedCallbackResults(borrowed)
+        | WherePredicateKind::CapturedCallbackResults { borrowed, .. } = &predicate.kind
+        {
+            let mut captured = List::from(captures);
+            captured.sort_unstable();
+            captured.dedup();
+            predicate.kind = WherePredicateKind::CapturedCallbackResults {
+                borrowed: borrowed.clone(),
+                captured,
+            };
+            return;
+        }
+    }
+}
+
+pub(super) fn valid_captured(
+    function: &FunctionDecl,
+    borrowed: &[BorrowedCallbackResult],
+    captured: &[BorrowedCallbackResult],
+) -> bool {
+    if function.is_method() || captured.is_empty() || !valid(function, borrowed, false, true) {
+        return false;
+    }
+    let nested = nested_callback_parameters(function);
+    captured.windows(2).all(|pair| pair[0] < pair[1])
+        && captured.iter().all(|row| {
+            borrowed.binary_search(row).is_ok() && nested.as_slice().binary_search(row).is_ok()
         })
 }
 
@@ -267,7 +326,7 @@ pub fn set_checked_borrowed_callback_results(
     if let Some(predicate) = clause.predicates.iter_mut().find(|predicate| {
         matches!(
             predicate.kind,
-            WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::NestedCallbackResults(_)
+            WherePredicateKind::BorrowedCallbackResults(_) | WherePredicateKind::RetainedCallbackResults(_) | WherePredicateKind::NestedCallbackResults(_) | WherePredicateKind::CapturedCallbackResults { .. }
         )
     }) {
         predicate.kind = kind;

@@ -3,7 +3,7 @@ use verum_ast::expr::ConditionKind;
 use verum_ast::{
     BinOp, Block, Expr, ExprKind, FunctionBody, Pattern, PatternKind, Stmt, StmtKind, UnOp,
 };
-use verum_common::{List, Text};
+use verum_common::{List, Set, Text};
 
 struct Local<'a> {
     pattern: &'a Pattern,
@@ -11,10 +11,14 @@ struct Local<'a> {
     mapper_input: Option<usize>,
 }
 
-enum Step<'a> {    Block(&'a Block, Option<&'a Pattern>),
+enum Step<'a> {
+    Block(&'a Block, Option<&'a Pattern>),
     Arm(&'a Expr, &'a Pattern, Option<usize>),
     Expr(&'a Expr),
     Statement(&'a Stmt),
+    Closure(&'a [verum_ast::expr::ClosureParam], &'a Expr),
+    EndClosure(usize),
+    Tail(&'a Expr),
     End(usize),
 }
 
@@ -91,6 +95,7 @@ pub(super) fn retained_calls<'a>(
     callback: &Text,
     argument: usize,
     remaining: &mut usize,
+    captured: &mut Set<verum_ast::Span>,
 ) -> Option<List<&'a Expr>> {
     let mut work = List::from_single(match body {
         FunctionBody::Block(block) => Step::Block(block, None),
@@ -100,9 +105,35 @@ pub(super) fn retained_calls<'a>(
     let mut depth = 0;
     let mut calls = List::new();
     let mut required = false;
+    let mut closures = 0usize;
     while let Some(step) = work.pop() {
         *remaining = remaining.checked_sub(1)?;
+        let first = calls.len();
         match step {
+            Step::Tail(value) => {
+                required |= returns_scoped_payload(value, &locals, remaining)?;
+                work.push(Step::Expr(value));
+            }
+            Step::EndClosure(saved) => {
+                locals.truncate(saved);
+                closures -= 1;
+                depth -= 1;
+            }
+            Step::Closure(params, value) => {
+                if params.len() > *remaining || work.len() >= *remaining { return None; }
+                *remaining -= params.len();
+                closures += 1;
+                work.push(Step::EndClosure(locals.len()));
+                depth += 1;
+                locals.extend(params.iter().map(|p| Local {pattern: &p.pattern, depth, mapper_input: None}));
+                if let ExprKind::Block(block) = &unparen(value).kind {
+                    if block.stmts.len().saturating_add(work.len()) >= *remaining { return None; }
+                    if let Some(tail) = block.expr.as_deref() { work.push(Step::Tail(tail)); }
+                    work.extend(block.stmts.iter().rev().map(Step::Statement));
+                } else {
+                    work.push(Step::Tail(value));
+                }
+            }
             Step::End(saved) => {
                 locals.truncate(saved);
                 depth -= 1;
@@ -133,6 +164,11 @@ pub(super) fn retained_calls<'a>(
             }
             Step::Statement(statement) => match &statement.kind {
                 StmtKind::Let { pattern, value, .. } => {
+                    if let Some(ExprKind::Closure {async_: false, move_: true, params, body, contexts, ..}) =
+                        value.as_ref().map(|value| &unparen(value).kind)
+                        && contexts.is_empty() {
+                        work.push(Step::Closure(params, body));
+                    }
                     let origin = value.as_ref().and_then(|value| {
                         input_depth(value, callback, argument, &locals, &mut calls)
                     });
@@ -217,12 +253,14 @@ pub(super) fn retained_calls<'a>(
                 _ => {}
             },
         }
+        if closures != 0 { captured.extend(calls.as_slice()[first..].iter().map(|value| value.span)); }
         if work.len() > *remaining {
             return None;
         }
     }
     if !required {
         calls.clear();
+        captured.clear();
     }
     Some(calls)
 }

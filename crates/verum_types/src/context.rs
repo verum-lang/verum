@@ -488,6 +488,8 @@ pub(crate) struct CallableResultRequirement {
     /// An ordinary argument of the callable, as distinct from the callable's
     /// captured storage. The source interface checks their ordinals separately.
     pub borrowed_argument: Option<u16>,
+    /// The result must also be independent of a copied callback environment.
+    pub check_environment: bool,
 }
 
 impl CallableResultRequirement {
@@ -496,6 +498,7 @@ impl CallableResultRequirement {
             subject: self.subject.try_apply_subst(substitution)?,
             condition: self.condition.clone(),
             borrowed_argument: self.borrowed_argument,
+            check_environment: self.check_environment,
         })
     }
 }

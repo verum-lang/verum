@@ -1505,6 +1505,11 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     ConsumedReceiverBorrows,
     /// Per-method consuming calls on the selected implementation's nominal type arguments.
     DelegatedReceiverResults(List<crate::source_signature::DelegatedReceiverResult>),
+    /// These borrowed callback results also outlive a copy of the callback's environment.
+    CapturedCallbackResults {
+        borrowed: List<crate::source_signature::BorrowedCallbackResult>,
+        captured: List<crate::source_signature::BorrowedCallbackResult>,
+    },
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

@@ -547,6 +547,7 @@ impl TypeChecker {
                 condition,
                 subject: Type::Var(*variable),
                 borrowed_argument: None,
+                check_environment: false,
             });
         }
         let mut unproven = Set::new();
@@ -770,18 +771,27 @@ impl TypeChecker {
         site: Span,
     ) -> crate::Result<()> {
         let subject = self.unifier.try_apply(&requirement.subject, site)?;
+        let source = requirement.condition.source.as_ref();
+        let borrowed_ok = requirement.borrowed_argument.is_none_or(|argument| {
+            source.is_some_and(|source| {
+                source.fields.is_empty()
+                    && self
+                        .source_type_registration
+                        .payload_callback_inputs
+                        .get(&site)
+                        .is_some_and(|inputs| inputs.contains(&(source.input, argument)))
+            })
+        });
+        let captured_ok = requirement.borrowed_argument.is_some() && !requirement.check_environment
+            || source.is_some_and(|source| {
+                self.source_type_registration
+                    .independent_callable_inputs
+                    .get(&site)
+                    .is_some_and(|inputs| inputs.contains(source))
+            });
         if self.protocol_dispatch_type_is_known(&subject)
             && (!self.carries_stored_loan(&subject)
-                || !self.may_store_writable_reference(&subject)
-                    && requirement.condition.source.as_ref().is_some_and(|source| {
-                        if let Some(argument) = requirement.borrowed_argument {
-                            source.fields.is_empty() && self.source_type_registration.payload_callback_inputs
-                                .get(&site).is_some_and(|inputs| inputs.contains(&(source.input, argument)))
-                        } else {
-                            self.source_type_registration.independent_callable_inputs
-                                .get(&site).is_some_and(|inputs| inputs.contains(source))
-                        }
-                    }))
+                || !self.may_store_writable_reference(&subject) && borrowed_ok && captured_ok)
         {
             return Ok(());
         }
@@ -813,11 +823,15 @@ impl TypeChecker {
                 }).collect();
                 if !nested.is_empty() {
                     for condition in nested {
-                        self.type_registry.retain_borrowed_callback_result(forwarder.function, condition);
+                        if requirement.check_environment {
+                            self.type_registry.retain_captured_callback_result(forwarder.function, condition);
+                        } else {
+                            self.type_registry.retain_borrowed_callback_result(forwarder.function, condition);
+                        }
                     }
                     return Ok(());
                 }
-                if let Type::Var(variable) = &subject && let Some(&parameter) = forwarder.binders.get(variable) {
+                if !requirement.check_environment && let Type::Var(variable) = &subject && let Some(&parameter) = forwarder.binders.get(variable) {
                     self.type_registry.retain_borrowed_callback_result(forwarder.function,
                         verum_ast::source_signature::BorrowedCallbackResult { result_parameter: parameter, callback: input.input, argument });
                     return Ok(());
@@ -827,7 +841,9 @@ impl TypeChecker {
                 return Ok(());
             }
         }
-        if let Some(argument) = requirement.borrowed_argument {
+        if let Some(argument) = requirement.borrowed_argument
+            && (!requirement.check_environment || !borrowed_ok)
+        {
             return Err(TypeError::OtherWithCodeSpanned { code: "E312".into(), msg: format!(
                 "cannot establish that the mapper's {subject} result outlives the storage of its borrowed argument {}", usize::from(argument) + 1).into(), span: site });
         }
