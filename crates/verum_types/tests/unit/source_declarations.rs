@@ -584,3 +584,20 @@ fn checked_nested_aliases_stay_private_and_expire_with_their_transaction() {
         assert!(checker.staged_proof_receiver(&subject, key.span).unwrap().is_none());
     }
 }
+
+#[test]
+fn prelude_selection_follows_the_immutable_source_even_at_the_same_file_id() {
+    use super::{SourceModule, SourcePrelude};
+    use verum_common::Shared;
+    let selection = SourcePrelude::default();
+    let parse = |source| Shared::new(Parser::new(source).parse_module().unwrap());
+    let original = parse("module demo; type Payload is ();");
+    let edited = parse("module demo; mount core.prelude.*; type Payload is ();");
+    let fresh = parse("@no_implicit_prelude module demo; type Payload is ();");
+    assert_eq!(original.file_id, edited.file_id);
+    let default = verum_ast::prelude::implicit_prelude_path(&original);
+    for (module, expected) in [(&original, default), (&edited, None), (&fresh, None), (&original, default)] {
+        assert_eq!(selection.path(module, || SourceModule::Lexical(module.clone())), expected);
+        assert_eq!(selection.path(module, || panic!("same snapshot selected twice")), expected);
+    }
+}

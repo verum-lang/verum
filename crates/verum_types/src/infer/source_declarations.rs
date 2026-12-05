@@ -6,6 +6,42 @@ use verum_ast::{Span, decl::ImplItemKind};
 use verum_common::{List, Set, Shared, Text};
 use verum_modules::{ModuleInfo, ModulePath, visibility::VisibilityChecker};
 
+#[derive(Clone, Debug)]
+pub(super) enum SourceModule {
+    Registered(Shared<verum_modules::ModuleInfo>),
+    Lexical(Shared<verum_ast::Module>),
+}
+
+impl SourceModule {
+    pub(super) fn module(&self) -> &verum_ast::Module {
+        match self {
+            Self::Registered(module) => &module.ast,
+            Self::Lexical(module) => module,
+        }
+    }
+}
+
+/// Prelude selection is a syntax fact of an immutable source snapshot.
+/// Registry reads and the visibility of its exports are checked at each lookup.
+#[derive(Debug, Default)]
+pub(super) struct SourcePrelude {
+    last: std::cell::RefCell<Option<(SourceModule, Option<&'static str>)>>,
+}
+
+impl SourcePrelude {
+    fn path(&self, module: &verum_ast::Module, retain: impl FnOnce() -> SourceModule) -> Option<&'static str> {
+        let mut last = self.last.borrow_mut();
+        if let Some((previous, path)) = last.as_ref()
+            && std::ptr::eq(previous.module(), module)
+        {
+            return *path;
+        }
+        let path = verum_ast::prelude::implicit_prelude_path(module);
+        *last = Some((retain(), path));
+        path
+    }
+}
+
 /// An immutable declaration location, not a memoized lookup result. Registered
 /// modules and active lexical scopes already own their syntax: retain that exact
 /// snapshot until registration finishes instead of copying its complete body.
@@ -583,7 +619,7 @@ impl TypeChecker {
             // The current buffer owns even an empty import set. A stale file
             // with this module name cannot reintroduce a removed mount.
             if self.source_items_bind_type_name(&module.items, name) { return None; }
-            let prelude = verum_ast::prelude::implicit_prelude_path(module)?;
+            let prelude = self.source_type_registration.prelude.path(module, || SourceModule::Lexical(module.clone()))?;
             let prelude = self.get_module_with_path_aliases(prelude, &registry)?;
             return self.find_type_declaration_with_source_module_inner(
                 &prelude.ast.items, name, &Text::from(prelude.path.to_string()),
@@ -641,7 +677,7 @@ impl TypeChecker {
             let Some(parent) = registry.inline_parent(&scope) else { break; };
             scope = parent;
         }
-        let prelude = verum_ast::prelude::implicit_prelude_path(&scope.ast)?;
+        let prelude = self.source_type_registration.prelude.path(&scope.ast, || SourceModule::Registered(scope.clone()))?;
         let prelude = self.get_module_with_path_aliases(prelude, &registry)?;
         self.find_type_declaration_with_source_module_inner(
             &prelude.ast.items, name, &Text::from(prelude.path.to_string()),

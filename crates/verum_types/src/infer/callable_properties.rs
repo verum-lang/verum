@@ -248,20 +248,7 @@ fn synchronous_parameters(function: &FunctionDecl) -> Set<Text> {
 // limit. Exhaustion leaves the callable's contract open for ordinary checking.
 pub(super) const MAX_SOURCE_CALL_STEPS: usize = 4096;
 
-#[derive(Clone, Debug)]
-enum CallableSource {
-    Registered(Shared<verum_modules::ModuleInfo>),
-    Lexical(Shared<verum_ast::Module>),
-}
-
-impl CallableSource {
-    fn module(&self) -> &verum_ast::Module {
-        match self {
-            Self::Registered(module) => &module.ast,
-            Self::Lexical(module) => module,
-        }
-    }
-}
+use super::source_declarations::SourceModule as CallableSource;
 
 /// The extra receiver contracts of a closed associated assignment can require
 /// a method body from the same declarations currently being registered.
