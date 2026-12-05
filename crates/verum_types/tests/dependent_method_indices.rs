@@ -493,3 +493,67 @@ fn nested_pure_index_applications_are_bounded_on_the_ordinary_stack() {
         assert_eq!(result.is_ok(),accepted,"{depth}: {:?}",result.err());
     }
 }
+
+
+#[test]
+fn dependent_indices_preserve_named_pure_declarations_and_ordered_arguments() {
+    let api = "type Family is protocol { pure fn at(x:Int)->Type; };
+        pure fn first(a:Int,b:Int)->Int{a-b}
+        pure fn second(a:Int,b:Int)->Int{b-a}
+        pure fn identity<T>(x:T)->T{x}
+        fn ordinary(a:Int,b:Int)->Int{a-b}";
+    for (input, output, accepted) in [
+        ("first(a,b)", "first(a,b)", true),
+        ("first(a,b)", "first(b,a)", false),
+        ("first(a,b)", "second(a,b)", false),
+        ("first(identity(a),b)", "first(identity<Int>(a),b)", true),
+        ("first(identity(a),b)", "first(a,identity(b))", false),
+        ("identity<Bool>(a)", "identity<Bool>(a)", false),
+        ("first(a,true)", "first(a,true)", false),
+        ("first(a)", "first(a)", false),
+        ("ordinary(a,b)", "ordinary(a,b)", false),
+    ] {
+        let source = format!("{api} fn use_index<F:Family>(a:Int,b:Int,w:F.at({input}))->F.at({output}){{w}}");
+        let result = register(&source);
+        assert_eq!(result.is_ok(), accepted, "{source}, {:?}", result.err());
+    }
+}
+
+#[test]
+fn an_indexed_declaration_obeys_scope_and_lexical_value_shadowing() {
+    let api = "type Family is protocol { pure fn at(x:Int)->Type; };";
+    for (declaration, inputs, expression, accepted) in [
+        ("pure fn selected(x:Int)->Int{x}", "", "selected(a)", true),
+        ("pure fn selected(x:Int)->Int{x}", "selected:pure fn(Int)->Int,", "selected(a)", true),
+        ("pure fn selected(x:Int)->Int{x}", "selected:fn(Int)->Int,", "selected(a)", false),
+        ("pure fn selected(x:Int)->Int{x}", "selected:Bool,", "selected(a)", false),
+        ("unsafe fn selected(x:Int)->Int{x}", "", "selected(a)", false),
+        ("context Source {} fn selected(x:Int)->Int using [Source]{x}", "", "selected(a)", false),
+        ("pure fn selected<T>(x:T)->T where T=Int{x}", "", "selected(a)", true),
+        ("pure fn selected<T>(x:T)->T where T=Bool{x}", "", "selected(a)", false),
+    ] {
+        let source = format!("{api} {declaration} fn use_index<F:Family>({inputs}a:Int,w:F.at({expression}))->F.at({expression}){{w}}");
+        let result = register(&source);
+        assert_eq!(result.is_ok(), accepted, "{source}, {:?}", result.err());
+    }
+}
+
+
+#[test]
+fn nested_indexed_declarations_have_a_bounded_ordinary_stack() {
+    let family = "type Family is protocol { pure fn at(x:Int)->Type; };";
+    for (depth, accepted) in [(8, true), (40, false)] {
+        let nested = format!("{}a{}", "identity(".repeat(depth), ")".repeat(depth));
+        let source = format!("{family} pure fn identity(x:Int)->Int{{x}} fn use_index<F:Family>(a:Int,w:F.at({nested}))->Int{{a}}");
+        assert_eq!(register(&source).is_ok(), accepted, "{depth}");
+    }
+    let cycle = format!("{family} pure fn repeat<F:Family>(x:Int)->F.at(repeat<F>(x)){{x}}");
+    assert!(register(&cycle).is_err());
+
+    let mut chain = family.to_owned();
+    for i in 0..40 {
+        chain.push_str(&format!("pure fn item{i}<F:Family>(x:Int)->F.at(item{}<F>(x)){{x}} ", i + 1));
+    }
+    chain.push_str("pure fn item40<F:Family>(x:Int)->Int{x}");
+    assert!(register(&chain).is_err());
+}

@@ -104,6 +104,8 @@ pub(crate) struct SourceTypeRegistration {
         Map<Text, Vec<super::implementation_sources::ImportedStructuralMethod>>,
     pub headers: Vec<super::source_protocol_header::SourceProtocolHeader>,
     pub(super) term_parameters: Option<Map<Text, Type>>,
+    /// Named declarations whose dependent headers are currently being elaborated.
+    pub(super) index_declarations: List<Text>,
     pub(super) body_terms: Map<u64, Type>,
     pub projection_assumptions: Vec<crate::protocol::WhereClause>,
     /// A body can use several operators with independent Output types on the same parameter.

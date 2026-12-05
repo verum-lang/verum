@@ -1,4 +1,6 @@
 //! A current sidecar must not turn absent archive call obligations into none.
+#[path = "fixtures/declared_index_functions.rs"]
+mod declared_indices;
 #[path = "fixtures/captured_callback_results.rs"]
 mod captured_callback_results;
 #[path = "fixtures/nested_callback_results.rs"]

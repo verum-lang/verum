@@ -1392,6 +1392,44 @@ impl TypeChecker {
         Ok(selected)
     }
 
+    pub(super) fn declared_index_source(
+        &mut self,
+        name: &Text,
+        span: Span,
+    ) -> Result<Option<(Text, FunctionDecl)>> {
+        let header = |owner: &Text, function: &FunctionDecl| {
+            verum_ast::source_signature::capture_source_signature(function, false)
+                .map(|header| Some((owner.clone(), header)))
+                .map_err(|message| crate::TypeError::OtherWithCodeSpanned {
+                    code: "E405".into(),
+                    msg: message,
+                    span,
+                })
+        };
+        if let Some(scheme) = self.ctx.env.lookup(name) {
+            self.check_value_declaration_visibility(scheme, span)?;
+            if let Some((owner, function)) = &scheme.callable_source
+                && !function.is_method()
+                && !scheme.declared_inherent
+                && scheme.protocol_implementation.is_none()
+            {
+                return header(owner, function);
+            }
+            if self.ctx.env.flow_binding(name).is_some() {
+                return Ok(None);
+            }
+        }
+        let Some((owner, selected)) =
+            self.source_function_for_properties(&self.current_module_path, name)
+        else {
+            return Ok(None);
+        };
+        if selected.member.is_some() {
+            return Ok(None);
+        }
+        header(&owner, selected.declaration())
+    }
+
     /// Before a source method has been checked, only direct function bindings
     /// in its own module can complete the proof. Dynamic or ambiguous targets
     /// retain their open contract.

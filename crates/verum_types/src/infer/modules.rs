@@ -24100,7 +24100,9 @@ impl TypeChecker {
             let declares = |descriptor: &crate::core_metadata::FunctionDescriptor| {
                 let origin = descriptor.origin_module_path.as_ref()
                     .filter(|origin| !origin.is_empty()).unwrap_or(&descriptor.module_path);
-                origin.as_str() == owner && descriptor.name == name && descriptor.parent_type.is_none()
+                origin.as_str() == owner
+                    && (descriptor.name == name || descriptor.name == qualified)
+                    && descriptor.parent_type.is_none()
             };
             let descriptor = if let Some(descriptor) = metadata.functions.get(&qualified) {
                 declares(descriptor).then_some(descriptor)?

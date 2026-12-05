@@ -505,16 +505,226 @@ impl TypeChecker {
         Ok(neutral(NeutralHead::PureApplication, operands, *return_type))
     }
 
+    fn qualified_index_source(
+        &mut self,
+        receiver: &Expr,
+        member: &Ident,
+        span: Span,
+    ) -> Result<Option<(Text, FunctionDecl)>> {
+        let mut root = receiver;
+        let mut suffix = List::new();
+        while let ExprKind::Field { expr, field } = &root.kind {
+            if suffix.len() == 32 {
+                return Err(invalid(span, "indexed namespace nesting limit exceeded"));
+            }
+            suffix.push(field.as_str());
+            root = expr;
+        }
+        let ExprKind::Path(path) = &root.kind else { return Ok(None) };
+        let Some(first) = path.segments.first() else { return Ok(None) };
+        let (mut namespace, used): (Text, usize) = match first {
+            PathSegment::Name(name) => {
+                if self.index_binding(name.as_str()).is_some()
+                    || self.lookup_decl_param(name.as_str()).is_some()
+                    || self.ctx.env.lookup(name.as_str()).is_some()
+                {
+                    return Ok(None);
+                }
+                (self.module_aliases.get(&name.name).unwrap_or(&name.name).clone(), 1)
+            }
+            PathSegment::Cog => {
+                let Some(unit) = self.current_module_path.as_str().split('.').next()
+                    .filter(|name| !name.is_empty()) else { return Ok(None) };
+                (unit.into(), 1)
+            }
+            PathSegment::Super => {
+                let Some(parent) = self.compute_parent_module_path(&self.current_module_path, &path.segments)
+                    else { return Ok(None) };
+                (parent.into(), path.segments.iter().take_while(|part| matches!(part, PathSegment::Super)).count())
+            }
+            _ => return Ok(None),
+        };
+        for segment in path.segments.iter().skip(used) {
+            let PathSegment::Name(name) = segment else { return Ok(None) };
+            namespace.push_str(".");
+            namespace.push_str(name.as_str());
+        }
+        for name in suffix.into_iter().rev() {
+            namespace.push_str(".");
+            namespace.push_str(name);
+        }
+        let Some(module) =
+            self.get_module_with_path_aliases(&namespace, &self.module_registry.read())
+        else {
+            return Ok(None);
+        };
+        let key: Text = format!("{}.{}", module.path, member).into();
+        if self.source_type_registration.index_declarations.len() >= 16
+            || self
+                .source_type_registration
+                .index_declarations
+                .contains(&key)
+        {
+            return Err(invalid(
+                span,
+                "cyclic or over-nested indexed function signature",
+            ));
+        }
+        self.source_type_registration.index_declarations.push(key);
+        let selected = self.source_qualified_callable(module, member.name.clone());
+        self.source_type_registration.index_declarations.pop();
+        let Some((scheme, _)) = selected else {
+            return Err(invalid(span, "unavailable indexed module function"));
+        };
+        self.check_value_declaration_visibility(&scheme, span)?;
+        let Some((owner, source)) = scheme.callable_source else {
+            return Err(invalid(span, "missing indexed module function declaration"));
+        };
+        if source.is_method()
+            || scheme.declared_inherent
+            || scheme.protocol_implementation.is_some()
+        {
+            return Err(invalid(
+                span,
+                "indexed module function must be a free declaration",
+            ));
+        }
+        let header = verum_ast::source_signature::capture_source_signature(&source, false)
+            .map_err(|msg| invalid(span, msg))?;
+        Ok(Some((owner, header)))
+    }
+
+    fn declared_index_application(
+        &mut self,
+        source: &(Text, FunctionDecl),
+        type_args: &[verum_ast::GenericArg],
+        actuals: &[Type],
+        args: &[Expr],
+        span: Span,
+    ) -> Result<Type> {
+        let (module, declaration) = source;
+        if !declaration.is_pure
+            || declaration.is_async
+            || declaration.is_unsafe
+            || declaration.is_generator
+            || declaration.is_variadic
+            || declaration.extern_abi.is_some()
+            || !declaration.contexts.is_empty()
+        {
+            return Err(invalid(
+                span,
+                "a declared function in a type index must be synchronous, safe and context-free pure",
+            ));
+        }
+        let key = Self::term_owner_in(module, declaration);
+        if self.source_type_registration.index_declarations.len() >= 16
+            || self
+                .source_type_registration
+                .index_declarations
+                .contains(&key)
+        {
+            return Err(invalid(
+                span,
+                "cyclic or over-nested indexed function signature",
+            ));
+        }
+        self.source_type_registration
+            .index_declarations
+            .push(key.clone());
+        let scheme = self.scheme_from_source_function(declaration, module.as_str());
+        self.source_type_registration.index_declarations.pop();
+        let scheme = scheme?;
+        let instance = scheme
+            .try_instantiate()
+            .map_err(|message| invalid(span, message))?;
+        if !instance.value_parameters.is_empty() || !scheme.universe_params.is_empty() {
+            return Err(invalid(
+                span,
+                "indexed function needs explicit value or universe arguments",
+            ));
+        }
+        let signature = instantiate_term_slots(&instance.ty, &key, |slot| {
+            actuals
+                .get(slot)
+                .cloned()
+                .ok_or_else(|| invalid(span, "missing argument to a declared indexed function"))
+        })?;
+        let Type::Function { params, .. } = &signature else {
+            return Err(invalid(
+                span,
+                "index declaration does not have a function signature",
+            ));
+        };
+        if params.len() != actuals.len()
+            || (!type_args.is_empty() && type_args.len() != instance.fresh_vars.len())
+        {
+            return Err(invalid(
+                span,
+                "wrong number of type or value arguments in indexed function",
+            ));
+        }
+        let mut explicit = List::new();
+        for arg in type_args {
+            let verum_ast::GenericArg::Type(ty) = arg else {
+                return Err(invalid(
+                    span,
+                    "expected a type argument in indexed function",
+                ));
+            };
+            explicit.push(self.declared_type(ty)?);
+        }
+        let saved = self.unifier.save_substitution();
+        let specialized = self.with_value_obligation_scope(true, |checker| {
+            checker.retain_value_instance_obligations(&instance, span)?;
+            for (&variable, ty) in instance.fresh_vars.iter().zip(&explicit) {
+                checker.unifier.unify(&Type::Var(variable), ty, span)?;
+            }
+            for (domain, actual) in params.iter().zip(actuals) {
+                checker.unifier.unify(domain, &actual.type_of(), span)?;
+            }
+            let mut types = List::new();
+            for &variable in &instance.fresh_vars {
+                let argument = checker.unifier.try_apply(&Type::Var(variable), span)?;
+                if argument == Type::Var(variable) {
+                    return Err(invalid(
+                        span,
+                        "undetermined type argument of indexed function",
+                    ));
+                }
+                types.push(argument);
+            }
+            Ok((types, checker.unifier.try_apply(&signature, span)?))
+        });
+        self.unifier.restore_substitution(saved);
+        let (types, signature) = specialized?;
+        let operator = neutral(
+            NeutralHead::DeclaredFunction {
+                module: module.clone(),
+                name: declaration.name.name.clone(),
+            },
+            types,
+            signature,
+        );
+        self.indexed_callable_application(operator, actuals, args, span)
+    }
+
     pub(super) fn index_expression(&mut self, expr: &Expr) -> Result<Type> {
         enum Step<'a> {
             Read(&'a Expr, usize),
             Call(&'a [Expr], Span),
+            Declared(Box<(Text, FunctionDecl)>, &'a [verum_ast::GenericArg], &'a [Expr], Span),
             Apply(Option<Type>, &'a Ident, &'a [Expr], Span),
         }
         let mut work = vec![Step::Read(expr, 0)];
         let mut values = Vec::new();
         while let Some(step) = work.pop() {
             match step {
+                Step::Declared(source, type_args, args, span) => {
+                    let actuals = values.split_off(values.len() - args.len());
+                    values.push(self.declared_index_application(
+                        &source, type_args, &actuals, args, span,
+                    )?);
+                }
                 Step::Call(args, span) => {
                     let actuals = values.split_off(values.len() - args.len());
                     let function = values.pop().ok_or_else(|| invalid(span, "missing indexed callable"))?;
@@ -542,6 +752,15 @@ impl TypeChecker {
                     match &expr.kind {
                         ExprKind::Paren(inner) => work.push(Step::Read(inner, depth + 1)),
                         ExprKind::Call { func, args, type_args } => {
+                            if let ExprKind::Path(path) = &func.kind
+                                && let Some(name) = path.as_ident()
+                                && self.index_binding(name.as_str()).is_none()
+                                && let Some(source) = self.declared_index_source(&name.name, func.span)?
+                            {
+                                work.push(Step::Declared(Box::new(source), type_args, args, expr.span));
+                                work.extend(args.iter().rev().map(|arg| Step::Read(arg, depth + 1)));
+                                continue;
+                            }
                             if !type_args.is_empty() {
                                 return Err(invalid(expr.span, "an indexed call requires a fully instantiated function value"));
                             }
@@ -554,7 +773,15 @@ impl TypeChecker {
                             method,
                             type_args,
                             args,
-                        } if type_args.is_empty() => {
+                        } => {
+                            if let Some(source) = self.qualified_index_source(receiver, method, expr.span)? {
+                                work.push(Step::Declared(Box::new(source), type_args, args, expr.span));
+                                work.extend(args.iter().rev().map(|arg| Step::Read(arg, depth + 1)));
+                                continue;
+                            }
+                            if !type_args.is_empty() {
+                                return Err(invalid(expr.span, "an indexed method requires fully instantiated arguments"));
+                            }
                             let subject = if let ExprKind::Path(path) = &receiver.kind
                                 && let Some(name) = path.as_ident()
                                 && self.index_binding(name.as_str()).is_none()
@@ -586,6 +813,11 @@ impl TypeChecker {
                 let name = path.as_ident().map(|id| id.as_str()).unwrap_or("self");
                 if let Some(term) = self.index_binding(name) {
                     return self.stable_index(term, expr.span);
+                }
+                if let Some(ty) = self.lookup_decl_param(name)
+                    && (self.ctx.env.lookup(name).is_none() || self.ctx.env.is_type_parameter_mirror(name))
+                {
+                    return Ok(ty.clone());
                 }
                 if self.source_type_registration.term_parameters.is_none() {
                     if let Some(id) = self.ctx.env.flow_binding(&Text::from(name))

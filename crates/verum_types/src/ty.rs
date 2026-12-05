@@ -121,6 +121,8 @@ pub enum NeutralHead {
     FunctionInput { depth: usize, slot: usize },
     /// The first operand is the checked pure callable; the rest are its actual value arguments.
     PureApplication,
+    /// The declaring module and free function. Its operands are the selected type arguments.
+    DeclaredFunction { module: Text, name: Text },
     Parameter { owner: Text, slot: usize },
     Place(RecordReceiver),
     Constant(IndexConstant),
@@ -3087,6 +3089,7 @@ impl fmt::Display for TypeDisplay<'_> {
                 match &term.head {
                     NeutralHead::Parameter { owner, slot } => write!(f, "{owner}[{slot}]"),
                     NeutralHead::FunctionInput { depth, slot } => write!(f, "input[{depth},{slot}]"),
+                    NeutralHead::DeclaredFunction { module, name } => write!(f, "{module}.{name}"),
                     NeutralHead::PureApplication => {
                         let Some((function, args)) = term.operands.split_first() else {
                             return f.write_str("<invalid pure application>");
