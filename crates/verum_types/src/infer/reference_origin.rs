@@ -1531,6 +1531,49 @@ impl TypeChecker {
         self.ctx.env.borrowed_temporary(self.borrow_tracker.scope_depth() + 1, None)
     }
 
+    /// Reading a loan through a resource's Deref implementation requires the
+    /// resource to stay live even when its body returns a reference field.
+    pub(super) fn retain_deref_guard(
+        &mut self, receiver: &Expr, subject: &Type, member: &verum_ast::Ident,
+        result: &Type, span: verum_ast::Span,
+    ) -> crate::Result<()> {
+        use verum_common::well_known_types::WellKnownProtocol;
+        let role = match member.as_str() {
+            "deref" => WellKnownProtocol::Deref,
+            "deref_mut" => WellKnownProtocol::DerefMut,
+            _ => return Ok(()),
+        };
+        if !self.type_contains_affine(subject)
+            || self.reference_mode(result, span)?.is_none()
+            || self.write_value_has_no_selected_drop(subject, span)
+        {
+            return Ok(());
+        }
+        let Some(protocol) = self.source_operator_name(role) else { return Ok(()) };
+        self.load_source_operator_implementation(subject, role, span)?;
+        {
+            let registry = self.protocol_checker.read();
+            let path = Self::text_to_path(&protocol);
+            let Some((implementation, _)) = registry.find_impl_with_substitution(subject, &path) else {
+                return Ok(());
+            };
+            // A local inherent method with the same name can have an independent
+            // contract. An archived protocol implementation can lack source bodies.
+            if let Some((module, source)) = self.type_registry.callable_declaration(span)
+                && let Some((owner, block, index)) = registry.method_source_for_implementation(implementation, &member.name)
+                && matches!(&block.items[index].kind, verum_ast::decl::ImplItemKind::Function(function)
+                    if module != &owner || source.span != function.span)
+            {
+                return Ok(());
+            }
+        }
+        let guard = self.borrowed_call_input_origins(receiver, AutoBorrowRoot::IncludeExclusive);
+        // Merge the guard lifetime with the selected body's referent. Keeping
+        // both bounds also handles a reference stored from a shorter scope.
+        self.record_owned_value_origins(span, guard, true);
+        Ok(())
+    }
+
     /// A call result may carry any evaluated input or callable capture unless
     /// the selected body establishes a narrower result. This observation is
     /// deliberately independent of permission to mutate those inputs.

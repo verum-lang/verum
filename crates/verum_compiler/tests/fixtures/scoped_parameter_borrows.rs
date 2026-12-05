@@ -155,3 +155,60 @@ fn scoped_receiver_checks_survive_archive_dispatch_and_writes() {
         }
     }
 }
+
+#[test]
+fn lending_an_affine_guard_requires_its_owner_to_stay_live() {
+    use verum_vbc::codegen::{CodegenConfig, VbcCodegen};
+    let owner = "core.base.protocols";
+    let api = r#"module core.base.protocols;
+        public type Deref is protocol { type Target; fn deref(&self) -> &Self.Target; };
+        public type Drop is protocol { fn drop(&mut self); };
+        public type affine Guard is { public value: &Int };
+        implement Deref for Guard {
+            type Target = Int;
+            fn deref(&self) -> &Int { self.value }
+        }
+        implement Drop for Guard { fn drop(&mut self) {} }
+        public type Ordinary is { public value: &Int };
+        implement Ordinary { public fn get(@noescape &self) -> &Int { self.value } }
+    "#;
+    let valid = r#"
+        fn read(g: &Guard) -> Int { *g.deref() }
+        fn copy_reference(value: &Int) -> &Int {
+            let result: &Int = { let item = Ordinary { value: value }; item.get() };
+            result
+        }
+    "#;
+    for interface in [false, true] {
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.register_primitives();
+        checker.set_current_module_path(owner);
+        let diagnostics = errors(&mut checker, api);
+        assert!(diagnostics.is_empty(), "{diagnostics:?}");
+        let mut ast = super::parse(api);
+        checker.commit_resolved_call_targets(&mut ast);
+        let mut compiler = VbcCodegen::with_config(CodegenConfig::new(owner));
+        let produced = if interface {
+            compiler.collect_declaration_interface(&[&ast])
+        } else {
+            compiler.compile_module(&ast)
+        }.unwrap();
+        let bytes = verum_vbc::serialize::serialize_module(&produced).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        let metadata = super::publish_in(owner, &wire).unwrap();
+        for eager in [false, true] {
+            let imports = "mount core.base.protocols.{Guard, Deref, Ordinary};";
+            let accepted = consumer_errors_in(owner, &metadata, &format!("{imports} {valid}"), eager);
+            assert!(accepted.is_empty(), "{accepted:?}");
+            for body in [
+                "let r: &Int = { let g = Guard { value: n }; g.deref() }; r",
+                "let r: &Int; { let g = Guard { value: n }; r = g.deref(); } r",
+            ] {
+                let source = format!("{imports} fn leak(n: &Int) -> &Int {{ {body} }}");
+                let errors = consumer_errors_in(owner, &metadata, &source, eager);
+                assert!(errors.iter().any(|error| error.starts_with("E312")),
+                    "interface={interface}, eager={eager}, {body}: {errors:?}");
+            }
+        }
+    }
+}

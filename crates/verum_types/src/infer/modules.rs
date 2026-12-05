@@ -17414,6 +17414,13 @@ impl TypeChecker {
                     span, &result.ty, args, parameters, None, result_receiver, precise_origins,
                 )?;
             }
+            if kind.is_some_and(|convention| convention.meta().is_borrowed)
+                && args.is_empty()
+                && matches!(method.as_str(), "deref" | "deref_mut")
+                && let Some(actual) = receiver_type.as_ref()
+            {
+                tc.retain_deref_guard(receiver, &Self::auto_deref_for_method_call(actual), method, &result.ty, span)?;
+            }
             if preserves_conditional_self && borrowed_inputs {
                 let scoped = tc.selected_scoped_inputs(span)?;
                 tc.retain_possible_call_writes(args, parameters, None, None, &scoped)?;
