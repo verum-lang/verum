@@ -1963,6 +1963,23 @@ impl ToTokens for Type {
                 }
             }
 
+            TypeKind::CallableInput { name, domain } => {
+                stream.push(Token::new(TokenKind::Ident(name.name.clone()), name.span));
+                stream.push(Token::new(TokenKind::Colon, self.span));
+                if let TypeKind::Refined { base, predicate } = &domain.kind
+                    && predicate.binding.as_ref().is_some_and(|binding| binding.name == name.name)
+                {
+                    base.to_tokens(stream);
+                    stream.push(Token::new(TokenKind::Where, predicate.span));
+                    predicate.expr.to_tokens(stream);
+                } else {
+                    domain.to_tokens(stream);
+                }
+            }
+            TypeKind::PureCallable(function) => {
+                stream.push(Token::new(TokenKind::Pure, self.span));
+                function.to_tokens(stream);
+            }
             TypeKind::Function {
                 is_async,
                 params,

@@ -204,6 +204,9 @@ pub fn format_type(ty: &verum_ast::Type) -> String {
                 types.iter().map(format_type).collect::<Vec<_>>().join(", ")
             )
         }
+        TypeKind::CallableInput { .. } | TypeKind::PureCallable(_) | TypeKind::Rank2Function { .. } => {
+            verum_ast::pretty::format_type(ty).to_string()
+        }
         TypeKind::Function {
             params,
             return_type,

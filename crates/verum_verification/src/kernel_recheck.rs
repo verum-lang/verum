@@ -503,10 +503,10 @@ impl KernelRecheck {
 }
 
 // =============================================================================
-// V3 — recursive AST walker for kernel-recheck preamble
+// AST traversal for the kernel-recheck preamble
 // =============================================================================
 
-/// Recurse into an `AstType`, calling
+/// Walk an `AstType` in declaration order, calling
 /// [`KernelRecheck::refine_omega_from_ast`] on every `Refined`
 /// node and pushing `(label, outcome)` pairs into `out`. The walker
 /// covers the composite-type shapes that may carry refinements
@@ -520,46 +520,31 @@ fn walk_ast_type_for_recheck(
     context_kind: &str,
     out: &mut List<(Text, Result<(), KernelRecheckError>)>,
 ) {
-    match &ty.kind {
-        TypeKind::Refined { base, predicate } => {
-            let label = Text::from(format!(
-                "K-Refine-omega [{} {}]",
-                function_name.as_str(),
-                context_kind,
-            ));
-            let outcome = KernelRecheck::refine_omega_from_ast(base, predicate);
-            out.push((label, outcome));
-            // Refinements can stack (e.g., Int{> 0}{< 100}); recurse.
-            walk_ast_type_for_recheck(base, function_name, context_kind, out);
-        }
-        TypeKind::Reference { inner, .. }
-        | TypeKind::CheckedReference { inner, .. }
-        | TypeKind::UnsafeReference { inner, .. }
-        | TypeKind::Pointer { inner, .. } => {
-            walk_ast_type_for_recheck(inner, function_name, context_kind, out);
-        }
-        TypeKind::Array { element, .. } | TypeKind::Slice(element) => {
-            walk_ast_type_for_recheck(element, function_name, context_kind, out);
-        }
-        TypeKind::Tuple(types) => {
-            for t in types.iter() {
-                walk_ast_type_for_recheck(t, function_name, context_kind, out);
+    let mut pending = List::from_single(ty);
+    while let Some(current) = pending.pop() {
+        match &current.kind {
+            TypeKind::Refined { base, predicate } => {
+                let label = Text::from(format!("K-Refine-omega [{} {}]", function_name, context_kind));
+                out.push((label, KernelRecheck::refine_omega_from_ast(base, predicate)));
+                pending.push(base);
             }
-        }
-        TypeKind::Function {
-            params,
-            return_type,
-            ..
-        } => {
-            for p in params.iter() {
-                walk_ast_type_for_recheck(p, function_name, context_kind, out);
+            TypeKind::Reference { inner, .. }
+            | TypeKind::CheckedReference { inner, .. }
+            | TypeKind::UnsafeReference { inner, .. }
+            | TypeKind::Pointer { inner, .. }
+            | TypeKind::PureCallable(inner)
+            | TypeKind::CallableInput { domain: inner, .. }
+            | TypeKind::Array { element: inner, .. }
+            | TypeKind::Slice(inner)
+            | TypeKind::Bounded { base: inner, .. } => pending.push(inner),
+            TypeKind::Tuple(types) => pending.extend(types.iter().rev()),
+            TypeKind::Function { params, return_type, .. }
+            | TypeKind::Rank2Function { params, return_type, .. } => {
+                pending.push(return_type);
+                pending.extend(params.iter().rev());
             }
-            walk_ast_type_for_recheck(return_type, function_name, context_kind, out);
+            _ => {}
         }
-        TypeKind::Bounded { base, .. } => {
-            walk_ast_type_for_recheck(base, function_name, context_kind, out);
-        }
-        _ => {}
     }
 }
 

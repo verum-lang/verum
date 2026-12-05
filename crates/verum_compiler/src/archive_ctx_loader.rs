@@ -5742,6 +5742,9 @@ fn harvest_names_in_type(
         }
         TypeKind::Array { element, .. } => harvest_names_in_type(element, out),
         TypeKind::Slice(elem) => harvest_names_in_type(elem, out),
+        TypeKind::CallableInput { domain, .. } | TypeKind::PureCallable(domain) => {
+            harvest_names_in_type(domain, out);
+        }
         TypeKind::Function {
             params, return_type, ..
         } => {

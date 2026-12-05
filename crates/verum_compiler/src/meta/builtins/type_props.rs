@@ -223,6 +223,9 @@ pub fn compute_type_size(ty: &TypeKind) -> Result<u64, MetaError> {
 
         // Function types lower to a single-word pointer.
         TypeKind::Function { .. } | TypeKind::Rank2Function { .. } => Ok(POINTER_SIZE),
+        TypeKind::CallableInput { domain, .. } | TypeKind::PureCallable(domain) => {
+            compute_type_size(&domain.kind)
+        }
 
         // Generic types need instantiation
         TypeKind::Generic { base, .. } => compute_type_size(&base.kind),
@@ -336,6 +339,9 @@ pub fn compute_type_alignment(ty: &TypeKind) -> Result<u64, MetaError> {
 
         // Function types
         TypeKind::Function { .. } | TypeKind::Rank2Function { .. } => Ok(8),
+        TypeKind::CallableInput { domain, .. } | TypeKind::PureCallable(domain) => {
+            compute_type_alignment(&domain.kind)
+        }
 
         // Generic types
         TypeKind::Generic { base, .. } => compute_type_alignment(&base.kind),
@@ -608,6 +614,12 @@ pub fn compute_type_name(ty: &TypeKind) -> Text {
             }
         }
 
+        TypeKind::CallableInput { name, domain } => {
+            format!("{}: {}", name.name, compute_type_name(&domain.kind)).into()
+        }
+        TypeKind::PureCallable(function) => {
+            format!("pure {}", verum_ast::pretty::format_type(function)).into()
+        }
         TypeKind::Function {
             params,
             return_type,

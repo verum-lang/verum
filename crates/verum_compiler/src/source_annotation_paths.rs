@@ -568,23 +568,24 @@ impl Visitor for Paths {
                     self.name(row.name.clone());
                 }
             }
-            TypeKind::Rank2Function {
-                type_params,
-                params,
-                return_type,
-                contexts,
-                where_clause,
-                ..
-            } => self.scoped(|this| {
-                this.generics(type_params);
-                for ty in params {
-                    this.visit_type(ty);
+            TypeKind::Function { params, return_type, contexts, .. }
+            | TypeKind::Rank2Function { params, return_type, contexts, .. } => self.scoped(|this| {
+                if let TypeKind::Rank2Function { type_params, .. } = &ty.kind {
+                    this.generics(type_params);
+                }
+                for input in params {
+                    if let TypeKind::CallableInput { name, domain } = &input.kind {
+                        this.visit_type(domain);
+                        this.bind_value(&name.name);
+                    } else {
+                        this.visit_type(input);
+                    }
                 }
                 this.visit_type(return_type);
                 for context in &contexts.requirements {
                     this.context(context);
                 }
-                if let Some(clause) = where_clause {
+                if let TypeKind::Rank2Function { where_clause: Some(clause), .. } = &ty.kind {
                     this.visit_where_clause(clause);
                 }
             }),
@@ -598,12 +599,6 @@ impl Visitor for Paths {
                 this.bind_type(&name.name);
                 this.bounds(bounds);
             }),
-            TypeKind::Function { contexts, .. } => {
-                verum_ast::visitor::walk_type(self, ty);
-                for context in &contexts.requirements {
-                    self.context(context);
-                }
-            }
             TypeKind::DynProtocol { bounds, bindings } => {
                 self.bounds(bounds);
                 if let Some(bindings) = bindings {

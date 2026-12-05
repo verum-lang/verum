@@ -573,6 +573,18 @@ fn value_binders_with_universe_annotations_keep_the_type_namespace() {
 }
 
 #[test]
+fn callable_input_names_scope_over_later_domains_and_the_result() {
+    for prefix in ["fn", "pure fn", "fn<R>", "pure fn<R>"] {
+        let source = format!("type Holder is {prefix}(x: Int, y: Family(x)) -> Family(external(y));");
+        let module = verum_fast_parser::Parser::new(&source).parse_module().unwrap();
+        let verum_ast::ItemKind::Type(declaration) = &module.items[0].kind else { panic!("type declaration") };
+        let paths = crate::source_annotation_paths::free_paths(declaration);
+        assert!(paths.contains(&"external".into()), "{source}: {paths:?}");
+        assert!(!paths.contains(&"x".into()) && !paths.contains(&"y".into()), "{source}: {paths:?}");
+    }
+}
+
+#[test]
 fn executable_local_functions_keep_free_paths_but_are_not_admitted_as_metadata() {
     use verum_ast::{ItemKind, source_signature::source_type_declaration};
     use verum_vbc::codegen::{CodegenConfig, VbcCodegen};

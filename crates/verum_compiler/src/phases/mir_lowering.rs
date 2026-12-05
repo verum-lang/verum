@@ -1891,10 +1891,11 @@ impl LoweringContext {
                 params,
                 return_type,
                 ..
-            } => MirType::Function {
+            } | TypeKind::Rank2Function { params, return_type, .. } => MirType::Function {
                 params: params.iter().map(|t| self.lower_type(t)).collect(),
                 ret: Box::new(self.lower_type(return_type)),
             },
+            TypeKind::CallableInput { domain, .. } | TypeKind::PureCallable(domain) => self.lower_type(domain),
             TypeKind::Refined { base, .. } => {
                 // Refinements are erased at MIR level
                 self.lower_type(base)

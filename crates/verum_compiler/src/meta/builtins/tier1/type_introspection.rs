@@ -267,7 +267,7 @@ fn meta_kind_of(ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstVa
 
     match &args[0] {
         ConstValue::Type(ty) => {
-            let kind = match &ty.kind {
+            let kind = match ty.kind.callable_form() {
                 TypeKind::Tuple(_) => MetaTypeKind::Tuple,
                 TypeKind::Array { .. } => MetaTypeKind::Array,
                 TypeKind::Slice { .. } => MetaTypeKind::Slice,
@@ -275,7 +275,7 @@ fn meta_kind_of(ctx: &mut MetaContext, args: List<ConstValue>) -> Result<ConstVa
                 | TypeKind::CheckedReference { .. }
                 | TypeKind::UnsafeReference { .. } => MetaTypeKind::Reference,
                 TypeKind::Pointer { .. } => MetaTypeKind::Pointer,
-                TypeKind::Function { .. } => MetaTypeKind::Function,
+                TypeKind::Function { .. } | TypeKind::Rank2Function { .. } => MetaTypeKind::Function,
                 TypeKind::Never => MetaTypeKind::Never,
                 TypeKind::Unit => MetaTypeKind::Unit,
                 TypeKind::Unknown => MetaTypeKind::Infer,

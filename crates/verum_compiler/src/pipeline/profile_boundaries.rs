@@ -200,6 +200,9 @@ impl<'s> CompilationPipeline<'s> {
         use verum_ast::ty::{GenericArg, PathSegment, TypeKind};
 
         match &ty.kind {
+            TypeKind::CallableInput { .. } | TypeKind::PureCallable(_) | TypeKind::Rank2Function { .. } => {
+                verum_ast::pretty::format_type(ty).into()
+            }
             TypeKind::Path(path) => {
                 if path.segments.len() == 1 {
                     match &path.segments[0] {

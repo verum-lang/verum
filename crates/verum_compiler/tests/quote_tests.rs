@@ -317,6 +317,26 @@ fn test_parse_empty_token_stream() {
 // ============================================================================
 
 #[test]
+fn quote_preserves_callable_purity_and_named_input_scope() {
+    for source in [
+        "pure fn(value: Int) -> Int",
+        "pure fn<R>(x: R, f: pure fn(R) -> R) -> R",
+        "fn(x: Int, y: Family(x)) -> Family(y)",
+        "fn(x: Int, y: Int where y > x) -> Int",
+    ] {
+        let original = verum_fast_parser::Parser::new(source).parse_type().unwrap();
+        let mut stream = TokenStream::new();
+        original.to_tokens(&mut stream);
+        let parsed = stream.parse_as_type().unwrap();
+        assert_eq!(
+            verum_ast::pretty::format_type(&parsed),
+            verum_ast::pretty::format_type(&original),
+            "{source}",
+        );
+    }
+}
+
+#[test]
 fn test_parse_simple_type() {
     let stream = TokenStream::from_str("Int", test_file_id()).unwrap();
     let ty = stream.parse_as_type().unwrap();

@@ -182,6 +182,23 @@ fn kernel_recheck_pass_succeeds_on_well_formed_refinement() {
 }
 
 #[test]
+fn kernel_checks_the_refined_domain_of_named_pure_callable_inputs() {
+    for source in ["pure fn(x: Int) -> Int", "pure fn<R>(x: Int) -> R"] {
+        let mut callback = verum_fast_parser::Parser::new(source).parse_type().unwrap();
+        let TypeKind::PureCallable(function) = &mut callback.kind else { panic!("pure callable") };
+        let (TypeKind::Function { params, .. } | TypeKind::Rank2Function { params, .. }) = &mut function.kind
+            else { panic!("callable signature") };
+        let TypeKind::CallableInput { domain, .. } = &mut params[0].kind else { panic!("named input") };
+        *domain = Heap::new(refined_int(method_call_expr(method_call_expr(path_expr("p"), "box"), "box")));
+        let module = module_with(vec![make_function("consumer", vec![callback], None)]);
+        let mut pass = KernelRecheckPass::new();
+        let result = pass.run(&module, &mut VerificationContext::new()).unwrap();
+        assert!(!result.success, "{source}");
+        assert_eq!(pass.rejections().len(), 1, "{source}");
+    }
+}
+
+#[test]
 fn kernel_recheck_pass_rejects_modal_overshoot() {
     // `fn g(x: Int{p.box().box()}) -> Int` — predicate has md^ω = 2,
     // base has md^ω = 0. 2 < 1 is false ⇒ K-Refine-omega rejects.
