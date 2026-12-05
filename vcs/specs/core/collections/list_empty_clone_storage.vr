@@ -1,0 +1,41 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @description: The selected List layout can allocate an empty clone destination inside a synchronous callback.
+module empty_layout;
+mount core.collections.list.List;
+
+fn empty_float(source: &List<Float>) -> List<Float> {
+    @intrinsic("list_storage_empty_like", source)
+}
+
+fn empty_bytes(source: &List<Byte>) -> List<Byte> {
+    @intrinsic("list_storage_empty_like", source)
+}
+
+fn probe_layout() -> Int {
+    let mut floats: List<Float> = List.of(2.5);
+    floats.push(-3.0);
+    let mut bytes: List<Byte> = List.of(3 as Byte);
+    bytes.push(8 as Byte);
+    bytes.push(13 as Byte);
+    let float_factory: fn(&List<Float>) -> List<Float> = empty_float;
+    let byte_factory: fn(&List<Byte>) -> List<Byte> = empty_bytes;
+    let mut spare: List<Float> = float_factory(&floats);
+    let mut packed: List<Byte> = byte_factory(&bytes);
+    let empty = spare.len() == 0 && packed.len() == 0;
+    let reserved = spare.capacity() >= 2 && packed.capacity() >= 3;
+    spare.push(4.5);
+    packed.push(7 as Byte);
+    let float_stride: Int = @intrinsic("list_storage_stride", &floats);
+    let spare_stride: Int = @intrinsic("list_storage_stride", &spare);
+    let byte_stride: Int = @intrinsic("list_storage_stride", &bytes);
+    let packed_stride: Int = @intrinsic("list_storage_stride", &packed);
+    let same_strides = float_stride == spare_stride && byte_stride == packed_stride;
+    let preserved = floats[0] == 2.5 && bytes[0] == 3 as Byte;
+    let independent = spare[0] == 4.5 && packed[0] == 7 as Byte;
+    if empty && reserved && same_strides && preserved && independent { 73 } else { 41 }
+}
+
+fn main() -> Int { if probe_layout() == 73 { 0 } else { 1 } }

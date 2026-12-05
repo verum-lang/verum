@@ -1880,6 +1880,8 @@ impl Intrinsic {
                 | InlineSequenceId::ListStorageWrite | InlineSequenceId::ListStorageResize
                 | InlineSequenceId::DequeStorageResize,
             )
+            // Clone setup copies the source encoding and allocates an empty buffer.
+            | CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageEmptyLike)
             // Raw scalar accesses return directly after one integer load or
             // store. Memory contents and access faults remain observable.
             | CodegenStrategy::InlineSequence(

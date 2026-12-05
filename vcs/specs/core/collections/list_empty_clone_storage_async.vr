@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @level: L2
+// @expected-error: E400
+// @expected-error-count: 1
+
+module async_layout;
+mount core.collections.list.List;
+
+async fn delayed(source: &List<Float>) -> List<Float> {
+    @intrinsic("list_storage_empty_like", source)
+}
+
+fn invalid() {
+    let select: fn(&List<Float>) -> List<Float> = delayed;
+}
