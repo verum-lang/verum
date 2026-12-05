@@ -2397,6 +2397,43 @@ fn a_repeatable_mapper_cannot_duplicate_its_captured_exclusive_reference() {
 }
 
 #[test]
+fn calling_a_copied_function_does_not_pass_the_address_of_its_handle() {
+    let forward = r#"
+        fn forward<F: fn(&mut Cell) -> Int>(operation: F) -> fn(&mut Cell) -> Int {
+            move |cell: &mut Cell| -> Int { operation(cell) }
+        }
+    "#;
+    let valid = errors(forward, r#"
+        fn read(cell: &mut Cell) -> Int { *cell.pointer }
+        fn run(input: &Int) -> Int {
+            let mut cell = Cell { pointer: input, value: 0 };
+            let invoke: fn(&mut Cell) -> Int = forward(read);
+            invoke(&mut cell)
+        }
+    "#);
+    assert!(valid.is_empty(), "{valid:?}");
+
+    let invalid = errors(forward, r#"
+        fn escape(input: &Int) -> &Int {
+            let mut cell = Cell { pointer: input, value: 0 };
+            {
+                let temporary = 23;
+                let saved = &temporary;
+                let store: fn(&mut Cell) -> Int = move |target: &mut Cell| -> Int {
+                    target.pointer = saved;
+                    1
+                };
+                let invoke: fn(&mut Cell) -> Int = forward(store);
+                invoke(&mut cell);
+            };
+            cell.pointer
+        }
+    "#);
+    assert!(invalid.iter().any(|message| message.contains("temporary")
+        && message.contains("does not live long enough")), "{invalid:?}");
+}
+
+#[test]
 fn invoking_a_captured_callable_preserves_its_slot_and_checks_its_environment() {
     let positive = errors("", "fn use_twice<K,F:fn(&Int)->K>(f:F, a:&Int, b:&Int)->Bool {
         let compare=|x:&Int,y:&Int| { let first=f(x); let second=f(y); true }; compare(a,b)

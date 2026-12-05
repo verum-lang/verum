@@ -3858,7 +3858,20 @@ impl TypeChecker {
                 &origins
             };
             let writable = writable_source || (scoped_input && !retained.is_empty() && self.may_store_writable_reference(payload));
+            // Calling an owned function reads its handle. Its local slot bounds a
+            // lending result but is not an ordinary input that the call may store.
+            // Keep every other observed loan, including captures of the function.
+            let called_slot = if is_callee && mode.is_none()
+                && let ExprKind::Path(path) = &unparen(argument).kind
+                && let Some(name) = path.as_ident()
+            {
+                self.ctx.env.record_source(&name.name, false)
+                    .filter(|slot| self.ctx.env.is_copied_callable_slot(slot.binding))
+            } else {
+                None
+            };
             for origin in retained {
+                if called_slot.as_ref() == Some(origin) { continue; }
                 let source = (origin.clone(), writable);
                 if !sources.contains(&source) { sources.push(source); }
             }
