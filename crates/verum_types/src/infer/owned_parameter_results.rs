@@ -52,46 +52,162 @@ pub(super) struct OwnedParameterScope {
     application_binders: Map<crate::ty::TypeVar, u16>,
 }
 
-/// An accumulator can keep successive results of the same selected operation.
-/// The loop transfers only its matched item. Neither the cursor nor the
-/// accumulator can be rebound or lent to the other by the loop body.
 fn binding(expression: &Expr) -> Option<&Text> {
     let ExprKind::Path(path) = &super::write_places::unparen(expression).kind else { return None };
     path.as_ident().map(|name| &name.name)
 }
 
-fn accumulated_parameter_method<'a>(function: &FunctionDecl, block: &'a verum_ast::Block) -> Option<(&'a Expr, Span)> {
-    let statement = |node: &'a verum_ast::Stmt| {
-        let StmtKind::Expr { expr, .. } = &node.kind else { return None };
-        node.attributes.is_empty().then_some(expr)
+fn accumulator_binding(statement: &verum_ast::Stmt) -> Option<&Text> {
+    let StmtKind::Let {
+        pattern,
+        value: Some(_),
+        ..
+    } = &statement.kind
+    else {
+        return None;
     };
-    let (destination, repeated) = match block.stmts.as_slice() {
-        [] if verum_ast::source_signature::needs_checked_parameter_writes(function) => ("self", block.expr.as_deref()?),
-        [repeated] if verum_ast::source_signature::needs_checked_parameter_writes(function) => ("self", statement(repeated)?),
-        [initializer, repeated] if initializer.attributes.is_empty() => {
-            let StmtKind::Let { pattern, value: Some(_), .. } = &initializer.kind else { return None };
-            let PatternKind::Ident { name, mutable: true, by_ref: false, subpattern: None } = &pattern.kind else { return None };
-            if binding(block.expr.as_deref()?) != Some(&name.name) { return None; }
-            (name.as_str(), statement(repeated)?)
+    let PatternKind::Ident {
+        name,
+        mutable: true,
+        by_ref: false,
+        subpattern: None,
+    } = &pattern.kind
+    else {
+        return None;
+    };
+    statement.attributes.is_empty().then_some(&name.name)
+}
+
+fn accumulator_action(statement: &verum_ast::Stmt) -> Option<&Expr> {
+    let StmtKind::Expr { expr, .. } = &statement.kind else {
+        return None;
+    };
+    statement.attributes.is_empty().then_some(expr)
+}
+
+/// Each matched component must be written once to its own returned accumulator.
+/// The loop has no other operation that could borrow or replace the source.
+fn accumulated_parameter_method<'a>(
+    function: &FunctionDecl,
+    block: &'a verum_ast::Block,
+) -> Option<(&'a Expr, List<Span>)> {
+    let mut destinations = List::new();
+    let repeated = match block.stmts.as_slice() {
+        [] if verum_ast::source_signature::needs_checked_parameter_writes(function) => {
+            destinations.push("self");
+            block.expr.as_deref()?
         }
-        _ => return None,
+        [statement] if verum_ast::source_signature::needs_checked_parameter_writes(function) => {
+            destinations.push("self");
+            accumulator_action(statement)?
+        }
+        statements => {
+            let (repeated, initializers) = statements.split_last()?;
+            let output = super::write_places::unparen(block.expr.as_deref()?);
+            let outputs = match &output.kind {
+                ExprKind::Tuple(entries) => entries.as_slice(),
+                _ => std::slice::from_ref(output),
+            };
+            if outputs.is_empty()
+                || outputs.len() != initializers.len()
+                || outputs.len() > MAX_SOURCE_CALL_STEPS
+            {
+                return None;
+            }
+            let mut names = verum_common::Set::new();
+            for (initializer, returned) in initializers.iter().zip(outputs) {
+                let name = accumulator_binding(initializer)?;
+                if binding(returned) != Some(name) || !names.insert(name.as_str()) {
+                    return None;
+                }
+                destinations.push(name.as_str());
+            }
+            accumulator_action(repeated)?
+        }
     };
-    let ExprKind::While { condition, body, invariants, decreases, .. } = &repeated.kind else { return None };
-    if !invariants.is_empty() || !decreases.is_empty() || body.expr.is_some() { return None; }
-    let ExprKind::Is { expr: selected, pattern, negated: false } = &condition.kind else { return None };
-    let PatternKind::Variant { data: Some(verum_ast::pattern::VariantPatternData::Tuple(parts)), .. } =
-        &pattern.kind else { return None };
-    let [item] = parts.as_slice() else { return None };
-    let PatternKind::Ident { name, by_ref: false, subpattern: None, .. } = &item.kind else { return None };
-    let [write] = body.stmts.as_slice() else { return None };
-    if !write.attributes.is_empty() { return None; }
-    let StmtKind::Expr { expr, .. } = &write.kind else { return None };
-    let action = match &expr.kind { ExprKind::Try(call) => call.as_ref(), _ => expr };
-    let ExprKind::MethodCall { receiver, args, .. } = &action.kind else { return None };
-    let [value] = args.as_slice() else { return None };
-    let direct = super::write_places::lexical_place_root(receiver) == Some(destination);
-    if !direct || binding(value) != Some(&name.name) { return None; }
-    Some((super::write_places::unparen(selected), action.span))
+    let ExprKind::While {
+        condition,
+        body,
+        invariants,
+        decreases,
+        ..
+    } = &repeated.kind
+    else {
+        return None;
+    };
+    if !invariants.is_empty() || !decreases.is_empty() || body.expr.is_some() {
+        return None;
+    }
+    let ExprKind::Is {
+        expr: selected,
+        pattern,
+        negated: false,
+    } = &condition.kind
+    else {
+        return None;
+    };
+    let PatternKind::Variant {
+        data: Some(verum_ast::pattern::VariantPatternData::Tuple(parts)),
+        ..
+    } = &pattern.kind
+    else {
+        return None;
+    };
+    let [item] = parts.as_slice() else {
+        return None;
+    };
+    let items = match &item.kind {
+        PatternKind::Tuple(entries) => entries.as_slice(),
+        _ => std::slice::from_ref(item),
+    };
+    if items.len() != destinations.len() || body.stmts.len() != items.len() {
+        return None;
+    }
+    let selected = super::write_places::unparen(selected);
+    let ExprKind::MethodCall {
+        receiver: source, ..
+    } = &selected.kind
+    else {
+        return None;
+    };
+    let source = binding(source)?.as_str();
+    let mut locals: verum_common::Set<&str> = destinations.iter().copied().collect();
+    if !locals.insert(source) {
+        return None;
+    }
+    let mut stores = List::new();
+    for ((item, &destination), write) in items.iter().zip(&destinations).zip(&body.stmts) {
+        let PatternKind::Ident {
+            name,
+            by_ref: false,
+            subpattern: None,
+            ..
+        } = &item.kind
+        else {
+            return None;
+        };
+        if !locals.insert(name.as_str()) {
+            return None;
+        }
+        let expr = accumulator_action(write)?;
+        let action = match &expr.kind {
+            ExprKind::Try(call) => call.as_ref(),
+            _ => expr,
+        };
+        let ExprKind::MethodCall { receiver, args, .. } = &action.kind else {
+            return None;
+        };
+        let [value] = args.as_slice() else {
+            return None;
+        };
+        if super::write_places::lexical_place_root(receiver) != Some(destination)
+            || binding(value) != Some(&name.name)
+        {
+            return None;
+        }
+        stores.push(action.span);
+    }
+    Some((selected, stores))
 }
 
 #[derive(Debug)]
@@ -104,7 +220,7 @@ pub(super) struct OwnedParameterResultSite {
     method: Text,
     awaited: bool,
     pub(super) protocol: Option<Text>,
-    store: Option<Span>,
+    store: Option<List<Span>>,
     pending: Option<ReceiverResultCondition>,
 }
 
@@ -112,7 +228,7 @@ pub(super) struct OwnedParameterResultSite {
 /// may transfer that result alongside the original inputs, in either order.
 /// Other work in the body and repeated uses of the result require their own
 /// derivation. The checked method and its concrete receiver are resolved below.
-fn returned_parameter_method(function: &FunctionDecl) -> Option<(&Expr, Option<Span>)> {
+fn returned_parameter_method(function: &FunctionDecl) -> Option<(&Expr, Option<List<Span>>)> {
     let (tail, local) = match function.body.as_ref()? {
         FunctionBody::Expr(value) => (value, None),
         FunctionBody::Block(block) => {
@@ -276,9 +392,9 @@ impl TypeChecker {
 
     pub(super) fn finish_accumulated_result(&mut self) {
         let Some(site) = self.source_type_registration.owned_parameter_result_site.as_mut() else { return };
-        let Some((store, condition)) = site.store.zip(site.pending.take()) else { return };
+        let Some((stores, condition)) = site.store.take().zip(site.pending.take()) else { return };
         let function = site.function;
-        if !self.accumulator_discards_input(store) {
+        if stores.iter().any(|store| !self.accumulator_discards_input(*store)) {
             self.type_registry.retain_borrowed_parameter_result(function, condition);
         }
     }

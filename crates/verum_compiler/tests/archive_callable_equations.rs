@@ -19,6 +19,8 @@ mod reborrowed_field_calls;
 mod shared_receiver_results;
 #[path = "fixtures/accumulator_mutators.rs"]
 mod accumulator_mutators;
+#[path = "fixtures/projected_tuple_accumulators.rs"]
+mod projected_tuple_accumulators;
 #[path = "fixtures/retained_callback_results.rs"]
 mod retained_callback_results;
 #[path = "fixtures/awaited_parameter_results.rs"]

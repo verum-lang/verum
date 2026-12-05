@@ -2880,10 +2880,10 @@ public fn successors<T, F: fn(&T) -> Maybe<T>>(first: Maybe<T>, f: F) -> Success
 }
 
 /// Unzip an iterator of (A, B) tuples into two separate Lists.
-public fn unzip<A, B, I: Iterator<Item = (A, B)>>(iter: I) -> (List<A>, List<B>) {
+public fn unzip<A, B, I: Iterator<Item = (A, B)>>(mut iter: I) -> (List<A>, List<B>) {
     let mut left: List<A> = List.new();
     let mut right: List<B> = List.new();
-    for (a, b) in iter {
+    while let Maybe.Some((a, b)) = iter.next() {
         left.push(a);
         right.push(b);
     }

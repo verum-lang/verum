@@ -1,0 +1,38 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, ownership, unzip
+module public_split_by_function;
+mount core.base.iterator.{unzip, Extend, Iterator};
+mount core.base.protocols.Default;
+static mut OVERRIDES: Int = 0;
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+type Pairs is { n: Int, stored: &Int };
+implement Iterator for Pairs {
+    type Item = (Int, &Int);
+    fn next(&mut self) -> Maybe<(Int, &Int)> {
+        if self.n == 0 { return Maybe.None; }
+        self.n -= 1;
+        Maybe.Some((self.n, self.stored))
+    }
+    fn unzip<A, B, L: Default + Extend<A>, R: Default + Extend<B>>(self) -> (L, R)
+    where Self.Item = (A, B) {
+        unsafe { OVERRIDES += 1; };
+        (L.default(), R.default())
+    }
+}
+fn probe_pairs() -> Int {
+    unsafe { OVERRIDES = 0; }
+    let outside = 36;
+    let (left, right): (List<Int>, List<&Int>) = unzip<Int, &Int, Pairs>(Pairs { n: 2, stored: &outside });
+    if unsafe { OVERRIDES == 0 } && left.len() == 2 && left[0] == 1 && left[1] == 0 && right.len() == 2 { *right[0] + *right[1] + 1 } else { 0 }
+}
+fn probe_override() -> Int {
+    unsafe { OVERRIDES = 0; }
+    let value = 19;
+    let (a,b) = (Pairs { n: 1, stored: &value }).unzip<Int, &Int, List<Int>, List<&Int>>();
+    if a.len() == 0 && b.len() == 0 && unsafe { OVERRIDES == 1 } { 73 } else { 0 }
+}
+fn main() { assert_eq(probe_pairs(),73); assert_eq(probe_override(),73); }

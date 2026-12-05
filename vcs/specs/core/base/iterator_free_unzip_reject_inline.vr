@@ -1,0 +1,15 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, ownership, unzip
+module split_requires_live_values;
+mount core.base.iterator.{unzip, Iterator};
+mount core.base.maybe.Maybe;
+mount core.collections.list.List;
+type Lending is { token: Int };
+implement Iterator for Lending {
+    type Item = (Int, &Int);
+    fn next(&mut self) -> Maybe<(Int, &Int)> { Maybe.Some((1, &self.token)) }
+}
+fn lost() -> (List<Int>, List<&Int>) { unzip<Int, &Int, Lending>(Lending { token: 4 }) }
