@@ -920,6 +920,19 @@ impl<'a> Validator<'a> {
         let func_name = format!("fn#{}@0x{:x}", func.id.0, instr_start);
 
         match instr {
+            Instruction::CubicalExtended { sub_op, dst, args } => {
+                let operation = crate::instruction::CubicalSubOpcode::from_byte(*sub_op);
+                if !operation.is_some_and(|op| usize::from(op.meta().arity) == args.len()) {
+                    self.errors.push(VbcError::InvalidInstructionEncoding {
+                        offset: instr_start,
+                        reason: "unknown cubical operation or invalid operand count".into(),
+                    });
+                }
+                self.check_reg(*dst, max_reg, &func_name);
+                for argument in args {
+                    self.check_reg(*argument, max_reg, &func_name);
+                }
+            }
             Instruction::TensorExtended { sub_op, operands }
                 if matches!(
                     crate::instruction::TensorSubOpcode::from_byte(*sub_op),

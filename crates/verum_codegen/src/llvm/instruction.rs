@@ -30673,35 +30673,8 @@ fn lower_extended<'ctx>(
     }
 }
 
-/// Lower CubicalExtended (0xDE) instruction to LLVM IR.
-///
-/// Routes the cubical-type-theory primitive to the corresponding
-/// `verum_cubical_<op>` runtime extern. The runtime is a thin C-ABI
-/// shim around `verum_types::cubical` that performs the CCHM
-/// reduction. Two ops are folded inline:
-///
-///  * `IntervalI0` / `IntervalI1` — load the constant interval
-///  endpoint (0 / 1 stored as i64 sentinel — the runtime reads
-///  them with the same encoding).
-///  * `PathRefl(x)` — at AOT, refl is structurally just λi. x;
-///  a future optimisation pass can elide the runtime call when
-///  downstream consumers only `PathApp` it. For now we delegate
-///  to the runtime so the resulting Path carrier is well-formed
-///  for any consumer (including Transport/Hcomp folding).
-///
-/// Future improvements (#81 follow-up):
-///  * Constant-fold `Transport(refl, x) → x` when the type-path
-///  argument is known statically.
-///  * Constant-fold `Hcomp(φ, const_walls, base) → base`.
-///  * Inline `IntervalMeet/Join/Rev` as bit-and / bit-or / xor-1
-///  when interval values are Booleans, matching the runtime's
-///  semantics for the Bool model of I.
-///
-/// All other sub-ops route through `verum_cubical_<op>`. The runtime
-/// signature is uniform: each takes the args by i64 (Value bits)
-/// and returns an i64 path/equiv/value handle. Variadic args are
-/// passed as a packed pointer for the few ops that take >3 args
-/// (currently only Hcomp at 4 args).
+/// Lower the interval to checked integer endpoints. Other cubical operations
+/// use their respective runtime entry until their computational carrier is lowered.
 fn lower_cubical_extended<'ctx>(
     ctx: &mut FunctionContext<'_, 'ctx>,
     sub_op: u8,
@@ -30711,49 +30684,56 @@ fn lower_cubical_extended<'ctx>(
     let module = ctx.get_module();
     let i64_ty = ctx.types().i64_type();
 
-    // Inline-fold trivial ops first.
-    match sub_op {
-        // PathRefl 0x00, PathLambda 0x01, PathApp 0x02, PathSym 0x03,
-        // PathTrans 0x04, PathAp 0x05, Transport 0x10, Hcomp 0x11,
-        // IntervalMeet 0x22, IntervalJoin 0x23, IntervalRev 0x24,
-        // Ua 0x30, UaInv 0x31, EquivFwd 0x32, EquivBwd 0x33 — runtime
-        // 0x20 IntervalI0 — constant 0 sentinel for interval start
-        0x20 => {
-            ctx.set_register(dst.0, i64_ty.const_zero().into());
-            return Ok(());
-        }
-        // 0x21 IntervalI1 — constant 1 sentinel for interval end
-        0x21 => {
-            ctx.set_register(dst.0, i64_ty.const_int(1, false).into());
-            return Ok(());
-        }
-        _ => {}
+    use verum_vbc::instruction::CubicalSubOpcode;
+    let operation = CubicalSubOpcode::from_byte(sub_op)
+        .ok_or_else(|| LlvmLoweringError::unsupported("unknown cubical operation"))?;
+    if args.len() != usize::from(operation.meta().arity) {
+        return Err(LlvmLoweringError::unsupported("invalid cubical operation arity"));
     }
 
-    // Map sub-op → runtime function name + expected arity.
-    // Arity is informational; we always pass the args we have.
-    let (fn_name, arity): (&str, usize) = match sub_op {
-        0x00 => ("verum_cubical_path_refl", 1),
-        0x01 => ("verum_cubical_path_lambda", 1),
-        0x02 => ("verum_cubical_path_app", 2),
-        0x03 => ("verum_cubical_path_sym", 1),
-        0x04 => ("verum_cubical_path_trans", 2),
-        0x05 => ("verum_cubical_path_ap", 2),
-        0x10 => ("verum_cubical_transport", 2),
-        0x11 => ("verum_cubical_hcomp", 3),
-        0x22 => ("verum_cubical_interval_meet", 2),
-        0x23 => ("verum_cubical_interval_join", 2),
-        0x24 => ("verum_cubical_interval_rev", 1),
-        0x30 => ("verum_cubical_ua", 1),
-        0x31 => ("verum_cubical_ua_inv", 1),
-        0x32 => ("verum_cubical_equiv_fwd", 2),
-        0x33 => ("verum_cubical_equiv_bwd", 2),
-        _ => {
-            ctx.emit_unimplemented_sub_op("CubicalExtended", sub_op);
+    let fn_name = match operation {
+        CubicalSubOpcode::IntervalI0 | CubicalSubOpcode::IntervalI1 => {
+            let bit = u64::from(operation == CubicalSubOpcode::IntervalI1);
+            ctx.set_register(dst.0, i64_ty.const_int(bit, false).into());
             return Ok(());
         }
+        CubicalSubOpcode::IntervalRev | CubicalSubOpcode::IntervalMeet | CubicalSubOpcode::IntervalJoin => {
+            let coordinate = |register: verum_vbc::instruction::Reg| -> Result<IntValue<'ctx>> {
+                let input = ctx.get_register(register.0)?;
+                if ctx.is_bool_register(register.0) || ctx.is_float_register(register.0)
+                    || !input.is_int_value() || input.into_int_value().get_type().get_bit_width() == 1
+                {
+                    callable_lifecycle::guard(ctx, ctx.types().bool_type().const_zero(), "invalid cubical interval coordinate")?;
+                    return Ok(i64_ty.const_zero());
+                }
+                let value = as_i64(ctx, input, "interval_coordinate")?;
+                let valid = ctx.builder().build_int_compare(verum_llvm::IntPredicate::ULE,
+                    value, i64_ty.const_int(1, false), "valid_interval").or_llvm_err()?;
+                callable_lifecycle::guard(ctx, valid, "invalid cubical interval coordinate")?;
+                Ok(value)
+            };
+            let left = coordinate(args[0])?;
+            let value = match operation {
+                CubicalSubOpcode::IntervalRev => ctx.builder().build_xor(left, i64_ty.const_int(1, false), "interval_rev"),
+                CubicalSubOpcode::IntervalMeet => ctx.builder().build_and(left, coordinate(args[1])?, "interval_meet"),
+                _ => ctx.builder().build_or(left, coordinate(args[1])?, "interval_join"),
+            }.or_llvm_err()?;
+            ctx.set_register(dst.0, value.into());
+            return Ok(());
+        }
+        CubicalSubOpcode::PathRefl => "verum_cubical_path_refl",
+        CubicalSubOpcode::PathLambda => "verum_cubical_path_lambda",
+        CubicalSubOpcode::PathApp => "verum_cubical_path_app",
+        CubicalSubOpcode::PathSym => "verum_cubical_path_sym",
+        CubicalSubOpcode::PathTrans => "verum_cubical_path_trans",
+        CubicalSubOpcode::PathAp => "verum_cubical_path_ap",
+        CubicalSubOpcode::Transport => "verum_cubical_transport",
+        CubicalSubOpcode::Hcomp => "verum_cubical_hcomp",
+        CubicalSubOpcode::Ua => "verum_cubical_ua",
+        CubicalSubOpcode::UaInv => "verum_cubical_ua_inv",
+        CubicalSubOpcode::EquivFwd => "verum_cubical_equiv_fwd",
+        CubicalSubOpcode::EquivBwd => "verum_cubical_equiv_bwd",
     };
-    let _ = arity; // currently advisory only
 
     // Materialise each arg as i64 (the runtime sees Value-encoded bits).
     let mut arg_vals: Vec<verum_llvm::values::BasicMetadataValueEnum<'ctx>> =

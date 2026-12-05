@@ -142,7 +142,7 @@ fn alias_target(ty: &TypeRef, descriptor: &TypeDescriptor) -> Option<TypeRef> {
         return None;
     }
     crate::mono::TypeSubstitution::new(&descriptor.type_params, args)
-        .apply(descriptor.alias_target.as_ref()?).ok()
+        .apply(descriptor.alias_storage_target()?).ok()
 }
 
 fn signedness<'a>(

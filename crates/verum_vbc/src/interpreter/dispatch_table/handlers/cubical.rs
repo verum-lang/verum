@@ -44,11 +44,9 @@ pub(in super::super) fn handle_cubical_extended(
         Some(CubicalSubOpcode::PathAp) => handle_path_ap(state),
         Some(CubicalSubOpcode::Transport) => handle_transport(state),
         Some(CubicalSubOpcode::Hcomp) => handle_hcomp(state),
-        Some(CubicalSubOpcode::IntervalI0) => handle_interval_i0(state),
-        Some(CubicalSubOpcode::IntervalI1) => handle_interval_i1(state),
-        Some(CubicalSubOpcode::IntervalMeet) => handle_interval_meet(state),
-        Some(CubicalSubOpcode::IntervalJoin) => handle_interval_join(state),
-        Some(CubicalSubOpcode::IntervalRev) => handle_interval_rev(state),
+        Some(op @ (CubicalSubOpcode::IntervalI0 | CubicalSubOpcode::IntervalI1
+            | CubicalSubOpcode::IntervalMeet | CubicalSubOpcode::IntervalJoin | CubicalSubOpcode::IntervalRev)) =>
+            handle_interval_algebra(state, op),
         Some(CubicalSubOpcode::Ua) => handle_ua(state),
         Some(CubicalSubOpcode::UaInv) => handle_ua_inv(state),
         Some(CubicalSubOpcode::EquivFwd) => handle_equiv_fwd(state),
@@ -382,50 +380,31 @@ fn handle_hcomp(state: &mut InterpreterState) -> InterpreterResult<DispatchResul
 // Interval Operations (0x20-0x2F)
 // ============================================================================
 
-fn handle_interval_i0(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
-    let (dst, _args) = read_cubical_args(state)?;
-    state.set_reg(dst, Value::from_i64(0));
-    Ok(DispatchResult::Continue)
-}
-
-fn handle_interval_i1(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
-    let (dst, _args) = read_cubical_args(state)?;
-    state.set_reg(dst, Value::from_i64(1));
-    Ok(DispatchResult::Continue)
-}
-
-fn handle_interval_meet(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
-    let (dst, args) = read_cubical_args(state)?;
-    if args.len() >= 2 {
-        let a = args[0].as_integer_compatible();
-        let b = args[1].as_integer_compatible();
-        state.set_reg(dst, Value::from_i64(a.min(b)));
-    } else {
-        state.set_reg(dst, Value::from_i64(0));
+fn handle_interval_algebra(
+    state: &mut InterpreterState,
+    operation: CubicalSubOpcode,
+) -> InterpreterResult<DispatchResult> {
+    fn coordinate(value: Value) -> InterpreterResult<i64> {
+        match value.try_as_i64() {
+            Some(endpoint @ (0 | 1)) => Ok(endpoint),
+            _ => Err(InterpreterError::InvalidOperand {
+                message: "invalid cubical interval coordinate".into(),
+            }),
+        }
     }
-    Ok(DispatchResult::Continue)
-}
 
-fn handle_interval_join(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
-    let (dst, args) = read_cubical_args(state)?;
-    if args.len() >= 2 {
-        let a = args[0].as_integer_compatible();
-        let b = args[1].as_integer_compatible();
-        state.set_reg(dst, Value::from_i64(a.max(b)));
-    } else {
-        state.set_reg(dst, Value::from_i64(0));
-    }
-    Ok(DispatchResult::Continue)
-}
-
-fn handle_interval_rev(state: &mut InterpreterState) -> InterpreterResult<DispatchResult> {
-    let (dst, args) = read_cubical_args(state)?;
-    if !args.is_empty() {
-        let i = args[0].as_integer_compatible();
-        state.set_reg(dst, Value::from_i64(1 - i));
-    } else {
-        state.set_reg(dst, Value::from_i64(1));
-    }
+    let (dst, arguments) = read_cubical_args(state)?;
+    let result = match (operation, arguments.as_slice()) {
+        (CubicalSubOpcode::IntervalI0, []) => 0,
+        (CubicalSubOpcode::IntervalI1, []) => 1,
+        (CubicalSubOpcode::IntervalMeet, [left, right]) => coordinate(*left)? & coordinate(*right)?,
+        (CubicalSubOpcode::IntervalJoin, [left, right]) => coordinate(*left)? | coordinate(*right)?,
+        (CubicalSubOpcode::IntervalRev, [point]) => 1 - coordinate(*point)?,
+        _ => return Err(InterpreterError::InvalidOperand {
+            message: "invalid cubical interval operation arity".into(),
+        }),
+    };
+    state.set_reg(dst, Value::from_i64(result));
     Ok(DispatchResult::Continue)
 }
 

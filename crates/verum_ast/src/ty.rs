@@ -25,6 +25,12 @@ pub enum CubicalTypePrimitive {
 }
 
 impl CubicalTypePrimitive {
+    /// Read the kernel marker carried by the target of an alias declaration.
+    pub fn of_target(target: &Type) -> Option<Self> {
+        let TypeKind::Path(path) = &target.kind else { return None; };
+        Self::from_marker(path.as_ident()?.name.as_str())
+    }
+
     pub fn from_marker(name: &str) -> Option<Self> {
         match name {
             "@builtin_interval" => Some(Self::Interval),

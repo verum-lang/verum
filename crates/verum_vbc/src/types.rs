@@ -1547,6 +1547,28 @@ pub struct TypeDescriptor {
 }
 
 impl TypeDescriptor {
+    /// The cubical interval retains its declared type identity on the wire.
+    /// The endpoint instructions transfer one integer register at the ABI.
+    pub fn alias_storage_target(&self) -> Option<&TypeRef> {
+        if self.alias_target.is_some() {
+            return self.alias_target.as_ref();
+        }
+        let source = self.source_declaration.as_ref()?;
+        if self.kind != TypeKind::Alias
+            || !source.generics.is_empty()
+            || !source.value_params.is_empty()
+            || source.resource_modifier.is_some()
+            || source.generic_where_clause.is_some()
+            || source.meta_where_clause.is_some()
+        {
+            return None;
+        }
+        let verum_ast::TypeDeclBody::Alias(target) = &source.body else { return None; };
+        let marker = verum_ast::ty::CubicalTypePrimitive::of_target(target)?;
+        (marker == verum_ast::ty::CubicalTypePrimitive::Interval)
+            .then_some(&TypeRef::Concrete(TypeId::I64))
+    }
+
     /// An anonymous method catalogue is distinct from a named type whose
     /// underlying layout happens to be a product.
     pub fn structural_method_kind(&self) -> Option<TypeKind> {

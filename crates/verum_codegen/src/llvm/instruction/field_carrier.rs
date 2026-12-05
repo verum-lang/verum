@@ -46,7 +46,7 @@ pub(super) fn transparent_carrier(
         } else if declaration.kind == TypeKind::Alias {
             validate_type_descriptor(declaration, &module.strings)
                 .map_err(LlvmLoweringError::InvalidType)?;
-            declaration.alias_target.as_ref().ok_or_else(|| {
+            declaration.alias_storage_target().ok_or_else(|| {
                 LlvmLoweringError::InvalidType("field carrier alias has no target".into())
             })?
         } else {

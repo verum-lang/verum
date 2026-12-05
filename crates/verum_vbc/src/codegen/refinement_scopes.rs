@@ -214,6 +214,11 @@ impl VbcCodegen {
                                 ),
                             ));
                         };
+                        // A kernel marker terminates the source alias chain. Its indices
+                        // belong to the declared family, not to a nominal alias target.
+                        if verum_ast::ty::CubicalTypePrimitive::of_target(target).is_some() {
+                            return Ok(obligations);
+                        }
                         Cursor::Source(target.clone(), Some(scope))
                     } else {
                         let target = declaration.alias_target.as_ref().ok_or_else(|| {

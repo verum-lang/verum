@@ -316,8 +316,7 @@ impl Builder<'_> {
         match declaration.kind {
             TypeKind::Alias => {
                 let target = declaration
-                    .alias_target
-                    .as_ref()
+                    .alias_storage_target()
                     .ok_or_else(|| Text::from("typed copy alias has no declaration target"))?;
                 let target = instantiate_storage(self.module, &substitution, target)
                     .map_err(|error| Text::from(error.to_string()))?;

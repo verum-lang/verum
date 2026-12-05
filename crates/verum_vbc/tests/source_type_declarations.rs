@@ -564,6 +564,7 @@ fn cubical_alias_preserves_the_kernel_marker_without_inventing_storage() {
             Some(&declaration)
         );
         assert!(loaded.types[0].alias_target.is_none());
+        assert!(loaded.types[0].alias_storage_target().is_none());
 
         let mut forged = alias.clone();
         forged.types[0].alias_target = Some(TypeRef::Concrete(TypeId::PTR));

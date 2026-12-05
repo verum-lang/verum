@@ -1,0 +1,21 @@
+module public_interval;
+
+mount core.math.hott.{I, i0, i1};
+mount core.math.cubical.{interval_eq, join as interval_join, meet, rev};
+
+fn bounds(a: I, b: I, lower: I, upper: I) -> Bool {
+    interval_eq(meet(a, b), lower) && interval_eq(meet(b, a), lower)
+        && interval_eq(interval_join(a, b), upper) && interval_eq(interval_join(b, a), upper)
+        && interval_eq(rev(meet(a, b)), interval_join(rev(a), rev(b)))
+}
+
+public fn main() -> Int {
+    if bounds(i0, i0, i0, i0) && bounds(i0, i1, i0, i1)
+        && bounds(i1, i0, i0, i1) && bounds(i1, i1, i1, i1)
+        && interval_eq(rev(i0), i1) && interval_eq(rev(i1), i0)
+        && interval_eq(rev(rev(i1)), i1) && !interval_eq(i0, i1) {
+        73
+    } else {
+        9
+    }
+}

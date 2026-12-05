@@ -10876,29 +10876,25 @@ impl VbcCodegen {
                 Ok(Some(Some(dst)))
             }
 
-            // Decidable equality on interval endpoints. Unlike its three
-            // neighbours this one has no sub-opcode, and it does not need
-            // one: the interpreter represents an interval point as a plain
-            // integer (`handle_interval_meet` takes `as_integer_compatible`
-            // and returns `min`; `rev` returns `1 - i`), so equality on
-            // endpoints IS integer equality. `@ref_eq` in
-            // `compile_meta_function` is built the same way. Minting a
-            // sub-opcode to re-express `CmpI` would add a second spelling of
-            // one fact — the thing this whole defect is made of.
-            "@builtin_interval_eq" if args.len() == 2 => {
-                let a = self
-                    .compile_expr(&args[0])?
-                    .or_internal("interval_eq arg has no value")?;
-                let b = self
-                    .compile_expr(&args[1])?
-                    .or_internal("interval_eq arg has no value")?;
+            // Reversal is injective on the interval and checks the incoming
+            // coordinate in both execution tiers. Comparing the reversed values
+            // therefore validates both operands at a public call boundary.
+            "@builtin_interval_eq" if let [left, right] = args.as_slice() => {
+                let mut reverse = |coordinate: &verum_ast::Expr| -> CodegenResult<Reg> {
+                    let input = self.compile_expr(coordinate)?.or_internal("interval_eq arg has no value")?;
+                    let result = self.ctx.alloc_temp();
+                    self.ctx.emit(Instruction::CubicalExtended {
+                        sub_op: crate::instruction::CubicalSubOpcode::IntervalRev.to_byte(),
+                        dst: result,
+                        args: vec![input],
+                    });
+                    self.ctx.free_temp(input);
+                    Ok(result)
+                };
+                let a = reverse(left)?;
+                let b = reverse(right)?;
                 let dst = self.ctx.alloc_temp();
-                self.ctx.emit(Instruction::CmpI {
-                    op: CompareOp::Eq,
-                    dst,
-                    a,
-                    b,
-                });
+                self.ctx.emit(Instruction::CmpI { op: CompareOp::Eq, dst, a, b });
                 self.ctx.free_temp(a);
                 self.ctx.free_temp(b);
                 Ok(Some(Some(dst)))

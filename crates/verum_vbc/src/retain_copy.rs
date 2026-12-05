@@ -86,7 +86,7 @@ pub fn layout(module: &VbcModule, ty: &TypeRef) -> Result<RetainLayout, Text> {
                 let alias = module
                     .get_type(id)
                     .filter(|d| d.kind == TypeKind::Alias && d.type_params.is_empty())
-                    .and_then(|d| d.alias_target.as_ref())
+                    .and_then(|d| d.alias_storage_target())
                     .ok_or_else(|| Text::from("retain_copy refuses an owning or unknown field"))?;
                 work.push(
                     TypeSubstitution::empty()

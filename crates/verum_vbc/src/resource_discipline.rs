@@ -318,7 +318,7 @@ fn resolve_discipline(
                     Ok(())
                 };
                 if descriptor.kind == TypeKind::Alias {
-                    add_declared(descriptor.alias_target.as_ref(), None)?;
+                    add_declared(descriptor.alias_storage_target(), None)?;
                 } else {
                     for field in &descriptor.fields {
                         add_declared(field.declaration_type.as_ref(), Some(field.name))?;

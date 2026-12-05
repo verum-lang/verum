@@ -576,7 +576,7 @@ impl super::VbcCodegen {
                 }
                 return Ok(ParameterOwnership::RawAddress);
             }
-            let target = declaration.alias_target.as_ref()
+            let target = declaration.alias_storage_target()
                 .or_internal("parameter ownership requires its resolved alias declaration")?;
             witness = crate::mono::TypeSubstitution::new(&declaration.type_params, arguments)
                 .apply(target).map_err(|error| super::CodegenError::unsupported_expr(error.to_string()))?;

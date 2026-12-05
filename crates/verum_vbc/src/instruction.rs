@@ -1032,6 +1032,8 @@ pub struct CubicalOpMeta {
     pub mnemonic: &'static str,
     /// Functional band the variant belongs to.
     pub category: CubicalCategory,
+    /// Number of input registers encoded by the operation.
+    pub arity: u8,
 }
 
 impl CubicalSubOpcode {
@@ -1070,44 +1072,45 @@ impl CubicalSubOpcode {
 
     /// Returns co-located metadata for this sub-opcode.
     ///
-    /// Single source of truth for `mnemonic` and `category`.
+    /// Single source of truth for the mnemonic, category and operand count.
     pub const fn meta(self) -> CubicalOpMeta {
         use CubicalCategory::{
             IntervalOperations, PathConstruction, TransportComposition, Univalence,
         };
         macro_rules! m {
-            ($mn:expr, $cat:ident $(,)?) => {
+            ($mn:expr, $cat:ident, $arity:expr $(,)?) => {
                 CubicalOpMeta {
                     mnemonic: $mn,
                     category: $cat,
+                    arity: $arity,
                 }
             };
         }
         match self {
             // ===== Path Construction (0x00-0x0F) =====
-            Self::PathRefl     => m!("CUB_PATH_REFL",      PathConstruction),
-            Self::PathLambda   => m!("CUB_PATH_LAMBDA",    PathConstruction),
-            Self::PathApp      => m!("CUB_PATH_APP",       PathConstruction),
-            Self::PathSym      => m!("CUB_PATH_SYM",       PathConstruction),
-            Self::PathTrans    => m!("CUB_PATH_TRANS",     PathConstruction),
-            Self::PathAp       => m!("CUB_PATH_AP",        PathConstruction),
+            Self::PathRefl     => m!("CUB_PATH_REFL",      PathConstruction, 1),
+            Self::PathLambda   => m!("CUB_PATH_LAMBDA",    PathConstruction, 1),
+            Self::PathApp      => m!("CUB_PATH_APP",       PathConstruction, 2),
+            Self::PathSym      => m!("CUB_PATH_SYM",       PathConstruction, 1),
+            Self::PathTrans    => m!("CUB_PATH_TRANS",     PathConstruction, 2),
+            Self::PathAp       => m!("CUB_PATH_AP",        PathConstruction, 2),
 
             // ===== Transport and Composition (0x10-0x1F) =====
-            Self::Transport    => m!("CUB_TRANSPORT",      TransportComposition),
-            Self::Hcomp        => m!("CUB_HCOMP",          TransportComposition),
+            Self::Transport    => m!("CUB_TRANSPORT",      TransportComposition, 2),
+            Self::Hcomp        => m!("CUB_HCOMP",          TransportComposition, 3),
 
             // ===== Interval Operations (0x20-0x2F) =====
-            Self::IntervalI0   => m!("CUB_INTERVAL_I0",    IntervalOperations),
-            Self::IntervalI1   => m!("CUB_INTERVAL_I1",    IntervalOperations),
-            Self::IntervalMeet => m!("CUB_INTERVAL_MEET",  IntervalOperations),
-            Self::IntervalJoin => m!("CUB_INTERVAL_JOIN",  IntervalOperations),
-            Self::IntervalRev  => m!("CUB_INTERVAL_REV",   IntervalOperations),
+            Self::IntervalI0   => m!("CUB_INTERVAL_I0",    IntervalOperations, 0),
+            Self::IntervalI1   => m!("CUB_INTERVAL_I1",    IntervalOperations, 0),
+            Self::IntervalMeet => m!("CUB_INTERVAL_MEET",  IntervalOperations, 2),
+            Self::IntervalJoin => m!("CUB_INTERVAL_JOIN",  IntervalOperations, 2),
+            Self::IntervalRev  => m!("CUB_INTERVAL_REV",   IntervalOperations, 1),
 
             // ===== Univalence (0x30-0x3F) =====
-            Self::Ua           => m!("CUB_UA",             Univalence),
-            Self::UaInv        => m!("CUB_UA_INV",         Univalence),
-            Self::EquivFwd     => m!("CUB_EQUIV_FWD",      Univalence),
-            Self::EquivBwd     => m!("CUB_EQUIV_BWD",      Univalence),
+            Self::Ua           => m!("CUB_UA",             Univalence, 1),
+            Self::UaInv        => m!("CUB_UA_INV",         Univalence, 1),
+            Self::EquivFwd     => m!("CUB_EQUIV_FWD",      Univalence, 2),
+            Self::EquivBwd     => m!("CUB_EQUIV_BWD",      Univalence, 2),
         }
     }
 

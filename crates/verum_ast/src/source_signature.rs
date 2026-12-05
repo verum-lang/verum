@@ -380,6 +380,8 @@ pub fn type_declaration_needs_semantic_carrier(declaration: &crate::TypeDecl) ->
         || scan.uses_refinements
         || matches!(&declaration.body, crate::TypeDeclBody::Protocol(_) | crate::TypeDeclBody::Coinductive(_)
             | crate::TypeDeclBody::Record(_) | crate::TypeDeclBody::Tuple(_) | crate::TypeDeclBody::Newtype(_) | crate::TypeDeclBody::Unit)
+        || matches!(&declaration.body, crate::TypeDeclBody::Alias(target)
+            if crate::ty::CubicalTypePrimitive::of_target(target).is_some())
         || declaration.has_application_bounds()
         || declaration.generics.iter().any(|param| matches!(&param.kind,
             GenericParamKind::Type { default: Some(_), .. }

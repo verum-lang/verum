@@ -15919,11 +15919,7 @@ impl VbcCodegen {
                 // Alias targets are declaration witnesses. The ABI pointer used for
                 // an unresolved type cannot establish ownership at a destructor.
                 let ids: Vec<_> = alias_type_params.iter().map(|parameter| parameter.id).collect();
-                let is_cubical_primitive = match &target_type.kind {
-                    verum_ast::ty::TypeKind::Path(path) => path.as_ident().is_some_and(|name|
-                        verum_ast::ty::CubicalTypePrimitive::from_marker(name.name.as_str()).is_some()),
-                    _ => false,
-                };
+                let is_cubical_primitive = verum_ast::ty::CubicalTypePrimitive::of_target(target_type).is_some();
                 let target_ref = if is_cubical_primitive {
                     // Kernel primitives retain their checked source telescope;
                     // they have no independently executable nominal target.

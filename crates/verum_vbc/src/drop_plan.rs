@@ -345,7 +345,7 @@ fn build_inner(
     };
     let result = match declaration.kind {
         TypeKind::Alias => {
-            let target = declaration.alias_target.as_ref().ok_or_else(|| {
+            let target = declaration.alias_storage_target().ok_or_else(|| {
                 Text::from("typed destruction alias has no resolved declaration target")
             })?;
             // Older producers used a pointer or Unit as the stand-in for an
