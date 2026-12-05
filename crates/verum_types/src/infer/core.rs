@@ -112,6 +112,43 @@ impl TypeChecker {
         scheme.declared_inherent = !from_protocol_impl;
         self.record_method_publication(&type_name, &method_name, &scheme);
         let overload_key = (type_name.clone(), method_name.clone());
+        // The receiver alone cannot instantiate an implementation parameter
+        // bound by an associated equality. Protocol selection proves the
+        // equality before instantiating the selected method.
+        if from_protocol_impl
+            && scheme
+                .receiver_kind
+                .is_some_and(|kind| kind != crate::core_metadata::ReceiverKind::None)
+            && let Some(receiver) = &scheme.impl_self_type
+        {
+            let receiver_vars = receiver.free_vars();
+            let needs_selection = scheme
+                .where_clauses
+                .iter()
+                .flat_map(|clause| &clause.bounds)
+                .flat_map(|bound| bound.associated_types.values())
+                .any(|value| {
+                    value
+                        .free_vars()
+                        .iter()
+                        .any(|var| scheme.vars.contains(var) && !receiver_vars.contains(var))
+                });
+            if needs_selection {
+                let mut cache = self.inherent_methods.write();
+                if let Some(methods) = cache.get_mut(&type_name) {
+                    if methods
+                        .get(&method_name)
+                        .is_some_and(|method| method.declared_inherent)
+                    {
+                        return;
+                    }
+                    methods.remove(&method_name);
+                }
+                drop(cache);
+                self.inherent_overloaded_methods.insert(overload_key);
+                return;
+            }
+        }
         if self.inherent_overloaded_methods.contains(&overload_key) {
             if from_protocol_impl {
                 // Another protocol instantiation cannot resurrect a

@@ -6,7 +6,7 @@ use verum_ast::source_signature::{
 };
 use verum_ast::ty::{ConsumedApplicationCondition, ConsumedApplicationPart};
 
-const PROVIDER: &str = r#"
+const DECLARATIONS: &str = r#"
     module archive.equalities;
     public type Duplicate is protocol { fn duplicate(&self) -> Self; };
     public type Produce is protocol { type Item; fn take(&mut self) -> Self.Item; };
@@ -23,9 +23,18 @@ const PROVIDER: &str = r#"
     public fn from_holder<T: Duplicate, I: Produce<Item = T>>(holder: &mut Holder<I>) -> (T, T) {
         copies<T>(holder.source.take())
     }
+"#;
+const PROJECTED: &str = r#"
     implement<I: Produce> Pairs for Holder<I> where I.Item: Duplicate {
         type Item = I.Item;
         fn pair(&mut self) -> (I.Item, I.Item) { copies<I.Item>(self.source.take()) }
+        fn idle(&mut self) -> Int { 73 }
+    }
+"#;
+const EQUALITY_BOUND: &str = r#"
+    implement<T: Duplicate, I: Produce<Item = T>> Pairs for Holder<I> {
+        type Item = T;
+        fn pair(&mut self) -> (T, T) { from_holder<T,I>(self) }
         fn idle(&mut self) -> Int { 73 }
     }
 "#;
@@ -108,11 +117,56 @@ fn check_declared_slots(program: &VbcModule, metadata: &CoreMetadata) {
 
 #[test]
 fn check_borrowed_input_under_its_selected_implementation() {
-    let mut ast = parse(PROVIDER);
+    check_borrowed_input(PROJECTED);
+}
+
+#[test]
+fn a_protocol_method_can_bind_its_item_through_an_implementation_equality() {
+    check_borrowed_input(EQUALITY_BOUND);
+}
+
+#[test]
+fn an_equality_bound_protocol_implementation_preserves_an_inherent_method() {
+    let inherent = "implement<I> Holder<I> { public fn idle(&mut self) -> Bool { true } }";
+    for declarations in [
+        format!("{DECLARATIONS}{EQUALITY_BOUND}{inherent}"),
+        format!("{DECLARATIONS}{inherent}{EQUALITY_BOUND}"),
+    ] {
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.register_primitives();
+        checker.set_current_module_path(OWNER);
+        let failures = errors(&mut checker, &declarations);
+        assert!(failures.is_empty(), "{failures:?}");
+        let mut ast = parse(&declarations);
+        checker.commit_resolved_call_targets(&mut ast);
+        let interface = VbcCodegen::with_config(CodegenConfig::new(OWNER))
+            .collect_declaration_interface(&[&ast])
+            .unwrap();
+        let metadata = publish(&interface).unwrap();
+        for eager in [false, true] {
+            let caller = format!(
+                "module archive.client; mount archive.equalities.{{Duplicate,Produce,Pairs,Holder}}; {CLIENT}
+                 fn call(holder: &mut Holder<Feed>) -> Bool {{ holder.idle() }}"
+            );
+            let failures = consumer_errors(&metadata, &caller, eager);
+            assert!(failures.is_empty(), "eager={eager}: {failures:?}");
+            let wrong_type = caller.replace("-> Bool { holder.idle()", "-> Int { holder.idle()");
+            let failures = consumer_errors(&metadata, &wrong_type, eager);
+            assert!(
+                failures.iter().any(|error| error.starts_with("E400")),
+                "{failures:?}"
+            );
+        }
+    }
+}
+
+fn check_borrowed_input(implementation: &str) {
+    let provider = format!("{DECLARATIONS}{implementation}");
+    let mut ast = parse(&provider);
     let mut checker = TypeChecker::with_minimal_context();
     checker.register_primitives();
     checker.set_current_module_path(OWNER);
-    let diagnostics = errors(&mut checker, PROVIDER);
+    let diagnostics = errors(&mut checker, &provider);
     assert!(diagnostics.is_empty(), "provider: {diagnostics:?}");
     checker.commit_resolved_call_targets(&mut ast);
     let incorrect = CLIENT.replace("stored: self.stored", "stored: &self.tag");
