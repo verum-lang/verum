@@ -2156,7 +2156,7 @@ pub fn walk_where_predicate<V: Visitor>(visitor: &mut V, predicate: &WherePredic
             visit_child!(visitor, postcondition, Expr);
         }
         WherePredicateKind::ReceiverResults(_)
-        | WherePredicateKind::CallableResults(_) | WherePredicateKind::PureCallableResults(_) | WherePredicateKind::ProtocolPureCallableResults
+        | WherePredicateKind::CallableResults(_) | WherePredicateKind::PureCallableResults(_) | WherePredicateKind::ProtocolPureCallableResults | WherePredicateKind::CheckedPureWrites | WherePredicateKind::ProtocolPureWrites | WherePredicateKind::CheckedPureOutput
         | WherePredicateKind::ConsumedResults(_)
         | WherePredicateKind::ConsumedReceiverResults(_)
         | WherePredicateKind::ConsumedApplications(_) | WherePredicateKind::ImplementationReceiverApplications(_) | WherePredicateKind::DelegatedReceiverResults(_)

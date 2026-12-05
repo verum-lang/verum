@@ -450,6 +450,13 @@ impl CommitTables<'_> {
     }
 }
 
+fn commit_checked_pure_writes(func: &mut verum_ast::FunctionDecl, table: &CommitTables<'_>) {
+    if let Some((registry, _)) = table.inferred && registry.has_checked_pure_writes(func.span) {
+        let evidence = verum_ast::source_signature::PureWriteEvidence::supplied(func);
+        verum_ast::source_signature::set_pure_write_evidence(func, evidence);
+    }
+}
+
 fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitTables<'_>) {
     use verum_ast::decl::{ItemKind, TypeDeclBody};
     use verum_common::{List, Maybe};
@@ -464,6 +471,7 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                 }
             }
             ItemKind::Function(func) => {
+                commit_checked_pure_writes(func, table);
                 if let Some((registry,_)) = table.inferred && let Some(contract) = registry.receiver_write_contract(&func.name) {
                     verum_ast::source_signature::set_checked_receiver_writes(func,contract.clone());
                 }
@@ -519,6 +527,7 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                 }
                 for impl_item in impl_decl.items.iter_mut() {
                     if let verum_ast::decl::ImplItemKind::Function(func) = &mut impl_item.kind {
+                        commit_checked_pure_writes(func, table);
                         if verum_ast::source_signature::needs_pure_callable_results(func)
                             && let Some((registry, _)) = table.inferred
                             && let Some(conditions) = registry.checked_callable_results(func.span)
@@ -606,6 +615,13 @@ fn commit_resolved_in_protocol_items(
     for item in items {
         if let verum_ast::decl::ProtocolItemKind::Function { decl, default_impl } = &mut item.kind {
             if table.inferred.is_some() {
+                if decl.body.is_none() && default_impl.is_none() {
+                    if verum_ast::source_signature::needs_pure_write_evidence(decl) {
+                        verum_ast::source_signature::set_pure_write_evidence(decl, verum_ast::source_signature::PureWriteEvidence::Protocol);
+                    }
+                } else {
+                    commit_checked_pure_writes(decl, table);
+                }
                 verum_ast::source_signature::mark_protocol_pure_callable_results(decl);
             }
             if let Some((registry,_)) = table.inferred && let Some(contract) = registry.receiver_write_contract(&decl.name) {

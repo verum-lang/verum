@@ -8,6 +8,10 @@ mod semantic_identity;
 pub use semantic_identity::semantically_equal_signatures;
 mod scoped_borrows;
 pub use scoped_borrows::{ScopedBorrowOperands, scoped_borrow_operands, scoped_borrow_positions};
+mod nominal_pure_outputs;
+pub use nominal_pure_outputs::{NominalPureOutputs, can_supply_nominal_pure_output, source_supplies_pure_value};
+mod pure_writes;
+pub use pure_writes::{PureWriteEvidence, check_pure_write_evidence, needs_pure_write_evidence, pure_write_evidence, set_pure_write_evidence};
 mod callable_results;
 pub use callable_results::{checked_callable_results, needs_checked_callable_results, needs_pure_callable_results, has_protocol_pure_callable_results, mark_protocol_pure_callable_results, set_checked_callable_results};
 mod borrowed_callback_results;
@@ -80,6 +84,7 @@ pub struct SourceConstraintFeatures {
     pub receiver_results: bool,
     pub callable_results: bool,
     pub pure_callable_results: bool,
+    pub pure_writes: bool,
     pub consumed_results: bool,
     pub consumed_call_arguments: bool,
     pub consumed_applications: bool,
@@ -138,6 +143,7 @@ pub fn checked_receiver_results(
 /// executable may still carry an earlier, unelaborated source header.
 pub fn validate_published_source_signature(function: &FunctionDecl, is_method: bool) -> Result<()> {
     validate_source_signature(function, is_method)?;
+    check_pure_write_evidence(function, is_method)?;
     if !is_method
         && needs_checked_receiver_results(function)
         && checked_receiver_results(function).is_none()
@@ -406,6 +412,20 @@ pub fn validate_source_type_declaration(declaration: &crate::TypeDecl) -> Result
 pub fn validate_protocol_pure_callable_results(declaration: &crate::TypeDecl) -> Result<()> {
     if let crate::TypeDeclBody::Protocol(body) | crate::TypeDeclBody::Coinductive(body) = &declaration.body {
         for item in &body.items {
+            if let crate::decl::ProtocolItemKind::Function { decl, .. } = &item.kind {
+                let expected = if body.declared_default_methods.contains(&decl.name.name) {
+                    PureWriteEvidence::supplied(decl)
+                } else {
+                    PureWriteEvidence::Protocol
+                };
+                let evidence = pure_write_evidence(decl);
+                // An abstract protocol imposes an obligation on its future
+                // implementation. Older abstract headers supply no body.
+                let abstract_requirement = expected == PureWriteEvidence::Protocol && evidence.is_none();
+                if needs_pure_write_evidence(decl) && evidence != Some(expected) && !abstract_requirement {
+                    return Err(format!("{} lacks its declared purity contract; rebuild from source", decl.name.name).into());
+                }
+            }
             if let crate::decl::ProtocolItemKind::Function { decl, .. } = &item.kind
                 && needs_pure_callable_results(decl) != has_protocol_pure_callable_results(decl)
             {
@@ -579,7 +599,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
         clause.predicates.iter().any(|predicate| matches!(&predicate.kind,
             crate::ty::WherePredicateKind::Type { bounds, .. }
                 if bounds.iter().any(|bound| matches!(bound.kind, crate::ty::TypeBoundKind::Equality(_))))));
-    if !needs.uses_scoped_borrows && !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
+    if !needs_pure_write_evidence(function) && !needs.uses_pure_writes && !needs.uses_scoped_borrows && !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
         && !needs.uses_tuple_inputs && !needs.uses_callable_inputs && !needs.uses_pure_callables && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_nested_callback_results && !needs.uses_captured_callback_results && !needs.uses_consumed_factory_result && !needs.uses_receiver_writes && !needs.uses_borrowed_parameter_results
         && !needs.uses_static_borrowed_parameter_results && !needs.uses_implementation_parameter_results && !needs.uses_forwarded_borrowed_call
@@ -684,6 +704,7 @@ struct SignatureScan {
     uses_receiver_result: bool,
     uses_callable_result: bool,
     uses_pure_callable_result: bool,
+    uses_pure_writes: bool,
     uses_consumed_result: bool,
     uses_consumed_call_arguments: bool,
     uses_consumed_applications: bool,
@@ -730,6 +751,7 @@ impl SignatureScan {
             receiver_results: self.uses_receiver_result,
             callable_results: self.uses_callable_result,
             pure_callable_results: self.uses_pure_callable_result,
+            pure_writes: self.uses_pure_writes,
             consumed_results: self.uses_consumed_result,
             consumed_call_arguments: self.uses_consumed_call_arguments,
             consumed_applications: self.uses_consumed_applications,
@@ -773,6 +795,7 @@ impl SignatureScan {
             uses_receiver_result: false,
             uses_callable_result: false,
             uses_pure_callable_result: false,
+            uses_pure_writes: false,
             uses_consumed_result: false,
             uses_consumed_call_arguments: false,
             uses_consumed_applications: false,
@@ -1065,6 +1088,9 @@ impl Visitor for SignatureScan {
             | WherePredicateKind::ProtocolPureCallableResults => {
                 self.fail("a callable-result requirement belongs to a function's generic where clause");
             }
+            WherePredicateKind::CheckedPureWrites | WherePredicateKind::ProtocolPureWrites | WherePredicateKind::CheckedPureOutput => {
+                self.fail("a pure write contract belongs to a function's generic where clause");
+            }
             WherePredicateKind::ReceiverWrites(_) => self.fail("a receiver write contract belongs to its callable declaration"),
             WherePredicateKind::ConsumedFactoryResult(_) => self.fail("a selected static factory belongs to a method declaration"),
             WherePredicateKind::SharedReceiverOrigin(_) => {
@@ -1198,6 +1224,7 @@ impl Visitor for SignatureScan {
             self.context(context);
         }
         if let Some(clause) = &function.generic_where_clause {
+            let mut saw_pure_writes = false;
             let mut saw_receiver_results = false;
             let mut saw_callable_results = false;
             let mut saw_consumed_results = false;
@@ -1232,6 +1259,12 @@ impl Visitor for SignatureScan {
                         self.fail("invalid or duplicate receiver-result requirement in the function telescope");
                     }
                     saw_receiver_results = true;
+                } else if matches!(predicate.kind, WherePredicateKind::CheckedPureWrites | WherePredicateKind::ProtocolPureWrites | WherePredicateKind::CheckedPureOutput) {
+                    self.uses_pure_writes = true;
+                    if saw_pure_writes || !pure_writes::valid_evidence_scope(function, &predicate.kind) {
+                        self.fail("unexpected or duplicate pure write contract");
+                    }
+                    saw_pure_writes = true;
                 } else if matches!(predicate.kind, WherePredicateKind::ProtocolPureCallableResults) {
                     if saw_callable_results || !needs_pure_callable_results(function) {
                         self.fail("invalid or duplicate protocol callable-result contract");
@@ -1959,6 +1992,9 @@ fn scan_source_associated_implementation(
                 }
                 let nominal_depth = scan.nominal_depth;
                 let inherent = matches!(declaration.kind, ImplKind::Inherent(_));
+                if pure_write_evidence(function) == Some(PureWriteEvidence::Protocol) {
+                    return Err("a selected implementation cannot supply a protocol purity requirement".into());
+                }
                 if has_protocol_pure_callable_results(function) {
                     return Err("a selected implementation cannot publish a protocol-selection contract".into());
                 }

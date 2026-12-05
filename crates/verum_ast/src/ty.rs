@@ -1538,6 +1538,14 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
     /// The concrete implementation of this protocol factory is selected by
     /// the caller. Its result may depend on the selected callback's storage.
     ProtocolPureCallableResults,
+    /// A checked body supplies a pure computation after resolving its assignment targets.
+    CheckedPureWrites,
+    /// A protocol imposes this requirement on the selected implementation.
+    ProtocolPureWrites,
+    /// A callable supplied to a client, stored through its reference or
+    /// passed to its callback satisfies the declared pure function domain.
+    /// The provider's own body can perform observable operations.
+    CheckedPureOutput,
 }
 
 /// The receiver is a postfix type tree. A nominal takes its ordered children

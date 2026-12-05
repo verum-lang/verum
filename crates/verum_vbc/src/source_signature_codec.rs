@@ -52,11 +52,11 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::PURE_CALLABLE_RESULTS_VERSION {
+    if minor >= crate::format::CHECKED_PURE_WRITES_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
-    if features.pure_callable_results {
+    if minor < crate::format::PURE_CALLABLE_RESULTS_VERSION && features.pure_callable_results {
         return Err(VbcError::Deserialization(
             "pure callable result requirements require VBC 2.134; rebuild from source".into(),
         ));
@@ -202,6 +202,9 @@ fn check_constraint_version(
             "receiver write bounds require VBC 2.114; rebuild from source".into(),
         ));
     }
+    if features.pure_writes {
+        return Err(VbcError::Deserialization("checked pure writes require VBC 2.135; rebuild from source".into()));
+    }
     Ok(())
 }
 
@@ -209,6 +212,8 @@ pub(crate) fn decode(bytes: &[u8], is_method: bool, minor: u16) -> VbcResult<Fun
     let signature = decode_payload(bytes, |signature| {
         verum_ast::source_signature::validate_source_signature(signature, is_method)
     })?;
+    verum_ast::source_signature::check_pure_write_evidence(&signature, is_method)
+        .map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
     if verum_ast::source_signature::needs_pure_callable_results(&signature) {
         if minor < crate::format::PURE_CALLABLE_RESULTS_VERSION {
             return Err(VbcError::Deserialization(
@@ -267,9 +272,16 @@ pub(crate) fn decode_implementation(
             source.declaration().map(|_| ())
         },
     )?;
+    let implementation = source.declaration().map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
+    for item in &implementation.items {
+        if let verum_ast::decl::ImplItemKind::Function(function) = &item.kind {
+            verum_ast::source_signature::check_pure_write_evidence(function, false)
+                .map_err(|reason| VbcError::Deserialization(reason.to_string()))?;
+        }
+    }
     check_constraint_version(minor, || {
         verum_ast::source_signature::implementation_constraint_features(
-            &source.declaration()?,
+            &implementation,
         )
     })?;
     Ok(source)

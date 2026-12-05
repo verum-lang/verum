@@ -12000,6 +12000,25 @@ impl TypeChecker {
         // NOTE: E321 unbounded recursion check was moved to BEFORE body inference
         // to prevent stack overflow during type checking of infinitely-recursive functions.
 
+        if func.body.is_some() {
+            let scope = self.current_module_path.as_str();
+            let supplies_purity = func.is_pure || func.is_meta
+                || verum_ast::source_signature::source_supplies_pure_value(func, scope, |owner, name| {
+                    let target = if name == "Self" {
+                        match self.current_self_type.as_ref()? {
+                            Type::Named { path, .. } => self.path_to_string(path),
+                            Type::Generic { name, .. } => name.clone(),
+                            _ => return None,
+                        }
+                    } else if owner == scope || name.contains('.') {
+                        name.into()
+                    } else {
+                        verum_common::qualified_name::qualify_module_name(owner, name)
+                    };
+                    self.declaring_source_type_declaration(target.as_str())
+                });
+            if supplies_purity { self.type_registry.record_checked_pure_writes(func.span); }
+        }
         Ok(final_func_type)
     }
 

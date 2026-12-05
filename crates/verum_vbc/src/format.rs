@@ -225,7 +225,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.131 checks scoped parameter borrows on declarations and overrides.
 /// VBC 2.133 retains named inputs in tuple declarations.
 /// VBC 2.134 enforces storage requirements on values returned by pure callbacks.
-pub const VERSION_MINOR: u16 = 134;
+/// VBC 2.135 records checked purity after resolving projected writes.
+pub const VERSION_MINOR: u16 = 135;
+pub const CHECKED_PURE_WRITES_VERSION: u16 = 135;
 pub const PURE_CALLABLE_RESULTS_VERSION: u16 = 134;
 pub const DEPENDENT_TUPLE_INPUTS_VERSION: u16 = 133;
 pub const SCOPED_RECEIVER_VERSION: u16 = 132;

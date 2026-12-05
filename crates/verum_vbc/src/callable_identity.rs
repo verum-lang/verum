@@ -6,6 +6,50 @@ use verum_common::{Map, Text};
 /// not acquire source identity from their linkage spelling. Parent IDs are
 /// absolute IDs in the containing module, never relative to `func_id_base`.
 pub fn validate_module(module: &VbcModule) -> Result<(), Text> {
+    let mut pure_outputs = verum_ast::source_signature::NominalPureOutputs::new(&module.declaration_type_bindings, false);
+    for descriptor in &module.types {
+        let owner = crate::module::declaration_origin(&module.name, descriptor.origin_module, |id| module.strings.get(id))?;
+        if let Some(declaration) = &descriptor.source_declaration {
+            let key = verum_common::qualified_name::qualify_module_name(owner, declaration.name.as_str());
+            pure_outputs.add(key, declaration);
+        } else {
+            use crate::types::{TypeKind, TypeRef};
+            let Some(name) = module.strings.get(descriptor.name) else { continue; };
+            let mut fields = verum_common::List::new();
+            let mut complete = true;
+            let mut add = |source: Option<&str>, storage: Option<&TypeRef>| {
+                // Generic arguments have already been visited at the application.
+                if matches!(storage, Some(TypeRef::Generic(_))) { return; }
+                let recovered;
+                let spelling = match source.filter(|s| !s.is_empty()) {
+                    Some(source) => source,
+                    None => {
+                        let Some(ty) = storage else { complete = false; return; };
+                        recovered = module.display_type_ref(ty);
+                        &recovered
+                    }
+                };
+                match verum_fast_parser::FastParser::new().parse_descriptor_type_str(spelling, verum_ast::FileId::new(0)) {
+                    Ok(ty) => fields.push(ty),
+                    Err(_) => complete = false,
+                }
+            };
+            match descriptor.kind {
+                TypeKind::Alias => add(descriptor.alias_target_name.and_then(|id| module.strings.get(id)), descriptor.alias_target.as_ref()),
+                TypeKind::Sum => {
+                    for variant in &descriptor.variants {
+                        if variant.fields.is_empty() && variant.kind != crate::types::VariantKind::Unit { add(None, variant.payload.as_ref()); }
+                        for field in &variant.fields {
+                            add(module.strings.get(field.type_name), field.declaration_type.as_ref().or(Some(&field.type_ref)));
+                        }
+                    }
+                }
+                _ => continue,
+            }
+            pure_outputs.add_archived_storage(verum_common::qualified_name::qualify_module_name(owner, name), fields,
+                descriptor.type_params.iter().filter_map(|p| module.strings.get(p.name).map(Text::from)).collect(), complete);
+        }
+    }
     let mut functions: Map<u32, &FunctionDescriptor> = Map::new();
     for function in &module.functions {
         if let Some(previous) = functions.insert(function.id.0, function)
@@ -15,6 +59,27 @@ pub fn validate_module(module: &VbcModule) -> Result<(), Text> {
         }
     }
     for function in &module.functions {
+        if function.optimization_hints.is_pure && !function.source_signature.as_ref().is_some_and(|signature|
+            signature.is_pure && verum_ast::source_signature::pure_write_evidence(signature)
+                == Some(verum_ast::source_signature::PureWriteEvidence::Body)) {
+            return Err("a pure optimization hint lacks checked pure write evidence; rebuild from source".into());
+        }
+        if let Some(signature) = &function.source_signature {
+            let abstract_requirement = function.parent_type.and_then(|id| module.get_type(id))
+                .and_then(|ty| ty.source_declaration.as_ref())
+                .is_some_and(|ty| {
+                    use verum_ast::decl::{ProtocolItemKind, TypeDeclBody};
+                    let (TypeDeclBody::Protocol(body) | TypeDeclBody::Coinductive(body)) = &ty.body else { return false; };
+                    !body.declared_default_methods.contains(&signature.name.name) && body.items.iter().any(|item|
+                        matches!(&item.kind, ProtocolItemKind::Function { decl, .. } if decl == signature))
+                });
+            verum_ast::source_signature::check_pure_write_evidence(signature, abstract_requirement)?;
+            let receiver = function.parent_type.and_then(|id| module.get_type(id)).and_then(|ty| {
+                let owner = crate::module::declaration_origin(&module.name, ty.origin_module, |id| module.strings.get(id)).ok()?;
+                Some(verum_common::qualified_name::qualify_module_name(owner, module.strings.get(ty.name)?))
+            });
+            pure_outputs.check(declaring_module(module, function)?, signature, receiver.as_ref().map(Text::as_str), abstract_requirement)?;
+        }
         let Some(identity) = &function.declaration_identity else { continue; };
         let signature = function.source_signature.as_ref()
             .ok_or_else(|| Text::from("callable declaration identity has no source signature"))?;

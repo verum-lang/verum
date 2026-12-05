@@ -139,6 +139,7 @@ pub struct TypeRegistry {
     checked_receiver_result_bodies: Set<Span>,
     callable_result_conditions: Map<Span, List<verum_ast::ty::CallableResultCondition>>,
     checked_callable_result_bodies: Set<Span>,
+    checked_pure_write_bodies: Set<Span>,
     consumed_result_conditions: Map<Span, List<verum_ast::ty::ConsumedResultCondition>>,
     checked_consumed_result_bodies: Set<Span>,
     checked_result_factories: Map<Span, Option<verum_ast::source_signature::ResultFactory>>,
@@ -466,6 +467,14 @@ impl TypeRegistry {
             self.checked_callable_result_bodies.remove(&function);
             self.callable_result_conditions.remove(&function);
         }
+    }
+
+    pub(crate) fn record_checked_pure_writes(&mut self, span: Span) {
+        if !span.is_empty() { self.checked_pure_write_bodies.insert(span); }
+    }
+
+    pub(crate) fn has_checked_pure_writes(&self, span: Span) -> bool {
+        self.checked_pure_write_bodies.contains(&span)
     }
 
     pub(crate) fn checked_callable_results(&self, function: Span) -> Option<&[verum_ast::ty::CallableResultCondition]> {
@@ -930,6 +939,7 @@ impl TypeRegistry {
         self.context_providers.clear();
         self.consuming_receivers.clear();
         self.projected_writes.clear();
+        self.checked_pure_write_bodies.clear();
         self.var_types.clear();
         self.func_return_types.clear();
     }

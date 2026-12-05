@@ -343,6 +343,9 @@ impl TypeChecker {
                     if matches!(predicate.kind, verum_ast::ty::WherePredicateKind::ImplementationParameterResults(_)
                         | verum_ast::ty::WherePredicateKind::PureCallableResults(_)
                         | verum_ast::ty::WherePredicateKind::ProtocolPureCallableResults
+                        | verum_ast::ty::WherePredicateKind::CheckedPureWrites
+                        | verum_ast::ty::WherePredicateKind::ProtocolPureWrites
+                        | verum_ast::ty::WherePredicateKind::CheckedPureOutput
                         | verum_ast::ty::WherePredicateKind::BorrowedCallbackResults(_) | verum_ast::ty::WherePredicateKind::RetainedCallbackResults(_) | verum_ast::ty::WherePredicateKind::NestedCallbackResults(_) | verum_ast::ty::WherePredicateKind::CapturedCallbackResults { .. } | verum_ast::ty::WherePredicateKind::ConsumedFactoryResult(_) | verum_ast::ty::WherePredicateKind::ReceiverWrites(_)) {
                         continue;
                     }

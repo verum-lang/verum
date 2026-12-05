@@ -1,4 +1,6 @@
 //! A current sidecar must not turn absent archive call obligations into none.
+#[path = "fixtures/pure_assignment_contracts.rs"]
+mod pure_assignment_contracts;
 #[path = "fixtures/dependent_tuple_inputs.rs"]
 mod dependent_tuple_inputs;
 #[path = "fixtures/declared_index_functions.rs"]

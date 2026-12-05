@@ -44,7 +44,8 @@ mod source_signature_wire;
 // Schema 39 enforces scoped input borrows when replaying protocol declarations.
 // Schema 40 checks receiver borrow contracts when replaying declarations.
 // Schema 41 enforces result storage requirements inferred for pure callbacks.
-pub const CORE_METADATA_VERSION: u32 = 41;
+// Schema 42 requires checked assignment storage on exported purity contracts.
+pub const CORE_METADATA_VERSION: u32 = 42;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";
@@ -146,10 +147,49 @@ fn validate_metadata_descriptors(metadata: &CoreMetadata) -> Result<(), Text> {
 /// Build the owner index once; admission never guesses quantifiers from a
 /// nominal type's arity or from runtime parameter spellings.
 pub fn validate_source_callable_owners(metadata: &CoreMetadata) -> Result<(), Text> {
+    let mut pure_outputs = verum_ast::source_signature::NominalPureOutputs::new(&metadata.declaration_type_bindings, true);
+    for descriptor in metadata.types.values() {
+        if let Some(declaration) = &descriptor.source_declaration {
+            pure_outputs.add(nominal_declaring_key(descriptor), declaration);
+        } else {
+            let mut fields = List::new();
+            let mut complete = true;
+            let mut add = |spelling: &str| {
+                if let Ok(ty) = verum_fast_parser::FastParser::new()
+                    .parse_descriptor_type_str(spelling, verum_ast::FileId::new(0)) {
+                    fields.push(ty);
+                } else { complete = false; }
+            };
+            match &descriptor.kind {
+                TypeDescriptorKind::Alias { target } => add(target.as_str()),
+                TypeDescriptorKind::Variant { cases } => {
+                    for case in cases {
+                        match &case.payload {
+                            Some(VariantPayload::Tuple(items)) => { for item in items { add(item); } }
+                            Some(VariantPayload::Record(items)) => { for item in items { add(&item.ty); } }
+                            None => {}
+                        }
+                    }
+                }
+                _ => continue,
+            }
+            pure_outputs.add_archived_storage(nominal_declaring_key(descriptor), fields,
+                descriptor.generic_params.iter().map(|p| p.name.clone()).collect(), complete);
+        }
+    }
     // Keep references to pending signatures. Implementation declarations are
     // decoded one at a time, including for large multi-module archives.
     let mut pending = std::collections::HashMap::new();
     for descriptor in metadata.functions.values() {
+        if let Some(signature) = &descriptor.source_signature {
+            let scope = descriptor.origin_module_path.as_ref().unwrap_or(&descriptor.module_path);
+            let abstract_requirement = descriptor.parent_type.as_ref().is_some_and(|parent| {
+                protocol_declares_signature(metadata, &[parent], signature, false)
+                    && !protocol_declares_signature(metadata, &[parent], signature, true)
+            });
+            verum_ast::source_signature::check_pure_write_evidence(signature, abstract_requirement)?;
+            pure_outputs.check(scope, signature, descriptor.parent_type.as_ref().map(Text::as_str), abstract_requirement)?;
+        }
         let (Some(signature), Some(parent)) = (&descriptor.source_signature, &descriptor.parent_type) else { continue };
         let target = metadata.types.get(parent).ok_or_else(|| Text::from("source method has no declared parent type"))?;
         if matches!(target.kind, TypeDescriptorKind::Protocol { .. })
@@ -174,6 +214,10 @@ pub fn validate_source_callable_owners(metadata: &CoreMetadata) -> Result<(), Te
         }
         let inherent = matches!(declaration.kind, verum_ast::decl::ImplKind::Inherent(_));
         for item in declaration.items {
+            if let verum_ast::decl::ImplItemKind::Function(method) = &item.kind {
+                verum_ast::source_signature::check_pure_write_evidence(method, false)?;
+                pure_outputs.check(&origin, method, Some(target.as_str()), false)?;
+            }
             if let verum_ast::decl::ImplItemKind::Function(method) = &item.kind
                 && (verum_ast::source_signature::needs_checked_consumed_results(method)
                     || verum_ast::source_signature::needs_checked_parameter_writes(method))
