@@ -85,7 +85,7 @@ public type CycleIter<I: Clone> is { orig: I, iter: I };
 public type ScanIter<I, St, F> is { iter: I, state: St, f: F };
 
 /// Intersperse iterator adapter (forward declaration).
-public type IntersperseIter<I: Iterator> is { iter: I, separator: I.Item, next_sep: Bool, started: Bool };
+public type IntersperseIter<I: Iterator> is { iter: I, separator: I.Item, buffered: Maybe<I.Item>, started: Bool };
 
 /// Chunks iterator adapter (forward declaration).
 public type ChunksIter<I> is { iter: I, size: Int, done: Bool };
@@ -103,7 +103,7 @@ public type MapWhileIter<I, F> is { iter: I, f: F };
 
 /// IntersperseWith iterator adapter (forward declaration).
 /// Like intersperse but generates separator lazily via closure.
-public type IntersperseWithIter<I: Iterator, G> is { iter: I, separator_fn: G, next_sep: Bool, started: Bool };
+public type IntersperseWithIter<I: Iterator, G> is { iter: I, separator_fn: G, buffered: Maybe<I.Item>, started: Bool };
 
 /// Pairwise iterator adapter (forward declaration).
 /// Yields consecutive overlapping pairs: (a,b), (b,c), (c,d), ...
@@ -368,7 +368,7 @@ public type Iterator is protocol {
 
     /// Insert separator between each pair of elements.
     fn intersperse(self, separator: Self.Item) -> IntersperseIter<Self> {
-        IntersperseIter { iter: self, separator: separator, next_sep: false, started: false }
+        IntersperseIter { iter: self, separator: separator, buffered: Maybe.None, started: false }
     }
 
     // =========================================================================
@@ -897,7 +897,7 @@ public type Iterator is protocol {
     /// Returns an iterator that inserts separators between elements,
     /// generating each separator lazily via a closure.
     fn intersperse_with<G: fn() -> Self.Item>(self, separator_fn: G) -> IntersperseWithIter<Self, G> {
-        IntersperseWithIter { iter: self, separator_fn: separator_fn, next_sep: false, started: false }
+        IntersperseWithIter { iter: self, separator_fn: separator_fn, buffered: Maybe.None, started: false }
     }
 
     // =========================================================================
@@ -1328,7 +1328,7 @@ implement<I: FusedIterator> FusedIterator for DedupIter<I> where I.Item: Eq + Cl
 implement<I: FusedIterator, F: fn(&I.Item)> FusedIterator for InspectIter<I, F> {}
 
 /// IntersperseIter is fused if the inner iterator is fused.
-implement<I: FusedIterator> FusedIterator for IntersperseIter<I> {}
+implement<T: Clone, I: FusedIterator<Item = T>> FusedIterator for IntersperseIter<I> {}
 
 /// StepByIter is fused if the inner iterator is fused.
 implement<I: FusedIterator> FusedIterator for StepByIter<I> {}
@@ -1352,7 +1352,7 @@ implement<T: IntoIterator<IntoIter = U>, I: FusedIterator<Item = T>, U: Iterator
 implement<T, A: FusedIterator<Item = T>, B: FusedIterator<Item = T>> FusedIterator for InterleaveIter<A, B> {}
 
 /// IntersperseWithIter is fused if inner iterator is fused.
-implement<I: FusedIterator, G: fn() -> I.Item> FusedIterator for IntersperseWithIter<I, G> {}
+implement<T, I: FusedIterator<Item = T>, G: fn() -> T> FusedIterator for IntersperseWithIter<I, G> {}
 
 /// CycleIter is always fused (empty cycles return Maybe.None forever, non-empty never return Maybe.None).
 implement<I: Clone + Iterator> FusedIterator for CycleIter<I> {}
@@ -2544,38 +2544,56 @@ implement<I: Iterator> Iterator for ChunksIter<I> {
     }
 }
 
-implement<I: Iterator> Iterator for IntersperseIter<I> {
-    type Item = I.Item;
-
-    fn next(&mut self) -> Maybe<I.Item> {
-        if self.started && self.next_sep {
-            self.next_sep = false;
-            Maybe.Some(self.separator)
-        } else {
-            match self.iter.next() {
-                Maybe.Some(v) => {
-                    self.started = true;
-                    self.next_sep = true;
-                    Maybe.Some(v)
-                },
-                Maybe.None => Maybe.None,
-            }
+fn separator_before_item<T, I: Iterator<Item = T>>(
+    source: &mut I, buffered: &mut Maybe<T>, started: &mut Bool,
+) -> Bool {
+    if buffered.is_none() {
+        let empty: Maybe<T> = @intrinsic("replace", buffered, source.next());
+        core.base.memory.drop(empty);
+        if buffered.is_some() {
+            if *started { return true; }
+            *started = true;
         }
+    }
+    false
+}
+
+fn interspersed_count(n: Int, started: Bool, buffered: Bool) -> Maybe<Int> {
+    let separators = if started || n == 0 { n } else { n - 1 };
+    match n.checked_add(separators) {
+        Maybe.Some(total) => if buffered { total.checked_add(1) } else { Maybe.Some(total) },
+        Maybe.None => Maybe.None,
+    }
+}
+
+fn interspersed_hint(hint: (Int, Maybe<Int>), started: Bool, buffered: Bool) -> (Int, Maybe<Int>) {
+    let lower = match interspersed_count(hint.0, started, buffered) {
+        Maybe.Some(total) => total,
+        Maybe.None => Int.max_value(),
+    };
+    let upper = match hint.1 {
+        Maybe.Some(n) => interspersed_count(n, started, buffered),
+        Maybe.None => Maybe.None,
+    };
+    (lower, upper)
+}
+
+fn advance_intersperse<T: Clone, I: Iterator<Item = T>>(
+    source: &mut I, separator: &T, buffered: &mut Maybe<T>, started: &mut Bool,
+) -> Maybe<T> {
+    if separator_before_item<T, I>(source, buffered, started) { return Maybe.Some(separator.clone()); }
+    @intrinsic("replace", buffered, Maybe.None)
+}
+
+implement<T: Clone, I: Iterator<Item = T>> Iterator for IntersperseIter<I> {
+    type Item = T;
+
+    fn next(&mut self) -> Maybe<T> {
+        advance_intersperse<T, I>(&mut self.iter, &self.separator, &mut self.buffered, &mut self.started)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
-        let (lower, upper) = self.iter.size_hint();
-        // Add pending separator if we have one queued
-        let pending = if self.started && self.next_sep { 1 } else { 0 };
-        let intersperse_lower = if lower == 0 { 0 } else { lower * 2 - 1 };
-        let intersperse_upper = match upper {
-            Maybe.Some(u) => if u == 0 { Maybe.Some(0) } else { Maybe.Some(u * 2 - 1) },
-            Maybe.None => Maybe.None,
-        };
-        (intersperse_lower + pending, match intersperse_upper {
-            Maybe.Some(u) => Maybe.Some(u + pending),
-            Maybe.None => Maybe.None,
-        })
+        interspersed_hint(self.iter.size_hint(), self.started, self.buffered.is_some())
     }
 }
 
@@ -2596,37 +2614,22 @@ implement<I: Iterator, B, F: fn(I.Item) -> Maybe<B>> Iterator for MapWhileIter<I
     }
 }
 
-implement<I: Iterator, G: fn() -> I.Item> Iterator for IntersperseWithIter<I, G> {
-    type Item = I.Item;
+fn advance_separator_factory<T, I: Iterator<Item = T>, G: fn() -> T>(
+    source: &mut I, factory: &G, buffered: &mut Maybe<T>, started: &mut Bool,
+) -> Maybe<T> {
+    if separator_before_item<T, I>(source, buffered, started) { return Maybe.Some((*factory)()); }
+    @intrinsic("replace", buffered, Maybe.None)
+}
 
-    fn next(&mut self) -> Maybe<I.Item> {
-        if self.started && self.next_sep {
-            self.next_sep = false;
-            Maybe.Some((self.separator_fn)())
-        } else {
-            match self.iter.next() {
-                Maybe.Some(v) => {
-                    self.started = true;
-                    self.next_sep = true;
-                    Maybe.Some(v)
-                },
-                Maybe.None => Maybe.None,
-            }
-        }
+implement<T, I: Iterator<Item = T>, G: fn() -> T> Iterator for IntersperseWithIter<I, G> {
+    type Item = T;
+
+    fn next(&mut self) -> Maybe<T> {
+        advance_separator_factory<T, I, G>(&mut self.iter, &self.separator_fn, &mut self.buffered, &mut self.started)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
-        let (lower, upper) = self.iter.size_hint();
-        let pending = if self.started && self.next_sep { 1 } else { 0 };
-        let intersperse_lower = if lower == 0 { 0 } else { lower * 2 - 1 };
-        let intersperse_upper = match upper {
-            Maybe.Some(u) => if u == 0 { Maybe.Some(0) } else { Maybe.Some(u * 2 - 1) },
-            Maybe.None => Maybe.None,
-        };
-        (intersperse_lower + pending, match intersperse_upper {
-            Maybe.Some(u) => Maybe.Some(u + pending),
-            Maybe.None => Maybe.None,
-        })
+        interspersed_hint(self.iter.size_hint(), self.started, self.buffered.is_some())
     }
 }
 
@@ -4285,8 +4288,8 @@ implement<I: Iterator> IntoIterator for ChunksIter<I> {
     fn into_iter(self) -> ChunksIter<I> { self }
 }
 
-implement<I: Iterator> IntoIterator for IntersperseIter<I> {
-    type Item = I.Item;
+implement<T: Clone, I: Iterator<Item = T>> IntoIterator for IntersperseIter<I> {
+    type Item = T;
     type IntoIter = IntersperseIter<I>;
     fn into_iter(self) -> IntersperseIter<I> { self }
 }
@@ -4297,8 +4300,8 @@ implement<I: Iterator, B, F: fn(I.Item) -> Maybe<B>> IntoIterator for MapWhileIt
     fn into_iter(self) -> MapWhileIter<I, F> { self }
 }
 
-implement<I: Iterator, G: fn() -> I.Item> IntoIterator for IntersperseWithIter<I, G> {
-    type Item = I.Item;
+implement<T, I: Iterator<Item = T>, G: fn() -> T> IntoIterator for IntersperseWithIter<I, G> {
+    type Item = T;
     type IntoIter = IntersperseWithIter<I, G>;
     fn into_iter(self) -> IntersperseWithIter<I, G> { self }
 }

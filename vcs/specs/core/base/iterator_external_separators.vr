@@ -1,0 +1,35 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, separators, clone, ownership
+module public_separator_external;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Clone;
+type Stored is { value: &Int };
+implement Clone for Stored {
+    fn clone(&self) -> Stored { Stored { value: self.value } }
+}
+type RefSource is { first: &Int, last: &Int, position: Int };
+implement Iterator for RefSource {
+    type Item = Stored;
+    fn next(&mut self) -> Maybe<Stored> {
+        self.position += 1;
+        match self.position {
+            1 => Maybe.Some(Stored { value: self.first }),
+            2 => Maybe.Some(Stored { value: self.last }),
+            _ => Maybe.None,
+        }
+    }
+}
+fn probe_stored_reference() -> Int {
+    let first=3;
+    let last=6;
+    let separator=64;
+    let mut cursor=(RefSource { first: &first, last: &last, position: 0 }).intersperse(Stored { value: &separator });
+    let mut total=0;
+    while let Maybe.Some(entry) = cursor.next() { total += *entry.value; }
+    total
+}
+fn main() { assert_eq(probe_stored_reference(), 73); }

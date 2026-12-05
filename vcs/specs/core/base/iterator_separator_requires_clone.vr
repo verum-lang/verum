@@ -1,0 +1,12 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E405
+// @tags: iterator, clone
+module public_separator_needs_clone;
+mount core.base.iterator.{Iterator, once};
+type Piece is { id: Int };
+fn needs_clone() {
+    let mut cursor = once(Piece { id: 2 }).intersperse(Piece { id: 9 });
+    let item = cursor.next();
+}

@@ -1,0 +1,36 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, separators, factory
+module public_separator_factory_loop;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+static mut SEPARATORS: Int = 0;
+static mut POLLS: Int = 0;
+type Sequence is { left: Int };
+implement Iterator for Sequence {
+    type Item=Int;
+    fn next(&mut self)->Maybe<Int> {
+        unsafe { POLLS += 1; }
+        if self.left==0 { return Maybe.None; }
+        let value=self.left;
+        self.left-=1;
+        Maybe.Some(value)
+    }
+}
+fn separator()->Int { unsafe { SEPARATORS+=1; } 7 }
+fn digits(length:Int)->Int {
+    let mut cursor=(Sequence{left:length}).intersperse_with(separator);
+    let mut n=0;
+    while let Maybe.Some(item)=cursor.next() { n=10*n+item; }
+    n
+}
+fn probe_factory()->Int {
+    unsafe { SEPARATORS=0; POLLS=0; }
+    let empty=digits(0);
+    let one=digits(1);
+    let several=digits(3);
+    if empty==0 && one==1 && several==37271 && unsafe { SEPARATORS==2 && POLLS==7 } { 73 } else { 0 }
+}
+fn main() {assert_eq(probe_factory(),73);}

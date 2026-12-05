@@ -1,0 +1,118 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, separators, clone, ownership
+module public_separator_plain;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.memory.drop;
+mount core.base.protocols.{Clone, Drop};
+static mut COPIES: Int = 0;
+static mut DROPS: Int = 0;
+static mut WEIGHTS: Int = 0;
+type affine Item is { value: Int };
+implement Clone for Item {
+    fn clone(&self) -> Item {
+        unsafe { COPIES += 1; }
+        Item { value: self.value + 10 }
+    }
+}
+implement Drop for Item {
+    fn drop(&mut self) { unsafe { DROPS += 1; WEIGHTS += self.value; } }
+}
+type Sequence is { position: Int, limit: Int };
+implement Iterator for Sequence {
+    type Item = Item;
+    fn next(&mut self) -> Maybe<Item> {
+        if self.position == self.limit { return Maybe.None; }
+        self.position += 1;
+        Maybe.Some(Item { value: self.position })
+    }
+    fn size_hint(&self) -> (Int, Maybe<Int>) {
+        let n = self.limit - self.position;
+        (n, Maybe.Some(n))
+    }
+}
+fn item_code(element: Maybe<Item>) -> Int {
+    let value = match element.as_ref() { Maybe.Some(item) => item.value, Maybe.None => -1 };
+    drop(element);
+    value
+}
+fn exact(hint: (Int, Maybe<Int>), n: Int) -> Bool {
+    hint.0 == n && match hint.1 { Maybe.Some(upper) => upper == n, Maybe.None => false }
+}
+fn reset() { unsafe { COPIES = 0; DROPS = 0; WEIGHTS = 0; } }
+fn probe_separators() -> Int {
+    reset();
+    let mut cursor = (Sequence { position: 0, limit: 3 }).intersperse(Item { value: 7 });
+    let initial = exact(cursor.size_hint(), 5);
+    let a = item_code(cursor.next());
+    let remaining = exact(cursor.size_hint(), 4);
+    let b = item_code(cursor.next());
+    let buffered = exact(cursor.size_hint(), 3);
+    let c = item_code(cursor.next());
+    let d = item_code(cursor.next());
+    let e = item_code(cursor.next());
+    let end = item_code(cursor.next());
+    drop(cursor);
+    if initial && remaining && buffered && a == 1 && b == 17 && c == 2 && d == 17 && e == 3 && end == -1
+        && unsafe { COPIES == 2 && DROPS == 6 && WEIGHTS == 47 } { 73 } else { 0 }
+}
+fn probe_single() -> Int {
+    reset();
+    let mut cursor = (Sequence { position: 0, limit: 1 }).intersperse(Item { value: 7 });
+    let first = item_code(cursor.next());
+    let end = item_code(cursor.next());
+    drop(cursor);
+    if first == 1 && end == -1 && unsafe { COPIES == 0 && DROPS == 2 && WEIGHTS == 8 } { 73 } else { 0 }
+}
+fn probe_drop_buffer() -> Int {
+    reset();
+    let mut cursor = (Sequence { position: 0, limit: 3 }).intersperse(Item { value: 7 });
+    let first = item_code(cursor.next());
+    let separator = item_code(cursor.next());
+    drop(cursor);
+    if first == 1 && separator == 17 && unsafe { COPIES == 1 && DROPS == 4 && WEIGHTS == 27 } { 73 } else { 0 }
+}
+type Intermittent is { n: Int };
+implement Iterator for Intermittent {
+    type Item = Item;
+    fn next(&mut self) -> Maybe<Item> {
+        self.n += 1;
+        match self.n { 1 => Maybe.Some(Item { value: 1 }), 3 => Maybe.Some(Item { value: 2 }), _ => Maybe.None }
+    }
+}
+fn probe_gap() -> Int {
+    reset();
+    let mut cursor = (Intermittent { n: 0 }).intersperse(Item { value: 7 });
+    let a = item_code(cursor.next());
+    let pause = item_code(cursor.next());
+    let b = item_code(cursor.next());
+    let c = item_code(cursor.next());
+    let end = item_code(cursor.next());
+    drop(cursor);
+    if a == 1 && pause == -1 && b == 17 && c == 2 && end == -1
+        && unsafe { COPIES == 1 && DROPS == 4 && WEIGHTS == 27 } { 73 } else { 0 }
+}
+fn probe_empty() -> Int {
+    reset();
+    let mut cursor = (Sequence { position: 0, limit: 0 }).intersperse(Item { value: 7 });
+    let empty = exact(cursor.size_hint(), 0);
+    let end = item_code(cursor.next());
+    drop(cursor);
+    if empty && end == -1 && unsafe { COPIES == 0 && DROPS == 1 && WEIGHTS == 7 } { 73 } else { 0 }
+}
+fn probe_large_hint() -> Int {
+    let cursor = (Sequence { position: 0, limit: Int.max_value() }).intersperse(Item { value: 7 });
+    let (low, high)=cursor.size_hint();
+    if low==Int.max_value() && high is None { 73 } else { 0 }
+}
+fn main() {
+    assert_eq(probe_gap(), 73);
+    assert_eq(probe_empty(), 73);
+    assert_eq(probe_large_hint(), 73);
+    assert_eq(probe_separators(), 73);
+    assert_eq(probe_single(), 73);
+    assert_eq(probe_drop_buffer(), 73);
+}
