@@ -20623,6 +20623,11 @@ impl TypeChecker {
                     }
                 }
 
+                // Actual method arguments can determine a callback's result parameter
+                // before the following expression selects a member on the returned value.
+                if let Some(selected) = instance {
+                    self.apply_fn_bound_extraction(&selected.type_bounds, span);
+                }
                 // Keep the method's own associated families while applying
                 // the callback type selected by its actual arguments.
                 let resolved_return = if let Some(selected) = instance

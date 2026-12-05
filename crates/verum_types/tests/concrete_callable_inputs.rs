@@ -14,11 +14,14 @@ const PROVIDER: &str = r#"
 "#;
 
 fn diagnostics(source: &str) -> List<Text> {
-    let application = format!("mount provider.{{Movable, take, permit}}; {source}");
+    diagnostics_with(PROVIDER, &format!("mount provider.{{Movable, take, permit}}; {source}"))
+}
+
+fn diagnostics_with(provider: &str, application: &str) -> List<Text> {
     let mut registry = ModuleRegistry::new();
     for (owner, source) in [
-        ("provider", PROVIDER),
-        ("application", application.as_str()),
+        ("provider", provider),
+        ("application", application),
     ] {
         let id = registry.allocate_id();
         let file = FileId::new(id.as_u32());
@@ -96,5 +99,43 @@ fn function_properties_and_erased_inputs_keep_their_own_constraints() {
                 .any(|error| error.contains("E400") || error.contains("E405")),
             "{source}: {errors:#?}"
         );
+    }
+}
+
+
+#[test]
+fn an_imported_protocol_factory_retains_its_callback_result_for_method_lookup() {
+    let provider = r#"
+        public type Input is protocol { type Item; };
+        public type Job is protocol { type Output; fn step(&mut self) -> Self.Output; };
+        public type Stage<S,F,T> is { items: S, make: F };
+        public type Factory is protocol extends Input {
+            fn stage<T: Job<Output = ()>, F: fn(Self.Item) -> T>(self, make: F) -> Stage<Self,F,T> {
+                Stage { items: self, make }
+            }
+        };
+        implement<S: Input> Factory for S {}
+        implement<S: Input, T: Job<Output = ()>, F: fn(S.Item) -> T> Job for Stage<S,F,T> {
+            type Output = Int;
+            fn step(&mut self) -> Int { 73 }
+        }
+    "#;
+    let client = r#"
+        mount provider.{Input, Job, Factory, Stage};
+        type Feed is { position: Int };
+        implement Input for Feed { type Item = Int; }
+        type Work is { n: Int };
+        implement Job for Work { type Output = (); fn step(&mut self) { self.n += 1; } }
+        fn construct(n: Int) -> Work { Work { n } }
+    "#;
+    for (call, valid) in [
+        ("let mut task = Feed { position: 0 }.stage(construct); task.step()", true),
+        ("let mut task = Feed { position: 0 }.stage(|n: Int| -> Work { Work { n } }); task.step()", true),
+        ("let mut task = Feed { position: 0 }.stage<Work, fn(Int) -> Work>(construct); task.step()", true),
+        ("let mut task = Feed { position: 0 }.stage(|n: Int| -> Bool { n == 0 }); task.step()", false),
+    ] {
+        let source = format!("{client} fn read() -> Int {{ {call} }}");
+        let errors = diagnostics_with(provider, &source);
+        assert_eq!(errors.is_empty(), valid, "{call}: {errors:?}");
     }
 }

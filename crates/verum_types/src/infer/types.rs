@@ -2651,8 +2651,10 @@ fn substitute_refinement_binder(
                         // with "expected Unit, found Int".
                         let bound_ret_applied = self.unifier.apply(bound_ret);
                         if !bound_ret_applied.free_vars().is_empty() {
-                            let _ =
-                                self.unifier.unify(&bound_ret_applied, val_ret, span);
+                            let saved = self.unifier.save_substitution();
+                            if self.unifier.unify(&bound_ret_applied, val_ret, span).is_err() {
+                                self.unifier.restore_substitution(saved);
+                            }
                         }
                     }
                 }
