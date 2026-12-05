@@ -1524,6 +1524,14 @@ pub enum WherePredicateKind {    /// Generic type constraint: where type T: Prot
 pub enum ConsumedApplicationPart {
     Parameter(u16),
     Nominal { owner: Text, arguments: u16 },
+    /// A borrowed member must return a value independent of its temporary
+    /// receiver. The subject is this binder or a declared associated type.
+    /// This case is the entire operand, never part of a nominal application.
+    BorrowedInput {
+        parameter: u16,
+        projection: Option<(Text, Text)>,
+        implementation_method: Option<Text>,
+    },
 }
 
 #[derive(
@@ -1544,6 +1552,24 @@ pub struct ConsumedApplicationCondition {
     pub method: Text,
     pub arguments: u16,
 }
+
+impl ConsumedApplicationCondition {
+    /// Attach a rechecked source method to the operand when collecting its
+    /// requirements into the selected protocol implementation.
+    pub fn in_implementation_member(mut self, name: &Text) -> Self {
+        if let [
+            ConsumedApplicationPart::BorrowedInput {
+                implementation_method,
+                ..
+            },
+        ] = self.receiver.as_mut_slice()
+        {
+            *implementation_method = Some(name.clone());
+        }
+        self
+    }
+}
+
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize, verum_ast_derive::DefinitionNode)]
 pub enum ConsumedResultSubject {

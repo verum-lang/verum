@@ -89,6 +89,12 @@ impl TypeChecker {
         block: &ImplDecl,
         site: Span,
     ) -> crate::Result<()> {
+        self.prove_selected_member_applications(receiver, owner, block, None, site)
+    }
+
+    pub(super) fn prove_selected_member_applications(
+        &mut self, receiver: &Type, owner: &Text, block: &ImplDecl, selected_method: Option<&Text>, site: Span,
+    ) -> crate::Result<()> {
         if !source_signature::needs_checked_implementation_applications(block) {
             return Ok(());
         }
@@ -107,7 +113,8 @@ impl TypeChecker {
                             "a body-free selected receiver requires checked consuming applications",
                         ));
                     }
-                    conditions.extend(self.selected_source_applications(owner, function, site)?);
+                    conditions.extend(self.selected_source_applications(owner, function, site)?
+                        .into_iter().map(|condition| condition.in_implementation_member(&function.name.name)));
                 }
             }
         }
@@ -121,6 +128,10 @@ impl TypeChecker {
             return Ok(());
         };
         for condition in conditions {
+            if let [verum_ast::ty::ConsumedApplicationPart::BorrowedInput { implementation_method, .. }] = condition.receiver.as_slice()
+                && let Some(selected) = selected_method
+                && implementation_method.as_ref() != Some(selected)
+            { continue; }
             let subject = self
                 .restore_selected_application(&condition.receiver, |i| {
                     args.get(usize::from(i)).cloned()

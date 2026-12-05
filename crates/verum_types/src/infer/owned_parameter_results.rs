@@ -768,6 +768,9 @@ impl TypeChecker {
             );
             return Ok(());
         }
+        if self.defer_borrowed_input(subject, None, &requirement.protocol, &requirement.method, site) {
+            return Ok(());
+        }
         if self.conditional_projected_result(subject, &requirement.protocol, &requirement.method, site, None) {
             return Ok(());
         }

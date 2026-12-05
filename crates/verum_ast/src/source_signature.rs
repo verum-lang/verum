@@ -92,6 +92,7 @@ pub struct SourceConstraintFeatures {
     pub reborrowed_field_call: bool,
     pub consumed_receiver_borrows: bool,
     pub awaited_parameter_results: bool,
+    pub borrowed_input_applications: bool,
     pub delegated_receiver_results: bool,
     pub implementation_receiver_applications: bool,
     pub awaited_factory_results: bool,
@@ -661,6 +662,7 @@ struct SignatureScan {
     uses_reborrowed_field_call: bool,
     uses_consumed_receiver_borrows: bool,
     uses_awaited_parameter_results: bool,
+    uses_borrowed_input_applications: bool,
     uses_delegated_receiver_results: bool,
     uses_implementation_receiver_applications: bool,
     uses_awaited_factory_results: bool,
@@ -698,6 +700,7 @@ impl SignatureScan {
             reborrowed_field_call: self.uses_reborrowed_field_call,
             consumed_receiver_borrows: self.uses_consumed_receiver_borrows,
             awaited_parameter_results: self.uses_awaited_parameter_results,
+            borrowed_input_applications: self.uses_borrowed_input_applications,
             delegated_receiver_results: self.uses_delegated_receiver_results,
             implementation_receiver_applications: self.uses_implementation_receiver_applications,
             awaited_factory_results: self.uses_awaited_factory_results,
@@ -732,6 +735,7 @@ impl SignatureScan {
             uses_reborrowed_field_call: false,
             uses_consumed_receiver_borrows: false,
             uses_awaited_parameter_results: false,
+            uses_borrowed_input_applications: false,
             uses_delegated_receiver_results: false,
             uses_implementation_receiver_applications: false,
             uses_awaited_factory_results: false,
@@ -1173,6 +1177,7 @@ impl Visitor for SignatureScan {
                     saw_consumed_receiver_borrows = true;
                 } else if let WherePredicateKind::ConsumedApplications(conditions) = &predicate.kind {
                     self.uses_consumed_applications = true;
+                    self.uses_borrowed_input_applications |= consumed_applications::has_borrowed_input(conditions);
                     if self.validate && (saw_consumed_applications || !consumed_applications::valid(function, conditions)) {
                         self.fail("invalid or duplicate applied consuming receiver in a function declaration");
                     }
@@ -1803,6 +1808,7 @@ fn scan_source_associated_implementation(
                     || !consumed_applications::valid_implementation_applications(declaration, conditions) {
                     return Err("invalid or duplicate consuming receiver in a protocol implementation".into());
                 }
+                scan.uses_borrowed_input_applications |= consumed_applications::has_borrowed_input(conditions);
                 scan.uses_implementation_receiver_applications = true;
             } else {
                 scan.requires_constraint_classification |= matches!(predicate.kind, WherePredicateKind::Value { .. });

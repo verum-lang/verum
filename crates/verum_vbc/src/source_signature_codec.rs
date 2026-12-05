@@ -52,10 +52,13 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::NOMINAL_AWAITED_RESULTS_VERSION {
+    if minor >= crate::format::BORROWED_INPUT_APPLICATIONS_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
+    if features.borrowed_input_applications {
+        return Err(VbcError::Deserialization("selected borrowed input members require VBC 2.124; rebuild from source".into()));
+    }
     if minor < crate::format::NOMINAL_AWAITED_RESULTS_VERSION && features.nominal_awaited_results {
         return Err(VbcError::Deserialization("poll requirements of owned nominal inputs require VBC 2.121; rebuild from source".into()));
     }

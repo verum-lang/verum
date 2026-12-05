@@ -58,15 +58,47 @@ pub(super) fn valid(function: &FunctionDecl, conditions: &[ConsumedApplicationCo
     if function.is_method() {
         return conditions.is_empty() && super::needs_checked_consumed_default(function);
     }
-    valid_receivers(function, conditions)
+    valid_function_parts(function, conditions, true)
 }
 
-pub(super) fn valid_receivers(function: &FunctionDecl, conditions: &[ConsumedApplicationCondition]) -> bool {
-    if !function.generics.iter().any(|binder| matches!(binder.kind, GenericParamKind::Type { .. })) {
+pub(super) fn valid_receivers(
+    function: &FunctionDecl,
+    conditions: &[ConsumedApplicationCondition],
+) -> bool {
+    valid_function_parts(function, conditions, false)
+}
+
+pub(super) fn has_borrowed_input(conditions: &[ConsumedApplicationCondition]) -> bool {
+    conditions.iter().any(|condition| {
+        condition
+            .receiver
+            .iter()
+            .any(|part| matches!(part, ConsumedApplicationPart::BorrowedInput { .. }))
+    })
+}
+
+fn valid_function_parts(
+    function: &FunctionDecl,
+    conditions: &[ConsumedApplicationCondition],
+    borrowed: bool,
+) -> bool {
+    if !function
+        .generics
+        .iter()
+        .any(|binder| matches!(binder.kind, GenericParamKind::Type { .. }))
+    {
         return false;
     }
-    valid_application_parts(conditions, |index| function.generics.get(usize::from(index))
-        .is_some_and(|binder| matches!(binder.kind, GenericParamKind::Type { .. })))
+    valid_application_parts(
+        conditions,
+        |name| borrowed && name.is_none(),
+        |index| {
+            function
+                .generics
+                .get(usize::from(index))
+                .is_some_and(|binder| matches!(binder.kind, GenericParamKind::Type { .. }))
+        },
+    )
 }
 
 pub fn binds_implementation_receiver(function: &FunctionDecl) -> bool {
@@ -137,11 +169,15 @@ pub(super) fn valid_implementation_applications(
         return false;
     }
     let Some(slots) = implementation_receiver_slots(implementation) else { return false; };
-    valid_application_parts(conditions, |index| slots.contains(&usize::from(index)))
+    let members: verum_common::Set<_> = implementation.items.iter().filter_map(|item| match &item.kind {
+        crate::decl::ImplItemKind::Function(function) if binds_implementation_receiver(function) => Some(function.name.as_str()),
+        _ => None,
+    }).collect();
+    valid_application_parts(conditions, |name| name.is_some_and(|name| members.contains(&name.as_str())), |index| slots.contains(&usize::from(index)))
 }
 
 fn valid_application_parts(
-    conditions: &[ConsumedApplicationCondition], valid_parameter: impl Fn(u16) -> bool,
+    conditions: &[ConsumedApplicationCondition], borrowed: impl Fn(Option<&verum_common::Text>) -> bool, valid_parameter: impl Fn(u16) -> bool,
 ) -> bool {
     if conditions.windows(2).any(|pair| pair[0] >= pair[1]) { return false; }
     let mut remaining = super::MAX_NODES;
@@ -151,6 +187,14 @@ fn valid_application_parts(
             return false;
         };
         remaining = next;
+        if let [ConsumedApplicationPart::BorrowedInput { parameter, projection, implementation_method }] = condition.receiver.as_slice() {
+            let path = |name: &str| qualified(name) && name.split('.').all(super::forwarded_borrow::identifier);
+            if !borrowed(implementation_method.as_ref()) || condition.arguments != 0 || !valid_parameter(*parameter)
+                || !path(&condition.protocol) || !super::forwarded_borrow::identifier(&condition.method)
+                || projection.as_ref().is_some_and(|(owner, member)| !path(owner) || !super::forwarded_borrow::identifier(member))
+            { return false; }
+            continue;
+        }
         if !matches!(condition.receiver.last(), Some(ConsumedApplicationPart::Nominal { arguments, .. }) if *arguments > 0)
             || !qualified(condition.protocol.as_str())
             || condition.method.is_empty()
@@ -162,6 +206,7 @@ fn valid_application_parts(
         let mut uses_binder = false;
         for part in &condition.receiver {
             let depth = match part {
+                ConsumedApplicationPart::BorrowedInput { .. } => return false,
                 ConsumedApplicationPart::Parameter(index) => {
                     if !valid_parameter(*index) {
                         return false;

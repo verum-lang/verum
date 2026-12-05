@@ -625,6 +625,36 @@ impl TypeChecker {
         if let crate::context::ReceiverResultBinding::StaticFactory { input, arguments } = &requirement.binding {
             return self.prove_result_factory(requirement, &subject, input, arguments, site);
         }
+        if let crate::context::ReceiverResultBinding::Application(parts) = &requirement.binding
+            && let [verum_ast::ty::ConsumedApplicationPart::BorrowedInput { projection, .. }] =
+                parts.as_slice()
+        {
+            if requirement.consuming_arguments != Some(0)
+                || !self.borrowed_input_member(&requirement.protocol, &requirement.method)
+            {
+                return Err(crate::TypeError::OtherWithCodeSpanned {
+                    code: "E312".into(),
+                    msg: "the borrowed input member must take only its receiver".into(),
+                    span: site,
+                });
+            }
+            if let Some((owner, member)) = projection {
+                if self.defer_borrowed_input(
+                    &subject,
+                    Some((owner, member)),
+                    &requirement.protocol,
+                    &requirement.method,
+                    site,
+                ) {
+                    return Ok(());
+                }
+                let actual =
+                    self.select_consumed_projection(&subject, owner, owner, member, site)?;
+                return self.prove_borrowed_parameter_result(requirement, &actual, site);
+            }
+            return self.prove_borrowed_parameter_result(requirement, &subject, site);
+        }
+
         if matches!(requirement.binding, crate::context::ReceiverResultBinding::BorrowedParameter(_)) {
             return self.prove_borrowed_parameter_result(requirement, &subject, site);
         }

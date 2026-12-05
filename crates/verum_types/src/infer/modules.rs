@@ -17230,7 +17230,7 @@ impl TypeChecker {
                 let block = tc.protocol_checker.read().receiver_application_owner(&owner, selected.span)?;
                 if let Some(block) = block {
                     if kind == crate::core_metadata::ReceiverKind::SelfMut {
-                        tc.prove_selected_implementation_applications(&subject, &owner, &block, span)?;
+                        tc.prove_selected_member_applications(&subject, &owner, &block, Some(&selected.name.name), span)?;
                     } else if !result.verified_consumed_payload
                         && !tc.protocol_dispatch_type_is_known(&subject)
                         && tc.source_type_registration.applied_consumption.is_some()

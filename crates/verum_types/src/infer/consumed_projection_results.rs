@@ -108,7 +108,7 @@ impl TypeChecker {
         Some(origins)
     }
 
-    pub(super) fn select_consumed_projection(
+    pub(in crate::infer) fn select_consumed_projection(
         &mut self,
         receiver: &Type,
         enclosing: &Text,

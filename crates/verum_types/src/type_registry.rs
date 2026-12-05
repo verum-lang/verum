@@ -242,17 +242,17 @@ impl TypeRegistry {
     pub(crate) fn complete_implementation_applications(&mut self, implementation: &verum_ast::decl::ImplDecl) {
         let members = implementation.items.iter().filter_map(|item| match &item.kind {
             verum_ast::decl::ImplItemKind::Function(function)
-                if verum_ast::source_signature::binds_implementation_receiver(function) => Some(function.span),
+                if verum_ast::source_signature::binds_implementation_receiver(function) => Some(function),
             _ => None,
         });
         if !verum_ast::source_signature::needs_checked_implementation_applications(implementation) { return; }
         let mut conditions = List::new();
         for member in members {
-            let Some(known) = self.checked_consumed_applications(member) else {
+            let Some(known) = self.checked_consumed_applications(member.span) else {
                 self.implementation_applications.remove(&implementation.span);
                 return;
             };
-            conditions.extend(known.iter().cloned());
+            conditions.extend(known.iter().cloned().map(|condition| condition.in_implementation_member(&member.name.name)));
         }
         conditions.sort();
         conditions.dedup();

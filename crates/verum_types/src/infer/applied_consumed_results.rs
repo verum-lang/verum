@@ -327,6 +327,144 @@ impl TypeChecker {
         Ok(true)
     }
 
+    pub(super) fn borrowed_input_member(&self, protocol: &Text, method: &Text) -> bool {
+        let protocols = self.protocol_checker.read();
+        protocols.lookup_protocol(&Self::text_to_path(protocol))
+            .filter(|owner| owner.source_parameters.as_ref().is_some_and(|parameters| parameters.is_empty()))
+            .and_then(|declaration| declaration.methods.get(method))
+            .is_some_and(|selected| {
+                selected.receiver_kind() == Some(ReceiverKind::SelfRef)
+                    && !selected.is_async && selected.context_requirements.is_empty()
+                    && selected.type_param_names.is_empty()
+                    && selected.scope.as_ref().is_some_and(|scope|
+                        !scope.requires_unsafe && !scope.is_generator && !scope.is_variadic && scope.extern_abi.is_none())
+                    && matches!(&selected.ty, Type::Function { params, contexts, .. }
+                        if params.is_empty() && contexts.as_ref().is_none_or(|values| values.is_empty()))
+            })
+    }
+
+    /// A checked call can require a borrowed operation on a type whose
+    /// value was sampled locally. A binder names the caller's type, not the
+    /// storage of the particular value passed to the borrowed operation.
+    pub(super) fn defer_borrowed_input(
+        &mut self,
+        subject: &Type,
+        projection: Option<(&Text, &Text)>,
+        protocol: &Text,
+        method: &Text,
+        site: Span,
+    ) -> bool {
+        if self.closure_return_depth().is_some()
+            || self.type_registry.callable_declaration(site).is_none()
+            || !self.borrowed_input_member(protocol, method)
+        {
+            return false;
+        }
+        let Some(scope) = &self.source_type_registration.applied_consumption else {
+            return false;
+        };
+        let function = scope.function;
+        let mut result = None;
+        if let Type::Var(variable) = subject
+            && self.unifier.is_rigid(*variable)
+            && let Some(&parameter) = scope.binders.get(variable)
+        {
+            result = Some((
+                parameter,
+                projection.map(|(owner, name)| (owner.clone(), name.clone())),
+            ));
+        } else if projection.is_none() {
+            let premises = self.caller_protocol_premises();
+            let mut remaining = MAX_SOURCE_CALL_STEPS;
+            if let Some((receiver, name)) = subject.ordinary_projection()
+                && let Type::Var(variable) = receiver
+                && self.unifier.is_rigid(*variable)
+                && let Some(&parameter) = scope.binders.get(variable)
+            {
+                let member = Text::from(name);
+                let Ok(Some(owner)) = self
+                    .protocol_checker
+                    .read()
+                    .associated_projection_owner(receiver, &member, &premises)
+                else {
+                    return false;
+                };
+                if !owner.args.is_empty() {
+                    return false;
+                }
+                result = Some((
+                    parameter,
+                    Some((self.path_to_string(&owner.protocol), member)),
+                ));
+            }
+            for clause in &premises {
+                let Some(left) = remaining.checked_sub(clause.bounds.len().saturating_add(1))
+                else {
+                    return false;
+                };
+                remaining = left;
+                let Type::Var(variable) = &clause.ty else {
+                    continue;
+                };
+                let Some(&parameter) = scope.binders.get(variable) else {
+                    continue;
+                };
+                if !self.unifier.is_rigid(*variable) {
+                    continue;
+                }
+                for bound in &clause.bounds {
+                    if bound.is_negative || !bound.args.is_empty() {
+                        continue;
+                    }
+                    let Some(left) = remaining.checked_sub(bound.associated_types.len()) else {
+                        return false;
+                    };
+                    remaining = left;
+                    for (member, assigned) in &bound.associated_types {
+                        if !self.types_equivalent(assigned, subject) {
+                            continue;
+                        }
+                        let Ok(Some(owner)) = self
+                            .protocol_checker
+                            .read()
+                            .associated_projection_owner(&clause.ty, member, &premises)
+                        else {
+                            return false;
+                        };
+                        if !owner.args.is_empty() {
+                            return false;
+                        }
+                        let found = (
+                            parameter,
+                            Some((self.path_to_string(&owner.protocol), member.clone())),
+                        );
+                        if result.as_ref().is_some_and(|previous| previous != &found) {
+                            return false;
+                        }
+                        result = Some(found);
+                    }
+                }
+            }
+        }
+        let Some((parameter, projection)) = result else {
+            return false;
+        };
+        self.type_registry.retain_consumed_application(
+            function,
+            ConsumedApplicationCondition {
+                receiver: List::from_single(ConsumedApplicationPart::BorrowedInput {
+                    parameter,
+                    projection,
+                    implementation_method: None,
+                }),
+                protocol: protocol.clone(),
+                method: method.clone(),
+                arguments: 0,
+            },
+        );
+        true
+    }
+
     pub(super) fn restore_applied_receiver(
         &self,
         function: &FunctionDecl,
@@ -348,6 +486,10 @@ impl TypeChecker {
         let mut values = List::new();
         for part in parts {
             let value = match part {
+                ConsumedApplicationPart::BorrowedInput { parameter, .. } if parts.len() == 1 => {
+                    parameter_value(*parameter)?
+                }
+                ConsumedApplicationPart::BorrowedInput { .. } => return None,
                 ConsumedApplicationPart::Parameter(index) => {
                     parameter_value(*index)?
                 }
