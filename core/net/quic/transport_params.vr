@@ -34,6 +34,7 @@ module core.net.quic.transport_params;
 
 mount core.time.duration.{Duration};
 mount core.collections.list.{List};
+mount core.collections.set.Set;
 mount core.encoding.varint.{quic_encode_into, quic_decode};
 mount core.net.quic.connection_id.{ConnectionId, MAX_CID_LEN};
 mount core.net.quic.stream_sm.flow_control.{ConnFlowControl};
@@ -92,15 +93,14 @@ public const MIN_MAX_UDP_PAYLOAD_SIZE: UInt64 = 1200_u64;
 implement TransportParams {
     /// V9 theorem (spec §9): `initial_max_streams_bidi` and
     /// `initial_max_streams_uni` are ≤ 2^60 per RFC 9000 §18.2;
-    /// `ack_delay_exponent` ≤ 20; `active_connection_id_limit` ≥ 2;
-    /// `max_udp_payload_size` ≥ 1200. Returns `true` iff every
-    /// invariant holds. Used both as a validation gate after decode
-    /// (TransportError.ProtocolViolation on false) and as the SMT
-    /// obligation for V9.
+    /// `ack_delay_exponent` ≤ 20, `max_ack_delay_ms` < 2¹⁴,
+    /// `active_connection_id_limit` ≥ 2 and `max_udp_payload_size` ≥ 1200.
+    /// Decoding applies these bounds before returning the peer's parameters.
     public fn bounds_ok(&self) -> Bool {
         self.initial_max_streams_bidi <= MAX_STREAMS_LIMIT
             && self.initial_max_streams_uni  <= MAX_STREAMS_LIMIT
             && self.ack_delay_exponent       <= MAX_ACK_DELAY_EXPONENT
+            && self.max_ack_delay_ms         < 16384_u64
             && self.active_connection_id_limit >= MIN_ACTIVE_CID_LIMIT
             && self.max_udp_payload_size     >= MIN_MAX_UDP_PAYLOAD_SIZE
     }
@@ -372,16 +372,17 @@ fn encode_preferred_address(out: &mut List<Byte>, pa: &PreferredAddress) {
 public fn decode(buf: &[Byte]) -> Result<TransportParams, TpError> {
     let mut out = TransportParams.defaults();
     let mut pos: Int = 0;
+    let mut ids = Set<UInt64>.new();
     while pos < buf.len() {
         let (id,  p1) = decode_varint(buf, pos)?;
+        if !ids.insert(id) { return Result.Err(TpError.InvalidValue("duplicate transport parameter")); }
         let (len, p2) = decode_varint(buf, p1)?;
+        if len > ((buf.len() - p2) as UInt64) { return Result.Err(TpError.Truncated); }
         let value_end = p2 + (len as Int);
-        if value_end > buf.len() { return Result.Err(TpError.Truncated); }
-        // Slice containing just this parameter's value.
-        let value = slice_of(buf, p2, value_end);
-        apply_param(&mut out, id, value.as_slice())?;
+        apply_param(&mut out, id, &buf[p2..value_end])?;
         pos = value_end;
     }
+    if !out.bounds_ok() { return Result.Err(TpError.InvalidValue("transport parameter out of range")); }
     Result.Ok(out)
 }
 
@@ -395,7 +396,11 @@ fn apply_param(p: &mut TransportParams, id: UInt64, value: &[Byte]) -> Result<()
         PARAM_INITIAL_MAX_STREAM_DATA_UNI         => { p.initial_max_stream_data_uni = read_varint_all(value)?; },
         PARAM_INITIAL_MAX_STREAMS_BIDI            => { p.initial_max_streams_bidi = read_varint_all(value)?; },
         PARAM_INITIAL_MAX_STREAMS_UNI             => { p.initial_max_streams_uni = read_varint_all(value)?; },
-        PARAM_ACK_DELAY_EXPONENT                  => { p.ack_delay_exponent = read_varint_all(value)? as UInt8; },
+        PARAM_ACK_DELAY_EXPONENT => {
+            let exponent = read_varint_all(value)?;
+            if exponent > (MAX_ACK_DELAY_EXPONENT as UInt64) { return Result.Err(TpError.InvalidValue("ack_delay_exponent")); }
+            p.ack_delay_exponent = exponent as UInt8;
+        },
         PARAM_MAX_ACK_DELAY                       => { p.max_ack_delay_ms = read_varint_all(value)?; },
         PARAM_ACTIVE_CONNECTION_ID_LIMIT          => { p.active_connection_id_limit = read_varint_all(value)?; },
 
@@ -461,12 +466,6 @@ fn cid_from(value: &[Byte]) -> Result<ConnectionId, TpError> {
         Result.Ok(c)  => Result.Ok(c),
         Result.Err(_) => Result.Err(TpError.InvalidValue(Text.from("CID construction failed"))),
     }
-}
-
-fn slice_of(buf: &[Byte], start: Int, end: Int) -> List<Byte> {
-    let mut out: List<Byte> = List.with_capacity(end - start);
-    out.extend_from_slice(&buf[start..end]);
-    out
 }
 
 fn decode_preferred_address(buf: &[Byte]) -> Result<PreferredAddress, TpError> {

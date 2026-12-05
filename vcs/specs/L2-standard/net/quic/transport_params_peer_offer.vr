@@ -1,0 +1,24 @@
+// @test: run
+// @tier: 0
+module test.quic_transport_parameter_offer;
+
+mount core.net.quic.transport_params.decode;
+
+fn probe_offer() -> Int {
+    // Unknown transport parameters can accompany an ordinary ACK delay exponent.
+    let offer: [Byte; 7] = [0x1b, 2, 1, 2, 0x0a, 1, 3];
+    if decode(&offer[..]).is_err() { return 1; }
+    let max_delay: [Byte; 4] = [0x0b, 2, 0x7f, 0xff];
+    if decode(&max_delay[..]).is_err() { return 6; }
+    let repeated: [Byte; 4] = [0x1b, 0, 0x1b, 0];
+    if decode(&repeated[..]).is_ok() { return 2; }
+    let exponent: [Byte; 4] = [0x0a, 2, 0x41, 0x00];
+    if decode(&exponent[..]).is_ok() { return 3; }
+    let delay: [Byte; 6] = [0x0b, 4, 0x80, 0, 0x40, 0];
+    if decode(&delay[..]).is_ok() { return 4; }
+    let incomplete: [Byte; 3] = [0x0b, 2, 0x40];
+    if decode(&incomplete[..]).is_ok() { return 5; }
+    73
+}
+
+fn main() { assert_eq(probe_offer(), 73); }
