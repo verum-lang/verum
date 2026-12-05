@@ -401,6 +401,46 @@ pub fn source_type_declaration(declaration: &crate::TypeDecl) -> Result<Option<c
     Ok(Some(copy_type_declaration(declaration)))
 }
 
+/// Extract the carrier and endpoint domains of the kernel's path constructor.
+/// Direct domains can be checked in a standalone interface. Type applications
+/// require elaboration in the declaring module, where their aliases are known.
+pub fn cubical_path_parameters(declaration: &crate::TypeDecl) -> Result<Option<(&crate::Ident, [&crate::Type; 2])>> {
+    use crate::{FunctionParamKind, TypeDeclBody, ty::{CubicalTypePrimitive, TypeKind}};
+    let TypeDeclBody::Alias(target) = &declaration.body else { return Ok(None) };
+    if CubicalTypePrimitive::of_target(target) != Some(CubicalTypePrimitive::Path) {
+        return Ok(None);
+    }
+    let carrier = match declaration.generics.as_slice() {
+        [parameter] => match &parameter.kind {
+            GenericParamKind::Type { name, .. } => Some(name),
+            _ => None,
+        },
+        _ => None,
+    }.ok_or_else(|| Text::from("a cubical path requires one carrier type parameter"))?;
+    let [left, right] = declaration.value_params.as_slice() else {
+        return Err("a cubical path requires two endpoint parameters".into());
+    };
+    let (FunctionParamKind::Regular { ty: left, .. }, FunctionParamKind::Regular { ty: right, .. }) =
+        (&left.kind, &right.kind) else {
+        return Err("a cubical path requires two ordinary endpoint parameters".into());
+    };
+    for endpoint in [left, right] {
+        match &endpoint.kind {
+            TypeKind::Path(path) if path.as_ident().is_some_and(|id| id.name == carrier.name) => {},
+            TypeKind::Bool | TypeKind::Int | TypeKind::Float | TypeKind::Char | TypeKind::Text
+            | TypeKind::Reference { .. } | TypeKind::CheckedReference { .. }
+            | TypeKind::UnsafeReference { .. } | TypeKind::Tuple(_) | TypeKind::Unit | TypeKind::Never => {
+                return Err("each cubical path endpoint must have its declared carrier type".into());
+            }
+            TypeKind::Path(path) if path.segments.len() == 1 => {
+                return Err("each cubical path endpoint must have its declared carrier type".into());
+            }
+            _ => {},
+        }
+    }
+    Ok(Some((carrier, [left, right])))
+}
+
 /// Validate a complete decoded declaration before replay. This establishes
 /// bounded syntax and lexical level closure, not its typing or proof obligations.
 /// Executable method bodies and nominal universe parameters are refused;
@@ -490,6 +530,7 @@ fn validate_type_declaration(
 ) -> Result<()> {
     use crate::decl::{ProtocolItemKind, TypeDeclBody};
     check_type_declaration_size(declaration)?;
+    cubical_path_parameters(declaration)?;
     let name = declaration.name.name.as_str();
     if name.is_empty() || name.contains('.') || name.contains("::") {
         return Err("nominal carrier name must be a nonempty unqualified source identifier".into());

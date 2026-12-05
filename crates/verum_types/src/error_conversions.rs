@@ -271,6 +271,9 @@ impl From<TypeError> for VerumError {
             error @ (TypeError::DependentReceiverMutation { .. } | TypeError::SharedReferenceWrite { .. } | TypeError::UnknownRecordOrigin { .. }) => VerumError::Other {
                 message: error.to_string().into(),
             },
+            TypeError::InvalidCubicalPathDeclaration { message, span } => VerumError::Other {
+                message: format!("invalid cubical path declaration at {span}: {message}").into(),
+            },
             TypeError::UniverseBinding { message, span } => VerumError::Other {
                 // The unified error currently has no structured span carrier.
                 message: format!("invalid universe annotation at {span}: {message}").into(),

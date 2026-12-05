@@ -172,3 +172,49 @@ fn primitive_spelling_does_not_attach_a_record_method_to_a_scalar() {
         "mount example.types.*; fn use_it(x: u64) -> Bool { x.marked() }",
     );
 }
+
+#[test]
+fn a_cubical_path_binds_its_carrier_and_both_endpoints() {
+    for (parameters, accepted) in [
+        ("<Point>(start: Point, finish: Point)", true),
+        ("<Point>(start: Point)", false),
+        ("<Point>(start: Point, midpoint: Point, finish: Point)", false),
+        ("<Point>(start: Bool, finish: Point)", false),
+        ("<Point>(start: Point, finish: &Point)", false),
+        ("<A, B>(start: A, finish: B)", false),
+        ("(start: Int, finish: Int)", false),
+    ] {
+        let provider = format!("public type Route{parameters} is @builtin_path;");
+        let module = ast(&provider, 1);
+        let ItemKind::Type(declaration) = &module.items[0].kind else { panic!("expected a type") };
+        let mut checker = TypeChecker::with_minimal_context();
+        checker.register_builtins();
+        let registration = checker.register_type_declaration(declaration);
+        assert_eq!(registration.is_ok(), accepted, "{provider}: {registration:?}");
+        if let Err(error) = registration {
+            let diagnostic = error.to_diagnostic();
+            assert_eq!(diagnostic.code(), Some("E405"));
+            assert!(diagnostic.message().contains("cubical path"), "{error}");
+        }
+    }
+    accepts(
+        "public type Route<Point>(first: Point, last: Point) is @builtin_path;",
+        "mount example.types.Route; fn keep(p:Route<Int>(2,5))->Route<Int>(2,5){p}",
+    );
+    refuses(
+        "public type Route<Point>(first: Point, last: Bool) is @builtin_path;",
+        "mount example.types.Route; fn keep(p:Route<Int>(2,true))->Route<Int>(2,true){p}",
+    );
+    accepts(
+        "public type Same<A> is A; public type Route<Point>(first:Same<Point>,last:Point) is @builtin_path;",
+        "mount example.types.Route; fn keep(p:Route<Int>(2,5))->Route<Int>(2,5){p}",
+    );
+    refuses(
+        "public type NotPoint<A> is Bool; public type Route<Point>(first:NotPoint<Point>,last:Point) is @builtin_path;",
+        "mount example.types.Route; fn keep(p:Route<Int>(true,5))->Route<Int>(true,5){p}",
+    );
+    accepts(
+        "public type Route<A,B>(first:A, last:B) is { public cost:Int };",
+        "mount example.types.Route; fn keep(p:Route<Int,Bool>(2,true))->Route<Int,Bool>(2,true){p}",
+    );
+}

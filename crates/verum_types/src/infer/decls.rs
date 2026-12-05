@@ -245,6 +245,21 @@ impl TypeChecker {
     /// frame. A runtime type PID exists only for ordinary type parameters.
     fn prepare_type_declaration_parameters(&mut self, declaration: &TypeDecl) -> Result<()> {
         use verum_ast::ty::GenericParamKind;
+        if let Some((carrier, endpoints)) = verum_ast::source_signature::cubical_path_parameters(declaration)
+            .map_err(|message| TypeError::InvalidCubicalPathDeclaration { message, span: declaration.span })?
+        {
+            let carrier = self.lookup_decl_param(&carrier.name).cloned().ok_or_else(|| TypeError::InvalidCubicalPathDeclaration {
+                message: "cubical path carrier is outside its declaration scope".into(), span: carrier.span,
+            })?;
+            for endpoint in endpoints {
+                let domain = self.declared_type_reference(endpoint)?;
+                if !self.types_equivalent(&domain, &carrier) {
+                    return Err(TypeError::InvalidCubicalPathDeclaration {
+                        message: "each cubical path endpoint must have its declared carrier type".into(), span: endpoint.span,
+                    });
+                }
+            }
+        }
         // Value roles are source semantics even when the declaration needs no
         // additional archive carrier. Aliases must not publish an erased body.
         for parameter in &declaration.generics {

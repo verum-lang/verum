@@ -100,9 +100,14 @@ fn module(declaration: TypeDecl) -> VbcModule {
                 }
             }
         }
-        TypeDeclBody::Alias(_) => {
+        TypeDeclBody::Alias(target) => {
             descriptor.kind = RuntimeTypeKind::Alias;
-            descriptor.alias_target = Some(TypeRef::Concrete(TypeId::PTR));
+            if verum_ast::ty::CubicalTypePrimitive::of_target(target).is_some() {
+                let TypeKind::Path(path) = &target.kind else { panic!("cubical marker") };
+                descriptor.alias_target_name = Some(module.intern_string(path.as_ident().unwrap().as_str()));
+            } else {
+                descriptor.alias_target = Some(TypeRef::Concrete(TypeId::PTR));
+            }
         }
         TypeDeclBody::Newtype(_) => {
             descriptor.kind = RuntimeTypeKind::Record;
@@ -552,12 +557,14 @@ fn source_producer_retains_ordinary_record_fields_in_the_declaring_type() {
 
 #[test]
 fn cubical_alias_preserves_the_kernel_marker_without_inventing_storage() {
-    for marker in ["@builtin_glue", "@builtin_path", "@builtin_interval"] {
-        let source = format!("public type Carrier<A>(a: A) is {marker};");
+    for (marker, parameters) in [
+        ("@builtin_glue", "<A>(a: A)"),
+        ("@builtin_path", "<Point>(first: Point, last: Point)"),
+        ("@builtin_interval", "<A>(a: A)"),
+    ] {
+        let source = format!("public type Carrier{parameters} is {marker};");
         let declaration = declaration(&source);
         let mut alias = module(declaration.clone());
-        alias.types[0].alias_target = None;
-        alias.types[0].alias_target_name = Some(alias.intern_string(marker));
         let loaded = deserialize_module(&serialize_module(&alias).unwrap()).unwrap();
         assert_eq!(
             loaded.types[0].source_declaration.as_ref(),
@@ -614,4 +621,21 @@ fn real_cubical_glue_interface_keeps_its_dependent_telescope_on_wire() {
         unreachable!()
     };
     assert_eq!(glue.source_declaration.as_ref(), Some(source));
+}
+
+#[test]
+fn an_archived_cubical_path_retains_both_endpoint_domains() {
+    let source = "public type Route<Point>(first:Point,last:Point) is @builtin_path;";
+    let valid = declaration(source);
+    for invalid in [
+        "public type Route<Point>(first:Point) is @builtin_path;",
+        "public type Route<Point>(first:Bool,last:Point) is @builtin_path;",
+        "public type Route<Point>(first:Point,last:&Point) is @builtin_path;",
+    ] {
+        let malformed = declaration(invalid);
+        let producer = serialize_module(&module(malformed.clone())).unwrap_err().to_string();
+        let consumer = deserialize_module(&corrupt_carrier(&valid, &malformed)).unwrap_err().to_string();
+        assert!(producer.contains("cubical path"), "{invalid}: {producer}");
+        assert!(consumer.contains("cubical path"), "{invalid}: {consumer}");
+    }
 }

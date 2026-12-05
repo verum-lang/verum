@@ -1957,6 +1957,14 @@ pub enum TypeError {
         span: verum_ast::span::Span,
     },
 
+    /// The kernel path family must retain its carrier and both endpoint domains,
+    /// including when reached through a lazy import.
+    #[error("{message}")]
+    InvalidCubicalPathDeclaration {
+        message: Text,
+        span: verum_ast::Span,
+    },
+
     #[error("cannot establish the original carrier of this reference")]
     UnknownRecordOrigin { span: verum_ast::Span },
 
@@ -2195,7 +2203,8 @@ impl TypeError {
             AsmOutputNotLvalue { span } => *span,
             AnalysisCancelled | RecursionLimit(_) | Other(_) | OtherWithCode { .. } => verum_ast::span::Span::dummy(),
             OtherWithCodeSpanned { span, .. } => *span,
-            UniverseBinding { span, .. } | UnknownRecordOrigin { span } | SharedReferenceWrite { span } => *span,
+            UniverseBinding { span, .. } | InvalidCubicalPathDeclaration { span, .. }
+            | UnknownRecordOrigin { span } | SharedReferenceWrite { span } => *span,
             DependentReceiverMutation { mutation, .. } => *mutation,
             PositivityViolation { span, .. } => *span,
             UnknownVariantConstructor { span, .. } => *span,
@@ -2210,6 +2219,7 @@ impl TypeError {
     /// the build rather than getting masked by `tracing::debug!`.
     pub fn is_soundness_critical(&self) -> bool {
         matches!(self, TypeError::PositivityViolation { .. } | TypeError::UniverseBinding { .. }
+            | TypeError::InvalidCubicalPathDeclaration { .. }
             | TypeError::DependentReceiverMutation { .. } | TypeError::SharedReferenceWrite { .. } | TypeError::UnknownRecordOrigin { .. })
     }
 
@@ -3472,6 +3482,13 @@ impl TypeError {
                 builder.build()
             }
 
+            InvalidCubicalPathDeclaration { message, span } => {
+                let mut builder = DiagnosticBuilder::error().code("E405").message(message.as_str());
+                if let Some(position) = convert_span(*span) {
+                    builder = builder.span(position);
+                }
+                builder.build()
+            }
             UniverseBinding { message, span } => {
                 let mut builder = DiagnosticBuilder::error()
                     .message(format!("invalid universe annotation: {message}"));
