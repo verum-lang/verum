@@ -1,0 +1,32 @@
+// @test: typecheck-fail
+// @expected-error: E312
+// @level: L2
+// @tier: 0
+// @tags: collections, references
+
+module btree_transformed_loan_lifetime;
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{Clone, Eq, Ord, PartialEq};
+mount core.collections.btree.BTreeMap;
+
+type Key is { n: Int };
+type Reading is { n: Int, source: &Int };
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Self) -> Bool { self.n == other.n }
+}
+implement Eq for Key {}
+implement Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering { other.n.cmp(&self.n) }
+}
+implement Clone for Key {
+    fn clone(&self) -> Key { Key { n: self.n } }
+}
+fn original<'a>(k: &Key, v: &'a Reading) -> &'a Int { &v.n }
+
+fn escape(external: &Int) -> BTreeMap<Key, &Int> {
+    let mut src: BTreeMap<Key, Reading> = BTreeMap.new();
+    src.insert(Key { n: 2 }, Reading { n: 35, source: external });
+    src.map_values(original)
+}
+fn main() {}

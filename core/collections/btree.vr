@@ -722,12 +722,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn map_values<U, F: fn(&K, &V) -> U>(&self, f: F) -> BTreeMap<K, U>
     where K: Clone
     {
-        let mut result = BTreeMap.new();
-        for (k, v) in self.iter() {
-            let new_v = f(k, v);
-            result.insert(k.clone(), new_v);
-        }
-        result
+        self.iter().transform_values(f)
     }
 
     /// Filters entries and transforms values in one pass.
@@ -736,25 +731,13 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn filter<F: fn(&K, &V) -> Bool>(&self, f: F) -> BTreeMap<K, V>
     where K: Clone, V: Clone
     {
-        let mut result = BTreeMap.new();
-        for (k, v) in self.iter() {
-            if f(k, v) {
-                result.insert(k.clone(), v.clone());
-            }
-        }
-        result
+        self.iter().group_entries(f, false).0
     }
 
     public fn filter_map<U, F: fn(&K, &V) -> Maybe<U>>(&self, f: F) -> BTreeMap<K, U>
     where K: Clone
     {
-        let mut result = BTreeMap.new();
-        for (k, v) in self.iter() {
-            if let Maybe.Some(new_v) = f(k, v) {
-                result.insert(k.clone(), new_v);
-            }
-        }
-        result
+        self.iter().choose_values(f)
     }
 
     /// Splits the map into two based on a predicate.
@@ -762,16 +745,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn partition<F: fn(&K, &V) -> Bool>(&self, f: F) -> (BTreeMap<K, V>, BTreeMap<K, V>)
     where K: Clone, V: Clone
     {
-        let mut yes = BTreeMap.new();
-        let mut no = BTreeMap.new();
-        for (k, v) in self.iter() {
-            if f(k, v) {
-                yes.insert(k.clone(), v.clone());
-            } else {
-                no.insert(k.clone(), v.clone());
-            }
-        }
-        (yes, no)
+        self.iter().group_entries(f, true)
     }
 
     /// Merges another BTreeMap into this one, using `resolve` for key conflicts.
@@ -802,13 +776,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn difference(&self, other: &BTreeMap<K, V>) -> BTreeMap<K, V>
     where K: Clone, V: Clone
     {
-        let mut result = BTreeMap.new();
-        for (k, v) in self.iter() {
-            if !other.contains_key(k) {
-                result.insert(k.clone(), v.clone());
-            }
-        }
-        result
+        self.iter().copy_members(BTreeMap<K, V>.new(), other, false)
     }
 
     /// Returns a new BTreeMap containing entries from self whose keys
@@ -816,13 +784,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn intersection(&self, other: &BTreeMap<K, V>) -> BTreeMap<K, V>
     where K: Clone, V: Clone
     {
-        let mut result = BTreeMap.new();
-        for (k, v) in self.iter() {
-            if other.contains_key(k) {
-                result.insert(k.clone(), v.clone());
-            }
-        }
-        result
+        self.iter().copy_members(BTreeMap<K, V>.new(), other, true)
     }
 
     /// Returns a new BTreeMap containing entries whose keys are in exactly
@@ -830,18 +792,8 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn symmetric_difference(&self, other: &BTreeMap<K, V>) -> BTreeMap<K, V>
     where K: Clone, V: Clone
     {
-        let mut result = BTreeMap.new();
-        for (k, v) in self.iter() {
-            if !other.contains_key(k) {
-                result.insert(k.clone(), v.clone());
-            }
-        }
-        for (k, v) in other.iter() {
-            if !self.contains_key(k) {
-                result.insert(k.clone(), v.clone());
-            }
-        }
-        result
+        let result: BTreeMap<K, V> = self.difference(other);
+        other.iter().copy_members(result, self, false)
     }
 
     /// Swap keys and values, returning a new BTreeMap<V, K>.
@@ -849,11 +801,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn invert(&self) -> BTreeMap<V, K>
     where V: Ord + Clone, K: Clone
     {
-        let mut result: BTreeMap<V, K> = BTreeMap.new();
-        for (k, v) in self.iter() {
-            result.insert(v.clone(), k.clone());
-        }
-        result
+        self.iter().swap_entries()
     }
 
     /// Update self with all entries from other. Existing keys are overwritten.
@@ -867,11 +815,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
 
     /// Fold over all key-value pairs, accumulating a result.
     public fn fold<U>(&self, init: U, f: fn(U, &K, &V) -> U) -> U {
-        let mut acc = init;
-        for (k, v) in self.iter() {
-            acc = f(acc, k, v);
-        }
-        acc
+        self.iter().fold_entries(init, f)
     }
 
     /// Apply a function to each key-value pair for its side effects.
@@ -1375,6 +1319,78 @@ public type BTreeMapIter<K: Ord, V> is {
 };
 
 implement<K: Ord, V> BTreeMapIter<K, V> {
+    fn group_entries<F: fn(&K, &V) -> Bool>(mut self, f: F, keep_others: Bool) -> (BTreeMap<K, V>, BTreeMap<K, V>)
+    where K: Clone, V: Clone
+    {
+        let mut yes: BTreeMap<K, V> = BTreeMap.new();
+        let mut no: BTreeMap<K, V> = BTreeMap.new();
+        while let Maybe.Some(entry) = self.next() {
+            let k: &K = entry.0;
+            let v: &V = entry.1;
+            if f(k, v) { yes.insert(k.clone(), v.clone()); }
+            else if keep_others { no.insert(k.clone(), v.clone()); }
+        }
+        (yes, no)
+    }
+
+    fn copy_members(mut self, mut result: BTreeMap<K, V>, other: &BTreeMap<K, V>, present: Bool) -> BTreeMap<K, V>
+    where K: Clone, V: Clone
+    {
+        while let Maybe.Some(entry) = self.next() {
+            let k: &K = entry.0;
+            let v: &V = entry.1;
+            if other.contains_key(k) == present { result.insert(k.clone(), v.clone()); }
+        }
+        result
+    }
+
+    fn transform_values<U, F: fn(&K, &V) -> U>(mut self, f: F) -> BTreeMap<K, U>
+    where K: Clone
+    {
+        let mut result: BTreeMap<K, U> = BTreeMap.new();
+        while let Maybe.Some(entry) = self.next() {
+            let k: &K = entry.0;
+            let v: &V = entry.1;
+            let mapped = f(k, v);
+            result.insert(k.clone(), mapped);
+        }
+        result
+    }
+
+    fn choose_values<U, F: fn(&K, &V) -> Maybe<U>>(mut self, f: F) -> BTreeMap<K, U>
+    where K: Clone
+    {
+        let mut result: BTreeMap<K, U> = BTreeMap.new();
+        while let Maybe.Some(entry) = self.next() {
+            let k: &K = entry.0;
+            let v: &V = entry.1;
+            if let Maybe.Some(mapped) = f(k, v) { result.insert(k.clone(), mapped); }
+        }
+        result
+    }
+
+    fn swap_entries(mut self) -> BTreeMap<V, K>
+    where K: Clone, V: Ord + Clone
+    {
+        let mut result: BTreeMap<V, K> = BTreeMap.new();
+        while let Maybe.Some(entry) = self.next() {
+            let k: &K = entry.0;
+            let v: &V = entry.1;
+            result.insert(v.clone(), k.clone());
+        }
+        result
+    }
+
+    fn fold_entries<U, F: fn(U, &K, &V) -> U>(mut self, init: U, f: F) -> U {
+        let mut acc = init;
+        while let Maybe.Some(entry) = self.next() {
+            let k: &K = entry.0;
+            let v: &V = entry.1;
+            acc = f(acc, k, v);
+        }
+        acc
+    }
+
     fn cloned_entries(mut self) -> List<(K, V)> where K: Clone, V: Clone {
         let mut rows: List<(K, V)> = List.with_capacity(self.len);
         while let Maybe.Some(entry) = self.next() {

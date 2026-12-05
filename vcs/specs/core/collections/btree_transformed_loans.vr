@@ -1,0 +1,56 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, references
+
+module ordered_map_result_loans;
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{Clone, Eq, Ord, PartialEq};
+mount core.collections.btree.BTreeMap;
+
+type Key is { n: Int };
+type Reading is { n: Int, source: &Int };
+
+// SAFETY: only this single-threaded program records these Clone calls.
+static mut copies: Int = 0;
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Self) -> Bool { self.n == other.n }
+}
+implement Eq for Key {}
+implement Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering { other.n.cmp(&self.n) }
+}
+implement Clone for Key {
+    fn clone(&self) -> Key { Key { n: self.n } }
+}
+implement Clone for Reading {
+    fn clone(&self) -> Reading {
+        unsafe { copies = copies + 1; };
+        Reading { n: self.n, source: &self.n }
+    }
+}
+
+fn above(k: &Key, v: &Reading) -> Bool { k.n > 2 }
+fn original<'a>(k: &Key, v: &'a Reading) -> &'a Int { &v.n }
+fn read_order(acc: Int, k: &Key, v: &Reading) -> Int { acc * 10 + k.n }
+
+fn probe_borrowed_values() -> Int {
+    let external = -1;
+    let mut src: BTreeMap<Key, Reading> = BTreeMap.new();
+    src.insert(Key { n: 2 }, Reading { n: 35, source: &external });
+    src.insert(Key { n: 7 }, Reading { n: 38, source: &external });
+    if src.fold(0, read_order) != 72 { return 1; }
+    unsafe { copies = 0; };
+    let filtered: BTreeMap<Key, Reading> = src.filter(above);
+    if (unsafe { copies }) != 1 { return 2; }
+    let seven = Key { n: 7 };
+    let two = Key { n: 2 };
+    let first: Reading = filtered.get(&seven).unwrap();
+    if *first.source != 38 { return 3; }
+    let mapped: BTreeMap<Key, &Int> = src.map_values(original);
+    let second: &Int = mapped.get(&two).unwrap();
+    *second + *first.source
+}
+
+fn main() { assert_eq(probe_borrowed_values(), 73); }

@@ -1,0 +1,77 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, iterator
+
+module ordered_map_transforms;
+mount core.base.maybe.Maybe;
+mount core.collections.btree.BTreeMap;
+
+// SAFETY: this single-threaded client records the order of its predicate calls.
+static mut visited: Int = 0;
+
+fn source_map() -> BTreeMap<Int, Int> {
+    let mut tree: BTreeMap<Int, Int> = BTreeMap.new();
+    tree.insert(7, 38);
+    tree.insert(2, 35);
+    tree.insert(4, 35);
+    tree
+}
+
+fn keep_entry(k: &Int, v: &Int) -> Bool {
+    unsafe { visited = visited * 10 + *k; };
+    *v == 35
+}
+
+fn add_key(k: &Int, v: &Int) -> Int { *k + *v }
+
+fn choose(k: &Int, v: &Int) -> Maybe<Int> {
+    if *v == 35 { Maybe.Some(*k + *v) } else { Maybe.None }
+}
+
+fn digits(acc: Int, k: &Int, v: &Int) -> Int { acc * 10 + *k }
+
+fn probe_filter_and_partition() -> Int {
+    let tree = source_map();
+    unsafe { visited = 0; };
+    let found = tree.filter(keep_entry);
+    if (unsafe { visited }) != 247 || found.len() != 2 || found.get(&7).is_some() { return 1; }
+    unsafe { visited = 0; };
+    let (matching, rest) = tree.partition(keep_entry);
+    if (unsafe { visited }) != 247 || matching.len() != 2 || rest.len() != 1 { return 2; }
+    matching.get(&2).unwrap() + rest.get(&7).unwrap()
+}
+
+fn probe_map_and_fold() -> Int {
+    let tree = source_map();
+    let mapped: BTreeMap<Int, Int> = tree.map_values(add_key);
+    let chosen: BTreeMap<Int, Int> = tree.filter_map(choose);
+    if mapped.len() != 3 || mapped.get(&7).unwrap() != 45 { return 1; }
+    if chosen.len() != 2 || chosen.get(&7).is_some() || chosen.get(&4).unwrap() != 39 { return 2; }
+    if tree.fold(0, digits) != 247 { return 3; }
+    let empty: BTreeMap<Int, Int> = BTreeMap.new();
+    if empty.fold(41, digits) != 41 { return 4; }
+    let inverted: BTreeMap<Int, Int> = tree.invert();
+    if inverted.len() != 2 || inverted.get(&35).unwrap() != 4 || inverted.get(&38).unwrap() != 7 { return 5; }
+    tree.get(&2).unwrap() + tree.get(&7).unwrap()
+}
+
+fn probe_membership() -> Int {
+    let tree = source_map();
+    let mut other: BTreeMap<Int, Int> = BTreeMap.new();
+    other.insert(7, 62);
+    other.insert(6, 9);
+    let unique = tree.difference(&other);
+    let shared = tree.intersection(&other);
+    let either = tree.symmetric_difference(&other);
+    if unique.len() != 2 || unique.get(&7).is_some() { return 1; }
+    if shared.len() != 1 || shared.get(&7).unwrap() != 38 { return 2; }
+    if either.len() != 3 || either.get(&7).is_some() || either.get(&6).unwrap() != 9 { return 3; }
+    unique.get(&4).unwrap() + shared.get(&7).unwrap()
+}
+
+fn main() {
+    assert_eq(probe_filter_and_partition(), 73);
+    assert_eq(probe_map_and_fold(), 73);
+    assert_eq(probe_membership(), 73);
+}
