@@ -189,7 +189,7 @@ public type Extension is
     | EarlyDataExt(EarlyDataIndication)
     | CookieExt { public(in core.net.tls13.handshake) cookie: List<Byte> }
     | StatusRequestExt                     // content opaque — we don't act on OCSP v1
-    | QuicTransportParametersExt { params: List<Byte> }
+    | QuicTransportParametersExt { public(in core.net.tls13.handshake) params: List<Byte> }
     | RecordSizeLimitExt { limit: UInt16 }
     /// RFC 8446 §4.6.2 — client declares willingness to answer
     /// post-handshake `CertificateRequest` messages. Zero-length

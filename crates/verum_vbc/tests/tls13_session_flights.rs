@@ -133,11 +133,12 @@ pub(in core.net.tls13) fn waiting_test_server() -> TlsServer<Handshaking> {
 }
 fn independent_sessions() -> Int {
     let policy = Shared.new(test_server_config());
-    let first = ServerSm.new_session(policy.clone());
-    let second = ServerSm.new_session(policy);
+    let first = ServerSm.new_session(policy.clone(), Maybe.Some([15_u8, 1_u8, 7_u8]));
+    let second = ServerSm.new_session(policy, Maybe.None);
     match (first, second) {
         (ServerSm.WaitClientHelloSm(a), ServerSm.WaitClientHelloSm(b)) => {
             if !a.config.ptr_eq(&b.config) { return 0; }
+            if a.quic_parameters is Maybe.None || b.quic_parameters is Maybe.Some(_) { return 0; }
             if !(b.config.get().signer.as_ref().scheme() is SignatureScheme.Ed25519Scheme) { return 0; }
             if !(a.config.get().take_key(NamedGroup.X25519) is Result.Err(TlsError.IllegalParameter)) { return 0; }
             if !(b.config.get().take_key(NamedGroup.X25519) is Result.Err(TlsError.DecodeError)) { return 0; }

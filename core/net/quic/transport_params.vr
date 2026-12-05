@@ -122,6 +122,17 @@ implement TransportParams {
     pub(in core.net.quic) fn remote_bidi_receive_limit(&self) -> UInt64 { self.initial_max_stream_data_bidi_remote }
     pub(in core.net.quic) fn uni_receive_limit(&self) -> UInt64 { self.initial_max_stream_data_uni }
 
+    /// Bind this listener's receive limits to the two IDs used for this handshake.
+    pub(in core.net.quic) fn encode_server_handshake(&self, original: ConnectionId, local: ConnectionId) -> List<Byte> {
+        let mut params = *self;
+        params.original_destination_connection_id = Maybe.Some(original);
+        params.initial_source_connection_id = Maybe.Some(local);
+        params.retry_source_connection_id = Maybe.None;
+        let mut bytes: List<Byte> = [];
+        encode(&params, &mut bytes);
+        bytes
+    }
+
     /// Local receive limits advertised by a high-level client.
     public fn client_defaults() -> TransportParams {
         TransportParams.endpoint_advertisement(1_048_576_u64, 262_144_u64, 100_u64, 2_u64)

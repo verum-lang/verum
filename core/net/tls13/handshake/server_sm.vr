@@ -120,7 +120,11 @@ fn draw_ephemeral(mut guard: MutexGuard<Heap<dyn DhePool>>, group: NamedGroup) -
 // Per-state values
 // =============================================================================
 
-public type WaitClientHello is { config: Shared<ServerConfig>, random: [Byte; 32] }
+public type WaitClientHello is {
+    config: Shared<ServerConfig>,
+    random: [Byte; 32],
+    quic_parameters: Maybe<List<Byte>>,
+}
 
 public type WaitClientFinished is {
     transcript:        Transcript,
@@ -131,6 +135,7 @@ public type WaitClientFinished is {
     server_hs_traffic: TrafficSecret,
     /// Traffic-secret for subsequent key derivations once client Fin arrives.
     master_secret_seed: SecretBytes,
+    peer_quic_parameters: Maybe<List<Byte>>,
 };
 
 /// The state machine and the completed session share one set of negotiated secrets.
@@ -144,6 +149,7 @@ type ServerConnectedData is {
     server_ap_traffic: TrafficSecret,
     resumption_master: SecretBytes,
     exporter_master:   SecretBytes,
+    peer_quic_parameters: Maybe<List<Byte>>,
 };
 
 implement Clone for ServerConnected {
@@ -151,6 +157,9 @@ implement Clone for ServerConnected {
 }
 
 implement ServerConnected {
+    pub(in core.net) fn peer_quic_parameters(&self) -> Maybe<List<Byte>> {
+        self.state.get().peer_quic_parameters.clone()
+    }
     pub(in core.net) fn negotiated_suite(&self) -> &CipherSuite { &self.state.get().suite }
     pub(in core.net) fn application_traffic(&self) -> (&TrafficSecret, &TrafficSecret) {
         let connection = self.state.get();
@@ -212,13 +221,13 @@ implement ServerSm {
     }
 
     public fn new(config: ServerConfig) -> ServerSm {
-        ServerSm.new_session(Shared.new(config))
+        ServerSm.new_session(Shared.new(config), Maybe.None)
     }
 
-    pub(in core.net) fn new_session(config: Shared<ServerConfig>) -> ServerSm {
+    pub(in core.net) fn new_session(config: Shared<ServerConfig>, quic_parameters: Maybe<List<Byte>>) -> ServerSm {
         let mut random: [Byte; 32] = [0_u8; 32];
         fill_secure_array<32>(&mut random);
-        ServerSm.WaitClientHelloSm(WaitClientHello { config: config, random: random })
+        ServerSm.WaitClientHelloSm(WaitClientHello { config, random, quic_parameters })
     }
 
     /// Feed an inbound handshake message.
@@ -252,6 +261,7 @@ fn on_client_hello(
         HandshakeMessage.ClientHelloMsg(ch) => {
             // Version: require supported_versions containing TLS 1.3.
             require_tls13_supported_version(&ch.extensions)?;
+            let peer_parameters = peer_quic_parameters(&ch.extensions, ws.quic_parameters.is_some())?;
 
             // Suite selection.
             let suite = select_cipher_suite(&ws.config.get().suites, &ch.cipher_suites)?;
@@ -299,9 +309,12 @@ fn on_client_hello(
                 .map_err(|_| TlsError.InternalError(Text.from("s hs")))?;
 
             // Build + absorb EncryptedExtensions.
-            let ee_msg = HandshakeMessage.EncryptedExtensionsMsg(EncryptedExtensions {
-                extensions: build_encrypted_extensions(&ch.extensions, &ws.config.get().alpn_prefs),
-            });
+            let mut extensions = build_encrypted_extensions(&ch.extensions, &ws.config.get().alpn_prefs);
+            if let Maybe.Some(params) = ws.quic_parameters {
+                if extensions.is_empty() { return Result.Err(TlsError.NoApplicationProtocol); }
+                extensions.push(Extension.QuicTransportParametersExt { params });
+            }
+            let ee_msg = HandshakeMessage.EncryptedExtensionsMsg(EncryptedExtensions { extensions });
             let mut ee_wire: List<Byte> = [];
             encode_handshake(&ee_msg, &mut ee_wire)
                 .map_err(|_| TlsError.InternalError(Text.from("encode EE")))?;
@@ -363,6 +376,7 @@ fn on_client_hello(
                 client_hs_traffic: client_hs,
                 server_hs_traffic: server_hs,
                 master_secret_seed: master_input,
+                peer_quic_parameters: peer_parameters,
             };
             Result.Ok(ServerHandshakeStep.AwaitingClientFinished(next, out_wire))
         },
@@ -427,6 +441,7 @@ fn on_client_finished(
                 server_ap_traffic: server_ap,
                 resumption_master: resumption,
                 exporter_master:   exporter,
+                peer_quic_parameters: wf.peer_quic_parameters,
             }) };
 
             Result.Ok(ServerHandshakeStep.Established(connected))
@@ -518,6 +533,19 @@ fn build_server_hello_extensions(
         share: KeyShareEntry.from_parts(*group, *our_pub),
     });
     out
+}
+
+fn peer_quic_parameters(extensions: &List<Extension>, quic: Bool) -> Result<Maybe<List<Byte>>, TlsError> {
+    let mut offered: Maybe<List<Byte>> = Maybe.None;
+    for ext in extensions {
+        if let Extension.QuicTransportParametersExt { params } = ext {
+            if !quic { return Result.Err(TlsError.UnsupportedExtension); }
+            if offered.is_some() { return Result.Err(TlsError.IllegalParameter); }
+            offered = Maybe.Some(params.clone());
+        }
+    }
+    if quic && offered.is_none() { return Result.Err(TlsError.MissingExtension); }
+    Result.Ok(offered)
 }
 
 fn build_encrypted_extensions(

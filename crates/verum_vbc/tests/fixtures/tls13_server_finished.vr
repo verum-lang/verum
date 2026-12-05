@@ -15,7 +15,7 @@ fn waiting_for_client_finished() -> Result<WaitClientFinished, HkdfError> {
     Result.Ok(WaitClientFinished {
         transcript: transcript, suite: CipherSuite.TlsAes128GcmSha256, hash: HashKind.Sha256,
         handshake_secret: secret, client_hs_traffic: client, server_hs_traffic: server,
-        master_secret_seed: seed,
+        master_secret_seed: seed, peer_quic_parameters: Maybe.Some([15_u8, 1_u8, 42_u8]),
     })
 }
 
@@ -75,6 +75,8 @@ fn probe_server_finished() -> Int {
     if short.verifies(&HashKind.Sha256, &short_mac[..]) { return 8; }
     if !(receive_test_finished(true) is Result.Err(TlsError.DecryptError)) { return 2; }
     let session = match take_completed_session() { Maybe.Some(state) => state, Maybe.None => return 3 };
+    let offer = match session.peer_quic_parameters() { Maybe.Some(bytes) => bytes, Maybe.None => return 10 };
+    if offer.len() != 3 || offer[0] != 15_u8 || offer[1] != 1_u8 || offer[2] != 42_u8 { return 11; }
     if session.negotiated_suite().to_u16() != 0x1301 { return 4; }
     let (client, server) = session.application_traffic();
     let label: [Byte; 3] = [107, 101, 121];

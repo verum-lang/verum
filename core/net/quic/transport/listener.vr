@@ -290,7 +290,8 @@ fn select_route(local: SocketAddr, credentials: &Shared<ServerConfig>, params: &
     };
     let local_cid = mint_cid(entries, &dcid)?;
     let state = ConnState.initial(QuicRole.ServerEnd, peer_id, local_cid, *params, tx, rx, now);
-    let handshake = HandshakeDriver.server(ServerSm.new_session(credentials.clone()));
+    let advertisement = params.encode_server_handshake(dcid, local_cid);
+    let handshake = HandshakeDriver.server(ServerSm.new_session(credentials.clone(), Maybe.Some(advertisement)));
     let pump = ConnectionPump.new_server(local, peer, state, handshake, params.local_idle_timeout_ms(), now);
     let route = ConnectionRoute { original_dcid: dcid, local_cid: local_cid, peer: peer };
     entries.push(TrackedConnection { route: route, pump: pump });
