@@ -1297,7 +1297,14 @@ impl<'a> Validator<'a> {
                         Some(("ListStorageEmptyLike", crate::format::LIST_STORAGE_EMPTY_LIKE_VERSION, 2)),
                     Some(MemSubOpcode::DequeStorageResize) =>
                         Some(("DequeStorageResize", crate::format::DEQUE_STORAGE_RESIZE_VERSION, 3)),
-                    _ => None,
+                    Some(_) => None,
+                    None => {
+                        self.errors.push(VbcError::InvalidInstructionEncoding {
+                            offset: instr_start,
+                            reason: format!("unknown memory sub-opcode 0x{sub_op:02x}"),
+                        });
+                        return;
+                    }
                 };
                 if let Some((name, version, operand_count)) = layout {
                     if self.module.header.version_minor < version {

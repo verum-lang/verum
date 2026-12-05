@@ -40,6 +40,44 @@ fn empty_archive_bytes() -> Vec<u8> {
 }
 
 #[test]
+fn validated_readers_require_a_registered_memory_operation() {
+    use verum_vbc::{
+        FunctionDescriptor, Instruction, Reg, bytecode::encode_instructions,
+        deserialize::deserialize_module_validated, instruction::MemSubOpcode,
+        validate::validate_module,
+    };
+
+    let known = MemSubOpcode::ListStorageEmptyLike.to_byte();
+    for sub_op in [known, 0xff] {
+        let mut module = VbcModule::new("memory_registration".into());
+        let name = module.intern_string("memory_registration.run");
+        encode_instructions(
+            &[
+                Instruction::MemExtended { sub_op, operands: vec![0, 1] },
+                Instruction::Ret { value: Reg(0) },
+            ],
+            &mut module.bytecode,
+        );
+        module.add_function(FunctionDescriptor {
+            name,
+            register_count: 2,
+            bytecode_length: module.bytecode.len() as u32,
+            ..Default::default()
+        });
+        module.header.function_table_count = module.functions.len() as u32;
+        module.header.version_minor = verum_vbc::format::LIST_STORAGE_EMPTY_LIKE_VERSION;
+        let bytes = serialize_module(&module).expect("well-formed container");
+        for result in [validate_module(&module), deserialize_module_validated(&bytes).map(|_| ())] {
+            if sub_op == known {
+                result.expect("registered operation at its original format version");
+            } else {
+                assert!(result.unwrap_err().to_string().contains("unknown memory sub-opcode"));
+            }
+        }
+    }
+}
+
+#[test]
 fn round_trip_preserves_header() {
     let bytes = empty_archive_bytes();
     assert_eq!(&bytes[0..4], &MAGIC, "magic must be VBC1 on the wire");
