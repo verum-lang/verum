@@ -1054,16 +1054,29 @@ impl VbcCodegen {
 
     pub(super) fn bind_declared_operand(&self, function: &FunctionInfo, index: usize, formal: &TypeRef,
         actual: &TypeRef, bindings: &mut TypeSubstitution) -> Option<()> {
-        if let (TypeRef::Rank2Function { is_async: true, type_param_count, params, return_type, contexts },
-            TypeRef::Rank2Function { is_async: false, .. }) = (formal, actual)
-        {
-            // An owned eager function satisfies an async-capable callable allowance.
-            // Match its entire scoped signature together so its local binders stay rigid.
-            let eager = TypeRef::Rank2Function {
-                is_async: false, type_param_count: *type_param_count, params: params.clone(),
-                return_type: return_type.clone(), contexts: contexts.clone(),
-            };
-            return self.bind_source_declaration(&eager, actual, bindings).then_some(());
+        if matches!((formal, actual), (TypeRef::Rank2Function { .. }, TypeRef::Rank2Function { .. })) {
+            if self.bind_source_declaration(formal, actual, bindings) { return Some(()); }
+            // Owned callable results can have a narrower computational allowance.
+            // Match the whole telescope together, preserving its locally bound types.
+            let mut expected = self.expand_signature_aliases(formal)?;
+            let supplied = self.body_declaration_type(actual)?;
+            let mut destination = &mut expected;
+            let mut source = &supplied;
+            for _ in 0..crate::types::MAX_TYPE_REF_DEPTH {
+                let (required_async, required_result, actual_async, actual_result) = match (destination, source) {
+                    (TypeRef::Rank2Function { is_async, return_type, .. },
+                     TypeRef::Rank2Function { is_async: observed, return_type: produced, .. })
+                    | (TypeRef::Function { is_async, return_type, .. },
+                       TypeRef::Function { is_async: observed, return_type: produced, .. }) =>
+                        (is_async, return_type, observed, produced),
+                    _ => break,
+                };
+                if *actual_async && !*required_async { return None; }
+                *required_async = *actual_async;
+                destination = required_result;
+                source = actual_result;
+            }
+            return self.bind_source_declaration(&expected, &supplied, bindings).then_some(());
         }
         let slice = self.declared_slice_argument_type(formal, actual);
         let slice_formal = slice.as_ref().and_then(|_| self.expand_declared_alias(formal.clone()));

@@ -33,6 +33,32 @@ fn a_synchronous_ranked_function_can_be_passed_to_an_async_capable_parameter() {
 }
 
 #[test]
+fn a_ranked_factory_can_return_a_synchronous_reducer_to_an_open_caller() {
+    let source = r#"
+        type Reducer<A, R> is fn(R, A) -> R;
+        fn run<A, R>(factory: async fn<S>(Reducer<A,S>) -> async fn(S,A) -> S,
+                     sink: Reducer<A,R>, initial: R, item: A) -> R {
+            let choose: async fn(Reducer<A,R>) -> async fn(R,A) -> R = factory;
+            let step = choose(sink);
+            step(initial, item)
+        }
+        fn number(total: Int, x: Int) -> Int { total + x }
+        fn found(old: Bool, x: Int) -> Bool { old || x == 12 }
+        fn probe() -> Int {
+            let pass: fn<S>(Reducer<Int,S>) -> Reducer<Int,S> = |downstream| downstream;
+            if run<Int,Int>(pass, number, 61, 12) == 73
+                && run<Int,Bool>(pass, found, false, 12) { 73 } else { 1 }
+        }"#;
+    let module = compile(source);
+    let restored = deserialize_module_validated(&serialize_module(&module).unwrap()).unwrap();
+    for image in [module, restored] {
+        let entry = image.find_function_by_name("ranked.probe").unwrap();
+        let result = Interpreter::new(image.into()).execute_function(entry).unwrap();
+        assert_eq!(result.try_as_i64(), Some(73));
+    }
+}
+
+#[test]
 fn ranked_arguments_keep_their_allowance_and_bound_variables() {
     let eager = "fn<R>(R, T) -> R";
     let open = "async fn<R>(R, T) -> R";
@@ -42,6 +68,10 @@ fn ranked_arguments_keep_their_allowance_and_bound_variables() {
         (open, "fn<R, S>(R, T) -> R"),
         (open, "fn<R>(T, T) -> R"),
         ("&mut async fn<R>(R, T) -> R", "&mut fn<R>(R, T) -> R"),
+        ("async fn<R>(R) -> fn(T) -> R", "fn<R>(R) -> async fn(T) -> R"),
+        ("async fn<R>(R) -> async fn(T) -> R", "fn<R>(R) -> fn(R) -> T"),
+        ("async fn<R>(R) -> &mut async fn(T) -> R", "fn<R>(R) -> &mut fn(T) -> R"),
+        ("async fn<R>(fn(T) -> R) -> R", "fn<R>(async fn(T) -> R) -> R"),
     ] {
         let source = format!(
             "fn accept<T>(op: {expected}) -> Int {{ 73 }}\n\
@@ -53,6 +83,17 @@ fn ranked_arguments_keep_their_allowance_and_bound_variables() {
             "{expected} from {supplied}: {error}"
         );
     }
+}
+
+#[test]
+fn a_returned_reducer_cannot_introduce_a_required_context() {
+    let source = "
+        context Gate { fn open(); }
+        fn accept<T>(op: async fn<R>(R) -> async fn(T) -> R) -> Int { 73 }
+        fn forward<T>(op: fn<R>(R) -> fn(T) -> R using [Gate]) -> Int { accept<T>(op) }
+    ";
+    let error = fixture::checked_compile(source).unwrap_err();
+    assert!(error.to_string().contains("owned parameter requires a complete declaration and binding inventory"), "{error}");
 }
 
 fn function(async_: bool, args: Vec<TypeRef>, result: TypeRef) -> TypeRef {
