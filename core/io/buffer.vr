@@ -937,15 +937,22 @@ implement Write for BufferCursor<&mut List<Byte>> {
 /// let bytes_copied = copy(&mut source, &mut dest)?;
 /// ```
 public fn copy<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> IoResult<Int> {
-    let mut buf = List.from_elem(0, DEFAULT_BUF_CAPACITY);
+    let mut buf = [0_u8; DEFAULT_BUF_CAPACITY];
     let mut total = 0;
 
     loop {
-        let n = reader.read(&mut buf)?;
+        let n = match reader.read(&mut buf[..]) {
+            Result.Ok(n) => n,
+            Result.Err(e) if e.kind() == IoErrorKind.Interrupted => continue,
+            Result.Err(e) => return Result.Err(e),
+        };
         if n == 0 {
             break;
         }
-        writer.write_all(&buf[0..n])?;
+        if n < 0 || n > buf.len() {
+            return Result.Err(IoError.new(IoErrorKind.InvalidData));
+        }
+        writer.write_all(&buf[..n])?;
         total = total + n;
     }
 
@@ -963,20 +970,9 @@ public fn copy<R: Read, W: Write>(reader: &mut R, writer: &mut W) -> IoResult<In
 /// let data = read_all(&mut file)?;
 /// ```
 public fn read_all<R: Read>(reader: &mut R) -> IoResult<List<Byte>> {
-    let mut res = List.new();
-    let mut buf = List.from_elem(0, DEFAULT_BUF_CAPACITY);
-
-    loop {
-        let n = reader.read(&mut buf)?;
-        if n == 0 {
-            break;
-        }
-        for i in 0..n {
-            res.push(buf[i]);
-        }
-    }
-
-    Result.Ok(res)
+    let mut bytes: List<Byte> = List.new();
+    reader.read_to_end(&mut bytes)?;
+    Result.Ok(bytes)
 }
 
 // =============================================================================

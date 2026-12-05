@@ -1,0 +1,113 @@
+module verification.byte_transfer_counts;
+mount core.io.buffer.{copy, read_all};
+mount core.io.protocols.{Read, Write, IoResult, IoErrorKind, StreamError};
+mount core.base.result.Result;
+
+type Source is { pos: Int, size: Int, fault: Int };
+type Sink is { pos: Int, fault: Int };
+
+implement Read for Source {
+    fn read(&mut self, dst: &mut [Byte]) -> IoResult<Int> {
+        let fault = self.fault;
+        self.fault = 0;
+        if fault == 1 { return Result.Err(StreamError.new(IoErrorKind.Interrupted)); }
+        if fault == 2 { return Result.Ok(-1); }
+        if fault == 3 { return Result.Ok(dst.len() + 1); }
+        if fault == 4 { return Result.Err(StreamError.new(IoErrorKind.InvalidInput)); }
+        let left = self.size - self.pos;
+        let n = if left < dst.len() { left } else { dst.len() };
+        let mut i = 0;
+        while i < n {
+            dst[i] = ((self.pos + i) % 251) as Byte;
+            i += 1;
+        }
+        self.pos += n;
+        Result.Ok(n)
+    }
+}
+
+implement Write for Sink {
+    fn write(&mut self, src: &[Byte]) -> IoResult<Int> {
+        let fault = self.fault;
+        self.fault = 0;
+        if fault == 1 { return Result.Err(StreamError.new(IoErrorKind.Interrupted)); }
+        if fault == 2 { return Result.Ok(-1); }
+        if fault == 3 { return Result.Ok(src.len() + 1); }
+        if fault == 4 { return Result.Ok(0); }
+        let n = if src.len() > 997 { 997 } else { src.len() };
+        let mut i = 0;
+        while i < n {
+            if src[i] != (((self.pos + i) % 251) as Byte) {
+                return Result.Err(StreamError.new(IoErrorKind.InvalidData));
+            }
+            i += 1;
+        }
+        self.pos += n;
+        Result.Ok(n)
+    }
+
+    fn flush(&mut self) -> IoResult<()> { Result.Ok(()) }
+}
+
+fn invalid_counts(fault: Int) -> Bool {
+    let mut reader = Source { pos: 0, size: 2, fault };
+    let mut writer = Sink { pos: 0, fault: 0 };
+    let mut dst = [0_u8; 2];
+    match copy(&mut reader, &mut writer) {
+        Result.Err(e) if e.kind() is IoErrorKind.InvalidData => (),
+        _ => return false,
+    };
+    reader.fault = fault;
+    match read_all(&mut reader) {
+        Result.Err(e) if e.kind() is IoErrorKind.InvalidData => (),
+        _ => return false,
+    };
+    reader.fault = fault;
+    match reader.read_exact(&mut dst[..]) {
+        Result.Err(e) if e.kind() is IoErrorKind.InvalidData => (),
+        _ => return false,
+    };
+    writer.fault = fault;
+    match writer.write_all(&dst[..]) {
+        Result.Err(e) => e.kind() is IoErrorKind.InvalidData,
+        _ => false,
+    }
+}
+
+fn probe_transfers() -> Int {
+    let mut reader = Source { pos: 0, size: 8203, fault: 1 };
+    let mut writer = Sink { pos: 0, fault: 1 };
+    if !(copy(&mut reader, &mut writer) is Result.Ok(8203)) { return -1; }
+    if reader.pos != 8203 || writer.pos != 8203 { return -2; }
+    if !(copy(&mut reader, &mut writer) is Result.Ok(0)) { return -3; }
+    reader.pos = 0;
+    reader.size = 1031;
+    reader.fault = 1;
+    let bytes = match read_all(&mut reader) { Result.Ok(data) => data, _ => return -4 };
+    if bytes.len() != 1031 { return -5; }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] != ((i % 251) as Byte) { return -6; }
+        i += 1;
+    }
+    if !invalid_counts(2) || !invalid_counts(3) { return -7; }
+    let mut exact = [0_u8; 3];
+    reader.pos = 0;
+    reader.fault = 1;
+    if !(reader.read_exact(&mut exact[..]) is Result.Ok(())) || exact[2] != 2_u8 { return -8; }
+    reader.pos = reader.size - 1;
+    match reader.read_exact(&mut exact[..]) {
+        Result.Err(e) if e.kind() is IoErrorKind.UnexpectedEof => (),
+        _ => return -9,
+    };
+    writer.fault = 4;
+    match writer.write_all(&exact[..]) {
+        Result.Err(e) if e.kind() is IoErrorKind.WriteZero => (),
+        _ => return -10,
+    };
+    reader.fault = 4;
+    match copy(&mut reader, &mut writer) {
+        Result.Err(e) if e.kind() is IoErrorKind.InvalidInput => 73,
+        _ => -11,
+    }
+}

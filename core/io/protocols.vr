@@ -450,9 +450,16 @@ public type Read is protocol {
     fn read_exact(&mut self, @noescape buf: &mut [Byte]) -> IoResult<()> {
         let mut total = 0;
         while total < buf.len() {
-            let n = self.read(&mut buf[total..])?;
+            let n = match self.read(&mut buf[total..]) {
+                Result.Ok(n) => n,
+                Result.Err(e) if e.kind() == IoErrorKind.Interrupted => continue,
+                Result.Err(e) => return Result.Err(e),
+            };
             if n == 0 {
                 return Result.Err(StreamError.new(IoErrorKind.UnexpectedEof));
+            }
+            if n < 0 || n > buf.len() - total {
+                return Result.Err(StreamError.new(IoErrorKind.InvalidData));
             }
             total = total + n;
         }
@@ -469,7 +476,7 @@ public type Read is protocol {
         let mut total = 0;
         let mut tmp = [0_u8; 1024];
         loop {
-            let n = match self.read(&mut tmp) {
+            let n = match self.read(&mut tmp[..]) {
                 Result.Ok(n) => n,
                 Result.Err(e) if e.kind() == IoErrorKind.Interrupted => continue,
                 Result.Err(e) => return Result.Err(e),
@@ -477,9 +484,14 @@ public type Read is protocol {
             if n == 0 {
                 break;
             }
-            // EXTSLICE-1 discipline: byte-by-byte push.
-            let mut __i = 0;
-            while __i < n { buf.push(tmp[__i]); __i = __i + 1; }
+            if n < 0 || n > tmp.len() {
+                return Result.Err(StreamError.new(IoErrorKind.InvalidData));
+            }
+            let mut i = 0;
+            while i < n {
+                buf.push(tmp[i]);
+                i += 1;
+            }
             total = total + n;
         }
         Result.Ok(total)
@@ -556,6 +568,9 @@ public type Write is protocol {
             };
             if n == 0 {
                 return Result.Err(StreamError.new(IoErrorKind.WriteZero));
+            }
+            if n < 0 || n > buf.len() - written {
+                return Result.Err(StreamError.new(IoErrorKind.InvalidData));
             }
             written = written + n;
         }
