@@ -168,10 +168,14 @@ implement ConnFlowControl {
 
     public fn alloc_stream_uni(&mut self, is_server: Bool) -> Maybe<UInt64> {
         if !self.can_open_uni() { return Maybe.None; }
-        let low_bits: UInt64 = if is_server { 0x03_u64 } else { 0x02_u64 };
-        let sid = (self.next_stream_uni_local << 2) | low_bits;
+        let sid = self.next_uni_stream_id(is_server);
         self.next_stream_uni_local = self.next_stream_uni_local + 1_u64;
         Maybe.Some(sid)
+    }
+
+    pub(in core.net.quic) fn next_uni_stream_id(&self, is_server: Bool) -> UInt64 {
+        let low_bits = if is_server { 3_u64 } else { 2_u64 };
+        (self.next_stream_uni_local << 2) | low_bits
     }
 
     public fn on_peer_max_streams_bidi(&mut self, new_limit: UInt64) {

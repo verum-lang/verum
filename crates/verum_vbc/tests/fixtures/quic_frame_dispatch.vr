@@ -33,6 +33,31 @@ fn probe_frames_are_delivered_in_order_and_own_their_bytes() -> Int {
     let replies = echoed.take_outbound();
     if replies.len() != 1 || !echoed.take_outbound().is_empty() { return 0; }
     match &replies[0] { QuicFrame.PathResponse(data) if data[0] == 1 && data[7] == 8 => {}, _ => return 0 }
+    let requests = [
+        QuicFrame.StreamFrame { stream_id: 0_u64, offset: 0_u64, data: [73_u8], fin: false },
+        QuicFrame.StreamFrame { stream_id: 4_u64, offset: 0_u64, data: [19_u8, 41_u8], fin: true },
+        QuicFrame.StreamFrame { stream_id: 0_u64, offset: 1_u64, data: [31_u8], fin: true },
+    ];
+    match dispatch_frames(&requests, PnSpaceKind.Application, Instant.now(), &mut loss, &mut cc,
+                          &mut flow, &mut outgoing, &mut incoming) {
+        Result.Ok(_) => {}, Result.Err(_) => return 0,
+    }
+    if incoming.len() != 2 { return 0; }
+    let (right_id, mut right) = incoming.pop().unwrap();
+    let (left_id, mut left) = incoming.pop().unwrap();
+    let (a, closed_a) = left.read();
+    let (b, closed_b) = right.read();
+    if left_id != 0 || right_id != 4 || !closed_a || !closed_b
+        || a.len() != 2 || b.len() != 2 || a[0] != 73 || a[1] != 31 || b[0] != 19 || b[1] != 41 { return 0; }
+    if flow.next_uni_stream_id(true) != 3 || !(flow.alloc_stream_uni(true) is Maybe.Some(3))
+        || flow.can_open_uni() || !(flow.alloc_stream_uni(true) is Maybe.None) { return 0; }
+    flow.on_peer_max_streams_uni(2_u64);
+    if flow.next_uni_stream_id(true) != 7 || !(flow.alloc_stream_uni(true) is Maybe.Some(7)) { return 0; }
+    let close = [QuicFrame.ConnectionCloseApplication { error_code: 0x100_u64, reason: [] }];
+    match dispatch_frames(&close, PnSpaceKind.Application, Instant.now(), &mut loss, &mut cc,
+                          &mut flow, &mut outgoing, &mut incoming) {
+        Result.Ok(closed) if closed.peer_closed() => {}, _ => return 0,
+    }
     let too_long = [0_u8; 21];
     let malformed = [QuicFrame.NewConnectionId {
         sequence_number: 1_u64, retire_prior_to: 0_u64, connection_id: List.from_slice(&too_long[..]),
