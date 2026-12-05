@@ -557,3 +557,96 @@ fn nested_indexed_declarations_have_a_bounded_ordinary_stack() {
     chain.push_str("pure fn item40<F:Family>(x:Int)->Int{x}");
     assert!(register(&chain).is_err());
 }
+
+const TUPLE_CATALOG: &str = "type Catalog is protocol { pure fn at(key:Int)->Type; };";
+
+fn dependent_tuple_cases(cases: &[(&str, bool)]) {
+    for (body, accepted) in cases {
+        let source = format!("{TUPLE_CATALOG}\n{body}");
+        let result = register(&source);
+        assert_eq!(result.is_ok(), *accepted, "{body}: {:?}", result.err());
+    }
+}
+
+#[test]
+fn dependent_tuple_introduction_and_projection_use_the_actual_earlier_values() {
+    dependent_tuple_cases(&[
+        ("fn pack<C:Catalog>(n:Int,w:C.at(n))->(key:Int,C.at(key)){(n,w)}", true),
+        ("fn pack<C:Catalog>(n:Int,m:Int,w:C.at(n))->(key:Int,C.at(key)){(m,w)}", false),
+        ("fn pack<C:Catalog>(w:C.at(11))->(key:Int,C.at(key)){(11,w)}", true),
+        ("fn pack<C:Catalog>(w:C.at(11))->(key:Int,C.at(key)){(27,w)}", false),
+        ("fn second<C:Catalog>(p:(key:Int,C.at(key)))->C.at(p.0){p.1}", true),
+        ("fn second<C:Catalog>(p:(key:Int,C.at(key)),q:(other:Int,C.at(other)))->C.at(q.0){p.1}", false),
+        ("fn inner<C:Catalog>(p:(key:Int,(j:Int,C.at(key))))->(n:Int,(h:Int,C.at(n))){p}", true),
+        ("fn inner<C:Catalog>(p:(key:Int,(j:Int,C.at(key))))->(n:Int,(h:Int,C.at(h))){p}", false),
+        ("fn bad<C:Catalog>(p:(C.at(n),n:Int)){}", false),
+        ("fn duplicate<C:Catalog>(p:(n:Int,n:Int,C.at(n))){}", false),
+        ("fn outside<C:Catalog>(p:(Int where |n| true,C.at(n))){}", false),
+        ("fn outside()->(Int where |bound| true,Int where |w| w==bound){(11,27)}", false),
+        ("fn unchecked()->(key:Int,Int where |w| w==key){(11,27)}", false),
+    ]);
+    for (actual, accepted) in [("(n,w)", true), ("(m,w)", false)] {
+        let source = format!(
+            "type Members is protocol {{ pure fn at(k:Int)->Type; pure fn witness(p:(key:Int,Self.at(key)))->Type; }};
+             fn field<C:Members>(n:Int,m:Int,w:C.at(n),p:C.witness((n,w)))->C.witness({actual}){{p}}"
+        );
+        let result = register(&source);
+        assert_eq!(result.is_ok(), accepted, "{source}: {:?}", result.err());
+    }
+}
+
+#[test]
+fn destructuring_opens_a_distinct_package_for_each_dependent_tuple() {
+    const PACKAGE: &str = "(key:Int,fn(C.at(key))->Int,C.at(key))";
+    for (params, body, accepted) in [
+        ("a:$", "let (_,op,w)=a;op(w)", true),
+        ("a:$,b:$", "let (_,op,_)=a;let (_,_,w)=b;op(w)", false),
+        ("a:$", "match a {(_,op,w)=>op(w)}", true),
+        ("a:$,b:$", "match a {(_,op,_)=>match b {(_,_,w)=>op(w)}}", false),
+        ("(_,op,w):$", "op(w)", true),
+        ("(_,op,_):$,(_,_,w):$", "op(w)", false),
+    ] {
+        let params = params.replace('$', PACKAGE);
+        let source = format!("{TUPLE_CATALOG} fn unpack<C:Catalog>({params})->Int{{{body}}}");
+        let result = register(&source);
+        assert_eq!(result.is_ok(), accepted, "{source}: {:?}", result.err());
+    }
+}
+
+#[test]
+fn tuple_stores_and_borrows_preserve_the_type_of_every_live_sibling() {
+    dependent_tuple_cases(&[
+        ("fn change<C:Catalog>(r:&mut (k:Int,C.at(k)),n:Int){r.0=n;}", false),
+        ("fn take(n:&mut Int){} fn change<C:Catalog>(r:&mut (k:Int,C.at(k))){take(&mut r.0);}", false),
+        ("fn change<C:Catalog>(r:&mut (k:Int,C.at(k))){let(first,_)=r;*first=27;}", false),
+        ("fn change<C:Catalog>(r:&mut (k:Int,C.at(k))){let(ref mut first,_)=r;*first=27;}", false),
+        ("fn change<C:Catalog>(r:&mut (k:Int,j:Int,C.at(j)),n:Int){r.0=n;}", true),
+        ("fn change(r:&mut (Int,Bool)){let(first,_)=r;*first=27;}", true),
+        ("fn replace<C:Catalog>(r:&mut (k:Int,&C.at(k)),q:(j:Int,&C.at(j))){*r=q;}", true),
+        ("fn replace<C:Catalog>(r:&mut (k:Int,C.at(k)),q:(j:Int,C.at(j))){*r=q;}", false),
+    ]);
+}
+
+#[test]
+fn nested_tuple_binders_keep_their_identity_without_source_locations() {
+    fn coalesce_spans(ty: &mut verum_ast::Type) {
+        if let verum_ast::TypeKind::Tuple(parts) = &mut ty.kind {
+            ty.span = verum_ast::Span::default();
+            for part in parts {
+                if matches!(part.kind, verum_ast::TypeKind::Tuple(_)) {
+                    part.span = verum_ast::Span::default();
+                }
+            }
+        }
+    }
+    for (result_key, accepted) in [("first", true), ("second", false)] {
+        let source = format!("{TUPLE_CATALOG} fn keep<C:Catalog>(p:(outer:Int,(inner:Int,C.at(outer))))->(first:Int,(second:Int,C.at({result_key}))){{p}}");
+        let mut module = Parser::new(&source).parse_module().unwrap();
+        let verum_ast::ItemKind::Function(function) = &mut module.items[1].kind else { panic!("expected function") };
+        let verum_ast::decl::FunctionParamKind::Regular{ty,..} = &mut function.params[0].kind else { panic!("expected parameter") };
+        coalesce_spans(ty);
+        coalesce_spans(function.return_type.as_mut().unwrap());
+        let result = check_module(&module);
+        assert_eq!(result.is_ok(), accepted, "{source}: {:?}", result.err());
+    }
+}

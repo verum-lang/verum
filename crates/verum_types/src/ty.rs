@@ -119,6 +119,14 @@ impl PartialEq for IndexConstant {
 pub enum NeutralHead {
     /// A named input in a first-class function type. Depth counts intervening function types.
     FunctionInput { depth: usize, slot: usize },
+    /// A named earlier tuple component. Depth counts intervening tuple types.
+    TupleInput { depth: usize, slot: usize },
+    /// The numeric component of one stable, checked tuple value.
+    TupleProjection(usize),
+    /// Fresh existential subject of a destructured tuple with no stable lexical source.
+    TuplePattern(TypeVar),
+    /// A tuple of checked index terms, in storage order.
+    TupleValue,
     /// The first operand is the checked pure callable; the rest are its actual value arguments.
     PureApplication,
     /// The declaring module and free function. Its operands are the selected type arguments.
@@ -3090,6 +3098,20 @@ impl fmt::Display for TypeDisplay<'_> {
                     NeutralHead::Parameter { owner, slot } => write!(f, "{owner}[{slot}]"),
                     NeutralHead::FunctionInput { depth, slot } => write!(f, "input[{depth},{slot}]"),
                     NeutralHead::DeclaredFunction { module, name } => write!(f, "{module}.{name}"),
+                    NeutralHead::TupleInput { depth, slot } => write!(f, "tuple input[{depth},{slot}]"),
+                    NeutralHead::TuplePattern(id) => write!(f, "unpacked tuple#{}", id.id()),
+                    NeutralHead::TupleProjection(slot) => match term.operands.as_slice() {
+                        [tuple] => write!(f, "{}.{slot}", self.child(tuple)),
+                        _ => f.write_str("<invalid tuple projection>"),
+                    },
+                    NeutralHead::TupleValue => {
+                        f.write_str("(")?;
+                        for (index, value) in term.operands.iter().enumerate() {
+                            if index != 0 { f.write_str(", ")?; }
+                            write!(f, "{}", self.child(value))?;
+                        }
+                        f.write_str(")")
+                    }
                     NeutralHead::PureApplication => {
                         let Some((function, args)) = term.operands.split_first() else {
                             return f.write_str("<invalid pure application>");

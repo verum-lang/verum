@@ -52,15 +52,18 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::SCOPED_RECEIVER_VERSION {
+    if minor >= crate::format::DEPENDENT_TUPLE_INPUTS_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
-    if features.scoped_receiver {
+    if minor < crate::format::SCOPED_RECEIVER_VERSION && features.scoped_receiver {
         return Err(VbcError::Deserialization("scoped receiver borrows require VBC 2.132; rebuild from source".into()));
     }
     if minor < crate::format::SCOPED_BORROWS_VERSION && features.scoped_borrows {
         return Err(VbcError::Deserialization("scoped parameter borrows require VBC 2.131; rebuild from source".into()));
+    }
+    if minor < crate::format::DEPENDENT_TUPLE_INPUTS_VERSION && features.tuple_inputs {
+        return Err(VbcError::Deserialization("named dependent tuple inputs require VBC 2.133; rebuild from source".into()));
     }
     if minor < crate::format::PURE_CALLABLES_VERSION && features.pure_callables {
         return Err(VbcError::Deserialization("pure callable types require VBC 2.130; rebuild from source".into()));

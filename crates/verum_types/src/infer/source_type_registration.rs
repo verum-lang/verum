@@ -107,6 +107,10 @@ pub(crate) struct SourceTypeRegistration {
     /// Named declarations whose dependent headers are currently being elaborated.
     pub(super) index_declarations: List<Text>,
     pub(super) body_terms: Map<u64, Type>,
+    /// Scoped to the pattern currently binding this particular tuple value.
+    pub(super) tuple_pattern_receiver: Option<(verum_ast::Span, Type)>,
+    /// The current ordered tuple's open terms and names confined to an earlier predicate.
+    pub(super) tuple_predicate_inputs: Map<Text, Option<Type>>,
     pub projection_assumptions: Vec<crate::protocol::WhereClause>,
     /// A body can use several operators with independent Output types on the same parameter.
     pub(super) abstract_operator_outputs: List<(Type, crate::protocol::ProtocolBound, Type)>,

@@ -30,6 +30,14 @@ enum TypeBoundary {
     Quantifier,
 }
 
+/// A comma after the first parenthesized type distinguishes a tuple from grouping.
+#[derive(Clone, Copy)]
+enum BindingScope {
+    Predicate,
+    LaterInputs,
+    FirstParenthesized,
+}
+
 /// Minimum binding power for expressions inside generic args.
 /// Must be > 10 to exclude shift operators `<<` (10) and
 /// `>>` (10) which would consume the closing `>>`/`>` as
@@ -637,11 +645,11 @@ impl<'a> RecursiveParser<'a> {
     /// Per the three forms share a single AST node: this emits
     /// `TypeKind::Refined` with the binder carried as `predicate.binding`.
     pub fn parse_sigma_type(&mut self) -> ParseResult<Type> {
-        self.parse_binding_type(false)
+        self.parse_binding_type(BindingScope::Predicate)
     }
 
-    /// A name before a first-class callable input remains in scope after its domain.
-    fn parse_binding_type(&mut self, binds_callable_input: bool) -> ParseResult<Type> {
+    /// A named telescope input remains in scope after its own domain.
+    fn parse_binding_type(&mut self, scope: BindingScope) -> ParseResult<Type> {
         let start_pos = self.stream.position();
 
         // Parse: name : Type where expr
@@ -679,17 +687,24 @@ impl<'a> RecursiveParser<'a> {
             }
         }
 
-        let has_predicate = self.stream.consume(&TokenKind::Where).is_some();
-        let domain = if has_predicate || !binds_callable_input {
-            let expression = if has_predicate {
-                self.parse_expr()?
-            } else {
+        let predicate = if self.stream.consume(&TokenKind::Where).is_some() {
+            Some(self.parse_expr()?)
+        } else {
+            None
+        };
+        let binds_later = match scope {
+            BindingScope::Predicate => false,
+            BindingScope::LaterInputs => true,
+            BindingScope::FirstParenthesized => self.stream.check(&TokenKind::Comma),
+        };
+        let domain = if predicate.is_some() || !binds_later {
+            let expression = predicate.unwrap_or_else(|| {
                 let span = self.stream.current_span();
                 verum_ast::Expr::new(
                     verum_ast::ExprKind::Literal(verum_ast::Literal::bool(true, span)),
                     span,
                 )
-            };
+            });
             let predicate_span = expression.span;
             Type::new(
                 TypeKind::Refined {
@@ -703,7 +718,7 @@ impl<'a> RecursiveParser<'a> {
         } else {
             base
         };
-        if binds_callable_input {
+        if binds_later {
             Ok(Type::new(
                 TypeKind::CallableInput { name, domain: Heap::new(domain) },
                 self.stream.make_span(start_pos),
@@ -1410,7 +1425,7 @@ impl<'a> RecursiveParser<'a> {
 
     fn parse_callable_input_type(&mut self) -> ParseResult<Type> {
         if self.looks_like_sigma_type() {
-            self.parse_binding_type(true)
+            self.parse_binding_type(BindingScope::LaterInputs)
         } else {
             self.parse_type()
         }
@@ -1587,7 +1602,12 @@ impl<'a> RecursiveParser<'a> {
             Vec::new()
         } else {
             self.comma_separated(|parser| {
-                let ty = parser.parse_type()?;
+                let ty = if parser.looks_like_sigma_type() {
+                    let scope = if has_comma { BindingScope::LaterInputs } else { BindingScope::FirstParenthesized };
+                    parser.parse_binding_type(scope)?
+                } else {
+                    parser.parse_type()?
+                };
                 has_comma |= parser.stream.check(&TokenKind::Comma);
                 Ok(ty)
             })?

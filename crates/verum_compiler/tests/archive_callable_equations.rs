@@ -1,4 +1,6 @@
 //! A current sidecar must not turn absent archive call obligations into none.
+#[path = "fixtures/dependent_tuple_inputs.rs"]
+mod dependent_tuple_inputs;
 #[path = "fixtures/declared_index_functions.rs"]
 mod declared_indices;
 #[path = "fixtures/captured_callback_results.rs"]

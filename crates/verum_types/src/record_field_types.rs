@@ -184,6 +184,25 @@ impl Type {
         self.contains_type(|ty| matches!(ty, Type::RecordField { .. } | Type::Neutral(_)))
     }
 
+    /// A nested tuple introduces its own ordinal namespace. Only entries whose
+    /// recorded depth reaches this domain depend on the tuple being examined.
+    pub(crate) fn contains_tuple_input(&self, slot: Option<usize>) -> bool {
+        let mut pending = List::from_single((self, 0usize));
+        let mut children = List::<&Type>::new();
+        while let Some((ty, depth)) = pending.pop() {
+            if let Type::Neutral(term) = ty
+                && let super::NeutralHead::TupleInput { depth: binder, slot: field } = term.head
+                && binder == depth && slot.is_none_or(|slot| slot == field)
+            {
+                return true;
+            }
+            let next = depth + usize::from(matches!(ty, Type::Tuple(_)));
+            push_type_children!(ty, children);
+            pending.extend(children.drain(..).map(|child| (child, next)));
+        }
+        false
+    }
+
     pub(crate) fn contains_term_parameter(&self) -> bool {
         self.contains_type(|ty| matches!(ty, Type::Neutral(term)
             if matches!(term.head, super::NeutralHead::Parameter { .. })))

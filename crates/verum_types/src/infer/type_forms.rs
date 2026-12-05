@@ -9,6 +9,9 @@ use verum_ast::ty::TypeKind;
 #[path = "callable_terms.rs"]
 mod callable_terms;
 
+#[path = "tuple_terms.rs"]
+mod tuple_terms;
+
 impl TypeChecker {
     pub(super) fn elaborate_function_type(&mut self, ast_ty: &verum_ast::Type) -> Result<Type> {
         let TypeKind::Function {
@@ -142,6 +145,7 @@ impl TypeChecker {
             unreachable!("type constructor dispatch");
         };
         self.check_record_index_expression(&predicate.expr)?;
+        self.check_tuple_refinement_scope(predicate)?;
         use crate::refinement::{RefinementBinding, RefinementPredicate as TyRefinementPredicate};
         use Option;
 
@@ -404,8 +408,7 @@ impl TypeChecker {
         let TypeKind::Tuple(types) = &ast_ty.kind else {
             unreachable!("type constructor dispatch");
         };
-        let types: Result<List<_>> = types.iter().map(|t| self.ast_to_type_with_form(t, form)).collect();
-        Ok(Type::tuple(types?))
+        self.tuple_telescope(types, form)
     }
 
     pub(super) fn elaborate_slice_type(&mut self, ast_ty: &verum_ast::Type, form: ApplicationForm) -> Result<Type> {

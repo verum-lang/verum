@@ -223,8 +223,9 @@ pub const VERSION_MAJOR: u16 = 2;
 /// VBC 2.129 retains scoped value inputs in first-class function types.
 /// VBC 2.130 retains explicit purity contracts on first-class functions.
 /// VBC 2.131 checks scoped parameter borrows on declarations and overrides.
-/// VBC 2.132 also records scoped receiver borrows.
-pub const VERSION_MINOR: u16 = 132;
+/// VBC 2.133 retains named inputs in tuple declarations.
+pub const VERSION_MINOR: u16 = 133;
+pub const DEPENDENT_TUPLE_INPUTS_VERSION: u16 = 133;
 pub const SCOPED_RECEIVER_VERSION: u16 = 132;
 pub const SCOPED_BORROWS_VERSION: u16 = 131;
 pub const PURE_CALLABLES_VERSION: u16 = 130;

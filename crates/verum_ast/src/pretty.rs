@@ -746,7 +746,7 @@ impl PrettyPrinter {
                         self.write(", ");
                     }
                     first = false;
-                    self.format_type(t);
+                    self.format_callable_input(t);
                 }
                 if types.len() == 1 {
                     self.write(","); // Trailing comma for single-element tuple

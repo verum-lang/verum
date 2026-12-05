@@ -372,6 +372,11 @@ impl TypeChecker {
                 break;
             }
             let ty = self.place_operand_type(operand)?;
+            if let ExprKind::TupleIndex { index, .. } = &step.kind
+                && let Type::Tuple(domains) = self.projection_carrier(&ty, operand.span)?.ty
+            {
+                Self::check_tuple_field_write(&domains, *index as usize, write_site)?;
+            }
             // Only the last step reaches the lexical root. Writing through a
             // reference leaves the binding that holds that reference intact.
             if tracks_indices && matches!(unparen(operand).kind, ExprKind::Path(_)) {

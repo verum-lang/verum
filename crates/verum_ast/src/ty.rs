@@ -698,8 +698,8 @@ pub enum TypeKind {
         body: Heap<Type>,
     },
 
-    /// A named value input in a first-class function type. Its name scopes
-    /// over later input types and the result of this same callable.
+    /// A named input in a function or tuple telescope. Its name scopes over later
+    /// components of that telescope and, for a function, its result type.
     CallableInput { name: Ident, domain: Heap<Type> },
 
     /// A Verum function type with the same computational property bound as a pure declaration.

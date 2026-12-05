@@ -747,6 +747,10 @@ impl TypeChecker {
         use ExprKind::*;
 
         match &expr.kind {
+            Tuple(elements) if matches!(expected, Type::Tuple(domains) if domains.iter().any(Self::tuple_domain_has_inputs)) => {
+                let Type::Tuple(domains) = expected else { unreachable!() };
+                self.check_dependent_tuple(elements, domains, expr.span)
+            }
             // Lambda with known function type
             Closure { .. } => self.check_closure_expr(expr, expected),
 
@@ -5686,7 +5690,7 @@ impl TypeChecker {
                     if !origins.contains(&source) { origins.push(source); }
                 }
             }
-            self.bind_pattern(pattern, scrutinee_ty)?;
+            self.bind_pattern_from_value(pattern, crate::context::TypeScheme::mono(scrutinee_ty.clone()), scrutinee)?;
             for (name, origins) in binding_sources {
                 self.ctx.env.set_reference_origin(&name,
                     crate::context::ReferenceOrigin::Candidates(origins.into_boxed_slice()));
@@ -10521,7 +10525,10 @@ impl TypeChecker {
         match &resolved_tup_ty {
             Type::Tuple(types) => {
                 if idx < types.len() {
-                    let element_ty = types[idx].clone();
+                    let element_ty = if Self::tuple_domain_has_inputs(&types[idx]) {
+                        let value = self.index_expression(tup)?;
+                        self.tuple_index_term(value, idx, expr.span)?.type_of()
+                    } else { types[idx].clone() };
 
                     // =====================================================================
                     // AFFINE TUPLE ELEMENT TRACKING: Partial move for tuple elements

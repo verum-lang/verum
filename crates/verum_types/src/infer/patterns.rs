@@ -39,6 +39,38 @@ fn freshen_template_vars(ty: &Type) -> Type {
     ty.apply_subst(&subst)
 }
 
+/// Only an explicit mutable binding borrows through an owned pattern. For a
+/// borrowed subject the projection also inherits the subject's permissions.
+fn tuple_pattern_borrows_mutably(pattern: &Pattern) -> bool {
+    use verum_ast::pattern::{PatternKind as P, VariantPatternData};
+    let mut pending = List::from_single(pattern);
+    while let Some(pattern) = pending.pop() {
+        match &pattern.kind {
+            P::Ident { by_ref: true, mutable: true, .. } => return true,
+            P::Ident { subpattern, .. } => pending.extend(subpattern.as_deref()),
+            P::Tuple(items) | P::Array(items) | P::Or(items) | P::And(items)
+            | P::Active { bindings: items, .. }
+            | P::Variant { data: Some(VariantPatternData::Tuple(items)), .. } => pending.extend(items),
+            P::Record { fields, .. }
+            | P::Variant { data: Some(VariantPatternData::Record { fields, .. }), .. } => {
+                pending.extend(fields.iter().filter_map(|field| field.pattern.as_ref()));
+            }
+            P::Slice { before, rest, after } => {
+                pending.extend(before);
+                pending.extend(rest.as_deref());
+                pending.extend(after);
+            }
+            P::Paren(inner) | P::Reference { inner, .. } | P::View { pattern: inner, .. }
+            | P::Guard { pattern: inner, .. } => pending.push(inner),
+            P::Stream { head_patterns, .. } => pending.extend(head_patterns),
+            P::Cons { head, tail } => { pending.push(head); pending.push(tail); }
+            P::Wildcard | P::Rest | P::TypeTest { .. } | P::Literal(_) | P::Range { .. }
+            | P::Variant { data: None, .. } => {}
+        }
+    }
+    false
+}
+
 /// A predicate restricts which values can appear. Matching those values uses
 /// the same constructor and reference layout as their base type.
 fn pattern_storage(mut ty: &Type) -> &Type {
@@ -553,7 +585,7 @@ impl TypeChecker {
     /// suffix positions. The caller applies the subject's reference permissions.
     fn tuple_pattern_fields<'p>(
         &mut self, subject: &Type, patterns: &'p [Pattern], span: Span,
-    ) -> Result<List<(&'p Pattern, Type)>> {
+    ) -> Result<List<(&'p Pattern, Type, Option<Type>)>> {
         let layout = verum_ast::pattern::TuplePattern::new(patterns).map_err(|span|
             TypeError::OtherWithCodeSpanned {
                 code: "E400".into(), msg: "a tuple pattern can have only one rest".into(), span,
@@ -589,7 +621,20 @@ impl TypeChecker {
                 msg: format!("tuple pattern selects {required} fields from a tuple with {} fields", fields.len()).into(),
                 span,
             })?;
-        Ok(selected.map(|(ordinal, part)| (part, fields[ordinal].clone())).collect())
+        let receiver = self.tuple_pattern_receiver(&fields, span);
+        let mut parts = List::new();
+        for (ordinal, part) in selected {
+            let Some(value) = &receiver else { parts.push((part, fields[ordinal].clone(), None)); continue; };
+            if !matches!(part.kind, verum_ast::PatternKind::Wildcard | verum_ast::PatternKind::Rest) {
+                let field = pattern_field_type(subject, &fields[ordinal]);
+                let inherited = field.reference_parts().is_some_and(|(_, exclusive, _)| exclusive)
+                    && pattern_storage(subject).reference_parts().is_some();
+                if inherited || tuple_pattern_borrows_mutably(part) { Self::check_tuple_field_write(&fields, ordinal, part.span)?; }
+            }
+            let projection = self.tuple_index_term(value.clone(), ordinal, span)?;
+            parts.push((part, projection.type_of(), Some(projection)));
+        }
+        Ok(parts)
     }
 
     fn bind_projected_field(
@@ -690,8 +735,12 @@ impl TypeChecker {
             }
 
             PatternKind::Tuple(patterns) => {
-                for (part, field) in self.tuple_pattern_fields(&scheme.ty, patterns, pattern.span)? {
-                    self.bind_projected_field(part, &scheme.ty, &field)?;
+                for (part, field, projection) in self.tuple_pattern_fields(&scheme.ty, patterns, pattern.span)? {
+                    self.with_tuple_pattern_receiver(part, projection.clone(), |checker| checker.bind_projected_field(part, &scheme.ty, &field))?;
+                    if let Some(value) = projection && pattern_storage(&scheme.ty).reference_parts().is_none()
+                        && let PatternKind::Ident {name, by_ref: false, mutable: false, subpattern: None} = &part.kind
+                        && let Some(id) = self.ctx.env.flow_binding(&name.name)
+                    { self.source_type_registration.body_terms.insert(id, value); }
                 }
                 Ok(())
             }
@@ -2846,7 +2895,7 @@ impl TypeChecker {
 
             PatternKind::Tuple(patterns) => {
                 let mut bindings = List::new();
-                for (part, field) in self.tuple_pattern_fields(ty, patterns, pattern.span)? {
+                for (part, field, _) in self.tuple_pattern_fields(ty, patterns, pattern.span)? {
                     bindings.extend(self.collect_field_bindings(part, ty, &field)?);
                 }
                 Ok(bindings)

@@ -116,3 +116,25 @@ fn pure_callable_types_preserve_their_input_binders_and_pretty_print() {
         assert!(Parser::new(&source).parse_module().is_err(), "{source}");
     }
 }
+
+#[test]
+fn tuple_input_names_survive_formatting_and_refinement_binders_stay_local() {
+    for (syntax, named) in [
+        ("(key:Int, Bool)", true),
+        ("(key:Int where key>0, Bool)", true),
+        ("(key:Int,)", true),
+        ("(Int where |key| true, Bool)", false),
+        ("((key:Int), Bool)", false),
+    ] {
+        let ty = annotation(syntax);
+        let emitted = verum_ast::pretty::format_type(&ty);
+        for ty in [&ty, &annotation(&emitted)] {
+            let TypeKind::Tuple(parts) = &ty.kind else { panic!("{syntax}: expected tuple") };
+            if named {
+                assert!(matches!(&parts[0].kind, TypeKind::CallableInput { name, .. } if name.as_str()=="key"), "{syntax} -> {emitted}");
+            } else {
+                assert!(matches!(&parts[0].kind, TypeKind::Refined { predicate, .. } if predicate.binding.as_ref().is_some_and(|name|name.as_str()=="key")), "{syntax} -> {emitted}");
+            }
+        }
+    }
+}

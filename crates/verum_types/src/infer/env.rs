@@ -9921,7 +9921,7 @@ impl TypeChecker {
                         }
                     } else { None };
                     let moved = self.destructured_let_origins(pattern, val, &scheme.ty)?;
-                    self.bind_pattern_scheme(pattern, scheme.clone())?;
+                    self.bind_pattern_from_value(pattern, scheme.clone(), val)?;
                     for (name, origin) in moved {
                         self.ctx.env.set_reference_origin(&name, origin);
                     }

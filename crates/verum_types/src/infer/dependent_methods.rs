@@ -166,7 +166,7 @@ impl TypeChecker {
         ))
     }
 
-    fn index_binding(&self, name: &str) -> Option<Type> {
+    pub(super) fn index_binding(&self, name: &str) -> Option<Type> {
         self.source_type_registration
             .term_parameters
             .as_ref()?
@@ -456,7 +456,7 @@ impl TypeChecker {
         operands.extend(selected.arguments);
         operands.extend(value);
         for ((arg, actual), expected) in args.iter().zip(actuals).zip(params) {
-            if !self.types_equivalent(&actual.type_of(), expected) {
+            if !self.accepts_index_argument(actual, expected, arg.span)? {
                 return Err(invalid(
                     arg.span,
                     format!(
@@ -497,7 +497,7 @@ impl TypeChecker {
         }
         let mut operands = List::from_single(function);
         for ((actual, param), expr) in actuals.iter().zip(&params).zip(args) {
-            if !self.types_equivalent(&actual.type_of(), param) {
+            if !self.accepts_index_argument(actual, param, expr.span)? {
                 return Err(invalid(expr.span, format!("indexed callable expects `{param}`, found `{}`", actual.type_of())));
             }
             operands.push(actual.clone());
@@ -680,7 +680,16 @@ impl TypeChecker {
                 checker.unifier.unify(&Type::Var(variable), ty, span)?;
             }
             for (domain, actual) in params.iter().zip(actuals) {
-                checker.unifier.unify(domain, &actual.type_of(), span)?;
+                if matches!(actual, Type::Neutral(term) if term.head == NeutralHead::TupleValue)
+                    && let Type::Tuple(parts) = domain && parts.iter().any(Self::tuple_domain_has_inputs)
+                {
+                    let domain = checker.unifier.try_apply(domain, span)?;
+                    if !checker.accepts_index_argument(actual, &domain, span)? {
+                        return Err(invalid(span, "tuple argument does not inhabit the declared dependent domain"));
+                    }
+                } else {
+                    checker.unifier.unify(domain, &actual.type_of(), span)?;
+                }
             }
             let mut types = List::new();
             for &variable in &instance.fresh_vars {
@@ -711,6 +720,8 @@ impl TypeChecker {
     pub(super) fn index_expression(&mut self, expr: &Expr) -> Result<Type> {
         enum Step<'a> {
             Read(&'a Expr, usize),
+            TupleMember(usize, Span),
+            Tuple(usize),
             Call(&'a [Expr], Span),
             Declared(Box<(Text, FunctionDecl)>, &'a [verum_ast::GenericArg], &'a [Expr], Span),
             Apply(Option<Type>, &'a Ident, &'a [Expr], Span),
@@ -719,6 +730,15 @@ impl TypeChecker {
         let mut values = Vec::new();
         while let Some(step) = work.pop() {
             match step {
+                Step::TupleMember(slot, span) => {
+                    let receiver = values.pop().ok_or_else(|| invalid(span, "missing indexed tuple receiver"))?;
+                    values.push(self.tuple_index_term(receiver, slot, span)?);
+                }
+                Step::Tuple(arity) => {
+                    let operands = values.split_off(values.len() - arity);
+                    let sort = Type::tuple(operands.iter().map(Type::type_of).collect());
+                    values.push(neutral(NeutralHead::TupleValue, operands.into_iter().collect(), sort));
+                }
                 Step::Declared(source, type_args, args, span) => {
                     let actuals = values.split_off(values.len() - args.len());
                     values.push(self.declared_index_application(
@@ -751,6 +771,14 @@ impl TypeChecker {
                     }
                     match &expr.kind {
                         ExprKind::Paren(inner) => work.push(Step::Read(inner, depth + 1)),
+                        ExprKind::TupleIndex { expr: receiver, index } => {
+                            work.push(Step::TupleMember(*index as usize, expr.span));
+                            work.push(Step::Read(receiver, depth + 1));
+                        }
+                        ExprKind::Tuple(parts) => {
+                            work.push(Step::Tuple(parts.len()));
+                            work.extend(parts.iter().rev().map(|part| Step::Read(part, depth + 1)));
+                        }
                         ExprKind::Call { func, args, type_args } => {
                             if let ExprKind::Path(path) = &func.kind
                                 && let Some(name) = path.as_ident()

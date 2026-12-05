@@ -87,6 +87,7 @@ pub struct SourceConstraintFeatures {
     pub nested_callback_results: bool,
     pub captured_callback_results: bool,
     pub callable_inputs: bool,
+    pub tuple_inputs: bool,
     pub pure_callables: bool,
     pub scoped_borrows: bool,
     pub scoped_receiver: bool,
@@ -361,6 +362,7 @@ pub fn type_declaration_needs_semantic_carrier(declaration: &crate::TypeDecl) ->
         || !matches!(declaration.visibility, crate::Visibility::Public | crate::Visibility::Private)
         || scan.uses_applied_projection
         || scan.uses_rank_two
+        || scan.uses_tuple_inputs
         || scan.uses_callable_inputs
         || scan.uses_pure_callables
         || scan.uses_scoped_borrows
@@ -560,7 +562,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
                 if bounds.iter().any(|bound| matches!(bound.kind, crate::ty::TypeBoundKind::Equality(_))))));
     if !needs.uses_scoped_borrows && !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
-        && !needs.uses_callable_inputs && !needs.uses_pure_callables && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_nested_callback_results && !needs.uses_captured_callback_results && !needs.uses_consumed_factory_result && !needs.uses_receiver_writes && !needs.uses_borrowed_parameter_results
+        && !needs.uses_tuple_inputs && !needs.uses_callable_inputs && !needs.uses_pure_callables && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_nested_callback_results && !needs.uses_captured_callback_results && !needs.uses_consumed_factory_result && !needs.uses_receiver_writes && !needs.uses_borrowed_parameter_results
         && !needs.uses_static_borrowed_parameter_results && !needs.uses_implementation_parameter_results && !needs.uses_forwarded_borrowed_call
         && !needs.uses_shared_receiver_origin
     {
@@ -667,6 +669,7 @@ struct SignatureScan {
     uses_nested_callback_results: bool,
     uses_captured_callback_results: bool,
     uses_callable_inputs: bool,
+    uses_tuple_inputs: bool,
     uses_pure_callables: bool,
     uses_scoped_borrows: bool,
     uses_scoped_receiver: bool,
@@ -711,6 +714,7 @@ impl SignatureScan {
             nested_callback_results: self.uses_nested_callback_results,
             captured_callback_results: self.uses_captured_callback_results,
             callable_inputs: self.uses_callable_inputs,
+            tuple_inputs: self.uses_tuple_inputs,
             pure_callables: self.uses_pure_callables,
             scoped_borrows: self.uses_scoped_borrows,
             scoped_receiver: self.uses_scoped_receiver,
@@ -752,6 +756,7 @@ impl SignatureScan {
             uses_nested_callback_results: false,
             uses_captured_callback_results: false,
             uses_callable_inputs: false,
+            uses_tuple_inputs: false,
             uses_pure_callables: false,
             uses_scoped_borrows: false,
             uses_scoped_receiver: false,
@@ -799,13 +804,13 @@ impl SignatureScan {
             self.fail("universe-containing type bounds require unsupported formation checking");
         }
     }
-    fn callable_inputs(&mut self, parameters: &[crate::Type]) {
+    fn declared_inputs(&mut self, parameters: &[crate::Type], tuple: bool) {
         let mut names = verum_common::Set::new();
         for parameter in parameters {
             if let TypeKind::CallableInput { name, domain } = &parameter.kind {
-                self.uses_callable_inputs = true;
+                if tuple { self.uses_tuple_inputs = true; } else { self.uses_callable_inputs = true; }
                 if name.name.is_empty() || !names.insert(name.name.clone()) {
-                    self.fail("empty or duplicate value input in a callable type");
+                    self.fail(if tuple { "empty or duplicate tuple component binding" } else { "empty or duplicate value input in a callable type" });
                 }
                 self.visit_type(domain);
             } else {
@@ -1397,7 +1402,7 @@ impl Visitor for SignatureScan {
                 self.uses_rank_two = true;
                 self.rank_two_depth += 1;
                 self.push_generics(type_params);
-                self.callable_inputs(params);
+                self.declared_inputs(params, false);
                 self.visit_type(return_type);
                 if let Some(clause) = where_clause {
                     self.visit_where_clause(clause);
@@ -1410,7 +1415,7 @@ impl Visitor for SignatureScan {
             }
             TypeKind::Function { params, return_type, contexts, .. } => {
                 self.uses_callable_contexts |= !contexts.is_empty();
-                self.callable_inputs(params);
+                self.declared_inputs(params, false);
                 self.visit_type(return_type);
                 for context in &contexts.requirements {
                     self.context(context);
@@ -1423,6 +1428,7 @@ impl Visitor for SignatureScan {
                 }
                 self.visit_type(function);
             }
+            TypeKind::Tuple(elements) => self.declared_inputs(elements, true),
             TypeKind::CallableInput { .. } => self.fail("a callable value input belongs directly in its parameter list"),
             TypeKind::Existential { bounds, .. } => self.bounds(bounds),
             _ => walk_type(self, ty),
