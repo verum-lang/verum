@@ -114,6 +114,8 @@ fn pattern_binding_type(
 /// A single pattern may bind a tuple payload as a whole. Positional patterns
 /// destructure its fields. Both binding passes must use the same shape.
 fn variant_tuple_fields<'a>(
+    checker: &TypeChecker,
+    scrutinee: &Type,
     tag: &str,
     patterns: &[Pattern],
     payload: &'a Type,
@@ -132,6 +134,9 @@ fn variant_tuple_fields<'a>(
             )
             .into(),
         )),
+        Type::Unit if patterns.len() == 1 && checker.variant_has_single_tuple_field(scrutinee, tag) => {
+            Ok(std::slice::from_ref(payload))
+        }
         Type::Unit => match patterns {
             [] => Ok(&[]),
             [pattern]
@@ -169,6 +174,36 @@ fn variant_tuple_fields<'a>(
 }
 
 impl TypeChecker {
+    /// The expanded field type alone cannot distinguish Empty from Value(()).
+    /// The nominal declaration keeps the arity when a type parameter becomes unit.
+    fn variant_has_single_tuple_field(&self, scrutinee: &Type, tag: &str) -> bool {
+        let Some((owner, _)) = self.conversion_nominal_head(pattern_referent(scrutinee)) else { return false; };
+        let source_shape = |decl: &verum_ast::TypeDecl| {
+            let cases = match &decl.body {
+                verum_ast::TypeDeclBody::Variant(cases) | verum_ast::TypeDeclBody::Inductive(cases) => cases,
+                _ => return false,
+            };
+            cases.iter().any(|case| case.name.as_str() == tag
+                && self.cfg_evaluator.should_include(&case.attributes)
+                && matches!(&case.data, Some(verum_ast::decl::VariantData::Tuple(fields)) if fields.len() == 1))
+        };
+        if let Some(decl) = self.source_type_registration.declaration(&owner) {
+            return source_shape(decl);
+        }
+        if let Some((module, name)) = owner.rsplit_once('.') {
+            if let Some((_, decl)) = self.registered_type_declaration(module, name) { return source_shape(&decl); }
+        } else if let Some((decl, _)) = self.declaring_source_type_declaration(&owner) {
+            return source_shape(&decl);
+        }
+        let Some(desc) = self.core_metadata.as_ref().and_then(|md| Self::metadata_type_with_declaring_key(md, &owner)) else {
+            return false;
+        };
+        if let Some(decl) = desc.source_declaration.as_ref() { return source_shape(decl); }
+        let crate::core_metadata::TypeDescriptorKind::Variant { cases } = &desc.kind else { return false; };
+        cases.iter().any(|case| case.name.as_str() == tag
+            && matches!(&case.payload, Some(crate::core_metadata::VariantPayload::Tuple(fields)) if fields.len() == 1))
+    }
+
     /// Check compound destructuring assignment: (x, y) += (dx, dy)
     ///
     /// For compound destructuring, all pattern variables must already exist and be mutable.
@@ -2850,7 +2885,7 @@ impl TypeChecker {
                             use verum_ast::pattern::VariantPatternData;
                             match variant_data {
                                 VariantPatternData::Tuple(patterns) => {
-                                    let fields = variant_tuple_fields(&tag, patterns, payload_ty, pattern.span)?;
+                                    let fields = variant_tuple_fields(self, ty, &tag, patterns, payload_ty, pattern.span)?;
                                     let mut all_bindings = List::new();
                                     for (pat, field) in patterns.iter().zip(fields) {
                                         all_bindings.extend(self.collect_field_bindings(pat, ty, field)?);
@@ -3244,7 +3279,7 @@ impl TypeChecker {
         scrutinee: &Type,
     ) -> Result<()> {
         self.check_variant_construction_visibility(scrutinee, tag, span)?;
-        let fields = variant_tuple_fields(tag, patterns, payload_ty, span)?;
+        let fields = variant_tuple_fields(self, scrutinee, tag, patterns, payload_ty, span)?;
         for (pattern, field) in patterns.iter().zip(fields) {
             self.bind_projected_field(pattern, scrutinee, field)?;
         }

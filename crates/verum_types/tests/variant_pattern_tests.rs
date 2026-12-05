@@ -55,6 +55,40 @@ fn incompatible_variant_pattern_reports_its_source_range() {
     assert_eq!(&source[span.start as usize..span.end as usize], "Found(n)");
 }
 
+fn valid_source_pattern(source: &str) -> bool {
+    let module = verum_fast_parser::Parser::new(source)
+        .parse_module()
+        .unwrap();
+    let mut checker = TypeChecker::new();
+    checker.register_primitives();
+    let mut errors = checker.prepare_module_declarations(&module);
+    for item in &module.items {
+        if let Err(error) = checker.check_item(item) {
+            errors.push(error);
+        }
+    }
+    errors.extend(checker.take_deferred_errors());
+    errors.is_empty() && !checker.diagnostics().iter().any(|diag| diag.is_error())
+}
+
+#[test]
+fn one_unit_field_and_a_nullary_case_have_different_patterns() {
+    let sums = "type Reply<T> is Missing | Found(T);
+        type Signal is Found(()) | Stop;
+        type Other is Found | Number(Int);
+        fn keep(value: ()) -> Int { 73 }";
+    for (ty, arms, valid) in [
+        ("Reply<()>", "Reply.Found(value) => keep(value), Reply.Missing => 0", true),
+        ("Signal", "Signal.Found(value) => keep(value), Signal.Stop => 0", true),
+        ("Other", "Other.Found(value) => keep(value), Other.Number(n) => n", false),
+        ("Reply<()>", "Reply.Missing(value) => keep(value), Reply.Found(_) => 0", false),
+        ("Reply<()>", "Reply.Found(a,b) => 0, Reply.Missing => 0", false),
+    ] {
+        let source = format!("{sums} fn inspect(x: {ty}) -> Int {{ match x {{ {arms} }} }}");
+        assert_eq!(valid_source_pattern(&source), valid, "{source}");
+    }
+}
+
 #[test]
 fn source_patterns_preserve_nested_tuple_payloads_and_require_their_arity() {
     let prelude = "type Reply<T> is Missing | Found(T);
@@ -85,25 +119,7 @@ fn source_patterns_preserve_nested_tuple_payloads_and_require_their_arity() {
         ("Choice", "Pair(a,b,c) => a, Absent => 0", false),
     ] {
         let source = format!("{prelude} fn inspect(x:{ty})->Int {{match x {{{arms}}}}}");
-        let module = verum_fast_parser::Parser::new(&source)
-            .parse_module()
-            .unwrap();
-        let mut checker = TypeChecker::new();
-        checker.register_primitives();
-        let mut errors = checker.prepare_module_declarations(&module);
-        for item in &module.items {
-            if let Err(error) = checker.check_item(item) {
-                errors.push(error);
-            }
-        }
-        errors.extend(checker.take_deferred_errors());
-        let clean = errors.is_empty() && !checker.diagnostics().iter().any(|diag| diag.is_error());
-        assert_eq!(
-            clean,
-            valid,
-            "{source}: {errors:?} {:?}",
-            checker.diagnostics()
-        );
+        assert_eq!(valid_source_pattern(&source), valid, "{source}");
     }
 }
 
