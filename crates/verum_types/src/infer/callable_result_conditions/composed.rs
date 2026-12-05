@@ -1,7 +1,7 @@
 //! Conditions on the captured mapper in a returned callable, as in `sink(acc, map(item))`.
 use super::*;
 use verum_ast::expr::ClosureParam;
-use verum_ast::ty::TypeBoundKind;
+use verum_ast::ty::{GenericArg, TypeBoundKind};
 
 fn result_binder(signature: &verum_ast::Type) -> Option<&Text> {
     let TypeKind::Function {
@@ -17,7 +17,13 @@ fn result_binder(signature: &verum_ast::Type) -> Option<&Text> {
     if params.len() != 1 || !contexts.is_empty() {
         return None;
     }
-    plain_result(return_type)
+    match &return_type.kind {
+        TypeKind::Generic { args, .. } => match args.as_slice() {
+            [GenericArg::Type(inner)] => plain_result(inner),
+            _ => None,
+        },
+        _ => plain_result(return_type),
+    }
 }
 
 /// The result site is only a candidate. The selected, instantiated operand must have the
@@ -137,6 +143,20 @@ impl CaptureResultSites {
                     if let Some(value) = block.expr.as_deref() {
                         work.push((value, scope));
                     }
+                }
+                ExprKind::Block(block) if scope.is_some() && block.stmts.len() == 1 => {
+                    // The declared local is not yet in scope in its own initializer.
+                    if let StmtKind::Let {
+                        value: Some(value), ..
+                    } = &block.stmts[0].kind
+                        && matches!(unparen(value).kind, ExprKind::Match { .. })
+                    {
+                        work.push((value, scope));
+                    }
+                }
+                ExprKind::Match { expr, .. } if scope.is_some() => {
+                    // An arm introduces new bindings. Visit only the scrutinee.
+                    work.push((expr, scope));
                 }
                 ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } => {
                     let Some(params) = scope else { continue };

@@ -584,6 +584,57 @@ impl TypeChecker {
         Ok(required)
     }
 
+    /// Each value-carrying arm of the declared sum must satisfy the same condition.
+    /// A sibling reference or a different type parameter needs its own proof.
+    fn covers_callable_result(&self, result: &Type, expected: &Set<crate::ty::TypeVar>) -> bool {
+        if covers_result_product(result, expected) {
+            return true;
+        }
+        let Some((name, args)) = self.conversion_nominal_head(result) else {
+            return false;
+        };
+        let owner = if name.contains(".") {
+            name
+        } else {
+            let Some((declaration, module)) = self.declaring_source_type_declaration(&name) else {
+                return false;
+            };
+            Self::source_type_declaration_key(&module, &declaration.name.name)
+        };
+        let Some((parameters, Type::Variant(cases))) =
+            self.unifier.declared_variant_template(&owner)
+        else {
+            return false;
+        };
+        if parameters.len() != args.len()
+            || parameters.len() > MAX_SOURCE_CALL_STEPS
+            || cases.is_empty()
+            || cases.len() > MAX_SOURCE_CALL_STEPS
+        {
+            return false;
+        }
+        let mut substitutions = crate::ty::Substitution::new();
+        for (parameter, argument) in parameters.iter().zip(args) {
+            let Type::Var(variable) = parameter else {
+                return false;
+            };
+            if parameter != argument {
+                substitutions.insert(*variable, argument.clone());
+            }
+        }
+        let payloads = Type::Tuple(
+            cases
+                .values()
+                .filter(|part| **part != Type::Unit)
+                .cloned()
+                .collect(),
+        );
+        match payloads.try_apply_subst(&substitutions) {
+            Ok(instantiated) => covers_result_product(&instantiated, expected),
+            Err(_) => false,
+        }
+    }
+
     fn callable_result_source_covers(
         &self,
         scheme: &crate::context::TypeScheme,
@@ -633,7 +684,7 @@ impl TypeChecker {
         }
         self.unifier
             .try_apply(return_type, span)
-            .is_ok_and(|result| covers_result_product(&result, leaves))
+            .is_ok_and(|result| self.covers_callable_result(&result, leaves))
     }
 
     /// Proofs here belong to the value supplied at this expression. An
@@ -951,7 +1002,7 @@ impl TypeChecker {
         let Ok(resolved) = self.unifier.try_apply(result, span) else {
             return false;
         };
-        if !covers_result_product(&resolved, &expected) {
+        if !self.covers_callable_result(&resolved, &expected) {
             return false;
         }
         let Some(first) = sites.first() else {

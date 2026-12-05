@@ -130,9 +130,14 @@ fn a_composed_mapper_checks_the_actual_capture_at_an_independent_import() {
     let source = r#"
         module archive.equalities;
         public type Outcome<R> is More(R) | Final(R);
+        public type Choice<B> is Skip | Emit(B);
         public type Stage<A,B> is { run: async fn<R>(R,A,&async fn(R,B)->Outcome<R>)->Outcome<R> };
         public fn mapping<A,B,F:fn(A)->B>(f:F)->Stage<A,B> {
             Stage { run: move |state,item,sink| (*sink)(state,f(item)) }
+        }
+        public type OptionalStage<A,B> is { run: async fn(A)->Choice<B> };
+        public fn filtering_map<A,B,F:fn(A)->Choice<B>>(f:F)->OptionalStage<A,B> {
+            OptionalStage { run: move |item: A| -> Choice<B> { f(item) } }
         }
     "#;
     let expected = CallableResultCondition {
@@ -146,17 +151,20 @@ fn a_composed_mapper_checks_the_actual_capture_at_an_independent_import() {
         let product = produce(source, interface);
         let bytes = verum_vbc::serialize::serialize_module(&product).unwrap();
         let restored = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
-        let header = restored
-            .functions
-            .iter()
-            .filter_map(|f| f.source_signature.as_ref())
-            .find(|f| f.name.as_str() == "mapping")
-            .unwrap();
-        assert!(header.body.is_none());
-        assert_eq!(
-            checked_callable_results(header),
-            Some(std::slice::from_ref(&expected))
-        );
+        for name in ["mapping", "filtering_map"] {
+            let header = restored
+                .functions
+                .iter()
+                .filter_map(|f| f.source_signature.as_ref())
+                .find(|f| f.name.as_str() == name)
+                .unwrap();
+            assert!(header.body.is_none());
+            assert_eq!(
+                checked_callable_results(header),
+                Some(std::slice::from_ref(&expected)),
+                "{name}"
+            );
+        }
         let metadata = publish(&restored).unwrap();
         for eager in [false, true] {
             for (client, error) in [
@@ -164,6 +172,10 @@ fn a_composed_mapper_checks_the_actual_capture_at_an_independent_import() {
                 ("fn ok()->Stage<&Int,&Int>{mapping(|x:&Int|x)}", None),
                 (
                     "fn ok(seed:&Int)->Stage<Int,&Int>{mapping(move |_x:Int|seed)}",
+                    None,
+                ),
+                (
+                    "fn ok()->OptionalStage<Int,Int>{filtering_map(|x:Int|Choice.Emit(x))}",
                     None,
                 ),
                 (
@@ -178,8 +190,14 @@ fn a_composed_mapper_checks_the_actual_capture_at_an_independent_import() {
                     "fn bad(f:async fn(Int)->Int)->Stage<Int,Int>{mapping(f)}",
                     Some("E400"),
                 ),
+                (
+                    "fn bad()->OptionalStage<Int,&Int>{let short=73; filtering_map(move |_x:Int|Choice.Emit(&short))}",
+                    Some("E312"),
+                ),
             ] {
-                let client = format!("mount archive.equalities.{{Stage,mapping}};\n{client}");
+                let client = format!(
+                    "mount archive.equalities.{{Stage,OptionalStage,Choice,mapping,filtering_map}};\n{client}"
+                );
                 let failures = consumer_errors(&metadata, &client, eager);
                 match error {
                     None => assert!(
