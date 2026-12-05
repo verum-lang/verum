@@ -50,6 +50,7 @@ pub(super) struct OwnedParameterScope {
     parameters: Map<crate::ty::TypeVar, u16>,
     indirect_futures: Map<crate::ty::TypeVar, u16>,
     application_binders: Map<crate::ty::TypeVar, u16>,
+    returned_computation: bool,
 }
 
 fn binding(expression: &Expr) -> Option<&Text> {
@@ -337,7 +338,9 @@ impl TypeChecker {
     }
 
     pub(super) fn owned_parameter_scope(&self, function: &FunctionDecl) -> Option<OwnedParameterScope> {
-        if !(needs_checked_consumed_results(function) || verum_ast::source_signature::needs_checked_parameter_writes(function) || verum_ast::source_signature::needs_checked_parameter_await(function))
+        let returned_computation = !self.in_impl_block && function.params.is_empty()
+            && verum_ast::source_signature::needs_checked_receiver_results(function);
+        if !(returned_computation || needs_checked_consumed_results(function) || verum_ast::source_signature::needs_checked_parameter_writes(function) || verum_ast::source_signature::needs_checked_parameter_await(function))
             || function.is_unsafe || function.is_generator || function.is_variadic
         { return None; }
         if possible_method_await(function) && !self.in_inherent_impl && !verum_ast::source_signature::needs_checked_parameter_writes(function) { return None; }
@@ -367,13 +370,13 @@ impl TypeChecker {
                 indirect_futures.insert(*variable, position);
             }
         }
-        if parameters.is_empty() && indirect_futures.is_empty() { return None; }
+        if !returned_computation && parameters.is_empty() && indirect_futures.is_empty() { return None; }
         let application_binders = function.generics.iter().enumerate().filter_map(|(index, binder)| {
             let GenericParamKind::Type { name, .. } = &binder.kind else { return None };
             let Type::Var(variable) = self.ctx.lookup_type(name.as_str())? else { return None };
             Some((*variable, u16::try_from(index).ok()?))
         }).collect();
-        Some(OwnedParameterScope { function: function.span, parameters, indirect_futures, application_binders })
+        Some(OwnedParameterScope { function: function.span, parameters, indirect_futures, application_binders, returned_computation })
     }
 
     /// Only the selected implementation can discharge an accumulation which
@@ -730,6 +733,33 @@ impl TypeChecker {
         subject: &Type,
         site: Span,
     ) -> Result<()> {
+        if let Type::Var(variable) = subject
+            && self.unifier.is_rigid(*variable)
+            && matches!(requirement.binding, ReceiverResultBinding::BorrowedParameter(_))
+            && self.type_registry.callable_declaration(site).is_some()
+            && let Some(scope) = &self.source_type_registration.owned_parameter_scope
+            && scope.returned_computation
+            && scope.function.contains(site)
+            && let Some(&parameter) = scope.application_binders.get(variable)
+            && let Some(bounds) = self.type_var_bounds.get(variable)
+            && self.borrowed_input_member(&requirement.protocol, &requirement.method)
+        {
+            // The factory checks its caller's selected method before it returns
+            // the computation. Deferred call constraints are resolved after the
+            // closure's lexical scope exits, against the same rigid binder.
+            let function = scope.function;
+            let mut premise = TypeScheme::mono(subject.clone());
+            premise.var_protocol_bounds.insert(*variable, bounds.clone());
+            if let Some((protocol, method)) = self.selected_result_method(
+                &premise, *variable, &requirement.method, Some(&requirement.protocol), site,
+            )? && matches!(&method.ty, Type::Function { return_type, .. } if return_type.as_ref() == subject)
+            {
+                self.type_registry.retain_receiver_result_condition(function, ReceiverResultCondition {
+                    parameter, protocol, method: requirement.method.clone(),
+                });
+                return Ok(());
+            }
+        }
         if let Type::Var(variable) = subject
             && self.unifier.is_rigid(*variable)
             && self.closure_return_depth().is_none()

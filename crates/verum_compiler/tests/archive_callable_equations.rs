@@ -305,6 +305,8 @@ fn a_factory_checks_duplicate_on_the_owned_input_of_its_returned_function() {
         }
         public fn relay<B:Duplicate>()->async fn(B)->(B,B) { duplicate_pair<B>() }
         public fn make<T:Duplicate>()->async fn(T)->(T,T) { relay<T>() }
+        fn split_value<T:Duplicate>(item:T)->(T,T) { let other=item.duplicate(); (item,other) }
+        public fn deferred<T:Duplicate>()->async fn(T)->(T,T) { move |item:T| split_value<T>(item) }
         public type Wrapped<A> is { run: async fn(A)->(A,A) };
         fn store<A>(run: async fn(A)->(A,A))->Wrapped<A> { Wrapped { run } }
         public fn wrapped<T:Duplicate>()->Wrapped<T> { store<T>(make<T>()) }
@@ -329,7 +331,7 @@ fn a_factory_checks_duplicate_on_the_owned_input_of_its_returned_function() {
         }
         .expect("checked computation");
         let metadata = publish(&module).expect("validated archive and sidecar");
-        for factory in ["duplicate_pair", "relay", "make", "wrapped"] {
+        for factory in ["duplicate_pair", "relay", "make", "wrapped", "deferred"] {
             let signature = metadata
                 .functions
                 .get(&format!("{OWNER}.{factory}").into())
@@ -348,7 +350,7 @@ fn a_factory_checks_duplicate_on_the_owned_input_of_its_returned_function() {
         for eager in [false, true] {
             for (field, allowed) in [("self.link", true), ("&self.value", false)] {
                 let provider = format!(
-                    "mount archive.equalities.{{Duplicate,make,Wrapped,wrapped}};
+                    "mount archive.equalities.{{Duplicate,make,Wrapped,wrapped,deferred}};
                     type Payload is {{ link:&Int, value:Int }};
                     implement Duplicate for Payload {{fn duplicate(&self)->Self {{
                         Payload {{link:{field}, value:self.value}}
@@ -358,6 +360,7 @@ fn a_factory_checks_duplicate_on_the_owned_input_of_its_returned_function() {
                 for caller in [
                     "fn build()->async fn(Payload)->(Payload,Payload) { make<Payload>() }",
                     "fn build()->Wrapped<Payload> { wrapped<Payload>() }",
+                    "fn build()->async fn(Payload)->(Payload,Payload) { deferred<Payload>() }",
                 ] {
                     let errors = consumer_errors(&metadata, &format!("{provider}{caller}"), eager);
                     if allowed {
