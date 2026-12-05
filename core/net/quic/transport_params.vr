@@ -133,6 +133,15 @@ implement TransportParams {
         bytes
     }
 
+    pub(in core.net.quic) fn valid_client_offer(&self, first_source: &ConnectionId) -> Bool {
+        if self.original_destination_connection_id.is_some() || self.retry_source_connection_id.is_some()
+            || self.stateless_reset_token.is_some() || self.preferred_address.is_some() { return false; }
+        match &self.initial_source_connection_id {
+            Maybe.Some(cid) => cid.eq(first_source),
+            Maybe.None => false,
+        }
+    }
+
     /// Local receive limits advertised by a high-level client.
     public fn client_defaults() -> TransportParams {
         TransportParams.endpoint_advertisement(1_048_576_u64, 262_144_u64, 100_u64, 2_u64)

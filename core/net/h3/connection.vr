@@ -415,6 +415,32 @@ implement H3Connection {
         Result.Ok(())
     }
 
+    pub(in core.net.h3) fn finish_peer_stream(&mut self, stream_id: UInt64) -> Result<(), H3Error> {
+        if (stream_id & 2_u64) != 0_u64 {
+            let mut i = 0;
+            while i < self.peer_unistreams.len() {
+                if self.peer_unistreams[i].stream_id == stream_id {
+                    let state = self.peer_unistreams.remove(i);
+                    match state.kind {
+                        PeerUniKind.ControlStream { .. } | PeerUniKind.QpackEncoderStream
+                        | PeerUniKind.QpackDecoderStream => return Result.Err(H3Error.connection(
+                            H3ErrorCode.H3_CLOSED_CRITICAL_STREAM, "peer closed an HTTP/3 critical stream")),
+                        _ => {},
+                    }
+                    break;
+                }
+                i += 1;
+            }
+        } else {
+            let mut i = 0;
+            while i < self.peer_req_streams.len() {
+                if self.peer_req_streams[i].stream_id == stream_id { self.peer_req_streams.remove(i); break; }
+                i += 1;
+            }
+        }
+        Result.Ok(())
+    }
+
     fn find_or_create_uni(&mut self, sid: UInt64) -> &mut PeerUniState {
         let mut i: Int = 0;
         while i < self.peer_unistreams.len() {
@@ -515,14 +541,14 @@ implement H3Connection {
         match self.role {
             H3Role.ServerEnd => match parse_request_from_fields(&fields, state.body) {
                 Maybe.Some(request) => { self.inbound_requests.push((stream_id, request)); },
-                Maybe.None => return Result.Err(H3Error.connection(H3ErrorCode.H3_MESSAGE_ERROR, "malformed request pseudo-headers")),
+                Maybe.None => return Result.Err(H3Error.malformed_message(stream_id)),
             },
             H3Role.ClientEnd => match parse_response_from_fields(&fields, state.body) {
                 Maybe.Some(mut response) => {
                     if let Maybe.Some(trailers) = state.trailers { response.trailers = trailers; }
                     self.inbound_responses.push((stream_id, response));
                 },
-                Maybe.None => return Result.Err(H3Error.connection(H3ErrorCode.H3_MESSAGE_ERROR, "malformed response :status")),
+                Maybe.None => return Result.Err(H3Error.malformed_message(stream_id)),
             },
         }
         Result.Ok(())

@@ -4,34 +4,9 @@
 // Layer: 5 (Network — HTTP/3)
 // Dependencies: core, core.net.{udp, quic, h3, tls13}, core.security.x509
 // =============================================================================
-//
-
-// User-facing server that listens on a UDP socket, accepts incoming
-// QUIC connections, and routes each HTTP/3 request through a
-// `Handler` callback:
-//
-
-//  fn handler(req: H3Request) -> H3Response { ... }
-//
-
-//  let server = H3Server.bind("[::]:443", ServerOptions.from_cert(...)).await?;
-//  server.run(handler).await?;
-//
-
-// Or with the protocol-style handler type for statefully-dispatched
-// request routing:
-//
-
-//  type Api is protocol {
-//  async fn serve(&self, req: H3Request) -> H3Response;
-//  };
-//
-
-//  let my_api: Heap<dyn Api> = ...;
-//  server.run_with(my_api).await?;
-//
-
-// =============================================================================
+// The listener routes authenticated QUIC streams from a single UDP socket.
+// A callback or an H3Handler receives the completed request and returns a
+// response on the same bidirectional stream.
 
 @arch_module(
     foundation: Foundation.ZfcTwoInacc,
@@ -44,11 +19,14 @@ mount core.collections.list.{List};
 mount core.time.duration.{Duration};
 mount core.net.addr.{SocketAddr};
 mount core.net.quic.transport.abstraction.RealUdpTransport;
-mount core.net.quic.transport.listener.ServerListener;
+mount core.base.memory.Shared;
+mount core.sync.mutex.Mutex;
+mount core.net.quic.transport.listener.{AcceptedConnection, ListenerError, ServerListener};
+mount core.net.quic.transport.pump.StreamOutput;
+mount core.net.quic.connection_sm.StreamInput;
 mount core.net.quic.transport_params.TransportParams;
 mount core.net.h3.{
-    H3Connection, H3Settings, H3Request, H3Response, H3Error, StreamWrite,
-    H3Role,
+    H3Connection, H3Settings, H3Request, H3Response, H3Error,
 };
 mount core.net.tls13.handshake.server_sm.{ServerConfig, CertSigner};
 mount core.net.tls13.handshake.dhe_pool.{DhePool, LocalDhePool};
@@ -224,141 +202,139 @@ implement H3Server {
         listener.close().await.map_err(|error| H3ServerError.Transport(f"{error}"))
     }
 
-    /// Run the accept loop with a closure-based handler. Each request
-    /// gets its own `handler` invocation inside the connection's
-    /// nursery; responses ship back via the same stream.
+    /// Invoke the shared callback once for each completed request in a
+    /// nursery and send its response on the request stream.
     pub async fn run<F>(&mut self, handler: F) -> Result<(), H3ServerError>
     where F: fn(H3Request) -> H3Response,
     {
-        loop {
-            let mut conn = self.accept_connection().await?;
-            // Nursery-spawn the per-connection loop. Structured
-            // concurrency means a panic / close in any one handler
-            // does not leak.
-            let handler_ref: Heap<dyn H3Handler> = handler.clone();
-            core.async.nursery.spawn(async move {
-                let _ = self.drive_connection(&mut conn, handler_ref).await;
-            });
-        }
+        let adapter: RequestCallback<F> = RequestCallback { callback: handler };
+        serve_requests(&mut self.listener, self.settings.clone(), Shared.new(adapter)).await
     }
 
-    /// Same as `run` but takes a protocol-shaped handler — useful for
-    /// statefully-dispatched request routing (e.g. typed REST APIs,
-    /// middleware chains, gRPC-equivalent codecs).
+    /// Drive every accepted connection on the listening socket. Each handler
+    /// owns its request and a share of the handler until the nursery joins it.
     pub async fn run_with(&mut self, handler: Heap<dyn H3Handler>) -> Result<(), H3ServerError> {
-        loop {
-            let mut conn = self.accept_connection().await?;
-            let h = handler.clone();
-            core.async.nursery.spawn(async move {
-                let _ = self.drive_connection_proto(&mut conn, h).await;
-            });
+        serve_requests(&mut self.listener, self.settings.clone(), Shared.new(ProtocolHandler { handler })).await
+    }
+
+}
+
+async fn serve_requests<H: H3Handler>(listener: &mut ServerListener, settings: H3Settings, shared: Shared<H>)
+    -> Result<(), H3ServerError> {
+    let mut sessions: List<ServerSession> = [];
+    loop {
+        if let Result.Err(error) = listener.receive_one().await {
+            return Result.Err(listener_error(error));
+        }
+        while let Maybe.Some(peer) = listener.take_ready() {
+            sessions.push(ServerSession { peer, h3: H3Connection.new_server(settings.clone()), writes: [] });
+        }
+        let active = sessions.split_off(0);
+        for mut session in active {
+            let reads = match listener.read_streams(session.peer) {
+                Maybe.Some(reads) => reads, Maybe.None => continue,
+            };
+            let result = match session.consume_streams(reads) {
+                Result.Ok(()) => session.respond(shared.clone()).await,
+                Result.Err(error) => Result.Err(error),
+            };
+            if let Result.Err(error) = result {
+                listener.close_peer(session.peer, error.application_code()).await
+                    .map_err(|error| H3ServerError.Transport(f"{error}"))?;
+                continue;
+            }
+            let writes = session.take_writes();
+            session.writes = listener.write_streams(session.peer, writes).await
+                .map_err(|error| H3ServerError.Transport(f"{error}"))?;
+            sessions.push(session);
         }
     }
+}
 
-    // ==================== per-connection loop ====================
+type RequestCallback<F> is { callback: F };
 
-    async fn accept_connection(&mut self) -> Result<H3Connection, H3ServerError> {
-        // Integration layer: block on QUIC listener accept, then wrap
-        // the settled connection in `H3Connection.new_server`. Full
-        // wire-up lands with the end-to-end pipeline.
-        Result.Ok(H3Connection.new_server(self.settings.clone()))
+fn call_request<F: fn(H3Request) -> H3Response>(callback: &F, request: H3Request) -> H3Response {
+    (*callback)(request)
+}
+
+implement<F> H3Handler for RequestCallback<F> where F: fn(H3Request) -> H3Response {
+    async fn serve(&self, request: H3Request) -> H3Response {
+        call_request<F>(&self.callback, request)
     }
+}
 
-    async fn drive_connection<F>(
-        &self,
-        conn: &mut H3Connection,
-        handler: F,
-    ) -> Result<(), H3ServerError>
-    where F: fn(H3Request) -> H3Response,
-    {
-        loop {
-            // Drain any queued writes produced by the previous tick.
-            let writes = conn.drain_outbound();
-            self.flush_writes(writes).await?;
+type ProtocolHandler is { handler: Heap<dyn H3Handler> };
 
-            // Pull a request if one became complete.
-            match conn.take_request() {
-                Maybe.Some((sid, req)) => {
-                    let resp = handler(req);
-                    conn.send_response(sid, &resp)
-                        .map_err(|e| H3ServerError.H3Layer(e))?;
-                },
-                Maybe.None => {
-                    // Try to read from the transport.
-                    let (bidi, uni, closed) = self.read_step(conn).await?;
-                    if closed { return Result.Ok(()); }
-                    let mut i: Int = 0;
-                    while i < bidi.len() {
-                        let (sid, bytes, fin) = &bidi[i];
-                        conn.on_bidi_stream(*sid, bytes.as_slice(), *fin)
-                            .map_err(|e| H3ServerError.H3Layer(e))?;
-                        i = i + 1;
-                    }
-                    let mut j: Int = 0;
-                    while j < uni.len() {
-                        let (sid, bytes) = &uni[j];
-                        conn.on_uni_stream(*sid, bytes.as_slice())
-                            .map_err(|e| H3ServerError.H3Layer(e))?;
-                        j = j + 1;
+implement H3Handler for ProtocolHandler {
+    async fn serve(&self, request: H3Request) -> H3Response {
+        self.handler.as_ref().serve(request).await
+    }
+}
+
+fn listener_error(error: ListenerError) -> H3ServerError {
+    match error {
+        ListenerError.Closed => H3ServerError.Closed,
+        other => H3ServerError.Transport(f"{other}"),
+    }
+}
+
+type ServerSession is {
+    peer: AcceptedConnection,
+    h3: H3Connection,
+    writes: List<StreamOutput>,
+};
+
+implement ServerSession {
+    fn consume_streams(&mut self, input: List<StreamInput>) -> Result<(), H3Error> {
+        for step in input {
+            let result = match step {
+                StreamInput.Reset(sid) => self.h3.finish_peer_stream(sid),
+                StreamInput.Data(sid, bytes, fin) => {
+                    if (sid & 2_u64) == 0_u64 {
+                        self.h3.on_bidi_stream(sid, bytes.as_slice(), fin)
+                    } else {
+                        self.h3.on_uni_stream(sid, bytes.as_slice())?;
+                        if fin { self.h3.finish_peer_stream(sid) } else { Result.Ok(()) }
                     }
                 },
+            };
+            if let Result.Err(error) = result {
+                match error.reset_target() {
+                    Maybe.Some((sid, code)) => self.writes.push(StreamOutput.Reset(sid, code)),
+                    Maybe.None => return Result.Err(error),
+                }
             }
         }
-    }
-
-    async fn drive_connection_proto(
-        &self,
-        conn: &mut H3Connection,
-        handler: Heap<dyn H3Handler>,
-    ) -> Result<(), H3ServerError> {
-        loop {
-            let writes = conn.drain_outbound();
-            self.flush_writes(writes).await?;
-            match conn.take_request() {
-                Maybe.Some((sid, req)) => {
-                    let resp = handler.serve(req).await;
-                    conn.send_response(sid, &resp)
-                        .map_err(|e| H3ServerError.H3Layer(e))?;
-                },
-                Maybe.None => {
-                    let (bidi, uni, closed) = self.read_step(conn).await?;
-                    if closed { return Result.Ok(()); }
-                    let mut i: Int = 0;
-                    while i < bidi.len() {
-                        let (sid, bytes, fin) = &bidi[i];
-                        conn.on_bidi_stream(*sid, bytes.as_slice(), *fin)
-                            .map_err(|e| H3ServerError.H3Layer(e))?;
-                        i = i + 1;
-                    }
-                    let mut j: Int = 0;
-                    while j < uni.len() {
-                        let (sid, bytes) = &uni[j];
-                        conn.on_uni_stream(*sid, bytes.as_slice())
-                            .map_err(|e| H3ServerError.H3Layer(e))?;
-                        j = j + 1;
-                    }
-                },
-            }
-        }
-    }
-
-    // ==================== integration-layer shims ====================
-
-    async fn flush_writes(&self, writes: List<StreamWrite>) -> Result<(), H3ServerError> {
-        // Forward to the QUIC SendStream for each stream_id in `writes`.
-        // Full wire-up with connection_sm lands in a follow-up commit.
-        let _ = writes;
         Result.Ok(())
     }
 
-    async fn read_step(&self, conn: &H3Connection)
-        -> Result<(List<(UInt64, List<Byte>, Bool)>,
-                   List<(UInt64, List<Byte>)>,
-                   Bool), H3ServerError>
-    {
-        let _ = conn;
-        Result.Ok((List<(UInt64, List<Byte>, Bool)>.new(),
-            List<(UInt64, List<Byte>)>.new(),
-            false))
+    async fn respond<H: H3Handler>(&mut self, handler: Shared<H>) -> Result<(), H3Error> {
+        let responses = Shared.new(Mutex.new(List<(UInt64, H3Response)>.new()));
+        nursery {
+            while let Maybe.Some((sid, request)) = self.h3.take_request() {
+                spawn invoke_handler(handler.clone(), responses.clone(), sid, request);
+            }
+        };
+        let completed = {
+            let mut locked = responses.get().lock_recover();
+            (*locked).split_off(0)
+        };
+        for (sid, response) in completed { self.h3.send_response(sid, &response)?; }
+        Result.Ok(())
     }
+
+    fn take_writes(&mut self) -> List<StreamOutput> {
+        for write in self.h3.drain_outbound() {
+            let (sid, bytes, fin) = write.into_parts();
+            self.writes.push(StreamOutput.new(sid, bytes, fin));
+        }
+        self.writes.split_off(0)
+    }
+}
+
+async fn invoke_handler<H: H3Handler>(service: Shared<H>, completed: Shared<Mutex<List<(UInt64, H3Response)>>>,
+                                     sid: UInt64, request: H3Request) {
+    let response = service.get().serve(request).await;
+    let mut locked = completed.get().lock_recover();
+    (*locked).push((sid, response));
 }

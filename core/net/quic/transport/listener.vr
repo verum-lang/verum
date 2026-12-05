@@ -34,12 +34,12 @@ mount core.net.quic.error.{QuicError};
 mount core.net.quic.packet.parse_long_prefix;
 mount core.net.quic.version.VERSION_1;
 mount core.net.quic.crypto.initial.derive_initial_secrets;
-mount core.net.quic.connection_sm.{ConnState, QuicRole, QuicSpaceKeys};
+mount core.net.quic.connection_sm.{ConnState, QuicRole, QuicSpaceKeys, StreamInput};
 mount core.net.quic.connection_sm.handshake_driver.{HandshakeDriver};
 mount core.net.quic.transport.abstraction.{
     RealUdpTransport, UdpTransport, InboundDatagram, TransportError,
 };
-mount core.net.quic.transport.pump.{ConnectionPump, PumpPhase, PumpError};
+mount core.net.quic.transport.pump.{ConnectionPump, PumpPhase, PumpError, StreamOutput};
 
 mount core.base.memory.Shared;
 mount core.net.tls13.handshake.server_sm.{ServerConfig, ServerSm};
@@ -194,13 +194,42 @@ implement ServerListener {
     /// Drive the shared socket until a previously unaccepted TLS session is ready.
     pub async fn accept(&mut self) -> Result<AcceptedConnection, ListenerError> {
         loop {
-            while let Maybe.Some(accepted) = self.pending_accepts.pop_front() {
-                if let Maybe.Some(i) = find_connection(&self.connections, &accepted.peer_addr, &accepted.local_cid, false) {
-                    if !self.connections[i].pump.expired(Instant.now()) { return Result.Ok(accepted); }
-                }
-            }
+            if let Maybe.Some(accepted) = self.take_ready() { return Result.Ok(accepted); }
             self.receive_one().await?;
         }
+    }
+
+    pub(in core.net) fn take_ready(&mut self) -> Maybe<AcceptedConnection> {
+        while let Maybe.Some(accepted) = self.pending_accepts.pop_front() {
+            if let Maybe.Some(i) = find_connection(&self.connections, &accepted.peer_addr, &accepted.local_cid, false) {
+                if !self.connections[i].pump.expired(Instant.now()) { return Maybe.Some(accepted); }
+            }
+        }
+        Maybe.None
+    }
+
+    pub(in core.net) fn read_streams(&mut self, accepted: AcceptedConnection) -> Maybe<List<StreamInput>> {
+        let i = find_connection(&self.connections, &accepted.peer_addr, &accepted.local_cid, false)?;
+        if self.connections[i].pump.expired(Instant.now()) { return Maybe.None; }
+        let mut reads: List<StreamInput> = [];
+        while let Maybe.Some(input) = self.connections[i].pump.take_stream_input() { reads.push(input); }
+        Maybe.Some(reads)
+    }
+
+    pub(in core.net) async fn write_streams(&mut self, accepted: AcceptedConnection, writes: List<StreamOutput>)
+        -> Result<List<StreamOutput>, PumpError> {
+        let i = match find_connection(&self.connections, &accepted.peer_addr, &accepted.local_cid, false) {
+            Maybe.Some(i) => i, Maybe.None => return Result.Err(PumpError.Quic(QuicError.Closed)),
+        };
+        flush_streams(&mut self.connections[i].pump, &self.transport, writes).await
+    }
+
+    pub(in core.net) async fn close_peer(&mut self, accepted: AcceptedConnection, code: UInt64) -> Result<(), PumpError> {
+        if let Maybe.Some(i) = find_connection(&self.connections, &accepted.peer_addr, &accepted.local_cid, false) {
+            let mut peer = self.connections.swap_remove(i);
+            peer.pump.close_application(&self.transport, code).await?;
+        }
+        Result.Ok(())
     }
 
     /// Receive a single UDP datagram and drive its connection on the shared socket.
@@ -252,6 +281,13 @@ implement ServerListener {
         drop(self);
         Result.Ok(())
     }
+}
+
+async fn flush_streams(pump: &mut ConnectionPump, transport: &RealUdpTransport, writes: List<StreamOutput>)
+    -> Result<List<StreamOutput>, PumpError> {
+    let remaining = pump.enqueue_writes(writes)?;
+    pump.tick(transport, Instant.now()).await?;
+    Result.Ok(remaining)
 }
 
 async fn route_on_socket(transport: &RealUdpTransport, credentials: &Shared<ServerConfig>,

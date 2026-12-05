@@ -273,6 +273,12 @@ implement QuicPath {
         match &self.state { PathState.Validated => true, _ => false }
     }
 
+    /// An authenticated Handshake packet confirms that the peer received our Initial.
+    pub(in core.net.quic) fn confirm_handshake_address(&mut self) {
+        self.state = PathState.Validated;
+        self.validation_budget = Maybe.None;
+    }
+
     public fn is_failed(&self) -> Bool {
         match &self.state { PathState.Failed => true, _ => false }
     }

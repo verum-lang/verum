@@ -71,6 +71,32 @@ public type H3Error is
     | SendBufferFull;
 
 implement H3Error {
+    pub(in core.net.h3) fn reset_target(&self) -> Maybe<(UInt64, UInt64)> {
+        match self {
+            StreamError { stream_id, code } => Maybe.Some((*stream_id, code.value())),
+            _ => Maybe.None,
+        }
+    }
+
+    pub(in core.net.h3) fn application_code(&self) -> UInt64 {
+        match self {
+            ConnectionError { code, .. } | StreamError { code, .. } => code.value(),
+            FrameDecode(_) => H3ErrorCode.H3_FRAME_ERROR,
+            StreamTypeDecode => H3ErrorCode.H3_STREAM_CREATION_ERROR,
+            UnexpectedFrame { .. } | SettingsRepeat => H3ErrorCode.H3_FRAME_UNEXPECTED,
+            MissingSettings => H3ErrorCode.H3_MISSING_SETTINGS,
+            SettingOutOfRange => H3ErrorCode.H3_SETTINGS_ERROR,
+            ConnectionClosed => H3ErrorCode.H3_NO_ERROR,
+            StreamCancelled => H3ErrorCode.H3_REQUEST_CANCELLED,
+            SendBufferFull => H3ErrorCode.H3_EXCESSIVE_LOAD,
+            WriteAfterFinish => H3ErrorCode.H3_INTERNAL_ERROR,
+        }
+    }
+
+    pub(in core.net.h3) fn malformed_message(stream_id: UInt64) -> H3Error {
+        H3Error.StreamError { stream_id, code: H3ErrorCode.new(H3ErrorCode.H3_MESSAGE_ERROR) }
+    }
+
     public(in core.net.h3) fn connection(code: UInt64, reason: Text) -> H3Error {
         H3Error.ConnectionError { code: H3ErrorCode.new(code), reason: reason }
     }

@@ -270,7 +270,7 @@ implement RecvStream {
         Maybe.Some(proposed)
     }
 
-    public fn state(&self) -> RecvState { self.state.clone() }
+    public fn state(&self) -> RecvState { self.state }
     public fn is_finished(&self) -> Bool {
         match self.state {
             RecvState.DataRead | RecvState.ResetRead => true,

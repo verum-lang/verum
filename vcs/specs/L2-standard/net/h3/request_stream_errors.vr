@@ -1,0 +1,41 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: h3, qpack, requests, streams
+// @expected-exit: 0
+module app.h3_message_scope;
+
+mount core.collections.list.List;
+mount core.net.h3.connection.H3Connection;
+mount core.net.h3.error.H3Error;
+mount core.net.h3.request.H3Request;
+mount core.net.h3.settings.H3Settings;
+
+fn probe_request_scope() -> Int {
+    let mut server = H3Connection.new_server(H3Settings.defaults());
+    // A complete HEADERS frame with an empty QPACK field section.
+    let empty_fields: List<Byte> = [1_u8, 2_u8, 0_u8, 0_u8];
+    match server.on_bidi_stream(4_u64, empty_fields.as_slice(), true) {
+        Result.Err(H3Error.StreamError { .. }) => {},
+        _ => return 2,
+    }
+    if server.take_request().is_some() { return 3; }
+
+    let mut client = H3Connection.new_client(H3Settings.defaults());
+    let _initial = client.drain_outbound();
+    let request = H3Request.post("example.org", "/next", [17_u8, 73_u8]);
+    let id = client.send_request(&request).unwrap();
+    let mut outbound = client.drain_outbound();
+    let (stream, bytes, fin) = outbound.remove(0).into_parts();
+    if id != stream || id == 4_u64 || !fin { return 4; }
+    if server.on_bidi_stream(id, bytes.as_slice(), true).is_err() { return 5; }
+    match server.take_request() {
+        Maybe.Some((got, req)) => {
+            let (_, _, _, path, _, body) = req.into_parts();
+            if got == id && path == "/next" && body.len() == 2 && body[1] == 73_u8 { 73 } else { 6 }
+        },
+        Maybe.None => 7,
+    }
+}
+
+fn main() -> Int { if probe_request_scope() == 73 { 0 } else { 1 } }

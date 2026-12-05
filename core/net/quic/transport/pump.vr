@@ -63,6 +63,7 @@ mount core.net.quic.error.{QuicError};
 mount core.net.quic.path.{QuicPath, PathManager};
 mount core.net.quic.connection_sm.{ConnState, QuicSpaceKeys};
 mount core.net.quic.connection_sm.rx.{InboundPacket};
+mount core.net.quic.connection_sm.StreamInput;
 mount core.net.quic.connection_sm.dispatch.{DispatchOutcome};
 mount core.net.quic.connection_sm.handshake_driver.{HandshakeDriver, HandshakeOutput};
 mount core.net.quic.connection_sm.keys.{derive_space_keys};
@@ -169,6 +170,16 @@ public type ConnectionPump is {
 
 public type PumpPhase is PumpInitial | PumpHandshake | PumpOneRtt | PumpClosing | PumpDraining;
 
+pub(in core.net) type StreamOutput is
+      Bytes { sid: UInt64, bytes: List<Byte>, offset: Int, fin: Bool }
+    | Reset(UInt64, UInt64);
+
+implement StreamOutput {
+    pub(in core.net) fn new(sid: UInt64, bytes: List<Byte>, fin: Bool) -> StreamOutput {
+        StreamOutput.Bytes { sid, bytes, offset: 0, fin }
+    }
+}
+
 implement ConnectionPump {
     public fn new_client(
         local: SocketAddr,
@@ -252,6 +263,7 @@ implement ConnectionPump {
     }
 
     pub(in core.net.quic) async fn tick<T: UdpTransport>(&mut self, transport: &T, now: Instant) -> Result<(), PumpError> {
+        if self.phase_tag is PumpPhase.PumpDraining { return Result.Ok(()); }
         self.check_timers(now.clone())?;
 
         // 2b. RFC 9000 §10.1 idle-timeout tick. When the tracker
@@ -263,6 +275,7 @@ implement ConnectionPump {
                 IdleTickResult.Expired => {
                     self.phase_tag = PumpPhase.PumpDraining;
                     self.connection.start_draining(now);
+                    return Result.Ok(());
                 },
                 IdleTickResult.Active(_) => {},
             },
@@ -329,6 +342,7 @@ implement ConnectionPump {
                 Result.Err(_) => return Result.Err(PumpError.QuicFrame("decode frames")),
             };
             self.accept_frames(space, pn, frames)?;
+            if space is PnSpaceKind.Handshake { self.paths.active_mut().confirm_handshake_address(); }
             // The following packet in the same datagram can already use the
             // secrets obtained from this packet's ServerHello or Finished.
             self.check_handshake_progress()?;
@@ -351,6 +365,11 @@ implement ConnectionPump {
     }
 
     fn absorb_dispatch(&mut self, space: PnSpaceKind, mut outcome: DispatchOutcome) -> Result<(), PumpError> {
+        if outcome.peer_closed() {
+            self.phase_tag = PumpPhase.PumpDraining;
+            self.connection.start_draining(Instant.now());
+            return Result.Ok(());
+        }
         let chunks = outcome.take_crypto_chunks();
         for chunk in chunks {
             match self.handshake.receive_crypto_chunk(chunk) {
@@ -393,6 +412,9 @@ implement ConnectionPump {
                 0 => PnSpaceKind.Initial, 1 => PnSpaceKind.Handshake, _ => PnSpaceKind.Application,
             };
             let mut frames = self.pending[i].split_off(0);
+            if i == 2 && frames.is_empty() && self.phase_tag is PumpPhase.PumpOneRtt {
+                frames = self.connection.take_stream_frames();
+            }
             let mut included_ack = false;
             if self.ack_due[i] {
                 if let Maybe.Some(ack) = self.connection.pending_ack(space) {
@@ -438,7 +460,7 @@ implement ConnectionPump {
         // exempted so the first handshake packet isn't held up by an
         // empty bucket before cwnd/rate has been measured.
         let bytes_u64 = wire.len() as UInt64;
-        let allow = match space {
+        let allow = !any_ack_eliciting(&frames) || match space {
             PnSpaceKind.Initial => true,
             _ => match self.pacer.check(bytes_u64, now.clone()) {
                 PacerDecision.Send => true,
@@ -492,10 +514,17 @@ implement ConnectionPump {
             },
             _ => {},
         }
-        let (hash, aead, tx, rx) = match self.handshake.completion() {
-            Maybe.Some(output) => application_packet_keys(output)?,
+        let (hash, aead, tx, rx, peer_parameters) = match self.handshake.completion() {
+            Maybe.Some(output) => application_parameters(output)?,
             Maybe.None => return Result.Ok(()),
         };
+        if let Maybe.Some(raw) = peer_parameters {
+            let timeout = self.connection.accept_client_parameters(raw.as_slice())
+                .map_err(|error| PumpError.Quic(error))?;
+            let local = self.connection.local_idle_timeout_ms();
+            self.arm_idle_timer(local, timeout, Instant.now());
+            self.pending[PnSpaceKind.Application.as_index()].push(QuicFrame.HandshakeDone);
+        }
         self.connection.install_application_keys(tx, rx);
         self.negotiated_hash = Maybe.Some(hash);
         self.negotiated_aead = Maybe.Some(aead);
@@ -507,6 +536,59 @@ implement ConnectionPump {
 
     public fn phase(&self) -> PumpPhase { self.phase_tag }
     public fn peer_addr(&self) -> SocketAddr { self.peer_addr }
+
+    pub(in core.net) fn take_stream_input(&mut self) -> Maybe<StreamInput> {
+        if self.phase_tag is PumpPhase.PumpOneRtt { return self.connection.take_stream_input(); }
+        Maybe.None
+    }
+
+    pub(in core.net.quic) async fn close_application<T: UdpTransport>(&mut self, transport: &T, code: UInt64)
+        -> Result<(), PumpError> {
+        if self.phase_tag is PumpPhase.PumpOneRtt {
+            let frames: List<QuicFrame> = [QuicFrame.ConnectionCloseApplication { error_code: code, reason: [] }];
+            let _ = self.send_packet_in_space(transport, PnSpaceKind.Application, frames, Instant.now()).await?;
+            self.phase_tag = PumpPhase.PumpDraining;
+        }
+        Result.Ok(())
+    }
+
+    pub(in core.net.quic) fn enqueue_writes(&mut self, writes: List<StreamOutput>) -> Result<List<StreamOutput>, PumpError> {
+        if !(self.phase_tag is PumpPhase.PumpOneRtt) { return Result.Err(PumpError.Quic(QuicError.Closed)); }
+        let mut waiting: List<StreamOutput> = [];
+        let mut blocked: List<UInt64> = [];
+        for write in writes {
+            match write {
+                StreamOutput.Reset(sid, code) => if let Maybe.Some(frame) = self.connection.reset_send_stream(sid, code) {
+                    self.pending[PnSpaceKind.Application.as_index()].push(frame);
+                },
+                StreamOutput.Bytes { sid, bytes, offset, fin } => {
+                    let mut next = offset;
+                    if !blocked.contains(&sid) {
+                        let accepted = self.connection.write_server_stream(sid, &bytes.as_slice()[offset..], fin)
+                            .map_err(|error| PumpError.Quic(error))?;
+                        if let Maybe.Some(n) = accepted {
+                            next += n;
+                            if next == bytes.len() { continue; }
+                        }
+                        blocked.push(sid);
+                    }
+                    waiting.push(StreamOutput.Bytes { sid, bytes, offset: next, fin });
+                },
+            }
+        }
+        Result.Ok(waiting)
+    }
+}
+
+fn application_parameters(output: &HandshakeOutput)
+    -> Result<(HashKind, AeadKind, QuicSpaceKeys, QuicSpaceKeys, Maybe<List<Byte>>), PumpError> {
+    let peer = match output {
+        HandshakeOutput.ServerHandshakeOutput(server) => Maybe.Some(server.peer_quic_parameters()
+            .ok_or(PumpError.Handshake("missing QUIC transport parameters"))?),
+        HandshakeOutput.ClientHandshakeOutput(_) => Maybe.None,
+    };
+    let (hash, aead, tx, rx) = application_packet_keys(output)?;
+    Result.Ok((hash, aead, tx, rx, peer))
 }
 
 fn application_packet_keys(output: &HandshakeOutput) -> Result<(HashKind, AeadKind, QuicSpaceKeys, QuicSpaceKeys), PumpError> {
