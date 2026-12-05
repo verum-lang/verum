@@ -44,6 +44,7 @@ mod projection_carrier;
 mod preparation;
 mod dependent_records;
 mod dependent_methods;
+mod raw_storage_owner;
 mod reference_origin;
 mod bound_callable_loans;
 mod callable_result_conditions;

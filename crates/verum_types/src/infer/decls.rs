@@ -5345,6 +5345,13 @@ impl TypeChecker {
         let ImplKind::Protocol { protocol, protocol_args, for_type } = &impl_decl.kind
             else { unreachable!() };
         let protocol_identity = self.resolve_protocol_conformance_identity(protocol)?;
+        if protocol_identity == super::raw_storage_owner::RAW_STORAGE_PROTOCOL && !impl_decl.is_unsafe {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E707".into(),
+                msg: format!("implementing `{protocol_identity}` requires `unsafe implement`").into(),
+                span: impl_decl.span,
+            });
+        }
         let specialization = Self::source_impl_specialization(impl_decl)?;
         let type_param_names = type_param_names.clone();
                 // CRITICAL FIX: Register protocol implementation methods BEFORE type-checking

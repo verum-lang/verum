@@ -23,19 +23,20 @@ struct StorageScope<'a> {
     bindings: List<(&'a Type, Node<'a>)>,
     declaration: Option<Text>,
     namespace: Option<Text>,
+    raw_owner: bool,
 }
 
-type ScopeKey = (Option<Text>, Option<Text>, List<(usize, (usize, usize))>);
+type ScopeKey = (Option<Text>, Option<Text>, bool, List<(usize, (usize, usize))>);
 
 impl<'a> StorageScope<'a> {
     fn intern(self, scopes: &mut List<Self>, ids: &mut Map<ScopeKey, usize>) -> usize {
-        if self.bindings.is_empty() && self.declaration.is_none() && self.namespace.is_none() {
+        if self.bindings.is_empty() && self.declaration.is_none() && self.namespace.is_none() && !self.raw_owner {
             return 0;
         }
         let parameters = self.bindings.iter().map(|(slot, argument)| {
             (std::ptr::from_ref(*slot).addr(), argument.key())
         }).collect();
-        let key = (self.declaration.clone(), self.namespace.clone(), parameters);
+        let key = (self.declaration.clone(), self.namespace.clone(), self.raw_owner, parameters);
         *ids.entry(key).or_insert_with(|| {
             let id = scopes.len();
             scopes.push(self);
@@ -62,6 +63,7 @@ fn queue<'a>(
 #[derive(Clone, Copy, PartialEq)]
 enum StorageInspection {
     Stored,
+    RawOwnerLayout,
     Exposable,
     ReturnedFromOwnedInput,
     Writable,
@@ -71,6 +73,13 @@ enum StorageInspection {
 }
 
 fn immediate(ty: &Type, inspection: StorageInspection) -> Option<bool> {
+    if inspection == StorageInspection::RawOwnerLayout
+        && matches!(ty, Type::UnsafeReference { .. } | Type::Function { .. })
+    {
+        // These slots are covered by the defining module's unsafe invariant.
+        // Managed references elsewhere in the same record still carry loans.
+        return Some(false);
+    }
     if inspection == StorageInspection::DeclaredLinear {
         // Borrowing a value or retaining a callable signature does not transfer
         // ownership of the referent or of the signature's input/output types.
@@ -413,6 +422,7 @@ impl TypeChecker {
             if !visited.insert(node.key()) {
                 continue;
             }
+            let inspection = if scopes[node.scope].raw_owner { StorageInspection::RawOwnerLayout } else { inspection };
             if let Some(present) = immediate(node.ty, inspection) {
                 if present {
                     return Some(true);
@@ -476,6 +486,7 @@ impl TypeChecker {
                         // type's local spelling. Resolve it in the implementation.
                         let scope = StorageScope {
                             namespace: Some(module),
+                            raw_owner: inspection == StorageInspection::RawOwnerLayout,
                             ..StorageScope::default()
                         }.intern(&mut scopes, &mut scope_ids);
                         pending.push(Node { ty: result, scope });
@@ -567,8 +578,10 @@ impl TypeChecker {
                     }
                     let namespace = is_declared_sum.then(|| name.rsplit_once('.'))
                         .flatten().map(|(module, _)| Text::from(module));
+                    let raw_owner = inspection == StorageInspection::RawOwnerLayout
+                        || inspection == StorageInspection::Stored && args.is_empty() && self.has_raw_storage_owner(&name);
                     let declaration = (!bindings.is_empty()).then_some(name);
-                    let scope = StorageScope { bindings, declaration, namespace }
+                    let scope = StorageScope { bindings, declaration, namespace, raw_owner }
                         .intern(&mut scopes, &mut scope_ids);
                     if !queue(&mut pending, [body], scope, remaining) {
                         return None;

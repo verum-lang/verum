@@ -112,6 +112,11 @@ public type affine Waker is {
     raw: RawWaker,
 };
 
+// SAFETY: from_raw transfers a live handle under its caller's lifetime
+// contract. The noop constructors retain only module functions, and clone
+// acquires a new handle through the original owner's callback.
+unsafe implement core.base.protocols.OwnedRawStorage for Waker {}
+
 implement Waker {
     /// Takes ownership of one raw notification handle.
     /// The caller guarantees the data and callbacks remain valid for every

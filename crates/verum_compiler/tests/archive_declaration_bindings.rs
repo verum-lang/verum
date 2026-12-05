@@ -58,6 +58,79 @@ fn round_trip_metadata(module: &verum_vbc::VbcModule) -> CoreMetadata {
 }
 
 #[test]
+fn archived_raw_owners_keep_explicit_managed_loans_and_unmarked_closure_captures() {
+    let protocols = Parser::new("module core.base.protocols; public(in core) type OwnedRawStorage is protocol {};").parse_module().unwrap();
+    let future = Parser::new(r#"module core.async.future;
+        public type Context is ();
+        public type Poll<T> is Ready(T) | Pending;
+        public type Future is protocol { type Output; fn poll(&mut self, cx: &mut Context) -> Poll<Self.Output>; };
+    "#).parse_module().unwrap();
+    let provider = Parser::new(r#"module core.provider;
+        mount core.base.protocols.OwnedRawStorage as OwnsRaw;
+        public type affine Handle is { call: fn(Int) -> Int };
+        unsafe implement core.base.protocols.OwnedRawStorage for Handle {}
+        public type affine Aliased is { call: fn(Int) -> Int };
+        unsafe implement OwnsRaw for Aliased {}
+        public type affine Ordinary is { call: fn(Int) -> Int };
+        public type affine Impostor is { call: fn(Int) -> Int };
+        unsafe implement core.other.OwnedRawStorage for Impostor {}
+        public type affine Foreign is { call: fn(Int) -> Int };
+        public type affine Exposed is { public call: fn(Int) -> Int };
+        unsafe implement core.base.protocols.OwnedRawStorage for Exposed {}
+        public type affine WithLoan is { call: fn(Int) -> Int, value: &Int };
+        unsafe implement core.base.protocols.OwnedRawStorage for WithLoan {}
+        public type Plain is { raw: Handle, extra: fn(Int) -> Int };
+    "#).parse_module().unwrap();
+    let other = Parser::new(r#"module core.other;
+        public type OwnedRawStorage is protocol {};
+        unsafe implement core.base.protocols.OwnedRawStorage for core.provider.Foreign {}
+    "#).parse_module().unwrap();
+    let module = VbcCodegen::with_config(CodegenConfig::new("core")).collect_owned_declaration_interface(&[
+        ("core", &protocols), ("core", &future), ("core", &provider), ("core", &other),
+    ]).unwrap();
+    let metadata = round_trip_metadata(&module);
+    for eager in [false, true] {
+        for (name, accepted) in [("Handle", true), ("Aliased", true), ("Ordinary", false),
+            ("Exposed", false), ("WithLoan", false), ("Plain", false),
+            ("Impostor", false), ("Foreign", false)] {
+            let mut registry = verum_modules::ModuleRegistry::new();
+            for module in verum_types::module_projection::project_modules(&metadata, None, |_| registry.allocate_id()).unwrap() {
+                registry.register(module);
+            }
+            let source = format!("mount core.async.future.Future; mount core.provider.{name};
+                async fn receive<F: Future<Output={name}>>(job: F) -> {name} {{
+                    let erased: dyn Future<Output={name}> = job;
+                    erased.await
+                }}");
+            let diagnostics = errors_in_registry(&metadata, &source, eager, registry);
+            if accepted {
+                assert!(diagnostics.is_empty(), "{name} eager={eager}: {diagnostics:?}");
+            } else {
+                assert!(!diagnostics.is_empty() && diagnostics.iter().all(|e| e.contains("E312")),
+                    "{name} eager={eager}: {diagnostics:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_safe_implementation_cannot_certify_raw_callback_lifetimes() {
+    let protocols = Parser::new("module core.base.protocols; public(in core) type OwnedRawStorage is protocol {};")
+        .parse_module().unwrap();
+    let provider = Parser::new(r#"module core.claim;
+        public type affine Handle is { call: fn(Int) -> Int };
+        implement core.base.protocols.OwnedRawStorage for Handle {}
+    "#).parse_module().unwrap();
+    let interface = VbcCodegen::with_config(CodegenConfig::new("core"))
+        .collect_owned_declaration_interface(&[("core", &protocols), ("core", &provider)]).unwrap();
+    let mut builder = ArchiveBuilder::new();
+    builder.add_module("core", &interface, &[]).unwrap();
+    let archive = builder.finish();
+    let refused = archive_to_core_metadata(&archive).err().expect("unchecked raw owner in published interface");
+    assert!(refused.contains("requires `unsafe implement`"), "{refused}");
+}
+
+#[test]
 fn archived_unsafe_calls_and_function_values_keep_their_declaration_scope() {
     let provider = Parser::new(r#"module core.provider;
         public unsafe fn raw(value: Int) -> Int { value }

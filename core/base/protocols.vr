@@ -1283,6 +1283,11 @@ implement Sync for () {}
 /// Marker protocol for types that don't require pinning.
 public type Unpin is protocol {};
 
+/// An owning raw handle keeps its addresses and callback environments valid
+/// independently of the caller's stack. The declaring module must audit every
+/// constructor, mutation and release before providing an unsafe implementation.
+public(in core) type OwnedRawStorage is protocol {};
+
 // =============================================================================
 // Operator Protocols
 // =============================================================================
