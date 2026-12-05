@@ -1,0 +1,44 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, ownership
+
+module btree_cloned_entries;
+mount core.base.protocols.Clone;
+mount core.collections.btree.BTreeMap;
+mount core.collections.list.List;
+
+type Reading is { n: Int, source: &Int };
+implement Clone for Reading {
+    fn clone(&self) -> Reading { Reading { n: self.n, source: &self.n } }
+}
+
+fn read_at(tree: &BTreeMap<Int, Reading>, key: &Int) -> Int {
+    match tree.get(key) {
+        Maybe.Some(item) => {
+            let known: Reading = item;
+            *known.source
+        },
+        Maybe.None => -1,
+    }
+}
+
+fn probe_borrowing_clone() -> Int {
+    let live = 5;
+    let rows: List<(Int, Reading)> = [(7, Reading { n: 9, source: &live }),
+        (2, Reading { n: 38, source: &live }), (7, Reading { n: 35, source: &live })];
+    let tree: BTreeMap<Int, Reading> = BTreeMap<Int, Reading>.from_entries(&rows);
+    if tree.len() != 2 { return 1; }
+    read_at(&tree, &2) + read_at(&tree, &7)
+}
+
+fn probe_empty_input() -> Int {
+    let rows: List<(Int, Int)> = [];
+    let empty = BTreeMap<Int, Int>.from_entries(&rows);
+    if empty.is_empty() { 73 } else { 1 }
+}
+
+fn main() {
+    assert_eq(probe_borrowing_clone(), 73);
+    assert_eq(probe_empty_input(), 73);
+}

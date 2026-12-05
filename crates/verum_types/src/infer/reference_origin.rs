@@ -2050,7 +2050,7 @@ impl TypeChecker {
             }
             actual if self.types_equivalent(&actual, owner) => self.borrowed_call_input_origins(
                 input, AutoBorrowRoot::IncludeExclusive,
-            )?,
+            ).or_else(|| self.interior_storage_of_place(input).map(List::from_single))?,
             _ => return None,
         };
         if places.is_empty() { return None; }

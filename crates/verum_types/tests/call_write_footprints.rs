@@ -7,6 +7,9 @@ use verum_types::TypeChecker;
 #[path = "fixtures/scoped_sum_reborrows.rs"]
 mod scoped_sum_reborrows;
 
+#[path = "fixtures/interior_callable_receiver.rs"]
+mod interior_callable_receiver;
+
 fn errors(declarations: &str, caller: &str) -> List<Text> {
     let source = format!(
         "type Cell is {{ public pointer:&Int, public value:Int }}; {declarations} {caller}"

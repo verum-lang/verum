@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: collections, ownership
+// @expected-error: E312
+
+module btree_cloned_entries_lifetime;
+mount core.base.protocols.Clone;
+mount core.collections.btree.BTreeMap;
+mount core.collections.list.List;
+
+type Reading is { n: Int, source: &Int };
+implement Clone for Reading {
+    fn clone(&self) -> Reading { Reading { n: self.n, source: &self.n } }
+}
+
+fn expired(live: &Int) -> BTreeMap<Int, Reading> {
+    let local: List<(Int, Reading)> = [(1, Reading { n: 73, source: live })];
+    BTreeMap<Int, Reading>.from_entries(&local)
+}
