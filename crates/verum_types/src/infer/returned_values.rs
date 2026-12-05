@@ -1,6 +1,7 @@
 //! Source-owned result derivations for direct values and structural projections.
 mod static_callback;
 mod selected_shared_origin;
+mod retained_factory;
 use super::TypeChecker;
 use crate::context::{BorrowedVariantCase, CounterAccess, CounterAddress, InputFieldWrite, ReturnedValue, ReturnedValueNode};
 use crate::ty::{RecordReceiver, Type};

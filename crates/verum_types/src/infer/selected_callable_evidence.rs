@@ -1480,6 +1480,25 @@ impl TypeChecker {
             && !checker.diagnostics().iter().any(|diagnostic| diagnostic.is_error()))
     }
 
+    /// Check the declaration chosen at a free call in its own module. The
+    /// caller still verifies how each evaluated argument supplies its loans.
+    pub(in crate::infer) fn selected_free_body_is_checked(
+        &self, call: Span, graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>,
+        remaining: &mut usize,
+    ) -> bool {
+        let Some((owner, declaration)) = self.type_registry.callable_declaration(call) else { return false };
+        if declaration.is_method() || declaration.is_async || !declaration.contexts.is_empty()
+            || !has_explicit_source_semantics(declaration) { return false; }
+        let Some(selected) = self.selected_callable_source(call, owner, declaration) else { return false };
+        let module = selected.source.module();
+        let Some(budget) = remaining.checked_sub(module.items.len()) else { return false };
+        *remaining = budget;
+        let Some(item) = module.items.get(selected.item) else { return false };
+        if selected.member.is_some() || !matches!(&item.kind, ItemKind::Function(_)) { return false; }
+        let Some(mut checker) = self.prepare_callable_evidence(owner, module, graph) else { return false };
+        checker.check_item(item).is_ok() && checker.evidence_has_no_diagnostics()
+    }
+
     /// Check a selected method in its declaring module. Its body can
     /// then supply the resolved inner calls and field types to a client.
     pub(in crate::infer) fn checked_projection_owner(

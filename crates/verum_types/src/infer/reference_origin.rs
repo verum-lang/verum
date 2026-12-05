@@ -1533,6 +1533,15 @@ impl TypeChecker {
             self.record_owned_value_origins(span, Some(origins), true);
             return Ok(());
         }
+        if callable.is_none() && let Some((source, true)) = receiver
+            && let Some(owner) = self.constructs_from_retained_receiver(span, args)
+            && let Some(mut origins) = self.shared_input_origins(source, &owner, span, false)
+            && args.iter().all(|argument| self.operand_has_complete_payload(argument))
+        {
+            for argument in args { self.collect_evaluated_operand_origins(argument, &mut origins); }
+            self.record_owned_value_origins(span, Some(origins), true);
+            return Ok(());
+        }
         if receiver.is_none() && self.constructs_record_from_inputs(span, result, args)
             && args.iter().all(|argument| self.operand_has_complete_payload(argument))
         {

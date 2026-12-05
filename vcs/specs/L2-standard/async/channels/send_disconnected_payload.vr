@@ -1,0 +1,31 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: async, channel, borrow
+// @description: A disconnected send returns the original message with its external reference.
+
+module verification.channel_send;
+mount core.async.channel.{bounded, Sender, SendError};
+mount core.base.result.Result;
+
+type Envelope is { sequence: Int, reading: &Int };
+
+async fn recover(tx: &Sender<Envelope>, reading: &Int) -> Result<(), SendError<Envelope>> {
+    tx.send_async(Envelope { sequence: 31, reading }).await
+}
+
+fn probe_recovery() -> Int {
+    let number = 73;
+    let (tx, rx) = bounded<Envelope>(1);
+    drop(rx);
+    let result: Result<(), SendError<Envelope>> = async { recover(&tx, &number).await };
+    match result {
+        Result.Err(error) => {
+            assert_eq(error.0.sequence, 31);
+            *error.0.reading
+        },
+        Result.Ok(()) => panic("a disconnected channel accepted a send"),
+    }
+}
+
+fn main() { assert_eq(probe_recovery(), 73); }

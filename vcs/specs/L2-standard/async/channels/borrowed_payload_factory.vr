@@ -1,0 +1,26 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: channel, borrow
+// @expected-error: E312
+// @description: A method that returns a field address keeps the receiver alive.
+
+module verification.channel_factory_borrow;
+
+type Holder is { inline: Int };
+implement Holder {
+    fn copy(&self) -> &Int { &self.inline }
+}
+
+type Source is { part: Holder };
+type Parcel is { stored: &Int, other: &Int };
+implement Source {
+    fn make(&self, other: &Int) -> Parcel { Parcel { stored: self.part.copy(), other } }
+}
+
+fn escape(other: &Int) -> Parcel {
+    let source = Source { part: Holder { inline: 41 } };
+    source.make(other)
+}
+
+fn main() {}

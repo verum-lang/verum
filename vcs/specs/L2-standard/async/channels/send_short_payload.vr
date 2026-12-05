@@ -1,0 +1,19 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: async, channel, borrow
+// @expected-error: E312
+// @description: A disconnected send cannot extend the lifetime of a reference stored in its message.
+
+module verification.channel_send_short;
+mount core.async.channel.{Sender, SendError};
+mount core.base.result.Result;
+
+type Envelope is { sequence: Int, reading: &Int };
+
+async fn escape(tx: &Sender<Envelope>) -> Result<(), SendError<Envelope>> {
+    let number = 73;
+    tx.send_async(Envelope { sequence: 31, reading: &number }).await
+}
+
+fn main() {}
