@@ -262,6 +262,7 @@ pub(crate) fn type_kind_description(kind: &verum_ast::ty::TypeKind) -> String {
         TypeKind::Record { .. } => "record type".to_string(),
         TypeKind::Universe { .. } => "universe type".to_string(),
         TypeKind::Meta { .. } => "meta type".to_string(),
+        TypeKind::PureCallable(_) => "pure function type".to_string(),
         TypeKind::CallableInput { .. } => "named callable input".to_string(),
         TypeKind::TypeLambda { .. } => "type lambda".to_string(),
     }

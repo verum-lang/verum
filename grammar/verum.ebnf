@@ -1648,7 +1648,7 @@ pointer_type    = '*' , ( 'const' | 'mut' | 'volatile' , [ 'mut' ] ) , type_expr
 (* Example: fn(Text) -> Result<(), Error> using [Logger]                                  *)
 (* Example: async fn(Request) -> Response using [Database]                                *)
 (* Example: fn(Data) using [Logger]  -- when return type is unit                          *)
-function_type   = [ 'async' ] , 'fn' , '(' , callable_input_list , ')' , [ '->' , type_expr ] , [ context_clause ] ;
+function_type   = [ 'async' | 'pure' ] , 'fn' , '(' , callable_input_list , ')' , [ '->' , type_expr ] , [ context_clause ] ;
 
 (* Rank-2 polymorphic function type with universal quantification                          *)
 (* Enables function types with their own type parameters (forall R. fn(...R...) -> ...R...)*)
@@ -1656,7 +1656,7 @@ function_type   = [ 'async' ] , 'fn' , '(' , callable_input_list , ')' , [ '->' 
 (* Example: fn<R>(Reducer<B, R>) -> Reducer<A, R>                                          *)
 (* Example: fn<T: Clone>(T) -> (T, T)                                                      *)
 (* The quantified type parameters scope only within the function type itself               *)
-rank2_function_type = [ 'async' ] , 'fn' , generics , '(' , callable_input_list , ')'
+rank2_function_type = [ 'async' | 'pure' ] , 'fn' , generics , '(' , callable_input_list , ')'
                     , [ '->' , type_expr ] , [ context_clause ]
                     , [ generic_where_clause ] ;
 

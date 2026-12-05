@@ -205,7 +205,7 @@ fn synchronous_parameters(function: &FunctionDecl) -> Set<Text> {
     use verum_ast::{FunctionParamKind, TypeKind};
 
     fn synchronous(ty: &verum_ast::Type) -> bool {
-        matches!(&ty.kind,
+        matches!(ty.kind.callable_form(),
             TypeKind::Function { is_async: false, contexts, .. }
             | TypeKind::Rank2Function { is_async: false, contexts, .. } if contexts.is_empty())
     }

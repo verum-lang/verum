@@ -2551,3 +2551,6 @@ fn borrowed_protocol_method_with_a_generic_callable_publishes() {
 
 #[path = "fixtures/named_callable_inputs.rs"]
 mod named_callable_inputs;
+
+#[path = "fixtures/pure_callable_indices.rs"]
+mod pure_callable_indices;

@@ -79,3 +79,40 @@ fn callable_names_and_refinement_names_have_distinct_roundtripping_roles() {
         }
     }
 }
+
+#[test]
+fn pure_callable_types_preserve_their_input_binders_and_pretty_print() {
+    for text in ["pure fn(x: Int) -> Int", "pure fn<A>(x: A) -> A"] {
+        let ty = annotation(text);
+        for roundtrip in [ty.clone(), annotation(&verum_ast::pretty::format_type(&ty))] {
+            let TypeKind::PureCallable(inner) = &roundtrip.kind else {
+                panic!("pure contract");
+            };
+            let params = match &inner.kind {
+                TypeKind::Function { params, .. } | TypeKind::Rank2Function { params, .. } => {
+                    params
+                }
+                other => panic!("unexpected callable {other:?}"),
+            };
+            assert!(
+                matches!(&params[0].kind,TypeKind::CallableInput {name,..} if name.as_str()=="x")
+            );
+        }
+    }
+    let bounded=Parser::new("fn run<F:pure fn(Int)->Int>(f:F)->Int{f(27)}").parse_module().unwrap();
+    let ItemKind::Function(run)=&bounded.items[0].kind else {panic!("function")};
+    let verum_ast::ty::GenericParamKind::Type {bounds,..}=&run.generics[0].kind else {panic!("type parameter")};
+    assert!(matches!(&bounds[0].kind,verum_ast::ty::TypeBoundKind::Callable(ty) if matches!(ty.kind,TypeKind::PureCallable(_))));
+    let alias=Parser::new("type Action is pure fn(Int)->Int;").parse_module().unwrap();
+    assert!(matches!(&alias.items[0].kind,ItemKind::Type(decl)
+        if matches!(&decl.body,verum_ast::decl::TypeDeclBody::Alias(ty) if matches!(ty.kind,TypeKind::PureCallable(_)))));
+    for invalid in [
+        "pure async fn(Int) -> Int",
+        "async pure fn(Int) -> Int",
+        "pure Int",
+        "pure pure fn(Int) -> Int",
+    ] {
+        let source = format!("fn take(f: {invalid}) {{}}");
+        assert!(Parser::new(&source).parse_module().is_err(), "{source}");
+    }
+}

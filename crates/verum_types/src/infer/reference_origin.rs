@@ -94,6 +94,7 @@ pub(super) struct ReturnedLoanInputs {
 pub(super) struct CopiedCapture {
     name: verum_common::Text,
     scheme: crate::context::TypeScheme,
+    indexed_callable: Option<Type>,
     origins: List<RecordReceiver>,
 }
 
@@ -1138,7 +1139,13 @@ impl TypeChecker {
             if !mutable && self.ctx.env.binding_loan_region(name).is_some()
                 && !copied.iter().any(|capture: &CopiedCapture| &capture.name == name)
             {
-                copied.push(CopiedCapture { name: name.clone(), scheme, origins: payloads });
+                let indexed_callable = if self.is_callable_value(&scheme.ty) {
+                    self.ctx.env.visible_flow_id(name)
+                        .and_then(|binding| self.source_type_registration.body_terms.get(&binding)).cloned()
+                } else {
+                    None
+                };
+                copied.push(CopiedCapture { name: name.clone(), scheme, origins: payloads, indexed_callable });
             }
         }
         // A callback that stores only one incoming shared reference carries
@@ -1164,6 +1171,11 @@ impl TypeChecker {
                 Type::Reference { mutable: true, .. } | Type::CheckedReference { mutable: true, .. });
             let callable = self.is_callable_value(&capture.scheme.ty);
             self.ctx.env.insert(capture.name.clone(), capture.scheme);
+            if let Some(term) = capture.indexed_callable
+                && let Some(binding) = self.ctx.env.flow_binding(&capture.name)
+            {
+                self.source_type_registration.body_terms.insert(binding, term);
+            }
             self.ctx.env.set_binding_loan_region(&capture.name, self.borrow_tracker.scope_depth());
             // The same closure can be called again while a previous result
             // is live. A writable capability held by the closure may only

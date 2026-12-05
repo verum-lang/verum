@@ -286,7 +286,7 @@ impl TypeChecker {
                     match &bound.kind {
                         TypeBoundKind::Callable(ty)
                             if matches!(
-                                ty.kind,
+                                ty.kind.callable_form(),
                                 verum_ast::TypeKind::Function { .. }
                                     | verum_ast::TypeKind::Rank2Function { .. }
                             ) =>

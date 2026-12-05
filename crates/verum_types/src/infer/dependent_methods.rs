@@ -477,15 +477,49 @@ impl TypeChecker {
         ))
     }
 
+    fn indexed_callable_application(
+        &self, function: Type, actuals: &[Type], args: &[Expr], span: Span,
+    ) -> Result<Type> {
+        let mut signature = function.type_of();
+        Self::open_callable_parameters(&mut signature, |slot, _| {
+            actuals.get(slot).cloned().ok_or_else(|| invalid(span, "missing argument to dependent callable"))
+        })?;
+        let Type::Function { params, return_type, contexts, properties, property_requirement, .. } = signature else {
+            return Err(invalid(span, "a type index requires a checked function value"));
+        };
+        if contexts.is_some() || !PropertyRequirement::declared_function(true, false)
+            .satisfied_by(&property_requirement, properties.as_ref())
+        {
+            return Err(invalid(span, "a function applied in a type index must have a context-free pure contract"));
+        }
+        if params.len() != actuals.len() {
+            return Err(invalid(span, format!("indexed callable expects {} inputs, found {}", params.len(), actuals.len())));
+        }
+        let mut operands = List::from_single(function);
+        for ((actual, param), expr) in actuals.iter().zip(&params).zip(args) {
+            if !self.types_equivalent(&actual.type_of(), param) {
+                return Err(invalid(expr.span, format!("indexed callable expects `{param}`, found `{}`", actual.type_of())));
+            }
+            operands.push(actual.clone());
+        }
+        Ok(neutral(NeutralHead::PureApplication, operands, *return_type))
+    }
+
     pub(super) fn index_expression(&mut self, expr: &Expr) -> Result<Type> {
         enum Step<'a> {
             Read(&'a Expr, usize),
+            Call(&'a [Expr], Span),
             Apply(Option<Type>, &'a Ident, &'a [Expr], Span),
         }
         let mut work = vec![Step::Read(expr, 0)];
         let mut values = Vec::new();
         while let Some(step) = work.pop() {
             match step {
+                Step::Call(args, span) => {
+                    let actuals = values.split_off(values.len() - args.len());
+                    let function = values.pop().ok_or_else(|| invalid(span, "missing indexed callable"))?;
+                    values.push(self.indexed_callable_application(function, &actuals, args, span)?);
+                }
                 Step::Apply(subject, method, args, span) => {
                     let actuals = values.split_off(values.len() - args.len());
                     let value = if subject.is_none() {
@@ -507,6 +541,14 @@ impl TypeChecker {
                     }
                     match &expr.kind {
                         ExprKind::Paren(inner) => work.push(Step::Read(inner, depth + 1)),
+                        ExprKind::Call { func, args, type_args } => {
+                            if !type_args.is_empty() {
+                                return Err(invalid(expr.span, "an indexed call requires a fully instantiated function value"));
+                            }
+                            work.push(Step::Call(args, expr.span));
+                            work.extend(args.iter().rev().map(|arg| Step::Read(arg, depth + 1)));
+                            work.push(Step::Read(func, depth + 1));
+                        }
                         ExprKind::MethodCall {
                             receiver,
                             method,

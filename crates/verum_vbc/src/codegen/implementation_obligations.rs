@@ -337,7 +337,7 @@ impl VbcCodegen {
                     generics,
                 )?),
                 TypeBoundKind::Callable(ty)
-                    if matches!(ty.kind, TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) =>
+                    if matches!(ty.kind.callable_form(), TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) =>
                 {
                     // A callable bound is a structural contract, not a nominal protocol.
                     let ids: List<_> = scope.values().copied().map(TypeParamId).collect();

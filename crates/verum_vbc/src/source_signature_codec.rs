@@ -52,11 +52,14 @@ fn check_constraint_version(
     minor: u16,
     features: impl FnOnce() -> Result<verum_ast::source_signature::SourceConstraintFeatures, Text>,
 ) -> VbcResult<()> {
-    if minor >= crate::format::DEPENDENT_CALLABLE_INPUTS_VERSION {
+    if minor >= crate::format::PURE_CALLABLES_VERSION {
         return Ok(());
     }
     let features = features().map_err(|error| VbcError::Deserialization(error.to_string()))?;
-    if features.callable_inputs {
+    if features.pure_callables {
+        return Err(VbcError::Deserialization("pure callable types require VBC 2.130; rebuild from source".into()));
+    }
+    if minor < crate::format::DEPENDENT_CALLABLE_INPUTS_VERSION && features.callable_inputs {
         return Err(VbcError::Deserialization("named callable inputs require VBC 2.129; rebuild from source".into()));
     }
     if minor < crate::format::CAPTURED_CALLBACK_RESULTS_VERSION && features.captured_callback_results {

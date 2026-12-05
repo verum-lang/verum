@@ -7530,10 +7530,15 @@ impl TypeChecker {
             // Auto-deref references to functions: &fn(T) -> U becomes fn(T) -> U
             Type::Reference { inner, .. }
             | Type::CheckedReference { inner, .. }
-            | Type::UnsafeReference { inner, .. }
-                if matches!(**inner, Type::Function { .. }) =>
-            {
-                *inner.clone()
+            | Type::UnsafeReference { inner, .. } => {
+                let target = self.expand_type_alias(inner).unwrap_or_else(|| inner.as_ref().clone());
+                if matches!(target, Type::Function { .. })
+                    || matches!(&target, Type::Forall { body, .. } if matches!(body.as_ref(), Type::Function { .. }))
+                {
+                    target
+                } else {
+                    func_ty_raw
+                }
             }
             // ASK THE DECLARATION INSTEAD OF INVENTING A SHAPE.
             //

@@ -140,7 +140,7 @@ impl TypeChecker {
         for bound in bounds {
             match &bound.kind {
                 TypeBoundKind::Callable(ty)
-                    if matches!(ty.kind, TypeKind::Function { .. }) =>
+                    if matches!(ty.kind.callable_form(), TypeKind::Function { .. }) =>
                 {
                     let Type::Var(parameter) = subject else {
                         return Err(invalid(bound.span,

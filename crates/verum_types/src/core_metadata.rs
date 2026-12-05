@@ -40,7 +40,8 @@ mod source_signature_wire;
 // Schema 28 preserves the origin of the result of a selected shared receiver method.
 // Schema 33 retains poll obligations for futures moved out of owned nominal inputs.
 // Schema 37 records which first-class function inputs bind later domains and the result.
-pub const CORE_METADATA_VERSION: u32 = 37;
+// Schema 38 retains explicit purity contracts of first-class callable types.
+pub const CORE_METADATA_VERSION: u32 = 38;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";

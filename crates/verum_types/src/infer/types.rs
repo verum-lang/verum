@@ -703,6 +703,16 @@ impl TypeChecker {
             TypeKind::Function { .. } => self.elaborate_function_type(ast_ty),
 
             TypeKind::Rank2Function { .. } => self.ast_to_rank2_function_type(ast_ty),
+            TypeKind::PureCallable(function) => {
+                if !function.kind.permits_callable_purity() {
+                    return Err(TypeError::OtherWithCodeSpanned {
+                        code: "E405".into(), msg: "pure callable requires a synchronous Verum function type".into(), span: ast_ty.span,
+                    });
+                }
+                let mut callable = self.declared_type(function)?;
+                callable.require_pure_callable();
+                Ok(callable)
+            }
 
             TypeKind::Tuple(_) => self.elaborate_tuple_type(ast_ty, form),
 
@@ -2810,7 +2820,9 @@ fn substitute_refinement_binder(
                     }
                     pending.push(element);
                 }
-                TypeKind::Slice(inner)
+                TypeKind::PureCallable(inner)
+                | TypeKind::CallableInput { domain: inner, .. }
+                | TypeKind::Slice(inner)
                 | TypeKind::Reference { inner, .. }
                 | TypeKind::CheckedReference { inner, .. }
                 | TypeKind::UnsafeReference { inner, .. } => pending.push(inner),

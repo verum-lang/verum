@@ -1922,6 +1922,11 @@ fn convert_ast_type_to_internal(ast_ty: &verum_ast::ty::Type) -> Type {
         TypeKind::Inferred => Type::Var(TypeVar::fresh()),
 
         // Refined types: T{predicate}
+        TypeKind::PureCallable(function) => {
+            let mut ty = convert_ast_type_to_internal(function);
+            ty.require_pure_callable();
+            ty
+        }
         TypeKind::CallableInput { domain, .. } => convert_ast_type_to_internal(domain),
         TypeKind::Refined { base, predicate } => {
             let base_type = convert_ast_type_to_internal(base);

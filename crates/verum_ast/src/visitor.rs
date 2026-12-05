@@ -2056,6 +2056,7 @@ pub fn walk_type<V: Visitor>(visitor: &mut V, ty: &Type) {
         TypeKind::Meta { inner } => {
             visit_child!(visitor, inner.as_ref(), Type);
         }
+        TypeKind::PureCallable(function) => visit_child!(visitor, function.as_ref(), Type),
         TypeKind::CallableInput { name, domain } => {
             visitor.visit_ident(name);
             visit_child!(visitor, domain.as_ref(), Type);

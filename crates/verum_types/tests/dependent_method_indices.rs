@@ -321,3 +321,122 @@ fn named_callable_inputs_are_instantiated_at_each_call_and_each_lexical_depth() 
         assert_eq!(result.is_ok(), accepted, "{declaration}: {:?}", result.err());
     }
 }
+
+#[test]
+fn pure_callable_indices_keep_the_operation_and_ordered_arguments() {
+    let family =
+        "type Family is protocol { pure fn at(x:Int)->Type; pure fn value(x:Int)->Self.at(x); };";
+    for (declaration, accepted) in [
+        (
+            "fn preserve<C:Family>(f:pure fn(Int,Int)->Int,x:Int,y:Int,p:C.at(f(x,y)))->C.at(f(x,y)){p}",
+            true,
+        ),
+        (
+            "fn swap<C:Family>(f:pure fn(Int,Int)->Int,x:Int,y:Int,p:C.at(f(x,y)))->C.at(f(y,x)){p}",
+            false,
+        ),
+        (
+            "fn compose<C:Family>(f:pure fn(Int)->Int,g:pure fn(Int)->Int,x:Int,p:C.at(f(g(x))))->C.at(f(g(x))){p}",
+            true,
+        ),
+        (
+            "fn reverse<C:Family>(f:pure fn(Int)->Int,g:pure fn(Int)->Int,x:Int,p:C.at(f(g(x))))->C.at(g(f(x))){p}",
+            false,
+        ),
+        (
+            "fn make<C:Family>(f:pure fn(Int)->Int)->fn(x:Int)->C.at(f(x)){|x:Int| C.value(f(x))}",
+            true,
+        ),
+        (
+            "fn wrong<C:Family>(f:pure fn(Int)->Int,g:pure fn(Int)->Int)->fn(x:Int)->C.at(f(x)){|x:Int| C.value(g(x))}",
+            false,
+        ),
+        (
+            "fn wrong<C:Family>(f:pure fn(Int)->Int)->fn(x:Int)->C.at(f(x)){|x:Int| C.value(f(27))}",
+            false,
+        ),
+        (
+            "fn wrong<C:Family>(f:pure fn(Int,Int)->Int,x:Int,p:C.at(f(x)))->Int{x}",
+            false,
+        ),
+        (
+            "fn wrong<C:Family>(f:pure fn(Bool)->Int,x:Int,p:C.at(f(x)))->Int{x}",
+            false,
+        ),
+        (
+            "fn wrong<C:Family>(f:pure fn(Int)->Bool,x:Int,p:C.at(f(x)))->Int{x}",
+            false,
+        ),
+        (
+            "fn wrong<C:Family>(f:fn(Int)->Int,x:Int,p:C.at(f(x)))->Int{x}",
+            false,
+        ),
+        (
+            "fn wrong<C:Family>(f:async fn(Int)->Int,x:Int,p:C.at(f(x)))->Int{x}",
+            false,
+        ),
+        (
+            "context Data { fn value()->Int; } fn wrong<C:Family>(f:pure fn(Int)->Int using[Data],x:Int,p:C.at(f(x)))->Int{x}",
+            false,
+        ),
+    ] {
+        let source = format!("{family} {declaration}");
+        let result = register(&source);
+        assert_eq!(
+            result.is_ok(),
+            accepted,
+            "{declaration}: {:?}",
+            result.err()
+        );
+    }
+}
+
+#[test]
+fn pure_callable_properties_are_checked_for_arguments_bounds_and_record_fields() {
+    for (source, accepted) in [
+        ("pure fn run(f:&pure fn(Int)->Int,x:Int)->Int{f(x)}", true),
+        ("pure fn run(f:&fn(Int)->Int,x:Int)->Int{f(x)}", false),
+        ("type Action is pure fn(Int)->Int; pure fn run(f:&Action,x:Int)->Int{f(x)}",true),
+        ("type Action is fn(Int)->Int; pure fn run(f:&Action,x:Int)->Int{f(x)}",false),
+        ("type Data is {n:Int}; fn run(f:&Data,x:Int)->Int{f(x)}",false),
+        // Releasing an owned closure may also release its captured environment.
+        ("pure fn run(f:pure fn(Int)->Int,x:Int)->Int{f(x)}", false),
+        ("fn weaken(f:pure fn(Int)->Int)->fn(Int)->Int{f}", true),
+        ("fn strengthen(f:fn(Int)->Int)->pure fn(Int)->Int{f}", false),
+        ("fn run(f:pure fn<T>(T)->T)->Int{f(27)}", true),
+        (
+            "fn require<F:pure fn(Int)->Int>(f:F)->Int{f(11)} fn run(g:pure fn(Int)->Int)->Int{require(g)}",
+            true,
+        ),
+        (
+            "fn require<F:pure fn(Int)->Int>(f:F)->Int{f(11)} fn run(g:fn(Int)->Int)->Int{require(g)}",
+            false,
+        ),
+        (
+            "type Ops is {action:pure fn(Int)->Int}; fn run(f:pure fn(Int)->Int)->Ops{Ops{action:f}}",
+            true,
+        ),
+        (
+            "type Ops is {action:pure fn(Int)->Int}; fn run(f:fn(Int)->Int)->Ops{Ops{action:f}}",
+            false,
+        ),
+        (
+            "fn accept(f:pure fn(&mut Int)->Int)->Int{11} fn write(x:&mut Int)->Int{*x=27; *x} fn run()->Int{accept(write)}",
+            false,
+        ),
+        ("pure fn write(x:&mut Int)->Int{*x=27; *x}", false),
+    ] {
+        let result = register(source);
+        assert_eq!(result.is_ok(), accepted, "{source}: {:?}", result.err());
+    }
+}
+
+#[test]
+fn nested_pure_index_applications_are_bounded_on_the_ordinary_stack() {
+    for (depth, accepted) in [(8, true), (40, false)] {
+        let nested = format!("{}x{}", "f(".repeat(depth), ")".repeat(depth));
+        let source = format!("type Family is protocol{{pure fn at(x:Int)->Type;}}; fn run<C:Family>(f:pure fn(Int)->Int,x:Int,p:C.at({nested}))->Int{{x}}");
+        let result=register(&source);
+        assert_eq!(result.is_ok(),accepted,"{depth}: {:?}",result.err());
+    }
+}

@@ -164,7 +164,7 @@ impl VbcCodegen {
         let bounds = declaration.generics.iter().filter_map(|generic| {
             let GenericParamKind::Type { name, bounds, .. } = &generic.kind else { return None; };
             let bound = bounds.iter().find_map(|bound| match &bound.kind {
-                TypeBoundKind::Callable(ty) if matches!(ty.kind, TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) => Some(ty),
+                TypeBoundKind::Callable(ty) if matches!(ty.kind.callable_form(), TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) => Some(ty),
                 _ => None,
             })?;
             Some((StringId(self.ctx.intern_string_raw(name.as_str())),

@@ -1071,6 +1071,10 @@ impl PrettyPrinter {
                 self.write("meta ");
                 self.format_type(inner);
             }
+            TypeKind::PureCallable(function) => {
+                self.write("pure ");
+                self.format_type(function);
+            }
             TypeKind::CallableInput { name, domain } => {
                 self.write(&name.name);
                 self.write(": ");

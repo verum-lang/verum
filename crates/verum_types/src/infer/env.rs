@@ -13037,7 +13037,7 @@ with .to_float() or .to_int() (at {:?})",
             match &bound.kind {
                 TypeBoundKind::Callable(ty) | TypeBoundKind::Equality(ty)
                     if matches!(&bound.kind, TypeBoundKind::Callable(_))
-                        || !matches!(ty.kind, verum_ast::ty::TypeKind::Function { .. }
+                        || !matches!(ty.kind.callable_form(), verum_ast::ty::TypeKind::Function { .. }
                             | verum_ast::ty::TypeKind::Rank2Function { .. }) => {
                     // #[cfg(debug_assertions)]
                     // eprintln!("[DEBUG extract_type_bounds_from_ast] Found Equality bound with type kind: {:?}", std::mem::discriminant(&ty.kind));
@@ -13056,7 +13056,7 @@ with .to_float() or .to_int() (at {:?})",
                     // Also handle generic bounds that might be function types
                     // e.g., `F: Fn(T) -> U` where Fn is a generic type
                     use verum_ast::ty::TypeKind;
-                    if let TypeKind::Function { .. } = &ty.kind {
+                    if matches!(ty.kind.callable_form(), TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) {
                         if let Ok(converted) = self.ast_to_type(ty) {
                             type_bounds.push(converted);
                         }

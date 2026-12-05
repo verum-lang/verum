@@ -3752,7 +3752,7 @@ impl<'a> RecursiveParser<'a> {
         // Check for non-variant patterns
         match self.stream.peek_kind() {
             Some(TokenKind::Fn) => false,        // fn(Int) -> Int
-            Some(TokenKind::Async) => false,     // async fn(Int) -> Int
+            Some(TokenKind::Async | TokenKind::Pure) => false, // async fn or pure fn
             Some(TokenKind::Extern) => false,    // extern "C" fn(...) - FFI function pointer
             Some(TokenKind::Ampersand) => false, // &Int, &mut Int
             Some(TokenKind::Percent) => false,   // %Int

@@ -85,6 +85,7 @@ pub struct SourceConstraintFeatures {
     pub nested_callback_results: bool,
     pub captured_callback_results: bool,
     pub callable_inputs: bool,
+    pub pure_callables: bool,
     pub consumed_factory_result: bool,
     pub receiver_writes: bool,
     pub borrowed_parameter_results: bool,
@@ -357,6 +358,7 @@ pub fn type_declaration_needs_semantic_carrier(declaration: &crate::TypeDecl) ->
         || scan.uses_applied_projection
         || scan.uses_rank_two
         || scan.uses_callable_inputs
+        || scan.uses_pure_callables
         || scan.uses_callable_contexts
         || scan.uses_refinements
         || matches!(&declaration.body, crate::TypeDeclBody::Protocol(_) | crate::TypeDeclBody::Coinductive(_)
@@ -553,7 +555,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
                 if bounds.iter().any(|bound| matches!(bound.kind, crate::ty::TypeBoundKind::Equality(_))))));
     if !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
-        && !needs.uses_callable_inputs && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_nested_callback_results && !needs.uses_captured_callback_results && !needs.uses_consumed_factory_result && !needs.uses_receiver_writes && !needs.uses_borrowed_parameter_results
+        && !needs.uses_callable_inputs && !needs.uses_pure_callables && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_nested_callback_results && !needs.uses_captured_callback_results && !needs.uses_consumed_factory_result && !needs.uses_receiver_writes && !needs.uses_borrowed_parameter_results
         && !needs.uses_static_borrowed_parameter_results && !needs.uses_implementation_parameter_results && !needs.uses_forwarded_borrowed_call
         && !needs.uses_shared_receiver_origin
     {
@@ -660,6 +662,7 @@ struct SignatureScan {
     uses_nested_callback_results: bool,
     uses_captured_callback_results: bool,
     uses_callable_inputs: bool,
+    uses_pure_callables: bool,
     uses_consumed_factory_result: bool,
     uses_receiver_writes: bool,
     uses_borrowed_parameter_results: bool,
@@ -701,6 +704,7 @@ impl SignatureScan {
             nested_callback_results: self.uses_nested_callback_results,
             captured_callback_results: self.uses_captured_callback_results,
             callable_inputs: self.uses_callable_inputs,
+            pure_callables: self.uses_pure_callables,
             consumed_factory_result: self.uses_consumed_factory_result,
             receiver_writes: self.uses_receiver_writes,
             borrowed_parameter_results: self.uses_borrowed_parameter_results,
@@ -739,6 +743,7 @@ impl SignatureScan {
             uses_nested_callback_results: false,
             uses_captured_callback_results: false,
             uses_callable_inputs: false,
+            uses_pure_callables: false,
             uses_consumed_factory_result: false,
             uses_receiver_writes: false,
             uses_borrowed_parameter_results: false,
@@ -871,7 +876,7 @@ impl SignatureScan {
             match &bound.kind {
                 TypeBoundKind::Callable(ty) => {
                     self.requires_constraint_classification = true;
-                    if self.validate && !matches!(ty.kind, TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) {
+                    if self.validate && !matches!(ty.kind.callable_form(), TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) {
                         self.fail("callable bound requires a function signature");
                     }
                     let saved = std::mem::take(&mut self.type_bound_depth);
@@ -880,11 +885,11 @@ impl SignatureScan {
                 }
                 TypeBoundKind::Equality(ty) | TypeBoundKind::GenericProtocol(ty) => {
                     self.requires_constraint_classification |= matches!(&bound.kind, TypeBoundKind::Equality(_))
-                        && matches!(ty.kind, TypeKind::Function { .. } | TypeKind::Rank2Function { .. });
+                        && matches!(ty.kind.callable_form(), TypeKind::Function { .. } | TypeKind::Rank2Function { .. });
                     // An exact function type can contain result universes;
                     // the legacy A: Type(u) carrier instead requests unsupported
                     // formation checking and remains an honest refusal.
-                    if matches!(ty.kind, TypeKind::Function { .. }) {
+                    if matches!(ty.kind.callable_form(), TypeKind::Function { .. }) {
                         let saved = std::mem::take(&mut self.type_bound_depth);
                         self.visit_type(ty);
                         self.type_bound_depth = saved;
@@ -1392,6 +1397,13 @@ impl Visitor for SignatureScan {
                 for context in &contexts.requirements {
                     self.context(context);
                 }
+            }
+            TypeKind::PureCallable(function) => {
+                self.uses_pure_callables = true;
+                if !function.kind.permits_callable_purity() {
+                    self.fail("pure callable requires a synchronous Verum function type");
+                }
+                self.visit_type(function);
             }
             TypeKind::CallableInput { .. } => self.fail("a callable value input belongs directly in its parameter list"),
             TypeKind::Existential { bounds, .. } => self.bounds(bounds),

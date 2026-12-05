@@ -701,9 +701,27 @@ pub enum TypeKind {
     /// A named value input in a first-class function type. Its name scopes
     /// over later input types and the result of this same callable.
     CallableInput { name: Ident, domain: Heap<Type> },
+
+    /// A Verum function type with the same computational property bound as a pure declaration.
+    PureCallable(Heap<Type>),
 }
 
 impl TypeKind {
+    /// Inspect a first-class callable's ABI while preserving its source property contract.
+    pub fn callable_form(&self) -> &Self {
+        match self {
+            Self::PureCallable(function) => &function.kind,
+            other => other,
+        }
+    }
+
+    /// Only an ordinary synchronous Verum signature can carry an explicit purity contract.
+    pub fn permits_callable_purity(&self) -> bool {
+        matches!(self,
+            Self::Function { is_async: false, calling_convention: None, .. }
+            | Self::Rank2Function { is_async: false, calling_convention: None, .. })
+    }
+
     /// Returns the display name for primitive type kinds.
     ///
     /// This is the single source of truth for converting primitive TypeKind variants

@@ -149,7 +149,7 @@ impl TypeChecker {
             match &bound.kind {
                 TypeBoundKind::Callable(ty)
                     if matches!(
-                        ty.kind,
+                        ty.kind.callable_form(),
                         TypeKind::Function { .. } | TypeKind::Rank2Function { .. }
                     ) =>
                 {

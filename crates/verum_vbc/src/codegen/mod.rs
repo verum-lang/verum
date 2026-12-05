@@ -17284,7 +17284,7 @@ impl VbcCodegen {
         inline.chain(predicates).filter_map(|(name, bounds)| {
             bounds.iter().find_map(|bound| match &bound.kind {
                 TypeBoundKind::Callable(ty)
-                    if matches!(ty.kind, TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) => Some((name.as_str(), ty)),
+                    if matches!(ty.kind.callable_form(), TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) => Some((name.as_str(), ty)),
                 _ => None,
             })
         })
@@ -17561,7 +17561,7 @@ impl VbcCodegen {
         // IEEE-754 bits: `cfg.min_confidence < other.min_confidence`
         // compared 0.4 < 0.7 → false). The refinement PREDICATE is not
         // lost — assert emission reads the AST, never descriptors.
-        if let TypeKind::CallableInput { domain: base, .. } | TypeKind::Refined { base, .. } = &ty.kind {
+        if let TypeKind::PureCallable(base) | TypeKind::CallableInput { domain: base, .. } | TypeKind::Refined { base, .. } = &ty.kind {
             return self.resolve_type_ref_in_scope(base, generic_param_map, preserve_refs, declaration_scope, array_count, self_type, values, nominal_defaults);
         }
         // #131 Layer E — nested function types must preserve the
@@ -17963,7 +17963,7 @@ impl VbcCodegen {
         associated_types::require_projection_application_evidence(ty)?;
 
         Ok(match &ty.kind {
-            TypeKind::CallableInput { domain, .. } => return self.ast_type_to_type_ref(domain),
+            TypeKind::PureCallable(domain) | TypeKind::CallableInput { domain, .. } => return self.ast_type_to_type_ref(domain),
             TypeKind::Int => TypeRef::Concrete(TypeId::INT),
             TypeKind::Float => TypeRef::Concrete(TypeId::FLOAT),
             TypeKind::Bool => TypeRef::Concrete(TypeId::BOOL),
@@ -22362,7 +22362,7 @@ impl VbcCodegen {
             // refined-typed record fields (META-REFINED-FIELD-FLOATCMP-1).
             // The refinement PREDICATE is not lost: assert emission reads
             // the AST type directly, never this carrier string.
-            TypeKind::CallableInput { domain: base, .. } | TypeKind::Refined { base, .. } => Self::render_type_name(base, qualified_paths, bound_path),
+            TypeKind::PureCallable(base) | TypeKind::CallableInput { domain: base, .. } | TypeKind::Refined { base, .. } => Self::render_type_name(base, qualified_paths, bound_path),
             TypeKind::Slice(inner) => {
                 format!("[{}]", Self::render_scheme_type_name(inner, qualified_paths, bound_path))
             }

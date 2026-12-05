@@ -1694,6 +1694,7 @@ fn type_kind_to_string(kind: &verum_ast::TypeKind) -> Text {
         // Meta types: meta T
         TypeKind::Meta { inner } => Text::from(format!("meta {}", type_to_string(inner))),
 
+        TypeKind::PureCallable(function) => format!("pure {}", type_to_string(function)).into(),
         TypeKind::CallableInput { domain, .. } => type_to_string(domain),
 
         // Type lambdas: |x| T

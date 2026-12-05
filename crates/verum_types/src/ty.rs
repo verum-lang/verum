@@ -119,6 +119,8 @@ impl PartialEq for IndexConstant {
 pub enum NeutralHead {
     /// A named input in a first-class function type. Depth counts intervening function types.
     FunctionInput { depth: usize, slot: usize },
+    /// The first operand is the checked pure callable; the rest are its actual value arguments.
+    PureApplication,
     Parameter { owner: Text, slot: usize },
     Place(RecordReceiver),
     Constant(IndexConstant),
@@ -1350,6 +1352,17 @@ pub enum Type {
 }
 
 impl Type {
+    /// Install the property contract of a first-class pure function, including a ranked callable.
+    pub(crate) fn require_pure_callable(&mut self) {
+        let body = match self {
+            Self::Forall { body, .. } => body.as_mut(),
+            other => other,
+        };
+        if let Self::Function { property_requirement, .. } = body {
+            *property_requirement = crate::computational_properties::PropertyRequirement::declared_function(true, false);
+        }
+    }
+
     /// Create a unit type
     pub fn unit() -> Self {
         Type::Unit
@@ -3074,6 +3087,17 @@ impl fmt::Display for TypeDisplay<'_> {
                 match &term.head {
                     NeutralHead::Parameter { owner, slot } => write!(f, "{owner}[{slot}]"),
                     NeutralHead::FunctionInput { depth, slot } => write!(f, "input[{depth},{slot}]"),
+                    NeutralHead::PureApplication => {
+                        let Some((function, args)) = term.operands.split_first() else {
+                            return f.write_str("<invalid pure application>");
+                        };
+                        write!(f, "{}(", self.child(function))?;
+                        for (i, arg) in args.iter().enumerate() {
+                            if i != 0 { f.write_str(", ")?; }
+                            write!(f, "{}", self.child(arg))?;
+                        }
+                        f.write_str(")")
+                    }
                     NeutralHead::Place(place) => write!(f, "{place}"),
                     NeutralHead::Constant(value) => write!(f, "{}", value.0),
                     NeutralHead::Callable { owner, site } => {

@@ -799,8 +799,15 @@ impl<'a> RecursiveParser<'a> {
             }
         }
 
+        if self.stream.check(&TokenKind::Pure) {
+            let start = self.stream.position();
+            self.stream.advance();
+            let function = self.parse_function_type(None, boundary)?;
+            return Ok(Type::new(TypeKind::PureCallable(Heap::new(function)), self.stream.make_span(start)));
+        }
+
         // Async function type: async fn(A, B) -> C
-        // Grammar: function_type = [ 'async' ] , 'fn' , '(' , type_list , ')' , [ '->' , type_expr ] , [ context_clause ] ;
+        // Both synchronous and asynchronous function types retain the bare return type.
         // Preserve async as a callable property; the output remains C.
         // Also handles async protocol bounds: async FnOnce(), async Iterator, etc.
         if self.stream.check(&TokenKind::Async) {
@@ -811,6 +818,10 @@ impl<'a> RecursiveParser<'a> {
                 Some(TokenKind::Fn)
             ) {
                 return self.parse_async_function_type(boundary);
+            } else if matches!(self.stream.peek_nth(1).map(|token| &token.kind), Some(TokenKind::Pure)) {
+                return Err(ParseError::invalid_syntax(
+                    "a pure function type cannot also be async", self.stream.current_span(),
+                ));
             } else if matches!(
                 self.stream.peek_nth(1).map(|t| &t.kind),
                 Some(TokenKind::Async)
@@ -2506,7 +2517,7 @@ impl<'a> RecursiveParser<'a> {
                 | Some(TokenKind::Forall)
                 | Some(TokenKind::Pipe)         // Closure: |n| expr
                 | Some(TokenKind::PipePipe)     // Closure: || expr
-                | Some(TokenKind::Fn) // Function type: fn(...) -> T
+                | Some(TokenKind::Fn | TokenKind::Pure) // Function type: fn(...) -> T
             );
 
         // Quantifiers, parenthesized expressions and value expressions share
@@ -3059,7 +3070,7 @@ impl<'a> RecursiveParser<'a> {
                     }
                     if self.stream.check(&TokenKind::Bang)
                         || self.is_ident()
-                        || matches!(self.stream.peek_kind(), Some(TokenKind::Fn | TokenKind::Async))
+                        || matches!(self.stream.peek_kind(), Some(TokenKind::Fn | TokenKind::Async | TokenKind::Pure))
                     {
                         self.parse_type_bounds_or_type()?
                     } else {
@@ -3212,7 +3223,7 @@ impl<'a> RecursiveParser<'a> {
                 // Also supports function type bounds: F: Fn(T) -> U
                 let bounds = if self.stream.check(&TokenKind::Bang)
                     || self.is_ident()
-                    || matches!(self.stream.peek_kind(), Some(TokenKind::Fn | TokenKind::Async))
+                    || matches!(self.stream.peek_kind(), Some(TokenKind::Fn | TokenKind::Async | TokenKind::Pure))
                 {
                     self.parse_type_bounds_or_type()?
                 } else {
@@ -3377,7 +3388,7 @@ impl<'a> RecursiveParser<'a> {
             if !self.stream.check(&TokenKind::Bang)
                 && !self.is_ident()
                 && !self.stream.check(&TokenKind::SelfType)
-                && !matches!(self.stream.peek_kind(), Some(TokenKind::Fn | TokenKind::Async))
+                && !matches!(self.stream.peek_kind(), Some(TokenKind::Fn | TokenKind::Async | TokenKind::Pure))
                 && !is_lifetime
             {
                 // Trailing '+' is invalid per grammar: bounds = bound , { '+' , bound } ;
@@ -3481,7 +3492,7 @@ impl<'a> RecursiveParser<'a> {
                     // Lifetime bound: 'static, 'a, etc. - consume and skip (informational in Verum)
                     self.stream.advance();
                 } else if self.is_ident() || self.stream.check(&TokenKind::SelfType)
-                    || matches!(self.stream.peek_kind(), Some(TokenKind::Fn | TokenKind::Async)) {
+                    || matches!(self.stream.peek_kind(), Some(TokenKind::Fn | TokenKind::Async | TokenKind::Pure)) {
                     // Positive bound: Protocol or Protocol<T>
                     // Use parse_type_no_refinement to correctly handle generic arguments
                     let bound_type = self.parse_type_no_refinement()?;
@@ -3527,7 +3538,7 @@ impl<'a> RecursiveParser<'a> {
                     Ok(TypeBound { kind: TypeBoundKind::Equality(ty), span })
                 }
             }
-            TypeKind::Function { .. } | TypeKind::Rank2Function { .. } => Ok(TypeBound {
+            TypeKind::PureCallable(_) | TypeKind::Function { .. } | TypeKind::Rank2Function { .. } => Ok(TypeBound {
                 kind: TypeBoundKind::Callable(ty),
                 span,
             }),

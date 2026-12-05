@@ -218,7 +218,7 @@ impl VbcCodegen {
                         }
                         for b in bounds.iter() {
                             let TypeBoundKind::Callable(bound_ty) = &b.kind else { continue };
-                            if matches!(&bound_ty.kind, TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) {
+                            if matches!(bound_ty.kind.callable_form(), TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) {
                                 return Some(bound_ty.clone());
                             }
                         }

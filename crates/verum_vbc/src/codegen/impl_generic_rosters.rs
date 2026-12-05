@@ -366,7 +366,7 @@ impl VbcCodegen {
                         descriptor.bounds.push(ProtocolId(id.0));
                     }
                     verum_ast::ty::TypeBoundKind::Callable(ty)
-                        if matches!(ty.kind, TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) =>
+                        if matches!(ty.kind.callable_form(), TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) =>
                     {
                         descriptor
                             .type_bounds
