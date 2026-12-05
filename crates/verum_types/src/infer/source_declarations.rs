@@ -1206,11 +1206,23 @@ impl TypeChecker {
         let result = self.resolve_method_output_projections(return_type, receiver, &Self::text_to_path(&protocol));
         let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
         let mut budget = super::callable_properties::MAX_SOURCE_CALL_STEPS;
-        let body = self.checked_borrowed_method_result(
+        enum PollResult {
+            MovedPayload,
+            Body(super::returned_values::CheckedBorrowedMethod),
+        }
+        let evidence = self.with_checked_borrowed_member(
             receiver, &protocol, &member, ReceiverKind::SelfMut, params.len(), &graph, &mut budget,
+            |checker, method| {
+                if checker.poll_moves_ready_payload(method, receiver, &result) { return Some(PollResult::MovedPayload); }
+                let graph = super::returned_values::borrowed_operand_body(checker, method)?;
+                Some(PollResult::Body(checker.checked_borrowed_calls(graph)))
+            },
         ).ok_or_else(|| unavailable("the selected poll has no checked result derivation"))?;
-        let loan = self.borrowed_result_receiver_loan(&body, receiver, params, &result, site)
-            .ok_or_else(|| unavailable("the selected poll may retain or return a borrow of its Context"))?;
+        let loan = match evidence {
+            PollResult::MovedPayload => ReceiverLoan::Payload,
+            PollResult::Body(method) => self.borrowed_result_receiver_loan(&method, receiver, params, &result, site)
+                .ok_or_else(|| unavailable("the selected poll may retain or return a borrow of its Context"))?,
+        };
         let mut origins = List::new();
         if matches!(loan, ReceiverLoan::Place | ReceiverLoan::PlaceAndPayload) {
             self.collect_borrowed_place_candidates(operand, &mut origins);

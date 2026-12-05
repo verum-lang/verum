@@ -958,6 +958,21 @@ impl TypeChecker {
         &self, actual: &Type, protocol: &Text, name: &Text, kind: ReceiverKind, arity: usize,
         graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>, remaining: &mut usize,
     ) -> Option<super::returned_values::CheckedBorrowedMethod> {
+        self.with_checked_borrowed_member(actual, protocol, name, kind, arity, graph, remaining, |checker, method| {
+            let body = if arity == 0 {
+                super::returned_values::returned_value(checker, method)
+            } else {
+                super::returned_values::borrowed_operand_body(checker, method)
+            }?;
+            Some(checker.checked_borrowed_calls(body))
+        })
+    }
+
+    pub(in crate::infer) fn with_checked_borrowed_member<R>(
+        &self, actual: &Type, protocol: &Text, name: &Text, kind: ReceiverKind, arity: usize,
+        graph: &Shared<parking_lot::RwLock<verum_modules::ModuleRegistry>>, remaining: &mut usize,
+        inspect: impl FnOnce(&mut TypeChecker, &FunctionDecl) -> Option<R>,
+    ) -> Option<R> {
         let (owner, block, index) = {
             let protocols = self.protocol_checker.read();
             let (implementation, _) = protocols.find_impl_for_instantiation(
@@ -988,11 +1003,6 @@ impl TypeChecker {
         {
             return None;
         }
-        let body = if arity == 0 {
-            super::returned_values::returned_value(&checker, method)
-        } else {
-            super::returned_values::borrowed_operand_body(&mut checker, method)
-        }?;
-        Some(checker.checked_borrowed_calls(body))
+        inspect(&mut checker, method)
     }
 }

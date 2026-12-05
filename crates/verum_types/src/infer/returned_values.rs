@@ -164,6 +164,10 @@ fn returned_source_body(checker: &TypeChecker, function: &FunctionDecl) -> Optio
 
 #[path = "returned_values/scoped_observers.rs"]
 mod scoped_observers;
+#[path = "returned_values/ready_payload.rs"]
+mod ready_payload;
+#[path = "returned_values/ready_poll.rs"]
+mod ready_poll;
 
 /// The selected borrowed-method proof checks every possible destination before
 /// admitting a result. Conditional writes are possible writes in that proof.
