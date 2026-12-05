@@ -292,12 +292,20 @@ fn await_uses_the_selected_future_output_under_caller_premises() {
 
 #[test]
 fn an_unrelated_output_member_cannot_own_the_await_operator() {
-    accepts(r#"
+    let source = r#"
         type Decoy is protocol { type Output; };
         async fn project<F: Future<Output=Int> + Decoy<Output=Text>>(item:F)->Int {
             item.await
         }
-    "#);
+    "#;
+    accepts(source);
+    refuses_type_mismatch(&source.replace("->Int", "->Text"));
+    let ambiguous = source.replace("->Int", "->F.Output");
+    for reverse in [false, true] {
+        let (_, errors) = check(&ambiguous, reverse);
+        assert!(errors.iter().any(|error| error.contains("E405")
+            || error.contains("E400") && error.contains("Output")), "{errors:?}");
+    }
 }
 
 #[test]

@@ -31,7 +31,7 @@ impl TypeChecker {
             .map_err(&refusal)?.ok_or_else(|| refusal("the selected application has no Output".into()))?;
         let mut output = family.result;
         if output.ordinary_projection().is_some_and(|(base, name)| base == receiver && name == member.as_str())
-            && !registry.has_unique_projection_owner(receiver, &member, &premises).map_err(&refusal)?
+            && registry.unique_projection_owner(receiver, &member, &premises).map_err(&refusal)?.is_none()
         {
             // The unqualified T.Output carrier cannot distinguish two operator applications.
             // Repeated uses of the same declared application share a rigid

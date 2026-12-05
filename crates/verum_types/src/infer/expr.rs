@@ -6839,7 +6839,9 @@ impl TypeChecker {
                             inferred.as_slice()
                         }
                     };
-                    if checker.associated_projection_owner(&base, &assoc, premises).map_err(TypeError::Other)?
+                    // The callee already selected an owner. A caller with multiple
+                    // homonymous members must resolve that exact application.
+                    if checker.unique_projection_owner(&base, &assoc, premises).map_err(TypeError::Other)?
                             .as_ref().is_some_and(|actual| checker.same_associated_owner(&owner, actual))
                     {
                         let application = checker.resolve_associated_family(&base, &assoc, &arguments, premises)

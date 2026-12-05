@@ -159,10 +159,13 @@ impl ProtocolChecker {
 
     /// A selected application may use the ordinary receiver/member type only
     /// when no other visible application also declares that member.
-    pub(crate) fn has_unique_projection_owner(
+    pub(crate) fn unique_projection_owner(
         &self, receiver: &Type, name: &Text, assumptions: &[WhereClause],
-    ) -> Result<bool, Text> {
-        Ok(matches!(self.find_projection_owner(receiver, name, assumptions, None)?, ProjectionOwner::Unique(_)))
+    ) -> Result<Option<ProtocolBound>, Text> {
+        Ok(match self.find_projection_owner(receiver, name, assumptions, None)? {
+            ProjectionOwner::Unique(owner) => Some(owner),
+            ProjectionOwner::Missing | ProjectionOwner::Competing => None,
+        })
     }
 
     fn find_projection_owner(
