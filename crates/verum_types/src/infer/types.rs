@@ -730,6 +730,9 @@ impl TypeChecker {
 
             TypeKind::Generic { .. } => self.elaborate_generic_application(ast_ty, None, form),
 
+            TypeKind::CallableInput { .. } => Err(TypeError::OtherWithCodeSpanned {
+                code: "E405".into(), msg: "a callable input belongs directly in its parameter list".into(), span: ast_ty.span,
+            }),
             TypeKind::Refined { .. } => self.elaborate_refinement_type(ast_ty, form),
 
 
@@ -875,8 +878,7 @@ impl TypeChecker {
                     self.register_type_var_bounds(var, bounds);
                 }
             }
-            let inputs = params.iter().map(|p| self.declared_type(p)).collect::<Result<List<_>>>()?;
-            let output = self.declared_type(return_type)?;
+            let (inputs, output) = self.function_type_telescope(params, return_type, ast_ty.span)?;
             let function = self.source_callable_type(inputs, output, *is_async, contexts, ast_ty.span)?;
             Ok(if vars.is_empty() { function }
                 else { Type::Forall { vars, body: Box::new(function) } })

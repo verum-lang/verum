@@ -53,3 +53,29 @@ fn parenthesized_callable_types_keep_their_type_arguments() {
         matches!(annotation("Fn(Int) -> Bool").kind, TypeKind::Generic { args, .. } if args.len() == 2)
     );
 }
+
+#[test]
+fn callable_names_and_refinement_names_have_distinct_roundtripping_roles() {
+    for source in [
+        "fn(x:Int,y:Int where y>0)->Int",
+        "fn(Int where |x| true, Int where |y| y>0)->Int",
+        "fn<T>(x:T,y:Int)->T",
+    ] {
+        let ty = annotation(source);
+        let formatted = verum_ast::pretty::format_type(&ty);
+        let parsed = annotation(formatted.as_str());
+        for candidate in [&ty,&parsed] {
+            let params = match &candidate.kind {
+                TypeKind::Function {params,..} | TypeKind::Rank2Function {params,..} => params,
+                other => panic!("expected a callable, got {other:?}"),
+            };
+            if source.starts_with("fn(Int") {
+                assert!(matches!(&params[0].kind, TypeKind::Refined {predicate,..}
+                    if predicate.binding.as_ref().is_some_and(|binding| binding.as_str()=="x")));
+            } else {
+                assert!(matches!(&params[0].kind, TypeKind::CallableInput{name,..} if name.as_str()=="x"));
+                assert!(matches!(&params[1].kind, TypeKind::CallableInput{name,..} if name.as_str()=="y"));
+            }
+        }
+    }
+}

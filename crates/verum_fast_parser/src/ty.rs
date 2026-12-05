@@ -637,6 +637,11 @@ impl<'a> RecursiveParser<'a> {
     /// Per the three forms share a single AST node: this emits
     /// `TypeKind::Refined` with the binder carried as `predicate.binding`.
     pub fn parse_sigma_type(&mut self) -> ParseResult<Type> {
+        self.parse_binding_type(false)
+    }
+
+    /// A name before a first-class callable input remains in scope after its domain.
+    fn parse_binding_type(&mut self, binds_callable_input: bool) -> ParseResult<Type> {
         let start_pos = self.stream.position();
 
         // Parse: name : Type where expr
@@ -651,8 +656,8 @@ impl<'a> RecursiveParser<'a> {
         // them in both. It also subsumes the `result` special case that
         // stood here: the consumer already maps TokenKind::Result to
         // "result". (T1091)
-        let name = self.consume_ident_or_keyword()?;
         let name_span = self.stream.current_span();
+        let name = Ident::new(self.consume_ident_or_keyword()?, name_span);
 
         self.stream.expect(TokenKind::Colon)?;
         // Parse base type without allowing refinements (to avoid consuming the 'where' clause)
@@ -674,32 +679,38 @@ impl<'a> RecursiveParser<'a> {
             }
         }
 
-        // Optional where clause per grammar: sigma_binding = identifier , ':' , type_expr , [ 'where' , expression ] ;
-        let predicate = if self.stream.consume(&TokenKind::Where).is_some() {
-            // Parse predicate expression
-            self.parse_expr()?
-        } else {
-            // No where clause - use `true` as the predicate
-            let span = self.stream.current_span();
-            verum_ast::Expr::new(
-                verum_ast::ExprKind::Literal(verum_ast::Literal::bool(true, span)),
-                span,
+        let has_predicate = self.stream.consume(&TokenKind::Where).is_some();
+        let domain = if has_predicate || !binds_callable_input {
+            let expression = if has_predicate {
+                self.parse_expr()?
+            } else {
+                let span = self.stream.current_span();
+                verum_ast::Expr::new(
+                    verum_ast::ExprKind::Literal(verum_ast::Literal::bool(true, span)),
+                    span,
+                )
+            };
+            let predicate_span = expression.span;
+            Type::new(
+                TypeKind::Refined {
+                    base: Heap::new(base),
+                    predicate: Heap::new(RefinementPredicate::with_binding(
+                        expression, Some(name.clone()), predicate_span,
+                    )),
+                },
+                self.stream.make_span(start_pos),
             )
+        } else {
+            base
         };
-
-        let span = self.stream.make_span(start_pos);
-        let pred_span = predicate.span;
-        Ok(Type::new(
-            TypeKind::Refined {
-                base: Box::new(base),
-                predicate: Box::new(RefinementPredicate::with_binding(
-                    predicate,
-                    Maybe::Some(Ident::new(name, name_span)),
-                    pred_span,
-                )),
-            },
-            span,
-        ))
+        if binds_callable_input {
+            Ok(Type::new(
+                TypeKind::CallableInput { name, domain: Heap::new(domain) },
+                self.stream.make_span(start_pos),
+            ))
+        } else {
+            Ok(domain)
+        }
     }
 
     /// Parse a base type (without refinements).
@@ -1386,6 +1397,14 @@ impl<'a> RecursiveParser<'a> {
         self.parse_function_type(Maybe::Some(calling_convention), boundary)
     }
 
+    fn parse_callable_input_type(&mut self) -> ParseResult<Type> {
+        if self.looks_like_sigma_type() {
+            self.parse_binding_type(true)
+        } else {
+            self.parse_type()
+        }
+    }
+
     /// Parse function type: fn(A, B) -> C or fn<R>(A, R) -> R (rank-2)
     ///
     /// The `calling_convention` parameter is `Some` when parsing extern function
@@ -1410,12 +1429,12 @@ impl<'a> RecursiveParser<'a> {
             List::new()
         };
 
-        // Parse parameter types: (A, B, C)
+        // Parameter declarations introduce a name only at the top of this list.
         self.stream.expect(TokenKind::LParen)?;
         let params = if self.stream.check(&TokenKind::RParen) {
             Vec::new()
         } else {
-            self.comma_separated(|p| p.parse_type())?
+            self.comma_separated(|p| p.parse_callable_input_type())?
         };
         // E061: Unclosed function parameter list
         if self.stream.consume(&TokenKind::RParen).is_none() {

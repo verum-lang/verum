@@ -2548,3 +2548,6 @@ fn borrowed_protocol_method_with_a_generic_callable_publishes() {
         }
     }
 }
+
+#[path = "fixtures/named_callable_inputs.rs"]
+mod named_callable_inputs;

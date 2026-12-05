@@ -644,6 +644,9 @@ impl VbcCodegen {
                             }
                         })
                 }
+                TypeKind::CallableInput { domain, .. } => supported(
+                    domain, depth + 1, budget, cg, declaration, scope, declared_ids, binders, retained,
+                ),
                 TypeKind::Function {
                     params,
                     return_type,

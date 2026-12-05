@@ -658,7 +658,7 @@ fn source_projection_pattern_inner(
             .and_then(|name| scope.get(&name.name))
             .copied()
             .map(ProjectionPattern::Field),
-        S::Refined { base, .. } => child(base)?,
+        S::CallableInput { domain: base, .. } | S::Refined { base, .. } => child(base)?,
         S::Reference { inner, mutable }
         | S::CheckedReference { inner, mutable }
         | S::UnsafeReference { inner, mutable } => {

@@ -117,6 +117,8 @@ impl PartialEq for IndexConstant {
 /// immutable place. Only a term whose sort is a universe can denote a type.
 #[derive(Clone, Debug, PartialEq)]
 pub enum NeutralHead {
+    /// A named input in a first-class function type. Depth counts intervening function types.
+    FunctionInput { depth: usize, slot: usize },
     Parameter { owner: Text, slot: usize },
     Place(RecordReceiver),
     Constant(IndexConstant),
@@ -3071,6 +3073,7 @@ impl fmt::Display for TypeDisplay<'_> {
             Type::Neutral(term) => {
                 match &term.head {
                     NeutralHead::Parameter { owner, slot } => write!(f, "{owner}[{slot}]"),
+                    NeutralHead::FunctionInput { depth, slot } => write!(f, "input[{depth},{slot}]"),
                     NeutralHead::Place(place) => write!(f, "{place}"),
                     NeutralHead::Constant(value) => write!(f, "{}", value.0),
                     NeutralHead::Callable { owner, site } => {

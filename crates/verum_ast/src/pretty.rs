@@ -669,6 +669,21 @@ impl PrettyPrinter {
 
     // ==================== TYPES ====================
 
+    fn format_callable_input(&mut self, ty: &Type) {
+        // A name inside an unnamed domain's predicate does not bind later inputs.
+        if let TypeKind::Refined { base, predicate } = &ty.kind
+            && let Some(binding) = &predicate.binding
+        {
+            self.format_type(base);
+            self.write(" where |");
+            self.write(&binding.name);
+            self.write("| ");
+            self.format_expr(&predicate.expr);
+        } else {
+            self.format_type(ty);
+        }
+    }
+
     fn format_type(&mut self, ty: &Type) {
         if self.archive_projections {
             let projection = match &ty.kind {
@@ -773,7 +788,7 @@ impl PrettyPrinter {
                         self.write(", ");
                     }
                     first = false;
-                    self.format_type(p);
+                    self.format_callable_input(p);
                 }
                 self.write(") -> ");
                 self.format_type(return_type);
@@ -817,7 +832,7 @@ impl PrettyPrinter {
                         self.write(", ");
                     }
                     first = false;
-                    self.format_type(p);
+                    self.format_callable_input(p);
                 }
                 self.write(") -> ");
                 self.format_type(return_type);
@@ -1055,6 +1070,19 @@ impl PrettyPrinter {
             TypeKind::Meta { inner } => {
                 self.write("meta ");
                 self.format_type(inner);
+            }
+            TypeKind::CallableInput { name, domain } => {
+                self.write(&name.name);
+                self.write(": ");
+                if let TypeKind::Refined { base, predicate } = &domain.kind
+                    && predicate.binding.as_ref().is_some_and(|binding| binding.name == name.name)
+                {
+                    self.format_type(base);
+                    self.write(" where ");
+                    self.format_expr(&predicate.expr);
+                } else {
+                    self.format_type(domain);
+                }
             }
             TypeKind::TypeLambda { params, body } => {
                 self.write("|");

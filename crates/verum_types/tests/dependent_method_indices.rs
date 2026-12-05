@@ -286,3 +286,38 @@ fn a_static_type_method_preserves_its_indices_and_rejects_an_instance_receiver()
         .expect("static call cannot supply self");
     assert!(error.contains("declared receiver"), "{error}");
 }
+
+#[test]
+fn named_callable_inputs_are_instantiated_at_each_call_and_each_lexical_depth() {
+    let family = "type Family is protocol {
+        pure fn at(a:Int,b:Int)->Type;
+        pure fn value(a:Int,b:Int)->Self.at(a,b);
+    };";
+    for (declaration, accepted) in [
+        ("fn run<C:Family>() -> async fn(a:Int,b:Int)->C.at(a,b) { |x:Int,y:Int| C.value(x,y) }", true),
+        ("fn run<C:Family>() -> async fn(a:Int,b:Int)->C.at(a,b) { |x:Int,y:Int| C.value(y,x) }", false),
+        ("fn run<C:Family>(f:fn(x:Int,y:Int)->C.at(x,y)) -> C.at(11,27) { f(11,27) }", true),
+        ("fn run<C:Family>(f:fn(x:Int,y:Int)->C.at(x,y)) -> C.at(27,11) { f(11,27) }", false),
+        ("fn run<C:Family>(f:fn(x:Int,y:Int)->C.at(x,y)) -> fn(a:Int,b:Int)->C.at(a,b) { f }", true),
+        ("fn run<C:Family>(f:fn(x:Int,y:Int)->C.at(x,y)) -> fn(a:Int,b:Int)->C.at(b,a) { f }", false),
+        ("fn run<C:Family>(f:fn(x:Int)->fn(y:Int)->C.at(x,y)) -> C.at(11,27) { f(11)(27) }", true),
+        ("fn run<C:Family>(f:fn(x:Int)->fn(y:Int)->C.at(x,y)) -> C.at(27,11) { f(11)(27) }", false),
+        ("fn run<C:Family>(f:fn(x:Int)->fn(x:Int)->C.at(x,x)) -> C.at(27,27) { f(11)(27) }", true),
+        ("fn run<C:Family>(f:fn(x:Int)->fn(x:Int)->C.at(x,x)) -> C.at(11,11) { f(11)(27) }", false),
+        ("fn run<C:Family>(f:fn<T>(t:T,x:Int,y:Int)->C.at(x,y)) -> C.at(11,27) { f(7,11,27) }", true),
+        ("fn run<C:Family>(f:fn<T>(t:T,x:Int,y:Int)->C.at(x,y)) -> C.at(27,11) { f(7,11,27) }", false),
+        ("fn run<C:Family>() -> fn(a:Int,b:Int)->C.at(a,b) { |x:Int,y:Int| C.value(x,y) }", true),
+        ("fn run<C:Family>() -> fn(a:Int,b:Int)->C.at(a,b) { |x:Int,y:Int| C.value(y,x) }", false),
+        ("fn run<C:Family>(p:C.at(11,11), f:fn(x:Int,p:C.at(x,x))->C.at(x,x)) -> C.at(11,11) { f(11,p) }", true),
+        ("fn run<C:Family>(p:C.at(27,27), f:fn(x:Int,p:C.at(x,x))->C.at(x,x)) -> C.at(11,11) { f(11,p) }", false),
+        ("fn run<C:Family>() -> fn(x:Int,p:C.at(x,x))->C.at(x,x) { |x:Int,p| p }", true),
+        ("fn run<C:Family>(x:Int, f:fn(Int where |x| true)->C.at(x,x)) -> C.at(x,x) { f(27) }", true),
+        ("fn run<C:Family>(f:fn(Int where |x| true)->C.at(x,x)) -> Int { 3 }", false),
+        ("fn run<C:Family>(f:fn(x:Int,x:Int)->C.at(x,x)) -> Int { 3 }", false),
+        ("fn run<C:Family>(f:fn(v:C.at(x,x),x:Int)->Int) -> Int { 3 }", false),
+        ("fn run<C:Family>(f:fn(x:Bool,y:Int)->C.at(x,y)) -> Int { 3 }", false),
+    ] {
+        let result = register(&format!("{family} {declaration}"));
+        assert_eq!(result.is_ok(), accepted, "{declaration}: {:?}", result.err());
+    }
+}

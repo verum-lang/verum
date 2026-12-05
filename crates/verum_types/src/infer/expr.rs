@@ -1676,7 +1676,13 @@ impl TypeChecker {
         let ExprKind::Closure { params, body, return_type, async_, .. } = &expr.kind else {
             unreachable!("closure expression dispatched to contextual checking")
         };
-        let Type::Function { params: inputs, return_type: output, contexts, type_params, .. } = contract else {
+        let mut opened = contract.clone();
+        let owner: Text = format!("{}.closure@{}", self.current_module_path, expr.span.start).into();
+        Self::open_callable_parameters(&mut opened, |slot, sort| Ok(Type::Neutral(Box::new(crate::ty::NeutralTerm {
+            head: crate::ty::NeutralHead::Parameter { owner: owner.clone(), slot },
+            operands: List::new(), sort: sort.clone(),
+        }))))?;
+        let Type::Function { params: inputs, return_type: output, contexts, type_params, .. } = &opened else {
             unreachable!("contextual checking requires a callable contract")
         };
         if params.len() != inputs.len() {
@@ -1686,19 +1692,9 @@ impl TypeChecker {
                 span: expr.span,
             });
         }
-        let result = if let Some(annotation) = return_type {
-            let annotated = self.declared_type(annotation)?;
-            let required = self.normalize_type(&self.unifier.try_apply(output, annotation.span)?);
-            if !matches!(required, Type::Unit) {
-                self.check_call_type_bound(&annotated, &required, annotation.span, 0)?;
-            }
-            annotated
-        } else {
-            (**output).clone()
-        };
         self.with_closure_scope(expr, |checker| {
             let mut actual_inputs = List::with_capacity(params.len());
-            for (param, input) in params.iter().zip(inputs) {
+            for (slot, (param, input)) in params.iter().zip(inputs).enumerate() {
                 let input = checker.normalize_type(input);
                 let actual = if let Some(annotation) = &param.ty {
                     let annotated = checker.declared_type(annotation)?;
@@ -1719,8 +1715,21 @@ impl TypeChecker {
                     input
                 };
                 checker.bind_parameter_pattern(&param.pattern, &actual)?;
+                if let verum_ast::pattern::PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None } = &param.pattern.kind {
+                    checker.bind_body_term(&name.name, &owner, slot, actual.clone());
+                }
                 actual_inputs.push(actual);
             }
+            let result = if let Some(annotation) = return_type {
+                let annotated = checker.declared_type(annotation)?;
+                let required = checker.normalize_type(&checker.unifier.try_apply(output, annotation.span)?);
+                if !matches!(required, Type::Unit) {
+                    checker.check_call_type_bound(&annotated, &required, annotation.span, 0)?;
+                }
+                annotated
+            } else {
+                (**output).clone()
+            };
             checker.current_function_return_type = Some(result.clone());
             checker.infer_closure_result(body, Some(&result))?;
             let bound = checker.closure_callable_properties(body, *async_, params, &actual_inputs, &result);
@@ -1732,9 +1741,12 @@ impl TypeChecker {
                 properties: bound.finite_footprint().cloned(),
                 property_requirement: bound,
             };
-            let actual = checker.unifier.try_apply(&actual, expr.span)?;
-            let expected = checker.unifier.try_apply(contract, expr.span)?;
+            let mut actual = checker.unifier.try_apply(&actual, expr.span)?;
+            let expected = checker.unifier.try_apply(&opened, expr.span)?;
             checker.check_callable_header(&actual, &expected, expr.span)?;
+            if let Type::Function {params, return_type, ..} = &mut actual {
+                Self::close_callable_parameters(params, return_type, &owner)?;
+            }
             Ok(actual)
         })
     }
@@ -7556,7 +7568,7 @@ impl TypeChecker {
         if let Some(scheme) = callee_name.as_ref()
             .and_then(|name| self.callee_scheme_with_mount_authority(name))
         {
-            if func_ty.contains_term_parameter() {
+            if self.has_unbound_callable_input(&func_ty) {
                 let (module, declaration) = scheme.callable_source.as_ref().ok_or_else(|| TypeError::OtherWithCodeSpanned {
                     code: "E405".into(), msg: "dependent call lacks its declaration-owned value telescope".into(), span: expr.span,
                 })?;
@@ -7568,7 +7580,7 @@ impl TypeChecker {
             }
             self.type_registry.register_declared_static_target(expr.span, func_ty.clone(), &scheme);
         } else {
-            if func_ty.contains_term_parameter() {
+            if self.has_unbound_callable_input(&func_ty) {
                 return Err(TypeError::OtherWithCodeSpanned { code: "E405".into(),
                     msg: "dependent callable value lacks a checked argument telescope".into(), span: expr.span });
             }
@@ -7686,7 +7698,8 @@ impl TypeChecker {
         }
 
         // Apply substitution to the body to get the instantiated function type
-        let instantiated_body = self.substitute_type_vars(body, &subst);
+        let mut instantiated_body = self.substitute_type_vars(body, &subst);
+        self.apply_function_term_arguments(&mut instantiated_body, args, expr.span)?;
         self.type_registry
             .register_call_target(expr.span, instantiated_body.clone());
 
@@ -7827,10 +7840,11 @@ impl TypeChecker {
         })
     }
 
-    fn apply_function_call(&mut self, expr: &Expr, prepared: PreparedCall) -> Result<InferResult> {
+    fn apply_function_call(&mut self, expr: &Expr, mut prepared: PreparedCall) -> Result<InferResult> {
         let ExprKind::Call { args, .. } = &expr.kind else {
             unreachable!()
         };
+        self.apply_function_term_arguments(&mut prepared.callable, args, expr.span)?;
         let Type::Function {
             params, contexts, ..
         } = &prepared.callable

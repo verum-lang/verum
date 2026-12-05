@@ -6,6 +6,9 @@ use super::types::ApplicationForm;
 use super::*;
 use verum_ast::ty::TypeKind;
 
+#[path = "callable_terms.rs"]
+mod callable_terms;
+
 impl TypeChecker {
     pub(super) fn elaborate_function_type(&mut self, ast_ty: &verum_ast::Type) -> Result<Type> {
         let TypeKind::Function {
@@ -18,9 +21,7 @@ impl TypeChecker {
         else {
             unreachable!("type constructor dispatch");
         };
-        let param_types: Result<List<_>> = params.iter().map(|p| self.declared_type(p)).collect();
-        let param_types = param_types?;
-        let ret_type = self.declared_type(return_type)?;
+        let (param_types, ret_type) = self.function_type_telescope(params, return_type, ast_ty.span)?;
 
         // Check if this is a dependent function (Pi type)
         // Pi types (dependent functions): (x: A) -> B(x) where return type depends on input value, non-dependent functions are special case — Pi Types (Dependent Functions)

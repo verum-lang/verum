@@ -214,7 +214,7 @@ fn compare(
                 }
             }
         }
-        (TypeKind::Refined { base, .. }, _) => compare(base, abi, matched, scope)?,
+        (TypeKind::CallableInput { domain: base, .. } | TypeKind::Refined { base, .. }, _) => compare(base, abi, matched, scope)?,
         _ => (),
     }
     Ok(())

@@ -174,6 +174,25 @@ impl TypeChecker {
             .cloned()
     }
 
+    /// A first-class field or closure can refer to its caller's own formal
+    /// input. Only a free input from some other declaration needs opening.
+    pub(super) fn has_unbound_callable_input(&self, callable: &Type) -> bool {
+        if !callable.contains_term_parameter() { return false; }
+        let body = &self.source_type_registration.body_terms;
+        let active: List<_> = self.ctx.env.visible_names().into_iter()
+            .filter_map(|name| self.ctx.env.visible_flow_id(&name))
+            .filter_map(|id| body.get(&id))
+            .collect();
+        callable.contains_type(|part| {
+            let Type::Neutral(term) = part else { return false };
+            if !matches!(term.head, NeutralHead::Parameter { .. }) { return false; }
+            !active.iter().any(|bound| {
+                matches!(*bound, Type::Neutral(actual) if actual.head == term.head
+                    && self.types_equivalent(&actual.sort, &term.sort))
+            })
+        })
+    }
+
     pub(super) fn bind_body_term(&mut self, name: &Text, owner: &Text, slot: usize, sort: Type) {
         if let Some(id) = self.ctx.env.flow_binding(name) {
             self.source_type_registration.body_terms.insert(
@@ -458,7 +477,7 @@ impl TypeChecker {
         ))
     }
 
-    fn index_expression(&mut self, expr: &Expr) -> Result<Type> {
+    pub(super) fn index_expression(&mut self, expr: &Expr) -> Result<Type> {
         enum Step<'a> {
             Read(&'a Expr, usize),
             Apply(Option<Type>, &'a Ident, &'a [Expr], Span),

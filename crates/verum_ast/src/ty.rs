@@ -697,6 +697,10 @@ pub enum TypeKind {
         /// Body type expression (may reference params)
         body: Heap<Type>,
     },
+
+    /// A named value input in a first-class function type. Its name scopes
+    /// over later input types and the result of this same callable.
+    CallableInput { name: Ident, domain: Heap<Type> },
 }
 
 impl TypeKind {
