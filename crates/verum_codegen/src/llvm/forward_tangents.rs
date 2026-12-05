@@ -61,32 +61,35 @@ pub(super) fn install<'ctx>(
         return Ok(());
     }
     let mut needed = false;
+    let mut guards = false;
     for function in source.functions.iter().filter(|f| reachable(f.id.0)) {
-        let is_forward = |op: &Instruction| {
-            matches!(op,
-            Instruction::Raw { opcode: Opcode::MlExtended, data } if operation(data).is_some())
+        let mut observe = |instruction: &Instruction| {
+            if let Instruction::Raw { opcode: Opcode::MlExtended, data } = instruction {
+                needed |= operation(data).is_some();
+                guards |= super::recording_guards::operation(data);
+            }
         };
         if let Some(instructions) = &function.instructions {
-            needed = instructions.iter().any(is_forward);
+            for instruction in instructions { observe(instruction); }
         } else if function.bytecode_length != 0 {
             let start = function.bytecode_offset as usize;
-            let end = start
-                .checked_add(function.bytecode_length as usize)
+            let end = start.checked_add(function.bytecode_length as usize)
                 .and_then(|end| source.bytecode.get(start..end))
                 .ok_or_else(|| LlvmLoweringError::unsupported("invalid function bytecode range"))?;
             let mut cursor = 0;
             while cursor < end.len() {
-                let op = verum_vbc::bytecode::decode_instruction(end, &mut cursor)
+                let instruction = verum_vbc::bytecode::decode_instruction(end, &mut cursor)
                     .map_err(|error| LlvmLoweringError::unsupported(error.to_string()))?;
-                if is_forward(&op) {
-                    needed = true;
-                    break;
-                }
+                observe(&instruction);
             }
         }
-        if needed {
-            break;
+        if needed && guards { break; }
+    }
+    if guards {
+        if source.header.version_minor < verum_vbc::format::GRAD_RECORDING_GUARD_VERSION {
+            return Err(LlvmLoweringError::unsupported("gradient recording guards require VBC 2.123"));
         }
+        super::recording_guards::install(context, module)?;
     }
     if needed {
         let word = context.i64_type();
@@ -379,7 +382,9 @@ impl<'ctx> Frame<'ctx> {
                 "jvp_inactive",
             )
             .or_llvm_err()?;
-        guard(ctx, inactive, reason)
+        let disabled = ctx.builder().build_not(super::recording_guards::enabled(ctx)?, "grad_disabled").or_llvm_err()?;
+        let allowed = ctx.builder().build_or(inactive, disabled, "jvp_suspended_or_inactive").or_llvm_err()?;
+        guard(ctx, allowed, reason)
     }
     pub(super) fn lower_scope(
         &self,
@@ -389,6 +394,7 @@ impl<'ctx> Frame<'ctx> {
     ) -> Result<()> {
         let word = ctx.types().i64_type();
         if op == MlSubOpcode::JvpSeed {
+            guard(ctx, super::recording_guards::enabled(ctx)?, "numerical differentiation is disabled in this recording scope")?;
             self.refuse_active(
                 ctx,
                 "nested gradient recordings require higher-order differentiation",
@@ -535,6 +541,8 @@ impl<'ctx> Frame<'ctx> {
             )
             .or_llvm_err()?
             .into_int_value();
+        let active = super::recording_guards::enabled(ctx)?;
+        let stamp = ctx.builder().build_select(active, stamp, stamp.get_type().const_zero(), "grad_result_scope").or_llvm_err()?.into_int_value();
         self.package(ctx, slope, stamp)
     }
     fn unary(
@@ -583,6 +591,8 @@ impl<'ctx> Frame<'ctx> {
             )
             .or_llvm_err()?
             .into_int_value();
+        let active = super::recording_guards::enabled(ctx)?;
+        let stamp = ctx.builder().build_select(active, stamp, stamp.get_type().const_zero(), "grad_result_scope").or_llvm_err()?.into_int_value();
         self.package(ctx, slope, stamp)
     }
     fn arguments(
@@ -665,7 +675,7 @@ impl<'ctx> Frame<'ctx> {
             Raw {
                 opcode: Opcode::MlExtended,
                 data,
-            } if operation(data).is_some() => Transfer::None,
+            } if operation(data).is_some() || super::recording_guards::operation(data) => Transfer::None,
             NewClosure { captures, .. } if captures.is_empty() => Transfer::None,
             ProgramStaticGet { slot, .. } | ProgramStaticSet { slot, .. }
                 if ctx
@@ -753,7 +763,7 @@ impl<'ctx> Frame<'ctx> {
     }
 }
 
-fn guard(ctx: &FunctionContext<'_, '_>, valid: IntValue<'_>, reason: &str) -> Result<()> {
+pub(super) fn guard(ctx: &FunctionContext<'_, '_>, valid: IntValue<'_>, reason: &str) -> Result<()> {
     let good = ctx
         .llvm_context()
         .append_basic_block(ctx.function(), "jvp_continue");

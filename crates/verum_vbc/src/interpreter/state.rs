@@ -571,6 +571,8 @@ pub struct InterpreterState {
     /// handler tests it and, while false (the overwhelmingly common case),
     /// does no autodiff work at all — see `interpreter::autodiff_record`.
     pub grad_recording: bool,
+    pub(crate) grad_guards: super::autodiff_record::RecordingGuards,
+    pub(crate) grad_guard_sequence: u32,
 
     /// Invocation that owns the active scalar recording.
     pub(crate) scalar_recording: Option<super::autodiff_record::ScalarRecording>,
@@ -988,6 +990,8 @@ pub struct PendingPanic {
 /// An exception handler entry for try-catch blocks.
 #[derive(Debug, Clone)]
 pub struct ExceptionHandler {
+    /// Last policy token issued before entering the protected region.
+    pub grad_guard_watermark: u32,
     /// Program counter to jump to when an exception is caught.
     pub handler_pc: usize,
     /// Call stack depth when the try block was entered.
@@ -2872,6 +2876,8 @@ impl InterpreterState {
             nurseries: NurseryRegistry::new(),
             grad_tape: GradientTape::new(),
             grad_recording: false,
+            grad_guards: Default::default(),
+            grad_guard_sequence: 0,
             scalar_recording: None,
             grad_reg_nodes: std::collections::HashMap::new(),
             grad_pending_return: None,
@@ -3395,6 +3401,12 @@ impl InterpreterState {
         self.generators.clear();
         self.current_generator = None;
         self.grad_tape.reset();
+        self.grad_guards.unwind(0);
+        self.grad_recording = false;
+        self.scalar_recording = None;
+        self.grad_reg_nodes.clear();
+        self.grad_unsupported = None;
+        self.grad_pending_return = None;
         self.gpu_context.reset();
         self.gpu_thread_ctx = None;
         self.gpu_shared_memory = None;

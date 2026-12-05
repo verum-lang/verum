@@ -43,7 +43,36 @@ fn ml_extended_body(
         });
     }
 
+    if matches!(sub_op, Some(MlSubOpcode::GradScopePush | MlSubOpcode::GradScopeInference | MlSubOpcode::GradScopePop))
+        && state.module.header.version_minor < crate::format::GRAD_RECORDING_GUARD_VERSION
+    {
+        return Err(super::super::super::autodiff_record::guard_error("gradient recording guards require VBC 2.123"));
+    }
     match sub_op {
+        Some(op @ (MlSubOpcode::GradScopePush | MlSubOpcode::GradScopeInference)) => {
+            use super::super::super::autodiff_record::{RecordingPolicy, guard_error};
+            let dst = read_reg(state)?;
+            let mode = if op == MlSubOpcode::GradScopeInference { RecordingPolicy::Inference } else {
+                let reg = read_reg(state)?;
+                match state.get_reg(reg).try_as_bool() {
+                    Some(true) => RecordingPolicy::Enabled,
+                    Some(false) => RecordingPolicy::Disabled,
+                    None => return Err(guard_error("gradient recording guard requires a Bool")),
+                }
+            };
+            let token = state.grad_guards.enter(&mut state.grad_guard_sequence, mode)?;
+            state.set_reg(dst, Value::from_i64(i64::from(token)));
+            Ok(DispatchResult::Continue)
+        }
+        Some(MlSubOpcode::GradScopePop) => {
+            let dst = read_reg(state)?;
+            let reg = read_reg(state)?;
+            let token = state.get_reg(reg).try_as_i64().and_then(|v| u32::try_from(v).ok())
+                .ok_or_else(|| super::super::super::autodiff_record::guard_error("invalid gradient recording guard token"))?;
+            state.grad_guards.exit(token)?;
+            state.set_reg(dst, Value::unit());
+            Ok(DispatchResult::Continue)
+        }
         // ====================================================================
         // Forward-mode operations. Unseeded legacy scopes retain their wire meaning.
         // ====================================================================

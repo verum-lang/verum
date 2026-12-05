@@ -702,51 +702,31 @@ public fn memory_efficient_attention_pullback<T: AutodiffScalar>(
 //
 
 // RAII-style scope guard for controlling gradient computation.
-public type GradientScope is {
-    previous_recording: Bool,
-    previous_mode: DiffMode,
-};
+public type GradientScope is { token: Int };
 
 implement GradientScope {
-    // Enter no-gradient scope (like PyTorch's torch.no_grad())
-    //
-
-    // Disables gradient tracking within the scope.
-    // Useful for inference and evaluation.
+    /// Suspend recording while preserving the active numeric tape.
     public fn no_grad() -> Self using [AutodiffContext] {
-        let prev_recording = AutodiffContext.is_recording();
-        let prev_mode = AutodiffContext.mode();
-        @vbc(GRAD_SCOPE_PUSH, false);
-        GradientScope { previous_recording: prev_recording, previous_mode: prev_mode }
+        let token: Int = @vbc(GRAD_SCOPE_PUSH, false);
+        GradientScope { token }
     }
 
-    // Enter gradient-enabled scope
-    //
-
-    // Ensures gradient tracking is enabled within the scope.
+    /// Enable recording inside an ordinary no-gradient scope.
     public fn enable_grad() -> Self using [AutodiffContext] {
-        let prev_recording = AutodiffContext.is_recording();
-        let prev_mode = AutodiffContext.mode();
-        @vbc(GRAD_SCOPE_PUSH, true);
-        GradientScope { previous_recording: prev_recording, previous_mode: prev_mode }
+        let token: Int = @vbc(GRAD_SCOPE_PUSH, true);
+        GradientScope { token }
     }
 
-    // Enter inference mode (optimized for no gradients)
-    //
-
-    // More aggressive optimizations than no_grad() since
-    // tensors won't need gradient tracking metadata.
+    /// Suppress recording, including attempts to enable it, until this guard closes.
     public fn inference_mode() -> Self using [AutodiffContext] {
-        let prev_recording = AutodiffContext.is_recording();
-        let prev_mode = AutodiffContext.mode();
-        @vbc(GRAD_SCOPE_PUSH_INFERENCE);
-        GradientScope { previous_recording: prev_recording, previous_mode: prev_mode }
+        let token: Int = @vbc(GRAD_SCOPE_PUSH_INFERENCE);
+        GradientScope { token }
     }
 }
 
 implement Drop for GradientScope {
     fn drop(&mut self) {
-        @vbc(GRAD_SCOPE_POP, self.previous_recording);
+        @vbc(GRAD_SCOPE_POP, self.token);
     }
 }
 

@@ -948,6 +948,30 @@ impl<'a> Validator<'a> {
                 }
             }
             Instruction::Raw { opcode: crate::instruction::Opcode::MlExtended, data }
+                if data.first().copied().and_then(crate::instruction::MlSubOpcode::from_byte).is_none() =>
+            {
+                self.errors.push(VbcError::InvalidInstructionEncoding {
+                    offset: instr_start,
+                    reason: "unknown ML sub-opcode".into(),
+                });
+            }
+            Instruction::Raw { opcode: crate::instruction::Opcode::MlExtended, data }
+                if matches!(data.first().copied().and_then(crate::instruction::MlSubOpcode::from_byte),
+                    Some(crate::instruction::MlSubOpcode::GradScopePush | crate::instruction::MlSubOpcode::GradScopeInference | crate::instruction::MlSubOpcode::GradScopePop)) =>
+            {
+                if self.module.header.version_minor < crate::format::GRAD_RECORDING_GUARD_VERSION {
+                    self.errors.push(VbcError::InvalidInstructionEncoding { offset: instr_start,
+                        reason: "gradient recording guards require VBC 2.123".into() });
+                }
+                match crate::encoding::decode_grad_guard(data) {
+                    Ok((_, dst, src)) => {
+                        self.check_reg(dst, max_reg, &func_name);
+                        if let Some(src) = src { self.check_reg(src, max_reg, &func_name); }
+                    }
+                    Err(error) => self.errors.push(error),
+                }
+            }
+            Instruction::Raw { opcode: crate::instruction::Opcode::MlExtended, data }
                 if matches!(data.first().copied().and_then(crate::instruction::MlSubOpcode::from_byte),
                     Some(crate::instruction::MlSubOpcode::JvpSeed | crate::instruction::MlSubOpcode::JvpFinish)) =>
             {

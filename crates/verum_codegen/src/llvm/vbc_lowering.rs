@@ -542,6 +542,10 @@ pub(super) fn branch_to_handler<'ctx>(
     let ptr_type = ctx.types().ptr_type();
     let i32_type = ctx.types().context().i32_type();
 
+    let gradient_mark = module.get_function("__verum_grad_guard_mark").map(|mark| {
+        ctx.builder().build_call(mark, &[], "grad_guard_watermark").or_llvm_err()?
+            .basic_value_or("missing recording guard watermark")
+    }).transpose()?;
     let push_fn = super::error::get_or_declare_function(
         module,
         "verum_exception_push",
@@ -638,6 +642,16 @@ pub(super) fn branch_to_handler<'ctx>(
         )
         .or_llvm_err()?;
 
+    let handler_block = if let Some(mark) = gradient_mark {
+        let landing = ctx.llvm_context().append_basic_block(ctx.function(), "grad_guard_unwind");
+        let builder = ctx.llvm_context().create_builder();
+        builder.position_at_end(landing);
+        let unwind = module.get_function("__verum_grad_guard_unwind")
+            .ok_or_else(|| LlvmLoweringError::internal("recording guard unwind operation missing"))?;
+        builder.build_call(unwind, &[mark.into()], "").or_llvm_err()?;
+        builder.build_unconditional_branch(handler_block).or_llvm_err()?;
+        landing
+    } else { handler_block };
     // Branch: normal (0) → fallthrough, exception (non-zero) → handler
     ctx.builder()
         .build_conditional_branch(is_exception, handler_block, fallthrough_block)

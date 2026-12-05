@@ -1,0 +1,19 @@
+module guard_native;
+fn main() -> Int {
+    let x = -3.0;
+    let seed: Int = @vbc(JVP_BEGIN, x, -2.0);
+    let quiet: Int = @vbc(GRAD_SCOPE_PUSH, false);
+    let detached = x*x;
+    let active: Int = @vbc(GRAD_SCOPE_PUSH, true);
+    let tracked = x*x;
+    @vbc(GRAD_SCOPE_POP, active);
+    let inference: Int = @vbc(GRAD_SCOPE_PUSH_INFERENCE);
+    let nested: Int = @vbc(GRAD_SCOPE_PUSH, true);
+    let fixed = 3.0*x;
+    @vbc(GRAD_SCOPE_POP, nested);
+    @vbc(GRAD_SCOPE_POP, inference);
+    @vbc(GRAD_SCOPE_POP, quiet);
+    let out = detached + tracked + fixed + 2.0*x;
+    let tangent: Float = @vbc(JVP_END, seed, out);
+    if out == 3.0 && tangent == 8.0 { 73 } else { 41 }
+}

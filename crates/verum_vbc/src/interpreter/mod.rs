@@ -236,6 +236,7 @@ pub fn execute_table_with_args(
     // captured depth is 0 and behavior is byte-identical to the old
     // `dispatch_loop_table(state)` call.
     let entry_depth = state.call_stack.depth();
+    let guard_watermark = state.grad_guard_sequence;
     // Push initial frame — large enough for both the callee's own registers
     // and any host-supplied arguments.
     let reg_count = func.register_count.max(args.len() as u16);
@@ -258,6 +259,7 @@ pub fn execute_table_with_args(
     // Run table-based dispatch loop
     let result = dispatch_table::dispatch_loop_table_with_entry_depth(state, entry_depth);
     autodiff_record::unwind_recording(state, entry_depth);
+    if result.is_err() { state.grad_guards.unwind(guard_watermark); }
     result
 }
 pub use cbgr_heap::{OBJECT_META_SIZE, ObjectMeta};

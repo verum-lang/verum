@@ -4139,6 +4139,13 @@ pub enum MlSubOpcode {
     /// Format: `dst:reg, scope:reg, output:reg`
     JvpFinish = 0x6C,
 
+    /// Push an enabled or disabled recording policy. Operands: destination, Bool.
+    GradScopePush = 0x6D,
+    /// Enter inference mode, which excludes recording until this guard closes.
+    GradScopeInference = 0x6E,
+    /// Restore the previous recording policy using the innermost guard's token.
+    GradScopePop = 0x6F,
+
     // ========================================================================
     // Actor/Mesh Operations (0x70-0x7F)
     // ========================================================================
@@ -4343,6 +4350,9 @@ impl MlSubOpcode {
             0x6A => Some(Self::GradRecompute),
             0x6B => Some(Self::JvpSeed),
             0x6C => Some(Self::JvpFinish),
+            0x6D => Some(Self::GradScopePush),
+            0x6E => Some(Self::GradScopeInference),
+            0x6F => Some(Self::GradScopePop),
             // Actor/Mesh Operations
             0x70 => Some(Self::MeshSelect),
             0x71 => Some(Self::ActorNewId),
@@ -4458,6 +4468,9 @@ impl MlSubOpcode {
             Self::GradRecompute           => m!("ML_GRAD_RECOMPUTE",            GradientOperations,    coll=false, p2p=false),
             Self::JvpSeed                 => m!("ML_JVP_SEED",                  GradientOperations,    coll=false, p2p=false),
             Self::JvpFinish               => m!("ML_JVP_FINISH",                GradientOperations,    coll=false, p2p=false),
+            Self::GradScopePush           => m!("ML_GRAD_SCOPE_PUSH",           GradientOperations,    coll=false, p2p=false),
+            Self::GradScopeInference      => m!("ML_GRAD_SCOPE_INFERENCE",      GradientOperations,    coll=false, p2p=false),
+            Self::GradScopePop            => m!("ML_GRAD_SCOPE_POP",            GradientOperations,    coll=false, p2p=false),
 
             // ===== Actor/Mesh (0x70-0x7F) =====
             Self::MeshSelect              => m!("ML_MESH_SELECT",               ActorMesh,             coll=false, p2p=false),
@@ -14495,6 +14508,9 @@ impl TryFrom<u8> for CompareOp {
         Ok(Self::from_byte(value))
     }
 }
+
+/// Maximum simultaneous recording guards on one execution stack in both tiers.
+pub const MAX_RECORDING_GUARDS: usize = 256;
 
 /// Gradient mode for autodiff.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

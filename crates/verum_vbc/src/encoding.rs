@@ -314,6 +314,27 @@ pub fn decode_jvp_registers(data: &[u8]) -> VbcResult<[Reg; 3]> {
     Ok(registers)
 }
 
+/// The recording guard operations share the ML envelope, with at most one source operand.
+pub fn decode_grad_guard(data: &[u8]) -> VbcResult<(crate::instruction::MlSubOpcode, Reg, Option<Reg>)> {
+    use crate::instruction::MlSubOpcode::{self, GradScopeInference, GradScopePop, GradScopePush};
+    let invalid = || VbcError::InvalidInstructionEncoding { offset: 0, reason: "invalid gradient recording guard operands".into() };
+    let op = data.first().and_then(|b| MlSubOpcode::from_byte(*b)).ok_or_else(invalid)?;
+    let mut cursor = 1;
+    let range = decode_payload_range(data, &mut cursor)?;
+    let operands = &data[range];
+    let mut offset = 0;
+    let dst = decode_reg(operands, &mut offset)?;
+    let src = match op {
+        GradScopePush | GradScopePop => Some(decode_reg(operands, &mut offset)?),
+        GradScopeInference => None,
+        _ => return Err(invalid()),
+    };
+    if offset != operands.len() || cursor != data.len() || dst.0 > Reg::MAX || src.is_some_and(|r| r.0 > Reg::MAX) {
+        return Err(invalid());
+    }
+    Ok((op, dst, src))
+}
+
 /// Eight little-endian 32-bit words each for the scalar and u-coordinate.
 pub const X25519_INPUT_WORDS: usize = 16;
 

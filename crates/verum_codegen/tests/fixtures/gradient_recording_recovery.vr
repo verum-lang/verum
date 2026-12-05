@@ -1,0 +1,17 @@
+module guard_recover;
+fn fail() -> Int { throw 7; }
+fn main() -> Int {
+    let x = 4.0;
+    let tape: Int = @vbc(JVP_BEGIN, x, -2.0);
+    let outer: Int = @vbc(GRAD_SCOPE_PUSH, false);
+    let marker = try {
+        let active: Int = @vbc(GRAD_SCOPE_PUSH, true);
+        let fixed: Int = @vbc(GRAD_SCOPE_PUSH_INFERENCE);
+        fail()
+    } recover { _ => 17 };
+    let detached = x*x;
+    @vbc(GRAD_SCOPE_POP, outer);
+    let out = detached + 3.0*x;
+    let tangent: Float = @vbc(JVP_END, tape, out);
+    if marker == 17 && out == 28.0 && tangent == -6.0 {73} else {41}
+}

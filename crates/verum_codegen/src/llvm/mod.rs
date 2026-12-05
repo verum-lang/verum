@@ -169,6 +169,7 @@ mod element_reference;
 mod callable_entries;
 mod local_borrow_grants;
 mod forward_tangents;
+mod recording_guards;
 pub mod slice_cell;
 pub mod target_triple;
 

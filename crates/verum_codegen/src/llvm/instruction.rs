@@ -8730,6 +8730,8 @@ fn lower_instruction_impl<'ctx>(
         Instruction::Extended { sub_op, operands } => lower_extended(ctx, *sub_op, operands),
 
         Instruction::Raw { opcode: verum_vbc::instruction::Opcode::MlExtended, data }
+            if super::recording_guards::operation(data) => super::recording_guards::lower(ctx, data),
+        Instruction::Raw { opcode: verum_vbc::instruction::Opcode::MlExtended, data }
             if ctx.vbc_module().is_some_and(|module| module.header.version_minor >= verum_vbc::format::FORWARD_TANGENT_VERSION)
                 && let Some(op) = super::forward_tangents::operation(data) =>
         {

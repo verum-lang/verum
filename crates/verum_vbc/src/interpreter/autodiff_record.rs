@@ -21,6 +21,52 @@ use super::state::InterpreterState;
 use super::tensor::{DType, TensorHandle};
 use crate::instruction::Reg;
 
+/// Recording policy is independent of whether a numerical tape is open.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum RecordingPolicy {
+    #[default]
+    Enabled,
+    Disabled,
+    Inference,
+}
+
+/// The stack follows its executing task. Tokens remain unique across tasks on the VM.
+#[derive(Debug, Default)]
+pub(crate) struct RecordingGuards(Vec<(u32, RecordingPolicy)>);
+
+impl RecordingGuards {
+    pub(crate) fn policy(&self) -> RecordingPolicy {
+        self.0.last().map(|(_, mode)| *mode).unwrap_or_default()
+    }
+
+    pub(crate) fn enter(&mut self, sequence: &mut u32, mode: RecordingPolicy) -> InterpreterResult<u32> {
+        if self.0.len() >= crate::instruction::MAX_RECORDING_GUARDS {
+            return Err(guard_error("gradient recording guard nesting limit exceeded"));
+        }
+        let token = sequence.checked_add(1).ok_or_else(|| guard_error("gradient recording guard tokens exhausted"))?;
+        let effective = if self.policy() == RecordingPolicy::Inference { RecordingPolicy::Inference } else { mode };
+        self.0.push((token, effective));
+        *sequence = token;
+        Ok(token)
+    }
+
+    pub(crate) fn exit(&mut self, token: u32) -> InterpreterResult<()> {
+        if self.0.last().map(|(id, _)| *id) != Some(token) {
+            return Err(guard_error("gradient recording guard is not the active innermost guard"));
+        }
+        self.0.pop();
+        Ok(())
+    }
+
+    pub(crate) fn unwind(&mut self, watermark: u32) {
+        while self.0.last().is_some_and(|(id, _)| *id > watermark) { self.0.pop(); }
+    }
+}
+
+pub(crate) fn guard_error(reason: &str) -> InterpreterError {
+    InterpreterError::InvalidOperand { message: reason.into() }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ScalarRecording {
     Forward { depth: usize },
@@ -59,6 +105,9 @@ pub(crate) fn reverse_error(reason: &str) -> InterpreterError {
 pub(crate) fn begin_forward(
     state: &mut InterpreterState, primal: Reg, seed: Reg,
 ) -> InterpreterResult<ScopeId> {
+    if state.grad_guards.policy() != RecordingPolicy::Enabled {
+        return Err(guard_error("numerical differentiation is disabled in this recording scope"));
+    }
     if state.grad_tape.current_scope().is_some() {
         return Err(forward_error("nested gradient recordings require higher-order differentiation"));
     }
@@ -238,6 +287,10 @@ pub(crate) fn record_binop(
     if !state.grad_recording {
         return;
     }
+    if state.grad_guards.policy() != RecordingPolicy::Enabled {
+        clear_register(state, dst);
+        return;
+    }
     if let Err(reason) = record_binop_cold(state, op, dst, a, b, av, bv, result) {
         note_unsupported_cold(state, reason);
     }
@@ -279,6 +332,10 @@ pub(crate) fn record_unop(
     if !state.grad_recording {
         return;
     }
+    if state.grad_guards.policy() != RecordingPolicy::Enabled {
+        clear_register(state, dst);
+        return;
+    }
     if let Err(reason) = record_unop_cold(state, op, dst, src, xv, result) {
         note_unsupported_cold(state, reason);
     }
@@ -310,7 +367,7 @@ fn record_unop_cold(
 /// the name identifies the unsupported operation when the scope closes.
 #[inline(always)]
 pub(crate) fn note_unsupported(state: &mut InterpreterState, what: &'static str) {
-    if !state.grad_recording {
+    if !state.grad_recording || state.grad_guards.policy() != RecordingPolicy::Enabled {
         return;
     }
     note_unsupported_cold(state, what);
@@ -545,6 +602,9 @@ fn restore_return_cold(
 pub(crate) fn begin_recording(
     state: &mut InterpreterState, scope: u32, mode: GradMode, wrt_regs: &[Reg],
 ) -> InterpreterResult<()> {
+    if state.grad_guards.policy() != RecordingPolicy::Enabled {
+        return Err(guard_error("numerical differentiation is disabled in this recording scope"));
+    }
     if state.grad_tape.current_scope().is_some() {
         return Err(reverse_error("nested gradient recordings require higher-order differentiation"));
     }

@@ -2273,7 +2273,7 @@ mod script_sync_boundary_tests {
             state.set_pc(77);
             state.context_stack.provide(55, Value::from_i64(5), 1);
             state.exception_handlers.push(ExceptionHandler {
-                handler_pc: 999, stack_depth: 1, reg_base: 0, func_id: FunctionId(0),
+                handler_pc: 999, stack_depth: 1, reg_base: 0, func_id: FunctionId(0), grad_guard_watermark: 0,
             });
             state.current_exception = Some(super::super::state::PendingException::Thrown(Value::from_i64(9)));
             state.pending_call_witness = Some(vec![TypeRef::Concrete(TypeId::TEXT)].into_boxed_slice());

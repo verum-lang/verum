@@ -1638,6 +1638,9 @@ impl Intrinsic {
         match self.strategy {
             CodegenStrategy::X25519ScalarMult =>
                 Some((&[Scalar(TypeId::U32); crate::encoding::X25519_INPUT_WORDS], OpcodeType::ByteArray32)),
+            CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopePush) => Some((&[Scalar(TypeId::BOOL)], INT)),
+            CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopeInference) => Some((&[], INT)),
+            CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopePop) => Some((&[INT], Scalar(TypeId::UNIT))),
             CodegenStrategy::IntegerConstant(_) => Some((&[], INT)),
             CodegenStrategy::SystemRegisters(SysSubOpcode::ContextSlotGet | SysSubOpcode::ContextSlotClear) =>
                 Some((&[INT], INT)),
@@ -1906,7 +1909,8 @@ impl Intrinsic {
             // Tape recording and reverse replay run to completion on the
             // caller's stack. They may allocate, change tape state or fail.
             | CodegenStrategy::DirectOpcode(Opcode::GradBegin | Opcode::GradEnd)
-            | CodegenStrategy::MlExtendedOpcode(MlSubOpcode::JvpSeed | MlSubOpcode::JvpFinish)
+            | CodegenStrategy::MlExtendedOpcode(MlSubOpcode::JvpSeed | MlSubOpcode::JvpFinish
+                | MlSubOpcode::GradScopePush | MlSubOpcode::GradScopeInference | MlSubOpcode::GradScopePop)
             | CodegenStrategy::TensorExtendedOpcode(TensorSubOpcode::ModuleBackward)
             | CodegenStrategy::DirectOpcode(Opcode::Panic | Opcode::AtomicFence) => IntrinsicCallBound::Synchronous,
             _ => IntrinsicCallBound::Unknown,
@@ -12714,8 +12718,8 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         category: IntrinsicCategory::Autodiff,
         hints: &[IntrinsicHint::SideEffect],
         param_count: 1, // recording_enabled
-        return_count: 0,
-        strategy: CodegenStrategy::DirectOpcode(Opcode::GradBegin),
+        return_count: 1,
+        strategy: CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopePush),
         mlir_op: Some("verum.grad_scope_push"),
         doc: "Push gradient recording scope",
     },
@@ -12724,8 +12728,8 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         category: IntrinsicCategory::Autodiff,
         hints: &[IntrinsicHint::SideEffect],
         param_count: 0,
-        return_count: 0,
-        strategy: CodegenStrategy::DirectOpcode(Opcode::GradBegin),
+        return_count: 1,
+        strategy: CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopeInference),
         mlir_op: Some("verum.grad_scope_push_inference"),
         doc: "Push inference-only scope (no gradient recording)",
     },
@@ -12735,7 +12739,7 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         hints: &[IntrinsicHint::SideEffect],
         param_count: 1, // restore_state
         return_count: 0,
-        strategy: CodegenStrategy::DirectOpcode(Opcode::GradEnd),
+        strategy: CodegenStrategy::MlExtendedOpcode(MlSubOpcode::GradScopePop),
         mlir_op: Some("verum.grad_scope_pop"),
         doc: "Pop gradient recording scope",
     },

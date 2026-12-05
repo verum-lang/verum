@@ -1,0 +1,78 @@
+// @test: run-interpreter
+// @tier: 0
+// @description: Lexical gradient guards preserve the tape, detach intermediate products and restore the active policy.
+module scoped_gradient;
+
+mount core.math.autodiff.{AutodiffContext, ComputeGraph, DiffMode, GradientScope, JVPResult, VJPResult, jvp, vjp};
+
+type Inference is ();
+implement Inference {
+    fn is_recording(&self) -> Bool { false }
+    fn mode(&self) -> DiffMode { DiffMode.ReverseMode }
+    fn graph(&self) -> &mut ComputeGraph { panic("no graph was requested") }
+    fn memory_budget(&self) -> USize { 0 }
+    fn use_mixed_precision(&self) -> Bool { false }
+}
+
+fn curve(x: Float) -> Float {
+    provide AutodiffContext = Inference;
+    let detached = {
+        let paused = GradientScope.no_grad();
+        x * x
+    };
+    let tracked = {
+        let paused = GradientScope.no_grad();
+        let active = GradientScope.enable_grad();
+        x * 3.0
+    };
+    detached + tracked + 2.0 * x
+}
+
+fn nested(x: Float) -> Float {
+    provide AutodiffContext = Inference;
+    let detached = {
+        let inference = GradientScope.inference_mode();
+        let active = GradientScope.enable_grad();
+        x * x
+    };
+    detached + 2.0 * x
+}
+
+fn square(x: Float) -> Float { x * x }
+
+fn probe_ordinary() -> Int {
+    let x = -2.0;
+    @vbc(GRAD_BEGIN, x);
+    let primal: Float = curve(x);
+    let tape: Int = @vbc(GRAD_END, primal);
+    let derivative: Float = @vbc(GRAD_BACKWARD, tape, 1.0);
+    let scope: Int = @vbc(JVP_BEGIN, x, 3.0);
+    let second: Float = curve(x);
+    let tangent: Float = @vbc(JVP_END, scope, second);
+    if primal == -6.0 && second == -6.0 && derivative == 5.0 && tangent == 15.0 { 73 } else { 41 }
+}
+
+fn probe_inference() -> Int {
+    let x = 3.0;
+    @vbc(GRAD_BEGIN, x);
+    let primal: Float = nested(x);
+    let tape: Int = @vbc(GRAD_END, primal);
+    let derivative: Float = @vbc(GRAD_BACKWARD, tape, 1.0);
+    let scope: Int = @vbc(JVP_BEGIN, x, 4.0);
+    let second: Float = nested(x);
+    let tangent: Float = @vbc(JVP_END, scope, second);
+    if primal == 15.0 && second == 15.0 && derivative == 2.0 && tangent == 8.0 { 73 } else { 41 }
+}
+
+fn probe_nested_transforms() -> Int {
+    provide AutodiffContext = Inference;
+    let paused = GradientScope.no_grad();
+    let active = GradientScope.enable_grad();
+    let reverse: VJPResult<Float, Float> = vjp(square, -3.0);
+    let forward: JVPResult<Float> = jvp(square, 5.0, -2.0);
+    if reverse.pullback(2.0) == -12.0 && *forward.tangent() == -20.0 { 73 } else { 41 }
+}
+
+fn main() -> Int {
+    if probe_ordinary() == 73 && probe_inference() == 73 && probe_nested_transforms() == 73 { 0 } else { 1 }
+}

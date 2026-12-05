@@ -37,3 +37,16 @@ fn linked_composite_requires_a_forward_rule_for_its_carrier() {
             .contains("requires a Float primal, tangent and output")
     );
 }
+
+#[test]
+fn native_recording_policies_survive_nested_scopes_and_exception_recovery() {
+    for (name, source) in [
+        ("guard_native", include_str!("fixtures/gradient_recording_scopes.vr")),
+        ("guard_recover", include_str!("fixtures/gradient_recording_recovery.vr")),
+    ] {
+        let module = source::program(&[(name, source)]);
+        let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let wire = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        source_image::run_module(wire, |_| {});
+    }
+}
