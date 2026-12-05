@@ -1736,6 +1736,46 @@ impl TypeChecker {
             })
     }
 
+    /// A checked method builds a single-field record with its own shared
+    /// receiver. Its stored reference addresses that actual input place.
+    pub(in crate::infer) fn returned_receiver_slot(
+        &mut self, span: verum_ast::Span, expression: &Expr, result: &Type,
+    ) -> Option<(Text, crate::ty::RecordReceiver)> {
+        use crate::context::ReturnedValueNode;
+
+        if self.deref_adjustments.contains_key(&expression.span) {
+            return None;
+        }
+        let (owner, method) = self.type_registry.callable_declaration(span)?;
+        if !has_explicit_source_semantics(method)
+            || !matches!(method.params.as_slice(), [parameter]
+                if matches!(parameter.kind, verum_ast::FunctionParamKind::SelfRef))
+            || !method.contexts.is_empty() || method.is_async
+        {
+            return None;
+        }
+        let expected = self.type_registry.declared_receiver(span)?.clone();
+        let Type::Reference { mutable: false, inner } = &expected else { return None; };
+        let body = self.type_registry.returned_value(span)?;
+        let ReturnedValueNode::Record { owner: record, fields, case: None } = body.nodes.get(body.result)? else { return None; };
+        let [(field, input)] = fields.as_slice() else { return None; };
+        if !body.writes.is_empty() || !matches!(body.nodes.get(*input), Some(ReturnedValueNode::Receiver)) {
+            return None;
+        }
+        let actual_fields = self.resolve_to_record_type(result)?;
+        if self.conversion_nominal_head(result)?.0 != *record || actual_fields.len() != 1
+            || !self.types_equivalent(actual_fields.get(field)?, &expected)
+        {
+            return None;
+        }
+        self.selected_callable_source(span, owner, method)?;
+        let field = field.clone();
+        let (place, actual) = self.call_input_place(expression)?;
+        let input = self.place_reference_head(&actual, expression.span).ok()?;
+        let value = input.reference_parts().map_or(&input, |(referent, _, _)| referent);
+        self.types_equivalent(value, inner).then_some((field, place))
+    }
+
     pub(in crate::infer) fn selected_indexed_list_operation(
         &self,
         site: Span,

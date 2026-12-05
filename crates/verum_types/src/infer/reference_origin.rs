@@ -755,19 +755,28 @@ impl TypeChecker {
     /// A borrow of the slot itself still depends on the record's lifetime.
     fn returns_stored_reference_field(&mut self, value: &Expr, result: &Type) -> bool {
         let ExprKind::Field { expr: owner, field } = &value.kind else { return false };
-        if !matches!(&unparen(owner).kind, ExprKind::Path(_)) || self.deref_adjustments.contains_key(&value.span) {
+        if self.deref_adjustments.contains_key(&value.span) {
             return false;
         }
-        let Some((mut place, owner_ty)) = self.call_input_place(owner) else { return false };
-        if !matches!(self.reference_mode(&owner_ty, owner.span), Ok(None)) || !place.fields.is_empty() {
-            return false;
-        }
+        let (mut place, owner_ty, complete) = if let Some((place, reference)) = self.exact_record_field_referent(owner) {
+            let complete = self.ctx.env.storage_has_payload_origins(place.binding);
+            (place, reference, complete)
+        } else {
+            if !matches!(&unparen(owner).kind, ExprKind::Path(_)) {
+                return false;
+            }
+            let Some((place, owner_ty)) = self.call_input_place(owner) else { return false };
+            if !matches!(self.reference_mode(&owner_ty, owner.span), Ok(None)) || !place.fields.is_empty() {
+                return false;
+            }
+            (place, owner_ty, self.complete_slot_value_origins(value))
+        };
         let Some(declared) = self.lookup_field_type(&self.record_conversion_head(&owner_ty), &field.name) else { return false };
         place.fields.push(field.name.clone());
         if !self.types_equivalent(result, &declared)
             || !matches!(self.is_shared_reference_head(&declared, value.span), Ok(true))
             || self.ctx.env.unverified_payload_write(&place).is_some()
-            || !self.complete_slot_value_origins(value)
+            || !complete
         {
             return false;
         }
@@ -1066,9 +1075,7 @@ impl TypeChecker {
                         && saved.keys().all(|field| observed.contains_key(field)) =>
                     {
                         for (field, retained) in saved {
-                            for origin in &observed[field] {
-                                if !retained.contains(origin) { retained.push(origin.clone()); }
-                            }
+                            retained.merge(&observed[field]);
                         }
                     }
                     _ => previous.fields = None,
@@ -1367,6 +1374,24 @@ impl TypeChecker {
         Ok(())
     }
 
+    /// Taking the address of owned inline storage has a stable identity across
+    /// evaluation of later fields. Loading a handle could instead read a
+    /// different address if a later field reassigns the handle.
+    fn borrowed_record_field_address(&mut self, value: &Expr) -> Option<RecordReceiver> {
+        let ExprKind::Unary { op: UnOp::Ref | UnOp::RefChecked, expr } = &unparen(value).kind else {
+            return None;
+        };
+        let (root, _) = field_root(expr);
+        let name = lexical_place_root(root)?;
+        let ty = self.ctx.env.lookup(name)?.ty.clone();
+        if self.reference_mode(&ty, root.span).ok()?.is_some()
+            || self.deref_adjustments.contains_key(&expr.span)
+        {
+            return None;
+        }
+        self.reference_result_origin(value)
+    }
+
     /// Aggregate fields are evaluated individually, before later fields can
     /// replace the places from which earlier field values were copied.
     pub(super) fn observe_aggregate_result_origins(&mut self, value: &Expr, ty: &Type) {
@@ -1387,7 +1412,7 @@ impl TypeChecker {
             }
             ExprKind::Record { fields, base, .. } => {
                 complete = true;
-                if fields.len() > 1 && base.is_none() && self.carries_stored_loan(ty) {
+                if !fields.is_empty() && base.is_none() && self.carries_stored_loan(ty) {
                     field_origins = Some(RecordFieldOrigins::new());
                 }
                 for field in fields {
@@ -1409,7 +1434,8 @@ impl TypeChecker {
                         if !origins.contains(origin) { origins.push(origin.clone()); }
                     }
                     if let Some(known) = &mut field_origins {
-                        known.insert(field.name.name.clone(), retained);
+                        let referent = field.value.as_ref().and_then(|value| self.borrowed_record_field_address(value));
+                        known.insert(field.name.name.clone(), crate::context::RecordFieldOrigin::new(retained, referent));
                     }
                 }
                 if let Some(base) = base {
@@ -1514,6 +1540,15 @@ impl TypeChecker {
     ) -> crate::Result<()> {
         if !self.carries_stored_loan(result) {
             self.record_evaluated_origins(span, Some(List::new()));
+            return Ok(());
+        }
+        if callable.is_none() && args.is_empty() && let Some((owner, true)) = receiver
+            && let Some((name, address)) = self.returned_receiver_slot(span, owner, result)
+        {
+            let origins = List::from_single(address.clone());
+            let mut fields = RecordFieldOrigins::new();
+            fields.insert(name, crate::context::RecordFieldOrigin::new(origins.clone(), Some(address)));
+            self.record_payload_fields(span, Some(origins), true, Some(fields));
             return Ok(());
         }
         if callable.is_none() && receiver.is_some() && args.is_empty()
@@ -2318,6 +2353,24 @@ impl TypeChecker {
         }
     }
 
+    /// Resolve the object addressed by a record's observed shared reference.
+    fn exact_record_field_referent(&mut self, value: &Expr) -> Option<(RecordReceiver, Type)> {
+        let ExprKind::Field { expr: root, field } = &unparen(value).kind else { return None; };
+        let name = lexical_place_root(unparen(root))?;
+        if self.deref_adjustments.contains_key(&root.span) || self.deref_adjustments.contains_key(&value.span) {
+            return None;
+        }
+        let record = self.ctx.env.lookup(name)?.ty.clone();
+        if self.reference_mode(&record, root.span).ok()?.is_some() {
+            return None;
+        }
+        let reference = self.lookup_field_type(&self.record_conversion_head(&record), &field.name)?;
+        if !self.is_shared_reference_head(&reference, value.span).ok()? {
+            return None;
+        }
+        self.ctx.env.exact_stored_field(name, &field.name).map(|place| (place, reference))
+    }
+
     /// Field selection implicitly dereferences its receiver. Its value keeps
     /// the referent's payload loans, while an explicit `&receiver.field` still
     /// borrows that field's storage through the reference-formation path.
@@ -2325,6 +2378,7 @@ impl TypeChecker {
         let receiver = match &unparen(projection).kind {
             ExprKind::Field { expr, field } => {
                 if let Some((mut place, owner)) = self.call_input_place(expr)
+                    .or_else(|| self.exact_record_field_referent(expr))
                     && let Some(ty) = self.lookup_field_type(&self.record_conversion_head(&owner), &field.name)
                 {
                     // Copying a scalar field observes no stored references, even

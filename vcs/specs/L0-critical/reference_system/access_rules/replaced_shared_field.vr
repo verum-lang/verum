@@ -1,0 +1,22 @@
+// @test: typecheck-fail
+// @level: L0
+// @tier: 0
+// @tags: borrowing, references, fields
+// @expected-error: E312
+// @expected-error-count: 1
+// @description: A conditional reassignment can redirect a guard to a record holding a local reference.
+module verification.replaced_shared_field;
+
+type Cell is { loan: &Int };
+type Handle is { cell: &Cell };
+
+fn choose_ref(input: &Int, change: Bool) -> &Int {
+    let short = 31;
+    let original = Cell { loan: input };
+    let replacement = Cell { loan: &short };
+    let mut handle = Handle { cell: &original };
+    if change { handle.cell = &replacement; }
+    handle.cell.loan
+}
+
+fn main() {}

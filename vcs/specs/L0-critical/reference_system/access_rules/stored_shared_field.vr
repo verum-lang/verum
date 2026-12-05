@@ -1,0 +1,38 @@
+// @test: run-interpreter
+// @level: L0
+// @tier: 0
+// @tags: borrowing, references, fields
+// @expected-exit: 0
+// @description: Reading a stored reference through an observed record field keeps its original lifetime.
+module verification.stored_shared_field;
+
+type Cell is { loan: &Int };
+type Handle is { cell: &Cell };
+type Pair is { left: &Cell, right: &Cell };
+
+implement Cell {
+    fn borrow(&self) -> Handle { Handle { cell: self } }
+}
+
+fn from_pair(input: &Int) -> &Int {
+    let local = 7;
+    let first = Cell { loan: input };
+    let second = Cell { loan: &local };
+    let pair = Pair { left: &first, right: &second };
+    pair.left.loan
+}
+
+fn from_method(input: &Int) -> &Int {
+    let cell = Cell { loan: input };
+    let handle = cell.borrow();
+    handle.cell.loan
+}
+
+fn probe_fields() -> Int {
+    let first = 19;
+    let second = 73;
+    if *from_pair(&first) != 19 { return 1; }
+    *from_method(&second)
+}
+
+fn main() { assert_eq(probe_fields(), 73); }

@@ -1535,7 +1535,49 @@ pub(crate) enum ReferenceOrigin {
     },
 }
 
-pub(crate) type RecordFieldOrigins = Map<Text, List<crate::ty::RecordReceiver>>;
+pub(crate) type RecordFieldOrigins = Map<Text, RecordFieldOrigin>;
+
+#[derive(Clone, Debug)]
+pub(crate) struct RecordFieldOrigin {
+    origins: List<crate::ty::RecordReceiver>,
+    address: Option<(crate::ty::RecordReceiver, Shared<std::sync::atomic::AtomicBool>)>,
+}
+
+impl RecordFieldOrigin {
+    pub(crate) fn new(
+        origins: List<crate::ty::RecordReceiver>,
+        address: Option<crate::ty::RecordReceiver>,
+    ) -> Self {
+        Self {
+            origins,
+            address: address.map(|place| (place, Shared::new(std::sync::atomic::AtomicBool::new(true)))),
+        }
+    }
+
+    fn referent(&self) -> Option<&crate::ty::RecordReceiver> {
+        let (place, valid) = self.address.as_ref()?;
+        valid.load(std::sync::atomic::Ordering::Relaxed).then_some(place)
+    }
+
+    pub(crate) fn merge(&mut self, other: &Self) {
+        if self.referent() != other.referent() {
+            self.invalidate_address();
+            self.address = None;
+        }
+        for origin in &other.origins {
+            if !self.origins.contains(origin) {
+                self.origins.push(origin.clone());
+            }
+        }
+    }
+
+    /// A write in a cloned flow scope can replace the field before the paths rejoin.
+    fn invalidate_address(&self) {
+        if let Some((_, valid)) = &self.address {
+            valid.store(false, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+}
 
 #[derive(Clone, Copy)]
 enum StoredRead {
@@ -1622,6 +1664,11 @@ impl RecordPlace {
     /// Its previous referent remains a candidate on paths that skip the store.
     fn may_replace_reference(&mut self) {
         self.split_sibling = None;
+        if let Some(ReferenceOrigin::OwnedRecord { fields, .. }) = &self.reference {
+            for field in fields.values() {
+                field.invalidate_address();
+            }
+        }
         if let Some(ReferenceOrigin::Exact(origin) | ReferenceOrigin::Interior(origin)) = &self.reference {
             self.reference = Some(ReferenceOrigin::Candidates(Box::new([origin.clone()])));
         } else if let Some(ReferenceOrigin::BorrowBounds(origins)) = &self.reference {
@@ -2288,8 +2335,9 @@ impl TypeEnv {
                 if let Some(ReferenceOrigin::OwnedRecord { origins, fields }) = &mut place.reference
                     && let Some(field) = destination.fields.first().and_then(|field| fields.get_mut(field))
                 {
+                    field.invalidate_address();
                     for origin in incoming {
-                        if !field.contains(origin) { field.push(origin.clone()); }
+                        if !field.origins.contains(origin) { field.origins.push(origin.clone()); }
                         if !origins.contains(origin) { origins.push(origin.clone()); }
                     }
                 } else {
@@ -2328,6 +2376,17 @@ impl TypeEnv {
         let place = self.local_record_place(name)?;
         let Some(ReferenceOrigin::Interior(storage)) = &place.reference else { return None; };
         place.unverified_writes.0.is_empty().then(|| storage.clone())
+    }
+
+    pub(crate) fn exact_stored_field(
+        &mut self, name: &str, field: &Text,
+    ) -> Option<crate::ty::RecordReceiver> {
+        let place = self.local_record_place(name)?;
+        if place.unverified_writes.overlapping(std::slice::from_ref(field)).is_some() {
+            return None;
+        }
+        let ReferenceOrigin::OwnedRecord { fields, .. } = place.reference.as_ref()? else { return None; };
+        fields.get(field)?.referent().cloned()
     }
 
     pub(crate) fn storage_has_payload_origins(&self, binding: u64) -> bool {
@@ -2393,6 +2452,17 @@ impl TypeEnv {
             {
                 if destination.fields.is_empty() {
                     place.may_replace_reference();
+                }
+                if let Some(ReferenceOrigin::OwnedRecord { fields, .. }) = &place.reference {
+                    if let Some(first) = inline_fields.first() {
+                        if let Some(field) = fields.get(first) {
+                            field.invalidate_address();
+                        }
+                    } else {
+                        for field in fields.values() {
+                            field.invalidate_address();
+                        }
+                    }
                 }
                 if let Some(writes) = &place.observed_writes { writes.changed(); }
                 place.unverified_writes.insert(inline_fields, span);
@@ -2549,7 +2619,7 @@ impl TypeEnv {
                     Some(ReferenceOrigin::Exact(origin) | ReferenceOrigin::Interior(origin)) => List::from_iter([origin.clone()]),
                     Some(ReferenceOrigin::Candidates(origins) | ReferenceOrigin::BorrowBounds(origins) | ReferenceOrigin::OwnedPayload(origins)) => List::from(origins.as_ref()),
                     Some(ReferenceOrigin::OwnedRecord { origins, fields }) => source.fields.first()
-                        .and_then(|field| fields.get(field)).cloned()
+                        .and_then(|field| fields.get(field)).map(|field| field.origins.clone())
                         .unwrap_or_else(|| origins.clone()),
                     Some(ReferenceOrigin::Parameter(_)) => match read {
                         StoredRead::CollectionElement => List::new(),
