@@ -3,11 +3,15 @@ use verum_types::{Type, TypeChecker};
 
 fn register(source: &str) -> Result<TypeChecker, String> {
     let module = Parser::new(source).parse_module().unwrap();
+    check_module(&module)
+}
+
+fn check_module(module: &verum_ast::Module) -> Result<TypeChecker, String> {
     let mut checker = TypeChecker::new();
     checker.register_primitives();
     checker.set_current_module_path("indexed_methods");
     let mut errors: Vec<_> = checker
-        .prepare_module_declarations(&module)
+        .prepare_module_declarations(module)
         .iter()
         .map(|error| format!("{error:?}"))
         .collect();
@@ -33,6 +37,55 @@ fn register(source: &str) -> Result<TypeChecker, String> {
         return Err(errors.join("\n"));
     }
     Ok(checker)
+}
+
+#[test]
+fn quotient_requires_evidence_from_the_declared_relation_in_order() {
+    let mut declarations = Parser::new(include_str!("../../../core/math/hott.vr"))
+        .parse_module()
+        .unwrap();
+    declarations.items.retain(|item| matches!(
+        &item.kind,
+        verum_ast::ItemKind::Type(ty) if matches!(ty.name.as_str(), "HottPath" | "IsSet" | "QuotientRelation" | "Quotient")
+    ));
+    assert_eq!(declarations.items.len(), 4);
+
+    let check = |source: &str| {
+        let mut module = declarations.clone();
+        module
+            .items
+            .extend(Parser::new(source).parse_module().unwrap().items);
+        check_module(&module)
+    };
+    for (evidence, accepted) in [
+        ("R.at(a,b)", true),
+        ("R.at(b,a)", false),
+        ("S.at(a,b)", false),
+        ("Bool", false),
+    ] {
+        let client = format!(
+            "fn witness<R:QuotientRelation<Int>, S:QuotientRelation<Int>, Q:Quotient<Int,R>>(
+                a:Int, b:Int, proof:{evidence}) -> HottPath<Q.Q>(Q.class(a), Q.class(b)) {{
+                Q.relate(a,b,proof)
+            }}"
+        );
+        let result = check(&client);
+        assert_eq!(result.is_ok(), accepted, "{client}: {:?}", result.err());
+    }
+    let concrete = "type Evidence is { witness: Type };
+        type Relation is ();
+        implement QuotientRelation<&Evidence> for Relation {
+            pure fn at(a: &Evidence, b: &Evidence) -> Type { a.witness }
+        }
+        fn select<R: QuotientRelation<&Evidence>>(a: &Evidence, b: &Evidence) -> Type { R.at(a,b) }";
+    let result = check(&format!(
+        "{concrete} fn admissible(a:&Evidence,b:&Evidence)->Type {{ select<Relation>(a,b) }}"
+    ));
+    assert!(result.is_ok(), "{:?}", result.err());
+    let result = check(&format!(
+        "{concrete} fn invalid(a:&Evidence,b:&Evidence)->Type {{ select<Int>(a,b) }}"
+    ));
+    assert!(result.is_err());
 }
 
 #[test]

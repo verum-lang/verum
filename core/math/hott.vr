@@ -726,14 +726,16 @@ public type Trunc<A> is
     | trunc_in(a: A)
     | trunc_path(x: Trunc<A>, y: Trunc<A>) = x..y;
 
-/// Quotient type: A/R — identifies elements related by R.
-///  class(a) : A/R
-///  relate(a, b, r) : HottPath<A/R>(class(a), class(b)) when r : R(a, b)
-///  set_trunc : IsSet<A/R>
-public type Quotient<A, R: fn(A, A) -> Type> is protocol {
+/// A binary relation supplies the type of evidence for each ordered pair.
+public type QuotientRelation<A> is protocol {
+    pure fn at(left: A, right: A) -> Type;
+};
+
+/// A quotient identifies the endpoints of a witness from its declared relation.
+public type Quotient<A, R: QuotientRelation<A>> is protocol {
     type Q;
-    fn class(a: A) -> Self.Q;
-    fn relate(a: A, b: A, r: R(a, b)) -> HottPath<Self.Q>(class(a), class(b));
+    pure fn class(a: A) -> Self.Q;
+    fn relate(a: A, b: A, r: R.at(a, b)) -> HottPath<Self.Q>(Self.class(a), Self.class(b));
     fn q_is_set() -> IsSet<Self.Q>;
 };
 

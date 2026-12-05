@@ -1149,7 +1149,7 @@ public mount .hott.{
     // Univalence
     ua, ua_inv, funext, happly, propext,
     // Higher inductive types
-    S1, Susp, Trunc, Quotient, Pushout,
+    S1, Susp, Trunc, QuotientRelation, Quotient, Pushout,
     // Decidable equality
     DecidableEq, hedberg,
     // Path-over
