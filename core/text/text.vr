@@ -308,6 +308,63 @@ pub(in core) fn substring_matcher(needle: Text) -> fn(&Text) -> Bool {
     move |haystack: &Text| kmp_find(haystack.as_bytes(), needle.as_bytes(), &table, 0) >= 0
 }
 
+fn copy_replacement_bytes(out: &unsafe Byte, at: Int, text: &Text, start: Int, end: Int) -> Int {
+    let count = end - start;
+    if count > 0 {
+        // SAFETY: the source is a live packed Text and the sizing pass reserved the destination.
+        unsafe {
+            memcpy_addr(ptr_offset(out, at) as Int, ptr_offset(text.as_ptr(), start) as Int, count);
+        }
+    }
+    at + count
+}
+
+fn try_replace_prepared(line: &Text, pattern: &Text, replacement: &Text, table: &List<Int>) -> Result<Text, AllocError> {
+    let bytes = line.as_bytes();
+    let needle = pattern.as_bytes();
+    let width = needle.len();
+    if width == 0 || width > bytes.len() { return Result.Ok(Text.from(line)); }
+    let first = kmp_find(bytes, needle, table, 0);
+    if first < 0 { return Result.Ok(Text.from(line)); }
+
+    let mut count = 0;
+    let mut found = first;
+    while found >= 0 {
+        count += 1;
+        found = kmp_find(bytes, needle, table, found + width);
+    }
+    let remaining = bytes.len() - count * width;
+    let inserted = match count.checked_mul(replacement.len()) {
+        Maybe.Some(n) => n,
+        Maybe.None => return Result.Err(AllocError.CapacityOverflow { requested: bytes.len() }),
+    };
+    let size = match remaining.checked_add(inserted) {
+        Maybe.Some(n) => n,
+        Maybe.None => return Result.Err(AllocError.CapacityOverflow { requested: bytes.len() }),
+    };
+    if size == 0 { return Result.Ok(Text.new()); }
+    let extent = match size.checked_add(1) {
+        Maybe.Some(n) => n,
+        Maybe.None => return Result.Err(AllocError.CapacityOverflow { requested: size }),
+    };
+    let out = try_alloc(extent, 1)?;
+    let mut start = 0;
+    let mut written = 0;
+    found = first;
+    while found >= 0 {
+        written = copy_replacement_bytes(out, written, line, start, found);
+        written = copy_replacement_bytes(out, written, replacement, 0, replacement.len());
+        start = found + width;
+        found = kmp_find(bytes, needle, table, start);
+    }
+    copy_replacement_bytes(out, written, line, start, bytes.len());
+    // SAFETY: each match preserves UTF-8 boundaries and every output byte is initialized.
+    unsafe {
+        memset_addr(ptr_offset(out, size) as Int, 0 as Byte, 1);
+        Result.Ok(text_adopt_owned(out, size, size))
+    }
+}
+
 implement Text {
     // =========================================================================
     // Construction
@@ -1227,43 +1284,16 @@ implement Text {
     }
 
     /// Replace every occurrence of `pattern` with `replacement`.
-    /// Linear-time: precomputes the KMP failure table once
-    /// (O(pattern.len())), then scans the haystack in O(n + km) total
-    /// — `n` haystack bytes plus `m` pattern bytes per match. The
-    /// previous nested-loop implementation was O(n·m) per call, which
-    /// blew up on large inputs with long patterns.
-    ///
-
-    /// Empty pattern is a no-op: returns a clone of `self` unchanged
-    /// (matches Rust's `str.replace` semantics — replacing the empty
-    /// string with anything would be ill-defined).
+    /// Two KMP scans count nonoverlapping matches and copy into an exactly sized
+    /// result. Time is linear in the pattern, input and output byte lengths.
+    /// An empty pattern returns the input unchanged.
     public fn replace(&self, pattern: &Text, replacement: &Text) -> Text {
-        let bytes = self.as_bytes();
-        let pat_bytes = pattern.as_bytes();
-        let plen = pat_bytes.len();
-        let blen = bytes.len();
-
-        if plen == 0 {
-            return self.clone();
+        if pattern.is_empty() || pattern.len() > self.len() { return self.clone(); }
+        let table = kmp_failure_table(pattern.as_bytes());
+        match try_replace_prepared(self, pattern, replacement, &table) {
+            Result.Ok(text) => text,
+            Result.Err(error) => panic(f"alloc failed: {error.message()}"),
         }
-        if plen > blen {
-            return self.clone();
-        }
-
-        let table = kmp_failure_table(pat_bytes);
-        let mut res = Text.new();
-        let mut pos = 0;
-        while pos <= blen {
-            let found_at = kmp_find(bytes, pat_bytes, &table, pos);
-            if found_at < 0 {
-                res.push_str(&self.slice(pos, blen));
-                break;
-            }
-            res.push_str(&self.slice(pos, found_at));
-            res.push_str(replacement);
-            pos = found_at + plen;
-        }
-        res
     }
 
     /// Split by separator.

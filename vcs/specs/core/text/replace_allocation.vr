@@ -1,0 +1,45 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: text, replace, allocation, panic
+module checked_text_replacement;
+
+mount core.base.panic.{catch_unwind_async, PanicInfo};
+
+fn probe_replacement() -> Int {
+    let source = "ababa🙂é🙂é尾";
+    let shortened = source.replace(&"aba", &"X");
+    if shortened != "Xba🙂é🙂é尾" { return 1; }
+    if shortened.replace(&"🙂é", &"界") != "Xba界界尾" { return 2; }
+    if "::a::::b::".replace(&"::", &"") != "ab" { return 3; }
+    if "λλ".replace(&"λ", &"") != "" { return 4; }
+    if source.replace(&"", &"extra") != source { return 5; }
+    if source.replace(&"not present", &"X") != source { return 6; }
+    73
+}
+
+fn fill(seed: Text) -> Text {
+    let mut word = seed;
+    let mut power = 0;
+    while power < 15 { word = word + word; power += 1; }
+    word
+}
+
+async fn probe_allocation() -> Int {
+    let caught: Result<Text, PanicInfo> = catch_unwind_async(async || -> Text {
+        let line = fill("x");
+        line.replace(&"x", &fill("y"))
+    }).await;
+    match caught {
+        Result.Err(info) => {
+            if *info.message() == "alloc failed: invalid allocation size: 1073741825" { 73 } else { 7 }
+        }
+        Result.Ok(_) => 8,
+    }
+}
+
+async fn main() {
+    assert_eq(probe_replacement(), 73);
+    assert_eq(probe_allocation().await, 73);
+}
