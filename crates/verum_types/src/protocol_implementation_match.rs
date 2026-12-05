@@ -667,6 +667,41 @@ impl HeadComparison<'_> {
 }
 
 impl ProtocolChecker {
+    fn callable_value_domains_match(&self, actual: &Type, required: &Type) -> bool {
+        let (
+            Type::Function { params: actual_params, return_type: actual_result, .. },
+            Type::Function { params: required_params, return_type: required_result, .. },
+        ) = (actual, required) else {
+            return false;
+        };
+        // Value coercions require an explicit callable adapter.
+        actual_params.len() == required_params.len()
+            && actual_params.iter().zip(required_params).all(|(a, b)| self.types_structurally_equal(a, b))
+            && self.types_structurally_equal(actual_result, required_result)
+    }
+
+    /// Establish the protocol parameter's callable domain under rigid caller premises.
+    pub(crate) fn check_declared_callable_domains(
+        &self,
+        requirements: &[(Type, Type)],
+        scope: &Substitution,
+        premises: &verum_common::Map<crate::ty::TypeVar, Type>,
+    ) -> Result<(), verum_common::Text> {
+        for (subject, required) in requirements {
+            let subject = subject.try_apply_subst(scope)?;
+            let required = required.try_apply_subst(scope)?;
+            let actual = callable_contract(&subject, premises).ok_or_else(||
+                verum_common::Text::from("protocol argument lacks its declared callable contract")
+            )?;
+            if !self.callable_value_domains_match(actual, &required)
+                || !crate::subtype::Subtyping::new().is_subtype(actual, &required)
+            {
+                return Err("protocol argument does not establish its declared callable contract".into());
+            }
+        }
+        Ok(())
+    }
+
     /// Head matching does not prove an implementation's callable conditions.
     /// This judgment uses resolved contracts; it never infers a missing owner.
     pub(super) fn check_implementation_callable_bounds_in_environment(
@@ -708,30 +743,7 @@ impl ProtocolChecker {
                         .into(),
                 );
             }
-            let (
-                Type::Function {
-                    params: actual_params,
-                    return_type: actual_result,
-                    ..
-                },
-                Type::Function {
-                    params: required_params,
-                    return_type: required_result,
-                    ..
-                },
-            ) = (actual, &required)
-            else {
-                unreachable!()
-            };
-            // Value coercions (for example taking a temporary reference) cannot
-            // establish a callable contract without an explicit callable adapter.
-            if actual_params.len() != required_params.len()
-                || !actual_params
-                    .iter()
-                    .zip(required_params)
-                    .all(|(actual, required)| self.types_structurally_equal(actual, required))
-                || !self.types_structurally_equal(actual_result, required_result)
-            {
+            if !self.callable_value_domains_match(actual, &required) {
                 return Err(
                     "callable implementation condition requires an unproved value conversion"
                         .into(),

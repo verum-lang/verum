@@ -167,11 +167,16 @@ impl TypeChecker {
                 // This protocol is not published until its signatures succeed.
                 // Its declared edges already constrain the local Self, including
                 // when Self appears as an argument of a superprotocol.
-                if let ProtocolConstraints::Declared { self_type, parameter_bounds, .. } = constraints {
+                if let ProtocolConstraints::Declared { self_type, parameter_bounds, callable_bounds, .. } = constraints {
                     let substitution = [(*self_type, receiver.clone())].into_iter().collect();
                     for inherited in supers {
                         bounds.push(inherited.try_apply_subst(&substitution)
                             .map_err(|message| invalid(inherited.protocol.span, message))?);
+                    }
+                    for (subject, contract) in callable_bounds {
+                        let subject = subject.try_apply_subst(&substitution).map_err(|m| invalid(span, m))?;
+                        let contract = contract.try_apply_subst(&substitution).map_err(|m| invalid(span, m))?;
+                        self.source_type_registration.callable_assumptions.push((subject, contract));
                     }
                     for clause in parameter_bounds {
                         self.source_type_registration.projection_assumptions.push(

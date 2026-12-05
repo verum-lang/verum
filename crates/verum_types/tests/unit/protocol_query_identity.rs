@@ -39,7 +39,7 @@
             source_parameters: Some(Arc::new(List::new())),
             constraints: ProtocolConstraints::Declared {
                 self_type: TypeVar::fresh(), parameters: List::new(),
-                defaults: List::new(), parameter_bounds: List::new(),
+                defaults: List::new(), parameter_bounds: List::new(), callable_bounds: List::new(),
             },
             name: "ExactEvidence".into(), kind: ProtocolKind::Constraint,
             type_params: List::new(), methods: Map::new(), associated_types: Map::new(),

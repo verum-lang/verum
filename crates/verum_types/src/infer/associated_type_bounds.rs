@@ -91,14 +91,13 @@ impl TypeChecker {
             let (frame, variables) = self.associated_parameter_frame(parameters)?;
             *self.decl_param_frames.last_mut().expect("protocol declaration scope") = frame;
             let mut defaults = List::new();
-            let mut parameter_bounds = List::new();
+            let mut premises = super::nominal_type_obligations::NominalPremises::default();
             for (parameter, variable) in parameters.iter().zip(&variables) {
                 if let GenericParamKind::Type { bounds, default, .. } = &parameter.kind {
                     defaults.push(default.as_ref().map(|ty| self.ast_to_type(ty)).transpose()?);
                     let ty = variable.declaration_type()
                         .map_err(|message| unsupported(parameter.span, &message))?;
-                    let bounds = self.elaborate_family_bounds(bounds, Some(&ty))?;
-                    parameter_bounds.push(WhereClause { ty, bounds });
+                    self.append_nominal_bounds(ty, bounds, false, &mut premises)?;
                 } else {
                     defaults.push(None);
                 }
@@ -112,8 +111,7 @@ impl TypeChecker {
                         ));
                     };
                     let ty = self.ast_to_type(ty)?;
-                    let bounds = self.elaborate_family_bounds(bounds, Some(&ty))?;
-                    parameter_bounds.push(WhereClause { ty, bounds });
+                    self.append_nominal_bounds(ty, bounds, false, &mut premises)?;
                 }
             }
             // A failed ancestor is a source error. Discarding it here would
@@ -125,7 +123,8 @@ impl TypeChecker {
                     self_type,
                     parameters: variables,
                     defaults,
-                    parameter_bounds,
+                    parameter_bounds: premises.protocols,
+                    callable_bounds: premises.callables,
                 },
                 supers,
             ))

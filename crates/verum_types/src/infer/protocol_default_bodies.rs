@@ -180,6 +180,7 @@ impl TypeChecker {
             self_type,
             parameters: variables,
             parameter_bounds,
+            callable_bounds,
             ..
         } = &protocol.constraints
         else {
@@ -245,6 +246,11 @@ impl TypeChecker {
             }]));
             rigid.push((variable, "Self".into(), true, None));
         }
+        for (subject, contract) in callable_bounds {
+            let subject = subject.try_apply_subst(&substitution).map_err(|m| invalid(function.span, m))?;
+            let contract = contract.try_apply_subst(&substitution).map_err(|m| invalid(function.span, m))?;
+            self.source_type_registration.callable_assumptions.push((subject, contract));
+        }
         for clause in parameter_bounds {
             let clause = clause
                 .try_apply_subst(&substitution)
@@ -258,8 +264,17 @@ impl TypeChecker {
                 .projection_assumptions
                 .push(clause);
         }
-        for (variable, _, bounded, _) in &mut rigid {
-            *bounded = !self.get_type_var_bounds(variable).is_empty();
+        for (variable, _, bounded, callable) in &mut rigid {
+            for (subject, contract) in &self.source_type_registration.callable_assumptions {
+                if subject != &Type::Var(*variable) {
+                    continue;
+                }
+                if callable.as_ref().is_some_and(|existing| existing != contract) {
+                    return Err(invalid(function.span, "default body requires a represented callable intersection"));
+                }
+                *callable = Some(contract.clone());
+            }
+            *bounded = callable.is_some() || !self.get_type_var_bounds(variable).is_empty();
         }
         self.unifier.enter_rigid_scope(rigid);
         Ok(arguments)
@@ -292,6 +307,7 @@ impl TypeChecker {
         let rigid = self.unifier.rigid_snapshot();
         let projection_assumptions =
             std::mem::take(&mut self.source_type_registration.projection_assumptions);
+        let callables = std::mem::take(&mut self.source_type_registration.callable_assumptions);
         let equalities = std::mem::take(&mut self.source_type_registration.type_equalities);
         let frames = std::mem::take(&mut self.decl_param_frames);
         let context = self
@@ -377,6 +393,7 @@ impl TypeChecker {
         self.decl_param_frames = frames;
         self.source_type_registration.projection_assumptions = projection_assumptions;
         self.source_type_registration.type_equalities = equalities;
+        self.source_type_registration.callable_assumptions = callables;
         self.context_checker
             .restore_body_scope(&function.name.name, context);
         self.stage_checker

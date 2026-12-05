@@ -179,7 +179,7 @@ impl TypeChecker {
         constraints: &ProtocolConstraints,
         span: Span,
     ) -> Result<()> {
-        let ProtocolConstraints::Declared { self_type, defaults, parameter_bounds, .. } = constraints else {
+        let ProtocolConstraints::Declared { self_type, defaults, parameter_bounds, callable_bounds, .. } = constraints else {
             if application.args.is_empty() { return Ok(()); }
             return Err(binding_error(span, "dynamic application lacks its declaration-owned telescope"));
         };
@@ -194,7 +194,15 @@ impl TypeChecker {
         let requirements = parameter_bounds.iter().filter(|clause| !clause.bounds.is_empty())
             .map(|clause| clause.try_apply_subst(&scope).map_err(|message| binding_error(span, message)))
             .collect::<Result<_>>()?;
-        self.prove_protocol_application_requirements(requirements, span)
+        let mut obligations = super::nominal_type_obligations::NominalPremises::default();
+        obligations.protocols = requirements;
+        for (subject, contract) in callable_bounds {
+            obligations.callables.push((
+                subject.try_apply_subst(&scope).map_err(|m| binding_error(span, m))?,
+                contract.try_apply_subst(&scope).map_err(|m| binding_error(span, m))?,
+            ));
+        }
+        self.prove_application_requirements(obligations, span)
     }
 
     /// Erasure requires evidence for the selected declaration and its indices.

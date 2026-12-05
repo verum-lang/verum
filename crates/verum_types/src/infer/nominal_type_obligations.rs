@@ -33,8 +33,8 @@ fn refusal(span: Span, message: impl Into<Text>) -> TypeError {
 
 #[derive(Default)]
 pub(super) struct NominalPremises {
-    protocols: List<WhereClause>,
-    callables: List<(Type, Type)>,
+    pub(super) protocols: List<WhereClause>,
+    pub(super) callables: List<(Type, Type)>,
     equalities: List<crate::context::TypeEquality>,
 }
 
@@ -137,7 +137,7 @@ impl TypeChecker {
         Ok(clauses)
     }
 
-    fn append_nominal_bounds(
+    pub(super) fn append_nominal_bounds(
         &mut self,
         subject: Type,
         bounds: &[TypeBound],
@@ -375,7 +375,7 @@ impl TypeChecker {
         self.prove_application_requirements(NominalPremises { protocols, ..Default::default() }, span)
     }
 
-    fn prove_application_requirements(&mut self, requirements: NominalPremises, span: Span) -> Result<()> {
+    pub(super) fn prove_application_requirements(&mut self, requirements: NominalPremises, span: Span) -> Result<()> {
         if requirements.protocols.is_empty() && requirements.callables.is_empty() {
             return Ok(());
         }

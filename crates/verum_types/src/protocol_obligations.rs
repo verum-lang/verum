@@ -367,6 +367,13 @@ impl<'a> Obligations<'a> {
         Ok(false)
     }
     fn check(&mut self, ty: &Type, bound: &ProtocolBound) -> Result<(), Text> {
+        if let Some(protocol) = self.checker.lookup_protocol(&bound.protocol)
+            && let ProtocolConstraints::Declared { callable_bounds, .. } = &protocol.constraints
+            && !callable_bounds.is_empty()
+        {
+            let scope = protocol.constraints.application(ty, &bound.args)?;
+            self.checker.check_declared_callable_domains(callable_bounds, &scope, self.environment.callables)?;
+        }
         if self.assumption(ty, bound)? {
             return Ok(());
         }

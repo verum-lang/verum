@@ -444,6 +444,7 @@ pub enum ProtocolConstraints {
         parameters: List<crate::context::GenericBinder>,
         defaults: List<Maybe<Type>>,
         parameter_bounds: List<WhereClause>,
+        callable_bounds: List<(Type, Type)>,
     },
 }
 

@@ -202,7 +202,7 @@ impl TypeChecker {
             return Err(refusal(declaration.span, reason.clone()));
         }
         let ProtocolConstraints::Declared {
-            parameter_bounds, ..
+            parameter_bounds, callable_bounds, ..
         } = &constraints
         else {
             return if has_associated_bounds
@@ -220,6 +220,7 @@ impl TypeChecker {
         };
         if !has_associated_bounds
             && !has_family_domains
+            && callable_bounds.is_empty()
             && super_protocols.is_empty()
             && parameter_bounds
                 .iter()
@@ -253,6 +254,8 @@ impl TypeChecker {
                 None => return Err(refusal(declaration.span, "protocol arguments lack their declaration-owned source header")),
             };
             let substitution = constraints.application(&self_type, &arguments)
+                .map_err(|message| refusal(declaration.span, message))?;
+            self.protocol_checker.read().check_declared_callable_domains(callable_bounds, &substitution, &callables)
                 .map_err(|message| refusal(declaration.span, message))?;
             let inherited = super_protocols.iter()
                 .map(|bound| bound.try_apply_subst(&substitution))

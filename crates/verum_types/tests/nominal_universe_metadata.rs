@@ -534,3 +534,70 @@ fn protocol_extent_uses_the_value_parameter_after_the_receiver() {
         assert_eq!(encode_metadata(&data).is_ok(), valid, "{receiver:?} {slots:?}");
     }
 }
+
+#[test]
+fn callable_protocol_domains_are_proved_in_implementations_and_dynamic_types() {
+    let provider = "public type Family<A, R: fn(A, A) -> Bool> is protocol { type Item; };";
+    let encoded = encode_metadata(&metadata("test.provider", provider)).unwrap();
+    for (eager, archived) in [(false, false), (false, true), (true, true)] {
+        let prefix = if archived { "" } else { provider };
+        let family = if archived { "test.provider.Family" } else { "Family" };
+        for (argument, good) in [
+            ("fn(Int, Int) -> Bool", true),
+            ("fn(Int) -> Bool", false),
+            ("fn(Int, Bool) -> Bool", false),
+            ("fn(Int, Int) -> Int", false),
+            ("async fn(Int, Int) -> Bool", false),
+            ("Int", false),
+        ] {
+            for client in [
+                format!("type Holder is {{ value: Int }}; implement {family}<Int, {argument}> for Holder {{ type Item is Int; }}"),
+                format!("fn observe(x: &dyn {family}<Int, {argument}, Item=Int>) -> Int {{ 3 }}"),
+            ] {
+                let data = if archived { decode_metadata(&encoded).unwrap() } else {
+                    CoreMetadata { version: CORE_METADATA_VERSION, ..Default::default() }
+                };
+                let (_, errors) = check(data, &format!("{prefix} {client}"), eager);
+                assert_eq!(errors.is_empty(), good, "eager={eager} archived={archived} {client}: {errors:?}");
+                if !good {
+                    assert!(errors.iter().any(|e| e.contains("callable") || e.contains("Type mismatch") ||
+                        e.contains("Mismatch") || e.contains("argument") || e.contains("Async")), "{errors:?}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_forwarded_protocol_callable_is_rigid_at_use() {
+    let declaration = "public type Family<A, R> where type R: fn(A, A) -> Bool is protocol { type Item; };";
+    let registered = "type Holder is { value: Int }; implement test.provider.Family<Int, fn(Int, Int) -> Bool> for Holder { type Item is Int; }";
+    let quantified = "fn select_family<R, T: test.provider.Family<Int, R>>(subject: T) -> Int { 5 }";
+    let encoded = encode_metadata(&metadata("test.provider", declaration)).unwrap();
+    for eager in [false, true] {
+        for (argument, good) in [("fn(Int, Int) -> Bool", true), ("fn(Int, Bool) -> Bool", false), ("Bool", false)] {
+            let client = format!("{registered} {quantified} fn use_family() -> Int {{ select_family<{argument}, Holder>(Holder {{ value: 3 }}) }}");
+            let (_, errors) = check(decode_metadata(&encoded).unwrap(), &client, eager);
+            assert_eq!(errors.is_empty(), good, "eager={eager}: {client}: {errors:?}");
+        }
+        for (bound, good) in [("fn(Int, Int) -> Bool", true), ("fn(Int, Bool) -> Bool", false)] {
+            let client = format!("type Holder is {{ value: Int }}; implement<R: {bound}> test.provider.Family<Int, R> for Holder {{ type Item is Int; }}");
+            let (_, errors) = check(decode_metadata(&encoded).unwrap(), &client, eager);
+            assert_eq!(errors.is_empty(), good, "eager={eager}: {client}: {errors:?}");
+        }
+    }
+}
+
+#[test]
+fn a_default_body_invokes_only_its_declared_callable_parameter() {
+    for (bound, output, good) in [
+        (": fn(A, A) -> Bool", "Bool", true),
+        (": fn(A, A) -> Bool", "Int", false),
+        ("", "Bool", false),
+    ] {
+        let source = format!("type Family<A, R{bound}> is protocol {{ fn apply_relation(&self, f:R, x:A, y:A) -> {output} {{ f(x,y) }} }};");
+        let data = CoreMetadata { version: CORE_METADATA_VERSION, ..Default::default() };
+        let (_, errors) = check(data, &source, false);
+        assert_eq!(errors.is_empty(), good, "{source}: {errors:?}");
+    }
+}
