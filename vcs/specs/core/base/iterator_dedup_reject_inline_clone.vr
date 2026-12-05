@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, clone, references
+module public_adjacent_clone_escape;
+mount core.base.iterator.{Iterator, once};
+mount core.base.protocols.{PartialEq, Eq, Clone};
+mount core.base.maybe.Maybe;
+type Mark is { tag: Int, stored: &Int };
+implement PartialEq for Mark { fn eq(&self, other: &Mark) -> Bool { self.tag == other.tag } }
+implement Eq for Mark {}
+implement Clone for Mark {
+    fn clone(&self) -> Mark { Mark { tag: self.tag, stored: &self.tag } }
+}
+fn bad() -> Int {
+    let n = 73;
+    let mut cursor = once(Mark { tag: 4, stored: &n }).dedup();
+    match cursor.next() { Maybe.Some(mark) => *mark.stored, Maybe.None => 0 }
+}

@@ -2156,28 +2156,52 @@ implement<I: Iterator> Iterator for PeekableIter<I> {
     }
 }
 
-implement<I: Iterator> Iterator for DedupIter<I>
-where I.Item: Eq + Clone {
-    type Item = I.Item;
+fn repeats_last<T: Eq>(last: &Maybe<T>, item: &T) -> Bool {
+    match last.as_ref() {
+        Maybe.Some(previous) => previous.eq(item),
+        Maybe.None => false,
+    }
+}
 
-    fn next(&mut self) -> Maybe<I.Item> {
-        while let Maybe.Some(x) = self.iter.next() {
-            match self.last {
-                Maybe.Some(ref l) if l == &x => continue,
-                _ => {
-                    self.last = Maybe.Some(x.clone());
-                    return Maybe.Some(x);
+fn clone_and_keep<T: Clone>(item: T) -> (T, T) {
+    let cloned = item.clone();
+    (item, cloned)
+}
+
+fn remember_distinct<T: Clone>(last: &mut Maybe<T>, item: T) -> Maybe<T> {
+    let (original, cloned) = clone_and_keep<T>(item);
+    let old: Maybe<T> = last.replace(cloned);
+    core.base.memory.drop(old);
+    Maybe.Some(original)
+}
+
+fn next_distinct<T: Eq + Clone, I: Iterator<Item = T>>(iter: &mut I, last: &mut Maybe<T>) -> Maybe<T> {
+    loop {
+        match iter.next() {
+            Maybe.Some(item) => {
+                if repeats_last<T>(last, &item) {
+                    core.base.memory.drop(item);
+                } else {
+                    let chosen = remember_distinct<T>(last, item);
+                    return chosen;
                 }
-            }
-        }
-        Maybe.None
+            },
+            Maybe.None => return Maybe.None,
+        };
+    }
+}
+
+implement<T: Eq + Clone, I: Iterator<Item = T>> Iterator for DedupIter<I> {
+    type Item = T;
+
+    fn next(&mut self) -> Maybe<T> {
+        next_distinct<T, I>(&mut self.iter, &mut self.last)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
         let (lower, upper) = self.iter.size_hint();
-        // At least 0 (all could be duplicates), at most upper (no duplicates)
-        // If inner has elements, at least 1 unique element is possible
-        let new_lower = if lower > 0 { 1 } else { 0 };
+        // After the first yield every remaining item could equal the saved one.
+        let new_lower = if lower > 0 && self.last.is_none() { 1 } else { 0 };
         (new_lower, upper)
     }
 }

@@ -1,0 +1,65 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, clone, destruction
+module public_adjacent_pure;
+mount core.base.iterator.Iterator;
+mount core.base.maybe.Maybe;
+mount core.base.protocols.{PartialEq, Eq, Clone, Drop};
+mount core.base.memory.drop;
+static mut EQUAL: Int = 0;
+static mut CALLS: Int = 0;
+static mut CLONES: Int = 0;
+static mut RETIRED: Int = 0;
+static mut DROPS: Int = 0;
+type affine Mark is { key: Int, tag: Int, stored: &Int };
+implement PartialEq for Mark {
+    fn eq(&self, other: &Mark) -> Bool {
+        unsafe { CALLS += 1; EQUAL += 10 * self.tag + other.tag; }
+        self.key == other.key
+    }
+}
+implement Eq for Mark {}
+implement Clone for Mark {
+    fn clone(&self) -> Mark {
+        Mark { key: self.key, tag: self.tag + 10, stored: self.stored }
+    }
+}
+implement Drop for Mark {
+    fn drop(&mut self) { unsafe { if self.tag > 10 { CLONES += 1; } RETIRED += self.tag; DROPS += 1; } }
+}
+type Source is { turn: Int, stored: &Int };
+implement Iterator for Source {
+    type Item = Mark;
+    fn next(&mut self) -> Maybe<Mark> {
+        if self.turn == 5 { return Maybe.None; }
+        self.turn += 1;
+        let key = if self.turn == 3 || self.turn == 4 { 2 } else { 1 };
+        Maybe.Some(Mark { key: key, tag: self.turn, stored: self.stored })
+    }
+}
+fn consume(step: Maybe<Mark>) -> Int {
+    let n = match step.as_ref() {
+        Maybe.Some(mark) => if *mark.stored == 73 { mark.tag } else { -1 },
+        Maybe.None => 0,
+    };
+    drop(step);
+    n
+}
+fn probe_adjacent() -> Int {
+    unsafe { CALLS = 0; EQUAL = 0; CLONES = 0; RETIRED = 0; DROPS = 0; }
+    let n = 73;
+    let seq = {
+        let mut cursor = (Source { turn: 0, stored: &n }).dedup();
+        let mut i = 0;
+        let mut seq = 0;
+        while i < 4 {
+            seq = 10 * seq + consume(cursor.next());
+            i += 1;
+        }
+        seq
+    };
+    if seq == 1350 && unsafe { EQUAL == 494 && CALLS == 4 && CLONES == 3 && RETIRED == 54 && DROPS == 8 } { 73 } else { 0 }
+}
+fn main() { assert_eq(probe_adjacent(), 73); }
