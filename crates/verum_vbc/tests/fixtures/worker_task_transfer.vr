@@ -1,0 +1,55 @@
+static mut RETIRED_TASK_MARKS: Int = 0;
+
+fn transfer_poll(_data: &unsafe mut Byte, _cx: &mut Context) -> Poll<()> { Poll.Ready(()) }
+
+fn transfer_drop(data: &unsafe mut Byte) {
+    let mark = unsafe { Heap.from_raw(data as &unsafe mut Int) };
+    RETIRED_TASK_MARKS += *mark;
+}
+
+fn marked_task(mark: Int) -> Heap<TaskEntry> {
+    let data = Heap.new(mark).into_raw() as &unsafe mut Byte;
+    Heap.new(TaskEntry {
+        id: TaskId.new(), set_completion: Maybe.None, future_ptr: data,
+        poll_fn: transfer_poll, drop_fn: transfer_drop, waker: noop_waker(), completed: false,
+    })
+}
+
+fn retire_marked(task: Heap<TaskEntry>) -> Int {
+    // SAFETY: marked_task owns a live Heap<Int> until transfer_drop takes it.
+    let value = unsafe { @intrinsic("heap_slot_ref", task.future_ptr as &unsafe Int) };
+    let mark = *value;
+    let retire = task.drop_fn;
+    retire(task.future_ptr);
+    mark
+}
+
+fn probe_worker_transfer() -> Int {
+    RETIRED_TASK_MARKS = 0;
+    let owned = {
+        let worker = WorkerSlot.empty(3);
+        if let Result.Err(_) = worker.push_local(marked_task(31)) { return 1; }
+        if let Result.Err(_) = worker.push_local(marked_task(42)) { return 2; }
+        let last = worker.pop_local().unwrap();
+        let first = worker.try_steal().unwrap();
+        if worker.pop_local().is_some() || worker.try_steal().is_some() { return 3; }
+        if retire_marked(first) != 31 { return 4; }
+        last
+    };
+    if retire_marked(owned) != 42 { return 5; }
+    if RETIRED_TASK_MARKS != 73 { return 6; }
+
+    let full = WorkerSlot.empty(0);
+    for _ in range(0, CHASE_LEV_CAPACITY - 1) {
+        if let Result.Err(_) = full.push_local(marked_task(1)) { return 7; }
+    }
+    match full.push_local(marked_task(73)) {
+        Result.Err(overflow) => if retire_marked(overflow) != 73 { return 8; },
+        Result.Ok(_) => return 9,
+    };
+    for _ in range(0, CHASE_LEV_CAPACITY - 1) {
+        if retire_marked(full.pop_local().unwrap()) != 1 { return 10; }
+    }
+    if full.try_steal().is_some() || full.pop_local().is_some() { return 11; }
+    if RETIRED_TASK_MARKS == 146 + CHASE_LEV_CAPACITY - 1 { 73 } else { 12 }
+}

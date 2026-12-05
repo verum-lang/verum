@@ -12,9 +12,20 @@
 // executable parallelism test surface (#330 / #332 still gating).
 
 mount core.async.executor.{
-    AsyncRuntime, WorkerPool, WorkerSlot, ChaseLevDeque,
+    WorkerPool, WorkerSlot, ChaseLevDeque, TaskEntry,
     current_worker_id,
 };
+
+mount core.base.memory.Heap;
+
+// A successful pop or steal transfers the task out of this local worker.
+fn remove_task(entry: Heap<TaskEntry>, steal: Bool) -> Maybe<Heap<TaskEntry>> {
+    let worker = WorkerSlot.empty(0);
+    if let Result.Err(overflow) = worker.push_local(entry) {
+        return Maybe.Some(overflow);
+    }
+    if steal { worker.try_steal() } else { worker.pop_local() }
+}
 
 fn chase_lev_surface_check(deque: &ChaseLevDeque) {
     // Diagnostic — best-effort length.
@@ -26,10 +37,6 @@ fn worker_slot_phase4_surface_check(slot: &WorkerSlot) {
     // re-routes the task on capacity overflow without leaking
     // its inner future state.
     //
-    // TaskEntry is module-private; we only call the methods to
-    // confirm they typecheck. Return-type assertion is implicit
-    // via the call-site usage — a regression in the return
-    // signature trips the typechecker here.
     let _: Int = slot.local_len();
     let _stolen = slot.try_steal();
     let _popped = slot.pop_local();

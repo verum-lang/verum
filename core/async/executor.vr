@@ -598,7 +598,7 @@ implement ChaseLevDeque {
     /// shape is the same pattern Tokio's `LocalQueue.push_back`
     /// uses for the identical failure mode.
     public fn push_local(
-        &self,
+        @noescape &self,
         task: Heap<TaskEntry>,
     ) -> Result<(), Heap<TaskEntry>> {
         let b = self.bottom.load(MemoryOrdering.Relaxed);
@@ -618,7 +618,7 @@ implement ChaseLevDeque {
     /// Owner-only pop (LIFO). Pops the most-recently pushed
     /// task. The single-element boundary races with stealers
     /// via CAS on `top`.
-    public fn pop_local(&self) -> Maybe<Heap<TaskEntry>> {
+    public fn pop_local(@noescape &self) -> Maybe<Heap<TaskEntry>> {
         // Tentatively claim the bottom slot.
         let b = self.bottom.load(MemoryOrdering.Relaxed) - 1;
         self.bottom.store(b, MemoryOrdering.Relaxed);
@@ -662,7 +662,7 @@ implement ChaseLevDeque {
     /// Stealer-side pop (FIFO). Non-blocking — returns Maybe.None
     /// on empty OR race-lost. Concurrent stealers race via the
     /// CAS; one wins per stolen task.
-    public fn try_steal(&self) -> Maybe<Heap<TaskEntry>> {
+    public fn try_steal(@noescape &self) -> Maybe<Heap<TaskEntry>> {
         let t = self.top.load(MemoryOrdering.Acquire);
         atomic_fence(MemoryOrder.SeqCst);
         let b = self.bottom.load(MemoryOrdering.Acquire);
@@ -767,25 +767,25 @@ implement WorkerSlot {
     /// injector on capacity overflow without leaking the inner
     /// future state.
     public fn push_local(
-        &self,
+        @noescape &self,
         task: Heap<TaskEntry>,
     ) -> Result<(), Heap<TaskEntry>> {
-        self.local_deque.push_local(task)
+        self.local_deque.as_ref().push_local(task)
     }
 
     /// Owner-side pop (LIFO, cache-hot). Returns Maybe.None when the
     /// local deque is empty; caller falls through to the global
     /// injector or steal path.
-    public fn pop_local(&self) -> Maybe<Heap<TaskEntry>> {
-        self.local_deque.pop_local()
+    public fn pop_local(@noescape &self) -> Maybe<Heap<TaskEntry>> {
+        self.local_deque.as_ref().pop_local()
     }
 
     /// Stealer-side pop (FIFO). Non-blocking — returns Maybe.None on
     /// empty OR race-lost (concurrent stealer won the CAS).
     /// FIFO end is preferred to minimise cache-line ping-pong
     /// with the owner's LIFO-end activity.
-    public fn try_steal(&self) -> Maybe<Heap<TaskEntry>> {
-        self.local_deque.try_steal()
+    public fn try_steal(@noescape &self) -> Maybe<Heap<TaskEntry>> {
+        self.local_deque.as_ref().try_steal()
     }
 
     /// Diagnostic — approximate local-deque length. May read
