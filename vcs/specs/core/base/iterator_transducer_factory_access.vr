@@ -1,0 +1,11 @@
+// @test: typecheck-pass
+// @level: L2
+// @tier: 0
+// @tags: iterator, module-visibility
+module public_transducer_factories;
+mount core.base.iterator.{StatefulTransducer, Transducer};
+
+fn twice(value: Int) -> Int { value * 2 }
+fn mapped() -> Transducer<Int, Int> { Transducer.map(twice) }
+fn same() -> Transducer<Int, Int> { Transducer.identity<Int>() }
+fn limited() -> StatefulTransducer<Int, Int, Int> { Transducer.take<Int>(2) }

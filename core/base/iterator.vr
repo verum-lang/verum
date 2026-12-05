@@ -3767,7 +3767,7 @@ public type Transducer<A, B> is {
     /// The transformation function.
     /// Takes a downstream reducer (for any accumulator type R) and returns
     /// an upstream reducer that processes A values and delegates to the downstream.
-    transform: fn<R>(Reducer<B, R>) -> Reducer<A, R>,
+    pub(in core.base.iterator) transform: fn<R>(Reducer<B, R>) -> Reducer<A, R>,
 };
 
 implement<A, B> Transducer<A, B> {
@@ -4068,8 +4068,8 @@ public module Transducer {
 /// mutable state access, enabling stateful transformations that work
 /// with any accumulator type.
 public type StatefulTransducer<A, B, S> is {
-    initial_state: S,
-    transform: fn<R>(Reducer<B, R>, &mut S) -> Reducer<A, R>,
+    pub(in core.base.iterator) initial_state: S,
+    pub(in core.base.iterator) transform: fn<R>(Reducer<B, R>, &mut S) -> Reducer<A, R>,
 };
 
 /// Iterator adapter for transduced iteration.

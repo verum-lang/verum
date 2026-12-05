@@ -1,0 +1,13 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E202
+// @tags: iterator, module-visibility
+module outside_transducer_fields;
+mount core.base.iterator.{Reducer, StatefulTransducer, Transducer};
+
+fn forge<T>(make: fn<R>(Reducer<T, R>) -> Reducer<T, R>) -> Transducer<T, T> {
+    Transducer { transform: make }
+}
+fn state(value: StatefulTransducer<Int, Int, Int>) -> Int { value.initial_state }
+fn access(value: Transducer<Int, Int>) { let illegal = value.transform; }
