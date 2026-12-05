@@ -450,8 +450,8 @@ implement<W: Write> BufWriter<W> {
     /// Consume the BufWriter && return the underlying writer.
     ///
 
-    /// The buffer is flushed before returning. If flushing fails,
-    /// the data may be lost.
+    /// Flush before returning. A failure returns this writer with its
+    /// unwritten suffix available for another attempt.
     public fn into_inner(mut self) -> Result<W, IntoInnerError<W>> {
         match self.flush_buf() {
             Result.Ok(()) => Result.Ok(self.inner),
@@ -469,6 +469,19 @@ implement<W: Write> BufWriter<W> {
     @inline(always)
     public fn buffer_len(&self) -> Int {
         self.buf.len()
+    }
+
+    // Preserve the unwritten suffix for a retry, using the existing allocation.
+    fn discard_written(&mut self, written: Int) {
+        if written == 0 { return; }
+        let remaining = self.buf.len() - written;
+        let mut i = 0;
+        while i < remaining {
+            let byte = self.buf[written + i];
+            self.buf[i] = byte;
+            i += 1;
+        }
+        self.buf.truncate(remaining);
     }
 
     /// Internal buffer flush.
@@ -506,11 +519,20 @@ implement<W: Write> BufWriter<W> {
                 stage[i] = self.buf[written + i];
                 i = i + 1;
             }
-            let n = self.inner.write(&stage[0..chunk])?;
-            if n == 0 {
-                return Result.Err(IoError.new(IoErrorKind.WriteZero));
+            match self.inner.write(&stage[0..chunk]) {
+                Result.Ok(n) => {
+                    if n <= 0 || n > chunk {
+                        self.discard_written(written);
+                        let kind = if n == 0 { IoErrorKind.WriteZero } else { IoErrorKind.InvalidData };
+                        return Result.Err(IoError.new(kind));
+                    }
+                    written += n;
+                }
+                Result.Err(error) => {
+                    self.discard_written(written);
+                    return Result.Err(error);
+                }
             }
-            written = written + n;
         }
 
         self.buf.clear();
@@ -523,7 +545,9 @@ implement<W: Write> Write for BufWriter<W> {
         // If write is larger than buffer capacity, flush && write directly
         if buf.len() >= self.capacity() {
             self.flush_buf()?;
-            return self.inner.write(buf);
+            let n = self.inner.write(buf)?;
+            if n < 0 || n > buf.len() { return Result.Err(IoError.new(IoErrorKind.InvalidData)); }
+            return Result.Ok(n);
         }
 
         // If buffer would overflow, flush first
@@ -607,13 +631,24 @@ implement<W: Write> Display for IntoInnerError<W> {
 /// ```
 public type LineWriter<W: Write> is {
     inner: BufWriter<W>,
+    pending_error: Maybe<IoError>,
 };
+
+fn complete_line_prefix(buf: &[Byte]) -> Int {
+    let mut end = buf.len();
+    while end > 0 {
+        if buf[end - 1] == 10 { return end; }
+        end -= 1;
+    }
+    0
+}
 
 implement<W: Write> LineWriter<W> {
     /// Create a new LineWriter with default buffer capacity.
     public fn new(inner: W) -> LineWriter<W> {
         LineWriter {
             inner: BufWriter.new(inner),
+            pending_error: Maybe.None,
         }
     }
 
@@ -621,6 +656,7 @@ implement<W: Write> LineWriter<W> {
     public fn with_capacity(capacity: Int, inner: W) -> LineWriter<W> {
         LineWriter {
             inner: BufWriter.with_capacity(capacity, inner),
+            pending_error: Maybe.None,
         }
     }
 
@@ -637,44 +673,41 @@ implement<W: Write> LineWriter<W> {
     }
 
     /// Consume && return the underlying writer.
-    public fn into_inner(self) -> Result<W, IntoInnerError<W>> {
+    public fn into_inner(mut self) -> Result<W, IntoInnerError<W>> {
+        if let Maybe.Some(error) = self.pending_error.take() {
+            return Result.Err(IntoInnerError { error, writer: self.inner });
+        }
         self.inner.into_inner()
     }
 }
 
 implement<W: Write> Write for LineWriter<W> {
     fn write(&mut self, buf: &[Byte]) -> IoResult<Int> {
-        // Find last newline in buffer
-        let mut last_newline: Maybe<Int> = Maybe.None;
-        for i in (0..buf.len()).rev() {
-            if buf[i] == 10 {  // '\n'
-                last_newline = Maybe.Some(i);
-                break;
+        if let Maybe.Some(error) = self.pending_error.take() { return Result.Err(error); }
+        let end = complete_line_prefix(buf);
+        if end == 0 { return self.inner.write(buf); }
+        let n = self.inner.write(&buf[0..end])?;
+        if n == 0 { return Result.Ok(0); }
+        if n == end || complete_line_prefix(&buf[0..n]) > 0 {
+            if let Result.Err(error) = self.inner.flush() {
+                // These bytes already belong to the writer. Report their count
+                // now and deliver the flush error on the next operation.
+                self.pending_error = Maybe.Some(error);
+                return Result.Ok(n);
             }
         }
-
-        match last_newline {
-            Maybe.Some(pos) => {
-                // Write everything up to && including the newline
-                let n = self.inner.write(&buf[0..pos + 1])?;
-                self.inner.flush()?;
-
-                // Write the rest (after newline)
-                if pos + 1 < buf.len() {
-                    let m = self.inner.write(&buf[pos + 1..])?;
-                    Result.Ok(n + m)
-                } else {
-                    Result.Ok(n)
-                }
-            }
-            Maybe.None => {
-                // No newline, just buffer
-                self.inner.write(buf)
+        if n < end || end == buf.len() { return Result.Ok(n); }
+        match self.inner.write(&buf[end..]) {
+            Result.Ok(m) => Result.Ok(n + m),
+            Result.Err(error) => {
+                self.pending_error = Maybe.Some(error);
+                Result.Ok(n)
             }
         }
     }
 
     fn flush(&mut self) -> IoResult<()> {
+        if let Maybe.Some(error) = self.pending_error.take() { return Result.Err(error); }
         self.inner.flush()
     }
 }

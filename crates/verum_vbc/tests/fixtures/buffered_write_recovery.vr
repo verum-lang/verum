@@ -1,0 +1,119 @@
+module verification.buffered_write_recovery;
+mount core.io.buffer.{BufWriter, LineWriter};
+mount core.io.protocols.{Write, IoResult, IoErrorKind, StreamError};
+mount core.base.result.Result;
+mount core.collections.list.List;
+
+type ShortSink is {
+    bytes: List<Byte>,
+    calls: Int,
+    fault_at: Int,
+    fault: Int,
+};
+
+fn sink(fault_at: Int, fault: Int) -> ShortSink {
+    ShortSink { bytes: List.new(), calls: 0, fault_at, fault }
+}
+
+implement Write for ShortSink {
+    fn write(&mut self, bytes: &[Byte]) -> IoResult<Int> {
+        self.calls += 1;
+        if self.calls == self.fault_at {
+            if self.fault == 0 { return Result.Err(StreamError.new(IoErrorKind.Interrupted)); }
+            if self.fault == 1 { return Result.Ok(0); }
+            if self.fault == 2 { return Result.Ok(bytes.len() + 1); }
+            return Result.Ok(-1);
+        }
+        let n = if bytes.len() > 2 { 2 } else { bytes.len() };
+        let mut i = 0;
+        while i < n {
+            self.bytes.push(bytes[i]);
+            i += 1;
+        }
+        Result.Ok(n)
+    }
+    fn flush(&mut self) -> IoResult<()> { Result.Ok(()) }
+}
+
+fn suffix_after_fault(fault: Int) -> Bool {
+    let bytes: [Byte; 5] = [17, 31, 43, 59, 73];
+    let mut output = BufWriter.with_capacity(64, sink(2, fault));
+    if !(output.write(&bytes[..]) is Result.Ok(5)) { return false; }
+    let kind = match output.flush() {
+        Result.Err(error) => error.kind(),
+        Result.Ok(()) => return false,
+    };
+    if fault == 0 && !(kind is IoErrorKind.Interrupted) { return false; }
+    if fault == 1 && !(kind is IoErrorKind.WriteZero) { return false; }
+    if fault >= 2 && !(kind is IoErrorKind.InvalidData) { return false; }
+    if output.buffer_len() != 3 || output.get_ref().bytes.len() != 2 { return false; }
+    if !(output.flush() is Result.Ok(())) { return false; }
+    if output.buffer_len() != 0 || output.get_ref().bytes.len() != 5 { return false; }
+    let mut i = 0;
+    while i < 5 {
+        if bytes[i] != output.get_ref().bytes[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn short_complete_line() -> Bool {
+    let mut bytes: [Byte; 70] = [65_u8; 70];
+    bytes[63] = 10;
+    bytes[69] = 73;
+    let mut output = LineWriter.with_capacity(64, sink(0, 0));
+    let first = match output.write(&bytes[..]) { Result.Ok(n) => n, _ => return false };
+    if first != 2 { return false; }
+    let second = match output.write(&bytes[first..]) { Result.Ok(n) => n, _ => return false };
+    if second != 68 || !(output.flush() is Result.Ok(())) { return false; }
+    if output.get_ref().bytes.len() != 70 { return false; }
+    let mut i = 0;
+    while i < 70 {
+        if output.get_ref().bytes[i] != bytes[i] { return false; }
+        i += 1;
+    }
+    true
+}
+
+fn deferred_flush_failure() -> Bool {
+    let line: [Byte; 2] = [31, 10];
+    let tail: [Byte; 1] = [73];
+    let mut output = LineWriter.with_capacity(64, sink(1, 0));
+    if !(output.write(&line[..]) is Result.Ok(2)) { return false; }
+    if !(output.write(&tail[..]) is Result.Err(_)) { return false; }
+    if !(output.write(&tail[..]) is Result.Ok(1)) { return false; }
+    if !(output.flush() is Result.Ok(())) { return false; }
+    let final_sink = output.get_ref();
+    final_sink.bytes.len() == 3 && final_sink.bytes[0] == 31
+        && final_sink.bytes[1] == 10 && final_sink.bytes[2] == 73
+}
+
+fn recover_inner() -> Bool {
+    let line: [Byte; 3] = [31, 43, 10];
+    let mut output = LineWriter.with_capacity(64, sink(2, 0));
+    if !(output.write(&line[..]) is Result.Ok(3)) { return false; }
+    let mut buffered = match output.into_inner() {
+        Result.Err(problem) => {
+            if !(problem.error().kind() is IoErrorKind.Interrupted) { return false; }
+            problem.into_inner()
+        }
+        Result.Ok(_) => return false,
+    };
+    if buffered.buffer_len() != 1 || buffered.get_ref().bytes.len() != 2 { return false; }
+    match buffered.into_inner() {
+        Result.Ok(done) => done.bytes.len() == 3 && done.bytes[0] == 31
+            && done.bytes[1] == 43 && done.bytes[2] == 10,
+        Result.Err(_) => false,
+    }
+}
+
+fn probe_buffered_output() -> Int {
+    if !suffix_after_fault(0) { return -1; }
+    if !suffix_after_fault(1) { return -2; }
+    if !suffix_after_fault(2) { return -3; }
+    if !suffix_after_fault(3) { return -4; }
+    if !short_complete_line() { return -5; }
+    if !deferred_flush_failure() { return -6; }
+    if !recover_inner() { return -7; }
+    73
+}

@@ -1,0 +1,3 @@
+io/protocols.vr IoResult StreamError IoErrorKind StreamError.kind StreamError.new Write Write#write Write#flush
+io/buffer.vr MIN_BUF_CAPACITY BufWriter IntoInnerError LineWriter complete_line_prefix BufWriter<W>.with_capacity BufWriter<W>.capacity BufWriter<W>.buffer_len BufWriter<W>.get_ref BufWriter<W>.into_inner IntoInnerError<W>.error IntoInnerError<W>.into_inner BufWriter<W>.discard_written BufWriter<W>.flush_buf Write@BufWriter<W>.write Write@BufWriter<W>.flush Drop@BufWriter<W>.drop LineWriter<W>.with_capacity LineWriter<W>.get_ref LineWriter<W>.into_inner Write@LineWriter<W>.write Write@LineWriter<W>.flush
+collections/list.vr List<T>.capacity
