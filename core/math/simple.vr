@@ -373,12 +373,12 @@ public fn linear_no_bias(in_features: USize, out_features: USize) -> Linear
 }
 
 // Create a layer normalization module
-public fn layer_norm(normalized_shape: &[USize]) -> LayerNorm {
+public fn layer_norm(normalized_shape: &[USize]) -> LayerNorm using [ComputeDevice] {
     LayerNorm.new(normalized_shape)
 }
 
 // Create an RMS normalization module
-public fn rms_norm(dim: USize) -> RMSNorm {
+public fn rms_norm(dim: USize) -> RMSNorm using [ComputeDevice] {
     RMSNorm.new(dim)
 }
 
