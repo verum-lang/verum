@@ -1140,9 +1140,17 @@ impl TypeChecker {
             // in those values. A scalar capture does not borrow its old slot.
             let observed = carries_loans && self.ctx.env.record_source(name, false)
                 .is_some_and(|place| self.check_payload_origin_observation(&place, *capture_span));
-            let payloads = if carries_loans {
+            let mut payloads = if carries_loans {
                 self.ctx.env.reference_candidates(name)
             } else { List::new() };
+            // Copying a callable retains its environment. Its old invocation slot
+            // only bounds a loan produced by calling it or borrowing that slot.
+            if is_move && !mutable && self.is_callable_value(&scheme.ty)
+                && let Some(slot) = self.ctx.env.record_source(name, false)
+                && self.ctx.env.is_copied_callable_slot(slot.binding)
+            {
+                payloads.retain(|origin| origin != &slot);
+            }
             for origin in &payloads {
                 if !origins.contains(origin) { origins.push(origin.clone()); }
                 if mutable && self.may_store_writable_reference(&scheme.ty) && !mutable_origins.contains(origin) {

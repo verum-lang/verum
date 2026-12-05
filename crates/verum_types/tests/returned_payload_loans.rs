@@ -5,6 +5,37 @@ use verum_fast_parser::FastParser;
 use verum_types::TypeChecker;
 
 #[test]
+fn nested_move_closures_copy_the_callable_and_preserve_its_referents() {
+    let nested = "
+        fn nested<F: fn(Int) -> Bool>(pred: F) -> async fn() -> async fn(Int) -> Bool {
+            move || { move |x: Int| -> Bool { pred(x) } }
+        }";
+    let external = diagnostics(nested, "
+        fn make(base: &Int) -> async fn() -> async fn(Int) -> Bool {
+            nested(move |x: Int| x == *base)
+        }");
+    assert!(external.is_empty(), "{external:?}");
+
+    for (source, name) in [
+        ("fn short() -> async fn() -> async fn(Int) -> Bool {
+              let local = 73; let saved = &local; nested(move |x: Int| x == *saved)
+          }", "local"),
+        ("fn address<F: fn(Int) -> Bool>(pred: F) -> async fn() -> async fn() -> &F {
+              move || { move || -> &F { &pred } }
+          }", "pred"),
+        ("fn unknown<F: fn(Int) -> &Int>(callback: F) -> async fn() -> async fn(Int) -> &Int {
+              move || { move |x: Int| -> &Int { callback(x) } }
+          }", "callback"),
+    ] {
+        let errors = diagnostics(nested, source);
+        assert!(
+            errors.iter().any(|error| error.contains(&format!("`{name}` does not live long enough"))),
+            "{source}: {errors:?}"
+        );
+    }
+}
+
+#[test]
 fn scoped_field_copy_preserves_the_loan_in_an_owned_capture() {
     let declarations = r#"
         type Holder is { payload: &Int, number: Int };
