@@ -1,6 +1,6 @@
 module thread_lifecycle_client;
 mount core.sys.common.get_thread_id;
-mount core.runtime.thread.{Thread, ThreadBuilder, ThreadError};
+mount core.runtime.thread.{Thread, ThreadBuilder, ThreadError, ThreadId};
 mount core.sync.Send;
 mount core.sync.atomic.{AtomicU64, MemoryOrdering};
 mount core.sys.darwin.libsystem.{pthread_self, pthread_detach};
@@ -39,6 +39,27 @@ public fn probe_rejections() -> Int {
     if !(ineligible is Result.Err(ThreadError.SpawnFailed)) { return 2; }
     if CALLS.load(MemoryOrdering.Acquire) != 0 { return 3; }
     73
+}
+
+type WorkerIdentity is { id: ThreadId };
+implement Send for WorkerIdentity {}
+fn child_identity() -> WorkerIdentity { WorkerIdentity { id: ThreadId.current() } }
+
+fn probe_native_start() -> Int {
+    let invalid = Thread.builder().stack_size(1).spawn(calculate);
+    if !(invalid is Result.Err(ThreadError.SpawnFailed)) { return 1; }
+    if CALLS.load(MemoryOrdering.Acquire) != 0 { return 2; }
+
+    let handle = Thread.spawn(child_identity);
+    let mut tries = 0;
+    while !handle.is_finished() && tries < 1000000 {
+        Thread.yield_now();
+        tries += 1;
+    }
+    if !handle.is_finished() { return 3; }
+    let published = handle.id();
+    let child = match handle.join() { Result.Ok(worker) => worker.id, Result.Err(_) => return 4, };
+    if published == child && child != ThreadId.current() { 73 } else { 5 }
 }
 
 static STARTED: AtomicU64 = AtomicU64.new(0);
@@ -108,6 +129,7 @@ public fn probe_detached() -> Int {
 
 fn main() -> Int {
     if probe_rejections() != 73 { return 21; }
+    if probe_native_start() != 73 { return 24; }
     if probe_join() != 73 { return 22; }
     if probe_panic() != 73 { return 23; }
     probe_detached()
