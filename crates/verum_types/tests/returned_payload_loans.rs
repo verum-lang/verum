@@ -5,6 +5,33 @@ use verum_fast_parser::FastParser;
 use verum_types::TypeChecker;
 
 #[test]
+fn scoped_field_copy_preserves_the_loan_in_an_owned_capture() {
+    let declarations = r#"
+        type Holder is { payload: &Int, number: Int };
+        type Answer is { value: &Int };
+        fn read(@noescape input: &Holder) -> Answer { Answer { value: input.payload } }
+    "#;
+    let valid = diagnostics(declarations,
+        "fn make(owner: Holder) -> fn() -> Answer { move || read(&owner) }");
+    assert!(valid.is_empty(), "{valid:?}");
+    let borrowed_slot = diagnostics(declarations,
+        "fn make(owner: Holder) -> fn() -> Answer { move || Answer { value: &owner.number } }");
+    assert!(borrowed_slot.iter().any(|error| error.contains("does not live long enough")),
+        "{borrowed_slot:?}");
+    let short_payload = diagnostics(declarations,
+        "fn make() -> Answer { let n = 3; let owner = Holder { payload: &n, number: 2 }; read(&owner) }");
+    assert!(short_payload.iter().any(|error| error.contains("does not live long enough")),
+        "{short_payload:?}");
+    let writable = diagnostics(
+        "type Holder is { payload: &mut Int }; type Answer is { value: &mut Int };
+         fn read(@noescape input: &Holder) -> Answer { Answer { value: input.payload } }",
+        "fn make(owner: Holder) -> fn() -> Answer { move || read(&owner) }",
+    );
+    assert!(writable.iter().any(|error| error.contains("does not live long enough")),
+        "{writable:?}");
+}
+
+#[test]
 fn returned_callables_keep_the_selected_field_and_the_actual_referent() {
     let declarations = "
         type Action<R,A> is { run:fn(R)->A };

@@ -198,8 +198,13 @@ fn returned_body(
     let mut writes = List::new();
     let mut argument = 0;
     if function.params.len() > MAX_RETURNED_VALUE_STEPS { return None; }
+    let scoped = verum_ast::source_signature::scoped_borrow_positions(function, &Default::default()).ok()?;
     for (index, parameter) in function.params.iter().enumerate() {
-        if !parameter.attributes.is_empty() {
+        // A validated scoped borrow restricts where the input address may go.
+        // The selected body still determines which fields its result copies.
+        if !parameter.attributes.is_empty()
+            && (parameter.attributes.len() != 1 || !scoped.contains(&index))
+        {
             return None;
         }
         let (name, node) = match &parameter.kind {

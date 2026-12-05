@@ -95,6 +95,7 @@ pub(super) struct CopiedCapture {
     name: verum_common::Text,
     scheme: crate::context::TypeScheme,
     indexed_callable: Option<Type>,
+    owns_observed_payload: bool,
     origins: List<RecordReceiver>,
 }
 
@@ -1137,10 +1138,9 @@ impl TypeChecker {
             }
             // Immutable captures copy their values, including any references
             // in those values. A scalar capture does not borrow its old slot.
+            let observed = carries_loans && self.ctx.env.record_source(name, false)
+                .is_some_and(|place| self.check_payload_origin_observation(&place, *capture_span));
             let payloads = if carries_loans {
-                if let Some(place) = self.ctx.env.record_source(name, false) {
-                    self.check_payload_origin_observation(&place, *capture_span);
-                }
                 self.ctx.env.reference_candidates(name)
             } else { List::new() };
             for origin in &payloads {
@@ -1158,7 +1158,15 @@ impl TypeChecker {
                 } else {
                     None
                 };
-                copied.push(CopiedCapture { name: name.clone(), scheme, origins: payloads, indexed_callable });
+                // Moving a fully observed owned value preserves the loans in
+                // that value. Borrowing its new capture slot is a separate loan.
+                let owns_observed_payload = is_move && observed
+                    && self.ctx.env.binding_has_payload_origins(name)
+                    && self.reference_mode(&scheme.ty, *capture_span).is_ok_and(|mode| mode.is_none())
+                    && !self.may_store_writable_reference(&scheme.ty);
+                copied.push(CopiedCapture {
+                    name: name.clone(), scheme, origins: payloads, indexed_callable, owns_observed_payload,
+                });
             }
         }
         // A callback that stores only one incoming shared reference carries
@@ -1204,7 +1212,9 @@ impl TypeChecker {
                 }
                 capture.origins.push(slot);
             }
-            let origin = if capture.origins.len() == 1 {
+            let origin = if capture.owns_observed_payload {
+                ReferenceOrigin::OwnedPayload(capture.origins.into_boxed_slice())
+            } else if capture.origins.len() == 1 {
                 ReferenceOrigin::Exact(capture.origins.into_iter().next().expect("one origin"))
             } else {
                 ReferenceOrigin::Candidates(capture.origins.into_boxed_slice())

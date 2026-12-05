@@ -3,6 +3,37 @@ use verum_common::Text;
 use verum_types::TypeChecker;
 
 #[test]
+fn scoped_returned_record_keeps_its_input_field_after_publication() {
+    let api = r#"module archive.equalities;
+        public type Holder is { public source: &Int, public number: Int };
+        public type Answer is { public value: &Int };
+        public pure fn read(@noescape input: &Holder) -> Answer { Answer { value: input.source } }
+    "#;
+    for interface in [false, true] {
+        let module = produce(api, interface);
+        let wire = verum_vbc::serialize::serialize_module(&module).unwrap();
+        let module = verum_vbc::deserialize::deserialize_module_validated(&wire).unwrap();
+        let metadata = publish(&module).unwrap();
+        for eager in [false, true] {
+            let imports = "mount archive.equalities.{Holder, Answer, read};";
+            let safe = format!("{imports} fn make(owner: Holder) -> fn() -> Answer {{ move || read(&owner) }}");
+            let accepted = consumer_errors_in("client.scoped", &metadata, &safe, eager);
+            assert!(accepted.is_empty(), "interface={interface}, eager={eager}: {accepted:?}");
+            for invalid in [
+                "fn bad() -> Answer { let n = 3; let item = Holder { source: &n, number: 1 }; read(&item) }",
+                "fn bad() -> fn() -> Answer { let n = 3; let item = Holder { source: &n, number: 1 }; move || read(&item) }",
+                "fn bad(owner: Holder) -> fn() -> Answer { move || Answer { value: &owner.number } }",
+                "fn bad(external: &Int, use_external: Bool) -> fn() -> Answer { let n = 3; let chosen = if use_external { external } else { &n }; let item = Holder { source: chosen, number: 1 }; move || read(&item) }",
+            ] {
+                let rejected = consumer_errors_in("client.scoped", &metadata, &format!("{imports} {invalid}"), eager);
+                assert!(rejected.iter().any(|error| error.starts_with("E312")),
+                    "interface={interface}, eager={eager}: {invalid}: {rejected:?}");
+            }
+        }
+    }
+}
+
+#[test]
 fn scoped_borrows_survive_compiled_and_interface_only_publication() {
     let api = r#"module archive.equalities;
         public type Writer is protocol {
