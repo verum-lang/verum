@@ -1,0 +1,37 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: references, ownership
+
+module scoped_method_inputs;
+type Holder<T> is { value: T };
+
+implement<T> Holder<T> {
+    fn choose(@noescape &mut self, @noescape other: &Holder<T>, second: Bool) -> T {
+        if second { other.value } else { self.value }
+    }
+}
+
+fn first_again<T>(slot: &mut Holder<T>, other: &Holder<T>) -> T {
+    let first = slot.choose(other, false);
+    drop(slot.choose(other, true));
+    first
+}
+
+fn read_choice(first: &Int, second: &Int, flag: Bool) -> &Int {
+    let mut slot = Holder { value: first };
+    let other = Holder { value: second };
+    slot.choose(&other, flag)
+}
+
+fn probe_independent_loans() -> Int {
+    let a = 38;
+    let b = 35;
+    let mut slot = Holder { value: &a };
+    let other = Holder { value: &b };
+    let first = first_again(&mut slot, &other);
+    let second = read_choice(&a, &b, true);
+    *first + *second
+}
+
+fn main() { assert_eq(probe_independent_loans(), 73); }

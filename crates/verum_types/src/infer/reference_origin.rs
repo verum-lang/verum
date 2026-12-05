@@ -1604,8 +1604,7 @@ impl TypeChecker {
         let scoped = self.selected_scoped_inputs(span)?;
         if callable.is_none() && let Some((receiver, true)) = receiver
             && params.is_some_and(|params| params.len() == args.len())
-            && self.scoped_receiver_has_no_other_loans(span, params, &scoped)?
-            && let Some(origins) = self.scoped_receiver_payload_origins(span, receiver)
+            && let Some(origins) = self.scoped_method_result_bounds(span, receiver, args, params.unwrap_or_default(), &scoped)?
         {
             self.record_owned_value_origins(span, Some(origins), true);
             return Ok(());
@@ -2001,6 +2000,40 @@ impl TypeChecker {
         (!bounds.is_empty()).then_some(bounds)
     }
 
+    /// The scoped receiver cannot lend its address. Other scoped references may
+    /// contribute their stored loans, and owned arguments contribute their
+    /// evaluated contents. A callable, raw address or context can add sources.
+    fn scoped_method_result_bounds(
+        &mut self, span: verum_ast::Span, receiver: &Expr, arguments: &[Expr],
+        parameters: &[Type], scoped: &verum_ast::source_signature::ScopedBorrowOperands,
+    ) -> crate::Result<Option<List<RecordReceiver>>> {
+        if self.scoped_receiver_has_no_other_loans(span, Some(parameters), scoped)? {
+            return Ok(self.scoped_receiver_payload_origins(span, receiver));
+        }
+        if !self.scoped_receiver_has_observed_inputs(span, arguments, parameters, scoped)? {
+            return Ok(None);
+        }
+        let Some(mut result) = self.scoped_receiver_payload_origins(span, receiver) else { return Ok(None) };
+        for (index, (argument, parameter)) in arguments.iter().zip(parameters).enumerate() {
+            let head = self.place_reference_head(parameter, argument.span)?;
+            if !self.may_supply_call_borrow(&head) { continue; }
+            let origins = match head {
+                Type::Reference { mutable: false, inner } if scoped.arguments.contains(&index) => {
+                    self.shared_input_origins(argument, &inner, span, false)
+                }
+                ty if ty.reference_parts().is_none() && self.operand_has_complete_payload(argument) => {
+                    self.observed_operand_origins(argument)
+                }
+                _ => None,
+            };
+            let Some(origins) = origins else { return Ok(None) };
+            for origin in origins {
+                if !result.contains(&origin) { result.push(origin); }
+            }
+        }
+        Ok(Some(result))
+    }
+
     /// A verified scoped method can transfer loans already held by its
     /// receiver. Read those loans from the observed referent. An unknown
     /// write or an untracked dereference cannot establish a complete bound.
@@ -2020,7 +2053,7 @@ impl TypeChecker {
         for place in places {
             if !self.ctx.env.storage_has_payload_origins(place.binding)
                 || !self.check_payload_origin_observation(&place, span) { return None; }
-            for source in self.ctx.env.referent_value_origins(&place)? {
+            for source in self.ctx.env.exchanged_value_origins(&place)? {
                 if !origins.contains(&source) { origins.push(source); }
             }
         }
