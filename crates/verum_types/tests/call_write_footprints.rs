@@ -13,6 +13,9 @@ mod interior_callable_receiver;
 #[path = "fixtures/scoped_method_inputs.rs"]
 mod scoped_method_inputs;
 
+#[path = "fixtures/copied_cursor_items.rs"]
+mod copied_cursor_items;
+
 fn errors(declarations: &str, caller: &str) -> List<Text> {
     let source = format!(
         "type Cell is {{ public pointer:&Int, public value:Int }}; {declarations} {caller}"

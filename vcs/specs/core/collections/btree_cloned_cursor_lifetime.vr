@@ -1,0 +1,32 @@
+// @test: typecheck-fail
+// @expected-error: E312
+// @level: L2
+// @tier: 0
+// @tags: collections, ownership
+
+module btree_escaped_cursor;
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{Clone, Eq, Ord, PartialEq};
+mount core.collections.btree.BTreeMap;
+mount core.collections.list.List;
+
+type Reading is { n: Int, source: &Int };
+
+implement PartialEq for Reading {
+    fn eq(&self, other: &Self) -> Bool { self.n == other.n }
+}
+implement Eq for Reading {}
+implement Ord for Reading {
+    fn cmp(&self, other: &Self) -> Ordering { other.n.cmp(&self.n) }
+}
+implement Clone for Reading {
+    fn clone(&self) -> Reading { Reading { n: self.n, source: &self.n } }
+}
+
+fn escape(external: &Int) -> List<Reading> {
+    let mut tree: BTreeMap<Reading, Reading> = BTreeMap.new();
+    tree.insert(Reading { n: 7, source: external }, Reading { n: 38, source: external });
+    tree.values_list()
+}
+
+fn main() {}

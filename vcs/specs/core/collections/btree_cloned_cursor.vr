@@ -1,0 +1,50 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, ownership
+
+module btree_cloned_cursor;
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{Clone, Eq, Ord, PartialEq};
+mount core.collections.btree.BTreeMap;
+mount core.collections.list.List;
+
+type Reading is { n: Int, source: &Int };
+
+implement PartialEq for Reading {
+    fn eq(&self, other: &Self) -> Bool { self.n == other.n }
+}
+implement Eq for Reading {}
+implement Ord for Reading {
+    fn cmp(&self, other: &Self) -> Ordering { other.n.cmp(&self.n) }
+}
+implement Clone for Reading {
+    fn clone(&self) -> Reading { Reading { n: self.n, source: &self.n } }
+}
+
+fn probe_copied_entries() -> Int {
+    let sentinel = -1;
+    let mut tree: BTreeMap<Reading, Reading> = BTreeMap.new();
+    tree.insert(Reading { n: 2, source: &sentinel }, Reading { n: 35, source: &sentinel });
+    tree.insert(Reading { n: 7, source: &sentinel }, Reading { n: 38, source: &sentinel });
+    let keys = tree.keys_list();
+    let values = tree.values_list();
+    let entries = tree.to_entries();
+    if keys.len() != 2 || values.len() != 2 || entries.len() != 2 { return 1; }
+    if *keys[0].source != 7 || *keys[1].source != 2 { return 2; }
+    if *values[0].source != 38 || *values[1].source != 35 { return 3; }
+    let first = &entries[0];
+    let last = &entries[1];
+    if *first.0.source != 7 || *last.0.source != 2 { return 4; }
+    *first.1.source + *last.1.source
+}
+
+fn probe_empty() -> Int {
+    let tree: BTreeMap<Reading, Reading> = BTreeMap.new();
+    if tree.to_entries().is_empty() && tree.keys_list().is_empty() && tree.values_list().is_empty() { 73 } else { 1 }
+}
+
+fn main() {
+    assert_eq(probe_copied_entries(), 73);
+    assert_eq(probe_empty(), 73);
+}

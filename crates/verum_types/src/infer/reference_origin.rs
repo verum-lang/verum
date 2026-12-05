@@ -2084,7 +2084,12 @@ impl TypeChecker {
                 if let Some(place) = self.reference_result_origin(input) {
                     List::from_single(place)
                 } else if self.observed_known_owned_payload(input) {
-                    self.observed_operand_origins(input)?
+                    let origins = self.observed_operand_origins(input)?;
+                    // Incoming stored references can have no loans local to this call.
+                    if origins.is_empty() {
+                        return Some(origins);
+                    }
+                    origins
                 } else {
                     return None;
                 }

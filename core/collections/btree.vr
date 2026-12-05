@@ -587,35 +587,21 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn to_entries(&self) -> List<(K, V)>
     where K: Clone, V: Clone
     {
-        let mut result: List<(K, V)> = List.with_capacity(self.len());
-        for (k, v) in self.iter() {
-            result.push((k.clone(), v.clone()));
-        }
-        result
+        self.iter().cloned_entries()
     }
 
     /// Return all keys as a sorted list (non-consuming).
     public fn keys_list(&self) -> List<K>
     where K: Clone
     {
-        let mut result: List<K> = List.with_capacity(self.len());
-        let mut iter = self.keys();
-        while let Maybe.Some(k) = iter.next() {
-            result.push(k.clone());
-        }
-        result
+        self.iter().cloned_keys()
     }
 
     /// Return all values in key-sorted order (non-consuming).
     public fn values_list(&self) -> List<V>
     where V: Clone
     {
-        let mut result: List<V> = List.with_capacity(self.len());
-        let mut iter = self.values();
-        while let Maybe.Some(v) = iter.next() {
-            result.push(v.clone());
-        }
-        result
+        self.iter().cloned_values()
     }
 
     /// Try to insert a key-value pair. Returns Err if the key already exists.
@@ -1389,6 +1375,34 @@ public type BTreeMapIter<K: Ord, V> is {
 };
 
 implement<K: Ord, V> BTreeMapIter<K, V> {
+    fn cloned_entries(mut self) -> List<(K, V)> where K: Clone, V: Clone {
+        let mut rows: List<(K, V)> = List.with_capacity(self.len);
+        while let Maybe.Some(entry) = self.next() {
+            let k: &K = entry.0;
+            let v: &V = entry.1;
+            rows.push((k.clone(), v.clone()));
+        }
+        rows
+    }
+
+    fn cloned_keys(mut self) -> List<K> where K: Clone {
+        let mut rows: List<K> = List.with_capacity(self.len);
+        while let Maybe.Some(entry) = self.next() {
+            let k: &K = entry.0;
+            rows.push(k.clone());
+        }
+        rows
+    }
+
+    fn cloned_values(mut self) -> List<V> where V: Clone {
+        let mut rows: List<V> = List.with_capacity(self.len);
+        while let Maybe.Some(entry) = self.next() {
+            let v: &V = entry.1;
+            rows.push(v.clone());
+        }
+        rows
+    }
+
     fn new(map: &BTreeMap<K, V>) -> BTreeMapIter<K, V> {
         let stack: List<(&Heap<BTreeNode<K, V>>, Int, Bool)> = match map.root.as_ref() {
             Maybe.Some(root) => [(root, 0, true)],
@@ -1423,7 +1437,7 @@ implement<K: Ord, V> BTreeMapIter<K, V> {
 implement<K: Ord, V> Iterator for BTreeMapIter<K, V> {
     type Item = (&K, &V);
 
-    fn next(&mut self) -> Maybe<(&K, &V)> {
+    fn next(@noescape &mut self) -> Maybe<(&K, &V)> {
         while !self.stack.is_empty() {
             let last = self.stack.len() - 1;
             let frame: (&Heap<BTreeNode<K, V>>, Int, Bool) = self.stack.remove(last);
@@ -1471,7 +1485,7 @@ public type BTreeMapKeys<K: Ord, V> is {
 implement<K: Ord, V> Iterator for BTreeMapKeys<K, V> {
     type Item = &K;
 
-    fn next(&mut self) -> Maybe<&K> {
+    fn next(@noescape &mut self) -> Maybe<&K> {
         match self.inner.next() {
             Maybe.None => Maybe.None,
             Maybe.Some(pair) => Maybe.Some(pair.0),
@@ -1509,7 +1523,7 @@ public type BTreeMapValues<K: Ord, V> is {
 implement<K: Ord, V> Iterator for BTreeMapValues<K, V> {
     type Item = &V;
 
-    fn next(&mut self) -> Maybe<&V> {
+    fn next(@noescape &mut self) -> Maybe<&V> {
         match self.inner.next() {
             Maybe.None => Maybe.None,
             Maybe.Some(pair) => Maybe.Some(pair.1),
