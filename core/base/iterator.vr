@@ -2910,7 +2910,11 @@ public fn unfold<St, T, F: fn(&mut St) -> Maybe<T>>(state: St, f: F) -> Unfold<S
 
 /// Create an iterator by successively applying a function.
 public fn successors<T, F: fn(&T) -> Maybe<T>>(first: Maybe<T>, f: F) -> Successors<T, F> {
-    Successors { next: first, f: f }
+    let advance: async fn(T) -> (T, Maybe<T>) = move |item: T| -> (T, Maybe<T>) {
+        let following = f(&item);
+        (item, following)
+    };
+    Successors { next: first, advance }
 }
 
 /// Unzip an iterator of (A, B) tuples into two separate Lists.
@@ -3644,15 +3648,23 @@ implement<St, T, F: fn(&mut St) -> Maybe<T>> Iterator for Unfold<St, F> {
 }
 
 /// Successors iterator.
-public type Successors<T, F> is { next: Maybe<T>, f: F };
+public type Successors<T, F> is {
+    next: Maybe<T>,
+    advance: async fn(T) -> (T, Maybe<T>),
+};
+
+fn take_successor<T>(slot: &mut Maybe<T>, advance: &async fn(T) -> (T, Maybe<T>)) -> Maybe<T> {
+    let current = slot.take()?;
+    let (value, following) = (*advance)(current);
+    core.base.memory.drop(core.base.memory.replace(slot, following));
+    Maybe.Some(value)
+}
 
 implement<T: Clone, F: fn(&T) -> Maybe<T>> Iterator for Successors<T, F> {
     type Item = T;
 
     fn next(&mut self) -> Maybe<T> {
-        let current = self.next.take()?;
-        self.next = (self.f)(&current);
-        Maybe.Some(current)
+        take_successor<T>(&mut self.next, &self.advance)
     }
 }
 

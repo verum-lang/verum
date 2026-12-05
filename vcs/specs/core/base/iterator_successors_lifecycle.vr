@@ -1,0 +1,81 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @expected-exit: 0
+// @tags: iterator, references, destruction
+module public_successor_lifecycle;
+mount core.base.iterator.{Iterator, successors};
+mount core.base.maybe.Maybe;
+mount core.base.memory.drop;
+mount core.base.protocols.{Clone, Drop};
+
+static mut CALLS: Int = 0;
+static mut DROPS: Int = 0;
+static mut TOTAL: Int = 0;
+static mut CLONES: Int = 0;
+
+type affine Mark is { number: Int, stored: &Int };
+implement Clone for Mark {
+    fn clone(&self) -> Mark {
+        unsafe { CLONES += 1; }
+        Mark { number: self.number + 50, stored: self.stored }
+    }
+}
+implement Drop for Mark {
+    fn drop(&mut self) { unsafe { DROPS += 1; TOTAL += self.number; } }
+}
+fn following(item: &Mark) -> Maybe<Mark> {
+    if item.number == 3 { return Maybe.None; }
+    Maybe.Some(Mark { number: item.number + 1, stored: item.stored })
+}
+fn consume(value: Maybe<Mark>) -> Int {
+    let number = match value.as_ref() {
+        Maybe.Some(item) => if *item.stored == 73 { item.number } else { -1 },
+        Maybe.None => 0,
+    };
+    drop(value);
+    number
+}
+fn counted(item: &Int) -> Maybe<Int> {
+    unsafe { CALLS += 1; }
+    if *item == 2 { Maybe.None } else { Maybe.Some(*item + 1) }
+}
+fn probe_successor() -> Int {
+    unsafe { CALLS = 0; DROPS = 0; TOTAL = 0; CLONES = 0; }
+    let outside = 73;
+    let digits = {
+        let mut cursor = successors(Maybe.Some(Mark { number: 1, stored: &outside }), following);
+        let mut digits = 0;
+        let mut turn = 0;
+        while turn < 4 {
+            digits = 10 * digits + consume(cursor.next());
+            turn += 1;
+        }
+        digits
+    };
+    let first = {
+        let mut cursor = successors(Maybe.Some(Mark { number: 1, stored: &outside }), following);
+        consume(cursor.next())
+    };
+    let mut empty = successors<Int, fn(&Int) -> Maybe<Int>>(Maybe.None, counted);
+    let mut empty_count = 0;
+    while empty_count < 2 {
+        match empty.next() { Maybe.Some(_) => return 0, Maybe.None => {} };
+        empty_count += 1;
+    }
+    let mut numbers = successors(Maybe.Some(1), counted);
+    let mut scalar_digits = 0;
+    let mut polls = 0;
+    while polls < 4 {
+        match numbers.next() {
+            Maybe.Some(value) => scalar_digits = 10 * scalar_digits + value,
+            Maybe.None => {},
+        };
+        polls += 1;
+    }
+    if scalar_digits != 12 { return 0; }
+    if digits == 1230 && first == 1 && unsafe { CALLS == 2 && DROPS == 5 && TOTAL == 9 && CLONES == 0 } {
+        73
+    } else { 0 }
+}
+fn main() { assert_eq(probe_successor(), 73); }

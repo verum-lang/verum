@@ -1,0 +1,16 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @expected-error: E312
+// @tags: iterator, references
+module short_successor;
+mount core.base.iterator.{Iterator, successors};
+mount core.base.maybe.Maybe;
+mount core.base.protocols.Clone;
+type Mark is { n: Int, stored: &Int };
+implement Clone for Mark { fn clone(&self) -> Mark { Mark { n: self.n, stored: self.stored } } }
+fn step(value: &Mark) -> Maybe<Mark> { Maybe.Some(Mark { n: 2, stored: &value.n }) }
+fn probe(outside: &Int) -> Int {
+    let mut cursor = successors(Maybe.Some(Mark { n: 1, stored: outside }), step);
+    match cursor.next() { Maybe.Some(item) => item.n, Maybe.None => 0 }
+}
