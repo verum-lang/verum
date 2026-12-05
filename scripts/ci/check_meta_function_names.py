@@ -122,11 +122,9 @@ KNOWN: dict[str, int] = {
     # now read from the arms that implement them (`codegen_builtin_roster`),
     # and six of those arms were written by that task. A name here is one
     # that still compiles to nothing.
-    "transport_roundtrip": 2,
+    "transport_roundtrip": 4,
     "builtin_unglue": 1,
-    "frame_address": 1,
     "llm_oracle": 1,
-    "zero": 1,
 }
 # Derived, never written beside the table: a hand-typed total has drifted
 # from its own roster before.
@@ -134,8 +132,15 @@ BASELINE = sum(KNOWN.values())
 
 STRING = re.compile(r'"(?:[^"\\]|\\.)*"')
 META = re.compile(r"@([A-Za-z_][A-Za-z0-9_]*)")
+# A type declaration can put its binder list or its marker on another line.
+TYPE_MARKER_ALIAS = re.compile(
+    r"\btype\s+[A-Za-z_]\w*\b[^;{}@]*?\bis\s+@(?P<name>builtin_[a-z_0-9]+)\s*;"
+)
 # The whole line is one meta-call and nothing else.
 ALONE = re.compile(r"^\s*@[A-Za-z_][A-Za-z0-9_]*\s*(\(.*\))?\s*;?\s*$")
+# A call followed by a comma is an operand, including a final operand
+# that closes an enclosing application before that comma.
+ARGUMENT = re.compile(r"^\s*@[A-Za-z_][A-Za-z0-9_]*\s*\(.*\)[\s)]*,\s*$")
 
 # Floors for the two extractions.  An instrument that cannot find its
 # input must get STRICTER, not softer: a silent empty roster would make
@@ -225,31 +230,19 @@ def inference_roster() -> set[str]:
 def codegen_builtin_roster() -> set[str]:
     """THE `builtin_` NAMESPACE, read from the arms that implement it.
 
-    `@builtin_*` is an OPEN namespace: a name under it carries its meaning
-    at the stdlib declaration site, so the parser and the type checker
-    admit the whole prefix rather than a list (`is_known_meta_function`,
-    and `n if n.starts_with("builtin_")` in infer/expr.rs). Admitting the
-    prefix HERE too would make this gate blind — it would accept every
-    misspelling under the prefix, which is most of what it exists to catch.
-
-    So this roster is neither the prefix nor a transcription: it is the set
-    of names codegen has an arm for. `try_compile_builtin` holds the
-    cubical ones (keyed WITH the `@`, e.g. `"@builtin_refl" | "refl"`), and
-    `infer/helpers.rs` holds the meta-TYPE aliases (`@builtin_path`,
-    `@builtin_interval`). A `@builtin_*` name in neither place compiles to
-    `nil` and is exactly the shape this gate reports.
+    `try_compile_builtin` holds the cubical expression lowerings, keyed
+    with the `@`. Type declaration markers have a separate syntax position.
     """
-    names: set[str] = set()
-    for rel in (
-        "crates/verum_vbc/src/codegen/expressions.rs",
-        "crates/verum_types/src/infer/helpers.rs",
-    ):
-        text = (REPO / rel).read_text()
-        names |= set(re.findall(r'"@(builtin_[a-z_0-9]+)"', text))
-    return names
+    text = (REPO / "crates/verum_vbc/src/codegen/expressions.rs").read_text()
+    return set(re.findall(r'"@(builtin_[a-z_0-9]+)"', text))
 
 
-def scan(root: pathlib.Path, accepted: set[str]) -> dict[str, list[str]]:
+def cubical_type_markers() -> set[str]:
+    text = (REPO / "crates/verum_ast/src/ty.rs").read_text()
+    return set(re.findall(r'"@(builtin_[a-z_0-9]+)"\s*=>\s*Some\(Self::', text))
+
+
+def scan(root: pathlib.Path, accepted: set[str], type_markers: set[str]) -> dict[str, list[str]]:
     """Expression-position `@name` occurrences whose name is in neither roster."""
     found: dict[str, list[str]] = {}
     for path in sorted(root.rglob("*.vr")):
@@ -257,13 +250,23 @@ def scan(root: pathlib.Path, accepted: set[str]) -> dict[str, list[str]]:
             text = path.read_text(errors="replace")
         except OSError:
             continue
-        src = text.splitlines()
+        # Preserve newlines so a reported site still names its source line.
+        scrubbed = "\n".join(STRING.sub('""', line.split("//")[0]) for line in text.splitlines())
+        marker_sites = (
+            {m.start("name") - 1 for m in TYPE_MARKER_ALIAS.finditer(scrubbed)}
+            if "@builtin_" in scrubbed else set()
+        )
+        src = scrubbed.split("\n")
+        next_line_offset = 0
         for lineno, line in enumerate(src, 1):
-            if line.lstrip().startswith("//"):
-                continue
-            code = STRING.sub('""', line.split("//")[0])
+            code = line
+            line_offset = next_line_offset
+            next_line_offset += len(line) + 1
             for m in META.finditer(code):
                 if m.group(1) in accepted:
+                    continue
+                in_type_alias = line_offset + m.start() in marker_sites
+                if in_type_alias and m.group(1) in type_markers:
                     continue
                 before = code[: m.start()].strip()
                 # A VARIANT attribute in a sum-type declaration:
@@ -281,7 +284,7 @@ def scan(root: pathlib.Path, accepted: set[str]) -> dict[str, list[str]]:
                 # first roster.
                 if before == "|":
                     continue
-                if before == "":
+                if before == "" and not in_type_alias and not ARGUMENT.fullmatch(code):
                     # First token on the line. A declaration attribute —
                     # UNLESS the call is ALONE on its line and the block
                     # closes right after it, in which case the call is the
@@ -319,6 +322,7 @@ def self_test() -> int:
     import tempfile
 
     accepted = {"cfg", "size_of", "derive"}
+    type_markers = cubical_type_markers()
     cases = [
         ("let x: T = unsafe { @nosuch() };", True, "expression meta-call"),
         ("    let n = @size_of(T);", False, "accepted name"),
@@ -327,6 +331,9 @@ def self_test() -> int:
         ('    print("@nosuch()");', False, "inside a string literal"),
         ("    let y = @cfg(a) { @nosuch(1) };", True, "nested in an accepted call"),
         ("    | @nosuch(0b01) Medium", False, "variant attribute after a bare pipe"),
+        ("type Line<A>(x: A, y: A) is @builtin_path;", False, "cubical declaration marker"),
+        ("type Line<A>(x: A, y: A) is @builtin_pth;", True, "misspelled type marker"),
+        ("fn bad() -> Int { @builtin_path() }", True, "type marker in a value expression"),
     ]
     # Shape (B) needs two lines, so it is pinned separately.
     multi = [
@@ -337,6 +344,12 @@ def self_test() -> int:
         ("    @nosuch public fn f() -> Int { 1 }\n}", False,
          "attribute with its declaration on the SAME line"),
         ("    @nosuch(4) field: UInt8,\n};", False, "field attribute before a type close"),
+        ("public type I\n    is\n    @builtin_interval;", False, "multiline type marker"),
+        ("public type I\n    is\n    @builtin_intervaal;", True, "misspelled multiline type marker"),
+        ("type I is @builtin_interval;\nfn f() -> Int { @builtin_interval() }", True,
+         "an accepted declaration does not admit a later expression"),
+        ("f(\n    @nosuch(9),\n    1)", True, "first argument of a multiline call"),
+        ("f(g(9,\n    @nosuch(7)),\n    1)", True, "last argument of a nested call"),
     ]
     failures = 0
     with tempfile.TemporaryDirectory() as td:
@@ -344,7 +357,7 @@ def self_test() -> int:
             d = pathlib.Path(td) / f"c{i}"
             d.mkdir()
             (d / "m.vr").write_text(src + "\n")
-            got = bool(scan(d, accepted))
+            got = bool(scan(d, accepted, type_markers))
             if got != want:
                 print(f"  SELF-TEST FAIL ({why}): want fire={want} got={got} :: {src}")
                 failures += 1
@@ -394,7 +407,7 @@ def main() -> int:
     # keeps this count about names that really do compile to nothing,
     # instead of about the shape of two lists (T1352).
     codegen_names = codegen_builtin_roster()
-    found = scan(CORE, parser_names | infer_names | codegen_names)
+    found = scan(CORE, parser_names | infer_names | codegen_names, cubical_type_markers())
     total = sum(len(v) for v in found.values())
 
     new_names = sorted(set(found) - set(KNOWN))
