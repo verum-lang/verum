@@ -143,8 +143,8 @@ implement Waker {
         let vtable: RawWakerVTable = raw.vtable;
         let wake_fn = vtable.wake;
         let data = raw.data;
-        // Don't run drop since wake consumes.
-        forget(self);
+        // The callback takes ownership of this handle.
+        @intrinsic("forget", self);
         wake_fn(data);
     }
 

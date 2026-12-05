@@ -1,0 +1,40 @@
+module waker_ownership;
+
+mount core.async.waker.{RawWaker, RawWakerVTable, Waker};
+mount core.base.protocols.{Clone, Drop};
+
+static DATA: Byte = 1;
+static mut CLONES: Int = 0;
+static mut BORROWED_WAKES: Int = 0;
+static mut WAKES: Int = 0;
+static mut DROPS: Int = 0;
+
+fn clone_handle(data: &unsafe Byte) -> RawWaker {
+    CLONES += 1;
+    RawWaker.new(data, CALLBACKS)
+}
+fn wake_handle(_data: &unsafe Byte) { WAKES += 1; }
+fn wake_borrowed(_data: &unsafe Byte) { BORROWED_WAKES += 1; }
+fn release_handle(_data: &unsafe Byte) { DROPS += 1; }
+
+static CALLBACKS: RawWakerVTable = RawWakerVTable.new(
+    clone_handle, wake_handle, wake_borrowed, release_handle,
+);
+
+fn probe_ownership() -> Int {
+    {
+        let original = unsafe { Waker.from_raw(RawWaker.new(&DATA as &unsafe Byte, CALLBACKS)) };
+        let second = original.clone();
+        if !original.will_wake(&second) { return 1; }
+        second.wake_by_ref();
+        second.wake();
+        original.wake_by_ref();
+    }
+    if CLONES != 1 { return 2; }
+    if BORROWED_WAKES != 2 { return 3; }
+    if WAKES != 1 { return 4; }
+    if DROPS != 1 { return 5; }
+    73
+}
+
+fn main() { assert(probe_ownership() == 73); }

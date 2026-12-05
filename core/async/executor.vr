@@ -2468,9 +2468,9 @@ fn local_wake(data: &unsafe Byte) {
     local_wake_drop(data);
 }
 
-static LOCAL_WAKE_VTABLE: RawWakerVTable = RawWakerVTable {
-    clone: local_wake_clone, wake: local_wake, wake_by_ref: local_wake_by_ref, drop: local_wake_drop,
-};
+static LOCAL_WAKE_VTABLE: RawWakerVTable = RawWakerVTable.new(
+    local_wake_clone, local_wake, local_wake_by_ref, local_wake_drop,
+);
 
 /// A single-threaded executor for futures that can capture thread-local state.
 /// Each task is ready for its first poll at submission and for subsequent
@@ -2992,12 +2992,9 @@ fn runtime_waker_drop(data: &unsafe Byte) {
 }
 
 /// VTable for runtime wakers.
-const RUNTIME_WAKER_VTABLE: RawWakerVTable = RawWakerVTable {
-    clone: runtime_waker_clone,
-    wake: runtime_waker_wake,
-    wake_by_ref: runtime_waker_wake_by_ref,
-    drop: runtime_waker_drop,
-};
+static RUNTIME_WAKER_VTABLE: RawWakerVTable = RawWakerVTable.new(
+    runtime_waker_clone, runtime_waker_wake, runtime_waker_wake_by_ref, runtime_waker_drop,
+);
 
 // =============================================================================
 // Current-Runtime Accessor (Native Context System)
