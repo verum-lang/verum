@@ -5,6 +5,8 @@
 mod reborrow;
 #[path = "receiver_write_footprint/slot_borrow.rs"]
 mod slot_borrow;
+#[path = "receiver_write_footprint/sum_reborrow.rs"]
+mod sum_reborrow;
 
 use super::*;
 use verum_ast::expr::{ArrayExpr, ConditionKind, UnOp};
@@ -152,6 +154,7 @@ enum ReceiverOperation {
     BorrowSlot,
     ReadGuard,
     PreserveSumPayload,
+    ReborrowSumPayload,
 }
 
 struct PreparedReceiver {
@@ -581,7 +584,7 @@ impl TypeChecker {
         }
         let (owner, source, operation) =
             self.receiver_forwarding_target(span, &inner, element_parameter)?;
-        if sum && operation != ReceiverOperation::PreserveSumPayload { return None; }
+        if sum && !matches!(operation, ReceiverOperation::PreserveSumPayload | ReceiverOperation::ReborrowSumPayload) { return None; }
         let previous = self
             .source_type_registration
             .receiver_proofs
@@ -746,6 +749,11 @@ impl PreparedReceiver {
                 pending.push(Visit::Leave { source: selected, inside_field, operation });
                 continue;
             }
+            if operation == ReceiverOperation::ReborrowSumPayload {
+                checker.check_sum_reborrow(&receiver, selected.declaration(), &mut remaining)?;
+                pending.push(Visit::Leave { source: selected, inside_field, operation });
+                continue;
+            }
             if operation == ReceiverOperation::BorrowSlot {
                 let guards = checker.slot_borrow_guards(selected.declaration(), &mut remaining)?;
                 pending.push(Visit::Leave { source: selected, inside_field, operation });
@@ -874,6 +882,9 @@ impl TypeChecker {
         }
         let owner = owner.clone();
         let selected = self.selected_callable_source(span, &owner, declaration)?;
+        if params.is_empty() && self.sum_reborrow_candidate(receiver, &return_type, selected.declaration()) {
+            return Some((owner, selected, ReceiverOperation::ReborrowSumPayload));
+        }
         if params.is_empty() && matches!(return_type.as_ref(), Type::Reference { mutable: true, inner }
             if !self.may_supply_call_borrow(inner))
             && matches!(selected.declaration().params.as_slice(), [p] if matches!(p.kind, verum_ast::FunctionParamKind::SelfRefMut))
