@@ -1,0 +1,26 @@
+// @test: typecheck-fail
+// @tier: 0
+// @level: L2
+// @tags: stdlib, term, app, closures
+// @expected-error: E312
+// @description: A command cannot keep a reference into a consumed terminal model.
+
+module terminal_model_temporary;
+mount core.term.app.{Model, Command};
+mount core.term.render.Frame;
+
+type Counter is { value: Int };
+
+implement Model for Counter {
+    type Msg = Int;
+    fn update(&mut self, msg: Int) -> Command<Int> { self.value = msg; Command.Noop }
+    fn view(&self, frame: &mut Frame) {}
+    fn init(&self) -> Command<Int> {
+        let value = &self.value;
+        Command.Perform(move || *value)
+    }
+}
+
+fn start<M: Model>(model: M) -> Command<M.Msg> { model.init() }
+
+fn invalid() -> Command<Int> { start(Counter { value: 73 }) }

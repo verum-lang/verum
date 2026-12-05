@@ -1,0 +1,53 @@
+// @test: run-interpreter
+// @tier: 0
+// @level: L2
+// @tags: stdlib, term, app, closures
+// @description: Commands retain an owned value or an external referent after the model is consumed.
+
+module terminal_model_commands;
+mount core.term.app.{Model, Command};
+mount core.term.render.Frame;
+
+type OwnedCounter is { value: Int };
+type ExternalCounter is { value: &Int };
+
+implement Model for OwnedCounter {
+    type Msg = Int;
+    fn update(&mut self, msg: Int) -> Command<Int> { self.value = msg; Command.Noop }
+    fn view(&self, frame: &mut Frame) {}
+    fn init(&self) -> Command<Int> {
+        let value = self.value;
+        Command.Perform(move || value)
+    }
+}
+
+implement Model for ExternalCounter {
+    type Msg = Int;
+    fn update(&mut self, msg: Int) -> Command<Int> { Command.Noop }
+    fn view(&self, frame: &mut Frame) {}
+    fn init(&self) -> Command<Int> {
+        let value = self.value;
+        Command.Perform(move || *value)
+    }
+}
+
+fn start<M: Model>(model: M) -> Command<M.Msg> { model.init() }
+
+fn execute(command: Command<Int>) -> Int {
+    match command {
+        Command.Perform(action) => action(),
+        _ => 0,
+    }
+}
+
+fn probe_owned() -> Int { execute(start(OwnedCounter { value: 73 })) }
+
+fn probe_external() -> Int {
+    let number = 73;
+    execute(start(ExternalCounter { value: &number }))
+}
+
+fn main() {
+    assert_eq(probe_owned(), 73);
+    assert_eq(probe_external(), 73);
+}
