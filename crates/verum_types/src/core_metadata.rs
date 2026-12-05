@@ -42,7 +42,8 @@ mod source_signature_wire;
 // Schema 37 records which first-class function inputs bind later domains and the result.
 // Schema 38 retains explicit purity contracts of first-class callable types.
 // Schema 39 enforces scoped input borrows when replaying protocol declarations.
-pub const CORE_METADATA_VERSION: u32 = 39;
+// Schema 40 checks receiver borrow contracts when replaying declarations.
+pub const CORE_METADATA_VERSION: u32 = 40;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";

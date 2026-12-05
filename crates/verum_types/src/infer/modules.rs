@@ -9404,11 +9404,11 @@ impl TypeChecker {
         &mut self,
         func: &verum_ast::FunctionDecl,
     ) -> Result<Option<Type>> {
-        self.check_function_with_scoped_inputs(func, &[])
+        self.check_function_with_scoped_inputs(func, &Default::default())
     }
 
     pub(super) fn check_function_with_scoped_inputs(
-        &mut self, func: &verum_ast::FunctionDecl, inherited: &[usize],
+        &mut self, func: &verum_ast::FunctionDecl, inherited: &verum_ast::source_signature::ScopedBorrowOperands,
     ) -> Result<Option<Type>> {
         // Skip functions gated by @cfg predicates that don't match the current platform.
         if !self.cfg_evaluator.should_include(&func.attributes) {
@@ -10578,6 +10578,9 @@ impl TypeChecker {
                             self.affine_tracker.bind_container("self", param_ty.clone(), param.span);
                         }
                         self.bind_parameter_origin("self", &param_ty, param.span)?;
+                        if scoped_inputs.contains(&i) {
+                            self.bind_scoped_name(&"self".into(), param.span)?;
+                        }
                         if matches!(param.kind, FunctionParamKind::SelfValueMut | FunctionParamKind::SelfOwnMut) {
                             self.ctx.env.mark_mutable_place("self");
                         }
@@ -17448,11 +17451,14 @@ impl TypeChecker {
                             Some(ReceiverLoanWrites::Fields(fields)) => Some(fields.as_slice()),
                             _ => None,
                         };
-                        let receiver_writes = borrow.map(|(expr, mutable, ty)| (expr, mutable, ty, fields));
                         if consumed_parameter {
                             tc.retain_consumed_parameter_writes(span, receiver, args, parameters)?;
                         } else {
                             let scoped = tc.selected_scoped_inputs(span)?;
+                            let bounded = borrowed_deref_target.is_none()
+                                && parameters.is_some_and(|params| params.len() == args.len())
+                                && tc.scoped_receiver_has_no_other_loans(span, parameters, &scoped)?;
+                            let receiver_writes = borrow.map(|(expr, mutable, ty)| (expr, mutable, ty, fields, bounded));
                             tc.retain_possible_call_writes(args, parameters, None, receiver_writes, &scoped)?;
                         }
                     }
@@ -20543,6 +20549,20 @@ impl TypeChecker {
             scheme.returned_value = self.with_source_signature_scope(&owner, |checker|
                 super::returned_values::returned_value(checker, source));
             scheme.callable_source = Some((owner.clone(), Shared::new(source.clone())));
+            // This path reconstitutes a method scheme for the selected generic
+            // implementation. Its borrow contract belongs to that protocol.
+            if let verum_ast::decl::ImplKind::Protocol { protocol, .. } = &implementation.kind
+                && self.protocol_checker.read().lookup_protocol(protocol_path)
+                    .and_then(|definition| definition.methods.get(&method_name))
+                    .and_then(|method| method.scope.as_ref()).is_some_and(|scope| !scope.scoped_inputs.is_empty())
+            {
+                let identity = self.with_source_signature_scope(&owner, |checker|
+                    checker.resolve_protocol_conformance_identity(protocol))?;
+                let inherited = self.protocol_scoped_inputs(&identity, &method_name);
+                if !inherited.is_empty() {
+                    scheme.inherited_scoped_inputs = Some(Shared::new(inherited));
+                }
+            }
             if let Type::Function { return_type, .. } = method_ty {
                 let result = self.resolve_method_output_projections(return_type, &resolved_ty, protocol_path);
                 verified_consumed_payload = self.consumed_source_field_result(&scheme, &resolved_ty, &result, span)

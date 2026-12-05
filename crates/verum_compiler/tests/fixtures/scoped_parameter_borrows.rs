@@ -28,7 +28,10 @@ fn scoped_borrows_survive_compiled_and_interface_only_publication() {
         let metadata = publish(&wire).unwrap();
         let signature = metadata.functions.get(&Text::from("archive.equalities.measure")).unwrap()
             .source_signature.as_ref().unwrap();
-        assert_eq!(verum_ast::source_signature::scoped_borrow_operands(signature).unwrap().as_slice(), &[1]);
+        assert_eq!(verum_ast::source_signature::scoped_borrow_operands(signature).unwrap().arguments.as_slice(), &[1]);
+        let mut named_only = bytes.clone();
+        named_only[6..8].copy_from_slice(&verum_vbc::format::SCOPED_BORROWS_VERSION.to_le_bytes());
+        assert!(verum_vbc::deserialize::deserialize_module_validated(&named_only).is_ok());
         for eager in [false, true] {
             for (ok, source) in [
                 (true, "fn go<W:archive.equalities.Writer>(s:&mut W)->Int{let a=[17_u8;2];s.send(&a[..])}"),
@@ -104,5 +107,51 @@ fn scoped_borrows_are_checked_at_the_implementation() {
         checker.register_primitives();
         let result = errors(&mut checker, source);
         assert!(result.is_empty(), "{source} {result:?}");
+    }
+}
+
+#[test]
+fn scoped_receiver_checks_survive_archive_dispatch_and_writes() {
+    let api = r#"module archive.equalities;
+        public type Writer is protocol {
+            fn send(@noescape &mut self, @noescape bytes:&[Byte])->Int;
+            fn flush(@noescape &mut self);
+        };
+        public type Stream is protocol extends Writer {};
+        public type Other is protocol { fn flush(&mut self); };
+        public type Peek is protocol { fn get(@noescape &self)->&Int; };
+    "#;
+    for interface in [false, true] {
+        let bytes = verum_vbc::serialize::serialize_module(&produce(api, interface)).unwrap();
+        let module = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+        let metadata = publish(&module).unwrap();
+        let mut older = bytes.clone();
+        older[6..8].copy_from_slice(&131u16.to_le_bytes());
+        let error = verum_vbc::deserialize::deserialize_module_validated(&older).unwrap_err();
+        assert!(error.to_string().contains("scoped receiver borrows require VBC 2.132"), "{error}");
+        let mut older = verum_types::core_metadata::encode_metadata(&metadata).unwrap();
+        older[8..12].copy_from_slice(&39u32.to_le_bytes());
+        assert!(verum_types::core_metadata::decode_metadata(&older).is_err());
+        for eager in [true, false] {
+            for (ok, source) in [
+                (true,"fn take<W:archive.equalities.Writer>(mut w:W)->W{w.flush();w}"),
+                (true,"fn take<W:archive.equalities.Stream>(mut w:W)->W{let b=[17_u8;2];w.send(&b[..]);w}"),
+                (true, "type Wrap<W:archive.equalities.Writer> is {public inner:W}; implement<W:archive.equalities.Writer> archive.equalities.Writer for Wrap<W>{fn flush(&mut self){self.inner.flush();} fn send(&mut self,b:&[Byte])->Int{self.inner.send(b)}} fn take<W:archive.equalities.Writer>(mut w:Wrap<W>)->Wrap<W>{w.flush();w}"),
+                (true, "fn take<P:archive.equalities.Peek>(s:&P)->&Int{s.get()}"),
+                (true, "fn take(s:&dyn archive.equalities.Peek)->&Int{s.get()}"),
+                (true, "type Saved is {public value:&Int}; implement archive.equalities.Peek for Saved {fn get(&self)->&Int{self.value}} fn take(a:&Int)->&Int{let s=Saved{value:a};s.get()}"),
+                (false,"type Saved is {public value:&Int}; implement archive.equalities.Peek for Saved {fn get(&self)->&Int{self.value}} fn take(a:&Int)->&Int{let n=7;let s=Saved{value:&n};s.get()}"),
+                (false,"type Saved is {public n:Int}; implement archive.equalities.Peek for Saved {fn get(&self)->&Int{&self.n}}"),
+                (false,"fn take<W:archive.equalities.Other>(mut w:W)->W{w.flush();w}"),
+                (false,"type Bad is {public n:Int,public saved:&Int}; implement archive.equalities.Writer for Bad { fn send(&mut self,b:&[Byte])->Int{0} fn flush(&mut self){self.saved=&self.n;} }"),
+                (false,"type Bad is {public saved:&Int}; implement archive.equalities.Writer for Bad { fn send(&mut self,b:&[Byte])->Int{0} fn flush(&mut self){let n=7;self.saved=&n;} }"),
+                (true,"type Pair is {public a:&Int,public b:&Int}; implement archive.equalities.Writer for Pair {fn send(&mut self,b:&[Byte])->Int{b.len()} fn flush(&mut self){let old=self.a;self.a=self.b;self.b=old;}} fn go(a:&Int,b:&Int)->&Int{let mut p=Pair{a:a,b:b};p.flush();p.a}"),
+                (false,"type Pair is {public a:&Int,public b:&Int}; implement archive.equalities.Writer for Pair {fn send(&mut self,b:&[Byte])->Int{b.len()} fn flush(&mut self){let old=self.a;self.a=self.b;self.b=old;}} fn go(a:&Int,c:Bool)->&Int{let n=7;let mut p=Pair{a:a,b:&n};if c{p.flush();}p.a}"),
+            ] {
+                let diagnostics = consumer_errors_in("client.scoped", &metadata, source, eager);
+                if ok { assert!(diagnostics.is_empty(), "{source} {diagnostics:?}"); }
+                else { assert!(diagnostics.iter().any(|error| error.starts_with("E312")), "{source} {diagnostics:?}"); }
+            }
+        }
     }
 }

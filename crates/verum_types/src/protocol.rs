@@ -607,8 +607,8 @@ pub struct ProtocolMethodScope {
     pub checks_consumed_result: bool,
     /// Source is available or its published declaration checked the receiver borrows of closed defaults.
     pub checked_receiver_borrows: bool,
-    /// Explicit operands whose borrowed storage can be used only during the call.
-    pub scoped_inputs: List<usize>,
+    /// Receiver and arguments whose borrowed storage can be used only during this call.
+    pub scoped_inputs: verum_ast::source_signature::ScopedBorrowOperands,
     /// An implementation of this static member can impose obligations on its owned arguments.
     pub checks_implementation_inputs: bool,
     pub result_factory: Option<FactoryForward>,

@@ -472,7 +472,7 @@ implement<W: Write> BufWriter<W> {
     }
 
     // Preserve the unwritten suffix for a retry, using the existing allocation.
-    fn discard_written(&mut self, written: Int) {
+    fn discard_written(@noescape &mut self, written: Int) {
         if written == 0 { return; }
         let remaining = self.buf.len() - written;
         let mut i = 0;
@@ -485,7 +485,7 @@ implement<W: Write> BufWriter<W> {
     }
 
     /// Internal buffer flush.
-    fn flush_buf(&mut self) -> IoResult<()> {
+    fn flush_buf(@noescape &mut self) -> IoResult<()> {
         if self.buf.len() == 0 {
             return Result.Ok(());
         }

@@ -1,6 +1,7 @@
 use super::TypeChecker;
 use crate::ty::{RecordReceiver, Type};
 use crate::{Result, TypeError};
+use verum_ast::source_signature::ScopedBorrowOperands;
 use verum_ast::{Pattern, PatternKind, Span, source_signature};
 use verum_common::{List, Text};
 
@@ -15,14 +16,18 @@ impl TypeChecker {
         let PatternKind::Ident { name, .. } = &pattern.kind else {
             return Err(TypeError::UnknownRecordOrigin { span });
         };
-        if self.ctx.env.scope_parameter_borrow(&name.name).is_none() {
+        self.bind_scoped_name(&name.name, span)
+    }
+
+    pub(super) fn bind_scoped_name(&mut self, name: &Text, span: Span) -> Result<()> {
+        if self.ctx.env.scope_parameter_borrow(name).is_none() {
             return Err(TypeError::UnknownRecordOrigin { span });
         }
-        self.current_function_params.remove(&name.name);
+        self.current_function_params.remove(name);
         Ok(())
     }
 
-    pub(super) fn protocol_scoped_inputs(&self, protocol: &Text, member: &Text) -> List<usize> {
+    pub(super) fn protocol_scoped_inputs(&self, protocol: &Text, member: &Text) -> ScopedBorrowOperands {
         self.protocol_checker.read().get_protocol_definition(protocol)
             .and_then(|protocol| protocol.methods.get(member))
             .and_then(|method| method.scope.as_ref())
@@ -32,20 +37,45 @@ impl TypeChecker {
     /// A callable's ABI type alone erases the promise. Only the selected
     /// declaration, including an open protocol's verified calling convention,
     /// can constrain what a call retains.
-    pub(super) fn selected_scoped_inputs(&self, call: Span) -> Result<List<usize>> {
+    pub(super) fn selected_scoped_inputs(&self, call: Span) -> Result<ScopedBorrowOperands> {
         if let Some(selected) = self.type_registry.bound_member(call) {
             return Ok(self.protocol_scoped_inputs(&selected.protocol, &selected.name));
         }
         let mut scoped = match self.type_registry.callable_declaration(call) {
             Some((_, declaration)) => source_signature::scoped_borrow_operands(declaration).map_err(invalid)?,
-            None => List::new(),
+            None => ScopedBorrowOperands::default(),
         };
-        for &index in self.type_registry.inherited_scoped_inputs(call) {
-            if !scoped.contains(&index) {
-                scoped.push(index);
+        if let Some(inherited) = self.type_registry.inherited_scoped_inputs(call) {
+            scoped.receiver |= inherited.receiver;
+            for &index in &inherited.arguments {
+                if !scoped.arguments.contains(&index) { scoped.arguments.push(index); }
             }
         }
         Ok(scoped)
+    }
+
+    /// An open method can rearrange every loan in its receiver. Its old
+    /// payload still bounds the new one if no other operand or context can
+    /// supply a new loan. Check the selected, instantiated call signature.
+    pub(super) fn scoped_receiver_has_no_other_loans(
+        &self, span: Span, parameters: Option<&[Type]>, scoped: &ScopedBorrowOperands,
+    ) -> Result<bool> {
+        if !scoped.receiver || !matches!(self.type_registry.lookup_call_target(span),
+            Some(Type::Function { contexts, .. }) if contexts.as_ref().is_none_or(|contexts| contexts.is_empty()))
+        {
+            return Ok(false);
+        }
+        let Some(parameters) = parameters else { return Ok(false) };
+        for (index, parameter) in parameters.iter().enumerate() {
+            let head = self.place_reference_head(parameter, span)?;
+            let independent = match &head {
+                Type::Reference { mutable: false, inner } | Type::CheckedReference { mutable: false, inner } =>
+                    scoped.arguments.contains(&index) && !self.carries_stored_loan(inner),
+                _ => !self.may_supply_call_borrow(&head),
+            };
+            if !independent { return Ok(false); }
+        }
+        Ok(true)
     }
 
     /// A scoped callee can return or store loans already held by the input.

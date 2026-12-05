@@ -547,10 +547,10 @@ public type Read is protocol {
 public type Write is protocol {
     // Write bytes from buffer.
     // Returns number of bytes written.
-    fn write(&mut self, @noescape buf: &[Byte]) -> IoResult<Int>;
+    fn write(@noescape &mut self, @noescape buf: &[Byte]) -> IoResult<Int>;
 
     // Flush any buffered data.
-    fn flush(&mut self) -> IoResult<()>;
+    fn flush(@noescape &mut self) -> IoResult<()>;
 
     // Write all bytes.
     //

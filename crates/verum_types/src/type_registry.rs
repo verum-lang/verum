@@ -81,7 +81,7 @@ struct CallTarget {
     ty: Type,
     unsafe_name: Option<Text>,
     declaration: Option<CallableDeclaration>,
-    inherited_scoped_inputs: Option<Shared<List<usize>>>,
+    inherited_scoped_inputs: Option<Shared<verum_ast::source_signature::ScopedBorrowOperands>>,
     explicit_inputs: StaticInputs,
     declared_receiver: Option<Type>,
     /// Concrete type on which the resolver selected the consuming source method.
@@ -709,9 +709,8 @@ impl TypeRegistry {
         self.call_targets.get(&span)?.declaration.as_ref()
     }
 
-    pub(crate) fn inherited_scoped_inputs(&self, span: Span) -> &[usize] {
-        self.call_targets.get(&span).and_then(|target| target.inherited_scoped_inputs.as_ref())
-            .map_or(&[], |slots| slots.as_slice())
+    pub(crate) fn inherited_scoped_inputs(&self, span: Span) -> Option<&verum_ast::source_signature::ScopedBorrowOperands> {
+        self.call_targets.get(&span)?.inherited_scoped_inputs.as_deref()
     }
 
     fn record_callable_safety(&mut self, span: Span, scheme: &crate::TypeScheme) {

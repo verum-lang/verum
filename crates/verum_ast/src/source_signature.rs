@@ -7,7 +7,7 @@
 mod semantic_identity;
 pub use semantic_identity::semantically_equal_signatures;
 mod scoped_borrows;
-pub use scoped_borrows::{scoped_borrow_operands, scoped_borrow_positions};
+pub use scoped_borrows::{ScopedBorrowOperands, scoped_borrow_operands, scoped_borrow_positions};
 mod callable_results;
 pub use callable_results::{checked_callable_results, needs_checked_callable_results, set_checked_callable_results};
 mod borrowed_callback_results;
@@ -89,6 +89,7 @@ pub struct SourceConstraintFeatures {
     pub callable_inputs: bool,
     pub pure_callables: bool,
     pub scoped_borrows: bool,
+    pub scoped_receiver: bool,
     pub consumed_factory_result: bool,
     pub receiver_writes: bool,
     pub borrowed_parameter_results: bool,
@@ -668,6 +669,7 @@ struct SignatureScan {
     uses_callable_inputs: bool,
     uses_pure_callables: bool,
     uses_scoped_borrows: bool,
+    uses_scoped_receiver: bool,
     uses_consumed_factory_result: bool,
     uses_receiver_writes: bool,
     uses_borrowed_parameter_results: bool,
@@ -711,6 +713,7 @@ impl SignatureScan {
             callable_inputs: self.uses_callable_inputs,
             pure_callables: self.uses_pure_callables,
             scoped_borrows: self.uses_scoped_borrows,
+            scoped_receiver: self.uses_scoped_receiver,
             consumed_factory_result: self.uses_consumed_factory_result,
             receiver_writes: self.uses_receiver_writes,
             borrowed_parameter_results: self.uses_borrowed_parameter_results,
@@ -751,6 +754,7 @@ impl SignatureScan {
             uses_callable_inputs: false,
             uses_pure_callables: false,
             uses_scoped_borrows: false,
+            uses_scoped_receiver: false,
             uses_consumed_factory_result: false,
             uses_receiver_writes: false,
             uses_borrowed_parameter_results: false,
@@ -1119,8 +1123,11 @@ impl Visitor for SignatureScan {
         self.nominal_depth -= 1;
     }
     fn visit_function(&mut self, function: &FunctionDecl) {
-        match scoped_borrow_positions(function, &[]) {
-            Ok(positions) => self.uses_scoped_borrows |= !positions.is_empty(),
+        match scoped_borrow_operands(function) {
+            Ok(operands) => {
+                self.uses_scoped_borrows |= !operands.is_empty();
+                self.uses_scoped_receiver |= operands.receiver;
+            }
             Err((_, message)) => self.fail(message),
         }
         let direct_nominal_method = std::mem::take(&mut self.direct_nominal_method);

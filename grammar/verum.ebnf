@@ -1099,7 +1099,7 @@ copattern_arm   = '.' , identifier , '=>' , expression ;
 
 param_list      = [ param , { ',' , param } , [ ',' ] ] ;
 param           = param_pattern | self_param ;
-(* Parameter attributes include @noescape on a named managed reference.
+(* Parameter attributes include @noescape on a named managed reference or a managed self receiver.
    It scopes the borrow to a synchronous call. An override inherits the
    protocol operand's promise. References stored in the referent retain
    their own lifetimes. *)

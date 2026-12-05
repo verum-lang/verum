@@ -298,7 +298,7 @@ pub struct TypeScheme {
     /// declaring module is retained by `callable_source`.
     pub(crate) protocol_implementation: Option<Span>,
     /// Explicit argument slots guaranteed by the selected protocol declaration.
-    pub(crate) inherited_scoped_inputs: Option<Shared<List<usize>>>,
+    pub(crate) inherited_scoped_inputs: Option<Shared<verum_ast::source_signature::ScopedBorrowOperands>>,
     /// Writes through the declared mutable receiver, in this callable's own body.
     pub(crate) receiver_writes: List<(Span, OverwriteProjection)>,
     /// Conditional overwrites of named arguments forwarded by this source function.
@@ -1542,27 +1542,42 @@ pub(crate) type RecordFieldOrigins = Map<Text, RecordFieldOrigin>;
 
 #[derive(Clone, Debug)]
 pub(crate) struct RecordFieldOrigin {
+    /// A call on the enclosing record can move an old loan between fields,
+    /// including on a branch whose lexical environment has since been popped.
+    precision: Shared<std::sync::atomic::AtomicU8>,
     origins: List<crate::ty::RecordReceiver>,
-    address: Option<(crate::ty::RecordReceiver, Shared<std::sync::atomic::AtomicBool>)>,
+    address: Option<crate::ty::RecordReceiver>,
 }
 
 impl RecordFieldOrigin {
+    const FIELD_BOUNDS: u8 = 1;
+    const EXACT_ADDRESS: u8 = 2;
+
     pub(crate) fn new(
         origins: List<crate::ty::RecordReceiver>,
         address: Option<crate::ty::RecordReceiver>,
     ) -> Self {
         Self {
+            precision: Shared::new(std::sync::atomic::AtomicU8::new(
+                if address.is_some() { Self::EXACT_ADDRESS } else { Self::FIELD_BOUNDS })),
             origins,
-            address: address.map(|place| (place, Shared::new(std::sync::atomic::AtomicBool::new(true)))),
+            address,
         }
     }
 
     fn referent(&self) -> Option<&crate::ty::RecordReceiver> {
-        let (place, valid) = self.address.as_ref()?;
-        valid.load(std::sync::atomic::Ordering::Relaxed).then_some(place)
+        (self.precision.load(std::sync::atomic::Ordering::Relaxed) == Self::EXACT_ADDRESS)
+            .then(|| self.address.as_ref()).flatten()
+    }
+
+    fn forget_separate_bounds(&self) {
+        self.precision.store(0, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub(crate) fn merge(&mut self, other: &Self) {
+        if other.precision.load(std::sync::atomic::Ordering::Relaxed) < Self::FIELD_BOUNDS {
+            self.forget_separate_bounds();
+        }
         if self.referent() != other.referent() {
             self.invalidate_address();
             self.address = None;
@@ -1576,9 +1591,7 @@ impl RecordFieldOrigin {
 
     /// A write in a cloned flow scope can replace the field before the paths rejoin.
     fn invalidate_address(&self) {
-        if let Some((_, valid)) = &self.address {
-            valid.store(false, std::sync::atomic::Ordering::Relaxed);
-        }
+        self.precision.fetch_min(Self::FIELD_BOUNDS, std::sync::atomic::Ordering::Relaxed);
     }
 }
 
@@ -2344,6 +2357,20 @@ impl TypeEnv {
         }
     }
 
+    /// A bounded mutation can exchange the old contents of inline fields.
+    /// Preserve their union, and discard exact addresses on every flow path.
+    pub(crate) fn preserve_scoped_receiver_bounds(&mut self, destination: &crate::ty::RecordReceiver) -> bool {
+        let Some(old) = self.exchanged_place_origins(destination, true) else { return false };
+        if destination.fields.is_empty() {
+            let owner = std::iter::successors(Some(&*self), |scope| scope.parent.as_deref())
+                .flat_map(|scope| scope.record_places.values()).find(|place| place.id == Some(destination.binding));
+            if let Some(ReferenceOrigin::OwnedRecord { fields, .. }) = owner.and_then(|place| place.reference.as_ref()) {
+                for field in fields.values() { field.forget_separate_bounds(); }
+            }
+        }
+        self.insert_owned_slot_origins(destination, &old)
+    }
+
     pub(crate) fn insert_owned_slot_origins(
         &mut self,
         destination: &crate::ty::RecordReceiver,
@@ -2645,7 +2672,9 @@ impl TypeEnv {
                     Some(ReferenceOrigin::Exact(origin) | ReferenceOrigin::Interior(origin)) => List::from_iter([origin.clone()]),
                     Some(ReferenceOrigin::Candidates(origins) | ReferenceOrigin::BorrowBounds(origins) | ReferenceOrigin::OwnedPayload(origins)) => List::from(origins.as_ref()),
                     Some(ReferenceOrigin::OwnedRecord { origins, fields }) => source.fields.first()
-                        .and_then(|field| fields.get(field)).map(|field| field.origins.clone())
+                        .and_then(|field| fields.get(field))
+                        .filter(|field| field.precision.load(std::sync::atomic::Ordering::Relaxed) >= RecordFieldOrigin::FIELD_BOUNDS)
+                        .map(|field| field.origins.clone())
                         .unwrap_or_else(|| origins.clone()),
                     Some(ReferenceOrigin::Parameter(_)) => match place.scoped_input_payload.map(StoredRead::Exchanged).unwrap_or(read) {
                         StoredRead::CollectionElement => List::new(),
