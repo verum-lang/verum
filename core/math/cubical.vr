@@ -189,11 +189,11 @@ public fn connection_or<A>(a: A, b: A, p: Path<A>(a, b), i: I, j: I) -> A {
 
 /// A square in type A: a function I → I → A with specified boundary.
 public type Square<A>(
+    a00: A, a01: A, a10: A, a11: A,
     top: Path<A>(a00, a01),
     bottom: Path<A>(a10, a11),
     left: Path<A>(a00, a10),
     right: Path<A>(a01, a11),
-    a00: A, a01: A, a10: A, a11: A,
 ) is {
     fill: fn(I, I) -> A,
     @verify(formal)
