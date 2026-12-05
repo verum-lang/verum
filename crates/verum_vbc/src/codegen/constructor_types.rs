@@ -1054,6 +1054,17 @@ impl VbcCodegen {
 
     pub(super) fn bind_declared_operand(&self, function: &FunctionInfo, index: usize, formal: &TypeRef,
         actual: &TypeRef, bindings: &mut TypeSubstitution) -> Option<()> {
+        if let (TypeRef::Rank2Function { is_async: true, type_param_count, params, return_type, contexts },
+            TypeRef::Rank2Function { is_async: false, .. }) = (formal, actual)
+        {
+            // An owned eager function satisfies an async-capable callable allowance.
+            // Match its entire scoped signature together so its local binders stay rigid.
+            let eager = TypeRef::Rank2Function {
+                is_async: false, type_param_count: *type_param_count, params: params.clone(),
+                return_type: return_type.clone(), contexts: contexts.clone(),
+            };
+            return self.bind_source_declaration(&eager, actual, bindings).then_some(());
+        }
         let slice = self.declared_slice_argument_type(formal, actual);
         let slice_formal = slice.as_ref().and_then(|_| self.expand_declared_alias(formal.clone()));
         let formal = slice_formal.as_ref().unwrap_or(formal);

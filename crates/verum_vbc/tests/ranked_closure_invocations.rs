@@ -12,6 +12,49 @@ use verum_vbc::{
 mod fixture;
 use fixture::{SOURCE, compile};
 
+#[test]
+fn a_synchronous_ranked_function_can_be_passed_to_an_async_capable_parameter() {
+    let source = SOURCE.replace(
+        "public fn family<A>(increment: Int)",
+        "fn store<A>(step: async fn<R>(Reducer<A, R>) -> Reducer<A, R>) -> Family<A> { Family { step } }\npublic fn family<A>(increment: Int)",
+    ).replace(
+        "Family { step: move |sink| { unsafe { CALLS += increment; }; sink } }",
+        "store<A>(move |sink| { unsafe { CALLS += increment; }; sink })",
+    );
+    let source = compile(&source);
+    let restored = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+    for module in [source, restored] {
+        let entry = module.find_function_by_name("ranked.probe").unwrap();
+        let result = Interpreter::new(module.into())
+            .execute_function(entry)
+            .unwrap();
+        assert_eq!(result.try_as_i64(), Some(73));
+    }
+}
+
+#[test]
+fn ranked_arguments_keep_their_allowance_and_bound_variables() {
+    let eager = "fn<R>(R, T) -> R";
+    let open = "async fn<R>(R, T) -> R";
+    for (expected, supplied) in [
+        (eager, open),
+        (open, "fn<R>(R, T) -> T"),
+        (open, "fn<R, S>(R, T) -> R"),
+        (open, "fn<R>(T, T) -> R"),
+        ("&mut async fn<R>(R, T) -> R", "&mut fn<R>(R, T) -> R"),
+    ] {
+        let source = format!(
+            "fn accept<T>(op: {expected}) -> Int {{ 73 }}\n\
+             fn forward<T>(op: {supplied}) -> Int {{ accept<T>(op) }}"
+        );
+        let error = fixture::checked_compile(&source).unwrap_err();
+        assert!(
+            error.to_string().contains("source argument evidence"),
+            "{expected} from {supplied}: {error}"
+        );
+    }
+}
+
 fn function(async_: bool, args: Vec<TypeRef>, result: TypeRef) -> TypeRef {
     TypeRef::Function {
         is_async: async_,
@@ -145,6 +188,26 @@ fn a_ranked_field_requires_a_universal_producer_and_a_consistent_specialization(
         contexts: Default::default(),
     };
     let fixed = function(false, vec![int.clone()], int.clone());
+    let mut scoped = family.clone();
+    let TypeRef::Rank2Function { contexts, .. } = &mut scoped else {
+        unreachable!()
+    };
+    contexts.push(verum_vbc::types::ContextRef(0));
+    assert!(
+        module
+            .callable_invocation_arguments(&scoped, &fixed)
+            .is_err()
+    );
+    let mut with_context = fixed.clone();
+    let TypeRef::Function { contexts, .. } = &mut with_context else {
+        unreachable!()
+    };
+    contexts.push(verum_vbc::types::ContextRef(0));
+    assert!(
+        module
+            .callable_invocation_arguments(&scoped, &with_context)
+            .is_ok()
+    );
     assert!(module.validate_callable_contract(&fixed, &family).is_err());
     assert!(
         module
