@@ -6,8 +6,12 @@ use verum_modules::{ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from
 use verum_types::TypeChecker;
 
 fn errors(source: &str, providers: &[(&str, &str)]) -> List<Text> {
+    errors_in("cog", source, providers)
+}
+
+fn errors_in(client: &str, source: &str, providers: &[(&str, &str)]) -> List<Text> {
     let mut registry = ModuleRegistry::new();
-    for (owner, body) in providers.iter().chain(std::iter::once(&("cog", source))) {
+    for (owner, body) in providers.iter().chain(std::iter::once(&(client, source))) {
         let id = registry.allocate_id();
         let file = FileId::new(id.as_u32());
         let ast = VerumParser::new().parse_module_str(body, file).expect("grammar");
@@ -17,12 +21,12 @@ fn errors(source: &str, providers: &[(&str, &str)]) -> List<Text> {
         info.exports = exports;
         registry.register(info);
     }
-    let module = registry.get_by_path("cog").unwrap();
+    let module = registry.get_by_path(client).unwrap();
     let mut checker = TypeChecker::with_minimal_context();
     checker.register_builtins();
     checker.register_primitives();
     checker.set_module_registry_direct(registry.clone());
-    checker.set_current_module_path("cog");
+    checker.set_current_module_path(client);
     let mut errors: List<Text> = checker.prepare_module_declarations(&module.ast)
         .into_iter().map(|error| format!("{error:?}").into()).collect();
     for item in &module.ast.items {
@@ -250,6 +254,8 @@ fn clone_creates_a_value_while_copying_into_storage_requires_a_declared_method()
 #[test]
 fn formatter_radix_helper_is_visible_only_inside_core() {
     let providers = [
+        ("core.prelude", "public mount core.collections.list.List;"),
+        ("core.collections.list", include_str!("../../../core/collections/list.vr")),
         ("core.base.maybe", include_str!("../../../core/base/maybe.vr")),
         ("core.base.result", include_str!("../../../core/base/result.vr")),
         ("core.base.ordering", include_str!("../../../core/base/ordering.vr")),
@@ -258,7 +264,10 @@ fn formatter_radix_helper_is_visible_only_inside_core() {
     let client = "mount core.base.protocols.TextFormatter; fn render(out: &mut TextFormatter) {";
     let public = errors(&format!("{client} let _ = out.write_int(31); }}"), &providers);
     assert!(public.is_empty(), "{public:?}");
-    let restricted = errors(&format!("{client} let _ = out.write_int_base(31, 16, false); }}"), &providers);
+    let radix = format!("{client} let _ = out.write_int_base(31, 16, false); }}");
+    let internal = errors_in("core.format_client", &radix, &providers);
+    assert!(internal.is_empty(), "{internal:?}");
+    let restricted = errors(&radix, &providers);
     assert!(restricted.iter().any(|error| error.contains("MethodNotFound") && error.contains("write_int_base")), "{restricted:?}");
 }
 
