@@ -60,7 +60,7 @@ impl Heap {
         value: Value,
         expected: &TypeRef,
     ) -> InterpreterResult<Option<CallableOwner>> {
-        self.check_callable(module, value, expected, true)
+        self.check_callable(module, value, expected, true).map(|(owner, _)| owner)
     }
 
     /// A persistent registration can retain an owned environment or store a
@@ -83,12 +83,12 @@ impl Heap {
     /// Invocation borrows a live environment. Only copying or destroying a
     /// captured environment needs its producer's independent owner counter.
     pub(crate) fn validate_callable_call(&self, module: &VbcModule, value: Value, expected: &TypeRef)
-        -> InterpreterResult<()> {
-        self.check_callable(module, value, expected, false).map(|_| ())
+        -> InterpreterResult<List<TypeRef>> {
+        self.check_callable(module, value, expected, false).map(|(_, witnesses)| witnesses)
     }
 
     fn check_callable(&self, module: &VbcModule, value: Value, expected: &TypeRef, needs_owner: bool)
-        -> InterpreterResult<Option<CallableOwner>> {
+        -> InterpreterResult<(Option<CallableOwner>, List<TypeRef>)> {
         let (function, witnesses, captures, owner) = if value.is_func_ref() {
             (value.as_func_id(), &[][..], 0, None)
         } else if value.is_regular_ptr() {
@@ -133,9 +133,9 @@ impl Heap {
         };
         let producer = module.resolve_callable_producer(function, captures, witnesses)
             .map_err(|message| invalid(&message))?;
-        module.validate_callable_contract(&producer.signature, expected)
+        let invocation = module.callable_invocation_arguments(&producer.signature, expected)
             .map_err(|message| invalid(&message))?;
-        Ok(owner)
+        Ok((owner, invocation))
     }
 
     /// Untyped source operations can use only an actual owned producer receipt,

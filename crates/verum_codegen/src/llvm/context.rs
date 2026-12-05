@@ -197,6 +197,7 @@ pub enum CaptureKind {
 #[derive(Clone)]
 pub(super) struct CallableProducer {
     pub target: verum_vbc::module::FunctionId,
+    pub lexical: verum_common::List<verum_vbc::TypeRef>,
     pub owned_captures: Option<verum_common::Shared<verum_common::List<verum_vbc::TypeRef>>>,
     pub captured: super::callable_entries::Inputs,
 }
@@ -1357,9 +1358,11 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     pub(super) fn producer_signature(&self, producer: &CallableProducer) -> Result<verum_vbc::TypeRef> {
         let module = self.vbc_module.or_internal("native callable producer requires a VBC module")?;
         let captures = producer.owned_captures.as_ref().map_or(0, |types| types.len());
-        let declared = module.resolve_callable_producer(producer.target, captures, &[])
+        let declared = module.resolve_callable_producer(producer.target, captures, &producer.lexical)
             .map_err(LlvmLoweringError::unsupported)?;
-        self.resolve_declared_function(declared.function)?;
+        if declared.function.invocation_type_params == 0 {
+            self.resolve_declared_function(declared.function)?;
+        }
         Ok(declared.signature)
     }
 
@@ -1373,7 +1376,7 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
     }
 
     pub(super) fn record_selected_callable(&mut self, register: Reg, target: verum_vbc::module::FunctionId) {
-        self.record_callable_producer(register, CallableProducer { target, owned_captures: None, captured: Default::default() });
+        self.record_callable_producer(register, CallableProducer { target, lexical: Default::default(), owned_captures: None, captured: Default::default() });
     }
 
     pub(super) fn clear_callable_producers(&mut self) {

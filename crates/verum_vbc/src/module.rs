@@ -2825,6 +2825,7 @@ impl VbcModule {
                     has_source_body: false,
                     owned_value_parameters: false,
                     closure_capture_count: None,
+                    invocation_type_params: 0,
                     value_uses: None,
                     semantic_params: None,
                     semantic_return: None,
@@ -3765,6 +3766,10 @@ pub struct FunctionDescriptor {
     /// None denotes an ordinary function. Names never establish this layout.
     #[serde(default)]
     pub closure_capture_count: Option<u16>,
+    /// Tail of the parameter roster quantified by this closure. The remaining
+    /// prefix comes from the enclosing function when the environment is formed.
+    #[serde(default)]
+    pub invocation_type_params: u16,
     /// Body-sealed production facts, without ownership/cleanup authorization.
     #[serde(default)]
     pub value_uses: Option<crate::value_use::ValueUsePlan>,
@@ -4059,6 +4064,7 @@ impl Default for FunctionDescriptor {
             has_source_body: false,
             owned_value_parameters: false,
             closure_capture_count: None,
+            invocation_type_params: 0,
             value_uses: None,
             semantic_params: None,
             semantic_return: None,
@@ -4170,13 +4176,29 @@ impl FunctionDescriptor {
     /// Reconstruct a complete callable only from retained source facts.
     pub fn semantic_callable_signature(&self) -> Option<TypeRef> {
         if self.is_generator || !self.contexts.is_empty() { return None; }
-        Some(TypeRef::Function {
+        let signature = TypeRef::Function {
             is_async: self.properties.contains(PropertySet::ASYNC),
             params: self.semantic_parameter_types()?.iter()
                 .skip(usize::from(self.closure_capture_count.is_some()))
                 .cloned().collect::<Option<_>>()?,
             return_type: Box::new(self.semantic_return.clone()?),
             contexts: Default::default(),
+        };
+        let local = usize::from(self.invocation_type_params);
+        if local == 0 { return Some(signature); }
+        let prefix = self.type_params.len().checked_sub(local)?;
+        let mut scope = crate::mono::TypeSubstitution::empty();
+        for parameter in &self.type_params[..prefix] {
+            let lifted = parameter.id.0.checked_add(self.invocation_type_params)?;
+            scope.bind(parameter.id, TypeRef::Generic(crate::types::TypeParamId(lifted)));
+        }
+        for (slot, parameter) in self.type_params[prefix..].iter().enumerate() {
+            scope.bind(parameter.id, TypeRef::Generic(crate::types::TypeParamId(slot as u16)));
+        }
+        let TypeRef::Function { is_async, params, return_type, contexts } =
+            scope.apply(&signature).ok()? else { return None; };
+        Some(TypeRef::Rank2Function {
+            type_param_count: self.invocation_type_params, is_async, params, return_type, contexts,
         })
     }
 
@@ -5537,6 +5559,7 @@ mod precompile_extension_tests {
             has_source_body: false,
             owned_value_parameters: false,
             closure_capture_count: None,
+            invocation_type_params: 0,
             explicit_type_param_ids: Vec::new(),
             id: FunctionId(0),
             name: m.intern_string("hello"),
@@ -5602,6 +5625,7 @@ mod precompile_extension_tests {
             has_source_body: false,
             owned_value_parameters: false,
             closure_capture_count: None,
+            invocation_type_params: 0,
             explicit_type_param_ids: Vec::new(),
             id: FunctionId(0),
             name: m.intern_string("syscall_x"),

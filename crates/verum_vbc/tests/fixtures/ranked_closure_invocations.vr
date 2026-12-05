@@ -1,0 +1,17 @@
+public type Reducer<A, R> is fn(R, A) -> R;
+public type Family<A> is { step: async fn<R>(Reducer<A, R>) -> Reducer<A, R> };
+static mut CALLS: Int = 0;
+public fn family<A>(increment: Int) -> Family<A> {
+    Family { step: move |sink| { unsafe { CALLS += increment; }; sink } }
+}
+fn sum(total: Int, item: Int) -> Int { total + item }
+fn flip(seen: Bool, item: Int) -> Bool { seen || item == 7 }
+fn probe() -> Int {
+    unsafe { CALLS = 0; }
+    let both = family<Int>(7);
+    let copy = both;
+    let numbers: Reducer<Int, Int> = (both.step)(sum);
+    let flags: Reducer<Int, Bool> = (copy.step)(flip);
+    if numbers(61, 12) == 73 && flags(false, 7) && unsafe { CALLS == 14 } { 73 } else { 0 }
+}
+fn main() -> Int { probe() }

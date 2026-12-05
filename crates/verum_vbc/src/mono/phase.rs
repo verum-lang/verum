@@ -297,6 +297,12 @@ impl MonomorphizationPhase {
         // discovered. Graph deduplication terminates ordinary recursion;
         // record_instantiation enforces the existing type-depth budget.
         let mut graph = graph.clone();
+        let limit = self.config.max_instantiations;
+        let mut ranked = super::RankedClosureSites::collect(&user_module, limit)?;
+        let mut ranked_count = (0, 0);
+        if let Some(sites) = &ranked {
+            sites.record(&user_module, &mut graph, limit, &mut ranked_count)?;
+        }
         let mut specialized = Vec::new();
         let mut rounds = 0;
         loop {
@@ -332,6 +338,10 @@ impl MonomorphizationPhase {
                             message: format!("specialized body decode failed: {error:?}"),
                         }
                     })?;
+                if let Some(sites) = &mut ranked {
+                    sites.observe(&user_module, &instructions, 0, limit)?;
+                    sites.record(&user_module, &mut graph, limit, &mut ranked_count)?;
+                }
                 super::discovery::discover_with_limit(&user_module, &instructions, 0, &mut graph,
                     self.config.max_instantiations)?;
             }

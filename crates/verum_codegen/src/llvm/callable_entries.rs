@@ -18,6 +18,7 @@ pub(super) type Inputs = List<(Reg, usize)>;
 #[derive(Clone, PartialEq, Eq, Hash)]
 struct Formation {
     function: FunctionId,
+    lexical: List<TypeRef>,
     owned: Option<List<TypeRef>>,
     captured: Inputs,
 }
@@ -26,6 +27,7 @@ struct Formation {
 pub(super) struct CallableEntries<'ctx> {
     pub registry: Option<super::callable_registry::Registry<'ctx>>,
     pub(super) ffi_callbacks: Map<(FunctionId, List<CType>, CType), FunctionValue<'ctx>>,
+    pub ranked: List<verum_vbc::mono::RankedFormation>,
     formations: List<CallableProducer>,
     by_formation: Map<Formation, usize>,
     entries: Map<(FunctionId, Inputs, List<Reg>), FunctionValue<'ctx>>,
@@ -41,6 +43,7 @@ impl<'ctx> CallableEntries<'ctx> {
     pub(super) fn intern(&mut self, producer: CallableProducer) -> usize {
         let key = Formation {
             function: producer.target,
+            lexical: producer.lexical.clone(),
             owned: producer.owned_captures.as_deref().cloned(),
             captured: producer.captured.clone(),
         };

@@ -1693,8 +1693,12 @@ impl<'a> Deserializer<'a> {
  })?;
 
  let flags = decode_u8(self.data, &mut self.offset)?;
- if flags & !0x3f != 0 {
+ if flags & !0x7f != 0 {
      return Err(VbcError::Deserialization("unknown function descriptor flags".into()));
+ }
+ let has_invocation_binders = flags & 0x40 != 0;
+ if has_invocation_binders && !self.header.as_ref().is_some_and(|h| h.version_minor >= crate::format::RANKED_CLOSURE_VERSION) {
+     return Err(VbcError::Deserialization("locally quantified closure requires VBC minor 128".into()));
  }
  let owned_value_parameters = flags & 0x10 != 0;
  let has_closure_environment = flags & 0x20 != 0;
@@ -1721,6 +1725,13 @@ impl<'a> Deserializer<'a> {
  let closure_capture_count = if has_closure_environment {
      Some(decode_u16(self.data, &mut self.offset)?)
  } else { None };
+ let invocation_type_params = if has_invocation_binders {
+     let count = decode_u16(self.data, &mut self.offset)?;
+     if count == 0 || !has_closure_environment {
+         return Err(VbcError::Deserialization("invalid locally quantified closure roster".into()));
+     }
+     count
+ } else { 0 };
 
  // Type parameters — same bound as type-descriptor's
  // type_params, since both describe the same generic
@@ -2114,6 +2125,7 @@ impl<'a> Deserializer<'a> {
  has_source_body,
  owned_value_parameters,
  closure_capture_count,
+ invocation_type_params,
  semantic_params,
  semantic_return,
  source_signature,

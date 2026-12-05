@@ -90,6 +90,10 @@ impl ValueUsePlan {
             encoded.extend_from_slice(b"verum.closure-environment/1\0");
             encoded.extend_from_slice(&captures.to_le_bytes());
         }
+        if descriptor.invocation_type_params != 0 {
+            encoded.extend_from_slice(b"verum.closure-quantifiers/1\0");
+            encoded.extend_from_slice(&descriptor.invocation_type_params.to_le_bytes());
+        }
         Some(*blake3::hash(&encoded).as_bytes())
     }
     /// Any semantic signature rewrite needs an explicit producer revalidation.

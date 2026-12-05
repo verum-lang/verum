@@ -169,6 +169,9 @@ pub fn module_instantiations(module: &VbcModule) -> Result<InstantiationGraph, M
         };
         discover_with_limit(module, body, function.func_id_base, &mut graph, limit)?;
     }
+    if let Some(sites) = super::RankedClosureSites::collect(module, limit)? {
+        sites.record(module, &mut graph, limit, &mut (0, 0))?;
+    }
     Ok(graph)
 }
 

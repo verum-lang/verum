@@ -7,6 +7,7 @@ use verum_llvm::module::Module;
 mod ffi_callback;
 mod x25519;
 mod structural_context;
+mod ranked_closure;
 use verum_llvm::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum};
 use verum_llvm::values::{BasicMetadataValueEnum, BasicValue, BasicValueEnum, FunctionValue, IntValue, PointerValue};
 use verum_llvm::{AtomicOrdering, AtomicRMWBinOp, FloatPredicate, IntPredicate};
@@ -2462,13 +2463,17 @@ fn build_fptosi_sat_i64<'ctx>(
 /// no register value or unexecuted runtime condition is used as evidence.
 pub(super) fn native_capture_admission(
     module: &verum_vbc::VbcModule,
+    target: u32,
     captures: Option<&[Option<TypeRef>]>,
     count: usize,
     lexical_types: &[TypeRef],
 ) -> std::result::Result<(), verum_common::Text> {
     module.validate_closure_captures(captures, count, Clone::clone)
         .map_err(verum_common::Text::from)?;
-    if lexical_types.is_empty() {
+    let id = module.resolve_band_id(target).unwrap_or(FunctionId(target));
+    if module.get_function(id).is_some_and(|f| f.invocation_type_params != 0) {
+        module.resolve_callable_producer(id, count, lexical_types).map(|_| ())
+    } else if lexical_types.is_empty() {
         Ok(())
     } else {
         Err("native callable requires an exact lexical specialization".into())
@@ -2527,7 +2532,21 @@ fn compatible_stored_targets(ctx: &FunctionContext<'_, '_>, expected: &TypeRef,
                         verum_vbc::types::TypeKind::Record | verum_vbc::types::TypeKind::Sum)))) { continue; }
         targets.push(u64::from(declaration.id.0) + 1);
     }
+    targets.extend(ranked_closure::compatible(ctx, expected, arguments.is_some()));
     Ok(targets)
+}
+
+fn call_ordinary_closure<'ctx>(
+    ctx: &FunctionContext<'_, 'ctx>,
+    callable: Reg,
+    carrier: PointerValue<'ctx>,
+    args: &verum_vbc::instruction::RegRange,
+    words: &[IntValue<'ctx>],
+) -> Result<IntValue<'ctx>> {
+    if let Some(value) = call_indexed_callback(ctx, callable, carrier, args, words)? {
+        return Ok(value);
+    }
+    RuntimeLowering::new(ctx.llvm_context()).lower_call_closure(ctx.builder(), carrier, words)
 }
 
 /// Keep a writable element cell available for whole-place assignment. Its
@@ -3810,10 +3829,14 @@ fn lower_instruction_impl<'ctx>(
                     "closure_arg",
                 )?);
             }
-            let result = if let Some(result) = call_indexed_callback(ctx, *closure, closure_ptr, args, &call_args)? {
-                result
-            } else {
-                RuntimeLowering::new(ctx.llvm_context()).lower_call_closure(ctx.builder(), closure_ptr, &call_args)?
+            let ranked = match instr {
+                Instruction::CallClosureTyped { type_ref, .. } =>
+                    ranked_closure::call(ctx, *closure, closure_ptr, type_ref, args, &call_args)?,
+                _ => None,
+            };
+            let result = match ranked {
+                Some(result) => result,
+                None => call_ordinary_closure(ctx, *closure, closure_ptr, args, &call_args)?,
             };
             ctx.set_register(dst.0, result.into());
             // Mark dst register based on the closure's tracked return type.
@@ -3834,7 +3857,7 @@ fn lower_instruction_impl<'ctx>(
         } => {
             let vbc_mod = ctx.vbc_module().or_internal("NewClosure requires VBC module")?;
             if let Err(message) = native_capture_admission(
-                vbc_mod, capture_types.as_deref(), captures.len(), lexical_types,
+                vbc_mod, *func_id, capture_types.as_deref(), captures.len(), lexical_types,
             ) {
                 // Refuse on the executing path, including an erased generic
                 // body. A lowering error can be converted into a fallback
@@ -3918,26 +3941,35 @@ fn lower_instruction_impl<'ctx>(
                     ).into()));
                 }
             };
-            if !func_desc.type_params.is_empty() {
+            let ranked = func_desc.invocation_type_params != 0;
+            if !ranked && !func_desc.type_params.is_empty() {
                 emit_runtime_abort(ctx, "native callable has missing lexical witnesses", "closure_witness")?;
                 ctx.builder().build_unreachable().or_llvm_err()?;
                 return Ok(());
             }
-            let llvm_fn = ctx.resolve_declared_function(func_desc)?;
             let mut captured_callables = super::callable_entries::Inputs::new();
             if let Some(entries) = ctx.callable_entries {
                 for (index, (reg, declared)) in captures.iter()
                     .zip(capture_types.iter().flatten()).enumerate() {
-                    if let Some(signature @ TypeRef::Function { .. }) = declared.as_ref() {
+                    if let Some(signature @ (TypeRef::Function { .. } | TypeRef::Rank2Function { .. })) = declared.as_ref() {
                         ctx.require_callable_copy(*reg, signature)?;
                         let actual = ctx.callable_producer(*reg).or_internal("capture lost its producer")?;
                         captured_callables.push((Reg(index as u16), entries.borrow_mut().intern(actual)));
                     }
                 }
             }
-            let llvm_fn = if let Some(entries) = ctx.callable_entries {
-                entries.borrow_mut().select(ctx.get_module(), func_desc, llvm_fn, captured_callables.clone(), Default::default())?
-            } else { llvm_fn };
+            let llvm_fn = if ranked {
+                let arity = func_desc.callable_parameter_count()
+                    .or_internal("ranked closure requires its declared arity")?;
+                ranked_closure::unapplied_entry(ctx, arity)?
+            } else {
+                let original = ctx.resolve_declared_function(func_desc)?;
+                if let Some(entries) = ctx.callable_entries {
+                    entries.borrow_mut().select(ctx.get_module(), func_desc, original, captured_callables.clone(), Default::default())?
+                } else {
+                    original
+                }
+            };
 
             func_desc.validate_closure_environment(captures.len())
                 .map_err(LlvmLoweringError::UnprovenCallableEnvironment)?;
@@ -4084,14 +4116,19 @@ fn lower_instruction_impl<'ctx>(
             ctx.set_closure_return_type(dst.0, func_desc.return_type.clone());
             if owned_declarations.is_some() {
                 ctx.record_callable_producer(*dst, super::context::CallableProducer {
-                    target: func_desc.id, owned_captures: owned_declarations, captured: captured_callables,
+                    target: func_desc.id, lexical: lexical_types.iter().cloned().collect(), owned_captures: owned_declarations, captured: captured_callables,
                 });
             } else if captures.is_empty() {
-                ctx.record_selected_callable(*dst, func_desc.id);
+                ctx.record_callable_producer(*dst, super::context::CallableProducer {
+                    target: func_desc.id, lexical: lexical_types.iter().cloned().collect(),
+                    owned_captures: None, captured: Default::default(),
+                });
             }
+            let token = if ranked { ranked_closure::formation_token(ctx, func_desc.id, lexical_types)? }
+                else { u64::from(func_desc.id.0) + 1 };
             if let Some(producer) = ctx.callable_producer(*dst) {
                 if let Some(registry) = registry {
-                    let id = ctx.types().i64_type().const_int(u64::from(producer.target.0) + 1, false);
+                    let id = ctx.types().i64_type().const_int(token, false);
                     let adapter = callable_lifecycle::adapter(ctx, &producer)?;
                     ctx.builder().build_call(registry.issue, &[closure_ptr.into(), id.into(), adapter.into()], "").or_llvm_err()?;
                 }
@@ -4099,7 +4136,7 @@ fn lower_instruction_impl<'ctx>(
             } else if let Some(registry) = registry {
                 // An environment with shared borrows may execute while live.
                 // Its receipt cannot authorize ownership of captured values.
-                let id = ctx.types().i64_type().const_int((u64::from(func_desc.id.0) + 1) | (1 << 63), false);
+                let id = ctx.types().i64_type().const_int(token | (1 << 63), false);
                 ctx.builder().build_call(registry.issue,
                     &[closure_ptr.into(), id.into(), ctx.types().ptr_type().const_null().into()], "").or_llvm_err()?;
             }

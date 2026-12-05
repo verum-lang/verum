@@ -3296,18 +3296,27 @@ impl InterpreterState {
     pub(crate) fn closure_generic_witnesses(&self, closure: Value, function: crate::module::FunctionId)
         -> InterpreterResult<Box<[crate::types::TypeRef]>>
     {
+        self.closure_invocation_witnesses(closure, function, &[])
+    }
+
+    pub(crate) fn closure_invocation_witnesses(&self, closure: Value, function: crate::module::FunctionId,
+        invocation: &[crate::TypeRef]) -> InterpreterResult<Box<[crate::TypeRef]>>
+    {
         let args = if closure.is_func_ref() { Box::default() } else {
             // SAFETY: callable dispatch has established a live closure pointer.
             unsafe { super::heap::closure_lexical_types(closure.as_ptr::<u8>())? }
         };
         let descriptor = self.get_function(function)
             .ok_or(InterpreterError::FunctionNotFound(function))?;
-        if args.len() != descriptor.type_params.len() || !args.iter().all(crate::mono::is_concrete_type) {
+        if invocation.len() != usize::from(descriptor.invocation_type_params)
+            || args.len().checked_add(invocation.len()) != Some(descriptor.type_params.len())
+            || !args.iter().chain(invocation).all(crate::mono::is_concrete_type) {
             return Err(InterpreterError::Panic { message: format!(
                 "closure lexical witness mismatch: expected {} concrete arguments, found {}",
                 descriptor.type_params.len(), args.len()) });
         }
-        Ok(args)
+        if invocation.is_empty() { return Ok(args); }
+        Ok(args.iter().chain(invocation).cloned().collect())
     }
 
     /// Reserve an allocation incarnation from the existing CBGR issuer.

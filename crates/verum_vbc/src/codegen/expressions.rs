@@ -11063,6 +11063,12 @@ impl VbcCodegen {
             crate::types::TypeRef::Generic(id) => self.ctx.registers.callable_bound_signatures.get(&id).cloned(),
             signature => Some(signature),
         });
+        let signature = match signature {
+            Some(family @ crate::TypeRef::Rank2Function { .. }) => Some(self.specialize_ranked_call(&family, args)
+                .ok_or_else(|| CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
+                    "ranked call requires one consistent type for every local parameter".into()), func.span))?),
+            other => other,
+        };
         let parameters = match &signature {
             Some(crate::types::TypeRef::Function { params, .. }) => Some(params),
             _ => None,
@@ -24270,7 +24276,7 @@ impl VbcCodegen {
         let declarations = params.into_iter().map(Some).collect::<Vec<_>>();
         let lexical = self.current_callable_param_ids()?;
         let id = self.compile_closure_body_with_patterns(
-            &lexical, &[(capture_name.into(), cell.is_some())], &types, &parameters, &names, &declarations,
+            &lexical, 0, &[(capture_name.into(), cell.is_some())], &types, &parameters, &names, &declarations,
             &[], &call, None, None, Some(*return_type), true, is_async,
         )?;
         let dst = self.ctx.alloc_temp();
@@ -32588,6 +32594,55 @@ impl VbcCodegen {
         }
     }
 
+    /// Open a callable's own quantifiers in a fresh body scope. Its lexical
+    /// variables remain the declaring function's variables even when the
+    /// innermost binder shadows an outer variable of the same spelling.
+    fn ranked_body_signature(
+        &self, signature: &crate::TypeRef, lexical: &[crate::types::TypeParamId],
+    ) -> Option<(u16, Vec<crate::types::TypeParamId>, crate::TypeRef)> {
+        use crate::types::{TypeParamId, TypeRef};
+        let TypeRef::Rank2Function { type_param_count, is_async, params, return_type, contexts } = signature else { return None; };
+        if *type_param_count == 0 || !contexts.is_empty() { return None; }
+        let mut scope = crate::mono::TypeSubstitution::empty();
+        for &parameter in lexical {
+            scope.bind(TypeParamId(parameter.0.checked_add(*type_param_count)?), TypeRef::Generic(parameter));
+        }
+        let first = lexical.last().map_or(Some(0), |last| last.0.checked_add(1))?;
+        let mut locals = Vec::with_capacity(usize::from(*type_param_count));
+        for slot in 0..*type_param_count {
+            let id = TypeParamId(first.checked_add(slot)?);
+            scope.bind(TypeParamId(slot), TypeRef::Generic(id));
+            locals.push(id);
+        }
+        let function = TypeRef::Function { is_async: *is_async, params: params.clone(),
+            return_type: return_type.clone(), contexts: contexts.clone() };
+        Some((*type_param_count, locals, scope.apply(&function).ok()?))
+    }
+
+    fn specialize_ranked_call(
+        &self, family: &crate::TypeRef, operands: &[Expr],
+    ) -> Option<crate::TypeRef> {
+        let lexical = self.current_callable_param_ids().ok()?;
+        let expanded = self.expand_signature_aliases(family)?;
+        let (_, locals, body) = self.ranked_body_signature(&expanded, &lexical)?;
+        let crate::TypeRef::Function { params, return_type, .. } = &body else { return None; };
+        if params.len() != operands.len() { return None; }
+        let mut types = crate::mono::TypeSubstitution::empty();
+        for &id in &lexical { types.bind(id, crate::TypeRef::Generic(id)); }
+        for (formal, operand) in params.iter().zip(operands) {
+            if let Some(actual) = self.declared_expression_result(operand, None, 0, 0)
+                .and_then(|ty| self.expand_signature_aliases(&ty))
+                && !crate::mono::match_declared_types(formal, &actual, &mut types)
+            { return None; }
+        }
+        if let Some(expected) = self.ctx.expected_value_type.as_ref()
+            .and_then(|ty| self.expand_signature_aliases(ty))
+            && !crate::mono::match_declared_types(return_type, &expected, &mut types)
+        { return None; }
+        if locals.iter().any(|id| types.get(*id).is_none()) { return None; }
+        types.apply(&body).ok()
+    }
+
     /// Compiles a closure expression.
     ///
     /// Closures are compiled by:
@@ -32613,13 +32668,26 @@ impl VbcCodegen {
         let elem_hints = hint_key.and_then(|key| self.ctx.closure_param_type_hints.remove(&key));
         let return_hint = hint_key.and_then(|key| self.ctx.closure_return_type_hints.remove(&key))
             .unwrap_or_default();
-        let expected_result = hint_key.filter(|span| Some(*span) == self.ctx.expected_value_span)
+        let lexical_param_ids = self.current_callable_param_ids()?;
+        let ranked = hint_key.filter(|span| Some(*span) == self.ctx.expected_value_span)
+            .and_then(|_| self.ctx.expected_value_type.as_ref())
+            .filter(|ty| matches!(ty, crate::TypeRef::Rank2Function { .. }))
+            .map(|ty| self.ranked_body_signature(ty, &lexical_param_ids)
+                .ok_or_else(|| CodegenError::internal("invalid locally quantified closure scope")))
+            .transpose()?;
+        let ranked_function = ranked.as_ref().and_then(|(_, _, signature)| match signature {
+            crate::TypeRef::Function { is_async: mode, params: inputs, return_type, .. }
+                if (*mode || !is_async) && inputs.len() == params.len() => Some((inputs, return_type)),
+            _ => None,
+        });
+        let expected_result = ranked_function.map(|(_, output)| (**output).clone()).or_else(||
+            hint_key.filter(|span| Some(*span) == self.ctx.expected_value_span)
             .and_then(|_| self.ctx.expected_value_type.as_ref())
             .and_then(|expected| match expected {
                 crate::types::TypeRef::Function { params: inputs, is_async: mode, return_type, .. }
                     if *mode == is_async && inputs.len() == params.len() => Some((**return_type).clone()),
                 _ => None,
-            }).or(return_hint.declaration);
+            })).or(return_hint.declaration);
         // Step 1: Extract parameter info for the closure
         // For simple ident patterns, use the name directly
         // For complex patterns (tuple, etc.), generate synthetic names
@@ -32668,6 +32736,7 @@ impl VbcCodegen {
         // from_residual name-dice (task #50, `Err("error")` → `Err(0)`).
         let param_type_refs: verum_common::List<Option<crate::types::TypeRef>> = params.iter().enumerate()
             .map(|(index, p)| Ok(p.ty.as_ref().map(|ty| self.resolve_signature_type_ref(ty, &self.ctx.current_generic_param_ids)).transpose()?
+                .or_else(|| ranked_function.and_then(|(inputs, _)| inputs.get(index).cloned()))
                 .or_else(|| elem_hints.as_ref().and_then(|hints| hints.get(index)).cloned().flatten())))
             .collect::<CodegenResult<_>>()?;
         let param_type_names: Vec<Option<String>> = params.iter().enumerate()
@@ -32687,9 +32756,13 @@ impl VbcCodegen {
 
         // Step 4: Register and compile the closure body as a new function
         // The closure function has captures as first params, then user params
-        let lexical_param_ids = self.current_callable_param_ids()?;
+        let mut body_parameters = lexical_param_ids.clone();
+        let invocation_type_params = ranked.as_ref().map_or(0, |(count, local, _)| {
+            body_parameters.extend_from_slice(local);
+            *count
+        });
         let closure_func_id = self.compile_closure_body_with_patterns(
-            &lexical_param_ids,
+            &body_parameters, invocation_type_params,
             &captures_with_mut,
             &capture_types,
             &param_names,
@@ -32742,6 +32815,7 @@ impl VbcCodegen {
     fn compile_closure_body_with_patterns(
         &mut self,
         lexical_param_ids: &[crate::types::TypeParamId],
+        invocation_type_params: u16,
         captures: &[(String, bool)],
         capture_types: &[Option<crate::types::TypeRef>],
         params: &[String],
@@ -33089,18 +33163,6 @@ impl VbcCodegen {
         // Restore labels and loop context
         self.ctx.restore_closure_context(saved_closure_ctx);
 
-        let callable_signature = param_type_refs.iter().cloned().collect::<Option<Vec<_>>>()
-            .zip(closure_return_type_ref.clone()).filter(|_| signature_is_plain).map(|(params, return_type)| crate::types::TypeRef::Function {
-                is_async,
-                params, return_type: Box::new(return_type), contexts: Default::default(),
-            });
-        // Registration may expose several names for this body. Update all
-        // aliases by exact FunctionId so lookup order cannot change its facts.
-        self.ctx.functions.update_by_id(crate::module::FunctionId(func_id), |info| {
-            info.return_type = closure_return_type_ref.clone();
-            info.callable_signature = callable_signature.clone();
-        });
-
         // Create VBC function descriptor
         let name_id = crate::types::StringId(self.intern_string(&closure_name));
         let mut descriptor = crate::module::FunctionDescriptor::new(name_id);
@@ -33109,6 +33171,7 @@ impl VbcCodegen {
         descriptor.owned_value_parameters = true;
         if is_async { descriptor.properties |= crate::types::PropertySet::ASYNC; }
         self.record_lexical_parameters(&mut descriptor, lexical_param_ids);
+        descriptor.invocation_type_params = invocation_type_params;
         descriptor.register_count = register_count;
         descriptor.locals_count = all_params.len() as u16;
 
@@ -33142,6 +33205,11 @@ impl VbcCodegen {
                 .chain(param_type_refs.iter().cloned()).collect());
         }
         descriptor.semantic_return = closure_return_type_ref.clone();
+        let signature = descriptor.semantic_callable_signature();
+        self.ctx.functions.update_by_id(crate::module::FunctionId(func_id), |info| {
+            info.return_type = closure_return_type_ref.clone();
+            info.callable_signature = signature.clone();
+        });
         // Prefer the declared or proven body result. Keep the legacy ABI
         // fallback only when no structural result was established.
         descriptor.return_type = closure_return_type_ref

@@ -1074,10 +1074,10 @@ pub(in super::super) fn handle_call_closure(
     let closure_reg = read_reg(state)?;
     let args_start = read_reg(state)?;
     let arg_count = read_u8(state)?;
-    call_closure(state, dst, closure_reg, args_start, arg_count)
+    call_closure(state, dst, closure_reg, args_start, arg_count, &[])
 }
 
-pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: Reg, args_start: Reg, arg_count: u8)
+pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: Reg, args_start: Reg, arg_count: u8, invocation: &[crate::TypeRef])
     -> InterpreterResult<DispatchResult>
 {
     let closure_val = state.get_reg(closure_reg);
@@ -1143,7 +1143,7 @@ pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: 
             return Ok(DispatchResult::Continue);
         }
     }
-    let witnesses = state.closure_generic_witnesses(closure_val, func_id)?;
+    let witnesses = state.closure_invocation_witnesses(closure_val, func_id, invocation)?;
     let return_pc = state.pc();
     let caller_base = state.reg_base();
 

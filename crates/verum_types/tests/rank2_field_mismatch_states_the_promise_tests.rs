@@ -15,7 +15,7 @@
 //!
 //! Task: T1038. Sibling found by the same probe: T1037.
 
-use verum_parser::Parser;
+use verum_fast_parser::Parser;
 use verum_types::infer::TypeChecker;
 
 fn complaints(code: &str) -> Vec<String> {
@@ -120,4 +120,28 @@ fn use_it() -> Int {
         !text.contains("universally quantified"),
         "nothing is quantified here; got:\n{text}"
     );
+}
+
+#[test]
+fn a_quantified_closure_cannot_hide_a_short_lived_captured_reference() {
+    let messages = complaints(r#"
+        type Family is { step: fn<R>(R) -> (R, &Int) };
+        fn bad() -> Family {
+            let local = 41;
+            let link = &local;
+            Family { step: move |item| (item, link) }
+        }
+    "#).join("\n");
+    assert!(messages.contains("local") && messages.contains("does not live long enough"), "{messages}");
+}
+
+#[test]
+fn a_field_quantifier_is_scoped_to_its_function_type() {
+    let messages = complaints(r#"
+        type Family is { step: fn<Accumulator>(Accumulator) -> Accumulator };
+        fn bad() -> Family {
+            Family { step: |item: Accumulator| -> Accumulator { item } }
+        }
+    "#).join("\n");
+    assert!(messages.contains("type not found: Accumulator"), "{messages}");
 }

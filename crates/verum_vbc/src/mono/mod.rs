@@ -41,6 +41,8 @@
 
 mod cache;
 mod discovery;
+mod ranked_closures;
+pub use ranked_closures::{RankedClosureSites, RankedFormation};
 mod resource_branches;
 mod graph;
 mod merger;

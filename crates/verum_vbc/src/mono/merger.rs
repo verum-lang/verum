@@ -529,6 +529,7 @@ impl ModuleMerger {
             new_func.max_stack = specialized.max_stack;
             new_func.is_generic = false;
             new_func.type_params.clear();
+            new_func.invocation_type_params = 0;
             // Specialized bodies carry normalized merged-table IDs.
             new_func.func_id_base = 0;
             // Decode the specialized body NOW, from its own coherent byte

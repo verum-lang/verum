@@ -1121,6 +1121,11 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         self.native_calls.clear();
         let thread_statics = super::static_initialization::install_declarations(&self.module, vbc_module)?;
         *self.callable_entries.get_mut() = Default::default();
+        if let Some(sites) = verum_vbc::mono::RankedClosureSites::collect(
+            vbc_module, verum_vbc::mono::MonoPhaseConfig::default().max_instantiations,
+        ).map_err(|error| super::error::LlvmLoweringError::unsupported(error.to_string()))? {
+            self.callable_entries.get_mut().ranked.extend_from_slice(sites.formations());
+        }
         if vbc_module.header.version_minor >= verum_vbc::format::TYPED_CALLABLE_VERSION
             && vbc_module.functions.iter().filter_map(|function| function.instructions.as_ref())
                 .flatten().any(|op| matches!(op, Instruction::CallClosureTyped { .. } | Instruction::NewClosure { .. })) {
@@ -4618,6 +4623,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                             None
                         }
                         Origin::Declaration(id) => Some(super::context::CallableProducer {
+                            lexical: Default::default(),
                             target: verum_vbc::FunctionId(id), owned_captures: None, captured: Default::default(),
                         }),
                         Origin::Formation(pc) => ctx.emitted_callable_formations.get(&pc).cloned(),

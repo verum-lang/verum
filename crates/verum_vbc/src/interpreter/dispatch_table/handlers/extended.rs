@@ -167,8 +167,8 @@ pub(in super::super) fn handle_extended(
             if !matches!(&signature, crate::TypeRef::Function { params, .. } if params.len() == usize::from(count)) {
                 return Err(InterpreterError::InvalidOperand { message: "typed closure call argument count mismatch".into() });
             }
-            state.heap.validate_callable_call(&state.module, state.get_reg(closure), &signature)?;
-            super::calls::call_closure(state, dst, closure, start, count)
+            let witnesses = state.heap.validate_callable_call(&state.module, state.get_reg(closure), &signature)?;
+            super::calls::call_closure(state, dst, closure, start, count, &witnesses)
         }
         Some(ExtendedSubOpcode::TakePanic) => {
             let message = read_reg(state)?;

@@ -160,6 +160,9 @@ pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<
     };
 
     // Worklist pass 1: direct edges + method-name collection.
+    let ranked_sites = crate::mono::RankedClosureSites::collect(module, crate::mono::MonoPhaseConfig::default().max_instantiations)
+        .map_err(|err| VbcError::InvalidInstructionEncoding { offset: 0, reason: err.to_string() })?;
+    let mut scanned_invocations = verum_common::Set::new();
     let mut scanned_drops = HashSet::new();
     let mut visit = |id: u32, out: &mut Reachability, queue: &mut VecDeque<u32>| -> VbcResult<()> {
         let Some(&pos) = by_id.get(&id) else { return Ok(()) };
@@ -195,6 +198,17 @@ pub fn analyze_with_roots(module: &VbcModule, extra_roots: &[u32]) -> VbcResult<
                         let selected = concrete.unwrap_or(*target);
                         out.structural_context_targets.entry((*ctx_type, ordinal)).or_default().insert(selected.0);
                         push(selected.0, out, queue);
+                    }
+                }
+                Instruction::CallClosureTyped { type_ref, .. } => {
+                    if let Some(sites) = &ranked_sites
+                        && scanned_invocations.insert(type_ref.clone())
+                    {
+                        for family in sites.formations() {
+                            if let Some(id) = family.activation(module, type_ref) {
+                                push(id.0, out, queue);
+                            }
+                        }
                     }
                 }
                 Instruction::DropTyped { type_ref, .. } => {

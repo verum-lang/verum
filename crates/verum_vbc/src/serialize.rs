@@ -792,7 +792,8 @@ impl Serializer {
             | ((desc.is_generator as u8) << 2)
             | ((desc.has_source_body as u8) << 3)
             | ((desc.owned_value_parameters as u8) << 4)
-            | ((desc.closure_capture_count.is_some() as u8) << 5);
+            | ((desc.closure_capture_count.is_some() as u8) << 5)
+            | ((u8::from(desc.invocation_type_params != 0)) << 6);
         self.output.push(flags);
 
         // Properties
@@ -806,6 +807,9 @@ impl Serializer {
         encode_u16(desc.max_stack, &mut self.output);
         if let Some(count) = desc.closure_capture_count {
             encode_u16(count, &mut self.output);
+        }
+        if desc.invocation_type_params != 0 {
+            encode_u16(desc.invocation_type_params, &mut self.output);
         }
 
         // Type parameters

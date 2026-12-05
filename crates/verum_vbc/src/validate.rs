@@ -520,6 +520,9 @@ impl<'a> Validator<'a> {
             let carrier = self.module.display_type_ref(&desc.return_type);
             self.errors.push(VbcError::Deserialization(format!("{owner}: {message} (VBC result {carrier})")));
         }
+        if desc.invocation_type_params != 0 && self.module.header.version_minor < crate::format::RANKED_CLOSURE_VERSION {
+            self.errors.push(VbcError::Deserialization("locally quantified closure requires VBC minor 128".into()));
+        }
         if desc.closure_capture_count.is_some() && self.module.header.version_minor < 61 {
             self.errors.push(VbcError::Deserialization("closure environment convention requires VBC minor 61".into()));
         }
@@ -1683,7 +1686,19 @@ impl<'a> Validator<'a> {
                         reason: "owned closure environments require VBC minor 63 or newer".into(),
                     });
                 }
-                self.call_target(*func_id, function_count);
+                let target = self.call_target(*func_id, function_count)
+                    .and_then(|id| self.module.get_function(crate::FunctionId(id)));
+                if let Some(target) = target.filter(|t| t.invocation_type_params != 0) {
+                    if target.type_params.len().checked_sub(usize::from(target.invocation_type_params)) != Some(lexical_types.len()) {
+                        self.errors.push(VbcError::InvalidInstructionEncoding {
+                            offset: instr_start, reason: "ranked closure has an incorrect lexical witness count".into(),
+                        });
+                    }
+                    self.validate_call_witnesses(lexical_types, func);
+                    if let Some(types) = capture_types {
+                        for ty in types.iter().flatten() { self.validate_function_operand(ty, func); }
+                    }
+                }
                 self.check_reg(*dst, max_reg, &func_name);
                 for r in captures {
                     self.check_reg(*r, max_reg, &func_name);

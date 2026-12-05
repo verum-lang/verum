@@ -324,13 +324,14 @@ impl InstructionFlow {
                 continue;
             };
             if let Instruction::NewClosure {
+                func_id,
                 captures,
                 capture_types,
                 lexical_types,
                 ..
             } = instruction
                 && crate::llvm::instruction::native_capture_admission(
-                    module,
+                    module, *func_id,
                     capture_types.as_deref(),
                     captures.len(),
                     lexical_types,

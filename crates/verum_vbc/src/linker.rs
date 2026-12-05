@@ -1376,6 +1376,7 @@ mod tests {
             has_source_body: false,
             owned_value_parameters: false,
             closure_capture_count: None,
+            invocation_type_params: 0,
             explicit_type_param_ids: Vec::new(),
             id: FunctionId(id),
             name: name_id,

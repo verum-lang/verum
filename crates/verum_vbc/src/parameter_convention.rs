@@ -21,7 +21,7 @@ impl VbcModule {
         declaration.validate_closure_environment(captures)?;
         let signature = declaration.semantic_callable_signature()
             .ok_or_else(|| Text::from("callable ownership function lacks its semantic signature"))?;
-        if witnesses.len() != declaration.type_params.len() {
+        if witnesses.len().checked_add(usize::from(declaration.invocation_type_params)) != Some(declaration.type_params.len()) {
             return Err("callable ownership has incomplete lexical witnesses".into());
         }
         let substitution = crate::mono::TypeSubstitution::new(&declaration.type_params, witnesses);
@@ -40,6 +40,10 @@ impl VbcModule {
 /// and every non-callable component retains its exact declaration identity.
 /// This is call compatibility, not type equality or permission to own captures.
 pub fn validate_callable_contract(provided: &TypeRef, expected: &TypeRef) -> Result<(), Text> {
+    if matches!(provided, TypeRef::Rank2Function { .. }) && matches!(expected, TypeRef::Function { .. }) {
+        ranked_invocation(provided, expected)?;
+        return Ok(());
+    }
     // The shared bounded traversal rejects unresolved witnesses and limits
     // structural depth before leaf equality or this explicit work list runs.
     if !crate::mono::closed_signature(provided) || !crate::mono::closed_signature(expected) {
@@ -74,8 +78,56 @@ pub fn validate_callable_contract(provided: &TypeRef, expected: &TypeRef) -> Res
     Ok(())
 }
 
+/// Recover the invocation witnesses from the complete specialization, never
+/// from a register's runtime tag or from the caller's lexical parameter roster.
+pub fn ranked_invocation(provided: &TypeRef, expected: &TypeRef) -> Result<List<TypeRef>, Text> {
+    let mismatch = || Text::from("ranked callable does not admit this invocation signature");
+    let TypeRef::Rank2Function { type_param_count, is_async, params, return_type, contexts } = provided
+        else { return Err(mismatch()); };
+    if *type_param_count == 0 || !crate::mono::closed_signature(provided)
+        || !crate::mono::closed_signature(expected)
+        || !matches!(expected, TypeRef::Function { .. })
+    { return Err(mismatch()); }
+    let pattern = TypeRef::Function { is_async: *is_async, params: params.clone(),
+        return_type: return_type.clone(), contexts: contexts.clone() };
+    let mut inferred = crate::mono::TypeSubstitution::empty();
+    // A producer can be more synchronous than its consumer. Discover variables
+    // at corresponding type positions first, then apply the ordinary directional
+    // callable contract to the complete specialization, including nested callbacks.
+    let mut corresponding = List::from_iter([(&pattern, expected)]);
+    while let Some((formal, actual)) = corresponding.pop() {
+        match (formal, actual) {
+            (TypeRef::Function { params: fp, return_type: fr, .. },
+             TypeRef::Function { params: ap, return_type: ar, .. }) if fp.len() == ap.len() => {
+                corresponding.extend(fp.iter().zip(ap));
+                corresponding.push((fr, ar));
+            }
+            _ if crate::mono::match_declared_types(formal, actual, &mut inferred) => (),
+            _ => return Err(mismatch()),
+        }
+    }
+    let instance = inferred.apply(&pattern).map_err(|_| mismatch())?;
+    validate_callable_contract(&instance, expected)?;
+    (0..*type_param_count).map(|slot| inferred.get(crate::types::TypeParamId(slot))
+        .filter(|ty| crate::mono::closed_signature(ty)).cloned().ok_or_else(mismatch)).collect()
+}
+
 /// A declaration flag cannot manufacture an executable parameter lifecycle.
 pub fn validate_body(function: &FunctionDescriptor) -> Result<(), Text> {
+    if function.invocation_type_params != 0 {
+        let bad = || Text::from("invalid locally quantified closure declaration");
+        let count = usize::from(function.invocation_type_params);
+        let lexical = function.type_params.len().checked_sub(count).ok_or_else(bad)?;
+        let mut ids = verum_common::Set::new();
+        if function.closure_capture_count.is_none() || !function.has_source_body || !function.is_generic
+            || function.semantic_callable_signature().is_none()
+            || function.type_params.iter().any(|p| !ids.insert(p.id))
+            || function.type_params[lexical..].iter().any(|p|
+                !p.bounds.is_empty() || !p.type_bounds.is_empty() || p.default.is_some())
+        {
+            return Err(bad());
+        }
+    }
     if let Some(captures) = function.closure_capture_count {
         if function.params.first().is_none_or(|parameter|
             parameter.type_ref != crate::TypeRef::Concrete(crate::TypeId::PTR))
@@ -105,6 +157,13 @@ pub fn validate_body(function: &FunctionDescriptor) -> Result<(), Text> {
 impl VbcModule {
     /// Resolve plain aliases in both closed signatures using this declaration table.
     pub fn validate_callable_contract(&self, provided: &TypeRef, expected: &TypeRef) -> Result<(), Text> {
+        self.callable_invocation_arguments(provided, expected).map(|_| ())
+    }
+
+    /// Resolve alias-owned parameters before specializing an authenticated
+    /// family. Storage and invocation both consult the same declaration table.
+    pub fn callable_invocation_arguments(&self, provided: &TypeRef, expected: &TypeRef)
+        -> Result<List<TypeRef>, Text> {
         let normalize = |ty: &TypeRef| -> Result<TypeRef, Text> {
             if !crate::mono::closed_signature(ty) {
                 return Err("callable ownership has an unresolved semantic signature".into());
@@ -114,7 +173,13 @@ impl VbcModule {
                 .map_err(|error| Text::from(error.to_string()))?;
             Ok(result)
         };
-        validate_callable_contract(&normalize(provided)?, &normalize(expected)?)
+        let provided = normalize(provided)?;
+        let expected = normalize(expected)?;
+        if matches!(provided, TypeRef::Rank2Function { .. }) && matches!(expected, TypeRef::Function { .. }) {
+            return ranked_invocation(&provided, &expected);
+        }
+        validate_callable_contract(&provided, &expected)?;
+        Ok(List::new())
     }
 
     /// A source call must use the parameter lifecycle implemented by both
