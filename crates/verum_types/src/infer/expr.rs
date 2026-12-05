@@ -11983,6 +11983,15 @@ impl TypeChecker {
     ///
     /// Split out of `infer_expr_meta_function` so the bare form can reuse it
     /// as a function type's RETURN type instead of as the whole answer.
+    fn check_forgotten_operand(&mut self, operands: &[Expr], span: Span) -> Result<Type> {
+        let [operand] = operands else {
+            return Err(TypeError::wrong_arg_count("forget".into(), 1, operands.len(), span));
+        };
+        let value = self.with_call_argument_context(|checker| checker.synth_expr(operand))?.ty;
+        self.consume_affine_call_args(operands, std::slice::from_ref(&value))?;
+        Ok(Type::Unit)
+    }
+
     fn meta_function_result_type(
         &mut self,
         name: &verum_ast::ty::Ident,
@@ -12027,6 +12036,9 @@ impl TypeChecker {
                 return self.check_raw_store_intrinsic(operation.intrinsic, args, expr);
             }
             match operation.intrinsic.strategy {
+                CodegenStrategy::InlineSequence(InlineSequenceId::Forget) => {
+                    return self.check_forgotten_operand(&args.as_slice()[1..], expr.span);
+                }
                 CodegenStrategy::InlineSequence(InlineSequenceId::TextTryZeroOwned) => {
                     let [_, text] = args.as_slice() else {
                         return Err(TypeError::wrong_arg_count(
@@ -12436,7 +12448,7 @@ impl TypeChecker {
             // Measured on the current binary: `@catch(1)` answers `Ok(1)`,
             // `@block_on(1)` and `@timeout(1, 1)` answer `1`, `@ref_eq(1, 1)`
             // answers `true`, both generation reads answer an Int.
-            "forget" => Type::unit(),
+            "forget" => return self.check_forgotten_operand(args, expr.span),
             "ref_eq" => Type::bool(),
             "get_generation" | "get_stored_generation" => Type::int(),
             "byte_list_with_capacity" => Type::list(Type::Named {

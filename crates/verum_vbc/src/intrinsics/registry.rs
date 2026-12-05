@@ -2654,8 +2654,8 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         ],
         param_count: 1, // value
         return_count: 0,
-        strategy: CodegenStrategy::DirectOpcode(Opcode::Nop), // ownership transfer, no runtime cost
-        mlir_op: None,                                        // compile-time only
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::Forget),
+        mlir_op: None,
         doc: "Prevent value from being dropped (alias for forget)",
     },
     Intrinsic {

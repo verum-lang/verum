@@ -42,6 +42,24 @@ fn diagnostics(source: &str) -> List<Text> {
 const RESOURCE: &str = "type affine Token is { value: Int };";
 
 #[test]
+fn forgetting_consumes_an_affine_value_exactly_once() {
+    for call in [
+        "@forget(token)",
+        r#"@intrinsic("forget", token)"#,
+        r#"@intrinsic("intrinsic_forget", token)"#,
+    ] {
+        let valid = format!("{RESOURCE} fn take(token: Token) {{ {call}; }}");
+        let errors = diagnostics(&valid);
+        assert!(errors.is_empty(), "{valid}: {errors:?}");
+
+        let invalid = format!("{RESOURCE} fn take(token: Token) -> Int {{ {call}; token.value }}");
+        let errors = diagnostics(&invalid);
+        assert_eq!(errors.len(), 1, "{invalid}: {errors:?}");
+        assert!(errors[0].contains("MovedValueUsed"), "{call}: {errors:?}");
+    }
+}
+
+#[test]
 fn a_destructured_record_cannot_be_passed_again() {
     for (owner, pattern) in [
         ("Packet", "Packet { first, .. }"),

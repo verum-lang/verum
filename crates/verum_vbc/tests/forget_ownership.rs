@@ -1,4 +1,4 @@
-//! The source wrapper transfers its actual argument to the non-dropping sink.
+//! Each spelling of forget transfers its operand to the registered non-dropping sink.
 #![cfg(feature = "codegen")]
 #[path = "fixtures/canonical_drop.rs"]
 mod canonical_drop;
@@ -12,22 +12,33 @@ use verum_vbc::{
 
 #[test]
 fn forgetting_one_affine_owner_preserves_its_siblings_destructor() {
+    for (mount, operation) in [
+        ("mount core.intrinsics.memory.forget;", "forget(value)"),
+        ("", "forget(value)"),
+        ("", "@forget(value)"),
+        ("", r#"@intrinsic("forget", value)"#),
+        ("", r#"@intrinsic("intrinsic_forget", value)"#),
+    ] {
+        check_forget(mount, operation);
+    }
+}
+
+fn check_forget(mount: &str, operation: &str) {
     let mut memory = Parser::new(include_str!("../../../core/intrinsics/memory.vr"))
         .parse_module()
         .unwrap();
     memory.items.retain(|item| matches!(&item.kind, ItemKind::Module(owner) if owner.items.is_none())
         || matches!(&item.kind, ItemKind::Function(function) if function.name.as_str() == "forget"));
-    let client = Parser::new(
-        r#"
+    let source = r#"
         module forget_test;
         mount core.base.protocols.Drop;
-        mount core.intrinsics.memory.forget;
+        SINK_MOUNT
         static mut RELEASED: Int = 0;
         type affine Ticket is { count: Int };
         implement Drop for Ticket {
             fn drop(&mut self) { unsafe { RELEASED = RELEASED + self.count; } }
         }
-        fn forward<T>(value: T) { forget(value); }
+        fn forward<T>(value: T) { SINK(value); }
         fn check() -> Int {
             {
                 let kept = Ticket { count: 73 };
@@ -37,10 +48,10 @@ fn forgetting_one_affine_owner_preserves_its_siblings_destructor() {
             }
             unsafe { RELEASED }
         }
-    "#,
-    )
-    .parse_module()
-    .unwrap();
+    "#
+    .replace("SINK_MOUNT", mount)
+    .replace("SINK(value)", operation);
+    let client = Parser::new(&source).parse_module().unwrap();
     let mut compiler = VbcCodegen::with_config(CodegenConfig::new(""));
     canonical_drop::initialize(&mut compiler);
     compiler
@@ -57,6 +68,6 @@ fn forgetting_one_affine_owner_preserves_its_siblings_destructor() {
         let entry = image.find_function_by_name("forget_test.check").unwrap();
         let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(image)).unwrap();
         vm.run_global_ctors().unwrap();
-        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73));
+        assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(73), "{mount} {operation}");
     }
 }

@@ -10363,16 +10363,10 @@ impl VbcCodegen {
                 Ok(Some(None))
             }
 
-            "forget" => {
-                // Forget without running drop - evaluate and discard without cleanup
-                if !args.is_empty() {
-                    let arg_reg = self
-                        .compile_expr(&args[0])?
-                        .or_internal("forget arg has no value")?;
-                    // Don't emit any cleanup - just free the register
-                    self.ctx.free_temp(arg_reg);
-                }
-                Ok(Some(None))
+            "forget" | "@forget" => {
+                let operation = lookup_intrinsic("forget")
+                    .ok_or_else(|| CodegenError::internal("the forget operation is missing from the registry"))?;
+                Ok(Some(self.compile_imported_intrinsic_call(&operation, args, None)?))
             }
 
             // T1127 — `pow(a, b)` LOWERS TO `a.pow(b)`.
@@ -36100,14 +36094,6 @@ impl VbcCodegen {
                 } else {
                     self.ctx.emit(Instruction::LoadNil { dst: dest });
                 }
-            }
-            "forget" => {
-                if !args.is_empty()
-                    && let Some(r) = self.compile_expr(&args[0])?
-                {
-                    self.ctx.free_temp(r);
-                }
-                self.ctx.emit(Instruction::LoadNil { dst: dest });
             }
             "ref_eq" => {
                 if args.len() < 2 {
