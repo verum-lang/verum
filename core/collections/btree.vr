@@ -477,12 +477,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn values_mut(&mut self) -> BTreeMapValuesMut<K, V>
     where K: Clone
     {
-        // Collect keys for safe mutable iteration
-        let mut all_keys: List<K> = List.new();
-        for k in self.keys() {
-            all_keys.push(k.clone());
-        }
-        BTreeMapValuesMut { map: self, keys: all_keys, idx: 0 }
+        BTreeMapValuesMut { inner: self.iter_mut() }
     }
 
     /// Returns a mutable iterator over key-value pairs in order.
@@ -490,11 +485,8 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn iter_mut(&mut self) -> BTreeMapIterMut<K, V>
     where K: Clone
     {
-        let mut all_keys: List<K> = List.new();
-        for k in self.keys() {
-            all_keys.push(k.clone());
-        }
-        BTreeMapIterMut { map: self, keys: all_keys, idx: 0 }
+        let position = BTreePosition { path: [], index: 0, descend: true, remaining: self.len };
+        BTreeMapIterMut { map: self, position: position }
     }
 
     // =========================================================================
@@ -1159,6 +1151,23 @@ implement<K: Ord, V> BTreeNode<K, V> {
             }
         }
         (low, false)
+    }
+
+    fn node_shape(node: &BTreeNode<K, V>, path: &List<Int>, depth: Int) -> (Int, Bool) {
+        if depth == path.len() { return (node.keys.len(), node.is_leaf); }
+        BTreeNode<K, V>.node_shape(node.children[path[depth]].as_ref(), path, depth + 1)
+    }
+
+    fn entry_on_path<'a>(node: &'a mut BTreeNode<K, V>, @noescape path: &List<Int>, depth: Int, index: Int) -> (&'a K, &'a mut V) {
+        if depth == path.len() { return (&node.keys[index], &mut node.values[index]); }
+        BTreeNode<K, V>.entry_on_path(node.children[path[depth]].as_mut(), path, depth + 1, index)
+    }
+
+    fn mutable_entry<'a>(tree: &'a mut BTreeMap<K, V>, @noescape path: &List<Int>, index: Int) -> Maybe<(&'a K, &'a mut V)> {
+        match &mut tree.root {
+            Maybe.Some(root) => Maybe.Some(BTreeNode<K, V>.entry_on_path(root.as_mut(), path, 0, index)),
+            Maybe.None => Maybe.None,
+        }
     }
 
     fn insert_node(node: &mut BTreeNode<K, V>, key: K, value: V) -> Maybe<V> {
@@ -2488,25 +2497,18 @@ implement<T: Ord> IntoIterator for BTreeSetDrain<T> {
 // =============================================================================
 
 /// Mutable iterator over BTreeMap values in key order.
-///
-
-/// Uses pre-collected keys to safely yield mutable value references.
 public type BTreeMapValuesMut<K: Ord, V> is {
-    map: &mut BTreeMap<K, V>,
-    keys: List<K>,
-    idx: Int,
+    inner: BTreeMapIterMut<K, V>,
 };
 
 implement<K: Ord, V> Iterator for BTreeMapValuesMut<K, V> {
     type Item = &mut V;
 
     fn next(&mut self) -> Maybe<&mut V> {
-        if self.idx >= self.keys.len() {
-            return Maybe.None;
+        match self.inner.next() {
+            Maybe.Some((_, value)) => Maybe.Some(value),
+            Maybe.None => Maybe.None,
         }
-        let key = &self.keys[self.idx];
-        self.idx = self.idx + 1;
-        self.map.get_mut(key)
     }
 }
 
@@ -2517,25 +2519,48 @@ implement<K: Ord, V> Iterator for BTreeMapValuesMut<K, V> {
 /// Mutable iterator over BTreeMap entries (&K, &mut V) in key order.
 ///
 
-/// Keys are yielded as immutable references to preserve tree ordering invariant.
-/// Uses pre-collected keys to safely yield mutable value references.
+/// The path contains child indices from the root to the current node.
 public type BTreeMapIterMut<K: Ord, V> is {
     map: &mut BTreeMap<K, V>,
-    keys: List<K>,
-    idx: Int,
+    position: BTreePosition,
 };
+
+type BTreePosition is {
+    path: List<Int>,
+    index: Int,
+    descend: Bool,
+    remaining: Int,
+};
+
+implement BTreePosition {
+    fn advance<K: Ord, V>(&mut self, tree: &BTreeMap<K, V>) -> Maybe<Int> {
+        if self.remaining == 0 { return Maybe.None; }
+        loop {
+            let (width, leaf) = BTreeNode<K, V>.node_shape(
+                tree.root.as_ref().expect("BTreeMap root").as_ref(), &self.path, 0);
+            let index = self.index;
+            if self.descend && !leaf {
+                self.path.push(index);
+                self.index = 0;
+            } else if index < width {
+                self.index = index + 1;
+                self.descend = true;
+                self.remaining = self.remaining - 1;
+                return Maybe.Some(index);
+            } else {
+                self.index = self.path.pop().expect("parent of unfinished BTreeMap cursor");
+                self.descend = false;
+            }
+        }
+    }
+}
 
 implement<K: Ord, V> Iterator for BTreeMapIterMut<K, V> {
     type Item = (&K, &mut V);
 
     fn next(&mut self) -> Maybe<(&K, &mut V)> {
-        if self.idx >= self.keys.len() {
-            return Maybe.None;
-        }
-        let key = &self.keys[self.idx];
-        self.idx = self.idx + 1;
-        match self.map.get_mut(key) {
-            Maybe.Some(val) => Maybe.Some((key, val)),
+        match self.position.advance(&*self.map) {
+            Maybe.Some(index) => BTreeNode<K, V>.mutable_entry(&mut *self.map, &self.position.path, index),
             Maybe.None => Maybe.None,
         }
     }
@@ -2555,11 +2580,11 @@ implement<K: Ord, V> IntoIterator for BTreeMapIterMut<K, V> {
 // =============================================================================
 
 implement<K: Ord, V> ExactSizeIterator for BTreeMapValuesMut<K, V> {
-    fn len(&self) -> Int { self.keys.len() - self.idx }
+    fn len(&self) -> Int { self.inner.len() }
 }
 
 implement<K: Ord, V> ExactSizeIterator for BTreeMapIterMut<K, V> {
-    fn len(&self) -> Int { self.keys.len() - self.idx }
+    fn len(&self) -> Int { self.position.remaining }
 }
 
 implement<T: Ord> ExactSizeIterator for BTreeSetIter<T> {

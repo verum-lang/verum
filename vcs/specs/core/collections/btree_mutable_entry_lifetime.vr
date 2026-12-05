@@ -1,0 +1,20 @@
+// @test: typecheck-fail
+// @level: L2
+// @tier: 0
+// @tags: collections, btree, lifetime
+// @expected-error: E312
+
+module btree_mutable_entry_lifetime;
+
+mount core.base.iterator.Iterator;
+mount core.collections.btree.{BTreeMap, BTreeMapIterMut};
+
+fn expired_key() -> &'static Int {
+    let mut entries: BTreeMapIterMut<Int, Int> = {
+        let mut tree: BTreeMap<Int, Int> = BTreeMap.new();
+        tree.insert(1, 2);
+        tree.iter_mut()
+    };
+    let (key, _) = entries.next().expect("stored entry");
+    key
+}
