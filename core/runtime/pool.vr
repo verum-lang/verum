@@ -51,7 +51,7 @@ fn __pool_global_dispatch_raw(func: fn(Int), arg: Int);
 
 // The entry owns its packet. Its execution may suspend on this worker.
 @intrinsic("pool_global_dispatch_async")
-pub(in core) fn dispatch_async_worker(entry: async fn(Int), address: Int);
+pub(in core) fn dispatch_async_worker(entry: async fn(Int), address: Int) -> ();
 
 // Give cooperative workers a turn when an executor polls from synchronous code.
 @intrinsic("pool_poll_workers")

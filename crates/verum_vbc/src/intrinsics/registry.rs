@@ -1838,6 +1838,9 @@ impl Intrinsic {
                 | InlineSequenceId::AtomicFetchXor | InlineSequenceId::AtomicExchange, width,
             ) if supports_atomic_storage(u32::from(width) * 8) => IntrinsicCallBound::Synchronous,
             CodegenStrategy::RetainCopy
+            // Submission queues an independent worker on both tiers. Its
+            // callback can suspend later without suspending the submitter.
+            | CodegenStrategy::BlockingPool(PoolOperation::GlobalDispatchAsync)
             // The input is a shared borrow. Inspecting its live closure
             // neither invokes it nor takes ownership of its captures.
             | CodegenStrategy::CallableEnvironmentQuery

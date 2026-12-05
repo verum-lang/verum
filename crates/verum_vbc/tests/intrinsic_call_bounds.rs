@@ -18,6 +18,19 @@ fn reading_the_current_thread_id_has_a_synchronous_call_bound() {
 }
 
 #[test]
+fn queueing_an_async_pool_entry_does_not_suspend_the_submitter() {
+    use verum_vbc::intrinsics::registry::PoolOperation;
+
+    let mut op = lookup_intrinsic("pool_global_dispatch_async").unwrap().intrinsic.clone();
+    op.name = "same_queue_operation";
+    assert_eq!(op.call_bound(), IntrinsicCallBound::Synchronous);
+    for other in [PoolOperation::GlobalDispatch, PoolOperation::PollWorkers, PoolOperation::Await] {
+        op.strategy = CodegenStrategy::BlockingPool(other);
+        assert_eq!(op.call_bound(), IntrinsicCallBound::Unknown, "{other:?}");
+    }
+}
+
+#[test]
 fn entropy_reads_synchronously_and_byte_construction_requires_checked_words() {
     use verum_vbc::{intrinsics::registry::InlineSequenceId, types::TypeId};
 
