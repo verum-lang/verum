@@ -140,6 +140,42 @@ struct BranchPatternScope {
 }
 
 #[derive(Default)]
+pub(super) struct RepeatedPayloads {
+    entry_depth: usize,
+    pub(super) reads: Map<Span, List<crate::ty::RecordReceiver>>,
+    continuations: crate::context::BranchPayloadWrites,
+    exits: crate::context::BranchPayloadWrites,
+}
+
+struct MatchPayloadWrites {
+    pending: crate::context::BranchPayloadWrites,
+    completed: crate::context::BranchPayloadWrites,
+}
+
+impl MatchPayloadWrites {
+    fn at_scrutinee(env: &crate::context::TypeEnv) -> Self {
+        let mut pending = crate::context::BranchPayloadWrites::default();
+        env.collect_branch_payload_writes(0, &mut pending);
+        Self { completed: pending.clone(), pending }
+    }
+
+    fn check_arm(
+        &mut self, checker: &mut TypeChecker,
+        check: impl FnOnce(&mut TypeChecker, &mut crate::context::BranchPayloadWrites) -> Result<InferResult>,
+    ) -> Result<InferResult> {
+        checker.ctx.env.restore_branch_payload_writes(self.pending.clone());
+        let result = check(checker, &mut self.pending);
+        // A break, continue, or unwind can carry a write beyond this match.
+        // Include those edges even when the arm has no result value.
+        checker.ctx.env.collect_branch_payload_writes(0, &mut self.completed);
+        if result.is_err() {
+            checker.ctx.env.restore_branch_payload_writes(std::mem::take(&mut self.completed));
+        }
+        result
+    }
+}
+
+#[derive(Default)]
 struct ConditionFailures {
     payload_writes: crate::context::BranchPayloadWrites,
     ownership: List<crate::affine::AffineAlternatives>,
@@ -1239,6 +1275,7 @@ impl TypeChecker {
         let affine_at_match = self.affine_tracker.snapshot_alternatives();
         let loans_at_match = self.borrow_tracker.clone_for_branch();
         let mut pending_evidence = self.refinement_evidence.clone();
+        let mut writes = MatchPayloadWrites::at_scrutinee(&self.ctx.env);
         let mut joined_evidence = None;
         let mut escaping_loans = loans_at_match.clone_for_branch();
         // A `match` has TWO walkers, one per direction. This probe
@@ -1253,8 +1290,10 @@ impl TypeChecker {
             self.affine_tracker.restore_alternatives(&affine_at_match);
             self.borrow_tracker = loans_at_match.clone_for_branch();
             self.refinement_evidence = pending_evidence.clone();
-            let arm_result =
-                self.infer_scoped_match_arm(expr.span, arm, scrutinee, &scrutinee_ty, None, Some(expected), &sources, &mut pending_evidence)?;
+            let arm_result = writes.check_arm(self, |checker, guard_writes| {
+                checker.infer_scoped_match_arm(expr.span, arm, scrutinee, &scrutinee_ty, None,
+                    Some(expected), &sources, &mut pending_evidence, guard_writes)
+            })?;
             // An arm that diverges never reaches the code after the
             // match, so what it consumed cannot reach it either.
             if !self.is_never_type(&arm_result.ty) {
@@ -1263,6 +1302,7 @@ impl TypeChecker {
                 escaping_loans.merge_live_loans(&self.borrow_tracker);
             }
         }
+        self.ctx.env.restore_branch_payload_writes(writes.completed);
         if affine_per_arm.is_empty() {
             self.affine_tracker.restore_alternatives(&affine_at_match);
         } else {
@@ -4720,10 +4760,12 @@ impl TypeChecker {
                 Break { value, label } => {
                     if let Some(value) = value { self.synth_expr(value)?; }
                     self.affine_tracker.check_loop_jump(label.is_some(), current_expr.span)?;
+                    self.record_loop_payload_writes(label.is_some(), false);
                     Ok(InferResult::new(Type::never()))
                 }
                 Continue { label } => {
                     self.affine_tracker.check_loop_jump(label.is_some(), current_expr.span)?;
+                    self.record_loop_payload_writes(label.is_some(), true);
                     Ok(InferResult::new(Type::never()))
                 }
 
@@ -5004,9 +5046,37 @@ impl TypeChecker {
     /// and a read-only loop preserves it for the continuation.
     fn with_repeated_body<T>(&mut self, check: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let depth = self.refinement_evidence.push_repeated_scope();
+        self.repeated_payloads.push(RepeatedPayloads {
+            entry_depth: self.ctx.env.scope_depth(), ..RepeatedPayloads::default()
+        });
         let result = check(self);
         self.refinement_evidence.restore_depth(depth);
+        let mut repeated = self.repeated_payloads.pop().expect("entered repeated body");
+        self.ctx.env.collect_branch_payload_writes(0, &mut repeated.continuations);
+        self.ctx.env.restore_branch_payload_writes(repeated.continuations);
+        // A later iteration may perform an earlier textual read. Only storage
+        // that is still in scope can carry a write between those iterations.
+        let mut reads: List<_> = repeated.reads.into_iter().collect();
+        reads.sort_by_key(|(span, _)| (span.file_id.raw(), span.start, span.end));
+        for (span, sources) in reads {
+            for source in sources {
+                if self.ctx.env.record_storage_name(source.binding).is_some() {
+                    self.check_payload_origin_observation(&source, span);
+                }
+            }
+        }
+        self.ctx.env.collect_branch_payload_writes(0, &mut repeated.exits);
+        self.ctx.env.restore_branch_payload_writes(repeated.exits);
         result
+    }
+
+    fn record_loop_payload_writes(&mut self, labelled: bool, continues: bool) {
+        let depth = self.ctx.env.scope_depth();
+        for repeated in self.repeated_payloads.iter_mut().rev() {
+            let writes = if continues { &mut repeated.continuations } else { &mut repeated.exits };
+            self.ctx.env.collect_branch_payload_writes(depth.saturating_sub(repeated.entry_depth), writes);
+            if !labelled { break; }
+        }
     }
 
     fn infer_expr_loop(&mut self, expr: &Expr, _span: Span) -> Result<InferResult> {
@@ -5762,6 +5832,7 @@ impl TypeChecker {
         expected: Option<&Type>,
         sources: &[crate::ty::RecordReceiver],
         pending_evidence: &mut crate::refinement_evidence::RefinementEvidence,
+        guard_writes: &mut crate::context::BranchPayloadWrites,
     ) -> Result<InferResult> {
         let region = self.borrow_tracker.scope_depth();
         let mut subject = scrutinee;
@@ -5778,6 +5849,7 @@ impl TypeChecker {
                 self.check_expr(guard, &Type::bool())?;
                 // The guard can write before failing and continuing to the next arm.
                 pending_evidence.intersect(&self.refinement_evidence);
+                self.ctx.env.collect_branch_payload_writes(1, guard_writes);
                 self.observe_condition(guard, false);
             }
             if !scope.binds_subject {
@@ -5902,6 +5974,7 @@ impl TypeChecker {
                     let affine_at_match = self.affine_tracker.snapshot_alternatives();
                     let loans_at_match = self.borrow_tracker.clone_for_branch();
                     let mut pending_evidence = self.refinement_evidence.clone();
+                    let mut writes = MatchPayloadWrites::at_scrutinee(&self.ctx.env);
                     let mut joined_evidence = None;
                     let mut escaping_loans = loans_at_match.clone_for_branch();
                     if std::env::var_os("VERUM_TRACE_AFFINE").is_some() {
@@ -5915,9 +5988,10 @@ impl TypeChecker {
                         self.borrow_tracker = loans_at_match.clone_for_branch();
                         self.refinement_evidence = pending_evidence.clone();
                         let resolved_scrut_ty = self.unifier.apply(&binding_ty);
-                        let arm_result = self.infer_scoped_match_arm(
-                            expr.span, arm, scrutinee, &resolved_scrut_ty, scrutinee_var.as_ref(), None, &sources, &mut pending_evidence,
-                        )?;
+                        let arm_result = writes.check_arm(self, |checker, guard_writes| {
+                            checker.infer_scoped_match_arm(expr.span, arm, scrutinee, &resolved_scrut_ty,
+                                scrutinee_var.as_ref(), None, &sources, &mut pending_evidence, guard_writes)
+                        })?;
                         let is_arm_never = self.is_never_type(&arm_result.ty);
 
                         // Track this arm's type for later unification
@@ -5938,6 +6012,7 @@ impl TypeChecker {
                             escaping_loans.merge_live_loans(&self.borrow_tracker);
                         }
                     }
+                    self.ctx.env.restore_branch_payload_writes(writes.completed);
                     if affine_per_arm.is_empty() {
                         // Every arm diverges: nothing follows the match, so
                         // leave the state as it stood at the match.

@@ -1,0 +1,69 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, btree
+
+module btree_split_stored_keys;
+
+mount core.base.ordering.Ordering;
+mount core.base.protocols.{Clone, Eq, Ord, PartialEq};
+mount core.collections.btree.BTreeMap;
+
+type Key is { number: Int, serial: Int };
+
+implement PartialEq for Key {
+    fn eq(&self, other: &Self) -> Bool { self.number == other.number }
+}
+implement Eq for Key {}
+implement Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering { other.number.cmp(&self.number) }
+}
+implement Clone for Key {
+    fn clone(&self) -> Self { Key { number: self.number, serial: self.serial + 10000 } }
+}
+
+fn check_split(pivot: Int) -> Bool {
+    let mut tree: BTreeMap<Key, Int> = BTreeMap.new();
+    let mut i = 0;
+    while i < 137 {
+        let number = 2 * ((i * 29) % 137);
+        tree.insert(Key { number: number, serial: number + 500 }, number + 30);
+        i = i + 1;
+    }
+    tree.insert(Key { number: 136, serial: 1 }, 313);
+    let mut suffix = tree.split_off(&Key { number: pivot, serial: 7 });
+    let mut greater = 0;
+    let mut next = 272;
+    while next >= 0 {
+        if next > pivot { greater = greater + 1; }
+        next = next - 2;
+    }
+    if tree.len() != greater || suffix.len() != 137 - greater { return false; }
+    next = 272;
+    while next >= 0 {
+        let entry = if next > pivot { tree.pop_first() } else { suffix.pop_first() };
+        match entry {
+            Maybe.None => return false,
+            Maybe.Some((key, value)) => {
+                if key.number != next || key.serial != next + 500 { return false; }
+                let expected = if next == 136 { 313 } else { next + 30 };
+                if value != expected { return false; }
+            },
+        }
+        next = next - 2;
+    }
+    if tree.pop_first().is_some() || suffix.pop_first().is_some() { return false; }
+    tree.insert(Key { number: 4, serial: 5 }, 31);
+    suffix.insert(Key { number: 4, serial: 6 }, 42);
+    tree.pop_first().unwrap().1 + suffix.pop_first().unwrap().1 == 73
+}
+
+fn probe_partition_boundaries() -> Int {
+    if !check_split(-2) || !check_split(136) { return 1; }
+    if !check_split(137) || !check_split(274) { return 2; }
+    let mut empty: BTreeMap<Int, Int> = BTreeMap.new();
+    if !empty.split_off(&3).is_empty() || !empty.is_empty() { return 3; }
+    73
+}
+
+fn main() { assert_eq(probe_partition_boundaries(), 73); }

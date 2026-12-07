@@ -1,0 +1,50 @@
+// @test: run-interpreter
+// @level: L2
+// @tier: 0
+// @tags: collections, ownership
+// @expected-exit: 0
+
+module match_payload_alternatives;
+mount core.collections.list.List;
+
+type Bucket is { items: List<&Int>, changed: Bool };
+
+fn mark_changed(values: &mut Bucket) -> Bool {
+    values.changed = true;
+    true
+}
+
+fn choose(change: Bool, first: &Int, second: &Int, update: fn(&mut Bucket) -> Bool) -> &Int {
+    let mut values = Bucket { items: [first], changed: false };
+    match change {
+        true => {
+            update(&mut values);
+            if values.changed { second } else { first }
+        },
+        false => values.items[0],
+    }
+}
+
+fn choose_on_second_turn(first: &Int, second: &Int, update: fn(&mut Bucket) -> Bool) -> &Int {
+    let mut round = 0;
+    loop {
+        let mut values = Bucket { items: [first, second], changed: false };
+        match round {
+            0 => { update(&mut values); round = 1; },
+            _ => return values.items[1],
+        }
+    }
+}
+
+fn probe_payload_turns() -> Int {
+    let first = 31;
+    let second = 42;
+    let read = *choose(false, &first, &second, mark_changed);
+    let written = *choose(true, &first, &second, mark_changed);
+    let next = *choose_on_second_turn(&first, &second, mark_changed);
+    if read == 31 && written == 42 && next == 42 { read + written } else { 0 }
+}
+
+fn main() -> Int {
+    if probe_payload_turns() == 73 { 0 } else { 1 }
+}

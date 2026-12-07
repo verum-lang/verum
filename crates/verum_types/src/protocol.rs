@@ -3080,7 +3080,13 @@ impl ProtocolChecker {
                 methods.insert(
                     "clone".into(),
                     ProtocolMethod {
-                        scope: None,
+                        scope: Some(ProtocolMethodScope {
+                            scoped_inputs: verum_ast::source_signature::ScopedBorrowOperands {
+                                receiver: true,
+                                arguments: List::new(),
+                            },
+                            ..Default::default()
+                        }),
                         name: "clone".into(),
                         ty: Type::function(
                             List::from(vec![Type::Reference {

@@ -2125,12 +2125,26 @@ impl TypeChecker {
                     Some(List::from_single(storage))
                 } else if self.observed_known_owned_payload(receiver) {
                     self.observed_operand_origins(receiver)
+                } else if let Some(observed) = self
+                    .evaluated_value_origins
+                    .get(&unparen(receiver).span)
+                    .filter(|observed| observed.complete)
+                    .and_then(|observed| observed.origins.as_ref())
+                {
+                    Some(observed.clone())
                 } else {
                     None
                 }
             }
             _ => self.borrowed_call_input_origins(receiver, AutoBorrowRoot::IncludeExclusive)
-                .or_else(|| self.interior_storage_of_place(receiver).map(List::from_single)),
+                .or_else(|| self.interior_storage_of_place(receiver).map(List::from_single))
+                .or_else(|| {
+                    self.complete_slot_value_origins(receiver).then(|| {
+                        let mut found = List::new();
+                        self.collect_evaluated_operand_origins(receiver, &mut found);
+                        found
+                    })
+                }),
         }
     }
 
@@ -3016,6 +3030,10 @@ impl TypeChecker {
 
     pub(super) fn check_payload_origin_observation(&mut self, source: &RecordReceiver, read_span: verum_ast::Span) -> bool {
         let Some(write_span) = self.ctx.env.unverified_payload_write(source) else {
+            if let Some(repeated) = self.repeated_payloads.last_mut() {
+                let reads = repeated.reads.entry(read_span).or_default();
+                if !reads.contains(source) { reads.push(source.clone()); }
+            }
             return true;
         };
         if self.condition_copied_argument_read(source, write_span) { return true; }
@@ -4053,8 +4071,12 @@ impl TypeChecker {
             if mode.is_some() && self.reference_mode(actual, argument.span)?.is_none() {
                 if let Some((source, _)) = self.record_place_for_auto_borrow(argument, AutoBorrowRoot::IncludeExclusive) {
                     origins.push(source);
+                } else if let Some(storage) = self.interior_storage_of_place(argument) {
+                    origins.push(storage);
                 } else if let Some(candidates) = self.computed_field_borrow_origins(argument) {
                     origins = candidates;
+                } else {
+                    self.collect_evaluated_operand_origins(argument, &mut origins);
                 }
             } else {
                 self.collect_evaluated_operand_origins(argument, &mut origins);

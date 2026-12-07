@@ -1605,7 +1605,7 @@ enum StoredRead {
 
 /// Only uncertain writes travel along control-flow edges. The frame distance
 /// is measured from the join's lexical scope, so shadowed names stay distinct.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct BranchPayloadWrites(Map<usize, Map<Text, UnverifiedWrites>>);
 
 #[derive(Clone, Debug, Default)]

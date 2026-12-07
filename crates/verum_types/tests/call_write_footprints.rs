@@ -1030,6 +1030,65 @@ fn exchanging_a_field_of_a_list_element_preserves_stored_loans() {
 }
 
 #[test]
+fn match_payload_writes_reach_later_arms_only_through_the_guard() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    let signature = "mount core.collections.list.List;
+        fn choose(flag:Bool,input:&Int,opaque:fn(&mut List<&Int>)->Bool)->&Int {
+        let mut xs:List<&Int> = [input];";
+    for (body, accepts) in [
+        ("match flag {true=>{opaque(&mut xs);input},false=>xs[0]}", true),
+        ("match flag {false=>xs[0],true=>{opaque(&mut xs);input}}", true),
+        ("let output=match flag {true=>{opaque(&mut xs);input},false=>xs[0]}; output", true),
+        ("match flag {true=>{opaque(&mut xs);return input;},false=>xs[0]}", true),
+        ("match flag {true=>{opaque(&mut xs);input},false=>match flag {true=>input,false=>xs[0]}}", true),
+        ("match flag {true=>{let mut xs:List<&Int> = [input];opaque(&mut xs);input},false=>xs[0]}", true),
+        ("match flag {true=>{opaque(&mut xs);},false=>{}}; xs[0]", false),
+        ("match flag {true if opaque(&mut xs)=>input,_=>xs[0]}", false),
+        ("match opaque(&mut xs) {true=>input,false=>xs[0]}", false),
+        ("opaque(&mut xs); match flag {true=>input,false=>xs[0]}", false),
+    ] {
+        let diagnostics = registered_errors([
+            ("core.collections.list", list.into()),
+            ("consumer", format!("{signature} {body} }}").into()),
+        ]);
+        if accepts {
+            assert!(diagnostics.is_empty(), "{body}: {diagnostics:?}");
+        } else {
+            assert!(diagnostics.iter().any(|message| message.contains("references stored in `xs` after a possible write")),
+                "{body}: {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
+fn repeated_payload_reads_include_writes_from_previous_iterations() {
+    let list = declaration(include_str!("../../../core/collections/list.vr"), "List");
+    let signature = "mount core.collections.list.List;
+        fn choose(mut flag:Bool,input:&Int,opaque:fn(&mut List<&Int>)->Bool)->&Int {
+        let mut xs:List<&Int> = [input];";
+    for (body, accepts) in [
+        ("loop {match flag {true=>{flag=false;continue;},false=>return xs[0]}}", true),
+        ("loop {let mut fresh:List<&Int> = [input]; match flag {
+            true=>{opaque(&mut fresh);flag=false;continue;},false=>return fresh[0]}}", true),
+        ("loop {match flag {true=>{opaque(&mut xs);flag=false;continue;},false=>return xs[0]}}", false),
+        ("loop {match flag {false=>return xs[0],true=>{opaque(&mut xs);flag=false;continue;}}}", false),
+        ("loop {match flag {true=>{opaque(&mut xs);break;},false=>break}}; xs[0]", false),
+        ("while true {if flag {opaque(&mut xs);flag=false;continue;} return xs[0];} input", false),
+    ] {
+        let diagnostics = registered_errors([
+            ("core.collections.list", list.into()),
+            ("consumer", format!("{signature} {body} }}").into()),
+        ]);
+        if accepts {
+            assert!(diagnostics.is_empty(), "{body}: {diagnostics:?}");
+        } else {
+            assert!(diagnostics.iter().any(|message| message.contains("references stored in `xs` after a possible write")),
+                "{body}: {diagnostics:?}");
+        }
+    }
+}
+
+#[test]
 fn taking_a_slot_requires_its_exclusive_owner_and_retains_the_moved_values_loans() {
     let ring = include_str!("../../../core/collections/deque.vr");
     let take = declaration(ring, "deque_storage_take");
