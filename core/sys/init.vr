@@ -45,6 +45,7 @@ module core.sys.init;
 // =============================================================================
 
 mount super.common.{OSError, FileDesc, init_runtime, cleanup_runtime, is_runtime_initialized, init_process_args};
+mount core.base.memory.{Heap, drop};
 mount core.intrinsics.platform.{spin_hint};
 
 @cfg(target_os = "linux")
@@ -352,7 +353,8 @@ fn default_panic_handler(info: &SysInitPanicInfo) {
     core.io.stdio.eprint(&message);
 }
 
-static mut PANIC_HANDLER: Maybe<fn(&SysInitPanicInfo)> = Maybe.None;
+static mut PANIC_HANDLER_PTR: Int = 0;
+static mut ACTIVE_PANIC_NOTIFICATIONS: Int = 0;
 
 /// Panic information passed to handler.
 public type SysInitPanicInfo is {
@@ -371,7 +373,8 @@ fn init_panic_handler() -> Result<(), InitError> {
         if INIT_PANIC_HANDLER_INITIALIZED {
             return Result.Ok(());
         }
-        PANIC_HANDLER = Maybe.None;
+        PANIC_HANDLER_PTR = 0;
+        ACTIVE_PANIC_NOTIFICATIONS = 0;
         INIT_PANIC_HANDLER_INITIALIZED = true;
     }
     Result.Ok(())
@@ -379,8 +382,12 @@ fn init_panic_handler() -> Result<(), InitError> {
 
 fn shutdown_panic_handler() {
     unsafe {
-        PANIC_HANDLER = Maybe.None;
+        let prev = PANIC_HANDLER_PTR;
+        PANIC_HANDLER_PTR = 0;
         INIT_PANIC_HANDLER_INITIALIZED = false;
+        if prev != 0 && ACTIVE_PANIC_NOTIFICATIONS == 0 {
+            drop(Heap.from_raw(prev as &unsafe mut fn(&SysInitPanicInfo)));
+        }
     }
 }
 
@@ -398,27 +405,29 @@ fn shutdown_panic_handler() {
 
 /// The handler must not panic itself (double-panic is undefined behavior).
 public unsafe fn set_panic_handler(handler: fn(&SysInitPanicInfo)) {
-    PANIC_HANDLER = Maybe.Some(handler);
-}
-
-// Keep an independent owner until a running handler returns. The handler may
-// install a replacement or shut down the runtime from inside its callback.
-fn current_panic_handler() -> Maybe<fn(&SysInitPanicInfo)> {
-    unsafe {
-        match PANIC_HANDLER {
-            Maybe.Some(handler) => Maybe.Some(handler),
-            Maybe.None => Maybe.None,
-        }
+    let next = Heap.new(handler).into_raw() as Int;
+    let prev = PANIC_HANDLER_PTR;
+    PANIC_HANDLER_PTR = next;
+    if prev != 0 && ACTIVE_PANIC_NOTIFICATIONS == 0 {
+        drop(Heap.from_raw(prev as &unsafe mut fn(&SysInitPanicInfo)));
     }
 }
 
-/// Invoke the installed hook once. The fatal platform entry also uses the
-/// return value to select its exit status after reporting.
+/// Invoke the installed hook once without copying or dropping an erased
+/// callable environment inside the synchronous panic path. Active
+/// notifications defer retiring any replaced hook until the callback returns.
 pub(in core) fn notify_panic_handler(info: &SysInitPanicInfo) -> Bool {
-    match current_panic_handler() {
-        Maybe.Some(handler) => { handler(info); true }
-        Maybe.None => { default_panic_handler(info); false }
+    let ptr = unsafe { PANIC_HANDLER_PTR };
+    if ptr == 0 {
+        default_panic_handler(info);
+        return false;
     }
+    unsafe { ACTIVE_PANIC_NOTIFICATIONS = ACTIVE_PANIC_NOTIFICATIONS + 1; }
+    let slot = ptr as &unsafe mut fn(&SysInitPanicInfo);
+    let handler: &fn(&SysInitPanicInfo) = unsafe { @intrinsic("heap_slot_ref", slot) };
+    (*handler)(info);
+    unsafe { ACTIVE_PANIC_NOTIFICATIONS = ACTIVE_PANIC_NOTIFICATIONS - 1; }
+    true
 }
 
 /// Trigger a fatal platform panic with the given message.
