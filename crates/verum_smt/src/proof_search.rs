@@ -1507,7 +1507,7 @@ impl ProofSearchEngine {
         }
     }
 
-    /// Get list of incomplete proofs (goals accepted via Sorry)
+    /// Get list of incomplete proofs (goals accepted via Admit or Sorry)
     pub fn incomplete_proofs(&self) -> &List<IncompleteProof> {
         &self.incomplete_proofs
     }
@@ -2384,7 +2384,16 @@ impl ProofSearchEngine {
                 }
             }
             ProofTactic::Admit => {
-                // Development mode: accept goal without proof
+                // ARH-006: Record admitted goals as incomplete just like Sorry
+                // so admitted proofs can never silently report as complete.
+                self.record_incomplete_proof(goal);
+
+                tracing::warn!(
+                    target: "verum_smt::proof_search",
+                    goal = %format!("{:?}", goal.goal),
+                    "Proof accepted via Admit - marked as incomplete"
+                );
+
                 Ok(List::new())
             }
             ProofTactic::Sorry => {
