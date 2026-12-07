@@ -1586,6 +1586,9 @@ pub(crate) fn discover_vr_files(root: &Path) -> Vec<PathBuf> {
         .follow_links(false)
         .into_iter()
         .filter_entry(|e| {
+            if e.depth() == 0 {
+                return true;
+            }
             let name = e.file_name().to_string_lossy();
             !name.starts_with('.') && name != "target" && name != "node_modules"
         })
@@ -9796,6 +9799,8 @@ pub fn audit_coherent_with_format(format: AuditFormat) -> Result<()> {
 enum ProofHonestyKind {
     AxiomPlaceholder,
     TheoremNoProofBody,
+    TheoremAdmitted,
+    TheoremVacuous,
     TheoremTrivialTrue,
     TheoremAxiomOnly,
     TheoremMultiStep,
@@ -9806,6 +9811,8 @@ impl ProofHonestyKind {
         match self {
             Self::AxiomPlaceholder => "axiom-placeholder",
             Self::TheoremNoProofBody => "theorem-no-proof-body",
+            Self::TheoremAdmitted => "theorem-admitted",
+            Self::TheoremVacuous => "theorem-vacuous",
             Self::TheoremTrivialTrue => "theorem-trivial-true",
             Self::TheoremAxiomOnly => "theorem-axiom-only",
             Self::TheoremMultiStep => "theorem-multi-step",
@@ -9822,12 +9829,21 @@ struct ProofHonestyRow {
     file: PathBuf,
 }
 
+struct ProofHonestyScan {
+    scanned_files: usize,
+    parsed_files: usize,
+    parse_errors: Vec<(PathBuf, Text)>,
+    rows: Vec<ProofHonestyRow>,
+}
+
 fn count_tactic_applies(t: &verum_ast::decl::TacticExpr) -> usize {
     use verum_ast::decl::TacticExpr;
- // Walks a TacticExpr counting every leaf-level "apply"-shaped step.
- // `Seq` is the load-bearing combinator — `apply X; apply Y;` becomes
- // `Seq([Apply(X), Apply(Y)])`, which we sum to 2.
+    // Walks a TacticExpr counting only valid proof-progress steps.
+    // Exhaustive over every TacticExpr variant so escape hatches (`Admit`,
+    // `Sorry`, `Fail`, `Done`) can NEVER inflate step counts via `_ => 1`.
     match t {
+        // Escape hatches & markers never count as valid proof steps (ARH-007).
+        TacticExpr::Admit | TacticExpr::Sorry | TacticExpr::Done | TacticExpr::Fail { .. } => 0,
         TacticExpr::Trivial
         | TacticExpr::Assumption
         | TacticExpr::Reflexivity
@@ -9838,7 +9854,8 @@ fn count_tactic_applies(t: &verum_ast::decl::TacticExpr) -> usize {
         | TacticExpr::Split
         | TacticExpr::Left
         | TacticExpr::Right
-        | TacticExpr::Compute => 1,
+        | TacticExpr::Compute
+        | TacticExpr::Contradiction => 1,
         TacticExpr::Apply { .. }
         | TacticExpr::Rewrite { .. }
         | TacticExpr::Simp { .. }
@@ -9849,7 +9866,9 @@ fn count_tactic_applies(t: &verum_ast::decl::TacticExpr) -> usize {
         | TacticExpr::CasesOn(_)
         | TacticExpr::InductionOn(_)
         | TacticExpr::Exact(_)
-        | TacticExpr::Unfold(_) => 1,
+        | TacticExpr::Unfold(_)
+        | TacticExpr::Named { .. }
+        | TacticExpr::Let { .. } => 1,
         TacticExpr::Try(inner)
         | TacticExpr::Repeat(inner)
         | TacticExpr::AllGoals(inner)
@@ -9860,19 +9879,30 @@ fn count_tactic_applies(t: &verum_ast::decl::TacticExpr) -> usize {
         TacticExpr::Seq(items) | TacticExpr::Alt(items) => {
             items.iter().map(count_tactic_applies).sum()
         }
- // Default for forms we don't iterate into (Named tactic
- // invocations etc.) — treat as a single tactic step.
-        _ => 1,
+        TacticExpr::Match { arms, .. } => arms
+            .iter()
+            .map(|arm| count_tactic_applies(&arm.body))
+            .sum(),
+        TacticExpr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            let then_n = count_tactic_applies(then_branch);
+            let else_n = match else_branch {
+                verum_common::Maybe::Some(e) => count_tactic_applies(e),
+                verum_common::Maybe::None => 0,
+            };
+            then_n + else_n
+        }
     }
 }
 
 fn classify_proof_body(proof: &verum_ast::decl::ProofBody) -> (usize, usize, usize) {
     use verum_ast::decl::{ProofBody, ProofStepKind};
- // Returns (apply_count, let_count, total_proof_step_count).
- // `apply_count` counts EVERY leaf-level apply / tactic step including
- // those nested inside `TacticExpr::Seq` — the parser frequently
- // collapses `apply X; apply Y;` into a single `ProofBody::Tactic(Seq(..))`,
- // so we must walk into the TacticExpr to recover the real count.
+    // Returns (apply_count, let_count, total_proof_step_count).
+    // `apply_count` counts EVERY valid leaf-level tactic step (excluding
+    // `admit`/`sorry`), including those nested inside `TacticExpr::Seq`.
     match proof {
         ProofBody::Term(_) => (1, 0, 1),
         ProofBody::Tactic(t) => {
@@ -9885,56 +9915,95 @@ fn classify_proof_body(proof: &verum_ast::decl::ProofBody) -> (usize, usize, usi
             let mut let_count = 0usize;
             let mut total = 0usize;
             for step in structure.steps.iter() {
-                total += 1;
                 match &step.kind {
-                    ProofStepKind::Tactic(t) => apply_count += count_tactic_applies(t),
+                    ProofStepKind::Tactic(t) => {
+                        let n = count_tactic_applies(t);
+                        apply_count += n;
+                        total += n;
+                    }
                     ProofStepKind::Have { justification, .. }
                     | ProofStepKind::Show { justification, .. }
                     | ProofStepKind::Suffices { justification, .. } => {
-                        apply_count += count_tactic_applies(justification);
+                        let n = count_tactic_applies(justification);
+                        apply_count += n;
+                        total += n;
                     }
                     ProofStepKind::Obtain { .. }
                     | ProofStepKind::Calc(_)
                     | ProofStepKind::Cases { .. }
-                    | ProofStepKind::Focus { .. } => apply_count += 1,
-                    ProofStepKind::Let { .. } => let_count += 1,
+                    | ProofStepKind::Focus { .. } => {
+                        apply_count += 1;
+                        total += 1;
+                    }
+                    ProofStepKind::Let { .. } => {
+                        let_count += 1;
+                        total += 1;
+                    }
                 }
             }
             if let verum_common::Maybe::Some(c) = &structure.conclusion {
-                apply_count += count_tactic_applies(c);
-                total += 1;
+                let n = count_tactic_applies(c);
+                apply_count += n;
+                total += n;
             }
             (apply_count, let_count, total)
         }
     }
 }
 
-pub fn audit_proof_honesty_with_format(format: AuditFormat) -> Result<()> {
+fn classify_theorem_honesty(
+    decl: &verum_ast::decl::TheoremDecl,
+) -> (ProofHonestyKind, usize, usize, usize) {
+    // 1. Check `contains_unsafe()` BEFORE step count so `proof { admit; admit; }`
+    //    is ALWAYS classified as `TheoremAdmitted`, never `TheoremMultiStep`.
+    if let verum_common::Maybe::Some(body) = &decl.proof {
+        let (applies, lets, total) = classify_proof_body(body);
+        if body.contains_unsafe() {
+            return (ProofHonestyKind::TheoremAdmitted, applies, lets, total);
+        }
+        // 2. Check vacuous / assumption-echoing / contradictory statements
+        //    (`ARH-001..004`: `ensures true`, defaulted `true`, `requires == ensures`,
+        //    `requires false`, constant-only tautologies).
+        if !verum_verification::contract_honesty::check_theorem_honesty(decl).is_empty() {
+            return (ProofHonestyKind::TheoremVacuous, applies, lets, total);
+        }
+        let kind = if total == 0 {
+            ProofHonestyKind::TheoremTrivialTrue
+        } else if applies <= 1 && lets == 0 {
+            ProofHonestyKind::TheoremAxiomOnly
+        } else {
+            ProofHonestyKind::TheoremMultiStep
+        };
+        (kind, applies, lets, total)
+    } else if !verum_verification::contract_honesty::check_theorem_honesty(decl).is_empty() {
+        (ProofHonestyKind::TheoremVacuous, 0, 0, 0)
+    } else {
+        (ProofHonestyKind::TheoremNoProofBody, 0, 0, 0)
+    }
+}
+
+fn scan_proof_honesty_dir(root: &Path) -> ProofHonestyScan {
     use verum_ast::decl::ItemKind;
 
-    if matches!(format, AuditFormat::Plain) {
-        ui::step("Proof-honesty audit (theorem proof-body shape classification)");
-    }
-
-    let manifest_dir = Manifest::find_manifest_dir()?;
-    let vr_files = discover_vr_files(&manifest_dir);
-
-    if vr_files.is_empty() {
-        ui::warn("No .vr files found under the current project.");
-        return Ok(());
-    }
-
+    let vr_files = discover_vr_files(root);
     let mut rows: Vec<ProofHonestyRow> = Vec::new();
+    let mut parse_errors: Vec<(PathBuf, Text)> = Vec::new();
+    let mut parsed_files = 0usize;
 
     for abs_path in &vr_files {
         let rel_path = abs_path
-            .strip_prefix(&manifest_dir)
+            .strip_prefix(root)
             .unwrap_or(abs_path)
             .to_path_buf();
+        // HOLON Rule 0: never silently skip unparseable `.vr` files!
         let module = match parse_file_for_audit(abs_path) {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(err) => {
+                parse_errors.push((rel_path, Text::from(err)));
+                continue;
+            }
         };
+        parsed_files += 1;
 
         for item in &module.items {
             match &item.kind {
@@ -9949,60 +10018,62 @@ pub fn audit_proof_honesty_with_format(format: AuditFormat) -> Result<()> {
                     });
                 }
                 ItemKind::Theorem(decl) | ItemKind::Lemma(decl) | ItemKind::Corollary(decl) => {
-                    match &decl.proof {
-                        verum_common::Maybe::None => {
-                            rows.push(ProofHonestyRow {
-                                name: decl.name.name.clone(),
-                                kind: ProofHonestyKind::TheoremNoProofBody,
-                                apply_count: 0,
-                                let_count: 0,
-                                proof_step_count: 0,
-                                file: rel_path.clone(),
-                            });
-                        }
-                        verum_common::Maybe::Some(body) => {
-                            let (applies, lets, total) = classify_proof_body(body);
-                            let kind = if total == 0 {
-                                ProofHonestyKind::TheoremTrivialTrue
-                            } else if applies <= 1 && lets == 0 {
-                                ProofHonestyKind::TheoremAxiomOnly
-                            } else {
-                                ProofHonestyKind::TheoremMultiStep
-                            };
-                            rows.push(ProofHonestyRow {
-                                name: decl.name.name.clone(),
-                                kind,
-                                apply_count: applies,
-                                let_count: lets,
-                                proof_step_count: total,
-                                file: rel_path.clone(),
-                            });
-                        }
-                    }
+                    let (kind, applies, lets, total) = classify_theorem_honesty(decl);
+                    rows.push(ProofHonestyRow {
+                        name: decl.name.name.clone(),
+                        kind,
+                        apply_count: applies,
+                        let_count: lets,
+                        proof_step_count: total,
+                        file: rel_path.clone(),
+                    });
                 }
                 _ => {}
             }
         }
     }
 
-    let mut totals = [0usize; 5];
+    ProofHonestyScan {
+        scanned_files: vr_files.len(),
+        parsed_files,
+        parse_errors,
+        rows,
+    }
+}
+
+pub fn audit_proof_honesty_with_format(format: AuditFormat) -> Result<()> {
+    if matches!(format, AuditFormat::Plain) {
+        ui::step("Proof-honesty audit (theorem proof-body shape classification)");
+    }
+
+    let manifest_dir = Manifest::find_manifest_dir()?;
+    let scan = scan_proof_honesty_dir(&manifest_dir);
+
+    if scan.scanned_files == 0 {
+        ui::warn("No .vr files found under the current project.");
+        return Ok(());
+    }
+
+    let mut totals = [0usize; 7];
     let kind_index = |k: ProofHonestyKind| -> usize {
         match k {
             ProofHonestyKind::AxiomPlaceholder => 0,
             ProofHonestyKind::TheoremNoProofBody => 1,
-            ProofHonestyKind::TheoremTrivialTrue => 2,
-            ProofHonestyKind::TheoremAxiomOnly => 3,
-            ProofHonestyKind::TheoremMultiStep => 4,
+            ProofHonestyKind::TheoremAdmitted => 2,
+            ProofHonestyKind::TheoremVacuous => 3,
+            ProofHonestyKind::TheoremTrivialTrue => 4,
+            ProofHonestyKind::TheoremAxiomOnly => 5,
+            ProofHonestyKind::TheoremMultiStep => 6,
         }
     };
-    for r in &rows {
+    for r in &scan.rows {
         totals[kind_index(r.kind)] += 1;
     }
 
- // Per-lineage tallies (msfs / diakrisis subpath partition).
-    let mut by_msfs = [0usize; 5];
-    let mut by_diak = [0usize; 5];
-    for r in &rows {
+    // Per-lineage tallies (msfs / diakrisis subpath partition).
+    let mut by_msfs = [0usize; 7];
+    let mut by_diak = [0usize; 7];
+    for r in &scan.rows {
         let path_str = r.file.to_string_lossy();
         if path_str.contains("/msfs/") {
             by_msfs[kind_index(r.kind)] += 1;
@@ -10014,51 +10085,83 @@ pub fn audit_proof_honesty_with_format(format: AuditFormat) -> Result<()> {
     match format {
         AuditFormat::Plain => {
             ui::output(&format!(
-                "scanned {} files, {} declarations classified",
-                vr_files.len(),
-                rows.len()
+                "scanned {} files ({} parsed, {} parse errors), {} declarations classified",
+                scan.scanned_files,
+                scan.parsed_files,
+                scan.parse_errors.len(),
+                scan.rows.len()
             ));
             ui::output(&format!("  axiom_placeholder      {}", totals[0]));
             ui::output(&format!("  theorem_no_proof_body  {}", totals[1]));
-            ui::output(&format!("  theorem_trivial_true   {}", totals[2]));
-            ui::output(&format!("  theorem_axiom_only     {}", totals[3]));
-            ui::output(&format!("  theorem_multi_step     {}", totals[4]));
+            ui::output(&format!("  theorem_admitted       {}", totals[2]));
+            ui::output(&format!("  theorem_vacuous        {}", totals[3]));
+            ui::output(&format!("  theorem_trivial_true   {}", totals[4]));
+            ui::output(&format!("  theorem_axiom_only     {}", totals[5]));
+            ui::output(&format!("  theorem_multi_step     {}", totals[6]));
             ui::output("by lineage:");
             ui::output(&format!(
-                "  msfs       multi_step={:<3} axiom_only={:<3} axiom_placeholder={}",
-                by_msfs[4], by_msfs[3], by_msfs[0]
+                "  msfs       multi_step={:<3} axiom_only={:<3} admitted={:<3} vacuous={:<3} axiom_placeholder={}",
+                by_msfs[6], by_msfs[5], by_msfs[2], by_msfs[3], by_msfs[0]
             ));
             ui::output(&format!(
-                "  diakrisis  multi_step={:<3} axiom_only={:<3} axiom_placeholder={}",
-                by_diak[4], by_diak[3], by_diak[0]
+                "  diakrisis  multi_step={:<3} axiom_only={:<3} admitted={:<3} vacuous={:<3} axiom_placeholder={}",
+                by_diak[6], by_diak[5], by_diak[2], by_diak[3], by_diak[0]
             ));
+            if !scan.parse_errors.is_empty() {
+                ui::output("");
+                ui::output("parse errors (HOLON Rule 0 — unparseable files cannot be silently skipped):");
+                for (path, err) in &scan.parse_errors {
+                    ui::output(&format!("  {} — {}", path.display(), err.as_str()));
+                }
+            }
         }
         AuditFormat::Json => {
             let mut out = String::new();
             out.push_str("{\n");
-            out.push_str("  \"schema_version\": 1,\n");
-            out.push_str(&format!("  \"scanned_files\": {},\n", vr_files.len()));
+            out.push_str("  \"schema_version\": 2,\n");
+            out.push_str(&format!("  \"scanned_files\": {},\n", scan.scanned_files));
+            out.push_str(&format!("  \"parsed_files\": {},\n", scan.parsed_files));
+            out.push_str(&format!(
+                "  \"parse_errors\": {},\n",
+                scan.parse_errors.len()
+            ));
+            out.push_str("  \"parse_error_details\": [\n");
+            for (i, (path, err)) in scan.parse_errors.iter().enumerate() {
+                out.push_str(&format!(
+                    "    {{ \"file\": \"{}\", \"error\": \"{}\" }}{}\n",
+                    json_escape(&path.display().to_string()),
+                    json_escape(err.as_str()),
+                    if i + 1 < scan.parse_errors.len() { "," } else { "" }
+                ));
+            }
+            out.push_str("  ],\n");
             out.push_str("  \"totals\": {\n");
             out.push_str(&format!("    \"axiom_placeholder\": {},\n", totals[0]));
             out.push_str(&format!("    \"theorem_no_proof_body\": {},\n", totals[1]));
-            out.push_str(&format!("    \"theorem_trivial_true\": {},\n", totals[2]));
-            out.push_str(&format!("    \"theorem_axiom_only\": {},\n", totals[3]));
-            out.push_str(&format!("    \"theorem_multi_step\": {}\n", totals[4]));
+            out.push_str(&format!("    \"theorem_admitted\": {},\n", totals[2]));
+            out.push_str(&format!("    \"theorem_vacuous\": {},\n", totals[3]));
+            out.push_str(&format!("    \"theorem_trivial_true\": {},\n", totals[4]));
+            out.push_str(&format!("    \"theorem_axiom_only\": {},\n", totals[5]));
+            out.push_str(&format!("    \"theorem_multi_step\": {}\n", totals[6]));
             out.push_str("  },\n");
             out.push_str("  \"by_lineage\": {\n");
             out.push_str("    \"msfs\": {\n");
-            out.push_str(&format!("      \"theorem_multi_step\": {},\n", by_msfs[4]));
-            out.push_str(&format!("      \"theorem_axiom_only\": {},\n", by_msfs[3]));
+            out.push_str(&format!("      \"theorem_multi_step\": {},\n", by_msfs[6]));
+            out.push_str(&format!("      \"theorem_axiom_only\": {},\n", by_msfs[5]));
+            out.push_str(&format!("      \"theorem_admitted\": {},\n", by_msfs[2]));
+            out.push_str(&format!("      \"theorem_vacuous\": {},\n", by_msfs[3]));
             out.push_str(&format!("      \"axiom_placeholder\": {}\n", by_msfs[0]));
             out.push_str("    },\n");
             out.push_str("    \"diakrisis\": {\n");
-            out.push_str(&format!("      \"theorem_multi_step\": {},\n", by_diak[4]));
-            out.push_str(&format!("      \"theorem_axiom_only\": {},\n", by_diak[3]));
+            out.push_str(&format!("      \"theorem_multi_step\": {},\n", by_diak[6]));
+            out.push_str(&format!("      \"theorem_axiom_only\": {},\n", by_diak[5]));
+            out.push_str(&format!("      \"theorem_admitted\": {},\n", by_diak[2]));
+            out.push_str(&format!("      \"theorem_vacuous\": {},\n", by_diak[3]));
             out.push_str(&format!("      \"axiom_placeholder\": {}\n", by_diak[0]));
             out.push_str("    }\n");
             out.push_str("  },\n");
             out.push_str("  \"rows\": [\n");
-            for (i, r) in rows.iter().enumerate() {
+            for (i, r) in scan.rows.iter().enumerate() {
                 out.push_str("    {\n");
                 out.push_str(&format!(
                     "      \"name\": \"{}\",\n",
@@ -10075,11 +10178,21 @@ pub fn audit_proof_honesty_with_format(format: AuditFormat) -> Result<()> {
                     "      \"file\": \"{}\"\n    }}",
                     json_escape(&r.file.display().to_string())
                 ));
-                out.push_str(if i + 1 < rows.len() { ",\n" } else { "\n" });
+                out.push_str(if i + 1 < scan.rows.len() { ",\n" } else { "\n" });
             }
             out.push_str("  ]\n}\n");
             print!("{}", out);
         }
+    }
+
+    if !scan.parse_errors.is_empty() {
+        return Err(crate::error::CliError::Custom(
+            format!(
+                "HOLON Rule 0 violation: {} file(s) failed to parse during proof-honesty audit",
+                scan.parse_errors.len()
+            )
+            .into(),
+        ));
     }
 
     Ok(())
@@ -10343,6 +10456,7 @@ pub fn audit_coord_consistency_with_format(format: AuditFormat) -> Result<()> {
 enum FrameworkSoundnessKind {
     Sound,
     Trivial,
+    TautologicalEcho,
 }
 
 impl FrameworkSoundnessKind {
@@ -10350,6 +10464,7 @@ impl FrameworkSoundnessKind {
         match self {
             Self::Sound => "sound",
             Self::Trivial => "trivial-placeholder",
+            Self::TautologicalEcho => "tautological-echo",
         }
     }
 }
@@ -10359,6 +10474,13 @@ struct FrameworkSoundnessRow {
     kind: FrameworkSoundnessKind,
     file: PathBuf,
     framework_lineage: Text,
+}
+
+struct FrameworkSoundnessScan {
+    scanned_files: usize,
+    parsed_files: usize,
+    parse_errors: Vec<(PathBuf, Text)>,
+    rows: Vec<FrameworkSoundnessRow>,
 }
 
 /// Returns `true` iff the expression is the literal `true`. This
@@ -10381,6 +10503,24 @@ fn expr_is_trivially_true(e: &verum_ast::Expr) -> bool {
     }
 }
 
+fn classify_axiom_soundness(decl: &verum_ast::decl::AxiomDecl) -> FrameworkSoundnessKind {
+    use verum_verification::contract_honesty::{HonestyRule, check_axiom_honesty};
+
+    let violations = check_axiom_honesty(decl);
+    if violations.iter().any(|v| {
+        matches!(
+            v.rule,
+            HonestyRule::AssumptionEchoing | HonestyRule::ContradictoryPrecondition
+        )
+    }) {
+        FrameworkSoundnessKind::TautologicalEcho
+    } else if expr_is_trivially_true(&decl.proposition) || !violations.is_empty() {
+        FrameworkSoundnessKind::Trivial
+    } else {
+        FrameworkSoundnessKind::Sound
+    }
+}
+
 /// Extract the framework lineage (first arg of `@framework(<lineage>, ...)`)
 /// from an axiom's attribute list. Returns "<unknown>" if not annotated.
 fn extract_framework_lineage(attrs: &verum_common::List<verum_ast::attr::Attribute>) -> Text {
@@ -10395,41 +10535,33 @@ fn extract_framework_lineage(attrs: &verum_common::List<verum_ast::attr::Attribu
     Text::from("<unknown>")
 }
 
-pub fn audit_framework_soundness_with_format(format: AuditFormat) -> Result<()> {
+fn scan_framework_soundness_dir(root: &Path) -> FrameworkSoundnessScan {
     use verum_ast::decl::ItemKind;
 
-    if matches!(format, AuditFormat::Plain) {
-        ui::step("Framework-soundness audit (corpus-side K-FwAx light gate)");
-    }
-
-    let manifest_dir = Manifest::find_manifest_dir()?;
-    let vr_files = discover_vr_files(&manifest_dir);
-
-    if vr_files.is_empty() {
-        ui::warn("No .vr files found under the current project.");
-        return Ok(());
-    }
-
+    let vr_files = discover_vr_files(root);
     let mut rows: Vec<FrameworkSoundnessRow> = Vec::new();
+    let mut parse_errors: Vec<(PathBuf, Text)> = Vec::new();
+    let mut parsed_files = 0usize;
 
     for abs_path in &vr_files {
         let rel_path = abs_path
-            .strip_prefix(&manifest_dir)
+            .strip_prefix(root)
             .unwrap_or(abs_path)
             .to_path_buf();
+        // HOLON Rule 0: never silently skip unparseable `.vr` files!
         let module = match parse_file_for_audit(abs_path) {
             Ok(m) => m,
-            Err(_) => continue,
+            Err(err) => {
+                parse_errors.push((rel_path, Text::from(err)));
+                continue;
+            }
         };
+        parsed_files += 1;
 
         for item in &module.items {
             if let ItemKind::Axiom(decl) = &item.kind {
                 let lineage = extract_framework_lineage(&decl.attributes);
-                let kind = if expr_is_trivially_true(&decl.proposition) {
-                    FrameworkSoundnessKind::Trivial
-                } else {
-                    FrameworkSoundnessKind::Sound
-                };
+                let kind = classify_axiom_soundness(decl);
                 rows.push(FrameworkSoundnessRow {
                     name: decl.name.name.clone(),
                     kind,
@@ -10440,31 +10572,63 @@ pub fn audit_framework_soundness_with_format(format: AuditFormat) -> Result<()> 
         }
     }
 
-    let total = rows.len();
-    let sound = rows
+    FrameworkSoundnessScan {
+        scanned_files: vr_files.len(),
+        parsed_files,
+        parse_errors,
+        rows,
+    }
+}
+
+pub fn audit_framework_soundness_with_format(format: AuditFormat) -> Result<()> {
+    if matches!(format, AuditFormat::Plain) {
+        ui::step("Framework-soundness audit (corpus-side K-FwAx light gate)");
+    }
+
+    let manifest_dir = Manifest::find_manifest_dir()?;
+    let scan = scan_framework_soundness_dir(&manifest_dir);
+
+    if scan.scanned_files == 0 {
+        ui::warn("No .vr files found under the current project.");
+        return Ok(());
+    }
+
+    let total = scan.rows.len();
+    let sound = scan
+        .rows
         .iter()
         .filter(|r| r.kind == FrameworkSoundnessKind::Sound)
         .count();
-    let trivial = rows
+    let trivial = scan
+        .rows
         .iter()
         .filter(|r| r.kind == FrameworkSoundnessKind::Trivial)
+        .count();
+    let tautological_echo = scan
+        .rows
+        .iter()
+        .filter(|r| r.kind == FrameworkSoundnessKind::TautologicalEcho)
         .count();
 
     match format {
         AuditFormat::Plain => {
             ui::output(&format!(
-                "scanned {} files, {} axioms classified",
-                vr_files.len(),
+                "scanned {} files ({} parsed, {} parse errors), {} axioms classified",
+                scan.scanned_files,
+                scan.parsed_files,
+                scan.parse_errors.len(),
                 total
             ));
             ui::output(&format!("  sound                   {}", sound));
             ui::output(&format!("  trivial_placeholder     {}", trivial));
+            ui::output(&format!("  tautological_echo       {}", tautological_echo));
             if trivial > 0 {
                 ui::output("");
                 ui::output(
                     "trivial-placeholder axioms (consider strengthening or promoting to @theorem):",
                 );
-                for r in rows
+                for r in scan
+                    .rows
                     .iter()
                     .filter(|r| r.kind == FrameworkSoundnessKind::Trivial)
                 {
@@ -10476,19 +10640,63 @@ pub fn audit_framework_soundness_with_format(format: AuditFormat) -> Result<()> 
                     ));
                 }
             }
+            if tautological_echo > 0 {
+                ui::output("");
+                ui::output(
+                    "tautological-echo axioms (requires == ensures or contradictory requires):",
+                );
+                for r in scan
+                    .rows
+                    .iter()
+                    .filter(|r| r.kind == FrameworkSoundnessKind::TautologicalEcho)
+                {
+                    ui::output(&format!(
+                        "  {:<60} [{}] in {}",
+                        r.name.as_str(),
+                        r.framework_lineage.as_str(),
+                        r.file.display()
+                    ));
+                }
+            }
+            if !scan.parse_errors.is_empty() {
+                ui::output("");
+                ui::output("parse errors (HOLON Rule 0 — unparseable files cannot be silently skipped):");
+                for (path, err) in &scan.parse_errors {
+                    ui::output(&format!("  {} — {}", path.display(), err.as_str()));
+                }
+            }
         }
         AuditFormat::Json => {
             let mut out = String::new();
             out.push_str("{\n");
-            out.push_str("  \"schema_version\": 1,\n");
-            out.push_str(&format!("  \"scanned_files\": {},\n", vr_files.len()));
+            out.push_str("  \"schema_version\": 2,\n");
+            out.push_str(&format!("  \"scanned_files\": {},\n", scan.scanned_files));
+            out.push_str(&format!("  \"parsed_files\": {},\n", scan.parsed_files));
+            out.push_str(&format!(
+                "  \"parse_errors\": {},\n",
+                scan.parse_errors.len()
+            ));
+            out.push_str("  \"parse_error_details\": [\n");
+            for (i, (path, err)) in scan.parse_errors.iter().enumerate() {
+                out.push_str(&format!(
+                    "    {{ \"file\": \"{}\", \"error\": \"{}\" }}{}\n",
+                    json_escape(&path.display().to_string()),
+                    json_escape(err.as_str()),
+                    if i + 1 < scan.parse_errors.len() { "," } else { "" }
+                ));
+            }
+            out.push_str("  ],\n");
             out.push_str(&format!("  \"total_axioms\": {},\n", total));
             out.push_str("  \"totals\": {\n");
             out.push_str(&format!("    \"sound\": {},\n", sound));
-            out.push_str(&format!("    \"trivial_placeholder\": {}\n", trivial));
+            out.push_str(&format!("    \"trivial_placeholder\": {},\n", trivial));
+            out.push_str(&format!(
+                "    \"tautological_echo\": {}\n",
+                tautological_echo
+            ));
             out.push_str("  },\n");
             out.push_str("  \"rows\": [\n");
-            for (i, r) in rows.iter().enumerate() {
+            for (i, r) in scan.rows.iter().enumerate() {
                 out.push_str("    {\n");
                 out.push_str(&format!(
                     "      \"name\": \"{}\",\n",
@@ -10503,11 +10711,21 @@ pub fn audit_framework_soundness_with_format(format: AuditFormat) -> Result<()> 
                     "      \"file\": \"{}\"\n    }}",
                     json_escape(&r.file.display().to_string())
                 ));
-                out.push_str(if i + 1 < rows.len() { ",\n" } else { "\n" });
+                out.push_str(if i + 1 < scan.rows.len() { ",\n" } else { "\n" });
             }
             out.push_str("  ]\n}\n");
             print!("{}", out);
         }
+    }
+
+    if !scan.parse_errors.is_empty() {
+        return Err(crate::error::CliError::Custom(
+            format!(
+                "HOLON Rule 0 violation: {} file(s) failed to parse during framework-soundness audit",
+                scan.parse_errors.len()
+            )
+            .into(),
+        ));
     }
 
     Ok(())
@@ -11359,10 +11577,11 @@ pub fn audit_htt_roadmap(format: AuditFormat) -> Result<()> {
             out.push_str("  \"schema_version\": 1,\n");
             out.push_str("  \"reference\": \"Lurie 2009 - Higher Topos Theory\",\n");
             out.push_str(&format!(
-                "  \"total\": {},\n  \"mechanised\": {},\n  \"partial\": {},\n  \"axiom_cited\": {},\n  \"pending\": {},\n  \"coverage_ratio\": {:.4},\n",
+                "  \"total\": {},\n  \"mechanised\": {},\n  \"partial\": {},\n  \"skeleton_only\": {},\n  \"axiom_cited\": {},\n  \"pending\": {},\n  \"coverage_ratio\": {:.4},\n",
                 report.total,
                 report.mechanised,
                 report.partial,
+                report.skeleton_only,
                 report.axiom_cited,
                 report.pending,
                 report.coverage_ratio()
@@ -11427,10 +11646,11 @@ pub fn audit_ar_roadmap(format: AuditFormat) -> Result<()> {
             out.push_str("  \"schema_version\": 1,\n");
             out.push_str("  \"reference\": \"Adamek-Rosicky 1994 - Locally Presentable and Accessible Categories\",\n");
             out.push_str(&format!(
-                "  \"total\": {},\n  \"mechanised\": {},\n  \"partial\": {},\n  \"axiom_cited\": {},\n  \"pending\": {},\n  \"coverage_ratio\": {:.4},\n",
+                "  \"total\": {},\n  \"mechanised\": {},\n  \"partial\": {},\n  \"skeleton_only\": {},\n  \"axiom_cited\": {},\n  \"pending\": {},\n  \"coverage_ratio\": {:.4},\n",
                 report.total,
                 report.mechanised,
                 report.partial,
+                report.skeleton_only,
                 report.axiom_cited,
                 report.pending,
                 report.coverage_ratio()
@@ -15309,6 +15529,170 @@ mod bundle_gate_metric_tests {
         assert_eq!(bundle_gate_metric("manifest_coverage", &gates), "");
         let gates = one("apply_graph", json!({"theorems_walked": 0}));
         assert_eq!(bundle_gate_metric("apply_graph", &gates), "");
+    }
+}
+
+#[cfg(test)]
+mod proof_honesty_audit_tests {
+    use super::*;
+    use std::fs;
+    use tempfile::TempDir;
+
+    fn make_project_with_file(rel_file: &str, content: &str) -> TempDir {
+        let dir = TempDir::new().expect("create tempdir");
+        let path = dir.path().join(rel_file);
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).expect("create parent dirs");
+        }
+        fs::write(&path, content).expect("write .vr file");
+        dir
+    }
+
+    #[test]
+    fn count_tactic_applies_never_counts_admit_or_sorry() {
+        use verum_ast::decl::TacticExpr;
+        assert_eq!(count_tactic_applies(&TacticExpr::Admit), 0);
+        assert_eq!(count_tactic_applies(&TacticExpr::Sorry), 0);
+        assert_eq!(
+            count_tactic_applies(&TacticExpr::Seq(
+                vec![TacticExpr::Admit, TacticExpr::Admit].into()
+            )),
+            0
+        );
+        assert_eq!(
+            count_tactic_applies(&TacticExpr::Seq(
+                vec![TacticExpr::Intro(List::new()), TacticExpr::Ring].into()
+            )),
+            2
+        );
+    }
+
+    #[test]
+    fn proof_admit_admit_classified_as_theorem_admitted() {
+        let src = r#"
+public theorem fake_multi(x: Int)
+    ensures x + 1 > x
+    proof {
+        admit;
+        admit;
+    }
+"#;
+        let dir = make_project_with_file("src/admit.vr", src);
+        let scan = scan_proof_honesty_dir(dir.path());
+        assert_eq!(scan.scanned_files, 1);
+        assert_eq!(scan.parsed_files, 1);
+        assert!(scan.parse_errors.is_empty(), "{:?}", scan.parse_errors);
+        assert_eq!(scan.rows.len(), 1);
+        assert_eq!(scan.rows[0].kind, ProofHonestyKind::TheoremAdmitted);
+        assert_eq!(scan.rows[0].apply_count, 0);
+    }
+
+    #[test]
+    fn ensures_true_and_requires_eq_ensures_classified_as_theorem_vacuous() {
+        let src = r#"
+public theorem vac_true(x: Int)
+    ensures true
+    proof by trivial;
+
+public theorem vac_echo(x: Int)
+    requires x > 0
+    ensures x > 0
+    proof by assumption;
+
+public theorem vac_unsat(x: Int)
+    requires false
+    ensures x == 42
+    proof by trivial;
+"#;
+        let dir = make_project_with_file("src/vac.vr", src);
+        let scan = scan_proof_honesty_dir(dir.path());
+        assert!(scan.parse_errors.is_empty(), "{:?}", scan.parse_errors);
+        assert_eq!(scan.rows.len(), 3);
+        for row in &scan.rows {
+            assert_eq!(
+                row.kind,
+                ProofHonestyKind::TheoremVacuous,
+                "expected TheoremVacuous for {}",
+                row.name.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn genuine_multi_step_proof_classified_as_theorem_multi_step() {
+        let src = r#"
+public theorem real_proof(x: Int)
+    requires x > 0
+    ensures x + 1 > 1
+    proof {
+        intro;
+        omega;
+    }
+"#;
+        let dir = make_project_with_file("src/good.vr", src);
+        let scan = scan_proof_honesty_dir(dir.path());
+        assert!(scan.parse_errors.is_empty(), "{:?}", scan.parse_errors);
+        assert_eq!(scan.rows.len(), 1);
+        assert_eq!(scan.rows[0].kind, ProofHonestyKind::TheoremMultiStep);
+        assert!(scan.rows[0].apply_count >= 2);
+    }
+
+    #[test]
+    fn unparseable_vr_file_reported_in_parse_errors_not_silently_skipped() {
+        let src = "public theorem broken( {{{ not valid syntax ???";
+        let dir = make_project_with_file("src/broken.vr", src);
+
+        let ph = scan_proof_honesty_dir(dir.path());
+        assert_eq!(ph.scanned_files, 1);
+        assert_eq!(ph.parsed_files, 0);
+        assert_eq!(
+            ph.parse_errors.len(),
+            1,
+            "HOLON Rule 0: unparseable file must be recorded in parse_errors"
+        );
+
+        let fs_scan = scan_framework_soundness_dir(dir.path());
+        assert_eq!(fs_scan.scanned_files, 1);
+        assert_eq!(fs_scan.parsed_files, 0);
+        assert_eq!(
+            fs_scan.parse_errors.len(),
+            1,
+            "HOLON Rule 0: framework-soundness must record parse_errors"
+        );
+    }
+
+    #[test]
+    fn framework_soundness_detects_requires_eq_ensures_axioms() {
+        let src = r#"
+public axiom sound_ax(x: Int)
+    requires x > 0
+    ensures x >= 1;
+
+public axiom echo_ax(x: Int)
+    requires x > 0
+    ensures x > 0;
+
+public axiom trivial_ax()
+    ensures true;
+"#;
+        let dir = make_project_with_file("src/axioms.vr", src);
+        let scan = scan_framework_soundness_dir(dir.path());
+        assert!(scan.parse_errors.is_empty(), "{:?}", scan.parse_errors);
+        assert_eq!(scan.rows.len(), 3);
+        let by_name: std::collections::BTreeMap<&str, FrameworkSoundnessKind> = scan
+            .rows
+            .iter()
+            .map(|r| (r.name.as_str(), r.kind))
+            .collect();
+        assert_eq!(by_name.get("sound_ax"), Some(&FrameworkSoundnessKind::Sound));
+        assert_eq!(
+            by_name.get("echo_ax"),
+            Some(&FrameworkSoundnessKind::TautologicalEcho)
+        );
+        assert_eq!(
+            by_name.get("trivial_ax"),
+            Some(&FrameworkSoundnessKind::Trivial)
+        );
     }
 }
 
