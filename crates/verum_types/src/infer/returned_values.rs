@@ -3054,6 +3054,8 @@ impl TypeChecker {
                 | Type::Int
                 | Type::Float
                 | Type::Char
+                | Type::Interval
+                | Type::PathType { .. }
                 | Type::Reference { .. }
                 | Type::CheckedReference { .. }
                 | Type::UnsafeReference { .. }
@@ -3061,6 +3063,11 @@ impl TypeChecker {
                 // Writes through it still require a proof of the selected body.
                 | Type::Pointer { .. }
                 | Type::VolatilePointer { .. }
+        ) || matches!(
+            self.unifier.apply(ty),
+            Type::Named { ref path, ref args }
+                if args.is_empty()
+                    && path.as_ident().is_some_and(|id| matches!(id.as_str(), "Path" | "Glue"))
         )
     }
 }

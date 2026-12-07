@@ -3750,3 +3750,82 @@ fn type_parameter_mirrors_infer_as_universe_in_dependent_calls() {
     let found = errors(decls, body);
     assert!(found.is_empty(), "{found:?}");
 }
+
+#[test]
+fn scoped_clone_on_shared_getter_guard_and_iter_preserves_inner_loans() {
+    let decls = "type MyClone is protocol { fn my_clone(@noescape &self) -> Self; };
+        type PinBox<T> is { value: T };
+        implement<T> PinBox<T> {
+            fn new(value: T) -> PinBox<T> { PinBox { value } }
+            fn get_ref(&self) -> &T { &self.value }
+        }
+        implement<T: MyClone> MyClone for PinBox<T> {
+            fn my_clone(@noescape &self) -> PinBox<T> { PinBox.new(self.get_ref().my_clone()) }
+        }
+        type GuardState is { count: Int };
+        type affine Guard<T> is { value: &T, state: &GuardState };
+        type CellBox<T> is { value: T, state: GuardState };
+        implement<T> CellBox<T> {
+            fn new(value: T) -> CellBox<T> { CellBox { value, state: GuardState { count: 0 } } }
+            fn borrow(&self) -> Guard<T> { Guard { value: &self.value, state: &self.state } }
+        }
+        implement<T: MyClone> MyClone for CellBox<T> {
+            fn my_clone(@noescape &self) -> CellBox<T> { CellBox.new(self.borrow().value.my_clone()) }
+        }";
+    let body = "fn use_clones<T: MyClone>(p: &PinBox<T>, c: &CellBox<T>) -> (PinBox<T>, CellBox<T>) {
+            (p.my_clone(), c.my_clone())
+        }";
+    let found = errors(decls, body);
+    assert!(found.is_empty(), "{found:?}");
+
+    // Negative control: cloning a PinBox holding a local reference still cannot escape the local.
+    let bad = errors(
+        decls,
+        "implement MyClone for &Int { fn my_clone(@noescape &self) -> &Int { *self } }
+        fn escape_inner() -> PinBox<&Int> {
+            let local = 7;
+            let box_ref = PinBox.new(&local);
+            box_ref.my_clone()
+        }",
+    );
+    assert!(bad.iter().any(|m| m.contains("local") || m.contains("live long enough")), "{bad:?}");
+}
+
+#[test]
+fn list_appender_and_cubical_refl_closures_exclude_async() {
+    let hott_decls = "type HottPath<A>(a: A, b: A) is @builtin_path;
+        public fn refl<A>(x: A) -> HottPath<A>(x, x) { @builtin_refl(x) }
+        type IsEq<A> is {
+            section: fn(b: A) -> HottPath<A>(b, b),
+            coherence: fn(a: A) -> HottPath<HottPath<A>(a, a)>(refl(a), refl(a)),
+        };";
+    let hott_body = "fn make_id<A>() -> IsEq<A> {
+            IsEq {
+                section: fn(b: A) -> refl(b),
+                coherence: fn(a: A) -> refl(refl(a)),
+            }
+        }";
+    let hott_found = errors(hott_decls, hott_body);
+    assert!(hott_found.is_empty(), "{hott_found:?}");
+
+    let appender_src = "type ReduceResult<R> is Continue(R) | Reduced(R);
+        type Reducer<A, R> is fn(R, A) -> ReduceResult<R>;
+        public type List<T> is { ptr: *mut T, len: Int, cap: Int };
+        unsafe fn list_storage_write<T>(owner: &mut List<T>, index: Int, value: T) {
+            unsafe { @intrinsic(\"list_storage_write\", owner, index, value); }
+        }
+        implement<T> List<T> {
+            public fn push(&mut self, value: T) {
+                unsafe { list_storage_write(self, self.len, value); }
+                self.len = self.len + 1;
+            }
+        }
+        public fn list_appender<A>() -> Reducer<A, List<A>> {
+            |acc: List<A>, x: A| { acc.push(x); ReduceResult.Continue(acc) }
+        }";
+    let appender_found = registered_owner_errors(
+        "core.collections.list",
+        [("core.collections.list", appender_src.into())],
+    );
+    assert!(appender_found.is_empty(), "{appender_found:?}");
+}

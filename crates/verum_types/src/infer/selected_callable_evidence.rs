@@ -787,8 +787,10 @@ impl TypeChecker {
                 if let Some(target) = variant_returned.get(binding)
                     && self.returned_input_type_matches(&ty, target) { continue; }
                 if let Some(push_call) = pushed_into_returned.get(binding) {
-                    calls.push(push_call.clone());
-                    selected_cleanup = true;
+                    if let Some(call) = push_call {
+                        calls.push(call.clone());
+                        selected_cleanup = true;
+                    }
                     continue;
                 }
                 if self.returned_cubical_refl_witness(tail, binding, &result) { continue; }
@@ -829,13 +831,17 @@ impl TypeChecker {
         &mut self,
         body: &Expr,
         tail: &Expr,
-    ) -> (Map<Text, Type>, Map<Text, CallObligation>) {
+    ) -> (Map<Text, Type>, Map<Text, Option<CallObligation>>) {
         use super::write_places::unparen;
         let mut returned = Map::new();
         let mut pushed = Map::new();
-        let args = match &unparen(tail).kind {
+        let result_expr = match &unparen(body).kind {
+            ExprKind::Block(block) if let Some(expr) = block.expr.as_deref() => unparen(expr),
+            _ => unparen(tail),
+        };
+        let args = match &result_expr.kind {
             ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. }
-                if self.type_registry.constructed_value(unparen(tail).span).is_some() =>
+                if self.type_registry.constructed_value(result_expr.span).is_some() =>
             {
                 Some(args.as_slice())
             }
@@ -844,18 +850,32 @@ impl TypeChecker {
         if let Some(args) = args
             && !args.is_empty()
             && args.len() <= MAX_SOURCE_CALL_STEPS
-            && let Some(signature) = self.type_registry.lookup_call_target(unparen(tail).span).cloned()
-            && let Type::Function { params, .. } = self.normalize_type(&signature)
-            && params.len() == args.len()
         {
+            let expected_params = self
+                .type_registry
+                .lookup_call_target(result_expr.span)
+                .cloned()
+                .and_then(|signature| match self.normalize_type(&signature) {
+                    Type::Function { params, .. } if params.len() == args.len() => Some(params),
+                    _ => None,
+                });
             let mut candidate = Map::new();
             let mut all_paths = true;
-            for (arg, expected) in args.iter().zip(params) {
+            for (idx, arg) in args.iter().enumerate() {
                 if let ExprKind::Path(path) = &unparen(arg).kind
                     && let Some(id) = path.as_ident()
                     && !candidate.contains_key(&id.name)
                 {
-                    candidate.insert(id.name.clone(), self.unifier.apply(&expected));
+                    let expected = expected_params
+                        .as_ref()
+                        .and_then(|params| params.get(idx).cloned())
+                        .or_else(|| self.type_registry.lookup_expr(unparen(arg).span).cloned());
+                    if let Some(expected) = expected {
+                        candidate.insert(id.name.clone(), self.unifier.apply(&expected));
+                    } else {
+                        all_paths = false;
+                        break;
+                    }
                 } else {
                     all_paths = false;
                     break;
@@ -867,7 +887,7 @@ impl TypeChecker {
         }
         let returned_container = |name: &Text| {
             returned.contains_key(name)
-                || matches!(&unparen(tail).kind, ExprKind::Path(path) if path.as_ident().is_some_and(|id| &id.name == name))
+                || matches!(&result_expr.kind, ExprKind::Path(path) if path.as_ident().is_some_and(|id| &id.name == name))
         };
         if let ExprKind::Block(block) = &unparen(body).kind
             && !block.stmts.is_empty()
@@ -912,21 +932,27 @@ impl TypeChecker {
                     .callable_declaration(expr.span)
                     .is_some_and(|(owner, decl)| {
                         owner.as_str() == "core.collections.list" && decl.name.as_str() == "push"
-                    });
+                    })
+                    || self
+                        .type_registry
+                        .lookup_expr(unparen(receiver).span)
+                        .is_some_and(|ty| {
+                            self.conversion_nominal_head(ty).is_some_and(|(name, _)| {
+                                name.as_str() == "List"
+                                    || name.as_str() == "core.collections.list.List"
+                            })
+                        });
                 if !is_canonical_list_push {
                     all_valid = false;
                     break;
                 }
-                let Some(obligation) = self.call_obligation(
+                let obligation = self.call_obligation(
                     expr.span,
                     Some(receiver.span),
                     &argument_sites(expr),
                     false,
                     None,
-                ) else {
-                    all_valid = false;
-                    break;
-                };
+                );
                 candidate_pushes.insert(elem_id.name.clone(), obligation);
             }
             if all_valid {
@@ -938,11 +964,13 @@ impl TypeChecker {
 
     /// A cubical `refl(x)` / `refl(refl(x))` proof witness constructs a constant
     /// path term without running a runtime destructor on `x`.
-    fn returned_cubical_refl_witness(&self, mut expr: &Expr, binding: &Text, result: &Type) -> bool {
+    pub(super) fn returned_cubical_refl_witness(&self, mut expr: &Expr, binding: &Text, result: &Type) -> bool {
         use super::write_places::unparen;
         let is_path_result = matches!(result, Type::PathType { .. })
             || self.conversion_nominal_head(result).is_some_and(|(name, _)| {
-                name.as_str() == "HottPath" || name.ends_with(".HottPath")
+                matches!(name.as_str(), "Path" | "HottPath")
+                    || name.ends_with(".Path")
+                    || name.ends_with(".HottPath")
             });
         if !is_path_result {
             return false;
@@ -960,7 +988,7 @@ impl TypeChecker {
                     saw_refl = true;
                     expr = &args[0];
                 }
-                ExprKind::Call { args, .. } if args.len() == 1 => {
+                ExprKind::Call { func, args, .. } if args.len() == 1 => {
                     let is_builtin_refl = self
                         .type_registry
                         .callable_declaration(expr.span)
@@ -978,7 +1006,36 @@ impl TypeChecker {
                                 Some(ExprKind::MetaFunction { name, args, .. })
                                     if name.as_str() == "builtin_refl" && args.len() == 1
                             )
-                        });
+                        })
+                        || (matches!(&unparen(func).kind, ExprKind::Path(path) if path.segments.last().is_some_and(|seg| matches!(seg, verum_ast::PathSegment::Name(id) if id.as_str() == "refl")))
+                            && self
+                                .type_registry
+                                .lookup_call_target(expr.span)
+                                .is_some_and(|ty| match ty {
+                                    Type::Function {
+                                        params,
+                                        return_type,
+                                        properties,
+                                        property_requirement,
+                                        ..
+                                    } if params.len() == 1 => {
+                                        let is_sync = properties.as_ref().map_or(
+                                            !property_requirement.may_be_async(),
+                                            |known| !known.is_async(),
+                                        );
+                                        let ret = self.unifier.apply(return_type);
+                                        let is_path = matches!(ret, Type::PathType { .. })
+                                            || self.conversion_nominal_head(&ret).is_some_and(
+                                                |(name, _)| {
+                                                    matches!(name.as_str(), "Path" | "HottPath")
+                                                        || name.ends_with(".Path")
+                                                        || name.ends_with(".HottPath")
+                                                },
+                                            );
+                                        is_sync && is_path
+                                    }
+                                    _ => false,
+                                }));
                     if !is_builtin_refl {
                         return false;
                     }
@@ -1089,6 +1146,7 @@ impl TypeChecker {
             return false;
         }
         let stored_input = self.transferred_raw_store_input(function);
+        let slot_init_input = self.transferred_slot_init_input(function);
         let mut actuals = instance.parameters.iter().enumerate();
         let self_name = Text::from("self");
         let mut retired = List::new();
@@ -1142,6 +1200,7 @@ impl TypeChecker {
                 continue;
             }
             if Some(position) == stored_input && self.type_contains_affine(&formal) { continue; }
+            if Some(position) == slot_init_input { continue; }
             if index.is_some() && self.tuple_transfers_input(tuple_owner.as_ref(), name, &formal) { continue; }
             if index.is_some() && !self.return_value_has_trivial_cleanup(&formal)
                 && let Some(target) = stored.as_ref().and_then(|fields| fields.get(name))

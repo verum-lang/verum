@@ -714,6 +714,7 @@ impl TypeChecker {
             let transferred = Self::source_forwarding_expression(function)
                 .and_then(|value| forwarded_parameter_index(function, value));
             let stored_input = self.transferred_raw_store_input(function);
+            let slot_init_input = self.transferred_slot_init_input(function);
             for (position, (parameter, input)) in function.params.iter().zip(inputs).enumerate() {
                 use verum_ast::FunctionParamKind::*;
                 let (ty, binding) = match &parameter.kind {
@@ -732,9 +733,16 @@ impl TypeChecker {
                 if self.return_value_has_trivial_cleanup(&ty) || self.storage_cleanup(&ty, parameter.span, None)
                     || (Some(position) == transferred && self.returned_input_type_matches(&ty, result)) { continue; }
                 if Some(position) == stored_input && self.type_contains_affine(&ty) { continue; }
+                if Some(position) == slot_init_input { continue; }
                 if binding.is_some_and(|name| self.tuple_transfers_input(tuple_owner.as_ref(), name, &ty)) { continue; }
                 if let Some(field) = binding.and_then(|name| stored.as_ref()?.get(name))
                     && self.returned_copy_keeps_callables(&ty, field, parameter.span) { continue; }
+                if let Some(name) = binding
+                    && let Some(tail) = Self::source_forwarding_expression(function)
+                    && self.returned_cubical_refl_witness(tail, name, result)
+                {
+                    continue;
+                }
                 return PropertyRequirement::Unrestricted;
             }
         }
@@ -812,6 +820,177 @@ impl TypeChecker {
         let value = forwarded_parameter_index(function, args.get(input)?)?;
         let address = forwarded_parameter_index(function, args.get(destination)?)?;
         (value != address).then_some(value)
+    }
+
+    /// Moving an owned value into uninitialized collection storage (`list_storage_init`,
+    /// `deque_storage_init`, `map_storage_init`) — directly or through a bounded wrapper
+    /// whose other statements never inspect or drop that parameter — transfers ownership
+    /// without invoking `Drop` on the element type.
+    pub(super) fn transferred_slot_init_input(&self, function: &FunctionDecl) -> Option<usize> {
+        use verum_ast::{StmtKind, decl::FunctionBody};
+        fn direct_slot_init(function: &FunctionDecl) -> Option<usize> {
+            let root = match function.body.as_ref()? {
+                FunctionBody::Block(b) => match (b.stmts.as_slice(), b.expr.as_deref()) {
+                    ([], Some(e)) => e,
+                    ([s], None) if s.attributes.is_empty() => match &s.kind {
+                        StmtKind::Expr { expr, .. } => expr,
+                        _ => return None,
+                    },
+                    _ => return None,
+                },
+                FunctionBody::Expr(e) => e,
+            };
+            let expr = unwrap_single_expr(root)?;
+            let ExprKind::MetaFunction { name, args, parenthesized: true } = &expr.kind else {
+                return None;
+            };
+            let op_name = intrinsic_operation_name(name.as_str(), args)?;
+            let operation = lookup_intrinsic(&op_name)?.intrinsic;
+            if operation.owned_slot_write_carrier().is_none() || args.len() != 4 {
+                return None;
+            }
+            let owner_idx = forwarded_parameter_index(function, &args[1]);
+            let value_idx = forwarded_parameter_index(function, &args[3])?;
+            (owner_idx != Some(value_idx)).then_some(value_idx)
+        }
+        fn unwrap_single_expr(mut expr: &Expr) -> Option<&Expr> {
+            for _ in 0..4 {
+                expr = match &expr.kind {
+                    ExprKind::Paren(inner) => inner,
+                    ExprKind::Block(b) | ExprKind::Unsafe(b) => match (b.stmts.as_slice(), b.expr.as_deref()) {
+                        ([], Some(e)) => e,
+                        ([s], None) if s.attributes.is_empty() => match &s.kind {
+                            StmtKind::Expr { expr, .. } => expr,
+                            _ => return None,
+                        },
+                        _ => return None,
+                    },
+                    _ => return Some(expr),
+                };
+            }
+            Some(expr)
+        }
+        fn expr_mentions_ident(expr: &Expr, target: &str) -> bool {
+            let mut work = List::from_single(expr);
+            let mut steps = 0usize;
+            while let Some(cur) = work.pop() {
+                steps += 1;
+                if steps > 64 { return true; }
+                match &cur.kind {
+                    ExprKind::Path(p) => {
+                        if p.as_ident().is_some_and(|id| id.as_str() == target) { return true; }
+                    }
+                    ExprKind::Paren(e) | ExprKind::Unary { expr: e, .. } | ExprKind::Field { expr: e, .. } => {
+                        work.push(e);
+                    }
+                    ExprKind::Binary { left, right, .. } => {
+                        work.push(left);
+                        work.push(right);
+                    }
+                    ExprKind::Call { func, args, .. } => {
+                        work.push(func);
+                        for a in args { work.push(a); }
+                    }
+                    ExprKind::MethodCall { receiver, args, .. } => {
+                        work.push(receiver);
+                        for a in args { work.push(a); }
+                    }
+                    ExprKind::If { condition, then_branch, else_branch } => {
+                        for cond in &condition.conditions {
+                            if let verum_ast::expr::ConditionKind::Expr(e) = cond { work.push(e); }
+                            else { return true; }
+                        }
+                        for s in &then_branch.stmts {
+                            if let StmtKind::Expr { expr, .. } = &s.kind { work.push(expr); }
+                            else { return true; }
+                        }
+                        if let Some(e) = &then_branch.expr { work.push(e); }
+                        if let Some(e) = else_branch { work.push(e); }
+                    }
+                    ExprKind::Block(b) | ExprKind::Unsafe(b) => {
+                        for s in &b.stmts {
+                            if let StmtKind::Expr { expr, .. } = &s.kind { work.push(expr); }
+                            else { return true; }
+                        }
+                        if let Some(e) = &b.expr { work.push(e); }
+                    }
+                    ExprKind::Literal(_) => {}
+                    _ => return true,
+                }
+            }
+            false
+        }
+        if let Some(idx) = direct_slot_init(function) {
+            return Some(idx);
+        }
+        let FunctionBody::Block(block) = function.body.as_ref()? else { return None };
+        let mut exprs: List<&Expr> = List::new();
+        for stmt in &block.stmts {
+            if !stmt.attributes.is_empty() { return None; }
+            let StmtKind::Expr { expr, .. } = &stmt.kind else { return None };
+            exprs.push(expr);
+        }
+        if let Some(tail) = &block.expr {
+            exprs.push(tail);
+        }
+        if exprs.is_empty() || exprs.len() > 4 {
+            return None;
+        }
+        let mut transfer: Option<(usize, usize, &str)> = None;
+        for (stmt_idx, raw_expr) in exprs.iter().enumerate() {
+            let Some(expr) = unwrap_single_expr(raw_expr) else { continue };
+            let (call_span, args, has_receiver) = match &expr.kind {
+                ExprKind::Call { args, .. } => (expr.span, args.as_slice(), false),
+                ExprKind::MethodCall { args, .. } => (expr.span, args.as_slice(), true),
+                _ => continue,
+            };
+            let Some((_, target_decl)) = self.type_registry.callable_declaration(call_span) else {
+                continue;
+            };
+            let target_slot = direct_slot_init(target_decl).or_else(|| {
+                // Allow one extra wrapper hop (e.g. List.push -> append_within_capacity -> list_storage_write).
+                let FunctionBody::Block(tb) = target_decl.body.as_ref()? else { return None };
+                for s in &tb.stmts {
+                    if let StmtKind::Expr { expr: se, .. } = &s.kind
+                        && let Some(inner) = unwrap_single_expr(se)
+                        && let ExprKind::Call { args: ia, .. } = &inner.kind
+                        && let Some((_, leaf)) = self.type_registry.callable_declaration(inner.span)
+                        && let Some(leaf_idx) = direct_slot_init(leaf)
+                        && let Some(arg) = ia.get(leaf_idx)
+                    {
+                        return forwarded_parameter_index(target_decl, arg);
+                    }
+                }
+                None
+            });
+            let Some(target_param_idx) = target_slot else { continue };
+            let arg_idx = if has_receiver {
+                target_param_idx.checked_sub(1)?
+            } else {
+                target_param_idx
+            };
+            let arg = args.get(arg_idx)?;
+            let param_idx = forwarded_parameter_index(function, arg)?;
+            let param_name = match &function.params.get(param_idx)?.kind {
+                verum_ast::FunctionParamKind::Regular { pattern, .. } => match &pattern.kind {
+                    PatternKind::Ident { name, .. } => name.as_str(),
+                    _ => return None,
+                },
+                _ => return None,
+            };
+            if transfer.is_some() {
+                return None;
+            }
+            transfer = Some((stmt_idx, param_idx, param_name));
+        }
+        let (transfer_stmt, param_idx, param_name) = transfer?;
+        for (stmt_idx, raw_expr) in exprs.iter().enumerate() {
+            if stmt_idx == transfer_stmt { continue; }
+            if expr_mentions_ident(raw_expr, param_name) {
+                return None;
+            }
+        }
+        Some(param_idx)
     }
 
     /// Identify the borrowed input whose previous contents a selected exchange

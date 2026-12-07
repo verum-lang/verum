@@ -1703,7 +1703,7 @@ impl TypeChecker {
         if let Some(origins) = precise {
             // A checked whole-value forward transfers exactly the payload
             // observed at its argument, including any uncertainty.
-            let complete = self.type_registry.returned_value(span)
+            let mut complete = self.type_registry.returned_value(span)
                 .and_then(|body| {
                     if body.forwards_receiver() && self.type_registry.consumes_receiver(span) {
                         receiver.map(|(expression, _)| expression)
@@ -1712,6 +1712,13 @@ impl TypeChecker {
                     }
                 })
                 .is_some_and(|argument| self.operand_has_complete_payload(argument));
+            if !complete
+                && callable.is_none()
+                && let Some((receiver, true)) = receiver
+                && self.shared_receiver_result_bounds(span, receiver, result, args).is_some()
+            {
+                complete = true;
+            }
             self.record_owned_value_origins(span, Some(origins), complete);
             return Ok(());
         }
@@ -1944,7 +1951,11 @@ impl TypeChecker {
         let result = self.unifier.apply(result);
         let shared_result = matches!(result, Type::Reference { mutable: false, .. });
         let same_parameter = matches!(owner, Type::Var(var) if self.unifier.is_rigid(var)) && result == owner;
-        if !shared_result && !same_parameter { return None; }
+        let shared_projection = !shared_result
+            && !same_parameter
+            && self.carries_stored_loan(&result)
+            && !self.may_store_writable_reference(&result);
+        if !shared_result && !same_parameter && !shared_projection { return None; }
         let Type::Function { params, contexts, .. } = self.type_registry.lookup_call_target(span)? else { return None; };
         if params.len() != args.len() || contexts.as_ref().is_some_and(|inputs| !inputs.is_empty())
             || !params.iter().all(|param| self.forwarding_scalar(&self.unifier.apply(param)))
@@ -2126,7 +2137,15 @@ impl TypeChecker {
         let actual_head = self.place_reference_head(&actual, receiver.span).ok()?;
         match actual_head {
             Type::Reference { mutable: false, inner } if self.types_equivalent(&inner, payload) => {
-                if let Some(place) = self.reference_result_origin(receiver) {
+                if let ExprKind::Field { expr: base, .. } = &unparen(receiver).kind
+                    && let Some(observed) = self
+                        .evaluated_value_origins
+                        .get(&unparen(base).span)
+                        .filter(|observed| observed.complete)
+                        .and_then(|observed| observed.origins.as_ref())
+                {
+                    Some(observed.clone())
+                } else if let Some(place) = self.reference_result_origin(receiver) {
                     Some(List::from_single(place))
                 } else if let Some(storage) = self.interior_storage_of_reference(receiver) {
                     Some(List::from_single(storage))

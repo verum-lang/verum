@@ -6609,6 +6609,7 @@ impl TypeChecker {
             self.retain_iteration_origin(source, iter.span)?;
         }
         self.bind_pattern(pattern, elem_ty)?;
+        let complete_iter = self.complete_slot_value_origins(iter);
         for (name, ty) in &bindings {
             if !self.carries_stored_loan(ty) { continue; }
             if let Some(stored) = &stored
@@ -6617,8 +6618,15 @@ impl TypeChecker {
                 self.ctx.env.set_reference_origin(name,
                     crate::context::ReferenceOrigin::OwnedPayload(stored.clone().into_boxed_slice()));
             } else if !sources.is_empty() {
-                self.ctx.env.set_reference_origin(name,
-                    crate::context::ReferenceOrigin::Candidates(sources.clone().into_boxed_slice()));
+                let origin = if complete_iter
+                    && !ref_bindings.iter().any(|binding| &binding.name == name)
+                    && self.is_shared_reference_head(ty, pattern.span)?
+                {
+                    crate::context::ReferenceOrigin::BorrowBounds(sources.clone().into_boxed_slice())
+                } else {
+                    crate::context::ReferenceOrigin::Candidates(sources.clone().into_boxed_slice())
+                };
+                self.ctx.env.set_reference_origin(name, origin);
             }
         }
         Ok(())

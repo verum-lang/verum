@@ -2464,6 +2464,7 @@ impl TypeEnv {
                         ReferenceOrigin::OwnedPayload(_)
                             | ReferenceOrigin::OwnedRecord { .. }
                             | ReferenceOrigin::Parameter(_)
+                            | ReferenceOrigin::InputPayload(_)
                             | ReferenceOrigin::Exact(_)
                     )
                 ) && place.unverified_writes.0.is_empty();
@@ -2617,8 +2618,15 @@ impl TypeEnv {
         let mut scope = self;
         loop {
             let input = scope.record_places.values().find(|place| place.id == Some(source.binding))
-                .map(|place| (matches!(place.reference, Some(ReferenceOrigin::Parameter(_))), place.loan_region));
-            if let Some((is_input, region)) = input {
+                .map(|place| (
+                    matches!(place.reference, Some(ReferenceOrigin::Parameter(_))),
+                    matches!(place.reference, Some(ReferenceOrigin::InputPayload(_))),
+                    place.loan_region,
+                ));
+            if let Some((is_input, is_input_payload, region)) = input {
+                if is_input_payload {
+                    return Some(List::from_single(source.clone()));
+                }
                 if !is_input || !complete_input {
                     return scope.referent_value_origins(source);
                 }
