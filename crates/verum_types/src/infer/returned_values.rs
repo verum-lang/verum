@@ -1246,6 +1246,14 @@ impl TypeChecker {
                     &parameter.kind, FunctionParamKind::Regular { .. }
                 ));
         }
+        let unwrapped = unparen(value);
+        if let ExprKind::Closure { async_: false, contexts, .. } = &unwrapped.kind
+            && contexts.is_empty()
+            && self.source_type_registration.callable_inputs.get(&unwrapped.span)
+                .is_some_and(|inputs| inputs.as_ref().is_some_and(|owners| owners.is_empty()))
+        {
+            return true;
+        }
         self.closed_closure_returned_value(value).is_some()
     }
 

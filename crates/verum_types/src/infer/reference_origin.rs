@@ -399,7 +399,7 @@ impl TypeChecker {
             self.retain_origins_in_region(origins, region, destination.span)?;
         }
         if !self.ctx.env.replace_current_binding_origins(&holder.name, origins, complete) && !origins.is_empty() {
-            self.ctx.env.assign_reference_origins(&holder.name, origins);
+            self.ctx.env.assign_reference_origins(&holder.name, origins, complete);
         }
         Ok(())
     }

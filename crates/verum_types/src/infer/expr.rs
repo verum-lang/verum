@@ -296,7 +296,9 @@ impl TypeChecker {
         self.ctx.enter_scope();
         self.borrow_tracker.enter_scope();
         self.context_checker.enter_scope();
+        self.affine_tracker.enter_lexical_scope();
         let result = check(self);
+        self.affine_tracker.exit_lexical_scope();
         self.context_checker.exit_scope();
         self.borrow_tracker.exit_scope();
         self.ctx.exit_scope();
@@ -309,7 +311,9 @@ impl TypeChecker {
     ) -> Result<InferResult> {
         self.ctx.enter_scope();
         self.context_checker.enter_scope();
+        self.affine_tracker.enter_lexical_scope();
         let result = self.with_result_borrow_scope(check);
+        self.affine_tracker.exit_lexical_scope();
         self.context_checker.exit_scope();
         self.ctx.exit_scope();
         result

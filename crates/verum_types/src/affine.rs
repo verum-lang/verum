@@ -142,6 +142,8 @@ pub struct AffineTracker {
     /// says so in the comment on its ambiguity window one screen up.
     /// One object, one lifetime.
     linear_exempt: Set<Text>,
+    /// Outer affine/linear bindings shadowed inside lexical blocks or closures.
+    lexical_shadows: List<Map<Text, AffineBinding>>,
 }
 
 /// Binding information for an affine or linear value.
@@ -228,6 +230,31 @@ impl AffineTracker {
         errors
     }
 
+    pub(crate) fn enter_lexical_scope(&mut self) {
+        self.lexical_shadows.push(Map::new());
+    }
+
+    pub(crate) fn exit_lexical_scope(&mut self) {
+        if let Some(frame) = self.lexical_shadows.pop() {
+            for (name, previous) in frame {
+                if self.bindings.get(&name).is_some_and(|binding| {
+                    binding.resource_kind == ResourceKind::Linear && !binding.definitely_consumed
+                }) {
+                    continue;
+                }
+                self.bindings.insert(name, previous);
+            }
+        }
+    }
+
+    fn save_lexical_shadow(&mut self, name: &Text, previous: AffineBinding) {
+        if let Some(frame) = self.lexical_shadows.last_mut()
+            && !frame.contains_key(name)
+        {
+            frame.insert(name.clone(), previous);
+        }
+    }
+
     /// Create a new affine tracker
     pub fn new() -> Self {
         Self {
@@ -239,6 +266,7 @@ impl AffineTracker {
             leaving_depth: 0,
             pre_loop_bindings: Map::new(),
             linear_exempt: Set::new(),
+            lexical_shadows: List::new(),
         }
     }
 
@@ -277,6 +305,7 @@ impl AffineTracker {
             leaving_depth: 0,
             pre_loop_bindings: Map::new(),
             linear_exempt: Set::new(),
+            lexical_shadows: List::new(),
         }
     }
 
@@ -393,8 +422,12 @@ impl AffineTracker {
             );
         }
 
-        // Only track affine or linear types
+        // Only track affine or linear types; rebinding an existing name to a
+        // non-affine type shadows any outer consumed affine binding cleanly.
         if resource_kind.is_at_most_once() {
+            if let Some(previous) = self.bindings.get(&name).cloned() {
+                self.save_lexical_shadow(&name, previous);
+            }
             self.bindings.insert(
                 name,
                 AffineBinding {
@@ -408,6 +441,8 @@ impl AffineTracker {
                     moved_indices: Set::new(),
                 },
             );
+        } else if let Some(previous) = self.bindings.remove(&name) {
+            self.save_lexical_shadow(&name, previous);
         }
     }
 
@@ -423,6 +458,9 @@ impl AffineTracker {
     ) {
         let name = name.into();
         if resource_kind.is_at_most_once() {
+            if let Some(previous) = self.bindings.get(&name).cloned() {
+                self.save_lexical_shadow(&name, previous);
+            }
             self.bindings.insert(
                 name,
                 AffineBinding {
@@ -436,6 +474,8 @@ impl AffineTracker {
                     moved_indices: Set::new(),
                 },
             );
+        } else if let Some(previous) = self.bindings.remove(&name) {
+            self.save_lexical_shadow(&name, previous);
         }
     }
 
@@ -443,6 +483,9 @@ impl AffineTracker {
     /// This is called by the type checker which handles cycle detection
     pub fn bind_container(&mut self, name: impl Into<Text>, ty: Type, span: Span) {
         let name = name.into();
+        if let Some(previous) = self.bindings.get(&name).cloned() {
+            self.save_lexical_shadow(&name, previous);
+        }
         // Trust the caller (type checker) to only call this for types containing affine fields
         // Default to Affine for containers
         self.bindings.insert(

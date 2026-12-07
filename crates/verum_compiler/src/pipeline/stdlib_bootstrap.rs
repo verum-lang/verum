@@ -1779,12 +1779,12 @@ one module and therefore never seeded",
         for (module_path, item_name, similar, span) in import_errors {
             let message = if similar.is_empty() {
                 format!(
-                    "E401: cannot find `{}` in module `{}` (byte {}-{})",
+                    "cannot find `{}` in module `{}` (byte {}-{})",
                     item_name, module_path, span.start, span.end
                 )
             } else {
                 format!(
-                    "E401: cannot find `{}` in module `{}` (byte {}-{}). Did you mean: {}?",
+                    "cannot find `{}` in module `{}` (byte {}-{}). Did you mean: {}?",
                     item_name, module_path, span.start, span.end, similar
                 )
             };

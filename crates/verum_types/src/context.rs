@@ -2210,13 +2210,24 @@ impl TypeEnv {
 
     /// Assignments may run conditionally or zero times in a loop. Retain every
     /// possible origin in the destination's owning scope, including its old value.
-    pub(crate) fn assign_reference_origins(&mut self, name: &str, sources: &[crate::ty::RecordReceiver]) {
+    /// When both the existing place and the assigned value carry complete payload
+    /// origins without unverified writes, their union remains a complete payload.
+    pub(crate) fn assign_reference_origins(
+        &mut self, name: &str, sources: &[crate::ty::RecordReceiver], complete: bool,
+    ) {
         let mut candidates = self.reference_candidates(name);
         for source in sources {
             if !candidates.contains(source) { candidates.push(source.clone()); }
         }
         if let Some(place) = self.local_record_place(name) {
-            place.reference = Some(ReferenceOrigin::Candidates(candidates.into_boxed_slice()));
+            let keep_complete = complete
+                && place.unverified_writes.0.is_empty()
+                && matches!(place.reference, Some(ReferenceOrigin::OwnedPayload(_)));
+            place.reference = Some(if keep_complete {
+                ReferenceOrigin::OwnedPayload(candidates.into_boxed_slice())
+            } else {
+                ReferenceOrigin::Candidates(candidates.into_boxed_slice())
+            });
         }
     }
 
