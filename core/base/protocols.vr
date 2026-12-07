@@ -274,7 +274,7 @@ implement Hasher for DefaultHasher {
 /// Protocol for types that can be cloned.
 public type Clone is protocol {
     /// Create a deep copy of this value.
-    fn clone(&self) -> Self;
+    fn clone(@noescape &self) -> Self;
 };
 
 implement<A: Clone, B: Clone> Clone for (A, B) {

@@ -1573,153 +1573,85 @@ implement<T: Clone + Display> Display for Cow<T> {
 // Pin<T> - Pinned value wrapper
 // =============================================================================
 
-/// A wrapper that guarantees the pinned value will not be moved.
-///
-
-/// `Pin<T>` prevents a value from being moved to a different memory address,
-/// which is critical for self-referential types and async futures. Once a
-/// value is pinned, its address remains stable until the Pin is dropped.
-///
-
-/// For types that implement `Unpin`, pinning has no effect and the value
-/// can be freely moved in and out. For non-Unpin types, pinning guarantees
-/// address stability.
-///
-
-/// # Example
-/// ```verum
-/// let pinned = Pin.new(42);
-/// let r = pinned.get_ref(); // &Int pointing to stable address
-/// assert_eq(*r, 42);
-/// ```
-public type Pin<T> is { pointer: T };
+/// Owns a value at a stable address. Moving the Pin transfers ownership
+/// of the allocation. Shared access keeps the value in place. Mutable
+/// access and extraction require the payload to implement Unpin.
+@opaque
+public type affine Pin<T> is { storage: Heap<T> };
 
 implement<T> Pin<T> {
-    /// Create a new pinned value.
-    ///
-
-    /// For Unpin types, this is always safe. For non-Unpin types,
-    /// the caller must ensure the value will not be moved after pinning.
-    public fn new(pointer: T) -> Pin<T> {
-        Pin { pointer: pointer }
+    /// Move the initial value into its pinning allocation.
+    public fn new(value: T) -> Pin<T> {
+        Pin { storage: Heap.new(value) }
     }
 
-    /// Get an immutable reference to the pinned value.
-    ///
+    /// Borrow the payload at its pinned address.
+    public fn get_ref(&self) -> &T { self.storage.as_ref() }
 
-    /// This is always safe because we only provide read access.
-    public fn get_ref(&self) -> &T {
-        &self.pointer
-    }
+    public fn as_ref(&self) -> &T { self.get_ref() }
+}
 
-    /// Get a mutable reference to the pinned value.
-    ///
+implement<T: Unpin> Pin<T> {
+    public fn get_mut(&mut self) -> &mut T { self.storage.as_mut() }
 
-    /// For Unpin types, this is safe because they can be freely moved.
-    /// For non-Unpin types, the caller must ensure the structural
-    /// invariants of pinning are maintained.
-    public fn get_mut(&mut self) -> &mut T {
-        &mut self.pointer
-    }
-
-    /// Consume the Pin and return the inner value.
-    ///
-
-    /// For Unpin types, this is safe because they can be freely moved.
-    /// For non-Unpin types, this violates pinning guarantees and
-    /// should only be used with care.
     public fn into_inner(self) -> T {
-        let Pin { pointer } = self;
-        pointer
+        let Pin { storage } = self;
+        storage.into_inner()
     }
 
-    /// Replace the pinned value, returning the old value.
-    ///
-
-    /// This is safe for Unpin types.
-    public fn set(&mut self, value: T) -> T where T: Unpin {
-        replace(&mut self.pointer, value)
+    /// Install a new value at the same address and return the previous owner.
+    public fn set(&mut self, value: T) -> T {
+        replace(self.storage.as_mut(), value)
     }
 
-    /// Get an immutable reference to the inner value.
-    ///
-
-    /// Equivalent to `*pin` via Deref.
-    public fn as_ref(&self) -> &T {
-        &self.pointer
-    }
-
-    /// Transform the pinned value into a new Pin with a different type.
-    ///
-
-    /// Applies the function to the inner value and wraps the result.
     public fn map<U>(self, f: fn(T) -> U) -> Pin<U> {
-        Pin { pointer: f(self.pointer) }
+        Pin.new(f(self.into_inner()))
     }
 }
+
+implement<T> Unpin for Pin<T> {}
 
 implement<T> Deref for Pin<T> {
     type Target = T;
-
-    fn deref(&self) -> &T {
-        &self.pointer
-    }
+    fn deref(&self) -> &T { self.get_ref() }
 }
 
-implement<T> DerefMut for Pin<T> {
-    fn deref_mut(&mut self) -> &mut T {
-        &mut self.pointer
-    }
+implement<T: Unpin> DerefMut for Pin<T> {
+    fn deref_mut(&mut self) -> &mut T { self.get_mut() }
 }
 
 implement<T: Eq> PartialEq for Pin<T> {
-    fn eq(&self, other: &Pin<T>) -> Bool {
-        self.pointer == other.pointer
-    }
+    fn eq(&self, other: &Pin<T>) -> Bool { *self.get_ref() == *other.get_ref() }
 }
 
 implement<T: Eq> Eq for Pin<T> {}
 
 implement<T: Ord> Ord for Pin<T> {
-    fn cmp(&self, other: &Pin<T>) -> Ordering {
-        self.pointer.cmp(&other.pointer)
-    }
+    fn cmp(&self, other: &Pin<T>) -> Ordering { self.get_ref().cmp(other.get_ref()) }
 }
 
 implement<T: Clone> Clone for Pin<T> {
-    fn clone(&self) -> Pin<T> {
-        Pin { pointer: self.pointer.clone() }
-    }
+    fn clone(&self) -> Pin<T> { Pin.new(self.get_ref().clone()) }
 }
 
 implement<T: Debug> Debug for Pin<T> {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
         f.write_str("Pin(")?;
-        self.pointer.fmt_debug(f)?;
+        self.get_ref().fmt_debug(f)?;
         f.write_str(")")
     }
 }
 
 implement<T: Hash> Hash for Pin<T> {
-    fn hash(&self, hasher: &mut Hasher) {
-        self.pointer.hash(hasher);
-    }
+    fn hash(&self, hasher: &mut Hasher) { self.get_ref().hash(hasher); }
 }
 
 implement<T: Default> Default for Pin<T> {
-    fn default() -> Pin<T> {
-        Pin { pointer: T.default() }
-    }
+    fn default() -> Pin<T> { Pin.new(T.default()) }
 }
 
-// Display delegates transparently — pinning is an unobservable
-// invariant from the user's perspective; rendered output should
-// match the underlying value. Mirrors the wrapper-Display
-// convention applied to Heap/Shared/Cow/ManuallyDrop.
 implement<T: Display> Display for Pin<T> {
-    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
-        self.pointer.fmt(f)
-    }
+    fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> { self.get_ref().fmt(f) }
 }
 
 // =============================================================================

@@ -1120,7 +1120,7 @@ implement<E> Cause<E> {
 
 // Pin the owner type when cloning a branch. Dereferencing before selecting
 // Clone would select the contained Cause instead of its owning Heap.
-fn clone_owner<T: Clone>(owner: &T) -> T { owner.clone() }
+fn clone_owner<T: Clone>(@noescape owner: &T) -> T { owner.clone() }
 
 implement<E: Clone> Clone for Cause<E> {
     fn clone(&self) -> Cause<E> {
