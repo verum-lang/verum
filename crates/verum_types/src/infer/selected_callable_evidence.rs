@@ -765,6 +765,7 @@ impl TypeChecker {
         let result = self.unifier.apply(result);
         let stored = self.returned_record_bindings(tail, &result, params.iter().filter_map(|p| binding(&p.pattern)));
         let tuple_owner = self.returned_tuple_owner(tail, &result);
+        let (variant_returned, pushed_into_returned) = self.transferred_variant_and_push_inputs(body, tail);
         let mut calls = List::new();
         let mut selected_cleanup = false;
         for (parameter, input) in params.iter().zip(inputs) {
@@ -783,6 +784,14 @@ impl TypeChecker {
                 if self.tuple_transfers_input(tuple_owner.as_ref(), binding, &ty) { continue; }
                 if let Some(field) = stored.as_ref().and_then(|fields| fields.get(binding))
                     && self.returned_copy_keeps_callables(&ty, field, site) { continue; }
+                if let Some(target) = variant_returned.get(binding)
+                    && self.returned_input_type_matches(&ty, target) { continue; }
+                if let Some(push_call) = pushed_into_returned.get(binding) {
+                    calls.push(push_call.clone());
+                    selected_cleanup = true;
+                    continue;
+                }
+                if self.returned_cubical_refl_witness(tail, binding, &result) { continue; }
                 if self.type_contains_affine(&ty)
                     && let Some(call) = self.consuming_parameter_call(tail, binding)
                 {
@@ -810,6 +819,176 @@ impl TypeChecker {
         } else {
             *bound = PropertyRequirement::Unrestricted;
         }
+    }
+
+    /// Variant constructors (`ReduceResult.Continue(acc)`, `Maybe.Some(x)`) move
+    /// each direct path argument into the returned value without running a
+    /// destructor on it. Canonical `List.push(elem)` statements immediately
+    /// preceding that return likewise transfer `elem` into the returned container.
+    fn transferred_variant_and_push_inputs(
+        &mut self,
+        body: &Expr,
+        tail: &Expr,
+    ) -> (Map<Text, Type>, Map<Text, CallObligation>) {
+        use super::write_places::unparen;
+        let mut returned = Map::new();
+        let mut pushed = Map::new();
+        let args = match &unparen(tail).kind {
+            ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. }
+                if self.type_registry.constructed_value(unparen(tail).span).is_some() =>
+            {
+                Some(args.as_slice())
+            }
+            _ => None,
+        };
+        if let Some(args) = args
+            && !args.is_empty()
+            && args.len() <= MAX_SOURCE_CALL_STEPS
+            && let Some(signature) = self.type_registry.lookup_call_target(unparen(tail).span).cloned()
+            && let Type::Function { params, .. } = self.normalize_type(&signature)
+            && params.len() == args.len()
+        {
+            let mut candidate = Map::new();
+            let mut all_paths = true;
+            for (arg, expected) in args.iter().zip(params) {
+                if let ExprKind::Path(path) = &unparen(arg).kind
+                    && let Some(id) = path.as_ident()
+                    && !candidate.contains_key(&id.name)
+                {
+                    candidate.insert(id.name.clone(), self.unifier.apply(&expected));
+                } else {
+                    all_paths = false;
+                    break;
+                }
+            }
+            if all_paths {
+                returned = candidate;
+            }
+        }
+        let returned_container = |name: &Text| {
+            returned.contains_key(name)
+                || matches!(&unparen(tail).kind, ExprKind::Path(path) if path.as_ident().is_some_and(|id| &id.name == name))
+        };
+        if let ExprKind::Block(block) = &unparen(body).kind
+            && !block.stmts.is_empty()
+            && block.stmts.len() <= MAX_SOURCE_CALL_STEPS
+        {
+            let mut candidate_pushes = Map::new();
+            let mut all_valid = true;
+            for stmt in &block.stmts {
+                let verum_ast::StmtKind::Expr { expr, .. } = &stmt.kind else {
+                    all_valid = false;
+                    break;
+                };
+                let expr = unparen(expr);
+                let ExprKind::MethodCall { receiver, method, args, .. } = &expr.kind else {
+                    all_valid = false;
+                    break;
+                };
+                let [elem] = args.as_slice() else {
+                    all_valid = false;
+                    break;
+                };
+                let (ExprKind::Path(recv_path), ExprKind::Path(elem_path)) =
+                    (&unparen(receiver).kind, &unparen(elem).kind)
+                else {
+                    all_valid = false;
+                    break;
+                };
+                let (Some(recv_id), Some(elem_id)) = (recv_path.as_ident(), elem_path.as_ident()) else {
+                    all_valid = false;
+                    break;
+                };
+                if method.as_str() != "push"
+                    || !returned_container(&recv_id.name)
+                    || recv_id.name == elem_id.name
+                    || candidate_pushes.contains_key(&elem_id.name)
+                {
+                    all_valid = false;
+                    break;
+                }
+                let is_canonical_list_push = self
+                    .type_registry
+                    .callable_declaration(expr.span)
+                    .is_some_and(|(owner, decl)| {
+                        owner.as_str() == "core.collections.list" && decl.name.as_str() == "push"
+                    });
+                if !is_canonical_list_push {
+                    all_valid = false;
+                    break;
+                }
+                let Some(obligation) = self.call_obligation(
+                    expr.span,
+                    Some(receiver.span),
+                    &argument_sites(expr),
+                    false,
+                    None,
+                ) else {
+                    all_valid = false;
+                    break;
+                };
+                candidate_pushes.insert(elem_id.name.clone(), obligation);
+            }
+            if all_valid {
+                pushed = candidate_pushes;
+            }
+        }
+        (returned, pushed)
+    }
+
+    /// A cubical `refl(x)` / `refl(refl(x))` proof witness constructs a constant
+    /// path term without running a runtime destructor on `x`.
+    fn returned_cubical_refl_witness(&self, mut expr: &Expr, binding: &Text, result: &Type) -> bool {
+        use super::write_places::unparen;
+        let is_path_result = matches!(result, Type::PathType { .. })
+            || self.conversion_nominal_head(result).is_some_and(|(name, _)| {
+                name.as_str() == "HottPath" || name.ends_with(".HottPath")
+            });
+        if !is_path_result {
+            return false;
+        }
+        let mut saw_refl = false;
+        for _ in 0..4 {
+            expr = unparen(expr);
+            match &expr.kind {
+                ExprKind::Path(path) if saw_refl => {
+                    return path.as_ident().is_some_and(|id| &id.name == binding);
+                }
+                ExprKind::MetaFunction { name, args, .. }
+                    if name.as_str() == "builtin_refl" && args.len() == 1 =>
+                {
+                    saw_refl = true;
+                    expr = &args[0];
+                }
+                ExprKind::Call { args, .. } if args.len() == 1 => {
+                    let is_builtin_refl = self
+                        .type_registry
+                        .callable_declaration(expr.span)
+                        .and_then(|(_, decl)| decl.body.as_ref())
+                        .is_some_and(|body| {
+                            let inner = match body {
+                                verum_ast::FunctionBody::Expr(e) => Some(unparen(e)),
+                                verum_ast::FunctionBody::Block(b) if b.stmts.is_empty() => {
+                                    b.expr.as_deref().map(unparen)
+                                }
+                                _ => None,
+                            };
+                            matches!(
+                                inner.map(|e| &e.kind),
+                                Some(ExprKind::MetaFunction { name, args, .. })
+                                    if name.as_str() == "builtin_refl" && args.len() == 1
+                            )
+                        });
+                    if !is_builtin_refl {
+                        return false;
+                    }
+                    saw_refl = true;
+                    expr = &args[0];
+                }
+                _ => return false,
+            }
+        }
+        false
     }
 
     /// The call takes each field by value. A projection cannot divert control

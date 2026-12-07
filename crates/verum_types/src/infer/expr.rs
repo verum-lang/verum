@@ -139,14 +139,6 @@ struct BranchPatternScope {
     binds_subject: bool,
 }
 
-#[derive(Default)]
-pub(super) struct RepeatedPayloads {
-    entry_depth: usize,
-    pub(super) reads: Map<Span, List<crate::ty::RecordReceiver>>,
-    continuations: crate::context::BranchPayloadWrites,
-    exits: crate::context::BranchPayloadWrites,
-}
-
 struct MatchPayloadWrites {
     pending: crate::context::BranchPayloadWrites,
     completed: crate::context::BranchPayloadWrites,
@@ -1149,6 +1141,7 @@ impl TypeChecker {
             if let Some(payload_ty) = variants.get(name) {
                 if matches!(payload_ty, Type::Unit) {
                     self.check_sum_constructor_visibility(&resolved_expected, name, expr.span)?;
+                    self.record_owned_value_origins(expr.span, Some(List::new()), true);
                     return Ok(InferResult::new(expected.clone()));
                 }
             }
@@ -4760,12 +4753,10 @@ impl TypeChecker {
                 Break { value, label } => {
                     if let Some(value) = value { self.synth_expr(value)?; }
                     self.affine_tracker.check_loop_jump(label.is_some(), current_expr.span)?;
-                    self.record_loop_payload_writes(label.is_some(), false);
                     Ok(InferResult::new(Type::never()))
                 }
                 Continue { label } => {
                     self.affine_tracker.check_loop_jump(label.is_some(), current_expr.span)?;
-                    self.record_loop_payload_writes(label.is_some(), true);
                     Ok(InferResult::new(Type::never()))
                 }
 
@@ -5046,37 +5037,9 @@ impl TypeChecker {
     /// and a read-only loop preserves it for the continuation.
     fn with_repeated_body<T>(&mut self, check: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         let depth = self.refinement_evidence.push_repeated_scope();
-        self.repeated_payloads.push(RepeatedPayloads {
-            entry_depth: self.ctx.env.scope_depth(), ..RepeatedPayloads::default()
-        });
         let result = check(self);
         self.refinement_evidence.restore_depth(depth);
-        let mut repeated = self.repeated_payloads.pop().expect("entered repeated body");
-        self.ctx.env.collect_branch_payload_writes(0, &mut repeated.continuations);
-        self.ctx.env.restore_branch_payload_writes(repeated.continuations);
-        // A later iteration may perform an earlier textual read. Only storage
-        // that is still in scope can carry a write between those iterations.
-        let mut reads: List<_> = repeated.reads.into_iter().collect();
-        reads.sort_by_key(|(span, _)| (span.file_id.raw(), span.start, span.end));
-        for (span, sources) in reads {
-            for source in sources {
-                if self.ctx.env.record_storage_name(source.binding).is_some() {
-                    self.check_payload_origin_observation(&source, span);
-                }
-            }
-        }
-        self.ctx.env.collect_branch_payload_writes(0, &mut repeated.exits);
-        self.ctx.env.restore_branch_payload_writes(repeated.exits);
         result
-    }
-
-    fn record_loop_payload_writes(&mut self, labelled: bool, continues: bool) {
-        let depth = self.ctx.env.scope_depth();
-        for repeated in self.repeated_payloads.iter_mut().rev() {
-            let writes = if continues { &mut repeated.continuations } else { &mut repeated.exits };
-            self.ctx.env.collect_branch_payload_writes(depth.saturating_sub(repeated.entry_depth), writes);
-            if !labelled { break; }
-        }
     }
 
     fn infer_expr_loop(&mut self, expr: &Expr, _span: Span) -> Result<InferResult> {

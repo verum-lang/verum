@@ -1042,6 +1042,13 @@ impl TypeChecker {
             }
             return;
         }
+        if self
+            .evaluated_value_origins
+            .get(&body.span)
+            .is_some_and(|observed| observed.complete && observed.origins.is_some())
+        {
+            return;
+        }
         let origins = self.match_value_origins(body);
         self.record_evaluated_origins(body.span, origins);
     }
@@ -2264,8 +2271,23 @@ impl TypeChecker {
             {
                 continue;
             }
-            match &unparen(value).kind {
+            let inner = unparen(value);
+            if !inner.span.is_empty()
+                && let Some(observed) = self.evaluated_value_origins.get(&inner.span)
+                && let Some(sources) = observed.origins.as_ref()
+            {
+                for source in sources {
+                    if !origins.contains(source) {
+                        origins.push(source.clone());
+                    }
+                }
+                continue;
+            }
+            match &inner.kind {
                 ExprKind::Path(path) => {
+                    if self.type_registry.constructed_value(inner.span).is_some() {
+                        continue;
+                    }
                     let binding = &path.as_ident()?.name;
                     let sources = self.ctx.env.reference_candidates(binding);
                     if sources.is_empty() {
@@ -3030,10 +3052,6 @@ impl TypeChecker {
 
     pub(super) fn check_payload_origin_observation(&mut self, source: &RecordReceiver, read_span: verum_ast::Span) -> bool {
         let Some(write_span) = self.ctx.env.unverified_payload_write(source) else {
-            if let Some(repeated) = self.repeated_payloads.last_mut() {
-                let reads = repeated.reads.entry(read_span).or_default();
-                if !reads.contains(source) { reads.push(source.clone()); }
-            }
             return true;
         };
         if self.condition_copied_argument_read(source, write_span) { return true; }
@@ -4017,6 +4035,7 @@ impl TypeChecker {
         let mut unknown_write = None;
         let mut unknown_raw_write = None;
         let mut unknown_write_can_alias_local = false;
+        let mut missing_scoped_source = None;
         let bounded_call = bounded_parameter.is_some() || receiver.is_some_and(|(_, _, _, _, bounded)| bounded);
         let mut bounded_place = None;
         for (argument, receiver_mode, declared, is_callee, fields, scoped_input, bounded_input) in receiver.into_iter()
@@ -4096,7 +4115,14 @@ impl TypeChecker {
             // storage. Keep those lifetime bounds in every writable destination.
             let payload_origins;
             let retained = if scoped_input {
-                payload_origins = self.scoped_argument_loans(&origins, payload, argument.span)?;
+                if origins.is_empty() && self.carries_stored_loan(payload) {
+                    if missing_scoped_source.is_none() {
+                        missing_scoped_source = Some(argument.span);
+                    }
+                    payload_origins = List::new();
+                } else {
+                    payload_origins = self.scoped_argument_loans(&origins, payload, argument.span)?;
+                }
                 &payload_origins
             } else {
                 &origins
@@ -4234,6 +4260,11 @@ impl TypeChecker {
                     }
                 }
             }
+        }
+        if let Some(span) = missing_scoped_source
+            && (!destinations.is_empty() || unknown_write.is_some() || unknown_raw_write.is_some())
+        {
+            return Err(crate::TypeError::UnknownRecordOrigin { span });
         }
         if let Some(span) = unknown_write {
             if bounds.is_none()
