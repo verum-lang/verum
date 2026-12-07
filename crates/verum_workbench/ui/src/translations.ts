@@ -671,6 +671,18 @@ export const translations = {
   'Depends on {field}': 'Зависит от {field}',
   'Resolved imports': 'Разрешённые импорты',
   'Indexed source': 'Исходный код проиндексирован',
+  'Related locations': 'Связанные места',
+  'Explain diagnostic {code}': 'Объяснить диагностику {code}',
+  'Diagnostic explanation': 'Объяснение диагностики',
+  'Close explanation': 'Закрыть объяснение',
+  'Loading explanation for {code}…': 'Загрузка объяснения для {code}…',
+  'No explanation is available for diagnostic code {code}.': 'Для кода диагностики {code} нет подробного объяснения.',
+  'Registry summary · category: {category}': 'Сводка реестра · категория: {category}',
+  'Examples': 'Примеры',
+  'Incorrect': 'Некорректно',
+  'Correct': 'Корректно',
+  'Solutions': 'Решения',
+  'See also': 'См. также',
 } as const;
 
 export type Message = keyof typeof translations;

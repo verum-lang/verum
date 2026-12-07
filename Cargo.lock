@@ -5047,6 +5047,8 @@ dependencies = [
  "tower-lsp",
  "uuid",
  "verum_common",
+ "verum_diagnostics",
+ "verum_error",
  "verum_lsp",
  "verum_source_proof",
 ]

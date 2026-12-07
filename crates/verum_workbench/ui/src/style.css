@@ -850,13 +850,38 @@ dialog:has(.change-review) h2 { font-size: 15px; overflow-wrap: anywhere; }
 .diagnostic-related { display: flex; justify-content: space-between; gap: 8px; width: 100%; padding: 4px 0 6px 18px; color: var(--accent-text); text-align: start; overflow-wrap: anywhere; }
 .diagnostic-message { flex: 1; min-width: 0; overflow-wrap: anywhere; font-size: 12px; }
 .diagnostic-marker { color: var(--warning); }
-.diagnostic-finding { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; border-top: 1px solid var(--subtle-border); }
-.diagnostic-finding .diagnostic-item { border-top: 0; }
+.diagnostic-finding { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; border-top: 1px solid var(--subtle-border); }
+.diagnostic-finding .diagnostic-item { flex: 1 1 0; min-width: 0; border-top: 0; }
 .diagnostic-finding > [aria-expanded="true"] svg { transform: rotate(90deg); }
-.diagnostic-code { color: var(--muted); font-size: 0.9em; }
-.diagnostic-context { grid-column: 1 / -1; margin: 0; padding: 0 0 8px 12px; overflow-wrap: anywhere; }
+.diagnostic-code { color: var(--muted); font-size: 0.9em; font-family: var(--font-code); }
+.diagnostic-code-button { flex: none; padding: 2px 6px; border-radius: 4px; border: 1px solid var(--border); background: var(--surface); color: var(--accent-text); font-family: var(--font-code); font-size: 11px; line-height: 1.3; cursor: pointer; }
+.diagnostic-code-button:hover, .diagnostic-code-button:focus-visible { background: var(--accent-soft); border-color: var(--accent); outline: 2px solid var(--accent); outline-offset: 1px; }
+.diagnostic-context { flex-basis: 100%; margin: 0; padding: 0 0 8px 12px; overflow-wrap: anywhere; }
 .diagnostic-context dt { margin-top: 4px; color: var(--muted); font-size: 0.9em; }
 .diagnostic-context dd { margin: 0; white-space: pre-wrap; }
+.cm-verum-diagnostic { display: flex; flex-direction: column; gap: 6px; max-width: 480px; }
+.cm-verum-diagnostic-header { display: flex; align-items: baseline; gap: 6px; flex-wrap: wrap; }
+.cm-verum-diagnostic-message { overflow-wrap: anywhere; }
+.diagnostic-related-list { display: flex; flex-direction: column; gap: 3px; padding-top: 4px; border-top: 1px solid var(--subtle-border); }
+.diagnostic-related-heading { font-size: 11px; color: var(--muted); }
+.diagnostic-related-item { display: flex; justify-content: space-between; align-items: baseline; gap: 10px; width: 100%; padding: 3px 6px; border: 0; border-radius: 4px; background: transparent; color: var(--accent-text); text-align: start; font: inherit; font-size: 12px; cursor: pointer; }
+.diagnostic-related-item:hover, .diagnostic-related-item:focus-visible { background: var(--hover); outline: 1px solid var(--accent); }
+.diagnostic-related-message { overflow-wrap: anywhere; }
+.diagnostic-related-loc { flex: none; font-family: var(--font-code); font-size: 11px; }
+dialog.explain-drawer { margin: 0 0 0 auto; width: min(560px, 100vw); max-width: 100vw; height: 100dvh; max-height: 100dvh; border-radius: 0; border: 0; border-inline-start: 1px solid var(--border); padding: 18px 20px; display: flex; flex-direction: column; gap: 12px; }
+dialog.explain-drawer:not([open]) { display: none; }
+.explain-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; border-bottom: 1px solid var(--subtle-border); padding-bottom: 10px; }
+.explain-heading h2 { margin: 0; font-size: 15px; overflow-wrap: anywhere; }
+.explain-body { flex: 1 1 auto; overflow: auto; display: flex; flex-direction: column; gap: 12px; font-size: 13px; line-height: 1.5; }
+.diagnostic-explanation h3 { margin: 8px 0 4px; font-size: 13px; color: var(--muted); text-transform: uppercase; letter-spacing: 0.04em; }
+.diagnostic-explanation h4 { margin: 0 0 4px; font-size: 13px; }
+.explanation-description p { margin: 0 0 8px; white-space: pre-wrap; }
+.explanation-example, .explanation-solution { padding: 10px 12px; border: 1px solid var(--subtle-border); border-radius: 6px; margin-bottom: 8px; background: var(--editor); }
+.explanation-example-title { margin: 0 0 6px; font-weight: 600; }
+.explanation-code-label { font-size: 11px; font-weight: 600; margin: 6px 0 3px; }
+.explanation-ok { color: var(--accent-text); }
+.explanation-code { margin: 0; padding: 8px 10px; border-radius: 4px; background: var(--surface); border: 1px solid var(--subtle-border); overflow: auto; font-family: var(--font-code); font-size: 12px; line-height: 1.45; }
+.explanation-see-also { margin: 0; padding-inline-start: 18px; display: flex; flex-direction: column; gap: 4px; }
 .severity-1 { color: var(--danger); }
 .history {
   width: 132px;

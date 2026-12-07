@@ -6,7 +6,7 @@ import { continueSourcePage, projectSourceIndex, workspaceFilePath, type SourceP
 import './style.css';
 import { runtimeSourceLine, runtimeSourceRange } from './runtime';
 import { lintPage, type LintFile, type LintFinding, type LintReport } from './lint';
-import { diagnosticContext, textEditChanges } from './language';
+import { diagnosticCodeButton, diagnosticContext, formatRelatedLocation, renderDiagnosticExplanation, textEditChanges, type DiagnosticExplanation } from './language';
 import { proofSourceRange } from './proof';
 import { ProofTargets, declarationProfile, type ProofProfile } from './proof-targets';
 import { sourceHash as sha256, sourceRevision } from './source';
@@ -363,7 +363,35 @@ async function navigateDefinition(location: { uri: string; range: Range }, expec
     navigation.reviseCurrent(arrival, sourceBookmark()); updateNavigation();
   } else showRange(location.range, origin);
 }
-editor.connectLanguage({ revision: languageRevision, failure: fail, navigate: navigateDefinition });
+let explainRequest = 0;
+async function explainDiagnostic(code: string) {
+  const modal = $<HTMLDialogElement>('explain-dialog');
+  const title = $('explain-title');
+  const body = $('explain-body');
+  const request = ++explainRequest;
+  setText(title, code);
+  body.replaceChildren(node('p', 'muted', m('Loading explanation for {code}…', { code })));
+  if (!modal.open) modal.showModal();
+  $('explain-close').focus();
+  try {
+    const explanation = await api<DiagnosticExplanation>('diagnostic.explain', { code });
+    if (request !== explainRequest) return;
+    setText(title, explanation.title ? `${explanation.code} · ${explanation.title}` : explanation.code);
+    body.replaceChildren(renderDiagnosticExplanation(document, explanation));
+  } catch (error) {
+    if (request !== explainRequest) return;
+    if (modal.open) modal.close();
+    fail(error);
+  }
+}
+
+editor.connectLanguage({
+  revision: languageRevision,
+  workspaceRoot: () => $('workspace-root').dataset.root || '',
+  failure: fail,
+  navigate: navigateDefinition,
+  explain: code => { void explainDiagnostic(code); },
+});
 bind('architecture-toggle', async () => {
   if (!$('architecture').hidden) { sourceView(); return; }
   $('architecture').hidden = false; $('editor').hidden = true;
@@ -758,29 +786,37 @@ function renderAnalysis(snapshot: Analysis) {
     scope.replaceChildren(node('span', '', label));
   }
   const diagnostics = $('diagnostics-list'); diagnostics.replaceChildren();
+  const workspaceRoot = $('workspace-root').dataset.root || '';
   let contextIndex = 0;
   const appendDiagnostic = (diagnostic: Analysis['diagnostics'][number], navigate: () => unknown, path = '') => {
     const entry = button('', navigate, 'diagnostic-item');
     const message = node('span', 'diagnostic-message');
-    if (diagnostic.code != null) message.append(node('code', 'diagnostic-code', String(diagnostic.code)), ' ');
     message.append(diagnostic.message);
     entry.append(node('span', `diagnostic-marker severity-${diagnostic.severity}`, diagnostic.severity === 1 ? '●' : '◇'), message, node('span', 'muted', `${path ? path + ':' : ''}${diagnostic.range.start.line + 1}:${diagnostic.range.start.character + 1}`));
     const context = diagnosticContext(document, diagnostic);
-    if (context) {
+    const codeButton = diagnostic.code != null
+      ? diagnosticCodeButton(document, diagnostic.code, code => { void explainDiagnostic(code); })
+      : null;
+    if (context || codeButton) {
       const group = node('div', 'diagnostic-finding');
-      context.id = `diagnostic-context-${contextIndex++}`; context.hidden = true;
-      const toggle = iconButton('chevronRight', m('Compiler details'), () => {
-        context.hidden = !context.hidden;
-        toggle.setAttribute('aria-expanded', String(!context.hidden));
-      });
-      toggle.setAttribute('aria-controls', context.id); toggle.setAttribute('aria-expanded', 'false');
-      setAttribute(toggle, 'aria-label', m('Compiler details for {message}', { message: diagnostic.message }));
-      group.append(entry, toggle, context); diagnostics.append(group);
+      if (codeButton) group.append(codeButton);
+      group.append(entry);
+      if (context) {
+        context.id = `diagnostic-context-${contextIndex++}`; context.hidden = true;
+        const toggle = iconButton('chevronRight', m('Compiler details'), () => {
+          context.hidden = !context.hidden;
+          toggle.setAttribute('aria-expanded', String(!context.hidden));
+        });
+        toggle.setAttribute('aria-controls', context.id); toggle.setAttribute('aria-expanded', 'false');
+        setAttribute(toggle, 'aria-label', m('Compiler details for {message}', { message: diagnostic.message }));
+        group.append(toggle, context);
+      }
+      diagnostics.append(group);
     } else diagnostics.append(entry);
+    const ownerPath = path || currentPath;
     for (const related of diagnostic.relatedInformation ?? []) {
       const link = button(related.message, () => navigateDefinition(related.location, snapshot.project_revision ?? undefined), 'diagnostic-related');
-      const position = related.location.range.start;
-      link.append(node('span', 'muted', `${position.line + 1}:${position.character + 1}`));
+      link.append(node('span', 'muted', formatRelatedLocation(related.location.uri, related.location.range, ownerPath, workspaceRoot)));
       diagnostics.append(link);
     }
   };
@@ -1762,6 +1798,10 @@ bind('theme', () => {
 });
 bind('settings', () => { setText($('connection-endpoint'), location.origin); $<HTMLDialogElement>('settings-dialog').showModal(); });
 bind('settings-close', () => $<HTMLDialogElement>('settings-dialog').close());
+bind('explain-close', () => $<HTMLDialogElement>('explain-dialog').close());
+$('explain-dialog').addEventListener('click', event => {
+  if (event.target === $('explain-dialog')) $<HTMLDialogElement>('explain-dialog').close();
+});
 function findProjectFile() { setPane('files'); input('file-filter').focus(); input('file-filter').select(); }
 bind('command-palette', () => commands.palette());
 bind('help', () => {

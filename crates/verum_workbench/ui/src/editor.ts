@@ -8,12 +8,18 @@ import { StreamLanguage, syntaxHighlighting, HighlightStyle, bracketMatching, in
 import { tags } from '@lezer/highlight';
 import { translations } from './translations';
 import { currentLocale, m, t } from './i18n';
-import { diagnosticContext, languageRequest, sameRevision, positionAt, rangeOffsets, textEditChanges, type DocumentRevision, type Diagnostic, type Range } from './language';
+import { renderDiagnosticTooltip, languageRequest, sameRevision, positionAt, rangeOffsets, textEditChanges, type DocumentRevision, type Diagnostic, type Range } from './language';
 import { editFileText } from './source';
 import { renderHoverContent } from './hover-content';
 
 type Location = { uri: string; range: Range };
-type LanguageHooks = { revision: () => DocumentRevision; navigate: (location: Location) => Promise<void>; failure: (error: unknown) => void };
+type LanguageHooks = {
+  revision: () => DocumentRevision;
+  workspaceRoot?: () => string;
+  navigate: (location: Location) => Promise<void>;
+  explain?: (code: string) => void;
+  failure: (error: unknown) => void;
+};
 type CompletionItem = { label: string; detail?: string; insertText?: string; insertTextFormat?: number; textEdit?: { range: Range; newText: string }; additionalTextEdits?: unknown[] };
 
 const keywords = new Set('let fn is type implement mount module cog pub public return if else match for while loop break continue async await spawn select using provide with mut const pure unsafe where theorem lemma axiom proof by forall exists invariant requires ensures decreases'.split(' '));
@@ -213,10 +219,15 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
         return range ? [{ ...range, message: diagnostic.message, source: label,
           renderMessage: (view: EditorView) => {
             const doc = view.dom.ownerDocument;
-            const message = doc.createElement('div'); message.textContent = diagnostic.message;
-            const context = diagnosticContext(doc, diagnostic);
-            if (context) message.append(context);
-            return message;
+            const currentHooks = hooks;
+            return renderDiagnosticTooltip(doc, diagnostic, {
+              currentPath: currentHooks?.revision().path ?? '',
+              workspaceRoot: currentHooks?.workspaceRoot?.() ?? '',
+              navigate: currentHooks
+                ? location => { void currentHooks.navigate(location).catch(currentHooks.failure); }
+                : undefined,
+              explain: currentHooks?.explain,
+            });
           },
           severity: diagnostic.severity === 1 ? 'error' as const : diagnostic.severity === 2 ? 'warning' as const : 'info' as const }] : [];
       })));

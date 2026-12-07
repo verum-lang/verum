@@ -394,6 +394,7 @@ impl Studio {
                 Ok(serde_json::to_value(report.as_ref())?)
             }
             "language.request" => self.language_request(&params).await,
+            "diagnostic.explain" => explain_diagnostic(field(&params, "code")?),
             "project.inspect" => self.project(&params).await,
             "evidence.packet" => self.evidence_packet(params).await,
             "workspace.read" => self.workspace.lock().await.read(field(&params, "path")?),
@@ -531,6 +532,88 @@ fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
     value[name]
         .as_str()
         .with_context(|| format!("Expected {name}"))
+}
+
+/// Read-only structured lookup of a Verum diagnostic explanation by code.
+///
+/// Checks `verum_diagnostics::get_explanation` first, falls back to the
+/// `verum_error::registry` one-line summary when no long-form explanation
+/// exists, and returns a structured `{ not_found: true, ... }` payload for
+/// unknown codes.
+pub fn explain_diagnostic(raw_code: &str) -> Result<Value> {
+    let trimmed = raw_code.trim();
+    ensure!(!trimmed.is_empty(), "Expected diagnostic code");
+
+    let upper = trimmed.to_ascii_uppercase();
+    let normalized = if matches!(upper.chars().next(), Some('E') | Some('W')) {
+        upper
+    } else {
+        format!("E{upper}")
+    };
+
+    if let Some(explanation) = verum_diagnostics::get_explanation(&normalized) {
+        let examples: Vec<Value> = explanation
+            .examples
+            .iter()
+            .map(|ex| {
+                json!({
+                    "description": ex.description.as_str(),
+                    "code": ex.code.as_str(),
+                    "correct": ex.correct.as_ref().map(|c| c.as_str()),
+                })
+            })
+            .collect();
+        let solutions: Vec<Value> = explanation
+            .solutions
+            .iter()
+            .map(|sol| {
+                json!({
+                    "title": sol.title.as_str(),
+                    "description": sol.description.as_str(),
+                    "code": sol.code.as_ref().map(|c| c.as_str()),
+                })
+            })
+            .collect();
+        let see_also: Vec<&str> = explanation.see_also.iter().map(|s| s.as_str()).collect();
+        return Ok(json!({
+            "not_found": false,
+            "source": "explanation",
+            "code": explanation.code.as_str(),
+            "title": explanation.title.as_str(),
+            "description": explanation.description.as_str(),
+            "examples": examples,
+            "solutions": solutions,
+            "see_also": see_also,
+        }));
+    }
+
+    if let Some(entry) = verum_error::registry::lookup(&normalized) {
+        let category = entry.category.label();
+        return Ok(json!({
+            "not_found": false,
+            "source": "registry",
+            "category": category,
+            "code": entry.code,
+            "title": entry.description,
+            "description": format!(
+                "{} (category: {}). This diagnostic code currently has a registry summary only.",
+                entry.description, category
+            ),
+            "examples": [],
+            "solutions": [],
+            "see_also": [],
+        }));
+    }
+
+    Ok(json!({
+        "not_found": true,
+        "code": normalized,
+        "title": "",
+        "description": "",
+        "examples": [],
+        "solutions": [],
+        "see_also": [],
+    }))
 }
 fn expected_hash(value: &Value) -> Result<Option<&str>> {
     let expected = value.get("expected_hash").context("expected_hash is required (null only for a new file)")?;

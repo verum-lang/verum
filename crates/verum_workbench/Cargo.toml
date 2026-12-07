@@ -8,6 +8,8 @@ description = "Local graphical workspace for Verum programs and proof evidence"
 
 [dependencies]
 verum_common.workspace = true
+verum_diagnostics.workspace = true
+verum_error.workspace = true
 verum_lsp.workspace = true
 verum_source_proof = { path = "../verum_source_proof" }
 futures.workspace = true

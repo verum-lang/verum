@@ -1,7 +1,15 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { parseHTML } from 'linkedom';
-import { diagnosticContext, type Diagnostic } from '../src/language.ts';
+import {
+  diagnosticContext,
+  formatRelatedLocation,
+  renderDiagnosticExplanation,
+  renderDiagnosticTooltip,
+  type Diagnostic,
+  type DiagnosticExplanation,
+  type SourceLocation,
+} from '../src/language.ts';
 
 const diagnostic: Diagnostic = {
   code: 'E312', message: 'reference outlives referent',
@@ -21,4 +29,131 @@ test('compiler details retain their order and render source-derived messages as 
     ['dt', 'Suggested action'], ['dd', 'return an owned value'],
   ]);
   assert.equal(context.querySelector('a'), null);
+});
+
+test('editor diagnostic tooltip renders clickable related spans, interactive code button, and context safely', () => {
+  const { document } = parseHTML('<html></html>');
+  const navigated: SourceLocation[] = [];
+  const explained: string[] = [];
+
+  const withRelated: Diagnostic = {
+    code: 'E312',
+    message: 'cannot establish the lifetime of references stored in `holder` after a possible write',
+    range: { start: { line: 12, character: 4 }, end: { line: 12, character: 16 } },
+    relatedInformation: [
+      {
+        location: {
+          uri: 'file:///workspace/main.vr',
+          range: { start: { line: 4, character: 2 }, end: { line: 4, character: 18 } },
+        },
+        message: 'this write could replace the stored reference',
+      },
+      {
+        location: {
+          uri: 'file:///workspace/lib/helper.vr',
+          range: { start: { line: 8, character: 0 }, end: { line: 8, character: 12 } },
+        },
+        message: '<script>alert(1)</script> declared here',
+      },
+    ],
+    data: { verum: { help: ['read before opaque mutation'] } },
+  };
+
+  const tooltip = renderDiagnosticTooltip(document, withRelated, {
+    currentPath: 'main.vr',
+    workspaceRoot: '/workspace',
+    navigate: loc => navigated.push(loc),
+    explain: code => explained.push(code),
+  });
+
+  // Interactive code button calls explain with diagnostic code
+  const codeButton = tooltip.querySelector<HTMLButtonElement>('button.diagnostic-code-button');
+  assert.ok(codeButton);
+  assert.equal(codeButton.textContent, 'E312');
+  assert.equal(codeButton.getAttribute('aria-label'), 'Explain diagnostic E312');
+  codeButton.click();
+  assert.deepEqual(explained, ['E312']);
+
+  // Related spans show bare line:col for same-file and workspace-relative path for cross-file
+  const relatedButtons = [...tooltip.querySelectorAll<HTMLButtonElement>('button.diagnostic-related-item')];
+  assert.equal(relatedButtons.length, 2);
+  assert.equal(relatedButtons[0].querySelector('.diagnostic-related-loc')?.textContent, '5:3');
+  assert.equal(relatedButtons[1].querySelector('.diagnostic-related-loc')?.textContent, 'lib/helper.vr:9:1');
+  assert.equal(relatedButtons[1].querySelector('.diagnostic-related-message')?.textContent, '<script>alert(1)</script> declared here');
+  assert.equal(tooltip.querySelector('script'), null);
+
+  relatedButtons[0].click();
+  relatedButtons[1].click();
+  assert.equal(navigated.length, 2);
+  assert.equal(navigated[0].uri, 'file:///workspace/main.vr');
+  assert.equal(navigated[1].uri, 'file:///workspace/lib/helper.vr');
+
+  // Context section still renders alongside related spans
+  assert.ok(tooltip.querySelector('dl.diagnostic-context'));
+});
+
+test('diagnostic explanation renderer formats rich, registry-only, and unknown payloads without HTML injection', () => {
+  const { document } = parseHTML('<html></html>');
+
+  const rich: DiagnosticExplanation = {
+    not_found: false,
+    source: 'explanation',
+    code: 'E400',
+    title: 'Type mismatch',
+    description: 'First paragraph.\n\nSecond paragraph with <img src=x onerror=alert(1)>.',
+    examples: [
+      {
+        description: 'Async callable passed to sync bound',
+        code: 'async fn f() -> Int { 1 }',
+        correct: 'fn f() -> Int { 1 }',
+      },
+    ],
+    solutions: [
+      {
+        title: 'Pass a non-async callable',
+        description: 'Use a concrete synchronous function.',
+        code: '[1, 2].map(|x| x + 1)',
+      },
+    ],
+    see_also: ['Computational properties'],
+  };
+
+  const dom = renderDiagnosticExplanation(document, rich);
+  assert.equal(dom.querySelector('img'), null);
+  assert.equal(dom.querySelectorAll('.explanation-description p').length, 2);
+  assert.equal(dom.querySelectorAll('.explanation-example').length, 1);
+  assert.equal(dom.querySelectorAll('.explanation-solution').length, 1);
+  assert.equal(dom.querySelectorAll('.explanation-see-also li').length, 1);
+  assert.ok(dom.textContent?.includes('fn f() -> Int { 1 }'));
+
+  const registry = renderDiagnosticExplanation(document, {
+    not_found: false,
+    source: 'registry',
+    category: 'type',
+    code: 'E408',
+    title: 'dependent value-argument arity mismatch',
+    description: 'dependent value-argument arity mismatch (category: type).',
+    examples: [],
+    solutions: [],
+    see_also: [],
+  });
+  assert.ok(registry.querySelector('.explanation-meta')?.textContent?.includes('type'));
+
+  const missing = renderDiagnosticExplanation(document, {
+    not_found: true,
+    code: 'E9999',
+    title: '',
+    description: '',
+    examples: [],
+    solutions: [],
+    see_also: [],
+  });
+  assert.ok(missing.textContent?.includes('E9999'));
+});
+
+test('formatRelatedLocation prefixes cross-file locations with workspace path and keeps same-file compact', () => {
+  const range = { start: { line: 9, character: 3 }, end: { line: 9, character: 8 } };
+  assert.equal(formatRelatedLocation('file:///ws/src/main.vr', range, 'src/main.vr', '/ws'), '10:4');
+  assert.equal(formatRelatedLocation('file:///ws/src/helper.vr', range, 'src/main.vr', '/ws'), 'src/helper.vr:10:4');
+  assert.equal(formatRelatedLocation('file:///other/ext.vr', range, 'src/main.vr', '/ws'), 'file:///other/ext.vr:10:4');
 });

@@ -1,5 +1,6 @@
 import { m, t } from './i18n.ts';
 import type { SourceMode } from './model.ts';
+import { workspaceFilePath } from './project-tree.ts';
 
 export type Position = { line: number; character: number };
 export type Range = { start: Position; end: Position };
@@ -8,6 +9,224 @@ export type SourceLocation = { uri: string; range: Range };
 export type Diagnostic = { relatedInformation?: Array<{ location: SourceLocation; message: string }>; range: Range; severity?: number; message: string; source?: string; code?: string | number;
   data?: { verum?: { notes?: string[]; help?: string[] } };
 };
+export type DiagnosticExplanationExample = { description: string; code: string; correct?: string | null };
+export type DiagnosticExplanationSolution = { title: string; description: string; code?: string | null };
+export type DiagnosticExplanation = {
+  not_found?: boolean;
+  source?: 'explanation' | 'registry';
+  category?: string;
+  code: string;
+  title: string;
+  description: string;
+  examples: DiagnosticExplanationExample[];
+  solutions: DiagnosticExplanationSolution[];
+  see_also: string[];
+};
+
+export function formatRelatedLocation(uri: string, range: Range, currentPath = '', workspaceRoot = ''): string {
+  const pos = `${range.start.line + 1}:${range.start.character + 1}`;
+  if (!uri) return pos;
+  const relative = workspaceFilePath(uri, workspaceRoot);
+  if (relative !== null) {
+    return relative === currentPath ? pos : `${relative}:${pos}`;
+  }
+  if (!workspaceRoot && currentPath && uri.endsWith(`/${currentPath}`)) return pos;
+  return `${uri}:${pos}`;
+}
+
+export function diagnosticCodeButton(doc: Document, code: string | number, onExplain: (code: string) => unknown): HTMLButtonElement {
+  const codeText = String(code);
+  const button = doc.createElement('button');
+  button.type = 'button';
+  button.className = 'diagnostic-code-button';
+  button.textContent = codeText;
+  const label = t(m('Explain diagnostic {code}', { code: codeText }));
+  button.setAttribute('aria-label', label);
+  button.title = label;
+  button.addEventListener('click', event => {
+    event.stopPropagation();
+    onExplain(codeText);
+  });
+  return button;
+}
+
+export function diagnosticRelatedList(
+  doc: Document,
+  diagnostic: Diagnostic,
+  options: { currentPath?: string; workspaceRoot?: string; navigate?: (location: SourceLocation) => unknown } = {},
+): HTMLElement | null {
+  const items = diagnostic.relatedInformation;
+  if (!Array.isArray(items) || !items.length) return null;
+  const container = doc.createElement('div');
+  container.className = 'diagnostic-related-list';
+  const heading = doc.createElement('div');
+  heading.className = 'diagnostic-related-heading';
+  heading.textContent = t(m('Related locations'));
+  container.append(heading);
+  for (const related of items) {
+    const item = doc.createElement('button');
+    item.type = 'button';
+    item.className = 'diagnostic-related-item';
+    const message = doc.createElement('span');
+    message.className = 'diagnostic-related-message';
+    message.textContent = related.message;
+    const location = doc.createElement('span');
+    location.className = 'diagnostic-related-loc muted';
+    location.textContent = formatRelatedLocation(
+      related.location.uri,
+      related.location.range,
+      options.currentPath ?? '',
+      options.workspaceRoot ?? '',
+    );
+    item.append(message, location);
+    if (options.navigate) {
+      const navigate = options.navigate;
+      item.addEventListener('click', event => {
+        event.stopPropagation();
+        navigate(related.location);
+      });
+    }
+    container.append(item);
+  }
+  return container;
+}
+
+export function renderDiagnosticTooltip(
+  doc: Document,
+  diagnostic: Diagnostic,
+  options: {
+    currentPath?: string;
+    workspaceRoot?: string;
+    navigate?: (location: SourceLocation) => unknown;
+    explain?: (code: string) => unknown;
+  } = {},
+): HTMLElement {
+  const container = doc.createElement('div');
+  container.className = 'cm-verum-diagnostic';
+  const header = doc.createElement('div');
+  header.className = 'cm-verum-diagnostic-header';
+  if (diagnostic.code != null) {
+    if (options.explain) {
+      header.append(diagnosticCodeButton(doc, diagnostic.code, options.explain));
+    } else {
+      const badge = doc.createElement('code');
+      badge.className = 'diagnostic-code';
+      badge.textContent = String(diagnostic.code);
+      header.append(badge);
+    }
+  }
+  const message = doc.createElement('span');
+  message.className = 'cm-verum-diagnostic-message';
+  message.textContent = diagnostic.message;
+  header.append(message);
+  container.append(header);
+  const related = diagnosticRelatedList(doc, diagnostic, options);
+  if (related) container.append(related);
+  const context = diagnosticContext(doc, diagnostic);
+  if (context) container.append(context);
+  return container;
+}
+
+export function renderDiagnosticExplanation(doc: Document, explanation: DiagnosticExplanation): HTMLElement {
+  const root = doc.createElement('div');
+  root.className = 'diagnostic-explanation';
+  if (explanation.not_found) {
+    const empty = doc.createElement('p');
+    empty.className = 'muted';
+    empty.textContent = t(m('No explanation is available for diagnostic code {code}.', { code: explanation.code }));
+    root.append(empty);
+    return root;
+  }
+  if (explanation.source === 'registry' && explanation.category) {
+    const meta = doc.createElement('p');
+    meta.className = 'muted explanation-meta';
+    meta.textContent = t(m('Registry summary · category: {category}', { category: explanation.category }));
+    root.append(meta);
+  }
+  if (explanation.description.trim()) {
+    const desc = doc.createElement('div');
+    desc.className = 'explanation-description';
+    for (const paragraph of explanation.description.split(/\n{2,}/)) {
+      const text = paragraph.trim();
+      if (!text) continue;
+      const p = doc.createElement('p');
+      p.textContent = text;
+      desc.append(p);
+    }
+    root.append(desc);
+  }
+  if (explanation.examples.length) {
+    const heading = doc.createElement('h3');
+    heading.textContent = t(m('Examples'));
+    root.append(heading);
+    for (const example of explanation.examples) {
+      const card = doc.createElement('section');
+      card.className = 'explanation-example';
+      const title = doc.createElement('p');
+      title.className = 'explanation-example-title';
+      title.textContent = example.description;
+      card.append(title);
+      const badLabel = doc.createElement('div');
+      badLabel.className = 'explanation-code-label severity-1';
+      badLabel.textContent = t(m('Incorrect'));
+      const badPre = doc.createElement('pre');
+      badPre.className = 'explanation-code';
+      const badCode = doc.createElement('code');
+      badCode.textContent = example.code;
+      badPre.append(badCode);
+      card.append(badLabel, badPre);
+      if (example.correct) {
+        const okLabel = doc.createElement('div');
+        okLabel.className = 'explanation-code-label explanation-ok';
+        okLabel.textContent = t(m('Correct'));
+        const okPre = doc.createElement('pre');
+        okPre.className = 'explanation-code';
+        const okCode = doc.createElement('code');
+        okCode.textContent = example.correct;
+        okPre.append(okCode);
+        card.append(okLabel, okPre);
+      }
+      root.append(card);
+    }
+  }
+  if (explanation.solutions.length) {
+    const heading = doc.createElement('h3');
+    heading.textContent = t(m('Solutions'));
+    root.append(heading);
+    for (const solution of explanation.solutions) {
+      const card = doc.createElement('section');
+      card.className = 'explanation-solution';
+      const title = doc.createElement('h4');
+      title.textContent = solution.title;
+      const body = doc.createElement('p');
+      body.textContent = solution.description;
+      card.append(title, body);
+      if (solution.code) {
+        const pre = doc.createElement('pre');
+        pre.className = 'explanation-code';
+        const code = doc.createElement('code');
+        code.textContent = solution.code;
+        pre.append(code);
+        card.append(pre);
+      }
+      root.append(card);
+    }
+  }
+  if (explanation.see_also.length) {
+    const heading = doc.createElement('h3');
+    heading.textContent = t(m('See also'));
+    root.append(heading);
+    const list = doc.createElement('ul');
+    list.className = 'explanation-see-also';
+    for (const entry of explanation.see_also) {
+      const li = doc.createElement('li');
+      li.textContent = entry;
+      list.append(li);
+    }
+    root.append(list);
+  }
+  return root;
+}
 
 export function diagnosticContext(doc: Document, diagnostic: Diagnostic): HTMLElement | null {
   const evidence = diagnostic.data?.verum;
