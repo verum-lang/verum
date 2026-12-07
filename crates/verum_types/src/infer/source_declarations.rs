@@ -621,6 +621,33 @@ impl TypeChecker {
             // The current buffer owns even an empty import set. A stale file
             // with this module name cannot reintroduce a removed mount.
             if self.source_items_bind_type_name(&module.items, name) { return None; }
+            let consumer = ModulePath::from_str(owner);
+            let mut child = module;
+            let mut child_owner = owner;
+            for (outer, parent) in self.source_type_registration.local_declarations.iter().rev()
+                .skip_while(|(key, _)| key != owner).skip(1)
+            {
+                let Some((parent_path, leaf)) = child_owner.rsplit_once('.') else { break; };
+                if outer.as_str() != parent_path || parent.file_id != child.file_id
+                    || !parent.items.iter().any(|entry| entry.span == child.span
+                        && self.cfg_evaluator.should_include_item(entry)
+                        && matches!(&entry.kind, verum_ast::ItemKind::Module(decl)
+                            if decl.name.as_str() == leaf && decl.items.is_some()))
+                {
+                    break;
+                }
+                if let Some((declaration, found)) = self.find_type_declaration_with_source_module_inner(
+                    &parent.items, name, outer, &registry, &mut Set::new(), true, true,
+                ) {
+                    let allowed = declaration.visibility.resolve_declared_scope(found.as_str())
+                        .is_ok_and(|scope| VisibilityChecker::new().is_visible(
+                            scope, &ModulePath::from_str(found.as_str()), &consumer));
+                    return allowed.then_some((declaration, found));
+                }
+                if self.source_items_bind_type_name(&parent.items, name) { return None; }
+                child = parent;
+                child_owner = outer;
+            }
             let prelude = self.source_type_registration.prelude.path(module, || SourceModule::Lexical(module.clone()))?;
             let prelude = self.get_module_with_path_aliases(prelude, &registry)?;
             return self.find_type_declaration_with_source_module_inner(

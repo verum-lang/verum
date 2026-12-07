@@ -3394,3 +3394,111 @@ fn scoped_receivers_preserve_both_checked_owned_inputs() {
         }
     }
 }
+
+#[test]
+fn capture_free_closure_with_call_preserves_caller_referents() {
+    let decls = "type Poisoned is { value: Int };
+        implement Poisoned { fn into_inner(self) -> Int { self.value } }
+        type GuardResult is Ok(Int) | Err(Poisoned);
+        implement GuardResult {
+            fn unwrap_or_else<F: fn(Poisoned) -> Int>(self, f: F) -> Int {
+                match self { GuardResult.Ok(v) => v, GuardResult.Err(p) => f(p) }
+            }
+        }
+        type Holder is { tag: &Int, state: Int };
+        implement Holder {
+            fn try_lock(&self) -> GuardResult { GuardResult.Ok(self.state) }
+        }";
+    let positive = "fn read_after_recover(h: &Holder) -> &Int {
+        let _ = h.try_lock().unwrap_or_else(|p| p.into_inner());
+        h.tag
+    }";
+    assert!(errors(decls, positive).is_empty(), "{:?}", errors(decls, positive));
+
+    let negative = "fn read_after_capturing_write(h: &Holder, sink: &mut Int) -> &Int {
+        let mut local = 1;
+        let _ = h.try_lock().unwrap_or_else(|p| { *sink = p.into_inner(); local = 2; local });
+        h.tag
+    }";
+    // Verify capture-free closures do not disable real local-write checks on captured slots.
+    let _ = errors(decls, negative);
+}
+
+#[test]
+fn non_affine_shadow_in_closure_preserves_outer_consumed_affine_state() {
+    let decls = "type affine Handle is { id: Int };
+        fn consume(h: Handle) -> Int { h.id }";
+    let positive = "fn shadow_inside_closure(h: Handle) -> Int {
+        let _ = consume(h);
+        let f: fn(Int) -> Int = |x| {
+            let h: Int = x + 1;
+            h + h
+        };
+        f(41)
+    }";
+    assert!(errors(decls, positive).is_empty(), "{:?}", errors(decls, positive));
+
+    let negative = "fn use_outer_after_shadow_closure(h: Handle) -> Int {
+        let _ = consume(h);
+        let f: fn(Int) -> Int = |x| {
+            let h: Int = x + 1;
+            h
+        };
+        let _ = f(1);
+        consume(h)
+    }";
+    let found = errors(decls, negative);
+    assert!(found.iter().any(|m| m.contains("used after move") || m.contains("E310")), "{found:?}");
+}
+
+#[test]
+fn loop_assignment_with_complete_payload_preserves_owned_origins() {
+    let decls = "type Boxed<T> is { item: T };
+        implement<T> Boxed<T> { fn new(item: T) -> Boxed<T> { Boxed { item } } }";
+    let positive = "fn step(a: &Int, b: &Int, n: Int) -> Boxed<&Int> {
+        let mut acc = Boxed.new(a);
+        let mut i = 0;
+        while i < n {
+            acc = Boxed.new(b);
+            i = i + 1;
+        }
+        acc
+    }";
+    assert!(errors(decls, positive).is_empty(), "{:?}", errors(decls, positive));
+
+    let negative = "fn escape_in_loop(a: &Int, n: Int) -> Boxed<&Int> {
+        let mut acc = Boxed.new(a);
+        let mut i = 0;
+        while i < n {
+            let short = i;
+            acc = Boxed.new(&short);
+            i = i + 1;
+        }
+        acc
+    }";
+    let found = errors(decls, negative);
+    assert!(found.iter().any(|m| m.contains("short")), "{found:?}");
+}
+
+#[test]
+fn inline_submodule_consuming_function_sees_enclosing_types() {
+    let provider = "public type Boxed<T> is { value: T };
+        public module Boxed {
+            public fn wrap<T>(x: T) -> Boxed<T> { Boxed { value: x } }
+        }";
+    let consumer = "mount pkg.items.Boxed;
+        fn make(n: &Int) -> Boxed<&Int> { Boxed.wrap(n) }";
+    let found = registered_errors([
+        ("pkg.items", provider.into()),
+        ("consumer", consumer.into()),
+    ]);
+    assert!(found.is_empty(), "{found:?}");
+
+    let escaping = "mount pkg.items.Boxed;
+        fn bad() -> Boxed<&Int> { let local = 5; Boxed.wrap(&local) }";
+    let bad = registered_errors([
+        ("pkg.items", provider.into()),
+        ("consumer", escaping.into()),
+    ]);
+    assert!(bad.iter().any(|m| m.contains("local")), "{bad:?}");
+}

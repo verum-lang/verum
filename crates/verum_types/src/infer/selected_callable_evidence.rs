@@ -1775,8 +1775,45 @@ impl TypeChecker {
             checker.set_protocol_coherence_mode(policy.coherence_mode());
         }
         checker.register_builtins();
-        checker.set_current_module_path(owner.clone());
         checker.set_module_registry(graph.clone());
+        let mut parents = List::new();
+        if let CallableSource::Registered(source) = &active.scope.source {
+            let mut cursor = source.clone();
+            while let Some(parent) = active.scope.registry.inline_parent(&cursor) {
+                parents.push(parent.clone());
+                cursor = parent;
+            }
+        }
+        for parent in parents.into_iter().rev() {
+            let name = Text::from(parent.path.to_string());
+            let scope = EvidenceDeclarations {
+                scope: Shared::new(EvidenceScope {
+                    owner: name.clone(),
+                    source: CallableSource::Registered(parent.clone()),
+                    registry: active.scope.registry.clone(),
+                }),
+                pending: active.pending.clone(),
+                preparing: true,
+            };
+            checker.source_type_registration.evidence_declarations = Some(verum_common::Heap::new(scope));
+            checker.set_current_module_path(name.clone());
+            checker.register_stdlib_types_for_module(&parent.ast);
+            let mut module = std::borrow::Cow::Borrowed(&parent.ast);
+            if verum_ast::prelude::implicit_prelude_path(&module)
+                .is_some_and(|path| active.scope.registry.get_by_path(path).is_some())
+            {
+                verum_ast::prelude::inject_implicit_prelude_mount(module.to_mut());
+            }
+            let errors = checker.prepare_module_declarations(&module);
+            if !errors.is_empty() || !checker.evidence_has_no_diagnostics() {
+                active.pending.lock().truncate(prior_count);
+                return None;
+            }
+            let prepared = checker.source_type_registration.prepared_source.clone()?;
+            checker.source_type_registration.local_declarations.push(prepared);
+        }
+        checker.source_type_registration.evidence_declarations = Some(verum_common::Heap::new(active.clone()));
+        checker.set_current_module_path(owner.clone());
         checker.register_stdlib_types_for_module(source);
         let mut module = std::borrow::Cow::Borrowed(source);
         if verum_ast::prelude::implicit_prelude_path(source)
