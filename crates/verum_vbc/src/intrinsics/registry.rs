@@ -1411,6 +1411,10 @@ pub enum InlineSequenceId {
     ListStorageWrite,
     /// Initialize one vacant raw bucket in the declared Map allocation.
     MapStorageInit,
+    /// Move an occupied bucket out of the declared Map allocation and reset its control fields.
+    MapStorageTake,
+    /// Reset only the scalar control fields (hash, psl) of a non-occupied Map bucket.
+    MapStorageClearControl,
     /// Move element ranges within one owner, preserving overlapping regions.
     ListStorageMove,
     /// Resize an owner while preserving initialized length and allocation provenance.
@@ -1798,6 +1802,9 @@ impl Intrinsic {
             CodegenStrategy::InlineSequence(InlineSequenceId::DequeStorageTake) => {
                 Some((WellKnownType::Deque, true))
             }
+            CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageTake) => {
+                Some((WellKnownType::Map, true))
+            }
             _ => None,
         }
     }
@@ -1891,7 +1898,9 @@ impl Intrinsic {
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::ListStorageStride | InlineSequenceId::ListStorageRead
                 | InlineSequenceId::ListStorageWrite | InlineSequenceId::ListStorageResize
-                | InlineSequenceId::DequeStorageResize,
+                | InlineSequenceId::DequeStorageResize | InlineSequenceId::DequeStorageTake
+                | InlineSequenceId::DequeStorageWrite | InlineSequenceId::MapStorageInit
+                | InlineSequenceId::MapStorageTake | InlineSequenceId::MapStorageClearControl,
             )
             // Clone setup copies the source encoding and allocates an empty buffer.
             | CodegenStrategy::InlineSequence(InlineSequenceId::ListStorageEmptyLike)
@@ -3284,6 +3293,36 @@ static ALL_INTRINSICS: &[Intrinsic] = &[
         strategy: CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageInit),
         mlir_op: None,
         doc: "Initialize a vacant bucket of the exclusive Map with its full declared slot value",
+    },
+    Intrinsic {
+        name: "map_storage_take",
+        category: IntrinsicCategory::Memory,
+        hints: &[
+            IntrinsicHint::Unsafe,
+            IntrinsicHint::MemoryEffect,
+            IntrinsicHint::Generic,
+            IntrinsicHint::Inline,
+        ],
+        param_count: 3,
+        return_count: 1,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageTake),
+        mlir_op: None,
+        doc: "Move an occupied bucket out of the exclusive Map and update its scalar control fields",
+    },
+    Intrinsic {
+        name: "map_storage_clear_control",
+        category: IntrinsicCategory::Memory,
+        hints: &[
+            IntrinsicHint::Unsafe,
+            IntrinsicHint::MemoryEffect,
+            IntrinsicHint::Generic,
+            IntrinsicHint::Inline,
+        ],
+        param_count: 3,
+        return_count: 0,
+        strategy: CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageClearControl),
+        mlir_op: None,
+        doc: "Update only the scalar control fields (hash, psl) of a vacant Map bucket",
     },
     Intrinsic {
         name: "list_storage_move",
