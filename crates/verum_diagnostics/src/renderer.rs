@@ -315,25 +315,38 @@ impl Renderer {
             return;
         }
 
-        // Group labels by file
+        // Group labels by file while preserving primary-file-first deterministic order
+        // (never depend on hash-map iteration order).
         let mut by_file: Map<Text, List<&SpanLabel>> = Map::new();
+        let mut file_order: List<Text> = List::new();
         for label in primary_labels.iter().chain(secondary_labels.iter()) {
+            let file = &label.span.file;
+            if !by_file.contains_key(file) {
+                file_order.push(file.clone());
+            }
             by_file
-                .entry(label.span.file.clone())
+                .entry(file.clone())
                 .or_default()
                 .push(label);
         }
 
-        // Render each file's snippets
-        for (file, labels) in by_file {
-            self.render_file_snippet(&file, labels, output);
+        // Render each file's snippets in deterministic primary-first order
+        for file in file_order {
+            if let Some(labels) = by_file.remove(&file) {
+                self.render_file_snippet(&file, labels, output);
+            }
         }
     }
 
     /// Render a snippet from a specific file
     fn render_file_snippet(&mut self, file: &str, labels: List<&SpanLabel>, output: &mut Text) {
-        // Get the first label for location info (always available since labels is non-empty)
-        let first_label = labels.first().unwrap();
+        // Prefer a primary label for the location header, falling back to the first label.
+        let header_label = labels
+            .iter()
+            .find(|l| l.is_primary)
+            .copied()
+            .or_else(|| labels.first().copied())
+            .unwrap();
 
         // Honour `config.relative_paths`: when `true`, the file
         // header shows the path relative to the current working
@@ -354,8 +367,8 @@ impl Renderer {
             "  {} {}:{}:{}\n",
             self.colorize("-->", Color::Blue),
             header_path,
-            first_label.span.line,
-            first_label.span.column
+            header_label.span.line,
+            header_label.span.column
         ));
 
         // Load file content
@@ -367,11 +380,15 @@ impl Renderer {
             }
         };
 
-        // Find the range of lines to display
-        let (start_line, end_line) = self.compute_line_range(&labels, lines_len);
+        // Compute contiguous line windows, collapsing large gaps (> 2 * context_lines + 1)
+        let windows = self.compute_line_windows(&labels, lines_len);
+        if windows.is_empty() {
+            return;
+        }
 
-        // Calculate gutter width (for line numbers)
-        let gutter_width = format!("{}", end_line).len();
+        // Calculate gutter width from the largest rendered line number
+        let max_rendered_line = windows.last().map(|&(_, end)| end).unwrap_or(1);
+        let gutter_width = format!("{}", max_rendered_line).len();
 
         // Render empty gutter line (location header was already rendered above)
         self.render_gutter(output, gutter_width, None, GutterStyle::Empty);
@@ -380,50 +397,57 @@ impl Renderer {
         // Get lines again (borrow checker) and clone them
         let lines: List<Text> = self.load_file(file).unwrap().clone();
 
-        // Render source lines
-        for line_num in start_line..=end_line {
-            let line_idx = line_num - 1;
-            if line_idx >= lines.len() {
-                break;
+        // Render each contiguous window, separating collapsed gaps with `...`
+        for (window_idx, &(start_line, end_line)) in windows.iter().enumerate() {
+            if window_idx > 0 {
+                self.render_gutter(output, gutter_width, None, GutterStyle::Ellipsis);
+                output.push('\n');
             }
 
-            let raw_line = &lines[line_idx];
-            // Honour `config.max_line_width`: truncate source
-            // lines longer than the limit with an ellipsis. `0`
-            // disables truncation. Char-count slicing (not byte
-            // slicing) so the truncation never lands inside a
-            // UTF-8 codepoint. Before this wire-up the field was
-            // inert — long lines rendered to the full width
-            // regardless of caller config.
-            let line_content_owned: Text;
-            let line_content: &str = if self.config.max_line_width > 0
-                && raw_line.chars().count() > self.config.max_line_width
-            {
-                let truncated: String = raw_line
-                    .chars()
-                    .take(self.config.max_line_width.saturating_sub(1))
+            for line_num in start_line..=end_line {
+                let line_idx = line_num - 1;
+                if line_idx >= lines.len() {
+                    break;
+                }
+
+                let raw_line = &lines[line_idx];
+                // Honour `config.max_line_width`: truncate source
+                // lines longer than the limit with an ellipsis. `0`
+                // disables truncation. Char-count slicing (not byte
+                // slicing) so the truncation never lands inside a
+                // UTF-8 codepoint. Before this wire-up the field was
+                // inert — long lines rendered to the full width
+                // regardless of caller config.
+                let line_content_owned: Text;
+                let line_content: &str = if self.config.max_line_width > 0
+                    && raw_line.chars().count() > self.config.max_line_width
+                {
+                    let truncated: String = raw_line
+                        .chars()
+                        .take(self.config.max_line_width.saturating_sub(1))
+                        .collect();
+                    line_content_owned = Text::from(format!("{truncated}…"));
+                    &line_content_owned
+                } else {
+                    raw_line.as_str()
+                };
+
+                // Find labels for this line
+                let line_labels: List<_> = labels
+                    .iter()
+                    .filter(|l| l.span.line == line_num)
+                    .copied()
                     .collect();
-                line_content_owned = Text::from(format!("{truncated}…"));
-                &line_content_owned
-            } else {
-                raw_line.as_str()
-            };
 
-            // Find labels for this line
-            let line_labels: List<_> = labels
-                .iter()
-                .filter(|l| l.span.line == line_num)
-                .copied()
-                .collect();
+                // Render line with gutter
+                self.render_gutter(output, gutter_width, Some(line_num), GutterStyle::Line);
+                output.push_str(line_content);
+                output.push('\n');
 
-            // Render line with gutter
-            self.render_gutter(output, gutter_width, Some(line_num), GutterStyle::Line);
-            output.push_str(line_content);
-            output.push('\n');
-
-            // Render underlines and labels
-            if !line_labels.is_empty() {
-                self.render_underlines(output, gutter_width, line_content, &line_labels);
+                // Render underlines and labels
+                if !line_labels.is_empty() {
+                    self.render_underlines(output, gutter_width, line_content, &line_labels);
+                }
             }
         }
 
@@ -518,27 +542,57 @@ impl Renderer {
                 output.push_str(&spaces);
                 output.push_str(&self.colorize(" │ ", Color::Blue));
             }
+            GutterStyle::Ellipsis => {
+                let dots = format!("{:>width$}", "...", width = width);
+                output.push_str(&self.colorize(&dots, Color::Blue));
+            }
         }
     }
 
-    /// Compute the range of lines to display given labels
-    fn compute_line_range(&self, labels: &[&SpanLabel], max_line: usize) -> (usize, usize) {
-        if labels.is_empty() {
-            return (1, 1);
+    /// Compute sorted, merged line windows for all labels in a file.
+    ///
+    /// Adjacent windows or windows separated by a single line (i.e. label gaps
+    /// `<= 2 * context_lines + 1`) are merged so `...` is only emitted when it
+    /// actually collapses two or more intervening source lines.
+    fn compute_line_windows(&self, labels: &[&SpanLabel], max_line: usize) -> List<(usize, usize)> {
+        if labels.is_empty() || max_line == 0 {
+            return List::new();
         }
 
-        let min_line = labels.iter().map(|l| l.span.line).min().unwrap_or(1);
-
-        let max_line_in_labels = labels
+        let mut windows: List<(usize, usize)> = labels
             .iter()
-            .map(|l| l.span.end_line.unwrap_or(l.span.line))
-            .max()
-            .unwrap_or(min_line);
+            .filter_map(|l| {
+                let start_line = l.span.line.max(1);
+                if start_line > max_line {
+                    return None;
+                }
+                let end_line = min(
+                    l.span.end_line.unwrap_or(l.span.line).max(start_line),
+                    max_line,
+                );
+                let win_start = start_line.saturating_sub(self.config.context_lines).max(1);
+                let win_end = min(end_line.saturating_add(self.config.context_lines), max_line);
+                Some((win_start, win_end.max(win_start)))
+            })
+            .collect();
 
-        let start = min_line.saturating_sub(self.config.context_lines).max(1);
-        let end = min(max_line_in_labels + self.config.context_lines, max_line);
+        windows.sort_by_key(|&(start, end)| (start, end));
 
-        (start, end)
+        let mut merged: List<(usize, usize)> = List::new();
+        for (start, end) in windows {
+            if let Some(last) = merged.last_mut() {
+                // Only split when the gap strictly between label spans exceeds
+                // `2 * context_lines + 1` (equivalently, >= 2 lines between
+                // expanded windows).
+                if start <= last.1.saturating_add(2) {
+                    last.1 = max(last.1, end);
+                    continue;
+                }
+            }
+            merged.push((start, end));
+        }
+
+        merged
     }
 
     /// Load file content into cache
@@ -682,6 +736,8 @@ enum GutterStyle {
     Empty,
     /// Annotation line (for underlines)
     Annotation,
+    /// Ellipsis separator for collapsed line gaps
+    Ellipsis,
 }
 
 /// Diff-style renderer for showing changes

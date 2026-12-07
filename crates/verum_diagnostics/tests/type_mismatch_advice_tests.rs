@@ -109,3 +109,111 @@ fn an_unrelated_mismatch_draws_no_concrete_advice() {
         actions.iter().map(|a| a.description.to_string()).collect::<Vec<_>>()
     );
 }
+
+#[test]
+fn suggest_type_specific_fixes_omits_generic_context_fallback() {
+    let recovery = ErrorRecovery::new();
+
+    // Unrelated types get NO generic "Consider changing the variable's type annotation"
+    assert!(
+        recovery
+            .suggest_type_specific_fixes("HttpRequest", "DatabaseCursor")
+            .is_empty()
+    );
+
+    // Reference and callable-bound mismatches still surface clean, placeholder-free guidance
+    let ref_actions = recovery.suggest_type_specific_fixes("&mut Int", "&Int");
+    assert_eq!(ref_actions.len(), 1);
+    assert!(ref_actions[0].code_change.is_none());
+    assert!(ref_actions[0].description.contains("&mut Int"));
+
+    let slice_actions = recovery.suggest_type_specific_fixes("List<Int>", "[Int]");
+    assert!(slice_actions
+        .iter()
+        .any(|a| a.code_change.as_ref().is_some_and(|c| c.contains("to_list()"))));
+}
+
+#[test]
+fn callable_property_bounds_are_not_misclassified_as_refinements() {
+    let recovery = ErrorRecovery::new();
+
+    let cases = [
+        (
+            "fn(Int) -> Int [bound: excludes {Async}; observed: unknown]",
+            "fn(Int) -> Int [bound: unrestricted; observed: unknown]",
+            "non-`async`",
+        ),
+        (
+            "fn(Int) -> Int [bound: excludes {Async}; observed: unknown]",
+            "async fn(Int) -> Int [bound: unrestricted; observed: {Async}]",
+            "suspend",
+        ),
+        (
+            "fn(Int) -> Int [bound: excludes {Async}; observed: unknown]",
+            "fn(Int) -> Int [bound: unrestricted; observed: {Async, IO}]",
+            "suspend",
+        ),
+        (
+            "fn(Int) -> Int [bound: excludes {Mutates}; observed: unknown]",
+            "fn(Int) -> Int [bound: unrestricted; observed: {Mutates}]",
+            "pure fn",
+        ),
+        (
+            "fn(Int) -> Int [bound: excludes {IO}; observed: unknown]",
+            "fn(Int) -> Int [bound: unrestricted; observed: {IO}]",
+            "excludes {IO}",
+        ),
+        (
+            "fn(Int) -> Int [bound: at most Pure; observed: unknown]",
+            "fn(Int) -> Int [bound: unrestricted; observed: {IO}]",
+            "at most Pure",
+        ),
+        (
+            "fn(Int) -> Int [bound: at most {IO}; observed: unknown]",
+            "fn(Int) -> Int [bound: unrestricted; observed: {IO, Mutates}]",
+            "at most {IO}",
+        ),
+    ];
+
+    for (expected, found, expected_keyword) in cases {
+        let actions = recovery.suggest_type_specific_fixes(expected, found);
+        assert_eq!(
+            actions.len(),
+            1,
+            "expected exactly one callable-bound fix for `{expected}` vs `{found}`, got: {actions:?}"
+        );
+        let desc = actions[0].description.as_str();
+        assert!(
+            desc.contains(expected_keyword),
+            "guidance for `{expected}` vs `{found}` should mention `{expected_keyword}`, got: {desc}"
+        );
+        assert!(
+            actions[0].code_change.is_none(),
+            "callable-bound guidance must be placeholder-free: {actions:?}"
+        );
+        assert!(
+            !desc.contains(".try_from(") && !desc.contains("@verify("),
+            "callable property bound must NEVER trigger refinement suggestions: {desc}"
+        );
+    }
+
+    // Unrestricted signature mismatch (different param types) must NOT trigger callable-bound advice
+    assert!(
+        recovery
+            .suggest_callable_bound_fix(
+                "fn(Int) -> Int [bound: unrestricted; observed: Pure]",
+                "fn(Text) -> Int [bound: unrestricted; observed: Pure]",
+            )
+            .is_none()
+    );
+
+    // Non-callable found type must NOT trigger callable-bound advice
+    assert!(
+        recovery
+            .suggest_callable_bound_fix(
+                "fn(Int) -> Int [bound: excludes {Async}; observed: unknown]",
+                "Int",
+            )
+            .is_none()
+    );
+}

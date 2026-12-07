@@ -142,3 +142,91 @@ fn the_scanner_reads_a_real_and_non_empty_surface() {
          wrong thing, or the templates have moved"
     );
 }
+
+#[test]
+fn module_import_recovery_uses_verum_mount_not_using() {
+    use verum_diagnostics::recovery::{ErrorRecovery, NameContext};
+
+    let recovery = ErrorRecovery::new();
+    let actions =
+        recovery.suggest_fixes_for_undefined_name("core.collections", &[], &[], NameContext::Module);
+    assert!(
+        actions
+            .iter()
+            .any(|a| a.description.contains("mount core.collections")
+                && a.code_change
+                    .as_ref()
+                    .is_some_and(|c| c.as_str() == "mount core.collections")),
+        "expected Verum `mount` suggestion, got: {actions:?}"
+    );
+    assert!(
+        actions
+            .iter()
+            .all(|a| !a.description.contains("using ")
+                && !a.code_change.as_ref().is_some_and(|c| c.contains("using "))),
+        "module import recovery must never suggest `using` (context clause): {actions:?}"
+    );
+}
+
+#[test]
+fn non_migration_explanations_use_verum_syntax_and_have_no_duplicate_keys() {
+    use verum_diagnostics::{get_explanation, list_error_codes};
+
+    const EXPLANATIONS_RS: &str = include_str!("../src/explanations.rs");
+    let mut seen_keys = std::collections::BTreeSet::new();
+    for line in EXPLANATIONS_RS.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("map.insert(\"") {
+            if let Some(code) = rest.split('"').next() {
+                assert!(
+                    seen_keys.insert(code.to_string()),
+                    "duplicate explanation key `{code}` in explanations.rs"
+                );
+            }
+        } else if trimmed.starts_with("\"E") && trimmed.ends_with("\".into(),") {
+            let code = trimmed
+                .trim_start_matches('"')
+                .trim_end_matches("\".into(),");
+            assert!(
+                seen_keys.insert(code.to_string()),
+                "duplicate explanation key `{code}` in explanations.rs"
+            );
+        }
+    }
+
+    // E0E0, E0E1, E0E2 are explicitly Rust-to-Verum migration explanations.
+    let migration_codes = ["E0E0", "E0E1", "E0E2"];
+    for code in list_error_codes() {
+        if migration_codes.contains(&code.as_str()) {
+            continue;
+        }
+        let exp = get_explanation(&code).unwrap();
+        let mut fragments: Vec<(&str, &str)> = vec![("description", exp.description.as_str())];
+        for ex in &exp.examples {
+            fragments.push(("example.code", ex.code.as_str()));
+            if let Some(correct) = &ex.correct {
+                fragments.push(("example.correct", correct.as_str()));
+            }
+        }
+        for sol in &exp.solutions {
+            fragments.push(("solution.description", sol.description.as_str()));
+            if let Some(c) = &sol.code {
+                fragments.push(("solution.code", c.as_str()));
+            }
+        }
+        for (where_, text) in fragments {
+            for (needle, why) in RUST_ONLY {
+                assert!(
+                    !text.contains(*needle),
+                    "{code} {where_} contains Rust-only `{needle}` ({why}):\n{text}"
+                );
+            }
+            for rust_macro in ["println!", "eprintln!"] {
+                assert!(
+                    !text.contains(rust_macro),
+                    "{code} {where_} contains Rust macro `{rust_macro}`:\n{text}"
+                );
+            }
+        }
+    }
+}

@@ -450,6 +450,33 @@ fn test_resource_consumed_error_e0316() {
 }
 
 #[test]
+fn test_three_digit_compiler_explanations_e202_e310_e312_e400() {
+    let e312 = get_explanation("E312").expect("E312 explanation present");
+    assert_eq!(e312.code, "E312");
+    assert!(e312.description.contains("Unverified payload loan"));
+    assert!(e312.examples.len() >= 2);
+    assert!(!e312.solutions.is_empty());
+
+    let e400 = get_explanation("E400").expect("E400 explanation present");
+    assert_eq!(e400.code, "E400");
+    assert!(e400.description.contains("&checked T"));
+    assert!(e400.description.contains("excludes {Async}"));
+    assert!(e400.examples.len() >= 3);
+    assert!(!e400.solutions.is_empty());
+
+    let e310 = get_explanation("E310").expect("E310 explanation present");
+    assert_eq!(e310.code, "E310");
+    assert!(e310.description.contains("Use after move"));
+    assert!(e310.description.contains("&checked"));
+    assert!(!e310.examples.is_empty());
+
+    let e202 = get_explanation("E202").expect("E202 explanation present");
+    assert_eq!(e202.code, "E202");
+    assert!(e202.description.contains("public(in path)"));
+    assert!(!e202.examples.is_empty());
+}
+
+#[test]
 fn test_diagnostic_without_source() {
     let mut renderer = RichRenderer::new(RichRenderConfig::no_color());
     // Don't add source content

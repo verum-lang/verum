@@ -323,16 +323,20 @@ impl ErrorRecovery {
         self.syntax_patterns.push(pattern);
     }
 
-    /// Suggest fixes for a type mismatch error.
-    pub fn suggest_fixes_for_type_mismatch(
+    /// Suggest type-specific fixes for a type mismatch without generic context fallbacks.
+    ///
+    /// Returns actions grounded directly in the `expected`/`found` types
+    /// (conversions, refinement checks, reference-mode adjustments, and callable
+    /// computational-property bounds) while omitting context-only fallbacks like
+    /// `"Consider changing the variable's type annotation"`.
+    pub fn suggest_type_specific_fixes(
         &self,
         expected: &str,
         found: &str,
-        context: &str,
     ) -> List<RecoveryAction> {
         let mut suggestions = List::new();
 
-        // Common type conversions
+        // Common type conversions (numeric, text, Maybe, collections)
         if let Some(conversion) = self.suggest_type_conversion(expected, found) {
             suggestions.push(RecoveryAction {
                 description: conversion.0,
@@ -342,7 +346,7 @@ impl ErrorRecovery {
             });
         }
 
-        // Check for refinement type mismatch
+        // Check for refinement type mismatch (callable property evidence is ignored)
         if self.is_refinement_mismatch(expected, found) {
             suggestions.push(RecoveryAction {
                 description: Text::from(format!(
@@ -381,6 +385,28 @@ impl ErrorRecovery {
                 applicability: Applicability::Recommended,
             });
         }
+
+        // Check for callable computational-property bound mismatch
+        if let Some(description) = self.suggest_callable_bound_fix(expected, found) {
+            suggestions.push(RecoveryAction {
+                description,
+                code_change: Maybe::None,
+                confidence: 90,
+                applicability: Applicability::Recommended,
+            });
+        }
+
+        suggestions
+    }
+
+    /// Suggest fixes for a type mismatch error.
+    pub fn suggest_fixes_for_type_mismatch(
+        &self,
+        expected: &str,
+        found: &str,
+        context: &str,
+    ) -> List<RecoveryAction> {
+        let mut suggestions = self.suggest_type_specific_fixes(expected, found);
 
         // Context-specific suggestions
         match context {
@@ -449,6 +475,32 @@ impl ErrorRecovery {
                 Text::from("Truncate to integer: value as Int"),
                 Text::from("value as Int"),
             )),
+            ("Int", "Bool") => Maybe::Some((
+                Text::from("Convert bool to integer: if value { 1 } else { 0 }"),
+                Text::from("if value { 1 } else { 0 }"),
+            )),
+            ("Bool", "Int") => Maybe::Some((
+                Text::from("Convert integer to bool: value != 0"),
+                Text::from("value != 0"),
+            )),
+            ("Text", "Char") => Maybe::Some((
+                Text::from("Convert char to text: value.to_string()"),
+                Text::from("value.to_string()"),
+            )),
+            (e, f)
+                if e.strip_prefix("List<")
+                    .and_then(|s| s.strip_suffix('>'))
+                    .is_some_and(|elem| {
+                        f.strip_prefix('[')
+                            .and_then(|s| s.strip_suffix(']'))
+                            .is_some_and(|slice_elem| !slice_elem.contains(';') && slice_elem == elem)
+                    }) =>
+            {
+                Maybe::Some((
+                    Text::from("Collect slice into a list: value.to_list()"),
+                    Text::from("value.to_list()"),
+                ))
+            }
             (e, f) if e.starts_with("Maybe<") && !f.starts_with("Maybe<") => Maybe::Some((
                 Text::from("Wrap in Maybe: Maybe.Some(value)"),
                 Text::from("Maybe.Some(value)"),
@@ -461,6 +513,215 @@ impl ErrorRecovery {
         }
     }
 
+    /// Split trailing callable computational-property evidence
+    /// (`" [bound: ...; observed: ...]"`), if present, from a rendered type.
+    fn split_callable_evidence(type_str: &str) -> (&str, Option<(&str, &str)>) {
+        let trimmed = type_str.trim();
+        let Some(without_close) = trimmed.strip_suffix(']') else {
+            return (trimmed, None);
+        };
+        let Some(start) = without_close.rfind("[bound:") else {
+            return (trimmed, None);
+        };
+        let inner = &without_close[start + "[bound:".len()..];
+        let Some((bound, observed)) = inner.split_once("; observed:") else {
+            return (trimmed, None);
+        };
+        (trimmed[..start].trim_end(), Some((bound.trim(), observed.trim())))
+    }
+
+    /// Find the first top-level `{` outside `<...>`, `[...]`, and `(...)`.
+    ///
+    /// Callable property evidence (`[bound: excludes {Async}; observed: unknown]`),
+    /// generic arguments (`List<Int{x > 0}>`), and function parameter refinements
+    /// live inside delimiters and must not be mistaken for a top-level refinement.
+    fn find_top_level_refinement_brace(type_str: &str) -> Option<usize> {
+        let mut angle_depth = 0usize;
+        let mut bracket_depth = 0usize;
+        let mut paren_depth = 0usize;
+
+        for (idx, ch) in type_str.char_indices() {
+            match ch {
+                '<' => angle_depth += 1,
+                '>' => angle_depth = angle_depth.saturating_sub(1),
+                '[' => bracket_depth += 1,
+                ']' => bracket_depth = bracket_depth.saturating_sub(1),
+                '(' => paren_depth += 1,
+                ')' => paren_depth = paren_depth.saturating_sub(1),
+                '{' if angle_depth == 0 && bracket_depth == 0 && paren_depth == 0 => {
+                    return Some(idx);
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// Parse a rendered computational-property set (`"Pure"` or `"{Async, IO}"`).
+    fn parse_property_set(spec: &str) -> List<&str> {
+        let trimmed = spec.trim();
+        if trimmed.is_empty() || trimmed == "Pure" || trimmed == "{}" {
+            return List::new();
+        }
+        let inner = trimmed
+            .strip_prefix('{')
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or(trimmed);
+        inner
+            .split(',')
+            .map(str::trim)
+            .filter(|p| !p.is_empty() && *p != "Pure")
+            .collect()
+    }
+
+    /// Suggest placeholder-free guidance when a callable fails a computational
+    /// property bound (`[bound: ...; observed: ...]`).
+    pub fn suggest_callable_bound_fix(&self, expected: &str, found: &str) -> Maybe<Text> {
+        let (_exp_base, exp_ev) = Self::split_callable_evidence(expected);
+        let (found_base, found_ev) = Self::split_callable_evidence(found);
+
+        let Some((exp_bound, _exp_observed)) = exp_ev else {
+            return Maybe::None;
+        };
+
+        if exp_bound == "unrestricted" {
+            return Maybe::None;
+        }
+
+        // Only give callable-bound guidance when the found type is actually a callable.
+        let found_is_callable = found_ev.is_some()
+            || found_base.starts_with("fn(")
+            || found_base.starts_with("async fn(")
+            || found_base.starts_with("pure fn(");
+        if !found_is_callable {
+            return Maybe::None;
+        }
+
+        let (found_bound, found_observed) = match found_ev {
+            Some(ev) => ev,
+            None if found_base.starts_with("async fn(") => ("unrestricted", "{Async}"),
+            None => ("unrestricted", "unknown"),
+        };
+
+        if let Some(forbidden_spec) = exp_bound.strip_prefix("excludes ") {
+            let forbidden = Self::parse_property_set(forbidden_spec);
+            let forbids_async = forbidden.iter().any(|p| *p == "Async");
+
+            if found_observed == "unknown" {
+                let satisfied_by_found_bound = if let Some(found_forbids) =
+                    found_bound.strip_prefix("excludes ")
+                {
+                    let found_excluded = Self::parse_property_set(found_forbids);
+                    forbidden.iter().all(|p| found_excluded.contains(p))
+                } else if let Some(found_allows) = found_bound.strip_prefix("at most ") {
+                    let found_allowed = Self::parse_property_set(found_allows);
+                    forbidden.iter().all(|p| !found_allowed.contains(p))
+                } else {
+                    false
+                };
+
+                if satisfied_by_found_bound {
+                    return Maybe::None;
+                }
+
+                if forbids_async {
+                    return Maybe::Some(Text::from(
+                        "This position requires a provably synchronous (non-`async`) callable; \
+                         pass a concrete non-`async` function or closure directly, or tighten \
+                         the callable's signature so it cannot suspend",
+                    ));
+                }
+
+                return Maybe::Some(Text::from(format!(
+                    "Computational property bound mismatch: this position requires `{exp_bound}` \
+                     (such as a `pure fn` or matching property bound), but the callable's \
+                     properties are unknown; pass a concrete compliant function/closure or \
+                     tighten its signature"
+                )));
+            }
+
+            let observed_props = Self::parse_property_set(found_observed);
+            let violates_async = forbids_async && observed_props.iter().any(|p| *p == "Async");
+            let has_violation = forbidden.iter().any(|p| observed_props.contains(p));
+            if !has_violation {
+                return Maybe::None;
+            }
+
+            if violates_async {
+                return Maybe::Some(Text::from(
+                    "The passed callable is `async` and may suspend where synchronous execution \
+                     is required; pass a non-`async` function or closure, or await the async \
+                     work before calling",
+                ));
+            }
+
+            return Maybe::Some(Text::from(format!(
+                "Computational property bound mismatch: expected a callable with `{exp_bound}` \
+                 (e.g. `pure fn`), but observed properties `{found_observed}` violate this \
+                 restriction"
+            )));
+        }
+
+        if let Some(allowed_spec) = exp_bound.strip_prefix("at most ") {
+            let allowed = Self::parse_property_set(allowed_spec);
+
+            if found_observed == "unknown" {
+                let satisfied_by_found_bound = if let Some(found_allows) =
+                    found_bound.strip_prefix("at most ")
+                {
+                    let found_allowed = Self::parse_property_set(found_allows);
+                    found_allowed.iter().all(|p| allowed.contains(p))
+                } else {
+                    false
+                };
+
+                if satisfied_by_found_bound {
+                    return Maybe::None;
+                }
+
+                if allowed.is_empty() {
+                    return Maybe::Some(Text::from(
+                        "Computational property bound mismatch: this position requires a `pure fn` \
+                         (`at most Pure`), but the callable's properties are unknown; pass a \
+                         concrete `pure fn` or closure, or tighten its signature",
+                    ));
+                }
+
+                return Maybe::Some(Text::from(format!(
+                    "Computational property bound mismatch: this position requires `{exp_bound}` \
+                     (e.g. `pure fn` or a matching property bound), but the callable's properties \
+                     are unknown; pass a concrete compliant callable or tighten its signature"
+                )));
+            }
+
+            let observed_props = Self::parse_property_set(found_observed);
+            let disallowed: List<&str> = observed_props
+                .iter()
+                .copied()
+                .filter(|p| !allowed.contains(p))
+                .collect();
+            if disallowed.is_empty() {
+                return Maybe::None;
+            }
+
+            if disallowed.contains(&"Async") {
+                return Maybe::Some(Text::from(format!(
+                    "The passed callable is `async` and may suspend, violating the `{exp_bound}` \
+                     computational property bound; pass a non-`async` callable or await the \
+                     async work first"
+                )));
+            }
+
+            return Maybe::Some(Text::from(format!(
+                "Computational property bound mismatch: expected a callable with `{exp_bound}` \
+                 (e.g. `pure fn`), but observed properties `{found_observed}` exceed the allowed \
+                 bound"
+            )));
+        }
+
+        Maybe::None
+    }
+
     /// Check if this is a refinement type mismatch.
     ///
     /// A refinement type mismatch occurs when two types have the same base type
@@ -468,18 +729,25 @@ impl ErrorRecovery {
     /// - `Int{x > 0}` vs `Int{x >= 0}` (same base `Int`, different constraints)
     /// - `Float{x != 0}` vs `Float` (one has constraint, one doesn't)
     ///
+    /// Callable property evidence suffixes (`[bound: ...; observed: ...]`) are
+    /// stripped first so property-set braces like `{Async}` are never mistaken
+    /// for refinement predicates.
+    ///
     /// This function recognizes several refinement type syntaxes:
     /// - `Type{constraint}` - inline refinement
     /// - `Type where constraint` - where-clause refinement
     /// - `Type{pred1, pred2}` - multiple predicates
     fn is_refinement_mismatch(&self, expected: &str, found: &str) -> bool {
+        let (expected_clean, _) = Self::split_callable_evidence(expected);
+        let (found_clean, _) = Self::split_callable_evidence(found);
+
         // Extract base type from both, handling multiple refinement syntaxes
-        let expected_base = self.extract_base_type(expected);
-        let found_base = self.extract_base_type(found);
+        let expected_base = self.extract_base_type(expected_clean);
+        let found_base = self.extract_base_type(found_clean);
 
         // Check if at least one type has refinement syntax
-        let expected_has_refinement = self.has_refinement_syntax(expected);
-        let found_has_refinement = self.has_refinement_syntax(found);
+        let expected_has_refinement = self.has_refinement_syntax(expected_clean);
+        let found_has_refinement = self.has_refinement_syntax(found_clean);
 
         // It's a refinement mismatch if:
         // 1. At least one type has refinement syntax
@@ -494,20 +762,11 @@ impl ErrorRecovery {
     /// - `Type where constraint` -> `Type`
     /// - `Maybe<Type{constraint}>` -> `Maybe<Type>`
     fn extract_base_type<'a>(&self, type_str: &'a str) -> &'a str {
-        let trimmed = type_str.trim();
+        let (trimmed, _) = Self::split_callable_evidence(type_str);
 
-        // Handle `Type{constraint}` syntax
-        if let Some(brace_pos) = trimmed.find('{') {
-            // Check for balanced braces - need to handle nested generics like Maybe<Int{x > 0}>
-            let before_brace = &trimmed[..brace_pos];
-            // Verify this isn't inside a generic parameter
-            let open_angles = before_brace.matches('<').count();
-            let close_angles = before_brace.matches('>').count();
-
-            if open_angles == close_angles {
-                // The brace is for a refinement, not inside a generic
-                return before_brace.trim();
-            }
+        // Handle `Type{constraint}` syntax outside `<...>`, `[...]`, and `(...)`
+        if let Some(brace_pos) = Self::find_top_level_refinement_brace(trimmed) {
+            return trimmed[..brace_pos].trim();
         }
 
         // Handle `Type where constraint` syntax
@@ -521,16 +780,11 @@ impl ErrorRecovery {
 
     /// Check if a type string contains refinement syntax.
     fn has_refinement_syntax(&self, type_str: &str) -> bool {
-        let trimmed = type_str.trim();
+        let (trimmed, _) = Self::split_callable_evidence(type_str);
 
-        // Check for `{constraint}` syntax
-        if let Some(brace_pos) = trimmed.find('{') {
-            // Verify it's not inside a generic parameter
-            let before_brace = &trimmed[..brace_pos];
-            let open_angles = before_brace.matches('<').count();
-            let close_angles = before_brace.matches('>').count();
-
-            if open_angles == close_angles && trimmed.contains('}') {
+        // Check for top-level `{constraint}` syntax (ignoring `[bound: ...]` etc.)
+        if let Some(brace_pos) = Self::find_top_level_refinement_brace(trimmed) {
+            if trimmed[brace_pos + 1..].contains('}') {
                 return true;
             }
         }
@@ -550,6 +804,17 @@ impl ErrorRecovery {
             Some(inner.strip_prefix("mut ").unwrap_or(inner))
         }
         match (referent(expected), referent(found)) {
+            (Some(exp_inner), Some(found_inner))
+                if expected != found && (exp_inner == found_inner || exp_inner == "_") =>
+            {
+                Some(
+                    format!(
+                        "Reference permission or tier mismatch: expected `{expected}`, found `{found}`; \
+                         adjust the borrow mutability or reference tier"
+                    )
+                    .into(),
+                )
+            }
             (Some(inner), _) if inner == found || inner == "_" =>
                 Some(format!("Add reference with the required type `{expected}`").into()),
             (_, Some(inner)) if inner == expected =>
@@ -744,8 +1009,8 @@ impl ErrorRecovery {
             }
             NameContext::Module => {
                 suggestions.push(RecoveryAction {
-                    description: Text::from(format!("Import module: using {}", name)),
-                    code_change: Maybe::Some(Text::from(format!("using {}", name))),
+                    description: Text::from(format!("Import module: mount {}", name)),
+                    code_change: Maybe::Some(Text::from(format!("mount {}", name))),
                     confidence: 65,
                     applicability: Applicability::MaybeIncorrect,
                 });

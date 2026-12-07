@@ -86,14 +86,14 @@ fn example() {
                     ),
                 },
                 Example {
-                    description: "Out-of-bounds array index".into(),
-                    code: r#"fn access(arr: List<Int>, idx: usize{< arr.len()}) -> Int {
+                    description: "Out-of-bounds list index".into(),
+                    code: r#"fn access(arr: List<Int>, idx: Int{>= 0, < arr.len()}) -> Int {
     arr[idx]
 }
 
 fn caller() {
     let list = [1, 2, 3];
-    access(list, 5);  // Error: 5 >= 3 (array length)
+    access(list, 5);  // Error: 5 >= 3 (list length)
 }"#
                     .into(),
                     correct: Some(
@@ -185,18 +185,19 @@ needs in its 'using' clause. This error occurs when:
                 .into(),
             examples: vec![Example {
                 description: "Using Execute capability when only Query is declared".into(),
-                code: r#"fn attempt_delete(id: Int) -> Result<()>
-    using [Database::Query]
+                code: r#"fn attempt_delete(id: Int) -> Result<(), Error>
+    using [Database.Query]
 {
-    db.execute(f"DELETE FROM users WHERE id = {id}")?;
-    // Error: Database::Execute not in using clause
+    Database.execute(f"DELETE FROM users WHERE id = {id}")?;
+    // Error: Database.Execute not in using clause
 }"#
                 .into(),
                 correct: Some(
-                    r#"fn attempt_delete(id: Int) -> Result<()>
-    using [Database::Execute]  // Declare the correct capability
+                    r#"fn attempt_delete(id: Int) -> Result<(), Error>
+    using [Database.Execute]  // Declare the correct capability
 {
-    db.execute(f"DELETE FROM users WHERE id = {id}")?;
+    Database.execute(f"DELETE FROM users WHERE id = {id}")?;
+    Ok(())
 }"#
                     .into(),
                 ),
@@ -206,10 +207,10 @@ needs in its 'using' clause. This error occurs when:
                     title: "Add the capability to the using clause".into(),
                     description: "Declare the capability your function needs".into(),
                     code: Some(
-                        r#"fn my_function() -> Result<()>
-    using [Database::Execute]  // Add missing capability
+                        r#"fn my_function() -> Result<(), Error>
+    using [Database.Execute]  // Add missing capability
 {
-    // Now you can use Database::Execute
+    // Now you can use Database.Execute
 }"#
                         .into(),
                     ),
@@ -220,10 +221,10 @@ needs in its 'using' clause. This error occurs when:
                     code: Some(
                         r#"// Instead of modifying the database directly,
 // return the data and let the caller handle modifications
-fn get_user_data(id: Int) -> Result<UserData>
-    using [Database::Query]  // Only needs Query
+fn get_user_data(id: Int) -> Result<UserData, Error>
+    using [Database.Query]  // Only needs Query
 {
-    db.query(f"SELECT * FROM users WHERE id = {id}")
+    Database.query(f"SELECT * FROM users WHERE id = {id}")
 }"#
                         .into(),
                     ),
@@ -231,7 +232,7 @@ fn get_user_data(id: Int) -> Result<UserData>
             ].into(),
             see_also: vec![
                 "Context system: functions declare dependencies via 'using [Context]'; capability attenuation restricts sub-context access for least-privilege security".into(),
-                "Capability attenuation: sub-contexts (e.g., Database::Query vs Database::Execute) enable fine-grained capability control; functions can only use declared sub-contexts".into(),
+                "Capability attenuation: sub-contexts (e.g., Database.Query vs Database.Execute) enable fine-grained capability control; functions can only use declared sub-contexts".into(),
             ].into(),
         },
     );
@@ -253,7 +254,7 @@ doesn't define."#
                 code: r#"using [Database.Read]
 // Error: Database only defines Query and Execute"#
                     .into(),
-                correct: Some(r#"using [Database::Query]  // Use a valid sub-context"#.into()),
+                correct: Some(r#"using [Database.Query]  // Use a valid sub-context"#.into()),
             }].into(),
             solutions: vec![
                 Solution {
@@ -268,7 +269,7 @@ context Database {
 }
 
 // Use the correct sub-context:
-using [Database::Query]"#
+using [Database.Query]"#
                             .into(),
                     ),
                 },
@@ -306,7 +307,7 @@ installed via a 'provide' statement."#
                 description: "Calling function without providing required capability".into(),
                 code: r#"fn main() {
     let data = read_file("data.txt")?;
-    // Error: FileSystem::Read required but not provided
+    // Error: FileSystem.Read required but not provided
 }"#
                 .into(),
                 correct: Some(
@@ -345,67 +346,6 @@ installed via a 'provide' statement."#
         },
     );
 
-    // E0309: Partial implementation warning
-    map.insert(
-        "E0309".into(),
-        ErrorExplanation {
-            code: "E0309".into(),
-            title: "Partial implementation of context".into(),
-            description: r#"A context implementation only provides some sub-contexts, not all.
-
-This is a warning, not an error, because partial implementations are allowed.
-However, they should be clearly documented so users know which capabilities
-are available and which are not."#
-                .into(),
-            examples: vec![Example {
-                description: "Read-only filesystem implementation".into(),
-                code: r#"implement FileSystem for ReadOnlyFS {
-    // Only implements Read, not Write or Admin
-    // Warning: partial implementation
-}"#
-                .into(),
-                correct: Some(
-                    r#"/// ReadOnlyFS provides read-only access to the filesystem.
-/// Note: Does not implement Write or Admin sub-contexts.
-implement FileSystem for ReadOnlyFS {
-    // Implemented: Read
-    // Not implemented: Write, Admin (documented above)
-}"#
-                    .into(),
-                ),
-            }].into(),
-            solutions: vec![
-                Solution {
-                    title: "Document the partial implementation".into(),
-                    description: "Add clear documentation about which capabilities are missing"
-                        .into(),
-                    code: Some(
-                        r#"/// ReadOnlyFS provides limited filesystem access.
-/// Implements: Read
-/// Does not implement: Write, Admin
-implement FileSystem for ReadOnlyFS { ... }"#
-                            .into(),
-                    ),
-                },
-                Solution {
-                    title: "Implement all sub-contexts".into(),
-                    description: "Complete the implementation if all capabilities are needed"
-                        .into(),
-                    code: Some(
-                        r#"implement FileSystem for CompleteFS {
-    // Implement all sub-contexts: Read, Write, Admin
-}"#
-                        .into(),
-                    ),
-                },
-            ].into(),
-            see_also: vec![
-                "Context system: providers can implement a subset of sub-contexts (partial implementation); the capability subset rule allows Provider<C.S1> without requiring all sub-contexts".into(),
-                "Partial implementations: document which sub-contexts are missing; callers using unimplemented sub-contexts will get E0308 at runtime".into(),
-            ].into(),
-        },
-    );
-
     // E0310: Unsafe array access
     map.insert(
         "E0310".into(),
@@ -425,13 +365,13 @@ The compiler uses SMT solving to verify that indices are within bounds based on:
             examples: vec![
                 Example {
                     description: "Unchecked index".into(),
-                    code: r#"fn get_item(arr: List<Int>, idx: usize) -> Int {
+                    code: r#"fn get_item(arr: List<Int>, idx: Int) -> Int {
     arr[idx]  // Error: idx might be out of bounds
 }"#
                     .into(),
                     correct: Some(
-                        r#"fn get_item(arr: List<Int>, idx: usize{< arr.len()}) -> Int {
-    arr[idx]  // OK: refinement ensures idx < arr.len()
+                        r#"fn get_item(arr: List<Int>, idx: Int{>= 0, < arr.len()}) -> Int {
+    arr[idx]  // OK: refinement ensures 0 <= idx < arr.len()
 }"#
                         .into(),
                     ),
@@ -455,7 +395,7 @@ let value = arr.get(idx).unwrap_or(&0);  // Safe access with fallback"#
                     title: "Use refinement types on indices".into(),
                     description: "Add a refinement constraint to the index parameter".into(),
                     code: Some(
-                        r#"fn access(arr: List<T>, idx: usize{< arr.len()}) -> T {
+                        r#"fn access<T>(arr: List<T>, idx: Int{>= 0, < arr.len()}) -> T {
     arr[idx]  // Proven safe
 }"#
                         .into(),
@@ -463,7 +403,7 @@ let value = arr.get(idx).unwrap_or(&0);  // Safe access with fallback"#
                 },
                 Solution {
                     title: "Use safe accessor methods".into(),
-                    description: "Use get() which returns Option<T>".into(),
+                    description: "Use get() which returns Maybe<&T>".into(),
                     code: Some(
                         r#"let value = arr.get(idx).unwrap_or(&default_value);
 // Or with error handling:
@@ -475,7 +415,7 @@ let value = arr.get(idx).ok_or("Index out of bounds")?;"#
                     title: "Add runtime bounds check".into(),
                     description: "Explicitly check bounds before access".into(),
                     code: Some(
-                        r#"if idx < arr.len() {
+                        r#"if idx >= 0 && idx < arr.len() {
     let value = arr[idx];  // Proven safe within this branch
     // ...
 }"#
@@ -485,7 +425,7 @@ let value = arr.get(idx).ok_or("Index out of bounds")?;"#
             ].into(),
             see_also: vec![
                 "Array safety: Verum requires compile-time proof or runtime check that indices are within bounds; use refinement types, .get(), or explicit bounds checks".into(),
-                "Refinement types: constrain index parameters with predicates like idx: usize{< arr.len()} to prove bounds at compile-time via SMT".into(),
+                "Refinement types: constrain index parameters with predicates like idx: Int{>= 0, < arr.len()} to prove bounds at compile-time via SMT".into(),
             ].into(),
         },
     );
@@ -508,14 +448,12 @@ This ensures:
             examples: vec![Example {
                 description: "Using undeclared context".into(),
                 code: r#"fn process_user(id: Int) -> User {
-    let db = use Database;  // Error: Database not declared
-    db.get_user(id)
+    Database.get_user(id)  // Error: Database not declared in using clause
 }"#
                 .into(),
                 correct: Some(
-                    r#"fn process_user(id: Int) using [Database] -> User {
-    let db = use Database;  // OK: declared in signature
-    db.get_user(id)
+                    r#"fn process_user(id: Int) -> User using [Database] {
+    Database.get_user(id)  // OK: declared in signature
 }"#
                     .into(),
                 ),
@@ -525,7 +463,7 @@ This ensures:
                     title: "Declare the context in function signature".into(),
                     description: "Add 'using [Context]' to the function signature".into(),
                     code: Some(
-                        r#"fn my_function() using [Database, Logger] -> Result {
+                        r#"fn my_function() -> Result<(), Error> using [Database, Logger] {
     // Now can use Database and Logger
 }"#
                         .into(),
@@ -581,7 +519,7 @@ overflows at compile-time. This prevents undefined behavior and security issues.
                 },
                 Solution {
                     title: "Use checked arithmetic".into(),
-                    description: "Use checked_add() which returns Option".into(),
+                    description: "Use checked_add() which returns Maybe<Int>".into(),
                     code: Some(r#"let result = x.checked_add(y).ok_or("Overflow")?;"#.into()),
                 },
                 Solution {
@@ -651,7 +589,7 @@ fn divide(a: Int, b: NonZero) -> Int { a / b }"#
                 },
                 Solution {
                     title: "Use checked division".into(),
-                    description: "Use checked_div() which returns Option".into(),
+                    description: "Use checked_div() which returns Maybe<Int>".into(),
                     code: Some(
                         r#"let result = a.checked_div(b).ok_or("Division by zero")?;"#.into(),
                     ),
@@ -703,8 +641,8 @@ fn caller() {
                     description: "Use match or if-let to handle success and error cases".into(),
                     code: Some(
                         r#"match save_file("file.txt", "data") {
-    Ok(()) => println!("Saved"),
-    Err(e) => eprintln!("Error: {}", e),
+    Ok(()) => print("Saved"),
+    Err(e) => eprint(f"Error: {e}"),
 }"#
                         .into(),
                     ),
@@ -739,7 +677,7 @@ result?;"#
 The '?' operator can only be used when the error types are compatible.
 This requires either:
 1. The same error type
-2. A From impl to convert between error types"#
+2. A From implementation to convert between error types"#
                     .into(),
             examples: vec![Example {
                 description: "Incompatible error types".into(),
@@ -759,15 +697,12 @@ This requires either:
             solutions: vec![
                 Solution {
                     title: "Use a common error type".into(),
-                    description: "Define an enum that wraps both error types".into(),
+                    description: "Define a sum type that wraps both error types".into(),
                     code: Some(
-                        r#"enum MyError {
-    Io(IoError),
-    Parse(ParseError),
-}
+                        r#"type MyError is Io(IoError) | Parse(ParseError);
 
-impl From<IoError> for MyError { ... }
-impl From<ParseError> for MyError { ... }"#
+implement From<IoError> for MyError { ... }
+implement From<ParseError> for MyError { ... }"#
                             .into(),
                     ),
                 },
@@ -833,6 +768,7 @@ fn get_positive(flag: Bool) -> Int{> 0} {
         ].into(),
         see_also: vec![
             "Branch verification: all branches in a function must satisfy the declared postcondition (ensures clause); the SMT solver checks each path independently".into(),
+            "Note: in the compiler error-code registry, E0309 is also assigned to protocol coherence violations (overlapping implementations) and partial context implementation warnings".into(),
         ].into(),
     });
 
@@ -852,14 +788,14 @@ Linear types (resources) can only be used once. This prevents:
             examples: vec![Example {
                 description: "Using a file handle twice".into(),
                 code: r#"fn process() {
-    let file = File::open("data.txt")?;
+    let file = File.open("data.txt")?;
     file.close();  // Consumes file
     file.read();   // Error: file already consumed
 }"#
                 .into(),
                 correct: Some(
                     r#"fn process() {
-    let file = File::open("data.txt")?;
+    let file = File.open("data.txt")?;
     file.read();   // Use file
     file.close();  // Then close
 }"#
@@ -918,14 +854,14 @@ This is a critical memory safety error that can lead to:
             examples: vec![Example {
                 description: "Accessing freed resource".into(),
                 code: r#"fn example() {
-    let ptr = Box.new(42);
+    let ptr = Heap.new(42);
     drop(ptr);       // Frees the memory
     let x = *ptr;    // Error: use-after-free!
 }"#
                 .into(),
                 correct: Some(
                     r#"fn example() {
-    let ptr = Box.new(42);
+    let ptr = Heap.new(42);
     let x = *ptr;    // Access before freeing
     drop(ptr);       // Free after done using
 }"#
@@ -979,14 +915,14 @@ Double-free errors can corrupt memory allocator metadata and lead to:
             examples: vec![Example {
                 description: "Freeing a resource twice".into(),
                 code: r#"fn example() {
-    let ptr = Box.new(42);
+    let ptr = Heap.new(42);
     drop(ptr);    // First free - OK
     drop(ptr);    // Second free - Error!
 }"#
                 .into(),
                 correct: Some(
                     r#"fn example() {
-    let ptr = Box.new(42);
+    let ptr = Heap.new(42);
     drop(ptr);    // Free only once
 }"#
                     .into(),
@@ -1045,8 +981,8 @@ allocation state."#
                     r#"fn example() {
     let value: Maybe<Int> = None;
     match value {
-        Some(x) => println("{}", x),
-        None => println("No value"),
+        Some(x) => print(f"{x}"),
+        None => print("No value"),
     }
 }"#
                     .into(),
@@ -1168,14 +1104,12 @@ in the function signature using the 'using' clause. This ensures:
             examples: vec![Example {
                 description: "Using undeclared context".into(),
                 code: r#"fn query_user(id: Int) -> User {
-    let db = use Database;  // Error: Database not declared
-    db.get_user(id)
+    Database.get_user(id)  // Error: Database not declared in using clause
 }"#
                 .into(),
                 correct: Some(
-                    r#"fn query_user(id: Int) using [Database] -> User {
-    let db = use Database;  // OK: declared in signature
-    db.get_user(id)
+                    r#"fn query_user(id: Int) -> User using [Database] {
+    Database.get_user(id)  // OK: declared in signature
 }"#
                     .into(),
                 ),
@@ -1184,7 +1118,7 @@ in the function signature using the 'using' clause. This ensures:
                 title: "Add context to function signature".into(),
                 description: "Declare the context dependency".into(),
                 code: Some(
-                    r#"fn my_function() using [Database, Logger] -> Result<()> {
+                    r#"fn my_function() -> Result<(), Error> using [Database, Logger] {
     // Now can use Database and Logger contexts
 }"#
                     .into(),
@@ -1620,13 +1554,13 @@ malicious activity."#
                 .into(),
             examples: vec![Example {
                 description: "Unauthorized capability use".into(),
-                code: r#"fn read_sensitive() using [FileIO::Read] {
+                code: r#"fn read_sensitive() using [FileIO.Read] {
     // Only has Read capability
     File.write("/etc/passwd", "malicious");  // Error!
 }"#
                 .into(),
                 correct: Some(
-                    r#"fn read_sensitive() using [FileIO::Read] {
+                    r#"fn read_sensitive() using [FileIO.Read] {
     // Only use capabilities we have
     let content = File.read("/etc/passwd")?;
     process(content)
@@ -1639,7 +1573,7 @@ malicious activity."#
                     title: "Request proper capabilities".into(),
                     description: "Declare the capabilities you need".into(),
                     code: Some(
-                        r#"fn write_data() using [FileIO::Write] {
+                        r#"fn write_data() using [FileIO.Write] {
     // Now we have write capability
     File.write(path, data)?;
 }"#
@@ -1651,7 +1585,7 @@ malicious activity."#
                     description: "Provide only necessary capabilities to callees".into(),
                     code: Some(
                         r#"// Caller has full FileIO, but attenuates for callee
-attenuate FileIO to [FileIO::Read] {
+attenuate FileIO to [FileIO.Read] {
     read_only_function();  // Cannot write
 }"#
                         .into(),
@@ -1660,7 +1594,7 @@ attenuate FileIO to [FileIO::Read] {
             ].into(),
             see_also: vec![
                 "Security (Level 4): capability violations indicate unauthorized access; request proper capabilities via 'using' clause or use capability attenuation to restrict callees".into(),
-                "Capabilities: sub-contexts enable fine-grained control (e.g., FileIO::Read vs FileIO::Write); use 'attenuate Context to [SubContext]' to restrict callee capabilities".into(),
+                "Capabilities: sub-contexts enable fine-grained control (e.g., FileIO.Read vs FileIO.Write); use 'attenuate Context to [SubContext]' to restrict callee capabilities".into(),
             ].into(),
         },
     );
@@ -1801,6 +1735,430 @@ In Verum, compile-time constructs use the '@' prefix: @derive, @cfg, @const."#
             }]
             .into(),
             see_also: vec!["Grammar: grammar/verum.ebnf".into()].into(),
+        },
+    );
+
+    // ========================================================================
+    // Three-digit compiler error codes (registered in verum_error::registry)
+    // ========================================================================
+
+    // E202: Visibility error
+    map.insert(
+        "E202".into(),
+        ErrorExplanation {
+            code: "E202".into(),
+            title: "Visibility error: item is not visible from this module".into(),
+            description: r#"An item (function, type, field, constant, or mount) was referenced from a
+module that does not have visibility permission to access it.
+
+Items in Verum are private to their defining module by default. Visibility can
+be widened using one of Verum's visibility modifiers:
+- `public` — visible everywhere
+- `public(cog)` / `internal` — visible anywhere inside the current cog
+- `public(super)` / `protected` — visible in the parent module and its descendants
+- `public(in path)` — visible only within the specified ancestor module path"#
+                .into(),
+            examples: vec![
+                Example {
+                    description: "Accessing a private item from another module".into(),
+                    code: r#"module storage {
+    fn open_handle() -> Int { 42 }  // private by default
+}
+
+fn main() {
+    let h = storage.open_handle();  // Error E202: open_handle is private
+}"#
+                    .into(),
+                    correct: Some(
+                        r#"module storage {
+    public fn open_handle() -> Int { 42 }
+}
+
+fn main() {
+    let h = storage.open_handle();  // OK
+}"#
+                        .into(),
+                    ),
+                },
+                Example {
+                    description: "Accessing a public(in ...) item outside its permitted scope".into(),
+                    code: r#"module engine {
+    module detail {
+        public(in cog.engine) fn reset_cache() {}
+    }
+}
+
+fn main() {
+    engine.detail.reset_cache();  // Error E202: only visible inside cog.engine
+}"#
+                    .into(),
+                    correct: Some(
+                        r#"module engine {
+    module detail {
+        public(cog) fn reset_cache() {}
+    }
+    public mount detail.reset_cache;
+}
+
+fn main() {
+    engine.reset_cache();  // OK
+}"#
+                        .into(),
+                    ),
+                },
+            ]
+            .into(),
+            solutions: vec![
+                Solution {
+                    title: "Widen the item's visibility modifier".into(),
+                    description: "Use `public`, `public(cog)`, `public(super)`, or `public(in ancestor.path)` to expose the declaration to callers".into(),
+                    code: Some(
+                        r#"public(cog) fn helper() -> Int { 1 }
+// Or scoped to a shared ancestor module:
+public(in cog.engine) type CacheEntry is { key: Text, value: Int };"#
+                            .into(),
+                    ),
+                },
+                Solution {
+                    title: "Re-export through a public mount".into(),
+                    description: "Keep the implementation module private and expose selected items via `public mount`".into(),
+                    code: Some(r#"public mount .detail.{reset_cache};"#.into()),
+                },
+            ]
+            .into(),
+            see_also: vec![
+                "Visibility modifiers in grammar/verum.ebnf: public, public(cog), public(super), public(in path), internal, protected, private".into(),
+                "Module re-exports: use `public mount path.{Item};` to expose items at a module boundary".into(),
+            ]
+            .into(),
+        },
+    );
+
+    // E310: Borrow conflict, use after move, or escaping &checked reference
+    map.insert(
+        "E310".into(),
+        ErrorExplanation {
+            code: "E310".into(),
+            title: "Borrow conflict, use after move, or escaping `&checked` reference".into(),
+            description: r#"A memory-safety or ownership rule was violated:
+
+1. **Use after move**: an affine (non-Copy) value was moved and then accessed again.
+2. **Borrow conflict**: a value was mutably borrowed (`&mut`) while another shared
+   (`&`) or mutable (`&mut`) borrow was still active.
+3. **Escaping `&checked` reference**: a Tier-1 `&checked` reference may escape its
+   verified lexical scope (for example, through a function call or return).
+
+Verum enforces single-writer / multiple-reader aliasing and tracks affine moves
+at compile time to guarantee memory safety."#
+                .into(),
+            examples: vec![
+                Example {
+                    description: "Using a value after moving it".into(),
+                    code: r#"fn consume(items: List<Int>) {
+    print(f"count = {items.len()}");
+}
+
+fn main() {
+    let data = [1, 2, 3];
+    consume(data);          // data moved here
+    print(f"{data.len()}"); // Error E310: value used after move
+}"#
+                    .into(),
+                    correct: Some(
+                        r#"fn inspect(items: &List<Int>) {
+    print(f"count = {items.len()}");
+}
+
+fn main() {
+    let data = [1, 2, 3];
+    inspect(&data);         // borrow instead of move
+    print(f"{data.len()}"); // OK: data is still owned here
+}"#
+                        .into(),
+                    ),
+                },
+                Example {
+                    description: "Overlapping shared and mutable borrows".into(),
+                    code: r#"fn main() {
+    let mut items = [1, 2, 3];
+    let first = &items[0];
+    items.push(4);          // Error E310: mutable borrow conflicts with `first`
+    print(f"{*first}");
+}"#
+                    .into(),
+                    correct: Some(
+                        r#"fn main() {
+    let mut items = [1, 2, 3];
+    let first_val = items[0];  // copy value before mutating
+    items.push(4);             // OK: no active shared borrow
+    print(f"{first_val}");
+}"#
+                        .into(),
+                    ),
+                },
+                Example {
+                    description: "Escaping `&checked` reference".into(),
+                    code: r#"fn capture(r: &Int) -> &Int { r }
+
+fn example(x: &checked Int) -> &Int {
+    capture(x)  // Error E310: `&checked` reference may escape
+}"#
+                    .into(),
+                    correct: Some(
+                        r#"fn capture(r: &Int) -> &Int { r }
+
+fn example(x: &Int) -> &Int {
+    capture(x)  // OK: Tier-0 `&Int` carries CBGR generation checks
+}"#
+                        .into(),
+                    ),
+                },
+            ]
+            .into(),
+            solutions: vec![
+                Solution {
+                    title: "Borrow instead of moving, or clone explicitly".into(),
+                    description: "Pass `&value` when ownership transfer is unnecessary, or call `.clone()` when independent copies are needed".into(),
+                    code: Some(
+                        r#"inspect(&data);
+// Or if the callee needs ownership:
+consume(data.clone());"#
+                            .into(),
+                    ),
+                },
+                Solution {
+                    title: "Finish reading before taking a mutable borrow".into(),
+                    description: "Ensure the last use of a shared reference occurs before mutating the owner".into(),
+                    code: None,
+                },
+                Solution {
+                    title: "Use a managed reference `&T` when a borrow escapes".into(),
+                    description: "Tier-0 `&T` uses CBGR runtime validation (~15ns target) and can safely cross escape boundaries where `&checked T` cannot".into(),
+                    code: Some(r#"fn example(x: &Int) -> &Int { x }"#.into()),
+                },
+            ]
+            .into(),
+            see_also: vec![
+                "Three-tier references: &T (Tier 0 CBGR managed), &checked T (Tier 1 zero-cost lexical), &unsafe T (Tier 2 manual proof)".into(),
+                "Related memory codes: E311 (field already borrowed), E312 (lifetime / unverified payload loan), E313 (move while borrowed)".into(),
+            ]
+            .into(),
+        },
+    );
+
+    // E312: Lifetime error (dangling reference and unverified payload loan)
+    map.insert(
+        "E312".into(),
+        ErrorExplanation {
+            code: "E312".into(),
+            title: "Lifetime error: dangling reference or unverified payload loan".into(),
+            description: r#"The compiler cannot prove that a reference remains valid at its point of use.
+
+E312 is reported in two closely related situations:
+
+1. **Dangling reference**: a reference outlives the local variable or temporary it
+   borrows (for example, returning `&local` from a function or reading a reference
+   after its referent goes out of scope).
+2. **Unverified payload loan**: a container or record holds borrowed references
+   (loans) and is passed through a mutable write of unknown provenance (such as
+   an opaque `&mut` helper call). Because that write could overwrite the stored
+   reference with one pointing to a shorter-lived value, the compiler rejects a
+   subsequent read of the stored reference and points to both the read site and
+   the intervening write site."#
+                .into(),
+            examples: vec![
+                Example {
+                    description: "Returning a reference to a local variable".into(),
+                    code: r#"fn make_ref() -> &Int {
+    let local = 42;
+    &local  // Error E312: `local` goes out of scope when make_ref returns
+}"#
+                    .into(),
+                    correct: Some(
+                        r#"fn make_value() -> Int {
+    let local = 42;
+    local   // OK: return owned value instead of dangling reference
+}"#
+                        .into(),
+                    ),
+                },
+                Example {
+                    description: "Unverified payload loan after an opaque mutable write".into(),
+                    code: r#"type Holder is { item: &Int };
+
+fn touch(h: &mut Holder) {
+    // Opaque write: compiler cannot verify what reference may be stored
+}
+
+fn example(x: &Int) -> Int {
+    let mut holder = Holder { item: x };
+    touch(&mut holder);   // secondary span: this write could replace the stored reference
+    *holder.item          // Error E312: lifetime of reference stored in `holder` unverified
+}"#
+                    .into(),
+                    correct: Some(
+                        r#"type Holder is { item: &Int };
+
+fn example(x: &Int) -> Int {
+    let holder = Holder { item: x };
+    let value = *holder.item;  // OK: read before any opaque mutable write
+    value
+}"#
+                        .into(),
+                    ),
+                },
+            ]
+            .into(),
+            solutions: vec![
+                Solution {
+                    title: "Return an owned value or borrow from an outer scope".into(),
+                    description: "Avoid returning references to stack locals; return owned values (`T`, `Heap<T>`, `Shared<T>`) or derive the reference from a parameter".into(),
+                    code: Some(r#"fn first(items: &List<Int>) -> Maybe<&Int> { items.get(0) }"#.into()),
+                },
+                Solution {
+                    title: "Read loaned fields before opaque `&mut` writes, or re-establish the loan".into(),
+                    description: "Extract values from a reference-bearing container before calling an opaque `&mut` mutator, or update the field transparently so loan provenance stays known".into(),
+                    code: Some(
+                        r#"let current = *holder.item;
+touch(&mut holder);
+// Use `current` instead of reading through the unverified loan"#
+                            .into(),
+                    ),
+                },
+                Solution {
+                    title: "Store owned data instead of borrowed references".into(),
+                    description: "If a mutable container must be updated across helper functions, store owned values (or `Shared<T>`) instead of `&T`".into(),
+                    code: Some(r#"type OwnedHolder is { item: Int };"#.into()),
+                },
+            ]
+            .into(),
+            see_also: vec![
+                "Three-tier references: &T (CBGR managed), &checked T (escape-verified), &unsafe T (manual proof)".into(),
+                "Related lifetime/borrow codes: E310 (borrow conflict / use after move), E313 (move while borrowed)".into(),
+            ]
+            .into(),
+        },
+    );
+
+    // E400: Type mismatch (including reference permissions and callable property bounds)
+    map.insert(
+        "E400".into(),
+        ErrorExplanation {
+            code: "E400".into(),
+            title: "Type mismatch".into(),
+            description: r#"An expression has a different type from what the surrounding context expects.
+
+Beyond ordinary value mismatches (such as `Int` vs `Text`), Verum reports E400 for:
+
+1. **Reference permission and tier mismatches**: `&T`, `&mut T`, `&checked T`,
+   `&checked mut T`, `&unsafe T`, and owned `T` are distinct types. A mutable
+   reference cannot be synthesized from an immutable `&T`, and tiers must match
+   explicitly.
+2. **Callable computational-property bounds**: higher-order APIs may require a
+   callable that satisfies a computational property bound, rendered as
+   `[bound: excludes {Async}; observed: unknown]` or `[bound: at most Pure; observed: {IO}]`.
+   - `excludes {Async}` requires a provably synchronous (non-`async`) callable.
+     Passing an `async fn` (`observed: {Async}`) or an unrestricted opaque
+     function parameter (`bound: unrestricted; observed: unknown`) fails because
+     the compiler cannot guarantee the callable will not suspend.
+   - `excludes {Mutates}` / `excludes {IO}` / `at most Pure` require a `pure fn`
+     or callable whose observed properties stay within the declared bound."#
+                .into(),
+            examples: vec![
+                Example {
+                    description: "Incompatible value types".into(),
+                    code: r#"fn double(n: Int) -> Int { n * 2 }
+
+fn main() {
+    let result = double("21");  // Error E400: expected 'Int', found 'Text'
+}"#
+                    .into(),
+                    correct: Some(
+                        r#"fn double(n: Int) -> Int { n * 2 }
+
+fn main() -> Result<(), Error> {
+    let n = "21".parse_int()?;
+    let result = double(n);     // OK: Int matches Int
+    Ok(())
+}"#
+                        .into(),
+                    ),
+                },
+                Example {
+                    description: "Reference permission or tier mismatch".into(),
+                    code: r#"fn increment(n: &mut Int) { *n = *n + 1; }
+
+fn main() {
+    let mut count = 0;
+    increment(&count);  // Error E400: expected '&mut Int', found '&Int'
+}"#
+                    .into(),
+                    correct: Some(
+                        r#"fn increment(n: &mut Int) { *n = *n + 1; }
+
+fn main() {
+    let mut count = 0;
+    increment(&mut count);  // OK: mutable borrow matches '&mut Int'
+}"#
+                        .into(),
+                    ),
+                },
+                Example {
+                    description: "Callable computational-property bound mismatch (`excludes {Async}`)".into(),
+                    code: r#"async fn fetch(x: Int) -> Int { x + 1 }
+
+fn map_sync(items: List<Int>, f: fn(Int) -> Int) -> List<Int> {
+    // Requires a provably synchronous callable: [bound: excludes {Async}; observed: unknown]
+    items.map(f)
+}
+
+fn main() {
+    let out = map_sync([1, 2, 3], fetch);  // Error E400: async fn may suspend
+}"#
+                    .into(),
+                    correct: Some(
+                        r#"fn add_one(x: Int) -> Int { x + 1 }
+
+fn main() {
+    let out = [1, 2, 3].map(add_one);  // OK: concrete non-async function
+}"#
+                        .into(),
+                    ),
+                },
+            ]
+            .into(),
+            solutions: vec![
+                Solution {
+                    title: "Convert the value explicitly".into(),
+                    description: "Verum avoids silent implicit conversions; use `.to_string()`, `.parse_int()?`, `as Float`, `Maybe.Some(value)`, or `.to_list()`".into(),
+                    code: Some(
+                        r#"let text = 42.to_string();
+let num = "42".parse_int()?;
+let wrapped: Maybe<Int> = Maybe.Some(42);"#
+                            .into(),
+                    ),
+                },
+                Solution {
+                    title: "Match reference mutability and tier".into(),
+                    description: "Add `&` / `&mut`, dereference with `*`, or align `&T` / `&checked T` / `&unsafe T` permissions".into(),
+                    code: Some(r#"increment(&mut count);"#.into()),
+                },
+                Solution {
+                    title: "Satisfy callable computational-property bounds".into(),
+                    description: "When a diagnostic shows `[bound: excludes {Async}; observed: ...]`, pass a concrete non-`async` function/closure directly, tighten the callable's signature, or await async work beforehand; for purity bounds, use `pure fn`".into(),
+                    code: Some(
+                        r#"pure fn square(x: Int) -> Int { x * x }
+let squares = [1, 2, 3].map(square);"#
+                            .into(),
+                    ),
+                },
+            ]
+            .into(),
+            see_also: vec![
+                "Three-tier references: &T (Tier 0 CBGR), &checked T (Tier 1), &unsafe T (Tier 2)".into(),
+                "Computational properties: compile-time tracking of Pure, IO, Async, Fallible, Mutates (distinct from runtime `using [...]` contexts)".into(),
+            ]
+            .into(),
         },
     );
 
