@@ -96,6 +96,7 @@ pub(super) struct CopiedCapture {
     scheme: crate::context::TypeScheme,
     indexed_callable: Option<Type>,
     owns_observed_payload: bool,
+    exclusive_target: Option<RecordReceiver>,
     origins: List<RecordReceiver>,
 }
 
@@ -103,6 +104,7 @@ pub(super) struct ClosureReturnScope {
     pub depth: usize,
     pub mutable_origins: List<RecordReceiver>,
     pub copied_slots: verum_common::Set<u64>,
+    pub exclusive_targets: verum_common::Map<u64, RecordReceiver>,
 }
 
 pub(super) struct ClosureCaptures {
@@ -592,7 +594,7 @@ impl TypeChecker {
         let (_, borrowed) = self.match_pattern_use(pattern, &bindings);
         let sources = self.aggregate_origins(value, ty);
         let complete = self.complete_slot_value_origins(value);
-        let moved = self.moved_pattern_origins(&bindings, &borrowed, complete, &sources, pattern.span)?;
+        let moved = self.moved_pattern_origins(&bindings, &borrowed, complete, complete, &sources, pattern.span)?;
         if !moved.is_empty() {
             self.check_temporary_binding(&sources, value.span)?;
             for source in &sources { self.retain_origin(source, None, value.span)?; }
@@ -635,19 +637,19 @@ impl TypeChecker {
     /// ref pattern borrows its storage and is handled by the place-borrow rules.
     pub(super) fn moved_pattern_origins(
         &mut self, bindings: &[(Text, Type)], borrowed: &[super::patterns::PatternBorrow],
-        complete: bool, sources: &[RecordReceiver], span: verum_ast::Span,
+        complete_owned: bool, complete_shared_ref: bool, sources: &[RecordReceiver], span: verum_ast::Span,
     ) -> crate::Result<List<(Text, ReferenceOrigin)>> {
         let mut moved = List::new();
-        if !complete && sources.is_empty() { return Ok(moved); }
+        if !complete_owned && !complete_shared_ref && sources.is_empty() { return Ok(moved); }
         for (name, ty) in bindings {
             if !self.carries_stored_loan(ty) || borrowed.iter().any(|entry| &entry.name == name) {
                 continue;
             }
-            let origin = if complete && self.reference_mode(ty, span)?.is_none() {
+            let origin = if complete_owned && self.reference_mode(ty, span)?.is_none() {
                 ReferenceOrigin::OwnedPayload(sources.into())
-            } else if complete && self.is_shared_reference_head(ty, span)? {
-                // Moving a stored shared reference keeps its lifetime bounds.
-                // The aggregate does not identify which address it contains.
+            } else if complete_shared_ref && self.is_shared_reference_head(ty, span)? {
+                // Moving or projecting a shared reference from a complete subject
+                // keeps its lifetime bounds without claiming a writable address.
                 ReferenceOrigin::BorrowBounds(sources.into())
             } else if !sources.is_empty() {
                 ReferenceOrigin::Candidates(sources.into())
@@ -1172,8 +1174,14 @@ impl TypeChecker {
                     && self.ctx.env.binding_has_payload_origins(name)
                     && self.reference_mode(&scheme.ty, *capture_span).is_ok_and(|mode| mode.is_none())
                     && !self.may_store_writable_reference(&scheme.ty);
+                let exclusive_target = if is_move && matches!(scheme.ty, Type::Reference { mutable: true, .. }) {
+                    self.ctx.env.record_source(name, true)
+                } else {
+                    None
+                };
                 copied.push(CopiedCapture {
                     name: name.clone(), scheme, origins: payloads, indexed_callable, owns_observed_payload,
+                    exclusive_target,
                 });
             }
         }
@@ -1217,6 +1225,9 @@ impl TypeChecker {
                 if callable { self.ctx.env.mark_copied_callable(&capture.name); }
                 if let Some(scope) = &mut self.closure_return_scope {
                     scope.copied_slots.insert(slot.binding);
+                    if let Some(target) = capture.exclusive_target {
+                        scope.exclusive_targets.insert(slot.binding, target);
+                    }
                 }
                 capture.origins.push(slot);
             }
@@ -2090,8 +2101,37 @@ impl TypeChecker {
         let head = self.place_reference_head(&receiver_type, span).ok()?;
         let payload = head.reference_parts().map_or(&head, |(inner, _, _)| inner);
         if !self.carries_stored_loan(payload) { return Some(List::new()); }
-        let places = self.borrowed_call_input_origins(receiver, AutoBorrowRoot::IncludeExclusive)?;
+        let shared = matches!(head.reference_parts(), Some((_, false, _)));
+        let places = if shared {
+            self.scoped_shared_receiver_places(receiver, payload)?
+        } else {
+            self.borrowed_call_input_origins(receiver, AutoBorrowRoot::IncludeExclusive)?
+        };
+        if places.is_empty() { return Some(List::new()); }
         self.exchanged_input_bounds(&places, span)
+    }
+
+    fn scoped_shared_receiver_places(
+        &mut self, receiver: &Expr, payload: &Type,
+    ) -> Option<List<RecordReceiver>> {
+        let actual = self.observed_operand_type(receiver)
+            .or_else(|| self.type_registry.lookup_expr(receiver.span).cloned())?;
+        let actual_head = self.place_reference_head(&actual, receiver.span).ok()?;
+        match actual_head {
+            Type::Reference { mutable: false, inner } if self.types_equivalent(&inner, payload) => {
+                if let Some(place) = self.reference_result_origin(receiver) {
+                    Some(List::from_single(place))
+                } else if let Some(storage) = self.interior_storage_of_reference(receiver) {
+                    Some(List::from_single(storage))
+                } else if self.observed_known_owned_payload(receiver) {
+                    self.observed_operand_origins(receiver)
+                } else {
+                    None
+                }
+            }
+            _ => self.borrowed_call_input_origins(receiver, AutoBorrowRoot::IncludeExclusive)
+                .or_else(|| self.interior_storage_of_place(receiver).map(List::from_single)),
+        }
     }
 
     fn exchanged_input_bounds(
@@ -3394,6 +3434,17 @@ impl TypeChecker {
         Some(ExchangeDestination::ListElement { backing: self.slot_backing_place(owner)?, item })
     }
 
+    /// The invocation bounds an exclusive reborrow of a moved capture. A
+    /// registered exchange only borrows that reference while moving contents
+    /// through the material slot which the capture was observed to designate.
+    fn exchange_referent(&mut self, reference: &Expr) -> Option<RecordReceiver> {
+        self.reference_result_origin(reference).or_else(|| {
+            let ExprKind::Path(path) = &unparen(reference).kind else { return None };
+            let capture = self.ctx.env.record_source(path.as_ident()?.as_str(), false)?;
+            self.closure_return_scope.as_ref()?.exclusive_targets.get(&capture.binding).cloned()
+        })
+    }
+
     /// A registered exchange returns the old value already present in its
     /// destination. A reference in that value keeps its original referent.
     /// The mutable borrow of the slot itself lasts only through the call.
@@ -3432,7 +3483,7 @@ impl TypeChecker {
                     let Type::Reference { mutable: true, inner: pointee } =
                         self.place_reference_head(ty, reference.span).ok()? else { return None; };
                     if !self.types_equivalent(&pointee, &inner) { return None; }
-                    self.reference_result_origin(reference)?
+                    self.exchange_referent(reference)?
                 }
                 ExprKind::Field { expr: owner, field } => {
                     let (mut origin, ty) = self.call_input_place(owner)?;
@@ -3457,7 +3508,7 @@ impl TypeChecker {
                 _ => return None,
             }
         } else {
-            self.reference_result_origin(argument)?
+            self.exchange_referent(argument)?
         };
         if !self.ctx.env.storage_has_payload_origins(origin.binding)
             || !self.check_payload_origin_observation(&origin, argument.span)
@@ -3512,14 +3563,17 @@ impl TypeChecker {
         expression: &Expr,
     ) -> crate::Result<Type> {
         let span = expression.span;
-        let [_, owner, index] = args else {
+        let expected_arity = usize::from(operation.param_count);
+        if args.len() != expected_arity + 1 {
             return Err(crate::TypeError::wrong_arg_count(
                 operation.name.into(),
-                2,
+                expected_arity,
                 args.len().saturating_sub(1),
                 span,
             ));
-        };
+        }
+        let owner = &args[1];
+        let index = &args[2];
         self.require_slot_access(operation.name, span)?;
         self.with_call_place_types(expression, &args[1..], |checker| {
             let owner_type = checker.synth_expr(owner)?.ty;
@@ -3537,7 +3591,11 @@ impl TypeChecker {
                     span: owner.span,
                 })?;
             checker.check_expr(index, &Type::Int)?;
-            let parameters = [owner_type, Type::Int];
+            let mut parameters = List::from_iter([owner_type, Type::Int]);
+            if expected_arity == 3 {
+                checker.check_expr(&args[3], &Type::Int)?;
+                parameters.push(Type::Int);
+            }
             checker.check_call_loans(&args[1..], Some(&parameters), None)?;
             if let Some(origins) = checker.slot_value_origins(owner, &element, take) {
                 checker.record_owned_value_origins(span, Some(origins), true);
@@ -3553,6 +3611,39 @@ impl TypeChecker {
                 )?;
             }
             Ok(element)
+        })
+    }
+
+    pub(super) fn check_map_control_clear(
+        &mut self,
+        operation: &'static verum_vbc::intrinsics::registry::Intrinsic,
+        args: &[Expr],
+        expression: &Expr,
+    ) -> crate::Result<Type> {
+        let span = expression.span;
+        let [_, owner, index, next_hash] = args else {
+            return Err(crate::TypeError::wrong_arg_count(
+                operation.name.into(),
+                3,
+                args.len().saturating_sub(1),
+                span,
+            ));
+        };
+        self.require_slot_access(operation.name, span)?;
+        self.with_call_place_types(expression, &args[1..], |checker| {
+            let owner_type = checker.synth_expr(owner)?.ty;
+            checker
+                .owned_slot_element(&owner_type, verum_common::well_known_types::WellKnownType::Map, true, owner.span)
+                .ok_or_else(|| crate::TypeError::OtherWithCodeSpanned {
+                    code: "E0444".into(),
+                    msg: format!("{} requires an exclusive reference to its declared Map storage", operation.name).into(),
+                    span: owner.span,
+                })?;
+            checker.check_expr(index, &Type::Int)?;
+            checker.check_expr(next_hash, &Type::Int)?;
+            let parameters = [owner_type, Type::Int, Type::Int];
+            checker.check_call_loans(&args[1..], Some(&parameters), None)?;
+            Ok(Type::Unit)
         })
     }
 

@@ -1958,7 +1958,7 @@ impl TypeChecker {
         };
         self.declared_runtime_storage_carrier(&owner)?;
         let element = element.clone();
-        if !self.carries_stored_loan(&element) || !self.return_value_has_trivial_cleanup(&element) {
+        if !self.carries_stored_loan(&element) {
             return None;
         }
         let Type::Function {
@@ -1990,12 +1990,37 @@ impl TypeChecker {
         }
         let calls = checker.scalar_call_proofs(&body)?;
         let facts = self.borrowed_result_facts(&body, &inner, &[], &return_type, true, span, &calls)?;
+        let moved_into_result = |target: usize| -> bool {
+            if !matches!(body.nodes.get(target), Some(ReturnedValueNode::StoredElement { take: true, .. })) {
+                return false;
+            }
+            let mut work = List::from_single(body.result);
+            let mut seen = Set::new();
+            while let Some(node_idx) = work.pop() {
+                if node_idx == target { return true; }
+                if !seen.insert(node_idx) { continue; }
+                match body.nodes.get(node_idx) {
+                    Some(ReturnedValueNode::Variant { fields: parts, .. } | ReturnedValueNode::Tuple(parts)) => {
+                        work.extend(parts.iter().copied());
+                    }
+                    Some(ReturnedValueNode::Record { fields, .. }) => {
+                        work.extend(fields.iter().map(|(_, idx)| *idx));
+                    }
+                    Some(ReturnedValueNode::Choice { arms, .. }) => {
+                        work.extend(arms.iter().copied());
+                    }
+                    _ => {}
+                }
+            }
+            false
+        };
         if !facts.writes.iter().all(|field| self.forwarding_scalar(field))
             || body.locals.iter().any(|local| {
-                facts
-                    .nodes
-                    .get(*local)
-                    .is_none_or(|ty| !self.return_value_has_trivial_cleanup(ty))
+                !moved_into_result(*local)
+                    && facts
+                        .nodes
+                        .get(*local)
+                        .is_none_or(|ty| !self.return_value_has_trivial_cleanup(ty))
             })
             || !self.result_uses_payloads(&body, &facts, ResultInputs::RemovedElement)
         {

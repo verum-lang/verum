@@ -4379,6 +4379,14 @@ impl TypeChecker {
                     }
                 }
 
+                // A declared type parameter referenced as a first-class value
+                // (e.g. `sym(A, B, p)` where `p: HottPath<Type>(A, B)`) has
+                // universe type `Type`, not its own element type `A`.
+                if self.ctx.env.is_type_parameter_mirror(name) {
+                    return Ok(Type::Universe {
+                        level: crate::ty::UniverseLevel::Concrete(0),
+                    });
+                }
                 let ty = self.instantiate_value_scheme(&scheme, span)?;
                 // Apply unifier to resolve type variables
                 let resolved_ty = self.unifier.apply(&ty);
@@ -5632,7 +5640,8 @@ impl TypeChecker {
         let stored_reference = self.copied_variant_reference_origins(scrutinee, pattern, &bindings)?;
         // The pattern can shadow the subject's name. Read its ownership
         // evidence while it still denotes the value being destructured.
-        let complete_payload = !bindings.is_empty() && self.complete_slot_value_origins(scrutinee)
+        let complete_scrutinee = self.complete_slot_value_origins(scrutinee);
+        let complete_payload = !bindings.is_empty() && complete_scrutinee
             && self.reference_mode(scrutinee_ty, scrutinee.span)?.is_none();
         if consumes {
             self.check_owned_place_read(scrutinee, scrutinee_ty, None)?;
@@ -5657,7 +5666,8 @@ impl TypeChecker {
             if let Some(name) = scrutinee_name {
                 self.add_pattern_evidence(pattern, name.clone(), pattern.span);
             }
-            if !ref_bindings.is_empty() && borrowed_sources.is_empty() {
+            let temporary_subject = !ref_bindings.is_empty() && borrowed_sources.is_empty();
+            if temporary_subject {
                 // A computed subject owns storage only for this match arm.
                 // Its payload can be inspected but a reference cannot escape.
                 borrowed_sources.push(self.temporary_pattern_subject(scrutinee_ty, pattern.span)?);
@@ -5695,13 +5705,24 @@ impl TypeChecker {
                 }
             }
             self.bind_pattern_from_value(pattern, crate::context::TypeScheme::mono(scrutinee_ty.clone()), scrutinee)?;
+            let complete_shared_borrow = complete_scrutinee && !temporary_subject && !borrowed_sources.is_empty();
             for (name, origins) in binding_sources {
-                self.ctx.env.set_reference_origin(&name,
-                    crate::context::ReferenceOrigin::Candidates(origins.into_boxed_slice()));
+                let shared_binding = !ref_bindings.iter().any(|b| b.name == name && b.mutable);
+                let origin = if complete_shared_borrow && shared_binding {
+                    crate::context::ReferenceOrigin::BorrowBounds(origins.into_boxed_slice())
+                } else {
+                    crate::context::ReferenceOrigin::Candidates(origins.into_boxed_slice())
+                };
+                self.ctx.env.set_reference_origin(&name, origin);
             }
             let moved_sources = stored_reference.as_deref().unwrap_or(sources);
+            let complete_owned = complete_payload || stored_reference.is_some();
+            let complete_shared_ref = complete_owned
+                || (complete_scrutinee
+                    && self.reference_mode(scrutinee_ty, scrutinee.span)? == Some(false)
+                    && !moved_sources.is_empty());
             let moved = self.moved_pattern_origins(&bindings, &ref_bindings,
-                complete_payload || stored_reference.is_some(), moved_sources, pattern.span)?;
+                complete_owned, complete_shared_ref, moved_sources, pattern.span)?;
             for (name, origin) in moved {
                 if scrutinee_ty.reference_parts().is_none() {
                     for source in moved_sources { self.retain_origin(source, None, pattern.span)?; }
@@ -6317,6 +6338,7 @@ impl TypeChecker {
                 depth: self.ctx.env.scope_depth() + 1,
                 mutable_origins: captures.mutable_origins,
                 copied_slots: verum_common::Set::new(),
+                exclusive_targets: verum_common::Map::new(),
             }),
             std::mem::replace(&mut self.in_call_arg_context, false),
             self.current_function_return_type.take(),
@@ -12036,6 +12058,12 @@ impl TypeChecker {
             }
             if let Some((carrier, take)) = operation.intrinsic.owned_slot_read_carrier() {
                 return self.check_slot_read(operation.intrinsic, carrier, take, args, expr);
+            }
+            if matches!(
+                operation.intrinsic.strategy,
+                CodegenStrategy::InlineSequence(InlineSequenceId::MapStorageClearControl)
+            ) {
+                return self.check_map_control_clear(operation.intrinsic, args, expr);
             }
             if operation.intrinsic.is_raw_pointer_store() {
                 return self.check_raw_store_intrinsic(operation.intrinsic, args, expr);

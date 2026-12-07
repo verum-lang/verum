@@ -3502,3 +3502,164 @@ fn inline_submodule_consuming_function_sees_enclosing_types() {
     ]);
     assert!(bad.iter().any(|m| m.contains("local")), "{bad:?}");
 }
+
+#[test]
+fn noescape_shared_receiver_clone_preserves_caller_loans_and_rejects_escapes() {
+    let decls = "type MyClone is protocol {
+            fn my_clone(@noescape &self) -> Self;
+        };
+        implement MyClone for Int {
+            fn my_clone(@noescape &self) -> Int { *self }
+        }
+        type RefBox is { r: &Int };
+        implement MyClone for RefBox {
+            fn my_clone(@noescape &self) -> RefBox { RefBox { r: self.r } }
+        }
+        type Wrap<T> is Empty | Full(T);
+        implement<T: MyClone> MyClone for Wrap<T> {
+            fn my_clone(@noescape &self) -> Wrap<T> {
+                match self {
+                    Wrap.Empty => Wrap.Empty,
+                    Wrap.Full(v) => Wrap.Full(v.my_clone()),
+                }
+            }
+        }
+        type BoxRef<T> is { item: T };
+        implement<T> BoxRef<T> {
+            fn get_ref(&self) -> &T { &self.item }
+        }";
+    let positive = "fn clone_wrap_ref(x: &Wrap<Int>, b: &BoxRef<Wrap<Int>>, r: &Int) -> (Wrap<Int>, Wrap<Int>, Wrap<RefBox>) {
+        let w = Wrap.Full(RefBox { r });
+        (x.my_clone(), b.get_ref().my_clone(), w.my_clone())
+    }";
+    assert!(errors(decls, positive).is_empty(), "{:?}", errors(decls, positive));
+
+    let negative_local = "fn escape_local_in_clone() -> Wrap<RefBox> {
+        let local = 7;
+        let w = Wrap.Full(RefBox { r: &local });
+        w.my_clone()
+    }";
+    let found_local = errors(decls, negative_local);
+    assert!(found_local.iter().any(|m| m.contains("local")), "{found_local:?}");
+
+    let negative_self = "fn escape_scoped_self(@noescape x: &Wrap<Int>, fallback: &Int) -> &Int {
+        match x {
+            Wrap.Full(v) => v,
+            Wrap.Empty => fallback,
+        }
+    }";
+    let found_self = errors(decls, negative_self);
+    assert!(found_self.iter().any(|m| m.contains("x") || m.contains("live long enough")), "{found_self:?}");
+}
+
+#[test]
+fn replace_through_captured_mutable_ref_in_move_closure_tracks_exchange() {
+    let memory = include_str!("../../../core/base/memory.vr");
+    let replace = declaration(memory, "replace");
+    let consumer = "mount core.base.memory.replace;
+        type Opt<T> is None | Some(T);
+        fn run_once<F: async fn() -> Opt<&Int>>(f: F) -> Opt<&Int> { f() }
+        fn update_captured(slot: &mut Opt<&Int>, fresh: &Int) -> Opt<&Int> {
+            run_once(move || replace(slot, Opt.Some(fresh)))
+        }";
+    let ok = registered_errors([("core.base.memory", replace.clone().into()), ("consumer", consumer.into())]);
+    assert!(ok.is_empty(), "{ok:?}");
+
+    let bad_consumer = "mount core.base.memory.replace;
+        type Opt<T> is None | Some(T);
+        fn run_once<F: async fn() -> Opt<&Int>>(f: F) -> Opt<&Int> { f() }
+        fn bad_captured(slot: &mut Opt<&Int>) -> Opt<&Int> {
+            run_once(move || {
+                let short = 9;
+                replace(slot, Opt.Some(&short))
+            })
+        }";
+    let found = registered_errors([
+        ("core.base.memory", replace.into()),
+        ("consumer", bad_consumer.into()),
+    ]);
+    assert!(found.iter().any(|m| m.contains("short")), "{found:?}");
+}
+
+#[test]
+fn removed_deque_element_with_drop_keeps_receiver_origin_when_returned() {
+    let source = "type Drop is protocol { fn drop(&mut self); };
+        type Plan is { label: &Int };
+        implement Drop for Plan { fn drop(&mut self) {} }
+        type Opt<T> is None | Some(T);
+        public type Deque<T> is { ptr: *mut T, len: Int };
+        implement<T> Deque<T> {
+            public fn pop(&mut self) -> Opt<T> {
+                if self.len == 0 { return Opt.None; }
+                self.len = self.len - 1;
+                let item: T = unsafe { @intrinsic(\"deque_storage_take\", self, self.len) };
+                Opt.Some(item)
+            }
+        }
+        fn take_plan(r: &mut Deque<Plan>) -> Opt<Plan> { r.pop() }";
+    let ok = registered_owner_errors("core.collections.deque", [("core.collections.deque", source.into())]);
+    assert!(ok.is_empty(), "{ok:?}");
+
+    let bad_source = "type Drop is protocol { fn drop(&mut self); };
+        type Plan is { label: &Int };
+        implement Drop for Plan { fn drop(&mut self) {} }
+        type Opt<T> is None | Some(T);
+        public type Deque<T> is { ptr: *mut T, len: Int };
+        implement<T> Deque<T> {
+            public fn pop(&mut self) -> Opt<T> {
+                if self.len == 0 { return Opt.None; }
+                self.len = self.len - 1;
+                let item: T = unsafe { @intrinsic(\"deque_storage_take\", self, self.len) };
+                Opt.Some(item)
+            }
+        }
+        fn escape_local() -> Opt<Plan> {
+            let mut d: Deque<Plan> = Deque { ptr: 0 as *mut Plan, len: 0 };
+            d.pop()
+        }";
+    let bad = registered_owner_errors("core.collections.deque", [("core.collections.deque", bad_source.into())]);
+    assert!(bad.iter().any(|m| m.contains("d") || m.contains("live long enough")), "{bad:?}");
+}
+
+#[test]
+fn map_storage_take_and_clear_control_enforce_unsafe_and_track_owned_slot() {
+    let decls = "type Slot<K, V> is { key: K, value: V, hash: Int, psl: Int };
+        public type Map<K, V> is { entries: *mut Slot<K, V>, len: Int, cap: Int };
+        implement<K, V> Map<K, V> {
+            fn take_slot(@noescape &mut self, idx: Int) -> (K, V) {
+                let Slot { key, value, .. } = unsafe { @intrinsic(\"map_storage_take\", self, idx, 1) };
+                (key, value)
+            }
+            fn clear_slot(@noescape &mut self, idx: Int) {
+                unsafe { @intrinsic(\"map_storage_clear_control\", self, idx, 0); }
+            }
+        }";
+    let positive = "fn move_pair(m: &mut Map<&Int, &Int>) -> (&Int, &Int) {
+        let pair = m.take_slot(0);
+        m.clear_slot(0);
+        pair
+    }";
+    let ok = registered_owner_errors("core.collections.map", [("core.collections.map", format!("{decls} {positive}").into())]);
+    assert!(ok.is_empty(), "{ok:?}");
+
+    let negative_safe = "type Slot<K, V> is { key: K, value: V, hash: Int, psl: Int };
+        public type Map<K, V> is { entries: *mut Slot<K, V>, len: Int, cap: Int };
+        implement<K, V> Map<K, V> {
+            fn bad_clear(@noescape &mut self, idx: Int) {
+                @intrinsic(\"map_storage_clear_control\", self, idx, 0);
+            }
+        }";
+    let bad = registered_owner_errors("core.collections.map", [("core.collections.map", negative_safe.into())]);
+    assert!(!bad.is_empty(), "expected unsafe error for map_storage_clear_control outside unsafe");
+}
+
+#[test]
+fn type_parameter_mirrors_infer_as_universe_in_dependent_calls() {
+    let decls = "type HottPath<A>(a: A, b: A) is @builtin_path;
+        fn sym<A>(a: A, b: A, p: HottPath<A>(a, b)) -> HottPath<A>(b, a) { @builtin_path_inv(p) }";
+    let body = "fn flip<A, B>(p: HottPath<Type>(A, B)) -> HottPath<Type>(B, A) {
+            sym(A, B, p)
+        }";
+    let found = errors(decls, body);
+    assert!(found.is_empty(), "{found:?}");
+}
