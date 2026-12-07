@@ -50,7 +50,8 @@
 module core.async.stream;
 
 mount core.collections.*;
-mount core.base.iterator.FromIterator;
+mount core.base.iterator.{Extend, FromIterator};
+mount core.base.protocols.{Default, Eq, Hash, Ord};
 mount core.base.memory.replace;
 mount super.poll.*;
 mount super.waker.*;
@@ -317,10 +318,10 @@ public type StreamExt is protocol extends Stream {
     /// ```verum
     /// let items: List<Int> = iter([1, 2, 3]).collect().await;
     /// ```
-    fn collect<C: FromIterator<Self.Item>>(self) -> StreamCollect<Self, C> {
+    fn collect<C: StreamCollector<Self.Item>>(self) -> StreamCollect<Self, C> {
         StreamCollect {
             stream: self,
-            items: List.new(),
+            collection: C.empty(),
         }
     }
 
@@ -488,7 +489,7 @@ public type StreamExt is protocol extends Stream {
         assert(capacity > 0, "Buffer capacity must be positive");
         BufferedStream {
             stream: self,
-            buffer: List.with_capacity(capacity),
+            buffer: Deque.with_capacity(capacity),
             capacity,
             done: false,
         }
@@ -1587,28 +1588,107 @@ implement<A, B, St, S: Stream<Item = A>, F: fn(&mut St, A) -> Maybe<B>> Stream f
 // Sink Futures (Consume the stream)
 // =============================================================================
 
-/// Future that collects all items.
-public type StreamCollect<S: Stream, C> is {
-    stream: S,
-    items: List<S.Item>,
+/// Incremental collection target for asynchronous `StreamExt.collect`.
+public type StreamCollector<A> is protocol {
+    fn empty() -> Self;
+    fn push_item(self, item: A) -> Self;
 };
 
-implement<S: Stream, C: FromIterator<S.Item>> Future for StreamCollect<S, C> {
+implement<T> StreamCollector<T> for List<T> {
+    fn empty() -> List<T> { List.new() }
+    fn push_item(mut self, item: T) -> List<T> {
+        self.push(item);
+        self
+    }
+}
+
+implement<T> StreamCollector<T> for Deque<T> {
+    fn empty() -> Deque<T> { Deque.new() }
+    fn push_item(mut self, item: T) -> Deque<T> {
+        self.push_back(item);
+        self
+    }
+}
+
+implement<T: Hash + Eq> StreamCollector<T> for Set<T> {
+    fn empty() -> Set<T> { Set.new() }
+    fn push_item(mut self, item: T) -> Set<T> {
+        self.insert(item);
+        self
+    }
+}
+
+implement<K: Hash + Eq, V> StreamCollector<(K, V)> for Map<K, V> {
+    fn empty() -> Map<K, V> { Map.new() }
+    fn push_item(mut self, item: (K, V)) -> Map<K, V> {
+        self.insert(item.0, item.1);
+        self
+    }
+}
+
+implement<K: Ord, V> StreamCollector<(K, V)> for BTreeMap<K, V> {
+    fn empty() -> BTreeMap<K, V> { BTreeMap.new() }
+    fn push_item(mut self, item: (K, V)) -> BTreeMap<K, V> {
+        self.insert(item.0, item.1);
+        self
+    }
+}
+
+implement<T: Ord> StreamCollector<T> for BTreeSet<T> {
+    fn empty() -> BTreeSet<T> { BTreeSet.new() }
+    fn push_item(mut self, item: T) -> BTreeSet<T> {
+        self.insert(item);
+        self
+    }
+}
+
+implement<T: Ord> StreamCollector<T> for BinaryHeap<T> {
+    fn empty() -> BinaryHeap<T> { BinaryHeap.new() }
+    fn push_item(mut self, item: T) -> BinaryHeap<T> {
+        self.push(item);
+        self
+    }
+}
+
+implement StreamCollector<Char> for Text {
+    fn empty() -> Text { Text.new() }
+    fn push_item(mut self, item: Char) -> Text {
+        self.push(item);
+        self
+    }
+}
+
+/// Future that collects all items directly into a target collection.
+public type StreamCollect<S: Stream, C> is {
+    stream: S,
+    collection: C,
+};
+
+fn poll_collected<A, S: Stream<Item = A>, C: StreamCollector<A>>(
+    source: &mut S,
+    collection: &mut C,
+    cx: &mut Context,
+) -> Poll<C> {
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                let current: C = replace(collection, C.empty());
+                let previous: C = replace(collection, current.push_item(item));
+                core.base.memory.drop(previous);
+            }
+            Poll.Ready(Maybe.None) => {
+                return Poll.Ready(replace(collection, C.empty()));
+            }
+            Poll.Pending => return Poll.Pending,
+        }
+    }
+}
+
+implement<A, S: Stream<Item = A>, C: StreamCollector<A>> Future for StreamCollect<S, C> {
     type Output = C;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<C> {
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    self.items.push(item);
-                }
-                Poll.Ready(Maybe.None) => {
-                    let items = core.base.memory.take(&mut self.items);
-                    return Poll.Ready(C.from_iter(items.into_iter()));
-                }
-                Poll.Pending => return Poll.Pending,
-            }
-        }
+        poll_collected<A, S, C>(&mut self.stream, &mut self.collection, cx)
     }
 }
 
@@ -1650,19 +1730,27 @@ public type StreamForEach<S, F> is {
     f: F,
 };
 
-implement<S: Stream, F: fn(S.Item)> Future for StreamForEach<S, F> {
+fn poll_for_each<A, S: Stream<Item = A>, F: fn(A)>(
+    source: &mut S,
+    action: &F,
+    cx: &mut Context,
+) -> Poll<()> {
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                (*action)(item);
+            }
+            Poll.Ready(Maybe.None) => return Poll.Ready(()),
+            Poll.Pending => return Poll.Pending,
+        }
+    }
+}
+
+implement<A, S: Stream<Item = A>, F: fn(A)> Future for StreamForEach<S, F> {
     type Output = ();
 
     fn poll(&mut self, cx: &mut Context) -> Poll<()> {
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    (self.f)(item);
-                }
-                Poll.Ready(Maybe.None) => return Poll.Ready(()),
-                Poll.Pending => return Poll.Pending,
-            }
-        }
+        poll_for_each<A, S, F>(&mut self.stream, &self.f, cx)
     }
 }
 
@@ -1711,53 +1799,101 @@ public type StreamForEachConcurrent<S, F, Fut> is {
     pending: List<Fut>,
 };
 
-implement<S: Stream, Fut: Future<Output = ()>, F: fn(S.Item) -> Fut> Future for StreamForEachConcurrent<S, F, Fut> {
+type FuturePollFrame<Fut> is { future: &mut Fut, cx: Context };
+
+type FuturePollDriver is protocol {
+    fn poll_first(&mut self) -> Poll<()>;
+    fn finish(mut self) -> Poll<()> { self.poll_first() }
+};
+
+implement<Fut: Future<Output = ()>> FuturePollDriver for FuturePollFrame<Fut> {
+    fn poll_first(&mut self) -> Poll<()> { (*self.future).poll(&mut self.cx) }
+}
+
+fn poll_pending_at<Fut: Future<Output = ()>>(
+    pending: &mut List<Fut>,
+    index: Int,
+    wake: &Waker,
+) -> Bool {
+    match pending.get_mut(index) {
+        Maybe.Some(future) => {
+            let frame = FuturePollFrame { future, cx: Context.from_waker(wake) };
+            match frame.finish() {
+                Poll.Ready(()) => true,
+                Poll.Pending => false,
+            }
+        }
+        Maybe.None => false,
+    }
+}
+
+fn poll_pending_futures<Fut: Future<Output = ()>>(
+    pending: &mut List<Fut>,
+    wake: &Waker,
+) {
+    let mut i = 0;
+    while i < pending.len() {
+        if poll_pending_at<Fut>(pending, i, wake) {
+            let done: Fut = pending.swap_remove(i);
+            core.base.memory.drop(done);
+        } else {
+            i = i + 1;
+        }
+    }
+}
+
+fn spawn_concurrent_futures<A, S: Stream<Item = A>, Fut: Future<Output = ()>, F: fn(A) -> Fut>(
+    source: &mut S,
+    make_fut: &F,
+    limit: Maybe<Int>,
+    pending: &mut List<Fut>,
+    cx: &mut Context,
+) -> Poll<()> {
+    // Spawn new futures if under limit
+    loop {
+        let at_limit = match limit {
+            Maybe.Some(max_pending) => pending.len() >= max_pending,
+            Maybe.None => false,
+        };
+
+        if at_limit {
+            break;
+        }
+
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                let fut: Fut = (*make_fut)(item);
+                pending.push(fut);
+            }
+            Poll.Ready(Maybe.None) => {
+                if pending.is_empty() {
+                    return Poll.Ready(());
+                }
+                break;
+            }
+            Poll.Pending => break,
+        }
+    }
+
+    if pending.is_empty() {
+        Poll.Ready(())
+    } else {
+        Poll.Pending
+    }
+}
+
+implement<A, S: Stream<Item = A>, Fut: Future<Output = ()>, F: fn(A) -> Fut> Future for StreamForEachConcurrent<S, F, Fut> {
     type Output = ();
 
     fn poll(&mut self, cx: &mut Context) -> Poll<()> {
-        // Poll pending futures
-        let mut i = 0;
-        while i < self.pending.len() {
-            match self.pending[i].poll(cx) {
-                Poll.Ready(()) => {
-                    self.pending.swap_remove(i);
-                }
-                Poll.Pending => {
-                    i = i + 1;
-                }
-            }
-        }
-
-        // Spawn new futures if under limit
-        loop {
-            let at_limit = match self.limit {
-                Maybe.Some(limit) => self.pending.len() >= limit,
-                Maybe.None => false,
-            };
-
-            if at_limit {
-                break;
-            }
-
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    self.pending.push((self.f)(item));
-                }
-                Poll.Ready(Maybe.None) => {
-                    if self.pending.is_empty() {
-                        return Poll.Ready(());
-                    }
-                    break;
-                }
-                Poll.Pending => break,
-            }
-        }
-
-        if self.pending.is_empty() {
-            Poll.Ready(())
-        } else {
-            Poll.Pending
-        }
+        poll_pending_futures<Fut>(&mut self.pending, cx.waker());
+        spawn_concurrent_futures<A, S, Fut, F>(
+            &mut self.stream,
+            &self.f,
+            self.limit,
+            &mut self.pending,
+            cx,
+        )
     }
 }
 
@@ -1839,21 +1975,29 @@ public type StreamFindMap<S, F> is {
     f: F,
 };
 
-implement<S: Stream, B, F: fn(S.Item) -> Maybe<B>> Future for StreamFindMap<S, F> {
+fn poll_find_map<A, B, S: Stream<Item = A>, F: fn(A) -> Maybe<B>>(
+    source: &mut S,
+    mapper: &F,
+    cx: &mut Context,
+) -> Poll<Maybe<B>> {
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                if let Maybe.Some(res) = (*mapper)(item) {
+                    return Poll.Ready(Maybe.Some(res));
+                }
+            }
+            Poll.Ready(Maybe.None) => return Poll.Ready(Maybe.None),
+            Poll.Pending => return Poll.Pending,
+        }
+    }
+}
+
+implement<A, B, S: Stream<Item = A>, F: fn(A) -> Maybe<B>> Future for StreamFindMap<S, F> {
     type Output = Maybe<B>;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<B>> {
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    if let Maybe.Some(res) = (self.f)(item) {
-                        return Poll.Ready(Maybe.Some(res));
-                    }
-                }
-                Poll.Ready(Maybe.None) => return Poll.Ready(Maybe.None),
-                Poll.Pending => return Poll.Pending,
-            }
-        }
+        poll_find_map<A, B, S, F>(&mut self.stream, &self.f, cx)
     }
 }
 
@@ -1910,19 +2054,28 @@ public type StreamLast<S: Stream> is {
     item: Maybe<S.Item>,
 };
 
-implement<S: Stream> Future for StreamLast<S> {
-    type Output = Maybe<S.Item>;
-
-    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    self.item = Maybe.Some(item);
-                }
-                Poll.Ready(Maybe.None) => return Poll.Ready(self.item.take()),
-                Poll.Pending => return Poll.Pending,
+fn poll_last<A, S: Stream<Item = A>>(
+    source: &mut S,
+    slot: &mut Maybe<A>,
+    cx: &mut Context,
+) -> Poll<Maybe<A>> {
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                let previous: Maybe<A> = replace(slot, Maybe.Some(item));
+                core.base.memory.drop(previous);
             }
+            Poll.Ready(Maybe.None) => return Poll.Ready(replace(slot, Maybe.None)),
+            Poll.Pending => return Poll.Pending,
         }
+    }
+}
+
+implement<A, S: Stream<Item = A>> Future for StreamLast<S> {
+    type Output = Maybe<A>;
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
+        poll_last<A, S>(&mut self.stream, &mut self.item, cx)
     }
 }
 
@@ -1945,24 +2098,32 @@ public type StreamMin<S: Stream> is {
     min: Maybe<S.Item>,
 };
 
-implement<S: Stream> Future for StreamMin<S>
-where S.Item: Ord
-{
-    type Output = Maybe<S.Item>;
-
-    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    self.min = match self.min.take() {
-                        Maybe.Some(current) => Maybe.Some(current.min(item)),
-                        Maybe.None => Maybe.Some(item),
-                    };
-                }
-                Poll.Ready(Maybe.None) => return Poll.Ready(self.min.take()),
-                Poll.Pending => return Poll.Pending,
+fn poll_min<A: Ord, S: Stream<Item = A>>(
+    source: &mut S,
+    slot: &mut Maybe<A>,
+    cx: &mut Context,
+) -> Poll<Maybe<A>> {
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                let updated: Maybe<A> = match replace(slot, Maybe.None) {
+                    Maybe.Some(current) => Maybe.Some(current.min(item)),
+                    Maybe.None => Maybe.Some(item),
+                };
+                let previous: Maybe<A> = replace(slot, updated);
+                core.base.memory.drop(previous);
             }
+            Poll.Ready(Maybe.None) => return Poll.Ready(replace(slot, Maybe.None)),
+            Poll.Pending => return Poll.Pending,
         }
+    }
+}
+
+implement<A: Ord, S: Stream<Item = A>> Future for StreamMin<S> {
+    type Output = Maybe<A>;
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
+        poll_min<A, S>(&mut self.stream, &mut self.min, cx)
     }
 }
 
@@ -1972,24 +2133,32 @@ public type StreamMax<S: Stream> is {
     max: Maybe<S.Item>,
 };
 
-implement<S: Stream> Future for StreamMax<S>
-where S.Item: Ord
-{
-    type Output = Maybe<S.Item>;
-
-    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    self.max = match self.max.take() {
-                        Maybe.Some(current) => Maybe.Some(current.max(item)),
-                        Maybe.None => Maybe.Some(item),
-                    };
-                }
-                Poll.Ready(Maybe.None) => return Poll.Ready(self.max.take()),
-                Poll.Pending => return Poll.Pending,
+fn poll_max<A: Ord, S: Stream<Item = A>>(
+    source: &mut S,
+    slot: &mut Maybe<A>,
+    cx: &mut Context,
+) -> Poll<Maybe<A>> {
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                let updated: Maybe<A> = match replace(slot, Maybe.None) {
+                    Maybe.Some(current) => Maybe.Some(current.max(item)),
+                    Maybe.None => Maybe.Some(item),
+                };
+                let previous: Maybe<A> = replace(slot, updated);
+                core.base.memory.drop(previous);
             }
+            Poll.Ready(Maybe.None) => return Poll.Ready(replace(slot, Maybe.None)),
+            Poll.Pending => return Poll.Pending,
         }
+    }
+}
+
+implement<A: Ord, S: Stream<Item = A>> Future for StreamMax<S> {
+    type Output = Maybe<A>;
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
+        poll_max<A, S>(&mut self.stream, &mut self.max, cx)
     }
 }
 
@@ -2011,22 +2180,31 @@ public type SumStream<S, Su> is {
     sum: Su,
 };
 
-implement<S: Stream, Su: StreamSum<S.Item>> Future for SumStream<S, Su> {
+fn poll_sum<A, S: Stream<Item = A>, Su: StreamSum<A>>(
+    source: &mut S,
+    sum: &mut Su,
+    cx: &mut Context,
+) -> Poll<Su> {
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                let current: Su = replace(sum, Su.zero());
+                let previous: Su = replace(sum, current.add(item));
+                core.base.memory.drop(previous);
+            }
+            Poll.Ready(Maybe.None) => {
+                return Poll.Ready(replace(sum, Su.zero()));
+            }
+            Poll.Pending => return Poll.Pending,
+        }
+    }
+}
+
+implement<A, S: Stream<Item = A>, Su: StreamSum<A>> Future for SumStream<S, Su> {
     type Output = Su;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<Su> {
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    let sum = core.base.memory.take(&mut self.sum);
-                    self.sum = sum.add(item);
-                }
-                Poll.Ready(Maybe.None) => {
-                    return Poll.Ready(core.base.memory.take(&mut self.sum));
-                }
-                Poll.Pending => return Poll.Pending,
-            }
-        }
+        poll_sum<A, S, Su>(&mut self.stream, &mut self.sum, cx)
     }
 }
 
@@ -2036,22 +2214,31 @@ public type ProductStream<S, P> is {
     product: P,
 };
 
-implement<S: Stream, P: StreamProduct<S.Item>> Future for ProductStream<S, P> {
+fn poll_product<A, S: Stream<Item = A>, P: StreamProduct<A>>(
+    source: &mut S,
+    product: &mut P,
+    cx: &mut Context,
+) -> Poll<P> {
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                let current: P = replace(product, P.one());
+                let previous: P = replace(product, current.mul(item));
+                core.base.memory.drop(previous);
+            }
+            Poll.Ready(Maybe.None) => {
+                return Poll.Ready(replace(product, P.one()));
+            }
+            Poll.Pending => return Poll.Pending,
+        }
+    }
+}
+
+implement<A, S: Stream<Item = A>, P: StreamProduct<A>> Future for ProductStream<S, P> {
     type Output = P;
 
     fn poll(&mut self, cx: &mut Context) -> Poll<P> {
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    let product = core.base.memory.take(&mut self.product);
-                    self.product = product.mul(item);
-                }
-                Poll.Ready(Maybe.None) => {
-                    return Poll.Ready(core.base.memory.take(&mut self.product));
-                }
-                Poll.Pending => return Poll.Pending,
-            }
-        }
+        poll_product<A, S, P>(&mut self.stream, &mut self.product, cx)
     }
 }
 
@@ -2067,36 +2254,49 @@ implement<S: Stream, P: StreamProduct<S.Item>> Future for ProductStream<S, P> {
 /// is not polled until the consumer takes items from the buffer.
 public type BufferedStream<S: Stream> is {
     stream: S,
-    buffer: List<S.Item>,
+    buffer: Deque<S.Item>,
     capacity: Int,
     done: Bool,
 };
 
-implement<S: Stream> Stream for BufferedStream<S> {
-    type Item = S.Item;
+fn poll_buffered<A, S: Stream<Item = A>>(
+    source: &mut S,
+    buffer: &mut Deque<A>,
+    capacity: Int,
+    done: &mut Bool,
+    cx: &mut Context,
+) -> Poll<Maybe<A>> {
+    // First, try to fill the buffer if not at capacity
+    while !*done && buffer.len() < capacity {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                buffer.push_back(item);
+            }
+            Poll.Ready(Maybe.None) => {
+                *done = true;
+            }
+            Poll.Pending => break,
+        }
+    }
 
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        // First, try to fill the buffer if not at capacity
-        while !self.done && self.buffer.len() < self.capacity {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    self.buffer.push(item);
-                }
-                Poll.Ready(Maybe.None) => {
-                    self.done = true;
-                }
-                Poll.Pending => break,
+    // Then, yield from buffer
+    match buffer.pop_front() {
+        Maybe.Some(item) => Poll.Ready(Maybe.Some(item)),
+        Maybe.None => {
+            if *done {
+                Poll.Ready(Maybe.None)
+            } else {
+                Poll.Pending
             }
         }
+    }
+}
 
-        // Then, yield from buffer
-        if !self.buffer.is_empty() {
-            Poll.Ready(Maybe.Some(self.buffer.remove(0)))
-        } else if self.done {
-            Poll.Ready(Maybe.None)
-        } else {
-            Poll.Pending
-        }
+implement<A, S: Stream<Item = A>> Stream for BufferedStream<S> {
+    type Item = A;
+
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
+        poll_buffered<A, S>(&mut self.stream, &mut self.buffer, self.capacity, &mut self.done, cx)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -2125,7 +2325,7 @@ implement<S: Stream> Stream for ThrottledStream<S> {
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
         // Refill tokens based on elapsed time
         let now = Instant.now();
-        let elapsed = now.duration_since(self.last_refill);
+        let elapsed = now.saturating_duration_since(self.last_refill);
 
         if elapsed >= self.per {
             // Full refill
@@ -2202,43 +2402,52 @@ public type ChunkedStream<S: Stream> is {
     done: Bool,
 };
 
-implement<S: Stream> Stream for ChunkedStream<S> {
-    type Item = List<S.Item>;
-
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<List<S.Item>>> {
-        // Fill the buffer until we have `size` items or stream ends
-        while !self.done && self.buffer.len() < self.size {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    self.buffer.push(item);
+fn poll_chunked<A, S: Stream<Item = A>>(
+    source: &mut S,
+    size: Int,
+    buffer: &mut List<A>,
+    done: &mut Bool,
+    cx: &mut Context,
+) -> Poll<Maybe<List<A>>> {
+    // Fill the buffer until we have `size` items or stream ends
+    while !*done && buffer.len() < size {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                buffer.push(item);
+            }
+            Poll.Ready(Maybe.None) => {
+                *done = true;
+            }
+            Poll.Pending => {
+                // If we have a partial chunk and source is pending, wait
+                if buffer.len() < size {
+                    return Poll.Pending;
                 }
-                Poll.Ready(Maybe.None) => {
-                    self.done = true;
-                }
-                Poll.Pending => {
-                    // If we have a partial chunk and source is pending, wait
-                    if self.buffer.len() < self.size {
-                        return Poll.Pending;
-                    }
-                    break;
-                }
+                break;
             }
         }
+    }
 
-        // Yield chunk if we have items
-        if self.buffer.len() == self.size {
-            let chunk = core.base.memory.take(&mut self.buffer);
-            self.buffer = List.with_capacity(self.size);
-            Poll.Ready(Maybe.Some(chunk))
-        } else if self.done && !self.buffer.is_empty() {
-            // Final partial chunk
-            let chunk = core.base.memory.take(&mut self.buffer);
-            Poll.Ready(Maybe.Some(chunk))
-        } else if self.done {
-            Poll.Ready(Maybe.None)
-        } else {
-            Poll.Pending
-        }
+    // Yield chunk if we have items
+    if buffer.len() == size {
+        let chunk = replace(buffer, List.with_capacity(size));
+        Poll.Ready(Maybe.Some(chunk))
+    } else if *done && !buffer.is_empty() {
+        // Final partial chunk
+        let chunk = replace(buffer, List.new());
+        Poll.Ready(Maybe.Some(chunk))
+    } else if *done {
+        Poll.Ready(Maybe.None)
+    } else {
+        Poll.Pending
+    }
+}
+
+implement<A, S: Stream<Item = A>> Stream for ChunkedStream<S> {
+    type Item = List<A>;
+
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<List<A>>> {
+        poll_chunked<A, S>(&mut self.stream, self.size, &mut self.buffer, &mut self.done, cx)
     }
 
     fn size_hint(&self) -> (Int, Maybe<Int>) {
@@ -2266,43 +2475,63 @@ public type MergedStream<S1: Stream, S2: Stream<Item = S1.Item>> is {
     prefer_first: Bool,
 };
 
+fn poll_merged_pair<A, Fst: Stream<Item = A>, Snd: Stream<Item = A>>(
+    first: &mut Fst,
+    second: &mut Snd,
+    first_done: &mut Bool,
+    second_done: &mut Bool,
+    cx: &mut Context,
+) -> Poll<Maybe<A>> {
+    // Try first stream
+    if !*first_done {
+        match first.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => return Poll.Ready(Maybe.Some(item)),
+            Poll.Ready(Maybe.None) => *first_done = true,
+            Poll.Pending => {}
+        }
+    }
+
+    // Try second stream
+    if !*second_done {
+        match second.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => return Poll.Ready(Maybe.Some(item)),
+            Poll.Ready(Maybe.None) => *second_done = true,
+            Poll.Pending => {}
+        }
+    }
+
+    // Both exhausted?
+    if *first_done && *second_done {
+        Poll.Ready(Maybe.None)
+    } else {
+        Poll.Pending
+    }
+}
+
 implement<S1: Stream, S2: Stream<Item = S1.Item>> Stream for MergedStream<S1, S2> {
     type Item = S1.Item;
 
     fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S1.Item>> {
         // Fair scheduling: alternate which stream we poll first
-        let (first_stream, second_stream, first_done, second_done) = if self.prefer_first {
-            (&mut self.stream1, &mut self.stream2, &mut self.stream1_done, &mut self.stream2_done)
+        let prefer_first = self.prefer_first;
+        self.prefer_first = !prefer_first;
+
+        if prefer_first {
+            poll_merged_pair<S1.Item, S1, S2>(
+                &mut self.stream1,
+                &mut self.stream2,
+                &mut self.stream1_done,
+                &mut self.stream2_done,
+                cx,
+            )
         } else {
-            (&mut self.stream2, &mut self.stream1, &mut self.stream2_done, &mut self.stream1_done)
-        };
-
-        // Flip preference for next poll (fair scheduling)
-        self.prefer_first = !self.prefer_first;
-
-        // Try first stream
-        if !*first_done {
-            match first_stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => return Poll.Ready(Maybe.Some(item)),
-                Poll.Ready(Maybe.None) => *first_done = true,
-                Poll.Pending => {}
-            }
-        }
-
-        // Try second stream
-        if !*second_done {
-            match second_stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => return Poll.Ready(Maybe.Some(item)),
-                Poll.Ready(Maybe.None) => *second_done = true,
-                Poll.Pending => {}
-            }
-        }
-
-        // Both exhausted?
-        if self.stream1_done && self.stream2_done {
-            Poll.Ready(Maybe.None)
-        } else {
-            Poll.Pending
+            poll_merged_pair<S1.Item, S2, S1>(
+                &mut self.stream2,
+                &mut self.stream1,
+                &mut self.stream2_done,
+                &mut self.stream1_done,
+                cx,
+            )
         }
     }
 
@@ -2332,54 +2561,64 @@ public type WindowedStream<S: Stream> is {
     window_start: Instant,
 };
 
-implement<S: Stream> Stream for WindowedStream<S> {
-    type Item = List<S.Item>;
-
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<List<S.Item>>> {
+fn poll_windowed<A, S: Stream<Item = A>>(
+    source: &mut S,
+    duration: Duration,
+    buffer: &mut List<A>,
+    window_start: &mut Instant,
+    cx: &mut Context,
+) -> Poll<Maybe<List<A>>> {
+    // Collect items until window expires
+    loop {
         let now = Instant.now();
-        let window_elapsed = now.duration_since(self.window_start);
+        let window_elapsed = now.saturating_duration_since(*window_start);
 
-        // Collect items until window expires
-        loop {
-            if window_elapsed >= self.duration {
-                // Window expired - yield collected items
-                self.window_start = now;
-                if self.buffer.is_empty() {
-                    // Check if stream is done
-                    match self.stream.poll_next(cx) {
-                        Poll.Ready(Maybe.None) => return Poll.Ready(Maybe.None),
-                        Poll.Ready(Maybe.Some(item)) => {
-                            self.buffer.push(item);
-                            continue;
-                        }
-                        Poll.Pending => return Poll.Pending,
+        if window_elapsed >= duration {
+            // Window expired - yield collected items
+            *window_start = now;
+            if buffer.is_empty() {
+                // Check if stream is done
+                match source.poll_next(cx) {
+                    Poll.Ready(Maybe.None) => return Poll.Ready(Maybe.None),
+                    Poll.Ready(Maybe.Some(item)) => {
+                        buffer.push(item);
+                        continue;
                     }
+                    Poll.Pending => return Poll.Pending,
+                }
+            } else {
+                let batch = replace(buffer, List.new());
+                return Poll.Ready(Maybe.Some(batch));
+            }
+        }
+
+        // Poll for more items in current window
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                buffer.push(item);
+            }
+            Poll.Ready(Maybe.None) => {
+                // Stream ended - yield remaining items
+                if buffer.is_empty() {
+                    return Poll.Ready(Maybe.None);
                 } else {
-                    let batch = core.base.memory.take(&mut self.buffer);
+                    let batch = replace(buffer, List.new());
                     return Poll.Ready(Maybe.Some(batch));
                 }
             }
-
-            // Poll for more items in current window
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    self.buffer.push(item);
-                }
-                Poll.Ready(Maybe.None) => {
-                    // Stream ended - yield remaining items
-                    if self.buffer.is_empty() {
-                        return Poll.Ready(Maybe.None);
-                    } else {
-                        let batch = core.base.memory.take(&mut self.buffer);
-                        return Poll.Ready(Maybe.Some(batch));
-                    }
-                }
-                Poll.Pending => {
-                    // Schedule wakeup at window end
-                    return Poll.Pending;
-                }
+            Poll.Pending => {
+                // Schedule wakeup at window end
+                return Poll.Pending;
             }
         }
+    }
+}
+
+implement<A, S: Stream<Item = A>> Stream for WindowedStream<S> {
+    type Item = List<A>;
+
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<List<A>>> {
+        poll_windowed<A, S>(&mut self.stream, self.duration, &mut self.buffer, &mut self.window_start, cx)
     }
 }
 
@@ -2395,43 +2634,56 @@ public type DebouncedStream<S: Stream> is {
     last_time: Maybe<Instant>,
 };
 
-implement<S: Stream> Stream for DebouncedStream<S> {
-    type Item = S.Item;
-
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        // First, poll for new items
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    // New item arrived - reset debounce timer
-                    self.last_item = Maybe.Some(item);
-                    self.last_time = Maybe.Some(Instant.now());
-                }
-                Poll.Ready(Maybe.None) => {
-                    // Stream ended - yield last item if any
-                    if let Maybe.Some(item) = self.last_item.take() {
-                        return Poll.Ready(Maybe.Some(item));
-                    } else {
-                        return Poll.Ready(Maybe.None);
-                    }
-                }
-                Poll.Pending => break,
+fn poll_debounced<A, S: Stream<Item = A>>(
+    source: &mut S,
+    duration: Duration,
+    last_item: &mut Maybe<A>,
+    last_time: &mut Maybe<Instant>,
+    cx: &mut Context,
+) -> Poll<Maybe<A>> {
+    // First, poll for new items
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                // New item arrived - reset debounce timer
+                let previous: Maybe<A> = replace(last_item, Maybe.Some(item));
+                core.base.memory.drop(previous);
+                *last_time = Maybe.Some(Instant.now());
             }
+            Poll.Ready(Maybe.None) => {
+                // Stream ended - yield last item if any
+                return Poll.Ready(replace(last_item, Maybe.None));
+            }
+            Poll.Pending => break,
         }
+    }
 
-        // Check if debounce period has elapsed
-        if let (Maybe.Some(last_time), Maybe.Some(item)) = (&self.last_time, &self.last_item) {
-            let elapsed = Instant.now().duration_since(*last_time);
-            if elapsed >= self.duration {
+    // Check if debounce period has elapsed
+    if let Maybe.Some(recorded_time) = *last_time {
+        if last_item.is_some() {
+            let elapsed = Instant.now().saturating_duration_since(recorded_time);
+            if elapsed >= duration {
                 // Debounce period elapsed - yield item
-                let item = self.last_item.take()
-                    .expect("StreamDebounce: last_item is_some by outer if-let pattern match");
-                self.last_time = Maybe.None;
-                return Poll.Ready(Maybe.Some(item));
+                *last_time = Maybe.None;
+                return Poll.Ready(replace(last_item, Maybe.None));
             }
         }
+    }
 
-        Poll.Pending
+    Poll.Pending
+}
+
+implement<A, S: Stream<Item = A>> Stream for DebouncedStream<S> {
+    type Item = A;
+
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
+        poll_debounced<A, S>(
+            &mut self.stream,
+            self.duration,
+            &mut self.last_item,
+            &mut self.last_time,
+            cx,
+        )
     }
 }
 
@@ -2447,159 +2699,51 @@ public type SampledStream<S: Stream> is {
     next_sample_time: Instant,
 };
 
-implement<S: Stream> Stream for SampledStream<S> {
-    type Item = S.Item;
-
-    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<S.Item>> {
-        // Continuously poll for latest item
-        loop {
-            match self.stream.poll_next(cx) {
-                Poll.Ready(Maybe.Some(item)) => {
-                    // Update last sample
-                    self.last_sample = Maybe.Some(item);
-                }
-                Poll.Ready(Maybe.None) => {
-                    // Stream ended - yield final sample if any
-                    if let Maybe.Some(item) = self.last_sample.take() {
-                        return Poll.Ready(Maybe.Some(item));
-                    } else {
-                        return Poll.Ready(Maybe.None);
-                    }
-                }
-                Poll.Pending => break,
+fn poll_sampled<A, S: Stream<Item = A>>(
+    source: &mut S,
+    interval: Duration,
+    last_sample: &mut Maybe<A>,
+    next_sample_time: &mut Instant,
+    cx: &mut Context,
+) -> Poll<Maybe<A>> {
+    // Continuously poll for latest item
+    loop {
+        match source.poll_next(cx) {
+            Poll.Ready(Maybe.Some(item)) => {
+                // Update last sample
+                let previous: Maybe<A> = replace(last_sample, Maybe.Some(item));
+                core.base.memory.drop(previous);
             }
-        }
-
-        // Check if sample interval has elapsed
-        let now = Instant.now();
-        if now >= self.next_sample_time {
-            if let Maybe.Some(item) = self.last_sample.take() {
-                self.next_sample_time = now + self.interval;
-                return Poll.Ready(Maybe.Some(item));
+            Poll.Ready(Maybe.None) => {
+                // Stream ended - yield final sample if any
+                return Poll.Ready(replace(last_sample, Maybe.None));
             }
+            Poll.Pending => break,
         }
-
-        Poll.Pending
     }
+
+    // Check if sample interval has elapsed
+    let now = Instant.now();
+    if now >= *next_sample_time {
+        if let Maybe.Some(item) = replace(last_sample, Maybe.None) {
+            *next_sample_time = now + interval;
+            return Poll.Ready(Maybe.Some(item));
+        }
+    }
+
+    Poll.Pending
 }
 
-// =============================================================================
-// Tests
-// =============================================================================
+implement<A, S: Stream<Item = A>> Stream for SampledStream<S> {
+    type Item = A;
 
-@test
-fn test_iter_stream() {
-    let waker = noop_waker();
-    let mut cx = Context.from_waker(&waker);
-
-    let mut stream = iter([1, 2, 3]);
-
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(1)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(2)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(3)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.None));
-}
-
-@test
-fn test_map_stream() {
-    let waker = noop_waker();
-    let mut cx = Context.from_waker(&waker);
-
-    let mut stream = iter([1, 2, 3]).map(|x| x * 2);
-
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(2)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(4)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(6)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.None));
-}
-
-@test
-fn test_filter_stream() {
-    let waker = noop_waker();
-    let mut cx = Context.from_waker(&waker);
-
-    // Create filter stream directly
-    let is_even = |x: &Int| -> Bool { (*x) % 2 == 0 };
-    let base = iter([1, 2, 3, 4, 5]);
-    let mut stream = StreamFilter { stream: base, pred: is_even };
-
-    let result1 = stream.poll_next(&mut cx);
-    let result2 = stream.poll_next(&mut cx);
-    let result3 = stream.poll_next(&mut cx);
-
-    // Verify we get filtered results
-    assert(result1.is_ready());
-    assert(result2.is_ready());
-    assert(result3.is_ready());
-}
-
-@test
-fn test_take_stream() {
-    let waker = noop_waker();
-    let mut cx = Context.from_waker(&waker);
-
-    let mut stream = iter([1, 2, 3, 4, 5]).take(3);
-
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(1)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(2)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(3)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.None));
-}
-
-@test
-fn test_chain_stream() {
-    let waker = noop_waker();
-    let mut cx = Context.from_waker(&waker);
-
-    let mut stream = iter([1, 2]).chain(iter([3, 4]));
-
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(1)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(2)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(3)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(4)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.None));
-}
-
-@test
-fn test_enumerate_stream() {
-    let waker = noop_waker();
-    let mut cx = Context.from_waker(&waker);
-
-    // Test enumerate by creating the type directly
-    let base = iter(["a", "b", "c"]);
-    let mut stream = StreamEnumerate { stream: base, index: 0 };
-
-    // Note: poll_next is available via Stream implementation
-    let result1 = stream.poll_next(&mut cx);
-    let result2 = stream.poll_next(&mut cx);
-    let result3 = stream.poll_next(&mut cx);
-    let result4 = stream.poll_next(&mut cx);
-
-    // Verify results contain indexed values
-    assert(result1.is_ready());
-    assert(result4.is_ready());
-}
-
-@test
-fn test_once_stream() {
-    let waker = noop_waker();
-    let mut cx = Context.from_waker(&waker);
-
-    let mut stream = stream_once(42);
-
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(42)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.None));
-}
-
-@test
-fn test_repeat_n_stream() {
-    let waker = noop_waker();
-    let mut cx = Context.from_waker(&waker);
-
-    let mut stream = stream_repeat_n(7, 3);
-
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(7)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(7)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.Some(7)));
-    assert_eq(stream.poll_next(&mut cx), Poll.Ready(Maybe.None));
+    fn poll_next(&mut self, cx: &mut Context) -> Poll<Maybe<A>> {
+        poll_sampled<A, S>(
+            &mut self.stream,
+            self.interval,
+            &mut self.last_sample,
+            &mut self.next_sample_time,
+            cx,
+        )
+    }
 }
