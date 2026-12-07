@@ -486,3 +486,37 @@ fn field_write_through_a_dhe_pool_preserves_the_disjoint_config_loan() {
     check_source_module(&mut phase.configured_checker(), "handshake_client", &module, &registry)
         .unwrap_or_else(|errors| panic!("DhePool.take: {errors:#?}"));
 }
+
+#[test]
+#[ignore = "on-demand stdlib owner audit via VERUM_CHECK_OWNERS"]
+fn check_requested_stdlib_owners() {
+    let raw = std::env::var("VERUM_CHECK_OWNERS").unwrap_or_default();
+    let owners: List<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
+    assert!(!owners.is_empty(), "set VERUM_CHECK_OWNERS=core.foo,core.bar");
+    let session = crate::Session::new(crate::options::CompilerOptions::default());
+    let (registry, phase) = release_stdlib_graph(&session);
+    let mut failed = 0usize;
+    for owner in owners {
+        let module = registry.read().get_by_path(owner)
+            .unwrap_or_else(|| panic!("missing actual source module {owner}"))
+            .ast.clone();
+        match check_source_types(
+            &mut phase.configured_checker(), owner, &module, &registry,
+            |error| error.to_diagnostic_with_span(Some(|span| session.convert_span(span))),
+        ) {
+            Ok(()) => println!("OWNER {owner}: OK"),
+            Err(errors) => {
+                failed += 1;
+                println!("OWNER {owner}: FAIL ({} errors)", errors.len());
+                for diag in errors.iter().take(25) {
+                    let code = diag.code().unwrap_or("?");
+                    let loc = diag.primary_labels().first()
+                        .map(|l| format!("{}:{}:{}", l.span.file, l.span.line, l.span.column))
+                        .unwrap_or_else(|| "<no-span>".to_string());
+                    println!("  [{code}] {loc}: {}", diag.message());
+                }
+            }
+        }
+    }
+    assert_eq!(failed, 0, "{failed} requested stdlib owners failed");
+}
