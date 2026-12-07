@@ -98,6 +98,11 @@ pub mod closure_cache;
 pub mod cog_registry;
 pub mod context;
 pub mod contract;
+/// Anti-reward-hacking contract and theorem honesty analyzers (`ARH-001..004`).
+/// Detects defaulted `true` propositions, vacuous postconditions / constant-only
+/// tautologies, assumption-echoing (`requires == ensures`), and syntactically
+/// contradictory preconditions (`requires false`, `P && !P`).
+pub mod contract_honesty;
 pub mod cost;
 /// Cubical / HoTT first-class catalogue (#78) — typed primitive
 /// inventory (Path, Refl, J, Transp, Coe, Hcomp, Comp, Glue,
@@ -255,6 +260,11 @@ pub use contract::{
     parse_contract,
     parse_contract_no_validate,
     validate_contract,
+};
+pub use contract_honesty::{
+    HonestyRule, HonestyViolation, ast_expr_is_contradiction, ast_expr_is_vacuous_tautology,
+    check_ast_contract_honesty, check_axiom_honesty, check_contract_spec_honesty,
+    check_theorem_honesty, contract_expr_is_contradiction, contract_expr_is_vacuous_tautology,
 };
 pub use cost::{
     CostModel, CostReport, CostThreshold, DecisionCriteria, VerificationCost, VerificationDecision,

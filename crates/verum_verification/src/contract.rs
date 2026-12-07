@@ -156,6 +156,19 @@ impl ContractSpec {
             }
         }
 
+        // Anti-reward-hacking contract honesty checks (ARH-002..004):
+        // reject vacuous postconditions (`ensures true`, `x == x`, `x - x == 0`,
+        // constant-only tautologies), assumption-echoing (`requires == ensures`),
+        // and syntactically unsatisfiable preconditions (`requires false`, `P && !P`).
+        let honesty_violations = crate::contract_honesty::check_contract_spec_honesty(self);
+        if let Some(first) = honesty_violations.first() {
+            return Err(ContractError::HonestyViolation {
+                code: first.rule.code(),
+                message: first.message.to_string(),
+                span: self.span,
+            });
+        }
+
         Ok(())
     }
 
@@ -2354,6 +2367,14 @@ pub enum ContractError {
     /// Invalid usage of contract features
     #[error("invalid contract usage: {message}")]
     InvalidUsage { message: String, span: Span },
+
+    /// Contract violates an anti-reward-hacking honesty check (ARH-002..004)
+    #[error("contract honesty violation ({code}): {message}")]
+    HonestyViolation {
+        code: &'static str,
+        message: String,
+        span: Span,
+    },
 
     /// Verification failed
     #[error("verification failed: {message}")]

@@ -5872,7 +5872,7 @@ pub struct TacticConfig {
     /// Enable aggressive simplification
     pub aggressive_simplification: bool,
 
-    /// Allow admit/sorry tactics
+    /// Allow admit/sorry tactics (fail-closed by default; opt in explicitly for development)
     pub allow_admits: bool,
 }
 
@@ -5882,7 +5882,7 @@ impl Default for TacticConfig {
             max_repeat_iterations: 100,
             smt_timeout: Duration::from_secs(30),
             aggressive_simplification: true,
-            allow_admits: true,
+            allow_admits: false,
         }
     }
 }
@@ -6823,6 +6823,10 @@ mod tests {
     fn test_admit_closes_goal() {
         let goal = make_path_expr("ComplexGoal");
         let mut evaluator = TacticEvaluator::with_goal(goal);
+        // Explicit opt-in: TacticConfig::default() is fail-closed (allow_admits: false).
+        let mut cfg = TacticConfig::default();
+        cfg.allow_admits = true;
+        evaluator.set_config(cfg);
 
         let result = evaluator.apply_tactic(&TacticExpr::Admit);
 
@@ -6835,12 +6839,39 @@ mod tests {
     fn test_sorry_closes_goal() {
         let goal = make_path_expr("ComplexGoal");
         let mut evaluator = TacticEvaluator::with_goal(goal);
+        // Explicit opt-in: TacticConfig::default() is fail-closed (allow_admits: false).
+        let mut cfg = TacticConfig::default();
+        cfg.allow_admits = true;
+        evaluator.set_config(cfg);
 
         let result = evaluator.apply_tactic(&TacticExpr::Sorry);
 
         assert!(result.is_ok());
         assert!(evaluator.state.is_complete());
         assert_eq!(evaluator.stats().sorry_goals, 1);
+    }
+
+    #[test]
+    fn test_default_config_rejects_admit_and_sorry() {
+        let mut eval_admit = TacticEvaluator::with_goal(make_path_expr("ComplexGoal"));
+        assert!(
+            matches!(
+                eval_admit.apply_tactic(&TacticExpr::Admit),
+                Err(TacticError::Failed(ref msg)) if msg.as_str().contains("allow_admits")
+            ),
+            "default fail-closed config must reject admit"
+        );
+        assert!(!eval_admit.state.is_complete());
+
+        let mut eval_sorry = TacticEvaluator::with_goal(make_path_expr("ComplexGoal"));
+        assert!(
+            matches!(
+                eval_sorry.apply_tactic(&TacticExpr::Sorry),
+                Err(TacticError::Failed(ref msg)) if msg.as_str().contains("allow_admits")
+            ),
+            "default fail-closed config must reject sorry"
+        );
+        assert!(!eval_sorry.state.is_complete());
     }
 
     // ==================== Tests for smt tactic ====================

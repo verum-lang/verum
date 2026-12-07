@@ -667,84 +667,50 @@ impl LadderDispatcher for DefaultLadderDispatcher {
                 )),
                 elapsed_ms: 0,
             },
-            LadderStrategy::Static => LadderVerdict::Closed {
+            LadderStrategy::Static => LadderVerdict::DispatchPending {
                 strategy: LadderStrategy::Static,
-                witness: Text::from(format!(
-                    "static-check: {} (dataflow + CBGR + constant folding)",
-                    obligation.item_name.as_str()
-                )),
-                elapsed_ms: 0,
+                note: Text::from(
+                    "V1: static dataflow / CBGR / constant-folding analysis not yet wired into ladder dispatcher",
+                ),
             },
             LadderStrategy::Fast => {
-                // #114 hardening — real SMT path when typed AST
-                // assertions are present. Falls through to the
-                // trivial-tautology decider for text-only obligations.
+                // Real SMT path when typed AST assertions are present.
+                // Never rubber-stamps text-only obligations without a solver.
                 if let Some(verdict) = dispatch_via_smt_solver(obligation, LadderStrategy::Fast) {
                     return verdict;
                 }
-                if let Some(rule) = trivial_tautology_rule(obligation.obligation_text.as_str()) {
-                    LadderVerdict::Closed {
-                        strategy: LadderStrategy::Fast,
-                        witness: Text::from(format!("fast-trivial-tautology: {}", rule)),
-                        elapsed_ms: 0,
-                    }
-                } else {
-                    LadderVerdict::DispatchPending {
-                        strategy: LadderStrategy::Fast,
-                        note: Text::from("V1: typed `ast_assertions` required for SMT dispatch"),
-                    }
+                LadderVerdict::DispatchPending {
+                    strategy: LadderStrategy::Fast,
+                    note: Text::from("V1: typed `ast_assertions` required for SMT dispatch"),
                 }
             }
             LadderStrategy::ComplexityTyped => {
-                // #114 hardening — real SMT path with bounded-arithmetic
-                // capability routing. Falls through to trivial.
                 if let Some(verdict) =
                     dispatch_via_smt_solver(obligation, LadderStrategy::ComplexityTyped)
                 {
                     return verdict;
                 }
-                if let Some(rule) = trivial_tautology_rule(obligation.obligation_text.as_str()) {
-                    LadderVerdict::Closed {
-                        strategy: LadderStrategy::ComplexityTyped,
-                        witness: Text::from(format!(
-                            "complexity-typed-trivial-tautology: {}",
-                            rule
-                        )),
-                        elapsed_ms: 0,
-                    }
-                } else {
-                    LadderVerdict::DispatchPending {
-                        strategy: LadderStrategy::ComplexityTyped,
-                        note: Text::from(
-                            "V1: bounded-arithmetic stratum (V_0 / V_1 / S^1_2 / V_NP / V_PH / IΔ_0)",
-                        ),
-                    }
+                LadderVerdict::DispatchPending {
+                    strategy: LadderStrategy::ComplexityTyped,
+                    note: Text::from(
+                        "V1: bounded-arithmetic stratum (V_0 / V_1 / S^1_2 / V_NP / V_PH / IΔ_0)",
+                    ),
                 }
             }
             LadderStrategy::Formal => {
-                // #114 hardening — portfolio SMT via capability routing.
+                // Formal verification requires real SMT assertions — never closes
+                // on bare text strings like `"true"`.
                 if let Some(verdict) = dispatch_via_smt_solver(obligation, LadderStrategy::Formal) {
                     return verdict;
                 }
-                if let Some(rule) = trivial_tautology_rule(obligation.obligation_text.as_str()) {
-                    LadderVerdict::Closed {
-                        strategy: LadderStrategy::Formal,
-                        witness: Text::from(format!("formal-trivial-tautology: {}", rule)),
-                        elapsed_ms: 0,
-                    }
-                } else {
-                    LadderVerdict::DispatchPending {
-                        strategy: LadderStrategy::Formal,
-                        note: Text::from("V1: typed `ast_assertions` required for portfolio SMT"),
-                    }
+                LadderVerdict::DispatchPending {
+                    strategy: LadderStrategy::Formal,
+                    note: Text::from("V1: typed `ast_assertions` required for portfolio SMT"),
                 }
             }
             LadderStrategy::Proof => {
-                // #118 hardening — pre-computed kernel re-check
-                // takes precedence: when the elaboration phase has
-                // already run `KernelRecheck::recheck_theorem` and
-                // attached the outcome, we close (or reject) on
-                // that attestation directly.
+                // Pre-computed kernel re-check takes precedence when the
+                // elaboration phase has already run `KernelRecheck::recheck_theorem`.
                 if let Some(outcome) = &obligation.kernel_recheck_outcome {
                     return match outcome {
                         KernelRecheckOutcome::Admitted { context } => LadderVerdict::Closed {
@@ -769,39 +735,19 @@ impl LadderDispatcher for DefaultLadderDispatcher {
                         },
                     };
                 }
-                // #113 hardening — when the obligation carries a
-                // typed `core_term` + `axiom_registry`, route
-                // through the real kernel re-check via
-                // `verum_kernel::infer::{infer, verify_full}`. This
-                // is the production path: the kernel is the single
-                // trust boundary for `@verify(proof)` obligations.
+                // Typed kernel re-check requires `core_term` + `expected_type` + `axiom_registry`.
                 if let Some(verdict) = dispatch_proof_via_kernel(obligation, LadderStrategy::Proof)
                 {
                     return verdict;
                 }
-                // Fallback: trivial-tautology decider for
-                // text-only obligations. Strict ν-monotone lift —
-                // anything Fast admits, Proof admits.
-                if let Some(rule) = trivial_tautology_rule(obligation.obligation_text.as_str()) {
-                    LadderVerdict::Closed {
-                        strategy: LadderStrategy::Proof,
-                        witness: Text::from(format!("proof-trivial-tautology: {}", rule)),
-                        elapsed_ms: 0,
-                    }
-                } else {
-                    LadderVerdict::DispatchPending {
-                        strategy: LadderStrategy::Proof,
-                        note: Text::from(
-                            "V1: typed `core_term` + `axiom_registry` required for kernel re-check",
-                        ),
-                    }
+                LadderVerdict::DispatchPending {
+                    strategy: LadderStrategy::Proof,
+                    note: Text::from(
+                        "V1: typed `core_term` + `expected_type` + `axiom_registry` required for kernel re-check",
+                    ),
                 }
             }
             LadderStrategy::Thorough => {
-                // Thorough is ν-strict above Proof on the backbone;
-                // by monotonicity, anything Proof admits via kernel
-                // re-check Thorough also admits. SMT path runs the
-                // portfolio backend with race semantics.
                 if let Some(verdict) =
                     dispatch_proof_via_kernel(obligation, LadderStrategy::Thorough)
                 {
@@ -811,22 +757,11 @@ impl LadderDispatcher for DefaultLadderDispatcher {
                 {
                     return verdict;
                 }
-                if let Some(rule) = trivial_tautology_rule(obligation.obligation_text.as_str()) {
-                    LadderVerdict::Closed {
-                        strategy: LadderStrategy::Thorough,
-                        witness: Text::from(format!(
-                            "thorough-trivial-tautology: {} (no decreases/invariant/frame to discharge)",
-                            rule
-                        )),
-                        elapsed_ms: 0,
-                    }
-                } else {
-                    LadderVerdict::DispatchPending {
-                        strategy: LadderStrategy::Thorough,
-                        note: Text::from(
-                            "V1: formal + mandatory `decreases` + `invariant` + `frame` obligations",
-                        ),
-                    }
+                LadderVerdict::DispatchPending {
+                    strategy: LadderStrategy::Thorough,
+                    note: Text::from(
+                        "V1: formal + mandatory `decreases` + `invariant` + `frame` obligations",
+                    ),
                 }
             }
             LadderStrategy::Reliable => {
@@ -839,22 +774,11 @@ impl LadderDispatcher for DefaultLadderDispatcher {
                 {
                     return verdict;
                 }
-                if let Some(rule) = trivial_tautology_rule(obligation.obligation_text.as_str()) {
-                    LadderVerdict::Closed {
-                        strategy: LadderStrategy::Reliable,
-                        witness: Text::from(format!(
-                            "reliable-trivial-tautology: {} (decided syntactically; cross-solver agreement vacuous)",
-                            rule
-                        )),
-                        elapsed_ms: 0,
-                    }
-                } else {
-                    LadderVerdict::DispatchPending {
-                        strategy: LadderStrategy::Reliable,
-                        note: Text::from(
-                            "V1: thorough + cross-solver agreement (Z3 ∧ CVC5 must both UNSAT)",
-                        ),
-                    }
+                LadderVerdict::DispatchPending {
+                    strategy: LadderStrategy::Reliable,
+                    note: Text::from(
+                        "V1: thorough + cross-solver agreement (Z3 ∧ CVC5 must both UNSAT)",
+                    ),
                 }
             }
             LadderStrategy::Certified => {
@@ -868,103 +792,50 @@ impl LadderDispatcher for DefaultLadderDispatcher {
                 {
                     return verdict;
                 }
-                if let Some(rule) = trivial_tautology_rule(obligation.obligation_text.as_str()) {
-                    LadderVerdict::Closed {
-                        strategy: LadderStrategy::Certified,
-                        witness: Text::from(format!(
-                            "certified-trivial-tautology: {} (trivial cert; kernel-re-checkable)",
-                            rule
-                        )),
-                        elapsed_ms: 0,
-                    }
-                } else {
-                    LadderVerdict::DispatchPending {
-                        strategy: LadderStrategy::Certified,
-                        note: Text::from(
-                            "V1: reliable + SmtCertificate materialisation + kernel re-check + multi-format export",
-                        ),
-                    }
+                LadderVerdict::DispatchPending {
+                    strategy: LadderStrategy::Certified,
+                    note: Text::from(
+                        "V1: reliable + SmtCertificate materialisation + kernel re-check + multi-format export",
+                    ),
                 }
             }
             LadderStrategy::CoherentStatic => {
-                // #115 hardening — when the obligation carries an
-                // ε-claim, route through the real α/ε dispatcher:
-                // α via kernel/SMT (Certified-grade), ε via the
-                // symbolic claim text. Falls back to the trivial-
-                // tautology decider for back-compat when no claim.
                 if let Some(verdict) =
                     dispatch_coherent_via_alpha_epsilon(obligation, LadderStrategy::CoherentStatic)
                 {
                     return verdict;
                 }
-                if let Some(rule) = trivial_tautology_rule(obligation.obligation_text.as_str()) {
-                    LadderVerdict::Closed {
-                        strategy: LadderStrategy::CoherentStatic,
-                        witness: Text::from(format!(
-                            "coherent-static-trivial-tautology: {} (vacuous α-cert; symbolic ε-claim trivial)",
-                            rule
-                        )),
-                        elapsed_ms: 0,
-                    }
-                } else {
-                    LadderVerdict::DispatchPending {
-                        strategy: LadderStrategy::CoherentStatic,
-                        note: Text::from(
-                            "V1: α-cert + symbolic ε-claim (Coherent verification weak)",
-                        ),
-                    }
+                LadderVerdict::DispatchPending {
+                    strategy: LadderStrategy::CoherentStatic,
+                    note: Text::from(
+                        "V1: α-cert + symbolic ε-claim (Coherent verification weak)",
+                    ),
                 }
             }
             LadderStrategy::CoherentRuntime => {
-                // #115 hardening — α via kernel/SMT, ε deferred to
-                // runtime monitor when flagged in the claim.
                 if let Some(verdict) =
                     dispatch_coherent_via_alpha_epsilon(obligation, LadderStrategy::CoherentRuntime)
                 {
                     return verdict;
                 }
-                if let Some(rule) = trivial_tautology_rule(obligation.obligation_text.as_str()) {
-                    LadderVerdict::Closed {
-                        strategy: LadderStrategy::CoherentRuntime,
-                        witness: Text::from(format!(
-                            "coherent-runtime-trivial-tautology: {} (vacuous α-cert; ε-monitor obligation trivial)",
-                            rule
-                        )),
-                        elapsed_ms: 0,
-                    }
-                } else {
-                    LadderVerdict::DispatchPending {
-                        strategy: LadderStrategy::CoherentRuntime,
-                        note: Text::from(
-                            "V1: α-cert + runtime ε-monitor via core.action.coherence_monitor",
-                        ),
-                    }
+                LadderVerdict::DispatchPending {
+                    strategy: LadderStrategy::CoherentRuntime,
+                    note: Text::from(
+                        "V1: α-cert + runtime ε-monitor via core.action.coherence_monitor",
+                    ),
                 }
             }
             LadderStrategy::Coherent => {
-                // #115 hardening — α via kernel/SMT, ε via kernel
-                // re-check on `claim_term`. Strict bidirectional.
                 if let Some(verdict) =
                     dispatch_coherent_via_alpha_epsilon(obligation, LadderStrategy::Coherent)
                 {
                     return verdict;
                 }
-                if let Some(rule) = trivial_tautology_rule(obligation.obligation_text.as_str()) {
-                    LadderVerdict::Closed {
-                        strategy: LadderStrategy::Coherent,
-                        witness: Text::from(format!(
-                            "coherent-trivial-tautology: {} (vacuous α/ε bidirectional check; no certs to bind)",
-                            rule
-                        )),
-                        elapsed_ms: 0,
-                    }
-                } else {
-                    LadderVerdict::DispatchPending {
-                        strategy: LadderStrategy::Coherent,
-                        note: Text::from(
-                            "V1: α/ε bidirectional check (kernel re-checks both certs)",
-                        ),
-                    }
+                LadderVerdict::DispatchPending {
+                    strategy: LadderStrategy::Coherent,
+                    note: Text::from(
+                        "V1: α/ε bidirectional check (kernel re-checks both certs)",
+                    ),
                 }
             }
             LadderStrategy::Synthesize => LadderVerdict::DispatchPending {
@@ -978,19 +849,24 @@ impl LadderDispatcher for DefaultLadderDispatcher {
 
     fn implementation_status(&self, strategy: LadderStrategy) -> LadderImplStatus {
         match strategy {
+            // Runtime always fires CBGR assertions at call site.
             LadderStrategy::Runtime => LadderImplStatus::Implemented,
-            LadderStrategy::Static => LadderImplStatus::Implemented,
-            LadderStrategy::Fast => LadderImplStatus::Implemented,
-            LadderStrategy::ComplexityTyped => LadderImplStatus::Implemented,
-            LadderStrategy::Formal => LadderImplStatus::Implemented,
-            LadderStrategy::Proof => LadderImplStatus::Implemented,
-            LadderStrategy::Thorough => LadderImplStatus::Implemented,
-            LadderStrategy::Reliable => LadderImplStatus::Implemented,
-            LadderStrategy::Certified => LadderImplStatus::Implemented,
-            LadderStrategy::CoherentStatic => LadderImplStatus::Implemented,
-            LadderStrategy::CoherentRuntime => LadderImplStatus::Implemented,
-            LadderStrategy::Coherent => LadderImplStatus::Implemented,
-            LadderStrategy::Synthesize => LadderImplStatus::Pending,
+            // Static dataflow/CBGR analysis is not yet wired into DefaultLadderDispatcher.
+            LadderStrategy::Static => LadderImplStatus::Pending,
+            // Payload-gated real dispatch (returns DispatchPending without typed payloads).
+            LadderStrategy::Fast
+            | LadderStrategy::Formal
+            | LadderStrategy::Proof
+            | LadderStrategy::Reliable
+            | LadderStrategy::CoherentStatic
+            | LadderStrategy::CoherentRuntime
+            | LadderStrategy::Coherent => LadderImplStatus::Fallback,
+            // Stratum checking, termination/frame, cert materialization, and inverse search
+            // are not yet enforced end-to-end.
+            LadderStrategy::ComplexityTyped
+            | LadderStrategy::Thorough
+            | LadderStrategy::Certified
+            | LadderStrategy::Synthesize => LadderImplStatus::Pending,
         }
     }
 }
@@ -999,9 +875,8 @@ impl LadderDispatcher for DefaultLadderDispatcher {
 // trivial_tautology_rule — syntactic decider (#110 hardening)
 // =============================================================================
 
-/// Recognise structurally-trivial tautologies and return the rule
-/// name that admitted the obligation. Returns `None` for shapes
-/// that need a real solver / kernel.
+/// Recognise structurally-trivial syntactic tautologies for diagnostic
+/// classification. Returns `None` for shapes that need a real solver / kernel.
 ///
 /// The decidable subset:
 ///
@@ -1009,12 +884,11 @@ impl LadderDispatcher for DefaultLadderDispatcher {
 ///  * `~False` / `¬⊥` — negation of bottom
 ///  * `x = x` / `x ≡ x` — textual reflexivity
 ///  * `P -> P` / `P → P` — textual identity-implication
-///  * `Path A x x` — reflexive path
 ///
-/// Any whitespace-trimmed obligation matching one of these shapes
-/// admits at the Fast / Proof strategy without invoking a backend.
-/// The witness identifier records which rule fired so audit reports
-/// can distinguish trivial admissions from full-solver verdicts.
+/// Cubical `Path` terms are intentionally NOT matched by string splitting
+/// (a naive last-two-tokens check unsoundly accepted `"Path Int (x + 1) 1"`).
+/// Furthermore, this helper is NEVER used by [`DefaultLadderDispatcher`] to
+/// close `@verify(formal|proof|thorough|reliable|certified|coherent*)`.
 pub fn trivial_tautology_rule(obligation_text: &str) -> Option<&'static str> {
     let s = obligation_text.trim();
     if s.is_empty() {
@@ -1046,16 +920,6 @@ pub fn trivial_tautology_rule(obligation_text: &str) -> Option<&'static str> {
             if !l.is_empty() && l == r {
                 return Some("identity-implication");
             }
-        }
-    }
-    // Reflexive path: `Path A x x` — last two tokens equal.
-    if s.starts_with("Path") {
-        let tokens: Vec<&str> = s
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .filter(|t| !t.is_empty())
-            .collect();
-        if tokens.len() >= 4 && tokens[tokens.len() - 1] == tokens[tokens.len() - 2] {
-            return Some("reflexive-path");
         }
     }
     None
@@ -1097,24 +961,24 @@ pub fn dispatch_proof_via_kernel(
     let started = std::time::Instant::now();
     let ctx = verum_kernel::Context::new();
 
-    let outcome = match &obligation.expected_type {
-        Maybe::Some(expected) => {
-            // Strict mode: term must inhabit `expected` under
-            // β-/ι-/δ-aware definitional comparison.
-            verum_kernel::verify_full(&ctx, term, expected, registry)
-                .map(|_| Text::from("kernel-verify-full: term inhabits expected type"))
-        }
+    // ARH-008: Proof/thorough/reliable/certified/coherent kernel re-check MUST
+    // verify `core_term : expected_type` via `verify_full`. Bare well-typedness
+    // without checking the goal type can never discharge a proof obligation.
+    let expected = match &obligation.expected_type {
+        Maybe::Some(expected) => expected,
         Maybe::None => {
-            // Lenient mode: well-typedness only. The inferred type
-            // travels in the witness so consumers can inspect.
-            verum_kernel::infer(&ctx, term, registry).map(|inferred| {
-                Text::from(format!(
-                    "kernel-infer: well-typed, inferred shape {:?}",
-                    verum_kernel::shape_of(&inferred)
-                ))
-            })
+            return Some(LadderVerdict::Open {
+                strategy,
+                reason: Text::from(
+                    "kernel rejected: expected_type is required to verify the goal type \
+                     (bare well-typedness cannot close a proof obligation)",
+                ),
+            });
         }
     };
+
+    let outcome = verum_kernel::verify_full(&ctx, term, expected, registry)
+        .map(|_| Text::from("kernel-verify-full: term inhabits expected type"));
 
     let elapsed_ms = started.elapsed().as_millis() as u64;
 
@@ -1283,30 +1147,31 @@ pub fn dispatch_coherent_via_alpha_epsilon(
     let started = std::time::Instant::now();
 
     // -- α-side discharge --------------------------------------------
-    // Try the kernel re-check first; then SMT solver; if neither has
-    // a typed payload, treat the α-side as trivially-discharged when
-    // the obligation_text is a trivial tautology, otherwise fail.
+    // Must discharge via real kernel re-check (with expected_type) or real
+    // SMT solver. Never accepts text-only trivial tautologies on α-side.
     let alpha_outcome = (|| -> Result<Text, Text> {
-        if let Some(LadderVerdict::Closed { witness, .. }) =
-            dispatch_proof_via_kernel(obligation, strategy)
-        {
-            return Ok(witness);
+        if let Some(verdict) = dispatch_proof_via_kernel(obligation, strategy) {
+            return match verdict {
+                LadderVerdict::Closed { witness, .. } => Ok(witness),
+                LadderVerdict::Open { reason, .. } => Err(reason),
+                LadderVerdict::DispatchPending { note, .. } => Err(note),
+                LadderVerdict::Timeout { budget_ms, .. } => {
+                    Err(Text::from(format!("kernel timed out after {}ms", budget_ms)))
+                }
+            };
         }
-        if let Some(LadderVerdict::Closed { witness, .. }) =
-            dispatch_via_smt_solver(obligation, strategy)
-        {
-            return Ok(witness);
-        }
-        if let Some(LadderVerdict::Open { reason, .. }) =
-            dispatch_proof_via_kernel(obligation, strategy)
-        {
-            return Err(reason);
-        }
-        if let Some(rule) = trivial_tautology_rule(obligation.obligation_text.as_str()) {
-            return Ok(Text::from(format!("alpha-trivial-tautology: {}", rule)));
+        if let Some(verdict) = dispatch_via_smt_solver(obligation, strategy) {
+            return match verdict {
+                LadderVerdict::Closed { witness, .. } => Ok(witness),
+                LadderVerdict::Open { reason, .. } => Err(reason),
+                LadderVerdict::DispatchPending { note, .. } => Err(note),
+                LadderVerdict::Timeout { budget_ms, .. } => {
+                    Err(Text::from(format!("smt timed out after {}ms", budget_ms)))
+                }
+            };
         }
         Err(Text::from(
-            "α-side discharge: no typed payload, no trivial admission",
+            "α-side discharge: typed kernel payload (core_term + expected_type + axiom_registry) or ast_assertions required",
         ))
     })();
 
@@ -1758,17 +1623,25 @@ mod tests {
     }
 
     #[test]
-    fn static_dispatches_to_closed() {
+    fn static_returns_dispatch_pending_without_analysis() {
+        // ARH-008: Static must not unconditionally return Closed without running
+        // a real dataflow/CBGR analysis.
         let d = DefaultLadderDispatcher::new();
         let v = d.dispatch(&obligation(LadderStrategy::Static));
-        assert!(v.is_closed());
+        assert!(
+            matches!(v, LadderVerdict::DispatchPending { .. }),
+            "Static without wired analysis must return DispatchPending, got {:?}",
+            v
+        );
     }
 
     #[test]
     fn pending_strategies_return_dispatch_pending() {
         let d = DefaultLadderDispatcher::new();
         for &s in &[
+            LadderStrategy::Static,
             LadderStrategy::Fast,
+            LadderStrategy::ComplexityTyped,
             LadderStrategy::Formal,
             LadderStrategy::Proof,
             LadderStrategy::Thorough,
@@ -1805,10 +1678,14 @@ mod tests {
     }
 
     #[test]
-    fn implementation_status_runtime_static_implemented() {
+    fn implementation_status_honestly_reports_runtime_implemented_and_static_pending() {
         let d = DefaultLadderDispatcher::new();
         assert!(d.implements(LadderStrategy::Runtime));
-        assert!(d.implements(LadderStrategy::Static));
+        assert!(!d.implements(LadderStrategy::Static));
+        assert_eq!(
+            d.implementation_status(LadderStrategy::Static),
+            LadderImplStatus::Pending
+        );
     }
 
     // ----- ν-monotonicity invariant -----
@@ -1889,12 +1766,13 @@ mod tests {
     }
 
     #[test]
-    fn trivial_decider_admits_reflexive_path() {
-        assert_eq!(trivial_tautology_rule("Path A x x"), Some("reflexive-path"));
-        assert_eq!(
-            trivial_tautology_rule("Path Nat zero zero"),
-            Some("reflexive-path")
-        );
+    fn trivial_decider_rejects_path_token_shortcut() {
+        // ARH-008: string-matching `"Path ..."` last-two-tokens was unsound
+        // (it accepted `"Path Int (x + 1) 1"` as reflexive!). Path obligations
+        // must be checked by the kernel, never by token splitting.
+        assert_eq!(trivial_tautology_rule("Path Int (x + 1) 1"), None);
+        assert_eq!(trivial_tautology_rule("Path A x x"), None);
+        assert_eq!(trivial_tautology_rule("Path Nat zero zero"), None);
     }
 
     #[test]
@@ -1911,23 +1789,41 @@ mod tests {
 
     #[test]
     fn trivial_decider_rejects_non_trivial_shapes() {
-        for s in ["x = y", "P -> Q", "Path A x y", "False", ""] {
+        for s in ["x = y", "P -> Q", "Path A x y", "Path Int (x + 1) 1", "False", ""] {
             assert_eq!(trivial_tautology_rule(s), None, "expected None for `{}`", s);
         }
     }
 
     #[test]
-    fn fast_strategy_admits_trivial_tautology() {
+    fn text_only_true_or_path_never_closes_formal_through_coherent() {
+        // ARH-008: bare text strings like `"true"`, `"True"`, `"x = x"`, or
+        // `"Path Int (x + 1) 1"` must NEVER close strategies above Runtime
+        // without a real SMT or kernel-checked payload.
         let d = DefaultLadderDispatcher::new();
-        let v = d.dispatch(&obligation_with_text(LadderStrategy::Fast, "x = x"));
-        match v {
-            LadderVerdict::Closed {
-                strategy, witness, ..
-            } => {
-                assert_eq!(strategy, LadderStrategy::Fast);
-                assert!(witness.as_str().contains("textual-reflexivity"));
+        let strategies = [
+            LadderStrategy::Static,
+            LadderStrategy::Fast,
+            LadderStrategy::ComplexityTyped,
+            LadderStrategy::Formal,
+            LadderStrategy::Proof,
+            LadderStrategy::Thorough,
+            LadderStrategy::Reliable,
+            LadderStrategy::Certified,
+            LadderStrategy::CoherentStatic,
+            LadderStrategy::CoherentRuntime,
+            LadderStrategy::Coherent,
+        ];
+        for strategy in strategies {
+            for text in ["true", "True", "x = x", "Path A x x", "Path Int (x + 1) 1"] {
+                let v = d.dispatch(&obligation_with_text(strategy, text));
+                assert!(
+                    matches!(v, LadderVerdict::DispatchPending { .. }),
+                    "{:?} must return DispatchPending on text-only `{}`; got {:?}",
+                    strategy,
+                    text,
+                    v
+                );
             }
-            other => panic!("expected Closed, got {:?}", other),
         }
     }
 
@@ -1936,97 +1832,6 @@ mod tests {
         let d = DefaultLadderDispatcher::new();
         let v = d.dispatch(&obligation_with_text(LadderStrategy::Fast, "x + y > 0"));
         assert!(matches!(v, LadderVerdict::DispatchPending { .. }));
-    }
-
-    #[test]
-    fn proof_strategy_admits_trivial_tautology() {
-        let d = DefaultLadderDispatcher::new();
-        let v = d.dispatch(&obligation_with_text(LadderStrategy::Proof, "True"));
-        match v {
-            LadderVerdict::Closed {
-                strategy, witness, ..
-            } => {
-                assert_eq!(strategy, LadderStrategy::Proof);
-                assert!(witness.as_str().contains("top-constant"));
-            }
-            other => panic!("expected Closed, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn complexity_typed_and_formal_admit_trivial_tautology() {
-        // Both lift the Fast accept set per the monotone backbone.
-        let d = DefaultLadderDispatcher::new();
-        for strategy in [LadderStrategy::ComplexityTyped, LadderStrategy::Formal] {
-            let v = d.dispatch(&obligation_with_text(strategy, "Path A x x"));
-            assert!(
-                matches!(v, LadderVerdict::Closed { .. }),
-                "{:?} should admit reflexive path, got {:?}",
-                strategy,
-                v
-            );
-        }
-    }
-
-    #[test]
-    fn task_110_implementation_status_satisfies_monotonicity_after_extension() {
-        // Pin: extending Fast / ComplexityTyped / Formal / Proof to
-        // Implemented preserves the strict-ν-monotonicity invariant.
-        let d = DefaultLadderDispatcher::new();
-        verify_monotonicity(&d).expect("monotonicity must hold");
-    }
-
-    // -- Thorough / Reliable / Certified extension (#111) ---------------
-
-    #[test]
-    fn thorough_strategy_admits_trivial_tautology() {
-        let d = DefaultLadderDispatcher::new();
-        let v = d.dispatch(&obligation_with_text(LadderStrategy::Thorough, "x = x"));
-        match v {
-            LadderVerdict::Closed {
-                strategy, witness, ..
-            } => {
-                assert_eq!(strategy, LadderStrategy::Thorough);
-                assert!(witness.as_str().contains("textual-reflexivity"));
-                assert!(witness.as_str().contains("decreases/invariant/frame"));
-            }
-            other => panic!("expected Closed, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn reliable_strategy_admits_trivial_tautology() {
-        let d = DefaultLadderDispatcher::new();
-        let v = d.dispatch(&obligation_with_text(LadderStrategy::Reliable, "True"));
-        match v {
-            LadderVerdict::Closed {
-                strategy, witness, ..
-            } => {
-                assert_eq!(strategy, LadderStrategy::Reliable);
-                assert!(witness.as_str().contains("top-constant"));
-                assert!(witness.as_str().contains("cross-solver agreement"));
-            }
-            other => panic!("expected Closed, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn certified_strategy_admits_trivial_tautology() {
-        let d = DefaultLadderDispatcher::new();
-        let v = d.dispatch(&obligation_with_text(
-            LadderStrategy::Certified,
-            "Path A x x",
-        ));
-        match v {
-            LadderVerdict::Closed {
-                strategy, witness, ..
-            } => {
-                assert_eq!(strategy, LadderStrategy::Certified);
-                assert!(witness.as_str().contains("reflexive-path"));
-                assert!(witness.as_str().contains("trivial cert"));
-            }
-            other => panic!("expected Closed, got {:?}", other),
-        }
     }
 
     #[test]
@@ -2044,72 +1849,6 @@ mod tests {
                 strategy,
                 v
             );
-        }
-    }
-
-    #[test]
-    fn task_111_implementation_status_now_covers_first_nine_strata() {
-        // Pin (post-#112 update): trivial-decider extends to the
-        // full 12-strategy backbone.
-        let d = DefaultLadderDispatcher::new();
-        verify_monotonicity(&d).expect("monotonicity must hold");
-    }
-
-    // -- Coherent triplet extension (#112) ------------------------------
-
-    #[test]
-    fn coherent_static_admits_trivial_tautology() {
-        let d = DefaultLadderDispatcher::new();
-        let v = d.dispatch(&obligation_with_text(
-            LadderStrategy::CoherentStatic,
-            "x = x",
-        ));
-        match v {
-            LadderVerdict::Closed {
-                strategy, witness, ..
-            } => {
-                assert_eq!(strategy, LadderStrategy::CoherentStatic);
-                assert!(witness.as_str().contains("textual-reflexivity"));
-                assert!(witness.as_str().contains("vacuous α-cert"));
-            }
-            other => panic!("expected Closed, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn coherent_runtime_admits_trivial_tautology() {
-        let d = DefaultLadderDispatcher::new();
-        let v = d.dispatch(&obligation_with_text(
-            LadderStrategy::CoherentRuntime,
-            "True",
-        ));
-        match v {
-            LadderVerdict::Closed {
-                strategy, witness, ..
-            } => {
-                assert_eq!(strategy, LadderStrategy::CoherentRuntime);
-                assert!(witness.as_str().contains("ε-monitor"));
-            }
-            other => panic!("expected Closed, got {:?}", other),
-        }
-    }
-
-    #[test]
-    fn coherent_admits_trivial_tautology() {
-        let d = DefaultLadderDispatcher::new();
-        let v = d.dispatch(&obligation_with_text(
-            LadderStrategy::Coherent,
-            "Path A x x",
-        ));
-        match v {
-            LadderVerdict::Closed {
-                strategy, witness, ..
-            } => {
-                assert_eq!(strategy, LadderStrategy::Coherent);
-                assert!(witness.as_str().contains("reflexive-path"));
-                assert!(witness.as_str().contains("α/ε bidirectional"));
-            }
-            other => panic!("expected Closed, got {:?}", other),
         }
     }
 
@@ -2201,11 +1940,12 @@ mod tests {
 
     #[test]
     fn proof_strategy_kernel_rejects_unbound_var() {
-        // Unbound variable + empty registry: kernel must reject.
+        // Unbound variable + empty registry: kernel must reject even with expected_type.
         let registry = std::sync::Arc::new(verum_kernel::AxiomRegistry::new());
         let term = verum_kernel::CoreTerm::Var(Text::from("nonexistent"));
         let o = LadderObligation::text("thm.x", LadderStrategy::Proof, "irrelevant")
-            .with_core_term(term, registry);
+            .with_core_term(term, registry)
+            .with_expected_type(type_zero());
         let v = DefaultLadderDispatcher::new().dispatch(&o);
         match v {
             LadderVerdict::Open { strategy, reason } => {
@@ -2217,20 +1957,32 @@ mod tests {
     }
 
     #[test]
-    fn proof_strategy_falls_back_to_trivial_decider_when_no_typed_payload() {
-        // Without `core_term` + `axiom_registry`, the strategy falls
-        // back to the trivial-tautology decider per the V0 path.
+    fn proof_strategy_kernel_rejects_missing_expected_type() {
+        // ARH-008: even when core_term is well-typed, omitting expected_type
+        // must NEVER return Closed (bare well-typedness does not prove a goal).
+        let registry = registry_with("axiom_x", type_zero());
+        let term = axiom_term("axiom_x", type_zero());
+        let o = LadderObligation::text("thm.x", LadderStrategy::Proof, "irrelevant")
+            .with_core_term(term, registry);
+        let v = DefaultLadderDispatcher::new().dispatch(&o);
+        match v {
+            LadderVerdict::Open { strategy, reason } => {
+                assert_eq!(strategy, LadderStrategy::Proof);
+                assert!(reason.as_str().contains("expected_type"));
+            }
+            other => panic!("expected Open (missing expected_type), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn proof_strategy_dispatch_pending_when_no_typed_payload() {
         let v = DefaultLadderDispatcher::new()
             .dispatch(&obligation_with_text(LadderStrategy::Proof, "True"));
-        match v {
-            LadderVerdict::Closed {
-                strategy, witness, ..
-            } => {
-                assert_eq!(strategy, LadderStrategy::Proof);
-                assert!(witness.as_str().contains("trivial-tautology"));
-            }
-            other => panic!("expected Closed (trivial), got {:?}", other),
-        }
+        assert!(
+            matches!(v, LadderVerdict::DispatchPending { .. }),
+            "Proof without typed payload must return DispatchPending, got {:?}",
+            v
+        );
     }
 
     #[test]
@@ -2242,8 +1994,8 @@ mod tests {
 
     #[test]
     fn thorough_reliable_certified_use_kernel_re_check_when_typed() {
-        // The strata above Proof on the backbone must admit any
-        // typed obligation Proof admits (monotone lift).
+        // The strata above Proof on the backbone admit typed obligations
+        // when core_term inhabits expected_type under kernel verify_full.
         let registry = registry_with("axiom_y", type_zero());
         for strategy in [
             LadderStrategy::Thorough,
@@ -2252,11 +2004,12 @@ mod tests {
         ] {
             let term = axiom_term("axiom_y", type_zero());
             let o = LadderObligation::text("thm.y", strategy, "irrelevant")
-                .with_core_term(term, registry.clone());
+                .with_core_term(term, registry.clone())
+                .with_expected_type(type_zero());
             let v = DefaultLadderDispatcher::new().dispatch(&o);
             assert!(
                 matches!(v, LadderVerdict::Closed { .. }),
-                "{:?} should close on well-typed axiom reference; got {:?}",
+                "{:?} should close on kernel-verified (term, expected_type); got {:?}",
                 strategy,
                 v
             );
@@ -2264,12 +2017,12 @@ mod tests {
     }
 
     #[test]
-    fn task_113_typed_payload_is_opt_in_back_compat() {
-        // Pin: V0 callers passing only obligation_text continue to
-        // work unchanged. Typed payload is opt-in.
+    fn task_113_text_only_static_is_honestly_pending() {
+        // ARH-008: text-only Static obligations return DispatchPending until
+        // dataflow/CBGR static analysis is wired in.
         let v = DefaultLadderDispatcher::new()
             .dispatch(&obligation_with_text(LadderStrategy::Static, "x = x"));
-        assert!(matches!(v, LadderVerdict::Closed { .. }));
+        assert!(matches!(v, LadderVerdict::DispatchPending { .. }));
     }
 
     #[test]
@@ -2332,11 +2085,14 @@ mod tests {
     // -- Coherent α/ε dispatch (#115) ----------------------------------
 
     #[test]
-    fn coherent_static_admits_with_symbolic_epsilon_claim() {
-        // Trivial α (textual reflexivity) + non-empty ε-claim
+    fn coherent_static_admits_with_typed_alpha_and_symbolic_epsilon_claim() {
+        // Typed α-side (core_term + expected_type) + non-empty ε-claim
         // → CoherentStatic admits both sides.
+        let registry = registry_with("alpha_axiom", type_zero());
         let claim = EpsilonClaim::symbolic("foo:42", "monitor_invariant_holds");
-        let o = LadderObligation::text("thm.coh", LadderStrategy::CoherentStatic, "x = x")
+        let o = LadderObligation::text("thm.coh", LadderStrategy::CoherentStatic, "irrelevant")
+            .with_core_term(axiom_term("alpha_axiom", type_zero()), registry)
+            .with_expected_type(type_zero())
             .with_epsilon_claim(claim);
         let v = DefaultLadderDispatcher::new().dispatch(&o);
         match v {
@@ -2355,8 +2111,11 @@ mod tests {
 
     #[test]
     fn coherent_static_rejects_with_empty_epsilon_claim() {
+        let registry = registry_with("alpha_axiom", type_zero());
         let claim = EpsilonClaim::symbolic("foo:42", "");
-        let o = LadderObligation::text("thm.coh", LadderStrategy::CoherentStatic, "x = x")
+        let o = LadderObligation::text("thm.coh", LadderStrategy::CoherentStatic, "irrelevant")
+            .with_core_term(axiom_term("alpha_axiom", type_zero()), registry)
+            .with_expected_type(type_zero())
             .with_epsilon_claim(claim);
         let v = DefaultLadderDispatcher::new().dispatch(&o);
         match v {
@@ -2368,9 +2127,12 @@ mod tests {
     }
 
     #[test]
-    fn coherent_runtime_admits_with_runtime_monitor_flag() {
+    fn coherent_runtime_admits_with_typed_alpha_and_runtime_monitor_flag() {
+        let registry = registry_with("alpha_axiom", type_zero());
         let claim = EpsilonClaim::runtime("foo:42", "runtime_invariant");
-        let o = LadderObligation::text("thm.coh", LadderStrategy::CoherentRuntime, "True")
+        let o = LadderObligation::text("thm.coh", LadderStrategy::CoherentRuntime, "irrelevant")
+            .with_core_term(axiom_term("alpha_axiom", type_zero()), registry)
+            .with_expected_type(type_zero())
             .with_epsilon_claim(claim);
         let v = DefaultLadderDispatcher::new().dispatch(&o);
         match v {
@@ -2391,8 +2153,11 @@ mod tests {
     #[test]
     fn coherent_runtime_rejects_static_only_claim() {
         // CoherentRuntime requires runtime_monitor=true.
+        let registry = registry_with("alpha_axiom", type_zero());
         let claim = EpsilonClaim::symbolic("foo:42", "static_invariant");
-        let o = LadderObligation::text("thm.coh", LadderStrategy::CoherentRuntime, "True")
+        let o = LadderObligation::text("thm.coh", LadderStrategy::CoherentRuntime, "irrelevant")
+            .with_core_term(axiom_term("alpha_axiom", type_zero()), registry)
+            .with_expected_type(type_zero())
             .with_epsilon_claim(claim);
         let v = DefaultLadderDispatcher::new().dispatch(&o);
         match v {
@@ -2405,13 +2170,14 @@ mod tests {
 
     #[test]
     fn coherent_strict_admits_with_typed_claim_term_and_registry() {
-        // Strict Coherent: ε-side runs kernel re-check on
-        // `claim_term`. Need both registry and a well-typed term.
+        // Strict Coherent: α-side requires expected_type and ε-side runs
+        // kernel re-check on `claim_term`.
         let registry = registry_with("eps_axiom", type_zero());
         let claim = EpsilonClaim::symbolic("foo:42", "strict_check")
             .with_claim_term(axiom_term("eps_axiom", type_zero()));
-        let o = LadderObligation::text("thm.coh", LadderStrategy::Coherent, "True")
+        let o = LadderObligation::text("thm.coh", LadderStrategy::Coherent, "irrelevant")
             .with_core_term(axiom_term("eps_axiom", type_zero()), registry)
+            .with_expected_type(type_zero())
             .with_epsilon_claim(claim);
         let v = DefaultLadderDispatcher::new().dispatch(&o);
         match v {
@@ -2432,8 +2198,11 @@ mod tests {
     fn coherent_strict_rejects_without_claim_term() {
         // Coherent strict needs `epsilon_claim.claim_term` — symbolic
         // claim alone is insufficient.
+        let registry = registry_with("alpha_axiom", type_zero());
         let claim = EpsilonClaim::symbolic("foo:42", "no_typed_claim");
-        let o = LadderObligation::text("thm.coh", LadderStrategy::Coherent, "True")
+        let o = LadderObligation::text("thm.coh", LadderStrategy::Coherent, "irrelevant")
+            .with_core_term(axiom_term("alpha_axiom", type_zero()), registry)
+            .with_expected_type(type_zero())
             .with_epsilon_claim(claim);
         let v = DefaultLadderDispatcher::new().dispatch(&o);
         match v {
@@ -2449,19 +2218,18 @@ mod tests {
     }
 
     #[test]
-    fn coherent_falls_back_to_trivial_decider_without_claim() {
-        // When no ε-claim is attached, the Coherent triplet falls
-        // through to the trivial-decider for V0 back-compat.
+    fn coherent_returns_dispatch_pending_without_claim() {
+        // ARH-008: without an ε-claim and typed α-payload, Coherent strategies
+        // never close on text strings like `"x = x"`.
         let v = DefaultLadderDispatcher::new().dispatch(&obligation_with_text(
             LadderStrategy::CoherentStatic,
             "x = x",
         ));
-        match v {
-            LadderVerdict::Closed { witness, .. } => {
-                assert!(witness.as_str().contains("trivial-tautology"));
-            }
-            other => panic!("expected Closed (trivial), got {:?}", other),
-        }
+        assert!(
+            matches!(v, LadderVerdict::DispatchPending { .. }),
+            "CoherentStatic without ε-claim must return DispatchPending, got {:?}",
+            v
+        );
     }
 
     // -- Pre-computed kernel re-check outcome (#118) --------------------
@@ -2576,20 +2344,24 @@ mod tests {
     }
 
     #[test]
-    fn task_115_full_backbone_real_dispatch_complete() {
-        // Pin the architectural completion: every backbone strategy
-        // has a real-dispatch path (kernel / SMT / α-ε) when the
-        // appropriate typed payload is supplied. No strategy is
-        // pure trivial-decider any more.
-        // Static / Runtime are non-SMT; they're admitted unconditionally.
+    fn honest_implementation_status_preserves_monotonicity() {
+        // ARH-008: only Runtime is unconditionally Implemented; Static and
+        // unimplemented stricter strategies honestly report Pending/Fallback
+        // so the Implemented set remains a downward-closed initial segment.
         let d = DefaultLadderDispatcher::new();
-        for s in LadderStrategy::backbone() {
-            assert!(
-                matches!(d.implementation_status(s), LadderImplStatus::Implemented),
-                "{:?} should be Implemented",
-                s
-            );
-        }
+        verify_monotonicity(&d).expect("monotonicity must hold");
+        assert_eq!(
+            d.implementation_status(LadderStrategy::Runtime),
+            LadderImplStatus::Implemented
+        );
+        assert_eq!(
+            d.implementation_status(LadderStrategy::Static),
+            LadderImplStatus::Pending
+        );
+        assert_eq!(
+            d.implementation_status(LadderStrategy::Synthesize),
+            LadderImplStatus::Pending
+        );
     }
 
     #[test]
@@ -2648,20 +2420,9 @@ mod tests {
     }
 
     #[test]
-    fn task_112_full_backbone_covered_for_trivial_subset() {
-        // Pin: every backbone strategy (12 of 13; Synthesize is the
-        // off-backbone orthogonal slot) Implements the trivial-
-        // tautology subset. Synthesize stays Pending — it's the
-        // inverse-search slot, not a verification dispatcher.
+    fn synthesize_stays_pending_and_monotonicity_holds() {
         let d = DefaultLadderDispatcher::new();
         verify_monotonicity(&d).expect("monotonicity must hold");
-        for s in LadderStrategy::backbone() {
-            assert!(
-                matches!(d.implementation_status(s), LadderImplStatus::Implemented),
-                "backbone strategy {:?} should be Implemented after #112",
-                s
-            );
-        }
         assert!(
             matches!(
                 d.implementation_status(LadderStrategy::Synthesize),
