@@ -55,7 +55,7 @@ implement<T: Clone> Cell<T> {
 
     /// Get a copy of the contained value.
     @inline(always)
-    public fn get(&self) -> T {
+    public fn get(@noescape &self) -> T {
         self.value.clone()
     }
 
@@ -158,14 +158,14 @@ implement<T: Clone + Display> Display for Cell<T> {
 // RefCell<T> - Single-threaded interior mutability with dynamic borrow checking
 // =============================================================================
 
-/// Borrow state for RefCell.
-///
-
-/// Tracks the number of active borrows:
-/// - 0: no borrows
-/// - positive: number of shared (&T) borrows
-/// - -1: exclusive (&mut T) borrow active
 type BorrowState is { count: Int };
+
+implement BorrowState {
+    fn set(&self, count: Int) {
+        // SAFETY: this private counter is single-threaded and never borrowed by a caller.
+        unsafe { *(&self.count as *const Int as *mut Int) = count; }
+    }
+}
 
 /// A mutable memory location with dynamically checked borrow rules.
 ///
@@ -190,6 +190,7 @@ type BorrowState is { count: Int };
 /// ```
 public type RefCell<T> is {
     value: T,
+    // Positive counts are live readers. The sole writer holds -1.
     borrow_state: BorrowState,
 };
 
@@ -204,13 +205,13 @@ public type BorrowMutError is {
 };
 
 /// RAII guard for shared borrows from RefCell.
-public type Ref<T> is {
+public type affine Ref<T> is {
     value: &T,
     state: &BorrowState,
 };
 
 /// RAII guard for exclusive borrows from RefCell.
-public type RefMut<T> is {
+public type affine RefMut<T> is {
     value: &mut T,
     state: &BorrowState,
 };
@@ -230,14 +231,9 @@ implement<T> RefCell<T> {
 
     /// Panics if a mutable borrow is currently active.
     public fn borrow(&self) -> Ref<T> {
-        if self.borrow_state.count < 0 {
-            panic("already mutably borrowed");
-        }
-        // Increment borrow count
-        @vbc(REFCELL_BORROW, self);
-        Ref {
-            value: &self.value,
-            state: &self.borrow_state,
+        match self.try_borrow() {
+            Result.Ok(guard) => guard,
+            Result.Err(error) => panic(error.message),
         }
     }
 
@@ -246,40 +242,44 @@ implement<T> RefCell<T> {
 
     /// Panics if any borrow (shared or exclusive) is currently active.
     public fn borrow_mut(&self) -> RefMut<T> {
-        if self.borrow_state.count != 0 {
-            panic("already borrowed");
-        }
-        // Set to exclusive borrow state
-        @vbc(REFCELL_BORROW_MUT, self);
-        RefMut {
-            value: &mut self.value,
-            state: &self.borrow_state,
+        match self.try_borrow_mut() {
+            Result.Ok(guard) => guard,
+            Result.Err(error) => panic(error.message),
         }
     }
 
     /// Try to immutably borrow. Returns Err if already mutably borrowed.
     public fn try_borrow(&self) -> Result<Ref<T>, BorrowError> {
-        if self.borrow_state.count < 0 {
+        let count = self.borrow_count();
+        if count < 0 {
             Result.Err(BorrowError { message: "already mutably borrowed" })
+        } else if count == Int.MAX {
+            Result.Err(BorrowError { message: "too many shared borrows" })
         } else {
-            @vbc(REFCELL_BORROW, self);
-            Result.Ok(Ref {
+            let state: &BorrowState = &self.borrow_state;
+            state.set(count + 1);
+            let guard: Ref<T> = Ref {
                 value: &self.value,
-                state: &self.borrow_state,
-            })
+                state: state,
+            };
+            Result.Ok(guard)
         }
     }
 
     /// Try to mutably borrow. Returns Err if already borrowed.
     public fn try_borrow_mut(&self) -> Result<RefMut<T>, BorrowMutError> {
-        if self.borrow_state.count != 0 {
+        if self.borrow_count() != 0 {
             Result.Err(BorrowMutError { message: "already borrowed" })
         } else {
-            @vbc(REFCELL_BORROW_MUT, self);
-            Result.Ok(RefMut {
-                value: &mut self.value,
-                state: &self.borrow_state,
-            })
+            let state: &BorrowState = &self.borrow_state;
+            state.set(-1);
+            // SAFETY: this single-threaded cell just admitted its only guard.
+            // Its Drop releases the exclusive state after the borrow ends.
+            let guard: RefMut<T> = RefMut {
+                value: unsafe { &mut *(&self.value as *const T as *mut T) },
+                state: state,
+            };
+            Result.Ok(guard)
         }
     }
 
@@ -287,10 +287,10 @@ implement<T> RefCell<T> {
     ///
 
     /// Panics if the value is currently borrowed.
-    public fn replace(&self, value: T) -> T where T: Clone {
-        let old = self.borrow().value.clone();
-        @vbc(REFCELL_REPLACE, self, value);
-        old
+    public fn replace(&self, value: T) -> T {
+        if self.borrow_count() != 0 { panic("already borrowed"); }
+        // SAFETY: no guard can access the slot during this single-threaded move.
+        unsafe { core.base.memory.replace(&mut *(&self.value as *const T as *mut T), value) }
     }
 
     /// Get the current borrow count.
@@ -326,7 +326,7 @@ implement<T: Eq> Eq for RefCell<T> {}
 
 implement<T: Debug> Debug for RefCell<T> {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
-        if self.borrow_state.count < 0 {
+        if self.borrow_count() < 0 {
             f.write_str("RefCell(<mutably borrowed>)")
         } else {
             f.write_str("RefCell(")?;
@@ -348,7 +348,7 @@ implement<T: Display> Display for RefCell<T> {
     /// shared borrow for `fmt`; in that case the wrapper falls back
     /// to the unambiguous sentinel `<borrowed>` rather than panicking.
     fn fmt(&self, f: &mut Formatter) -> Result<(), FormatError> {
-        if self.borrow_state.count < 0 {
+        if self.borrow_count() < 0 {
             f.write_str("<borrowed>")
         } else {
             self.borrow().value.fmt(f)
@@ -371,10 +371,13 @@ implement<T> Deref for LazyCell<T> {
 
     fn deref(&self) -> &T {
         if self.value.is_none() {
-            let init_fn = self.init.clone()
-                .expect("LazyCell.deref: init is_some until LAZYCELL_FORCE clears it (constructor stored Some)");
-            let val = init_fn();
-            @vbc(LAZYCELL_FORCE, self, val);
+            match &self.init {
+                Maybe.Some(init_fn) => {
+                    let val: T = init_fn();
+                    @vbc(LAZYCELL_FORCE, self, val);
+                }
+                Maybe.None => panic("LazyCell.deref: init is_some until LAZYCELL_FORCE clears it (constructor stored Some)"),
+            }
         }
         self.value.as_ref()
             .expect("LazyCell.deref: forced immediately above")
@@ -395,6 +398,19 @@ implement<T> Deref for RefMut<T> {
 
 implement<T> DerefMut for RefMut<T> {
     fn deref_mut(&mut self) -> &mut T { self.value }
+}
+
+implement<T> Drop for Ref<T> {
+    fn drop(&mut self) {
+        let state = self.state;
+        state.set(state.count - 1);
+    }
+}
+
+implement<T> Drop for RefMut<T> {
+    fn drop(&mut self) {
+        self.state.set(0);
+    }
 }
 
 implement Debug for BorrowError {
@@ -518,9 +534,7 @@ implement<T> OnceCell<T> {
         if self.value.is_some() {
             self.value.clone().expect("OnceCell.get_or_init: value is_some by guard above")
         } else {
-            let val = init();
-            @vbc(ONCECELL_SET, self, val);
-            self.value.clone().expect("OnceCell.get_or_init: ONCECELL_SET intrinsic just stored Maybe.Some(val)")
+            store_once_and_clone(self, init())
         }
     }
 
@@ -615,6 +629,18 @@ implement<T: Clone + Hash> Hash for OnceCell<T> {
     }
 }
 
+fn store_once_and_clone<T: Clone>(@noescape cell: &OnceCell<T>, val: T) -> T {
+    let copy = val.clone();
+    @vbc(ONCECELL_SET, cell, val);
+    copy
+}
+
+fn store_lazy_and_clone<T: Clone>(@noescape cell: &LazyCell<T>, val: T) -> T {
+    let copy = val.clone();
+    @vbc(LAZYCELL_FORCE, cell, val);
+    copy
+}
+
 // =============================================================================
 // LazyCell<T> - Lazy computation with deferred initialization
 // =============================================================================
@@ -664,11 +690,10 @@ implement<T> LazyCell<T> {
         if self.value.is_some() {
             self.value.clone().expect("LazyCell.force: value is_some by guard above")
         } else {
-            let init_fn = self.init.clone()
-                .expect("LazyCell.force: init is_some until LAZYCELL_FORCE clears it (constructor stored Some)");
-            let val = init_fn();
-            @vbc(LAZYCELL_FORCE, self, val);
-            self.value.clone().expect("LazyCell.force: LAZYCELL_FORCE intrinsic just stored Maybe.Some(val)")
+            match &self.init {
+                Maybe.Some(init_fn) => store_lazy_and_clone(self, init_fn()),
+                Maybe.None => panic("LazyCell.force: init is_some until LAZYCELL_FORCE clears it (constructor stored Some)"),
+            }
         }
     }
 
