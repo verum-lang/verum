@@ -91,6 +91,16 @@ impl Backend {
         &self.config
     }
 
+    /// Check whether semantic token delta cache holds an entry for `uri`.
+    pub fn has_cached_semantic_tokens(&self, uri: &Url) -> bool {
+        self.semantic_token_cache.contains_key(uri)
+    }
+
+    /// Number of disk reads performed by `ProjectContext` across refreshes.
+    pub fn project_disk_read_count(&self) -> u64 {
+        self.project.lock().disk_read_count()
+    }
+
     /// Hosts serialize a request's document synchronization and analysis under
     /// one control. Clearing it restores the shared per-refresh budget.
     pub fn set_analysis_control(&self, control: Option<crate::AnalysisControl>) {
@@ -605,6 +615,10 @@ impl LanguageServer for Backend {
         let _project_guard = self.project_gate.lock().await;
         tracing::debug!("Document saved: {}", params.text_document.uri);
 
+        if let Ok(path) = params.text_document.uri.to_file_path() {
+            self.project.lock().invalidate_disk_path(&path);
+        }
+
         // Re-index on save
         self.index_document_in_workspace(&params.text_document.uri);
 
@@ -621,6 +635,10 @@ impl LanguageServer for Backend {
             .documents
             .with_document(&params.text_document.uri, |doc| doc.version);
         self.documents.close(&params.text_document.uri);
+        self.semantic_token_cache.remove(&params.text_document.uri);
+        if let Ok(path) = params.text_document.uri.to_file_path() {
+            self.project.lock().invalidate_disk_path(&path);
+        }
         self.workspace_index
             .clear_document(&params.text_document.uri);
 
@@ -1906,6 +1924,7 @@ impl LanguageServer for Backend {
     async fn did_change_watched_files(&self, params: DidChangeWatchedFilesParams) {
         tracing::debug!("Watched files changed: {} changes", params.changes.len());
         let _guard = self.project_gate.lock().await;
+        self.project.lock().invalidate_disk_cache();
         self.refresh_project();
         self.publish_project_diagnostics().await;
     }

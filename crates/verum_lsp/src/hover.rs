@@ -64,11 +64,19 @@ pub fn hover_at_position(
         .iter()
         .find(|binding| binding.name == word.as_str())
     {
+        let value = if binding.source_module.is_empty() {
+            format!("```verum\n{}: {}\n```", binding.name, binding.type_display)
+        } else {
+            format!(
+                "```verum\n{}: {}\n```\n\n*from `{}`*",
+                binding.name, binding.type_display, binding.source_module
+            )
+        };
         return Some(Hover {
-            contents: HoverContents::Scalar(MarkedString::String(format!(
-                "{}: {}",
-                binding.name, binding.type_display
-            ))),
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value,
+            }),
             range: None,
         });
     }
@@ -157,18 +165,26 @@ fn format_symbol_hover(
             }
         }
         SymbolKind::Variable | SymbolKind::Parameter => {
-            hover.push_str(&format!("```verum\nlet {}\n```\n", name));
+            if let Some(ref ty) = symbol.ty {
+                hover.push_str(&format!("```verum\nlet {}: {}\n```\n", name, ty));
+            } else {
+                hover.push_str(&format!("```verum\nlet {}\n```\n", name));
+            }
             if symbol.kind == SymbolKind::Parameter {
                 hover.push_str("\n*function parameter*\n");
             }
         }
         SymbolKind::Field => {
-            hover.push_str(&format!("```verum\n{}\n```\n", name));
+            if let Some(ref ty) = symbol.ty {
+                hover.push_str(&format!("```verum\n{}: {}\n```\n", name, ty));
+            } else {
+                hover.push_str(&format!("```verum\n{}\n```\n", name));
+            }
             hover.push_str("\n*record field*\n");
         }
         SymbolKind::Variant => {
             hover.push_str(&format!("```verum\n{}\n```\n", name));
-            hover.push_str("\n*enum variant*\n");
+            hover.push_str("\n*variant*\n");
         }
         SymbolKind::Protocol => {
             if let Some(module) = &document.module {
@@ -183,11 +199,15 @@ fn format_symbol_hover(
             }
         }
         SymbolKind::Module => {
-            hover.push_str(&format!("```verum\nmod {}\n```\n", name));
+            hover.push_str(&format!("```verum\nmodule {}\n```\n", name));
             hover.push_str("\n*module*\n");
         }
         SymbolKind::Constant => {
-            hover.push_str(&format!("```verum\nconst {}\n```\n", name));
+            if let Some(ref ty) = symbol.ty {
+                hover.push_str(&format!("```verum\nconst {}: {}\n```\n", name, ty));
+            } else {
+                hover.push_str(&format!("```verum\nconst {}\n```\n", name));
+            }
             hover.push_str("\n*constant*\n");
         }
     }

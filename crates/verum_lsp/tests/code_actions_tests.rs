@@ -724,4 +724,183 @@ fn test_code_actions_unicode_content() {
 
     let actions = code_actions(&doc, range, context, &uri);
     // Should handle unicode correctly
+    let _ = actions;
+}
+
+#[test]
+fn all_returned_code_actions_have_real_edits_and_no_dead_commands() {
+    let source = "mount core.text.Text;\nmount core.base.Maybe;\n\ntype Point is { x: Int, y: Int };\n\nfn demo(x: Int) -> Int {\n    let a = &x;\n    let b = x;\n    let c = None;\n    a\n}\n";
+    let doc = create_test_document(source);
+    let uri = create_test_uri();
+
+    let diagnostics = vec![
+        create_diagnostic_with_code(
+            "Type mismatch: expected 'Int', found 'Text'",
+            Range::new(Position::new(6, 12), Position::new(6, 13)),
+            "E400",
+        ),
+        create_diagnostic_with_code(
+            "symbol `List` not found in scope",
+            Range::new(Position::new(7, 12), Position::new(7, 13)),
+            "E100",
+        ),
+        create_diagnostic_with_code(
+            "refinement constraint not satisfied: x > 0",
+            Range::new(Position::new(6, 12), Position::new(6, 13)),
+            "E500",
+        ),
+        create_diagnostic(
+            "CBGR: reference tier mismatch",
+            Range::new(Position::new(6, 12), Position::new(6, 14)),
+        ),
+        create_diagnostic(
+            "value used after move (affine type)",
+            Range::new(Position::new(7, 12), Position::new(7, 13)),
+        ),
+        create_diagnostic(
+            "cannot infer type for c",
+            Range::new(Position::new(8, 8), Position::new(8, 9)),
+        ),
+    ];
+
+    for cursor in [
+        Range::new(Position::new(3, 5), Position::new(3, 10)),
+        Range::new(Position::new(5, 3), Position::new(5, 7)),
+        Range::new(Position::new(6, 12), Position::new(6, 14)),
+    ] {
+        let context = CodeActionContext {
+            diagnostics: diagnostics.clone(),
+            only: None,
+            trigger_kind: None,
+        };
+        let actions = code_actions(&doc, cursor, context, &uri);
+        assert!(!actions.is_empty(), "expected at least one code action");
+        for action in actions {
+            match action {
+                CodeActionOrCommand::CodeAction(ca) => {
+                    assert!(
+                        ca.command.is_none(),
+                        "code action `{}` must not carry an unhandled command: {:?}",
+                        ca.title,
+                        ca.command
+                    );
+                    assert!(
+                        ca.edit.is_some(),
+                        "code action `{}` must carry a concrete WorkspaceEdit",
+                        ca.title
+                    );
+                }
+                CodeActionOrCommand::Command(cmd) => {
+                    panic!("unexpected bare Command code action: {:?}", cmd);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn missing_stdlib_import_uses_verum_mount_and_core_path() {
+    let source = "mount core.text.Text;\n\nfn main() { let xs = List.new(); }\n";
+    let doc = create_test_document(source);
+    let uri = create_test_uri();
+    let range = Range::new(Position::new(2, 21), Position::new(2, 25));
+
+    let diag = create_diagnostic_with_code("`List` not found in scope", range, "E101");
+    let actions = code_actions(
+        &doc,
+        range,
+        CodeActionContext {
+            diagnostics: vec![diag],
+            only: None,
+            trigger_kind: None,
+        },
+        &uri,
+    );
+
+    let import_action = actions
+        .iter()
+        .find_map(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) if ca.title.contains("Import `List`") => Some(ca),
+            _ => None,
+        })
+        .expect("expected List import quick fix");
+
+    assert!(
+        import_action.title.contains("core.collections.List"),
+        "expected core.collections.List path, got: {}",
+        import_action.title
+    );
+    let edit = import_action.edit.as_ref().expect("workspace edit");
+    let edits = edit.changes.as_ref().unwrap().get(&uri).unwrap();
+    assert_eq!(edits[0].new_text, "mount core.collections.List;\n");
+    assert_eq!(
+        edits[0].range.start.line, 1,
+        "should insert right after existing `mount` line"
+    );
+}
+
+#[test]
+fn organize_imports_sorts_verum_mount_statements_with_real_edit() {
+    let source = "mount core.text.Text;\nmount core.base.Maybe;\nmount core.text.Text;\n\nfn main() {}\n";
+    let doc = create_test_document(source);
+    let uri = create_test_uri();
+    let range = Range::new(Position::new(0, 0), Position::new(0, 0));
+
+    let actions = code_actions(
+        &doc,
+        range,
+        CodeActionContext {
+            diagnostics: vec![],
+            only: None,
+            trigger_kind: None,
+        },
+        &uri,
+    );
+
+    let org = actions
+        .iter()
+        .find_map(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) if ca.title == "Organize imports" => Some(ca),
+            _ => None,
+        })
+        .expect("expected Organize imports action for unsorted/duplicate mounts");
+
+    assert!(org.command.is_none());
+    let edits = org.edit.as_ref().unwrap().changes.as_ref().unwrap().get(&uri).unwrap();
+    assert_eq!(
+        edits[0].new_text,
+        "mount core.base.Maybe;\nmount core.text.Text;"
+    );
+}
+
+#[test]
+fn three_digit_error_codes_produce_verum_quick_fixes() {
+    let doc = create_test_document("fn main() { let x = -5; }\n");
+    let uri = create_test_uri();
+    let range = Range::new(Position::new(0, 20), Position::new(0, 22));
+
+    let e500 = create_diagnostic_with_code("contract violated: x > 0", range, "E500");
+    let actions = code_actions(
+        &doc,
+        range,
+        CodeActionContext {
+            diagnostics: vec![e500],
+            only: None,
+            trigger_kind: None,
+        },
+        &uri,
+    );
+    let check_fix = actions
+        .iter()
+        .find_map(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) if ca.title.contains("Add runtime check") => Some(ca),
+            _ => None,
+        })
+        .expect("E500 should offer runtime check quick fix");
+    let text = &check_fix.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0].new_text;
+    assert!(
+        text.contains("Positive.try_from(-5)"),
+        "expected Verum dot syntax and real range text, got: {text}"
+    );
+    assert!(!text.contains("::"), "must not emit Rust `::`: {text}");
 }

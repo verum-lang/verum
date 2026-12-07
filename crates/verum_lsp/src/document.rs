@@ -544,7 +544,7 @@ impl DocumentState {
                                     cbgr_cost: None,
                                 };
                                 let full_name = format!(
-                                    "{}::{}",
+                                    "{}.{}",
                                     type_decl.name.as_str(),
                                     variant.name.as_str()
                                 );
@@ -621,41 +621,74 @@ impl DocumentState {
 
     /// Analyze CBGR cost for a function based on its reference types
     fn analyze_function_cbgr_cost(&self, func: &verum_ast::FunctionDecl) -> Option<CbgrCostInfo> {
-        use verum_ast::ty::TypeKind;
+        use verum_ast::ty::{GenericArg, PathSegment, TypeKind};
+
+        fn inspect_type(
+            ty: &verum_ast::Type,
+            has_managed_ref: &mut bool,
+            has_checked_ref: &mut bool,
+            has_unsafe_ref: &mut bool,
+        ) {
+            match &ty.kind {
+                TypeKind::Reference { inner, .. } => {
+                    // Default references are CBGR-managed (Tier 0)
+                    *has_managed_ref = true;
+                    inspect_type(inner, has_managed_ref, has_checked_ref, has_unsafe_ref);
+                }
+                TypeKind::CheckedReference { inner, .. } => {
+                    // Compiler-proven checked references (Tier 1, 0ns)
+                    *has_checked_ref = true;
+                    inspect_type(inner, has_managed_ref, has_checked_ref, has_unsafe_ref);
+                }
+                TypeKind::UnsafeReference { inner, .. } => {
+                    // Manual safety proof unsafe references (Tier 2, 0ns)
+                    *has_unsafe_ref = true;
+                    inspect_type(inner, has_managed_ref, has_checked_ref, has_unsafe_ref);
+                }
+                TypeKind::Path(path) => {
+                    // Check for Heap<T> or Shared<T> types
+                    if let Some(PathSegment::Name(ident)) = path.segments.first() {
+                        if matches!(ident.as_str(), "Heap" | "Shared") {
+                            *has_managed_ref = true;
+                        }
+                    }
+                }
+                TypeKind::Generic { base, args } => {
+                    inspect_type(base, has_managed_ref, has_checked_ref, has_unsafe_ref);
+                    for arg in args.iter() {
+                        if let GenericArg::Type(inner) = arg {
+                            inspect_type(inner, has_managed_ref, has_checked_ref, has_unsafe_ref);
+                        }
+                    }
+                }
+                TypeKind::Tuple(elems) => {
+                    for elem in elems.iter() {
+                        inspect_type(elem, has_managed_ref, has_checked_ref, has_unsafe_ref);
+                    }
+                }
+                TypeKind::Slice(inner)
+                | TypeKind::Array { element: inner, .. }
+                | TypeKind::Refined { base: inner, .. } => {
+                    inspect_type(inner, has_managed_ref, has_checked_ref, has_unsafe_ref);
+                }
+                _ => {}
+            }
+        }
 
         let mut has_managed_ref = false;
-        let has_checked_ref = false;
-        let has_unsafe_ref = false;
+        let mut has_checked_ref = false;
+        let mut has_unsafe_ref = false;
 
         // Check parameter types for references
         for param in func.params.iter() {
             if let verum_ast::decl::FunctionParamKind::Regular { ty, .. } = &param.kind {
-                match &ty.kind {
-                    TypeKind::Reference { .. } => {
-                        // Default references are CBGR-managed (Tier 0)
-                        has_managed_ref = true;
-                    }
-                    TypeKind::Path(path) => {
-                        // Check for Heap<T> or Shared<T> types
-                        if let Some(seg) = path.segments.first()
-                            && let verum_ast::ty::PathSegment::Name(ident) = seg
-                        {
-                            match ident.as_str() {
-                                "Heap" | "Shared" => has_managed_ref = true,
-                                _ => {}
-                            }
-                        }
-                    }
-                    _ => {}
-                }
+                inspect_type(ty, &mut has_managed_ref, &mut has_checked_ref, &mut has_unsafe_ref);
             }
         }
 
         // Check return type
-        if let Some(ret_ty) = &func.return_type
-            && let TypeKind::Reference { .. } = &ret_ty.kind
-        {
-            has_managed_ref = true;
+        if let Some(ret_ty) = &func.return_type {
+            inspect_type(ret_ty, &mut has_managed_ref, &mut has_checked_ref, &mut has_unsafe_ref);
         }
 
         // Determine overall CBGR tier

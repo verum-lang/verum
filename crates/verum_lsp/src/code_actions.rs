@@ -37,10 +37,66 @@ pub fn code_actions(
     // Add context-aware actions
     add_context_aware_actions(&mut actions, document, range, uri);
 
-    // Add source organization actions
-    add_source_organization_actions(&mut actions, uri);
+    // Add source organization actions (only when concrete edits apply)
+    add_source_organization_actions(&mut actions, document, uri);
 
     actions
+}
+
+/// Safely slice the document text covered by an LSP range.
+fn slice_range<'a>(document: &'a DocumentState, range: Range) -> Option<&'a str> {
+    let start = document.position_to_offset(range.start) as usize;
+    let end = document.position_to_offset(range.end) as usize;
+    if start < end
+        && end <= document.text.len()
+        && document.text.is_char_boundary(start)
+        && document.text.is_char_boundary(end)
+    {
+        Some(&document.text[start..end])
+    } else {
+        None
+    }
+}
+
+/// Extract the expected target type from a type-mismatch message, if present.
+fn extract_expected_type(message: &str) -> Option<&str> {
+    let idx = message.find("expected ")?;
+    let rest = &message[idx + "expected ".len()..];
+    if let Some(quoted) = rest.strip_prefix('\'') {
+        let end = quoted.find('\'')?;
+        let candidate = quoted[..end].trim();
+        if !candidate.is_empty() && !candidate.contains(' ') {
+            return Some(candidate);
+        }
+    }
+    if let Some(quoted) = rest.strip_prefix('`') {
+        let end = quoted.find('`')?;
+        let candidate = quoted[..end].trim();
+        if !candidate.is_empty() && !candidate.contains(' ') {
+            return Some(candidate);
+        }
+    }
+    let token = rest
+        .split([',', ';', ')'])
+        .next()?
+        .trim()
+        .trim_matches(|c| c == '\'' || c == '`' || c == '"');
+    if !token.is_empty() && !token.contains(' ') {
+        Some(token)
+    } else {
+        None
+    }
+}
+
+/// Build a single-document `WorkspaceEdit` with the given edits.
+fn single_file_edit(uri: &Url, edits: Vec<TextEdit>) -> WorkspaceEdit {
+    let mut changes = std::collections::HashMap::new();
+    changes.insert(uri.clone(), edits);
+    WorkspaceEdit {
+        changes: Some(changes),
+        document_changes: None,
+        change_annotations: None,
+    }
 }
 
 /// Add quick fixes for a diagnostic
@@ -51,6 +107,9 @@ fn add_diagnostic_quick_fixes(
     uri: &Url,
 ) {
     let message = &diagnostic.message;
+    let message_lower = message.to_lowercase();
+    let mut emitted_import = false;
+    let mut emitted_type_cast = false;
 
     // Check for syntax ERROR node fixes (Phase 6 enhancement)
     // These are diagnostics from the parser's ERROR nodes
@@ -62,9 +121,9 @@ fn add_diagnostic_quick_fixes(
     }
 
     // Handle missing import errors
-    if (message.contains("not found")
-        || message.contains("undefined")
-        || message.contains("unbound"))
+    if (message_lower.contains("not found")
+        || message_lower.contains("undefined")
+        || message_lower.contains("unbound"))
         && let Some(symbol_name) = extract_symbol_from_message(message)
         && let Some(import_path) = get_standard_import_path(&symbol_name)
     {
@@ -79,82 +138,115 @@ fn add_diagnostic_quick_fixes(
             disabled: None,
             data: None,
         }));
+        emitted_import = true;
     }
 
-    // Handle type mismatch errors
-    if message.contains("type mismatch")
-        || message.contains("expected") && message.contains("found")
+    // Handle type mismatch errors with a real WorkspaceEdit
+    if message_lower.contains("type mismatch")
+        || (message_lower.contains("expected") && message_lower.contains("found"))
     {
-        // Add type conversion suggestion
-        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-            title: "Add explicit type cast".to_string(),
-            kind: Some(CodeActionKind::QUICKFIX),
-            diagnostics: Some(vec![diagnostic.clone()]),
-            edit: None,
-            command: Some(Command {
-                title: "Add type cast".to_string(),
-                command: "verum.addTypeCast".to_string(),
-                arguments: Some(vec![
-                    serde_json::to_value(uri.to_string()).unwrap_or_default(),
-                    serde_json::to_value(diagnostic.range).unwrap_or_default(),
-                ]),
-            }),
-            is_preferred: None,
-            disabled: None,
-            data: None,
-        }));
+        if let Some(expr_text) = slice_range(document, diagnostic.range) {
+            let trimmed = expr_text.trim();
+            if !trimmed.is_empty() {
+                let target_ty = extract_expected_type(message).unwrap_or("_");
+                let edit = single_file_edit(
+                    uri,
+                    vec![TextEdit {
+                        range: diagnostic.range,
+                        new_text: format!("{trimmed} as {target_ty}"),
+                    }],
+                );
+                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                    title: format!("Add explicit type cast (`as {target_ty}`)"),
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics: Some(vec![diagnostic.clone()]),
+                    edit: Some(edit),
+                    command: None,
+                    is_preferred: None,
+                    disabled: None,
+                    data: None,
+                }));
+                emitted_type_cast = true;
+            }
+        }
     }
 
-    // Handle CBGR-related errors
+    // Handle CBGR-related errors with a real WorkspaceEdit
     if message.contains("CBGR")
-        || message.contains("reference tier")
-        || message.contains("use-after-free")
+        || message_lower.contains("reference tier")
+        || message_lower.contains("use-after-free")
     {
-        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-            title: "Convert to checked reference (&checked T)".to_string(),
-            kind: Some(CodeActionKind::QUICKFIX),
-            diagnostics: Some(vec![diagnostic.clone()]),
-            edit: None,
-            command: Some(Command {
-                title: "Convert to checked reference".to_string(),
-                command: "verum.convertToCheckedRef".to_string(),
-                arguments: Some(vec![
-                    serde_json::to_value(uri.to_string()).unwrap_or_default(),
-                    serde_json::to_value(diagnostic.range).unwrap_or_default(),
-                ]),
-            }),
-            is_preferred: None,
-            disabled: None,
-            data: None,
-        }));
+        if let Some(expr_text) = slice_range(document, diagnostic.range) {
+            let trimmed = expr_text.trim();
+            if !trimmed.is_empty() {
+                let replacement = if let Some(rest) = trimmed.strip_prefix("&mut ") {
+                    format!("&checked mut {rest}")
+                } else if let Some(rest) = trimmed.strip_prefix("&unsafe mut ") {
+                    format!("&checked mut {rest}")
+                } else if let Some(rest) = trimmed.strip_prefix("&unsafe ") {
+                    format!("&checked {rest}")
+                } else if trimmed.starts_with("&checked ") {
+                    trimmed.to_string()
+                } else if let Some(rest) = trimmed.strip_prefix('&') {
+                    format!("&checked {rest}")
+                } else {
+                    format!("&checked {trimmed}")
+                };
+                if replacement != trimmed {
+                    let edit = single_file_edit(
+                        uri,
+                        vec![TextEdit {
+                            range: diagnostic.range,
+                            new_text: replacement,
+                        }],
+                    );
+                    actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                        title: "Convert to checked reference (&checked T)".to_string(),
+                        kind: Some(CodeActionKind::QUICKFIX),
+                        diagnostics: Some(vec![diagnostic.clone()]),
+                        edit: Some(edit),
+                        command: None,
+                        is_preferred: None,
+                        disabled: None,
+                        data: None,
+                    }));
+                }
+            }
+        }
     }
 
-    // Handle affine/linear type errors
-    if message.contains("used after move")
-        || message.contains("affine")
-        || message.contains("linear")
+    // Handle affine/linear type errors with a real WorkspaceEdit
+    if message_lower.contains("used after move")
+        || message_lower.contains("use after move")
+        || message_lower.contains("affine")
+        || message_lower.contains("linear")
     {
-        actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-            title: "Clone value before move".to_string(),
-            kind: Some(CodeActionKind::QUICKFIX),
-            diagnostics: Some(vec![diagnostic.clone()]),
-            edit: None,
-            command: Some(Command {
-                title: "Clone value".to_string(),
-                command: "verum.cloneBeforeMove".to_string(),
-                arguments: Some(vec![
-                    serde_json::to_value(uri.to_string()).unwrap_or_default(),
-                    serde_json::to_value(diagnostic.range).unwrap_or_default(),
-                ]),
-            }),
-            is_preferred: None,
-            disabled: None,
-            data: None,
-        }));
+        if let Some(expr_text) = slice_range(document, diagnostic.range) {
+            let trimmed = expr_text.trim();
+            if !trimmed.is_empty() && !trimmed.ends_with(".clone()") {
+                let edit = single_file_edit(
+                    uri,
+                    vec![TextEdit {
+                        range: diagnostic.range,
+                        new_text: format!("{trimmed}.clone()"),
+                    }],
+                );
+                actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                    title: "Clone value before move".to_string(),
+                    kind: Some(CodeActionKind::QUICKFIX),
+                    diagnostics: Some(vec![diagnostic.clone()]),
+                    edit: Some(edit),
+                    command: None,
+                    is_preferred: None,
+                    disabled: None,
+                    data: None,
+                }));
+            }
+        }
     }
 
     // Handle refinement constraint failures - use comprehensive quick fixes
-    if message.contains("refinement") || message.contains("constraint not satisfied") {
+    if message_lower.contains("refinement") || message_lower.contains("constraint not satisfied") {
         // Extract violated constraint from message
         let constraint = extract_violated_constraint(message);
 
@@ -173,53 +265,80 @@ fn add_diagnostic_quick_fixes(
         }
     }
 
-    // Handle missing type annotation errors
-    if message.contains("cannot infer type") || message.contains("ambiguous type") {
+    // Handle missing type annotation errors with a real WorkspaceEdit
+    if message_lower.contains("cannot infer type") || message_lower.contains("ambiguous type") {
+        let edit = single_file_edit(
+            uri,
+            vec![TextEdit {
+                range: Range {
+                    start: diagnostic.range.end,
+                    end: diagnostic.range.end,
+                },
+                new_text: ": _".to_string(),
+            }],
+        );
         actions.push(CodeActionOrCommand::CodeAction(CodeAction {
             title: "Add explicit type annotation".to_string(),
             kind: Some(CodeActionKind::QUICKFIX),
             diagnostics: Some(vec![diagnostic.clone()]),
-            edit: None,
-            command: Some(Command {
-                title: "Add type annotation".to_string(),
-                command: "verum.addTypeAnnotation".to_string(),
-                arguments: Some(vec![
-                    serde_json::to_value(uri.to_string()).unwrap_or_default(),
-                    serde_json::to_value(diagnostic.range).unwrap_or_default(),
-                ]),
-            }),
+            edit: Some(edit),
+            command: None,
             is_preferred: None,
             disabled: None,
             data: None,
         }));
     }
 
-    // Check for known error codes
+    // Check for known error codes (both 3-digit compiler codes and legacy 4-digit codes)
     if let Some(code) = &diagnostic.code
-        && let Some(action) = quick_fix_for_error_code(code, diagnostic, uri)
+        && let Some(action) = quick_fix_for_error_code(
+            code,
+            document,
+            diagnostic,
+            uri,
+            emitted_import,
+            emitted_type_cast,
+        )
     {
         actions.push(action);
     }
 }
 
-/// Generate a quick fix based on error code
+/// Generate a quick fix based on error code (supports 3-digit compiler codes and legacy 4-digit codes).
 fn quick_fix_for_error_code(
     code: &NumberOrString,
+    document: &DocumentState,
     diagnostic: &Diagnostic,
     uri: &Url,
+    emitted_import: bool,
+    emitted_type_cast: bool,
 ) -> Option<CodeActionOrCommand> {
-    match code {
-        NumberOrString::String(s) if s == "E0308" => {
-            // Refinement constraint not satisfied
-            Some(create_runtime_check_fix(diagnostic, uri))
+    let NumberOrString::String(s) = code else {
+        return None;
+    };
+
+    match s.as_str() {
+        // Verification / refinement constraint errors (3-digit E500/E501 and legacy E0308/E0312)
+        "E500" | "E501" | "E0308" | "E0312" => Some(create_runtime_check_fix(document, diagnostic, uri)),
+        // Type mismatch (3-digit E400 and legacy E0311)
+        "E400" | "E0311" if !emitted_type_cast => {
+            Some(create_type_conversion_fix(document, diagnostic, uri))
         }
-        NumberOrString::String(s) if s == "E0311" => {
-            // Type mismatch - suggest type conversion
-            Some(create_type_conversion_fix(diagnostic, uri))
-        }
-        NumberOrString::String(s) if s == "E0412" => {
-            // Missing import
-            None // Handled by add_diagnostic_quick_fixes
+        // Undefined name / missing type (3-digit E100/E101 and legacy E0412)
+        "E100" | "E101" | "E0412" if !emitted_import => {
+            let symbol_name = extract_symbol_from_message(&diagnostic.message)?;
+            let import_path = get_standard_import_path(&symbol_name)?;
+            let edit = create_add_import_edit(document, &import_path, uri);
+            Some(CodeActionOrCommand::CodeAction(CodeAction {
+                title: format!("Import `{}` from `{}`", symbol_name, import_path),
+                kind: Some(CodeActionKind::QUICKFIX),
+                diagnostics: Some(vec![diagnostic.clone()]),
+                edit: Some(edit),
+                command: None,
+                is_preferred: Some(true),
+                disabled: None,
+                data: None,
+            }))
         }
         _ => None,
     }
@@ -233,6 +352,12 @@ fn extract_symbol_from_message(message: &str) -> Option<String> {
     {
         return Some(message[start + 1..start + 1 + end].to_string());
     }
+    // Try pattern: 'symbol'
+    if let Some(start) = message.find('\'')
+        && let Some(end) = message[start + 1..].find('\'')
+    {
+        return Some(message[start + 1..start + 1 + end].to_string());
+    }
     // Try pattern: "not found: symbol"
     if let Some(idx) = message.find("not found:") {
         let rest = message[idx + 10..].trim();
@@ -243,25 +368,34 @@ fn extract_symbol_from_message(message: &str) -> Option<String> {
                 .to_string(),
         );
     }
+    // Try pattern: "Symbol not found ..."
+    if let Some(idx) = message.find(" not found") {
+        let before = message[..idx].trim();
+        let symbol = before.split_whitespace().last()?;
+        let cleaned = symbol.trim_matches(|c| c == '`' || c == '\'' || c == '"');
+        if !cleaned.is_empty() && cleaned.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Some(cleaned.to_string());
+        }
+    }
     None
 }
 
-/// Get import path for standard library types
+/// Get import path for Verum standard library types (`core.*`)
 fn get_standard_import_path(symbol: &str) -> Option<String> {
     let imports = [
-        ("List", "verum_common.List"),
-        ("Text", "verum_common.Text"),
-        ("Map", "verum_common.Map"),
-        ("Set", "verum_common.Set"),
-        ("Maybe", "verum_common.Maybe"),
-        ("Result", "verum_common.Result"),
-        ("Heap", "verum_common.Heap"),
-        ("Shared", "core.sync.Shared"),
-        ("File", "core.fs.File"),
-        ("Path", "core.fs.Path"),
+        ("List", "core.collections.List"),
+        ("Text", "core.text.Text"),
+        ("Map", "core.collections.Map"),
+        ("Set", "core.collections.Set"),
+        ("Maybe", "core.base.Maybe"),
+        ("Result", "core.base.Result"),
+        ("Heap", "core.base.Heap"),
+        ("Shared", "core.base.Shared"),
+        ("File", "core.io.File"),
+        ("Path", "core.io.Path"),
         ("TcpStream", "core.net.TcpStream"),
         ("Mutex", "core.sync.Mutex"),
-        ("Channel", "core.sync.Channel"),
+        ("Channel", "core.async.channel.Channel"),
     ];
 
     imports
@@ -270,13 +404,12 @@ fn get_standard_import_path(symbol: &str) -> Option<String> {
         .map(|(_, path)| path.to_string())
 }
 
-/// Create a workspace edit to add an import
+/// Create a workspace edit to add a Verum `mount` import
 fn create_add_import_edit(document: &DocumentState, import_path: &str, uri: &Url) -> WorkspaceEdit {
     let insert_line = find_import_insert_line(document);
 
-    let mut changes = std::collections::HashMap::new();
-    changes.insert(
-        uri.clone(),
+    single_file_edit(
+        uri,
         vec![TextEdit {
             range: Range {
                 start: Position {
@@ -288,24 +421,28 @@ fn create_add_import_edit(document: &DocumentState, import_path: &str, uri: &Url
                     character: 0,
                 },
             },
-            new_text: format!("use {};\n", import_path),
+            new_text: format!("mount {};\n", import_path),
         }],
-    );
-
-    WorkspaceEdit {
-        changes: Some(changes),
-        document_changes: None,
-        change_annotations: None,
-    }
+    )
 }
 
-/// Find the line to insert a new import
+/// Check whether a trimmed line is a Verum import (`mount` or legacy `link`) statement.
+fn is_import_line(trimmed: &str) -> bool {
+    trimmed.starts_with("mount ")
+        || trimmed.starts_with("public mount ")
+        || trimmed.starts_with("pub mount ")
+        || trimmed.starts_with("link ")
+        || trimmed.starts_with("public link ")
+        || trimmed.starts_with("pub link ")
+}
+
+/// Find the line to insert a new `mount` statement
 fn find_import_insert_line(document: &DocumentState) -> u32 {
     let mut last_import_line: u32 = 0;
 
     for (line_num, line) in document.text.lines().enumerate() {
         let trimmed = line.trim();
-        if trimmed.starts_with("use ") {
+        if is_import_line(trimmed) {
             last_import_line = line_num as u32 + 1;
         } else if !trimmed.is_empty() && !trimmed.starts_with("//") && last_import_line > 0 {
             break;
@@ -315,7 +452,7 @@ fn find_import_insert_line(document: &DocumentState) -> u32 {
     last_import_line
 }
 
-/// Add context-aware actions based on cursor position
+/// Add context-aware actions based on cursor position (emitting real `WorkspaceEdit`s)
 fn add_context_aware_actions(
     actions: &mut List<CodeActionOrCommand>,
     document: &DocumentState,
@@ -331,20 +468,49 @@ fn add_context_aware_actions(
                 && func.span.start <= start_offset
                 && start_offset <= func.span.end
             {
-                // Generate documentation
+                let func_pos = crate::position_utils::offset_to_lsp_position(
+                    func.span.start as usize,
+                    &document.text,
+                );
+                let line_text = document.get_line(func_pos.line).unwrap_or("");
+                let indent: String = line_text
+                    .chars()
+                    .take_while(|c| c.is_whitespace())
+                    .collect();
+
+                let mut doc_comment = format!("{indent}/// Documentation for `{}`.\n", func.name.as_str());
+                for param in &func.params {
+                    if let verum_ast::FunctionParamKind::Regular { pattern, .. } = &param.kind {
+                        let param_name = extract_pattern_name(pattern);
+                        if param_name != "_" {
+                            doc_comment.push_str(&format!("{indent}/// - `{param_name}`: ...\n"));
+                        }
+                    }
+                }
+
+                let edit = single_file_edit(
+                    uri,
+                    vec![TextEdit {
+                        range: Range {
+                            start: Position {
+                                line: func_pos.line,
+                                character: 0,
+                            },
+                            end: Position {
+                                line: func_pos.line,
+                                character: 0,
+                            },
+                        },
+                        new_text: doc_comment,
+                    }],
+                );
+
                 actions.push(CodeActionOrCommand::CodeAction(CodeAction {
                     title: format!("Generate documentation for `{}`", func.name.as_str()),
                     kind: Some(CodeActionKind::REFACTOR),
                     diagnostics: None,
-                    edit: None,
-                    command: Some(Command {
-                        title: "Generate documentation".to_string(),
-                        command: "verum.generateDocs".to_string(),
-                        arguments: Some(vec![
-                            serde_json::to_value(uri.to_string()).unwrap_or_default(),
-                            serde_json::to_value(func.span.start).unwrap_or_default(),
-                        ]),
-                    }),
+                    edit: Some(edit),
+                    command: None,
                     is_preferred: None,
                     disabled: None,
                     data: None,
@@ -357,22 +523,41 @@ fn add_context_aware_actions(
                 && type_decl.span.start <= start_offset
                 && start_offset <= type_decl.span.end
             {
-                // Add implement protocol actions
+                let end_pos = crate::position_utils::offset_to_lsp_position(
+                    type_decl.span.end as usize,
+                    &document.text,
+                );
+                let insert_line = end_pos.line + 1;
+                let type_name = type_decl.name.as_str();
+
+                // Add Verum `implement Protocol for Type` skeletons as real WorkspaceEdits
                 for protocol in ["Debug", "Clone", "Eq", "Ord", "Hash", "Default"] {
+                    let skeleton = format!(
+                        "\nimplement {protocol} for {type_name} {{\n    // TODO: implement {protocol}\n}}\n"
+                    );
+                    let edit = single_file_edit(
+                        uri,
+                        vec![TextEdit {
+                            range: Range {
+                                start: Position {
+                                    line: insert_line,
+                                    character: 0,
+                                },
+                                end: Position {
+                                    line: insert_line,
+                                    character: 0,
+                                },
+                            },
+                            new_text: skeleton,
+                        }],
+                    );
+
                     actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                        title: format!("Implement {} for `{}`", protocol, type_decl.name.as_str()),
+                        title: format!("Implement {} for `{}`", protocol, type_name),
                         kind: Some(CodeActionKind::REFACTOR),
                         diagnostics: None,
-                        edit: None,
-                        command: Some(Command {
-                            title: format!("Implement {}", protocol),
-                            command: "verum.implementProtocol".to_string(),
-                            arguments: Some(vec![
-                                serde_json::to_value(uri.to_string()).unwrap_or_default(),
-                                serde_json::to_value(type_decl.name.as_str()).unwrap_or_default(),
-                                serde_json::to_value(protocol).unwrap_or_default(),
-                            ]),
-                        }),
+                        edit: Some(edit),
+                        command: None,
                         is_preferred: None,
                         disabled: None,
                         data: None,
@@ -384,72 +569,99 @@ fn add_context_aware_actions(
     }
 }
 
-/// Add source organization actions
-fn add_source_organization_actions(actions: &mut List<CodeActionOrCommand>, uri: &Url) {
-    // Organize imports
-    actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-        title: "Organize imports".to_string(),
-        kind: Some(CodeActionKind::SOURCE_ORGANIZE_IMPORTS),
-        diagnostics: None,
-        edit: None,
-        command: Some(Command {
-            title: "Organize imports".to_string(),
-            command: "verum.organizeImports".to_string(),
-            arguments: Some(vec![
-                serde_json::to_value(uri.to_string()).unwrap_or_default(),
-            ]),
-        }),
-        is_preferred: None,
-        disabled: None,
-        data: None,
-    }));
+/// Add source organization actions (emits real `WorkspaceEdit`s; no dead commands).
+fn add_source_organization_actions(
+    actions: &mut List<CodeActionOrCommand>,
+    document: &DocumentState,
+    uri: &Url,
+) {
+    // Collect top-level contiguous `mount`/`link` lines at the top of the file.
+    let lines: Vec<&str> = document.text.lines().collect();
+    let mut first_import: Option<usize> = None;
+    let mut last_import: Option<usize> = None;
+    let mut import_lines: Vec<String> = Vec::new();
 
-    // Fix all auto-fixable issues
-    actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-        title: "Fix all auto-fixable issues".to_string(),
-        kind: Some(CodeActionKind::SOURCE_FIX_ALL),
-        diagnostics: None,
-        edit: None,
-        command: Some(Command {
-            title: "Fix all".to_string(),
-            command: "verum.fixAll".to_string(),
-            arguments: Some(vec![
-                serde_json::to_value(uri.to_string()).unwrap_or_default(),
-            ]),
-        }),
-        is_preferred: None,
-        disabled: None,
-        data: None,
-    }));
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if is_import_line(trimmed) {
+            if first_import.is_none() {
+                first_import = Some(idx);
+            }
+            last_import = Some(idx);
+            import_lines.push((*line).to_string());
+        } else if !trimmed.is_empty() && !trimmed.starts_with("//") && first_import.is_some() {
+            break;
+        }
+    }
+
+    if let (Some(start_line), Some(end_line)) = (first_import, last_import)
+        && import_lines.len() >= 2
+    {
+        let mut sorted = import_lines.clone();
+        sorted.sort();
+        sorted.dedup();
+        if sorted != import_lines {
+            let end_char = lines
+                .get(end_line)
+                .map(|l| l.encode_utf16().count() as u32)
+                .unwrap_or(0);
+            let edit = single_file_edit(
+                uri,
+                vec![TextEdit {
+                    range: Range {
+                        start: Position {
+                            line: start_line as u32,
+                            character: 0,
+                        },
+                        end: Position {
+                            line: end_line as u32,
+                            character: end_char,
+                        },
+                    },
+                    new_text: sorted.join("\n"),
+                }],
+            );
+            actions.push(CodeActionOrCommand::CodeAction(CodeAction {
+                title: "Organize imports".to_string(),
+                kind: Some(CodeActionKind::SOURCE_ORGANIZE_IMPORTS),
+                diagnostics: None,
+                edit: Some(edit),
+                command: None,
+                is_preferred: None,
+                disabled: None,
+                data: None,
+            }));
+        }
+    }
 }
 
 /// Create a fix that adds a runtime check
-fn create_runtime_check_fix(diagnostic: &Diagnostic, uri: &Url) -> CodeActionOrCommand {
-    let mut changes = std::collections::HashMap::new();
-
+fn create_runtime_check_fix(
+    document: &DocumentState,
+    diagnostic: &Diagnostic,
+    uri: &Url,
+) -> CodeActionOrCommand {
     // Analyze the diagnostic message to determine the appropriate runtime check
     let (wrapper, error_type) = analyze_runtime_check_needed(&diagnostic.message);
+    let expr = slice_range(document, diagnostic.range)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("value");
 
-    // Generate the wrapped expression
-    let new_text = format!("{}(value).map_err(|_| {})?", wrapper, error_type);
-
-    changes.insert(
-        uri.clone(),
-        vec![TextEdit {
-            range: diagnostic.range,
-            new_text,
-        }],
-    );
+    // Generate the wrapped expression using Verum dot syntax
+    let new_text = format!("{wrapper}({expr}).map_err(|_| {error_type})?");
 
     CodeActionOrCommand::CodeAction(CodeAction {
-        title: format!("Add runtime check ({})", wrapper),
+        title: format!("Add runtime check ({wrapper})"),
         kind: Some(CodeActionKind::QUICKFIX),
         diagnostics: Some(vec![diagnostic.clone()]),
-        edit: Some(WorkspaceEdit {
-            changes: Some(changes),
-            document_changes: None,
-            change_annotations: None,
-        }),
+        edit: Some(single_file_edit(
+            uri,
+            vec![TextEdit {
+                range: diagnostic.range,
+                new_text,
+            }],
+        )),
         command: None,
         is_preferred: Some(true),
         disabled: None,
@@ -457,48 +669,47 @@ fn create_runtime_check_fix(diagnostic: &Diagnostic, uri: &Url) -> CodeActionOrC
     })
 }
 
-/// Analyze diagnostic message to determine appropriate runtime check
+/// Analyze diagnostic message to determine appropriate Verum runtime check
 fn analyze_runtime_check_needed(message: &str) -> (&'static str, &'static str) {
     if message.contains("!= 0") || message.contains("non-zero") || message.contains("division") {
-        ("NonZero::try_from", "DivisionByZero")
+        ("NonZero.try_from", "DivisionByZero")
     } else if message.contains(">= 0") || message.contains("non-negative") {
-        ("NonNegative::try_from", "NegativeValue")
+        ("NonNegative.try_from", "NegativeValue")
     } else if message.contains("> 0") || message.contains("positive") {
-        ("Positive::try_from", "NonPositive")
+        ("Positive.try_from", "NonPositive")
     } else if message.contains("bounds") || message.contains("index") || message.contains("len") {
-        ("BoundsCheck::try_from", "IndexOutOfBounds")
-    } else if message.contains("Some") || message.contains("None") || message.contains("Option") {
-        ("Option::ok_or", "NoneError")
+        ("BoundsCheck.try_from", "IndexOutOfBounds")
+    } else if message.contains("Some") || message.contains("None") || message.contains("Maybe") {
+        ("Maybe.ok_or", "NoneError")
     } else {
         ("validate", "ValidationError")
     }
 }
 
 /// Create a fix that suggests type conversion
-fn create_type_conversion_fix(diagnostic: &Diagnostic, uri: &Url) -> CodeActionOrCommand {
-    let mut changes = std::collections::HashMap::new();
-
-    // Suggest wrapping in 'as' conversion
-    let old_text = "value"; // Would extract from document
-    let new_text = format!("{} as Type", old_text);
-
-    changes.insert(
-        uri.clone(),
-        vec![TextEdit {
-            range: diagnostic.range,
-            new_text,
-        }],
-    );
+fn create_type_conversion_fix(
+    document: &DocumentState,
+    diagnostic: &Diagnostic,
+    uri: &Url,
+) -> CodeActionOrCommand {
+    let old_text = slice_range(document, diagnostic.range)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("value");
+    let target_ty = extract_expected_type(&diagnostic.message).unwrap_or("_");
+    let new_text = format!("{old_text} as {target_ty}");
 
     CodeActionOrCommand::CodeAction(CodeAction {
-        title: "Add type conversion".to_string(),
+        title: format!("Add type conversion (`as {target_ty}`)"),
         kind: Some(CodeActionKind::QUICKFIX),
         diagnostics: Some(vec![diagnostic.clone()]),
-        edit: Some(WorkspaceEdit {
-            changes: Some(changes),
-            document_changes: None,
-            change_annotations: None,
-        }),
+        edit: Some(single_file_edit(
+            uri,
+            vec![TextEdit {
+                range: diagnostic.range,
+                new_text,
+            }],
+        )),
         command: None,
         is_preferred: Some(false),
         disabled: None,
@@ -832,7 +1043,7 @@ fn format_type_simple(ty: &verum_ast::Type) -> String {
                 verum_ast::ty::PathSegment::Relative => None,
             })
             .collect::<Vec<_>>()
-            .join("::"),
+            .join("."),
         verum_ast::TypeKind::Reference { mutable, inner } => {
             if *mutable {
                 format!("&mut {}", format_type_simple(inner))
@@ -934,12 +1145,11 @@ fn format_type_simple(ty: &verum_ast::Type) -> String {
         }
         verum_ast::TypeKind::Qualified {
             self_ty,
-            trait_ref,
+            trait_ref: _,
             assoc_name,
         } => {
             let self_str = format_type_simple(self_ty);
-            let trait_str = format_path_for_type(trait_ref);
-            format!("<{} as {}>::{}", self_str, trait_str, assoc_name.as_str())
+            format!("{}.{}", self_str, assoc_name.as_str())
         }
         _ => "_".to_string(),
     }
@@ -957,7 +1167,7 @@ fn format_path_for_type(path: &verum_ast::Path) -> String {
             verum_ast::ty::PathSegment::Relative => None,
         })
         .collect::<Vec<_>>()
-        .join("::")
+        .join(".")
 }
 
 /// Format a type bound for display
@@ -1474,14 +1684,17 @@ fn indent_code(code: &str, indent: &str) -> String {
 
 /// Create an "extract variable" refactoring action
 fn create_extract_variable_action(
-    _document: &DocumentState,
+    document: &DocumentState,
     range: Range,
     uri: &Url,
 ) -> CodeActionOrCommand {
     let mut changes = std::collections::HashMap::new();
 
     let variable_name = "extracted_var";
-    let extracted_value = "value"; // Would come from document
+    let extracted_value = slice_range(document, range)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("value");
 
     // Insert variable declaration before the range
     let declaration = format!("let {} = {};\n", variable_name, extracted_value);

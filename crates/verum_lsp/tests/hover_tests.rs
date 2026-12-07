@@ -438,3 +438,122 @@ fn test_hover_returns_correct_range() {
         assert_eq!(range.end.line, 0);
     }
 }
+
+#[test]
+fn variant_symbol_keys_use_verum_dot_and_cbgr_cost_detects_checked_and_unsafe() {
+    let source = r#"type Color is Red | Green | Blue;
+
+fn tier0(x: &Int) -> Int { *x }
+fn tier1(x: &checked Int) -> Int { *x }
+fn tier2(x: &unsafe Int) -> Int { *x }
+"#;
+    let doc = create_test_document(source);
+
+    assert!(
+        doc.get_symbol("Color.Red").is_some(),
+        "variant symbol key must use Verum dot syntax `Color.Red`"
+    );
+    assert!(
+        doc.get_symbol("Color::Red").is_none(),
+        "variant symbol key must not use Rust `Color::Red`"
+    );
+
+    let t0 = doc.get_symbol("tier0").and_then(|s| s.cbgr_cost.as_ref()).expect("tier0 CBGR cost");
+    assert_eq!(t0.tier, 0);
+
+    let t1 = doc.get_symbol("tier1").and_then(|s| s.cbgr_cost.as_ref()).expect("tier1 CBGR cost");
+    assert_eq!(t1.tier, 1);
+    assert_eq!(t1.deref_cost_ns, 0);
+
+    let t2 = doc.get_symbol("tier2").and_then(|s| s.cbgr_cost.as_ref()).expect("tier2 CBGR cost");
+    assert_eq!(t2.tier, 2);
+    assert_eq!(t2.deref_cost_ns, 0);
+}
+
+#[test]
+fn hover_displays_symbol_type_and_verum_module_keyword() {
+    use verum_lsp::document::{SymbolInfo, SymbolKind};
+    use verum_types::Type;
+
+    let mut doc = create_test_document("module math {}\nfn run(param: Int) -> Int {\n    let local = param;\n    local\n}\nconst ANSWER: Int = 42;\n");
+
+    // Populate inferred types on Parameter, Variable, Constant, and Field symbols
+    doc.symbols.insert(
+        "param".to_string(),
+        SymbolInfo {
+            name: "param".to_string(),
+            ty: Some(Type::Int),
+            def_span: verum_ast::Span::new(22, 27, FileId::new(1)),
+            kind: SymbolKind::Parameter,
+            docs: None,
+            cbgr_cost: None,
+        },
+    );
+    doc.symbols.insert(
+        "local".to_string(),
+        SymbolInfo {
+            name: "local".to_string(),
+            ty: Some(Type::Int),
+            def_span: verum_ast::Span::new(51, 56, FileId::new(1)),
+            kind: SymbolKind::Variable,
+            docs: None,
+            cbgr_cost: None,
+        },
+    );
+    if let Some(sym) = doc.symbols.get_mut("ANSWER") {
+        sym.ty = Some(Type::Int);
+    }
+
+    let mod_hover = hover_at_position(&doc, None, Position::new(0, 8)).expect("module hover");
+    match mod_hover.contents {
+        HoverContents::Markup(m) => {
+            assert!(
+                m.value.contains("module math"),
+                "module hover must use `module`, not `mod`: {}",
+                m.value
+            );
+            assert!(
+                !m.value.contains("mod math"),
+                "module hover must not use Rust `mod`: {}",
+                m.value
+            );
+        }
+        other => panic!("expected Markup hover, got: {other:?}"),
+    }
+
+    let param_hover = hover_at_position(&doc, None, Position::new(1, 8)).expect("param hover");
+    match param_hover.contents {
+        HoverContents::Markup(m) => {
+            assert!(
+                m.value.contains("let param: Int"),
+                "parameter hover should display type: {}",
+                m.value
+            );
+        }
+        other => panic!("expected Markup hover, got: {other:?}"),
+    }
+
+    let var_hover = hover_at_position(&doc, None, Position::new(3, 5)).expect("variable hover");
+    match var_hover.contents {
+        HoverContents::Markup(m) => {
+            assert!(
+                m.value.contains("let local: Int"),
+                "variable hover should display inferred type when present: {}",
+                m.value
+            );
+        }
+        other => panic!("expected Markup hover, got: {other:?}"),
+    }
+
+    let const_hover = hover_at_position(&doc, None, Position::new(5, 7)).expect("const hover");
+    match const_hover.contents {
+        HoverContents::Markup(m) => {
+            assert!(
+                m.value.contains("const ANSWER: Int"),
+                "constant hover should display type: {}",
+                m.value
+            );
+        }
+        other => panic!("expected Markup hover, got: {other:?}"),
+    }
+}

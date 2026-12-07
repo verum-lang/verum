@@ -39,11 +39,53 @@ pub struct SourceIdentity {
     pub version: Option<i32>,
     pub parsed: bool,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct DiskFileStamp {
+    modified: std::time::SystemTime,
+    len: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    ctime: i64,
+    #[cfg(unix)]
+    ctime_nsec: i64,
+}
+
+impl DiskFileStamp {
+    fn from_metadata(meta: &std::fs::Metadata) -> Option<Self> {
+        let modified = meta.modified().ok()?;
+        let len = meta.len();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Some(Self {
+                modified,
+                len,
+                ino: meta.ino(),
+                ctime: meta.ctime(),
+                ctime_nsec: meta.ctime_nsec(),
+            })
+        }
+        #[cfg(not(unix))]
+        {
+            Some(Self { modified, len })
+        }
+    }
+}
+
+#[derive(Clone)]
+struct CachedDiskFile {
+    stamp: DiskFileStamp,
+    text: Text,
+    sha256: [u8; 32],
+}
+
 #[derive(Clone)]
 struct Source {
     source_mode: SourceMode,
     path: PathBuf,
     text: Text,
+    sha256: [u8; 32],
     file_id: FileId,
     ast: Option<Module>,
     // An editor's explicit entry policy must not change how peers import it.
@@ -125,6 +167,8 @@ pub struct ProjectContext {
     configuration: Text,
     analyses: Map<PathBuf, AnalysisReceipt>,
     sources: Map<PathBuf, Source>,
+    disk_cache: Map<PathBuf, CachedDiskFile>,
+    disk_read_count: u64,
     pub identities: List<SourceIdentity>,
     exports: Map<ModuleId, ExportTable>,
     module_paths: Map<ModuleId, ModulePath>,
@@ -141,6 +185,15 @@ impl ProjectContext {
             ..Self::default()
         }
     }
+    pub fn disk_read_count(&self) -> u64 {
+        self.disk_read_count
+    }
+    pub fn invalidate_disk_path(&mut self, path: &Path) {
+        self.disk_cache.remove(&path.to_path_buf());
+    }
+    pub fn invalidate_disk_cache(&mut self) {
+        self.disk_cache.clear();
+    }
     pub fn set_analysis_control(&mut self, control: Option<crate::AnalysisControl>) {
         self.control = control;
     }
@@ -155,6 +208,7 @@ impl ProjectContext {
         self.exports.clear();
         self.module_paths.clear();
         self.analyses.clear();
+        self.disk_cache.clear();
         if let Some(roots) = options
             .and_then(|o| o.get("libraryRoots"))
             .and_then(|v| v.as_object())
@@ -173,6 +227,7 @@ impl ProjectContext {
         self.exports.clear();
         self.module_paths.clear();
         self.analyses.clear();
+        self.disk_cache.clear();
         self.identities.clear();
         self.issues = List::from_iter([Text::from(reason)]);
     }
@@ -262,11 +317,35 @@ impl ProjectContext {
         let mut cog = Text::new();
         let mut configuration = Text::new();
         let mut has_manifest = false;
+        let mut seen_disk_paths: Set<PathBuf> = Set::new();
         for name in ["Verum.toml", "verum.toml"] {
             let manifest = root.join(name);
             if manifest.is_file() {
                 has_manifest = true;
-                configuration = std::fs::read_to_string(&manifest)?.into();
+                seen_disk_paths.insert(manifest.clone());
+                let meta = std::fs::metadata(&manifest)?;
+                let stamp = DiskFileStamp::from_metadata(&meta);
+                configuration = if let Some(ref stamp) = stamp
+                    && let Some(cached) = self.disk_cache.get(&manifest)
+                    && cached.stamp == *stamp
+                {
+                    cached.text.clone()
+                } else {
+                    let text: Text = std::fs::read_to_string(&manifest)?.into();
+                    let sha256: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+                    self.disk_read_count += 1;
+                    if let Some(stamp) = stamp {
+                        self.disk_cache.insert(
+                            manifest.clone(),
+                            CachedDiskFile {
+                                stamp,
+                                text: text.clone(),
+                                sha256,
+                            },
+                        );
+                    }
+                    text
+                };
                 let value: toml::Value =
                     toml::from_str(&configuration).context("Project manifest")?;
                 cog = value
@@ -303,29 +382,6 @@ impl ProjectContext {
         for (name, path) in &self.library_roots {
             roots.push((name.clone(), path.canonicalize()?));
         }
-        let mut captured = Map::new();
-        let mut owners = Map::new();
-        let mut bytes = 0;
-        for (prefix, directory) in &roots {
-            capture(
-                directory,
-                directory,
-                prefix,
-                &mut captured,
-                &mut owners,
-                &mut bytes,
-                &control,
-            )?;
-        }
-        // Project compilation and editor analysis share the same source identity.
-        for path in captured.keys() {
-            if path.starts_with(&source_root) {
-                owners.insert(
-                    path.clone(),
-                    ModulePath::for_source_file(&source_root, &cog, path),
-                );
-            }
-        }
         let mut open = documents.flat_collect_from_documents(|uri, doc| {
             uri.to_file_path()
                 .ok()
@@ -342,6 +398,35 @@ impl ProjectContext {
                 .unwrap_or_default()
         });
         open.sort_by(|a, b| a.0.cmp(&b.0));
+        let open_paths: Set<PathBuf> = open.iter().map(|(p, ..)| p.clone()).collect();
+        let mut captured: Map<PathBuf, (Text, [u8; 32])> = Map::new();
+        let mut owners = Map::new();
+        let mut bytes = 0;
+        for (prefix, directory) in &roots {
+            capture(
+                directory,
+                directory,
+                prefix,
+                &open_paths,
+                &mut self.disk_cache,
+                &mut self.disk_read_count,
+                &mut seen_disk_paths,
+                &mut captured,
+                &mut owners,
+                &mut bytes,
+                &control,
+            )?;
+        }
+        self.disk_cache.retain(|path, _| seen_disk_paths.contains(path));
+        // Project compilation and editor analysis share the same source identity.
+        for path in owners.keys().cloned().collect::<List<_>>() {
+            if path.starts_with(&source_root) {
+                owners.insert(
+                    path.clone(),
+                    ModulePath::for_source_file(&source_root, &cog, &path),
+                );
+            }
+        }
         for (path, text, ..) in &open {
             if !owners.contains_key(path) {
                 if path.starts_with(&source_root) {
@@ -355,11 +440,17 @@ impl ProjectContext {
                     continue;
                 }
             }
-            captured.insert(path.clone(), Text::from(text.as_str()));
+            let sha256 = self
+                .sources
+                .get(path)
+                .filter(|old| old.text.as_str() == text.as_str())
+                .map(|old| old.sha256)
+                .unwrap_or_else(|| Sha256::digest(text.as_bytes()).into());
+            captured.insert(path.clone(), (Text::from(text.as_str()), sha256));
         }
         ensure!(captured.len() <= 4096, "Project source limit exceeded");
         let mut total = 0usize;
-        for text in captured.values() {
+        for (text, _) in captured.values() {
             ensure!(text.len() <= 512 * 1024, "Source exceeds analysis limit");
             total += text.len();
         }
@@ -386,7 +477,7 @@ impl ProjectContext {
             let mode = open.iter().find(|(p, ..)| p == path).map_or(SourceMode::Source, |entry| entry.5);
             hash.update(mode.as_str().as_bytes());
             hash.update([0]);
-            hash.update(captured.get(path).unwrap().as_bytes());
+            hash.update(captured.get(path).unwrap().1);
             hash.update([0]);
         }
         // A semantic generation depends on effective sources, not which editor
@@ -420,7 +511,7 @@ impl ProjectContext {
         let mut sources = Map::new();
         for path in paths {
             control.check()?;
-            let text = captured.remove(&path).unwrap();
+            let (text, sha256) = captured.remove(&path).unwrap();
             let opened = open.iter().find(|(p, ..)| p == &path);
             let source_mode = opened.map_or(SourceMode::Source, |entry| entry.5);
             // Compiler source identity is independent of an editor incarnation.
@@ -453,6 +544,7 @@ impl ProjectContext {
                     source_mode,
                     path: path.clone(),
                     text,
+                    sha256,
                     file_id,
                     ast,
                     module_ast,
@@ -559,7 +651,7 @@ impl ProjectContext {
                 Ok((source.file_id, crate::diagnostics::DiagnosticSource {
                     uri: Url::from_file_path(&source.path).map_err(|_| anyhow::anyhow!("Source URI"))?,
                     text: source.text.clone(),
-                    source_hash: hex::encode(Sha256::digest(source.text.as_bytes())).into(),
+                    source_hash: hex::encode(source.sha256).into(),
                 }))
             }).collect::<Result<Map<_, _>>>()?
         );
@@ -724,7 +816,7 @@ impl ProjectContext {
                 source_mode: source.source_mode,
                 module: source.owner.to_string().into(),
                 uri: Url::from_file_path(&source.path).unwrap(),
-                source_hash: hex::encode(Sha256::digest(source.text.as_bytes())).into(),
+                source_hash: hex::encode(source.sha256).into(),
                 version: source.version,
                 parsed: source.ast.is_some(),
             })
@@ -762,11 +854,16 @@ fn module_path(root: &Path, path: &Path, prefix: &str) -> Result<ModulePath> {
     all.extend(parts);
     Ok(ModulePath::new(all))
 }
+#[allow(clippy::too_many_arguments)]
 fn capture(
     root: &Path,
     directory: &Path,
     prefix: &str,
-    sources: &mut Map<PathBuf, Text>,
+    open_paths: &Set<PathBuf>,
+    disk_cache: &mut Map<PathBuf, CachedDiskFile>,
+    disk_read_count: &mut u64,
+    seen_disk_paths: &mut Set<PathBuf>,
+    sources: &mut Map<PathBuf, (Text, [u8; 32])>,
     owners: &mut Map<PathBuf, ModulePath>,
     bytes: &mut usize,
     control: &crate::AnalysisControl,
@@ -788,20 +885,59 @@ fn capture(
             continue;
         }
         if kind.is_dir() {
-            capture(root, &path, prefix, sources, owners, bytes, control)?;
+            capture(
+                root,
+                &path,
+                prefix,
+                open_paths,
+                disk_cache,
+                disk_read_count,
+                seen_disk_paths,
+                sources,
+                owners,
+                bytes,
+                control,
+            )?;
         } else if kind.is_file() && path.extension().is_some_and(|ext| ext == "vr") {
             ensure!(sources.len() < 4096, "Project source limit exceeded");
-            let size = entry.metadata()?.len();
+            owners.insert(path.clone(), module_path(root, &path, prefix)?);
+            if open_paths.contains(&path) {
+                // Effective contents come from the open editor buffer; avoid disk I/O.
+                continue;
+            }
+            seen_disk_paths.insert(path.clone());
+            let meta = entry.metadata()?;
+            let size = meta.len();
             ensure!(
                 size <= 512 * 1024,
                 "Source exceeds analysis limit: {}",
                 path.display()
             );
-            let text: Text = std::fs::read_to_string(&path)?.into();
+            let stamp = DiskFileStamp::from_metadata(&meta);
+            let (text, sha256) = if let Some(ref stamp) = stamp
+                && let Some(cached) = disk_cache.get(&path)
+                && cached.stamp == *stamp
+            {
+                (cached.text.clone(), cached.sha256)
+            } else {
+                let text: Text = std::fs::read_to_string(&path)?.into();
+                let sha256: [u8; 32] = Sha256::digest(text.as_bytes()).into();
+                *disk_read_count += 1;
+                if let Some(stamp) = stamp {
+                    disk_cache.insert(
+                        path.clone(),
+                        CachedDiskFile {
+                            stamp,
+                            text: text.clone(),
+                            sha256,
+                        },
+                    );
+                }
+                (text, sha256)
+            };
             *bytes += text.len();
             ensure!(*bytes <= 64 * 1024 * 1024, "Project byte limit exceeded");
-            owners.insert(path.clone(), module_path(root, &path, prefix)?);
-            sources.insert(path, text);
+            sources.insert(path, (text, sha256));
         }
     }
     Ok(())

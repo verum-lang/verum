@@ -440,29 +440,40 @@ fn ranges_overlap(a: &Range, b: &Range) -> bool {
         || (b.end.line == a.start.line && b.end.character < a.start.character))
 }
 
-/// Line index for position calculations.
-struct LineIndex {
+/// Line index for UTF-16 LSP position calculations.
+struct LineIndex<'a> {
+    text: &'a str,
     line_starts: Vec<u32>,
 }
 
-impl LineIndex {
-    fn new(text: &str) -> Self {
+impl<'a> LineIndex<'a> {
+    fn new(text: &'a str) -> Self {
         let mut line_starts = vec![0];
         for (i, c) in text.char_indices() {
             if c == '\n' {
                 line_starts.push((i + 1) as u32);
             }
         }
-        Self { line_starts }
+        Self { text, line_starts }
     }
 
     fn position_at(&self, offset: u32) -> Position {
+        let offset_usize = (offset as usize).min(self.text.len());
         let line = self
             .line_starts
-            .binary_search(&offset)
+            .binary_search(&(offset_usize as u32))
             .unwrap_or_else(|i| i.saturating_sub(1));
-        let line_start = self.line_starts[line];
-        let character = offset - line_start;
+        let line_start = self.line_starts[line] as usize;
+        // Clamp to a valid UTF-8 char boundary <= offset_usize, then count UTF-16 code units.
+        let mut slice_end = offset_usize;
+        while slice_end > line_start && !self.text.is_char_boundary(slice_end) {
+            slice_end -= 1;
+        }
+        let character: u32 = self.text[line_start..slice_end]
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .map(|c| c.len_utf16() as u32)
+            .sum();
         Position {
             line: line as u32,
             character,
@@ -695,7 +706,7 @@ fn create_import_fix(symbol: String, uri: &Url, _text: &str) -> CodeAction {
                             character: 0,
                         },
                     },
-                    new_text: format!("use {};\n", symbol),
+                    new_text: format!("mount {};\n", symbol),
                 }],
             );
             changes
@@ -839,6 +850,37 @@ mod tests {
         let pos = index.position_at(6);
         assert_eq!(pos.line, 1);
         assert_eq!(pos.character, 0);
+    }
+
+    #[test]
+    fn test_line_index_utf16_positions() {
+        // 'é' is 2 UTF-8 bytes / 1 UTF-16 code unit; '🎉' is 4 UTF-8 bytes / 2 UTF-16 code units.
+        let text = "let café = 1;\nlet 🎉 = 2;";
+        let index = LineIndex::new(text);
+
+        let eq_offset = text.find("= 1").unwrap();
+        let eq_pos = index.position_at(eq_offset as u32);
+        let expected_eq = verum_common::span_utils::lsp::offset_to_lsp_position(eq_offset, text);
+        assert_eq!(eq_pos.line, expected_eq.line);
+        assert_eq!(eq_pos.character, expected_eq.character);
+        assert_eq!(eq_pos, Position::new(0, 9));
+
+        let eq2_offset = text.find("= 2").unwrap();
+        let eq2_pos = index.position_at(eq2_offset as u32);
+        let expected_eq2 = verum_common::span_utils::lsp::offset_to_lsp_position(eq2_offset, text);
+        assert_eq!(eq2_pos.line, expected_eq2.line);
+        assert_eq!(eq2_pos.character, expected_eq2.character);
+        // "let " (4) + "🎉" (2 UTF-16 units) + " " (1) = 7
+        assert_eq!(eq2_pos, Position::new(1, 7));
+    }
+
+    #[test]
+    fn test_create_import_fix_uses_verum_mount() {
+        let uri = Url::parse("file:///test.vr").unwrap();
+        let action = create_import_fix("core.collections.List".to_string(), &uri, "");
+        let edit = action.edit.expect("import fix must carry a workspace edit");
+        let edits = edit.changes.unwrap().remove(&uri).unwrap();
+        assert_eq!(edits[0].new_text, "mount core.collections.List;\n");
     }
 
     #[test]
