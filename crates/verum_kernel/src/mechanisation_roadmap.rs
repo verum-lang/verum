@@ -1,5 +1,4 @@
-//! HTT + Adámek-Rosický mechanisation roadmap — V0 algorithmic
-//! kernel rule.
+//! HTT + Adámek-Rosický mechanisation roadmap — honest obligation tracking.
 //!
 //! ## What this delivers
 //!
@@ -7,32 +6,18 @@
 //! *Locally Presentable and Accessible Categories* (AR 1994) are the
 //! two load-bearing reference texts for Verum's (∞,1)-categorical
 //! kernel layer. Full mechanisation of either is a multi-decade
-//! community project — the kernel cannot ship the entire content
-//! at once, but it CAN expose a structured roadmap that:
+//! community project — the kernel exposes a structured roadmap that:
 //!
-//!  1. Enumerates each chapter / section's mechanisation status.
-//!  2. Lists the precise kernel modules / functions that discharge
-//!  each section.
+//!  1. Enumerates each chapter / section's honest mechanisation status.
+//!  2. Distinguishes genuinely kernel-verified [`MechanisationStatus::Mechanised`]
+//!     entries from [`MechanisationStatus::SkeletonOnly`] (V0 bare-`bool`
+//!     structural placeholders) and [`MechanisationStatus::Partial`] entries.
 //!  3. Allows `verum audit --htt-roadmap` and
-//!  `verum audit --adamek-rosicky-roadmap` to surface the
-//!  coverage table.
-//!  4. Tracks version-stamped progress so successive Verum releases
-//!  can monotonically increase coverage without losing audit
-//!  provenance.
-//!
-//! ships the static enumeration + per-section status flag. V1
-//! promotion: each section gains a structural verification hook
-//! (a `pub fn verify_section_X_Y` that re-checks the kernel
-//! discharge).
-//!
-//! ## What this UNBLOCKS
-//!
-//!  - **`verum audit --htt-roadmap`** — emits a per-chapter coverage
-//!  report comparable across Verum releases.
-//!  - **`verum audit --adamek-rosicky-roadmap`** — same for AR 1994.
-//!  - **External community contributions** — the per-section
-//!  `RoadmapEntry` is a precise specification of what a community
-//!  PR would need to land to flip a `Pending` to `Mechanised`.
+//!     `verum audit --adamek-rosicky-roadmap` to surface the truthful
+//!     open-obligation table.
+//!  4. Ensures [`msfs_self_contained`] returns `true` ONLY when every in-scope
+//!     MSFS entry is fully [`MechanisationStatus::Mechanised`] (never while
+//!     `Partial`, `SkeletonOnly`, `AxiomCited`, or `Pending` obligations remain).
 
 use serde::{Deserialize, Serialize};
 use verum_common::Text;
@@ -44,12 +29,16 @@ use verum_common::Text;
 /// Per-section mechanisation status.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum MechanisationStatus {
-    /// Section is mechanised in-kernel: a decidable/algorithmic
-    /// surface exists.
+    /// Section is genuinely mechanised in-kernel with verified derivations /
+    /// proof terms rather than unchecked boolean flags.
     Mechanised,
-    /// Section is partially mechanised: framework axiom + some
-    /// algorithmic content (e.g. current surface, V1 promotion pending).
+    /// Section is partially mechanised: some algorithmic diagnostics exist,
+    /// but key obligations remain unverified. Counts as an OPEN obligation.
     Partial,
+    /// Section has only a V0 bare-`bool` structural skeleton in-kernel
+    /// (unchecked witness flags such as `has_universal_property: bool`).
+    /// Counts as an OPEN obligation, NOT satisfied.
+    SkeletonOnly,
     /// Section is admitted via a paper-cited framework axiom; no
     /// algorithmic content yet.
     AxiomCited,
@@ -58,7 +47,6 @@ pub enum MechanisationStatus {
     /// Section is **outside the MSFS dependency closure**: not cited
     /// by any MSFS proof body, deferred to Diakrisis (sequel preprint)
     /// or to the multi-decade HTT/AR mechanisation community track.
-    /// MSFS verification is COMPLETE without this section.
     OutOfScopeForMsfs,
 }
 
@@ -69,20 +57,18 @@ impl MechanisationStatus {
         match self {
             MechanisationStatus::Mechanised => "mechanised",
             MechanisationStatus::Partial => "partial",
+            MechanisationStatus::SkeletonOnly => "skeleton-only",
             MechanisationStatus::AxiomCited => "axiom-cited",
             MechanisationStatus::Pending => "pending",
             MechanisationStatus::OutOfScopeForMsfs => "out-of-scope-for-MSFS",
         }
     }
 
-    /// True for entries that contribute to the satisfied-coverage ratio.
-    /// `OutOfScopeForMsfs` is excluded — those entries are tracking
-    /// future work, not MSFS gaps.
+    /// True ONLY for fully [`MechanisationStatus::Mechanised`] entries.
+    /// `Partial`, `SkeletonOnly`, `AxiomCited`, `Pending`, and
+    /// `OutOfScopeForMsfs` are NOT satisfied mechanisations.
     pub fn is_satisfied(self) -> bool {
-        matches!(
-            self,
-            MechanisationStatus::Mechanised | MechanisationStatus::Partial
-        )
+        matches!(self, MechanisationStatus::Mechanised)
     }
 
     /// True iff this entry counts against the MSFS dependency closure.
@@ -103,14 +89,14 @@ pub struct RoadmapEntry {
     pub title: Text,
     /// Current mechanisation status.
     pub status: MechanisationStatus,
-    /// Kernel module(s) that discharge this section, comma-separated
+    /// Kernel module(s) that discharge or scaffold this section
     /// (empty when status is Pending).
     pub kernel_modules: Text,
 }
 
 impl RoadmapEntry {
-    /// Construct a fully-mechanised roadmap entry — `status =
-    /// Mechanised`, with the discharging kernel module(s) recorded.
+    /// Construct a fully-mechanised roadmap entry — `status = Mechanised`,
+    /// with the discharging kernel module(s) recorded.
     pub fn mechanised(
         section: impl Into<Text>,
         title: impl Into<Text>,
@@ -120,6 +106,22 @@ impl RoadmapEntry {
             section: section.into(),
             title: title.into(),
             status: MechanisationStatus::Mechanised,
+            kernel_modules: modules.into(),
+        }
+    }
+
+    /// Construct a V0 bare-`bool` skeleton roadmap entry — `status = SkeletonOnly`,
+    /// recording the scaffold module(s) while honestly tracking the section as
+    /// an open mechanisation obligation.
+    pub fn skeleton_only(
+        section: impl Into<Text>,
+        title: impl Into<Text>,
+        modules: impl Into<Text>,
+    ) -> Self {
+        Self {
+            section: section.into(),
+            title: title.into(),
+            status: MechanisationStatus::SkeletonOnly,
             kernel_modules: modules.into(),
         }
     }
@@ -143,81 +145,88 @@ impl RoadmapEntry {
 /// Build the HTT mechanisation roadmap as it stands at this Verum
 /// release. Per-chapter/section entries; iteration order matches
 /// HTT's table of contents.
+///
+/// The 15 in-scope HTT sections currently map to V0 structural/bare-`bool`
+/// skeleton modules (`yoneda`, `whitehead`, `limits_colimits`,
+/// `cartesian_fibration`, `grothendieck`, `reflective_subcategory`,
+/// `factorisation`, `adjoint_functor`, `truncation`, `infinity_topos`), so
+/// they are honestly classified as [`MechanisationStatus::SkeletonOnly`] until
+/// kernel-checked derivations replace their boolean flags.
 pub fn htt_roadmap() -> Vec<RoadmapEntry> {
     vec![
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 1.2.1",
-            "Yoneda embedding y: C → PSh(C)",
+            "Yoneda embedding y: C → PSh(C) (V0 bare-bool skeleton)",
             "yoneda::yoneda_embedding",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 1.2.4.3",
-            "Whitehead criterion (weak ⟺ honest in Kan complex)",
+            "Whitehead criterion (weak ⟺ honest in Kan complex; V0 bare-bool skeleton)",
             "whitehead::weak_equivalence_lifts_in_kan_complex",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 1.2.13",
-            "Limits and colimits of (∞,1)-functors",
+            "Limits and colimits of (∞,1)-functors (V0 bare-bool skeleton)",
             "limits_colimits::compute_limit_in_psh",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 3.1",
-            "Cartesian fibrations of ∞-categories",
+            "Cartesian fibrations of ∞-categories (V0 bare-bool skeleton)",
             "cartesian_fibration::CartesianFibration",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 3.2.0.1",
-            "Straightening / Unstraightening equivalence",
+            "Straightening / Unstraightening equivalence (V0 bare-bool skeleton)",
             "cartesian_fibration::build_straightening_equivalence",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 4.3.3.7",
-            "Kan extensions in ∞-categories",
+            "Kan extensions in ∞-categories (V0 bare-bool skeleton)",
             "yoneda::build_kan_extension",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 4.4 (limits via small-object)",
-            "Pullbacks/Pushouts/Equalisers/Coequalisers",
+            "Pullbacks/Pushouts/Equalisers/Coequalisers (V0 bare-bool skeleton)",
             "limits_colimits::{build_pullback, build_pushout, build_equaliser, build_coequaliser}",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 5.1.4",
-            "∞-Grothendieck construction",
+            "∞-Grothendieck construction (V0 bare-bool skeleton)",
             "grothendieck::build_grothendieck",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 5.2.7",
-            "Reflective subcategories",
+            "Reflective subcategories (V0 bare-bool skeleton)",
             "reflective_subcategory::build_reflective_subcategory",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 5.2.8",
-            "Stable factorisation systems",
+            "Stable factorisation systems (V0 bare-bool skeleton)",
             "factorisation::FactorisationSystem",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 5.5 (universe ascent)",
-            "Presheaf categories live one universe up",
+            "Presheaf categories live one universe up (V0 bare-bool skeleton)",
             "yoneda::presheaf_category + ordinal::next_inaccessible",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 5.5.2.9",
-            "Special Adjoint Functor Theorem (SAFT)",
+            "Special Adjoint Functor Theorem (SAFT; V0 bare-bool skeleton)",
             "adjoint_functor::build_adjunction",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 5.5.3.5",
-            "Presheaf categories are bicomplete",
+            "Presheaf categories are bicomplete (V0 bare-bool skeleton)",
             "limits_colimits::presheaf_is_bicomplete",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 5.5.6",
-            "n-truncation operators",
+            "n-truncation operators (V0 bare-bool skeleton)",
             "truncation::truncate_to_level",
         ),
-        RoadmapEntry::mechanised(
+        RoadmapEntry::skeleton_only(
             "HTT 6.1",
-            "(∞,1)-topoi (Giraud's theorem)",
+            "(∞,1)-topoi (Giraud's theorem; V0 bare-bool skeleton)",
             "infinity_topos::build_infinity_topos",
         ),
         RoadmapEntry {
@@ -264,19 +273,18 @@ pub fn adamek_rosicky_roadmap() -> Vec<RoadmapEntry> {
         RoadmapEntry {
             section: Text::from("AR 2.39 (locally presentable)"),
             title: Text::from(
-                "Characterisation of locally presentable categories — MSFS uses LP-categories ABSTRACTLY (κ-presentable + filtered colimits, both mechanised); the meta-characterisation 2.39 itself is informal App. A background, not invoked as a proof step",
+                "Characterisation of locally presentable categories — MSFS uses LP-categories ABSTRACTLY (κ-presentable + filtered colimits); informal App. A background",
             ),
             status: MechanisationStatus::OutOfScopeForMsfs,
             kernel_modules: Text::from(
-                "(meta-characterisation; constructive content captured by AR 1.26 + AR 5.5.4)",
+                "(meta-characterisation; constructive content tracked under AR 1.26 + AR 5.5.4)",
             ),
         },
-        RoadmapEntry {
-            section: Text::from("AR 5.5.4 (Adjoint Functor)"),
-            title: Text::from("AFT for presentable categories"),
-            status: MechanisationStatus::Mechanised,
-            kernel_modules: Text::from("adjoint_functor::build_adjunction"),
-        },
+        RoadmapEntry::skeleton_only(
+            "AR 5.5.4 (Adjoint Functor)",
+            "AFT for presentable categories (V0 bare-bool skeleton)",
+            "adjoint_functor::build_adjunction",
+        ),
         RoadmapEntry {
             section: Text::from("AR Ch.4 (sketches)"),
             title: Text::from(
@@ -315,13 +323,15 @@ pub fn adamek_rosicky_roadmap() -> Vec<RoadmapEntry> {
 pub struct CoverageReport {
     /// Total number of entries in the roadmap.
     pub total: u32,
-    /// Number of `Mechanised` entries.
+    /// Number of genuinely `Mechanised` entries.
     pub mechanised: u32,
-    /// Number of `Partial` entries.
+    /// Number of `Partial` entries (open obligations).
     pub partial: u32,
-    /// Number of `AxiomCited` entries.
+    /// Number of `SkeletonOnly` bare-`bool` entries (open obligations).
+    pub skeleton_only: u32,
+    /// Number of `AxiomCited` entries (open obligations).
     pub axiom_cited: u32,
-    /// Number of `Pending` entries.
+    /// Number of `Pending` entries (open obligations).
     pub pending: u32,
     /// Number of `OutOfScopeForMsfs` entries (excluded from MSFS gap count).
     pub out_of_scope: u32,
@@ -334,6 +344,7 @@ impl CoverageReport {
             total: entries.len() as u32,
             mechanised: 0,
             partial: 0,
+            skeleton_only: 0,
             axiom_cited: 0,
             pending: 0,
             out_of_scope: 0,
@@ -342,6 +353,7 @@ impl CoverageReport {
             match e.status {
                 MechanisationStatus::Mechanised => report.mechanised += 1,
                 MechanisationStatus::Partial => report.partial += 1,
+                MechanisationStatus::SkeletonOnly => report.skeleton_only += 1,
                 MechanisationStatus::AxiomCited => report.axiom_cited += 1,
                 MechanisationStatus::Pending => report.pending += 1,
                 MechanisationStatus::OutOfScopeForMsfs => report.out_of_scope += 1,
@@ -350,15 +362,15 @@ impl CoverageReport {
         report
     }
 
-    /// Coverage ratio: (Mechanised + Partial) / (Total - out_of_scope).
-    /// Excludes OutOfScopeForMsfs entries from denominator since they
-    /// are not MSFS gaps.
+    /// Honest coverage ratio: `mechanised / (total - out_of_scope)`.
+    /// Only genuinely [`MechanisationStatus::Mechanised`] entries satisfy
+    /// coverage — `Partial` and `SkeletonOnly` entries are open obligations.
     pub fn coverage_ratio(&self) -> f64 {
         let denom = self.total.saturating_sub(self.out_of_scope);
         if denom == 0 {
             return 0.0;
         }
-        (self.mechanised + self.partial) as f64 / denom as f64
+        self.mechanised as f64 / denom as f64
     }
 
     /// Number of entries in MSFS scope (excludes OutOfScopeForMsfs).
@@ -366,23 +378,29 @@ impl CoverageReport {
         self.total - self.out_of_scope
     }
 
-    /// True iff every MSFS-scope entry is satisfied (mechanised or partial).
-    /// This is the MSFS self-containment invariant: paper claims that
-    /// MSFS verification is complete given ZFC + 2-inacc.
+    /// Number of open in-scope mechanisation obligations
+    /// (`partial + skeleton_only + axiom_cited + pending`).
+    pub fn open_obligations(&self) -> u32 {
+        self.partial + self.skeleton_only + self.axiom_cited + self.pending
+    }
+
+    /// True iff every MSFS-scope entry is fully [`MechanisationStatus::Mechanised`]
+    /// with ZERO `Partial`, `SkeletonOnly`, `AxiomCited`, or `Pending` obligations.
     pub fn msfs_self_contained(&self) -> bool {
-        self.axiom_cited == 0 && self.pending == 0
+        self.open_obligations() == 0
     }
 
     /// Render a one-line summary.
     pub fn summary(&self, label: &str) -> String {
         format!(
-            "{}: {}/{} in-scope satisfied ({:.0}%); mechanised={}, partial={}, axiom-cited={}, pending={}, out-of-scope-for-MSFS={}",
+            "{}: {}/{} in-scope mechanised ({:.0}%); mechanised={}, partial={}, skeleton-only={}, axiom-cited={}, pending={}, out-of-scope-for-MSFS={}",
             label,
-            self.mechanised + self.partial,
+            self.mechanised,
             self.msfs_scope_total(),
             self.coverage_ratio() * 100.0,
             self.mechanised,
             self.partial,
+            self.skeleton_only,
             self.axiom_cited,
             self.pending,
             self.out_of_scope,
@@ -395,40 +413,28 @@ impl CoverageReport {
 // =============================================================================
 
 /// **MSFS self-containment witness.** Aggregates the HTT and
-/// Adámek-Rosický roadmaps into a single decision: does MSFS depend
-/// only on mechanised / partial / OutOfScopeForMsfs entries, with no
-/// `AxiomCited` or `Pending` items in MSFS scope?
-///
-/// Returns true iff the trusted boundary BEYOND ZFC + 2-inacc is
-/// EMPTY for MSFS — the paper's claim "MSFS proven 100%
-/// from-first-principles in Verum (modulo ZFC + 2-inacc)" is
-/// true at the kernel-roadmap level.
+/// Adámek-Rosický roadmaps into a single honest decision: is every
+/// in-scope MSFS dependency genuinely [`MechanisationStatus::Mechanised`]
+/// (zero `Partial`, `SkeletonOnly`, `AxiomCited`, or `Pending` entries)?
 pub fn msfs_self_contained() -> bool {
     let htt = CoverageReport::compute(&htt_roadmap());
     let ar = CoverageReport::compute(&adamek_rosicky_roadmap());
     htt.msfs_self_contained() && ar.msfs_self_contained()
 }
 
-/// Dependencies of MSFS that are NOT yet mechanised. Returns the
-/// list of (lineage, section) pairs needing future work. An empty
-/// list means MSFS is fully self-contained; non-empty means there
-/// are genuine gaps.
+/// Dependencies of MSFS that are NOT yet genuinely mechanised. Returns the
+/// list of `(lineage, section)` pairs for every in-scope entry with status
+/// `Partial`, `SkeletonOnly`, `AxiomCited`, or `Pending`.
 pub fn msfs_unmechanised_dependencies() -> Vec<(&'static str, Text)> {
     let mut gaps = Vec::new();
     for entry in htt_roadmap() {
-        match entry.status {
-            MechanisationStatus::AxiomCited | MechanisationStatus::Pending => {
-                gaps.push(("HTT (Lurie 2009)", entry.section.clone()));
-            }
-            _ => {}
+        if entry.status.counts_for_msfs() && !entry.status.is_satisfied() {
+            gaps.push(("HTT (Lurie 2009)", entry.section.clone()));
         }
     }
     for entry in adamek_rosicky_roadmap() {
-        match entry.status {
-            MechanisationStatus::AxiomCited | MechanisationStatus::Pending => {
-                gaps.push(("AR (Adámek-Rosický 1994)", entry.section.clone()));
-            }
-            _ => {}
+        if entry.status.counts_for_msfs() && !entry.status.is_satisfied() {
+            gaps.push(("AR (Adámek-Rosický 1994)", entry.section.clone()));
         }
     }
     gaps
@@ -441,66 +447,62 @@ mod tests {
     // ----- HTT roadmap -----
 
     #[test]
-    fn htt_roadmap_has_yoneda_section_mechanised() {
+    fn htt_roadmap_classifies_bare_bool_yoneda_as_skeleton_only() {
         let roadmap = htt_roadmap();
         let yoneda = roadmap
             .iter()
             .find(|e| e.section.as_str() == "HTT 1.2.1")
             .expect("HTT 1.2.1 must be in the roadmap");
-        assert_eq!(yoneda.status, MechanisationStatus::Mechanised);
+        assert_eq!(yoneda.status, MechanisationStatus::SkeletonOnly);
+        assert!(!yoneda.status.is_satisfied());
     }
 
     #[test]
-    fn htt_roadmap_includes_topos_chapter() {
+    fn htt_roadmap_includes_topos_chapter_honestly_as_skeleton_only() {
         let roadmap = htt_roadmap();
         let topos = roadmap
             .iter()
             .find(|e| e.section.as_str() == "HTT 6.1")
             .expect("HTT 6.1 (topos) must be in roadmap");
-        assert!(topos.status.is_satisfied());
+        assert_eq!(topos.status, MechanisationStatus::SkeletonOnly);
+        assert!(!topos.status.is_satisfied());
     }
 
     #[test]
-    fn htt_roadmap_majority_mechanised() {
+    fn htt_roadmap_reports_honest_open_obligations() {
         let roadmap = htt_roadmap();
         let report = CoverageReport::compute(&roadmap);
-        // After this session's 10-module sweep we should be at >50%.
-        assert!(
-            report.coverage_ratio() > 0.5,
-            "HTT coverage must exceed 50% after V0 sweep; got {}",
-            report.coverage_ratio()
-        );
+        assert_eq!(report.mechanised, 0);
+        assert_eq!(report.skeleton_only, 15);
+        assert_eq!(report.out_of_scope, 2);
+        assert_eq!(report.open_obligations(), 15);
+        assert_eq!(report.coverage_ratio(), 0.0);
+        assert!(!report.msfs_self_contained());
     }
 
-    /// **THE MSFS SELF-CONTAINMENT INVARIANT.**
+    /// **Honest MSFS self-containment accounting (ARH-011).**
     ///
-    /// This is the contract test that distinguishes "MSFS proven
-    /// 100% from-first-principles in Verum" from a paper-cited
-    /// admission. Iff this test passes, the paper's claim is
-    /// machine-verified at the kernel-roadmap level: every
-    /// dependency that MSFS *actually invokes* is either
-    /// mechanised or marked `OutOfScopeForMsfs` (i.e. NOT cited by
-    /// any MSFS proof body).
+    /// While bare-`bool` skeleton modules (15 HTT + 1 AR) and `Partial`
+    /// diagnostic modules (3 AR) remain open, `msfs_self_contained()` MUST
+    /// return `false` and `msfs_unmechanised_dependencies()` MUST surface all
+    /// 19 open obligations rather than falsely claiming 100% mechanisation.
     #[test]
-    fn invariant_msfs_is_self_contained_modulo_zfc_plus_2_inacc() {
+    fn msfs_roadmap_honestly_reports_open_skeleton_and_partial_obligations() {
         let gaps = msfs_unmechanised_dependencies();
-        assert!(
-            gaps.is_empty(),
-            "MSFS SELF-CONTAINMENT VIOLATION: gaps={:?}.\n\
-             Paper claim 'MSFS proven 100% from-first-principles in Verum' is FALSE — \
-             these dependencies are AxiomCited or Pending in MSFS scope.\n\
-             Either mechanise them or mark them OutOfScopeForMsfs (with proof that \
-             they're not transitively cited).",
+        assert_eq!(
+            gaps.len(),
+            19,
+            "expected 15 HTT SkeletonOnly + 4 AR (3 Partial + 1 SkeletonOnly) = 19 open obligations; got {:?}",
             gaps
         );
         assert!(
-            msfs_self_contained(),
-            "msfs_self_contained() must be true when no AxiomCited/Pending in scope"
+            !msfs_self_contained(),
+            "msfs_self_contained() must be false while SkeletonOnly or Partial entries remain"
         );
     }
 
     #[test]
-    fn out_of_scope_excluded_from_msfs_coverage() {
+    fn positive_control_fully_mechanised_plus_out_of_scope_is_self_contained() {
         let entries = vec![
             RoadmapEntry::mechanised("a", "A", "kernel::a"),
             RoadmapEntry {
@@ -512,6 +514,7 @@ mod tests {
         ];
         let r = CoverageReport::compute(&entries);
         assert_eq!(r.msfs_scope_total(), 1);
+        assert_eq!(r.open_obligations(), 0);
         assert!(
             r.msfs_self_contained(),
             "Single mechanised + 1 out-of-scope should be MSFS-self-contained"
@@ -524,33 +527,55 @@ mod tests {
     }
 
     #[test]
-    fn axiom_cited_breaks_msfs_self_containment() {
-        let entries = vec![
-            RoadmapEntry::mechanised("a", "A", "kernel::a"),
-            RoadmapEntry {
-                section: Text::from("b"),
-                title: Text::from("B unmechanised"),
-                status: MechanisationStatus::AxiomCited,
-                kernel_modules: Text::from(""),
-            },
-        ];
-        let r = CoverageReport::compute(&entries);
-        assert!(
-            !r.msfs_self_contained(),
-            "AxiomCited entry must defeat MSFS self-containment"
-        );
+    fn negative_controls_partial_skeleton_axiom_and_pending_defeat_self_containment() {
+        for status in [
+            MechanisationStatus::Partial,
+            MechanisationStatus::SkeletonOnly,
+            MechanisationStatus::AxiomCited,
+            MechanisationStatus::Pending,
+        ] {
+            let entries = vec![
+                RoadmapEntry::mechanised("a", "A", "kernel::a"),
+                RoadmapEntry {
+                    section: Text::from("b"),
+                    title: Text::from("B open obligation"),
+                    status,
+                    kernel_modules: Text::from(""),
+                },
+            ];
+            let r = CoverageReport::compute(&entries);
+            assert!(
+                !r.msfs_self_contained(),
+                "{:?} entry must defeat MSFS self-containment",
+                status
+            );
+            assert_eq!(r.open_obligations(), 1);
+            assert_eq!(r.coverage_ratio(), 0.5);
+        }
     }
 
     // ----- AR roadmap -----
 
     #[test]
-    fn ar_roadmap_has_1_26() {
+    fn ar_roadmap_has_1_26_partial_and_5_5_4_skeleton_only() {
         let roadmap = adamek_rosicky_roadmap();
         let ar126 = roadmap
             .iter()
             .find(|e| e.section.as_str() == "AR 1.26")
             .expect("AR 1.26 must be in the roadmap");
         assert_eq!(ar126.status, MechanisationStatus::Partial);
+
+        let ar554 = roadmap
+            .iter()
+            .find(|e| e.section.as_str().starts_with("AR 5.5.4"))
+            .expect("AR 5.5.4 must be in the roadmap");
+        assert_eq!(ar554.status, MechanisationStatus::SkeletonOnly);
+
+        let report = CoverageReport::compute(&roadmap);
+        assert_eq!(report.partial, 3);
+        assert_eq!(report.skeleton_only, 1);
+        assert_eq!(report.open_obligations(), 4);
+        assert!(!report.msfs_self_contained());
     }
 
     // ----- CoverageReport -----
@@ -563,6 +588,7 @@ mod tests {
             report.total,
             report.mechanised
                 + report.partial
+                + report.skeleton_only
                 + report.axiom_cited
                 + report.pending
                 + report.out_of_scope
@@ -577,19 +603,22 @@ mod tests {
     }
 
     #[test]
-    fn coverage_summary_renders_percentage() {
+    fn coverage_summary_renders_percentage_and_skeleton_only() {
         let roadmap = adamek_rosicky_roadmap();
         let report = CoverageReport::compute(&roadmap);
         let summary = report.summary("AR 1994");
         assert!(summary.contains("AR 1994"));
         assert!(summary.contains("%"));
+        assert!(summary.contains("skeleton-only=1"));
     }
 
     #[test]
-    fn mechanisation_status_satisfied_check() {
+    fn mechanisation_status_satisfied_distinguishes_mechanised_from_partial_and_skeleton() {
         assert!(MechanisationStatus::Mechanised.is_satisfied());
-        assert!(MechanisationStatus::Partial.is_satisfied());
+        assert!(!MechanisationStatus::Partial.is_satisfied());
+        assert!(!MechanisationStatus::SkeletonOnly.is_satisfied());
         assert!(!MechanisationStatus::AxiomCited.is_satisfied());
         assert!(!MechanisationStatus::Pending.is_satisfied());
+        assert!(!MechanisationStatus::OutOfScopeForMsfs.is_satisfied());
     }
 }

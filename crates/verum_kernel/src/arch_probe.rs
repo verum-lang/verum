@@ -619,6 +619,54 @@ fn probe_yoneda_inequivalent_refactor() -> (Shape, DiagnosticContext) {
     (Shape::default_for_unannotated(), ctx)
 }
 
+fn probe_vacuous_contract() -> (Shape, DiagnosticContext) {
+    let ctx = DiagnosticContext {
+        vacuous_contracts: vec!["probe_thm: ensures true".to_string()],
+        ..Default::default()
+    };
+    (Shape::default_for_unannotated(), ctx)
+}
+
+fn probe_silent_admit_leak() -> (Shape, DiagnosticContext) {
+    let ctx = DiagnosticContext {
+        silent_admit_leaks: vec!["probe_thm: admit without incomplete tracking".to_string()],
+        ..Default::default()
+    };
+    (Shape::default_for_unannotated(), ctx)
+}
+
+fn probe_bare_bool_witness_field() -> (Shape, DiagnosticContext) {
+    let ctx = DiagnosticContext {
+        bare_bool_witness_fields: vec!["ProbeWitness::has_universal_property: bool".to_string()],
+        ..Default::default()
+    };
+    (Shape::default_for_unannotated(), ctx)
+}
+
+fn probe_missing_non_vacuity_witness() -> (Shape, DiagnosticContext) {
+    let ctx = DiagnosticContext {
+        missing_non_vacuity_witnesses: vec!["probe_spec: unchecked precondition SAT".to_string()],
+        ..Default::default()
+    };
+    (Shape::default_for_unannotated(), ctx)
+}
+
+fn probe_uncertified_builtin_or_axiom() -> (Shape, DiagnosticContext) {
+    let ctx = DiagnosticContext {
+        uncertified_builtins_or_axioms: vec!["probe_intrinsic: rubber-stamped true".to_string()],
+        ..Default::default()
+    };
+    (Shape::default_for_unannotated(), ctx)
+}
+
+fn probe_missing_negative_control() -> (Shape, DiagnosticContext) {
+    let ctx = DiagnosticContext {
+        missing_negative_controls: vec!["probe_gate: positive-only suite".to_string()],
+        ..Default::default()
+    };
+    (Shape::default_for_unannotated(), ctx)
+}
+
 /// The probe table — one entry per catalogue code, in roster order.
 ///
 /// Roster completeness is a gate, not a convention: see
@@ -710,6 +758,30 @@ pub fn probe_table() -> Vec<AntiPatternProbe> {
         AntiPatternProbe {
             code: C::SelfReferenceWithoutOperator,
             violating: probe_self_reference_without_operator,
+        },
+        AntiPatternProbe {
+            code: C::VacuousContract,
+            violating: probe_vacuous_contract,
+        },
+        AntiPatternProbe {
+            code: C::SilentAdmitLeak,
+            violating: probe_silent_admit_leak,
+        },
+        AntiPatternProbe {
+            code: C::BareBoolWitnessField,
+            violating: probe_bare_bool_witness_field,
+        },
+        AntiPatternProbe {
+            code: C::MissingNonVacuityWitness,
+            violating: probe_missing_non_vacuity_witness,
+        },
+        AntiPatternProbe {
+            code: C::UncertifiedBuiltinOrAxiom,
+            violating: probe_uncertified_builtin_or_axiom,
+        },
+        AntiPatternProbe {
+            code: C::MissingNegativeControl,
+            violating: probe_missing_negative_control,
         },
     ]
 }

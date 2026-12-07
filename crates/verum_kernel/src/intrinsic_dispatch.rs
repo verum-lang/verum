@@ -606,79 +606,65 @@ pub fn dispatch_intrinsic(name: &str, args: &[IntrinsicValue]) -> Option<Intrins
                 ))
         }
 
- // ─── HoTT coherence dispatch ───────────────────────────
+ // ─── HoTT coherence dispatch (ARH-010 hardened) ──────────
  //
+ // These five entries correspond to coherence axioms in `core/math/hott.vr`.
+ // Previously they defaulted to `unwrap_or(true)` and stamped `Evidence::Computed`
+ // without verifying any cubical proof term. Under ARH-010, bare calls (`&[]`)
+ // and bare boolean flags (`Bool(true)`) are NEVER accepted as computed proofs:
+ // each arm returns `holds: false` with honest `Evidence::Cited` provenance
+ // naming the HoTT-Book section and `.vr` source until cubical proof-term replay
+ // discharges the obligation through the kernel.
 
- // These five entries discharge the IOU-bearing axioms
- // declared in `core/math/hott.vr` (commit 7b63d5bd). Each
- // axiom carries a `@framework(hott, "...")` annotation
- // citing its HoTT-Book section; the load-bearing structural
- // proof is constructive in CCHM cubical type theory (which
- // Verum's kernel adopts), so the kernel ALWAYS witnesses
- // these coherence laws for any well-formed input. The
- // bool-typed first arg lets the dispatcher reject
- // pathologically-malformed call sites that the elaborator
- // catches; well-typed `@framework(hott, …)` axioms always
- // pass `true` (the dispatcher default via `unwrap_or(true)`).
+        "kernel_equiv_inv_coherence" => cited(
+            false,
+            "HoTT Book §4.2.4; core/math/hott.vr (unverified: requires cubical proof-term replay)",
+            format!(
+                "HoTT Book §4.2.4: equiv_inv coherence is unverified by intrinsic dispatch \
+                 (bare boolean/empty arguments cannot discharge cubical coherence; args={})",
+                args.len()
+            ),
+        ),
 
- // HoTT Book §4.2.4 — equiv_inv preserves IsEquiv via
- // cubical naturality square + ap-functoriality.
-        "kernel_equiv_inv_coherence" => {
-            let well_formed = args.first().and_then(|v| v.as_bool()).unwrap_or(true);
-            decision(well_formed, format!(
-                    "HoTT Book §4.2.4: equiv_inv preserves IsEquiv via cubical \
-                     naturality square + ap-functoriality \
-                     (well_formed_input={})",
-                    well_formed
-                ))
-        }
+        "kernel_equiv_compose_coherence" => cited(
+            false,
+            "HoTT Book §4.2.5; core/math/hott.vr (unverified: requires cubical proof-term replay)",
+            format!(
+                "HoTT Book §4.2.5: equiv_compose coherence is unverified by intrinsic dispatch \
+                 (bare boolean/empty arguments cannot discharge cubical coherence; args={})",
+                args.len()
+            ),
+        ),
 
- // HoTT Book §4.2.5 — composition of equivalences.
-        "kernel_equiv_compose_coherence" => {
-            let well_formed = args.first().and_then(|v| v.as_bool()).unwrap_or(true);
-            decision(well_formed, format!(
-                    "HoTT Book §4.2.5: equivalences compose; section/retraction \
-                     paths transport through composition \
-                     (well_formed_input={})",
-                    well_formed
-                ))
-        }
+        "kernel_contr_fiber_coherence" => cited(
+            false,
+            "HoTT Book §4.4; core/math/hott.vr (unverified: requires cubical proof-term replay)",
+            format!(
+                "HoTT Book §4.4: contr_fiber coherence is unverified by intrinsic dispatch \
+                 (bare boolean/empty arguments cannot discharge cubical coherence; args={})",
+                args.len()
+            ),
+        ),
 
- // HoTT Book §4.4 — equiv_from_contr_map preserves IsEquiv
- // (a function with contractible fibres is an equivalence).
-        "kernel_contr_fiber_coherence" => {
-            let well_formed = args.first().and_then(|v| v.as_bool()).unwrap_or(true);
-            decision(well_formed, format!(
-                    "HoTT Book §4.4: contractible-fibre map is equivalence; \
-                     section/retraction extracted from IsContr witnesses \
-                     (well_formed_input={})",
-                    well_formed
-                ))
-        }
+        "kernel_transport_coherence" => cited(
+            false,
+            "HoTT Book §2.10; core/math/hott.vr (unverified: requires cubical proof-term replay)",
+            format!(
+                "HoTT Book §2.10: transport coherence is unverified by intrinsic dispatch \
+                 (bare boolean/empty arguments cannot discharge cubical coherence; args={})",
+                args.len()
+            ),
+        ),
 
- // HoTT Book §2.10 — transport coherence: transport along a
- // path preserves equivalence structure.
-        "kernel_transport_coherence" => {
-            let well_formed = args.first().and_then(|v| v.as_bool()).unwrap_or(true);
-            decision(well_formed, format!(
-                    "HoTT Book §2.10: transport-equivalence coherence; path \
-                     algebra preserved by ap on identity components \
-                     (well_formed_input={})",
-                    well_formed
-                ))
-        }
-
- // HoTT Book §3.3 — propositional equivalence: in a
- // propositional type, all paths between two points coincide.
-        "kernel_prop_coherence" => {
-            let well_formed = args.first().and_then(|v| v.as_bool()).unwrap_or(true);
-            decision(well_formed, format!(
-                    "HoTT Book §3.3: propositional-equivalence coherence; in \
-                     a Prop, IsEquiv is contractible \
-                     (well_formed_input={})",
-                    well_formed
-                ))
-        }
+        "kernel_prop_coherence" => cited(
+            false,
+            "HoTT Book §3.3; core/math/hott.vr (unverified: requires cubical proof-term replay)",
+            format!(
+                "HoTT Book §3.3: prop coherence is unverified by intrinsic dispatch \
+                 (bare boolean/empty arguments cannot discharge cubical coherence; args={})",
+                args.len()
+            ),
+        ),
 
  // -- Verified-compilation simulation theorems (#162 / CompCert-parity).
  //
@@ -1313,14 +1299,28 @@ mod tests {
 
     #[test]
     fn msfs_self_contained_intrinsic_dispatches() {
- // The dispatcher must reflect the runtime self-containment state.
+        // The dispatcher must honestly reflect the runtime mechanisation state:
+        // while skeleton-only and partial obligations remain open in the roadmap,
+        // `kernel_msfs_self_contained` MUST report false and count every gap.
+        let expected = crate::mechanisation_roadmap::msfs_self_contained();
+        let gaps = crate::mechanisation_roadmap::msfs_unmechanised_dependencies();
+        assert!(
+            !expected && !gaps.is_empty(),
+            "roadmap contains open skeleton-only/partial obligations"
+        );
         let r = dispatch_intrinsic("kernel_msfs_self_contained", &[]).unwrap();
- // Currently TRUE (no AxiomCited/Pending in MSFS scope).
         assert_eq!(
             r.as_bool(),
-            Some(true),
-            "kernel_msfs_self_contained must return true while MSFS roadmap is closed"
+            Some(false),
+            "kernel_msfs_self_contained must return false while skeleton-only/partial gaps remain"
         );
+        if let IntrinsicValue::Decision { reason, .. } = &r {
+            assert!(
+                reason.contains(&format!("unmechanised gaps: {}", gaps.len())),
+                "reason must accurately report open gap count: {}",
+                reason
+            );
+        }
     }
 
     /// Every `@kernel_discharge("name")` citation under `root`,
@@ -1822,91 +1822,65 @@ mod tests {
     }
 
  // ========================================================
- // HoTT coherence dispatch — pin tests for the 5 new arms
- // discharging core/math/hott.vr axioms (commit 7b63d5bd).
- // Each rule witnesses a structural HoTT-Book law; the kernel
- // ALWAYS witnesses well-formed inputs (CCHM cubical TT
- // provides the constructive proof).
+ // HoTT coherence dispatch (ARH-010) — refuse bare-bool
+ // forgery and never stamp Evidence::Computed without
+ // cubical proof-term replay.
  // ========================================================
 
     #[test]
-    fn hott_equiv_inv_coherence_witnesses_well_formed() {
- // Default (no args) → unwrap_or(true) → holds=true.
-        let r = dispatch_intrinsic("kernel_equiv_inv_coherence", &[]).unwrap();
-        assert_eq!(
-            r.as_bool(),
-            Some(true),
-            "kernel_equiv_inv_coherence must witness HoTT §4.2.4 \
-             on well-formed input (default)"
-        );
-
- // Explicit true → still holds.
-        let r = dispatch_intrinsic("kernel_equiv_inv_coherence", &[IntrinsicValue::Bool(true)])
-            .unwrap();
-        assert_eq!(r.as_bool(), Some(true));
-
- // Explicit false → kernel rejects (well_formed_input=false).
-        let r = dispatch_intrinsic("kernel_equiv_inv_coherence", &[IntrinsicValue::Bool(false)])
-            .unwrap();
-        assert_eq!(r.as_bool(), Some(false));
-    }
-
-    #[test]
-    fn hott_equiv_compose_coherence_witnesses_well_formed() {
-        let r = dispatch_intrinsic("kernel_equiv_compose_coherence", &[]).unwrap();
-        assert_eq!(
-            r.as_bool(),
-            Some(true),
-            "kernel_equiv_compose_coherence must witness HoTT §4.2.5"
-        );
-        let r = dispatch_intrinsic(
-            "kernel_equiv_compose_coherence",
+    fn hott_coherence_dispatchers_refuse_empty_and_bare_bool_forgery() {
+        let arms = [
+            ("kernel_equiv_inv_coherence", "§4.2.4"),
+            ("kernel_equiv_compose_coherence", "§4.2.5"),
+            ("kernel_contr_fiber_coherence", "§4.4"),
+            ("kernel_transport_coherence", "§2.10"),
+            ("kernel_prop_coherence", "§3.3"),
+        ];
+        let inputs: &[&[IntrinsicValue]] = &[
+            &[],
+            &[IntrinsicValue::Bool(true)],
             &[IntrinsicValue::Bool(false)],
-        )
-        .unwrap();
-        assert_eq!(r.as_bool(), Some(false));
-    }
-
-    #[test]
-    fn hott_contr_fiber_coherence_witnesses_well_formed() {
-        let r = dispatch_intrinsic("kernel_contr_fiber_coherence", &[]).unwrap();
-        assert_eq!(
-            r.as_bool(),
-            Some(true),
-            "kernel_contr_fiber_coherence must witness HoTT §4.4"
-        );
-        let r = dispatch_intrinsic(
-            "kernel_contr_fiber_coherence",
-            &[IntrinsicValue::Bool(false)],
-        )
-        .unwrap();
-        assert_eq!(r.as_bool(), Some(false));
-    }
-
-    #[test]
-    fn hott_transport_coherence_witnesses_well_formed() {
-        let r = dispatch_intrinsic("kernel_transport_coherence", &[]).unwrap();
-        assert_eq!(
-            r.as_bool(),
-            Some(true),
-            "kernel_transport_coherence must witness HoTT §2.10"
-        );
-        let r = dispatch_intrinsic("kernel_transport_coherence", &[IntrinsicValue::Bool(false)])
-            .unwrap();
-        assert_eq!(r.as_bool(), Some(false));
-    }
-
-    #[test]
-    fn hott_prop_coherence_witnesses_well_formed() {
-        let r = dispatch_intrinsic("kernel_prop_coherence", &[]).unwrap();
-        assert_eq!(
-            r.as_bool(),
-            Some(true),
-            "kernel_prop_coherence must witness HoTT §3.3"
-        );
-        let r =
-            dispatch_intrinsic("kernel_prop_coherence", &[IntrinsicValue::Bool(false)]).unwrap();
-        assert_eq!(r.as_bool(), Some(false));
+            &[IntrinsicValue::Int(1)],
+        ];
+        for (name, section) in arms {
+            for args in inputs {
+                let r = dispatch_intrinsic(name, args).unwrap_or_else(|| {
+                    panic!("{} must return an honest unverified decision", name)
+                });
+                match r {
+                    IntrinsicValue::Decision {
+                        holds,
+                        evidence,
+                        reason,
+                    } => {
+                        assert!(
+                            !holds,
+                            "{} must NOT return holds=true for args {:?} without proof replay",
+                            name, args
+                        );
+                        assert!(
+                            !evidence.is_computed(),
+                            "{} must NOT claim Evidence::Computed without proof replay",
+                            name
+                        );
+                        assert!(
+                            matches!(evidence, Evidence::Cited { ref source } if source.contains(section)),
+                            "{} must cite HoTT Book {} in provenance, got {:?}",
+                            name,
+                            section,
+                            evidence
+                        );
+                        assert!(
+                            reason.contains("unverified"),
+                            "{} reason must state unverified status: {}",
+                            name,
+                            reason
+                        );
+                    }
+                    other => panic!("expected Decision for {}, got {:?}", name, other),
+                }
+            }
+        }
     }
 
     #[test]

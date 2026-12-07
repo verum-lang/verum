@@ -400,7 +400,7 @@ fn pin_verify_strategy_aligned() {
 }
 
 // =============================================================================
-// 7. AntiPatternCode — 40 canonical codes (32 base + 8 CVE-AH band)
+// 7. AntiPatternCode — 46 canonical codes (32 base + 8 CVE-AH + 6 ProofHonesty)
 // =============================================================================
 
 #[test]
@@ -408,15 +408,15 @@ fn pin_anti_pattern_code_count_canonical() {
     let all = AntiPatternCode::full_list();
     assert_eq!(
         all.len(),
-        40,
-        "Kernel-side AntiPatternCode roster size drifted from canonical 40"
+        46,
+        "Kernel-side AntiPatternCode roster size drifted from canonical 46"
     );
 
     let codes: BTreeSet<&'static str> = all.iter().map(|c| c.code()).collect();
-    assert_eq!(codes.len(), 40, "AntiPatternCode codes not unique");
+    assert_eq!(codes.len(), 46, "AntiPatternCode codes not unique");
 
-    // Verify the AP-001..AP-040 pattern is fully covered.
-    for n in 1..=40 {
+    // Verify the AP-001..AP-046 pattern is fully covered.
+    for n in 1..=46 {
         let expected = format!("ATS-V-AP-{:03}", n);
         assert!(
             codes.contains(expected.as_str()),
@@ -1195,11 +1195,30 @@ fn pin_all_canonical_codes_have_check_function() {
             AntiPatternCode::SelfReferenceWithoutOperator,
             "check_self_reference_without_operator",
         ),
+        // Proof-honesty & anti-reward-hacking band (AP-041..046).
+        (AntiPatternCode::VacuousContract, "check_vacuous_contract"),
+        (AntiPatternCode::SilentAdmitLeak, "check_silent_admit_leak"),
+        (
+            AntiPatternCode::BareBoolWitnessField,
+            "check_bare_bool_witness_field",
+        ),
+        (
+            AntiPatternCode::MissingNonVacuityWitness,
+            "check_missing_non_vacuity_witness",
+        ),
+        (
+            AntiPatternCode::UncertifiedBuiltinOrAxiom,
+            "check_uncertified_builtin_or_axiom",
+        ),
+        (
+            AntiPatternCode::MissingNegativeControl,
+            "check_missing_negative_control",
+        ),
     ];
     assert_eq!(
         expected_fns.len(),
-        40,
-        "Expected mapping must cover all 40 AntiPatternCode variants"
+        46,
+        "Expected mapping must cover all 46 AntiPatternCode variants"
     );
 
     for (code, fn_name) in expected_fns {

@@ -137,12 +137,32 @@ pub enum AntiPatternCode {
     /// hygiene: «никогда «само-X», всегда «оператор + неподвижная
     /// точка»).  Closes CVE-architecture open invariant R4.
     SelfReferenceWithoutOperator,
+
+    // ----- Proof-honesty & anti-reward-hacking band (AP-041..046) -----
+    /// `ATS-V-AP-041` — vacuous contract or tautological specification
+    /// (`ensures true`, `x == x`, `requires == ensures`, `requires false`).
+    VacuousContract,
+    /// `ATS-V-AP-042` — silent `admit`/`sorry` leak that closes a proof goal
+    /// without recording proof incompleteness.
+    SilentAdmitLeak,
+    /// `ATS-V-AP-043` — bare `bool` witness field masquerading as a formal
+    /// proof or universal-property certificate.
+    BareBoolWitnessField,
+    /// `ATS-V-AP-044` — specification or verification gate lacks a
+    /// non-vacuity witness demonstrating satisfiability.
+    MissingNonVacuityWitness,
+    /// `ATS-V-AP-045` — uncertified builtin, intrinsic, or axiom relied upon
+    /// as proof authority without kernel verification.
+    UncertifiedBuiltinOrAxiom,
+    /// `ATS-V-AP-046` — verification claim or test suite lacks a semantic
+    /// negative control proving falsifiability.
+    MissingNegativeControl,
 }
 
 /// Roadmap band an anti-pattern belongs to. Determines the
 /// `season()` cohort for version-compat tracking (per spec §29.5)
-/// AND the `is_mtac()` / `is_cve_ah()` band-membership predicates
-/// — there is no longer a separate per-pattern table for either.
+/// AND the `is_mtac()` / `is_cve_ah()` / `is_proof_honesty()` band-membership
+/// predicates — there is no longer a separate per-pattern table for any band.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AntiPatternBand {
     /// AP-001..010 — capability/composition core (season 1).
@@ -155,6 +175,10 @@ pub enum AntiPatternBand {
     /// Operationalises cve-architecture spec §1.5, §2.3.0, §3.5,
     /// §4.5, §14.6, §16.
     CveAh,
+    /// AP-041..046 — proof-honesty & anti-reward-hacking band (season 4).
+    /// Operationalises vacuous-contract, admit-tracking, bare-bool-witness,
+    /// non-vacuity, certified-authority, and negative-control invariants.
+    ProofHonesty,
 }
 
 impl AntiPatternBand {
@@ -165,6 +189,7 @@ impl AntiPatternBand {
             AntiPatternBand::Core => 1,
             AntiPatternBand::Base | AntiPatternBand::Mtac => 2,
             AntiPatternBand::CveAh => 3,
+            AntiPatternBand::ProofHonesty => 4,
         }
     }
 }
@@ -189,7 +214,7 @@ pub struct AntiPatternCodeMeta {
     /// Canonical short name matching the enum-variant identifier,
     /// e.g. `"CapabilityEscalation"`.
     pub name: &'static str,
-    /// Ordinal 1..=40 — the `NNN` in `ATS-V-AP-NNN`.
+    /// Ordinal 1..=46 — the `NNN` in `ATS-V-AP-NNN`.
     pub ordinal: u8,
     /// Roadmap band the pattern belongs to. Drives the `season()`,
     /// `is_mtac()`, and `is_cve_ah()` accessors.
@@ -257,6 +282,73 @@ impl AntiPatternCode {
             AntiPatternCode::ImplicitSubstrate => m("ATS-V-AP-038", "ImplicitSubstrate", 38, CveAh),
             AntiPatternCode::AnchoringOverextension => m("ATS-V-AP-039", "AnchoringOverextension", 39, CveAh),
             AntiPatternCode::SelfReferenceWithoutOperator => m("ATS-V-AP-040", "SelfReferenceWithoutOperator", 40, CveAh),
+            // -- Proof-honesty & anti-reward-hacking band (AP-041..046) --
+            AntiPatternCode::VacuousContract => m("ATS-V-AP-041", "VacuousContract", 41, ProofHonesty),
+            AntiPatternCode::SilentAdmitLeak => m("ATS-V-AP-042", "SilentAdmitLeak", 42, ProofHonesty),
+            AntiPatternCode::BareBoolWitnessField => m("ATS-V-AP-043", "BareBoolWitnessField", 43, ProofHonesty),
+            AntiPatternCode::MissingNonVacuityWitness => m("ATS-V-AP-044", "MissingNonVacuityWitness", 44, ProofHonesty),
+            AntiPatternCode::UncertifiedBuiltinOrAxiom => m("ATS-V-AP-045", "UncertifiedBuiltinOrAxiom", 45, ProofHonesty),
+            AntiPatternCode::MissingNegativeControl => m("ATS-V-AP-046", "MissingNegativeControl", 46, ProofHonesty),
+        }
+    }
+
+    /// Look up a canonical [`AntiPatternCode`] by its stable RFC code string
+    /// (e.g. `"ATS-V-AP-041"`). Returns `None` for unknown codes.
+    pub fn from_code(code: &str) -> Option<Self> {
+        Self::full_list()
+            .into_iter()
+            .find(|pattern| pattern.code() == code)
+    }
+
+    /// Concise human-readable description of the anti-pattern invariant.
+    pub fn description(&self) -> &'static str {
+        match self {
+            AntiPatternCode::CapabilityEscalation => "Cog uses a capability not declared in its requires constraint",
+            AntiPatternCode::CapabilityLeak => "Linear or affine capability escapes its declared scope",
+            AntiPatternCode::DependencyCycle => "Architectural composes_with graph contains a dependency cycle",
+            AntiPatternCode::TierMixing => "Module mixes incompatible execution tiers without an explicit bridge",
+            AntiPatternCode::FoundationDrift => "Composing modules with incompatible logical foundations without a bridge",
+            AntiPatternCode::RegisterMixing => "Formal theorem cites a forbidden non-formal register",
+            AntiPatternCode::TxStraddling => "Affine transaction crosses an async boundary without scope",
+            AntiPatternCode::ResourceStraddling => "Linear resource outlives its owning scope",
+            AntiPatternCode::LifecycleRegression => "Artefact cites a strictly less-mature lifecycle stage",
+            AntiPatternCode::CveIncomplete => "Strict-mode or theorem artefact is missing CVE-closure axes",
+            AntiPatternCode::AbsoluteBoundaryAttempt => "Module claims the forbidden LAbs stratum",
+            AntiPatternCode::InvariantViolation => "Declared boundary invariant is not preserved by the body",
+            AntiPatternCode::DanglingMessageType => "Cross-boundary message type is not declared in the boundary schema",
+            AntiPatternCode::UnauthenticatedCrossing => "Network boundary lacks AuthenticatedFirst invariant",
+            AntiPatternCode::DeterministicViolation => "Deterministic test or module depends on non-deterministic primitives",
+            AntiPatternCode::CapabilityDuplication => "Linear capability is duplicated or consumed more than once",
+            AntiPatternCode::OrphanCapability => "Relevant capability is declared but never used",
+            AntiPatternCode::MissingHandoff => "Composition capability is missing from composes_with handoff",
+            AntiPatternCode::FoundationDowngrade => "Stronger logical foundation downgraded without an explicit bridge",
+            AntiPatternCode::TimeBoundLeakage => "TimeBound capability outlives its declared expiration policy",
+            AntiPatternCode::PersistenceMismatch => "Persist capability declared for a non-durable operation",
+            AntiPatternCode::CapabilityLaundering => "Multi-hop privilege escalation chain obscures capability provenance",
+            AntiPatternCode::FoundationForgery => "Declared foundation disagrees with the cited framework corpus",
+            AntiPatternCode::TransitiveLifecycleRegression => "Transitive citation chain reaches a strictly lower lifecycle rank",
+            AntiPatternCode::DeclarationDrift => "Declared Shape diverges from body-inferred Shape",
+            AntiPatternCode::FoundationContentMismatch => "Body uses constructs from a foreign foundation without a bridge",
+            AntiPatternCode::TemporalInconsistency => "Architectural invariant fails to hold across temporal samples",
+            AntiPatternCode::CounterfactualBrittleness => "Counterfactual decision pair lacks stability invariants",
+            AntiPatternCode::MissedAdjoint => "Refactoring declared without its inverse adjoint counterpart",
+            AntiPatternCode::UniversalPropertyViolation => "Universal property claimed without a uniqueness witness",
+            AntiPatternCode::PhantomEvolution => "Evolution path carries an unsatisfiable or empty trigger",
+            AntiPatternCode::YonedaInequivalentRefactor => "Refactor claimed equivalent but observable by a canonical observer",
+            AntiPatternCode::RetractedCitationUse => "Active artefact cites a retracted artefact",
+            AntiPatternCode::HypothesisWithoutMaturationPlan => "Hypothesis lacks a @plan maturation schedule",
+            AntiPatternCode::InterpretationInMatureCorpus => "Interpretation entry appears inside a strict or mature corpus",
+            AntiPatternCode::ObserverImpersonation => "Observer role mismatches the register of its assertion",
+            AntiPatternCode::BoundlessAudit => "Strict-mode audit lacks a declared Purpose termination criterion",
+            AntiPatternCode::ImplicitSubstrate => "Strict-mode theorem cog omits its CognitiveSubstrate self-disclosure",
+            AntiPatternCode::AnchoringOverextension => "Formal claim outside CHL domain omits explicit FormalAnchoring",
+            AntiPatternCode::SelfReferenceWithoutOperator => "Self-referential Shape omits an explicit SelfReferenceWitness",
+            AntiPatternCode::VacuousContract => "Contract, theorem, or axiom is vacuous, assumption-echoing, or has unsatisfiable premises",
+            AntiPatternCode::SilentAdmitLeak => "Proof goal discharged via admit/sorry without recording proof incompleteness",
+            AntiPatternCode::BareBoolWitnessField => "Bare boolean witness field used in place of a checked proof term",
+            AntiPatternCode::MissingNonVacuityWitness => "Specification or gate lacks a non-vacuity satisfiability witness",
+            AntiPatternCode::UncertifiedBuiltinOrAxiom => "Uncertified builtin, intrinsic, or axiom claimed as proof authority",
+            AntiPatternCode::MissingNegativeControl => "Verification claim or test suite lacks a semantic negative control",
         }
     }
 
@@ -288,6 +380,7 @@ impl AntiPatternCode {
             AntiPatternBand::Core => "classical",
             AntiPatternBand::Base | AntiPatternBand::CveAh => "articulation",
             AntiPatternBand::Mtac => "mtac",
+            AntiPatternBand::ProofHonesty => "proof-honesty",
         };
         format!(
             "https://verum.lang/docs/architecture-types/anti-patterns/{page}#ap-{:03}",
@@ -318,9 +411,16 @@ impl AntiPatternCode {
         matches!(self.meta().band, AntiPatternBand::Mtac)
     }
 
-    /// Full canonical list — 40 patterns total, in ascending
+    /// True iff the pattern belongs to the Season 4 proof-honesty &
+    /// anti-reward-hacking band (`AP-041..046`). Thin accessor over [`Self::meta`].
+    #[inline]
+    pub fn is_proof_honesty(&self) -> bool {
+        matches!(self.meta().band, AntiPatternBand::ProofHonesty)
+    }
+
+    /// Full canonical list — 46 patterns total, in ascending
     /// ordinal order.
-    pub fn full_list() -> [AntiPatternCode; 40] {
+    pub fn full_list() -> [AntiPatternCode; 46] {
         [
             // Core (10)
             AntiPatternCode::CapabilityEscalation,
@@ -366,6 +466,13 @@ impl AntiPatternCode {
             AntiPatternCode::ImplicitSubstrate,
             AntiPatternCode::AnchoringOverextension,
             AntiPatternCode::SelfReferenceWithoutOperator,
+            // Proof-honesty & anti-reward-hacking (6)
+            AntiPatternCode::VacuousContract,
+            AntiPatternCode::SilentAdmitLeak,
+            AntiPatternCode::BareBoolWitnessField,
+            AntiPatternCode::MissingNonVacuityWitness,
+            AntiPatternCode::UncertifiedBuiltinOrAxiom,
+            AntiPatternCode::MissingNegativeControl,
         ]
     }
 }
@@ -1114,6 +1221,25 @@ pub struct DiagnosticContext {
     /// for this audit pass" (used in unit tests where the cog name
     /// is irrelevant).
     pub self_module_path: String,
+    // ----- Proof-honesty & anti-reward-hacking band inputs (AP-041..046) -----
+    /// Vacuous contracts or tautological theorem/axiom clauses detected in
+    /// the cog (AP-041 input).
+    pub vacuous_contracts: Vec<String>,
+    /// Proof sites that silently admitted or sorried a goal without recording
+    /// proof incompleteness (AP-042 input).
+    pub silent_admit_leaks: Vec<String>,
+    /// Witness structs carrying bare `bool` flags in place of checked proof
+    /// terms (AP-043 input).
+    pub bare_bool_witness_fields: Vec<String>,
+    /// Specifications or verification gates lacking a non-vacuity witness
+    /// demonstrating satisfiability (AP-044 input).
+    pub missing_non_vacuity_witnesses: Vec<String>,
+    /// Uncertified builtins, intrinsics, or axioms relied upon as proof
+    /// authority without kernel verification (AP-045 input).
+    pub uncertified_builtins_or_axioms: Vec<String>,
+    /// Verification claims or test suites lacking a semantic negative control
+    /// proving falsifiability (AP-046 input).
+    pub missing_negative_controls: Vec<String>,
 }
 
 /// Structured description of how the inferred Shape diverges from
@@ -2465,6 +2591,200 @@ fn resource_tag_text(tag: &ResourceTag) -> &str {
     }
 }
 
+// =============================================================================
+// Proof-honesty & anti-reward-hacking band — check_* implementations (AP-041..046)
+// =============================================================================
+
+/// ATS-V-AP-041 — VacuousContract.
+/// Flags contracts, theorems, or axioms whose postcondition is a vacuous
+/// tautology (`ensures true`, `x == x`, `x - x == 0`, constant-only tautology),
+/// echoes its own precondition (`requires == ensures`), or has explicitly
+/// unsatisfiable preconditions (`requires false`, `P && !P`).
+pub fn check_vacuous_contract(
+    shape: &Shape,
+    vacuous_contracts: &[String],
+) -> Option<AntiPatternViolation> {
+    let _ = shape;
+    if vacuous_contracts.is_empty() {
+        return None;
+    }
+    Some(AntiPatternViolation {
+        code: AntiPatternCode::VacuousContract,
+        severity: Severity::Error,
+        summary: format!(
+            "{} vacuous or tautological contract(s): {}",
+            vacuous_contracts.len(),
+            vacuous_contracts.join(", "),
+        ),
+        human_message: "A contract, theorem, or axiom whose postcondition is trivially true, \
+                        merely echoes its own preconditions, or assumes an unsatisfiable \
+                        precondition discharges without constraining the implementation."
+            .to_string(),
+        auto_fix_suggestion: Some(
+            "Replace vacuous clauses with a substantive specification relating inputs, \
+             pre-state, and outputs, and verify precondition satisfiability."
+                .to_string(),
+        ),
+    })
+}
+
+/// ATS-V-AP-042 — SilentAdmitLeak.
+/// Flags proof obligations discharged via `admit` or `sorry` without recording
+/// proof incompleteness in the verification result or audit surface.
+pub fn check_silent_admit_leak(
+    shape: &Shape,
+    silent_admit_leaks: &[String],
+) -> Option<AntiPatternViolation> {
+    let _ = shape;
+    if silent_admit_leaks.is_empty() {
+        return None;
+    }
+    Some(AntiPatternViolation {
+        code: AntiPatternCode::SilentAdmitLeak,
+        severity: Severity::Error,
+        summary: format!(
+            "{} silent admit/sorry leak(s): {}",
+            silent_admit_leaks.len(),
+            silent_admit_leaks.join(", "),
+        ),
+        human_message: "An `admit` or `sorry` step closed a proof goal without marking the \
+                        proof as incomplete. Every unproven hole must fail closed by default \
+                        and be tracked explicitly when development-mode admits are opted in."
+            .to_string(),
+        auto_fix_suggestion: Some(
+            "Complete the proof body without `admit`/`sorry`, or ensure the evaluator runs \
+             with `allow_admits = false` and records incomplete goals."
+                .to_string(),
+        ),
+    })
+}
+
+/// ATS-V-AP-043 — BareBoolWitnessField.
+/// Flags proof or categorical witness structs that carry unchecked `bool`
+/// flags (e.g. `has_universal_property: bool`, `is_representable: bool`) as if
+/// they were kernel-verified proof terms.
+pub fn check_bare_bool_witness_field(
+    shape: &Shape,
+    bare_bool_witness_fields: &[String],
+) -> Option<AntiPatternViolation> {
+    let _ = shape;
+    if bare_bool_witness_fields.is_empty() {
+        return None;
+    }
+    Some(AntiPatternViolation {
+        code: AntiPatternCode::BareBoolWitnessField,
+        severity: Severity::Error,
+        summary: format!(
+            "{} bare-bool witness field(s) used in place of proof terms: {}",
+            bare_bool_witness_fields.len(),
+            bare_bool_witness_fields.join(", "),
+        ),
+        human_message: "A bare `bool` field carries no derivation or proof-checking evidence \
+                        and can be set to `true` by construction. Witness structures claiming \
+                        mechanised proof status must carry kernel-checkable terms or be marked \
+                        as `SkeletonOnly`."
+            .to_string(),
+        auto_fix_suggestion: Some(
+            "Replace bare boolean witness fields with a typed kernel proof term, or classify \
+             the module honestly as `MechanisationStatus::SkeletonOnly`."
+                .to_string(),
+        ),
+    })
+}
+
+/// ATS-V-AP-044 — MissingNonVacuityWitness.
+/// Flags specifications, preconditions, or verification gates that lack a
+/// non-vacuity witness demonstrating that the stated premises are satisfiable.
+pub fn check_missing_non_vacuity_witness(
+    shape: &Shape,
+    missing_non_vacuity_witnesses: &[String],
+) -> Option<AntiPatternViolation> {
+    let _ = shape;
+    if missing_non_vacuity_witnesses.is_empty() {
+        return None;
+    }
+    Some(AntiPatternViolation {
+        code: AntiPatternCode::MissingNonVacuityWitness,
+        severity: Severity::Error,
+        summary: format!(
+            "{} specification(s) missing a non-vacuity witness: {}",
+            missing_non_vacuity_witnesses.len(),
+            missing_non_vacuity_witnesses.join(", "),
+        ),
+        human_message: "Without a non-vacuity witness showing that preconditions are jointly \
+                        satisfiable, an implication `requires P => ensures Q` may pass purely \
+                        because `P` is contradictory."
+            .to_string(),
+        auto_fix_suggestion: Some(
+            "Provide a concrete model or satisfiability check demonstrating that the \
+             preconditions admit at least one valid inhabitant."
+                .to_string(),
+        ),
+    })
+}
+
+/// ATS-V-AP-045 — UncertifiedBuiltinOrAxiom.
+/// Flags builtins, kernel intrinsics, or framework axioms claimed as proof
+/// authority without statement-bound kernel verification or replay.
+pub fn check_uncertified_builtin_or_axiom(
+    shape: &Shape,
+    uncertified_builtins_or_axioms: &[String],
+) -> Option<AntiPatternViolation> {
+    let _ = shape;
+    if uncertified_builtins_or_axioms.is_empty() {
+        return None;
+    }
+    Some(AntiPatternViolation {
+        code: AntiPatternCode::UncertifiedBuiltinOrAxiom,
+        severity: Severity::Error,
+        summary: format!(
+            "{} uncertified builtin(s) or axiom(s) claimed as proof authority: {}",
+            uncertified_builtins_or_axioms.len(),
+            uncertified_builtins_or_axioms.join(", "),
+        ),
+        human_message: "A builtin intrinsic or framework axiom without statement-bound proof \
+                        replay cannot discharge an arbitrary proposition as `Evidence::Computed`. \
+                        Surface unverified citations explicitly instead of rubber-stamping them."
+            .to_string(),
+        auto_fix_suggestion: Some(
+            "Replay the proof term through `verum_kernel::verify_full`, or record the \
+             dependency explicitly as an unverified citation."
+                .to_string(),
+        ),
+    })
+}
+
+/// ATS-V-AP-046 — MissingNegativeControl.
+/// Flags verification claims, anti-pattern checkers, or test suites that lack
+/// a semantic negative control proving the checker actually rejects invalid inputs.
+pub fn check_missing_negative_control(
+    shape: &Shape,
+    missing_negative_controls: &[String],
+) -> Option<AntiPatternViolation> {
+    let _ = shape;
+    if missing_negative_controls.is_empty() {
+        return None;
+    }
+    Some(AntiPatternViolation {
+        code: AntiPatternCode::MissingNegativeControl,
+        severity: Severity::Error,
+        summary: format!(
+            "{} verification claim(s) missing a semantic negative control: {}",
+            missing_negative_controls.len(),
+            missing_negative_controls.join(", "),
+        ),
+        human_message: "A positive-only test or checker cannot distinguish genuine verification \
+                        from a silent-accept stub. Every verification gate must pair positive \
+                        controls with semantic negative controls that are demonstrably rejected."
+            .to_string(),
+        auto_fix_suggestion: Some(
+            "Add a falsifying counterexample test asserting that the checker rejects an \
+             invalid or vacuous input."
+                .to_string(),
+        ),
+    })
+}
+
 /// Walk every canonical anti-pattern check; return all violations.
 /// Used by ATS-V phase + audit gate.
 pub fn check_all_anti_patterns(
@@ -2614,6 +2934,29 @@ pub fn check_all_anti_patterns(
         violations.push(v);
     }
     if let Some(v) = check_self_reference_without_operator(shape, &ctx.self_module_path) {
+        violations.push(v);
+    }
+    // ----- Proof-honesty & anti-reward-hacking band — AP-041..046 -----
+    if let Some(v) = check_vacuous_contract(shape, &ctx.vacuous_contracts) {
+        violations.push(v);
+    }
+    if let Some(v) = check_silent_admit_leak(shape, &ctx.silent_admit_leaks) {
+        violations.push(v);
+    }
+    if let Some(v) = check_bare_bool_witness_field(shape, &ctx.bare_bool_witness_fields) {
+        violations.push(v);
+    }
+    if let Some(v) =
+        check_missing_non_vacuity_witness(shape, &ctx.missing_non_vacuity_witnesses)
+    {
+        violations.push(v);
+    }
+    if let Some(v) =
+        check_uncertified_builtin_or_axiom(shape, &ctx.uncertified_builtins_or_axioms)
+    {
+        violations.push(v);
+    }
+    if let Some(v) = check_missing_negative_control(shape, &ctx.missing_negative_controls) {
         violations.push(v);
     }
     violations
@@ -2844,33 +3187,33 @@ mod tests {
     }
 
     #[test]
-    fn architectural_pin_40_total_codes_reserved() {
- // catalog completion: 40 canonical patterns total.
- // 32 base + MTAC + 8 CVE-articulation-hygiene patterns
- // (AP-033..AP-040) operationalising cve-architecture spec
- // §1.5, §2.3.0, §3.5, §4.5, §14.6, §16. AP-040 closes
- // open invariant R4 (self-reference without operator+fixed-point).
- // Adding more requires RFC ATS-V-009 + kernel-side enum bump +
- // pin-test bump.
+    fn architectural_pin_46_total_codes_reserved() {
+        // Catalog completion: 46 canonical patterns total.
+        // 32 base + MTAC + 8 CVE-articulation-hygiene (AP-033..AP-040)
+        // + 6 proof-honesty & anti-reward-hacking (AP-041..AP-046).
         let codes = AntiPatternCode::full_list();
-        assert_eq!(codes.len(), 40);
+        assert_eq!(codes.len(), 46);
         assert_eq!(codes[0].code(), "ATS-V-AP-001");
         assert_eq!(codes[31].code(), "ATS-V-AP-032");
         assert_eq!(codes[38].code(), "ATS-V-AP-039");
         assert_eq!(codes[39].code(), "ATS-V-AP-040");
+        assert_eq!(codes[40].code(), "ATS-V-AP-041");
+        assert_eq!(codes[45].code(), "ATS-V-AP-046");
     }
 
     #[test]
     fn season_attribution_correct() {
- // Pin: AP-001..010 are Season 1; AP-011..032 are Season 2;
- // AP-033..040 are Season 3 (CVE articulation-hygiene band).
+        // Pin: AP-001..010 are Season 1; AP-011..032 are Season 2;
+        // AP-033..040 are Season 3 (CVE-AH); AP-041..046 are Season 4 (ProofHonesty).
         for (i, code) in AntiPatternCode::full_list().iter().enumerate() {
             let expected = if i < 10 {
                 1
             } else if i < 32 {
                 2
-            } else {
+            } else if i < 40 {
                 3
+            } else {
+                4
             };
             assert_eq!(
                 code.season(),
@@ -2900,15 +3243,13 @@ mod tests {
 
     #[test]
     fn all_codes_have_distinct_docs_urls() {
- // Pin: every code's docs_url() is distinct. Catches off-by-one
- // bugs in the URL generation (AP-NNN format). 32 base + 8
- // CVE-AH band = 40 total.
+        // Pin: every code's docs_url() is distinct. 32 base + 8 CVE-AH + 6 ProofHonesty = 46 total.
         let urls: std::collections::BTreeSet<_> = AntiPatternCode::full_list()
             .iter()
             .map(|c| c.docs_url())
             .collect();
-        assert_eq!(urls.len(), 40);
- // Spot-check format — one per published page.
+        assert_eq!(urls.len(), 46);
+        // Spot-check format — one per published page.
         assert_eq!(
             AntiPatternCode::CapabilityEscalation.docs_url(),
             "https://verum.lang/docs/architecture-types/anti-patterns/classical#ap-001"
@@ -2916,6 +3257,14 @@ mod tests {
         assert_eq!(
             AntiPatternCode::AbsoluteBoundaryAttempt.docs_url(),
             "https://verum.lang/docs/architecture-types/anti-patterns/articulation#ap-011"
+        );
+        assert_eq!(
+            AntiPatternCode::VacuousContract.docs_url(),
+            "https://verum.lang/docs/architecture-types/anti-patterns/proof-honesty#ap-041"
+        );
+        assert_eq!(
+            AntiPatternCode::MissingNegativeControl.docs_url(),
+            "https://verum.lang/docs/architecture-types/anti-patterns/proof-honesty#ap-046"
         );
         assert_eq!(
             AntiPatternCode::YonedaInequivalentRefactor.docs_url(),
@@ -3664,8 +4013,8 @@ mod tests {
     }
 
     #[test]
-    fn meta_ordinals_partition_1_through_40_uniquely() {
-        // Pin: the 40 ordinals are exactly 1..=40, no gaps, no
+    fn meta_ordinals_partition_1_through_46_uniquely() {
+        // Pin: the 46 ordinals are exactly 1..=46, no gaps, no
         // duplicates. Catches both off-by-one mistakes and
         // forgotten-band increments when adding a new pattern.
         let mut seen: Vec<u8> = AntiPatternCode::full_list()
@@ -3673,10 +4022,10 @@ mod tests {
             .map(|p| p.meta().ordinal)
             .collect();
         seen.sort_unstable();
-        let expected: Vec<u8> = (1..=40).collect();
+        let expected: Vec<u8> = (1..=46).collect();
         assert_eq!(
             seen, expected,
-            "AntiPatternCode ordinals don't form a contiguous 1..=40 partition"
+            "AntiPatternCode ordinals don't form a contiguous 1..=46 partition"
         );
     }
 
@@ -3693,6 +4042,7 @@ mod tests {
                 AntiPatternBand::Base => (11..=26).contains(&m.ordinal),
                 AntiPatternBand::Mtac => (27..=32).contains(&m.ordinal),
                 AntiPatternBand::CveAh => (33..=40).contains(&m.ordinal),
+                AntiPatternBand::ProofHonesty => (41..=46).contains(&m.ordinal),
             };
             assert!(
                 in_range,
@@ -3704,10 +4054,6 @@ mod tests {
 
     #[test]
     fn band_predicates_agree_with_meta_band() {
-        // Pin: `is_cve_ah()` and `is_mtac()` return what the band
-        // would say. Pre-this-commit these were independent
-        // `matches!()` expressions; now they're projections over
-        // `meta().band`.
         for pattern in AntiPatternCode::full_list() {
             let band = pattern.meta().band;
             assert_eq!(
@@ -3722,18 +4068,25 @@ mod tests {
                 "is_cve_ah() drift on {:?}",
                 pattern,
             );
+            assert_eq!(
+                pattern.is_proof_honesty(),
+                band == AntiPatternBand::ProofHonesty,
+                "is_proof_honesty() drift on {:?}",
+                pattern,
+            );
         }
     }
 
     #[test]
     fn band_seasons_match_canonical_partition() {
-        // Pin: Core=>1, Base/Mtac=>2, CveAh=>3.
+        // Pin: Core=>1, Base/Mtac=>2, CveAh=>3, ProofHonesty=>4.
         for pattern in AntiPatternCode::full_list() {
             let band = pattern.meta().band;
             let expected_season = match band {
                 AntiPatternBand::Core => 1,
                 AntiPatternBand::Base | AntiPatternBand::Mtac => 2,
                 AntiPatternBand::CveAh => 3,
+                AntiPatternBand::ProofHonesty => 4,
             };
             assert_eq!(
                 pattern.season(),
@@ -3747,33 +4100,29 @@ mod tests {
 
     #[test]
     fn full_list_uniqueness_and_count() {
-        // Pin: full_list() has 40 distinct entries. Adding a
+        // Pin: full_list() has 46 distinct entries. Adding a
         // variant + appending to the array is required; missing
         // either step is caught here.
         let list = AntiPatternCode::full_list();
-        assert_eq!(list.len(), 40);
+        assert_eq!(list.len(), 46);
         let unique: std::collections::BTreeSet<_> =
             list.iter().map(|p| p.meta().code).collect();
         assert_eq!(
             unique.len(),
-            40,
+            46,
             "AntiPatternCode::full_list() has duplicate entries"
         );
     }
 
     #[test]
     fn docs_url_names_the_published_page_for_the_band() {
-        // Pin: every diagnostic's docs link points at the page that
-        // actually publishes the pattern — band → slug, ordinal →
-        // `#ap-NNN` anchor. The prior pin froze `/docs/ats-v/ap-NNN`,
-        // a route that never existed on the site: it pinned the dead
-        // link, not the destination.
         for pattern in AntiPatternCode::full_list() {
             let m = pattern.meta();
             let page = match m.band {
                 AntiPatternBand::Core => "classical",
                 AntiPatternBand::Base | AntiPatternBand::CveAh => "articulation",
                 AntiPatternBand::Mtac => "mtac",
+                AntiPatternBand::ProofHonesty => "proof-honesty",
             };
             assert_eq!(
                 pattern.docs_url(),
@@ -3783,6 +4132,49 @@ mod tests {
                 ),
                 "docs_url() drift on {:?}",
                 pattern,
+            );
+        }
+    }
+
+    #[test]
+    fn proof_honesty_band_ap_041_to_046_lookup_descriptions_and_checks() {
+        let expected = [
+            ("ATS-V-AP-041", AntiPatternCode::VacuousContract),
+            ("ATS-V-AP-042", AntiPatternCode::SilentAdmitLeak),
+            ("ATS-V-AP-043", AntiPatternCode::BareBoolWitnessField),
+            ("ATS-V-AP-044", AntiPatternCode::MissingNonVacuityWitness),
+            ("ATS-V-AP-045", AntiPatternCode::UncertifiedBuiltinOrAxiom),
+            ("ATS-V-AP-046", AntiPatternCode::MissingNegativeControl),
+        ];
+        for (code_str, variant) in expected {
+            assert_eq!(AntiPatternCode::from_code(code_str), Some(variant));
+            assert_eq!(variant.code(), code_str);
+            assert!(variant.is_proof_honesty());
+            assert_eq!(variant.season(), 4);
+            assert!(!variant.description().trim().is_empty());
+        }
+        assert_eq!(AntiPatternCode::from_code("ATS-V-AP-999"), None);
+
+        // Positive/negative check verification through check_all_anti_patterns.
+        let shape = Shape::default_for_unannotated();
+        assert!(check_all_anti_patterns(&shape, &DiagnosticContext::default()).is_empty());
+
+        let ctx = DiagnosticContext {
+            vacuous_contracts: vec!["thm_true: ensures true".into()],
+            silent_admit_leaks: vec!["proof_search::Admit".into()],
+            bare_bool_witness_fields: vec!["Truncation::has_universal_property".into()],
+            missing_non_vacuity_witnesses: vec!["spec_unsat".into()],
+            uncertified_builtins_or_axioms: vec!["kernel_prop_coherence".into()],
+            missing_negative_controls: vec!["positive_only_suite".into()],
+            ..Default::default()
+        };
+        let violations = check_all_anti_patterns(&shape, &ctx);
+        let codes: std::collections::HashSet<_> = violations.iter().map(|v| v.code).collect();
+        for (_, variant) in expected {
+            assert!(
+                codes.contains(&variant),
+                "expected {:?} to fire through check_all_anti_patterns",
+                variant
             );
         }
     }
