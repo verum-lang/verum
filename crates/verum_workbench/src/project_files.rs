@@ -8,6 +8,24 @@ use verum_common::{List, Text};
 const DIRECTORY_LIMIT: usize = 10_000;
 const SEARCH_VISIT_LIMIT: usize = 50_000;
 const SEARCH_MATCH_LIMIT: usize = 200;
+const GREP_FILE_LIMIT: usize = 2_000;
+const GREP_PREVIEW_MAX: usize = 240;
+
+#[derive(Clone, Serialize)]
+pub struct GrepMatch {
+    pub path: Text,
+    pub line: usize,
+    pub column: usize,
+    pub text: Text,
+}
+
+#[derive(Serialize)]
+pub struct GrepResult {
+    pub query: Text,
+    pub matches: List<GrepMatch>,
+    pub files_searched: usize,
+    pub truncated: bool,
+}
 
 #[derive(Clone, Serialize)]
 pub struct Entry {
@@ -121,6 +139,103 @@ impl Workspace {
         Ok(Listing {
             root: self.root.clone(),
             entries: matches,
+            truncated,
+        })
+    }
+
+    /// Bounded workspace literal full-text search (skips binary, hidden, and oversized files).
+    pub fn grep(
+        &self,
+        query: &str,
+        case_sensitive: bool,
+        path_prefix: Option<&str>,
+    ) -> Result<GrepResult> {
+        let trimmed = query.trim();
+        ensure!(
+            !trimmed.is_empty() && trimmed.len() <= 256,
+            "Content search needs 1..256 characters"
+        );
+        if let Some(prefix) = path_prefix {
+            ensure!(
+                prefix.is_empty() || exposed(prefix),
+                "Path filter must stay inside exposed workspace paths"
+            );
+        }
+        let needle = if case_sensitive {
+            trimmed.to_owned()
+        } else {
+            trimmed.to_lowercase()
+        };
+        let mut pending = List::new();
+        pending.push(Text::from(path_prefix.unwrap_or("")));
+        let mut matches = List::new();
+        let mut visited = 0usize;
+        let mut files_searched = 0usize;
+        let mut truncated = false;
+        'walk: while let Some(directory) = pending.pop() {
+            let listing = self.browse(&directory)?;
+            for entry in listing.entries {
+                visited += 1;
+                if visited > SEARCH_VISIT_LIMIT {
+                    truncated = true;
+                    break 'walk;
+                }
+                if entry.kind == "directory" {
+                    pending.push(entry.path);
+                    continue;
+                }
+                if entry.size > crate::workspace::SOURCE_LIMIT as u64 {
+                    continue;
+                }
+                if files_searched >= GREP_FILE_LIMIT {
+                    truncated = true;
+                    break 'walk;
+                }
+                let Ok(abs_path) = self.document_path(&entry.path) else {
+                    continue;
+                };
+                let Ok(bytes) = std::fs::read(&abs_path) else {
+                    continue;
+                };
+                if bytes.len() > crate::workspace::SOURCE_LIMIT || bytes.contains(&0) {
+                    continue;
+                }
+                let Ok(content) = std::str::from_utf8(&bytes) else {
+                    continue;
+                };
+                files_searched += 1;
+                for (line_idx, raw_line) in content.lines().enumerate() {
+                    let found_byte = if case_sensitive {
+                        raw_line.find(&needle)
+                    } else {
+                        raw_line.to_lowercase().find(&needle)
+                    };
+                    if let Some(byte_col) = found_byte {
+                        let column = if case_sensitive {
+                            raw_line[..byte_col].chars().count() + 1
+                        } else {
+                            let lower = raw_line.to_lowercase();
+                            lower[..byte_col].chars().count() + 1
+                        };
+                        let preview: String = raw_line.trim().chars().take(GREP_PREVIEW_MAX).collect();
+                        matches.push(GrepMatch {
+                            path: entry.path.clone(),
+                            line: line_idx + 1,
+                            column,
+                            text: Text::from(preview),
+                        });
+                        if matches.len() >= SEARCH_MATCH_LIMIT {
+                            truncated = true;
+                            break 'walk;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(GrepResult {
+            query: Text::from(trimmed),
+            matches,
+            files_searched,
             truncated,
         })
     }

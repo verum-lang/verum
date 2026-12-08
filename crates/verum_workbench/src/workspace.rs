@@ -283,4 +283,76 @@ impl Workspace {
         let files: Vec<_> = files.into_iter().map(|path| json!({"path":path})).collect();
         Ok(json!({"root":self.root,"files":files,"next":next}))
     }
+
+    /// User-initiated creation of a new text file inside the workspace boundary.
+    pub fn create_file(&self, relative: &str, content: &str) -> Result<Value> {
+        ensure!(
+            crate::project_files::exposed(relative),
+            "Select an exposed workspace path"
+        );
+        self.write_document(relative, content, None)
+    }
+
+    /// User-initiated creation of a new directory inside the workspace boundary.
+    pub fn create_dir(&self, relative: &str) -> Result<Value> {
+        ensure!(
+            crate::project_files::exposed(relative),
+            "Select an exposed workspace path"
+        );
+        let path = self.document_path(relative)?;
+        ensure!(
+            path.parent().is_some_and(Path::is_dir),
+            "Parent directory does not exist"
+        );
+        ensure!(!path.exists(), "Path already exists");
+        std::fs::create_dir(&path).context("Create workspace directory")?;
+        Ok(json!({"path": relative, "kind": "directory"}))
+    }
+
+    /// User-initiated rename/move of a file or directory strictly inside the workspace.
+    pub fn rename_path(&self, from: &str, to: &str) -> Result<Value> {
+        ensure!(
+            crate::project_files::exposed(from) && crate::project_files::exposed(to),
+            "Select exposed workspace paths"
+        );
+        ensure!(from != to, "Source and destination paths are identical");
+        let src = self.document_path(from)?;
+        let dst = self.document_path(to)?;
+        let src_meta = std::fs::symlink_metadata(&src).context("Source path does not exist")?;
+        ensure!(
+            !src_meta.file_type().is_symlink(),
+            "Symlink paths are not exposed"
+        );
+        ensure!(
+            dst.parent().is_some_and(Path::is_dir),
+            "Destination parent directory does not exist"
+        );
+        ensure!(
+            std::fs::symlink_metadata(&dst).is_err(),
+            "Destination path already exists"
+        );
+        std::fs::rename(&src, &dst).context("Rename workspace path")?;
+        Ok(json!({"from": from, "to": to}))
+    }
+
+    /// User-initiated removal of a regular file or empty directory strictly inside the workspace.
+    pub fn delete_path(&self, relative: &str) -> Result<Value> {
+        ensure!(
+            crate::project_files::exposed(relative),
+            "Select an exposed workspace path"
+        );
+        let path = self.document_path(relative)?;
+        let meta = std::fs::symlink_metadata(&path).context("Path does not exist")?;
+        ensure!(!meta.file_type().is_symlink(), "Symlink paths are not exposed");
+        if meta.is_file() {
+            std::fs::remove_file(&path).context("Delete file")?;
+            Ok(json!({"path": relative, "kind": "file", "deleted": true}))
+        } else if meta.is_dir() {
+            std::fs::remove_dir(&path)
+                .context("Directory is not empty; remove its files first")?;
+            Ok(json!({"path": relative, "kind": "directory", "deleted": true}))
+        } else {
+            anyhow::bail!("Only regular files and empty directories can be deleted")
+        }
+    }
 }

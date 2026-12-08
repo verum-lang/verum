@@ -107,6 +107,13 @@ function editorTheme(dark: boolean) {
   ]))];
 }
 
+export type EditorSnapshot = {
+  state: EditorState;
+  originalSeparators: string | null;
+  verumEnabled: boolean;
+  scrollTop: number;
+};
+
 export function makeEditor(parent: HTMLElement, source: string, onChange: (source: string, mapPosition: (position: number, association: -1 | 1) => number) => void, onSelection: (line: number, column: number) => void) {
   let hooks: LanguageHooks | null = null;
   let originalSeparators = source.includes('\r') ? source : null;
@@ -219,6 +226,28 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     applyLintFix(changes: { from: number; to: number; insert: string }[]) {
       view.dispatch({ changes, annotations: isolateHistory.of('full'), userEvent: 'input.lint' });
       view.focus();
+    },
+    applyEdits(changes: { from: number; to: number; insert: string }[], userEvent = 'input.refactor') {
+      if (!changes.length) return;
+      view.dispatch({ changes, annotations: isolateHistory.of('full'), userEvent });
+      view.focus();
+    },
+    captureSnapshot(): EditorSnapshot {
+      return {
+        state: view.state,
+        originalSeparators,
+        verumEnabled,
+        scrollTop: view.scrollDOM.scrollTop,
+      };
+    },
+    restoreSnapshot(snapshot: EditorSnapshot) {
+      originalSeparators = snapshot.originalSeparators;
+      verumEnabled = snapshot.verumEnabled;
+      view.setState(snapshot.state);
+      view.scrollDOM.scrollTop = snapshot.scrollTop;
+      const offset = view.state.selection.main.head;
+      const line = view.state.doc.lineAt(offset);
+      onSelection(line.number, offset - line.from + 1);
     },
     selection: () => ({ anchor: view.state.selection.main.anchor, head: view.state.selection.main.head }),
     restoreSelection(anchor: number, head: number) {

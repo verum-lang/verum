@@ -5,6 +5,7 @@ mod action_order;
 pub mod agent_tools;
 pub mod agent_runtime;
 pub mod codex;
+pub mod events;
 mod evidence;
 mod handoffs;
 pub mod execution;
@@ -38,6 +39,7 @@ pub struct Config {
 pub struct Studio {
     pub workspace: Mutex<workspace::Workspace>,
     pub jobs: Mutex<jobs::Jobs>,
+    pub events: Arc<events::EventHub>,
     language: language::Language,
     handoffs: handoffs::Handoffs,
     agent: Mutex<Option<Arc<codex::Codex>>>,
@@ -89,11 +91,13 @@ impl Studio {
         }
         let workspace = workspace::Workspace::open(&config.workspace)?;
         config.workspace = workspace.root.clone();
+        let events = events::EventHub::watch(&workspace.root);
         let mut jobs = jobs::Jobs {
             jobs: List::new(),
             verum: config.verum.clone(),
             proof: config.proof.clone(),
             root: workspace.root.clone(),
+            events: Some(events.clone()),
         };
         jobs.restore()?;
         Ok(Self {
@@ -105,6 +109,7 @@ impl Studio {
             )?,
             workspace: Mutex::new(workspace),
             jobs: Mutex::new(jobs),
+            events,
             agent: Mutex::new(None),
             agy: Mutex::new(None),
             agy_executable,
@@ -381,8 +386,63 @@ impl Studio {
                 Ok(json!({"connectionId":review.owner.connection,"threadId":review.owner.conversation,
                     "actionSequence":events.action_sequence(&review.owner.conversation, review.review_id)}))
             }
-            "workspace.browse" | "workspace.search" | "workspace.changes" | "workspace.diff" => {
+            "workspace.browse" | "workspace.search" | "workspace.grep" | "workspace.changes" | "workspace.diff" => {
                 self.project_files(method, params).await
+            }
+            "workspace.create" => {
+                ensure!(owner.is_none(), "Creating files requires direct user action");
+                let path = field(&params, "path")?;
+                let content = params.get("content").and_then(Value::as_str).unwrap_or("");
+                let result = self.workspace.lock().await.create_file(path, content)?;
+                self.events.emit_file_changed(path);
+                Ok(result)
+            }
+            "workspace.mkdir" => {
+                ensure!(owner.is_none(), "Creating directories requires direct user action");
+                let path = field(&params, "path")?;
+                let result = self.workspace.lock().await.create_dir(path)?;
+                self.events.emit_file_changed(path);
+                Ok(result)
+            }
+            "workspace.rename" => {
+                ensure!(owner.is_none(), "Renaming paths requires direct user action");
+                let from = field(&params, "from")?;
+                let to = field(&params, "to")?;
+                let result = self.workspace.lock().await.rename_path(from, to)?;
+                self.events.emit_file_changed(from);
+                self.events.emit_file_changed(to);
+                Ok(result)
+            }
+            "workspace.delete" => {
+                ensure!(owner.is_none(), "Deleting paths requires direct user action");
+                let path = field(&params, "path")?;
+                let result = self.workspace.lock().await.delete_path(path)?;
+                self.events.emit_file_changed(path);
+                Ok(result)
+            }
+            "workspace.git_stage" => {
+                ensure!(owner.is_none(), "Git staging requires direct user action");
+                let path = field(&params, "path")?;
+                let root = self.workspace.lock().await.root.clone();
+                let result = project_git::stage(&root, path).await?;
+                self.events.emit_file_changed(path);
+                Ok(result)
+            }
+            "workspace.git_unstage" => {
+                ensure!(owner.is_none(), "Git unstaging requires direct user action");
+                let path = field(&params, "path")?;
+                let root = self.workspace.lock().await.root.clone();
+                let result = project_git::unstage(&root, path).await?;
+                self.events.emit_file_changed(path);
+                Ok(result)
+            }
+            "workspace.git_commit" => {
+                ensure!(owner.is_none(), "Git commit requires direct user action");
+                let message = field(&params, "message")?;
+                let root = self.workspace.lock().await.root.clone();
+                let result = project_git::commit(&root, message).await?;
+                self.events.emit(events::StudioEvent::Resync);
+                Ok(result)
             }
             "document.read" => self
                 .workspace
@@ -390,11 +450,14 @@ impl Studio {
                 .await
                 .read_document(field(&params, "path")?),
             "document.write" => {
-                self.workspace.lock().await.write_document(
-                    field(&params, "path")?,
+                let path = field(&params, "path")?;
+                let result = self.workspace.lock().await.write_document(
+                    path,
                     field(&params, "source")?,
                     expected_hash(&params)?,
-                )
+                )?;
+                self.events.emit_file_changed(path);
+                Ok(result)
             }
             "workspace.list" => self.source_page(&params).await,
             "workspace.lint" => {
@@ -413,16 +476,19 @@ impl Studio {
             "evidence.packet" => self.evidence_packet(params).await,
             "workspace.read" => self.workspace.lock().await.read(field(&params, "path")?),
             "workspace.write" => {
+                let path = field(&params, "path")?;
                 let workspace = self.workspace.lock().await;
                 let write = || workspace.write(
-                    field(&params, "path")?,
+                    path,
                     field(&params, "source")?,
                     expected_hash(&params)?,
                 );
-                match owner {
+                let result = match owner {
                     Some(owner) => owner.admit(write),
                     None => write(),
-                }
+                }?;
+                self.events.emit_file_changed(path);
+                Ok(result)
             }
             "operation.plan" => Ok(serde_json::to_value(self.execution_plan(&params).await?)?),
             "operation.start" => {
@@ -467,7 +533,21 @@ impl Studio {
         let method = params["method"].as_str().unwrap_or("analyze");
         let argument = match method {
             "textDocument/formatting" => params["options"].clone(),
-            "textDocument/documentSymbol" => Value::Null,
+            "textDocument/documentSymbol"
+            | "textDocument/semanticTokens/full"
+            | "textDocument/foldingRange"
+            | "verum/getProfile" => Value::Null,
+            "textDocument/inlayHint" => json!({
+                "range": params["range"],
+            }),
+            "verum/validateRefinement" => json!({
+                "position": params["position"],
+                "mode": params.get("mode").cloned().unwrap_or(Value::Null),
+            }),
+            "verum/promoteToChecked" => json!({
+                "range": params["range"],
+                "include_proof": params.get("include_proof").and_then(Value::as_bool).unwrap_or(false),
+            }),
             "textDocument/codeAction" => {
                 let context = if params.get("context").is_some_and(|v| !v.is_null()) {
                     params["context"].clone()
@@ -549,6 +629,23 @@ impl Studio {
             "workspace.diff" => Ok(
                 json!({"path":field(&params,"path")?,"side":field(&params,"side")?,"patch":project_git::diff(&root, field(&params,"path")?, field(&params,"side")?).await?}),
             ),
+            "workspace.grep" => {
+                let query = field(&params, "query")?.to_owned();
+                let case_sensitive = params
+                    .get("caseSensitive")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let path_prefix = params
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                tokio::task::spawn_blocking(move || {
+                    let workspace = workspace::Workspace::open(&root)?;
+                    let result = workspace.grep(&query, case_sensitive, path_prefix.as_deref())?;
+                    Ok(serde_json::to_value(result)?)
+                })
+                .await?
+            }
             _ => {
                 let search = method == "workspace.search";
                 tokio::task::spawn_blocking(move || {

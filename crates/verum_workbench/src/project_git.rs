@@ -171,3 +171,68 @@ pub async fn diff(root: &Path, path: &str, side: &str) -> Result<Text> {
     args.extend(["--", path]);
     Ok(Text::from_utf8_slice(&git(root, &args).await?).context("Diff is not UTF-8 text")?)
 }
+
+async fn git_write(root: &Path, args: &[&str]) -> Result<Text> {
+    let mut command = Command::new("git");
+    command
+        .args([
+            "--literal-pathspecs",
+            "-c",
+            "core.fsmonitor=false",
+        ])
+        .args(args)
+        .current_dir(root)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    for (name, _) in std::env::vars_os() {
+        if name.to_str().is_some_and(|name| name.starts_with("GIT_")) {
+            command.env_remove(name);
+        }
+    }
+    let child = command.spawn().context("Git is unavailable")?;
+    let output = tokio::time::timeout(Duration::from_secs(15), child.wait_with_output())
+        .await
+        .context("Git command exceeded fifteen seconds")??;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        let detail = if stderr.is_empty() {
+            format!("Git exited with {}", output.status)
+        } else {
+            stderr
+        };
+        bail!("{detail}");
+    }
+    Ok(Text::from(
+        String::from_utf8_lossy(&output.stdout).trim().to_owned(),
+    ))
+}
+
+/// User-initiated `git add -- <path>` scoped strictly to an exposed workspace path.
+pub async fn stage(root: &Path, path: &str) -> Result<serde_json::Value> {
+    ensure!(exposed(path), "Select an exposed project path");
+    Workspace::open(root)?.document_path(path)?;
+    git_write(root, &["add", "--", path]).await?;
+    Ok(serde_json::json!({"path": path, "staged": true}))
+}
+
+/// User-initiated unstage of an exposed workspace path (`git restore --staged` with unborn-HEAD fallback).
+pub async fn unstage(root: &Path, path: &str) -> Result<serde_json::Value> {
+    ensure!(exposed(path), "Select an exposed project path");
+    Workspace::open(root)?.document_path(path)?;
+    if git_write(root, &["restore", "--staged", "--", path]).await.is_err() {
+        git_write(root, &["rm", "--cached", "--", path]).await?;
+    }
+    Ok(serde_json::json!({"path": path, "staged": false}))
+}
+
+/// User-initiated `git commit -m <message>` (never callable by agents).
+pub async fn commit(root: &Path, message: &str) -> Result<serde_json::Value> {
+    let trimmed = message.trim();
+    ensure!(!trimmed.is_empty(), "Commit message must not be empty");
+    ensure!(trimmed.len() <= 4096, "Commit message exceeds 4096 bytes");
+    ensure!(!trimmed.contains('\0'), "Commit message must be valid UTF-8 text");
+    let summary = git_write(root, &["commit", "-m", trimmed]).await?;
+    Ok(serde_json::json!({"committed": true, "summary": summary}))
+}

@@ -24,6 +24,19 @@ export function onSessionChange(listener: (state: SessionState) => void) {
   return () => listeners.delete(listener);
 }
 export function isConnected() { return session.state === 'connected'; }
+export function openEventStream(signal: AbortSignal): Promise<Response> {
+  const token = session.activeToken;
+  if (!token) return Promise.reject(new SessionAccessError());
+  return fetch('/events', {
+    method: 'GET',
+    headers: { Authorization: `Bearer ${token}`, Accept: 'text/event-stream' },
+    cache: 'no-store',
+    credentials: 'omit',
+    redirect: 'error',
+    signal,
+  });
+}
+export function invalidateSession() { session.invalidate(); }
 function localized(error: unknown): never {
   if (error instanceof SessionAccessError) throw new SessionAccessError(t(m('Access token required or rejected. Open the current launch URL or enter its token.')));
   if (error instanceof SessionChangedError) throw new SessionChangedError(t(m('The workspace session changed. Retry after connecting.')));

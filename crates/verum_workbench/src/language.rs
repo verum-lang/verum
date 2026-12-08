@@ -30,6 +30,13 @@ pub(super) const STUDIO_LSP_METHODS: &[&str] = &[
     "textDocument/references",
     "textDocument/rename",
     "textDocument/signatureHelp",
+    "textDocument/semanticTokens/full",
+    "textDocument/inlayHint",
+    "textDocument/foldingRange",
+    "verum/getEscapeAnalysis",
+    "verum/validateRefinement",
+    "verum/promoteToChecked",
+    "verum/getProfile",
 ];
 
 struct Command {
@@ -292,10 +299,73 @@ impl Session {
                 true,
             )
             .await?
-        } else if command.method == "textDocument/documentSymbol" {
+        } else if matches!(
+            command.method.as_str(),
+            "textDocument/documentSymbol"
+                | "textDocument/semanticTokens/full"
+                | "textDocument/foldingRange"
+                | "verum/getProfile"
+        ) {
             self.rpc(
-                "textDocument/documentSymbol",
+                &command.method,
                 json!({"textDocument":{"uri":uri}}),
+                true,
+            )
+            .await?
+        } else if command.method == "textDocument/inlayHint" {
+            let range: tower_lsp::lsp_types::Range =
+                serde_json::from_value(command.argument["range"].clone())
+                    .context("Expected LSP range for inlayHint")?;
+            ensure!(
+                verum_common::span_utils::lsp::lsp_range_to_span(
+                    range,
+                    &command.source,
+                    verum_common::span::FileId::new(0),
+                )
+                .is_some(),
+                "Range outside source"
+            );
+            self.rpc(
+                "textDocument/inlayHint",
+                json!({"textDocument":{"uri":uri},"range":range}),
+                true,
+            )
+            .await?
+        } else if command.method == "verum/validateRefinement" {
+            let position: tower_lsp::lsp_types::Position =
+                serde_json::from_value(command.argument["position"].clone())
+                    .context("Expected LSP position for validateRefinement")?;
+            ensure!(
+                verum_common::span_utils::lsp::lsp_position_to_offset(position, &command.source)
+                    .is_some(),
+                "Position outside source"
+            );
+            let mut rpc_params = json!({"text_document":{"uri":uri},"position":position});
+            if let Some(mode) = command.argument.get("mode").filter(|v| !v.is_null()) {
+                rpc_params["mode"] = mode.clone();
+            }
+            self.rpc("verum/validateRefinement", rpc_params, true).await?
+        } else if command.method == "verum/promoteToChecked" {
+            let range: tower_lsp::lsp_types::Range =
+                serde_json::from_value(command.argument["range"].clone())
+                    .context("Expected LSP range for promoteToChecked")?;
+            ensure!(
+                verum_common::span_utils::lsp::lsp_range_to_span(
+                    range,
+                    &command.source,
+                    verum_common::span::FileId::new(0),
+                )
+                .is_some(),
+                "Range outside source"
+            );
+            let include_proof = command
+                .argument
+                .get("include_proof")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            self.rpc(
+                "verum/promoteToChecked",
+                json!({"text_document":{"uri":uri},"range":range,"include_proof":include_proof}),
                 true,
             )
             .await?

@@ -58,6 +58,7 @@ pub struct Jobs {
     pub verum: PathBuf,
     pub proof: PathBuf,
     pub root: PathBuf,
+    pub events: Option<Arc<crate::events::EventHub>>,
 }
 impl Jobs {
     pub fn restore(&mut self) -> Result<()> {
@@ -227,6 +228,10 @@ impl Jobs {
         let (cancel, receiver) = watch::channel(false);
         let (done, _) = watch::channel(false);
         let done_signal = done.clone();
+        let events = self.events.clone();
+        if let Some(hub) = &events {
+            hub.emit_operation_updated(&id, "running");
+        }
         self.jobs.push(Job {
             receipt: receipt.clone(),
             cancel,
@@ -246,6 +251,7 @@ impl Jobs {
                 receiver,
                 owner,
                 Duration::from_millis(timeout),
+                events,
             )
             .await;
             drop(snapshot);
@@ -287,6 +293,9 @@ impl Jobs {
         for job in &self.jobs {
             if job.receipt.lock().await.id.as_str() == id {
                 let _ = job.cancel.send(true);
+                if let Some(hub) = &self.events {
+                    hub.emit_operation_updated(id, "cancelling");
+                }
                 return Ok(json!({"cancelled":true}));
             }
         }
@@ -297,6 +306,7 @@ async fn capture(
     mut stream: impl AsyncRead + Unpin,
     receipt: Arc<Mutex<Receipt>>,
     stderr: bool,
+    events: Option<Arc<crate::events::EventHub>>,
 ) -> Result<()> {
     let artifact = !stderr && receipt.lock().await.plan.kind == OperationKind::Proof;
     let limit = if artifact { WORKER_LIMITS.process.output_bytes as usize } else { OUTPUT_LIMIT };
@@ -322,11 +332,23 @@ async fn capture(
             record.stdout = text;
         }
         record.version += 1;
+        let id = record.id.clone();
+        let status = record.status.clone();
+        drop(record);
+        if let Some(hub) = &events {
+            hub.emit_operation_updated(&id, &status);
+        }
     }
     if artifact {
         let mut record = receipt.lock().await;
         record.stdout = Text::from_utf8_lossy(&bytes);
         record.version += 1;
+        let id = record.id.clone();
+        let status = record.status.clone();
+        drop(record);
+        if let Some(hub) = &events {
+            hub.emit_operation_updated(&id, &status);
+        }
     }
     Ok(())
 }
@@ -338,6 +360,7 @@ async fn execute(
     mut cancel: watch::Receiver<bool>,
     owner: Option<crate::agent_runtime::Scope>,
     timeout: Duration,
+    events: Option<Arc<crate::events::EventHub>>,
 ) {
     let group = ProcessGroup(child.id());
     let started = Instant::now();
@@ -346,6 +369,8 @@ async fn execute(
     let stderr = child.stderr.take().expect("piped stderr");
     let out_record = receipt.clone();
     let err_record = receipt.clone();
+    let out_events = events.clone();
+    let err_events = events.clone();
     let io = async {
         let write = async {
             if let Some(input) = input {
@@ -356,8 +381,8 @@ async fn execute(
         };
         tokio::try_join!(
             write,
-            capture(stdout, out_record, false),
-            capture(stderr, err_record, true)
+            capture(stdout, out_record, false, out_events),
+            capture(stderr, err_record, true, err_events)
         )?;
         Ok::<_, anyhow::Error>(())
     };
@@ -417,6 +442,9 @@ async fn execute(
         record
             .stderr
             .push_str(&format!("\nCould not retain receipt: {error}"));
+    }
+    if let Some(hub) = &events {
+        hub.emit_operation_updated(&record.id, &record.status);
     }
 }
 fn load_runtime_report(receipt: &mut Receipt) {

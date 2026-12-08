@@ -13,6 +13,8 @@ export class StudioSession {
   private readonly changed: (state: SessionState) => void;
   constructor(send: Send, changed: (state: SessionState) => void) { this.send = send; this.changed = changed; }
   get state() { return this.current; }
+  get activeToken() { return this.current === 'connected' ? this.token : ''; }
+  invalidate() { this.lock(); }
 
   private transition(state: SessionState) { this.current = state; this.changed(state); }
   private lock() { this.generation++; this.token = ''; this.transition('locked'); }

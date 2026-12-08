@@ -12,7 +12,10 @@ import { ProofTargets, declarationProfile, type ProofProfile } from './proof-tar
 import { sourceHash as sha256, sourceRevision } from './source';
 import { runtimeView } from './runtime-view';
 import { executionPreviewView, operationLabel, permissionLabel, type ExecutionPreview } from './execution-view';
-import { makeEditor } from './editor';
+import { makeEditor, type EditorSnapshot } from './editor';
+import { StudioEventStream, type StudioPushEvent } from './events';
+import { TabManager } from './tabs';
+import { renderMarkdown } from './hover-content';
 import { NavigationHistory, NavigationRequests, type SourceBookmark } from './navigation';
 import { CommandRegistry, type CommandContext, type StudioCommand } from './commands';
 import { installCommands } from './command-surface';
@@ -24,9 +27,9 @@ import { moduleNeighborhood, importDependencyPath, type ProjectAnalysis, type Im
 import { topologyCoverage } from './topology-coverage';
 import { parentPath, type GitChange } from './project-tree';
 import type { Pane } from './layout';
-import { analysisScopeLabel, languageRequest, sameRevision, type DocumentRevision, type Analysis, type ArchitectureAnnotation, type SourceLocation, type Range } from './language';
+import { analysisScopeLabel, languageRequest, positionAt, sameRevision, type DocumentRevision, type Analysis, type ArchitectureAnnotation, type SourceLocation, type Range } from './language';
 import { initializeLanguage, setLocale, currentLocale, m, t, setText, setAttribute, type Content, type Locale } from './i18n';
-import { api, initialToken, isConnected, connectSession, onSessionChange } from './api';
+import { api, initialToken, invalidateSession, isConnected, connectSession, onSessionChange, openEventStream } from './api';
 import { SessionAccessError, SessionChangedError } from './session';
 import type { SourceMode } from './model';
 import { STARTER, IDENTITY, sameDocumentRevision, replaceDocumentRevision, isStale, mergeReceipts, knownReceiptVersions, receiptHistorySignature, receiptDetailSignature, reviewedOperationId, safeAuthUrl, relativeVerumPath, approvalKind, approvalReply, parseArguments, type AgentReview, type Receipt, type RunPermissions, type ExecutionPlan } from './model';
@@ -107,6 +110,7 @@ let currentSourceRevision = sourceRevision(STARTER);
 const navigationRequests = new NavigationRequests();
 let navigatingHistory = false;
 const proofTargets = new ProofTargets();
+const tabs = new TabManager<EditorSnapshot>(24);
 const documentRevision = () => ({ path: currentPath, editVersion });
 const editor = makeEditor($('editor'), STARTER, (source, mapPosition) => {
   const previous = currentSourceRevision; currentSourceRevision = sourceRevision(source);
@@ -140,6 +144,8 @@ function updateDocumentState() {
   setText($('source-status'), currentHash ? m('{state} · {hash}', { state: m(dirty() ? 'Unsaved' : 'Saved'), hash: currentHash.slice(0, 10) }) : m('Calculating source revision…'));
   setAttribute($('source-status'), 'title', currentHash ? m('SHA-256 {hash}', { hash: currentHash }) : m('Source hashing in progress'));
   document.title = isConnected() ? `${dirty() ? '• ' : ''}${currentPath.split('/').pop()} · Verum Studio` : 'Verum Studio';
+  tabs.setDirty(currentPath, dirty());
+  renderTabs();
   explorer?.current(currentPath, dirty());
   updateNavigation();
   const verum = currentPath.endsWith('.vr');
@@ -158,9 +164,85 @@ function scheduleHash() {
     }).catch(fail);
   }, 120);
 }
+function renderTabs() {
+  const bar = $('editor-tabs');
+  const openTabs = tabs.list();
+  bar.replaceChildren();
+  for (const entry of openTabs) {
+    const tab = document.createElement('div');
+    tab.className = 'editor-tab';
+    tab.role = 'tab';
+    tab.tabIndex = entry.path === currentPath ? 0 : -1;
+    tab.setAttribute('aria-selected', String(entry.path === currentPath));
+    tab.title = entry.path;
+    const label = document.createElement('span');
+    label.className = 'editor-tab-label';
+    label.textContent = entry.path.split('/').pop() || entry.path;
+    tab.append(label);
+    if (entry.dirty) {
+      const dot = document.createElement('span');
+      dot.className = 'editor-tab-dirty';
+      dot.textContent = '●';
+      dot.setAttribute('aria-label', t(m('Unsaved changes')));
+      tab.append(dot);
+    }
+    const close = document.createElement('button');
+    close.type = 'button';
+    close.className = 'editor-tab-close';
+    close.textContent = '×';
+    close.setAttribute('aria-label', t(m('Close {path}', { path: entry.path })));
+    close.addEventListener('click', event => {
+      event.stopPropagation();
+      void closeTab(entry.path).catch(fail);
+    });
+    tab.append(close);
+    tab.addEventListener('click', () => {
+      if (entry.path !== currentPath) void openFile(entry.path).catch(fail);
+      else editor.view.focus();
+    });
+    bar.append(tab);
+  }
+}
+function activateTab(path: string, snapshot: EditorSnapshot, saved: string | null, hash: string | null) {
+  editVersion++;
+  currentPath = path;
+  savedSource = saved;
+  savedHash = hash;
+  $<HTMLSelectElement>('source-mode').value = sourceMode();
+  editor.restoreSnapshot(snapshot);
+  currentSourceRevision = sourceRevision(editor.source());
+  scheduleHash(); scheduleAnalysis(); updateDocumentState();
+  explorer?.reveal(path).catch(fail); setPane('editor'); sourceView(); editor.view.focus();
+}
+async function closeTab(path: string) {
+  const entry = tabs.get(path);
+  if (!entry) return;
+  const isActive = path === currentPath;
+  const isDirty = isActive ? dirty() : entry.dirty;
+  if (isDirty) {
+    if (!isActive) await openFile(path);
+    if (!(await mayReplace())) return;
+  }
+  const next = tabs.close(path);
+  if (next && next !== currentPath) {
+    const target = tabs.get(next);
+    if (target?.snapshot) {
+      activateTab(target.path, target.snapshot, target.savedSource, target.savedHash);
+    } else if (target) {
+      const file = await api<SourceFile>('document.read', { path: target.path });
+      loadDocument(file.path, file.source, file.hash);
+    }
+  } else {
+    renderTabs();
+  }
+}
 function loadDocument(path: string, source: string, hash: string | null) {
+  if (tabs.active && tabs.active !== path) {
+    tabs.stashActive(editor.captureSnapshot(), dirty());
+  }
   editVersion++;
   currentPath = path; currentSourceRevision = sourceRevision(source); savedSource = hash === null ? null : source; savedHash = hash;
+  tabs.open(path, savedSource, savedHash, hash === null);
   $<HTMLSelectElement>('source-mode').value = sourceMode();
   editor.document(path); editor.replace(source); scheduleHash(); scheduleAnalysis(); updateDocumentState();
   explorer?.reveal(path).catch(fail); setPane('editor'); sourceView(); editor.view.focus();
@@ -198,6 +280,19 @@ async function reviewChanges(change: GitChange) {
     const tab = button(label, () => show(side), 'quiet-button'); tab.dataset.side = side;
     tab.disabled = change.index === '?' ? side === 'index' : change[side] === ' '; tabs.append(tab);
   }
+  const stageBtn = button(m('Stage file'), async () => {
+    await api('workspace.git_stage', { path: change.path });
+    await refreshFiles();
+    announce(m('Staged {path}', { path: change.path }));
+    void show('index');
+  }, 'quiet-button');
+  const unstageBtn = button(m('Unstage file'), async () => {
+    await api('workspace.git_unstage', { path: change.path });
+    await refreshFiles();
+    announce(m('Unstaged {path}', { path: change.path }));
+    void show('worktree');
+  }, 'quiet-button');
+  tabs.append(stageBtn, unstageBtn);
   if (change.index === '?') content.prepend(node('p', 'muted', m('Untracked file · complete saved content')));
   void show(change.index !== ' ' && change.index !== '?' ? 'index' : 'worktree');
   await dialog(m('Changes · {path}', { path: change.path }), content, [{ value: 'close', label: m('Done'), primary: true }]);
@@ -240,8 +335,15 @@ async function openFile(path: string, track = true, ticket?: number): Promise<bo
   if (switching) return false;
   const origin = sourceBookmark(); switching = true; updateNavigation();
   try {
+    const existingTab = tabs.get(path);
+    if (existingTab?.snapshot) {
+      tabs.stashActive(editor.captureSnapshot(), dirty());
+      tabs.open(path, existingTab.savedSource, existingTab.savedHash, existingTab.dirty);
+      activateTab(path, existingTab.snapshot, existingTab.savedSource, existingTab.savedHash);
+      if (track) rememberNavigation(origin);
+      return true;
+    }
     const result = await replaceDocument(async () => {
-      if (!(await mayReplace()) || !navigationRequests.current(generation)) return null;
       const file = await api<SourceFile>('document.read', { path });
       return navigationRequests.current(generation) ? file : null;
     });
@@ -284,7 +386,7 @@ async function save() {
   try {
     const result = await api<SourceFile>('document.write', { path, source, expected_hash });
     // Saving is versioned: typing while the request is in flight stays unsaved.
-    if (path === currentPath) { savedSource = result.source; savedHash = result.hash; updateDocumentState(); }
+    if (path === currentPath) { savedSource = result.source; savedHash = result.hash; tabs.markSaved(path, result.source, result.hash); updateDocumentState(); }
     await refreshFiles(); announce(m('Saved {path}', { path }));
   } finally { isSaving = false; updateDocumentState(); }
 }
@@ -1511,7 +1613,8 @@ async function receiveEvent(c: Conversation, event: AgentEvent) {
     const item = parseArguments(params.item);
     if (item.type === 'agentMessage' && typeof item.text === 'string') {
       const id = JSON.stringify([params.turnId, item.id || 'stream']);
-      const body = c.messageBodies.get(id) || addMessage('agent', '', id, c); setText(body, item.text);
+      const body = c.messageBodies.get(id) || addMessage('agent', '', id, c);
+      body.replaceChildren(renderMarkdown(item.text, document, 'agent-markdown'));
       const parent = body.parentElement!;
       parent.querySelector('.forward-message')?.remove();
       const turn = params.turnId, itemId = item.id, text = item.text;
@@ -1819,6 +1922,239 @@ function control(id: string, label: Content, shortcut = '', contexts = everywher
 function editorAction(run: StudioCommand['run']): StudioCommand['run'] {
   return () => { setPane('editor'); sourceView(); return run(); };
 }
+type DocumentSymbolItem = { name: string; detail?: string; kind?: number; range?: Range; selectionRange?: Range; location?: { uri: string; range: Range }; children?: DocumentSymbolItem[] };
+function flattenSymbols(items: DocumentSymbolItem[], depth = 0): Array<{ name: string; detail: string; range: Range; depth: number }> {
+  const out: Array<{ name: string; detail: string; range: Range; depth: number }> = [];
+  for (const item of items) {
+    const range = item.selectionRange ?? item.range ?? item.location?.range;
+    if (range) out.push({ name: item.name, detail: item.detail || '', range, depth });
+    if (item.children?.length) out.push(...flattenSymbols(item.children, depth + 1));
+  }
+  return out;
+}
+async function showDocumentSymbols() {
+  if (!currentPath.endsWith('.vr')) return;
+  const revision = languageRevision();
+  const reply = await languageRequest<DocumentSymbolItem[] | null>(revision, 'textDocument/documentSymbol', {});
+  if (!sameRevision(revision, languageRevision())) return;
+  const symbols = flattenSymbols(Array.isArray(reply.result) ? reply.result : []);
+  const box = node('div', 'studio-picker');
+  const filter = document.createElement('input');
+  filter.type = 'search'; filter.placeholder = t(m('Filter symbols…')); filter.autocomplete = 'off';
+  const list = node('div', 'studio-picker-list');
+  let chosen: Range | null = null;
+  const render = () => {
+    const q = filter.value.trim().toLowerCase();
+    list.replaceChildren();
+    const filtered = q ? symbols.filter(s => s.name.toLowerCase().includes(q) || s.detail.toLowerCase().includes(q)) : symbols;
+    if (!filtered.length) { list.append(node('p', 'muted', m('No symbols found in this document.'))); return; }
+    for (const sym of filtered) {
+      const row = document.createElement('button');
+      row.type = 'button'; row.className = 'studio-picker-item';
+      const name = document.createElement('span');
+      name.textContent = `${'  '.repeat(sym.depth)}${sym.name}`;
+      const meta = document.createElement('span');
+      meta.className = 'studio-picker-meta';
+      meta.textContent = `${sym.detail ? `${sym.detail} · ` : ''}Ln ${sym.range.start.line + 1}`;
+      row.append(name, meta);
+      row.addEventListener('click', () => { chosen = sym.range; $<HTMLDialogElement>('dialog').close('select'); });
+      list.append(row);
+    }
+  };
+  filter.addEventListener('input', render);
+  render();
+  box.append(filter, list);
+  const res = await dialog(m('Go to symbol · {path}', { path: currentPath }), box, [{ value: 'cancel', label: m('Close') }]);
+  if (res === 'select' && chosen) showRange(chosen);
+}
+async function showCodeActions() {
+  if (!currentPath.endsWith('.vr')) return;
+  const revision = languageRevision();
+  const sel = editor.selection();
+  const from = Math.min(sel.anchor, sel.head), to = Math.max(sel.anchor, sel.head);
+  const range: Range = { start: positionAt(revision.source, from), end: positionAt(revision.source, to) };
+  type CodeActionItem = { title: string; kind?: string; edit?: { changes?: Record<string, unknown[]> } };
+  const reply = await languageRequest<CodeActionItem[] | null>(revision, 'textDocument/codeAction', { range, diagnostics: currentAnalysis?.diagnostics || [] });
+  if (!sameRevision(revision, languageRevision())) return;
+  const items = Array.isArray(reply.result) ? reply.result : [];
+  if (!items.length) { announce(m('No code actions available at cursor.')); return; }
+  const box = node('div', 'studio-picker');
+  const list = node('div', 'studio-picker-list');
+  const picked: { value: CodeActionItem | null } = { value: null };
+  for (const item of items) {
+    const row = document.createElement('button');
+    row.type = 'button'; row.className = 'studio-picker-item';
+    const title = document.createElement('span'); title.textContent = item.title;
+    const meta = document.createElement('span'); meta.className = 'studio-picker-meta'; meta.textContent = item.kind || 'action';
+    row.append(title, meta);
+    row.addEventListener('click', () => { picked.value = item; $<HTMLDialogElement>('dialog').close('apply'); });
+    list.append(row);
+  }
+  box.append(list);
+  const res = await dialog(m('Code actions'), box, [{ value: 'cancel', label: m('Cancel') }]);
+  const chosen = picked.value;
+  if (res !== 'apply' || !chosen?.edit?.changes) return;
+  const edits = Object.values(chosen.edit.changes).flat();
+  const changes = textEditChanges(revision.source, edits);
+  if (changes?.length && sameRevision(revision, languageRevision())) {
+    editor.applyEdits(changes, 'input.codeAction');
+    announce(m('Applied: {title}', { title: chosen.title }));
+  }
+}
+async function showReferences() {
+  if (!currentPath.endsWith('.vr')) return;
+  const revision = languageRevision();
+  const pos = positionAt(revision.source, editor.selection().head);
+  const reply = await languageRequest<Array<{ uri: string; range: Range }> | null>(revision, 'textDocument/references', { position: pos, includeDeclaration: true });
+  if (!sameRevision(revision, languageRevision())) return;
+  const refs = Array.isArray(reply.result) ? reply.result : [];
+  const box = node('div', 'studio-picker');
+  const list = node('div', 'studio-picker-list');
+  let chosen: { uri: string; range: Range } | null = null;
+  if (!refs.length) {
+    list.append(node('p', 'muted', m('No references found at cursor.')));
+  } else {
+    const root = $('workspace-root').dataset.root || '';
+    for (const loc of refs) {
+      const rel = workspaceFilePath(loc.uri, root) ?? loc.uri;
+      const row = document.createElement('button');
+      row.type = 'button'; row.className = 'studio-picker-item';
+      const pathSpan = document.createElement('span'); pathSpan.textContent = rel;
+      const meta = document.createElement('span'); meta.className = 'studio-picker-meta';
+      meta.textContent = `Ln ${loc.range.start.line + 1}, Col ${loc.range.start.character + 1}`;
+      row.append(pathSpan, meta);
+      row.addEventListener('click', () => { chosen = loc; $<HTMLDialogElement>('dialog').close('go'); });
+      list.append(row);
+    }
+  }
+  box.append(list);
+  const res = await dialog(m('References ({count})', { count: refs.length }), box, [{ value: 'cancel', label: m('Close') }]);
+  if (res === 'go' && chosen) await navigateDefinition(chosen);
+}
+async function renameSymbol() {
+  if (!currentPath.endsWith('.vr')) return;
+  const revision = languageRevision();
+  const pos = positionAt(revision.source, editor.selection().head);
+  const box = node('div');
+  const label = node('label', '', m('New symbol name'));
+  const field = document.createElement('input'); field.autocomplete = 'off'; field.spellcheck = false;
+  label.append(field); box.append(label);
+  const res = await dialog(m('Rename symbol'), box, [{ value: 'cancel', label: m('Cancel') }, { value: 'rename', label: m('Rename'), primary: true }]);
+  const newName = field.value.trim();
+  if (res !== 'rename' || !newName) return;
+  const reply = await languageRequest<{ changes?: Record<string, unknown[]> } | null>(revision, 'textDocument/rename', { position: pos, newName });
+  if (!sameRevision(revision, languageRevision()) || !reply.result?.changes) return;
+  const root = $('workspace-root').dataset.root || '';
+  let applied = 0;
+  for (const [uri, rawEdits] of Object.entries(reply.result.changes)) {
+    const rel = workspaceFilePath(uri, root);
+    if (rel === currentPath) {
+      const changes = textEditChanges(revision.source, rawEdits);
+      if (changes?.length) { editor.applyEdits(changes, 'input.rename'); applied += changes.length; }
+    }
+  }
+  announce(applied > 0 ? m('Renamed {count} occurrences to {name}.', { count: applied, name: newName }) : m('No editable occurrences found in current file.'));
+}
+async function inspectCbgrEscapeAnalysis() {
+  if (!currentPath.endsWith('.vr')) return;
+  const revision = languageRevision();
+  const pos = positionAt(revision.source, editor.selection().head);
+  const reply = await languageRequest<{ markdown?: string; tier?: string; derefCostNs?: number; promotable?: boolean }>(revision, 'verum/getEscapeAnalysis', pos);
+  const box = node('div', 'studio-picker');
+  box.append(renderMarkdown(reply.result?.markdown || 'No CBGR reference at cursor.', document, 'agent-markdown'));
+  await dialog(m('CBGR escape analysis'), box, [{ value: 'close', label: m('Done'), primary: true }]);
+}
+async function grepWorkspace() {
+  const box = node('div', 'studio-picker');
+  const row = node('div', 'button-row');
+  const queryInput = document.createElement('input');
+  queryInput.type = 'search'; queryInput.placeholder = t(m('Search text across workspace…')); queryInput.autocomplete = 'off'; queryInput.style.flex = '1';
+  const runBtn = button(m('Search'), () => void execute(), 'button primary');
+  row.append(queryInput, runBtn);
+  const status = node('p', 'muted', m('Type a query and press Search.'));
+  const list = node('div', 'studio-picker-list');
+  const picked: { value: { path: string; line: number; column: number } | null } = { value: null };
+  type GrepResp = { matches: Array<{ path: string; line: number; column: number; text: string }>; files_searched: number; truncated: boolean };
+  async function execute() {
+    const q = queryInput.value.trim();
+    if (!q) return;
+    setText(status, m('Searching…'));
+    const resp = await api<GrepResp>('workspace.grep', { query: q, caseSensitive: false });
+    setText(status, m('{count} matches across {files} files{trunc}', { count: resp.matches.length, files: resp.files_searched, trunc: resp.truncated ? ' (truncated)' : '' }));
+    list.replaceChildren();
+    for (const match of resp.matches) {
+      const item = document.createElement('button');
+      item.type = 'button'; item.className = 'studio-picker-item';
+      const preview = document.createElement('span'); preview.className = 'studio-picker-preview'; preview.textContent = match.text;
+      const meta = document.createElement('span'); meta.className = 'studio-picker-meta'; meta.textContent = `${match.path}:${match.line}:${match.column}`;
+      item.append(preview, meta);
+      item.addEventListener('click', () => { picked.value = match; $<HTMLDialogElement>('dialog').close('jump'); });
+      list.append(item);
+    }
+  }
+  queryInput.addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); void execute().catch(fail); } });
+  box.append(row, status, list);
+  const res = await dialog(m('Search in workspace'), box, [{ value: 'cancel', label: m('Close') }]);
+  const chosen = picked.value;
+  if (res === 'jump' && chosen) {
+    if (await openFile(chosen.path)) {
+      const line = Math.max(0, chosen.line - 1);
+      const col = Math.max(0, chosen.column - 1);
+      showRange({ start: { line, character: col }, end: { line, character: col } });
+    }
+  }
+}
+async function createFolder() {
+  const box = node('div');
+  const label = node('label', '', m('Folder path'));
+  const field = document.createElement('input'); field.placeholder = 'src/module'; field.autocomplete = 'off';
+  label.append(field); box.append(label);
+  if (await dialog(m('New folder'), box, [{ value: 'cancel', label: m('Cancel') }, { value: 'create', label: m('Create'), primary: true }]) !== 'create') return;
+  const target = field.value.trim();
+  if (!target) return;
+  await api('workspace.mkdir', { path: target });
+  await refreshFiles();
+  announce(m('Created folder {path}', { path: target }));
+}
+async function renameCurrentFile() {
+  if (!currentPath || savedHash === null) return;
+  const box = node('div');
+  const label = node('label', '', m('New path for {path}', { path: currentPath }));
+  const field = document.createElement('input'); field.value = currentPath; field.autocomplete = 'off';
+  label.append(field); box.append(label);
+  if (await dialog(m('Rename file'), box, [{ value: 'cancel', label: m('Cancel') }, { value: 'rename', label: m('Rename'), primary: true }]) !== 'rename') return;
+  const next = field.value.trim();
+  if (!next || next === currentPath) return;
+  const from = currentPath;
+  await api('workspace.rename', { from, to: next });
+  tabs.rename(from, next);
+  currentPath = next;
+  editor.document(next);
+  updateDocumentState();
+  await refreshFiles();
+  announce(m('Renamed {from} → {to}', { from, to: next }));
+}
+async function deleteCurrentFile() {
+  if (!currentPath || savedHash === null) return;
+  const target = currentPath;
+  if (await dialog(m('Delete {path}?', { path: target }), node('p', '', m('This removes the file from disk immediately.')), [{ value: 'cancel', label: m('Cancel') }, { value: 'delete', label: m('Delete'), primary: true }]) !== 'delete') return;
+  await api('workspace.delete', { path: target });
+  await closeTab(target);
+  await refreshFiles();
+  announce(m('Deleted {path}', { path: target }));
+}
+async function commitStagedChanges() {
+  const box = node('div');
+  const label = node('label', '', m('Commit message'));
+  const field = document.createElement('input'); field.placeholder = 'feat: describe your change'; field.autocomplete = 'off';
+  label.append(field); box.append(label);
+  if (await dialog(m('Git commit staged changes'), box, [{ value: 'cancel', label: m('Cancel') }, { value: 'commit', label: m('Commit'), primary: true }]) !== 'commit') return;
+  const message = field.value.trim();
+  if (!message) return;
+  await api('workspace.git_commit', { message });
+  await refreshFiles();
+  announce(m('Committed staged changes.'));
+}
 const commandRegistry = new CommandRegistry([
   control('command-palette', m('Command palette'), 'Mod+Shift+P'),
   control('help', m('Keyboard shortcuts'), 'F1'), control('settings', m('Settings'), 'Mod+Comma'),
@@ -1857,6 +2193,19 @@ const commandRegistry = new CommandRegistry([
   command('editor.redo', m('Redo edit'), /Mac|iPhone|iPad/.test(navigator.platform) ? 'Mod+Shift+Z' : 'Mod+Y', editorAction(editor.actions.redo), ['editor']),
   command('editor.comment', m('Toggle comment'), 'Mod+Slash', editorAction(editor.actions.comment), ['editor']),
   command('editor.complete', m('Show completions'), 'Ctrl+Space', editorAction(editor.actions.complete), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.codeAction', m('Quick fix / Code actions'), 'Mod+Period', editorAction(showCodeActions), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.documentSymbols', m('Go to symbol in document'), 'Mod+Shift+O', editorAction(showDocumentSymbols), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.references', m('Find all references'), 'Shift+F12', editorAction(showReferences), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.rename', m('Rename symbol'), 'F2', editorAction(renameSymbol), ['editor'], () => currentPath.endsWith('.vr')),
+  command('editor.escapeAnalysis', m('Inspect CBGR escape analysis'), 'Alt+Shift+E', editorAction(inspectCbgrEscapeAnalysis), ['editor'], () => currentPath.endsWith('.vr')),
+  command('workspace.grep', m('Search text in workspace'), 'Mod+Shift+F', grepWorkspace),
+  command('workspace.mkdir', m('New folder'), '', createFolder),
+  command('workspace.rename', m('Rename current file'), '', renameCurrentFile, everywhere, () => savedHash !== null),
+  command('workspace.delete', m('Delete current file'), '', deleteCurrentFile, everywhere, () => savedHash !== null),
+  command('workspace.gitCommit', m('Git: commit staged changes'), '', commitStagedChanges),
+  command('tabs.next', m('Next editor tab'), 'F6', () => { const next = tabs.cycle(1); if (next) void openFile(next).catch(fail); }),
+  command('tabs.previous', m('Previous editor tab'), 'Shift+F6', () => { const prev = tabs.cycle(-1); if (prev) void openFile(prev).catch(fail); }),
+  command('tabs.close', m('Close current tab'), 'Alt+Shift+W', () => closeTab(currentPath)),
 ]);
 const commands = installCommands(commandRegistry, fail, announce);
 let workspaceInitialized = false;
@@ -1881,8 +2230,40 @@ async function initialize() {
 updateDocumentState(); scheduleHash();
 let sessionWasConnected = false;
 let lastPollError = '';
+let sseLive = false;
+const eventStream = new StudioEventStream({
+  openStream: openEventStream,
+  onStatus: live => {
+    sseLive = live;
+    if (live) {
+      if (lastPollError) { $('notice').hidden = true; lastPollError = ''; }
+      connectionStatus(true);
+    }
+  },
+  onUnauthorized: () => { invalidateSession(); },
+  onEvent: (event: StudioPushEvent) => {
+    if (!isConnected()) return;
+    if (event.kind === 'files_changed' || event.kind === 'resync') {
+      if (document.visibilityState === 'visible') explorer?.refresh().catch(fail);
+    }
+    if (event.kind === 'operation_updated' || event.kind === 'resync' || event.kind === 'ready') {
+      refreshOperations().catch(error => {
+        if (sessionFailure(error)) return;
+        const text = errorText(error); if (text !== lastPollError) { lastPollError = text; notice(m('Connection: {error}', { error: text })); }
+      });
+    }
+    if (event.kind === 'agent_updated' || event.kind === 'resync') {
+      pollEvents().catch(error => {
+        if (sessionFailure(error)) return;
+        const text = errorText(error); if (text !== lastPollError) { lastPollError = text; notice(m('Agent event stream: {error}', { error: text })); }
+      });
+    }
+  },
+});
 onSessionChange(state => {
   const unlocked = state === 'connected';
+  if (unlocked) eventStream.start();
+  else eventStream.stop();
   $('app').hidden = !unlocked; $('app').inert = !unlocked;
   $('session-gate').hidden = unlocked;
   input('session-token').disabled = state === 'checking';
@@ -1932,13 +2313,22 @@ async function connectWorkspace() {
 }
 $('session-form').addEventListener('submit', event => { event.preventDefault(); void connectWorkspace(); });
 if (initialToken) { input('session-token').value = initialToken; void connectWorkspace(); }
+// Real-time SSE (`GET /events`) drives file/operation/agent updates with <10ms push.
+// Only poll external agent stdio turns while a turn is actively running, or fallback if SSE drops.
 window.setInterval(() => {
   if (!isConnected()) return;
-  refreshOperations().then(() => { if (lastPollError) { lastPollError = ''; connectionStatus(true); } }).catch(error => {
+  if (selected.turn !== null || !sseLive) {
+    pollEvents().catch(error => {
+      if (sessionFailure(error)) return;
+      const text = errorText(error); if (text !== lastPollError) { lastPollError = text; notice(m('Agent event stream: {error}', { error: text })); }
+    });
+  }
+}, 900);
+window.setInterval(() => {
+  if (!isConnected() || sseLive) return;
+  refreshOperations().catch(error => {
     if (sessionFailure(error)) return;
     connectionStatus(false);
     const text = errorText(error); if (text !== lastPollError) { lastPollError = text; notice(m('Connection: {error}', { error: text })); }
   });
-}, 1200);
-window.setInterval(() => { if (isConnected()) pollEvents().catch(error => { if (sessionFailure(error)) return; const text = errorText(error); if (text !== lastPollError) { lastPollError = text; notice(m('Agent event stream: {error}', { error: text })); } }); }, 700);
-window.setInterval(() => { if (isConnected() && document.visibilityState === 'visible') explorer?.refresh().catch(fail); }, 5000);
+}, 15_000);

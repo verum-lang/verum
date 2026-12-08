@@ -13,6 +13,7 @@ fn runner(root: &Path, body: &str) -> Jobs {
         verum: executable.clone(),
         proof: executable,
         root: root.into(),
+        events: None,
     }
 }
 async fn done(jobs: &Jobs) -> Value {

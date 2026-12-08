@@ -309,9 +309,27 @@ export function textEditChanges(source: string, edits: unknown): Array<{ from: n
   }
   return changes;
 }
-export async function languageRequest<T>(revision: DocumentRevision, method = 'analyze', argument?: Position | FormattingOptions) {
+const TOP_LEVEL_METHODS = new Set([
+  'textDocument/codeAction',
+  'textDocument/references',
+  'textDocument/rename',
+  'textDocument/inlayHint',
+  'verum/validateRefinement',
+  'verum/promoteToChecked',
+]);
+export async function languageRequest<T>(
+  revision: DocumentRevision,
+  method = 'analyze',
+  argument?: Position | FormattingOptions | Record<string, unknown>,
+) {
   const { api } = await import('./api');
-  const reply = await api<LanguageReply<T>>('language.request', { ...revision, method, ...(argument ? { [method === 'textDocument/formatting' ? 'options' : 'position']: argument } : {}) });
+  const payload: Record<string, unknown> = { ...revision, method };
+  if (argument) {
+    if (method === 'textDocument/formatting') payload.options = argument;
+    else if (TOP_LEVEL_METHODS.has(method)) Object.assign(payload, argument);
+    else payload.position = argument;
+  }
+  const reply = await api<LanguageReply<T>>('language.request', payload);
   if (reply.source_mode !== (revision.source_mode ?? 'source')) throw new Error(t(m('Language analysis did not preserve the requested source mode.')));
   return reply;
 }

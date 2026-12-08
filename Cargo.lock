@@ -5038,6 +5038,8 @@ dependencies = [
  "hyper",
  "hyper-util",
  "libc",
+ "notify",
+ "notify-debouncer-mini",
  "serde",
  "serde_json",
  "sha2 0.11.0",

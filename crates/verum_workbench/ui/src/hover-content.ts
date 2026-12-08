@@ -63,6 +63,14 @@ function appendMarkdown(root: HTMLElement, source: string) {
   }
 }
 
+/** Safe CommonMark renderer (html:false, allowed tags & http/https/mailto links only). */
+export function renderMarkdown(source: string, document: Document, className = 'markdown-body'): HTMLElement {
+  const root = document.createElement('div');
+  root.className = className;
+  appendMarkdown(root, source);
+  return root;
+}
+
 /** LSP HoverContents: MarkupContent, MarkedString, or a MarkedString array. */
 export function renderHoverContent(contents: unknown, document: Document): HTMLElement | null {
   const root = document.createElement('div');

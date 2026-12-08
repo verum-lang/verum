@@ -1,0 +1,203 @@
+//! Real-time Studio event hub and debounced workspace filesystem watcher.
+//!
+//! Replaces client polling with authenticated Server-Sent Events (`GET /events`).
+//! All watched paths are filtered strictly through `project_files::exposed` so
+//! hidden dotfiles, `.git/`, `target/`, and symlinks never leak across the wire.
+
+use crate::project_files::exposed;
+use hyper::body::Bytes;
+use notify::RecursiveMode;
+use notify_debouncer_mini::{DebouncedEventKind, Debouncer, new_debouncer};
+use serde::Serialize;
+use std::{
+    path::Path,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::Duration,
+};
+use tokio::sync::broadcast;
+use verum_common::{List, Set, Text};
+
+const CHANNEL_CAPACITY: usize = 256;
+const WATCH_DEBOUNCE: Duration = Duration::from_millis(150);
+const MAX_EVENT_PATHS: usize = 128;
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum StudioEvent {
+    FilesChanged { paths: List<Text> },
+    OperationUpdated { id: Text, status: Text },
+    AgentUpdated { provider: Text },
+    Resync,
+}
+
+impl StudioEvent {
+    pub fn event_name(&self) -> &'static str {
+        match self {
+            Self::FilesChanged { .. } => "files_changed",
+            Self::OperationUpdated { .. } => "operation_updated",
+            Self::AgentUpdated { .. } => "agent_updated",
+            Self::Resync => "resync",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct SequencedEvent {
+    pub seq: u64,
+    #[serde(flatten)]
+    pub event: StudioEvent,
+}
+
+impl SequencedEvent {
+    pub fn to_sse_frame(&self) -> Bytes {
+        let payload = serde_json::to_string(self).unwrap_or_else(|_| {
+            format!("{{\"seq\":{},\"kind\":\"resync\"}}", self.seq)
+        });
+        Bytes::from(format!(
+            "id: {}\nevent: {}\ndata: {}\n\n",
+            self.seq,
+            self.event.event_name(),
+            payload
+        ))
+    }
+}
+
+pub struct EventHub {
+    tx: broadcast::Sender<SequencedEvent>,
+    seq: AtomicU64,
+    watcher: Mutex<Option<Debouncer<notify::RecommendedWatcher>>>,
+}
+
+impl EventHub {
+    /// Create an event hub without an OS filesystem watcher (for tests or fallback).
+    pub fn new() -> Arc<Self> {
+        let (tx, _) = broadcast::channel(CHANNEL_CAPACITY);
+        Arc::new(Self {
+            tx,
+            seq: AtomicU64::new(0),
+            watcher: Mutex::new(None),
+        })
+    }
+
+    /// Create an event hub backed by a debounced OS watcher on `root`.
+    /// Falls back gracefully to an event-only hub if the OS rejects watch setup.
+    pub fn watch(root: &Path) -> Arc<Self> {
+        let hub = Self::new();
+        let weak = Arc::downgrade(&hub);
+        let root_buf = root.to_path_buf();
+        let debouncer = new_debouncer(
+            WATCH_DEBOUNCE,
+            move |res: notify_debouncer_mini::DebounceEventResult| {
+                let Ok(events) = res else {
+                    return;
+                };
+                let Some(hub) = weak.upgrade() else {
+                    return;
+                };
+                let mut unique = Set::<Text>::new();
+                let mut paths = List::<Text>::new();
+                for event in events {
+                    if !matches!(
+                        event.kind,
+                        DebouncedEventKind::Any | DebouncedEventKind::AnyContinuous
+                    ) {
+                        continue;
+                    }
+                    if let Some(rel) = relative_exposed_path(&root_buf, &event.path) {
+                        if unique.insert(rel.clone()) {
+                            paths.push(rel);
+                            if paths.len() >= MAX_EVENT_PATHS {
+                                break;
+                            }
+                        }
+                    }
+                }
+                if !paths.is_empty() {
+                    hub.emit(StudioEvent::FilesChanged { paths });
+                }
+            },
+        )
+        .ok()
+        .and_then(|mut debouncer| {
+            debouncer
+                .watcher()
+                .watch(root, RecursiveMode::Recursive)
+                .ok()
+                .map(|()| debouncer)
+        });
+        if let Ok(mut slot) = hub.watcher.lock() {
+            *slot = debouncer;
+        }
+        hub
+    }
+
+    pub fn emit(&self, event: StudioEvent) -> u64 {
+        let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        let _ = self.tx.send(SequencedEvent { seq, event });
+        seq
+    }
+
+    pub fn emit_file_changed(&self, relative: &str) {
+        if exposed(relative) {
+            let mut paths = List::new();
+            paths.push(Text::from(relative));
+            self.emit(StudioEvent::FilesChanged { paths });
+        }
+    }
+
+    pub fn emit_operation_updated(&self, id: &str, status: &str) {
+        self.emit(StudioEvent::OperationUpdated {
+            id: Text::from(id),
+            status: Text::from(status),
+        });
+    }
+
+    pub fn emit_agent_updated(&self, provider: &str) {
+        self.emit(StudioEvent::AgentUpdated {
+            provider: Text::from(provider),
+        });
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<SequencedEvent> {
+        self.tx.subscribe()
+    }
+
+    pub fn current_seq(&self) -> u64 {
+        self.seq.load(Ordering::Acquire)
+    }
+
+    pub fn ready_frame(&self) -> Bytes {
+        Bytes::from(format!(
+            "event: ready\ndata: {{\"seq\":{}}}\n\n",
+            self.current_seq()
+        ))
+    }
+
+    pub fn resync_frame(&self) -> Bytes {
+        Bytes::from(format!(
+            "event: resync\ndata: {{\"seq\":{}}}\n\n",
+            self.current_seq()
+        ))
+    }
+
+    pub fn heartbeat_frame() -> Bytes {
+        Bytes::from_static(b": keep-alive\n\n")
+    }
+}
+
+pub(crate) fn relative_exposed_path(root: &Path, path: &Path) -> Option<Text> {
+    let rel = path.strip_prefix(root).ok()?;
+    let rel_str = rel.to_str()?;
+    #[cfg(windows)]
+    let normalized = rel_str.replace('\\', "/");
+    #[cfg(not(windows))]
+    let normalized = rel_str.to_owned();
+    if exposed(&normalized) {
+        Some(Text::from(normalized))
+    } else {
+        None
+    }
+}
