@@ -581,6 +581,7 @@ impl VbcCodegen {
                     leaf,
                     source.origin_module.and_then(|owner| available[mi].strings.get(owner)),
                 ))
+                .or_else(|| source.canonical_structural_type_id(leaf))
                 .or_else(|| self.type_name_to_id.get(key).copied())
                 .unwrap_or_else(|| {
                     self.type_name_to_id

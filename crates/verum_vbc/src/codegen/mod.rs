@@ -7614,6 +7614,19 @@ impl VbcCodegen {
             }
             return;
         }
+        let structural_array = self.ctx.strings.get(ty.name.0 as usize)
+            .and_then(|name| ty.canonical_structural_type_id(name));
+        if structural_array.is_some() {
+            if let Some(index) = self.types.iter().position(|existing| {
+                existing.id == ty.id
+                    && existing.structural_method_kind() == Some(crate::types::TypeKind::Array)
+            }) {
+                self.types[index].merge_implementations(&ty);
+            } else {
+                self.push_type_descriptor(ty);
+            }
+            return;
+        }
         // If a descriptor with this id already exists AND it carries
         // populated structural data (variants OR fields), skip the
         // re-push — the first wins. But if the existing entry is
@@ -24671,9 +24684,9 @@ impl VbcCodegen {
         let carrier_eligible = original_carrier_eligible.unwrap_or_else(|| {
             ty.is_impl_only_scalar_carrier(&name_str)
         });
-        let canonical_id = scalar_id.or_else(|| {
-            ty.canonical_record_type_id(&name_str, source_owner)
-        });
+        let canonical_id = scalar_id
+            .or_else(|| ty.canonical_record_type_id(&name_str, source_owner))
+            .or_else(|| ty.canonical_structural_type_id(&name_str));
         // First-wins for the `type_name_to_id` slot: user-defined or
         // earlier-archive registration owns it.  But — and this is
         // the load-bearing fix for stdlib variant-tag-collision —
@@ -25198,6 +25211,7 @@ impl VbcCodegen {
                 .or_else(|| {
                     let name = module.strings.get(ty.name)?;
                     ty.canonical_scalar_type_id(name)
+                        .or_else(|| ty.canonical_structural_type_id(name))
                 });
             if local.is_none()
                 && let Some(name) = module.strings.get(ty.name)

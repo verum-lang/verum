@@ -1625,6 +1625,17 @@ impl TypeDescriptor {
             .filter(|id| *id == self.id)
     }
 
+    /// Structural fixed-array method catalogues retain the canonical `TypeId::ARRAY`
+    /// carrier (`TypeRef::Instantiated { base: TypeId::ARRAY, args: [T, N] }`).
+    /// Named user declarations named `Array` have `source_declaration.is_some()`
+    /// (and `kind != TypeKind::Array`), so they never claim `TypeId::ARRAY`.
+    pub fn canonical_structural_type_id(&self, declared_name: &str) -> Option<TypeId> {
+        (self.structural_method_kind() == Some(TypeKind::Array)
+            && declared_name == "Array"
+            && self.id == TypeId::ARRAY)
+            .then_some(TypeId::ARRAY)
+    }
+
     /// Whether a scalar descriptor contributes only implementations, without
     /// claiming independent shape, lifecycle glue or declaration policy.
     pub(crate) fn is_impl_only_scalar_carrier(&self, declared_name: &str) -> bool {

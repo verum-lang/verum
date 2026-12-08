@@ -964,3 +964,65 @@ fn importing_open_blanket_protocol_across_remapped_type_ids_preserves_integrity(
         "{err}"
     );
 }
+
+#[test]
+fn importing_structural_fixed_array_protocol_impl_preserves_canonical_array_type_id() {
+    let protocols_ast = source("module core.base.protocols;
+        public type Clone is protocol {
+            fn clone(&self) -> Self;
+        };
+        implement Clone for Int {
+            fn clone(&self) -> Self { *self }
+        }
+        implement<T: Clone, const N: Int> Clone for [T; N] {
+            fn clone(&self) -> Self { *self }
+        }");
+    let mut first = VbcCodegen::with_config(CodegenConfig::new("core.base.protocols"));
+    let protocols_mod = first
+        .collect_declaration_interface(&[&protocols_ast])
+        .expect("protocols interface with Clone for [T; N]");
+    assert!(
+        protocols_mod.get_type(TypeId::ARRAY).is_some(),
+        "structural Array catalogue must occupy TypeId::ARRAY"
+    );
+
+    // Consumer mounts protocols and references `core.base.protocols.Array`, importing
+    // the structural Array catalogue and its `Array.clone` method (mirroring root `core`).
+    let consumer_ast = source("module core;
+        mount core.base.protocols.{Clone, Array};
+        public fn dup_pair(xs: [Int; 2]) -> [Int; 2] {
+            xs.clone()
+        }");
+    let mut consumer = VbcCodegen::with_config(CodegenConfig::new("core"));
+    consumer
+        .import_bootstrap_nominal_dependencies(&[&consumer_ast], &[&protocols_mod])
+        .expect("importing structural [T; N] protocol impl must preserve TypeId::ARRAY");
+    let imported = consumer
+        .collect_declaration_interface(&[&consumer_ast])
+        .expect("consumer declaration interface must validate cleanly");
+    let array_desc = imported
+        .get_type(TypeId::ARRAY)
+        .expect("structural Array catalogue must retain canonical TypeId::ARRAY after bootstrap import");
+    assert_eq!(array_desc.kind, verum_vbc::types::TypeKind::Array);
+    assert!(array_desc.source_declaration.is_none());
+    verum_vbc::validate::validate_module(&imported).expect("imported module must pass VBC validation");
+
+    // Negative control: a named user record `type Array<T> is { item: T }` must NOT
+    // hijack canonical TypeId::ARRAY when imported alongside structural arrays.
+    let foreign_ast = source("module user.custom;
+        public type Array<T> is { item: T };");
+    let mut foreign_cg = VbcCodegen::with_config(CodegenConfig::new("user.custom"));
+    let foreign_mod = foreign_cg
+        .collect_declaration_interface(&[&foreign_ast])
+        .expect("foreign Array record");
+    let foreign_desc = foreign_mod
+        .types
+        .iter()
+        .find(|ty| foreign_mod.get_string(ty.name).is_some_and(|n| n.ends_with("Array")))
+        .expect("foreign Array descriptor");
+    assert_eq!(
+        foreign_desc.canonical_structural_type_id("Array"),
+        None,
+        "named user record Array must never claim canonical structural TypeId::ARRAY"
+    );
+}

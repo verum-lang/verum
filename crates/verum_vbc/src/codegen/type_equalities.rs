@@ -394,7 +394,17 @@ impl VbcCodegen {
     }
 
     pub(super) fn implementation_equalities(&self) -> CodegenResult<DeclarationEqualities> {
-        DeclarationEqualities::with_members(self, self.current_impl_associated_equalities.clone())
+        let mut members = self.current_impl_associated_equalities.clone();
+        if self.current_deferred_impl.is_some() {
+            for (subject, target) in self.current_impl_associated_equalities.iter() {
+                if let Some(qualified) = self.deferred_protocol_result(subject.clone())
+                    && qualified != *subject
+                {
+                    members.push((qualified, target.clone()));
+                }
+            }
+        }
+        DeclarationEqualities::with_members(self, members)
     }
 
     pub(super) fn deferred_protocol_result(&self, ty: TypeRef) -> Maybe<TypeRef> {
