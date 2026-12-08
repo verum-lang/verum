@@ -60,6 +60,7 @@ fn signature_batch_matches_ordered_replay_with_one_live_registry_visit() {
             yielded: yielded.clone(),
             callable: callable.clone(),
             result_name: name.clone(),
+            intrinsic_name: None,
             parameter_names: List::new(),
         });
     }

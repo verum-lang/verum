@@ -1922,7 +1922,14 @@ fn primitive_mounts_from_core_base_survive_bare_variant_collisions_and_refuse_lo
     // every mount against `core.base`'s real exports.
     let base_src = source(
         "module core.base;
-         public module data;",
+         public module data;
+         public module primitives;
+         public type Byte is UInt8;",
+    );
+    let primitives_src = source(
+        "module core.base.primitives;
+         mount core.base.*;
+         public fn encode_byte(b: Byte) -> Int { b as Int }",
     );
     let data_src = source(
         "module core.base.data;
@@ -1948,9 +1955,10 @@ fn primitive_mounts_from_core_base_survive_bare_variant_collisions_and_refuse_lo
     let interface = decl_cg
         .collect_owned_declaration_interface(&[
             ("core.base", &base_src),
+            ("core.base", &primitives_src),
             ("core.base", &data_src),
         ])
-        .expect("collect core.base interface");
+        .expect("collect core.base interface including Byte in core.base.primitives");
     let mut exports = verum_vbc::codegen::SourceExports::default();
     decl_cg.publish_source_exports(&mut exports);
     let exports = std::sync::Arc::new(exports);
@@ -2118,4 +2126,582 @@ fn local_two_arg_round_function_is_not_mistyped_as_float_intrinsic_on_bitxor() {
     let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).expect("vm");
     // (10 ^ 3) + 1 = 9 + 1 = 10
     assert_eq!(vm.execute_function(run).unwrap().try_as_i64(), Some(10));
+}
+
+#[test]
+fn parameterized_sum_nullary_variant_type_expr_compiles_and_rejects_mismatch() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        "module type_expr_variant;
+         public type Boxed<T> is Empty | Full(T);
+         public type Item is { id: Int };
+         public fn take_same<T>(slot: &mut T, next: T) -> T {
+             let _ = slot;
+             next
+         }
+         public fn run() -> Int {
+             let mut cur: Boxed<Item> = Boxed.Full(Item { id: 9 });
+             match take_same(&mut cur, Boxed<Item>.Empty) {
+                 Boxed.Empty => 42,
+                 Boxed.Full(it) => it.id,
+             }
+         }",
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("type_expr_variant"));
+    cg.collect_owned_unit_declarations(&[("type_expr_variant", &src)])
+        .expect("collect type_expr_variant");
+    cg.compile_owned_unit_items(&[("type_expr_variant", &src)], ItemFailurePolicy::Strict)
+        .expect("Boxed<Item>.Empty must supply owner evidence and emit MakeVariantTyped");
+    let module = cg.finalize_module_from_state().expect("finalize");
+    let run = module
+        .find_function_by_name("type_expr_variant.run")
+        .expect("run");
+    let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).expect("vm");
+    assert_eq!(vm.execute_function(run).unwrap().try_as_i64(), Some(42));
+
+    // Negative control: mismatched explicit type argument `Boxed<Int>.Empty` for `Boxed<Item>` must fail closed.
+    let bad_src = source(
+        "module type_expr_bad;
+         public type Boxed<T> is Empty | Full(T);
+         public type Item is { id: Int };
+         public fn take_same<T>(slot: &mut T, next: T) -> T {
+             let _ = slot;
+             next
+         }
+         public fn bad() -> Int {
+             let mut cur: Boxed<Item> = Boxed.Full(Item { id: 9 });
+             let _ = take_same(&mut cur, Boxed<Int>.Empty);
+             0
+         }",
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("type_expr_bad"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("type_expr_bad", &bad_src)])
+        .expect("collect type_expr_bad");
+    bad_cg
+        .compile_owned_unit_items(&[("type_expr_bad", &bad_src)], ItemFailurePolicy::Strict)
+        .expect_err("Boxed<Int>.Empty passed where Boxed<Item> expected must fail closed");
+}
+
+#[test]
+fn mounted_static_type_factory_resolves_canonical_owner_inside_borrowed_argument() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let provider_src = source(
+        "module proto.defs;
+         public type Tag is { raw: Int };
+         implement Tag {
+             public fn of<E>() -> Tag { Tag { raw: 77 } }
+         }",
+    );
+    let consumer_src = source(
+        "module proto.consumer;
+         mount proto.defs.Tag;
+         public fn check_eq<T>(a: &T, b: &T) -> Bool {
+             let _ = a;
+             let _ = b;
+             true
+         }
+         public fn run<E>(existing: &Tag) -> Int {
+             if check_eq(existing, &Tag.of<E>()) { 1 } else { 0 }
+         }
+         public fn entry() -> Int {
+             let t = Tag { raw: 77 };
+             run<Int>(&t)
+         }",
+    );
+    let mut decl_cg = VbcCodegen::with_config(CodegenConfig::new("proto"));
+    let interface = decl_cg
+        .collect_owned_declaration_interface(&[
+            ("proto", &provider_src),
+            ("proto", &consumer_src),
+        ])
+        .expect("collect proto interface");
+
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("proto"));
+    cg.import_owned_bootstrap_nominal_dependencies_with_resolver(
+        &[("proto", &provider_src), ("proto", &consumer_src)],
+        &[&interface],
+        |_| None,
+    )
+    .expect("import deps");
+    cg.collect_owned_unit_declarations(&[("proto", &provider_src), ("proto", &consumer_src)])
+        .expect("collect");
+    cg.compile_owned_unit_items(
+        &[("proto", &provider_src), ("proto", &consumer_src)],
+        ItemFailurePolicy::Strict,
+    )
+    .expect("borrowed &Tag.of<E>() must resolve canonical proto.defs.Tag.of");
+    let module = cg.finalize_module_from_state().expect("finalize");
+    let entry = module
+        .find_function_by_name("proto.consumer.entry")
+        .expect("entry");
+    let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).expect("vm");
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(1));
+}
+
+#[test]
+fn non_generic_refined_param_does_not_block_generic_call_while_generic_refined_still_fails() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        "module refined_call_test;
+         public type Oracle<C> is { tag: Int };
+         public fn sample_above<C>(oracle: &Oracle<C>, threshold: Float{> 0.0 && <= 1.0}) -> Int {
+             let _ = threshold;
+             oracle.tag
+         }
+         public fn run() -> Int {
+             let o: Oracle<Int> = Oracle { tag: 55 };
+             sample_above(&o, 0.5)
+         }",
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("refined_call_test"));
+    cg.collect_owned_unit_declarations(&[("refined_call_test", &src)])
+        .expect("collect refined_call_test");
+    cg.compile_owned_unit_items(&[("refined_call_test", &src)], ItemFailurePolicy::Strict)
+        .expect("non-generic refined Float param must not block binding generic C from oracle");
+    let module = cg.finalize_module_from_state().expect("finalize");
+    let run = module
+        .find_function_by_name("refined_call_test.run")
+        .expect("run");
+    let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).expect("vm");
+    assert_eq!(vm.execute_function(run).unwrap().try_as_i64(), Some(55));
+
+    // Negative control: a generic refined parameter `T{> 0}` must NOT silently erase its
+    // refinement carrier to bind `T`.
+    let bad_src = source(
+        "module refined_bad_test;
+         public fn take_refined<T>(x: T{> 0}) -> Int {
+             let _ = x;
+             1
+         }
+         public fn run() -> Int {
+             take_refined(5)
+         }",
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("refined_bad_test"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("refined_bad_test", &bad_src)])
+        .expect("collect refined_bad_test");
+    bad_cg
+        .compile_owned_unit_items(&[("refined_bad_test", &bad_src)], ItemFailurePolicy::Strict)
+        .expect_err("generic refined parameter must still refuse erased binding");
+}
+
+#[test]
+fn reexported_free_function_resolves_through_facade_and_defers_intra_unit_stage3_stub() {
+    use std::collections::HashMap;
+    use verum_vbc::FunctionId;
+    use verum_vbc::codegen::{FunctionInfo, ItemFailurePolicy};
+    use verum_vbc::interpreter::Interpreter;
+
+    // Mirror `core/security/x509/mod.vr` (sorted BEFORE sibling `certificate.vr`)
+    // re-exporting `parse_cert` while Stage-3 forward stubs are pre-registered.
+    let facade_src = source(
+        "module pkg.x509;
+         public module certificate;
+         public mount .certificate.{parse_cert};",
+    );
+    let impl_src = source(
+        "module pkg.x509.certificate;
+         public fn parse_cert(code: Int) -> Int { code + 10 }",
+    );
+    let consumer_src = source(
+        "module pkg.tls;
+         mount pkg.x509.{parse_cert};
+         public fn run() -> Int { parse_cert(32) }",
+    );
+
+    let mut decl_cg = VbcCodegen::with_config(CodegenConfig::new("pkg"));
+    let interface = decl_cg
+        .collect_owned_declaration_interface(&[
+            ("pkg.x509", &facade_src),
+            ("pkg.x509", &impl_src),
+            ("pkg.tls", &consumer_src),
+        ])
+        .expect("collect declaration interface");
+    let mut exports = verum_vbc::codegen::SourceExports::default();
+    decl_cg.publish_source_exports(&mut exports);
+    let exports = std::sync::Arc::new(exports);
+
+    // Seed Stage-3 forward stub for `pkg.x509.certificate.parse_cert` just like stdlib_bootstrap.
+    let mut stage3_stubs = HashMap::new();
+    stage3_stubs.insert(
+        "pkg.x509.certificate.parse_cert".to_string(),
+        FunctionInfo {
+            has_source_body: true,
+            foreign_declaration: None,
+            callable_signature: None,
+            type_param_ids: Vec::new(),
+            explicit_type_param_ids: Vec::new(),
+            id: FunctionId(verum_vbc::stub_ranges::STAGE3_BASE - 1),
+            param_count: 1,
+            param_names: vec!["code".to_string()],
+            param_type_names: Vec::new(),
+            is_async: false,
+            is_generator: false,
+            contexts: Vec::new(),
+            return_type: None,
+            yield_type: None,
+            intrinsic_name: None,
+            variant_tag: None,
+            parent_type_name: None,
+            variant_payload_types: None,
+            is_partial_pattern: false,
+            takes_self_mut_ref: false,
+            return_type_name: None,
+            return_type_inner: None,
+            is_const: false,
+            is_transparent_wrapper: false,
+            param_closure_return_type_names: Vec::new(),
+        },
+    );
+
+    // Step 1: Compile `pkg.x509` with facade BEFORE sibling `certificate.vr`.
+    let mut x509_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.x509"));
+    x509_cg.set_source_exports(exports.clone());
+    x509_cg.import_functions(&stage3_stubs);
+    x509_cg
+        .collect_owned_unit_declarations(&[("pkg.x509", &facade_src), ("pkg.x509", &impl_src)])
+        .expect("collect x509");
+    x509_cg.resolve_pending_imports();
+    x509_cg
+        .compile_owned_unit_items(
+            &[("pkg.x509", &facade_src), ("pkg.x509", &impl_src)],
+            ItemFailurePolicy::Strict,
+        )
+        .expect("compile x509");
+    let x509_exports = x509_cg.export_functions();
+    let real_id = x509_exports["pkg.x509.certificate.parse_cert"].id;
+    assert!(
+        !verum_vbc::stub_ranges::is_stub_id(real_id.0),
+        "real definition must have a non-stub ID"
+    );
+    assert_eq!(
+        x509_exports["pkg.x509.parse_cert"].id, real_id,
+        "facade re-export must bind to the real sibling FunctionId, not stale Stage-3 stub"
+    );
+    let _x509_mod = x509_cg.finalize_module_from_state().expect("finalize x509");
+
+    // Step 2: Compile consumer `pkg.tls` mounting the facade re-export `pkg.x509.parse_cert`.
+    let mut tls_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.tls"));
+    tls_cg.set_source_exports(exports);
+    tls_cg.import_functions(&x509_exports);
+    tls_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[("pkg.tls", &consumer_src)],
+            &[&interface],
+            |_| None,
+        )
+        .expect("import re-exported free function via SourceExports");
+    tls_cg
+        .collect_owned_unit_declarations(&[("pkg.tls", &consumer_src)])
+        .expect("collect tls");
+    tls_cg.resolve_pending_imports();
+    tls_cg
+        .compile_owned_unit_items(&[("pkg.tls", &consumer_src)], ItemFailurePolicy::Strict)
+        .expect("calling facade-re-exported parse_cert must have complete owned-param inventory");
+    let tls_mod = tls_cg.finalize_module_from_state().expect("finalize tls");
+    assert!(tls_mod.find_function_by_name("pkg.tls.run").is_some());
+    // Also verify direct standalone execution works when both units compile together.
+    let mut combined = VbcCodegen::with_config(CodegenConfig::new("pkg"));
+    combined
+        .collect_owned_unit_declarations(&[
+            ("pkg.x509", &facade_src),
+            ("pkg.x509", &impl_src),
+            ("pkg.tls", &consumer_src),
+        ])
+        .expect("collect combined");
+    combined.resolve_pending_imports();
+    combined
+        .compile_owned_unit_items(
+            &[
+                ("pkg.x509", &facade_src),
+                ("pkg.x509", &impl_src),
+                ("pkg.tls", &consumer_src),
+            ],
+            ItemFailurePolicy::Strict,
+        )
+        .expect("compile combined");
+    let combined_mod = combined.finalize_module_from_state().expect("finalize combined");
+    let run = combined_mod.find_function_by_name("pkg.tls.run").expect("run");
+    let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(combined_mod)).expect("vm");
+    assert_eq!(vm.execute_function(run).unwrap().try_as_i64(), Some(42));
+}
+
+#[test]
+fn retiring_match_transfers_affine_field_across_if_block_and_mut_binding() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        "module affine_match_test;
+         public type affine Handle is { val: Int };
+         public type Node is
+             | Empty
+             | Wrap { tag: Int, inner: Handle };
+         public type OptHandle is None | Some(Handle);
+
+         public fn rewrite(n: Node, keep: Bool) -> Node {
+             match n {
+                 Node.Empty => Node.Empty,
+                 Node.Wrap { tag, inner } => {
+                     if keep {
+                         Node.Wrap { tag: tag, inner: inner }
+                     } else {
+                         Node.Wrap { tag: tag + 1, inner: inner }
+                     }
+                 }
+             }
+         }
+         fn make_opt(v: Int) -> OptHandle {
+             OptHandle.Some(Handle { val: v })
+         }
+         fn bump(h: &mut Handle) {
+             h.val = h.val + 5;
+         }
+         fn consume(h: Handle) -> Int {
+             h.val
+         }
+         public fn run_rewrite() -> Int {
+             let res = rewrite(Node.Wrap { tag: 10, inner: Handle { val: 7 } }, false);
+             match res {
+                 Node.Empty => 0,
+                 Node.Wrap { tag, inner } => tag + consume(inner),
+             }
+         }
+         public fn run_mut_pattern() -> Int {
+             match make_opt(37) {
+                 OptHandle.Some(mut h) => {
+                     bump(&mut h);
+                     consume(h)
+                 }
+                 OptHandle.None => 0,
+             }
+         }",
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("affine_match_test"));
+    cg.collect_owned_unit_declarations(&[("affine_match_test", &src)])
+        .expect("collect affine_match_test");
+    cg.compile_owned_unit_items(&[("affine_match_test", &src)], ItemFailurePolicy::Strict)
+        .expect("returning_owner if-block and temporary mut-pattern affine transfers must compile");
+    let module = std::sync::Arc::new(cg.finalize_module_from_state().expect("finalize"));
+    let f1 = module
+        .find_function_by_name("affine_match_test.run_rewrite")
+        .expect("run_rewrite");
+    let f2 = module
+        .find_function_by_name("affine_match_test.run_mut_pattern")
+        .expect("run_mut_pattern");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    assert_eq!(vm.execute_function(f1).unwrap().try_as_i64(), Some(18));
+    assert_eq!(vm.execute_function(f2).unwrap().try_as_i64(), Some(42));
+
+    // Negative control: if the arm body ALSO observes the match subject `n`, transferring
+    // the affine field `inner` must still fail closed.
+    let bad_src = source(
+        "module affine_match_bad;
+         public type affine Handle is { val: Int };
+         public type Node is Empty | Wrap { tag: Int, inner: Handle };
+         fn peek(n: &Node) -> Int { let _ = n; 1 }
+         public fn bad(n: Node) -> Node {
+             match n {
+                 Node.Empty => Node.Empty,
+                 Node.Wrap { tag, inner } => {
+                     let _ = peek(&n);
+                     Node.Wrap { tag: tag, inner: inner }
+                 }
+             }
+         }",
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("affine_match_bad"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("affine_match_bad", &bad_src)])
+        .expect("collect affine_match_bad");
+    bad_cg
+        .compile_owned_unit_items(&[("affine_match_bad", &bad_src)], ItemFailurePolicy::Strict)
+        .expect_err("observing match subject `n` inside arm must forbid transferring affine field");
+}
+
+#[test]
+fn contextual_receiver_propagates_generic_record_owner_into_method_argument() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        "module generic_record_arg;
+         public type Edge<V, L> is { src: V, tgt: V, label: L };
+         public type Bag<T> is { count: Int };
+         implement<T> Bag<T> {
+             public fn new() -> Bag<T> { Bag { count: 0 } }
+             public fn add(&mut self, item: T) {
+                 let _ = item;
+                 self.count = self.count + 1;
+             }
+         }
+         public fn run() -> Int {
+             let mut out: Bag<Edge<Int, Bool>> = Bag.new();
+             out.add(Edge { src: 1, tgt: 2, label: true });
+             out.count
+         }",
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("generic_record_arg"));
+    cg.collect_owned_unit_declarations(&[("generic_record_arg", &src)])
+        .expect("collect generic_record_arg");
+    cg.compile_owned_unit_items(&[("generic_record_arg", &src)], ItemFailurePolicy::Strict)
+        .expect("receiver Bag<Edge<Int, Bool>> must supply Edge<Int, Bool> to record literal arg");
+    let module = cg.finalize_module_from_state().expect("finalize");
+    let run = module
+        .find_function_by_name("generic_record_arg.run")
+        .expect("run");
+    let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).expect("vm");
+    assert_eq!(vm.execute_function(run).unwrap().try_as_i64(), Some(1));
+}
+
+#[test]
+fn contextual_arithmetic_and_if_literal_narrowing_preserves_uint32_and_rejects_overflow() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        "module http2_stream_id;
+         public type Opt<T> is None | Some(T);
+         public fn next_id(current: UInt32) -> Opt<UInt32> {
+             let candidate = if current == 0_u32 { 1 } else { current + 2 };
+             if candidate > 100_u32 { Opt.None } else { Opt.Some(candidate) }
+         }
+         public fn run() -> Int {
+             let a = match next_id(0_u32) { Opt.Some(v) => v as Int, Opt.None => -1 };
+             let b = match next_id(5_u32) { Opt.Some(v) => v as Int, Opt.None => -1 };
+             a * 10 + b
+         }",
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("http2_stream_id"));
+    cg.collect_owned_unit_declarations(&[("http2_stream_id", &src)])
+        .expect("collect http2_stream_id");
+    cg.compile_owned_unit_items(&[("http2_stream_id", &src)], ItemFailurePolicy::Strict)
+        .expect("contextual arithmetic + if literal narrowing must keep candidate typed as UInt32");
+    let module = cg.finalize_module_from_state().expect("finalize");
+    let run = module
+        .find_function_by_name("http2_stream_id.run")
+        .expect("run");
+    let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).expect("vm");
+    assert_eq!(vm.execute_function(run).unwrap().try_as_i64(), Some(17));
+
+    // Negative control: out-of-range unsuffixed literal on UInt8 must not narrow.
+    let bad_src = source(
+        "module http2_overflow;
+         public type Opt<T> is None | Some(T);
+         public fn bad(current: UInt8) -> Opt<UInt8> {
+             let candidate = if current == 0_u8 { 999 } else { current + 1 };
+             Opt.Some(candidate)
+         }",
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("http2_overflow"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("http2_overflow", &bad_src)])
+        .expect("collect http2_overflow");
+    bad_cg
+        .compile_owned_unit_items(&[("http2_overflow", &bad_src)], ItemFailurePolicy::Strict)
+        .expect_err("out-of-range unsuffixed literal 999 for UInt8 must refuse narrowing");
+}
+
+#[test]
+fn glob_mounted_free_function_and_nominal_const_remap_via_declaration_interface() {
+    use std::collections::HashMap;
+    use verum_vbc::FunctionId;
+    use verum_vbc::codegen::{FunctionInfo, ItemFailurePolicy};
+
+    let pad_src = source(
+        "module pkg.pad;
+         public type PadA is { x: Int };
+         public type PadB is { y: Int };",
+    );
+    let common_src = source(
+        "module pkg.common;
+         public type State is { code: Int };
+         public const DEFAULT_STATE: State = State { code: 99 };
+         public fn make_state(code: Int) -> State { State { code } }",
+    );
+    let consumer_src = source(
+        "module pkg.consumer;
+         mount pkg.common.*;
+         public type Wrap is { state: State };
+         fn consume_state(s: State) -> Wrap { Wrap { state: s } }
+         public fn eval_from_glob(flag: Bool) -> Wrap {
+             let st = if flag { make_state(7) } else { DEFAULT_STATE };
+             consume_state(st)
+         }",
+    );
+
+    let mut decl_cg = VbcCodegen::with_config(CodegenConfig::new("pkg"));
+    let interface = decl_cg
+        .collect_owned_declaration_interface(&[
+            ("pkg.pad", &pad_src),
+            ("pkg.common", &common_src),
+            ("pkg.consumer", &consumer_src),
+        ])
+        .expect("collect declaration interface including nominal const DEFAULT_STATE");
+    let mut exports = verum_vbc::codegen::SourceExports::default();
+    decl_cg.publish_source_exports(&mut exports);
+    let exports = std::sync::Arc::new(exports);
+
+    // Seed Stage-3/Stage-4 stubs (with return_type = None on nominal const, just like stdlib_bootstrap).
+    let make_stub = |id: u32, param_count: usize, is_const: bool| FunctionInfo {
+        has_source_body: !is_const,
+        foreign_declaration: None,
+        callable_signature: None,
+        type_param_ids: Vec::new(),
+        explicit_type_param_ids: Vec::new(),
+        id: FunctionId(id),
+        param_count,
+        param_names: if param_count == 1 { vec!["code".to_string()] } else { Vec::new() },
+        param_type_names: Vec::new(),
+        is_async: false,
+        is_generator: false,
+        contexts: Vec::new(),
+        return_type: None,
+        yield_type: None,
+        intrinsic_name: None,
+        variant_tag: None,
+        parent_type_name: None,
+        variant_payload_types: None,
+        is_partial_pattern: false,
+        takes_self_mut_ref: false,
+        return_type_name: Some("State".to_string()),
+        return_type_inner: None,
+        is_const,
+        is_transparent_wrapper: false,
+        param_closure_return_type_names: Vec::new(),
+    };
+    let mut stubs = HashMap::new();
+    stubs.insert(
+        "pkg.common.make_state".to_string(),
+        make_stub(verum_vbc::stub_ranges::STAGE3_BASE - 1, 1, false),
+    );
+    stubs.insert(
+        "pkg.common.DEFAULT_STATE".to_string(),
+        make_stub(verum_vbc::stub_ranges::STAGE4_BASE - 1, 0, true),
+    );
+
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.consumer"));
+    cg.set_source_exports(exports);
+    cg.import_functions(&stubs);
+    cg.import_owned_bootstrap_nominal_dependencies_with_resolver(
+        &[("pkg.consumer", &consumer_src)],
+        &[&interface],
+        |_| None,
+    )
+    .expect("import glob-mounted free function and nominal const from declaration interface");
+    cg.collect_owned_unit_declarations(&[("pkg.consumer", &consumer_src)])
+        .expect("collect consumer");
+    cg.resolve_pending_imports();
+    cg.compile_owned_unit_items(&[("pkg.consumer", &consumer_src)], ItemFailurePolicy::Strict)
+        .expect("glob-mounted make_state and nominal const DEFAULT_STATE must retain State type");
+    let compiled = cg.finalize_module_from_state().expect("finalize consumer");
+    assert!(compiled.find_function_by_name("pkg.consumer.eval_from_glob").is_some());
 }

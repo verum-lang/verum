@@ -2290,16 +2290,26 @@ impl CodegenContext {
     pub(super) fn clear_transferred_source(&mut self, source: Reg) {
         let field = self.registers.value_uses.active.get(&source).and_then(|fact| fact.retiring_variant_field.clone());
         self.emit(Instruction::LoadUnit { dst: source });
-        if let Some(field) = field
-            && let Some((slot, parents)) = field.projections.split_last()
-        {
+        if let Some(field) = field {
+            self.clear_projected_slot(field.owner, &field.projections);
+        }
+    }
+
+    /// Clear a single projected field slot of a retiring aggregate to `Unit`
+    /// without clearing any local binding register.
+    pub(super) fn clear_projected_slot(
+        &mut self,
+        owner: Reg,
+        projections: &[super::value_uses::PatternProjection],
+    ) {
+        if let Some((slot, parents)) = projections.split_last() {
             // Pattern-test temporaries can be recycled before the arm body.
             // Reconstruct the storage from the live scrutinee when it moves.
-            let mut parent = field.owner;
+            let mut parent = owner;
             for projection in parents {
                 let next = self.alloc_temp();
                 self.emit(projection.read(parent, next));
-                if parent != field.owner { self.free_temp(parent); }
+                if parent != owner { self.free_temp(parent); }
                 parent = next;
             }
             // The payload slot receives Unit. Its former binding keeps its
@@ -2308,7 +2318,7 @@ impl CodegenContext {
             self.emit(Instruction::LoadUnit { dst: retired });
             self.emit(slot.clear(parent, retired));
             self.free_temp(retired);
-            if parent != field.owner { self.free_temp(parent); }
+            if parent != owner { self.free_temp(parent); }
         }
     }
 

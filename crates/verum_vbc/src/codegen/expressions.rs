@@ -1434,8 +1434,18 @@ impl VbcCodegen {
                 self.copy_result_producer(*reg, start, self.ctx.instructions.len())
         {
             let (owner, tag) = (crate::types::TypeId(*type_id), *tag);
-            let expected = (self.ctx.expected_value_span == Some(expr.span))
-                .then_some(self.ctx.expected_value_type.as_ref()).flatten();
+            let explicit_type = match &expr.kind {
+                ExprKind::Field { expr: receiver, .. } => match &receiver.kind {
+                    ExprKind::TypeExpr(ty) => self.explicit_type_witness(ty, None),
+                    _ => None,
+                },
+                _ => None,
+            };
+            let expected = explicit_type.as_ref().or_else(|| {
+                (self.ctx.expected_value_span == Some(expr.span))
+                    .then_some(self.ctx.expected_value_type.as_ref())
+                    .flatten()
+            });
             let declaration = self.selected_variant_declaration(owner, tag, &[], expected);
             if declaration.is_none() && expected.is_none() && expr.span.start < expr.span.end {
                 self.ctx.nullary_result_variants.insert(expr.span, (owner, tag));
@@ -19866,11 +19876,13 @@ impl VbcCodegen {
             }
 
             // Compile arm body
-            if can_transfer {
-                if let Some(ty) = scrutinee_type.as_ref() {
-                    self.record_retiring_pattern_fields(&arm.pattern, scrutinee_reg, ty, temporary, &arm.body, subject);
-                }
-            }
+            let detached_mut_bindings = if can_transfer
+                && let Some(ty) = scrutinee_type.as_ref()
+            {
+                self.record_retiring_pattern_fields(&arm.pattern, scrutinee_reg, ty, temporary, &arm.body, subject)
+            } else {
+                Vec::new()
+            };
             let arm_start = self.ctx.instructions.len();
             let field = (can_transfer && demand.is_used())
                 .then(|| self.forwarded_variant_field(&arm.body, scrutinee_reg, bind_start, bind_end))
@@ -19900,18 +19912,25 @@ impl VbcCodegen {
                 );
             }
             if let Some(reg) = arm_result {
-                if returned_field == Some(reg) {
+                let detached_result = detached_mut_bindings.iter().any(|(detached, _)| *detached == reg);
+                if returned_field == Some(reg) || detached_result {
                     self.ctx.emit_transferring_value(result, reg);
                 } else {
                     self.ctx.emit(Instruction::Mov { dst: result, src: reg });
                 }
-                if let Some(field) = field.filter(|_| returned_field != Some(reg)) {
+                if let Some(field) = field.filter(|_| returned_field != Some(reg) && !detached_result) {
                     // Typed cleanup already treats Unit as a retired slot. The
                     // subject still owns its shell and every sibling field.
                     self.retire_variant_field(scrutinee_reg, field);
                 }
             } else {
                 self.ctx.emit(Instruction::LoadUnit { dst: result });
+            }
+
+            // Drop any mutable by-value pattern bindings detached from the
+            // retiring scrutinee (no-op if already moved or transferred).
+            for (detached_reg, detached_ty) in detached_mut_bindings.into_iter().rev() {
+                self.emit_local_drop(detached_reg, Some(&detached_ty));
             }
 
             let (_, defers) = self.ctx.exit_scope(false);
@@ -19958,13 +19977,159 @@ impl VbcCodegen {
         Ok(Some(result))
     }
 
+    /// Conservatively check whether `body` references the named binding `target`.
+    /// Uses an explicit bounded worklist (no recursion) and returns `true` on any
+    /// unhandled AST node or step-limit exhaustion so ownership transfer never
+    /// under-approximates an observation of the match subject.
+    fn expr_references_binding(body: &Expr, target: &str) -> bool {
+        use verum_ast::{ConditionKind, StmtKind};
+        let mut pending: Vec<&Expr> = vec![body];
+        let mut steps = 0usize;
+        const MAX_STEPS: usize = 8192;
+        while let Some(expr) = pending.pop() {
+            steps += 1;
+            if steps > MAX_STEPS {
+                return true;
+            }
+            match &expr.kind {
+                ExprKind::Path(path) => {
+                    let name = match path.segments.first() {
+                        Some(verum_ast::PathSegment::Name(name)) => name.as_str(),
+                        Some(verum_ast::PathSegment::SelfValue) => "self",
+                        _ => continue,
+                    };
+                    if name == target {
+                        return true;
+                    }
+                }
+                ExprKind::Literal(_) | ExprKind::Continue { .. } => {}
+                ExprKind::Paren(inner)
+                | ExprKind::Unary { expr: inner, .. }
+                | ExprKind::Cast { expr: inner, .. }
+                | ExprKind::Try(inner)
+                | ExprKind::Await(inner)
+                | ExprKind::Field { expr: inner, .. }
+                | ExprKind::TupleIndex { expr: inner, .. }
+                | ExprKind::NamedArg { value: inner, .. } => pending.push(inner),
+                ExprKind::Binary { left, right, .. }
+                | ExprKind::Index { expr: left, index: right } => {
+                    pending.push(left);
+                    pending.push(right);
+                }
+                ExprKind::Return(value) | ExprKind::Break { value, .. } => {
+                    if let Some(expr) = value {
+                        pending.push(expr);
+                    }
+                }
+                ExprKind::Call { func, args, .. } => {
+                    pending.push(func);
+                    pending.extend(args.iter());
+                }
+                ExprKind::MethodCall { receiver, args, .. } => {
+                    pending.push(receiver);
+                    pending.extend(args.iter());
+                }
+                ExprKind::Tuple(elements) => pending.extend(elements.iter()),
+                ExprKind::Array(arr) => match arr {
+                    verum_ast::ArrayExpr::List(items) => pending.extend(items.iter()),
+                    verum_ast::ArrayExpr::Repeat { value, count } => {
+                        pending.push(value);
+                        pending.push(count);
+                    }
+                },
+                ExprKind::Record { fields, base, .. } => {
+                    for field in fields {
+                        if let Some(value) = &field.value {
+                            pending.push(value);
+                        } else if field.name.as_str() == target {
+                            return true;
+                        }
+                    }
+                    if let Some(base) = base {
+                        pending.push(base);
+                    }
+                }
+                ExprKind::Block(block) => {
+                    for stmt in &block.stmts {
+                        match &stmt.kind {
+                            StmtKind::Let { value, .. } => {
+                                if let Some(expr) = value {
+                                    pending.push(expr);
+                                }
+                            }
+                            StmtKind::LetElse { value, else_block, .. } => {
+                                pending.push(value);
+                                for s in &else_block.stmts {
+                                    match &s.kind {
+                                        StmtKind::Expr { expr, .. } => pending.push(expr),
+                                        StmtKind::Let { value: Some(expr), .. } => pending.push(expr),
+                                        StmtKind::Let { value: None, .. } | StmtKind::Empty => {}
+                                        _ => return true,
+                                    }
+                                }
+                                if let Some(expr) = &else_block.expr {
+                                    pending.push(expr);
+                                }
+                            }
+                            StmtKind::Expr { expr, .. } | StmtKind::Defer(expr) => pending.push(expr),
+                            StmtKind::Empty => {}
+                            _ => return true,
+                        }
+                    }
+                    if let Some(expr) = &block.expr {
+                        pending.push(expr);
+                    }
+                }
+                ExprKind::If { condition, then_branch, else_branch } => {
+                    for cond in &condition.conditions {
+                        match cond {
+                            ConditionKind::Expr(expr) | ConditionKind::Let { value: expr, .. } => {
+                                pending.push(expr);
+                            }
+                        }
+                    }
+                    for stmt in &then_branch.stmts {
+                        match &stmt.kind {
+                            StmtKind::Let { value, .. } => {
+                                if let Some(expr) = value {
+                                    pending.push(expr);
+                                }
+                            }
+                            StmtKind::Expr { expr, .. } | StmtKind::Defer(expr) => pending.push(expr),
+                            StmtKind::Empty => {}
+                            _ => return true,
+                        }
+                    }
+                    if let Some(expr) = &then_branch.expr {
+                        pending.push(expr);
+                    }
+                    if let Some(else_expr) = else_branch {
+                        pending.push(else_expr);
+                    }
+                }
+                ExprKind::Match { expr: scrut, arms } => {
+                    pending.push(scrut);
+                    for arm in arms {
+                        if let Some(guard) = &arm.guard {
+                            pending.push(guard);
+                        }
+                        pending.push(&arm.body);
+                    }
+                }
+                ExprKind::Closure { body, .. } => pending.push(body),
+                _ => return true,
+            }
+        }
+        false
+    }
+
     /// By-value bindings name distinct slots of the selected aggregate.
     /// Guard evaluation has finished. Observation leaves ownership in the
     /// temporary, and a later consuming edge can retire just its own field.
     fn record_retiring_pattern_fields(
         &mut self, pattern: &verum_ast::Pattern, owner: Reg, ty: &crate::types::TypeRef,
         temporary: bool, body: &Expr, subject: Option<&str>,
-    ) {
+    ) -> Vec<(Reg, crate::types::TypeRef)> {
         // A straight-line result can hand an owned operand directly to its
         // declared destination. Captures, repeated evaluation, and observing
         // the original owner all keep the ownership obligation in its shell.
@@ -20008,23 +20173,34 @@ impl VbcCodegen {
                 _ => { names.clear(); break; }
             }
         }
-        self.record_owned_pattern_fields(pattern, owner, ty, temporary, &names);
+        // `record_retiring_pattern_fields` runs only when `can_transfer` holds,
+        // meaning either `temporary` is true or `returning_owner` proved the
+        // named scrutinee is dead at return. When the arm body never observes
+        // `subject`, retiring-owner fields obey the same slot-clearing contract
+        // as an owned temporary even across blocks/conditionals.
+        let retires_without_subject =
+            temporary || subject.is_some_and(|name| !Self::expr_references_binding(body, name));
+        self.record_owned_pattern_fields(pattern, owner, ty, retires_without_subject, &names)
     }
 
     fn record_owned_pattern_fields(
         &mut self, pattern: &verum_ast::Pattern, owner: Reg, ty: &crate::types::TypeRef,
-        temporary: bool, names: &verum_common::Map<&str, u8>,
-    ) {
+        retires_without_subject: bool, names: &verum_common::Map<&str, u8>,
+    ) -> Vec<(Reg, crate::types::TypeRef)> {
         use super::value_uses::{PatternProjection, RetiringVariantField};
         use crate::types::TypeRef;
         use verum_ast::{PatternKind, VariantPatternData};
         use verum_common::{List, ResourceDiscipline};
         let mut pending = vec![(pattern, ty.clone(), List::<PatternProjection>::new())];
         let mut bindings = List::new();
+        let mut mut_bindings = List::new();
         while let Some((pattern, ty, path)) = pending.pop() {
             match &pattern.kind {
                 PatternKind::Ident { name, mutable: false, by_ref: false, subpattern: None } => {
                     bindings.push((name.as_str(), ty, path));
+                }
+                PatternKind::Ident { name, mutable: true, by_ref: false, subpattern: None } => {
+                    mut_bindings.push((name.as_str(), ty, path));
                 }
                 PatternKind::Tuple(parts) => {
                     let TypeRef::Tuple(elements) = ty else { continue };
@@ -20092,12 +20268,42 @@ impl VbcCodegen {
             let (reg, id) = (binding.reg, binding.binding_id);
             let final_use = names.get(&name) == Some(&1);
             if let Some(fact) = self.ctx.registers.value_uses.active.get_mut(&reg)
-                && fact.id == id && (final_use || temporary && (ty.is_generic()
+                && fact.id == id && (final_use || retires_without_subject && (ty.is_generic()
                     || matches!(fact.discipline, ResourceDiscipline::Affine | ResourceDiscipline::Linear)))
             {
                 fact.retiring_variant_field = Some(RetiringVariantField { owner, projections: path, final_use });
             }
         }
+        let mut detached = Vec::new();
+        if retires_without_subject {
+            for (name, ty, path) in mut_bindings {
+                let Some(binding) = self.ctx.lookup_var(name) else { continue };
+                if path.is_empty() || binding.pattern_alias != Some(super::registers::PatternAlias::Scrutinee) {
+                    continue;
+                }
+                let (reg, id) = (binding.reg, binding.binding_id);
+                let needs_ownership = self
+                    .ctx
+                    .registers
+                    .value_uses
+                    .active
+                    .get(&reg)
+                    .is_some_and(|fact| {
+                        fact.id == id
+                            && (ty.is_generic()
+                                || matches!(fact.discipline, ResourceDiscipline::Affine | ResourceDiscipline::Linear)
+                                || self.declaration_requires_drop(&ty))
+                    });
+                if needs_ownership {
+                    self.ctx.clear_projected_slot(owner, &path);
+                    if let Some(binding) = self.ctx.lookup_var_mut(name) {
+                        binding.pattern_alias = None;
+                    }
+                    detached.push((reg, ty));
+                }
+            }
+        }
+        detached
     }
 
     /// The pattern supplies the full storage path of a binding returned directly by this arm.
@@ -24466,6 +24672,38 @@ impl VbcCodegen {
                 .is_some_and(|info| info.variant_tag.is_some())
             {
                 return self.compile_variant_constructor_hinted(field, &verum_common::List::new(), Some(&type_name));
+            }
+        }
+
+        // Parameterized sum-type nullary variant constructors such as
+        // `Maybe<QuicPath>.None` parse as `Field { expr: TypeExpr(ty), field }`.
+        if let ExprKind::TypeExpr(ref ty) = base.kind
+            && field.chars().next().is_some_and(|c| c.is_ascii_uppercase())
+            && let Some(explicit) = self.explicit_type_witness(ty, None)
+            && let Some(owner_id) = explicit.base_type_id()
+            && let Some(declaration) = self.type_by_id(owner_id)
+            && declaration.kind == crate::types::TypeKind::Sum
+            && declaration.variants.iter().any(|variant| {
+                variant.fields.is_empty()
+                    && variant.arity == 0
+                    && self
+                        .ctx
+                        .strings
+                        .get(variant.name.0 as usize)
+                        .is_some_and(|name| name == field)
+            })
+        {
+            let owner_name = self
+                .type_declaration_identity(declaration)
+                .map(|id| id.to_string())
+                .or_else(|| self.ctx.strings.get(declaration.name.0 as usize).cloned())
+                .unwrap_or_default();
+            if !owner_name.is_empty() {
+                return self.compile_variant_constructor_hinted(
+                    field,
+                    &verum_common::List::new(),
+                    Some(&owner_name),
+                );
             }
         }
 

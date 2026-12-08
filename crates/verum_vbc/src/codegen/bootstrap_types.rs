@@ -174,11 +174,25 @@ fn function_identity(module: &VbcModule, function: &FunctionDescriptor) -> Optio
 
 struct SourceNames<'a> {
     names: BTreeSet<String>,
+    /// Tracks structural types referenced in source AST: `[Slice, Array, Tuple]`.
+    structural_kinds: [bool; 3],
     codegen: Option<&'a VbcCodegen>,
 }
 impl Visitor for SourceNames<'_> {
     fn visit_path(&mut self, path: &verum_ast::Path) {
         self.names.insert(path.to_string().replace("::", "."));
+    }
+
+    fn visit_type(&mut self, ty: &verum_ast::Type) {
+        match &ty.kind {
+            verum_ast::TypeKind::Slice(_) => self.structural_kinds[0] = true,
+            verum_ast::TypeKind::Array { .. } => self.structural_kinds[1] = true,
+            verum_ast::TypeKind::Tuple(elements) if !elements.is_empty() => {
+                self.structural_kinds[2] = true;
+            }
+            _ => {}
+        }
+        verum_ast::visitor::walk_type(self, ty);
     }
 
     fn visit_expr(&mut self, expr: &verum_ast::Expr) {
@@ -419,6 +433,8 @@ impl VbcCodegen {
                 .or_insert(Some(key.clone()));
         }
         let mut names = BTreeSet::new();
+        let mut scoped_value_names: BTreeSet<(String, String)> = BTreeSet::new();
+        let mut structural_kinds = [false; 3];
         let mut scopes: Vec<_> = sources.iter().map(|(parent, source)| {
             let owner = self.source_file_owner(source, parent);
             (owner, source.items.as_slice(), verum_ast::prelude::implicit_prelude_path(source))
@@ -437,6 +453,7 @@ impl VbcCodegen {
             let previous_source_module = self.ctx.current_source_module.replace(owner.clone());
             let mut paths = SourceNames {
                 names: BTreeSet::new(),
+                structural_kinds: [false; 3],
                 codegen: Some(self),
             };
             let mut bindings = HashMap::new();
@@ -461,11 +478,23 @@ impl VbcCodegen {
                 }
             }
             let discovered_names = paths.names;
+            for i in 0..3 {
+                structural_kinds[i] |= paths.structural_kinds[i];
+            }
             self.ctx.current_source_module = previous_source_module;
-            names.extend(bindings.values().cloned().map(&qualify));
+            for target in bindings.values() {
+                let qualified = qualify(target.clone());
+                scoped_value_names.insert((owner.clone(), qualified.clone()));
+                names.insert(qualified);
+            }
             for name in discovered_names {
                 let (head, tail) = name.split_once('.').unwrap_or((&name, ""));
                 if !bindings.contains_key(head) && (!globs.is_empty() || prelude.is_some()) {
+                    if tail.is_empty() {
+                        for glob in globs.iter().map(String::as_str).chain(prelude) {
+                            scoped_value_names.insert((owner.clone(), format!("{glob}.{head}")));
+                        }
+                    }
                     // Resolve only the written glob's public exports. Retain
                     // its source authority so semantic signatures see the
                     // same binding while collecting and compiling this file.
@@ -513,11 +542,15 @@ impl VbcCodegen {
                         continue;
                     }
                 }
-                names.insert(qualify(match bindings.get(head) {
+                let qualified = qualify(match bindings.get(head) {
                     Some(owner) if tail.is_empty() => owner.clone(),
                     Some(owner) => format!("{owner}.{tail}"),
                     None => name,
-                }));
+                });
+                if qualified.contains('.') {
+                    scoped_value_names.insert((owner.clone(), qualified.clone()));
+                }
+                names.insert(qualified);
             }
         }
         let mut selected = BTreeSet::new();
@@ -535,8 +568,48 @@ impl VbcCodegen {
             }
         }
 
+        for (key, &(mi, ti)) in &catalog {
+            if let Some(kind) = available[mi].types[ti].structural_method_kind() {
+                let wanted = match kind {
+                    TypeKind::Slice => structural_kinds[0],
+                    TypeKind::Array => structural_kinds[1],
+                    TypeKind::Tuple => structural_kinds[2],
+                    _ => false,
+                };
+                if wanted {
+                    selected.insert(key.clone());
+                }
+            }
+        }
         let mut resolved_exports = Map::<Text, Text>::new();
         let mut function_sites = BTreeSet::new();
+        for (consumer_owner, candidate_name) in scoped_value_names {
+            if !candidate_name.contains('.') {
+                continue;
+            }
+            if let Some(&site) = functions
+                .get(&candidate_name)
+                .or_else(|| functions.get(&format!("core.{candidate_name}")))
+            {
+                function_sites.insert(site);
+                continue;
+            }
+            let mut targets = self.bootstrap_value_export_targets(&candidate_name, &consumer_owner);
+            if targets.is_empty() && !candidate_name.starts_with("core.") {
+                targets = self.bootstrap_value_export_targets(
+                    &format!("core.{candidate_name}"),
+                    &consumer_owner,
+                );
+            }
+            for target in targets {
+                if let Some(&site) = functions
+                    .get(&target)
+                    .or_else(|| functions.get(&format!("core.{target}")))
+                {
+                    function_sites.insert(site);
+                }
+            }
+        }
         for name in names {
             // Free-function roots require a written module path or an exact
             // mount binding. An unrelated bare registry alias is not authority.
@@ -635,25 +708,53 @@ impl VbcCodegen {
                 && protocol.source_module == owner && !protocol.default_methods.is_empty()
             {
                 let mounts = module.declaration_type_bindings.get(&Text::from(owner));
-                let mut paths = SourceNames { names: BTreeSet::new(), codegen: None };
+                let mut paths = SourceNames {
+                    names: BTreeSet::new(),
+                    structural_kinds: [false; 3],
+                    codegen: None,
+                };
                 for method in protocol.default_methods.values() {
                     paths.visit_function(method);
                 }
                 for name in paths.names {
                     let local = crate::module::qualify_module_name(owner, &name);
                     let dependency = if catalog.contains_key(&local) {
-                        Some(local)
+                        Some(local.clone())
                     } else if let Some(mount) = mounts.and_then(|scope| scope.get(&Text::from(name.as_str()))) {
                         mount.as_ref().map(|path| path.to_string())
                     } else if name.contains('.') {
-                        Some(name)
+                        Some(name.clone())
                     } else {
                         None
                     };
-                    if let Some(dependency) = dependency
-                        && catalog.contains_key(&dependency) && selected.insert(dependency.clone())
+                    if let Some(ref dependency) = dependency
+                        && catalog.contains_key(dependency) && selected.insert(dependency.clone())
                     {
-                        pending.push(dependency);
+                        pending.push(dependency.clone());
+                    }
+                    // Protocol default bodies can also call sibling or mounted
+                    // free functions (e.g. `Iterator.advance_by` calling
+                    // `core.base.iterator.range`). Import their remapped
+                    // signature and nominal dependencies (such as `Range`).
+                    let fn_site = functions
+                        .get(&local)
+                        .or_else(|| {
+                            dependency.as_deref().and_then(|dep| {
+                                functions
+                                    .get(dep)
+                                    .or_else(|| functions.get(&format!("core.{dep}")))
+                            })
+                        })
+                        .copied();
+                    if let Some((fmi, ffi)) = fn_site
+                        && function_sites.insert((fmi, ffi))
+                    {
+                        let fn_mod = available[fmi];
+                        let fn_desc = &fn_mod.functions[ffi];
+                        let fn_key = function_identity(fn_mod, fn_desc).ok_or_else(|| {
+                            CodegenError::internal("bootstrap default dependency has no source identity")
+                        })?;
+                        add_dependencies(fmi, &fn_key, function_ids(fn_desc), &mut selected, &mut pending)?;
                     }
                 }
                 self.retain_declaration_type_scope(module, owner)?;
@@ -911,6 +1012,10 @@ impl VbcCodegen {
                         .map(|ty| remap_type_ref_archive(ty, &maps[mi])),
                     callable,
                     result_name,
+                    intrinsic_name: function
+                        .intrinsic_name
+                        .and_then(|sid| module.strings.get(sid))
+                        .map(str::to_owned),
                     parameter_names: function.params.iter().map(|parameter|
                         module.strings.get(parameter.name).map(str::to_owned))
                         .collect::<Option<_>>()
@@ -1136,6 +1241,7 @@ struct ImportedSignature {
     yielded: Option<TypeRef>,
     callable: Option<TypeRef>,
     result_name: Option<String>,
+    intrinsic_name: Option<String>,
     parameter_names: verum_common::List<String>,
 }
 
@@ -1159,6 +1265,11 @@ fn apply_function_signatures<'a>(
             // while translating every nominal identity into the consumer pool.
             // Reconstructing it from ABI parameters would lose those qualifiers.
             info.callable_signature = signature.callable.clone();
+            if info.intrinsic_name.is_none()
+                && let Some(name) = &signature.intrinsic_name
+            {
+                info.intrinsic_name = Some(name.clone());
+            }
             if let Some(name) = &signature.result_name {
                 info.return_type_name = Some(name.clone());
                 info.return_type_inner = None;

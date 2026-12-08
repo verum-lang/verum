@@ -225,17 +225,37 @@ impl VbcCodegen {
                 self.projected_variant_field(&carrier, tag, 0)
             }
             ExprKind::If { then_branch, else_branch, .. } => {
-                let left = self.ctx.declared_result_types.get(&then_branch.span).cloned().flatten();
-                let right = else_branch.as_ref().map_or(
+                let left_ty = self.ctx.declared_result_types.get(&then_branch.span).cloned().flatten();
+                let right_ty = else_branch.as_ref().map_or(
                     Some(TypeRef::Concrete(crate::types::TypeId::UNIT)),
                     |branch| nested(branch, None),
                 );
                 use super::formal_parameters::ReturnEvidence;
-                let left = left.map(ReturnEvidence::Exact)
+                let left = left_ty.clone().map(ReturnEvidence::Exact)
                     .or_else(|| self.branch_result_evidence(then_branch.expr.as_deref()?))?;
-                let right = right.map(ReturnEvidence::Exact)
+                let right = right_ty.clone().map(ReturnEvidence::Exact)
                     .or_else(|| self.branch_result_evidence(else_branch.as_deref()?))?;
-                left.join(right)?.complete()
+                if let Some(joined) = left.join(right).and_then(ReturnEvidence::complete) {
+                    return Some(joined);
+                }
+                // An unsuffixed numeric literal in one branch takes the sibling
+                // branch's declared numeric type when it fits that type's range.
+                if let (Some(l_ty), Some(r_ty)) = (left_ty, right_ty)
+                    && l_ty != r_ty
+                {
+                    let then_tail = then_branch.expr.as_deref();
+                    let else_tail = else_branch.as_deref().and_then(|branch| match &branch.kind {
+                        ExprKind::Block(block) => block.expr.as_deref(),
+                        _ => Some(branch),
+                    });
+                    if let Some(coerced) = then_tail.and_then(|e| self.contextual_numeric_literal(e, &r_ty)) {
+                        return coerced;
+                    }
+                    if let Some(coerced) = else_tail.and_then(|e| self.contextual_numeric_literal(e, &l_ty)) {
+                        return coerced;
+                    }
+                }
+                None
             }
             ExprKind::Closure { .. } => self.compiled_callable_signature(expr).cloned(),
             ExprKind::Path(_) => {
@@ -283,12 +303,16 @@ impl VbcCodegen {
                             || (op.category() == BinOpCategory::Bitwise && id.is_integer())) {
                         return Some(TypeRef::Concrete(id));
                     }
-                } else if matches!(op, verum_ast::expr::BinOp::BitAnd | verum_ast::expr::BinOp::BitOr | verum_ast::expr::BinOp::BitXor)
+                } else if (matches!(op, verum_ast::expr::BinOp::BitAnd | verum_ast::expr::BinOp::BitOr | verum_ast::expr::BinOp::BitXor)
                     && matches!((&primitive_left, &primitive_right),
-                        (TypeRef::Concrete(a), TypeRef::Concrete(b)) if a.is_integer() && b.is_integer())
+                        (TypeRef::Concrete(a), TypeRef::Concrete(b)) if a.is_integer() && b.is_integer()))
+                    || (op.category() == BinOpCategory::Arithmetic
+                        && matches!((&primitive_left, &primitive_right),
+                            (TypeRef::Concrete(a), TypeRef::Concrete(b))
+                                if (a.is_integer() && b.is_integer()) || (a.is_float() && b.is_float())))
                 {
                     // These primitive operations are homogeneous. A representable
-                    // unsuffixed literal takes the other operand's integer type.
+                    // unsuffixed literal takes the other operand's numeric type.
                     if let Some(result) = self.contextual_numeric_literal(right, &primitive_left)
                         .or_else(|| self.contextual_numeric_literal(left, &primitive_right))
                     {

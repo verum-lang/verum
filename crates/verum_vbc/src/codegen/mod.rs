@@ -12033,7 +12033,23 @@ impl VbcCodegen {
                 // exist. No bare or shortened spelling establishes its owner.
                 if let Some(target) = self.source_value_mount(&qualified_verum, &alias_name) {
                     match self.resolve_source_value_export(&target, &source_owner) {
-                        Ok(Some((key, info))) => self.bind_mounted_function(&alias_name, &func_name, &key, info),
+                        Ok(Some((key, info))) => {
+                            // If `mod.vr` re-exports a sibling file in this same
+                            // compilation unit before that sibling has been collected,
+                            // the registry still holds the Stage-3 forward stub.
+                            // Defer until `resolve_pending_imports()` binds the real
+                            // declaration (with real FunctionId and intrinsic_name).
+                            let pending_local_stub = crate::stub_ranges::is_stub_id(info.id.0)
+                                && key.rsplit_once('.').is_some_and(|(owner_mod, _)| {
+                                    self.unit_module_paths.contains(owner_mod)
+                                })
+                                && !self.decl_installed_qualified_keys.contains(&key);
+                            if pending_local_stub {
+                                self.defer_named_mount(full_path, alias_name);
+                            } else {
+                                self.bind_mounted_function(&alias_name, &func_name, &key, info);
+                            }
+                        }
                         Ok(None) => {}
                         Err(_) => self.defer_named_mount(full_path, alias_name),
                     }
@@ -16557,6 +16573,27 @@ impl VbcCodegen {
             let load = self.load_scalar_constant(dst, value);
             self.functions.push(VbcFunction::new(descriptor, vec![load, Instruction::Ret { value: dst }]));
         } else {
+            if self.collecting_declaration_interface
+                && info.return_type_name.as_deref() != Some("Int")
+            {
+                let name_id = StringId(self.intern_string(&name));
+                let mut descriptor = self.new_fn_descriptor(name_id);
+                descriptor.id = id;
+                descriptor.is_const = true;
+                descriptor.return_type = result_type.clone();
+                descriptor.return_type_name = info
+                    .return_type_name
+                    .as_ref()
+                    .map(|n| StringId(self.intern_string(n)));
+                descriptor.intrinsic_name = info
+                    .intrinsic_name
+                    .as_ref()
+                    .map(|n| StringId(self.intern_string(n)));
+                self.push_function_dedup(VbcFunction::new(
+                    descriptor,
+                    verum_common::List::new().into(),
+                ));
+            }
             self.pending_constants.push(PendingConstant {
                 name, expr: expr.clone(), source_module: self.ctx.current_source_module.clone(),
                 info: info.clone(), result_type, lexical_scopes: Vec::new(),

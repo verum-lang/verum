@@ -808,9 +808,6 @@ impl VbcCodegen {
                         || self.source_export_scope(&declaration.target).is_some())
                     .map(|declaration| declaration.category.namespace()));
             }
-            if Self::is_builtin_primitive_type_export(owner, name) {
-                found.insert(DeclarationNamespace::Type);
-            }
             if let Some(targets) = source.named.get(name) {
                 pending.extend(targets.iter().map(|target| (target.select(self, owner).into_string(), true)));
             }
@@ -908,12 +905,6 @@ impl VbcCodegen {
                 }
             }
             if named_selected { continue; }
-            if namespace == DeclarationNamespace::Type
-                && Self::is_builtin_primitive_type_export(owner, name)
-            {
-                found.insert(path, DeclarationCategory::Type);
-                continue;
-            }
             pending.extend(source.globs.iter()
                 .map(|module| (format!("{}.{name}", module.select(self, owner)), true, namespace)));
             pending.extend(source.public_children.iter().map(|child| (format!("{child}.{name}"), false, namespace)));
@@ -1014,6 +1005,32 @@ impl VbcCodegen {
             .map(|selected| selected.map(|selected| (selected.key, selected.function.clone())))
     }
 
+    /// Resolve a re-exported or direct callable path to its canonical declaring
+    /// callable target(s) during bootstrap dependency import.
+    pub(super) fn bootstrap_value_export_targets(
+        &self,
+        path: &str,
+        consumer: &str,
+    ) -> Vec<String> {
+        let candidates = self.source_export_candidates_in(
+            path,
+            Some(consumer),
+            Some(DeclarationNamespace::Value),
+        );
+        if candidates.inaccessible || candidates.unresolved {
+            return Vec::new();
+        }
+        candidates
+            .declarations
+            .into_iter()
+            .filter_map(|(target, kinds)| {
+                (kinds.contains(&DeclarationCategory::Callable)
+                    || kinds.contains(&DeclarationCategory::Value))
+                    .then_some(target)
+            })
+            .collect()
+    }
+
     fn source_value_declaration<'a>(
         &'a self, key: &str, kinds: &BTreeSet<DeclarationCategory>,
     ) -> Option<SourceValueSelection<'a>> {
@@ -1074,6 +1091,16 @@ impl VbcCodegen {
             if !nominal.declarations.is_empty() { return Ok(None); }
             let namespace = self.source_export_candidates_in(path, Some(scope), Some(DeclarationNamespace::Module));
             if !namespace.declarations.is_empty() && !namespace.inaccessible { return Ok(None); }
+            // Language primitive value types (`Bool`, `Int`, `Float`, `Char`, ...)
+            // are built-in types without a `type` declaration in `core.base`,
+            // so `mount core.base.{Bool, Int, Float}` is a valid type mount
+            // (producing no callable binding) even when another module declares
+            // a same-named sum variant (e.g. `core.base.data.Data.{Bool,Int,Float}`).
+            if let Some((owner, name)) = path.rsplit_once('.')
+                && Self::is_builtin_primitive_type_export(owner, name)
+            {
+                return Ok(None);
+            }
         }
         Err(format!("no callable declaration for mount `{path}`"))
     }

@@ -291,6 +291,7 @@ impl VbcCodegen {
             && Self::named_place_binding(receiver).is_some_and(|name| self.is_value_receiver_binding(name)) {
             return None;
         }
+        let mut explicit_owner: Option<TypeRef> = None;
         let (owner, arguments) = match &expr.kind {
             ExprKind::Record {
                 path,
@@ -320,11 +321,19 @@ impl VbcCodegen {
                 args,
                 type_args,
             } if type_args.is_empty() => {
-                let ExprKind::Path(path) = &receiver.kind else {
-                    return None;
+                let id = match &receiver.kind {
+                    ExprKind::Path(path) => {
+                        let name = path.to_string();
+                        self.semantic_type_in_current_scope(&name)?.base_type_id()?
+                    }
+                    ExprKind::TypeExpr(ty) => {
+                        let explicit = self.explicit_type_witness(ty, expected)?;
+                        let id = explicit.base_type_id()?;
+                        explicit_owner = Some(explicit);
+                        id
+                    }
+                    _ => return None,
                 };
-                let name = path.to_string();
-                let id = self.semantic_type_in_current_scope(&name)?.base_type_id()?;
                 let declaration = self.type_by_id(id)?;
                 if declaration.kind != TypeKind::Sum {
                     return None;
@@ -352,12 +361,23 @@ impl VbcCodegen {
                 expr: receiver,
                 field,
             } => {
-                let ExprKind::Path(path) = &receiver.kind else {
-                    return None;
+                let id = match &receiver.kind {
+                    ExprKind::Path(path) => {
+                        let name = path.to_string();
+                        self.semantic_type_in_current_scope(&name)?.base_type_id()?
+                    }
+                    ExprKind::TypeExpr(ty) => {
+                        let explicit = self.explicit_type_witness(ty, expected)?;
+                        let id = explicit.base_type_id()?;
+                        explicit_owner = Some(explicit);
+                        id
+                    }
+                    _ => return None,
                 };
-                let name = path.to_string();
-                let id = self.semantic_type_in_current_scope(&name)?.base_type_id()?;
                 let declaration = self.type_by_id(id)?;
+                if declaration.kind != TypeKind::Sum {
+                    return None;
+                }
                 let variant = declaration.variants.iter().find(|variant| {
                     self.ctx
                         .strings
@@ -371,7 +391,14 @@ impl VbcCodegen {
             }
             _ => return None,
         };
-        self.instantiate_constructor_fields(owner, arguments.into(), expected, output, depth)
+        self.instantiate_constructor_fields_with_owner(
+            owner,
+            arguments.into(),
+            explicit_owner.as_ref(),
+            expected,
+            output,
+            depth,
+        )
     }
 
     /// Named records and named sum payloads use the same field telescope.
@@ -431,6 +458,13 @@ impl VbcCodegen {
         &self, owner: TypeId, arguments: verum_common::List<(&TypeRef, Cow<'_, Expr>)>,
         expected: Option<&TypeRef>, output: Option<&TypeRef>, depth: usize,
     ) -> Option<super::formal_parameters::ReturnEvidence> {
+        self.instantiate_constructor_fields_with_owner(owner, arguments, None, expected, output, depth)
+    }
+
+    fn instantiate_constructor_fields_with_owner(
+        &self, owner: TypeId, arguments: verum_common::List<(&TypeRef, Cow<'_, Expr>)>,
+        explicit_owner: Option<&TypeRef>, expected: Option<&TypeRef>, output: Option<&TypeRef>, depth: usize,
+    ) -> Option<super::formal_parameters::ReturnEvidence> {
         let declaration = self.type_by_id(owner)?;
         let template = if declaration.type_params.is_empty() {
             TypeRef::Concrete(owner)
@@ -445,6 +479,11 @@ impl VbcCodegen {
             }
         };
         let mut bindings = TypeSubstitution::empty();
+        if let Some(explicit) = explicit_owner {
+            if !self.bind_source_declaration(&template, explicit, &mut bindings) {
+                return None;
+            }
+        }
         if let Some(expected) = expected {
             if !self.bind_source_declaration(&template, expected, &mut bindings) {
                 return None;
@@ -733,6 +772,26 @@ impl VbcCodegen {
         }
         let offset = usize::from(info.param_names.first().is_some_and(|name| name == "self")
             && count == operands.len() + 1);
+        // Bind generic parameters supplied by the receiver (e.g. `List<Edge<V, L>>.push(Edge { ... })`)
+        // independently of whether any operand is a generic named callback, so contextual
+        // argument expectations propagate to generic record/variant literals.
+        if let Some(owner) = receiver {
+            let mut from_receiver = bindings.clone();
+            let bound = if offset == 0 {
+                self.bind_static_receiver_declaration(info, owner, &mut from_receiver).is_some()
+            } else if let Some(formal) = parameter(0) {
+                self.bind_source_declaration(
+                    crate::receiver_methods::pointee(formal),
+                    crate::receiver_methods::pointee(owner),
+                    &mut from_receiver,
+                )
+            } else {
+                false
+            };
+            if bound {
+                bindings = from_receiver;
+            }
+        }
         let named_callbacks: verum_common::List<_> = operands.iter().enumerate()
             .filter(|(i, operand)| matches!(Self::normalized_place(operand).kind, ExprKind::Path(_) | ExprKind::Field { .. })
                 && self.callable_parameter_bound(info, i + offset).is_some()
@@ -740,14 +799,6 @@ impl VbcCodegen {
                     .is_some_and(|item| !item.type_param_ids.is_empty()))
             .map(|(i, operand)| (i + offset, operand)).collect();
         if !named_callbacks.is_empty() {
-            if let Some(owner) = receiver {
-                if offset == 0 {
-                    self.bind_static_receiver_declaration(info, owner, &mut bindings);
-                } else if let Some(formal) = parameter(0) {
-                    self.bind_source_declaration(crate::receiver_methods::pointee(formal),
-                        crate::receiver_methods::pointee(owner), &mut bindings);
-                }
-            }
             // A sibling supplies a caller-side witness regardless of whether
             // it occurs before or after the named callback in source.
             for (i, arg) in operands.iter().enumerate() {
@@ -907,7 +958,15 @@ impl VbcCodegen {
             }
         }
         for (index, arg) in args {
-            let formal = parameter(index).ok_or_else(|| missing(index))?;
+            let Some(formal) = parameter(index) else {
+                if self
+                    .refined_parameter_carrier(info, index)
+                    .is_some_and(|carrier| !carrier.is_generic())
+                {
+                    continue;
+                }
+                return Err(missing(index));
+            };
             if !formal.is_generic() { continue; }
             let expected = fully_bound(formal, &bindings).then(|| bindings.apply(formal).ok()).flatten();
             // An unsuffixed literal has the selected scalar carrier only when
@@ -974,7 +1033,15 @@ impl VbcCodegen {
         // defaults. Their receipts can bind an otherwise unconstrained slot;
         // neither the omitted syntax nor the formal type supplies that evidence.
         for index in count..info.param_count {
-            let formal = parameter(index).ok_or_else(|| missing(index))?;
+            let Some(formal) = parameter(index) else {
+                if self
+                    .refined_parameter_carrier(info, index)
+                    .is_some_and(|carrier| !carrier.is_generic())
+                {
+                    continue;
+                }
+                return Err(missing(index));
+            };
             if !formal.is_generic() { continue; }
             let expected = fully_bound(formal, &bindings).then(|| bindings.apply(formal).ok()).flatten();
             let contextual_literal = expected.as_ref().and_then(|expected|
@@ -1344,14 +1411,26 @@ impl VbcCodegen {
                 if let ExprKind::Path(path) = &receiver.kind
                     && let Some(ident) = path.as_ident()
                     && !self.is_value_receiver_binding(ident.as_str())
-                    && self.nominal_type_id(ident.as_str()).is_some()
+                    && let Some(id) = self.nominal_type_id(ident.as_str())
                 {
-                    let key = self.registered_receiver_method(ident.as_str(), method.name.as_str())?;
+                    let expanded = self.expand_declared_alias(TypeRef::Concrete(id));
+                    let resolved_id = expanded
+                        .as_ref()
+                        .and_then(TypeRef::base_type_id)
+                        .unwrap_or(id);
+                    let canonical = self
+                        .type_by_id(resolved_id)
+                        .and_then(|ty| self.type_declaration_identity(ty));
+                    let key = canonical
+                        .as_deref()
+                        .and_then(|owner| self.registered_receiver_method(owner, method.name.as_str()))
+                        .or_else(|| self.registered_receiver_method(ident.as_str(), method.name.as_str()))?;
                     let callable = self.ctx.lookup_qualified_function(&key)?;
                     if callable.param_names.first().is_some_and(|name| name == "self") {
                         return None;
                     }
-                    return output(callable, None, type_args, args);
+                    let owner = expanded.filter(|ty| matches!(ty, TypeRef::Instantiated { .. }));
+                    return output(callable, owner.as_ref(), type_args, args);
                 }
                 if let Some(receiver) = self.source_expression_declaration(receiver, None, depth + 1) {
                     if let Some((function, owner)) = self.declared_static_receiver_method(&receiver, method.as_str(), args.len()).ok()? {
