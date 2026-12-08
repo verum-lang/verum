@@ -65,6 +65,8 @@
 //  when depth-bound exceeded)
 // =============================================================================
 
+module core.action;
+
 public module primitives;
 public module articulation;
 public module enactments;

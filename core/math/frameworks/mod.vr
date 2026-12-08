@@ -91,6 +91,8 @@
 
 // See docs/verification/framework-axioms for the full story.
 
+module core.math.frameworks;
+
 public module lurie_htt;
 public module schreiber_dcct;
 public module connes_reconstruction;
