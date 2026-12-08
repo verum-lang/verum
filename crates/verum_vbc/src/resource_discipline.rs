@@ -129,6 +129,7 @@ impl VbcModule {
             self,
             ty,
             |id| self.declared_runtime_carrier(id),
+            |_| false,
         )
     }
 
@@ -219,7 +220,19 @@ pub(crate) fn resource_discipline_with(
     ty: &TypeRef,
     carrier: impl Fn(TypeId) -> Option<WellKnownType>,
 ) -> ResourceDiscipline {
-    resolve_discipline(declarations, ty, carrier)
+    resource_discipline_with_unrestricted_params(declarations, ty, carrier, |_| false)
+}
+
+/// Bounded resource-discipline query that additionally treats caller-proven
+/// `core.base.protocols.Copy` type parameters as unrestricted while leaving
+/// module-level queries and wire-validated receipts unchanged.
+pub(crate) fn resource_discipline_with_unrestricted_params(
+    declarations: &impl DeclarationLookup,
+    ty: &TypeRef,
+    carrier: impl Fn(TypeId) -> Option<WellKnownType>,
+    unrestricted_param: impl Fn(TypeParamId) -> bool,
+) -> ResourceDiscipline {
+    resolve_discipline(declarations, ty, carrier, unrestricted_param)
         .map_or(ResourceDiscipline::Unknown, |resolved| resolved.kind())
 }
 
@@ -227,6 +240,7 @@ fn resolve_discipline(
     declarations: &impl DeclarationLookup,
     ty: &TypeRef,
     carrier: impl Fn(TypeId) -> Option<WellKnownType>,
+    unrestricted_param: impl Fn(TypeParamId) -> bool,
 ) -> Result<ResolvedDiscipline, DisciplineError> {
     if is_reference_or_callable(ty) || matches!(ty, TypeRef::Concrete(id) if has_builtin_discipline(*id)) {
         return Ok(ResolvedDiscipline::Unrestricted);
@@ -265,6 +279,7 @@ fn resolve_discipline(
                 None
             }
             _ if is_reference_or_callable(&ty) => None,
+            TypeRef::Generic(id) if unrestricted_param(*id) => None,
             TypeRef::Generic(id) => return Err(DisciplineError::UnboundParameter(*id)),
             _ => return Err(DisciplineError::UnresolvedType),
         };

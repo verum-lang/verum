@@ -492,3 +492,182 @@ fn make(counter: &mut Count) -> Outcome {
         );
     }
 }
+
+fn compile_with_copy_protocols(body: &str, bootstrap: bool) -> Result<VbcModule, Text> {
+    let source = format!("{DECLARATIONS}\n{body}");
+    let ast = Parser::new(&source).parse_module().expect("source grammar");
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("return_transfer"));
+    codegen.initialize();
+    static PROTOCOLS: std::sync::OnceLock<VbcModule> = std::sync::OnceLock::new();
+    let protocols = PROTOCOLS.get_or_init(|| {
+        let mut unit = Parser::new(include_str!("../../../core/base/protocols.vr"))
+            .parse_module()
+            .expect("actual standard protocol grammar");
+        unit.items.retain(|item| {
+            matches!(&item.kind, verum_ast::ItemKind::Module(decl) if decl.items.is_none())
+                || item.kind.type_or_protocol_name().is_some_and(|name| {
+                    matches!(
+                        name.as_str(),
+                        "Drop" | "Clone" | "Copy" | "Sized" | "Numeric" | "Integer"
+                    )
+                })
+        });
+        assert_eq!(unit.items.len(), 7, "header plus canonical Drop/Clone/Copy/Sized/Numeric/Integer");
+        let module = VbcCodegen::with_config(CodegenConfig::new("core.base.protocols"))
+            .compile_module(&unit)
+            .expect("compile canonical Copy/Integer protocols");
+        verum_vbc::deserialize::deserialize_module(
+            &verum_vbc::serialize::serialize_module(&module).expect("serialize protocols"),
+        )
+        .expect("decode protocols")
+    });
+    codegen.import_archive_module_types(protocols);
+    if bootstrap {
+        codegen
+            .collect_unit_declarations(&[&ast])
+            .map_err(|e| Text::from(e.to_string()))?;
+        codegen
+            .compile_unit_items(&[&ast], ItemFailurePolicy::Strict)
+            .map_err(|e| Text::from(e.to_string()))?;
+        codegen
+            .finalize_module_from_state()
+            .map_err(|e| Text::from(e.to_string()))
+    } else {
+        codegen
+            .compile_additional_module(&ast)
+            .map_err(|e| Text::from(e.to_string()))
+    }
+}
+
+fn run_with_copy_protocols(body: &str, bootstrap: bool) -> i64 {
+    let module = compile_with_copy_protocols(body, bootstrap).expect("source lowering");
+    let wire = verum_vbc::deserialize::deserialize_module_validated(
+        &verum_vbc::serialize::serialize_module(&module).unwrap(),
+    )
+    .unwrap();
+    let mut answer = None;
+    for module in [module, wire] {
+        let probe = module.find_function_by_name("return_transfer.probe").unwrap();
+        let result = Interpreter::new(Arc::new(module))
+            .execute_function(probe)
+            .expect("execution")
+            .as_i64();
+        if let Some(answer) = answer {
+            assert_eq!(result, answer, "wire result");
+        }
+        answer = Some(result);
+    }
+    answer.unwrap()
+}
+
+#[test]
+fn canonical_copy_and_integer_bounded_generic_returns_accept_call_results_and_clean_locals() {
+    // Mirrors core/intrinsics/arithmetic.vr::saturating_div (T: Integer returning
+    // non-intrinsic wrapping_sub(min, 1 as T)) plus an affine local cleanup check.
+    let saturating_shape = r#"
+mount core.base.protocols.Integer;
+fn helper<T: Integer>(a: T, b: T) -> T {
+    let word: T = a - b;
+    word
+}
+fn saturating_like<T: Integer>(a: T, b: T, flag: Bool) -> T {
+    let min: T = a;
+    if flag {
+        return helper<T>(min, b);
+    }
+    a + b
+}
+fn probe() -> Int {
+    saturating_like<Int>(10, 3, true) * 100 + saturating_like<Int>(10, 3, false)
+}
+"#;
+    for bootstrap in [false, true] {
+        assert_eq!(run_with_copy_protocols(saturating_shape, bootstrap), 713, "bootstrap={bootstrap}");
+    }
+
+    // T: Copy return after transferring an affine Watch argument cleans retained Watch locals.
+    let copy_with_affine_cleanup = r#"
+mount core.base.protocols.Copy;
+fn finish<T: Copy>(watch: Watch, value: T) -> (T, Bool) {
+    drop(watch);
+    (value, true)
+}
+fn make<T: Copy>(counter: &mut Count, value: T) -> (T, Bool) {
+    let retained = Watch { counter, digit: 1 };
+    let passed = Watch { counter, digit: 2 };
+    return finish<T>(passed, value);
+}
+fn probe() -> Int {
+    let mut counter = Count { value: 0 };
+    let (v, ok) = make<Int>(&mut counter, 7);
+    if !ok { return 99; }
+    counter.value * 10 + v
+}
+"#;
+    for bootstrap in [false, true] {
+        assert_eq!(
+            run_with_copy_protocols(copy_with_affine_cleanup, bootstrap),
+            217,
+            "bootstrap={bootstrap}"
+        );
+    }
+}
+
+#[test]
+fn non_copy_generic_and_spoofed_copy_returns_still_refuse_unproven_call_results() {
+    for (label, source) in [
+        (
+            "unbounded generic T",
+            r#"
+fn forward<T>(value: T) -> T { value }
+fn make<T>(x: T) -> T {
+    let held: T = x;
+    return forward<T>(held);
+}
+"#,
+        ),
+        (
+            "Clone-only generic T (not Copy)",
+            r#"
+mount core.base.protocols.Clone;
+fn forward<T: Clone>(value: T) -> T { value }
+fn make<T: Clone>(x: T) -> T {
+    let held: T = x;
+    return forward<T>(held);
+}
+"#,
+        ),
+        (
+            "user-defined spoofed Copy protocol",
+            r#"
+type Copy is protocol {};
+fn forward<T: Copy>(value: T) -> T { value }
+fn make<T: Copy>(x: T) -> T {
+    let held: T = x;
+    return forward<T>(held);
+}
+"#,
+        ),
+        (
+            "mixed tuple containing Copy T and affine Watch",
+            r#"
+mount core.base.protocols.Copy;
+fn forward<T: Copy>(watch: Watch, x: T) -> (T, Watch) { (x, watch) }
+fn make<T: Copy>(counter: &mut Count, x: T) -> (T, Watch) {
+    let held: Watch = Watch { counter, digit: 1 };
+    return forward<T>(held, x);
+}
+"#,
+        ),
+    ] {
+        for bootstrap in [false, true] {
+            let error = compile_with_copy_protocols(source, bootstrap)
+                .err()
+                .unwrap_or_else(|| panic!("{label} (bootstrap={bootstrap}) must remain refused"));
+            assert!(
+                error.contains("affine return") && error.contains("direct local"),
+                "{label} (bootstrap={bootstrap}): {error}"
+            );
+        }
+    }
+}

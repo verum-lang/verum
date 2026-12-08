@@ -415,6 +415,59 @@ impl super::VbcCodegen {
         )
     }
 
+    fn is_canonical_copy_protocol(&self, application: &TypeRef) -> bool {
+        let TypeRef::Concrete(id) = application else { return false; };
+        let Some(descriptor) = self.type_by_id(*id) else { return false; };
+        if descriptor.kind != crate::types::TypeKind::Protocol
+            || !descriptor.type_params.is_empty()
+        {
+            return false;
+        }
+        let owner = match descriptor.origin_module {
+            Some(sid) => match self.ctx.strings.get(sid.0 as usize) {
+                Some(name) => name.as_str(),
+                None => return false,
+            },
+            None => self.config.module_name.as_str(),
+        };
+        if owner != "core.base.protocols" {
+            return false;
+        }
+        matches!(
+            self.ctx.strings.get(descriptor.name.0 as usize).map(String::as_str),
+            Some("Copy" | "core.base.protocols.Copy" | "Integer" | "core.base.protocols.Integer")
+        )
+    }
+
+    /// A generic parameter bounded by canonical `core.base.protocols.Copy`
+    /// (directly or via superprotocols such as `Numeric` / `Integer` / `Atomic`)
+    /// is guaranteed unrestricted by `TypeChecker::check_copy_witness`.
+    pub(super) fn has_unrestricted_copy_bound(&self, target: &TypeRef) -> bool {
+        let Some(premises) = self.current_protocol_bounds.get(target) else {
+            return false;
+        };
+        premises.iter().any(|bound| self.is_canonical_copy_protocol(&bound.application))
+            || self
+                .protocol_hierarchy(premises.clone(), Some(target))
+                .is_some_and(|ancestors| {
+                    ancestors
+                        .iter()
+                        .any(|bound| self.is_canonical_copy_protocol(&bound.application))
+                })
+    }
+
+    /// Declared result discipline for the return-handoff check only. Keeps
+    /// `value_resource_discipline` and sealed `ValueUseReceipt`s aligned with
+    /// parameter-free `VbcModule::resource_discipline`.
+    fn return_result_resource_discipline(&self, ty: &TypeRef) -> ResourceDiscipline {
+        crate::resource_discipline::resource_discipline_with_unrestricted_params(
+            self,
+            ty,
+            |id| self.declared_runtime_carrier(id),
+            |param| self.has_unrestricted_copy_bound(&TypeRef::Generic(param)),
+        )
+    }
+
     pub(super) fn bind_capture_declarations(
         &mut self,
         captures: &[(String, bool)],
@@ -1332,7 +1385,7 @@ impl super::VbcCodegen {
             .as_ref()
             .map(|ast| self.resolve_signature_type_ref(ast, &self.ctx.current_generic_param_ids)).transpose()?;
         let declared_discipline = declared.as_ref().map(|ty| {
-            self.value_resource_discipline(ty)
+            self.return_result_resource_discipline(ty)
         });
         let declared_affine = declared_discipline.is_some_and(constrained);
         let fact = self.ctx.registers.value_uses.active.get(&source);
