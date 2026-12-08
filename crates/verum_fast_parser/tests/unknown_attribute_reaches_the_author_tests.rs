@@ -112,3 +112,98 @@ fn f(n: Int) -> Int { n }
         w.span
     );
 }
+
+#[test]
+fn invalid_attribute_test_artifact_is_rejected_not_accepted() {
+    use verum_ast::{Span, attr::{Attribute, AttributeTarget}};
+    use verum_common::Text;
+    use verum_fast_parser::attr_validation::{AttributeValidator, ValidationConfig};
+
+    // Parser-level default validation must flag `@invalid_attribute_that_does_not_exist`
+    // as unknown (it was accidentally scraped from a negative VCS spec into the valid list).
+    let w = warnings_for(
+        "\
+@invalid_attribute_that_does_not_exist
+fn f() {}
+",
+    );
+    assert!(
+        w.iter()
+            .any(|m| m.contains("invalid_attribute_that_does_not_exist") && m.contains("unknown")),
+        "test artifact attribute must be reported as unknown; got: {w:?}"
+    );
+
+    // Strict mode must reject it with W0402.
+    let validator = AttributeValidator::new(ValidationConfig::strict());
+    let attrs = [Attribute::simple(
+        Text::from("invalid_attribute_that_does_not_exist"),
+        Span::default(),
+    )];
+    let strict_warnings = validator.validate_attrs(&attrs, AttributeTarget::Function);
+    assert_eq!(strict_warnings.len(), 1);
+    assert_eq!(strict_warnings[0].code.as_str(), "W0402");
+}
+
+#[test]
+fn live_and_spec_verum_attributes_are_accepted_without_warning() {
+    use verum_ast::{Span, attr::{Attribute, AttributeTarget}};
+    use verum_common::Text;
+    use verum_fast_parser::attr_validation::{AttributeValidator, ValidationConfig};
+
+    let validator = AttributeValidator::new(ValidationConfig::strict());
+
+    let broad_spec_attrs = [
+        "extract",
+        "extract_witness",
+        "extract_contract",
+        "quantity",
+        "effect",
+        "infinity_category",
+        "autopoietic",
+        "ludic_design",
+        "cut_elimination",
+        "bridge_tier",
+        "deterministic",
+        "mtac",
+        "arch_corpus",
+        "arch_module",
+        "discharged_by",
+        "max_shape",
+        "require_extension",
+        "disable_extension",
+        "constant_time",
+    ];
+    for name in broad_spec_attrs {
+        let attrs = [Attribute::simple(Text::from(name), Span::default())];
+        let warnings = validator.validate_attrs(&attrs, AttributeTarget::Function);
+        assert!(
+            warnings.is_empty(),
+            "known Verum attribute `@{name}` must be accepted in strict mode; got: {warnings:?}"
+        );
+    }
+
+    // Target-specific attributes registered for core/ and compiler passes.
+    let targeted = [
+        ("value", AttributeTarget::Variant),
+        ("must_handle", AttributeTarget::Type),
+        ("device", AttributeTarget::Function),
+        ("transparent", AttributeTarget::Function),
+        ("features", AttributeTarget::Module),
+    ];
+    for (name, target) in targeted {
+        let attrs = [Attribute::simple(Text::from(name), Span::default())];
+        let warnings = validator.validate_attrs(&attrs, target);
+        assert!(
+            warnings.is_empty(),
+            "known Verum attribute `@{name}` on {target:?} must be accepted; got: {warnings:?}"
+        );
+    }
+
+    // Negative control: `@value` on a function is wrong target (W0401).
+    let wrong_target = validator.validate_attrs(
+        &[Attribute::simple(Text::from("value"), Span::default())],
+        AttributeTarget::Function,
+    );
+    assert_eq!(wrong_target.len(), 1);
+    assert_eq!(wrong_target[0].code.as_str(), "W0401");
+}

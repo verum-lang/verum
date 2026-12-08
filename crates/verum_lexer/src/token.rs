@@ -261,6 +261,7 @@ impl Token {
                 | TokenKind::Type
                 | TokenKind::Match
                 | TokenKind::Mount
+                | TokenKind::Link
                 | TokenKind::Where
                 | TokenKind::If
                 | TokenKind::Else
@@ -275,7 +276,11 @@ impl Token {
                 | TokenKind::Const
                 | TokenKind::Volatile
                 | TokenKind::Static
+                | TokenKind::Pure
                 | TokenKind::Meta
+                | TokenKind::QuoteKeyword
+                | TokenKind::Stage
+                | TokenKind::Lift
                 | TokenKind::Implement
                 | TokenKind::Protocol
                 | TokenKind::Extends
@@ -326,12 +331,20 @@ impl Token {
                 | TokenKind::Decreases
                 | TokenKind::Tensor
                 | TokenKind::Affine
+                | TokenKind::Linear
+                | TokenKind::Cofix
+                | TokenKind::Inductive
+                | TokenKind::Coinductive
                 | TokenKind::Finally
                 | TokenKind::Recover
                 | TokenKind::Ensures
                 | TokenKind::Requires
                 | TokenKind::Result
                 | TokenKind::View
+                | TokenKind::ActivePattern
+                | TokenKind::With
+                | TokenKind::Unknown
+                | TokenKind::Typeof
                 | TokenKind::Extern
                 // Formal proofs keywords
                 | TokenKind::Theorem

@@ -414,7 +414,6 @@ impl AttributeValidator {
             | "import"
             | "inject"
             | "interrupt"
-            | "invalid_attribute_that_does_not_exist"
             | "json"
             | "logic"
             | "main"
@@ -510,7 +509,7 @@ impl AttributeValidator {
             "marker" | "auto" => target.contains(AttributeTarget::Protocol),
 
             // Module-only attributes
-            "profile" | "feature" | "no_implicit_prelude" | "link" => {
+            "profile" | "feature" | "features" | "no_implicit_prelude" | "link" => {
                 target.contains(AttributeTarget::Module)
             }
 
@@ -558,7 +557,19 @@ impl AttributeValidator {
             "line" | "llvm_only" | "multiversion" | "naked" |
             "no_inline" | "opaque" | "size" | "size_of" |
             "stub_runtime" | "unsafe_required" | "vbc" | "vjp_rule" |
-            "with_params"
+            "with_params" |
+            // Spec (grammar/verum.ebnf §2.16), ATS-V, VVA/Diakrisis, kernel_v0,
+            // and typed AST (verum_ast/src/attr/conversion.rs) Verum attributes.
+            "access_pattern" | "arch_corpus" | "assume_aligned" | "assume_no_alias" |
+            "assume_no_overflow" | "autopoietic" | "branch_probability" | "bridge_tier" |
+            "const_fold" | "const_prop" | "constant_time" | "contract" |
+            "cpu_dispatch" | "cut_elimination" | "declassify" | "derive_macro" |
+            "deterministic" | "disable_extension" | "discharged_by" | "effect" |
+            "extract" | "extract_contract" | "extract_witness" | "frequency" |
+            "infinity_category" | "init_priority" | "interpolation_handler" | "lto" |
+            "ludic_design" | "max_memory" | "max_shape" | "max_time" |
+            "mtac" | "no_lto" | "quantity" | "reduce" |
+            "require_extension"
             => true,
 
             // `@builtin_*` is consumed by a PREFIX arm in the type checker
@@ -629,7 +640,12 @@ impl AttributeValidator {
                 target.contains(AttributeTarget::Function)
                     || target.contains(AttributeTarget::Module)
             }
-            "packed" => target.contains(AttributeTarget::Type),
+            "packed" | "must_handle" => target.contains(AttributeTarget::Type),
+            "value" => target.contains(AttributeTarget::Variant),
+            "device" => target.contains(AttributeTarget::Function),
+            "transparent" => {
+                target.contains(AttributeTarget::Function) || target.contains(AttributeTarget::Type)
+            }
             "std" => target.contains(AttributeTarget::Function),
             "ignore" | "should_panic" => target.contains(AttributeTarget::Function),
             "range" | "length" | "pattern" => target.contains(AttributeTarget::Field),

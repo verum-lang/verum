@@ -107,7 +107,7 @@ pub fn e0203_result_type_mismatch(
             implement From<{}> for {} {{\n\
                 fn from(err: {}) -> Self {{\n\
                     // Convert {} to {}\n\
-                    Self::Io(err)  // Wrap in variant\n\
+                    Self.Io(err)  // Wrap in variant\n\
                 }}\n\
             }}",
             inner_error_type,
@@ -120,7 +120,7 @@ pub fn e0203_result_type_mismatch(
             "Use map_err to explicitly convert the error:\n\
             \n\
             let content = read_file(\"config.txt\")\n\
-                .map_err({}::from)?;",
+                .map_err({}.from)?;",
             outer_error_type
         ))
         .help(format!(
@@ -128,7 +128,7 @@ pub fn e0203_result_type_mismatch(
             \n\
             let content = match read_file(\"config.txt\") {{\n\
                 Ok(content) => content,\n\
-                Err(e) => return Err({}::from(e)),\n\
+                Err(e) => return Err({}.from(e)),\n\
             }};",
             outer_error_type
         ))
@@ -137,7 +137,7 @@ pub fn e0203_result_type_mismatch(
             \n\
             implement<E: Error> From<E> for {} {{\n\
                 fn from(err: E) -> Self {{\n\
-                    Self::Generic(err.to_string())\n\
+                    Self.Generic(err.to_string())\n\
                 }}\n\
             }}",
             outer_error_type
@@ -220,7 +220,7 @@ pub fn e0204_multiple_conversion_paths(
             "Use explicit conversion to disambiguate:\n\
             \n\
             operation()\n\
-                .map_err(|e| {}::from(e))?  // Explicitly choose direct path\n\
+                .map_err(|e| {}.from(e))?  // Explicitly choose direct path\n\
             \n\
             This makes it clear which From implementation should be used.",
             to_type
@@ -241,7 +241,7 @@ pub fn e0204_multiple_conversion_paths(
                 Ok(v) => v,\n\
                 Err(e) => {\n\
                     // Explicitly choose conversion path\n\
-                    return Err(AppError::from(e));\n\
+                    return Err(AppError.from(e));\n\
                 }\n\
             };",
         )

@@ -443,7 +443,7 @@ pub mod common {
             ))
             .suggestion_obj(templates::use_safe_method(
                 "get",
-                "Use Vec::get() which returns Option<T>",
+                "Use List.get() which returns Maybe<T>",
             ))
             .build()
     }
@@ -462,7 +462,7 @@ pub mod common {
             ))
             .suggestion_obj(templates::use_safe_method(
                 "checked_div",
-                "Use checked_div() which returns Option<T>",
+                "Use checked_div() which returns Maybe<T>",
             ))
             .build()
     }

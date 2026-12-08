@@ -502,7 +502,11 @@ impl<'a> RecursiveParser<'a> {
             self.skip_ghost_prefix_before(&TokenKind::Requires);
             self.skip_ghost_prefix_before(&TokenKind::Ensures);
             if self.stream.consume(&TokenKind::Requires).is_some() {
-                let expr = self.parse_expr_bp(4)?;
+                // Use bp=3 so logical connectives `implies` and `<->` (bp (3, 3))
+                // parse inside axiom contract propositions while still stopping
+                // before assignment (bp 2), pipeline (bp 1), and clause delimiters
+                // (`,`, `:`, `;`, `where`, `requires`, `ensures`).
+                let expr = self.parse_expr_bp(3)?;
                 requires_clauses.push(expr);
                 while self.stream.consume(&TokenKind::Comma).is_some() {
                     if self.stream.check(&TokenKind::Colon)
@@ -513,11 +517,11 @@ impl<'a> RecursiveParser<'a> {
                     {
                         break;
                     }
-                    let expr = self.parse_expr_bp(4)?;
+                    let expr = self.parse_expr_bp(3)?;
                     requires_clauses.push(expr);
                 }
             } else if self.stream.consume(&TokenKind::Ensures).is_some() {
-                let expr = self.parse_expr_bp(4)?;
+                let expr = self.parse_expr_bp(3)?;
                 ensures_clauses.push(expr);
                 while self.stream.consume(&TokenKind::Comma).is_some() {
                     if self.stream.check(&TokenKind::Colon)
@@ -528,7 +532,7 @@ impl<'a> RecursiveParser<'a> {
                     {
                         break;
                     }
-                    let expr = self.parse_expr_bp(4)?;
+                    let expr = self.parse_expr_bp(3)?;
                     ensures_clauses.push(expr);
                 }
             } else {

@@ -2426,16 +2426,6 @@ fn register_measured_attributes(registry: &mut AttributeRegistry) {
         .ok();
     registry
         .register(
-            AttributeMetadata::new("invalid_attribute_that_does_not_exist")
-                .targets(AttributeTarget::Function)
-                .args(ArgSpec::Optional(ArgType::Ident))
-                .category(AttributeCategory::LanguageCore)
-                .doc("invalid_attribute_that_does_not_exist — target inferred from 1 uses in core/, vcs/ and core-tests/")
-                .build(),
-        )
-        .ok();
-    registry
-        .register(
             AttributeMetadata::new("private")
                 .targets(AttributeTarget::Function)
                 .args(ArgSpec::Optional(ArgType::Ident))

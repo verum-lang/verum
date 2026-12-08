@@ -282,7 +282,7 @@ impl RepairEngine for DefaultRepairEngine {
                 .with_doc_link(Self::doc("k-pos")),
                 RepairSuggestion::simple(
                     format!(
-                        "@coinductive\ntype {} is ...",
+                        "type {} is coinductive {{\n    // ...\n}};",
                         type_name.as_str()
                     ),
                     "If you want a *productive* (rather than well-founded) self-reference, declare the type coinductive",

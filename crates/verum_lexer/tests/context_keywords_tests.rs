@@ -647,3 +647,89 @@ fn test_keywords_with_underscores_are_identifiers() {
         other => panic!("Expected identifier invariant_check, got {:?}", other),
     }
 }
+
+#[test]
+fn test_is_keyword_covers_all_keyword_token_kinds() {
+    use verum_ast::span::{FileId, Span};
+    use verum_lexer::token::Token;
+
+    let span = Span::new(0, 0, FileId::new(0));
+
+    // Every keyword token previously missing from Token::is_keyword must now be recognized.
+    let previously_missing = [
+        ("link", TokenKind::Link),
+        ("pure", TokenKind::Pure),
+        ("quote", TokenKind::QuoteKeyword),
+        ("stage", TokenKind::Stage),
+        ("lift", TokenKind::Lift),
+        ("linear", TokenKind::Linear),
+        ("cofix", TokenKind::Cofix),
+        ("inductive", TokenKind::Inductive),
+        ("coinductive", TokenKind::Coinductive),
+        ("pattern", TokenKind::ActivePattern),
+        ("with", TokenKind::With),
+        ("unknown", TokenKind::Unknown),
+        ("typeof", TokenKind::Typeof),
+    ];
+
+    for (src, expected_kind) in previously_missing {
+        let mut lex = TokenKind::lexer(src);
+        let kind = lex
+            .next()
+            .unwrap_or_else(|| panic!("expected token for `{src}`"))
+            .unwrap_or_else(|_| panic!("expected valid token for `{src}`"));
+        assert_eq!(kind, expected_kind, "lexed kind mismatch for `{src}`");
+        assert!(
+            Token::new(kind, span).is_keyword(),
+            "Token::is_keyword() must return true for `{src}` ({expected_kind:?})"
+        );
+    }
+
+    // Also verify proof and connective keywords remain recognized.
+    for kind in [
+        TokenKind::Let,
+        TokenKind::Fn,
+        TokenKind::Is,
+        TokenKind::Implies,
+        TokenKind::Forall,
+        TokenKind::Exists,
+        TokenKind::Theorem,
+        TokenKind::Axiom,
+        TokenKind::Lemma,
+        TokenKind::Corollary,
+        TokenKind::Proof,
+        TokenKind::Qed,
+        TokenKind::Layer,
+        TokenKind::Inject,
+        TokenKind::Volatile,
+        TokenKind::View,
+    ] {
+        assert!(
+            Token::new(kind.clone(), span).is_keyword(),
+            "Token::is_keyword() must return true for {kind:?}"
+        );
+    }
+
+    // Negative controls: identifiers, operators, punctuation, literals, and special tokens.
+    let non_keywords = [
+        TokenKind::Ident(Text::from("foo")),
+        TokenKind::Ident(Text::from("default")),
+        TokenKind::Ident(Text::from("struct")),
+        TokenKind::Lifetime(Text::from("a")),
+        TokenKind::Plus,
+        TokenKind::RArrow,
+        TokenKind::FatArrow,
+        TokenKind::Iff,
+        TokenKind::LParen,
+        TokenKind::Semicolon,
+        TokenKind::At,
+        TokenKind::Eof,
+        TokenKind::Error,
+    ];
+    for kind in non_keywords {
+        assert!(
+            !Token::new(kind.clone(), span).is_keyword(),
+            "Token::is_keyword() must return false for non-keyword {kind:?}"
+        );
+    }
+}

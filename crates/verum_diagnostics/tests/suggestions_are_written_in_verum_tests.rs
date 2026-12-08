@@ -24,9 +24,15 @@
 //! spells Verum wrong", and a new template added tomorrow is caught
 //! without anyone remembering to extend a list.
 
-/// The two files that emit Verum source for users to copy.
+/// The diagnostic template files that emit Verum source for users to copy.
 const SUGGESTION_RS: &str = include_str!("../src/suggestion.rs");
 const RECOVERY_RS: &str = include_str!("../src/recovery.rs");
+const REFINEMENT_ERROR_RS: &str = include_str!("../src/refinement_error.rs");
+const TRY_OPERATOR_ERRORS_RS: &str = include_str!("../src/try_operator_errors.rs");
+const CAPABILITY_ERRORS_RS: &str = include_str!("../src/capability_attenuation_errors.rs");
+const CONTEXT_ERROR_RS: &str = include_str!("../src/context_error.rs");
+const MUST_HANDLE_ERRORS_RS: &str = include_str!("../src/must_handle_errors.rs");
+const PROOF_REPAIR_RS: &str = include_str!("../src/proof_repair.rs");
 
 /// Pull out the string literals that become user-facing Verum code.
 ///
@@ -35,27 +41,49 @@ const RECOVERY_RS: &str = include_str!("../src/recovery.rs");
 /// a line, while a missed one costs a user a snippet that does not parse.
 fn emitted_snippets(src: &str) -> Vec<(usize, String)> {
     let mut out = Vec::new();
-    for (idx, line) in src.lines().enumerate() {
+    // Stop before inline `#[cfg(test)]` modules and explicit Rust-to-Verum
+    // migration lookup tables (`RUST_KEYWORD_MAP` / `RUST_TYPE_MAP` / `RUST_MACRO_MAP`).
+    let prod_src = src.split("\n#[cfg(test)]").next().unwrap_or(src);
+    let prod_src = prod_src
+        .split("// Rust-to-Verum Migration Helpers")
+        .next()
+        .unwrap_or(prod_src);
+
+    let mut in_multiline_emit = false;
+    for (idx, line) in prod_src.lines().enumerate() {
         let lineno = idx + 1;
         let trimmed = line.trim_start();
         if trimmed.starts_with("//") {
             continue;
         }
-        // THREE spellings, and each one was found only after the
-        // previous set reported clean. `.code(` and `template:` were the
-        // first two; scanning just them reported 0 problems while four
-        // `Text::from("...")` suggestions still said `parse::<Int>()?`
-        // and `Maybe::Some(value)`. Sizing a surface by one of its
-        // spellings is how this defect survived three separate censuses.
+        // Collect emit sites across `.code(`, `.description(`, `.help(`,
+        // `template:`, `Text::from(`, `description:`, `push_str(&format!(`,
+        // and multi-line string continuations inside `.help(format!(...))`.
         let is_emit_site = line.contains(".code(")
+            || line.contains(".description(")
+            || line.contains(".help(")
             || line.contains("template:")
             || line.contains("Text::from(")
-            || line.contains("description:");
-        // A `format!` argument list puts the format string on its own
-        // line; `.code(format!(` then sits on the line above. Catch a
-        // bare string literal that carries `{}` placeholders too.
-        let is_bare_format_arg = trimmed.starts_with('"') && trimmed.contains("{}");
-        if !(is_emit_site || is_bare_format_arg) {
+            || line.contains("description:")
+            || line.contains("push_str(&format!(")
+            || line.contains("use_safe_method(");
+        let is_bare_string_arg = trimmed.starts_with('"')
+            && (trimmed.contains("{}") || trimmed.ends_with('\\') || trimmed.ends_with("\","));
+
+        if in_multiline_emit {
+            out.push((lineno, trimmed.to_string()));
+            if !trimmed.ends_with('\\') {
+                in_multiline_emit = false;
+            }
+            continue;
+        }
+
+        if !(is_emit_site || is_bare_string_arg) {
+            continue;
+        }
+        if trimmed.ends_with('\\') {
+            in_multiline_emit = true;
+            out.push((lineno, trimmed.to_string()));
             continue;
         }
         let mut rest = line;
@@ -78,10 +106,26 @@ const RUST_ONLY: &[(&str, &str)] = &[
     ("::", "Verum has no path separator `::` — types and modules use `.`"),
     ("Option<", "Verum's optional type is `Maybe<T>`"),
     ("Vec<", "Verum's growable sequence is `List<T>`"),
+    ("Vec::", "Verum's growable sequence is `List` with `.` path separator"),
     ("HashMap", "Verum's map is `Map<K, V>`"),
     ("HashSet", "Verum's set is `Set<T>`"),
     ("Box::", "Verum allocates with `Heap.new(x)`"),
     ("Box<", "Verum's heap pointer is `Heap<T>`"),
+    ("assert!", "Verum built-ins have no `!` suffix — use `assert(...)`"),
+    ("assert_eq!", "Verum built-ins have no `!` suffix — use `assert_eq(...)`"),
+    ("println!", "Verum built-ins have no `!` suffix — use `print(...)`"),
+    ("eprintln!", "Verum built-ins have no `!` suffix — use `eprint(...)`"),
+    ("format!", "Verum uses `f\"...\"` format literals instead of `format!`"),
+    ("panic!", "Verum built-ins have no `!` suffix — use `panic(...)`"),
+    ("vec!", "Verum uses `[...]` or `List(...)` instead of `vec!`"),
+    ("matches!", "Verum uses `x is Pattern` instead of `matches!`"),
+    ("#[test]", "Verum attributes use `@` prefix — use `@test`"),
+    ("#[derive", "Verum attributes use `@` prefix — use `@derive(...)`"),
+    ("#[repr", "Verum attributes use `@` prefix — use `@repr(...)`"),
+    ("mod {};", "Verum declares modules with `module name;`, not `mod name;`"),
+    ("struct ", "Verum defines record types with `type Name is { ... };`"),
+    ("enum ", "Verum defines sum types with `type Name is A | B;`"),
+    ("impl ", "Verum uses `implement`, not `impl`"),
 ];
 
 fn check(file: &str, src: &str) -> Vec<String> {
@@ -100,8 +144,19 @@ fn check(file: &str, src: &str) -> Vec<String> {
 
 #[test]
 fn suggested_snippets_contain_no_rust_only_spelling() {
-    let mut problems = check("src/suggestion.rs", SUGGESTION_RS);
-    problems.extend(check("src/recovery.rs", RECOVERY_RS));
+    let mut problems = Vec::new();
+    for (name, src) in [
+        ("src/suggestion.rs", SUGGESTION_RS),
+        ("src/recovery.rs", RECOVERY_RS),
+        ("src/refinement_error.rs", REFINEMENT_ERROR_RS),
+        ("src/try_operator_errors.rs", TRY_OPERATOR_ERRORS_RS),
+        ("src/capability_attenuation_errors.rs", CAPABILITY_ERRORS_RS),
+        ("src/context_error.rs", CONTEXT_ERROR_RS),
+        ("src/must_handle_errors.rs", MUST_HANDLE_ERRORS_RS),
+        ("src/proof_repair.rs", PROOF_REPAIR_RS),
+    ] {
+        problems.extend(check(name, src));
+    }
 
     assert!(
         problems.is_empty(),
@@ -114,14 +169,17 @@ fn suggested_snippets_contain_no_rust_only_spelling() {
 fn the_scanner_can_actually_fail() {
     // The test above asserts an ABSENCE, which passes for free if the
     // extractor silently matches nothing. This is its positive control:
-    // a source fragment that must be reported, in both emit spellings.
-    let planted = r#"
+    // a source fragment that must be reported, across all emit spellings.
+    let planted = r##"
         fn a() { SuggestionBuilder::new("x").code(format!("Maybe::Some({})", v)) }
         fn b() { TypeConversion { template: "{value}.to_vec()".into(), to: "Vec<T>".into() } }
-    "#;
+        fn c() { SuggestionBuilder::new("x").code(format!("assert!({});", cond)) }
+        fn d() { SuggestionBuilder::new("x").code("#[test]\nfn t() {}") }
+        fn e() { SuggestionBuilder::new("x").code(format!("mod {};", m)) }
+    "##;
     let problems = check("planted.rs", planted);
     assert!(
-        problems.len() >= 2,
+        problems.len() >= 5,
         "the scanner failed to flag deliberately bad snippets — it is \
          reporting clean because it sees nothing, not because there is \
          nothing. got: {problems:?}"

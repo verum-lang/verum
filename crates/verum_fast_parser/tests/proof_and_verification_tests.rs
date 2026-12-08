@@ -1533,3 +1533,186 @@ theorem uses_apply(w: &W)
         other => panic!("arg must be the identifier `w`, got {:?}", other),
     }
 }
+
+// ---------------------------------------------------------------------------
+// Axiom contract propositions: `implies` and `<->` (binding power 3)
+// ---------------------------------------------------------------------------
+
+#[test]
+fn axiom_ensures_parses_implies_and_iff() {
+    use verum_ast::{BinOp, ExprKind};
+
+    let module = parse_module(
+        r#"
+axiom modus(p: Bool, q: Bool)
+    ensures p implies q;
+
+axiom equiv(p: Bool, q: Bool)
+    ensures p <-> q;
+"#,
+    );
+    assert_eq!(module.items.len(), 2);
+
+    let axiom_prop = |name: &str| {
+        module
+            .items
+            .iter()
+            .find_map(|it| match &it.kind {
+                ItemKind::Axiom(a) if a.name.name.as_str() == name => Some(a.proposition.as_ref()),
+                _ => None,
+            })
+            .unwrap_or_else(|| panic!("axiom `{name}` not found"))
+    };
+
+    match &axiom_prop("modus").kind {
+        ExprKind::Binary { op, .. } => assert_eq!(*op, BinOp::Imply),
+        other => panic!("expected Imply in `modus`, got {:?}", other),
+    }
+
+    match &axiom_prop("equiv").kind {
+        ExprKind::Binary { op, .. } => assert_eq!(*op, BinOp::Iff),
+        other => panic!("expected Iff in `equiv`, got {:?}", other),
+    }
+}
+
+#[test]
+fn axiom_implies_precedence_and_right_associativity() {
+    use verum_ast::{BinOp, ExprKind};
+
+    // `a || b implies c && d` must parse as `(a || b) implies (c && d)`.
+    let module = parse_module(
+        r#"
+axiom prec(a: Bool, b: Bool, c: Bool, d: Bool)
+    ensures a || b implies c && d;
+
+axiom right_assoc(a: Bool, b: Bool, c: Bool)
+    ensures a implies b implies c;
+"#,
+    );
+    assert_eq!(module.items.len(), 2);
+
+    let prop_of = |idx: usize| match &module.items[idx].kind {
+        ItemKind::Axiom(a) => a.proposition.as_ref(),
+        other => panic!("expected axiom at index {idx}, got {:?}", other),
+    };
+
+    match &prop_of(0).kind {
+        ExprKind::Binary {
+            op: BinOp::Imply,
+            left,
+            right,
+        } => {
+            assert!(
+                matches!(left.kind, ExprKind::Binary { op: BinOp::Or, .. }),
+                "expected `a || b` on LHS of implies, got {:?}",
+                left.kind
+            );
+            assert!(
+                matches!(right.kind, ExprKind::Binary { op: BinOp::And, .. }),
+                "expected `c && d` on RHS of implies, got {:?}",
+                right.kind
+            );
+        }
+        other => panic!("expected `(a || b) implies (c && d)`, got {:?}", other),
+    }
+
+    match &prop_of(1).kind {
+        ExprKind::Binary {
+            op: BinOp::Imply,
+            left,
+            right,
+        } => {
+            assert!(
+                matches!(left.kind, ExprKind::Path(_)),
+                "expected `a` on LHS of right-assoc implies, got {:?}",
+                left.kind
+            );
+            assert!(
+                matches!(
+                    right.kind,
+                    ExprKind::Binary {
+                        op: BinOp::Imply,
+                        ..
+                    }
+                ),
+                "expected `b implies c` on RHS of right-assoc implies, got {:?}",
+                right.kind
+            );
+        }
+        other => panic!("expected `a implies (b implies c)`, got {:?}", other),
+    }
+}
+
+#[test]
+fn axiom_implies_and_iff_stop_at_clause_boundaries() {
+    use verum_ast::{BinOp, ExprKind};
+
+    // Multiple comma-separated clauses, requires + ensures, where clause, and explicit `:` form.
+    let module = parse_module(
+        r#"
+axiom multi_clause<T>(a: Bool, b: Bool, c: Bool)
+    requires a implies b, b <-> c
+    ensures a implies c, c <-> a
+    where type T: Eq;
+
+axiom with_colon(p: Bool, q: Bool, r: Bool)
+    requires p implies q: r <-> p;
+"#,
+    );
+    assert_eq!(module.items.len(), 2);
+
+    match &module.items[0].kind {
+        ItemKind::Axiom(a) => {
+            assert_eq!(a.name.name.as_str(), "multi_clause");
+            assert!(
+                a.generic_where_clause.is_some(),
+                "where clause must not be swallowed by ensures proposition"
+            );
+            // Synthesized proposition is `!requires || ensures`.
+            match &a.proposition.kind {
+                ExprKind::Binary {
+                    op: BinOp::Or,
+                    left,
+                    right,
+                } => {
+                    assert!(matches!(left.kind, ExprKind::Unary { .. }));
+                    assert!(matches!(
+                        right.kind,
+                        ExprKind::Binary { op: BinOp::And, .. }
+                    ));
+                }
+                other => panic!("expected synthesized requires -> ensures, got {:?}", other),
+            }
+        }
+        other => panic!("expected Axiom, got {:?}", other),
+    }
+
+    match &module.items[1].kind {
+        ItemKind::Axiom(a) => {
+            assert_eq!(a.name.name.as_str(), "with_colon");
+            assert!(
+                matches!(
+                    a.proposition.kind,
+                    ExprKind::Binary { op: BinOp::Iff, .. }
+                ),
+                "explicit `: r <-> p` must not be swallowed by requires clause, got {:?}",
+                a.proposition.kind
+            );
+        }
+        other => panic!("expected Axiom, got {:?}", other),
+    }
+}
+
+#[test]
+fn axiom_contract_proposition_rejects_assignment() {
+    // Assignment has bp=2 < 3, so `ensures x = 1;` must NOT parse as an axiom proposition.
+    let file_id = FileId::new(0);
+    let source = "axiom bad_assign(x: Int) ensures x = 1;";
+    let lexer = Lexer::new(source, file_id);
+    let parser = verum_fast_parser::FastParser::new();
+    let result = parser.parse_module(lexer, file_id);
+    assert!(
+        result.is_err(),
+        "assignment `=` (bp 2) must not be accepted as an axiom proposition"
+    );
+}

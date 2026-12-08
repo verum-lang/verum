@@ -986,7 +986,7 @@ mod tests {
             .message("refinement constraint not satisfied")
             .span_label(create_test_span(), "value `-5` fails constraint `> 0`")
             .add_note("value has type `Int` but requires `Positive`")
-            .help("use runtime check: `Positive::try_from(-5)?`")
+            .help("use runtime check: `Positive.try_from(-5)?`")
             .build()
     }
 
@@ -995,7 +995,7 @@ mod tests {
         let mut renderer = RichRenderer::new(RichRenderConfig::no_color());
         renderer.add_test_content(
             "test.vr",
-            "fn main() {\n    let x: Positive = -5;\n    println!(x);\n}\n",
+            "fn main() {\n    let x: Positive = -5;\n    print(x);\n}\n",
         );
 
         let diagnostic = create_test_diagnostic();
@@ -1048,13 +1048,13 @@ mod tests {
 
         let output = renderer.render_suggestion(
             "let x: Positive = -5;",
-            "let x = Positive::try_from(-5)?;",
+            "let x = Positive.try_from(-5)?;",
             "convert to checked type",
         );
 
         assert!(output.contains("help"));
         assert!(output.contains("- let x: Positive = -5;"));
-        assert!(output.contains("+ let x = Positive::try_from(-5)?;"));
+        assert!(output.contains("+ let x = Positive.try_from(-5)?;"));
     }
 
     #[test]
@@ -1113,7 +1113,7 @@ mod tests {
         // the source-snippet block where the gutter lives.
         renderer.add_test_content(
             "test.vr",
-            "fn main() {\n    let x: Positive = -5;\n    println!(x);\n}\n",
+            "fn main() {\n    let x: Positive = -5;\n    print(x);\n}\n",
         );
 
         let diagnostic = create_test_diagnostic();
@@ -1145,7 +1145,7 @@ mod tests {
         let mut renderer = RichRenderer::new(RichRenderConfig::no_color());
         renderer.add_test_content(
             "test.vr",
-            "fn main() {\n    let x: Positive = -5;\n    println!(x);\n}\n",
+            "fn main() {\n    let x: Positive = -5;\n    print(x);\n}\n",
         );
 
         let diagnostic = create_test_diagnostic();

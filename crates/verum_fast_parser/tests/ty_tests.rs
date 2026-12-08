@@ -1131,3 +1131,162 @@ fn t0269_associated_type_projection_unchanged() {
         other => panic!("expected TypeKind::Qualified for C.Iter.Item, got {:?}", other),
     }
 }
+
+// ============================================================================
+// Span accuracy regressions for identifiers consumed in ty.rs
+// ============================================================================
+
+#[test]
+fn generic_param_identifier_spans_point_to_name_not_following_token() {
+    use verum_ast::{
+        decl::ItemKind,
+        ty::GenericParamKind,
+    };
+
+    let source =
+        "fn demo<Alpha: Clone, using Ctx, universe lvl, Count: meta Int, Functor<_>, const Size: Int>() {}";
+    let file_id = FileId::new(0);
+    let lexer = Lexer::new(source, file_id);
+    let parser = verum_fast_parser::FastParser::new();
+    let module = parser.parse_module(lexer, file_id).expect("module should parse");
+
+    let func = match &module.items[0].kind {
+        ItemKind::Function(f) => f,
+        other => panic!("expected Function item, got {:?}", other),
+    };
+    assert_eq!(func.generics.len(), 6);
+
+    let slice = |span: verum_ast::Span| &source[span.start as usize..span.end as usize];
+
+    match &func.generics[0].kind {
+        GenericParamKind::Type { name, .. } => {
+            assert_eq!(name.name.as_str(), "Alpha");
+            assert_eq!(slice(name.span), "Alpha", "type param span shifted past ident");
+        }
+        other => panic!("expected Type param, got {:?}", other),
+    }
+    match &func.generics[1].kind {
+        GenericParamKind::Context { name } => {
+            assert_eq!(name.name.as_str(), "Ctx");
+            assert_eq!(slice(name.span), "Ctx", "context param span shifted past ident");
+        }
+        other => panic!("expected Context param, got {:?}", other),
+    }
+    match &func.generics[2].kind {
+        GenericParamKind::Level { name } => {
+            assert_eq!(name.name.as_str(), "lvl");
+            assert_eq!(slice(name.span), "lvl", "universe param span shifted past ident");
+        }
+        other => panic!("expected Level param, got {:?}", other),
+    }
+    match &func.generics[3].kind {
+        GenericParamKind::Meta { name, .. } => {
+            assert_eq!(name.name.as_str(), "Count");
+            assert_eq!(slice(name.span), "Count", "meta param span shifted past ident");
+        }
+        other => panic!("expected Meta param, got {:?}", other),
+    }
+    match &func.generics[4].kind {
+        GenericParamKind::HigherKinded { name, .. } => {
+            assert_eq!(name.name.as_str(), "Functor");
+            assert_eq!(slice(name.span), "Functor", "HKT param span shifted past ident");
+        }
+        other => panic!("expected HigherKinded param, got {:?}", other),
+    }
+    match &func.generics[5].kind {
+        GenericParamKind::Const { name, .. } => {
+            assert_eq!(name.name.as_str(), "Size");
+            assert_eq!(slice(name.span), "Size", "const param span shifted past ident");
+        }
+        other => panic!("expected Const param, got {:?}", other),
+    }
+}
+
+#[test]
+fn type_construct_identifier_spans_point_to_name_not_following_token() {
+    use verum_ast::ty::{TypeBoundKind, UniverseLevelExpr};
+
+    fn slice(src: &str, span: verum_ast::Span) -> &str {
+        &src[span.start as usize..span.end as usize]
+    }
+
+    // Record type field name span must cover `alpha`, not `:`.
+    let rec_src = "{ alpha: Int, beta: Text }";
+    let rec_ty = parse_type(rec_src).unwrap();
+    match &rec_ty.kind {
+        TypeKind::Record { fields, .. } => {
+            assert_eq!(slice(rec_src, fields[0].name.span), "alpha");
+            assert_eq!(slice(rec_src, fields[1].name.span), "beta");
+        }
+        other => panic!("expected Record type, got {:?}", other),
+    }
+
+    // Existential type parameter span must cover `Iter`, not `:`.
+    let ex_src = "some Iter: Iterator";
+    let ex_ty = parse_type(ex_src).unwrap();
+    match &ex_ty.kind {
+        TypeKind::Existential { name, .. } => {
+            assert_eq!(slice(ex_src, name.span), "Iter");
+        }
+        other => panic!("expected Existential type, got {:?}", other),
+    }
+
+    // Qualified associated type span must cover `Output`.
+    let qual_src = "Self.Output";
+    let qual_ty = parse_type(qual_src).unwrap();
+    match &qual_ty.kind {
+        TypeKind::Qualified { assoc_name, .. } => {
+            assert_eq!(slice(qual_src, assoc_name.span), "Output");
+        }
+        other => panic!("expected Qualified type, got {:?}", other),
+    }
+
+    // Associated type binding in `dyn` protocol type must cover `Item`, not `=`.
+    let dyn_src = "dyn Container<Item = Int>";
+    let dyn_ty = parse_type(dyn_src).unwrap();
+    match &dyn_ty.kind {
+        TypeKind::DynProtocol { bindings, .. } => {
+            let bindings = bindings.as_ref().expect("expected type bindings");
+            assert_eq!(slice(dyn_src, bindings[0].name.span), "Item");
+        }
+        other => panic!("expected DynProtocol type, got {:?}", other),
+    }
+
+    // Universe level variable span must cover `lvl`, not `)`.
+    let univ_src = "Type(lvl)";
+    let univ_ty = parse_type(univ_src).unwrap();
+    match &univ_ty.kind {
+        TypeKind::Universe { level } => match level {
+            verum_common::Maybe::Some(UniverseLevelExpr::Variable(ident)) => {
+                assert_eq!(slice(univ_src, ident.span), "lvl");
+            }
+            other => panic!("expected UniverseLevelExpr::Variable, got {:?}", other),
+        },
+        other => panic!("expected Universe type, got {:?}", other),
+    }
+
+    // Type lambda parameter spans must cover `lhs` and `rhs`, not `,` or `|`.
+    let lam_src = "|lhs, rhs| Int";
+    let lam_ty = parse_type(lam_src).unwrap();
+    match &lam_ty.kind {
+        TypeKind::TypeLambda { params, .. } => {
+            assert_eq!(slice(lam_src, params[0].span), "lhs");
+            assert_eq!(slice(lam_src, params[1].span), "rhs");
+        }
+        other => panic!("expected TypeLambda type, got {:?}", other),
+    }
+
+    // Refinement lambda binding span must cover `val`, not `|`.
+    let ref_src = "Int where |val| val > 0";
+    let ref_ty = parse_type(ref_src).unwrap();
+    match &ref_ty.kind {
+        TypeKind::Refined { predicate, .. } => {
+            let binding = predicate.binding.as_ref().expect("expected binding");
+            assert_eq!(slice(ref_src, binding.span), "val");
+        }
+        other => panic!("expected Refined type, got {:?}", other),
+    }
+
+    // Keep unused import check happy if TypeBoundKind is not matched directly.
+    let _ = std::any::type_name::<TypeBoundKind>();
+}

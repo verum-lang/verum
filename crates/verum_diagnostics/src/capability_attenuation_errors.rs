@@ -23,13 +23,13 @@
 //!
 //! ```verum
 //! fn attempt_delete(id: Int) -> Result<()>
-//!  using [Database::Query]
+//!  using [Database.Query]
 //! {
 //!  db.execute(f"DELETE FROM users WHERE id = {id}")?; // ❌ E0306
 //! }
 //! ```
 //!
-//! The function declares `Database::Query` but attempts to use `Database::Execute`,
+//! The function declares `Database.Query` but attempts to use `Database.Execute`,
 //! which is a capability violation.
 
 use crate::{
@@ -60,13 +60,13 @@ pub mod error_codes {
 ///
 /// ```verum
 /// fn process_data() -> Result<()>
-///  using [Database::Query]
+///  using [Database.Query]
 /// {
 ///  db.execute("DELETE FROM logs")?; // E0306: Execute not in using clause
 /// }
 /// ```
 pub struct CapabilityViolationError {
-    /// The capability being used (e.g., "Database::Execute")
+    /// The capability being used (e.g., "Database.Execute")
     used_capability: Text,
     /// The span where the capability is being used
     usage_span: Span,
@@ -298,7 +298,7 @@ impl SubContextNotFoundError {
                 let mut help = Text::from("did you mean one of these?\n");
                 for (i, name) in similar.iter().enumerate() {
                     help.push_str(&format!(
-                        "        {}. {}::{}\n",
+                        "        {}. {}.{}\n",
                         i + 1,
                         self.context_name,
                         name
@@ -322,11 +322,11 @@ impl SubContextNotFoundError {
 ///
 /// ```verum
 /// fn main() {
-///  let data = read_file("data.txt")?; // E0308: FileSystem::Read not provided
+///  let data = read_file("data.txt")?; // E0308: FileSystem.Read not provided
 /// }
 /// ```
 pub struct CapabilityNotProvidedError {
-    /// The required capability (e.g., "FileSystem::Read")
+    /// The required capability (e.g., "FileSystem.Read")
     required_capability: Text,
     /// The span where the capability is required
     usage_span: Span,
@@ -387,9 +387,14 @@ impl CapabilityNotProvidedError {
         // Add explanatory note
         builder = builder.add_note(format!("required capability: {}", self.required_capability));
 
-        // Add help for installing provider
-        let parts: Vec<Text> = self.required_capability.split("::").into();
-        let context_name = parts.first().map(|s| s.as_str()).unwrap_or("Context");
+        // Add help for installing provider (support canonical Verum `.` and legacy `::`)
+        let raw_cap = self.required_capability.as_str();
+        let context_name = raw_cap
+            .split('.')
+            .next()
+            .and_then(|s| s.split("::").next())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Context");
         let impl_name = format!("Real{}", context_name);
 
         builder = builder.help(format!(

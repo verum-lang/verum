@@ -264,7 +264,7 @@ pub mod templates {
     pub fn add_assertion(condition: &str, message: &str) -> Suggestion {
         SuggestionBuilder::new("Add assertion")
             .description("Add a runtime assertion that panics if violated")
-            .code(format!("assert!({}, \"{}\");", condition, message))
+            .code(format!("assert({}, \"{}\");", condition, message))
             .applicability(Applicability::MaybeIncorrect)
             .build()
     }
@@ -400,7 +400,7 @@ pub mod templates {
         SuggestionBuilder::new("Use mock context for testing")
             .description("Provide a test implementation of the context")
             .code(format!(
-                "#[test]\nfn test_my_function() {{\n    provide {} = Mock{}.new();\n    // test code\n}}",
+                "@test\nfn test_my_function() {{\n    provide {} = Mock{}.new();\n    // test code\n}}",
                 context_name, context_name
             ))
             .alternative()
@@ -529,11 +529,11 @@ impl TypeSuggestionTemplates {
     }
 
     /// Suggest using associated type
-    pub fn use_associated_type(trait_name: &str, assoc_type: &str) -> Suggestion {
+    pub fn use_associated_type(protocol_name: &str, assoc_type: &str) -> Suggestion {
         SuggestionBuilder::new(format!("Use associated type {}", assoc_type))
             .description(format!(
-                "Reference the associated type from trait '{}'",
-                trait_name
+                "Reference the associated type from protocol '{}'",
+                protocol_name
             ))
             // Verum reaches a protocol's associated type as `Self.Item`
             // — see the protocol example in AGENTS.md and
@@ -687,7 +687,7 @@ impl SyntaxSuggestionTemplates {
     pub fn add_module_declaration(module_name: &str) -> Suggestion {
         SuggestionBuilder::new(format!("Add module declaration for '{}'", module_name))
             .description("Declare the module to make it accessible")
-            .code(format!("mod {};", module_name))
+            .code(format!("module {};", module_name))
             .applicability(Applicability::Recommended)
             .build()
     }

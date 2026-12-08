@@ -232,7 +232,8 @@ fn test_syntax_fix_indentation() {
 fn test_syntax_add_module_declaration() {
     let suggestion = SyntaxSuggestionTemplates::add_module_declaration("utils");
     assert!(suggestion.title().contains("module"));
-    assert!(suggestion.code().contains("mod utils;"));
+    assert!(suggestion.code().contains("module utils;"));
+    assert!(!suggestion.code().contains("mod "));
 }
 
 #[test]
@@ -258,9 +259,9 @@ fn test_perf_use_iterator() {
 
 #[test]
 fn test_perf_use_with_capacity() {
-    let suggestion = PerformanceSuggestionTemplates::use_with_capacity("Vec", "expected_size");
+    let suggestion = PerformanceSuggestionTemplates::use_with_capacity("List", "expected_size");
     assert!(suggestion.title().contains("capacity"));
-    assert!(suggestion.code().contains("with_capacity"));
+    assert!(suggestion.code().contains("List.with_capacity(expected_size)"));
 }
 
 #[test]
@@ -340,9 +341,90 @@ fn test_suggestion_multiple_snippets() {
 
 #[test]
 fn test_templates_use_safe_method() {
-    let suggestion = templates::use_safe_method("get", "Returns Option instead of panicking");
+    let suggestion = templates::use_safe_method("get", "Returns Maybe instead of panicking");
     assert!(suggestion.title().contains("get"));
     assert!(suggestion.code().contains(".get()"));
+}
+
+#[test]
+fn test_templates_add_assertion_uses_verum_syntax() {
+    let suggestion = templates::add_assertion("x > 0", "must be positive");
+    assert_eq!(suggestion.code(), "assert(x > 0, \"must be positive\");");
+    assert!(!suggestion.code().contains("assert!"));
+}
+
+#[test]
+fn test_templates_mock_context_uses_verum_test_attribute() {
+    let suggestion = templates::mock_context_for_testing("Database");
+    assert!(suggestion.code().contains("@test"));
+    assert!(suggestion.code().contains("provide Database = MockDatabase.new();"));
+    assert!(!suggestion.code().contains("#[test]"));
+    assert!(!suggestion.code().contains("::"));
+}
+
+#[test]
+fn test_refinement_and_try_and_capability_diagnostics_use_verum_syntax() {
+    use verum_common::{List, Text};
+    use verum_common::span::LineColSpan;
+    use verum_diagnostics::{
+        CapabilityNotProvidedError, SubContextNotFoundError, e0203_result_type_mismatch,
+        e0204_multiple_conversion_paths, refinement_error::common,
+    };
+
+    let span = LineColSpan::new("test.vr", 1, 1, 10);
+
+    let bounds = common::bounds_check_violation("items", "i", "5", "3", span.clone());
+    let bounds_descs: Vec<&str> = bounds
+        .suggestions
+        .iter()
+        .filter_map(|s| s.description())
+        .collect();
+    assert!(bounds_descs.iter().any(|d| d.contains("List.get()") && d.contains("Maybe<T>")));
+    assert!(bounds_descs.iter().all(|d| !d.contains("Vec::") && !d.contains("Option<")));
+
+    let div0 = common::division_by_zero("d", "0", span.clone());
+    let div0_descs: Vec<&str> = div0
+        .suggestions
+        .iter()
+        .filter_map(|s| s.description())
+        .collect();
+    assert!(div0_descs.iter().any(|d| d.contains("Maybe<T>")));
+    assert!(div0_descs.iter().all(|d| !d.contains("Option<")));
+
+    let e0203 = e0203_result_type_mismatch(
+        span.clone(),
+        &Text::from("IoError"),
+        &Text::from("AppError"),
+        span.clone(),
+        None,
+    );
+    let e0203_helps: Vec<&str> = e0203.helps().iter().map(|h| h.message.as_str()).collect();
+    assert!(e0203_helps.iter().any(|h| h.contains("Self.Io(err)")));
+    assert!(e0203_helps.iter().any(|h| h.contains("AppError.from")));
+    assert!(e0203_helps.iter().all(|h| !h.contains("::")));
+
+    let e0204 = e0204_multiple_conversion_paths(
+        span.clone(),
+        &Text::from("ErrorA"),
+        &Text::from("AppError"),
+        &List::from(vec![Text::from("ErrorA -> AppError (direct)")]),
+    );
+    let e0204_helps: Vec<&str> = e0204.helps().iter().map(|h| h.message.as_str()).collect();
+    assert!(e0204_helps.iter().any(|h| h.contains("AppError.from(e)")));
+    assert!(e0204_helps.iter().all(|h| !h.contains("::")));
+
+    let e0307 = SubContextNotFoundError::new("Database", "Execut", span.clone())
+        .with_available_sub_contexts(vec!["Query".into(), "Execute".into()].into())
+        .build();
+    let e0307_helps: Vec<&str> = e0307.helps().iter().map(|h| h.message.as_str()).collect();
+    assert!(e0307_helps.iter().any(|h| h.contains("Database.Execute")));
+    assert!(e0307_helps.iter().all(|h| !h.contains("::")));
+
+    let e0308 = CapabilityNotProvidedError::new("FileSystem.Read", span)
+        .with_function_name("read_file")
+        .build();
+    let e0308_helps: Vec<&str> = e0308.helps().iter().map(|h| h.message.as_str()).collect();
+    assert!(e0308_helps.iter().any(|h| h.contains("provide FileSystem = RealFileSystem.new();")));
 }
 
 #[test]

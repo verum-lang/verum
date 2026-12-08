@@ -964,13 +964,13 @@ impl<'a> RecursiveParser<'a> {
         // Parse parameter names
         let mut params = Vec::new();
         if !self.stream.check(&TokenKind::Pipe) {
-            let name = self.consume_ident()?;
             let name_span = self.stream.current_span();
+            let name = self.consume_ident()?;
             params.push(Ident::new(name, name_span));
 
             while self.stream.consume(&TokenKind::Comma).is_some() {
-                let name = self.consume_ident()?;
                 let name_span = self.stream.current_span();
+                let name = self.consume_ident()?;
                 params.push(Ident::new(name, name_span));
             }
         }
@@ -998,8 +998,8 @@ impl<'a> RecursiveParser<'a> {
         self.stream.expect(TokenKind::At)?;
 
         // Parse the meta type name
-        let name = self.consume_ident()?;
         let name_span = self.stream.current_span();
+        let name = self.consume_ident()?;
 
         let span = self.stream.make_span(start_pos);
 
@@ -1038,8 +1038,8 @@ impl<'a> RecursiveParser<'a> {
             let field_start = self.stream.position();
 
             // Parse field name
-            let name = self.consume_ident_or_keyword()?;
             let name_span = self.stream.current_span();
+            let name = self.consume_ident_or_keyword()?;
 
             // Expect colon
             self.stream.expect(TokenKind::Colon)?;
@@ -1173,8 +1173,8 @@ impl<'a> RecursiveParser<'a> {
                 kind: TokenKind::Ident(_),
                 ..
             }) => {
-                let var_name = self.consume_ident()?;
                 let var_span = self.stream.current_span();
+                let var_name = self.consume_ident()?;
                 Ok(UniverseLevelExpr::Variable(Ident::new(var_name, var_span)))
             }
             _ => Err(ParseError::invalid_syntax(
@@ -1342,8 +1342,8 @@ impl<'a> RecursiveParser<'a> {
         self.stream.advance();
 
         // Parse the type parameter name: T
-        let name = self.consume_ident()?;
         let name_span = self.stream.current_span();
+        let name = self.consume_ident()?;
         let name_ident = Ident::new(name, name_span);
 
         // E098: Check for missing colon - if next is an identifier, it should be preceded by colon
@@ -2133,8 +2133,8 @@ impl<'a> RecursiveParser<'a> {
         {
             self.stream.advance(); // consume '.'
             // Parse the associated type name
-            let assoc_name = self.consume_ident()?;
             let assoc_span = self.stream.current_span();
+            let assoc_name = self.consume_ident()?;
             let assoc_ident = Ident::new(assoc_name, assoc_span);
 
             // Create a Qualified type: Self.Item
@@ -2641,8 +2641,8 @@ impl<'a> RecursiveParser<'a> {
             if self.stream.check(&TokenKind::Pipe) {
                 self.stream.expect(TokenKind::Pipe)?;
                 // Allow keywords like `result` as lambda parameter names
-                let name = self.consume_ident_or_keyword()?;
                 let name_span = self.stream.current_span();
+                let name = self.consume_ident_or_keyword()?;
                 self.stream.expect(TokenKind::Pipe)?;
 
                 let expr = self.parse_expr()?;
@@ -2966,8 +2966,8 @@ impl<'a> RecursiveParser<'a> {
         // Enables higher-order functions to propagate contexts from callbacks
         // Example: fn map<T, U, using C>(iter: I, f: fn(T) -> U using C) -> MapIter using C
         if self.stream.consume(&TokenKind::Using).is_some() {
-            let name = self.consume_ident()?;
             let name_span = self.stream.current_span();
+            let name = self.consume_ident()?;
             if is_implicit {
                 self.stream.expect(TokenKind::RBrace)?;
             }
@@ -2994,8 +2994,8 @@ impl<'a> RecursiveParser<'a> {
         {
             // Consume the contextual 'universe' keyword
             self.stream.advance();
-            let name = self.consume_ident()?;
             let name_span = self.stream.current_span();
+            let name = self.consume_ident()?;
             if is_implicit {
                 self.stream.expect(TokenKind::RBrace)?;
             }
@@ -3037,8 +3037,8 @@ impl<'a> RecursiveParser<'a> {
         // Also handles HKT syntax: F<_> where F is a type constructor
         if self.is_ident() {
             let checkpoint = self.stream.position();
-            let name = self.consume_ident()?;
             let name_span = self.stream.current_span();
+            let name = self.consume_ident()?;
 
             // Check for HKT syntax: F<_> or F<_, _>
             // This declares a type parameter that is itself a type constructor
@@ -3304,8 +3304,8 @@ impl<'a> RecursiveParser<'a> {
 
         // const N: Type (deprecated - use meta instead)
         if self.stream.consume(&TokenKind::Const).is_some() {
-            let name = self.consume_ident()?;
             let name_span = self.stream.current_span();
+            let name = self.consume_ident()?;
 
             self.stream.expect(TokenKind::Colon)?;
             let ty = self.parse_type()?;
@@ -3701,8 +3701,8 @@ impl<'a> RecursiveParser<'a> {
         let start_pos = self.stream.position();
 
         // Parse the associated type name
-        let name_text = self.consume_ident()?;
         let name_span = self.stream.current_span();
+        let name_text = self.consume_ident()?;
         let name = Ident::new(name_text, name_span);
 
         // Expect '='
