@@ -13409,12 +13409,34 @@ impl VbcCodegen {
                 id, linkage: owned_key.clone(), receiver: self.current_impl_receiver.as_ref().map(|receiver| receiver.ty.clone()), declaration: func.span,
             });
         }
+        const EXTERN_SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
+        let is_real = info.id.0 < EXTERN_SENTINEL_THRESHOLD;
+        let existing_owned_id = self.ctx.lookup_function(&owned_key).map(|f| f.id.0);
+        let existing_reg_id = self.ctx.lookup_function(&registration_key).map(|f| f.id.0);
+        let owned_stub_held =
+            is_real && existing_owned_id.is_some_and(|id| id >= EXTERN_SENTINEL_THRESHOLD);
+        let reg_same_stub = owned_stub_held && existing_reg_id == existing_owned_id;
         if owned_key != registration_key {
             // Only the source declaration producer may assert this ownership.
             // Generic registry aliases/imports do not acquire the caller's owner.
-            self.ctx.register_function(owned_key, info.clone());
+            // A Stage 1..5 forward stub squatting this declaration's own qualified
+            // key must yield to the real local registration even while protocol-impl
+            // collection enables `prefer_existing_functions` to protect real
+            // inherent methods (mirroring the `stub_held` takeback in
+            // `register_function_in_source_scope`).
+            if owned_stub_held {
+                self.ctx
+                    .register_function_authoritative(owned_key, info.clone());
+            } else {
+                self.ctx.register_function(owned_key, info.clone());
+            }
         }
-        self.ctx.register_function(registration_key, info);
+        if reg_same_stub {
+            self.ctx
+                .register_function_authoritative(registration_key, info);
+        } else {
+            self.ctx.register_function(registration_key, info);
+        }
 
         Ok(id)
     }
@@ -24147,7 +24169,32 @@ impl VbcCodegen {
                     .ok_or_else(|| CodegenError::internal("callable source name has no string relocation"))?;
                 identity.lexical_parent = identity.lexical_parent.map(|parent| {
                     func_id_remap.get(&parent.0).copied().map(FunctionId)
-                        .ok_or_else(|| CodegenError::internal("callable lexical parent has no function relocation"))
+                        .ok_or_else(|| {
+                            let child_name = self.ctx.strings.get(func.descriptor.name.0 as usize)
+                                .map(String::as_str).unwrap_or("<unknown>");
+                            let child_origin = func.descriptor.origin_module
+                                .and_then(|s| self.ctx.strings.get(s.0 as usize))
+                                .map(String::as_str).unwrap_or("<none>");
+                            let parent_desc = self.declared_callable_descriptors.get(&parent);
+                            let parent_name = parent_desc
+                                .and_then(|d| self.ctx.strings.get(d.name.0 as usize))
+                                .map(String::as_str).unwrap_or("<undeclared>");
+                            let parent_origin = parent_desc
+                                .and_then(|d| d.origin_module)
+                                .and_then(|s| self.ctx.strings.get(s.0 as usize))
+                                .map(String::as_str).unwrap_or("<none>");
+                            let emitted_same_name: Vec<u32> = self.functions.iter()
+                                .filter(|f| self.ctx.strings.get(f.descriptor.name.0 as usize).map(String::as_str) == Some(parent_name))
+                                .map(|f| f.descriptor.id.0)
+                                .collect();
+                            CodegenError::internal(format!(
+                                "callable lexical parent has no function relocation \
+                                 (child=`{child_name}` id={} origin=`{child_origin}`, \
+                                 parent=`{parent_name}` id={} origin=`{parent_origin}`, \
+                                 emitted_same_parent_name={emitted_same_name:?})",
+                                func.descriptor.id.0, parent.0
+                            ))
+                        })
                 }).transpose()?;
             }
             // Remap function name_id from codegen index to module StringId (byte offset)

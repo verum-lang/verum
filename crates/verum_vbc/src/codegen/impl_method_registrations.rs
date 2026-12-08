@@ -183,13 +183,27 @@ impl VbcCodegen {
         let Some(methods) = self.impl_method_registrations.get(family) else {
             return Ok(None);
         };
-        if methods.len() < 2 {
+        if methods.is_empty() {
             return Ok(None);
         }
         let receiver = self
             .current_impl_receiver
             .as_ref()
             .map(|witness| &witness.ty);
+        if methods.len() == 1 {
+            let method = &methods[0];
+            if method.declaration == source.span
+                && method.receiver.as_ref() == receiver
+                && let Some(info) = self
+                    .ctx
+                    .lookup_function(&method.linkage)
+                    .filter(|info| info.id == method.id)
+                    .or_else(|| self.ctx.lookup_function_by_id(method.id))
+            {
+                return Ok(Some((method.linkage.clone(), info.clone())));
+            }
+            return Ok(None);
+        }
         let mut candidates = methods.iter().filter(|method| {
             method.declaration == source.span && method.receiver.as_ref() == receiver
         });

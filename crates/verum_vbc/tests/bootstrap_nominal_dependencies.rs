@@ -1537,3 +1537,192 @@ fn nested_helpers_in_sibling_and_imported_protocol_impls_keep_local_lexical_pare
     assert_eq!(vm.execute_function(run_both).unwrap().try_as_i64(), Some(42));
     assert_eq!(vm.execute_function(run_scoping).unwrap().try_as_i64(), Some(111));
 }
+
+#[test]
+fn protocol_impl_reclaims_stage1_stub_without_clobbering_real_inherent_or_foreign_alias() {
+    use verum_vbc::codegen::{FunctionInfo, ItemFailurePolicy};
+    use verum_vbc::interpreter::Interpreter;
+
+    let clone_proto = source(
+        "module core.base.protocols;
+         public type Clone is protocol {
+             fn clone(&self) -> Self;
+         };",
+    );
+    let prob_src = source(
+        "module core.action.monads.probability;
+         mount core.base.protocols.Clone;
+         public type Item is { public v: Int };
+         implement Clone for Item {
+             fn clone(&self) -> Item { Item { v: self.v } }
+         }
+         public type Probability<A> is { public weight: A };
+         implement<A: Clone> Clone for Probability<A> {
+             fn clone(&self) -> Probability<A> {
+                 fn clone_field_Probability_7_1231<Member: Clone>(@noescape member: &Member) -> Member {
+                     member.clone()
+                 }
+                 Probability { weight: clone_field_Probability_7_1231<A>(&self.weight) }
+             }
+         }
+         public fn run_prob() -> Int {
+             let p = Probability { weight: Item { v: 42 } };
+             p.clone().weight.v
+         }",
+    );
+
+    // Seed a Stage-1 forward stub for BOTH the owner-qualified key
+    // (`core.action.monads.probability.Probability.clone`, mirroring
+    // `collect_core_declaration_interfaces` in stdlib_bootstrap.rs) AND a
+    // distinct foreign canonical stub on a different bare type key (`List.clone`).
+    let stage1_prob_id = verum_vbc::FunctionId(verum_vbc::stub_ranges::STAGE1_BASE - 2957);
+    let stage1_foreign_list_id = verum_vbc::FunctionId(verum_vbc::stub_ranges::STAGE1_BASE - 10);
+    let make_stub = |id: verum_vbc::FunctionId, parent: &str| FunctionInfo {
+        has_source_body: true,
+        foreign_declaration: None,
+        callable_signature: None,
+        type_param_ids: Vec::new(),
+        explicit_type_param_ids: Vec::new(),
+        id,
+        param_count: 1,
+        param_names: vec!["self".to_string()],
+        param_type_names: Vec::new(),
+        is_async: false,
+        is_generator: false,
+        contexts: Vec::new(),
+        return_type: None,
+        yield_type: None,
+        intrinsic_name: None,
+        variant_tag: None,
+        parent_type_name: Some(parent.to_string()),
+        variant_payload_types: None,
+        is_partial_pattern: false,
+        takes_self_mut_ref: false,
+        return_type_name: Some(parent.to_string()),
+        return_type_inner: None,
+        is_const: false,
+        is_transparent_wrapper: false,
+        param_closure_return_type_names: Vec::new(),
+    };
+    let mut stubs = std::collections::HashMap::new();
+    stubs.insert(
+        "core.action.monads.probability.Probability.clone".to_string(),
+        make_stub(stage1_prob_id, "Probability"),
+    );
+    stubs.insert(
+        "Probability.clone".to_string(),
+        make_stub(stage1_prob_id, "Probability"),
+    );
+    stubs.insert(
+        "List.clone".to_string(),
+        make_stub(stage1_foreign_list_id, "List"),
+    );
+
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.action.monads"));
+    cg.import_functions(&stubs);
+    cg.collect_owned_unit_declarations(&[
+        ("core.base", &clone_proto),
+        ("core.action.monads", &prob_src),
+    ])
+    .expect("collect prob");
+    cg.compile_owned_unit_items(
+        &[
+            ("core.base", &clone_proto),
+            ("core.action.monads", &prob_src),
+        ],
+        ItemFailurePolicy::Strict,
+    )
+    .expect("compile prob");
+    let finalized = cg
+        .finalize_module_from_state()
+        .expect("Probability.clone must reclaim Stage-1 stub so nested helper lexical_parent relocates");
+    verum_vbc::callable_identity::validate_module(&finalized)
+        .expect("callable identity validation must succeed");
+
+    // Verify Probability.clone's nested helper points to a valid local Probability.clone,
+    // and neither Probability.clone nor its type.clone_fn retains the Stage-1 stub ID.
+    let helper = finalized
+        .functions
+        .iter()
+        .find(|f| {
+            f.declaration_identity.as_ref().is_some_and(|id| {
+                finalized.strings.get(id.source_name) == Some("clone_field_Probability_7_1231")
+            })
+        })
+        .expect("nested clone helper emitted");
+    let parent_id = helper
+        .declaration_identity
+        .as_ref()
+        .unwrap()
+        .lexical_parent
+        .expect("nested helper lexical parent");
+    let parent_fn = finalized
+        .get_function(parent_id)
+        .expect("relocated lexical parent must exist");
+    assert_eq!(
+        finalized.strings.get(parent_fn.name),
+        Some("core.action.monads.probability.Probability.clone")
+    );
+    assert!(
+        !verum_vbc::stub_ranges::is_stub_id(parent_fn.id.0),
+        "relocated parent id must not be a sentinel stub"
+    );
+
+    // Execute end-to-end in the interpreter.
+    let run_prob = finalized
+        .find_function_by_name("core.action.monads.probability.run_prob")
+        .expect("run_prob");
+    let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(finalized)).expect("vm");
+    assert_eq!(vm.execute_function(run_prob).unwrap().try_as_i64(), Some(42));
+
+    // Negative control 1: a REAL inherent method on a type MUST still outrank a
+    // subsequent protocol impl method under bare `<Type>.<method>`, AND a foreign
+    // module declaring a homonymous `List` MUST NOT overwrite a different module's
+    // canonical Stage-1 `List.clone` stub!
+    let control_src = source(
+        "module user.custom;
+         mount core.base.protocols.Clone;
+         public type Boxed is { public n: Int };
+         implement Boxed {
+             public fn clone(&self) -> Boxed { Boxed { n: self.n + 100 } }
+         }
+         implement Clone for Boxed {
+             fn clone(&self) -> Boxed { Boxed { n: self.n + 1 } }
+         }
+         public type List is { public n: Int };
+         implement Clone for List {
+             fn clone(&self) -> List { List { n: self.n } }
+         }
+         public fn run_inherent() -> Int {
+             let b = Boxed { n: 5 };
+             b.clone().n
+         }",
+    );
+    let mut ctrl_cg = VbcCodegen::with_config(CodegenConfig::new("user.custom"));
+    ctrl_cg.import_functions(&stubs);
+    ctrl_cg
+        .collect_owned_unit_declarations(&[("core.base", &clone_proto), ("user.custom", &control_src)])
+        .expect("collect control");
+    let exported = ctrl_cg.export_functions();
+    assert_eq!(
+        exported.get("List.clone").map(|f| f.id),
+        Some(stage1_foreign_list_id),
+        "homonymous non-canonical List must not steal canonical bare List.clone Stage-1 stub"
+    );
+    ctrl_cg
+        .compile_owned_unit_items(
+            &[("core.base", &clone_proto), ("user.custom", &control_src)],
+            ItemFailurePolicy::Strict,
+        )
+        .expect("compile control");
+    let ctrl_mod = ctrl_cg.finalize_module_from_state().expect("finalize control");
+    let run_inherent = ctrl_mod
+        .find_function_by_name("user.custom.run_inherent")
+        .expect("run_inherent");
+    let mut ctrl_vm = Interpreter::try_new_validated(std::sync::Arc::new(ctrl_mod)).expect("ctrl_vm");
+    assert_eq!(
+        ctrl_vm.execute_function(run_inherent).unwrap().try_as_i64(),
+        Some(105),
+        "real inherent Boxed.clone must retain precedence over protocol impl Clone for Boxed"
+    );
+}
