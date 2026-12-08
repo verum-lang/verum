@@ -6,131 +6,92 @@
 //!  τ : ε ∘ M ≃ A ∘ ε
 //! ```
 //!
-//! from Diakrisis Proposition 5.1 / Corollary 5.10 (ν = e ∘ ε). The
-//! kernel uses this rule as a structural witness that articulation
-//! depth and enactment depth are connected by the canonical
-//! biadjunction's transferred unit/counit.
+//! from Diakrisis Proposition 5.1 [C] / Corollary 5.10 [C] and MSFS
+//! Proposition `prop:perf-noncyclic-bc` (`(O-AC2)`). The kernel uses
+//! this rule as a structural witness that articulation depth and
+//! enactment depth are connected by the canonical intertwining.
 //!
-//! staging is documented in
-//! `docs/architecture/foundational-extensions.md` §1.7.
+//! ## Fail-closed soundness contract
+//!
+//! * [`check_eps_mu_coherence`] is **strictly fail-closed** (zero
+//!   silent admits): it returns `Ok(())` **only** when the coherence
+//!   square is genuinely proved in the kernel (reflexive identity
+//!   `lhs ≡_{βιδ} rhs`, or canonical identity-functor square
+//!   `(EpsilonOf(M_α), AlphaOf(EpsilonOf(α)))` with `M_α ≡_{βιδ} α`).
+//!   Passing necessary-only invariants (modal-depth preservation and
+//!   free-variable preservation) is **never** sufficient to return
+//!   `Ok(())`; unproven non-identity obligations are rejected with
+//!   [`KernelError::EpsMuNaturalityFailed`].
+//! * [`check_eps_mu_coherence_with_witness`] accepts non-identity `M`
+//!   **only** when the caller supplies a concrete
+//!   [`EpsMuCoherenceWitness`] whose path/intertwining proof terms
+//!   are re-checked by the LCF typing kernel ([`crate::verify_full`])
+//!   in addition to passing all necessary structural invariants.
+//! * [`check_eps_mu_coherence_v3_final`] is the audit-recording
+//!   bridge-admit facade (`Result<BridgeAudit, KernelError>`): proved
+//!   identity squares return an empty (decidable) [`BridgeAudit`],
+//!   while non-identity pairs clearing all necessary gates explicitly
+//!   record [`crate::diakrisis_bridge::BridgeId::EpsMuTauWitness`] so
+//!   downstream proof-honesty auditors observe the conditional
+//!   Diakrisis Prop 5.1 [C] / `(O-AC2)` / Axiom A-3 dependency.
 
-use verum_common::Text;
+use verum_common::{Heap, List, Text};
 
-use crate::depth::m_depth_omega;
+use crate::depth::{OrdinalDepth, m_depth_omega};
 use crate::diakrisis_bridge::{BridgeAudit, admit_eps_mu_tau_witness};
-use crate::support::{definitional_eq, free_vars};
-use crate::{CoreTerm, KernelError};
+use crate::support::{definitional_eq, definitional_eq_with_axioms, free_vars};
+use crate::{AxiomRegistry, Context, CoreTerm, KernelError};
 
-/// Naturality witness V0 → — `K-Eps-Mu` kernel rule.
-///
-/// V0 shipped a permissive skeleton accepting any
-/// `(EpsilonOf(_), AlphaOf(_))`. tightened the shape check. V2
-/// added modal-depth preservation. (this revision)
-/// adds two further necessary conditions, narrowing the gap to the
-/// full σ_α/π_α witness construction:
-///
-///  • `(EpsilonOf(M_α), AlphaOf(EpsilonOf(α)))` is the canonical
-///  naturality-square shape per Proposition 5.1 / Corollary 5.10.
-///
-///  • `(t, t)` (structurally equal) is the degenerate identity
-///  square — always accepted.
-///
-///  • Identity-functor sub-case (`m_alpha == α_rhs` structurally)
-///  accepts directly: identity naturality commutes trivially.
-///
-///  • For the non-identity-M case, V3 fires three gates, all
-///  **necessary** for the τ-witness to exist; if any fails we
-///  know no witness can exist and reject. Gate (a) — modal-depth
-///  preservation (V2-shipped): the natural equivalence τ is an
-///  (∞,1)-equivalence, hence depth-preserving;
-///  `m_depth_omega(M_α) ≠ m_depth_omega(α)` ⇒ reject. Gate (b)
-///  — free-variable preservation (): every 2-functor M in
-///  the diakrisis Axi-2 family preserves variable scope (M is
-///  not allowed to rename free variables, only to wrap existing
-///  term structure with metaisation), so `free_vars(M_α) ≠
-///  free_vars(α)` ⇒ reject; this catches the "M renames vars"
-///  failure class V2's depth check missed. Gate (c) —
-///  β-normalisation invariance (): the naturality square
-///  commutes up to β-equivalence; if `definitional_eq(M_α, α)`
-///  holds the M-action is a β-redex that normalises away — the
-///  identity sub-case extends to any term sharing a normal
-///  form. When all three gates pass, accepts;
-///  full *sufficient* witness construction (σ_α from Code_S
-///  morphism + π_α from Perform_{ε_math} naturality through
-///  axiom A-3) is the step still tracked under #181.
-///  rejects strictly more terms than V2 (every
-///  V2 reject stays rejected, plus terms clearing the depth
-///  gate but failing (b) or (c)).
-///
-///  • Any other pair (including `(EpsilonOf(_), AlphaOf(t))`
-///  where `t` is not an `EpsilonOf`) is rejected with
-///  `EpsMuNaturalityFailed`.
-///
-/// **Soundness**: each V3 gate is a logical consequence of the
-/// τ-witness existence; rejecting on any failure rejects no term
-/// that *could* have a witness — the rejection is one-sided. The
-/// sufficient construction will *not* widen this
-/// accept set; it will only *prove* sufficiency for the
-/// accept set.
-///
-/// **Completeness gap to V3-final**: still
-/// over-accepts on terms passing all three gates without admitting
-/// a Code_S/Perform_{ε_math} witness. The over-acceptance is
-/// confined to terms whose M-action is structurally consistent
-/// with naturality but whose witness construction blows up for
-/// type-theoretic reasons (e.g. positivity violations in the
-/// witness elaboration). will plug this remaining gap.
-///
-/// Decidability: is decidable in time linear in
-/// the term sizes plus the cost of `definitional_eq` (β-normal
-/// form computation, which is normalising-cache-backed —
-/// amortised constant after first normalise per term).
-pub fn check_eps_mu_coherence(
+/// Outcome of the structural + necessary-condition gates for `K-Eps-Mu`.
+enum EpsMuGateOutcome {
+    /// Proved directly inside the kernel without external witnesses
+    /// (reflexive square `lhs ≡_{βιδ} rhs` or canonical identity-functor
+    /// square with `M_α ≡_{βιδ} α`).
+    ProvedIdentity,
+    /// Canonical shape `(EpsilonOf(M_α), AlphaOf(EpsilonOf(α)))` passed
+    /// both necessary invariants (`md^ω` and `free_vars` match), but
+    /// `M_α` and `α` are NOT definitionally equal — requires either a
+    /// kernel-verified [`EpsMuCoherenceWitness`] or an explicit bridge
+    /// admit in [`BridgeAudit`].
+    NeedsWitness {
+        /// Shared ordinal modal depth `md^ω(M_α) = md^ω(α)`.
+        rank: OrdinalDepth,
+    },
+}
+
+/// Evaluate the structural shape and necessary-condition gates shared by
+/// [`check_eps_mu_coherence`], [`check_eps_mu_coherence_with_witness`],
+/// and [`check_eps_mu_coherence_v3_final`].
+fn check_eps_mu_necessary_gates(
     lhs: &CoreTerm,
     rhs: &CoreTerm,
     context: &str,
-) -> Result<(), KernelError> {
-    // Degenerate identity-naturality square: structural equality
-    // covers both the referential and the deep-equal case (CoreTerm
-    // derives PartialEq).
-    if lhs == rhs {
-        return Ok(());
+) -> Result<EpsMuGateOutcome, KernelError> {
+    // Degenerate reflexive naturality square: structural or β-/ι-/δ-equality.
+    if lhs == rhs || definitional_eq(lhs, rhs) {
+        return Ok(EpsMuGateOutcome::ProvedIdentity);
     }
+
     match (lhs, rhs) {
-        // Canonical naturality-square shape with the V1 tightening:
-        // the inner of `AlphaOf` must itself be an `EpsilonOf`. This
-        // catches malformed pairs like (EpsilonOf(_), AlphaOf(Var(_))).
+        // Canonical naturality-square shape:
+        //   (EpsilonOf(M_α), AlphaOf(EpsilonOf(α))).
         (CoreTerm::EpsilonOf(m_alpha), CoreTerm::AlphaOf(inner_rhs)) => {
             match inner_rhs.as_ref() {
                 CoreTerm::EpsilonOf(alpha_rhs) => {
-                    // sufficient witness: identity-functor case
-                    // (`M = id` ⇒ `M_α = α`). When `m_alpha == α_rhs`
-                    // structurally, the naturality square commutes
-                    // trivially.
-                    if m_alpha.as_ref() == alpha_rhs.as_ref() {
-                        return Ok(());
+                    // Identity-functor case (`M = id`, structural or up to
+                    // β-/ι-/δ-definitional equality).
+                    if m_alpha.as_ref() == alpha_rhs.as_ref()
+                        || definitional_eq(m_alpha.as_ref(), alpha_rhs.as_ref())
+                    {
+                        return Ok(EpsMuGateOutcome::ProvedIdentity);
                     }
 
-                    // gate (c): β-normalisation invariance.
-                    // Extends the identity sub-case from
-                    // structural equality to definitional equality,
-                    // catching M-actions that are β-redexes
-                    // normalising back to α.
-                    if definitional_eq(m_alpha.as_ref(), alpha_rhs.as_ref()) {
-                        return Ok(());
-                    }
-
-                    // V2 gate (a): modal-depth preservation
-                    // pre-condition. The natural equivalence
-                    // τ : ε ∘ M ≃ A ∘ ε is depth-preserving;
-                    // depth mismatch ⇒ no witness ⇒ reject.
+                    // Necessary gate (a): modal-depth preservation.
+                    // The natural equivalence τ : ε ∘ M ≃ A ∘ ε is depth-
+                    // preserving; depth mismatch ⇒ no witness ⇒ reject.
                     let lhs_rank = m_depth_omega(m_alpha.as_ref());
                     let rhs_rank = m_depth_omega(alpha_rhs.as_ref());
                     if lhs_rank != rhs_rank {
-                        // V2.5 — embed the depth mismatch in the
-                        // diagnostic context so callers can post-
-                        // mortem the rejection without re-running
-                        // m_depth_omega themselves.
                         return Err(KernelError::EpsMuNaturalityFailed {
                             context: Text::from(format!(
                                 "{}: depth mismatch md^ω(M_α)={} vs md^ω(α)={}",
@@ -141,24 +102,20 @@ pub fn check_eps_mu_coherence(
                         });
                     }
 
-                    // gate (b): free-variable preservation.
-                    // The Diakrisis Axi-2 2-functor M preserves
-                    // variable scope; introducing or removing
-                    // free variables would violate naturality.
-                    // BTreeSet equality is order-independent and
-                    // O(n log n) in the number of free names —
-                    // negligible relative to definitional_eq.
+                    // Necessary gate (b): free-variable preservation.
+                    // Every admissible 2-functor M preserves variable scope;
+                    // introducing or dropping free variables violates naturality.
                     let lhs_fvs = free_vars(m_alpha.as_ref());
                     let rhs_fvs = free_vars(alpha_rhs.as_ref());
                     if lhs_fvs != rhs_fvs {
-                        // Compute the asymmetric difference for the
-                        // diagnostic so the user can see exactly
-                        // which variables drifted. We sort + join
-                        // for stable output.
-                        let extra_lhs: Vec<&str> =
-                            lhs_fvs.difference(&rhs_fvs).map(|t| t.as_str()).collect();
-                        let extra_rhs: Vec<&str> =
-                            rhs_fvs.difference(&lhs_fvs).map(|t| t.as_str()).collect();
+                        let mut extra_lhs: List<&str> = List::new();
+                        for t in lhs_fvs.difference(&rhs_fvs) {
+                            extra_lhs.push(t.as_str());
+                        }
+                        let mut extra_rhs: List<&str> = List::new();
+                        for t in rhs_fvs.difference(&lhs_fvs) {
+                            extra_rhs.push(t.as_str());
+                        }
                         return Err(KernelError::EpsMuNaturalityFailed {
                             context: Text::from(format!(
                                 "{}: free-var mismatch — \
@@ -170,98 +127,244 @@ pub fn check_eps_mu_coherence(
                         });
                     }
 
-                    // All necessary conditions pass.
-                    // sufficient witness (σ_α / π_α) is
-                    // still pending (#181); accept conservatively.
-                    Ok(())
+                    // Necessary conditions hold, but coherence is NOT proved.
+                    Ok(EpsMuGateOutcome::NeedsWitness { rank: lhs_rank })
                 }
                 _ => Err(KernelError::EpsMuNaturalityFailed {
                     context: Text::from(context),
                 }),
             }
         }
-        // Anything else: V1 cannot certify; record the context.
         _ => Err(KernelError::EpsMuNaturalityFailed {
             context: Text::from(context),
         }),
     }
 }
 
+/// Fail-closed `K-Eps-Mu` kernel coherence checker (zero-admit surface).
+///
+/// Accepts **only** pairs whose naturality square is structurally or
+/// definitionally proved in the kernel:
+///
+///  * Reflexive square: `lhs == rhs` or `definitional_eq(lhs, rhs)`.
+///  * Canonical identity-functor square:
+///    `(EpsilonOf(M_α), AlphaOf(EpsilonOf(α)))` where `M_α == α` or
+///    `definitional_eq(M_α, α)`.
+///
+/// Rejects everything else with [`KernelError::EpsMuNaturalityFailed`]:
+///
+///  * Malformed square shapes (e.g. `(EpsilonOf(_), AlphaOf(Var(_)))`).
+///  * Modal-depth mismatches (`md^ω(M_α) ≠ md^ω(α)`).
+///  * Free-variable mismatches (`free_vars(M_α) ≠ free_vars(α)`).
+///  * Unproven non-identity pairs that clear necessary-only checks
+///    (depth + free vars) without a verified `τ`-witness. To certify a
+///    non-identity `M` in the kernel, supply a checked
+///    [`EpsMuCoherenceWitness`] to [`check_eps_mu_coherence_with_witness`].
+pub fn check_eps_mu_coherence(
+    lhs: &CoreTerm,
+    rhs: &CoreTerm,
+    context: &str,
+) -> Result<(), KernelError> {
+    match check_eps_mu_necessary_gates(lhs, rhs, context)? {
+        EpsMuGateOutcome::ProvedIdentity => Ok(()),
+        EpsMuGateOutcome::NeedsWitness { rank } => Err(KernelError::EpsMuNaturalityFailed {
+            context: Text::from(format!(
+                "{context}: unproven K-Eps-Mu naturality obligation — necessary checks \
+                 (md^ω={}, free_vars match) passed, but M_α and α are not definitionally \
+                 equal and no verified τ-witness (σ_α, π_α) was supplied \
+                 (Diakrisis Prop 5.1 [C] / MSFS O-AC2)",
+                rank.render(),
+            )),
+        }),
+    }
+}
+
+/// Explicit, kernel-verifiable witness for a `K-Eps-Mu` naturality
+/// square `τ_α : ε(M(α)) ≃ A(ε(α))` (Diakrisis Proposition 5.1 [C] /
+/// MSFS Proposition `prop:perf-noncyclic-bc` `(O-AC2)`).
+///
+/// Every proof term carried in this witness is re-checked by the LCF
+/// typing kernel ([`crate::verify_full`]) against the concrete path
+/// endpoints derived from `(lhs, rhs)` — no bare-boolean flags are
+/// trusted.
+#[derive(Debug, Clone, PartialEq)]
+pub enum EpsMuCoherenceWitness {
+    /// Direct LCF-checked path proof `proof_term : Path<carrier>(lhs, rhs)`.
+    CheckedPath {
+        /// Carrier type of the naturality path.
+        carrier: CoreTerm,
+        /// Proof term verified by [`crate::verify_full`] against
+        /// `PathTy { carrier, lhs, rhs }`.
+        proof_term: CoreTerm,
+    },
+    /// Non-cyclic `(O-AC2)` / Proposition 5.1 intertwining decomposition
+    /// `(M, σ_α, π_α)` for a canonical square
+    /// `(EpsilonOf(M_α), AlphaOf(EpsilonOf(α)))`:
+    ///
+    /// 1. `App(m_functor, α) ≡_{βιδ} M_α` (checked via
+    ///    [`definitional_eq_with_axioms`]),
+    /// 2. `sigma_alpha : Path<carrier>(EpsilonOf(App(m_functor, α)), perf_of_eps_alpha)`
+    ///    (checked via [`crate::verify_full`]),
+    /// 3. `pi_alpha : Path<carrier>(perf_of_eps_alpha, AlphaOf(EpsilonOf(α)))`
+    ///    (checked via [`crate::verify_full`]).
+    IntertwiningPair {
+        /// Carrier type shared by `σ_α` and `π_α`.
+        carrier: CoreTerm,
+        /// Explicit 2-functor term `M` satisfying `M(α) ≡_{βιδ} M_α`.
+        m_functor: CoreTerm,
+        /// Intermediate performance term `A_Perf(ε(α))`.
+        perf_of_eps_alpha: CoreTerm,
+        /// Checked proof term for `σ_α : Path<carrier>(ε(M(α)), A_Perf(ε(α)))`.
+        sigma_alpha: CoreTerm,
+        /// Checked proof term for `π_α : Path<carrier>(A_Perf(ε(α)), α(ε(α)))`.
+        pi_alpha: CoreTerm,
+    },
+}
+
+/// Verify a `K-Eps-Mu` coherence obligation using an explicit,
+/// LCF-checked [`EpsMuCoherenceWitness`].
+///
+/// Always enforces all necessary structural invariants first (canonical
+/// shape, modal-depth preservation, free-variable preservation), and
+/// then re-checks the supplied witness terms via [`crate::verify_full`]
+/// against `ctx` and `axioms`. Never accepts forged, ill-typed, or
+/// endpoint-mismatched witnesses.
+pub fn check_eps_mu_coherence_with_witness(
+    lhs: &CoreTerm,
+    rhs: &CoreTerm,
+    witness: &EpsMuCoherenceWitness,
+    ctx: &Context,
+    axioms: &AxiomRegistry,
+    context: &str,
+) -> Result<(), KernelError> {
+    // Necessary structural invariants must hold unconditionally, even
+    // when an external witness is presented.
+    let _ = check_eps_mu_necessary_gates(lhs, rhs, context)?;
+
+    match witness {
+        EpsMuCoherenceWitness::CheckedPath {
+            carrier,
+            proof_term,
+        } => {
+            let expected = CoreTerm::PathTy {
+                carrier: Heap::new(carrier.clone()),
+                lhs: Heap::new(lhs.clone()),
+                rhs: Heap::new(rhs.clone()),
+            };
+            crate::verify_full(ctx, proof_term, &expected, axioms).map_err(|err| {
+                KernelError::EpsMuNaturalityFailed {
+                    context: Text::from(format!(
+                        "{context}: CheckedPath τ-witness failed kernel verification: {err}"
+                    )),
+                }
+            })
+        }
+        EpsMuCoherenceWitness::IntertwiningPair {
+            carrier,
+            m_functor,
+            perf_of_eps_alpha,
+            sigma_alpha,
+            pi_alpha,
+        } => {
+            let (m_alpha, alpha_rhs) = match (lhs, rhs) {
+                (CoreTerm::EpsilonOf(m_alpha), CoreTerm::AlphaOf(inner_rhs)) => {
+                    match inner_rhs.as_ref() {
+                        CoreTerm::EpsilonOf(alpha_rhs) => (m_alpha.as_ref(), alpha_rhs.as_ref()),
+                        _ => {
+                            return Err(KernelError::EpsMuNaturalityFailed {
+                                context: Text::from(format!(
+                                    "{context}: IntertwiningPair requires canonical \
+                                     (EpsilonOf(M_α), AlphaOf(EpsilonOf(α))) shape"
+                                )),
+                            });
+                        }
+                    }
+                }
+                _ => {
+                    return Err(KernelError::EpsMuNaturalityFailed {
+                        context: Text::from(format!(
+                            "{context}: IntertwiningPair requires canonical \
+                             (EpsilonOf(M_α), AlphaOf(EpsilonOf(α))) shape"
+                        )),
+                    });
+                }
+            };
+
+            let applied = CoreTerm::App(Heap::new(m_functor.clone()), Heap::new(alpha_rhs.clone()));
+            if !definitional_eq_with_axioms(&applied, m_alpha, axioms) {
+                return Err(KernelError::EpsMuNaturalityFailed {
+                    context: Text::from(format!(
+                        "{context}: IntertwiningPair m_functor applied to α does not \
+                         definitionally equal M_α"
+                    )),
+                });
+            }
+
+            let sigma_expected = CoreTerm::PathTy {
+                carrier: Heap::new(carrier.clone()),
+                lhs: Heap::new(CoreTerm::EpsilonOf(Heap::new(applied))),
+                rhs: Heap::new(perf_of_eps_alpha.clone()),
+            };
+            crate::verify_full(ctx, sigma_alpha, &sigma_expected, axioms).map_err(|err| {
+                KernelError::EpsMuNaturalityFailed {
+                    context: Text::from(format!(
+                        "{context}: IntertwiningPair σ_α witness failed kernel verification: {err}"
+                    )),
+                }
+            })?;
+
+            let pi_expected = CoreTerm::PathTy {
+                carrier: Heap::new(carrier.clone()),
+                lhs: Heap::new(perf_of_eps_alpha.clone()),
+                rhs: Heap::new(CoreTerm::AlphaOf(Heap::new(CoreTerm::EpsilonOf(Heap::new(
+                    alpha_rhs.clone(),
+                ))))),
+            };
+            crate::verify_full(ctx, pi_alpha, &pi_expected, axioms).map_err(|err| {
+                KernelError::EpsMuNaturalityFailed {
+                    context: Text::from(format!(
+                        "{context}: IntertwiningPair π_α witness failed kernel verification: {err}"
+                    )),
+                }
+            })?;
+
+            Ok(())
+        }
+    }
+}
+
 // =============================================================================
-// V3-final: τ-witness construction with explicit Diakrisis A-3 bridge admit.
+// V3-final: audit-recording facade surfacing explicit Diakrisis A-3 admits.
 // =============================================================================
 
-/// naturality witness — the audit-trail-aware promotion of
-/// [`check_eps_mu_coherence`].
+/// Audit-trail-aware `K-Eps-Mu` bridge facade.
 ///
-/// decides necessary conditions structurally
-/// (depth preservation, free-variable preservation, β-normalisation
-/// invariance). additionally surfaces the σ_α / π_α
-/// sufficient-witness construction as an explicit
-/// [`crate::diakrisis_bridge::BridgeId::EpsMuTauWitness`] admit when
-/// the canonical naturality square is non-trivial — i.e. when the
-/// pair clears all gates but isn't structurally /
-/// β-equivalently the identity case.
+/// Whereas [`check_eps_mu_coherence`] is strictly fail-closed (rejecting
+/// unproven non-identity pairs with `Err`), `check_eps_mu_coherence_v3_final`
+/// returns a [`BridgeAudit`]:
 ///
-/// **Strictly stronger than V3-incremental**: every pair the V3-
-/// incremental algorithm admits is also admitted by with
-/// either an empty audit (identity / β-equivalent cases) or with a
-/// single `EpsMuTauWitness` admit recorded (non-identity cases that
-/// rely on Diakrisis A-3).
-///
-/// **Soundness invariant**: never widens V3-incremental's
-/// accept set — the bridge admit only documents WHICH witness
-/// construction is being relied on, not whether the rule fires. A
-/// pair that rejects (depth / free-var / β-norm
-/// gate failure) is rejected by too.
-///
-/// **V3 promotion path**: when Diakrisis A-3 lands as a structural
-/// algorithm (Code_S morphism + Perform_{ε_math} naturality),
-/// `admit_eps_mu_tau_witness`'s body is replaced with the actual
-/// witness computation. Every previously-admitted call site mutates
-/// from `audit = {EpsMuTauWitness}` to `audit = {}`, monotonically
-/// shrinking the trusted boundary.
+///  * Pairs proved inside the kernel (identity / `M = id` / β-equiv)
+///    return `Ok(audit)` with `audit.is_decidable() == true` (zero admits).
+///  * Non-identity canonical squares that clear all necessary gates
+///    (modal depth + free vars) without an in-kernel proof explicitly
+///    record [`crate::diakrisis_bridge::BridgeId::EpsMuTauWitness`]
+///    (`audit.is_decidable() == false`), surfacing reliance on
+///    Diakrisis Prop 5.1 [C] / `(O-AC2)` / Axiom A-3.
+///  * Any pair failing shape, depth, or free-variable gates is rejected
+///    with [`KernelError::EpsMuNaturalityFailed`].
 pub fn check_eps_mu_coherence_v3_final(
     lhs: &CoreTerm,
     rhs: &CoreTerm,
     context: &str,
 ) -> Result<BridgeAudit, KernelError> {
-    // Step 1: run gates. Any failure surfaces directly.
-    check_eps_mu_coherence(lhs, rhs, context)?;
-
-    // Step 2: classify the admitted pair to decide whether the
-    // sufficient-witness construction (σ_α / π_α) was needed.
-    let mut audit = BridgeAudit::new();
-
-    // Identity sub-case: structural equality on the entire pair, or
-    // canonical naturality-square shape with structurally-equal inner
-    // M_α and α_rhs. These are decidable without invoking A-3.
-    if lhs == rhs {
-        return Ok(audit);
-    }
-    if let (CoreTerm::EpsilonOf(m_alpha), CoreTerm::AlphaOf(inner_rhs)) = (lhs, rhs)
-        && let CoreTerm::EpsilonOf(alpha_rhs) = inner_rhs.as_ref()
-    {
-        // identity sub-case (structural).
-        if m_alpha.as_ref() == alpha_rhs.as_ref() {
-            return Ok(audit);
+    match check_eps_mu_necessary_gates(lhs, rhs, context)? {
+        EpsMuGateOutcome::ProvedIdentity => Ok(BridgeAudit::new()),
+        EpsMuGateOutcome::NeedsWitness { .. } => {
+            let mut audit = BridgeAudit::new();
+            admit_eps_mu_tau_witness(&mut audit, context, lhs);
+            Ok(audit)
         }
-        // gate (c) — β-equivalent identity sub-case.
-        if definitional_eq(m_alpha.as_ref(), alpha_rhs.as_ref()) {
-            return Ok(audit);
-        }
-        // Non-identity case: cleared all gates
-        // (depth + free-vars), but the σ_α / π_α witness
-        // construction itself is preprint-blocked. Record A-3.
-        admit_eps_mu_tau_witness(&mut audit, context, lhs);
-        return Ok(audit);
     }
-
-    // admitted via some path we don't recognise here
-    // — surface as A-3 admit conservatively (one-sided over-admit
-    // becomes one-sided over-record; safer than silent decidable).
-    admit_eps_mu_tau_witness(&mut audit, context, lhs);
-    Ok(audit)
 }
 
 #[cfg(test)]
@@ -412,6 +515,280 @@ mod v3_final_tests {
             audit1.admits()[0].context.as_str(),
             audit2.admits()[0].context.as_str(),
             "different contexts must produce distinct audit entries"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Fail-closed K-Eps-Mu soundness + LCF witness positive & negative controls
+    // -------------------------------------------------------------------------
+
+    #[test]
+    fn negative_control_check_eps_mu_coherence_rejects_unproven_same_depth_same_fvs() {
+        // Same modal depth (0) and identical free-variable set {F, x},
+        // yet App(F, x) and App(x, F) are NOT definitionally equal and
+        // carry NO coherence derivation. Fail-closed check_eps_mu_coherence
+        // MUST reject!
+        let m_alpha = CoreTerm::App(Heap::new(var("F")), Heap::new(var("x")));
+        let alpha_rhs = CoreTerm::App(Heap::new(var("x")), Heap::new(var("F")));
+        let lhs = eps(m_alpha);
+        let rhs = alpha(eps(alpha_rhs));
+
+        let err = check_eps_mu_coherence(&lhs, &rhs, "swapped-app")
+            .expect_err("unproven non-identity coherence must fail closed");
+        match err {
+            KernelError::EpsMuNaturalityFailed { context } => {
+                assert!(
+                    context.as_str().contains("unproven K-Eps-Mu naturality"),
+                    "diagnostic must state unproven obligation: {}",
+                    context
+                );
+            }
+            other => panic!("expected EpsMuNaturalityFailed, got {:?}", other),
+        }
+
+        // Also reject swapped Pair(a, b) vs Pair(b, a).
+        let lhs_pair = eps(CoreTerm::Pair(Heap::new(var("a")), Heap::new(var("b"))));
+        let rhs_pair = alpha(eps(CoreTerm::Pair(Heap::new(var("b")), Heap::new(var("a")))));
+        assert!(
+            check_eps_mu_coherence(&lhs_pair, &rhs_pair, "swapped-pair").is_err(),
+            "swapped Pair with matching depth/fvs must fail closed"
+        );
+
+        // Also reject matching modal depth > 0 with non-equivalent bodies.
+        let lhs_box = eps(CoreTerm::ModalBox(Heap::new(CoreTerm::App(
+            Heap::new(var("F")),
+            Heap::new(var("x")),
+        ))));
+        let rhs_box = alpha(eps(CoreTerm::ModalBox(Heap::new(CoreTerm::App(
+            Heap::new(var("x")),
+            Heap::new(var("F")),
+        )))));
+        assert!(
+            check_eps_mu_coherence(&lhs_box, &rhs_box, "modal-swapped-app").is_err(),
+            "depth-1 non-equivalent pair must fail closed"
+        );
+    }
+
+    #[test]
+    fn check_eps_mu_coherence_accepts_beta_reducible_identity() {
+        // M_α = (λy. y) α ≡_β α — genuine definitional identity square.
+        let a = var("α");
+        let beta_id_a = CoreTerm::App(
+            Heap::new(CoreTerm::Lam {
+                binder: Text::from("y"),
+                domain: Heap::new(CoreTerm::Universe(crate::UniverseLevel::Concrete(0))),
+                body: Heap::new(var("y")),
+            }),
+            Heap::new(a.clone()),
+        );
+        let lhs = eps(beta_id_a);
+        let rhs = alpha(eps(a));
+        assert!(check_eps_mu_coherence(&lhs, &rhs, "beta-identity").is_ok());
+    }
+
+    #[test]
+    fn check_eps_mu_coherence_with_checked_path_witness_positive_and_negative_controls() {
+        let u0 = CoreTerm::Universe(crate::UniverseLevel::Concrete(0));
+        let ty_a = var("A");
+        let a_to_a = CoreTerm::Pi {
+            binder: Text::from("_"),
+            domain: Heap::new(ty_a.clone()),
+            codomain: Heap::new(ty_a.clone()),
+        };
+
+        let m_alpha = CoreTerm::App(Heap::new(var("M")), Heap::new(var("x")));
+        let alpha_rhs = CoreTerm::App(Heap::new(var("x")), Heap::new(var("M")));
+        // Make both well-typed at A: M : A -> A, x : A, so let's use
+        // M_α = App(f, App(g, x)) and α = App(g, App(f, x)) where f, g : A -> A, x : A.
+        let _ = (m_alpha, alpha_rhs);
+        let fgx = CoreTerm::App(
+            Heap::new(var("f")),
+            Heap::new(CoreTerm::App(Heap::new(var("g")), Heap::new(var("x")))),
+        );
+        let gfx = CoreTerm::App(
+            Heap::new(var("g")),
+            Heap::new(CoreTerm::App(Heap::new(var("f")), Heap::new(var("x")))),
+        );
+        let lhs = eps(fgx);
+        let rhs = alpha(eps(gfx));
+
+        // Without witness, fail-closed check_eps_mu_coherence rejects.
+        assert!(check_eps_mu_coherence(&lhs, &rhs, "fgx-vs-gfx-unwitnessed").is_err());
+
+        let expected_path_ty = CoreTerm::PathTy {
+            carrier: Heap::new(ty_a.clone()),
+            lhs: Heap::new(lhs.clone()),
+            rhs: Heap::new(rhs.clone()),
+        };
+        let wrong_path_ty = CoreTerm::PathTy {
+            carrier: Heap::new(ty_a.clone()),
+            lhs: Heap::new(lhs.clone()),
+            rhs: Heap::new(lhs.clone()),
+        };
+
+        let ctx = Context::new()
+            .extend(Text::from("A"), u0)
+            .extend(Text::from("f"), a_to_a.clone())
+            .extend(Text::from("g"), a_to_a)
+            .extend(Text::from("x"), ty_a.clone())
+            .extend(Text::from("tau_valid"), expected_path_ty)
+            .extend(Text::from("tau_wrong_rhs"), wrong_path_ty);
+        let axioms = AxiomRegistry::new();
+
+        // Positive control: genuine LCF-checked path witness accepted.
+        let good = EpsMuCoherenceWitness::CheckedPath {
+            carrier: ty_a.clone(),
+            proof_term: var("tau_valid"),
+        };
+        assert!(
+            check_eps_mu_coherence_with_witness(&lhs, &rhs, &good, &ctx, &axioms, "good-witness")
+                .is_ok()
+        );
+
+        // Negative control 1: witness for wrong endpoints rejected.
+        let wrong_end = EpsMuCoherenceWitness::CheckedPath {
+            carrier: ty_a.clone(),
+            proof_term: var("tau_wrong_rhs"),
+        };
+        assert!(
+            check_eps_mu_coherence_with_witness(
+                &lhs,
+                &rhs,
+                &wrong_end,
+                &ctx,
+                &axioms,
+                "wrong-endpoints"
+            )
+            .is_err()
+        );
+
+        // Negative control 2: forged Refl(lhs) when lhs != rhs rejected.
+        let forged_refl = EpsMuCoherenceWitness::CheckedPath {
+            carrier: ty_a.clone(),
+            proof_term: CoreTerm::Refl(Heap::new(lhs.clone())),
+        };
+        assert!(
+            check_eps_mu_coherence_with_witness(
+                &lhs,
+                &rhs,
+                &forged_refl,
+                &ctx,
+                &axioms,
+                "forged-refl"
+            )
+            .is_err()
+        );
+
+        // Negative control 3: unbound witness term rejected.
+        let unbound = EpsMuCoherenceWitness::CheckedPath {
+            carrier: ty_a,
+            proof_term: var("nonexistent_proof"),
+        };
+        assert!(
+            check_eps_mu_coherence_with_witness(&lhs, &rhs, &unbound, &ctx, &axioms, "unbound")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn check_eps_mu_coherence_with_intertwining_pair_witness_positive_and_negative_controls() {
+        let u0 = CoreTerm::Universe(crate::UniverseLevel::Concrete(0));
+        let ty_a = var("A");
+        let a_to_a = CoreTerm::Pi {
+            binder: Text::from("_"),
+            domain: Heap::new(ty_a.clone()),
+            codomain: Heap::new(ty_a.clone()),
+        };
+
+        // Choose m_functor = λz:A. f(z), α = f(x) vs M_α = f(f(x)) — same depth (0),
+        // same free vars {f, x}, non-identical!
+        let fx = CoreTerm::App(Heap::new(var("f")), Heap::new(var("x")));
+        let ffx = CoreTerm::App(Heap::new(var("f")), Heap::new(fx.clone()));
+        let m_functor = CoreTerm::Lam {
+            binder: Text::from("z"),
+            domain: Heap::new(ty_a.clone()),
+            body: Heap::new(CoreTerm::App(Heap::new(var("f")), Heap::new(var("z")))),
+        };
+        let lhs = eps(ffx);
+        let rhs = alpha(eps(fx.clone()));
+        let perf_mid = CoreTerm::App(Heap::new(var("A_perf")), Heap::new(eps(fx.clone())));
+
+        let applied_m_alpha = CoreTerm::App(Heap::new(m_functor.clone()), Heap::new(fx.clone()));
+        let sigma_ty = CoreTerm::PathTy {
+            carrier: Heap::new(ty_a.clone()),
+            lhs: Heap::new(eps(applied_m_alpha)),
+            rhs: Heap::new(perf_mid.clone()),
+        };
+        let pi_ty = CoreTerm::PathTy {
+            carrier: Heap::new(ty_a.clone()),
+            lhs: Heap::new(perf_mid.clone()),
+            rhs: Heap::new(rhs.clone()),
+        };
+
+        let ctx = Context::new()
+            .extend(Text::from("A"), u0)
+            .extend(Text::from("f"), a_to_a.clone())
+            .extend(Text::from("A_perf"), a_to_a)
+            .extend(Text::from("x"), ty_a.clone())
+            .extend(Text::from("sigma_ok"), sigma_ty)
+            .extend(Text::from("pi_ok"), pi_ty);
+        let axioms = AxiomRegistry::new();
+
+        // Positive control: valid (M, σ_α, π_α) intertwining witness accepted.
+        let good_pair = EpsMuCoherenceWitness::IntertwiningPair {
+            carrier: ty_a.clone(),
+            m_functor: m_functor.clone(),
+            perf_of_eps_alpha: perf_mid.clone(),
+            sigma_alpha: var("sigma_ok"),
+            pi_alpha: var("pi_ok"),
+        };
+        assert!(
+            check_eps_mu_coherence_with_witness(
+                &lhs,
+                &rhs,
+                &good_pair,
+                &ctx,
+                &axioms,
+                "intertwining-ok"
+            )
+            .is_ok()
+        );
+
+        // Negative control 1: wrong m_functor (identity λz. z does not produce f(f(x))).
+        let bad_functor = EpsMuCoherenceWitness::IntertwiningPair {
+            carrier: ty_a.clone(),
+            m_functor: CoreTerm::Lam {
+                binder: Text::from("z"),
+                domain: Heap::new(ty_a.clone()),
+                body: Heap::new(var("z")),
+            },
+            perf_of_eps_alpha: perf_mid.clone(),
+            sigma_alpha: var("sigma_ok"),
+            pi_alpha: var("pi_ok"),
+        };
+        assert!(
+            check_eps_mu_coherence_with_witness(
+                &lhs,
+                &rhs,
+                &bad_functor,
+                &ctx,
+                &axioms,
+                "bad-functor"
+            )
+            .is_err()
+        );
+
+        // Negative control 2: swapped σ_α / π_α fails LCF check.
+        let swapped = EpsMuCoherenceWitness::IntertwiningPair {
+            carrier: ty_a,
+            m_functor,
+            perf_of_eps_alpha: perf_mid,
+            sigma_alpha: var("pi_ok"),
+            pi_alpha: var("sigma_ok"),
+        };
+        assert!(
+            check_eps_mu_coherence_with_witness(&lhs, &rhs, &swapped, &ctx, &axioms, "swapped")
+                .is_err()
         );
     }
 }

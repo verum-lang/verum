@@ -1,152 +1,246 @@
 //! `K-Round-Trip` kernel rule — OC/DC translation round-trip
-//! admission (Theorem 108.T / Theorem 16.10).
+//! admission (Theorem 108.T / Diakrisis Theorem 16.10 on `D_conv`).
 //!
 //! Pre-this-module the rule existed only as a `KernelRule::KRoundTrip`
 //! taxonomy entry (`proof_tree.rs:771`) at current stage with no actual
 //! rule logic. This module ships the admission gate for the
 //! identity-functor and definitional-equality cases that are the
-//! load-bearing instances for the AC/OC duality (MSFS Theorem 10.4)
-//! flagship reasoning.
+//! load-bearing instances for the AC/OC duality (MSFS §10 / Theorem
+//! `thm:ac-oc-duality`) flagship reasoning.
 //!
-//! ## What the rule certifies
+//! ## Pre-localization asymmetry (MSFS §10 Stage 1 / `ReifActAdjunction.lean`)
 //!
-//! Given an articulation `α : Articulation` (carried as a `CoreTerm`),
-//! `K-Round-Trip` certifies that
+//! Before localization at reflection morphisms `R_E`, the adjunction
+//! `ε ⊣ α` between theories and pointed reflective enactments is
+//! **strictly asymmetric**:
 //!
-//! ```text
-//!  canonicalise(inverse(translate(α))) ≡ canonicalise(α)
-//! ```
+//!  * **K-Adj-Unit (`α ∘ ε = id`, unconditional)** —
+//!    `AlphaOf(EpsilonOf(F)) → F` holds strictly for every `F`.
+//!  * **K-Adj-Counit (`ε ∘ α ≢ id` pre-localization)** —
+//!    `EpsilonOf(AlphaOf(E))` does **not** reduce to `E` for an
+//!    arbitrary enactment `E`, because the enactment fiber `α⁻¹(F)`
+//!    retains non-syntactic operational state and resource budgets
+//!    (`ReifActAdjunction.budgetedEnv_neither_unit_nor_counit_iso`).
+//!    Collapsing `EpsilonOf(AlphaOf(x)) → x` is sound **only** when:
+//!    1. `x` is structurally (up to β-/ι-/δ-normalization) a syntactic
+//!       self-enactment `EpsilonOf(F)` (where `ε(α(ε(F))) = ε(F)`
+//!       follows from `K-Adj-Unit`), or
+//!    2. an explicit Stage-2 [`LocalizationWitness`] certifies that `x`
+//!       is evaluated in the localized stack `E[R_E⁻¹]` (MSFS §10
+//!       Theorem `thm:ac-oc-duality` under `(O-AC1)–(O-AC4)` /
+//!       `ReifActAdjunction.localizationFactorIso`).
 //!
-//! holds — i.e. translating to the dual side and back, then
-//! canonicalising, recovers the same canonical class.
+//! ## Universal canonicalize (`D_conv` — Diakrisis Theorem 16.5 / 16.10)
 //!
-//! ## — identity-functor case
+//! Ships [`canonical_form`] (and witness-aware [`canonical_form_localized`]),
+//! a normalize-to-fixed-point algorithm that walks every `CoreTerm`
+//! constructor applying:
 //!
-//! When the articulation is a syntactic-self-enactment
-//! `epsilon(F)` (carried as `CoreTerm::EpsilonOf(F)`), the round-trip
-//! is literally identity:
-//!
-//! ```text
-//!  canonicalise(alpha(epsilon(epsilon(F))))
-//!  ≡ canonicalise(epsilon(F)) [K-Adj-Unit: α∘ε = id]
-//! ```
-//!
-//! admits this case via structural equality on the term shape.
-//!
-//! ## V1 (this version) — definitional-equality round-trip
-//!
-//! Extends V0 to admit any pair `(α, α')` whose β-/ι-/δ-normal forms
-//! coincide, using [`crate::support::definitional_eq`]. This catches
-//! M-actions that are β-redexes normalising back to the same
-//! articulation under the K-Adj-Unit/Counit definitional rules.
-//!
-//! ## Universal canonicalize — universal canonicalize with Diakrisis bridge admits
-//!
-//! ships [`canonical_form`], a normalize-to-fixed-point algorithm
-//! that walks every CoreTerm constructor applying:
-//!
-//!  * **K-Adj-Unit** — `AlphaOf(EpsilonOf(x)) → x`.
-//!  * **K-Adj-Counit** — `EpsilonOf(AlphaOf(x)) → x` (where
-//!  applicable on syntactic-self-enactments).
+//!  * **K-Adj-Unit** — `AlphaOf(EpsilonOf(x)) → x` (unconditional).
+//!  * **K-Adj-Counit (gated)** — `EpsilonOf(AlphaOf(x)) → x` **only**
+//!    when [`is_syntactic_self_enactment`] holds or a supplied
+//!    [`LocalizationWitness`] authorizes `x`.
 //!  * **K-Refine fold** — `Refine(Refine(B, p₁), p₂) → Refine(B,
-//!  p₁ ∧ p₂)` for nested refinements with identical binders.
+//!    p₁ ∧ p₂)` for nested refinements with identical or α-renamed binders.
 //!  * **K-Modal-Idem** — `ModalBox(ModalBox(x)) → ModalBox(x)`,
-//!  `ModalDiamond(ModalDiamond(x)) → ModalDiamond(x)` (S5).
+//!    `ModalDiamond(ModalDiamond(x)) → ModalDiamond(x)` (S5).
 //!  * **K-Cohesive-Idem** — `Shape(Shape(x)) → Shape(x)`,
-//!  `Flat(Flat(x)) → Flat(x)`, `Sharp(Sharp(x)) → Sharp(x)`.
+//!    `Flat(Flat(x)) → Flat(x)`, `Sharp(Sharp(x)) → Sharp(x)`.
 //!  * **K-β/η/ι/δ** — delegated to [`crate::support::normalize`].
 //!
-//! The full Diakrisis Theorem 16.10 confluence claim is preprint-
-//! blocked; V2 surfaces it as an explicit
+//! Decidable canonicalization holds strictly on the convergent
+//! fragment `D_conv` (Diakrisis Theorems 16.5 & 16.10; general
+//! `~_gauge` is undecidable per Theorem 16.7). Exhausting the
+//! iteration budget records an explicit
 //! [`crate::diakrisis_bridge::BridgeId::ConfluenceOfModalRewrite`]
-//! admit recorded in the [`BridgeAudit`] returned by
-//! [`check_round_trip_v2`]. Future work will discharge the bridge once the
-//! preprint result lands as a structural algorithm.
-//!
-//! Callers that need legacy -only behaviour keep using
-//! [`check_round_trip`]; callers that opt into V2's wider admit set
-//! pay the audit-trail introspection cost in exchange for accepting
-//! a substantially larger fragment.
+//! admit in [`BridgeAudit`].
 
 use verum_common::{Heap, Text};
 
 use crate::CoreTerm;
 use crate::KernelError;
 use crate::diakrisis_bridge::{BridgeAudit, admit_confluence_of_modal_rewrite};
-use crate::support::definitional_eq;
+use crate::support::{definitional_eq, normalize};
 
-/// `K-Round-Trip` admission rule ().
+/// Returns `true` iff `term` is (directly or after β-/ι-/δ-normalization)
+/// a syntactic self-enactment `EpsilonOf(F)` in the image of `ε`.
+///
+/// For any syntactic self-enactment `x = ε(F)`, `ε(α(x)) = ε(α(ε(F))) = ε(F) = x`
+/// holds strictly even before localization via `K-Adj-Unit` (`α ∘ ε = id`).
+/// Arbitrary enactments `E` (e.g. `Var("budgetedEnv")` with nontrivial
+/// operational fiber `K_act(E)`) return `false`.
+pub fn is_syntactic_self_enactment(term: &CoreTerm) -> bool {
+    if matches!(term, CoreTerm::EpsilonOf(_)) {
+        return true;
+    }
+    matches!(normalize(term), CoreTerm::EpsilonOf(_))
+}
+
+/// Explicit Stage-2 localization or syntactic-self justification
+/// permitting the `K-Adj-Counit` reduction `EpsilonOf(AlphaOf(x)) → x`
+/// for a specific enactment `x`.
+///
+/// Pre-localization (MSFS §10 Stage 1; `ReifActAdjunction.lean`),
+/// `ε ⊣ α` is strictly asymmetric: `α(ε(F)) = F` holds unconditionally,
+/// whereas `ε(α(E))` does **not** collapse to `E` unless `E` is either
+/// a syntactic self-enactment or explicitly localized in `E[R_E⁻¹]`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum LocalizationWitness {
+    /// `x` is (up to β-/ι-/δ-normalization) a syntactic self-enactment
+    /// `EpsilonOf(F)`. Checked structurally by [`is_syntactic_self_enactment`].
+    SyntacticSelf,
+    /// Explicit Stage-2 localization certificate (MSFS §10 Theorem
+    /// `thm:ac-oc-duality` under `(O-AC1)–(O-AC4)`, Pronk fractions
+    /// BF1–BF5, or `ReifActAdjunction.InvertsReifEquiv`) authorizing
+    /// counit inversion specifically for `target` (or a term
+    /// definitionally equal to `target`).
+    LocalizedEnactment {
+        /// Exact enactment term whose reflection counit is inverted.
+        target: CoreTerm,
+        /// Non-empty citation of the localization regime / theorem basis
+        /// (e.g. `"Pronk-BF1-BF5"` or `"MSFS-10.4-(O-AC1..4)"`).
+        localization_basis: Text,
+        /// Non-degenerate witness term exhibiting the counit inverse /
+        /// retraction in `E[R_E⁻¹]` (cannot be an empty variable or bare
+        /// unproved `PathTy` type formation).
+        counit_inverse_witness: CoreTerm,
+    },
+}
+
+impl LocalizationWitness {
+    /// Returns `true` iff this witness genuinely authorizes collapsing
+    /// `EpsilonOf(AlphaOf(candidate)) → candidate`.
+    pub fn authorizes(&self, candidate: &CoreTerm) -> bool {
+        match self {
+            LocalizationWitness::SyntacticSelf => is_syntactic_self_enactment(candidate),
+            LocalizationWitness::LocalizedEnactment {
+                target,
+                localization_basis,
+                counit_inverse_witness,
+            } => {
+                if localization_basis.trim().is_empty() {
+                    return false;
+                }
+                if matches!(counit_inverse_witness, CoreTerm::Var(name) if name.trim().is_empty())
+                    || matches!(counit_inverse_witness, CoreTerm::PathTy { .. })
+                {
+                    return false;
+                }
+                candidate == target || definitional_eq(candidate, target)
+            }
+        }
+    }
+}
+
+fn counit_authorized(payload: &CoreTerm, witness: Option<&LocalizationWitness>) -> bool {
+    is_syntactic_self_enactment(payload) || witness.is_some_and(|w| w.authorizes(payload))
+}
+
+fn matches_adj_unit(candidate: &CoreTerm, other: &CoreTerm) -> bool {
+    if let CoreTerm::AlphaOf(inner) = candidate
+        && let CoreTerm::EpsilonOf(payload) = inner.as_ref()
+    {
+        return payload.as_ref() == other || definitional_eq(payload.as_ref(), other);
+    }
+    false
+}
+
+fn matches_adj_counit(
+    candidate: &CoreTerm,
+    other: &CoreTerm,
+    witness: Option<&LocalizationWitness>,
+) -> bool {
+    if let CoreTerm::EpsilonOf(inner) = candidate
+        && let CoreTerm::AlphaOf(payload) = inner.as_ref()
+    {
+        if counit_authorized(payload.as_ref(), witness) {
+            return payload.as_ref() == other || definitional_eq(payload.as_ref(), other);
+        }
+    }
+    false
+}
+
+fn is_unlocalized_counit_pair(candidate: &CoreTerm, other: &CoreTerm) -> bool {
+    if let CoreTerm::EpsilonOf(inner) = candidate
+        && let CoreTerm::AlphaOf(payload) = inner.as_ref()
+    {
+        return payload.as_ref() == other || definitional_eq(payload.as_ref(), other);
+    }
+    false
+}
+
+/// `K-Round-Trip` admission rule (pre-localization Stage-1 safe).
 ///
 /// Accepts:
 ///
-///  * **V0 — identity sub-case.** `lhs == rhs` structurally — the
-///  trivial round-trip on a syntactic-self-enactment.
-///  * **V0 — `EpsilonOf` symmetric pair.** `lhs = EpsilonOf(F)` and
-///  `rhs = EpsilonOf(F)` with structurally-equal `F`.
-///  * **V0 — `AlphaOf(EpsilonOf(F))` ↔ identity.** When one side is
-///  `AlphaOf(EpsilonOf(F))` and the other is `F`, K-Adj-Unit
-///  ensures the round-trip is identity.
-///  * **V1 — definitional-equality round-trip.** `lhs` and `rhs`
-///  reduce to the same β-/ι-/δ-normal form.
+///  * **Structural identity.** `lhs == rhs`.
+///  * **K-Adj-Unit (`α ∘ ε = id`, unconditional).**
+///    `AlphaOf(EpsilonOf(F)) ↔ F` (up to β-/ι-/δ-definitional equality).
+///  * **K-Adj-Counit on syntactic self-enactments only.**
+///    `EpsilonOf(AlphaOf(x)) ↔ x` **only** when `x` satisfies
+///    [`is_syntactic_self_enactment`] (i.e. `x ≡ ε(F)`). Arbitrary
+///    enactments `E` are **rejected** in accordance with MSFS §10
+///    Stage 1 / `ReifActAdjunction.lean`; use
+///    [`check_round_trip_localized`] with an explicit
+///    [`LocalizationWitness`] for Stage-2 localized stacks.
+///  * **Definitional equality.** `definitional_eq(lhs, rhs)`.
 ///
 /// Rejects everything else with [`KernelError::RoundTripFailed`]
-/// tagged with `context`. Preprint-blocked: will extend the
-/// admit-set with the full canonicalize algorithm; are
-/// strictly necessary conditions, never silent-accept.
-///
-/// Context: typically a human-readable label describing the
-/// callsite (e.g. `"AC/OC duality at Theorem 10.4"`), surfaced in
-/// the rejection diagnostic.
+/// tagged with `context`.
 pub fn check_round_trip(lhs: &CoreTerm, rhs: &CoreTerm, context: &str) -> Result<(), KernelError> {
-    // V0 — structural equality fast-path. Catches the trivial
-    // `α == α` round-trip without invoking normalize.
+    check_round_trip_localized(lhs, rhs, None, context)
+}
+
+/// Witness-aware `K-Round-Trip` admission rule supporting Stage-2
+/// localized enactments via an optional [`LocalizationWitness`].
+///
+/// When `witness` is `None`, enforces pre-localization Stage-1
+/// asymmetry (`α ∘ ε = id` unconditionally; `ε ∘ α` collapses only on
+/// syntactic self-enactments). When `witness` is `Some(w)`, also
+/// permits `EpsilonOf(AlphaOf(x)) ↔ x` for targets authorized by `w`.
+pub fn check_round_trip_localized(
+    lhs: &CoreTerm,
+    rhs: &CoreTerm,
+    witness: Option<&LocalizationWitness>,
+    context: &str,
+) -> Result<(), KernelError> {
+    // V0 — structural equality fast-path.
     if lhs == rhs {
         return Ok(());
     }
 
-    // V0 — AlphaOf(EpsilonOf(x)) on one side ≡ x on the other side
-    // (K-Adj-Unit: α∘ε = id). Exact-shape match — no β-reduction.
-    match (lhs, rhs) {
-        (CoreTerm::AlphaOf(inner), other) | (other, CoreTerm::AlphaOf(inner)) => {
-            if let CoreTerm::EpsilonOf(payload) = inner.as_ref() {
-                if payload.as_ref() == other {
-                    return Ok(());
-                }
-                // lift on the inner: definitional equality.
-                if definitional_eq(payload.as_ref(), other) {
-                    return Ok(());
-                }
-            }
-        }
-        _ => {}
+    // V0 — K-Adj-Unit: AlphaOf(EpsilonOf(x)) ≡ x unconditionally
+    // (MSFS §10 Stage 1: α ∘ ε = id strictly). Checked symmetrically
+    // so both (AlphaOf(EpsilonOf(x)), x) and (x, AlphaOf(EpsilonOf(x)))
+    // work even when `x` itself starts with `AlphaOf`.
+    if matches_adj_unit(lhs, rhs) || matches_adj_unit(rhs, lhs) {
+        return Ok(());
     }
 
-    // V0 — EpsilonOf(AlphaOf(x)) on one side ≡ x on the other side
-    // for the IMAGE-of-syntactic-self case (K-Adj-Counit: ε∘α ≃ id
-    // on syntactic self-enactments). Exact shape + definitional.
-    match (lhs, rhs) {
-        (CoreTerm::EpsilonOf(inner), other) | (other, CoreTerm::EpsilonOf(inner)) => {
-            if let CoreTerm::AlphaOf(payload) = inner.as_ref() {
-                if payload.as_ref() == other {
-                    return Ok(());
-                }
-                if definitional_eq(payload.as_ref(), other) {
-                    return Ok(());
-                }
-            }
-        }
-        _ => {}
+    // V0 — K-Adj-Counit: EpsilonOf(AlphaOf(x)) ≡ x ONLY when `x` is
+    // a syntactic self-enactment (`is_syntactic_self_enactment(x)`)
+    // or explicitly authorized by a Stage-2 `LocalizationWitness`.
+    if matches_adj_counit(lhs, rhs, witness) || matches_adj_counit(rhs, lhs, witness) {
+        return Ok(());
     }
 
-    // V1 — definitional-equality round-trip. Catches β-/ι-/δ-equal
-    // pairs that aren't structurally identical. Same uniqueness-
-    // up-to-α invariant as `verify_full` (post-M-VVA Sub-2.3).
+    // V1 — definitional-equality round-trip (β-/ι-/δ-normal forms).
     if definitional_eq(lhs, rhs) {
         return Ok(());
     }
 
-    // V2-pending: universal canonicalize algorithm (Diakrisis 16.10).
-    // Until then the rule cannot certify non-identity round-trips.
+    // Give a specific diagnostic when rejecting an unlocalized
+    // pre-localization `ε(α(x)) ↔ x` collapse attempt.
+    if is_unlocalized_counit_pair(lhs, rhs) || is_unlocalized_counit_pair(rhs, lhs) {
+        return Err(KernelError::RoundTripFailed {
+            context: Text::from(format!(
+                "{context}: pre-localization K-Adj-Counit ε(α(x)) does not reduce to \
+                 arbitrary enactment x (MSFS §10 Stage 1 / ReifActAdjunction); \
+                 supply a syntactic self-enactment ε(F) or an explicit LocalizationWitness"
+            )),
+        });
+    }
+
     Err(KernelError::RoundTripFailed {
         context: Text::from(context),
     })
@@ -160,125 +254,130 @@ pub fn check_round_trip(lhs: &CoreTerm, rhs: &CoreTerm, context: &str) -> Result
 /// so that under typical kernel input the loop terminates in 4–6
 /// rounds; pathological adversarial input that bumps against this
 /// limit causes [`check_round_trip_v2`] to invoke the
-/// [`BridgeId::ConfluenceOfModalRewrite`] admit and surface a
-/// non-decidable audit trail.
+/// [`crate::diakrisis_bridge::BridgeId::ConfluenceOfModalRewrite`]
+/// admit and surface a non-decidable audit trail.
 const CANONICALIZE_ITERATION_BUDGET: u32 = 64;
 
-/// universal canonicalize: walk every CoreTerm constructor applying
-/// the K-rule rewrites, then β-/η-/ι-/δ-normalize via
-/// [`crate::support::normalize`], iterating until a fixed point or
-/// the iteration budget is exhausted.
+/// Universal canonicalize (pre-localization Stage-1 safe): walk every
+/// `CoreTerm` constructor applying the sound K-rule rewrites, then
+/// β-/η-/ι-/δ-normalize via [`crate::support::normalize`], iterating
+/// until a fixed point or the iteration budget is exhausted.
 ///
-/// The audit trail is mutated when a rewrite class can't be applied
-/// without invoking a `BridgeId` admit. A decidable run leaves the
-/// audit trail empty.
-///
-/// `context` is propagated into every bridge admit so external
-/// reporters can attribute admits back to a callsite.
+/// Respects pre-localization Stage-1 asymmetry: `AlphaOf(EpsilonOf(x))`
+/// collapses to `x` unconditionally (`K-Adj-Unit`), while
+/// `EpsilonOf(AlphaOf(x))` collapses ONLY when `x` is a syntactic
+/// self-enactment (`is_syntactic_self_enactment(x)`). Use
+/// [`canonical_form_localized`] to supply a Stage-2
+/// [`LocalizationWitness`].
 pub fn canonical_form(term: &CoreTerm, audit: &mut BridgeAudit, context: &str) -> CoreTerm {
+    canonical_form_localized(term, None, audit, context)
+}
+
+/// Witness-aware universal canonicalize supporting Stage-2 localized
+/// enactments via an optional [`LocalizationWitness`].
+pub fn canonical_form_localized(
+    term: &CoreTerm,
+    witness: Option<&LocalizationWitness>,
+    audit: &mut BridgeAudit,
+    context: &str,
+) -> CoreTerm {
     let mut current = term.clone();
     for _ in 0..CANONICALIZE_ITERATION_BUDGET {
-        let rewritten = rewrite_one_pass(&current, audit, context);
+        let rewritten = rewrite_one_pass(&current, witness, audit, context);
         let normalized = crate::support::normalize(&rewritten);
         if normalized == current {
             return normalized;
         }
         current = normalized;
     }
-    // Budget exhausted — admit the confluence bridge: under the
-    // Diakrisis 16.10 result, the iteration would converge; we
-    // record the admit and return whatever fixed-pointwise close-
-    // to-stable form we reached.
+    // Budget exhausted — admit the D_conv confluence bridge (Diakrisis
+    // Theorem 16.10): record the admit and return the reached form.
     admit_confluence_of_modal_rewrite(audit, context, &current)
 }
 
 /// Single rewrite pass over the entire term: applies every K-rule
-/// rewrite once at every position, returning the new term. Idempotent
-/// under composition with [`crate::support::normalize`] modulo the
-/// confluence bridge.
-fn rewrite_one_pass(term: &CoreTerm, audit: &mut BridgeAudit, context: &str) -> CoreTerm {
+/// rewrite once at every position, returning the new term.
+fn rewrite_one_pass(
+    term: &CoreTerm,
+    witness: Option<&LocalizationWitness>,
+    audit: &mut BridgeAudit,
+    context: &str,
+) -> CoreTerm {
     match term {
-        // K-Adj-Unit: AlphaOf(EpsilonOf(x)) → x.
+        // K-Adj-Unit (unconditional): AlphaOf(EpsilonOf(x)) → x.
         CoreTerm::AlphaOf(inner) => {
-            let inner_rw = rewrite_one_pass(inner.as_ref(), audit, context);
+            let inner_rw = rewrite_one_pass(inner.as_ref(), witness, audit, context);
             if let CoreTerm::EpsilonOf(payload) = &inner_rw {
-                return rewrite_one_pass(payload.as_ref(), audit, context);
+                return rewrite_one_pass(payload.as_ref(), witness, audit, context);
             }
             CoreTerm::AlphaOf(Heap::new(inner_rw))
         }
 
-        // K-Adj-Counit: EpsilonOf(AlphaOf(x)) → x.
+        // K-Adj-Counit (gated on syntactic self-enactment or explicit
+        // Stage-2 LocalizationWitness): EpsilonOf(AlphaOf(x)) → x ONLY
+        // when authorized. Arbitrary pre-localization enactments `E`
+        // retain their non-syntactic fiber and MUST NOT collapse.
         CoreTerm::EpsilonOf(inner) => {
-            let inner_rw = rewrite_one_pass(inner.as_ref(), audit, context);
-            if let CoreTerm::AlphaOf(payload) = &inner_rw {
-                return rewrite_one_pass(payload.as_ref(), audit, context);
+            let inner_rw = rewrite_one_pass(inner.as_ref(), witness, audit, context);
+            if let CoreTerm::AlphaOf(payload) = &inner_rw
+                && counit_authorized(payload.as_ref(), witness)
+            {
+                return rewrite_one_pass(payload.as_ref(), witness, audit, context);
             }
             CoreTerm::EpsilonOf(Heap::new(inner_rw))
         }
 
-        // K-Refine Refine fold (NEW, was stub):
-        //
-
-        //  Refine(Refine(B, x: p₁), y: p₂) → Refine(B, y: p₁[x↦y] ∧ p₂)
-        //
-
-        // Now decidable end-to-end via support::fold_refine_of_refine,
-        // which handles the alpha-rename when the inner and outer
-        // binders differ. Iteration to fixed point happens at the
-        // outer canonical_form layer — a K-level-N nested Refine
-        // collapses in N-1 outer iterations.
+        // K-Refine Refine fold:
+        //   Refine(Refine(B, x: p₁), y: p₂) → Refine(B, y: p₁[x↦y] ∧ p₂)
         CoreTerm::Refine {
             base,
             binder,
             predicate,
         } => {
-            let base_rw = rewrite_one_pass(base.as_ref(), audit, context);
-            let pred_rw = rewrite_one_pass(predicate.as_ref(), audit, context);
+            let base_rw = rewrite_one_pass(base.as_ref(), witness, audit, context);
+            let pred_rw = rewrite_one_pass(predicate.as_ref(), witness, audit, context);
             let candidate = CoreTerm::Refine {
                 base: Heap::new(base_rw),
                 binder: binder.clone(),
                 predicate: Heap::new(pred_rw),
             };
-            // Refine fold: if the rewritten base is itself a Refine, fuse.
             crate::support::fold_refine_of_refine(&candidate).unwrap_or(candidate)
         }
 
         // K-Modal-Idem (S5): ModalBox(ModalBox(x)) → ModalBox(x),
         // ModalDiamond(ModalDiamond(x)) → ModalDiamond(x).
         CoreTerm::ModalBox(inner) => {
-            let inner_rw = rewrite_one_pass(inner.as_ref(), audit, context);
+            let inner_rw = rewrite_one_pass(inner.as_ref(), witness, audit, context);
             if matches!(inner_rw, CoreTerm::ModalBox(_)) {
                 return inner_rw;
             }
             CoreTerm::ModalBox(Heap::new(inner_rw))
         }
         CoreTerm::ModalDiamond(inner) => {
-            let inner_rw = rewrite_one_pass(inner.as_ref(), audit, context);
+            let inner_rw = rewrite_one_pass(inner.as_ref(), witness, audit, context);
             if matches!(inner_rw, CoreTerm::ModalDiamond(_)) {
                 return inner_rw;
             }
             CoreTerm::ModalDiamond(Heap::new(inner_rw))
         }
 
-        // K-Cohesive-Idem: Shape/Flat/Sharp idempotency on their
-        // adjunction side. ∫∫ ≡ ∫, ♭♭ ≡ ♭, ♯♯ ≡ ♯ for the typical
-        // cohesive setup — Schreiber DCCT §3.1.
+        // K-Cohesive-Idem: ∫∫ ≡ ∫, ♭♭ ≡ ♭, ♯♯ ≡ ♯ — Schreiber DCCT §3.1.
         CoreTerm::Shape(inner) => {
-            let inner_rw = rewrite_one_pass(inner.as_ref(), audit, context);
+            let inner_rw = rewrite_one_pass(inner.as_ref(), witness, audit, context);
             if matches!(inner_rw, CoreTerm::Shape(_)) {
                 return inner_rw;
             }
             CoreTerm::Shape(Heap::new(inner_rw))
         }
         CoreTerm::Flat(inner) => {
-            let inner_rw = rewrite_one_pass(inner.as_ref(), audit, context);
+            let inner_rw = rewrite_one_pass(inner.as_ref(), witness, audit, context);
             if matches!(inner_rw, CoreTerm::Flat(_)) {
                 return inner_rw;
             }
             CoreTerm::Flat(Heap::new(inner_rw))
         }
         CoreTerm::Sharp(inner) => {
-            let inner_rw = rewrite_one_pass(inner.as_ref(), audit, context);
+            let inner_rw = rewrite_one_pass(inner.as_ref(), witness, audit, context);
             if matches!(inner_rw, CoreTerm::Sharp(_)) {
                 return inner_rw;
             }
@@ -288,8 +387,8 @@ fn rewrite_one_pass(term: &CoreTerm, audit: &mut BridgeAudit, context: &str) -> 
         // Recurse through compound constructors that don't have a
         // surface rewrite of their own.
         CoreTerm::App(f, a) => CoreTerm::App(
-            Heap::new(rewrite_one_pass(f.as_ref(), audit, context)),
-            Heap::new(rewrite_one_pass(a.as_ref(), audit, context)),
+            Heap::new(rewrite_one_pass(f.as_ref(), witness, audit, context)),
+            Heap::new(rewrite_one_pass(a.as_ref(), witness, audit, context)),
         ),
         CoreTerm::Pi {
             binder,
@@ -297,8 +396,8 @@ fn rewrite_one_pass(term: &CoreTerm, audit: &mut BridgeAudit, context: &str) -> 
             codomain,
         } => CoreTerm::Pi {
             binder: binder.clone(),
-            domain: Heap::new(rewrite_one_pass(domain.as_ref(), audit, context)),
-            codomain: Heap::new(rewrite_one_pass(codomain.as_ref(), audit, context)),
+            domain: Heap::new(rewrite_one_pass(domain.as_ref(), witness, audit, context)),
+            codomain: Heap::new(rewrite_one_pass(codomain.as_ref(), witness, audit, context)),
         },
         CoreTerm::Lam {
             binder,
@@ -306,8 +405,8 @@ fn rewrite_one_pass(term: &CoreTerm, audit: &mut BridgeAudit, context: &str) -> 
             body,
         } => CoreTerm::Lam {
             binder: binder.clone(),
-            domain: Heap::new(rewrite_one_pass(domain.as_ref(), audit, context)),
-            body: Heap::new(rewrite_one_pass(body.as_ref(), audit, context)),
+            domain: Heap::new(rewrite_one_pass(domain.as_ref(), witness, audit, context)),
+            body: Heap::new(rewrite_one_pass(body.as_ref(), witness, audit, context)),
         },
         CoreTerm::Sigma {
             binder,
@@ -315,22 +414,35 @@ fn rewrite_one_pass(term: &CoreTerm, audit: &mut BridgeAudit, context: &str) -> 
             snd_ty,
         } => CoreTerm::Sigma {
             binder: binder.clone(),
-            fst_ty: Heap::new(rewrite_one_pass(fst_ty.as_ref(), audit, context)),
-            snd_ty: Heap::new(rewrite_one_pass(snd_ty.as_ref(), audit, context)),
+            fst_ty: Heap::new(rewrite_one_pass(fst_ty.as_ref(), witness, audit, context)),
+            snd_ty: Heap::new(rewrite_one_pass(snd_ty.as_ref(), witness, audit, context)),
         },
         CoreTerm::Pair(a, b) => CoreTerm::Pair(
-            Heap::new(rewrite_one_pass(a.as_ref(), audit, context)),
-            Heap::new(rewrite_one_pass(b.as_ref(), audit, context)),
+            Heap::new(rewrite_one_pass(a.as_ref(), witness, audit, context)),
+            Heap::new(rewrite_one_pass(b.as_ref(), witness, audit, context)),
         ),
-        CoreTerm::Fst(p) => CoreTerm::Fst(Heap::new(rewrite_one_pass(p.as_ref(), audit, context))),
-        CoreTerm::Snd(p) => CoreTerm::Snd(Heap::new(rewrite_one_pass(p.as_ref(), audit, context))),
-        CoreTerm::Refl(t) => {
-            CoreTerm::Refl(Heap::new(rewrite_one_pass(t.as_ref(), audit, context)))
-        }
+        CoreTerm::Fst(p) => CoreTerm::Fst(Heap::new(rewrite_one_pass(
+            p.as_ref(),
+            witness,
+            audit,
+            context,
+        ))),
+        CoreTerm::Snd(p) => CoreTerm::Snd(Heap::new(rewrite_one_pass(
+            p.as_ref(),
+            witness,
+            audit,
+            context,
+        ))),
+        CoreTerm::Refl(t) => CoreTerm::Refl(Heap::new(rewrite_one_pass(
+            t.as_ref(),
+            witness,
+            audit,
+            context,
+        ))),
         CoreTerm::PathTy { carrier, lhs, rhs } => CoreTerm::PathTy {
-            carrier: Heap::new(rewrite_one_pass(carrier.as_ref(), audit, context)),
-            lhs: Heap::new(rewrite_one_pass(lhs.as_ref(), audit, context)),
-            rhs: Heap::new(rewrite_one_pass(rhs.as_ref(), audit, context)),
+            carrier: Heap::new(rewrite_one_pass(carrier.as_ref(), witness, audit, context)),
+            lhs: Heap::new(rewrite_one_pass(lhs.as_ref(), witness, audit, context)),
+            rhs: Heap::new(rewrite_one_pass(rhs.as_ref(), witness, audit, context)),
         },
 
         // Atomic constructors and unsupported variants pass through.
@@ -338,39 +450,44 @@ fn rewrite_one_pass(term: &CoreTerm, audit: &mut BridgeAudit, context: &str) -> 
     }
 }
 
-/// V2 round-trip: `canonical_form(lhs) ≡ canonical_form(rhs)` modulo
-/// the audit trail. Returns `Ok(audit)` on admission with the trail
-/// populated by every bridge admit invoked; `Err(...)` when even
-/// the universal algorithm can't admit the pair.
-///
-/// V2 is **strictly stronger** than [`check_round_trip`]: every pair
-/// the algorithm admits is also admitted by V2 with an empty
-/// audit trail. Pairs that admits but rejects produce a
-/// non-empty audit trail.
+/// V2 round-trip (pre-localization Stage-1 safe):
+/// `canonical_form(lhs) ≡ canonical_form(rhs)` modulo the audit trail.
+/// Returns `Ok(audit)` on admission with the trail populated by every
+/// bridge admit invoked; `Err(...)` when even the universal algorithm
+/// cannot admit the pair.
 pub fn check_round_trip_v2(
     lhs: &CoreTerm,
     rhs: &CoreTerm,
     context: &str,
 ) -> Result<BridgeAudit, KernelError> {
-    //  fast path: try the structural rules first; if they
-    // admit, the audit trail stays empty (decidable run).
-    if check_round_trip(lhs, rhs, context).is_ok() {
-        return Ok(BridgeAudit::new());
-    }
+    check_round_trip_v2_localized(lhs, rhs, None, context)
+}
 
-    // universal: canonicalize both sides and compare. Each side
-    // shares the audit trail so admits accumulate across the pair.
+/// Witness-aware V2 round-trip supporting Stage-2 localized enactments
+/// via an optional [`LocalizationWitness`].
+pub fn check_round_trip_v2_localized(
+    lhs: &CoreTerm,
+    rhs: &CoreTerm,
+    witness: Option<&LocalizationWitness>,
+    context: &str,
+) -> Result<BridgeAudit, KernelError> {
+    // Fast path: try structural / V1 rules first; if they admit, the
+    // audit trail stays empty (decidable run).
+    let fast_err = match check_round_trip_localized(lhs, rhs, witness, context) {
+        Ok(()) => return Ok(BridgeAudit::new()),
+        Err(err) => err,
+    };
+
+    // Universal canonicalize on both sides with shared audit trail.
     let mut audit = BridgeAudit::new();
-    let lhs_canon = canonical_form(lhs, &mut audit, context);
-    let rhs_canon = canonical_form(rhs, &mut audit, context);
+    let lhs_canon = canonical_form_localized(lhs, witness, &mut audit, context);
+    let rhs_canon = canonical_form_localized(rhs, witness, &mut audit, context);
 
     if lhs_canon == rhs_canon || definitional_eq(&lhs_canon, &rhs_canon) {
         return Ok(audit);
     }
 
-    Err(KernelError::RoundTripFailed {
-        context: Text::from(context),
-    })
+    Err(fast_err)
 }
 
 /// Diagnostic: enumerate all bridge admits that would be invoked
@@ -399,22 +516,170 @@ mod tests {
 
     #[test]
     fn round_trip_accepts_alpha_of_epsilon_of_x_vs_x() {
-        // AlphaOf(EpsilonOf(F)) ≡ F via K-Adj-Unit.
+        // AlphaOf(EpsilonOf(F)) ≡ F unconditionally via K-Adj-Unit (α ∘ ε = id).
         let f = var("F");
         let aef = CoreTerm::AlphaOf(Heap::new(CoreTerm::EpsilonOf(Heap::new(f.clone()))));
         assert!(check_round_trip(&aef, &f, "K-Adj-Unit").is_ok());
         // Symmetric: x on one side, AlphaOf(EpsilonOf(x)) on the other.
         assert!(check_round_trip(&f, &aef, "K-Adj-Unit symmetric").is_ok());
+        // Also symmetric when x itself starts with AlphaOf.
+        let ax = CoreTerm::AlphaOf(Heap::new(var("E")));
+        let aeax = CoreTerm::AlphaOf(Heap::new(CoreTerm::EpsilonOf(Heap::new(ax.clone()))));
+        assert!(check_round_trip(&ax, &aeax, "K-Adj-Unit nested AlphaOf").is_ok());
     }
 
     #[test]
-    fn round_trip_accepts_epsilon_of_alpha_of_x_vs_x() {
-        // EpsilonOf(AlphaOf(F)) ≡ F via K-Adj-Counit (on syntactic
-        // self-enactments).
-        let f = var("F");
-        let eaf = CoreTerm::EpsilonOf(Heap::new(CoreTerm::AlphaOf(Heap::new(f.clone()))));
-        assert!(check_round_trip(&eaf, &f, "K-Adj-Counit").is_ok());
-        assert!(check_round_trip(&f, &eaf, "K-Adj-Counit symmetric").is_ok());
+    fn round_trip_accepts_epsilon_of_alpha_of_syntactic_self_enactment() {
+        // EpsilonOf(AlphaOf(EpsilonOf(F))) ≡ EpsilonOf(F) holds strictly
+        // even pre-localization because x = EpsilonOf(F) is a syntactic
+        // self-enactment (α ∘ ε = id ⇒ ε(α(ε(F))) = ε(F)).
+        let syn_self = CoreTerm::EpsilonOf(Heap::new(var("F")));
+        let ea_syn = CoreTerm::EpsilonOf(Heap::new(CoreTerm::AlphaOf(Heap::new(
+            syn_self.clone(),
+        ))));
+        assert!(is_syntactic_self_enactment(&syn_self));
+        assert!(check_round_trip(&ea_syn, &syn_self, "K-Adj-Counit syn-self").is_ok());
+        assert!(check_round_trip(&syn_self, &ea_syn, "K-Adj-Counit syn-self sym").is_ok());
+
+        // β-reducible syntactic self-enactment: (λy. ε(y)) F ≡_β ε(F).
+        let beta_syn_self = CoreTerm::App(
+            Heap::new(CoreTerm::Lam {
+                binder: Text::from("y"),
+                domain: Heap::new(CoreTerm::Universe(crate::UniverseLevel::Concrete(0))),
+                body: Heap::new(CoreTerm::EpsilonOf(Heap::new(var("y")))),
+            }),
+            Heap::new(var("F")),
+        );
+        assert!(is_syntactic_self_enactment(&beta_syn_self));
+        let ea_beta_syn = CoreTerm::EpsilonOf(Heap::new(CoreTerm::AlphaOf(Heap::new(
+            beta_syn_self.clone(),
+        ))));
+        assert!(check_round_trip(&ea_beta_syn, &beta_syn_self, "β-syn-self").is_ok());
+        assert!(check_round_trip(&ea_beta_syn, &syn_self, "β-syn-self norm").is_ok());
+    }
+
+    #[test]
+    fn negative_control_round_trip_rejects_unlocalized_epsilon_of_alpha_of_arbitrary_enactment() {
+        // MSFS §10 Stage 1 / ReifActAdjunction.lean: pre-localization ε ⊣ α is
+        // strictly asymmetric. For an arbitrary enactment E (e.g. budgetedEnv
+        // carrying nontrivial operational fiber K_act(E)), ε(α(E)) MUST NOT
+        // collapse to E without an explicit Stage-2 LocalizationWitness!
+        let env = var("budgetedEnv");
+        assert!(!is_syntactic_self_enactment(&env));
+        let ea_env = CoreTerm::EpsilonOf(Heap::new(CoreTerm::AlphaOf(Heap::new(env.clone()))));
+
+        let err = check_round_trip(&ea_env, &env, "pre-loc-asymmetry")
+            .expect_err("unlocalized ε(α(E)) must NOT collapse to arbitrary E");
+        match err {
+            KernelError::RoundTripFailed { context } => {
+                assert!(
+                    context.as_str().contains("pre-localization"),
+                    "diagnostic must explain pre-localization asymmetry: {}",
+                    context
+                );
+            }
+            other => panic!("expected RoundTripFailed, got {:?}", other),
+        }
+
+        // Symmetric direction must ALSO reject.
+        assert!(
+            check_round_trip(&env, &ea_env, "pre-loc-asymmetry-sym").is_err(),
+            "symmetric unlocalized E vs ε(α(E)) must also reject"
+        );
+
+        // V2 universal canonicalize must ALSO reject unlocalized ε(α(E)) vs E.
+        assert!(
+            check_round_trip_v2(&ea_env, &env, "v2-pre-loc-asymmetry").is_err(),
+            "check_round_trip_v2 must NOT collapse unlocalized ε(α(E)) to E"
+        );
+
+        // Nested under App must ALSO reject.
+        let app_ea = CoreTerm::App(Heap::new(ea_env), Heap::new(var("x")));
+        let app_e = CoreTerm::App(Heap::new(env), Heap::new(var("x")));
+        assert!(
+            check_round_trip_v2(&app_ea, &app_e, "v2-nested-pre-loc").is_err(),
+            "nested unlocalized ε(α(E)) must NOT collapse inside App"
+        );
+    }
+
+    #[test]
+    fn round_trip_localized_accepts_valid_stage2_witness_and_rejects_invalid_ones() {
+        let env = var("budgetedEnv");
+        let ea_env = CoreTerm::EpsilonOf(Heap::new(CoreTerm::AlphaOf(Heap::new(env.clone()))));
+
+        // Valid Stage-2 LocalizationWitness for `budgetedEnv`.
+        let valid_witness = LocalizationWitness::LocalizedEnactment {
+            target: env.clone(),
+            localization_basis: Text::from("Pronk-BF1-BF5 / MSFS-10.4-(O-AC1..4)"),
+            counit_inverse_witness: var("retraction_r_budgetedEnv"),
+        };
+        assert!(
+            check_round_trip_localized(&ea_env, &env, Some(&valid_witness), "stage2-ok").is_ok()
+        );
+        assert!(
+            check_round_trip_localized(&env, &ea_env, Some(&valid_witness), "stage2-sym-ok")
+                .is_ok()
+        );
+        let audit =
+            check_round_trip_v2_localized(&ea_env, &env, Some(&valid_witness), "stage2-v2-ok")
+                .expect("valid Stage-2 witness must admit V2 localized round-trip");
+        assert!(audit.is_decidable());
+
+        // Negative control 1: SyntacticSelf witness does NOT authorize arbitrary E.
+        assert!(
+            check_round_trip_localized(
+                &ea_env,
+                &env,
+                Some(&LocalizationWitness::SyntacticSelf),
+                "syn-self-witness-on-arbitrary"
+            )
+            .is_err()
+        );
+
+        // Negative control 2: LocalizationWitness for OTHER enactment E2 must NOT authorize E.
+        let wrong_target = LocalizationWitness::LocalizedEnactment {
+            target: var("otherEnv"),
+            localization_basis: Text::from("Pronk-BF1-BF5"),
+            counit_inverse_witness: var("retraction_r_other"),
+        };
+        assert!(
+            check_round_trip_localized(&ea_env, &env, Some(&wrong_target), "wrong-target").is_err()
+        );
+
+        // Negative control 3: Empty localization_basis must be rejected.
+        let empty_basis = LocalizationWitness::LocalizedEnactment {
+            target: env.clone(),
+            localization_basis: Text::from("   "),
+            counit_inverse_witness: var("retraction_r"),
+        };
+        assert!(
+            check_round_trip_localized(&ea_env, &env, Some(&empty_basis), "empty-basis").is_err()
+        );
+
+        // Negative control 4: Blank witness term or bare PathTy must be rejected.
+        let blank_witness = LocalizationWitness::LocalizedEnactment {
+            target: env.clone(),
+            localization_basis: Text::from("Pronk-BF1-BF5"),
+            counit_inverse_witness: var(""),
+        };
+        assert!(
+            check_round_trip_localized(&ea_env, &env, Some(&blank_witness), "blank-witness")
+                .is_err()
+        );
+
+        let pathty_witness = LocalizationWitness::LocalizedEnactment {
+            target: env.clone(),
+            localization_basis: Text::from("Pronk-BF1-BF5"),
+            counit_inverse_witness: CoreTerm::PathTy {
+                carrier: Heap::new(var("ActEnv")),
+                lhs: Heap::new(ea_env.clone()),
+                rhs: Heap::new(env.clone()),
+            },
+        };
+        assert!(
+            check_round_trip_localized(&ea_env, &env, Some(&pathty_witness), "pathty-witness")
+                .is_err()
+        );
     }
 
     #[test]
@@ -469,14 +734,50 @@ mod tests {
     }
 
     #[test]
-    fn canonical_form_collapses_epsilon_alpha_pair() {
-        // canonical_form(EpsilonOf(AlphaOf(F))) → F (K-Adj-Counit).
-        let f = var("F");
-        let eaf = CoreTerm::EpsilonOf(Heap::new(CoreTerm::AlphaOf(Heap::new(f.clone()))));
+    fn canonical_form_preserves_unlocalized_epsilon_alpha_and_collapses_syntactic_self() {
+        // Negative control: for arbitrary E, canonical_form(EpsilonOf(AlphaOf(E)))
+        // MUST remain EpsilonOf(AlphaOf(E)) (pre-localization Stage-1 asymmetry).
+        let env = var("budgetedEnv");
+        let ea_env = CoreTerm::EpsilonOf(Heap::new(CoreTerm::AlphaOf(Heap::new(env.clone()))));
         let mut audit = BridgeAudit::new();
-        let canon = canonical_form(&eaf, &mut audit, "test");
-        assert_eq!(canon, f);
+        let canon = canonical_form(&ea_env, &mut audit, "pre-loc-canonical");
+        assert_eq!(
+            canon, ea_env,
+            "canonical_form must NOT collapse unlocalized ε(α(E)) to E"
+        );
         assert!(audit.is_decidable());
+
+        // Positive control 1: syntactic self-enactment ε(F) collapses
+        // ε(α(ε(F))) → ε(F) strictly via α ∘ ε = id.
+        let syn_self = CoreTerm::EpsilonOf(Heap::new(var("F")));
+        let ea_syn = CoreTerm::EpsilonOf(Heap::new(CoreTerm::AlphaOf(Heap::new(
+            syn_self.clone(),
+        ))));
+        let mut audit2 = BridgeAudit::new();
+        let canon_syn = canonical_form(&ea_syn, &mut audit2, "syn-self-canonical");
+        assert_eq!(canon_syn, syn_self);
+        assert!(audit2.is_decidable());
+
+        // Positive control 2: comonad idempotence ε(α(ε(α(E)))) → ε(α(E)) ≠ E.
+        let eaea = CoreTerm::EpsilonOf(Heap::new(CoreTerm::AlphaOf(Heap::new(ea_env.clone()))));
+        let mut audit3 = BridgeAudit::new();
+        let canon_comonad = canonical_form(&eaea, &mut audit3, "comonad-idempotence");
+        assert_eq!(
+            canon_comonad, ea_env,
+            "ε(α(ε(α(E)))) must simplify to ε(α(E)) via inner α∘ε = id without collapsing to E"
+        );
+        assert!(audit3.is_decidable());
+
+        // Positive control 3: explicit Stage-2 LocalizationWitness unlocks ε(α(E)) → E.
+        let witness = LocalizationWitness::LocalizedEnactment {
+            target: env.clone(),
+            localization_basis: Text::from("Pronk-BF1-BF5"),
+            counit_inverse_witness: var("retraction_r_E"),
+        };
+        let mut audit4 = BridgeAudit::new();
+        let canon_loc = canonical_form_localized(&ea_env, Some(&witness), &mut audit4, "loc-canon");
+        assert_eq!(canon_loc, env);
+        assert!(audit4.is_decidable());
     }
 
     #[test]

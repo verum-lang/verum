@@ -262,14 +262,15 @@ pub enum KernelError {
     /// `K-Round-Trip` — OC/DC translation round-trip equality
     /// rejected. The supplied articulation pair `(lhs, rhs)` does not
     /// satisfy `canonicalise(inverse(translate(α))) ≡ canonicalise(α)`
-    /// at any of the admit-set entries (structural equality,
-    /// `AlphaOf(EpsilonOf(_))`/`EpsilonOf(AlphaOf(_))` adjunction
-    /// shapes, or β-/ι-/δ-equivalence).
+    /// at any of the sound admit-set entries (structural equality,
+    /// unconditional `K-Adj-Unit` `AlphaOf(EpsilonOf(_))`, gated
+    /// `K-Adj-Counit` `EpsilonOf(AlphaOf(_))` on syntactic
+    /// self-enactments or with a Stage-2 `LocalizationWitness`, or
+    /// β-/ι-/δ-equivalence).
     ///
-    /// V2 (preprint-blocked on Diakrisis Theorem 16.10 algorithmic
-    /// content) will extend the admit-set with the full canonicalize
-    /// algorithm; until then non-identity round-trips need an
-    /// explicit framework axiom citation to be admitted.
+    /// Decidable canonicalization holds on the convergent fragment
+    /// `D_conv` (Diakrisis Theorems 16.5 / 16.10); general `~_gauge`
+    /// equivalence is undecidable outside `D_conv` (Theorem 16.7).
     #[error("kernel: K-Round-Trip equality failed: {context}")]
     RoundTripFailed {
         /// Human-readable context describing the AC/OC duality

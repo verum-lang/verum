@@ -220,34 +220,44 @@ pub use inductive::{
 pub mod depth;
 pub use depth::{OrdinalDepth, check_refine_omega, m_depth, m_depth_omega};
 
-/// K-Eps-Mu kernel rule — split . Hosts
-/// `check_eps_mu_coherence` with staging.
+/// K-Eps-Mu kernel rule — split . Hosts fail-closed
+/// `check_eps_mu_coherence`, LCF witness checker
+/// `check_eps_mu_coherence_with_witness`, and the audit-recording
+/// bridge facade `check_eps_mu_coherence_v3_final`.
 pub mod eps_mu;
-pub use eps_mu::{check_eps_mu_coherence, check_eps_mu_coherence_v3_final};
+pub use eps_mu::{
+    EpsMuCoherenceWitness, check_eps_mu_coherence, check_eps_mu_coherence_v3_final,
+    check_eps_mu_coherence_with_witness,
+};
 
 /// Categorical-coherence K-Universe-Ascent kernel rule + UniverseTier.
 /// Hosts `UniverseTier` enum + `check_universe_ascent`.
 pub mod universe_ascent;
 pub use universe_ascent::{UniverseTier, check_universe_ascent};
 
-/// `K-Round-Trip` kernel rule (/V2) — OC/DC translation round-trip
-/// admission for the AC/OC duality (MSFS Theorem 10.4 / Diakrisis
-/// 108.T / 16.10). Hosts `check_round_trip` covering identity
-/// (structural), K-Adj-Unit/Counit shapes, and β-/ι-/δ-equivalence
-/// cases. V2 `check_round_trip_v2` ships the universal canonicalize
-/// algorithm with explicit Diakrisis-16.10 bridge admits surfaced
-/// via `BridgeAudit`.
+/// `K-Round-Trip` kernel rule — OC/DC translation round-trip
+/// admission (MSFS §10 / Diakrisis 108.T / Theorem 16.10 on `D_conv`).
+/// Enforces pre-localization Stage-1 asymmetry (`α ∘ ε = id`
+/// unconditionally; `ε ∘ α` collapses only on syntactic
+/// self-enactments or with an explicit Stage-2 [`LocalizationWitness`]).
 pub mod round_trip;
-pub use round_trip::{canonical_form, check_round_trip, check_round_trip_v2};
+pub use round_trip::{
+    LocalizationWitness, canonical_form, canonical_form_localized, check_round_trip,
+    check_round_trip_localized, check_round_trip_v2, check_round_trip_v2_localized,
+    is_syntactic_self_enactment,
+};
 
 /// Diakrisis bridge admits — explicit, named axioms surfacing the
 /// type-theoretic results currently outside the kernel's decidable
-/// fragment. Each admit names a specific Diakrisis preprint result
-/// (paragraph + theorem number) and is consumed by `K-Round-Trip`
-/// to make preprint dependencies explicit at the kernel surface.
-/// Future work removes admits as the preprint resolves.
+/// fragment, enforcing the Diakrisis §16 decidability boundary
+/// (Theorems 16.5/16.10 on `D_conv` vs Theorem 16.7 undecidability
+/// and Theorem 16.6 witness verification outside `D_conv`).
 pub mod diakrisis_bridge;
-pub use diakrisis_bridge::{BridgeAdmit, BridgeAudit, BridgeId};
+pub use diakrisis_bridge::{
+    BridgeAdmit, BridgeAudit, BridgeId, ConvergentFragmentCert, DecidabilityRegime,
+    EquationalPresentation, GaugeEquivalenceWitness, QuotientSelectionError, QuotientSelectionGate,
+    check_d_conv_membership, select_quotient_representative,
+};
 
 pub use universe_ascent::{KappaTier, check_universe_ascent_v2};
 

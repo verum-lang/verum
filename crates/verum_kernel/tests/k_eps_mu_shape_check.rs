@@ -274,3 +274,81 @@ fn v3_depth_match_but_distinct_vars_rejected() {
         other => panic!("expected EpsMuNaturalityFailed, got {:?}", other),
     }
 }
+
+#[test]
+fn fail_closed_rejects_unproven_same_depth_same_free_vars_pair() {
+    // Necessary-only invariants (depth 0 == 0, free_vars {F, x} == {F, x})
+    // are NOT sufficient to certify K-Eps-Mu naturality. Without a verified
+    // τ-witness, check_eps_mu_coherence must fail closed!
+    let m_alpha = CoreTerm::App(Heap::new(var("F")), Heap::new(var("x")));
+    let alpha = CoreTerm::App(Heap::new(var("x")), Heap::new(var("F")));
+    let lhs = epsilon_of(m_alpha);
+    let rhs = alpha_of(epsilon_of(alpha));
+    let err = check_eps_mu_coherence(&lhs, &rhs, "unproven_necessary_only")
+        .expect_err("necessary-only depth + free-var match must not silently return Ok(())");
+    match err {
+        KernelError::EpsMuNaturalityFailed { context } => {
+            assert!(
+                context.as_str().contains("unproven K-Eps-Mu naturality"),
+                "diagnostic must explain missing verified witness: {:?}",
+                context
+            );
+        }
+        other => panic!("expected EpsMuNaturalityFailed, got {:?}", other),
+    }
+}
+
+#[test]
+fn fail_closed_accepts_witnessed_non_identity_and_rejects_forged_witness() {
+    use verum_kernel::{
+        AxiomRegistry, Context, EpsMuCoherenceWitness, UniverseLevel,
+        check_eps_mu_coherence_with_witness,
+    };
+
+    let u0 = CoreTerm::Universe(UniverseLevel::Concrete(0));
+    let ty_a = var("A");
+    let a_to_a = CoreTerm::Pi {
+        binder: Text::from("_"),
+        domain: Heap::new(ty_a.clone()),
+        codomain: Heap::new(ty_a.clone()),
+    };
+    let fx = CoreTerm::App(Heap::new(var("f")), Heap::new(var("x")));
+    let ffx = CoreTerm::App(Heap::new(var("f")), Heap::new(fx.clone()));
+    let lhs = epsilon_of(ffx);
+    let rhs = alpha_of(epsilon_of(fx));
+
+    // Unwitnessed: rejected.
+    assert!(check_eps_mu_coherence(&lhs, &rhs, "ffx_vs_fx_unwitnessed").is_err());
+
+    let tau_ty = CoreTerm::PathTy {
+        carrier: Heap::new(ty_a.clone()),
+        lhs: Heap::new(lhs.clone()),
+        rhs: Heap::new(rhs.clone()),
+    };
+    let ctx = Context::new()
+        .extend(Text::from("A"), u0)
+        .extend(Text::from("f"), a_to_a)
+        .extend(Text::from("x"), ty_a.clone())
+        .extend(Text::from("tau_cert"), tau_ty);
+    let axioms = AxiomRegistry::new();
+
+    // Positive control: verified LCF witness accepted.
+    let valid = EpsMuCoherenceWitness::CheckedPath {
+        carrier: ty_a.clone(),
+        proof_term: var("tau_cert"),
+    };
+    assert!(
+        check_eps_mu_coherence_with_witness(&lhs, &rhs, &valid, &ctx, &axioms, "verified_tau")
+            .is_ok()
+    );
+
+    // Negative control: forged Refl(lhs) witness rejected.
+    let forged = EpsMuCoherenceWitness::CheckedPath {
+        carrier: ty_a,
+        proof_term: CoreTerm::Refl(Heap::new(lhs.clone())),
+    };
+    assert!(
+        check_eps_mu_coherence_with_witness(&lhs, &rhs, &forged, &ctx, &axioms, "forged_refl")
+            .is_err()
+    );
+}
