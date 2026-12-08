@@ -46,6 +46,12 @@ implement OSError {
     /// Take the original OS message while consuming this error.
     public fn into_message(self) -> Text { self.message }
 
+    /// Format this OS error with its numeric code (available before Layer 0
+    /// `Display`/`ToString` blankets are compiled).
+    public fn to_string(&self) -> Text {
+        f"{self.message} (OS code {self.code})"
+    }
+
     /// Create an OS error from just an error code.
     public pure fn from_code(code: Int) -> OSError {
         OSError {

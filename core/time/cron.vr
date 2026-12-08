@@ -151,9 +151,9 @@ implement CronExpr {
         let dom_field   = &fields[2];
         let dom_mask    = parse_field(dom_field, 1, 31, &[])?;
         let month_field = &fields[3];
-        let month_mask  = parse_field(month_field, 1, 12, MONTH_ALIASES)?;
+        let month_mask  = parse_field(month_field, 1, 12, &MONTH_ALIASES)?;
         let dow_field   = &fields[4];
-        let dow_mask    = parse_field(dow_field, 0, 6, DOW_ALIASES)?;
+        let dow_mask    = parse_field(dow_field, 0, 6, &DOW_ALIASES)?;
         let dom_constrained = !is_full_wildcard(dom_field);
         let dow_constrained = !is_full_wildcard(dow_field);
         Result.Ok(CronExpr {

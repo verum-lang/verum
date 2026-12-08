@@ -43,7 +43,7 @@ mount collections.List;
 mount core.io.protocols.{Read, Write};
 mount sync.semaphore.Semaphore;
 mount sync.rwlock.{RwLock, RwLockWriteGuard};
-mount net.tcp.{TcpStream};
+mount core.net.tcp.{TcpStream};
 
 mount core.redis.protocol.{
     RespValue, RespError,
