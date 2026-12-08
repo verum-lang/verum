@@ -261,9 +261,11 @@ theorem de_morgan_join(i: I, j: I)
 /// hcomp with constant sides reduces to base.
 @verify(formal)
 theorem hcomp_constant_is_base<A>(base: A)
+    ensures hcomp(i0, |_i: I| base, base) == base
     proof by auto;
 
 /// Composition of paths via hcomp agrees with trans.
 @verify(formal)
 theorem hcomp_path_composition<A>(a: A, b: A, c: A, p: Path<A>(a, b), q: Path<A>(b, c))
+    ensures trans(a, b, c, p, q) == concat(a, b, c, p, q)
     proof by auto;

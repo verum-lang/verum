@@ -117,12 +117,9 @@ CORE = REPO / "core"
 # grows by ten lines must not move this table, and a name that is SWAPPED
 # for another must not pass by keeping the total.
 KNOWN: dict[str, int] = {
-    # LOWERED 28 -> 8 on 2026-09-11 (T1352). Twenty names left this roster
-    # in one pass and NOT by being excused: nineteen `@builtin_*` names are
-    # now read from the arms that implement them (`codegen_builtin_roster`),
-    # and six of those arms were written by that task. A name here is one
-    # that still compiles to nothing.
-    "transport_roundtrip": 4,
+    # LOWERED 28 -> 8 on 2026-09-11 (T1352), then 6 -> 2 after retiring
+    # the unimplemented `@transport_roundtrip` placeholder in core/math/hott.vr.
+    # A name here is one that still compiles to nothing.
     "builtin_unglue": 1,
     "llm_oracle": 1,
 }
