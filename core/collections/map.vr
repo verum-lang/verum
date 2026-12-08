@@ -43,7 +43,7 @@ mount core.base.protocols.Default;
 // rationale — `mount core.*` doesn't surface these via the re-export
 // chain in `core/base/mod.vr` for unqualified function references.
 mount core.base.memory.{alloc, try_alloc, dealloc, replace, take};
-mount core.intrinsics.memory.{null_ptr_mut, ptr_read};
+mount core.intrinsics.memory.null_ptr_mut;
 
 // =============================================================================
 // Constants
@@ -112,18 +112,6 @@ implement<K, V> Slot<K, V> {
     fn is_occupied(&self) -> Bool {
         self.hash > 0
     }
-}
-
-// An occupied raw bucket owns its key and value. Move the whole declared
-// record out, then retire its control fields before the caller uses the pair.
-unsafe fn take_slot<K, V>(entries: *mut Slot<K, V>, index: Int, next_hash: Int) -> (K, V) {
-    let address = unsafe { entries.offset(index) };
-    let Slot { key, value, .. } = unsafe { ptr_read<Slot<K, V>>(address as *const Slot<K, V>) };
-    unsafe {
-        (*address).hash = next_hash;
-        (*address).psl = 0;
-    };
-    (key, value)
 }
 
 // =============================================================================
@@ -213,9 +201,15 @@ implement<K: Hash + Eq, V> MapEntry<K, V> {
     public fn or_insert_with_key<F: fn(&K) -> V>(self, default: F) -> &mut V {
         match self {
             Occupied(entry) => entry.into_mut(),
-            Vacant(mut entry) => {
-                let map: &mut Map<K, V> = entry.map;
-                map.insert_vacant_with_key(entry.take_key(), entry.hash, default)
+            Vacant(entry) => {
+                let VacantEntry { map, hash, key } = entry;
+                match key {
+                    Maybe.Some(k) => {
+                        let value = default(&k);
+                        map.insert_vacant_value(k, value, hash)
+                    }
+                    Maybe.None => unreachable(),
+                }
             }
         }
     }
@@ -279,7 +273,8 @@ implement<K: Hash + Eq, V> OccupiedEntry<K, V> {
 
     /// Take ownership of both key && value.
     public fn remove_entry(self) -> (K, V) {
-        self.map.remove_slot(self.idx)
+        let map: &mut Map<K, V> = self.map;
+        map.remove_slot(self.idx)
     }
 
     /// Replace the value, returning the old value.
@@ -507,7 +502,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
 
     // Resolving the query to a bucket separates the lifetime of the stored
     // value from the lifetime of an owned search key.
-    fn lookup_key_index(&self, key: &K) -> Maybe<Int> {
+    fn lookup_key_index(&self, @noescape key: &K) -> Maybe<Int> {
         let hash = self.make_hash_val(key);
         self.find_index(key, hash)
     }
@@ -538,7 +533,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// the underlying entry slot is not removed / re-hashed.  Caller
     /// MUST NOT mutate the Map shape (insert / remove / clear) while
     /// holding the reference.
-    public fn get_mut(&mut self, key: &K) -> Maybe<&mut V> {
+    public fn get_mut(&mut self, @noescape key: &K) -> Maybe<&mut V> {
         match self.lookup_key_index(key) {
             Maybe.Some(index) => Maybe.Some(self.value_mut_at(index)),
             Maybe.None => Maybe.None,
@@ -584,7 +579,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     ///  Maybe.None => panic("key not found"),
     /// }
     /// ```
-    public fn get_key_value(&self, key: &K) -> Maybe<(&K, &V)> {
+    public fn get_key_value(&self, @noescape key: &K) -> Maybe<(&K, &V)> {
         match self.lookup_key_index(key) {
             Maybe.Some(index) => self.occupied_pair_at(index),
             Maybe.None => Maybe.None,
@@ -606,10 +601,30 @@ implement<K: Hash + Eq, V> Map<K, V> {
 
     // Panics on allocation failure (when growth is required). For a
     // fallible counterpart see `try_insert`.
-    public fn insert(&mut self, key: K, value: V) -> Maybe<V> {
+    public fn insert(@noescape &mut self, key: K, value: V) -> Maybe<V> {
         self.ensure_capacity();
         let hash = self.make_hash_val(&key);
         self.insert_internal(key, value, hash)
+    }
+
+    fn from_pair_list(mut pairs: List<(K, V)>) -> Map<K, V> {
+        let mut map = Map.with_capacity(pairs.len());
+        while !pairs.is_empty() {
+            let (k, v) = pairs.remove(0);
+            map.insert(k, v);
+        }
+        map
+    }
+
+    fn insert_pair(@noescape &mut self, pair: (K, V)) {
+        let (key, value) = pair;
+        self.insert(key, value);
+    }
+
+    fn insert_absent(@noescape &mut self, key: K, value: V) {
+        self.ensure_capacity();
+        let hash = self.make_hash_val(&key);
+        self.insert_vacant(key, value, hash);
     }
 
     /// Return the previous equal key, or insert the key with the supplied value.
@@ -671,9 +686,18 @@ implement<K: Hash + Eq, V> Map<K, V> {
         self.remove_value_at(index)
     }
 
-    public(in core.collections) fn remove_by_ref(&mut self, key: &K) -> Maybe<V> {
+    public(in core.collections) fn remove_by_ref(@noescape &mut self, @noescape key: &K) -> Maybe<V> {
         let index = self.lookup_key_index(key);
-        self.remove_value_at(index)
+        match index {
+            Maybe.Some(slot) => {
+                let Slot { key: _k, value, .. } = self.take_slot_at(slot, TOMBSTONE);
+                self.len = self.len - 1;
+                self.tombstones = self.tombstones + 1;
+                if self.tombstones > self.cap / 4 { self.compact(); }
+                Maybe.Some(value)
+            }
+            Maybe.None => Maybe.None,
+        }
     }
 
     fn remove_value_at(&mut self, index: Maybe<Int>) -> Maybe<V> {
@@ -697,21 +721,17 @@ implement<K: Hash + Eq, V> Map<K, V> {
     }
 
     // Clear all entries.
-    public fn clear(&mut self) {
+    public fn clear(@noescape &mut self) {
         if self.cap == 0 {
             return;
         }
 
         // Drop all entries
         for i in range(0, self.cap) {
-            let address = unsafe { self.entries.offset(i) as *mut Slot<K, V> };
-            if unsafe { (*address).hash } > 0 {
-                let _removed = unsafe { take_slot(self.entries, i, EMPTY) };
+            if self.is_occupied_at(i) {
+                let _removed = unsafe { self.take_slot_at(i, EMPTY) };
             } else {
-                unsafe {
-                    (*address).hash = EMPTY;
-                    (*address).psl = 0;
-                };
+                unsafe { self.clear_slot_control(i, EMPTY); }
             }
         }
 
@@ -729,7 +749,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
 
     /// Panics on allocation failure. For a fallible counterpart see
     /// `try_reserve`.
-    public fn reserve(&mut self, additional: Int) {
+    public fn reserve(@noescape &mut self, additional: Int) {
         let needed = self.len + additional;
         // Account for load factor: need capacity such that
         // needed < (cap * LOAD_FACTOR_NUM) / LOAD_FACTOR_DEN
@@ -750,7 +770,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// Returns `Result.Err(AllocError.OutOfMemory)` instead of panicking
     /// when the allocator cannot satisfy the request. The map is
     /// unchanged on failure.
-    public fn try_reserve(&mut self, additional: Int) -> Result<Unit, AllocError> {
+    public fn try_reserve(@noescape &mut self, additional: Int) -> Result<Unit, AllocError> {
         let needed = self.len + additional;
         let min_cap = (needed * LOAD_FACTOR_DEN) / LOAD_FACTOR_NUM + 1;
         if min_cap > self.cap {
@@ -871,8 +891,8 @@ implement<K: Hash + Eq, V> Map<K, V> {
     public fn into_keys(mut self) -> List<K> {
         let mut keys: List<K> = List.with_capacity(self.len);
         for index in range(0, self.cap) {
-            if unsafe { (*self.slot_address(index)).hash } > 0 {
-                let (key, _value) = unsafe { take_slot(self.entries, index, EMPTY) };
+            if self.is_occupied_at(index) {
+                let Slot { key, .. } = unsafe { self.take_slot_at(index, EMPTY) };
                 self.len = self.len - 1;
                 keys.push(key);
             }
@@ -884,8 +904,8 @@ implement<K: Hash + Eq, V> Map<K, V> {
     public fn into_values(mut self) -> List<V> {
         let mut values: List<V> = List.with_capacity(self.len);
         for index in range(0, self.cap) {
-            if unsafe { (*self.slot_address(index)).hash } > 0 {
-                let (_key, value) = unsafe { take_slot(self.entries, index, EMPTY) };
+            if self.is_occupied_at(index) {
+                let Slot { value, .. } = unsafe { self.take_slot_at(index, EMPTY) };
                 self.len = self.len - 1;
                 values.push(value);
             }
@@ -1091,34 +1111,28 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// // removed: [(2, "b")]
     /// ```
     public fn extract_if<F: fn(&K, &V) -> Bool>(&mut self, f: F) -> List<(K, V)> {
-        let mut extracted: List<(K, V)> = List.new();
-
         if self.cap == 0 {
-            return extracted;
+            return List.new();
         }
+        let owned = replace(self, Map<K, V>.new());
+        Map<K, V>.extract_from_map(self, owned, f)
+    }
 
-        for i in range(0, self.cap) {
-            let should_extract = {
-                let entry = unsafe { &*self.slot_address(i) };
-                if (entry.hash > 0) {
-                    f(&entry.key, &entry.value)
+    fn extract_from_map<F: fn(&K, &V) -> Bool>(
+        destination: &mut Map<K, V>, mut source: Map<K, V>, f: F,
+    ) -> List<(K, V)> {
+        let mut extracted: List<(K, V)> = List.new();
+        for i in range(0, source.cap) {
+            if source.is_occupied_at(i) {
+                let Slot { key, value, .. } = source.take_slot_at(i, EMPTY);
+                source.len = source.len - 1;
+                if f(&key, &value) {
+                    extracted.push((key, value));
                 } else {
-                    false
+                    destination.insert(key, value);
                 }
-            };
-
-            if should_extract {
-                extracted.push(unsafe { take_slot(self.entries, i, TOMBSTONE) });
-                self.len = self.len - 1;
-                self.tombstones = self.tombstones + 1;
             }
         }
-
-        // Compact if too many tombstones
-        if self.tombstones > self.cap / 4 {
-            self.compact();
-        }
-
         extracted
     }
 
@@ -1144,18 +1158,28 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// // a = {1: 10, 2: 220, 3: 300}
     /// ```
     public fn merge<F: fn(V, V) -> V>(&mut self, other: Map<K, V>, resolve: F) {
-        let mut items = MapIntoIter<K, V>.from_map(other);
-        while let Maybe.Some((k, v)) = items.next() {
-            let hash = self.make_hash_val(&k);
-            match self.find_index(&k, hash) {
-                Maybe.Some(index) => {
-                    let (stored_key, old) = self.remove_slot(index);
-                    let merged: V = resolve(old, v);
-                    self.insert(stored_key, merged);
+        let owned = replace(self, Map<K, V>.new());
+        Map<K, V>.merge_maps(self, owned, other, resolve);
+    }
+
+    fn merge_maps<F: fn(V, V) -> V>(
+        destination: &mut Map<K, V>, mut left: Map<K, V>, mut right: Map<K, V>, resolve: F,
+    ) {
+        for i in range(0, left.cap) {
+            if left.is_occupied_at(i) {
+                let Slot { key, value, .. } = left.take_slot_at(i, EMPTY);
+                left.len = left.len - 1;
+                match right.remove_by_ref(&key) {
+                    Maybe.Some(incoming) => { destination.insert(key, resolve(value, incoming)); }
+                    Maybe.None => { destination.insert(key, value); }
                 }
-                Maybe.None => {
-                    self.insert(k, v);
-                }
+            }
+        }
+        for i in range(0, right.cap) {
+            if right.is_occupied_at(i) {
+                let Slot { key, value, .. } = right.take_slot_at(i, EMPTY);
+                right.len = right.len - 1;
+                destination.insert(key, value);
             }
         }
     }
@@ -1198,10 +1222,9 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<K, V> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-            if (entry.hash > 0) {
-                if f(&entry.key, &entry.value) {
-                    result.insert(entry.key.clone(), entry.value.clone());
+            if let Maybe.Some((k, v)) = self.occupied_pair_at(i) {
+                if f(k, v) {
+                    result.insert(k.clone(), v.clone());
                 }
             }
         }
@@ -1222,10 +1245,9 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<K, V> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-            if (entry.hash > 0) {
-                if f(&entry.key) {
-                    result.insert(entry.key.clone(), entry.value.clone());
+            if let Maybe.Some((k, v)) = self.occupied_pair_at(i) {
+                if f(k) {
+                    result.insert(k.clone(), v.clone());
                 }
             }
         }
@@ -1246,10 +1268,9 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<K, V> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-            if (entry.hash > 0) {
-                if f(&entry.value) {
-                    result.insert(entry.key.clone(), entry.value.clone());
+            if let Maybe.Some((k, v)) = self.occupied_pair_at(i) {
+                if f(v) {
+                    result.insert(k.clone(), v.clone());
                 }
             }
         }
@@ -1272,9 +1293,8 @@ implement<K: Hash + Eq, V> Map<K, V> {
         if self.cap > 0 {
             result.reserve(self.len);
             for i in range(0, self.cap) {
-                let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-                if (entry.hash > 0) {
-                    result.insert(f(&entry.key), entry.value.clone());
+                if let Maybe.Some((k, v)) = self.occupied_pair_at(i) {
+                    result.insert(f(k), v.clone());
                 }
             }
         }
@@ -1286,10 +1306,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<K, U> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-            if (entry.hash > 0) {
-                let key: &K = &entry.key;
-                let value: &V = &entry.value;
+            if let Maybe.Some((key, value)) = self.occupied_pair_at(i) {
                 match f(key, value) {
                     Maybe.Some(new_val) => {
                         result.insert(key.clone(), new_val);
@@ -1324,9 +1341,8 @@ implement<K: Hash + Eq, V> Map<K, V> {
     where K: Clone, V: Clone
     {
         for i in range(0, other.cap) {
-            let entry: &Slot<K, V> = unsafe { &*other.slot_address(i) };
-            if (entry.hash > 0) {
-                self.insert(entry.key.clone(), entry.value.clone());
+            if let Maybe.Some((k, v)) = other.occupied_pair_at(i) {
+                self.insert(k.clone(), v.clone());
             }
         }
     }
@@ -1378,9 +1394,8 @@ implement<K: Hash + Eq, V> Map<K, V> {
         if self.cap > 0 {
             result.reserve(self.len);
             for i in range(0, self.cap) {
-                let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-                if (entry.hash > 0) {
-                    result.insert(entry.key.clone(), f(&entry.key, &entry.value));
+                if let Maybe.Some((k, v)) = self.occupied_pair_at(i) {
+                    result.insert(k.clone(), f(k, v));
                 }
             }
         }
@@ -1404,12 +1419,11 @@ implement<K: Hash + Eq, V> Map<K, V> {
         let mut yes: Map<K, V> = Map.new();
         let mut no: Map<K, V> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-            if (entry.hash > 0) {
-                if f(&entry.key, &entry.value) {
-                    yes.insert(entry.key.clone(), entry.value.clone());
+            if let Maybe.Some((k, v)) = self.occupied_pair_at(i) {
+                if f(k, v) {
+                    yes.insert(k.clone(), v.clone());
                 } else {
-                    no.insert(entry.key.clone(), entry.value.clone());
+                    no.insert(k.clone(), v.clone());
                 }
             }
         }
@@ -1426,9 +1440,8 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// ```
     public fn any<F: fn(&K, &V) -> Bool>(&self, f: F) -> Bool {
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-            if (entry.hash > 0) {
-                if f(&entry.key, &entry.value) {
+            if let Maybe.Some((k, v)) = self.occupied_pair_at(i) {
+                if f(k, v) {
                     return true;
                 }
             }
@@ -1447,9 +1460,8 @@ implement<K: Hash + Eq, V> Map<K, V> {
     /// ```
     public fn all<F: fn(&K, &V) -> Bool>(&self, f: F) -> Bool {
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-            if (entry.hash > 0) {
-                if !f(&entry.key, &entry.value) {
+            if let Maybe.Some((k, v)) = self.occupied_pair_at(i) {
+                if !f(k, v) {
                     return false;
                 }
             }
@@ -1497,10 +1509,9 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<K, V> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-            if (entry.hash > 0) {
-                if other.lookup_key_index(&entry.key).is_none() {
-                    result.insert(entry.key.clone(), entry.value.clone());
+            if let Maybe.Some((k, v)) = self.occupied_pair_at(i) {
+                if other.lookup_key_index(k).is_none() {
+                    result.insert(k.clone(), v.clone());
                 }
             }
         }
@@ -1523,10 +1534,9 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<K, V> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-            if (entry.hash > 0) {
-                if other.lookup_key_index(&entry.key).is_some() {
-                    result.insert(entry.key.clone(), entry.value.clone());
+            if let Maybe.Some((k, v)) = self.occupied_pair_at(i) {
+                if other.lookup_key_index(k).is_some() {
+                    result.insert(k.clone(), v.clone());
                 }
             }
         }
@@ -1551,19 +1561,17 @@ implement<K: Hash + Eq, V> Map<K, V> {
         let mut result: Map<K, V> = Map.new();
         // Add entries from self not in other
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-            if (entry.hash > 0) {
-                if other.lookup_key_index(&entry.key).is_none() {
-                    result.insert(entry.key.clone(), entry.value.clone());
+            if let Maybe.Some((k, v)) = self.occupied_pair_at(i) {
+                if other.lookup_key_index(k).is_none() {
+                    result.insert(k.clone(), v.clone());
                 }
             }
         }
         // Add entries from other not in self
         for i in range(0, other.cap) {
-            let entry: &Slot<K, V> = unsafe { &*other.slot_address(i) };
-            if (entry.hash > 0) {
-                if self.lookup_key_index(&entry.key).is_none() {
-                    result.insert(entry.key.clone(), entry.value.clone());
+            if let Maybe.Some((k, v)) = other.occupied_pair_at(i) {
+                if self.lookup_key_index(k).is_none() {
+                    result.insert(k.clone(), v.clone());
                 }
             }
         }
@@ -1585,16 +1593,15 @@ implement<K: Hash + Eq, V> Map<K, V> {
     {
         let mut result: Map<V, K> = Map.new();
         for i in range(0, self.cap) {
-            let entry: &Slot<K, V> = unsafe { &*self.slot_address(i) };
-            if (entry.hash > 0) {
-                result.insert(entry.value.clone(), entry.key.clone());
+            if let Maybe.Some((k, v)) = self.occupied_pair_at(i) {
+                result.insert(v.clone(), k.clone());
             }
         }
         result
     }
 
     /// Fold over all key-value pairs, accumulating a result.
-    public fn fold<U>(&self, init: U, f: fn(U, &K, &V) -> U) -> U {
+    public fn fold<U, F: fn(U, &K, &V) -> U>(&self, init: U, f: F) -> U {
         let mut acc = init;
         for index in range(0, self.cap) {
             if let Maybe.Some((key, value)) = self.occupied_pair_at(index) {
@@ -1671,7 +1678,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     // =========================================================================
 
     // Compute hash (ensure non-zero, non-tombstone).
-    fn make_hash_val(&self, key: &K) -> Int {
+    fn make_hash_val(&self, @noescape key: &K) -> Int {
         let hash: Int = key.hash_value() & Int.MAX;
         if hash == EMPTY { 1 } else { hash }
     }
@@ -1681,7 +1688,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
 
     // Panics on allocation failure. For a fallible counterpart see
     // `try_ensure_capacity`.
-    fn ensure_capacity(&mut self) {
+    fn ensure_capacity(@noescape &mut self) {
         if self.cap == 0 {
             self.resize(INITIAL_CAPACITY);
             return;
@@ -1702,7 +1709,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     // Internal: fallible counterpart to `ensure_capacity`. Returns
     // Result.Err(AllocError.OutOfMemory) on alloc failure rather than
     // panicking. Used by every try_<op> method that may grow.
-    fn try_ensure_capacity(&mut self) -> Result<Unit, AllocError> {
+    fn try_ensure_capacity(@noescape &mut self) -> Result<Unit, AllocError> {
         if self.cap == 0 {
             return self.try_resize(INITIAL_CAPACITY);
         }
@@ -1721,7 +1728,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
 
     // A tombstone does not end a collision chain. Reusing one can also
     // shorten a live entry's probe distance, so only an empty slot ends lookup.
-    fn find_index(&self, key: &K, hash: Int) -> Maybe<Int> {
+    fn find_index(&self, @noescape key: &K, hash: Int) -> Maybe<Int> {
         let mask = self.cap - 1;
         let mut index = hash & mask;
         let mut probed = 0;
@@ -1735,18 +1742,26 @@ implement<K: Hash + Eq, V> Map<K, V> {
         Maybe.None
     }
 
-    fn discard_occupied_at(&mut self, index: Int) {
-        let _removed = unsafe { take_slot(self.entries, index, TOMBSTONE) };
+    fn take_slot_at(@noescape &mut self, index: Int, next_hash: Int) -> Slot<K, V> {
+        unsafe { @intrinsic("map_storage_take", self, index, next_hash) }
+    }
+
+    fn clear_slot_control(@noescape &mut self, index: Int, next_hash: Int) {
+        unsafe { @intrinsic("map_storage_clear_control", self, index, next_hash); }
+    }
+
+    fn discard_occupied_at(@noescape &mut self, index: Int) {
+        let _removed = unsafe { self.take_slot_at(index, TOMBSTONE) };
         self.len = self.len - 1;
         self.tombstones = self.tombstones + 1;
     }
 
     fn remove_slot(&mut self, index: Int) -> (K, V) {
-        let removed = unsafe { take_slot(self.entries, index, TOMBSTONE) };
+        let Slot { key, value, .. } = unsafe { self.take_slot_at(index, TOMBSTONE) };
         self.len = self.len - 1;
         self.tombstones = self.tombstones + 1;
         if self.tombstones > self.cap / 4 { self.compact(); }
-        removed
+        (key, value)
     }
 
     // The occupied bucket was selected with the replacement's hash and equality.
@@ -1763,22 +1778,18 @@ implement<K: Hash + Eq, V> Map<K, V> {
         self.value_mut_at(index)
     }
 
-    fn insert_vacant_with_key<F: fn(&K) -> V>(&mut self, key: K, hash: Int, default: F) -> &mut V {
-        let value = default(&key);
-        self.insert_vacant_value(key, value, hash)
-    }
-
-    fn insert_internal(&mut self, key: K, value: V, hash: Int) -> Maybe<V> {
+    fn insert_internal(@noescape &mut self, key: K, value: V, hash: Int) -> Maybe<V> {
         if let Maybe.Some(index) = self.find_index(&key, hash) {
-            let prior = Maybe.Some(replace(self.value_mut_at(index), value));
-            return prior;
+            let Slot { key: stored_key, value: prior, hash: stored_hash, psl } = self.take_slot_at(index, EMPTY);
+            self.write_vacant(index, Slot { key: stored_key, value, hash: stored_hash, psl });
+            return Maybe.Some(prior);
         }
         self.insert_vacant(key, value, hash);
         Maybe.None
     }
 
     // The caller established absence and reserved a vacant bucket.
-    fn insert_vacant(&mut self, key: K, value: V, hash: Int) -> Int {
+    fn insert_vacant(@noescape &mut self, key: K, value: V, hash: Int) -> Int {
         let (index, psl) = self.open_bucket(hash);
         self.write_vacant(index, Slot { key, value, hash, psl });
         self.len += 1;
@@ -1787,21 +1798,16 @@ implement<K: Hash + Eq, V> Map<K, V> {
 
     // Transfer the owned key and value together. References inside either
     // payload keep their original lifetimes when the map retains the slot.
-    fn write_vacant(&mut self, index: Int, slot: Slot<K, V>) {
+    fn write_vacant(@noescape &mut self, index: Int, slot: Slot<K, V>) {
         unsafe { @intrinsic("map_storage_init", self, index, slot); }
     }
 
-    fn advance_bucket(&mut self, from: Int, to: Int) {
-        let address = unsafe { self.entries.offset(from) };
-        let Slot { key, value, hash, psl } = unsafe { ptr_read<Slot<K, V>>(address as *const Slot<K, V>) };
-        unsafe {
-            (*address).hash = EMPTY;
-            (*address).psl = 0;
-        };
+    fn advance_bucket(@noescape &mut self, from: Int, to: Int) {
+        let Slot { key, value, hash, psl } = unsafe { self.take_slot_at(from, EMPTY) };
         self.write_vacant(to, Slot { key, value, hash, psl: psl + 1 });
     }
 
-    fn open_bucket(&mut self, hash: Int) -> (Int, Int) {
+    fn open_bucket(@noescape &mut self, hash: Int) -> (Int, Int) {
         let mask = self.cap - 1;
         let start = hash & mask;
         let mut psl = 0;
@@ -1837,22 +1843,17 @@ implement<K: Hash + Eq, V> Map<K, V> {
     // Panics with descriptive message on allocation failure. For a
     // fallible counterpart that returns Result.Err(AllocError.OutOfMemory)
     // instead of panicking, see `try_resize`.
-    fn resize(&mut self, new_cap: Int) {
-        let size = new_cap * Slot<K, V>.stride;
-        let new_entries = unsafe {
-            alloc(size, Slot<K, V>.alignment) as *mut Slot<K, V>
-        };
-        if new_entries.is_null() {
-            panic(f"Map.resize: allocator returned null for {size} bytes (new_cap={new_cap}, old_cap={self.cap})");
+    fn resize(@noescape &mut self, new_cap: Int) {
+        match self.try_resize(new_cap) {
+            Result.Ok(()) => {},
+            Result.Err(error) => panic(error.message()),
         }
-        unsafe { Slot<K, V>.initialize_table(new_entries, new_cap); };
-        self.swap_in_table(new_entries, new_cap);
     }
 
     // Internal: fallible counterpart to `resize`. Returns
     // `Result.Err(AllocError)` on alloc failure rather than panicking.
     // Load-bearing primitive for every try_<op> method.
-    fn try_resize(&mut self, new_cap: Int) -> Result<Unit, AllocError> {
+    fn try_resize(@noescape &mut self, new_cap: Int) -> Result<Unit, AllocError> {
         let new_entries = Slot<K, V>.try_allocate_table(new_cap)?;
         self.swap_in_table(new_entries, new_cap);
         Result.Ok(())
@@ -1862,37 +1863,31 @@ implement<K: Hash + Eq, V> Map<K, V> {
     // current contents into it and deallocating the old table. Caller
     // must guarantee `new_entries` is a non-null pointer to an allocated
     // buffer for `new_cap` slots with the alignment declared by Slot<K, V>.
-    fn swap_in_table(&mut self, new_entries: *mut Slot<K, V>, new_cap: Int) {
-        let old_entries = self.entries;
-        let old_cap = self.cap;
-
-        self.entries = new_entries;
-        self.cap = new_cap;
+    fn swap_in_table(@noescape &mut self, new_entries: *mut Slot<K, V>, new_cap: Int) {
+        let mut previous = Map {
+            len: self.len,
+            cap: self.cap,
+            entries: self.entries,
+            tombstones: self.tombstones,
+        };
         self.len = 0;
+        self.cap = new_cap;
+        self.entries = new_entries;
         self.tombstones = 0;
 
-        if old_cap > 0 {
-            for i in range(0, old_cap) {
-                let entry = unsafe { &mut *old_entries.offset(i) };
-                if (entry.hash > 0) {
-                    let hash = entry.hash;
-                    let (key, value) = unsafe { take_slot(old_entries, i, EMPTY) };
+        if previous.cap > 0 {
+            for i in range(0, previous.cap) {
+                if previous.is_occupied_at(i) {
+                    let Slot { key, value, hash, .. } = previous.take_slot_at(i, EMPTY);
+                    previous.len = previous.len - 1;
                     self.insert_vacant(key, value, hash);
                 }
-            }
-
-            unsafe {
-                dealloc(
-                    old_entries as &unsafe Byte,
-                    old_cap * Slot<K, V>.stride,
-                    Slot<K, V>.alignment,
-                );
             }
         }
     }
 
     // Compact by removing tombstones.
-    fn compact(&mut self) {
+    fn compact(@noescape &mut self) {
         self.resize(self.cap);
     }
 }
@@ -1906,9 +1901,8 @@ implement<K: Hash + Eq, V> Drop for Map<K, V> {
         if self.cap > 0 {
             // Drop all entries
             for i in range(0, self.cap) {
-                let entry = unsafe { &mut *self.entries.offset(i) };
-                if (entry.hash > 0) {
-                    let _removed = unsafe { take_slot(self.entries, i, EMPTY) };
+                if self.is_occupied_at(i) {
+                    let _removed = unsafe { self.take_slot_at(i, EMPTY) };
                 }
             }
 
@@ -1944,8 +1938,7 @@ implement<K: Hash + Eq + Clone, V: Clone> Clone for Map<K, V> {
                 unsafe { @intrinsic("map_storage_init", &mut new_map, i, Slot { key, value, hash, psl }); }
                 new_map.len += 1;
             } else if hash == TOMBSTONE {
-                let empty: *mut Slot<K, V> = unsafe { @intrinsic("ptr_offset_mut", new_map.entries, i) };
-                unsafe { (*empty).hash = TOMBSTONE; }
+                unsafe { new_map.clear_slot_control(i, TOMBSTONE); }
                 new_map.tombstones += 1;
             }
         }
@@ -2091,19 +2084,7 @@ implement<K: Hash + Eq, V> Default for Map<K, V> {
 
 implement<K: Hash + Eq, V> FromIterator<(K, V)> for Map<K, V> {
     fn from_iter<I: Iterator<Item = (K, V)>>(iter: I) -> Map<K, V> {
-        let mut map = Map.new();
-        let mut it = iter;
-        loop {
-            match it.next() {
-                Maybe.None => break,
-                Maybe.Some(pair) => {
-                    // Cast pair to tuple type explicitly
-                    let tuple: (K, V) = pair;
-                    map.insert(tuple.0, tuple.1);
-                }
-            }
-        }
-        map
+        Map<K, V>.from_pair_list(List.from_iter(iter))
     }
 }
 
@@ -2112,17 +2093,9 @@ implement<K: Hash + Eq, V> FromIterator<(K, V)> for Map<K, V> {
 // =============================================================================
 
 implement<K: Hash + Eq, V> Extend<(K, V)> for Map<K, V> {
-    fn extend<I: Iterator<Item = (K, V)>>(&mut self, iter: I) {
-        let mut it = iter;
-        loop {
-            match it.next() {
-                Maybe.None => break,
-                Maybe.Some(pair) => {
-                    // Cast pair to tuple type explicitly
-                    let tuple: (K, V) = pair;
-                    self.insert(tuple.0, tuple.1);
-                }
-            }
+    fn extend<I: Iterator<Item = (K, V)>>(&mut self, mut iter: I) {
+        while let Maybe.Some(pair) = iter.next() {
+            self.insert_pair(pair);
         }
     }
 }
@@ -2335,15 +2308,14 @@ public type MapDrain<K: Hash + Eq, V> is {
 implement<K: Hash + Eq, V> Iterator for MapDrain<K, V> {
     type Item = (K, V);
 
-    fn next(&mut self) -> Maybe<(K, V)> {
+    fn next(@noescape &mut self) -> Maybe<(K, V)> {
         while self.idx < self.map.cap {
             let index = self.idx;
             self.idx = index + 1;
-            let entries = self.map.entries;
-            // SAFETY: index is in bounds. A positive hash identifies a live pair.
-            if unsafe { (*entries.offset(index)).hash } > 0 {
+            if self.map.is_occupied_at(index) {
                 self.map.len = self.map.len - 1;
-                return Maybe.Some(unsafe { take_slot(entries, index, EMPTY) });
+                let Slot { key, value, .. } = unsafe { self.map.take_slot_at(index, EMPTY) };
+                return Maybe.Some((key, value));
             }
         }
         Maybe.None
@@ -2397,15 +2369,14 @@ implement<K: Hash + Eq, V> MapIntoIter<K, V> {
 implement<K: Hash + Eq, V> Iterator for MapIntoIter<K, V> {
     type Item = (K, V);
 
-    fn next(&mut self) -> Maybe<(K, V)> {
+    fn next(@noescape &mut self) -> Maybe<(K, V)> {
         while self.idx < self.map.cap {
             let index = self.idx;
             self.idx = index + 1;
-            let entries = self.map.entries;
-            // SAFETY: index is in bounds. A positive hash identifies a live pair.
-            if unsafe { (*entries.offset(index)).hash } > 0 {
+            if self.map.is_occupied_at(index) {
                 self.map.len = self.map.len - 1;
-                return Maybe.Some(unsafe { take_slot(entries, index, EMPTY) });
+                let Slot { key, value, .. } = unsafe { self.map.take_slot_at(index, EMPTY) };
+                return Maybe.Some((key, value));
             }
         }
         Maybe.None
@@ -2471,14 +2442,7 @@ implement<K: Hash + Eq, V> Length for Map<K, V> {
 
 // Create map from pairs.
 public fn map<K: Hash + Eq, V>(pairs: [(K, V); _]) -> Map<K, V> {
-    let mut m: Map<K, V> = Map.with_capacity(pairs.len());
-    for i in range(0, pairs.len()) {
-        let pair = pairs[i];
-        let k: K = pair.0;
-        let v: V = pair.1;
-        m.insert(k, v);
-    }
-    m
+    Map.from(pairs)
 }
 
 /// Create a Map from a list of keys, each mapped to the same default value.
@@ -2493,29 +2457,61 @@ where K: Clone
 }
 
 /// Count elements by a key function.
-public fn count_by<T, K: Hash + Eq, I: Iterator<Item = T>>(iter: I, key_fn: fn(&T) -> K) -> Map<K, Int> {
-    let mut counts: Map<K, Int> = Map.new();
-    for item in iter {
+fn count_by_list<T, K: Hash + Eq>(items: List<T>, key_fn: fn(&T) -> K) -> Map<K, Int> {
+    let mut keys: List<K> = List.with_capacity(items.len());
+    for item in items {
         let k = key_fn(&item);
-        let count = counts.entry(k).or_insert(0);
-        *count = *count + 1;
+        keys.push(k);
+    }
+    count_by_keys(keys)
+}
+
+public fn count_by<T, K: Hash + Eq, I: Iterator<Item = T>>(iter: I, key_fn: fn(&T) -> K) -> Map<K, Int> {
+    count_by_list(List<T>.from_iter(iter), key_fn)
+}
+
+fn count_by_keys<K: Hash + Eq>(keys: List<K>) -> Map<K, Int> {
+    let mut counts: Map<K, Int> = Map.new();
+    for k in keys {
+        let updated = match counts.remove_by_ref(&k) {
+            Maybe.Some(n) => n + 1,
+            Maybe.None => 1,
+        };
+        counts.insert(k, updated);
     }
     counts
 }
 
 /// Group elements by a key function.
-public fn group_by<T, K: Hash + Eq, I: Iterator<Item = T>>(mut iter: I, key_fn: fn(&T) -> K) -> Map<K, List<T>> {
+fn group_by_list<T, K: Hash + Eq>(items: List<T>, key_fn: fn(&T) -> K) -> Map<K, List<T>> {
     let mut groups: Map<K, List<T>> = Map.new();
-    loop {
-        let next: Maybe<T> = iter.next();
-        match next {
-            Maybe.Some(item) => {
-                let k = key_fn(&item);
-                let group = groups.get_or_insert_with(k, || List.new());
-                group.push(item);
-            }
-            Maybe.None => break,
-        }
+    for item in items {
+        let k = key_fn(&item);
+        groups.push_grouped(k, item);
     }
     groups
+}
+
+public fn group_by<T, K: Hash + Eq, I: Iterator<Item = T>>(iter: I, key_fn: fn(&T) -> K) -> Map<K, List<T>> {
+    group_by_list(List<T>.from_iter(iter), key_fn)
+}
+
+implement<K: Hash + Eq, T> Map<K, List<T>> {
+    fn push_at_index(@noescape &mut self, index: Int, elem: T) {
+        unsafe {
+            let slot = self.entries.offset(index) as *mut Slot<K, List<T>>;
+            (*slot).value.push(elem);
+        }
+    }
+
+    fn push_grouped(@noescape &mut self, key: K, elem: T) {
+        match self.lookup_key_index(&key) {
+            Maybe.Some(index) => self.push_at_index(index, elem),
+            Maybe.None => {
+                let mut group: List<T> = List.new();
+                group.push(elem);
+                self.insert_absent(key, group);
+            }
+        }
+    }
 }

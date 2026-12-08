@@ -51,7 +51,7 @@ sys/io_engine.vr CompletionResult CompletionResult.zeroed DEFAULT_SQ_ENTRIES IOI
 time/system_time.vr SystemTime
 async/cancellation.vr CancellationToken CancellationFlag CancellationTokenSource CancelReason WaiterEntry RegistrationId CancellationCallback
 async/timer.vr Sleep Sleep.new sleep_ms Future@Sleep.poll poll_deadline sleep
-async/executor.vr current_runtime AsyncRuntime AsyncRuntimeConfig TimerEntry TimerQueue TimerQueue.register AsyncRuntime.register_timer SLOT_RUNTIME TaskQueues WorkerPool LocalExecutor WorkerSlot ChaseLevDeque TaskEntry LocalTask
+async/executor.vr current_runtime AsyncRuntime AsyncRuntimeConfig TimerEntry TimerQueue TimerQueue.register AsyncRuntime.register_timer SLOT_RUNTIME TaskQueues WakeSignals WorkerPool WorkerHandle LocalExecutor WorkerSlot ChaseLevDeque TaskEntry LocalTask
 async/task.vr TaskId Task TaskCompletion JoinError TaskOutcome SetCompletion ChildControl ChildPhase RetiredTasks
 net/weft/service.vr Layer Layer#wrap ServiceBuilder ServiceBuilder<S>.new ServiceBuilder<S>.layer ServiceBuilder<S>.build
 runtime/thread.vr ThreadJoinHandle ThreadStart

@@ -56,13 +56,9 @@ implement<T: Hash + Eq> Set<T> {
     /// assert(s.contains(1));
     /// ```
     public fn from(values: [T; _]) -> Set<T> {
-        // Reserve once before inserting the owned elements in source order.
-        let n = values.len();
-        let mut s = Set.with_capacity(n);
-        let mut i: Int = 0;
-        while i < n {
-            s.insert(values[i]);
-            i = i + 1;
+        let mut s = Set.with_capacity(values.len());
+        for value in values {
+            s.insert(value);
         }
         s
     }
@@ -118,7 +114,7 @@ implement<T: Hash + Eq> Set<T> {
 
     // Panics on allocation failure (when growth is required). For a
     // fallible counterpart see `try_insert`.
-    public fn insert(&mut self, value: T) -> Bool {
+    public fn insert(@noescape &mut self, value: T) -> Bool {
         self.inner.insert(value, ()).is_none()
     }
 
@@ -191,7 +187,7 @@ implement<T: Hash + Eq> Set<T> {
 
     // Get reference to equivalent value in set.
     // O(1) average case lookup.
-    public fn get(&self, value: &T) -> Maybe<&T> {
+    public fn get(&self, @noescape value: &T) -> Maybe<&T> {
         // Use Map's O(1) get_key_value to return the key reference
         match self.inner.get_key_value(value) {
             Maybe.None => Maybe.None,
@@ -295,14 +291,8 @@ implement<T: Hash + Eq> Set<T> {
     where T: Clone
     {
         let mut res = self.clone();
-        let mut iter = other.iter();
-        loop {
-            match iter.next() {
-                Maybe.None => break,
-                Maybe.Some(val) => {
-                    if self.get(val).is_none() { res.insert(val.clone()); }
-                }
-            }
+        for val in other.iter() {
+            if self.get(val).is_none() { res.insert(val.clone()); }
         }
         res
     }
@@ -384,10 +374,15 @@ implement<T: Hash + Eq> Set<T> {
     /// ```
     public fn extract_if<F: fn(&T) -> Bool>(&mut self, f: F) -> List<T> {
         let extracted = self.inner.extract_if(|k: &T, _v: &()| f(k));
-        let mut result: List<T> = List.with_capacity(extracted.len());
-        for i in range(0, extracted.len()) {
-            let pair = extracted[i];
-            result.push(pair.0);
+        Set<T>.take_extracted_keys(extracted)
+    }
+
+    fn take_extracted_keys(mut pairs: List<(T, ())>) -> List<T> {
+        let mut result: List<T> = List.with_capacity(pairs.len());
+        while !pairs.is_empty() {
+            let at = pairs.len() - 1;
+            let (k, _) = pairs.remove(at);
+            result.push(k);
         }
         result
     }
@@ -551,7 +546,7 @@ implement<T: Hash + Eq> Set<T> {
     }
 
     /// Fold over all elements, accumulating a result.
-    public fn fold<U>(&self, init: U, f: fn(U, &T) -> U) -> U {
+    public fn fold<U, F: fn(U, &T) -> U>(&self, init: U, f: F) -> U {
         let mut acc = init;
         for v in self.iter() {
             acc = f(acc, v);
@@ -787,9 +782,9 @@ implement<T: Hash + Eq> PartialEq for Set<T> {
 implement<T: Hash + Eq> Eq for Set<T> {}
 
 implement<T: Hash + Eq> FromIterator<T> for Set<T> {
-    fn from_iter<I: Iterator<Item = T>>(iter: I) -> Set<T> {
+    fn from_iter<I: Iterator<Item = T>>(mut iter: I) -> Set<T> {
         let mut set = Set.new();
-        for v in iter {
+        while let Maybe.Some(v) = iter.next() {
             set.insert(v);
         }
         set
@@ -797,8 +792,8 @@ implement<T: Hash + Eq> FromIterator<T> for Set<T> {
 }
 
 implement<T: Hash + Eq> Extend<T> for Set<T> {
-    fn extend<I: Iterator<Item = T>>(&mut self, iter: I) {
-        for v in iter {
+    fn extend<I: Iterator<Item = T>>(&mut self, mut iter: I) {
+        while let Maybe.Some(v) = iter.next() {
             self.insert(v);
         }
     }

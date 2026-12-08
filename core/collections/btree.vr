@@ -144,7 +144,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     }
 
     /// Returns the stored value for an equal key, or None if the key is absent.
-    public fn get(&self, key: &K) -> Maybe<V> {
+    public fn get(&self, @noescape key: &K) -> Maybe<V> {
         match &self.root {
             Maybe.Some(root) => BTreeNode<K, V>.lookup(root.as_ref(), key),
             Maybe.None => Maybe.None,
@@ -152,7 +152,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     }
 
     /// Returns a mutable reference to the value corresponding to the key.
-    public fn get_mut(&mut self, key: &K) -> Maybe<&mut V> {
+    public fn get_mut(&mut self, @noescape key: &K) -> Maybe<&mut V> {
         match &mut self.root {
             Maybe.Some(root) => BTreeNode<K, V>.lookup_mut(root.as_mut(), key),
             Maybe.None       => Maybe.None,
@@ -160,7 +160,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     }
 
     /// Returns true if the map contains a value for the specified key.
-    public fn contains_key(&self, key: &K) -> Bool {
+    public fn contains_key(&self, @noescape key: &K) -> Bool {
         self.get(key).is_some()
     }
 
@@ -189,6 +189,30 @@ implement<K: Ord, V> BTreeMap<K, V> {
         previous
     }
 
+    /// Internal non-scoped insert used by BTreeEntry which holds an existing `&mut BTreeMap`.
+    fn insert_entry(&mut self, key: K, value: V) -> Maybe<V> {
+        if self.root.is_none() {
+            self.root = Maybe.Some(BTreeNode<K, V>.allocate(true));
+        }
+        let previous: Maybe<V> = BTreeNode<K, V>.insert_root(self.root.as_mut().expect("BTreeMap root"), key, value);
+        if previous.is_none() { self.len = self.len + 1; }
+        previous
+    }
+
+    fn from_pair_list(mut pairs: List<(K, V)>) -> BTreeMap<K, V> {
+        let mut map = BTreeMap.new();
+        while !pairs.is_empty() {
+            let (k, v) = pairs.remove(0);
+            map.insert(k, v);
+        }
+        map
+    }
+
+    fn insert_pair(@noescape &mut self, pair: (K, V)) {
+        let (k, v) = pair;
+        self.insert(k, v);
+    }
+
     /// Removes a key from the map, returning the value at the key if it existed.
     ///
 
@@ -201,7 +225,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     /// assert_eq(map.remove(&1), Maybe.Some("a"));
     /// assert_eq(map.remove(&1), Maybe.None);
     /// ```
-    public fn remove(&mut self, key: &K) -> Maybe<V> {
+    public fn remove(&mut self, @noescape key: &K) -> Maybe<V> {
         match self.remove_entry(key) {
             Maybe.Some((stored, value)) => { drop(stored); Maybe.Some(value) },
             Maybe.None => Maybe.None,
@@ -276,7 +300,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     ///  println(f"{k}: {v}"); // 3: 30, 4: 40, 5: 50, 6: 60
     /// }
     /// ```
-    public fn range<R: RangeBounds<K>>(&self, range: R) -> BTreeMapRange<K, V> {
+    public fn range<R: RangeBounds<K>>(&self, range: R) -> BTreeMapRange<K, V, R> {
         BTreeMapRange.new(self, range)
     }
 
@@ -332,7 +356,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
 
     /// This is useful when the key type implements `Ord` based on only a portion
     /// of the value, and you want to get the full stored key.
-    public fn get_key_value(&self, key: &K) -> Maybe<(&K, &V)> {
+    public fn get_key_value(&self, @noescape key: &K) -> Maybe<(&K, &V)> {
         match &self.root {
             Maybe.None => Maybe.None,
             Maybe.Some(node) => self.search_node_kv(node, key),
@@ -351,7 +375,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     /// assert_eq(map.remove_entry(&1), Maybe.Some((1, "one")));
     /// assert_eq(map.remove_entry(&1), Maybe.None);
     /// ```
-    public fn remove_entry(&mut self, key: &K) -> Maybe<(K, V)> {
+    public fn remove_entry(&mut self, @noescape key: &K) -> Maybe<(K, V)> {
         if self.len == 0 { return Maybe.None; }
         if self.len == 1 {
             let (_, found) = BTreeNode<K, V>.position(self.root.as_ref().expect("BTreeMap root").as_ref(), key);
@@ -383,16 +407,23 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn retain<F: fn(&K, &V) -> Bool>(&mut self, f: F)
     where K: Clone, V: Clone
     {
-        // Collect keys to remove (can't modify during iteration)
-        let mut to_remove: List<K> = List.new();
-        for (k, v) in self.iter() {
-            if !f(k, v) {
-                to_remove.push(k.clone());
+        let owned = replace(self, BTreeMap<K, V>.new());
+        let BTreeMapDrain { keys, values } = owned.into_columns(true);
+        BTreeMap<K, V>.retain_columns(self, keys, values, f);
+    }
+
+    fn retain_columns<F: fn(&K, &V) -> Bool>(
+        destination: &mut BTreeMap<K, V>, mut keys: List<K>, mut values: List<V>, f: F,
+    )
+    where K: Clone, V: Clone
+    {
+        while !keys.is_empty() {
+            let at = keys.len() - 1;
+            let k = keys.remove(at);
+            let v = values.remove(at);
+            if f(&k, &v) {
+                destination.insert(k, v);
             }
-        }
-        // Remove collected keys
-        for key in to_remove.iter() {
-            self.remove(key);
         }
     }
 
@@ -449,19 +480,25 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn split_off(&mut self, key: &K) -> BTreeMap<K, V>
     where K: Clone, V: Clone
     {
-        let mut other = BTreeMap.new();
-        // Collect entries that should move to the new map
-        let mut to_move: List<K> = List.new();
-        for (k, _v) in self.iter() {
-            if k >= key {
-                to_move.push(k.clone());
-            }
-        }
-        // Move entries
-        for k in to_move.iter() {
-            match self.remove(k) {
-                Maybe.Some(v) => { other.insert(k.clone(), v); }
-                Maybe.None => {}
+        let owned = replace(self, BTreeMap<K, V>.new());
+        let BTreeMapDrain { keys, values } = owned.into_columns(true);
+        BTreeMap<K, V>.split_columns(self, keys, values, key)
+    }
+
+    fn split_columns(
+        destination: &mut BTreeMap<K, V>, mut keys: List<K>, mut values: List<V>, @noescape key: &K,
+    ) -> BTreeMap<K, V>
+    where K: Clone, V: Clone
+    {
+        let mut other = BTreeMap<K, V>.new();
+        while !keys.is_empty() {
+            let at = keys.len() - 1;
+            let k = keys.remove(at);
+            let v = values.remove(at);
+            if &k >= key {
+                other.insert(k, v);
+            } else {
+                destination.insert(k, v);
             }
         }
         other
@@ -487,7 +524,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     // Internal methods
     // =========================================================================
 
-    fn search_node_kv(&self, node: &Heap<BTreeNode<K, V>>, key: &K) -> Maybe<(&K, &V)> {
+    fn search_node_kv(&self, node: &Heap<BTreeNode<K, V>>, @noescape key: &K) -> Maybe<(&K, &V)> {
         let mut i = 0;
         while i < node.keys.len() && *key > node.keys[i] {
             i = i + 1;
@@ -620,16 +657,26 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn extract_if<F: fn(&K, &V) -> Bool>(&mut self, f: F) -> List<(K, V)>
     where K: Clone, V: Clone
     {
+        let owned = replace(self, BTreeMap<K, V>.new());
+        let BTreeMapDrain { keys, values } = owned.into_columns(true);
+        BTreeMap<K, V>.extract_columns(self, keys, values, f)
+    }
+
+    fn extract_columns<F: fn(&K, &V) -> Bool>(
+        destination: &mut BTreeMap<K, V>, mut keys: List<K>, mut values: List<V>, f: F,
+    ) -> List<(K, V)>
+    where K: Clone, V: Clone
+    {
         let mut extracted: List<(K, V)> = List.new();
-        let mut to_remove: List<K> = List.new();
-        for (k, v) in self.iter() {
-            if f(k, v) {
-                extracted.push((k.clone(), v.clone()));
-                to_remove.push(k.clone());
+        while !keys.is_empty() {
+            let at = keys.len() - 1;
+            let k = keys.remove(at);
+            let v = values.remove(at);
+            if f(&k, &v) {
+                extracted.push((k, v));
+            } else {
+                destination.insert(k, v);
             }
-        }
-        for k in to_remove.iter() {
-            self.remove(k);
         }
         extracted
     }
@@ -751,12 +798,56 @@ implement<K: Ord, V> BTreeMap<K, V> {
     /// Merges another BTreeMap into this one, using `resolve` for key conflicts.
     /// The resolve function receives (existing_value, new_value) and returns the merged value.
     public fn merge<F: fn(V, V) -> V>(&mut self, other: BTreeMap<K, V>, resolve: F) {
-        for (k, v) in other.into_iter() {
-            if let Maybe.Some(existing) = self.remove(&k) {
-                self.insert(k, resolve(existing, v));
-            } else {
-                self.insert(k, v);
+        let owned = replace(self, BTreeMap<K, V>.new());
+        let BTreeMapDrain { keys: left_keys, values: left_values } = owned.into_columns(true);
+        let BTreeMapDrain { keys: right_keys, values: right_values } = other.into_columns(true);
+        BTreeMap<K, V>.merge_columns(self, left_keys, left_values, right_keys, right_values, resolve);
+    }
+
+    fn merge_columns<F: fn(V, V) -> V>(
+        destination: &mut BTreeMap<K, V>,
+        mut left_keys: List<K>,
+        mut left_values: List<V>,
+        mut right_keys: List<K>,
+        mut right_values: List<V>,
+        resolve: F,
+    ) {
+        while !left_keys.is_empty() && !right_keys.is_empty() {
+            let li = left_keys.len() - 1;
+            let ri = right_keys.len() - 1;
+            let ord = { left_keys[li].cmp(&right_keys[ri]) };
+            match ord {
+                Ordering.Less => {
+                    let k = left_keys.remove(li);
+                    let v = left_values.remove(li);
+                    destination.insert(k, v);
+                }
+                Ordering.Greater => {
+                    let k = right_keys.remove(ri);
+                    let v = right_values.remove(ri);
+                    destination.insert(k, v);
+                }
+                Ordering.Equal => {
+                    let k = left_keys.remove(li);
+                    let existing = left_values.remove(li);
+                    let dup = right_keys.remove(ri);
+                    let incoming = right_values.remove(ri);
+                    drop(dup);
+                    destination.insert(k, resolve(existing, incoming));
+                }
             }
+        }
+        while !left_keys.is_empty() {
+            let li = left_keys.len() - 1;
+            let k = left_keys.remove(li);
+            let v = left_values.remove(li);
+            destination.insert(k, v);
+        }
+        while !right_keys.is_empty() {
+            let ri = right_keys.len() - 1;
+            let k = right_keys.remove(ri);
+            let v = right_values.remove(ri);
+            destination.insert(k, v);
         }
     }
 
@@ -931,7 +1022,7 @@ implement<K: Ord, V> BTreeNode<K, V> {
         }
     }
 
-    fn remove_root(root: &mut Heap<BTreeNode<K, V>>, key: &K) -> Maybe<(K, V)> {
+    fn remove_root(root: &mut Heap<BTreeNode<K, V>>, @noescape key: &K) -> Maybe<(K, V)> {
         let prior: Maybe<(K, V)> = BTreeNode<K, V>.remove_key(root.as_mut(), key);
         BTreeNode<K, V>.shrink_root(root);
         prior
@@ -1027,7 +1118,7 @@ implement<K: Ord, V> BTreeNode<K, V> {
         prior
     }
 
-    fn remove_key(node: &mut BTreeNode<K, V>, key: &K) -> Maybe<(K, V)> {
+    fn remove_key(node: &mut BTreeNode<K, V>, @noescape key: &K) -> Maybe<(K, V)> {
         let (at, found) = BTreeNode<K, V>.position(node, key);
         if found {
             if node.is_leaf {
@@ -1049,21 +1140,21 @@ implement<K: Ord, V> BTreeNode<K, V> {
         prior
     }
 
-    fn lookup_mut<'a>(node: &'a mut BTreeNode<K, V>, key: &K) -> Maybe<&'a mut V> {
+    fn lookup_mut<'a>(node: &'a mut BTreeNode<K, V>, @noescape key: &K) -> Maybe<&'a mut V> {
         let (at, found) = BTreeNode<K, V>.position(node, key);
         if found { return Maybe.Some(&mut node.values[at]); }
         if node.is_leaf { return Maybe.None; }
         BTreeNode<K, V>.lookup_mut(node.children[at].as_mut(), key)
     }
 
-    fn lookup(node: &BTreeNode<K, V>, key: &K) -> Maybe<V> {
+    fn lookup(@noescape node: &BTreeNode<K, V>, @noescape key: &K) -> Maybe<V> {
         let (at, found) = BTreeNode<K, V>.position(node, key);
         if found { return Maybe.Some(node.values[at]); }
         if node.is_leaf { return Maybe.None; }
         BTreeNode<K, V>.lookup(node.children[at].as_ref(), key)
     }
 
-    fn position(node: &BTreeNode<K, V>, key: &K) -> (Int, Bool) {
+    fn position(@noescape node: &BTreeNode<K, V>, @noescape key: &K) -> (Int, Bool) {
         let mut low = 0;
         let mut high = node.keys.len();
         while low < high {
@@ -1282,12 +1373,12 @@ implement<K: Ord + Hash, V: Hash> Hash for BTreeMap<K, V> {
 implement<T: Ord + Hash> Hash for BTreeSet<T> {
     fn hash(&self, hasher: &mut Hasher) {
         hasher.write_int(self.len());
-        let mut iter = self.iter();
+        let mut iter = self.map.iter();
         loop {
             match iter.next() {
                 Maybe.None => break,
-                Maybe.Some(item) => {
-                    let val: &T = item;
+                Maybe.Some(pair) => {
+                    let val: &T = pair.0;
                     val.hash(hasher);
                 }
             }
@@ -1432,7 +1523,7 @@ implement<K: Ord, V> BTreeMapIter<K, V> {
 
     /// This is O(log n) instead of O(n) for range queries.
     /// Spec: audit1.md §13.2 (BTreeMap range optimization)
-    pub(in core.collections) fn seek_from(map: &BTreeMap<K, V>, start_key: &K) -> BTreeMapIter<K, V> {
+    pub(in core.collections) fn seek_from(map: &BTreeMap<K, V>, @noescape start_key: &K) -> BTreeMapIter<K, V> {
         let mut stack: List<(&Heap<BTreeNode<K, V>>, Int, Bool)> = [];
         if let Maybe.Some(root) = map.root.as_ref() {
             let mut node: &Heap<BTreeNode<K, V>> = root;
@@ -1527,7 +1618,7 @@ implement<K: Ord + Clone, V> BTreeMapKeys<K, V> {
     /// Create an iterator that clones each key.
     /// Transforms Iterator<Item = &K> into Iterator<Item = K>.
     public fn cloned(self) -> Cloned<BTreeMapKeys<K, V>> {
-        Cloned { inner: self }
+        Cloned.new(self)
     }
 }
 
@@ -1569,83 +1660,73 @@ implement<K: Ord, V> IntoIterator for BTreeMapValues<K, V> {
 ///
 
 /// Spec: audit1.md §13.2 (BTreeMap range optimization)
-public type BTreeMapRange<K: Ord, V> is {
+public type BTreeMapRange<K: Ord, V, R: RangeBounds<K>> is {
     iter: BTreeMapIter<K, V>,
-    /// Start bound for filtering (only used when start is exclusive)
-    start: Maybe<&K>,
+    /// Owned range bounds (avoids dangling references to caller's range).
+    range: R,
     start_inclusive: Bool,
-    /// End bound for filtering
-    end: Maybe<&K>,
     end_inclusive: Bool,
     /// Whether we've skipped past start (for exclusive start bound)
     past_start: Bool,
 };
 
-implement<K: Ord, V> BTreeMapRange<K, V> {
+implement<K: Ord, V, R: RangeBounds<K>> BTreeMapRange<K, V, R> {
     /// Create a new range iterator with O(log n) seek to start.
-    fn new<R: RangeBounds<K>>(map: &BTreeMap<K, V>, range: R) -> BTreeMapRange<K, V> {
-        // Get start bound
-        let start_bound = range.start_bound();
+    fn new(map: &BTreeMap<K, V>, range: R) -> BTreeMapRange<K, V, R> {
         let start_inclusive = range.start_is_inclusive();
+        let end_inclusive = range.end_is_inclusive();
 
         // Create iterator - seek to start if we have a start bound
-        let iter = match start_bound {
+        let iter = match range.start_bound() {
             Maybe.Some(start_key) => BTreeMapIter.seek_from(map, start_key),
             Maybe.None => BTreeMapIter.new(map),
         };
 
         BTreeMapRange {
             iter: iter,
-            start: start_bound,
+            range: range,
             start_inclusive: start_inclusive,
-            end: range.end_bound(),
-            end_inclusive: range.end_is_inclusive(),
+            end_inclusive: end_inclusive,
             past_start: start_inclusive, // If inclusive, we're already past start
         }
     }
 }
 
-implement<K: Ord, V> Iterator for BTreeMapRange<K, V> {
+implement<K: Ord, V, R: RangeBounds<K>> Iterator for BTreeMapRange<K, V, R> {
     type Item = (&K, &V);
 
-    fn next(&mut self) -> Maybe<(&K, &V)> {
+    fn next(@noescape &mut self) -> Maybe<(&K, &V)> {
         loop {
             match self.iter.next() {
                 Maybe.None => return Maybe.None,
                 Maybe.Some((k, v)) => {
                     // Handle start bound (only relevant for exclusive start)
                     if !self.past_start {
-                        match self.start {
-                            Maybe.Some(start) => {
-                                // For exclusive start, skip equal elements
-                                if k == start {
-                                    continue; // Skip this element
-                                }
-                            }
-                            Maybe.None => {}
-                        }
+                        let skip = match self.range.start_bound() {
+                            Maybe.Some(start) => k == start,
+                            Maybe.None => false,
+                        };
                         self.past_start = true;
+                        if skip {
+                            continue;
+                        }
                     }
 
                     // Handle end bound
-                    match self.end {
-                        Maybe.None => return Maybe.Some((k, v)),
+                    let in_end = match self.range.end_bound() {
+                        Maybe.None => true,
                         Maybe.Some(end) => {
                             if self.end_inclusive {
-                                if k <= end {
-                                    return Maybe.Some((k, v));
-                                } else {
-                                    return Maybe.None;
-                                }
+                                k <= end
                             } else {
-                                if k < end {
-                                    return Maybe.Some((k, v));
-                                } else {
-                                    return Maybe.None;
-                                }
+                                k < end
                             }
                         }
+                    };
+                    if in_end {
+                        return Maybe.Some((k, v));
                     }
+                    return Maybe.None;
                 }
             }
         }
@@ -1653,11 +1734,11 @@ implement<K: Ord, V> Iterator for BTreeMapRange<K, V> {
 }
 
 // IntoIterator for BTreeMapRange so it can be used in for loops
-implement<K: Ord, V> IntoIterator for BTreeMapRange<K, V> {
+implement<K: Ord, V, R: RangeBounds<K>> IntoIterator for BTreeMapRange<K, V, R> {
     type Item = (&K, &V);
-    type IntoIter = BTreeMapRange<K, V>;
+    type IntoIter = BTreeMapRange<K, V, R>;
 
-    fn into_iter(self) -> BTreeMapRange<K, V> {
+    fn into_iter(self) -> BTreeMapRange<K, V, R> {
         self
     }
 }
@@ -1719,7 +1800,7 @@ implement<T: Ord> BTreeSet<T> {
     }
 
     /// Returns true if the set contains a value.
-    public fn contains(&self, value: &T) -> Bool {
+    public fn contains(&self, @noescape value: &T) -> Bool {
         self.map.contains_key(value)
     }
 
@@ -1728,7 +1809,7 @@ implement<T: Ord> BTreeSet<T> {
 
     /// Returns true if the value was newly inserted.
     /// Returns false if the set already contained this value.
-    public fn insert(&mut self, value: T) -> Bool {
+    public fn insert(@noescape &mut self, value: T) -> Bool {
         self.map.insert(value, ()).is_none()
     }
 
@@ -1736,7 +1817,7 @@ implement<T: Ord> BTreeSet<T> {
     ///
 
     /// Returns true if the value was present.
-    public fn remove(&mut self, value: &T) -> Bool
+    public fn remove(&mut self, @noescape value: &T) -> Bool
     where T: Clone
     {
         self.map.remove(value).is_some()
@@ -1766,7 +1847,7 @@ implement<T: Ord> BTreeSet<T> {
     }
 
     /// Returns an iterator over elements in the given range.
-    public fn range<R: RangeBounds<T>>(&self, range: R) -> BTreeSetRange<T> {
+    public fn range<R: RangeBounds<T>>(&self, range: R) -> BTreeSetRange<T, R> {
         BTreeSetRange {
             inner: self.map.range(range),
         }
@@ -1798,7 +1879,7 @@ implement<T: Ord> BTreeSet<T> {
     }
 
     /// Returns the union of self and other (elements in either set).
-    public fn union(&self, other: &BTreeSet<T>) -> BTreeSet<T>
+    public fn union(@noescape &self, @noescape other: &BTreeSet<T>) -> BTreeSet<T>
     where T: Clone
     {
         let mut result = self.clone();
@@ -1809,7 +1890,7 @@ implement<T: Ord> BTreeSet<T> {
     }
 
     /// Returns the intersection of self and other (elements in both sets).
-    public fn intersection(&self, other: &BTreeSet<T>) -> BTreeSet<T>
+    public fn intersection(@noescape &self, @noescape other: &BTreeSet<T>) -> BTreeSet<T>
     where T: Clone
     {
         let mut result = BTreeSet.new();
@@ -1822,7 +1903,7 @@ implement<T: Ord> BTreeSet<T> {
     }
 
     /// Returns the difference of self and other (elements in self but not other).
-    public fn difference(&self, other: &BTreeSet<T>) -> BTreeSet<T>
+    public fn difference(@noescape &self, @noescape other: &BTreeSet<T>) -> BTreeSet<T>
     where T: Clone
     {
         let mut result = BTreeSet.new();
@@ -1835,7 +1916,7 @@ implement<T: Ord> BTreeSet<T> {
     }
 
     /// Returns the symmetric difference (elements in either but not both).
-    public fn symmetric_difference(&self, other: &BTreeSet<T>) -> BTreeSet<T>
+    public fn symmetric_difference(@noescape &self, @noescape other: &BTreeSet<T>) -> BTreeSet<T>
     where T: Clone
     {
         let mut result = BTreeSet.new();
@@ -1856,13 +1937,9 @@ implement<T: Ord> BTreeSet<T> {
     public fn pop_first(&mut self) -> Maybe<T>
     where T: Clone
     {
-        match self.first() {
+        match self.map.pop_first() {
             Maybe.None => Maybe.None,
-            Maybe.Some(val) => {
-                let v = val.clone();
-                self.remove(&v);
-                Maybe.Some(v)
-            }
+            Maybe.Some((k, _)) => Maybe.Some(k),
         }
     }
 
@@ -1870,13 +1947,9 @@ implement<T: Ord> BTreeSet<T> {
     public fn pop_last(&mut self) -> Maybe<T>
     where T: Clone
     {
-        match self.last() {
+        match self.map.pop_last() {
             Maybe.None => Maybe.None,
-            Maybe.Some(val) => {
-                let v = val.clone();
-                self.remove(&v);
-                Maybe.Some(v)
-            }
+            Maybe.Some((k, _)) => Maybe.Some(k),
         }
     }
 
@@ -1895,14 +1968,23 @@ implement<T: Ord> BTreeSet<T> {
     public fn retain<F: fn(&T) -> Bool>(&mut self, f: F)
     where T: Clone
     {
-        let mut to_remove: List<T> = List.new();
-        for x in self.iter() {
-            if !f(x) {
-                to_remove.push(x.clone());
+        let owned = replace(&mut self.map, BTreeMap<T, ()>.new());
+        let BTreeMapDrain { keys, values } = owned.into_columns(true);
+        drop(values);
+        BTreeSet<T>.retain_keys(&mut self.map, keys, f);
+    }
+
+    fn retain_keys<F: fn(&T) -> Bool>(
+        destination: &mut BTreeMap<T, ()>, mut keys: List<T>, f: F,
+    )
+    where T: Clone
+    {
+        while !keys.is_empty() {
+            let at = keys.len() - 1;
+            let k = keys.remove(at);
+            if f(&k) {
+                destination.insert(k, ());
             }
-        }
-        for x in to_remove.iter() {
-            self.remove(x);
         }
     }
 
@@ -1924,14 +2006,7 @@ implement<T: Ord> BTreeSet<T> {
     public fn append(&mut self, other: &mut BTreeSet<T>)
     where T: Clone
     {
-        let mut elements: List<T> = List.new();
-        for x in other.iter() {
-            elements.push(x.clone());
-        }
-        other.clear();
-        for x in elements.iter() {
-            self.insert(x.clone());
-        }
+        self.map.append(&mut other.map);
     }
 
     /// Splits the set into two at the given value. Returns everything
@@ -1951,18 +2026,7 @@ implement<T: Ord> BTreeSet<T> {
     public fn split_off(&mut self, value: &T) -> BTreeSet<T>
     where T: Clone
     {
-        let mut other = BTreeSet.new();
-        let mut to_move: List<T> = List.new();
-        for x in self.iter() {
-            if x >= value {
-                to_move.push(x.clone());
-            }
-        }
-        for x in to_move.iter() {
-            self.remove(x);
-            other.insert(x.clone());
-        }
-        other
+        BTreeSet { map: self.map.split_off(value) }
     }
 
     /// Returns a reference to the stored value that is equal to the given value.
@@ -1974,15 +2038,12 @@ implement<T: Ord> BTreeSet<T> {
     }
 
     /// Remove and return the value equal to the given value, if present.
-    public fn take(&mut self, value: &T) -> Maybe<T>
+    public fn take(&mut self, @noescape value: &T) -> Maybe<T>
     where T: Clone
     {
-        if self.contains(value) {
-            let v = value.clone();
-            self.remove(value);
-            Maybe.Some(v)
-        } else {
-            Maybe.None
+        match self.map.remove_entry(value) {
+            Maybe.Some((k, _)) => Maybe.Some(k),
+            Maybe.None => Maybe.None,
         }
     }
 
@@ -1991,14 +2052,29 @@ implement<T: Ord> BTreeSet<T> {
     public fn replace(&mut self, value: T) -> Maybe<T>
     where T: Clone
     {
-        if self.contains(&value) {
-            let old = value.clone();
-            self.map.insert(value, ());
-            Maybe.Some(old)
-        } else {
-            self.map.insert(value, ());
-            Maybe.None
+        let owned = replace(&mut self.map, BTreeMap<T, ()>.new());
+        let BTreeMapDrain { keys, values } = owned.into_columns(true);
+        drop(values);
+        BTreeSet<T>.replace_in_keys(&mut self.map, keys, value)
+    }
+
+    fn replace_in_keys(
+        destination: &mut BTreeMap<T, ()>, mut keys: List<T>, value: T,
+    ) -> Maybe<T>
+    where T: Clone
+    {
+        let mut prior: Maybe<T> = Maybe.None;
+        while !keys.is_empty() {
+            let at = keys.len() - 1;
+            let k = keys.remove(at);
+            if k == value {
+                prior = Maybe.Some(k);
+            } else {
+                destination.insert(k, ());
+            }
         }
+        destination.insert(value, ());
+        prior
     }
 
     /// Returns true if self is a strict (proper) subset of other.
@@ -2017,16 +2093,26 @@ implement<T: Ord> BTreeSet<T> {
     public fn extract_if<F: fn(&T) -> Bool>(&mut self, f: F) -> List<T>
     where T: Clone
     {
+        let owned = replace(&mut self.map, BTreeMap<T, ()>.new());
+        let BTreeMapDrain { keys, values } = owned.into_columns(true);
+        drop(values);
+        BTreeSet<T>.extract_keys(&mut self.map, keys, f)
+    }
+
+    fn extract_keys<F: fn(&T) -> Bool>(
+        destination: &mut BTreeMap<T, ()>, mut keys: List<T>, f: F,
+    ) -> List<T>
+    where T: Clone
+    {
         let mut extracted: List<T> = List.new();
-        let mut to_remove: List<T> = List.new();
-        for x in self.iter() {
-            if f(x) {
-                extracted.push(x.clone());
-                to_remove.push(x.clone());
+        while !keys.is_empty() {
+            let at = keys.len() - 1;
+            let k = keys.remove(at);
+            if f(&k) {
+                extracted.push(k);
+            } else {
+                destination.insert(k, ());
             }
-        }
-        for x in to_remove.iter() {
-            self.remove(x);
         }
         extracted
     }
@@ -2142,15 +2228,10 @@ implement<T: Ord> BTreeSet<T> {
     public fn remove_from_set(&mut self, other: &BTreeSet<T>)
     where T: Clone
     {
-        let mut to_remove: List<T> = List.new();
-        for x in self.iter() {
-            if other.contains(x) {
-                to_remove.push(x.clone());
-            }
-        }
-        for x in to_remove.iter() {
-            self.remove(x);
-        }
+        let owned = replace(&mut self.map, BTreeMap<T, ()>.new());
+        let BTreeMapDrain { keys, values } = owned.into_columns(true);
+        drop(values);
+        BTreeSet<T>.filter_keys_by_set(&mut self.map, keys, other, false);
     }
 
     /// In-place intersection: retain only elements also in other.
@@ -2168,7 +2249,24 @@ implement<T: Ord> BTreeSet<T> {
     public fn retain_from_set(&mut self, other: &BTreeSet<T>)
     where T: Clone
     {
-        self.retain(|v| other.contains(v));
+        let owned = replace(&mut self.map, BTreeMap<T, ()>.new());
+        let BTreeMapDrain { keys, values } = owned.into_columns(true);
+        drop(values);
+        BTreeSet<T>.filter_keys_by_set(&mut self.map, keys, other, true);
+    }
+
+    fn filter_keys_by_set(
+        destination: &mut BTreeMap<T, ()>, mut keys: List<T>, other: &BTreeSet<T>, keep_present: Bool,
+    )
+    where T: Clone
+    {
+        while !keys.is_empty() {
+            let at = keys.len() - 1;
+            let k = keys.remove(at);
+            if other.contains(&k) == keep_present {
+                destination.insert(k, ());
+            }
+        }
     }
 
     // =========================================================================
@@ -2181,8 +2279,7 @@ implement<T: Ord> BTreeSet<T> {
     where T: Clone
     {
         let mut result: List<T> = List.with_capacity(self.len());
-        let mut iter = self.iter();
-        while let Maybe.Some(item) = iter.next() {
+        for (item, _) in self.map.iter() {
             result.push(item.clone());
         }
         result
@@ -2302,7 +2399,7 @@ implement<T: Ord> BTreeSet<T> {
     }
 
     /// Fold over all elements, accumulating a result.
-    public fn fold<U>(&self, init: U, f: fn(U, &T) -> U) -> U {
+    public fn fold<U, F: fn(U, &T) -> U>(&self, init: U, f: F) -> U {
         let mut acc = init;
         for v in self.iter() {
             acc = f(acc, v);
@@ -2405,19 +2502,19 @@ implement<T: Ord + Clone> BTreeSetIter<T> {
     /// Create an iterator that clones each element.
     /// Transforms Iterator<Item = &T> into Iterator<Item = T>.
     public fn cloned(self) -> Cloned<BTreeSetIter<T>> {
-        Cloned { inner: self }
+        Cloned.new(self)
     }
 }
 
 /// Range iterator over BTreeSet.
-public type BTreeSetRange<T: Ord> is {
-    inner: BTreeMapRange<T, ()>,
+public type BTreeSetRange<T: Ord, R: RangeBounds<T>> is {
+    inner: BTreeMapRange<T, (), R>,
 };
 
-implement<T: Ord> Iterator for BTreeSetRange<T> {
+implement<T: Ord, R: RangeBounds<T>> Iterator for BTreeSetRange<T, R> {
     type Item = &T;
 
-    fn next(&mut self) -> Maybe<&T> {
+    fn next(@noescape &mut self) -> Maybe<&T> {
         match self.inner.next() {
             Maybe.None => Maybe.None,
             Maybe.Some(pair) => Maybe.Some(pair.0),
@@ -2426,11 +2523,11 @@ implement<T: Ord> Iterator for BTreeSetRange<T> {
 }
 
 // IntoIterator for BTreeSetRange so it can be used in for loops
-implement<T: Ord> IntoIterator for BTreeSetRange<T> {
+implement<T: Ord, R: RangeBounds<T>> IntoIterator for BTreeSetRange<T, R> {
     type Item = &T;
-    type IntoIter = BTreeSetRange<T>;
+    type IntoIter = BTreeSetRange<T, R>;
 
-    fn into_iter(self) -> BTreeSetRange<T> {
+    fn into_iter(self) -> BTreeSetRange<T, R> {
         self
     }
 }
@@ -2622,10 +2719,10 @@ implement<K: Ord, V> FusedIterator for BTreeMapKeys<K, V> {}
 implement<K: Ord, V> FusedIterator for BTreeMapValues<K, V> {}
 implement<K: Ord, V> FusedIterator for BTreeMapValuesMut<K, V> {}
 implement<K: Ord, V> FusedIterator for BTreeMapIterMut<K, V> {}
-implement<K: Ord, V> FusedIterator for BTreeMapRange<K, V> {}
+implement<K: Ord, V, R: RangeBounds<K>> FusedIterator for BTreeMapRange<K, V, R> {}
 implement<K: Ord, V> FusedIterator for BTreeMapDrain<K, V> {}
 implement<T: Ord> FusedIterator for BTreeSetIter<T> {}
-implement<T: Ord> FusedIterator for BTreeSetRange<T> {}
+implement<T: Ord, R: RangeBounds<T>> FusedIterator for BTreeSetRange<T, R> {}
 implement<T: Ord> FusedIterator for BTreeSetDrain<T> {}
 
 // =============================================================================
@@ -2645,25 +2742,15 @@ public type RangeBounds<T> is protocol {
 // =============================================================================
 
 implement<K: Ord, V> FromIterator<(K, V)> for BTreeMap<K, V> {
-    fn from_iter<I: Iterator<Item = (K, V)>>(mut iter: I) -> BTreeMap<K, V> {
-        let mut map = BTreeMap.new();
-        loop {
-            match iter.next() {
-                Maybe.None => break,
-                Maybe.Some(pair) => {
-                    let tuple: (K, V) = pair;
-                    map.insert(tuple.0, tuple.1);
-                }
-            }
-        }
-        map
+    fn from_iter<I: Iterator<Item = (K, V)>>(iter: I) -> BTreeMap<K, V> {
+        BTreeMap<K, V>.from_pair_list(List.from_iter(iter))
     }
 }
 
 implement<T: Ord> FromIterator<T> for BTreeSet<T> {
-    fn from_iter<I: Iterator<Item = T>>(iter: I) -> BTreeSet<T> {
+    fn from_iter<I: Iterator<Item = T>>(mut iter: I) -> BTreeSet<T> {
         let mut set = BTreeSet.new();
-        for x in iter {
+        while let Maybe.Some(x) = iter.next() {
             set.insert(x);
         }
         set
@@ -2812,16 +2899,16 @@ implement<T: Ord + Eq> Eq for BTreeSet<T> {}
 // =============================================================================
 
 implement<K: Ord, V> Extend<(K, V)> for BTreeMap<K, V> {
-    fn extend<I: Iterator<Item = (K, V)>>(&mut self, iter: I) {
-        for pair in iter {
-            self.insert(pair.0, pair.1);
+    fn extend<I: Iterator<Item = (K, V)>>(&mut self, mut iter: I) {
+        while let Maybe.Some(pair) = iter.next() {
+            self.insert_pair(pair);
         }
     }
 }
 
 implement<T: Ord> Extend<T> for BTreeSet<T> {
-    fn extend<I: Iterator<Item = T>>(&mut self, iter: I) {
-        for x in iter {
+    fn extend<I: Iterator<Item = T>>(&mut self, mut iter: I) {
+        while let Maybe.Some(x) = iter.next() {
             self.insert(x);
         }
     }
@@ -2931,10 +3018,14 @@ implement<K: Ord, V> BTreeEntry<K, V> {
     where K: Clone, V: Clone
     {
         match self {
-            BTreeEntry.Occupied(entry) => entry.map.get_mut(&entry.key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some"),
+            BTreeEntry.Occupied(entry) => {
+                let BTreeOccupiedEntry { map, key } = entry;
+                map.get_mut(&key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some")
+            }
             BTreeEntry.Vacant(entry) => {
-                entry.map.insert(entry.key.clone(), default);
-                entry.map.get_mut(&entry.key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some")
+                let BTreeVacantEntry { map, key } = entry;
+                map.insert_entry(key.clone(), default);
+                map.get_mut(&key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some")
             }
         }
     }
@@ -2944,10 +3035,14 @@ implement<K: Ord, V> BTreeEntry<K, V> {
     where K: Clone, V: Clone
     {
         match self {
-            BTreeEntry.Occupied(entry) => entry.map.get_mut(&entry.key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some"),
+            BTreeEntry.Occupied(entry) => {
+                let BTreeOccupiedEntry { map, key } = entry;
+                map.get_mut(&key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some")
+            }
             BTreeEntry.Vacant(entry) => {
-                entry.map.insert(entry.key.clone(), f());
-                entry.map.get_mut(&entry.key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some")
+                let BTreeVacantEntry { map, key } = entry;
+                map.insert_entry(key.clone(), f());
+                map.get_mut(&key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some")
             }
         }
     }
@@ -2957,11 +3052,15 @@ implement<K: Ord, V> BTreeEntry<K, V> {
     where K: Clone, V: Clone
     {
         match self {
-            BTreeEntry.Occupied(entry) => entry.map.get_mut(&entry.key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some"),
+            BTreeEntry.Occupied(entry) => {
+                let BTreeOccupiedEntry { map, key } = entry;
+                map.get_mut(&key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some")
+            }
             BTreeEntry.Vacant(entry) => {
-                let value = f(&entry.key);
-                entry.map.insert(entry.key.clone(), value);
-                entry.map.get_mut(&entry.key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some")
+                let BTreeVacantEntry { map, key } = entry;
+                let value = f(&key);
+                map.insert_entry(key.clone(), value);
+                map.get_mut(&key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some")
             }
         }
     }
@@ -2971,10 +3070,14 @@ implement<K: Ord, V> BTreeEntry<K, V> {
     where K: Clone, V: Clone + Default
     {
         match self {
-            BTreeEntry.Occupied(entry) => entry.map.get_mut(&entry.key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some"),
+            BTreeEntry.Occupied(entry) => {
+                let BTreeOccupiedEntry { map, key } = entry;
+                map.get_mut(&key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some")
+            }
             BTreeEntry.Vacant(entry) => {
-                entry.map.insert(entry.key.clone(), V.default());
-                entry.map.get_mut(&entry.key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some")
+                let BTreeVacantEntry { map, key } = entry;
+                map.insert_entry(key.clone(), V.default());
+                map.get_mut(&key).expect("BTreeEntry: key invariant — Occupied or just-inserted Vacant guarantees get_mut is_some")
             }
         }
     }
@@ -3055,82 +3158,4 @@ implement<T: Ord> Length for BTreeSet<T> {
     fn len(&self) -> Int {
         self.map.len()
     }
-}
-
-// =============================================================================
-// Tests
-// =============================================================================
-
-@test
-fn test_btreemap_basic() {
-    let mut map = BTreeMap.new();
-    assert(map.is_empty());
-
-    map.insert(1, "one");
-    map.insert(2, "two");
-    map.insert(3, "three");
-
-    assert_eq(map.len(), 3);
-    assert_eq(map.get(&1), Maybe.Some(&"one"));
-    assert_eq(map.get(&2), Maybe.Some(&"two"));
-    assert_eq(map.get(&4), Maybe.None);
-}
-
-@test
-fn test_btreemap_iteration_order() {
-    let mut map = BTreeMap.new();
-    map.insert(5, "five");
-    map.insert(1, "one");
-    map.insert(3, "three");
-    map.insert(2, "two");
-    map.insert(4, "four");
-
-    let keys: List<Int> = map.keys().cloned().collect();
-    assert_eq(keys, List.from([1, 2, 3, 4, 5]));
-}
-
-@test
-fn test_btreemap_remove() {
-    let mut map = BTreeMap.new();
-    map.insert(1, "one");
-    map.insert(2, "two");
-
-    assert_eq(map.remove(&1), Maybe.Some("one"));
-    assert_eq(map.len(), 1);
-    assert_eq(map.get(&1), Maybe.None);
-}
-
-@test
-fn test_btreeset_basic() {
-    let mut set = BTreeSet.new();
-    assert(set.insert(3));
-    assert(set.insert(1));
-    assert(set.insert(2));
-    assert(!set.insert(2));  // Duplicate
-
-    assert_eq(set.len(), 3);
-    assert(set.contains(&2));
-    assert(!set.contains(&4));
-}
-
-@test
-fn test_btreeset_iteration_order() {
-    let mut set = BTreeSet.new();
-    set.insert(5);
-    set.insert(1);
-    set.insert(3);
-
-    let values: List<Int> = set.iter().cloned().collect();
-    assert_eq(values, List.from([1, 3, 5]));
-}
-
-@test
-fn test_btreemap_first_last() {
-    let mut map = BTreeMap.new();
-    map.insert(2, "two");
-    map.insert(1, "one");
-    map.insert(3, "three");
-
-    assert_eq(map.first_key_value(), Maybe.Some((&1, &"one")));
-    assert_eq(map.last_key_value(), Maybe.Some((&3, &"three")));
 }

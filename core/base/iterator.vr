@@ -75,6 +75,12 @@ public type FuseIter<I> is { iter: Maybe<I> };
 /// Cloned iterator adapter (forward declaration).
 public type Cloned<I> is { inner: I };
 
+implement<I> Cloned<I> {
+    public fn new(inner: I) -> Cloned<I> {
+        Cloned { inner }
+    }
+}
+
 /// Copied iterator adapter (forward declaration).
 public type Copied<I> is { inner: I };
 
@@ -1037,6 +1043,7 @@ public type Iterator is protocol {
             source: self,
             transform: xform.transform,
             buffer: List.new(),
+            done: false,
         }
     }
 
@@ -3764,22 +3771,30 @@ implement<R> ReduceResult<R> {
 /// let result2: Int = data.iter().transduce_fold(xform, 0, |acc, x| acc + x);
 /// ```
 public type Transducer<A, B> is {
-    /// The transformation function.
-    /// Takes a downstream reducer (for any accumulator type R) and returns
-    /// an upstream reducer that processes A values and delegates to the downstream.
-    pub(in core.base.iterator) transform: fn<R>(Reducer<B, R>) -> Reducer<A, R>,
+    /// The rank-2 step transformation.
+    /// Given an accumulator `R`, an input item `A`, and a downstream reducer
+    /// `async fn(R, B) -> ReduceResult<R>`, advances the fold by one step.
+    pub(in core.base.iterator) transform: async fn<R>(R, A, async fn(R, B) -> ReduceResult<R>) -> ReduceResult<R>,
 };
 
 implement<A, B> Transducer<A, B> {
-    /// Apply this transformation to one downstream reducer.
-    pub(in core) fn apply<R>(self, downstream: Reducer<B, R>) -> Reducer<A, R> {
-        let transform: fn(Reducer<B, R>) -> Reducer<A, R> = self.transform;
-        transform(downstream)
+    /// Extract the rank-2 step function for a single concrete accumulator type.
+    pub(in core) fn into_step<R>(
+        self,
+    ) -> async fn(R, A, async fn(R, B) -> ReduceResult<R>) -> ReduceResult<R> {
+        self.transform
     }
 }
 
 /// Transducer factory functions and composition.
 public module Transducer {
+    /// Wrap a rank-2 step transformation into a transducer.
+    public fn new<A, B>(
+        transform: async fn<R>(R, A, async fn(R, B) -> ReduceResult<R>) -> ReduceResult<R>,
+    ) -> Transducer<A, B> {
+        Transducer { transform: transform }
+    }
+
     /// Create a mapping transducer.
     ///
 
@@ -3792,9 +3807,7 @@ public module Transducer {
     /// ```
     public fn map<A, B, F: fn(A) -> B>(f: F) -> Transducer<A, B> {
         Transducer {
-            transform: |downstream| {
-                |acc, x| downstream(acc, f(x))
-            }
+            transform: move |acc, x, sink| sink(acc, f(x))
         }
     }
 
@@ -3810,13 +3823,12 @@ public module Transducer {
     /// ```
     public fn filter<A, P: fn(&A) -> Bool>(pred: P) -> Transducer<A, A> {
         Transducer {
-            transform: |downstream| {
-                |acc, x| {
-                    if pred(&x) {
-                        downstream(acc, x)
-                    } else {
-                        ReduceResult.Continue(acc)
-                    }
+            transform: move |acc, x, sink| {
+                let reduce = sink;
+                if pred(&x) {
+                    reduce(acc, x)
+                } else {
+                    ReduceResult.Continue(acc)
                 }
             }
         }
@@ -3832,16 +3844,20 @@ public module Transducer {
     /// ```verum
     /// let parse_valid = Transducer.filter_map(|s| s.parse_int().ok());
     /// ```
+    fn apply_filter_map<B, R, S: async fn(R, B) -> ReduceResult<R>>(
+        sink: S,
+        acc: R,
+        item: Maybe<B>,
+    ) -> ReduceResult<R> {
+        match item {
+            Maybe.Some(y) => sink(acc, y),
+            Maybe.None => ReduceResult.Continue(acc),
+        }
+    }
+
     public fn filter_map<A, B, F: fn(A) -> Maybe<B>>(f: F) -> Transducer<A, B> {
         Transducer {
-            transform: |downstream| {
-                |acc, x| {
-                    match f(x) {
-                        Maybe.Some(y) => downstream(acc, y),
-                        Maybe.None => ReduceResult.Continue(acc),
-                    }
-                }
-            }
+            transform: move |acc, x, sink| apply_filter_map(sink, acc, f(x))
         }
     }
 
@@ -3858,21 +3874,23 @@ public module Transducer {
     public fn take<A>(n: Int) -> StatefulTransducer<A, A, Int> {
         StatefulTransducer {
             initial_state: n,
-            transform: |downstream, remaining| {
-                |acc, x| {
-                    if *remaining > 0 {
-                        *remaining = *remaining - 1;
-                        let result = downstream(acc, x);
-                        if *remaining == 0 {
-                            ReduceResult.Reduced(result.unwrap())
-                        } else {
-                            result
+            transform: StatefulTransducerBody.Step(|acc, x, remaining, sink| {
+                if *remaining > 0 {
+                    *remaining = *remaining - 1;
+                    match sink(acc, x) {
+                        ReduceResult.Continue(next) => {
+                            if *remaining == 0 {
+                                ReduceResult.Reduced(next)
+                            } else {
+                                ReduceResult.Continue(next)
+                            }
                         }
-                    } else {
-                        ReduceResult.Reduced(acc)
+                        ReduceResult.Reduced(next) => ReduceResult.Reduced(next),
                     }
+                } else {
+                    ReduceResult.Reduced(acc)
                 }
-            }
+            })
         }
     }
 
@@ -3889,16 +3907,14 @@ public module Transducer {
     public fn drop<A>(n: Int) -> StatefulTransducer<A, A, Int> {
         StatefulTransducer {
             initial_state: n,
-            transform: |downstream, remaining| {
-                |acc, x| {
-                    if *remaining > 0 {
-                        *remaining = *remaining - 1;
-                        ReduceResult.Continue(acc)
-                    } else {
-                        downstream(acc, x)
-                    }
+            transform: StatefulTransducerBody.Step(|acc, x, remaining, sink| {
+                if *remaining > 0 {
+                    *remaining = *remaining - 1;
+                    ReduceResult.Continue(acc)
+                } else {
+                    sink(acc, x)
                 }
-            }
+            })
         }
     }
 
@@ -3914,13 +3930,12 @@ public module Transducer {
     /// ```
     public fn take_while<A, P: fn(&A) -> Bool>(pred: P) -> Transducer<A, A> {
         Transducer {
-            transform: |downstream| {
-                |acc, x| {
-                    if pred(&x) {
-                        downstream(acc, x)
-                    } else {
-                        ReduceResult.Reduced(acc)
-                    }
+            transform: move |acc, x, sink| {
+                let reduce = sink;
+                if pred(&x) {
+                    reduce(acc, x)
+                } else {
+                    ReduceResult.Reduced(acc)
                 }
             }
         }
@@ -3933,16 +3948,17 @@ public module Transducer {
     public fn drop_while<A, P: fn(&A) -> Bool>(pred: P) -> StatefulTransducer<A, A, Bool> {
         StatefulTransducer {
             initial_state: true,  // Still dropping
-            transform: |downstream, dropping| {
-                |acc, x| {
-                    if *dropping && pred(&x) {
-                        ReduceResult.Continue(acc)  // Keep dropping
-                    } else {
-                        *dropping = false;
-                        downstream(acc, x)
-                    }
+            transform: StatefulTransducerBody.Step(move |acc, x, dropping, sink| {
+                let reduce = sink;
+                if !*dropping {
+                    reduce(acc, x)
+                } else if pred(&x) {
+                    ReduceResult.Continue(acc)
+                } else {
+                    *dropping = false;
+                    reduce(acc, x)
                 }
-            }
+            })
         }
     }
 
@@ -3953,20 +3969,52 @@ public module Transducer {
     public fn dedupe<A: Eq + Clone>() -> StatefulTransducer<A, A, Maybe<A>> {
         StatefulTransducer {
             initial_state: Maybe.None,
-            transform: |downstream, last| {
-                |acc, x| {
-                    let dominated = match last {
-                        Maybe.Some(ref prev) => *prev == x,
-                        Maybe.None => false,
-                    };
-                    if dominated {
-                        ReduceResult.Continue(acc)
-                    } else {
-                        *last = Maybe.Some(x.clone());
-                        downstream(acc, x)
-                    }
+            transform: StatefulTransducerBody.Step(|acc, x, last, sink| {
+                let dominated = match last {
+                    Maybe.Some(ref prev) => *prev == x,
+                    Maybe.None => false,
+                };
+                if dominated {
+                    ReduceResult.Continue(acc)
+                } else {
+                    let previous = core.base.memory.replace(last, Maybe.Some(x.clone()));
+                    core.base.memory.drop(previous);
+                    sink(acc, x)
                 }
-            }
+            })
+        }
+    }
+
+    fn compose_step_relay<B, C, R>(
+        state: (R, async fn(R, C) -> ReduceResult<R>, Transducer<B, C>),
+        b: B,
+    ) -> ReduceResult<(R, async fn(R, C) -> ReduceResult<R>, Transducer<B, C>)> {
+        let (acc, sink, second) = state;
+        let step2: async fn(R, B, async fn(R, C) -> ReduceResult<R>) -> ReduceResult<R> = second.transform;
+        match step2(acc, b, sink) {
+            ReduceResult.Continue(next) => ReduceResult.Continue((next, sink, second)),
+            ReduceResult.Reduced(done) => ReduceResult.Reduced((done, sink, second)),
+        }
+    }
+
+    fn apply_composed_step<A, B, C, R>(
+        first: Transducer<A, B>,
+        second: Transducer<B, C>,
+        acc: R,
+        a: A,
+        sink: async fn(R, C) -> ReduceResult<R>,
+    ) -> ReduceResult<R> {
+        let step1: async fn(
+            (R, async fn(R, C) -> ReduceResult<R>, Transducer<B, C>),
+            A,
+            async fn(
+                (R, async fn(R, C) -> ReduceResult<R>, Transducer<B, C>),
+                B,
+            ) -> ReduceResult<(R, async fn(R, C) -> ReduceResult<R>, Transducer<B, C>)>,
+        ) -> ReduceResult<(R, async fn(R, C) -> ReduceResult<R>, Transducer<B, C>)> = first.transform;
+        match step1((acc, sink, second), a, compose_step_relay) {
+            ReduceResult.Continue((next, _, _)) => ReduceResult.Continue(next),
+            ReduceResult.Reduced((done, _, _)) => ReduceResult.Reduced(done),
         }
     }
 
@@ -3989,10 +4037,7 @@ public module Transducer {
         second: Transducer<B, C>
     ) -> Transducer<A, C> {
         Transducer {
-            transform: |downstream| {
-                let second_step = (second.transform)(downstream);
-                (first.transform)(second_step)
-            }
+            transform: move |acc, a, sink| apply_composed_step(first, second, acc, a, sink)
         }
     }
 
@@ -4012,15 +4057,15 @@ public module Transducer {
     /// ```
     public fn compose<A>(transducers: List<Transducer<A, A>>) -> Transducer<A, A> {
         transducers.into_iter().fold(
-            Transducer.identity(),
-            |acc, t| Transducer.compose2(acc, t)
+            identity(),
+            |acc, t| compose2(acc, t)
         )
     }
 
     /// Identity transducer - passes all elements unchanged.
     public fn identity<A>() -> Transducer<A, A> {
         Transducer {
-            transform: |downstream| downstream
+            transform: |acc, x, sink| sink(acc, x)
         }
     }
 
@@ -4030,11 +4075,10 @@ public module Transducer {
     /// Calls the function on each element without modifying it.
     public fn inspect<A, F: fn(&A)>(f: F) -> Transducer<A, A> {
         Transducer {
-            transform: |downstream| {
-                |acc, x| {
-                    f(&x);
-                    downstream(acc, x)
-                }
+            transform: move |acc, x, sink| {
+                let reduce = sink;
+                f(&x);
+                reduce(acc, x)
             }
         }
     }
@@ -4046,16 +4090,18 @@ public module Transducer {
     public fn enumerate<A>() -> StatefulTransducer<A, (Int, A), Int> {
         StatefulTransducer {
             initial_state: 0,
-            transform: |downstream, index| {
-                |acc, x| {
-                    let i = *index;
-                    *index = i + 1;
-                    downstream(acc, (i, x))
-                }
-            }
+            transform: StatefulTransducerBody.Step(|acc, x, index, sink| {
+                let i = *index;
+                *index = i + 1;
+                sink(acc, (i, x))
+            })
         }
     }
 }
+
+pub(in core.base.iterator) type StatefulTransducerBody<A, B, S> is
+    | Transform(fn<R>(Reducer<B, R>, &mut S) -> Reducer<A, R>)
+    | Step(async fn<R>(R, A, &mut S, async fn(R, B) -> ReduceResult<R>) -> ReduceResult<R>);
 
 /// Stateful transducer that maintains state across elements.
 ///
@@ -4069,7 +4115,7 @@ public module Transducer {
 /// with any accumulator type.
 public type StatefulTransducer<A, B, S> is {
     pub(in core.base.iterator) initial_state: S,
-    pub(in core.base.iterator) transform: fn<R>(Reducer<B, R>, &mut S) -> Reducer<A, R>,
+    pub(in core.base.iterator) transform: StatefulTransducerBody<A, B, S>,
 };
 
 implement<A, B, S> StatefulTransducer<A, B, S> {
@@ -4078,15 +4124,26 @@ implement<A, B, S> StatefulTransducer<A, B, S> {
         initial: S,
         transform: fn<R>(Reducer<B, R>, &mut S) -> Reducer<A, R>,
     ) -> StatefulTransducer<A, B, S> {
-        StatefulTransducer { initial_state: initial, transform: transform }
+        StatefulTransducer {
+            initial_state: initial,
+            transform: StatefulTransducerBody.Transform(transform),
+        }
     }
 
     /// Move the state and transformation to the caller that will drive the fold.
     public fn into_parts(self) -> (S, fn<R>(Reducer<B, R>, &mut S) -> Reducer<A, R>) {
         match self {
-            StatefulTransducer { initial_state, transform } => (initial_state, transform),
+            StatefulTransducer { initial_state, transform } => match transform {
+                StatefulTransducerBody.Transform(tr) => (initial_state, tr),
+                StatefulTransducerBody.Step(_) => panic("step-based stateful transducer cannot be extracted as a raw reducer transform"),
+            },
         }
     }
+}
+
+fn push_transduced_item<B>(mut buf: List<B>, item: B) -> ReduceResult<List<B>> {
+    buf.push(item);
+    ReduceResult.Continue(buf)
 }
 
 /// Iterator adapter for transduced iteration.
@@ -4106,9 +4163,57 @@ implement<A, B, S> StatefulTransducer<A, B, S> {
 /// surface, and A94's own commit named the class (`FormatArgs`).
 public type TransducedIter<I: Iterator, B> is {
     source: I,
-    transform: fn<R>(Reducer<B, R>) -> Reducer<I.Item, R>,
+    transform: async fn<R>(R, I.Item, async fn(R, B) -> ReduceResult<R>) -> ReduceResult<R>,
     buffer: List<B>,
+    done: Bool,
 };
+
+fn store_and_pop<B>(buffer: &mut List<B>, mut buf: List<B>) -> Maybe<B> {
+    if buf.is_empty() {
+        return Maybe.None;
+    }
+    let first = buf.remove(0);
+    let _old = core.base.memory.replace(buffer, buf);
+    Maybe.Some(first)
+}
+
+fn pull_transduced_item<I: Iterator, B>(
+    source: &mut I,
+    transform: &async fn<R>(R, I.Item, async fn(R, B) -> ReduceResult<R>) -> ReduceResult<R>,
+    buffer: &mut List<B>,
+    done: &mut Bool,
+) -> Maybe<B> {
+    let mut buf: List<B> = core.base.memory.replace(buffer, List.new());
+    let sink: async fn(List<B>, B) -> ReduceResult<List<B>> = push_transduced_item;
+    let step: async fn(
+        List<B>,
+        I.Item,
+        async fn(List<B>, B) -> ReduceResult<List<B>>,
+    ) -> ReduceResult<List<B>> = *transform;
+
+    while buf.is_empty() {
+        match source.next() {
+            Maybe.Some(x) => {
+                match step(buf, x, sink) {
+                    ReduceResult.Reduced(next) => {
+                        buf = next;
+                        *done = true;
+                        break;
+                    }
+                    ReduceResult.Continue(next) => {
+                        buf = next;
+                    }
+                }
+            }
+            Maybe.None => {
+                *done = true;
+                break;
+            }
+        }
+    }
+
+    store_and_pop(buffer, buf)
+}
 
 implement<I: Iterator, B> Iterator for TransducedIter<I, B> {
     type Item = B;
@@ -4118,34 +4223,10 @@ implement<I: Iterator, B> Iterator for TransducedIter<I, B> {
         if !self.buffer.is_empty() {
             return Maybe.Some(self.buffer.remove(0));
         }
-
-        // Create a reducer that collects to our buffer
-        let collecting_reducer: Reducer<B, ()> = |(), x| {
-            self.buffer.push(x);
-            ReduceResult.Continue(())
-        };
-
-        // Transform the reducer with our transducer
-        let transformed = (self.transform)(collecting_reducer);
-
-        // Pull from source until we have output or source exhausted
-        while self.buffer.is_empty() {
-            match self.source.next() {
-                Maybe.Some(x) => {
-                    match transformed((), x) {
-                        ReduceResult.Reduced(_) => break,  // Early termination
-                        ReduceResult.Continue(_) => {}
-                    }
-                }
-                Maybe.None => break,
-            }
+        if self.done {
+            return Maybe.None;
         }
-
-        if !self.buffer.is_empty() {
-            Maybe.Some(self.buffer.remove(0))
-        } else {
-            Maybe.None
-        }
+        pull_transduced_item(&mut self.source, &self.transform, &mut self.buffer, &mut self.done)
     }
 }
 
@@ -4159,10 +4240,76 @@ implement<I: Iterator, B> Iterator for TransducedIter<I, B> {
 public type StatefulTransducedIter<I: Iterator, B, S> is {
     source: I,
     state: S,
-    transform: fn<R>(Reducer<B, R>, &mut S) -> Reducer<I.Item, R>,
+    transform: StatefulTransducerBody<I.Item, B, S>,
     buffer: List<B>,
     done: Bool,
 };
+
+fn pull_stateful_transduced_item<I: Iterator, B, S>(
+    source: &mut I,
+    state: &mut S,
+    transform: &StatefulTransducerBody<I.Item, B, S>,
+    buffer: &mut List<B>,
+    done: &mut Bool,
+) -> Maybe<B> {
+    let mut buf: List<B> = core.base.memory.replace(buffer, List.new());
+    match *transform {
+        StatefulTransducerBody.Transform(tr) => {
+            let sink: Reducer<B, List<B>> = |acc: List<B>, x: B| {
+                acc.push(x);
+                ReduceResult.Continue(acc)
+            };
+            let transform_fn: fn(Reducer<B, List<B>>, &mut S) -> Reducer<I.Item, List<B>> = tr;
+            let transformed = transform_fn(sink, state);
+            while buf.is_empty() {
+                match source.next() {
+                    Maybe.Some(x) => {
+                        match transformed(buf, x) {
+                            ReduceResult.Reduced(next) => {
+                                buf = next;
+                                *done = true;
+                                break;
+                            }
+                            ReduceResult.Continue(next) => {
+                                buf = next;
+                            }
+                        }
+                    }
+                    Maybe.None => {
+                        *done = true;
+                        break;
+                    }
+                }
+            }
+        }
+        StatefulTransducerBody.Step(st) => {
+            let sink: async fn(List<B>, B) -> ReduceResult<List<B>> = push_transduced_item;
+            let step: async fn(List<B>, I.Item, &mut S, async fn(List<B>, B) -> ReduceResult<List<B>>) -> ReduceResult<List<B>> = st;
+            while buf.is_empty() {
+                match source.next() {
+                    Maybe.Some(x) => {
+                        match step(buf, x, state, sink) {
+                            ReduceResult.Reduced(next) => {
+                                buf = next;
+                                *done = true;
+                                break;
+                            }
+                            ReduceResult.Continue(next) => {
+                                buf = next;
+                            }
+                        }
+                    }
+                    Maybe.None => {
+                        *done = true;
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    store_and_pop(buffer, buf)
+}
 
 implement<I: Iterator, B, S> Iterator for StatefulTransducedIter<I, B, S> {
     type Item = B;
@@ -4176,40 +4323,13 @@ implement<I: Iterator, B, S> Iterator for StatefulTransducedIter<I, B, S> {
         if !self.buffer.is_empty() {
             return Maybe.Some(self.buffer.remove(0));
         }
-
-        // Create a reducer that collects to our buffer
-        let collecting_reducer: Reducer<B, ()> = |(), x| {
-            self.buffer.push(x);
-            ReduceResult.Continue(())
-        };
-
-        // Transform with state
-        let transformed = (self.transform)(collecting_reducer, &mut self.state);
-
-        // Pull from source until we have output or termination
-        while self.buffer.is_empty() {
-            match self.source.next() {
-                Maybe.Some(x) => {
-                    match transformed((), x) {
-                        ReduceResult.Reduced(_) => {
-                            self.done = true;
-                            break;
-                        }
-                        ReduceResult.Continue(_) => {}
-                    }
-                }
-                Maybe.None => {
-                    self.done = true;
-                    break;
-                }
-            }
-        }
-
-        if !self.buffer.is_empty() {
-            Maybe.Some(self.buffer.remove(0))
-        } else {
-            Maybe.None
-        }
+        pull_stateful_transduced_item(
+            &mut self.source,
+            &mut self.state,
+            &self.transform,
+            &mut self.buffer,
+            &mut self.done,
+        )
     }
 }
 

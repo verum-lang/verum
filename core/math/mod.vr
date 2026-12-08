@@ -1151,7 +1151,7 @@ public mount .hott.{
     // Higher inductive types
     S1, Susp, Trunc, QuotientRelation, Quotient, Pushout,
     // Decidable equality
-    DecidableEq, hedberg,
+    PathDecidableEq, hedberg,
     // Path-over
     PathOver,
 

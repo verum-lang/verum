@@ -215,7 +215,7 @@ fn lock_channel_state<T>(cell: &Mutex<ChannelState<T>>) -> MutexGuard<ChannelSta
     cell.lock_recover()
 }
 
-fn pending_watcher(entries: &Deque<ChannelWatch>, ticket: &Shared<AtomicBool>) -> Maybe<Int> {
+fn pending_watcher(@noescape entries: &Deque<ChannelWatch>, @noescape ticket: &Shared<AtomicBool>) -> Maybe<Int> {
     let mut i = 0;
     while i < entries.len() {
         if entries[i].ticket.ptr_eq(ticket) { return Maybe.Some(i); }
@@ -799,13 +799,19 @@ type affine ChannelProgress<A, T> is { next: Maybe<A>, outcome: Poll<T> };
 
 fn advance_send<T>(pending: Maybe<SendAttempt<T>>) -> ChannelProgress<SendAttempt<T>, Result<(), SendError<T>>> {
     match pending {
-        Maybe.Some(SendAttempt { inner, value, ticket }) => advance_attempt(inner, value, ticket),
+        Maybe.Some(SendAttempt { inner, value, ticket }) => {
+            let notify = inner.clone();
+            advance_attempt(inner, notify, value, ticket)
+        },
         Maybe.None => panic("send future polled after completion"),
     }
 }
 
 fn advance_attempt<T>(
-    inner: Shared<ChannelInner<T>>, value: T, ticket: Shared<AtomicBool>,
+    inner: Shared<ChannelInner<T>>,
+    notify: Shared<ChannelInner<T>>,
+    value: T,
+    ticket: Shared<AtomicBool>,
 ) -> ChannelProgress<SendAttempt<T>, Result<(), SendError<T>>> {
     let mut previous: Maybe<ChannelWatch> = Maybe.None;
     let reader: Maybe<Waker> = {
@@ -826,9 +832,8 @@ fn advance_attempt<T>(
         state.queue.push_back(value);
         state.reader.take()
     };
-    let channel = inner.get();
     drop(previous);
-    channel.data_published(reader);
+    notify.get().data_published(reader);
     ChannelProgress { next: Maybe.None, outcome: Poll.Ready(Result.Ok(())) }
 }
 

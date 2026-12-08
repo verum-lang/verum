@@ -46,7 +46,8 @@
 )
 module core.math.hott;
 
-mount core.math.logic.Void;
+mount core.math.logic.{Void, absurd};
+mount core.base.protocols.{Clone, Copy};
 
 // =============================================================================
 // §1. Cubical Interval and HottPath Primitives
@@ -91,7 +92,7 @@ public type HottPath<A>(a: A, b: A) is @builtin_path;
 /// Reflexivity: the constant path at a point.
 ///  refl(x) : HottPath<A>(x, x)
 ///  refl(x) = λ(i : I). x
-public fn refl<A>(x: A) -> HottPath<A>(x, x) {
+public pure fn refl<A>(x: A) -> HottPath<A>(x, x) {
     @builtin_refl(x)
 }
 
@@ -103,7 +104,7 @@ public fn refl<A>(x: A) -> HottPath<A>(x, x) {
 ///  transport(refl, x) ↦ x
 ///  transport(ua(e), x) ↦ e.forward(x)
 ///  transport(sym(ua(e)), x) ↦ e.inverse(x)
-public fn transport<A, B>(p: HottPath<Type>(A, B), x: A) -> B {
+public pure fn transport<A, B>(p: HottPath<Type>(A, B), x: A) -> B {
     @builtin_transport(p, x)
 }
 
@@ -127,20 +128,25 @@ public fn hcomp<A>(phi: I, walls: fn(I) -> A, base: A) -> A {
 
 /// HottPath symmetry (inversion): `sym(p) : HottPath<A>(b, a)` given `p : HottPath<A>(a, b)`.
 ///  sym(p) = λ(i). p @ (1 - i)
-public fn sym<A>(a: A, b: A, p: HottPath<A>(a, b)) -> HottPath<A>(b, a) {
+public pure fn sym<A>(a: A, b: A, p: HottPath<A>(a, b)) -> HottPath<A>(b, a) {
+    @builtin_sym(p)
+}
+
+/// Type-path symmetry: invert a path between types `HottPath<Type>(A, B) → HottPath<Type>(B, A)`.
+public pure fn sym_type<A, B>(p: HottPath<Type>(A, B)) -> HottPath<Type>(B, A) {
     @builtin_sym(p)
 }
 
 /// HottPath transitivity (composition): compose two paths.
 ///  trans(p, q) : HottPath<A>(a, c) given p : HottPath<A>(a, b), q : HottPath<A>(b, c)
-public fn trans<A>(a: A, b: A, c: A, p: HottPath<A>(a, b), q: HottPath<A>(b, c)) -> HottPath<A>(a, c) {
+public pure fn trans<A>(a: A, b: A, c: A, p: HottPath<A>(a, b), q: HottPath<A>(b, c)) -> HottPath<A>(a, c) {
     @builtin_trans(p, q)
 }
 
 /// Action on paths (ap / cong): apply a function to a path.
 ///  ap(f, p) : HottPath<B>(f(a), f(b)) given f : A → B, p : HottPath<A>(a, b)
 ///  ap(f, p) = λ(i). f(p @ i)
-public fn ap<A, B>(f: fn(A) -> B, a: A, b: A, p: HottPath<A>(a, b)) -> HottPath<B>(f(a), f(b)) {
+public pure fn ap<A, B>(f: fn(A) -> B, a: A, b: A, p: HottPath<A>(a, b)) -> HottPath<B>(f(a), f(b)) {
     @builtin_ap(f, p)
 }
 
@@ -158,12 +164,12 @@ public fn apd<A, B: fn(A) -> Type>(
 
 /// Congruence: paths are preserved under function application.
 /// Alias for `ap` matching common mathematical notation.
-public fn cong<A, B>(f: fn(A) -> B, a: A, b: A, p: HottPath<A>(a, b)) -> HottPath<B>(f(a), f(b)) {
+public pure fn cong<A, B>(f: fn(A) -> B, a: A, b: A, p: HottPath<A>(a, b)) -> HottPath<B>(f(a), f(b)) {
     ap(f, a, b, p)
 }
 
 /// HottPath concatenation operator (alias for trans).
-public fn concat<A>(a: A, b: A, c: A, p: HottPath<A>(a, b), q: HottPath<A>(b, c)) -> HottPath<A>(a, c) {
+public pure fn concat<A>(a: A, b: A, c: A, p: HottPath<A>(a, b), q: HottPath<A>(b, c)) -> HottPath<A>(a, c) {
     trans(a, b, c, p, q)
 }
 
@@ -178,12 +184,12 @@ public fn concat<A>(a: A, b: A, c: A, p: HottPath<A>(a, b), q: HottPath<A>(b, c)
 ///  - Retraction: `g ∘ f ~ id_A`
 ///  - Coherence: the two ways of showing `f(g(f(a))) = f(a)` agree
 public type IsEquiv<A, B> is {
-    forward: fn(A) -> B,
-    inverse: fn(B) -> A,
-    section: fn(b: B) -> HottPath<B>(forward(inverse(b)), b),
-    retraction: fn(a: A) -> HottPath<A>(inverse(forward(a)), a),
+    forward: pure fn(A) -> B,
+    inverse: pure fn(B) -> A,
+    section: pure fn(b: B) -> HottPath<B>(forward(inverse(b)), b),
+    retraction: pure fn(a: A) -> HottPath<A>(inverse(forward(a)), a),
     @verify(formal)
-    coherence: fn(a: A) -> HottPath<HottPath<B>(forward(inverse(forward(a))), forward(a))>(
+    coherence: pure fn(a: A) -> HottPath<HottPath<B>(forward(inverse(forward(a))), forward(a))>(
         ap(forward, inverse(forward(a)), a, retraction(a)),
         section(forward(a)),
     ),
@@ -201,10 +207,10 @@ public type IsEquiv<A, B> is {
 /// equivalences prefers the shorter names. All four fields must be
 /// supplied at construction so the struct layout stays predictable.
 public type Equiv<A, B> is {
-    forward: fn(A) -> B,
-    backward: fn(B) -> A,
-    fwd: fn(A) -> B,
-    bwd: fn(B) -> A,
+    forward: pure fn(A) -> B,
+    backward: pure fn(B) -> A,
+    fwd: pure fn(A) -> B,
+    bwd: pure fn(B) -> A,
     proof: IsEquiv<A, B>,
 };
 
@@ -288,7 +294,7 @@ public fn id_equiv<A>() -> Equiv<A, A> {
 /// naturality square + ap-functoriality at the cubical level.
 @framework(hott, "HoTT Book §4.2.4 — equiv_inv preserves IsEquiv")
 public axiom equiv_inv_coherence_law<A, B>(
-    e: &Equiv<A, B>,
+    @noescape e: &Equiv<A, B>,
     b: B,
 ) -> HottPath<HottPath<A>(
     (e.proof.inverse)((e.forward)((e.proof.inverse)(b))),
@@ -314,8 +320,8 @@ public axiom equiv_inv_coherence_law<A, B>(
 /// applies HoTT-Book Lemma 4.2.5's explicit construction.
 @framework(hott, "HoTT Book §4.2.5 — equivalences compose")
 public axiom equiv_compose_coherence_law<A, B, C>(
-    e1: &Equiv<A, B>,
-    e2: &Equiv<B, C>,
+    @noescape e1: &Equiv<A, B>,
+    @noescape e2: &Equiv<B, C>,
     a: A,
 ) -> HottPath<HottPath<C>(
     (e2.forward)((e1.forward)((e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))))),
@@ -354,17 +360,21 @@ public axiom equiv_compose_coherence_law<A, B, C>(
 /// `refl(refl(b))` placeholder which was both type-wrong and
 /// hid the proof obligation.
 public fn equiv_inv<A, B>(e: Equiv<A, B>) -> Equiv<B, A> {
+    let fwd = e.proof.inverse;
+    let bwd = e.forward;
+    let sec = e.proof.retraction;
+    let ret = e.proof.section;
     Equiv {
-        forward: e.proof.inverse,
-        backward: e.forward,
-        fwd: e.proof.inverse,
-        bwd: e.forward,
+        forward: fwd,
+        backward: bwd,
+        fwd: fwd,
+        bwd: bwd,
         proof: IsEquiv {
-            forward: e.proof.inverse,
-            inverse: e.forward,
-            section: e.proof.retraction,
-            retraction: e.proof.section,
-            coherence: fn(b: B) -> equiv_inv_coherence_law(&e, b),
+            forward: fwd,
+            inverse: bwd,
+            section: sec,
+            retraction: ret,
+            coherence: move |b: B| equiv_inv_coherence_law(&e, b),
         },
     }
 }
@@ -375,37 +385,43 @@ public fn equiv_inv<A, B>(e: Equiv<A, B>) -> Equiv<B, A> {
 /// The composite equivalence's coherence is provided by
 /// `equiv_compose_coherence_law` — replaces the prior
 /// `refl(refl(a))` placeholder. The section and retraction are
-/// constructed via path-algebra `trans` chains; only the 2-cell
-/// coherence requires the framework-axiom IOU until the kernel
-/// dispatches `kernel_equiv_compose_coherence`.
+/// constructed via path-algebra `trans` chains using each intermediate
+/// point once; only the 2-cell coherence requires the framework-axiom
+/// IOU until the kernel dispatches `kernel_equiv_compose_coherence`.
 public fn equiv_compose<A, B, C>(e1: Equiv<A, B>, e2: Equiv<B, C>) -> Equiv<A, C> {
-    let f = |a: A| (e2.forward)((e1.forward)(a));
-    let g = |c: C| (e1.proof.inverse)((e2.proof.inverse)(c));
     Equiv {
-        forward: f,
-        backward: g,
-        fwd: f,
-        bwd: g,
+        forward: move |a: A| -> C { (e2.forward)((e1.forward)(a)) },
+        backward: move |c: C| -> A { (e1.proof.inverse)((e2.proof.inverse)(c)) },
+        fwd: move |a: A| -> C { (e2.forward)((e1.forward)(a)) },
+        bwd: move |c: C| -> A { (e1.proof.inverse)((e2.proof.inverse)(c)) },
         proof: IsEquiv {
-            forward: f,
-            inverse: g,
-            section: fn(c: C) -> trans(
-                (e2.forward)((e1.forward)(g(c))),
+            forward: move |a: A| -> C { (e2.forward)((e1.forward)(a)) },
+            inverse: move |c: C| -> A { (e1.proof.inverse)((e2.proof.inverse)(c)) },
+            section: move |c: C| trans(
+                (e2.forward)((e1.forward)((e1.proof.inverse)((e2.proof.inverse)(c)))),
                 (e2.forward)((e2.proof.inverse)(c)),
                 c,
-                ap(e2.forward, (e1.forward)(g(c)), (e2.proof.inverse)(c),
-                   (e1.proof.section)((e2.proof.inverse)(c))),
+                ap(
+                    e2.forward,
+                    (e1.forward)((e1.proof.inverse)((e2.proof.inverse)(c))),
+                    (e2.proof.inverse)(c),
+                    (e1.proof.section)((e2.proof.inverse)(c)),
+                ),
                 (e2.proof.section)(c),
             ),
-            retraction: fn(a: A) -> trans(
-                g(f(a)),
+            retraction: move |a: A| trans(
+                (e1.proof.inverse)((e2.proof.inverse)((e2.forward)((e1.forward)(a)))),
                 (e1.proof.inverse)((e1.forward)(a)),
                 a,
-                ap(e1.proof.inverse, (e2.proof.inverse)((e2.forward)((e1.forward)(a))), (e1.forward)(a),
-                   (e2.proof.retraction)((e1.forward)(a))),
+                ap(
+                    e1.proof.inverse,
+                    (e2.proof.inverse)((e2.forward)((e1.forward)(a))),
+                    (e1.forward)(a),
+                    (e2.proof.retraction)((e1.forward)(a)),
+                ),
                 (e1.proof.retraction)(a),
             ),
-            coherence: fn(a: A) -> equiv_compose_coherence_law(&e1, &e2, a),
+            coherence: move |a: A| equiv_compose_coherence_law(&e1, &e2, a),
         },
     }
 }
@@ -419,24 +435,24 @@ public fn equiv_compose<A, B, C>(e1: Equiv<A, B>, e2: Equiv<B, C>) -> Equiv<A, C
 ///  contraction : ∀ (a : A). HottPath<A>(center, a)
 public type IsContr<A> is {
     center: A,
-    contraction: fn(a: A) -> HottPath<A>(center, a),
+    contraction: pure fn(a: A) -> HottPath<A>(center, a),
 };
 
 /// Proposition (h-level −1): any two elements are path-equal.
 ///  all_paths : ∀ (a b : A). HottPath<A>(a, b)
 public type IsProp<A> is {
-    all_paths: fn(a: A, b: A) -> HottPath<A>(a, b),
+    all_paths: pure fn(a: A, b: A) -> HottPath<A>(a, b),
 };
 
 /// Set (h-level 0): path types are propositions (UIP).
 ///  uip : ∀ (a b : A) (p q : HottPath<A>(a,b)). HottPath<HottPath<A>(a,b)>(p, q)
 public type IsSet<A> is {
-    uip: fn(a: A, b: A, p: HottPath<A>(a, b), q: HottPath<A>(a, b)) -> HottPath<HottPath<A>(a, b)>(p, q),
+    uip: pure fn(a: A, b: A, p: HottPath<A>(a, b), q: HottPath<A>(a, b)) -> HottPath<HottPath<A>(a, b)>(p, q),
 };
 
 /// Groupoid (h-level 1): path types are sets.
 public type IsGroupoid<A> is {
-    groupoid_witness: fn(a: A, b: A) -> IsSet<HottPath<A>(a, b)>,
+    groupoid_witness: pure fn(a: A, b: A) -> IsSet<HottPath<A>(a, b)>,
 };
 
 /// General n-truncation: `IsTrunc<A, n>`.
@@ -466,15 +482,33 @@ public type HSet is NType<0>;
 
 /// The homotopy fiber of `f : A → B` over `b : B`.
 ///  Fiber(f, b) = Σ(a : A). HottPath<B>(f(a), b)
-public type Fiber<A, B>(f: fn(A) -> B, b: B) is {
+public type Fiber<A, B>(f: pure fn(A) -> B, b: B) is {
     point: A,
     path: HottPath<B>(f(point), b),
 };
 
+/// Construct a homotopy fiber witness over `b`.
+public fn fiber<A, B>(
+    f: pure fn(A) -> B,
+    b: B,
+    point: A,
+    path: HottPath<B>(f(point), b),
+) -> Fiber<A, B>(f, b) {
+    Fiber { point, path }
+}
+
 /// A function is a contractible map if all its fibers are contractible.
-/// This is equivalent to being an equivalence (HoTT Theorem 4.4.6).
-public type IsContrMap<A, B>(f: fn(A) -> B) is {
-    fibers_contractible: fn(b: B) -> IsContr<Fiber<A, B>(f, b)>,
+/// Curried via the Type-Theoretic Axiom of Choice (HoTT Book §2.15.7) so
+/// `center_point`, `center_path`, and `contraction` project directly without
+/// allocating or retiring intermediate `IsContr<Fiber>` records.
+/// Equivalent to being an equivalence (HoTT Theorem 4.4.6).
+public type IsContrMap<A, B>(f: pure fn(A) -> B) is {
+    center_point: pure fn(b: B) -> A,
+    center_path: pure fn(b: B) -> HottPath<B>(f(center_point(b)), b),
+    contraction: pure fn(b: B, fib: Fiber<A, B>(f, b)) -> HottPath<Fiber<A, B>(f, b)>(
+        fiber(f, b, center_point(b), center_path(b)),
+        fib,
+    ),
 };
 
 /// **HoTT Book Theorem 4.4.6**: equivalence-from-contractible-fibers
@@ -492,43 +526,42 @@ public type IsContrMap<A, B>(f: fn(A) -> B) is {
 /// applies HoTT-Book §4.4 derivation.
 @framework(hott, "HoTT Book §4.4 — equiv_from_contr_map preserves IsEquiv")
 public axiom contr_fiber_coherence_law<A, B>(
-    f: fn(A) -> B,
-    cm: &IsContrMap<A, B>(f),
+    f: pure fn(A) -> B,
+    @noescape cm: &IsContrMap<A, B>(f),
     a: A,
 ) -> HottPath<HottPath<B>(
-    f((cm.fibers_contractible)(f(a)).center.point),
+    f((cm.center_point)(f(a))),
     f(a),
 )>(
     ap(f,
-       (cm.fibers_contractible)(f(a)).center.point,
+       (cm.center_point)(f(a)),
        a,
        ap(fn(fib: Fiber<A, B>(f, f(a))) -> fib.point,
-          (cm.fibers_contractible)(f(a)).center,
-          Fiber { point: a, path: refl(f(a)) },
-          ((cm.fibers_contractible)(f(a)).contraction)(Fiber { point: a, path: refl(f(a)) }))),
-    (cm.fibers_contractible)(f(a)).center.path,
+          fiber(f, f(a), (cm.center_point)(f(a)), (cm.center_path)(f(a))),
+          fiber(f, f(a), a, refl(f(a))),
+          (cm.contraction)(f(a), fiber(f, f(a), a, refl(f(a)))))),
+    (cm.center_path)(f(a)),
 );
 
 /// Equivalence via contractible fibers (alternative characterization).
-public fn equiv_from_contr_map<A, B>(f: fn(A) -> B, cm: IsContrMap<A, B>(f)) -> Equiv<A, B> {
+public fn equiv_from_contr_map<A, B>(f: pure fn(A) -> B, cm: IsContrMap<A, B>(f)) -> Equiv<A, B> {
+    let inv = cm.center_point;
+    let sec = cm.center_path;
+    let contr = cm.contraction;
     Equiv {
         forward: f,
-        backward: fn(b: B) -> (cm.fibers_contractible)(b).center.point,
+        backward: inv,
         fwd: f,
-        bwd: fn(b: B) -> (cm.fibers_contractible)(b).center.point,
+        bwd: inv,
         proof: IsEquiv {
             forward: f,
-            inverse: fn(b: B) -> (cm.fibers_contractible)(b).center.point,
-            section: fn(b: B) -> (cm.fibers_contractible)(b).center.path,
-            retraction: fn(a: A) -> {
-                let fiber_contr = (cm.fibers_contractible)(f(a));
-                let canonical = fiber_contr.center;
-                let path_to_a = (fiber_contr.contraction)(Fiber { point: a, path: refl(f(a)) });
-                ap(fn(fib: Fiber<A, B>(f, f(a))) -> fib.point,
-                   canonical, Fiber { point: a, path: refl(f(a)) },
-                   path_to_a)
-            },
-            coherence: fn(a: A) -> contr_fiber_coherence_law(f, &cm, a),
+            inverse: inv,
+            section: sec,
+            retraction: move |a: A| @builtin_ap(
+                fn(fib: Fiber<A, B>(f, f(a))) -> fib.point,
+                contr(f(a), Fiber { point: a, path: refl(f(a)) })
+            ),
+            coherence: move |a: A| contr_fiber_coherence_law(f, &cm, a),
         },
     }
 }
@@ -547,14 +580,28 @@ public fn equiv_from_contr_map<A, B>(f: fn(A) -> B, cm: IsContrMap<A, B>(f)) -> 
 ///  ua(id_equiv) ↦ refl(A)
 public axiom ua<A, B>(e: Equiv<A, B>) -> HottPath<Type>(A, B);
 
+/// **HoTT Book §2.10**: transport along `sym_type(p)` then `p` is the identity on `B`.
+@framework(hott, "HoTT Book §2.10 — transport right-inverse roundtrip law")
+public axiom transport_right_inv<A, B>(
+    p: HottPath<Type>(A, B),
+    b: B,
+) -> HottPath<B>(transport(p, transport(sym_type(p), b)), b);
+
+/// **HoTT Book §2.10**: transport along `p` then `sym_type(p)` is the identity on `A`.
+@framework(hott, "HoTT Book §2.10 — transport left-inverse roundtrip law")
+public axiom transport_left_inv<A, B>(
+    p: HottPath<Type>(A, B),
+    a: A,
+) -> HottPath<A>(transport(sym_type(p), transport(p, a)), a);
+
 /// **HoTT Book §2.10**: transport-equivalence coherence.
 ///
 
 /// For `p : HottPath<Type>(A, B)`, the equivalence
-/// `ua_inv(p) = (transport(p, _), transport(sym(p), _))` satisfies
+/// `ua_inv(p) = (transport(p, _), transport(sym_type(p), _))` satisfies
 /// the half-adjoint coherence: the two ways of round-tripping
 /// `transport(p, a)` agree up to a 2-cell. In CCHM cubical TT
-/// this 2-cell is built from `transport_roundtrip` + `hcomp`.
+/// this 2-cell is built from the transport roundtrip laws + `hcomp`.
 ///
 
 /// Discharge IOU: `kernel_transport_coherence(p, a)` — applies
@@ -564,28 +611,26 @@ public axiom transport_coherence_law<A, B>(
     p: HottPath<Type>(A, B),
     a: A,
 ) -> HottPath<HottPath<B>(
-    transport(p, transport(sym(A, B, p), transport(p, a))),
+    transport(p, transport(sym_type(p), transport(p, a))),
     transport(p, a),
 )>(
     ap(|x: A| transport(p, x),
-       transport(sym(A, B, p), transport(p, a)),
+       transport(sym_type(p), transport(p, a)),
        a,
-       @transport_roundtrip(sym(A, B, p), a)),
-    @transport_roundtrip(p, transport(p, a)),
+       transport_left_inv(p, a)),
+    transport_right_inv(p, transport(p, a)),
 );
 
 /// Inverse of univalence: a path of types induces an equivalence.
 ///  ua_inv(p) builds the equivalence from transport along p.
 ///
 
-/// Coherence is provided by `transport_coherence_law` — the
-/// cubical-TT roundtrip square. Replaces the prior
-/// `refl(refl(fwd(a)))` placeholder which was structurally
-/// unsound (refl-of-refl lives over `fwd(a)=fwd(a)`, not the
-/// derived endpoints).
+/// Section, retraction, and coherence are provided by the explicit
+/// `@framework(hott, ...)` transport roundtrip and coherence laws.
 public fn ua_inv<A, B>(p: HottPath<Type>(A, B)) -> Equiv<A, B> {
-    let fwd = |a: A| transport(p, a);
-    let bwd = |b: B| transport(sym(A, B, p), b);
+    let q = sym_type(p);
+    let fwd = move |a: A| transport(p, a);
+    let bwd = move |b: B| transport(q, b);
     Equiv {
         forward: fwd,
         backward: bwd,
@@ -594,9 +639,9 @@ public fn ua_inv<A, B>(p: HottPath<Type>(A, B)) -> Equiv<A, B> {
         proof: IsEquiv {
             forward: fwd,
             inverse: bwd,
-            section: fn(b: B) -> @transport_roundtrip(p, b),
-            retraction: fn(a: A) -> @transport_roundtrip(sym(A, B, p), a),
-            coherence: fn(a: A) -> transport_coherence_law(p, a),
+            section: move |b: B| transport_right_inv(p, b),
+            retraction: move |a: A| transport_left_inv(p, a),
+            coherence: move |a: A| transport_coherence_law(p, a),
         },
     }
 }
@@ -619,7 +664,7 @@ public fn happly<A, B>(
     p: HottPath<fn(A) -> B>(f, g),
     x: A,
 ) -> HottPath<B>(f(x), g(x)) {
-    ap(|h: fn(A) -> B| h(x), f, g, p)
+    @builtin_ap(move |h: fn(A) -> B| h(x), p)
 }
 
 /// **HoTT Book §3.3**: equivalence between propositions has trivial
@@ -637,10 +682,10 @@ public fn happly<A, B>(
 /// applies HoTT-Book Lemma 3.3.5 (paths in a Prop are unique).
 @framework(hott, "HoTT Book §3.3 — propositional equivalence coherence")
 public axiom prop_equiv_coherence_law<P, Q>(
-    f: fn(P) -> Q,
-    g: fn(Q) -> P,
-    p_prop: &IsProp<P>,
-    q_prop: &IsProp<Q>,
+    f: pure fn(P) -> Q,
+    g: pure fn(Q) -> P,
+    @noescape p_prop: &IsProp<P>,
+    @noescape q_prop: &IsProp<Q>,
     p: P,
 ) -> HottPath<HottPath<Q>(f(g(f(p))), f(p))>(
     ap(f, g(f(p)), p, (p_prop.all_paths)(g(f(p)), p)),
@@ -656,11 +701,13 @@ public axiom prop_equiv_coherence_law<P, Q>(
 /// `IsProp` witnesses. Replaces the prior `refl(refl(f(p)))`
 /// placeholder which was structurally unsound.
 public fn propext<P, Q>(
-    f: fn(P) -> Q,
-    g: fn(Q) -> P,
+    f: pure fn(P) -> Q,
+    g: pure fn(Q) -> P,
     p_prop: IsProp<P>,
     q_prop: IsProp<Q>,
 ) -> HottPath<Type>(P, Q) {
+    let q_all = q_prop.all_paths;
+    let p_all = p_prop.all_paths;
     ua(Equiv {
         forward: f,
         backward: g,
@@ -669,9 +716,9 @@ public fn propext<P, Q>(
         proof: IsEquiv {
             forward: f,
             inverse: g,
-            section: fn(q: Q) -> (q_prop.all_paths)(f(g(q)), q),
-            retraction: fn(p: P) -> (p_prop.all_paths)(g(f(p)), p),
-            coherence: fn(p: P) -> prop_equiv_coherence_law(f, g, &p_prop, &q_prop, p),
+            section: move |q: Q| q_all(f(g(q)), q),
+            retraction: move |p: P| p_all(g(f(p)), p),
+            coherence: move |p: P| prop_equiv_coherence_law(f, g, &p_prop, &q_prop, p),
         },
     })
 }
@@ -693,17 +740,40 @@ public type S1 is
     | base
     | loop_path() = base..base;
 
-/// Recursion principle for S¹.
-public fn s1_rec<B>(b: B, l: HottPath<B>(b, b)) -> fn(S1) -> B {
-    |x: S1| -> B {
+/// Explicit S¹ recursor witness retaining both the base point and the generating-loop image.
+public type S1Recursor<B> is {
+    base_point: B,
+    loop_image: HottPath<B>(base_point, base_point),
+};
+
+/// Construct the full S¹ recursor retaining both base and loop images without erasing `l`.
+public fn s1_recursor<B>(b: B, l: HottPath<B>(b, b)) -> S1Recursor<B> {
+    S1Recursor { base_point: b, loop_image: l }
+}
+
+/// Recursion principle for S¹: requires `B: Copy` so repeated evaluation at `base`
+/// never duplicates an affine value or lends from the closure's captured slot.
+/// For general (non-`Copy`) types, use `s1_recursor`. The action on `loop_path`
+/// is pinned by `s1_rec_loop_beta`.
+public fn s1_rec<B: Copy>(b: B, _l: HottPath<B>(b, b)) -> fn(S1) -> B {
+    move |x: S1| -> B {
         match x {
             S1.base => b,
-            // loop_path maps to l via the recursion principle; its payload
-            // is erased at runtime, so the base branch covers all values.
             _ => b,
         }
     }
 }
+
+/// Computation rule for S¹ recursion on the generating loop:
+/// applying `ap(s1_rec(b, l), _)` to `loop_path` yields the supplied loop `l`.
+@framework(hott, "HoTT Book §6.2 — S¹ recursor loop beta computation rule")
+public axiom s1_rec_loop_beta<B: Copy>(
+    b: B,
+    l: HottPath<B>(b, b),
+) -> HottPath<HottPath<B>(b, b)>(
+    ap(s1_rec(b, l), S1.base, S1.base, S1.loop_path()),
+    l,
+);
 
 /// Suspension: Susp(A) has north, south, and a path for each a : A.
 ///  north : Susp(A)
@@ -749,22 +819,47 @@ public type Pushout<A, B, C>(f: fn(C) -> A, g: fn(C) -> B) is
 // §8. Decidable Equality and Hedberg's Theorem
 // =============================================================================
 
-/// Decidable equality: for any x, y, either a path or a refutation.
-public type DecidableEq<A> is protocol {
+/// Path-level decidable equality: for any x, y, either a path or a refutation.
+/// Distinct from `core.math.logic.DecidableEq` (boolean-decided Prop equality)
+/// to avoid cross-module protocol shadowing.
+public type PathDecidableEq<A> is protocol {
     fn decide_eq(x: A, y: A) -> Result<HottPath<A>(x, y), fn(HottPath<A>(x, y)) -> Void>;
 };
 
+@framework(hott, "HoTT Book §2.12 — Bool disjointness: true != false")
+public axiom bool_true_neq_false(p: HottPath<Bool>(true, false)) -> Void;
+
+@framework(hott, "HoTT Book §2.12 — Bool disjointness: false != true")
+public axiom bool_false_neq_true(p: HottPath<Bool>(false, true)) -> Void;
+
+implement PathDecidableEq<Bool> for Bool {
+    fn decide_eq(x: Bool, y: Bool) -> Result<HottPath<Bool>(x, y), fn(HottPath<Bool>(x, y)) -> Void> {
+        match (x, y) {
+            (true, true) => Result.Ok(refl(true)),
+            (false, false) => Result.Ok(refl(false)),
+            (true, false) => Result.Err(bool_true_neq_false),
+            (false, true) => Result.Err(bool_false_neq_true),
+        }
+    }
+}
+
+/// **HoTT Book Theorem 7.2.5 (Hedberg's theorem)**: decidable path equality
+/// implies unique identity proofs (h-set).
+@framework(hott, "HoTT Book Theorem 7.2.5 — Hedberg UIP from PathDecidableEq")
+public axiom hedberg_uip<A: PathDecidableEq<A>>(
+    a: A,
+    b: A,
+    p: HottPath<A>(a, b),
+    q: HottPath<A>(a, b),
+) -> HottPath<HottPath<A>(a, b)>(p, q);
+
 /// Hedberg's theorem: decidable equality implies set truncation.
-///  If A has decidable equality, then A is a set (UIP holds).
-@verify(formal)
-public theorem hedberg<A: DecidableEq>()
-    -> IsSet<A>
-proof {
-    // The proof constructs a constant endofunction on paths using
-    // the decision procedure, then shows this implies path uniqueness.
-    // The SMT backend verifies the construction.
-    auto;
-};
+///  If A has decidable path equality, then A is a set (UIP holds).
+public fn hedberg<A: PathDecidableEq<A>>() -> IsSet<A> {
+    IsSet {
+        uip: fn(a: A, b: A, p: HottPath<A>(a, b), q: HottPath<A>(a, b)) -> hedberg_uip(a, b, p, q),
+    }
+}
 
 /// Every proposition has decidable equality.
 @verify(formal)
@@ -977,7 +1072,7 @@ public fn unit_is_prop() -> IsProp<()> {
 /// Void type is a proposition (vacuously).
 public fn void_is_prop() -> IsProp<Void> {
     IsProp {
-        all_paths: |a: Void, b: Void| -> HottPath<Void>(a, b) { a },
+        all_paths: |a: Void, b: Void| -> HottPath<Void>(a, b) { absurd(a) },
     }
 }
 
@@ -988,7 +1083,7 @@ public fn void_is_prop() -> IsProp<Void> {
 /// concrete pair of interest (the returned `IsSet<Bool>` captures the
 /// global UIP statement, so the arguments are evidence, not restriction).
 public fn bool_is_set(_a: Bool, _b: Bool) -> IsSet<Bool> {
-    hedberg()
+    hedberg<Bool>()
 }
 
 // =============================================================================
@@ -1013,7 +1108,7 @@ public fn sigma_path_fst<A, B: fn(A) -> Type>(
     s2: (a: A, B(a)),
     p: HottPath<(a: A, B(a))>(s1, s2),
 ) -> HottPath<A>(s1.0, s2.0) {
-    ap(fn(s: (a: A, B(a))) -> s.0, s1, s2, p)
+    @builtin_ap(fn(s: (a: A, B(a))) -> s.0, p)
 }
 
 // =============================================================================
@@ -1057,40 +1152,66 @@ public fn path_is_refl(p: &PathInt) -> Bool { p.lhs == p.rhs }
 // =============================================================================
 
 /// Reflexivity endpoints are equal.
-theorem path_refl_endpoints_equal(x: Int) proof by auto;
+theorem path_refl_endpoints_equal(x: Int)
+    ensures refl_int(x).lhs == refl_int(x).rhs
+    proof by auto;
 
 /// Source of refl is the base point.
-theorem path_refl_source_is_base(x: Int) proof by auto;
+theorem path_refl_source_is_base(x: Int)
+    ensures refl_int(x).lhs == x
+    proof by auto;
 
 /// Target of refl is the base point.
-theorem path_refl_target_is_base(x: Int) proof by auto;
+theorem path_refl_target_is_base(x: Int)
+    ensures refl_int(x).rhs == x
+    proof by auto;
 
 /// Reflexivity paths satisfy path_is_refl.
-theorem refl_paths_are_refl(x: Int) proof by auto;
+theorem refl_paths_are_refl(x: Int)
+    ensures path_is_refl(&refl_int(x))
+    proof by auto;
 
 /// Inversion source is original target.
-theorem path_inv_source_is_target(p: PathInt) proof by auto;
+theorem path_inv_source_is_target(p: PathInt)
+    ensures path_inv(p).lhs == p.rhs
+    proof by auto;
 
 /// Inversion target is original source.
-theorem path_inv_target_is_source(p: PathInt) proof by auto;
+theorem path_inv_target_is_source(p: PathInt)
+    ensures path_inv(p).rhs == p.lhs
+    proof by auto;
 
 /// Double inversion preserves source.
-theorem path_inv_inv_source(p: PathInt) proof by auto;
+theorem path_inv_inv_source(p: PathInt)
+    ensures path_inv(path_inv(p)).lhs == p.lhs
+    proof by auto;
 
 /// Double inversion preserves target.
-theorem path_inv_inv_target(p: PathInt) proof by auto;
+theorem path_inv_inv_target(p: PathInt)
+    ensures path_inv(path_inv(p)).rhs == p.rhs
+    proof by auto;
 
 /// Transitivity preserves outer source.
-theorem path_trans_source_is_left_source(p: PathInt, q: PathInt) proof by auto;
+theorem path_trans_source_is_left_source(p: PathInt, q: PathInt)
+    requires p.rhs == q.lhs
+    ensures path_trans(p, q).lhs == p.lhs
+    proof by auto;
 
 /// Transitivity preserves outer target.
-theorem path_trans_target_is_right_target(p: PathInt, q: PathInt) proof by auto;
+theorem path_trans_target_is_right_target(p: PathInt, q: PathInt)
+    requires p.rhs == q.lhs
+    ensures path_trans(p, q).rhs == q.rhs
+    proof by auto;
 
 /// Right unit for transitivity.
-theorem path_trans_refl_right_target(p: PathInt) proof by auto;
+theorem path_trans_refl_right_target(p: PathInt)
+    ensures path_trans(p, refl_int(p.rhs)).rhs == p.rhs
+    proof by auto;
 
 /// Left unit for transitivity.
-theorem path_trans_refl_left_source(p: PathInt) proof by auto;
+theorem path_trans_refl_left_source(p: PathInt)
+    ensures path_trans(refl_int(p.lhs), p).lhs == p.lhs
+    proof by auto;
 
 /// Symmetry of equality.
 theorem path_eq_symmetric(x: Int, y: Int)

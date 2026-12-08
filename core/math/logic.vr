@@ -50,7 +50,7 @@ public type Void is !;
 
 /// Eliminate the language's empty type by its bottom-type rule.
 /// There is no runtime sentinel or exception standing in for a proof.
-public fn absurd<A>(v: Void) -> A { v }
+public pure fn absurd<A>(v: Void) -> A { v }
 
 // =============================================================================
 // 2. Logical Connectives

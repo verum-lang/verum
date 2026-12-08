@@ -171,10 +171,16 @@ fn fence_order(order: MemoryOrder) -> UInt8 {
 }
 
 /// Order memory accesses across threads.
-public fn atomic_fence(order: MemoryOrder) { @intrinsic("atomic_fence", fence_order(order)) }
+public fn atomic_fence(order: MemoryOrder) {
+    let ordering = fence_order(order);
+    @intrinsic("atomic_fence", ordering)
+}
 
 /// Compiler fence (prevents reordering, no CPU fence)
-public fn compiler_fence(order: MemoryOrder) { @intrinsic("compiler_fence", fence_order(order)) }
+public fn compiler_fence(order: MemoryOrder) {
+    let ordering = fence_order(order);
+    @intrinsic("compiler_fence", ordering)
+}
 
 // =============================================================================
 // SECTION 7: VBC-Specific Size-Typed Atomic Operations

@@ -821,7 +821,7 @@ implement<T> List<T> {
 
     /// Sort by a key extraction function.
     public fn sort_by_key<K: Ord>(&mut self, key_fn: fn(&T) -> K) {
-        self.sort_by(|a, b| key_fn(a).cmp(&key_fn(b)));
+        self.as_mut_slice().sort_by_key(key_fn);
     }
 
     /// Return a new sorted list using a custom comparator, leaving the
@@ -829,9 +829,8 @@ implement<T> List<T> {
     public fn sorted_by(&self, compare: fn(&T, &T) -> Ordering) -> List<T>
     where T: Clone
     {
-        let mut copy = self.clone();
-        copy.sort_by(compare);
-        copy
+        let order = ListFnOrder { by: compare };
+        self.sorted_with_order(&order)
     }
 
     /// Return a new sorted list (ascending) using `T`'s `Ord` implementation,
@@ -839,9 +838,68 @@ implement<T> List<T> {
     public fn sorted(&self) -> List<T>
     where T: Ord + Clone
     {
-        let mut copy = self.clone();
-        copy.sort();
-        copy
+        let order = ListNaturalOrder<T>();
+        self.sorted_with_order(&order)
+    }
+
+    fn sorted_with_order<C: ListOrder<T>>(&self, @noescape order: &C) -> List<T>
+    where T: Clone
+    {
+        let n = self.len;
+        let mut indices: List<Int> = List.with_capacity(n);
+        let mut i = 0;
+        while i < n {
+            indices.push(i);
+            i = i + 1;
+        }
+        let mut scratch: List<Int> = List.with_capacity(n);
+        let mut width = 1;
+        while width < n {
+            scratch.clear();
+            let mut lo = 0;
+            while lo < n {
+                let mid = if lo + width < n { lo + width } else { n };
+                let hi = if lo + width + width < n { lo + width + width } else { n };
+                let mut a = lo;
+                let mut b = mid;
+                while a < mid && b < hi {
+                    let ord = order.compare(&self[indices[a]], &self[indices[b]]);
+                    match ord {
+                        Ordering.Greater => {
+                            scratch.push(indices[b]);
+                            b = b + 1;
+                        }
+                        _ => {
+                            scratch.push(indices[a]);
+                            a = a + 1;
+                        }
+                    }
+                }
+                while a < mid {
+                    scratch.push(indices[a]);
+                    a = a + 1;
+                }
+                while b < hi {
+                    scratch.push(indices[b]);
+                    b = b + 1;
+                }
+                lo = hi;
+            }
+            let mut k = 0;
+            while k < n {
+                indices[k] = scratch[k];
+                k = k + 1;
+            }
+            width = width * 2;
+        }
+        let mut out: List<T> = List.with_capacity(n);
+        let mut k = 0;
+        while k < n {
+            let item: &T = &self[indices[k]];
+            out.push(item.clone());
+            k = k + 1;
+        }
+        out
     }
 
     // =========================================================================
@@ -859,7 +917,8 @@ implement<T> List<T> {
             return;
         }
         let depth_limit = 2 * ilog2(self.len);
-        self.introsort_loop(0, self.len, depth_limit, |a, b| a.cmp(b));
+        let order = ListNaturalOrder<T>();
+        self.introsort_loop(0, self.len, depth_limit, &order);
     }
 
     /// Sort using an unstable algorithm with a custom comparator.
@@ -868,12 +927,18 @@ implement<T> List<T> {
             return;
         }
         let depth_limit = 2 * ilog2(self.len);
-        self.introsort_loop(0, self.len, depth_limit, compare);
+        let order = ListFnOrder { by: compare };
+        self.introsort_loop(0, self.len, depth_limit, &order);
     }
 
     /// Sort using an unstable algorithm with a key extraction function.
     public fn sort_unstable_by_key<K: Ord>(&mut self, key_fn: fn(&T) -> K) {
-        self.sort_unstable_by(|a, b| key_fn(a).cmp(&key_fn(b)));
+        if self.len <= 1 {
+            return;
+        }
+        let depth_limit = 2 * ilog2(self.len);
+        let order = ListKeyOrder { by: key_fn };
+        self.introsort_loop(0, self.len, depth_limit, &order);
     }
 
     /// Reorder the list so that the element at `index` is the same as if
@@ -893,26 +958,28 @@ implement<T> List<T> {
     where T: Ord
     {
         assert(index >= 0 && index < self.len, "select_nth_unstable index out of bounds");
-        self.quickselect(0, self.len - 1, index, |a, b| a.cmp(b));
+        let order = ListNaturalOrder<T>();
+        self.quickselect(0, self.len - 1, index, &order);
         &self[index]
     }
 
     /// Like `select_nth_unstable`, but with a custom comparator.
     public fn select_nth_unstable_by(&mut self, index: Int, compare: fn(&T, &T) -> Ordering) -> &T {
         assert(index >= 0 && index < self.len, "select_nth_unstable_by index out of bounds");
-        self.quickselect(0, self.len - 1, index, compare);
+        let order = ListFnOrder { by: compare };
+        self.quickselect(0, self.len - 1, index, &order);
         &self[index]
     }
 
     // Quickselect: find the k-th smallest element in [lo, hi].
-    fn quickselect(&mut self, lo: Int, hi: Int, k: Int, compare: fn(&T, &T) -> Ordering) {
+    fn quickselect<C: ListOrder<T>>(&mut self, lo: Int, hi: Int, k: Int, @noescape order: &C) {
         let mut lo = lo;
         let mut hi = hi;
         while lo < hi {
             // Median-of-three pivot for better performance
             if hi - lo >= 2 {
                 let mid = lo + (hi - lo) / 2;
-                self.sort3(lo, mid, hi, compare);
+                self.sort3(lo, mid, hi, order);
                 self.swap(mid, hi - 1);
                 let pivot_idx = hi - 1;
 
@@ -921,18 +988,16 @@ implement<T> List<T> {
                 loop {
                     i = i + 1;
                     while i < hi {
-                        let item_i: &T = &self[i];
-                        let pivot: &T = &self[pivot_idx];
-                        match compare(item_i, pivot) {
+                        let ord = order.compare(&self[i], &self[pivot_idx]);
+                        match ord {
                             Ordering.Less => { i = i + 1; },
                             _ => { break; },
                         }
                     }
                     j = j - 1;
                     while j > lo {
-                        let item_j: &T = &self[j];
-                        let pivot: &T = &self[pivot_idx];
-                        match compare(pivot, item_j) {
+                        let ord = order.compare(&self[pivot_idx], &self[j]);
+                        match ord {
                             Ordering.Less => { j = j - 1; },
                             _ => { break; },
                         }
@@ -953,9 +1018,8 @@ implement<T> List<T> {
                 }
             } else {
                 // Two elements: just compare and swap if needed
-                let a_val: &T = &self[lo];
-                let b_val: &T = &self[hi];
-                match compare(a_val, b_val) {
+                let ord = order.compare(&self[lo], &self[hi]);
+                match ord {
                     Ordering.Greater => { self.swap(lo, hi); },
                     _ => {},
                 }
@@ -973,7 +1037,7 @@ implement<T> List<T> {
     // is refused by the same rule — measured 2026-09-05 on both sides of
     // T1174 — so this is not a method-specific gap.
     @allow(unbounded_recursion)
-    fn introsort_loop(&mut self, lo: Int, hi: Int, depth_limit: Int, compare: fn(&T, &T) -> Ordering) {
+    fn introsort_loop<C: ListOrder<T>>(&mut self, lo: Int, hi: Int, depth_limit: Int, @noescape order: &C) {
         let mut lo = lo;
         let mut hi = hi;
         let mut depth = depth_limit;
@@ -981,14 +1045,14 @@ implement<T> List<T> {
         while hi - lo > 16 {
             if depth == 0 {
                 // Fallback to heapsort for this partition
-                self.heapsort_range(lo, hi, compare);
+                self.heapsort_range(lo, hi, order);
                 return;
             }
             depth = depth - 1;
 
             // Median-of-three pivot selection
             let mid = lo + (hi - lo) / 2;
-            self.sort3(lo, mid, hi - 1, compare);
+            self.sort3(lo, mid, hi - 1, order);
             self.swap(mid, hi - 2);
             let pivot_idx = hi - 2;
 
@@ -998,18 +1062,16 @@ implement<T> List<T> {
             loop {
                 i = i + 1;
                 while i < hi {
-                    let item_i: &T = &self[i];
-                    let pivot: &T = &self[pivot_idx];
-                    match compare(item_i, pivot) {
+                    let ord = order.compare(&self[i], &self[pivot_idx]);
+                    match ord {
                         Ordering.Less => { i = i + 1; },
                         _ => { break; },
                     }
                 }
                 j = j - 1;
                 while j >= lo {
-                    let item_j: &T = &self[j];
-                    let pivot: &T = &self[pivot_idx];
-                    match compare(pivot, item_j) {
+                    let ord = order.compare(&self[pivot_idx], &self[j]);
+                    match ord {
                         Ordering.Less => { j = j - 1; },
                         _ => { break; },
                     }
@@ -1023,48 +1085,44 @@ implement<T> List<T> {
 
             // Recurse on smaller partition, iterate on larger
             if i - lo < hi - i {
-                self.introsort_loop(lo, i, depth, compare);
+                self.introsort_loop(lo, i, depth, order);
                 lo = i + 1;
             } else {
-                self.introsort_loop(i + 1, hi, depth, compare);
+                self.introsort_loop(i + 1, hi, depth, order);
                 hi = i;
             }
         }
 
         // Insertion sort for small partitions
-        self.insertion_sort_range(lo, hi, compare);
+        self.insertion_sort_range(lo, hi, order);
     }
 
     // Sort 3 elements and place median at mid.
-    fn sort3(&mut self, a: Int, b: Int, c: Int, compare: fn(&T, &T) -> Ordering) {
-        let va: &T = &self[a];
-        let vb: &T = &self[b];
-        match compare(va, vb) {
+    fn sort3<C: ListOrder<T>>(&mut self, a: Int, b: Int, c: Int, @noescape order: &C) {
+        let ord_ab = order.compare(&self[a], &self[b]);
+        match ord_ab {
             Ordering.Greater => { self.swap(a, b); },
             _ => {},
         }
-        let va: &T = &self[a];
-        let vc: &T = &self[c];
-        match compare(va, vc) {
+        let ord_ac = order.compare(&self[a], &self[c]);
+        match ord_ac {
             Ordering.Greater => { self.swap(a, c); },
             _ => {},
         }
-        let vb: &T = &self[b];
-        let vc: &T = &self[c];
-        match compare(vb, vc) {
+        let ord_bc = order.compare(&self[b], &self[c]);
+        match ord_bc {
             Ordering.Greater => { self.swap(b, c); },
             _ => {},
         }
     }
 
     // Insertion sort for small ranges [lo, hi).
-    fn insertion_sort_range(&mut self, lo: Int, hi: Int, compare: fn(&T, &T) -> Ordering) {
+    fn insertion_sort_range<C: ListOrder<T>>(&mut self, lo: Int, hi: Int, @noescape order: &C) {
         for i in range(lo + 1, hi) {
             let mut j = i;
             while j > lo {
-                let curr: &T = &self[j];
-                let prev: &T = &self[j - 1];
-                match compare(curr, prev) {
+                let ord = order.compare(&self[j], &self[j - 1]);
+                match ord {
                     Ordering.Less => {
                         self.swap(j, j - 1);
                         j = j - 1;
@@ -1076,25 +1134,25 @@ implement<T> List<T> {
     }
 
     // Heapsort for a range [lo, hi). Guaranteed O(n log n) worst case.
-    fn heapsort_range(&mut self, lo: Int, hi: Int, compare: fn(&T, &T) -> Ordering) {
+    fn heapsort_range<C: ListOrder<T>>(&mut self, lo: Int, hi: Int, @noescape order: &C) {
         let n = hi - lo;
         // Build max-heap
         let mut i = n / 2 - 1;
         while i >= 0 {
-            self.sift_down(lo, i, n, compare);
+            self.sift_down(lo, i, n, order);
             i = i - 1;
         }
         // Extract elements
         let mut end = n - 1;
         while end > 0 {
             self.swap(lo + end, lo);
-            self.sift_down(lo, 0, end, compare);
+            self.sift_down(lo, 0, end, order);
             end = end - 1;
         }
     }
 
     // Sift down in heap rooted at lo, for element at position pos, heap size n.
-    fn sift_down(&mut self, lo: Int, pos: Int, n: Int, compare: fn(&T, &T) -> Ordering) {
+    fn sift_down<C: ListOrder<T>>(&mut self, lo: Int, pos: Int, n: Int, @noescape order: &C) {
         let mut parent = pos;
         loop {
             let left = 2 * parent + 1;
@@ -1104,17 +1162,15 @@ implement<T> List<T> {
             let right = left + 1;
             let mut largest = parent;
 
-            let parent_val: &T = &self[lo + largest];
-            let left_val: &T = &self[lo + left];
-            match compare(left_val, parent_val) {
+            let ord_left = order.compare(&self[lo + left], &self[lo + largest]);
+            match ord_left {
                 Ordering.Greater => { largest = left; },
                 _ => {},
             }
 
             if right < n {
-                let largest_val: &T = &self[lo + largest];
-                let right_val: &T = &self[lo + right];
-                match compare(right_val, largest_val) {
+                let ord_right = order.compare(&self[lo + right], &self[lo + largest]);
+                match ord_right {
                     Ordering.Greater => { largest = right; },
                     _ => {},
                 }
@@ -1136,7 +1192,7 @@ implement<T> List<T> {
     /// The list must be sorted by the key. Returns Result.Ok(index) if found,
     /// or Result.Err(insertion_point) if not found.
     public fn binary_search_by_key<B: Ord>(&self, key: &B, key_fn: fn(&T) -> B) -> Result<Int, Int> {
-        self.binary_search_by(|item| key_fn(item).cmp(key))
+        self.as_slice().binary_search_by_key(key, key_fn)
     }
 
     // =========================================================================
@@ -1174,53 +1230,53 @@ implement<T> List<T> {
     public fn splice<I: IntoIterator<Item = T>>(&mut self, start: Int, end: Int, replacement: I) -> List<T> {
         assert(start >= 0 && start <= end && end <= self.len,
                "splice range out of bounds");
+        let replacement_items = List<T>.collect_iter(replacement.into_iter());
+        let owned = core.base.memory.replace(self, List.new());
+        List<T>.splice_lists(self, owned, replacement_items, start, end)
+    }
 
-        // Collect removed elements
+    fn collect_iter<I: Iterator<Item = T>>(mut iter: I) -> List<T> {
+        let mut out: List<T> = List.new();
+        while let Maybe.Some(item) = iter.next() {
+            out.push(item);
+        }
+        out
+    }
+
+    fn splice_lists(
+        destination: &mut List<T>,
+        mut source: List<T>,
+        mut replacement: List<T>,
+        start: Int,
+        end: Int,
+    ) -> List<T> {
+        let source_len = source.len;
+        let repl_len = replacement.len;
         let removed_count = end - start;
         let mut removed: List<T> = List.with_capacity(removed_count);
-        for i in range(start, end) {
-            unsafe {
-                removed.push(ptr_read(self.ptr.offset(i)));
+        destination.reserve(start + repl_len + (source_len - end));
+        source.len = 0;
+        replacement.len = 0;
+        unsafe {
+            let mut i = 0;
+            while i < start {
+                destination.push(list_storage_read(&source, i));
+                i = i + 1;
+            }
+            while i < end {
+                removed.push(list_storage_read(&source, i));
+                i = i + 1;
+            }
+            let mut j = 0;
+            while j < repl_len {
+                destination.push(list_storage_read(&replacement, j));
+                j = j + 1;
+            }
+            while i < source_len {
+                destination.push(list_storage_read(&source, i));
+                i = i + 1;
             }
         }
-
-        // Collect replacement into a temporary list
-        let mut replacement_list: List<T> = List.new();
-        for item in replacement {
-            replacement_list.push(item);
-        }
-        let replacement_count = replacement_list.len();
-
-        let tail_count = self.len - end;
-        let new_len = start + replacement_count + tail_count;
-
-        // Ensure capacity
-        if new_len > self.cap {
-            self.reserve(new_len - self.len);
-        }
-
-        // Move tail if replacement size differs from removed size
-        if replacement_count != removed_count && tail_count > 0 {
-            unsafe {
-                let src = self.ptr.offset(end) as &unsafe Byte;
-                let dst = self.ptr.offset(start + replacement_count) as &unsafe Byte;
-                memmove_addr(dst, src, tail_count * T.size);
-            }
-        }
-
-        // Copy replacement elements into place
-        for i in range(0, replacement_count) {
-            unsafe {
-                ptr_write(
-                    self.ptr.offset(start + i) as &unsafe T,
-                    ptr_read(replacement_list.ptr.offset(i) as &unsafe T)
-                );
-            }
-        }
-        // Prevent replacement_list from dropping moved elements
-        replacement_list.len = 0;
-
-        self.len = new_len;
         removed
     }
 
@@ -1229,8 +1285,8 @@ implement<T> List<T> {
     // =========================================================================
 
     // Append elements from iterator.
-    public fn extend<I: Iterator<Item = T>>(&mut self, iter: I) {
-        for item in iter {
+    public fn extend<I: Iterator<Item = T>>(&mut self, mut iter: I) {
+        while let Maybe.Some(item) = iter.next() {
             self.push(item);
         }
     }
@@ -1410,48 +1466,34 @@ implement<T> List<T> {
             return;
         }
         let mut write = 1;
-        for read in range(1, self.len) {
-            let prev: &T = &self[write - 1];
-            let curr: &T = &self[read];
-            if *prev != *curr {
+        let mut read = 1;
+        while read < self.len {
+            let is_different = self[write - 1] != self[read];
+            if is_different {
                 if write != read {
-                    unsafe {
-                        let val = ptr_read(self.ptr.offset(read));
-                        ptr_write(self.ptr.offset(write), val);
-                    }
+                    self.swap(write, read);
                 }
                 write = write + 1;
             }
+            read = read + 1;
         }
-        self.len = write;
+        self.truncate(write);
     }
 
     // Remove consecutive duplicates using custom equality.
     public fn dedup_by(&mut self, same: fn(&T, &T) -> Bool) {
-        // Safe-op migration — see audit.md §E. Element access via
-        // `self.get(i)` / `self.set(i, v)` (both runtime-intercepted).
-        let n = self.len();
-        if n <= 1 {
+        if self.len <= 1 {
             return;
         }
         let mut write: Int = 1;
         let mut read: Int = 1;
-        while read < n {
-            let prev_opt = self.get(write - 1);
-            let curr_opt = self.get(read);
-            match prev_opt {
-                Maybe.Some(prev) => match curr_opt {
-                    Maybe.Some(curr) => {
-                        if !same(&prev, &curr) {
-                            if write != read {
-                                self.set(write, curr);
-                            }
-                            write = write + 1;
-                        }
-                    },
-                    Maybe.None => break,
-                },
-                Maybe.None => break,
+        while read < self.len {
+            let is_same = same(&self[write - 1], &self[read]);
+            if !is_same {
+                if write != read {
+                    self.swap(write, read);
+                }
+                write = write + 1;
             }
             read = read + 1;
         }
@@ -1496,25 +1538,20 @@ implement<T> List<T> {
     public fn split_at(&self, mid: Int) -> (List<T>, List<T>)
     where T: Clone
     {
-        // Safe-op migration — see audit.md §E.
         let n = self.len();
         assert(mid >= 0 && mid <= n, "split_at index out of bounds");
         let mut left: List<T> = List.with_capacity(mid);
         let mut right: List<T> = List.with_capacity(n - mid);
         let mut i: Int = 0;
         while i < mid {
-            match self.get(i) {
-                Maybe.Some(item) => left.push(item.clone()),
-                Maybe.None => break,
-            }
+            let item: &T = &self[i];
+            left.push(item.clone());
             i = i + 1;
         }
         let mut j: Int = mid;
         while j < n {
-            match self.get(j) {
-                Maybe.Some(item) => right.push(item.clone()),
-                Maybe.None => break,
-            }
+            let item: &T = &self[j];
+            right.push(item.clone());
             j = j + 1;
         }
         (left, right)
@@ -1566,11 +1603,6 @@ implement<T> List<T> {
     public fn windows(&self, size: Int) -> List<List<T>>
     where T: Clone
     {
-        // Safe-operation migration — see audit.md §E. Raw
-        // `&*self.ptr.offset(j)` reads from the backing heap object's
-        // ObjectHeader bytes because codegen resolves `self.ptr` to
-        // header-start. Route through `self.get(j)` which honors the
-        // canonical [len@0, cap@1, backing_ptr@2] layout.
         assert(size > 0, "window size must be positive");
         let mut result: List<List<T>> = [];
         let n = self.len();
@@ -1582,10 +1614,8 @@ implement<T> List<T> {
                 let mut j: Int = i;
                 let end = i + size;
                 while j < end {
-                    match self.get(j) {
-                        Maybe.Some(item) => window.push(item.clone()),
-                        Maybe.None => {},
-                    }
+                    let item: &T = &self[j];
+                    window.push(item.clone());
                     j = j + 1;
                 }
                 result.push(window);
@@ -1599,7 +1629,6 @@ implement<T> List<T> {
     public fn chunks(&self, size: Int) -> List<List<T>>
     where T: Clone
     {
-        // Safe-operation migration — same rationale as `windows` above.
         assert(size > 0, "chunk size must be positive");
         let mut result: List<List<T>> = [];
         let n = self.len();
@@ -1609,10 +1638,8 @@ implement<T> List<T> {
             let mut chunk: List<T> = List.with_capacity(chunk_end - i);
             let mut j: Int = i;
             while j < chunk_end {
-                match self.get(j) {
-                    Maybe.Some(item) => chunk.push(item.clone()),
-                    Maybe.None => {},
-                }
+                let item: &T = &self[j];
+                chunk.push(item.clone());
                 j = j + 1;
             }
             result.push(chunk);
@@ -1811,24 +1838,19 @@ implement<T> List<T> {
     }
 
     /// Partition elements by predicate into (matching, non-matching).
-    public fn partition_by(&self, predicate: fn(&T) -> Bool) -> (List<T>, List<T>)
+    public fn partition_by<F: fn(&T) -> Bool>(&self, predicate: F) -> (List<T>, List<T>)
     where T: Clone
     {
-        // Safe-op migration — see audit.md §E.
         let mut matching: List<T> = List.new();
         let mut non_matching: List<T> = List.new();
         let n = self.len();
         let mut i: Int = 0;
         while i < n {
-            match self.get(i) {
-                Maybe.Some(item) => {
-                    if predicate(&item) {
-                        matching.push(item.clone());
-                    } else {
-                        non_matching.push(item.clone());
-                    }
-                },
-                Maybe.None => break,
+            let item: &T = &self[i];
+            if predicate(item) {
+                matching.push(item.clone());
+            } else {
+                non_matching.push(item.clone());
             }
             i = i + 1;
         }
@@ -1848,36 +1870,25 @@ implement<T> List<T> {
     /// let groups = list.chunk_by(|a, b| *a == *b);
     /// // groups = [[1, 1], [2], [3, 3, 3], [1]]
     /// ```
-    public fn chunk_by(&self, predicate: fn(&T, &T) -> Bool) -> List<List<T>>
+    public fn chunk_by<F: fn(&T, &T) -> Bool>(&self, predicate: F) -> List<List<T>>
     where T: Clone
     {
-        // Safe-op migration — see audit.md §E.
         let mut result: List<List<T>> = [];
         let n = self.len();
         if n > 0 {
             let mut current: List<T> = List.new();
-            match self.get(0) {
-                Maybe.Some(first) => current.push(first.clone()),
-                Maybe.None => return result,
-            }
+            let first: &T = &self[0];
+            current.push(first.clone());
             let mut i: Int = 1;
             while i < n {
-                let prev_opt = self.get(i - 1);
-                let curr_opt = self.get(i);
-                match prev_opt {
-                    Maybe.Some(prev) => match curr_opt {
-                        Maybe.Some(curr) => {
-                            if predicate(&prev, &curr) {
-                                current.push(curr.clone());
-                            } else {
-                                result.push(current);
-                                current = List.new();
-                                current.push(curr.clone());
-                            }
-                        },
-                        Maybe.None => break,
-                    },
-                    Maybe.None => break,
+                let prev: &T = &self[i - 1];
+                let curr: &T = &self[i];
+                if predicate(prev, curr) {
+                    current.push(curr.clone());
+                } else {
+                    result.push(current);
+                    current = List.new();
+                    current.push(curr.clone());
                 }
                 i = i + 1;
             }
@@ -1911,7 +1922,7 @@ implement<T> List<T> {
         let mut result: List<(T, U)> = List.with_capacity(min_len);
         for i in range(0, min_len) {
             let a: &T = &self[i];
-            let b: &U = other.get(i).expect("List.zip: i < min_len ≤ other.len() guaranteed by loop bound");
+            let b: &U = &other[i];
             result.push((a.clone(), b.clone()));
         }
         result
@@ -1991,29 +2002,6 @@ implement<T> List<T> {
             match f(item) {
                 Maybe.Some(val) => result.push(val),
                 Maybe.None => {},
-            }
-        }
-        result
-    }
-
-    /// Collect Some values from a List<Maybe<T>>, discarding Maybe.None.
-    /// Returns a new list containing only the unwrapped Some values.
-    ///
-
-    /// # Example
-    /// ```verum
-    /// let maybes: List<Maybe<Int>> = list([Maybe.Some(1), Maybe.None, Maybe.Some(3)]);
-    /// let collected = maybes.collect_some();
-    /// assert_eq(collected, list([1, 3]));
-    /// ```
-    public fn collect_some(&self) -> List<T> {
-        let mut result: List<T> = List.new();
-        for i in range(0, self.len) {
-            let item = self[i];
-            match item {
-                Maybe.Some(val) => result.push(val),
-                Maybe.None => {},
-                _ => result.push(item),
             }
         }
         result
@@ -2109,7 +2097,7 @@ implement<T> List<T> {
     /// assert_eq(evens, list([2, 4]));
     /// assert_eq(odds, list([1, 3, 5]));
     /// ```
-    public fn partition(&self, predicate: fn(&T) -> Bool) -> (List<T>, List<T>)
+    public fn partition<F: fn(&T) -> Bool>(&self, predicate: F) -> (List<T>, List<T>)
     where T: Clone
     {
         let mut matching: List<T> = List.new();
@@ -2137,20 +2125,25 @@ implement<T> List<T> {
     public fn group_by<K: Hash + Eq, F: fn(&T) -> K>(&self, key_fn: F) -> Map<K, List<T>>
     where T: Clone
     {
+        let mut keys: List<K> = List.with_capacity(self.len);
+        for i in range(0, self.len) {
+            keys.push(key_fn(&self[i]));
+        }
+        self.group_by_keys(keys)
+    }
+
+    fn group_by_keys<K: Hash + Eq>(&self, mut keys: List<K>) -> Map<K, List<T>>
+    where T: Clone
+    {
         let mut result: Map<K, List<T>> = Map.new();
         for i in range(0, self.len) {
-            let item: &T = &self[i];
-            let key = key_fn(item);
-            match result.get_mut(&key) {
-                Maybe.Some(group) => {
-                    group.push(item.clone());
-                },
-                Maybe.None => {
-                    let mut group: List<T> = List.new();
-                    group.push(item.clone());
-                    result.insert(key, group);
-                },
-            }
+            let key = keys.remove(0);
+            let mut group: List<T> = match result.remove_by_ref(&key) {
+                Maybe.Some(existing) => existing,
+                Maybe.None => List.new(),
+            };
+            group.push(self[i].clone());
+            result.insert(key, group);
         }
         result
     }
@@ -2421,25 +2414,23 @@ implement<T> List<T> {
     ///
 
     /// Only the first element in each group of consecutive equal keys is kept.
-    public fn dedup_by_key<K: Eq>(&mut self, key_fn: fn(&T) -> K) {
+    public fn dedup_by_key<K: Eq, F: fn(&T) -> K>(&mut self, key_fn: F) {
         if self.len <= 1 {
             return;
         }
         let mut write_idx = 1;
-        for i in range(1, self.len) {
-            let prev: &T = &self[write_idx - 1];
-            let curr: &T = &self[i];
-            if key_fn(prev) != key_fn(curr) {
+        let mut i = 1;
+        while i < self.len {
+            let is_different = key_fn(&self[write_idx - 1]) != key_fn(&self[i]);
+            if is_different {
                 if write_idx != i {
-                    unsafe {
-                        let val = ptr_read(self.ptr.offset(i) as &unsafe T);
-                        ptr_write(self.ptr.offset(write_idx) as &unsafe T, val);
-                    }
+                    self.swap(write_idx, i);
                 }
                 write_idx = write_idx + 1;
             }
+            i = i + 1;
         }
-        self.len = write_idx;
+        self.truncate(write_idx);
     }
 
     /// Returns exact-sized chunks. Unlike `chunks()`, this only returns
@@ -2830,10 +2821,48 @@ implement<T> List<T> {
 
 }
 
+type ListOrder<T> is protocol {
+    fn compare(&self, left: &T, right: &T) -> Ordering;
+};
+
+type ListNaturalOrder<T> is ();
+implement<T: Ord> ListOrder<T> for ListNaturalOrder<T> {
+    fn compare(&self, left: &T, right: &T) -> Ordering { left.cmp(right) }
+}
+
+type ListFnOrder<T> is { by: fn(&T, &T) -> Ordering };
+implement<T> ListOrder<T> for ListFnOrder<T> {
+    fn compare(&self, left: &T, right: &T) -> Ordering { (self.by)(left, right) }
+}
+
+type ListKeyOrder<T, K> is { by: fn(&T) -> K };
+implement<T, K: Ord> ListOrder<T> for ListKeyOrder<T, K> {
+    fn compare(&self, left: &T, right: &T) -> Ordering {
+        let extract = self.by;
+        let a = extract(left);
+        let b = extract(right);
+        a.cmp(&b)
+    }
+}
+
 implement<T: Clone> List<List<T>> {
     /// Flatten the inner lists in order, cloning their elements.
     public fn flatten(&self) -> List<T> {
         flatten_list(self)
+    }
+}
+
+implement<T: Clone> List<Maybe<T>> {
+    /// Collect Some values from a `List<Maybe<T>>`, discarding `Maybe.None`.
+    public fn collect_some(&self) -> List<T> {
+        let mut result: List<T> = List.new();
+        for i in range(0, self.len) {
+            match &self[i] {
+                Maybe.Some(val) => result.push(val.clone()),
+                Maybe.None => {},
+            }
+        }
+        result
     }
 }
 
@@ -2950,24 +2979,14 @@ implement<T: Eq> Eq for List<T> {}
 
 implement<T: Debug> Debug for List<T> {
     fn fmt_debug(&self, f: &mut Formatter) -> Result<(), FormatError> {
-        let mut list = f.debug_list();
-        // LAYOUT-AUTHORITY (#48): element access MUST go through the
-        // type's own surface (`get` → the runtime element reader) —
-        // the live runtime representation keeps `ptr` as the backing
-        // OBJECT base (elements at +OBJECT_HEADER_SIZE), so the old
-        // raw `unsafe { &*self.ptr.offset(i) }` read the backing
-        // header word and `f"{[7]:?}"` rendered a raw address.
-        // Manual pointer math over an implementation-owned layout is
-        // forbidden in stdlib bodies.
+        f.write_str("[")?;
         for i in range(0, self.len) {
-            match self.get(i) {
-                Maybe.Some(v) => {
-                    list.entry(&v);
-                }
-                Maybe.None => {}
+            if i > 0 {
+                f.write_str(", ")?;
             }
+            self[i].fmt_debug(f)?;
         }
-        list.finish()
+        f.write_str("]")
     }
 }
 
@@ -3422,21 +3441,44 @@ public fn join_ints(items: &List<Int>, separator: &Text) -> Text {
 /// let groups = group_by(&items, |x| *x);
 /// // groups = [(1, [1, 1]), (2, [2, 2, 2]), (3, [3]), (1, [1, 1])]
 /// ```
-public fn group_by<T: Clone, K: Eq + Clone>(items: &List<T>, key_fn: fn(&T) -> K) -> List<(K, List<T>)> {
-    let mut result: List<(K, List<T>)> = [];
-    if !items.is_empty() {
-        let mut current_key = key_fn(&items[0]);
-        let mut current_group: List<T> = [items[0].clone()];
+public fn group_by<T: Clone, K: Eq + Clone, F: fn(&T) -> K>(items: &List<T>, key_fn: F) -> List<(K, List<T>)> {
+    let n = items.len();
+    let mut keys: List<K> = List.with_capacity(n);
+    for i in range(0, n) {
+        keys.push(key_fn(&items[i]));
+    }
+    let mut same_as_prev: List<Bool> = List.with_capacity(n);
+    if n > 0 {
+        same_as_prev.push(false);
+        let mut j = 1;
+        while j < n {
+            same_as_prev.push(keys[j] == keys[j - 1]);
+            j = j + 1;
+        }
+    }
+    group_by_keys(items, keys, &same_as_prev)
+}
 
-        for i in range(1, items.len()) {
-            let k = key_fn(&items[i]);
-            if k == current_key {
+fn group_by_keys<T: Clone, K: Clone>(
+    items: &List<T>, keys: List<K>, @noescape same_as_prev: &List<Bool>,
+) -> List<(K, List<T>)> {
+    let n = items.len();
+    let mut result: List<(K, List<T>)> = [];
+    if n > 0 {
+        let mut current_key = keys[0].clone();
+        let mut current_group: List<T> = List.new();
+        current_group.push(items[0].clone());
+        let mut i = 1;
+        while i < n {
+            if same_as_prev[i] {
                 current_group.push(items[i].clone());
             } else {
                 result.push((current_key, current_group));
-                current_key = k;
-                current_group = [items[i].clone()];
+                current_key = keys[i].clone();
+                current_group = List.new();
+                current_group.push(items[i].clone());
             }
+            i = i + 1;
         }
         result.push((current_key, current_group));
     }

@@ -769,7 +769,7 @@ fn format_power_of_two(value: Int, bits_per_digit: Int) -> Text {
 implement PartialEq for Int {
     @inline(always)
     public fn eq(&self, other: &Int) -> Bool {
-        eq(*self, *other)
+        *self == *other
     }
 }
 

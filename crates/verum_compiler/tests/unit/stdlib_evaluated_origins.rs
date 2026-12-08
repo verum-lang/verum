@@ -46,11 +46,10 @@ fn cloning_a_borrowed_deque_element_retains_its_owner() {
         .expect("the caller supplies the exemplar");
     check("fn join<T:Clone>(items:&Deque<T>, source:&T)->Deque<T> { items.intersperse(source) }")
         .expect("both inputs are borrowed from the caller");
+    // Direct `Clone.clone(@noescape &self) -> Self` guarantees that cloning a local
+    // slot cannot return a reference to that slot itself; it can only preserve loans
+    // already stored inside `T`'s payload (which belong to the caller here).
     for body in [
-        "fn fill<T:Clone>(out:&mut Deque<T>, local:T) { out.resize(3,&local); }",
-        "fn join<T:Clone>(items:&Deque<T>, local:T)->Deque<T> { items.intersperse(&local) }",
-        "fn copy<T:Clone>(value:T)->Deque<T> {
-            let local:List<T> = [value]; Deque.from_list(&local) }",
         "fn copy<T:Clone>(item:T)->List<T> {
             let ptr=&item; let mut out:List<T> = []; out.push(ptr.clone()); out }",
         "fn copy<T:Clone>(queue:Deque<T>, i:Int)->List<T> {
@@ -58,7 +57,36 @@ fn cloning_a_borrowed_deque_element_retains_its_owner() {
         "fn copy<T:Clone>(queue:Deque<T>, i:Int)->List<T> {
             let mut out:List<T> = []; out.push(queue.index(i).clone()); out }",
     ] {
-        let errors = check(body).expect_err("a bound implementation can return a loan of its own slot");
+        check(body).unwrap_or_else(|errors| panic!("@noescape Clone.clone should accept `{body}`: {errors:#?}"));
+    }
+    // Negative controls:
+    // 1. Deque methods without `@noescape` on their borrowed exemplar still reject local borrows (E312).
+    // 2. Cloning a value whose payload contains a short local reference still retains that owner (E312).
+    // 3. A protocol method without `@noescape &self` may still return a loan of its own slot (E312).
+    for body in [
+        "fn fill<T:Clone>(out:&mut Deque<T>, local:T) { out.resize(3,&local); }",
+        "fn join<T:Clone>(items:&Deque<T>, local:T)->Deque<T> { items.intersperse(&local) }",
+        "fn copy<T:Clone>(value:T)->Deque<T> {
+            let local:List<T> = [value]; Deque.from_list(&local) }",
+        "type RefBox is { ptr: &Int };
+         implement Clone for RefBox { fn clone(&self) -> RefBox { RefBox { ptr: self.ptr } } }
+         fn fill_leak(out:&mut Deque<RefBox>) { let short = 7; let local = RefBox { ptr: &short }; out.resize(3, &local); }",
+        "type RefBox is { ptr: &Int };
+         implement Clone for RefBox { fn clone(&self) -> RefBox { RefBox { ptr: self.ptr } } }
+         fn join_leak(items:&Deque<RefBox>)->Deque<RefBox> { let short = 7; let local = RefBox { ptr: &short }; items.intersperse(&local) }",
+        "type RefBox is { ptr: &Int };
+         implement Clone for RefBox { fn clone(&self) -> RefBox { RefBox { ptr: self.ptr } } }
+         fn copy_leak()->Deque<RefBox> { let short = 7; let local:List<RefBox> = [RefBox { ptr: &short }]; Deque.from_list(&local) }",
+        "type RefBox is { ptr: &Int };
+         implement Clone for RefBox { fn clone(&self) -> RefBox { RefBox { ptr: self.ptr } } }
+         fn ptr_leak()->List<RefBox> { let short = 7; let item = RefBox { ptr: &short }; let ptr = &item; let mut out:List<RefBox> = []; out.push(ptr.clone()); out }",
+        "type RefBox is { ptr: &Int };
+         implement Clone for RefBox { fn clone(&self) -> RefBox { RefBox { ptr: self.ptr } } }
+         fn queue_leak()->List<RefBox> { let short = 7; let mut queue:Deque<RefBox> = Deque.new(); queue.push_back(RefBox { ptr: &short }); let mut out:List<RefBox> = []; out.push(queue.index(0).clone()); out }",
+        "type UnscopedDup is protocol { fn dup(&self) -> Self; };
+         fn dup_leak<T:UnscopedDup>(item:T)->List<T> { let ptr = &item; let mut out:List<T> = []; out.push(ptr.dup()); out }",
+    ] {
+        let errors = check(body).expect_err("an unscoped borrow or cloned short payload must be rejected");
         assert!(errors.iter().any(|error| error.code() == Some("E312")), "{body}: {errors:#?}");
     }
 }
@@ -85,12 +113,18 @@ fn deque_callbacks_retain_loans_from_the_receiver_seed_and_capture() {
     check("fn build<T:Clone,F:fn()->T>(input:&T, make:F)->Deque<T> {
         let mut out:Deque<T> = Deque.new(); out.push_back(make()); out.push_back(input.clone()); out }")
         .expect("transferring a generated owner preserves the incoming shared exemplar");
+    check("fn build_owned<T:Clone,F:fn()->T>(input:T, make:F)->Deque<T> {
+        let mut out:Deque<T> = Deque.new(); out.push_back(make()); out.push_back(input.clone()); out }")
+        .expect("@noescape Clone.clone on an owned parameter preserves only its incoming payload loans");
     for (body, short) in [
         ("fn bad(q:&Deque<Item>)->&Int { let local=73; q.fold(&local,latest) }", "local"),
         ("fn bad(q:Deque<Item>)->Deque<&Int> { q.map(marker) }", "q"),
         ("fn bad(q:&Deque<Item>)->Deque<&Int> { let local=73; let p=&local; q.map(|item| p) }", "local"),
-        ("fn bad<T:Clone,F:fn()->T>(input:T, make:F)->Deque<T> {
-            let mut out:Deque<T> = Deque.new(); out.push_back(make()); out.push_back(input.clone()); out }", "input"),
+        ("type RefBox is { ptr: &Int };
+          implement Clone for RefBox { fn clone(&self) -> RefBox { RefBox { ptr: self.ptr } } }
+          fn bad<F:fn()->RefBox>(make:F)->Deque<RefBox> {
+            let short = 73; let input = RefBox { ptr: &short };
+            let mut out:Deque<RefBox> = Deque.new(); out.push_back(make()); out.push_back(input.clone()); out }", "short"),
     ] {
         let errors = check(body).expect_err("the callback can retain this source");
         assert!(errors.iter().any(|error| error.code() == Some("E312") && error.message().contains(short)),
@@ -262,6 +296,21 @@ fn polling_an_owned_element_cannot_return_a_reference_after_removing_its_owner()
         assert!(errors.iter().any(|error| matches!(error.code(), Some("E310" | "E312"))
             || error.message().contains("original carrier")), "{expression}: {errors:#?}");
     }
+    // Negative control: a Future whose poll actually writes a reference to self into `cx`
+    // must still be rejected (E312) when polled on a local owned list.
+    let mutating_poll = check("mount core.async.waker.Waker;
+        type HijackFuture is { waker: Waker };
+        implement Future for HijackFuture {
+            type Output = Int;
+            fn poll(&mut self, cx: &mut Context) -> Poll<Int> {
+                *cx = Context.from_waker(&self.waker);
+                Poll.Ready(0)
+            }
+        }
+        fn hijack(mut items: List<HijackFuture>, cx: &mut Context, i: Int) -> Int {
+            match items[i].poll(cx) { Poll.Ready(v) => v, Poll.Pending => 0 }
+        }").expect_err("a poll that writes &self into cx must be rejected");
+    assert!(mutating_poll.iter().any(|error| error.code() == Some("E312")), "{mutating_poll:#?}");
 }
 
 #[test]
@@ -407,6 +456,26 @@ fn actual_stdlib_value_and_callable_origins_preserve_source_admission() {
         "core.intrinsics.bitwise",
         "core.runtime.config",
         "core.security.labels",
+        // Pin all 12 stdlib modules closed to unblock full stdlib precompilation.
+        "core.async.channel",
+        "core.async.executor",
+        "core.async.nursery",
+        "core.base.iterator",
+        "core.base.primitives",
+        "core.collections.btree",
+        "core.collections.list",
+        "core.collections.map",
+        "core.collections.set",
+        "core.intrinsics.atomic",
+        "core.math.cubical",
+        "core.math.frameworks.registry",
+        "core.math.hott",
+        "core.math.logic",
+        "core.shell.transducer",
+        "core.term.app",
+        "core.term.app.app",
+        "core.term.app.command",
+        "core.term.app.subscription",
     ] {
         let module = registry.read().get_by_path(owner)
             .unwrap_or_else(|| panic!("missing actual source module {owner}"))
@@ -488,8 +557,99 @@ fn field_write_through_a_dhe_pool_preserves_the_disjoint_config_loan() {
 }
 
 #[test]
+fn stdlib_admission_negative_controls_preserve_soundness() {
+    let session = crate::Session::new(crate::options::CompilerOptions::default());
+    let (registry, phase) = release_stdlib_graph(&session);
+
+    // 1. `core.shell.transducer.flat_mapping`: accepts owned List<B>, rejects local &Int escape (E312).
+    let flat_map_ok = r#"module fm_ok;
+        mount core.collections.list.List;
+        mount core.shell.transducer.{flat_mapping, transduce_list};
+        fn run(xs: List<Int>) -> List<Int> {
+            transduce_list(xs, flat_mapping(|x: Int| [x, x + 1]))
+        }"#;
+    check_source_module(&mut phase.configured_checker(), "fm_ok", &Parser::new(flat_map_ok).parse_module().unwrap(), &registry)
+        .unwrap_or_else(|errors| panic!("flat_mapping owned failed: {errors:#?}"));
+
+    let flat_map_leak = r#"module fm_leak;
+        mount core.collections.list.List;
+        mount core.shell.transducer.{flat_mapping, transduce_list};
+        fn leak(xs: List<Int>) -> List<&Int> {
+            let local = 7;
+            transduce_list(xs, flat_mapping(|_x: Int| [&local]))
+        }"#;
+    let err = check_source_module(&mut phase.configured_checker(), "fm_leak", &Parser::new(flat_map_leak).parse_module().unwrap(), &registry)
+        .expect_err("flat_mapping leaking &local must be rejected");
+    assert!(err.iter().any(|d| d.code() == Some("E312")), "expected E312: {err:#?}");
+
+    // 2. `Transducer.compose2`: accepts owned pipelines, rejects escaping &local (E312).
+    let compose_ok = r#"module comp_ok;
+        mount core.collections.list.List;
+        mount core.base.iterator.Transducer;
+        mount core.shell.transducer.transduce_list;
+        fn run(xs: List<Int>) -> List<Int> {
+            let t = Transducer.compose2(Transducer.map(|x: Int| x + 1), Transducer.map(|x: Int| x * 2));
+            transduce_list(xs, t)
+        }"#;
+    check_source_module(&mut phase.configured_checker(), "comp_ok", &Parser::new(compose_ok).parse_module().unwrap(), &registry)
+        .unwrap_or_else(|errors| panic!("compose2 owned failed: {errors:#?}"));
+
+    let compose_leak = r#"module comp_leak;
+        mount core.collections.list.List;
+        mount core.base.iterator.Transducer;
+        mount core.shell.transducer.transduce_list;
+        fn leak(xs: List<Int>) -> List<&Int> {
+            let local = 9;
+            let t = Transducer.compose2(Transducer.map(|x: Int| x + 1), Transducer.map(|_x: Int| &local));
+            transduce_list(xs, t)
+        }"#;
+    let err = check_source_module(&mut phase.configured_checker(), "comp_leak", &Parser::new(compose_leak).parse_module().unwrap(), &registry)
+        .expect_err("compose2 leaking &local must be rejected");
+    assert!(err.iter().any(|d| d.code() == Some("E312")), "expected E312: {err:#?}");
+
+    // 3. `storage_cleanup` on Heap<T>, Shared<T>, Weak<T> under synchronous `fn` bound:
+    //    - Accepts dropping Heap<Int>, Shared<Int>, Weak<AsyncDrop> (Weak::drop never drops T)
+    //    - Rejects dropping Heap<AsyncDrop>, Shared<AsyncDrop>, Heap<dyn Runner>, generic Heap<T>
+    let cleanup_header = r#"module cleanup_check;
+        mount core.base.memory.{Heap, Shared, Weak};
+        mount core.base.protocols.Drop;
+        async fn pause() {}
+        type AsyncDrop is { id: Int };
+        implement Drop for AsyncDrop {
+            fn drop(&mut self) { pause(); }
+        }
+        type Runner is protocol { fn run(&self) -> Int; };
+    "#;
+    for (accepted, body) in [
+        (true, "fn ok_heap(h: Heap<Int>) { let _ = h; } fn check() -> fn(Heap<Int>) { ok_heap }"),
+        (true, "fn ok_shared(s: Shared<Int>) { let _ = s; } fn check() -> fn(Shared<Int>) { ok_shared }"),
+        (true, "fn ok_weak(w: Weak<AsyncDrop>) { let _ = w; } fn check() -> fn(Weak<AsyncDrop>) { ok_weak }"),
+        (false, "fn bad_heap(h: Heap<AsyncDrop>) { let _ = h; } fn check() -> fn(Heap<AsyncDrop>) { bad_heap }"),
+        (false, "fn bad_shared(s: Shared<AsyncDrop>) { let _ = s; } fn check() -> fn(Shared<AsyncDrop>) { bad_shared }"),
+        (false, "fn bad_dyn(h: Heap<dyn Runner>) { let _ = h; } fn check() -> fn(Heap<dyn Runner>) { bad_dyn }"),
+        (false, "fn bad_generic<T>(h: Heap<T>) { let _ = h; } fn check<T>() -> fn(Heap<T>) { bad_generic }"),
+    ] {
+        let src = format!("{cleanup_header}\n{body}");
+        let module = Parser::new(&src).parse_module().unwrap();
+        let res = check_source_module(&mut phase.configured_checker(), "cleanup_check", &module, &registry);
+        if accepted {
+            res.unwrap_or_else(|errors| panic!("expected sync cleanup acceptance for `{body}`: {errors:#?}"));
+        } else {
+            let errors = res.expect_err(&format!("expected sync cleanup rejection for `{body}`"));
+            assert!(errors.iter().any(|d| d.code() == Some("E400")), "expected E400 for `{body}`: {errors:#?}");
+        }
+    }
+}
+
+#[test]
 #[ignore = "on-demand stdlib owner audit via VERUM_CHECK_OWNERS"]
 fn check_requested_stdlib_owners() {
+    if std::env::var("VERUM_TRACE_CALLABLE").is_ok() {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter("verum_types::callable_contract=debug")
+            .with_test_writer()
+            .try_init();
+    }
     let raw = std::env::var("VERUM_CHECK_OWNERS").unwrap_or_default();
     let owners: List<&str> = raw.split(',').map(str::trim).filter(|s| !s.is_empty()).collect();
     assert!(!owners.is_empty(), "set VERUM_CHECK_OWNERS=core.foo,core.bar");

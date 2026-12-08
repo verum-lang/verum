@@ -106,11 +106,7 @@ public fn drain<A>(acc: (), _item: A) -> ReduceResult<()> {
 /// Transforming a value neither creates nor absorbs a stop signal, so the
 /// downstream's `ReduceResult` is returned verbatim.
 public fn mapping<A, B>(f: fn(A) -> B) -> Transducer<A, B> {
-    Transducer {
-        transform: |reducer: Reducer<B, R>| -> Reducer<A, R> {
-            |acc: R, x: A| reducer(acc, f(x))
-        },
-    }
+    Transducer.new(move |acc, x, sink| sink(acc, f(x)))
 }
 
 /// `filtering(pred)` lets through only elements satisfying `pred`.
@@ -118,11 +114,10 @@ public fn mapping<A, B>(f: fn(A) -> B) -> Transducer<A, B> {
 /// Rejecting an element is not a reason to stop the fold, so the reject arm
 /// answers `Continue`; the accept arm forwards whatever the downstream says.
 public fn filtering<A>(pred: fn(&A) -> Bool) -> Transducer<A, A> {
-    Transducer {
-        transform: |reducer: Reducer<A, R>| -> Reducer<A, R> {
-            |acc: R, x: A| if pred(&x) { reducer(acc, x) } else { ReduceResult.Continue(acc) }
-        },
-    }
+    Transducer.new(move |acc, x, sink| {
+        let reduce = sink;
+        if pred(&x) { reduce(acc, x) } else { ReduceResult.Continue(acc) }
+    })
 }
 
 /// `taking(n)` limits the stream to the first `n` elements. Stateful.
@@ -134,30 +129,26 @@ public fn filtering<A>(pred: fn(&A) -> Bool) -> Transducer<A, A> {
 /// downstream is ever invoked.
 public fn taking<A>(n: Int) -> Transducer<A, A> {
     let counter = Cell.new(0);
-    Transducer {
-        transform: |reducer: Reducer<A, R>| -> Reducer<A, R> {
-            |acc: R, x: A| {
-                let cur = counter.get();
-                if cur < n {
-                    counter.set(cur + 1);
-                    // The element that fills the quota is still delivered;
-                    // the fold stops immediately after it.
-                    match reducer(acc, x) {
-                        ReduceResult.Continue(next) => {
-                            if cur + 1 >= n {
-                                ReduceResult.Reduced(next)
-                            } else {
-                                ReduceResult.Continue(next)
-                            }
-                        }
-                        ReduceResult.Reduced(next) => ReduceResult.Reduced(next),
+    Transducer.new(move |acc, x, sink| {
+        let cur = counter.get();
+        if cur < n {
+            counter.set(cur + 1);
+            // The element that fills the quota is still delivered;
+            // the fold stops immediately after it.
+            match sink(acc, x) {
+                ReduceResult.Continue(next) => {
+                    if cur + 1 >= n {
+                        ReduceResult.Reduced(next)
+                    } else {
+                        ReduceResult.Continue(next)
                     }
-                } else {
-                    ReduceResult.Reduced(acc)
                 }
+                ReduceResult.Reduced(next) => ReduceResult.Reduced(next),
             }
-        },
-    }
+        } else {
+            ReduceResult.Reduced(acc)
+        }
+    })
 }
 
 /// `dropping(n)` skips the first `n` elements.
@@ -166,19 +157,15 @@ public fn taking<A>(n: Int) -> Transducer<A, A> {
 /// still to come.  Only the downstream can terminate this stage.
 public fn dropping<A>(n: Int) -> Transducer<A, A> {
     let counter = Cell.new(0);
-    Transducer {
-        transform: |reducer: Reducer<A, R>| -> Reducer<A, R> {
-            |acc: R, x: A| {
-                let cur = counter.get();
-                if cur < n {
-                    counter.set(cur + 1);
-                    ReduceResult.Continue(acc)
-                } else {
-                    reducer(acc, x)
-                }
-            }
-        },
-    }
+    Transducer.new(move |acc, x, sink| {
+        let cur = counter.get();
+        if cur < n {
+            counter.set(cur + 1);
+            ReduceResult.Continue(acc)
+        } else {
+            sink(acc, x)
+        }
+    })
 }
 
 /// `taking_while(pred)` lets through elements until `pred` fails.
@@ -190,19 +177,16 @@ public fn dropping<A>(n: Int) -> Transducer<A, A> {
 /// later elements once it has failed.
 public fn taking_while<A>(pred: fn(&A) -> Bool) -> Transducer<A, A> {
     let still_taking = Cell.new(true);
-    Transducer {
-        transform: |reducer: Reducer<A, R>| -> Reducer<A, R> {
-            |acc: R, x: A| {
-                if !still_taking.get() { return ReduceResult.Reduced(acc); }
-                if pred(&x) {
-                    reducer(acc, x)
-                } else {
-                    still_taking.set(false);
-                    ReduceResult.Reduced(acc)
-                }
-            }
-        },
-    }
+    Transducer.new(move |acc, x, sink| {
+        let reduce = sink;
+        if !still_taking.get() { return ReduceResult.Reduced(acc); }
+        if pred(&x) {
+            reduce(acc, x)
+        } else {
+            still_taking.set(false);
+            ReduceResult.Reduced(acc)
+        }
+    })
 }
 
 /// `dropping_while(pred)` skips elements while `pred` holds, then lets all
@@ -211,15 +195,12 @@ public fn taking_while<A>(pred: fn(&A) -> Bool) -> Transducer<A, A> {
 /// Like `dropping`, discarding a prefix is never grounds to stop.
 public fn dropping_while<A>(pred: fn(&A) -> Bool) -> Transducer<A, A> {
     let dropped = Cell.new(false);
-    Transducer {
-        transform: |reducer: Reducer<A, R>| -> Reducer<A, R> {
-            |acc: R, x: A| {
-                if dropped.get() { return reducer(acc, x); }
-                if pred(&x) { ReduceResult.Continue(acc) }
-                else        { dropped.set(true); reducer(acc, x) }
-            }
-        },
-    }
+    Transducer.new(move |acc, x, sink| {
+        let reduce = sink;
+        if dropped.get() { return reduce(acc, x); }
+        if pred(&x) { ReduceResult.Continue(acc) }
+        else        { dropped.set(true); reduce(acc, x) }
+    })
 }
 
 /// `dedup_consecutive` removes adjacent duplicates. Requires `Eq + Clone`.
@@ -227,18 +208,15 @@ public fn dropping_while<A>(pred: fn(&A) -> Bool) -> Transducer<A, A> {
 /// Suppressing a duplicate is a filter decision, not a stop decision.
 public fn dedup_consecutive<A: Eq + Clone>() -> Transducer<A, A> {
     let prev: Cell<Maybe<A>> = Cell.new(Maybe.None);
-    Transducer {
-        transform: |reducer: Reducer<A, R>| -> Reducer<A, R> {
-            |acc: R, x: A| {
-                let same = match prev.get() {
-                    Maybe.Some(p) => p == x,
-                    Maybe.None    => false,
-                };
-                prev.set(Maybe.Some(x.clone()));
-                if same { ReduceResult.Continue(acc) } else { reducer(acc, x) }
-            }
-        },
-    }
+    Transducer.new(move |acc, x, sink| {
+        let reduce = sink;
+        let same = match prev.get() {
+            Maybe.Some(p) => p == x,
+            Maybe.None    => false,
+        };
+        prev.set(Maybe.Some(x.clone()));
+        if same { ReduceResult.Continue(acc) } else { reduce(acc, x) }
+    })
 }
 
 /// `flat_mapping(f)` produces a list of B per A and flattens.
@@ -247,21 +225,19 @@ public fn dedup_consecutive<A: Eq + Clone>() -> Transducer<A, A> {
 /// be honoured *within* the expansion: if the downstream says `Reduced`
 /// part-way through `f(x)`, the remaining elements of that same list are not
 /// delivered, and the signal propagates upward.
-public fn flat_mapping<A, B>(f: fn(A) -> List<B>) -> Transducer<A, B> {
-    Transducer {
-        transform: |reducer: Reducer<B, R>| -> Reducer<A, R> {
-            |acc: R, x: A| {
-                let mut a = acc;
-                for y in f(x).into_iter() {
-                    match reducer(a, y) {
-                        ReduceResult.Continue(next) => { a = next; }
-                        ReduceResult.Reduced(next)  => { return ReduceResult.Reduced(next); }
-                    }
-                }
-                ReduceResult.Continue(a)
-            }
-        },
+fn apply_flat_map<B, R, S: async fn(R, B) -> ReduceResult<R>>(sink: S, acc: R, items: List<B>) -> ReduceResult<R> {
+    let mut a = acc;
+    for y in items {
+        match sink(a, y) {
+            ReduceResult.Continue(next) => { a = next; }
+            ReduceResult.Reduced(next)  => { return ReduceResult.Reduced(next); }
+        }
     }
+    ReduceResult.Continue(a)
+}
+
+public fn flat_mapping<A, B>(f: fn(A) -> List<B>) -> Transducer<A, B> {
+    Transducer.new(move |acc, x, sink| apply_flat_map(sink, acc, f(x)))
 }
 
 /// `tap(f)` performs a side effect per element, passes the value through.
@@ -272,11 +248,11 @@ public fn flat_mapping<A, B>(f: fn(A) -> List<B>) -> Transducer<A, B> {
 /// on which the downstream terminates; the downstream's answer is forwarded
 /// unchanged.
 public fn tap<A>(f: fn(&A)) -> Transducer<A, A> {
-    Transducer {
-        transform: |reducer: Reducer<A, R>| -> Reducer<A, R> {
-            |acc: R, x: A| { f(&x); reducer(acc, x) }
-        },
-    }
+    Transducer.new(move |acc, x, sink| {
+        let reduce = sink;
+        f(&x);
+        reduce(acc, x)
+    })
 }
 
 // =============================================================================
@@ -290,11 +266,7 @@ public fn compose<A, B, C>(
     t1: Transducer<A, B>,
     t2: Transducer<B, C>,
 ) -> Transducer<A, C> {
-    Transducer {
-        transform: |reducer: Reducer<C, R>| -> Reducer<A, R> {
-            (t1.transform)((t2.transform)(reducer))
-        },
-    }
+    Transducer.compose2(t1, t2)
 }
 
 /// `compose3` — three-way fold over compose. Pure sugar.
@@ -324,16 +296,30 @@ public fn identity<A>() -> Transducer<A, A> {
 /// Transduces a `List<A>` into `List<B>`. Single pass, no intermediate
 /// buffers per stage — the entire pipeline collapses into one inlined fold.
 public fn transduce_list<A, B>(xs: List<A>, t: Transducer<A, B>) -> List<B> {
-    let reducer: Reducer<B, List<B>> = list_appender();
-    let stream_reducer: Reducer<A, List<B>> = (t.transform)(reducer);
-    let mut acc: List<B> = [];
-    for x in xs.into_iter() {
-        match stream_reducer(acc, x) {
-            ReduceResult.Continue(next) => acc = next,
-            ReduceResult.Reduced(final_acc) => return final_acc,
+    transduce_into(xs, t, List.new(), list_appender())
+}
+
+fn drive_transducer_step<A, B, R, S: async fn(R, A, async fn(R, B) -> ReduceResult<R>) -> ReduceResult<R>>(
+    xs: List<A>,
+    step: S,
+    initial: R,
+    sink: Reducer<B, R>,
+) -> R {
+    let mut slot: Maybe<R> = Maybe.Some(initial);
+    for item in xs {
+        let current = match core.base.memory.replace(&mut slot, Maybe.None) {
+            Maybe.Some(v) => v,
+            Maybe.None => unreachable(),
+        };
+        match step(current, item, sink) {
+            ReduceResult.Continue(next) => { slot = Maybe.Some(next); }
+            ReduceResult.Reduced(done) => return done,
         }
     }
-    acc
+    match slot {
+        Maybe.Some(v) => v,
+        Maybe.None => unreachable(),
+    }
 }
 
 /// Transduces a `List<A>` into a single accumulator value.
@@ -343,8 +329,7 @@ public fn transduce_into<A, B, R>(
     initial: R,
     sink: Reducer<B, R>,
 ) -> R {
-    let step: Reducer<A, R> = t.apply(sink);
-    xs.into_iter().reduce_with<R, fn(R, A) -> ReduceResult<R>>(initial, step)
+    drive_transducer_step(xs, t.into_step(), initial, sink)
 }
 
 /// Drive the transformation with caller-owned state until the list ends or the
