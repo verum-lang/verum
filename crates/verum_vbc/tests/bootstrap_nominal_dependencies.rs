@@ -1026,3 +1026,92 @@ fn importing_structural_fixed_array_protocol_impl_preserves_canonical_array_type
         "named user record Array must never claim canonical structural TypeId::ARRAY"
     );
 }
+
+#[test]
+fn await_imports_registered_protocol_await_driver_return_types() {
+    // Mirror `core.async.waker` + `core.async.executor` compiled before a
+    // downstream module (`core.signal`) whose source uses `.await` without
+    // explicitly naming `core.async.executor.register_protocol_await`.
+    let waker_ast = source(
+        "module core.async.waker;
+         public type Waker is { raw: Int };
+         public type Context is { waker: &Waker };
+         public fn noop_waker() -> Waker { Waker { raw: 0 } }
+         implement Context {
+             public fn from_waker(waker: &Waker) -> Context { Context { waker: waker } }
+         }",
+    );
+    let mut waker_cg = VbcCodegen::with_config(CodegenConfig::new("core.async.waker"));
+    let waker_mod = waker_cg.compile_module(&waker_ast).expect("compile waker");
+
+    let exec_ast = source(
+        "module core.async.executor;
+         mount core.async.waker.{Waker, noop_waker};
+         public type NotifySlot is { flag: Int };
+         public fn register_protocol_await() -> NotifySlot { NotifySlot { flag: 0 } }
+         public fn protocol_await_waker(_slot: &NotifySlot) -> Waker { noop_waker() }
+         public fn service_protocol_await(_slot: &NotifySlot) -> Bool { true }",
+    );
+    let mut exec_cg = VbcCodegen::with_config(CodegenConfig::new("core.async.executor"));
+    exec_cg.import_functions(&waker_cg.export_functions());
+    exec_cg
+        .import_bootstrap_nominal_dependencies(&[&exec_ast], &[&waker_mod])
+        .expect("import waker into executor");
+    exec_cg.collect_unit_declarations(&[&exec_ast]).expect("collect executor");
+    let exec_mod = exec_cg.compile_function_bodies(&exec_ast).expect("compile executor");
+
+    // Simulate `global_function_registry` with nominal return types cleared (pool-local).
+    let mut global_fns = waker_cg.export_functions();
+    for (k, mut v) in exec_cg.export_functions() {
+        v.return_type = None;
+        global_fns.insert(k, v);
+    }
+
+    let consumer_ast = source(
+        "module core.signal;
+         type Poll<T> is Ready(T) | Pending;
+         type Future is protocol {
+             type Output;
+             fn poll(&mut self, cx: &mut core.async.waker.Context) -> Poll<Self.Output>;
+         };
+         type Done is { value: Int };
+         implement Future for Done {
+             type Output = Int;
+             fn poll(&mut self, _cx: &mut core.async.waker.Context) -> Poll<Int> { Poll.Ready(self.value) }
+         }
+         public async fn run_done() -> Int {
+             Done { value: 42 }.await
+         }",
+    );
+    let mut consumer = VbcCodegen::with_config(CodegenConfig::new("core.signal"));
+    consumer.import_functions(&global_fns);
+    consumer
+        .import_bootstrap_nominal_dependencies(&[&consumer_ast], &[&waker_mod, &exec_mod])
+        .expect("import implicit protocol-await driver types");
+    consumer
+        .collect_unit_declarations(&[&consumer_ast])
+        .expect("collect consumer");
+    let compiled = consumer
+        .compile_function_bodies(&consumer_ast)
+        .expect("compile_protocol_future_await must find remapped notification & waker types");
+    assert!(
+        compiled
+            .types
+            .iter()
+            .any(|ty| compiled.strings.get(ty.name) == Some("NotifySlot")),
+        "consumer pool must import NotifySlot from register_protocol_await return type"
+    );
+    assert!(
+        compiled
+            .types
+            .iter()
+            .any(|ty| compiled.strings.get(ty.name) == Some("Waker")),
+        "consumer pool must import Waker from protocol_await_waker return type"
+    );
+    let run_done = compiled
+        .functions
+        .iter()
+        .find(|f| compiled.strings.get(f.name).is_some_and(|n| n.ends_with("run_done")))
+        .expect("run_done compiled");
+    assert!(run_done.bytecode_length > 0);
+}

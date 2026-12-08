@@ -189,6 +189,42 @@ impl Visitor for SourceNames<'_> {
             return verum_ast::visitor::walk_expr(self, expr);
         };
         match &expr.kind {
+            verum_ast::ExprKind::Await(_) => {
+                // `compile_protocol_future_await` synthesizes calls and typed drops
+                // for these canonical runtime driver helpers even when the source
+                // AST never names them. Import their remapped return types whenever
+                // the corresponding driver is already registered in this context.
+                for (probe, import) in [
+                    ("core.async.waker.noop_waker", "core.async.waker.noop_waker"),
+                    ("core.async.waker.Context.from_waker", "core.async.waker.Context"),
+                    (
+                        "core.async.executor.register_protocol_await",
+                        "core.async.executor.register_protocol_await",
+                    ),
+                    (
+                        "core.async.executor.register_protocol_await",
+                        "core.async.executor.protocol_await_waker",
+                    ),
+                    (
+                        "core.async.executor.register_protocol_await",
+                        "core.async.executor.service_protocol_await",
+                    ),
+                ] {
+                    if codegen.ctx.lookup_function_in_scope(probe).is_some() {
+                        self.names.insert(import.to_owned());
+                    }
+                }
+            }
+            verum_ast::ExprKind::Select { .. } => {
+                for (probe, import) in [
+                    ("core.async.waker.noop_waker", "core.async.waker.noop_waker"),
+                    ("core.async.waker.Context.from_waker", "core.async.waker.Context"),
+                ] {
+                    if codegen.ctx.lookup_function_in_scope(probe).is_some() {
+                        self.names.insert(import.to_owned());
+                    }
+                }
+            }
             verum_ast::ExprKind::MethodCall {
                 receiver, method, ..
             } => {
