@@ -11,7 +11,7 @@ use verum_verification::cert_replay::{
 fn parse_format(s: &str) -> Result<CertFormat> {
     CertFormat::from_name(s).ok_or_else(|| {
         CliError::InvalidArgument(format!(
-            "--format must be one of verum_canonical / z3_proof / cvc5_alethe / lfsc_pattern / open_smt / mathsat (or aliases canonical / z3 / alethe / cvc5 / lfsc / opensmt), got '{}'",
+            "--format must be one of verum_canonical / alethe / lfsc_pattern / open_smt (or aliases canonical / lfsc / opensmt), got '{}'",
             s
         ))
     })
@@ -20,7 +20,7 @@ fn parse_format(s: &str) -> Result<CertFormat> {
 fn parse_backend(s: &str) -> Result<ReplayBackend> {
     ReplayBackend::from_name(s).ok_or_else(|| {
         CliError::InvalidArgument(format!(
-            "--backend must be one of kernel_only / z3 / cvc5 / verit / open_smt / mathsat, got '{}'",
+            "--backend must be one of kernel_only / primary / secondary / verit / open_smt, got '{}'",
             s
         ))
     })

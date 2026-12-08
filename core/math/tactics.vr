@@ -20,7 +20,7 @@
 //
 
 // All `tactic` declarations compile to meta-fns executed at compile time.
-// Proof obligations annotated with @verify(formal) are sent to Z3.
+// Proof obligations annotated with @verify(formal) are discharged by the SMT verifier.
 //
 
 // See also:
@@ -395,7 +395,7 @@ tactic category_law<C: Category>() {
 ///  3. `simp` — algebraic simplification of residual terms
 ///  4. `solve_eqs` — linear equation solving (identity elimination)
 ///  5. `congr` — congruence closure for compound expressions
-///  6. SMT fallback — Z3 for arithmetic/equality residuals
+///  6. SMT fallback — automated prover for arithmetic/equality residuals
 ///
 
 /// The naturality square and Yoneda lemma are available as rewrite rules
@@ -641,7 +641,7 @@ tactic homotopy() {
 /// terms for `goal`, then samples the Giry distribution for the highest-
 /// confidence candidate above `confidence`. The candidate is then
 /// independently verified by the SMT backend — the oracle is NOT trusted;
-/// it only proposes proof terms that Z3 must ratify.
+/// it only proposes proof terms that the verification engine must ratify.
 ///
 
 /// Parameters:

@@ -933,10 +933,10 @@ enum Commands {
  /// `docs/verification/cli-workflow.md §13`.
         #[clap(long)]
         lsp_mode: bool,
- /// Dump every SMT-LIB query the verifier generates to the
+ /// Dump every verification query the verifier generates to the
  /// given directory. One file per obligation, named
- /// `<function>-<obligation-idx>.smt2`. Intended for
- /// debugging "why did Z3 time out on this specific goal".
+ /// `<function>-<obligation-idx>.smt2`. Intended for diagnosing
+ /// why an obligation timed out on a specific goal.
  /// The verifier still runs normally; dumping is a
  /// side-effect. Docs: `docs/verification/cli-workflow.md §14`.
         #[clap(long, value_name = "DIR")]
@@ -950,10 +950,9 @@ enum Commands {
  /// ignored.
         #[clap(long, value_name = "SMT_FILE")]
         check_smt_formula: Option<std::path::PathBuf>,
- /// Log every solver command / response to stderr as it
- /// happens. Useful for diagnosing solver-quirk issues
- /// (e.g. Z3 accepting a command CVC5 rejects). One line
- /// per send/recv, prefixed with `[→]` / `[←]`.
+ /// Log every verification engine command / response to stderr as it
+ /// happens. Useful for diagnosing protocol-level verification traces.
+ /// One line per send/recv, prefixed with `[→]` / `[←]`.
         #[clap(long)]
         solver_protocol: bool,
  /// Fail the build if total verification time exceeds this budget.
@@ -972,7 +971,8 @@ enum Commands {
         show_cost: bool,
         #[clap(long)]
         compare_modes: bool,
-        #[clap(long, default_value = "z3")]
+        /// Verification routing mode (`auto`, `portfolio`, `capability`).
+        #[clap(long, default_value = "auto")]
         solver: Text,
  /// Named `[verify.profiles.<name>]` profile from `verum.toml`
  /// to apply. Profile fields inherit from the base `[verify]`
@@ -982,14 +982,11 @@ enum Commands {
  /// `docs/verification/cli-workflow.md §9`.
         #[clap(long, value_name = "NAME")]
         verify_profile: Option<Text>,
- /// Preferred backend for exporting SMT proof traces when the
- /// `Certified` strategy races a portfolio. CVC5's ALETHE proof
- /// format is more stable than Z3's native `(proof …)` format
- /// across releases, so the default is `cvc5` — matches the
- /// recommendation in `docs/verification/proof-export.md §7`.
- /// Only affects proof export; does not change which solver
- /// closes an obligation.
-        #[clap(long, value_name = "BACKEND", default_value = "cvc5")]
+ /// Preferred proof certificate format when the `Certified` strategy
+ /// exports proof traces (`verum-native`, `canonical`, or `alethe`).
+ /// Defaults to `verum-native`. Only affects certificate export; does
+ /// not change which internal engine discharges an obligation.
+        #[clap(long, value_name = "FORMAT", default_value = "verum-native")]
         smt_proof_preference: Text,
  // Default 120s: generous enough for induction and coinduction
  // proofs on realistic programs; too-short default (30s) was
@@ -2258,9 +2255,9 @@ enum CertReplaySub {
         output: String,
     },
     CrossCheck {
- /// Backend to invoke. Repeatable. When omitted, runs
- /// every external backend (Z3 / CVC5 / Verit / OpenSmt /
- /// Mathsat) plus the always-on kernel-only baseline.
+ /// Replay verifier to invoke. Repeatable. When omitted, runs
+ /// every configured verification replay engine plus the always-on
+ /// kernel-only baseline.
         #[clap(long, value_name = "NAME")]
         backend: Vec<String>,
         #[clap(long, value_name = "FILE")]
@@ -3689,9 +3686,8 @@ fn run_command(cli: Cli) -> Result<()> {
                 }
             }
 
- // SMT debugging flags — propagated to the solver via
- // env vars the backend-switcher / Z3 / CVC5 wrappers
- // consult at solver-construction time. Same
+ // Verification debugging flags — propagated to the internal
+ // verification engine via env vars consulted at construction time.
  // loose-coupling pattern as VERUM_LSP_MODE; avoids
  // plumbing per-flag knobs through every options
  // struct from CLI → session → solver factory.
@@ -3728,16 +3724,16 @@ fn run_command(cli: Cli) -> Result<()> {
  // single `profile` flag plus a granularity hint.
             let profile = profile || export.is_some() || profile_obligation;
 
- // Validate --smt-proof-preference (cvc5 | z3). Down-stream
- // passes the value to the Certified strategy's export path;
- // when unrecognised, fail fast rather than silently picking
- // an arbitrary default.
+ // Validate --smt-proof-preference (verum-native | canonical | alethe).
+ // Downstream passes the value to the Certified strategy's export path;
+ // when unrecognised, fail fast rather than silently picking an arbitrary
+ // default.
             match smt_proof_preference.as_str() {
-                "cvc5" | "z3" => {}
+                "verum-native" | "canonical" | "alethe" => {}
                 other => {
                     return Err(CliError::InvalidArgument(
                         format!(
-                            "--smt-proof-preference must be 'cvc5' or 'z3', got '{}'",
+                            "--smt-proof-preference must be 'verum-native', 'canonical', or 'alethe', got '{}'",
                             other
                         )
                         .into(),

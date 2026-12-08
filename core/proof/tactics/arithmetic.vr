@@ -2,7 +2,7 @@
 // arithmetic fragments.
 //
 
-// Every tactic in this file dispatches to Z3 or a specialised
+// Every tactic in this file dispatches to the SMT verifier or a specialised
 // arithmetic routine and fails cleanly on goals outside its
 // fragment. Ordering in a `first { … }` block should go from
 // cheapest (omega) to most expensive (nlinarith).
@@ -22,7 +22,7 @@ tactic omega() { omega }
 // Linear arithmetic over rationals / reals.
 //
 
-// Same shape as `omega` but dispatches through Z3's LRA theory.
+// Same shape as `omega` but dispatches through the verifier's LRA theory.
 // Accepts `Float` / `Real` operands. Fails on nonlinear terms.
 tactic linarith() { linarith }
 
@@ -41,7 +41,7 @@ tactic nlinarith() { nlinarith }
 // Proves identities over commutative rings: `x + y == y + x`,
 // `(a + b) * c == a*c + b*c`, etc. Internally normalises both
 // sides to a canonical polynomial form and checks structural
-// equality. Faster than the Z3 nonlinear path when the goal is
+// equality. Faster than the nonlinear SMT path when the goal is
 // a pure ring identity.
 tactic ring() { ring }
 

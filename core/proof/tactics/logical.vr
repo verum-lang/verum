@@ -70,7 +70,7 @@ tactic auto() { auto }
 // SMT fallback.
 //
 
-// Asks the configured SMT backend (Z3 / CVC5 / portfolio) to
+// Asks the configured SMT verification engine (capability-routed / portfolio) to
 // discharge the goal. The dispatch goes through the solver
 // capability router so the actual solver is chosen per-goal's
 // theory. `smt` is the most powerful individual tactic but also
@@ -81,7 +81,7 @@ tactic smt() { smt }
 // Explosive logical hammer.
 //
 
-// `blast` is Z3's portfolio with aggressive optimisation — it
+// `blast` runs the verifier's portfolio with aggressive optimisation — it
 // runs several tactics in parallel and accepts the first
 // success. Slower than `smt` on single goals but better at
 // finding a working approach on arbitrary inputs.

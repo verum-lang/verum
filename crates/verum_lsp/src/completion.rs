@@ -1465,7 +1465,7 @@ const TACTICS: &[(&str, &str)] = &[
     ),
     (
         "smt",
-        "SMT solver invocation - sends the goal to an external SMT solver (Z3/CVC5)",
+        "Automated verification dispatch - sends the goal to Verum's automated verification engine",
     ),
     (
         "induction",

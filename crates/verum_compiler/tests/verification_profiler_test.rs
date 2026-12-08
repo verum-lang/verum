@@ -181,6 +181,6 @@ fn test_profiler_json_export() {
 
 #[test]
 fn test_smt_solver_display() {
-    assert_eq!(SmtSolver::Z3.as_str(), "Z3");
-    assert_eq!(SmtSolver::CVC5.as_str(), "CVC5");
+    assert_eq!(SmtSolver::Z3.as_str(), "verum-smt");
+    assert_eq!(SmtSolver::CVC5.as_str(), "verum-smt");
 }

@@ -26,7 +26,7 @@
 //  * Tactic dispatcher: `verum_smt.industrial_fast_path.
 //  dispatch_by_name` routes `apply lia/decide/induction/
 //  congruence/eauto` to the deterministic kernel tactics in
-//  `verum_kernel.tactics_industrial`, falling back to Z3 on
+//  `verum_kernel.tactics_industrial`, falling back to the SMT verifier on
 //  `Open` outcomes.
 //
 

@@ -12,7 +12,7 @@
 //  | runtime | 0 | dynamic checks; ~5–15ns per assertion |
 //  | static | 1 | conservative dataflow / CBGR / const fold |
 //  | fast | 2 | bounded SMT (single solver, short timeout) |
-//  | formal | ω | full SMT portfolio (Z3+CVC5) |
+//  | formal | ω | full SMT portfolio (multi-engine) |
 //  | proof | ω+1 | user-supplied tactic proof; kernel re-check |
 //  | thorough | ω·2 | formal + invariant/frame/termination obligs |
 //  | reliable | ω·2+1 | thorough + cross-solver agreement |

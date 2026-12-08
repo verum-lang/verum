@@ -21,7 +21,7 @@
 
 // `count_o` (Shkotin's # quantifier-of-quantity) is shipped here as
 // the smallest ergonomic site rather than as a one-axiom file. See
-// VVA §21.5 — ships the signature, V2 wires CVC5 Finite Model
+// VVA §21.5 — ships the signature, V2 wires Finite Model
 // Finding and the `E_OWL2_UNBOUNDED_COUNT` diagnostic.
 // =============================================================================
 
@@ -104,7 +104,7 @@ public axiom count_o_spec<I: Individual>(
 // state those propositions via `ensures` clauses on
 // `Interpretation.contains_*` predicates. The predicates are
 // *abstract* — concrete reasoners instantiate `Interpretation` with
-// the specific domain witness (Pellet, HermiT, Z3-based, …) at
+// the specific domain witness (Pellet, HermiT, SMT-based, …) at
 // `verum verify --owl2-reasoner=…` ship time.
 
 /// Generic class expression — anything that can stand to the right
@@ -131,7 +131,7 @@ public type DataRange is protocol {};
 /// V1 (this commit) ships the protocol as a trusted boundary —
 /// concrete reasoners furnish their own witness implementation
 /// when they invoke a V2 axiom. V2 SMT dispatch will discharge
-/// goals over `Interpretation` via Z3/CVC5 first-order encodings.
+/// goals over `Interpretation` via first-order SMT encodings.
 public type Interpretation is protocol {
     /// `a^I ∈ ⟦CE⟧^I`: individual `a` is a member of class CE under I.
     fn class_member<C: ClassExpression>(self, ce: C, a: Individual) -> Bool;

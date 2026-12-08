@@ -24,7 +24,7 @@ pub fn execute(verbose: bool) -> Result<()> {
         println!("  AOT backend:    {}", "LLVM".green());
         println!("  Interpreter:    {}", "VBC Tier 0".green());
         println!("  GPU backend:    {}", "MLIR (optional)".yellow());
-        println!("  SMT solver:     {}", "Z3".green());
+        println!("  Proof engine:   {}", "Verum formal verifier".green());
         println!(
             "  Verification:   {}",
             "refinement + dependent types".green()

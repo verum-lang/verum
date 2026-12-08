@@ -50,9 +50,9 @@ async fn cache_never_reuses_another_source_at_the_same_uri_and_position() {
 }
 
 #[tokio::test]
-async fn unsupported_solver_is_inconclusive_and_not_a_relabelled_z3_result() {
+async fn disabled_verification_engine_reports_inconclusive_without_fabricating_valid() {
     let validator = RefinementValidator::new();
-    validator.config.write().smt_solver = SmtSolver::CVC5;
+    validator.config.write().verification_engine = VerificationEngineKind::Disabled;
     let source = "fn test(x: Int{it > 0}) {}";
     let mut request = params();
     request.position.character = 13;

@@ -1,14 +1,14 @@
-//! Formal verification command with real Z3 SMT integration
+//! Formal verification command with Verum's automated verification engine.
 //!
-//! Verifies refinement types and contracts using the Z3 SMT solver via the
-//! verum_compiler compilation pipeline. Supports three modes:
+//! Verifies refinement types and contracts via the verum_compiler compilation
+//! pipeline. Supports three modes:
 //!
-//! - **proof**: Full SMT verification at compile time (0ns runtime overhead)
+//! - **proof**: Full compile-time verification (0ns runtime overhead)
 //! - **runtime**: Runtime checks only (0ns compile overhead)
 //! - **compare**: Run both modes and display cost/benefit analysis
 //!
-//! When the `verification` feature is not enabled (no Z3), the command
-//! clearly reports that Z3 is unavailable and suggests how to enable it.
+//! When the `verification` feature is not enabled, the command reports that
+//! automated proof checking is unavailable and suggests how to enable it.
 
 use crate::error::{CliError, Result};
 use crate::ui;
@@ -21,13 +21,11 @@ use verum_compiler::options::{CompilerOptions, OutputFormat, VerifyMode};
 use verum_compiler::pipeline::CompilationPipeline;
 use verum_compiler::session::Session;
 
-/// CLI-visible SMT backend choice. Kept as a local enum so it remains
-/// usable even when the `verification` feature is disabled (that feature
-/// gates the `verum_smt` dependency and the real `BackendChoice`).
+/// CLI-visible verification engine routing choice. Underlying third-party
+/// solvers are internal implementation details and are never exposed on the
+/// user-facing CLI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SolverChoice {
-    Z3,
-    Cvc5,
     Auto,
     Portfolio,
     Capability,
@@ -36,12 +34,10 @@ pub enum SolverChoice {
 impl SolverChoice {
     pub fn parse(s: &str) -> std::result::Result<Self, String> {
         match s.to_lowercase().as_str() {
-            "z3" => Ok(Self::Z3),
-            "cvc5" => Ok(Self::Cvc5),
-            "auto" => Ok(Self::Auto),
-            "portfolio" => Ok(Self::Portfolio),
+            "auto" | "default" => Ok(Self::Auto),
+            "portfolio" | "parallel" => Ok(Self::Portfolio),
             "capability" | "capability-based" | "smart" => Ok(Self::Capability),
-            other => Err(format!("Unknown --solver value: '{other}'")),
+            other => Err(format!("Unknown --solver routing mode: '{other}'")),
         }
     }
 }
@@ -51,8 +47,6 @@ impl From<SolverChoice> for verum_smt::backend_switcher::BackendChoice {
     fn from(c: SolverChoice) -> Self {
         use verum_smt::backend_switcher::BackendChoice as B;
         match c {
-            SolverChoice::Z3 => B::Z3,
-            SolverChoice::Cvc5 => B::Cvc5,
             SolverChoice::Auto => B::Auto,
             SolverChoice::Portfolio => B::Portfolio,
             SolverChoice::Capability => B::Capability,
@@ -419,12 +413,12 @@ pub fn execute(
 
     ui::header("Formal Verification");
 
-    // Validate + parse the --solver choice. Accepts
-    // z3 | cvc5 | auto | portfolio | capability. Unknown values error out
+    // Validate + parse the --solver routing mode. Accepts
+    // auto | portfolio | capability. Unknown values error out
     // with a clear message instead of silently defaulting.
     let backend = SolverChoice::parse(solver).map_err(|e| {
         CliError::verification_failed(format!(
-            "{e}. Accepted values: z3, cvc5, auto, portfolio, capability"
+            "{e}. Accepted values: auto, portfolio, capability"
         ))
     })?;
 
@@ -539,16 +533,16 @@ fn collect_vr_files(dir: &PathBuf, out: &mut List<PathBuf>) {
 }
 
 // ---------------------------------------------------------------------------
-// Real verification via VerifyCommand (Z3 available)
+// Real verification via VerifyCommand (verification engine available)
 // ---------------------------------------------------------------------------
 
-/// Run verification on a single file using the real Z3 SMT solver.
+/// Run verification on a single file using Verum's formal verification engine.
 ///
 /// Uses `verum_compiler::verify_cmd::VerifyCommand` which:
 /// 1. Parses and type-checks the source file
 /// 2. Extracts functions with refinement types / contracts
-/// 3. Creates a Z3 context and translates AST constraints to SMT
-/// 4. Runs the solver with the configured timeout
+/// 3. Translates AST constraints into verification obligations
+/// 4. Runs the automated prover with the configured timeout
 /// 5. Reports real pass/fail/timeout per function
 #[cfg(feature = "verification")]
 fn verify_file_proof(
@@ -609,8 +603,8 @@ fn verify_file_proof(
     }
 }
 
-/// Fallback when Z3 is not available: run type-check only and report
-/// that SMT proofs are not possible.
+/// Fallback when formal verification is disabled: run type-check only and
+/// report that automated proofs are not enabled in this build.
 #[cfg(not(feature = "verification"))]
 fn verify_file_proof(
     path: &PathBuf,
@@ -620,7 +614,7 @@ fn verify_file_proof(
     _profile: &ProfileConfig,
     _strategy: verum_compiler::VerifyStrategy,
 ) -> std::result::Result<bool, String> {
-    // Without Z3, run type-checking only
+    // Without the verification feature, run type-checking only
     let options = CompilerOptions {
         input: path.clone(),
         verify_mode: VerifyMode::Runtime,
@@ -673,12 +667,11 @@ fn execute_proof_mode(
     {
         println!();
         ui::warn(
-            "Z3 SMT solver not available. Enable the 'verification' feature to use proof mode.",
+            "Formal verification engine not enabled in this build. Enable the 'verification' feature to use proof mode.",
         );
-        ui::info("  Install Z3:  brew install z3  (macOS)  /  apt install libz3-dev  (Linux)");
-        ui::info("  Then build:  cargo build --features verification");
+        ui::info("  Rebuild with:  cargo build --features verification");
         println!();
-        ui::info("Falling back to type-checking only (no SMT proofs).");
+        ui::info("Falling back to type-checking only (no formal proofs).");
         println!();
     }
 
@@ -932,12 +925,11 @@ fn execute_runtime_mode() -> Result<VerificationStats> {
 fn execute_interactive(timeout: u64) -> Result<()> {
     #[cfg(not(feature = "verification"))]
     {
-        let _ = timeout; // suppress unused warning when Z3 is not available
-        ui::error("Interactive mode requires Z3 SMT solver.");
-        ui::info("  Install Z3:  brew install z3  (macOS)  /  apt install libz3-dev  (Linux)");
-        ui::info("  Then build:  cargo build --features verification");
+        let _ = timeout; // suppress unused warning when verification is disabled
+        ui::error("Interactive mode requires the formal verification engine.");
+        ui::info("  Rebuild with:  cargo build --features verification");
         return Err(CliError::verification_failed(
-            "Z3 not available. Interactive mode requires the 'verification' feature.",
+            "Formal verification engine not available. Interactive mode requires the 'verification' feature.",
         ));
     }
 
@@ -972,7 +964,7 @@ fn execute_interactive_impl(timeout: u64) -> Result<()> {
             source,
             timeout,
             false,
-            SolverChoice::Z3,
+            SolverChoice::Auto,
             &ProfileConfig::default(),
             verum_compiler::VerifyStrategy::Proof,
         ) {
@@ -1089,7 +1081,7 @@ fn investigate_file(path: &str, timeout: u64) {
         &file_path,
         timeout * 2,
         true,
-        SolverChoice::Z3,
+        SolverChoice::Auto,
         &ProfileConfig::default(),
         verum_compiler::VerifyStrategy::Proof,
     ) {

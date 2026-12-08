@@ -2539,8 +2539,8 @@ impl<'s> VerifyCommand<'s> {
                                     Cvc5Outcome::Invalid => {
                                         return Err(VerifyError::Failed(
                                             Text::from(format!(
-                                                "Postcondition violation (CVC5 found \
-                                                 counterexample for negated ensures)"
+                                                "Postcondition violation (counterexample \
+                                                 found for negated ensures)"
                                             )),
                                             None,
                                         ));

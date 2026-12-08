@@ -26,7 +26,7 @@
 
 //   1. Constructed (declarative `@command` derive — Phase 1, or builder)
 //   2. Resolved      — refinements wired, defaults bound
-//   3. Verified      — Z3-checked grammar coherence (Phase 7)
+//   3. Verified      — SMT-checked grammar coherence (Phase 7)
 //   4. Indexed       — flag/short-name maps, prefix tries built once
 //   5. Executable    — `App.run(argv)`
 //

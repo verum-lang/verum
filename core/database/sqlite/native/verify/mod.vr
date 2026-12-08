@@ -7,7 +7,7 @@
 
 // Loom-side `@verify`-annotated invariants. Each module here states
 // the invariant, the operations after which it must re-hold, and a
-// reference proof sketch. The actual Z3 obligations are emitted by
+// reference proof sketch. The actual SMT obligations are emitted by
 // `verum_smt`; this directory is the authoritative source of what
 // loom guarantees, in Verum syntax (so the obligations stay in sync
 // with the implementation).

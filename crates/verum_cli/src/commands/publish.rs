@@ -761,7 +761,7 @@ fn generate_verification_proofs(
     };
 
     Ok(Some(VerificationProofs {
-        solver: "z3".into(),
+        solver: "verum-verifier".into(),
         proofs,
         level: verification_level,
     }))
@@ -1617,7 +1617,7 @@ mod tests {
             });
         }
         VerificationProofs {
-            solver: "z3".into(),
+            solver: "verum-verifier".into(),
             proofs: list,
             level: VerificationLevel::Proof,
         }

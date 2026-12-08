@@ -19,7 +19,7 @@ module core.database.sqlite.native.l1_pager.recovery;
 // treating post-crash partial writes as "never happened".
 //
 
-// Correctness invariant (Z3-checkable, §21.4):
+// Correctness invariant (SMT-checkable, §21.4):
 //
 
 //  forall crash_point k,

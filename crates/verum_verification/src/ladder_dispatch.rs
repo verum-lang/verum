@@ -836,7 +836,7 @@ impl LadderDispatcher for DefaultLadderDispatcher {
                 LadderVerdict::DispatchPending {
                     strategy: LadderStrategy::Reliable,
                     note: Text::from(
-                        "V1: thorough + cross-solver agreement (Z3 ∧ CVC5 must both UNSAT)",
+                        "V1: thorough + cross-engine agreement (independent provers must both UNSAT)",
                     ),
                 }
             }

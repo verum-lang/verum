@@ -129,29 +129,37 @@ impl ValidationMode {
     }
 }
 
-/// SMT solver selection driven by `verum.lsp.smtSolver`.
+/// Verification engine mode driven by `verum.lsp.verificationEngine`.
+/// Underlying solver implementations are internal to the compiler and never
+/// exposed through user-facing configuration or wire payloads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SmtSolverChoice {
-    Z3,
-    Cvc5,
+pub enum VerificationEngineChoice {
     Auto,
+    Fast,
+    Balanced,
+    Thorough,
+    Disabled,
 }
 
-impl SmtSolverChoice {
+impl VerificationEngineChoice {
     pub fn from_str(s: &str) -> Option<Self> {
         match s.to_ascii_lowercase().as_str() {
-            "z3" => Some(Self::Z3),
-            "cvc5" => Some(Self::Cvc5),
             "auto" => Some(Self::Auto),
+            "fast" => Some(Self::Fast),
+            "balanced" | "formal" => Some(Self::Balanced),
+            "thorough" => Some(Self::Thorough),
+            "disabled" | "none" | "off" => Some(Self::Disabled),
             _ => None,
         }
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Z3 => "Z3",
-            Self::Cvc5 => "CVC5",
-            Self::Auto => "Auto",
+            Self::Auto => "auto",
+            Self::Fast => "fast",
+            Self::Balanced => "balanced",
+            Self::Thorough => "thorough",
+            Self::Disabled => "disabled",
         }
     }
 }
@@ -169,8 +177,8 @@ pub struct LspConfig {
     pub show_counterexamples: bool,
     pub max_counterexample_traces: u32,
 
-    // ── SMT solver ───────────────────────────────────────────────────────
-    pub smt_solver: SmtSolverChoice,
+    // ── Verification engine ──────────────────────────────────────────────
+    pub verification_engine: VerificationEngineChoice,
     pub smt_timeout: Duration,
 
     // ── Cache ────────────────────────────────────────────────────────────
@@ -216,7 +224,7 @@ impl Default for LspConfig {
             show_counterexamples: true,
             max_counterexample_traces: 5,
 
-            smt_solver: SmtSolverChoice::Z3,
+            verification_engine: VerificationEngineChoice::Auto,
             smt_timeout: Duration::from_millis(50),
 
             cache_validation_results: true,
@@ -262,9 +270,9 @@ impl LspConfig {
             self.max_counterexample_traces = v.min(u32::MAX as u64) as u32;
         }
 
-        if let Some(v) = opts.get("smtSolver").and_then(|v| v.as_str()) {
-            if let Some(solver) = SmtSolverChoice::from_str(v) {
-                self.smt_solver = solver;
+        if let Some(v) = opts.get("verificationEngine").and_then(|v| v.as_str()) {
+            if let Some(engine) = VerificationEngineChoice::from_str(v) {
+                self.verification_engine = engine;
             }
         }
         if let Some(v) = opts.get("smtTimeout").and_then(|v| v.as_u64()) {
@@ -499,7 +507,7 @@ mod tests {
         cfg.apply_json(&json!({
             "enableRefinementValidation": false,
             "validationMode": "thorough",
-            "smtSolver": "cvc5",
+            "verificationEngine": "thorough",
             "smtTimeout": 200,
             "cacheTtlSeconds": 600,
             "cacheMaxEntries": 2048,
@@ -509,7 +517,7 @@ mod tests {
         }));
         assert!(!cfg.enable_refinement_validation);
         assert_eq!(cfg.validation_mode, ValidationMode::Thorough);
-        assert_eq!(cfg.smt_solver, SmtSolverChoice::Cvc5);
+        assert_eq!(cfg.verification_engine, VerificationEngineChoice::Thorough);
         assert_eq!(cfg.smt_timeout, Duration::from_millis(200));
         assert_eq!(cfg.cache_ttl, Duration::from_secs(600));
         assert_eq!(cfg.cache_max_entries, 2048);
@@ -524,13 +532,13 @@ mod tests {
         cfg.apply_json(&json!({
             "enableRefinementValidation": "not-a-bool",
             "validationMode": "bananas",
-            "smtSolver": 42,
+            "verificationEngine": 42,
             "nonsenseKey": true,
         }));
         // All overrides were invalid — defaults must survive unchanged.
         assert!(cfg.enable_refinement_validation);
         assert_eq!(cfg.validation_mode, ValidationMode::Quick);
-        assert_eq!(cfg.smt_solver, SmtSolverChoice::Z3);
+        assert_eq!(cfg.verification_engine, VerificationEngineChoice::Auto);
     }
 
     #[test]

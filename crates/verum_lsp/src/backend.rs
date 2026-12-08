@@ -395,10 +395,10 @@ impl LanguageServer for Backend {
         self.refinement_validator.apply_config(&cfg);
 
         tracing::info!(
-            "Verum LSP init: refinement={}, mode={}, smt={}, cache={}@{}s, cbgr_hints={}",
+            "Verum LSP init: refinement={}, mode={}, engine={}, cache={}@{}s, cbgr_hints={}",
             cfg.enable_refinement_validation,
             cfg.validation_mode.as_str(),
-            cfg.smt_solver.as_str(),
+            cfg.verification_engine.as_str(),
             cfg.cache_max_entries,
             cfg.cache_ttl.as_secs(),
             cfg.cbgr_show_optimization_hints,
@@ -1816,7 +1816,7 @@ impl LanguageServer for Backend {
                 "enableRefinementValidation",
             ),
             ("lsp.validationMode", "validationMode"),
-            ("lsp.smtSolver", "smtSolver"),
+            ("lsp.verificationEngine", "verificationEngine"),
             ("lsp.smtTimeout", "smtTimeout"),
             ("lsp.showCounterexamples", "showCounterexamples"),
             ("lsp.maxCounterexampleTraces", "maxCounterexampleTraces"),

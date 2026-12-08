@@ -1441,10 +1441,10 @@ pub enum ReferenceMode {
 // | `runtime` | Emit runtime assertions; no compile-time discharge. | 0 |
 // | `static` | Conservative dataflow / constant folding / CBGR. | 1 |
 // | `fast` | Bounded SMT (single solver, ≤ 100 ms / goal). | 2 |
-// | `formal` | Full SMT portfolio (Z3 + CVC5) with decision procedures. | ω |
+// | `formal` | Full automated verification portfolio with decision procedures. | ω |
 // | `proof` | User tactic proof; kernel re-checks. | ω+1 |
 // | `thorough` | `formal` + mandatory invariant/frame/termination obligations. | ω·2 |
-// | `reliable` | `thorough` + cross-solver agreement (Z3 ∧ CVC5 must agree). | ω·2+1 |
+// | `reliable` | `thorough` + independent dual-engine cross-validation. | ω·2+1 |
 // | `certified`| `reliable` + certificate re-check + cross-format export. | ω·2+2 |
 // | `synthesize`| Inverse proof search + dispatch to strictest non-synth. | ≤ ω·3+1 |
 //
@@ -1473,16 +1473,16 @@ pub enum VerificationLevel {
     /// Bounded SMT (single solver, short timeout). Returns UNKNOWN
     /// conservatively without escalating.
     Fast,
-    /// Full SMT portfolio (Z3 + CVC5) with decision procedures.
+    /// Full automated verification portfolio with decision procedures.
     /// Default for the `research` profile (dev / test / bench).
     Formal,
     /// User-supplied tactic proof; kernel re-checks. Promotes from
-    /// `formal` when SMT cannot discharge.
+    /// `formal` when automated verification cannot discharge.
     Proof,
     /// `formal` + mandatory invariant / frame / termination
     /// obligations. Catches missing specs.
     Thorough,
-    /// `thorough` + cross-solver agreement (Z3 AND CVC5 must agree).
+    /// `thorough` + independent dual-engine cross-validation agreement.
     /// Fails on any disagreement.
     Reliable,
     /// `reliable` + certificate re-check + Lean / Coq / Agda /

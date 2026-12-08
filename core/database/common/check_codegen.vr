@@ -2,7 +2,7 @@
 // core/database/common/check_codegen.vr — refinement predicate → SQL CHECK
 // =============================================================================
 // Layer: 3 (Database — common surface)
-// Spec: database spec §5.2 (refinement-as-CHECK), §9.7 (Z3-discharged)
+// Spec: database spec §5.2 (refinement-as-CHECK), §9.7 (SMT-discharged)
 // =============================================================================
 //
 // The bridge between Verum's refinement-type predicates and SQL DDL
@@ -26,7 +26,7 @@
 //     captures the predicate forms the SMT layer also understands
 //     (numeric range, regex match, length bounds, set membership,
 //     boolean composition, Maybe-aware variant). Anything outside
-//     this fragment is currently NOT CHECK-codegen-able — Z3 still
+//     this fragment is currently NOT CHECK-codegen-able — the SMT verifier still
 //     proves it client-side, but the server gets no defence-in-depth
 //     CHECK.
 //
@@ -44,7 +44,7 @@
 //     Maybe<Text>` — the structured AST lives in a separate
 //     `ColumnSnap.refinement_pred: Maybe<RefinementPredicate>` slot.
 //     Migrations that only have the text form fall back to "no
-//     CHECK; Z3-only" and emit a compile-time hint.
+//     CHECK; SMT-only" and emit a compile-time hint.
 //
 // What this module deliberately does NOT do:
 //
@@ -52,12 +52,12 @@
 //     belongs to the type-checker / SMT integration. The job here is
 //     purely IR-to-SQL.
 //
-//   * Generate CHECK for predicates that Z3 alone can prove. The
-//     server-side CHECK is a periscope for legacy data; Z3 already
+//   * Generate CHECK for predicates that the SMT verifier alone can prove. The
+//     server-side CHECK is a periscope for legacy data; the verifier already
 //     guarantees the client never sends a violator.
 //
 // Spec ties: §5.2 (refinement → CHECK), §9.4 (`@check` attribute),
-// §9.7.3 (refinement-strengthening as Z3 obligation).
+// §9.7.3 (refinement-strengthening as an SMT obligation).
 // =============================================================================
 
 @arch_module(

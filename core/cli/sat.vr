@@ -10,11 +10,11 @@
 // `vcli` proves grammar properties (coherence, mutex coverage, required-
 // reachability) by reducing them to **propositional satisfiability**:
 // every flag `--foo` becomes a Boolean variable, mutex/require/conflict
-// constraints become CNF clauses, and Z3-style "∃ valid invocation
+// constraints become CNF clauses, and SMT-style "∃ valid invocation
 // satisfying P" becomes a SAT query.
 //
 // CLI graphs are small (typically ≤ 50 flags), so a self-contained DPLL
-// solver here outperforms calling out to Z3 — both for cold-start (no
+// solver here outperforms calling out to the full SMT engine — both for cold-start (no
 // solver process spawn) and for embeddability (verify-on-run mode).
 // The solver is stand-alone propositional reasoning: no theory, no
 // arithmetic, no quantifiers — exactly the fragment §11.1 needs.

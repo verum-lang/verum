@@ -1305,7 +1305,7 @@ impl<'s> CompilationPipeline<'s> {
         if parallel_verify && work.len() > 1 {
             use rayon::prelude::*;
             debug!(
-                "  Verifying {} functions in parallel (rayon, Z3+CVC5)",
+                "  Verifying {} functions in parallel",
                 work.len()
             );
             work.par_iter().copied().for_each(verify_one);

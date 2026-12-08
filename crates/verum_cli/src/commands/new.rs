@@ -217,8 +217,8 @@ Three-tier reference model: `&T` (managed, ~15ns), `&checked T` (compiler-proven
 ## Language Profile: Research
 
 Dependent types and formal verification enabled. Write machine-checked proofs
-with `theorem`, `lemma`, and `proof` blocks. SMT solver (Z3) verifies
-refinement predicates at compile time. Experimental features available."
+with `theorem`, `lemma`, and `proof` blocks. Verum's formal verification engine
+verifies refinement predicates at compile time. Experimental features available."
         }
     };
 

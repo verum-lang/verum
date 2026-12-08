@@ -882,11 +882,12 @@ mod to_switcher_config_tests {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SolverConfig {
-    /// `[verify.solver] backend` — which SMT backend to prefer.
+    /// `[verify.solver] backend` — verification routing strategy
+    /// (`"auto"`, `"portfolio"`, or `"capability"`).
     ///
-    /// A scalar rather than a sub-table, and it must be declared here
-    /// or `deny_unknown_fields` would reject the very line the
-    /// reference documents at the top of the `[verify.solver]` block.
+    /// Third-party solver vendor names are internal implementation
+    /// details and are rejected in user `Verum.toml` manifests.
+    #[serde(deserialize_with = "deserialize_user_backend_choice")]
     pub backend: crate::backend_switcher::BackendChoice,
     /// `[verify.solver.bisimulation]` — coinductive equivalence.
     pub bisimulation: crate::coinductive::BisimulationConfig,
@@ -914,19 +915,30 @@ pub struct SolverConfig {
     /// (`verum_smt::verification_cache`) carried `#[derive(Debug,
     /// Clone)]` like the other eight. A namesake is not a match.
     pub cache: crate::verification_cache::CacheConfig,
-    /// `[verify.solver.z3]` — Z3 context tuning.
-    ///
-    /// This is the IMPL-side `Z3Config` (`crate::z3_backend`), not the
-    /// eight-field `[smt.z3]` schema copy declared above in this file.
-    /// Two reasons, and the second is the load-bearing one: the impl
-    /// copy is what a solver actually reads, and taking it straight
-    /// from the manifest removes the schema-to-impl translation step —
-    /// the step whose dropped fields are exactly what the pin tests in
-    /// `to_switcher_config_tests` were written to catch.
+    /// Internal primary backend tuning (never exposed in user `Verum.toml`).
+    #[serde(skip)]
     pub z3: crate::z3_backend::Z3Config,
-    /// `[verify.solver.cvc5]` — cvc5 adapter tuning (impl-side
-    /// `Cvc5Config`, for the same reason as `z3`).
+    /// Internal secondary backend tuning (never exposed in user `Verum.toml`).
+    #[serde(skip)]
     pub cvc5: crate::cvc5_backend::Cvc5Config,
+}
+
+fn deserialize_user_backend_choice<'de, D>(
+    deserializer: D,
+) -> Result<crate::backend_switcher::BackendChoice, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    use crate::backend_switcher::BackendChoice;
+    let raw = String::deserialize(deserializer)?;
+    match raw.to_ascii_lowercase().as_str() {
+        "auto" => Ok(BackendChoice::Auto),
+        "portfolio" => Ok(BackendChoice::Portfolio),
+        "capability" | "capability-based" | "smart" => Ok(BackendChoice::Capability),
+        _ => Err(serde::de::Error::custom(format!(
+            "unsupported verification backend strategy `{raw}`; expected one of `auto`, `portfolio`, or `capability`"
+        ))),
+    }
 }
 
 impl SolverConfig {

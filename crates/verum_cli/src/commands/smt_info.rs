@@ -35,8 +35,8 @@ fn print_human_readable() -> Result<()> {
     );
     println!();
 
-    // Backend status
-    println!("  {}", "Backends".bold().underline());
+    // Verification engine status (underlying solver implementations are internal)
+    println!("  {}", "Engines".bold().underline());
     let primary_status = if registry.z3_available {
         format!("{} {}", "✓".green().bold(), "available".green())
     } else {
@@ -45,22 +45,10 @@ fn print_human_readable() -> Result<()> {
     let secondary_status = if registry.cvc5_available {
         format!("{} {}", "✓".green().bold(), "available".green())
     } else {
-        format!("{} {}", "✗".yellow().bold(), "stub mode".yellow())
+        format!("{} {}", "○".yellow().bold(), "standby".yellow())
     };
-    println!(
-        "    Primary solver   {}  {}",
-        primary_status,
-        registry.z3_version.as_deref().unwrap_or("").dimmed(),
-    );
-    println!(
-        "    Secondary solver {}  {}",
-        secondary_status,
-        registry
-            .cvc5_version
-            .as_deref()
-            .unwrap_or("(not linked)")
-            .dimmed(),
-    );
+    println!("    Primary verification engine    {}", primary_status);
+    println!("    Secondary verification engine  {}", secondary_status);
     println!();
 
     // Capabilities matrix — suppress backend names from output
@@ -119,20 +107,16 @@ fn print_human_readable() -> Result<()> {
     if !cvc5_caps.linked {
         println!("  {}", "Notes".bold().underline());
         println!(
-            "    {} Secondary verification engine is in stub mode.",
+            "    {} Secondary verification engine is in standby mode.",
             "ℹ".blue()
         );
         println!(
-            "    {} Some advanced features (synthesis, abduction, finite-model-finding)",
+            "    {} Some extended capabilities (synthesis, abduction, finite-model-finding)",
             "ℹ".blue()
         );
         println!(
-            "    {} are unavailable. To enable them, rebuild with:",
+            "    {} are currently unavailable in this build configuration.",
             "ℹ".blue()
-        );
-        println!(
-            "      {}",
-            "cargo build --features verum_smt/cvc5-ffi".dimmed()
         );
         println!();
     }
@@ -151,14 +135,12 @@ fn print_json() -> Result<()> {
     let cvc5_caps = verum_smt::cvc5_advanced::detect_capabilities();
 
     let out = serde_json::json!({
-        "backends": {
+        "engines": {
             "primary": {
                 "available": registry.z3_available,
-                "version": registry.z3_version,
             },
             "secondary": {
                 "available": registry.cvc5_available,
-                "version": registry.cvc5_version,
             },
         },
         "capabilities": {

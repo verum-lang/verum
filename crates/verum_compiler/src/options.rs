@@ -649,7 +649,7 @@ impl Default for CompilerOptions {
             verify_mode: VerifyMode::default(),
             verify_strategy: VerifyStrategy::default(),
             smt_timeout_secs: 30,
-            smt_solver: verum_smt::backend_switcher::BackendChoice::Z3,
+            smt_solver: verum_smt::backend_switcher::BackendChoice::Auto,
             verification_budget_secs: None,
             slow_verification_threshold_secs: 5,
             show_verification_costs: false,

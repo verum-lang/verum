@@ -1857,13 +1857,11 @@ pub fn verify(
 
     let (verify_mode, verify_strategy) = parse_verify_mode(mode)?;
     let language_features = crate::feature_overrides::source_features(&input)?;
-    // Always validate the --solver input so typos error out regardless of
-    // the `verification` feature. The parsed choice is only forwarded to the
-    // compiler when the feature is enabled; otherwise the compiler's Z3
-    // default is used.
+    // Always validate the --solver routing mode so typos error out regardless of
+    // the `verification` feature.
     let _backend = crate::commands::verify::SolverChoice::parse(solver).map_err(|e| {
         CliError::VerificationFailed(format!(
-            "{e}. Accepted values: z3, cvc5, auto, portfolio, capability"
+            "{e}. Accepted values: auto, portfolio, capability"
         ))
     })?;
 
@@ -1964,7 +1962,7 @@ pub fn info(features: bool, llvm: bool, all: bool) -> Result<(), CliError> {
     println!("  Lexer: verum_lexer v{}", env!("CARGO_PKG_VERSION"));
     println!("  Parser: verum_parser v{}", env!("CARGO_PKG_VERSION"));
     println!("  Type Checker: verum_types v{}", env!("CARGO_PKG_VERSION"));
-    println!("  SMT Solver: Z3 (via verum_smt)");
+    println!("  Proof Engine: Verum formal verifier v{}", env!("CARGO_PKG_VERSION"));
     println!("  CBGR Runtime: verum_cbgr v{}", env!("CARGO_PKG_VERSION"));
     println!();
 

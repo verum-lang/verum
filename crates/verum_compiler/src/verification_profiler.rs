@@ -100,10 +100,10 @@ pub enum SmtSolver {
 }
 
 impl SmtSolver {
+    /// User-facing engine identifier (solver-agnostic; underlying backends are internal).
     pub fn as_str(&self) -> &'static str {
         match self {
-            SmtSolver::Z3 => "Z3",
-            SmtSolver::CVC5 => "CVC5",
+            SmtSolver::Z3 | SmtSolver::CVC5 => "verum-smt",
         }
     }
 }
@@ -1197,8 +1197,8 @@ mod tests {
 
     #[test]
     fn test_smt_solver_display() {
-        assert_eq!(format!("{}", SmtSolver::Z3), "Z3");
-        assert_eq!(format!("{}", SmtSolver::CVC5), "CVC5");
+        assert_eq!(format!("{}", SmtSolver::Z3), "verum-smt");
+        assert_eq!(format!("{}", SmtSolver::CVC5), "verum-smt");
     }
 
     #[test]

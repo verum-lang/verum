@@ -48,9 +48,23 @@ pub fn execute(json: bool, reset: bool) -> Result<()> {
         .with_context(|| format!("failed to read {}", stats_path.display()))?;
 
     if json {
-        // Pretty-print the JSON directly.
-        let value: serde_json::Value =
+        // Anonymize internal solver routing keys before printing JSON.
+        let mut value: serde_json::Value =
             serde_json::from_str(&raw).context("stats file is not valid JSON")?;
+        if let Some(routing) = value.get_mut("routing").and_then(|v| v.as_object_mut()) {
+            let primary = routing
+                .remove("z3_only")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let secondary = routing
+                .remove("cvc5_only")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            routing.insert(
+                "single_engine".to_string(),
+                serde_json::Value::from(primary + secondary),
+            );
+        }
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         print_human_report(&raw, &stats_path)?;

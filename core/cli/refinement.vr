@@ -12,7 +12,7 @@
 // CLI framework's secret weapon: every refinement on a field automatically
 // becomes a parse-time validator. The user writes the predicate once;
 // the framework reads it for help-rendering, completion, validation,
-// and (Phase 7) Z3-coherence checks.
+// and (Phase 7) SMT coherence checks.
 //
 // Phase 2 implements the simplest path: a registry of named runtime
 // predicates that the macro pass populates. The `RefinementHandle` on

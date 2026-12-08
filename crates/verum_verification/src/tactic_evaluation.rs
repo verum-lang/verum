@@ -4213,7 +4213,7 @@ impl TacticEvaluator {
                     }
                 } else {
                     Err(TacticError::SmtError(Text::from(
-                        "failed to get declaration from Z3 App",
+                        "failed to get declaration from SMT application term",
                     )))
                 }
             }
@@ -4221,7 +4221,7 @@ impl TacticEvaluator {
             AstKind::Var => {
                 // Bound variable - extract index and look up name
                 Err(TacticError::SmtError(Text::from(
-                    "bound variables in Z3 result not yet supported",
+                    "bound variables in SMT result not yet supported",
                 )))
             }
 
@@ -4229,12 +4229,12 @@ impl TacticEvaluator {
                 // Quantified formula - could be forall or exists
                 // For now, return an error as this is complex to translate back
                 Err(TacticError::SmtError(Text::from(
-                    "quantifiers in Z3 result not yet supported",
+                    "quantifiers in SMT result not yet supported",
                 )))
             }
 
             _ => Err(TacticError::SmtError(Text::from(format!(
-                "unsupported Z3 AST kind: {:?}",
+                "unsupported SMT AST kind: {:?}",
                 kind
             )))),
         }
@@ -4755,7 +4755,7 @@ impl TacticEvaluator {
 
         // Translate the goal proposition
         let z3_goal = Self::translate_expr_to_z3(&goal.proposition, &mut var_map).map_err(|e| {
-            TacticError::SmtError(Text::from(format!("failed to translate goal to Z3: {}", e)))
+            TacticError::SmtError(Text::from(format!("failed to translate goal to SMT: {}", e)))
         })?;
 
         // Assert the NEGATION of the goal
@@ -4957,13 +4957,13 @@ impl TacticEvaluator {
                     // Comparison operators (guard against Z3 SortDiffers panic)
                     BinOp::Eq => {
                         if z3_left.get_sort() != z3_right.get_sort() {
-                            return Err(Text::from("equality operands have mismatched Z3 sorts"));
+                            return Err(Text::from("equality operands have mismatched SMT sorts"));
                         }
                         Ok(Dynamic::from_ast(&z3_left.eq(&z3_right)))
                     }
                     BinOp::Ne => {
                         if z3_left.get_sort() != z3_right.get_sort() {
-                            return Err(Text::from("inequality operands have mismatched Z3 sorts"));
+                            return Err(Text::from("inequality operands have mismatched SMT sorts"));
                         }
                         Ok(Dynamic::from_ast(&z3_left.eq(&z3_right).not()))
                     }
@@ -5133,7 +5133,7 @@ impl TacticEvaluator {
                     }
                 }
                 let prefix = dotted_field_name(base, 0)
-                    .ok_or_else(|| Text::from("unsupported field projection base in Z3 translation"))?;
+                    .ok_or_else(|| Text::from("unsupported field projection base in SMT translation"))?;
                 let full_name = Text::from(format!("{}.{}", prefix.as_str(), field.as_str()));
                 if let Some(z3_var) = var_map.get(&full_name) {
                     Ok(z3_var.clone())

@@ -81,7 +81,7 @@ public type ColumnSnap is {
     /// it to emit a per-dialect CHECK constraint that mirrors the
     /// SMT-discharged client-side guarantee. `Maybe.None` here means the
     /// originating refinement is outside the CHECK-codegen-able
-    /// fragment (Z3-only enforcement, no server-side periscope).
+    /// fragment (static verifier-only enforcement, no server-side periscope).
     public(in core.database.common) refinement_pred: Maybe<RefinementPredicate>,
     /// CHECK-constraint text — multiple constraints concatenated by
     /// " AND " in declaration order.

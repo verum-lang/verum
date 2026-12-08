@@ -1207,9 +1207,9 @@ pub fn get_proof_keyword_hover(word: &str) -> Option<String> {
         )),
         "smt" => Some(hover_for_tactic(
             "smt",
-            "SMT solver invocation",
-            "Sends the goal to an external SMT solver (Z3 or CVC5). \
-            Very powerful for complex arithmetic, arrays, and quantified formulas.",
+            "Automated verification engine invocation",
+            "Dispatches the goal to Verum's automated verification engine. \
+            Handles complex arithmetic, arrays, and quantified formulas.",
         )),
         "induction" => Some(hover_for_tactic(
             "induction",

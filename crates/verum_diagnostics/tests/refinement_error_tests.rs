@@ -37,7 +37,7 @@ fn test_counterexample() {
     let ce = CounterExample::new()
         .add_assignment("x", "-5")
         .add_assignment("result", "-2.5")
-        .with_trace("Found by Z3 solver");
+        .with_trace("Found by SMT verifier");
 
     assert_eq!(
         ce.assignments.get(&Text::from("x")),

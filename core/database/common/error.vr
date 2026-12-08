@@ -366,7 +366,7 @@ implement DbError {
 
     /// Unified accessor: returns a structured `ConstraintViolation`
     /// regardless of whether the failure was caught client-side
-    /// (`RefinementViolated` — SMT/Z3 caught the parameter before
+    /// (`RefinementViolated` — static refinement verification caught the parameter before
     /// the wire trip) or server-side (`QueryFailed` with a SQLSTATE
     /// 22xxx / 23xxx code). Handler code that just wants the column
     /// + kind for a 409 / 422 response uses this; the variant
@@ -842,7 +842,7 @@ implement Eq for DbError {}
 // ConstraintViolation — unified detail for client-preflight + server-reject
 // =============================================================================
 //
-// Both `RefinementViolated` (SMT/Z3 caught a parameter before it
+// Both `RefinementViolated` (static refinement verification caught a parameter before it
 // went on the wire) and `QueryFailed { sql_state: 23xxx }` (the
 // database's CHECK / UNIQUE / FK constraint rejected the row)
 // represent "your data violates an invariant". This type is the
@@ -859,7 +859,7 @@ implement Eq for DbError {}
 
 /// Where the constraint failure was detected.
 public type ViolationDetection is
-      VdClientPreflight       // SMT/Z3 caught it client-side; never hit wire
+      VdClientPreflight       // Refinement verifier caught it client-side; never hit wire
     | VdServerReject;         // database CHECK / UNIQUE / FK rejected the row
 
 implement ViolationDetection {

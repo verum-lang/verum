@@ -4,7 +4,7 @@
 // Layer: 5 (CLI)
 // Dependencies: core, cli.spec
 // Spec: cli-framework spec §11
-// Status: Phase 7 — Z3-side coupling lands later; this module ships the
+// Status: Phase 7 — SMT-side coupling lands later; this module ships the
 //         structural-only checks already implementable today.
 // =============================================================================
 //
@@ -13,7 +13,7 @@
 // no help text disagrees with refinement bounds, that mutex groups
 // don't shadow each other, that every required flag is reachable
 // from at least one valid invocation. Phase 7 wires this into
-// `core.proof` (Z3); Phase 0 ships **structural** checks usable from
+// `core.proof` (SMT verifier); Phase 0 ships **structural** checks usable from
 // CI today: no two flags share a long-name; no two short-letters
 // collide; no group references a non-existent member; required
 // flags are not conflicting with each other.
@@ -105,7 +105,7 @@ implement VerificationReport {
 // =============================================================================
 
 /// Walk `cmd` and produce a `VerificationReport` with all structural
-/// findings. Phase 7 will additionally invoke Z3 over the same
+/// findings. Phase 7 will additionally invoke the SMT verifier over the same
 /// `CommandSpec` for coherence proofs.
 public fn verify(cmd: &CommandSpec) -> VerificationReport {
     let mut report = VerificationReport.empty();

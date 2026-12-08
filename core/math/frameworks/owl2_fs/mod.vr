@@ -53,7 +53,7 @@
 // in place, `@verify(certified)` obligations stated in OWL 2 terms
 // route through the standard kernel + SMT pipeline: the obligation
 // inlines the relevant axiom's `ensures` clause, the SMT backend
-// (CVC5 FMF for OWL 2 DL) decides it, and the proof certificate
+// (finite-model finding for OWL 2 DL) decides it, and the proof certificate
 // replays through both kernels at validator load time.
 //
 

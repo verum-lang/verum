@@ -571,7 +571,7 @@ pub fn run_seed_demo(output: &str) -> Result<()> {
     };
     let envelope = CogReproEnvelope::compute(
         b"sources@hello-world",
-        b"verum-2.6.0+z3-4.13.0",
+        b"verum-2.6.0+verifier-1",
         b"compiled-vbc",
     );
     let mut m = CogManifest::new("verum.demo.hello-world", CogVersion::new(0, 1, 0), envelope);

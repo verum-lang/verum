@@ -160,7 +160,7 @@ let x: NonNegative = 0;  // OK"#
             ]
             .into(),
             see_also: vec![
-                "Refinement types constrain values at compile-time via predicates (e.g., Int{> 0}); the SMT solver (Z3) verifies constraints are satisfiable".into(),
+                "Refinement types constrain values at compile-time via predicates (e.g., Int{> 0}); the verification engine checks constraints are satisfiable".into(),
                 "CBGR (Counting-Based Generational References) provides memory safety with 1.2–1.7 ns per reference check".into(),
                 "Runtime validation: use @verify for compile-time proofs or explicit if/match guards for runtime checks".into(),
             ]
@@ -1323,7 +1323,7 @@ smt_timeout_ms = 60000"#
                 },
             ].into(),
             see_also: vec![
-                "Verification system: SMT solver (Z3) verifies refinement types and contracts; default timeout configurable via [verification] smt_timeout_ms in Verum.toml".into(),
+                "Verification system: the SMT verifier checks refinement types and contracts; default timeout configurable via [verification] smt_timeout_ms in Verum.toml".into(),
                 "SMT integration: simplify predicates, add @verify hints (e.g., use_induction), or increase timeout for complex proofs".into(),
             ].into(),
         },
@@ -1377,7 +1377,7 @@ return value. The compiler verifies these at compile-time using SMT solving."#
             ].into(),
             see_also: vec![
                 "Verification system: postconditions (ensures clauses) are checked at compile-time via SMT; all return paths must satisfy the declared constraint".into(),
-                "Contracts: 'ensures result >= 0' declares postconditions; 'requires x > 0' declares preconditions; both verified by Z3 SMT solver".into(),
+                "Contracts: 'ensures result >= 0' declares postconditions; 'requires x > 0' declares preconditions; both verified by the SMT verifier".into(),
             ].into(),
         },
     );

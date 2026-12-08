@@ -8,7 +8,7 @@
 
 // User-facing surface for the refinement-reflection analysis core
 // (`verum_smt.refinement_reflection`). Pure, total user functions
-// can be reflected into the Z3 context as universally-quantified
+// can be reflected into the verification context as universally-quantified
 // equality axioms, so downstream proofs may *unfold* calls to
 // `f(x)` instead of treating `f` as an uninterpreted symbol.
 //
@@ -147,7 +147,7 @@ const MAX_SMT_SORT_LEN: Int = 256;
 ///  * length capped at MAX_SMT_SORT_LEN
 ///
 
-/// This whitelist accepts every sort form Z3 / CVC5 emit in
+/// This whitelist accepts every standard SMT-LIB sort form emitted in
 /// practice while rejecting every byte sequence that has been used
 /// historically to escape SMT-LIB rendering. Same defensive class
 /// as the simple-symbol check; sorts unvalidated would re-open the

@@ -3059,7 +3059,7 @@ pub enum TacticExpr {
     /// Tableau prover (`blast`)
     Blast,
 
-    /// SMT solver dispatch (`smt` or `smt(solver = "Z3")`)
+    /// Automated SMT discharge (`smt`)
     Smt {
         solver: Maybe<Text>,
         timeout: Maybe<u64>,

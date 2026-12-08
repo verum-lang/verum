@@ -1,10 +1,10 @@
 // `verum verify --check-smt-formula <FILE>` handler.
 //
 
-// Reads an SMT-LIB 2 file from disk, dispatches it to the
-// configured solver (currently Z3), and prints the verdict on
+// Reads an SMT-LIB 2 file from disk, dispatches it to Verum's
+// automated verification engine, and prints the verdict on
 // stdout. Thin wrapper over `verum_smt::smtlib_check`: the
-// library layer handles the solver call, this module handles
+// library layer handles the engine call, this module handles
 // file I/O + CLI-specific error formatting.
 
 use std::path::Path;

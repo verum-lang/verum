@@ -183,7 +183,7 @@ slow_threshold = "5s"
       "line": 42,
       "column": 1,
       "verification_time_secs": 28.3,
-      "smt_solver": "Z3",
+      "smt_solver": "verum-smt",
       "logic": "NIA",
       "query_count": 147,
       "bottleneck": "Nonlinear arithmetic - polynomial constraints are NP-hard",
@@ -238,7 +238,7 @@ The profiler integrates seamlessly with the verification command:
   - `function_name`: Function being verified
   - `file_location`: Source location
   - `verification_time`: Duration of verification
-  - `smt_solver`: Solver used (Z3/CVC5)
+  - `smt_solver`: Verification engine label (`verum-smt`)
   - `logic`: SMT-LIB logic (QF_LIA, NIA, etc.)
   - `query_count`: Number of SMT queries
   - `bottleneck`: Detected bottleneck (if any)

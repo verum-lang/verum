@@ -1782,7 +1782,7 @@ impl ProofValidator {
             // Convert proposition to Z3 formula
             let z3_prop = prover.expr_to_z3(proposition).map_err(|e| {
                 ValidationError::SmtValidationFailed {
-                    reason: Text::from(format!("Failed to convert proposition to Z3: {}", e)),
+                    reason: Text::from(format!("Failed to convert proposition to SMT formula: {}", e)),
                 }
             })?;
 

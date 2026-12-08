@@ -42,7 +42,7 @@ The binary will be available at `target/release/verum-lsp`.
 
 - Rust 1.75 or higher
 - LLVM 21.1 (for code generation features)
-- Z3 4.x (for SMT-based verification)
+- Built-in Verum formal verification engine (included)
 
 ## Usage
 

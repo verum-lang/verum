@@ -597,12 +597,13 @@ derive_attribute = 'derive' , '(' , identifier , { ',' , identifier } , ')' ;
  *   static       ν = 1       — static type-level verification only (no formal proof)
  *   fast         ν = 2       — single-solver SMT with bounded timeout
  *                              (UNKNOWN → conservative accept + warning)
- *   formal       ν = ω       — full SMT portfolio (Z3 + CVC5) — recommended default
+ *   formal       ν = ω       — full automated verification portfolio — recommended default
  *   proof        ν = ω + 1   — user-supplied tactic proof; kernel rechecks.
- *                              Dominates SMT and admits induction.
+ *                              Dominates automated search and admits induction.
  *   thorough     ν = ω·2     — formal + mandatory invariant / frame /
  *                              termination obligations
- *   reliable     ν = ω·2 + 1 — thorough + Z3 ∧ CVC5 must both return UNSAT
+ *   reliable     ν = ω·2 + 1 — thorough + independent dual-engine cross-validation
+ *                              must unanimously return UNSAT
  *   certified    ν = ω·2 + 2 — reliable + certificate materialisation,
  *                              kernel re-check, multi-format export
  *                              (Coq / Lean / Agda / Dedukti / Metamath)

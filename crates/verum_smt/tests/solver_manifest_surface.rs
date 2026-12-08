@@ -47,12 +47,6 @@ max_iterations = 23
 
 [static]
 max_cache_size = 29
-
-[z3]
-num_workers = 31
-
-[cvc5]
-verbosity = 5
 "#,
     )
     .expect("every documented sub-table must deserialize");
@@ -65,8 +59,35 @@ verbosity = 5
     assert_eq!(cfg.sep_logic.max_unfolding_depth, 19);
     assert_eq!(cfg.unsat_core.max_iterations, 23);
     assert_eq!(cfg.static_verification.max_cache_size, 29);
-    assert_eq!(cfg.z3.num_workers, 31);
-    assert_eq!(cfg.cvc5.verbosity, 5);
+}
+
+/// Property 4 — internal third-party solver vendor names are NOT part of the
+/// user-facing `Verum.toml` surface and must be refused cleanly.
+#[test]
+fn vendor_specific_solver_tables_and_choices_are_rejected_in_user_manifests() {
+    assert!(
+        toml::from_str::<SolverConfig>("[z3]\nnum_workers = 4\n").is_err(),
+        "vendor-specific `[z3]` sub-table must be refused in user manifests"
+    );
+    assert!(
+        toml::from_str::<SolverConfig>("[cvc5]\nverbosity = 2\n").is_err(),
+        "vendor-specific `[cvc5]` sub-table must be refused in user manifests"
+    );
+    assert!(
+        toml::from_str::<SolverConfig>("backend = \"z3\"\n").is_err(),
+        "vendor-specific backend choice `z3` must be refused in user manifests"
+    );
+    assert!(
+        toml::from_str::<SolverConfig>("backend = \"cvc5\"\n").is_err(),
+        "vendor-specific backend choice `cvc5` must be refused in user manifests"
+    );
+
+    let portfolio: SolverConfig = toml::from_str("backend = \"portfolio\"\n")
+        .expect("solver-agnostic strategy `portfolio` must be accepted");
+    assert_eq!(
+        portfolio.backend,
+        verum_smt::backend_switcher::BackendChoice::Portfolio
+    );
 }
 
 /// Property 2 — one key does not reset its forty-six siblings.
