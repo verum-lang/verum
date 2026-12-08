@@ -130,7 +130,8 @@ pub use state::{
 // Function table dispatch (faster, ~30-50% throughput improvement)
 pub use cbgr_heap::{CbgrHeap, CbgrHeapStats, CbgrObject, CbgrObjectFlags, CbgrObjectRef};
 pub use dispatch_table::{
-    DispatchResult, dispatch_loop_table, dispatch_loop_table_with_entry_depth,
+    DebugControl, DebugRunOutcome, DispatchResult, dispatch_loop_debug, dispatch_loop_table,
+    dispatch_loop_table_with_entry_depth,
 };
 pub use heap::{
     Heap, HeapStats, OBJECT_HEADER_SIZE, Object, ObjectFlags, ObjectHeader, TEXT_RECORD_SIZE,

@@ -1593,6 +1593,207 @@ fn dispatch_until_return(
     }
 }
 
+/// Control decision returned by a debug hook before each VBC instruction executes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DebugControl {
+    /// Execute the instruction at `(function, pc)` and continue running.
+    Continue,
+    /// Suspend execution *before* executing the instruction at `(function, pc)`.
+    Stop,
+}
+
+/// Outcome of a debug-controlled VBC execution slice.
+#[derive(Debug, Clone)]
+pub enum DebugRunOutcome {
+    /// Execution suspended by the debug hook before executing `(function, pc)`.
+    Stopped {
+        function: FunctionId,
+        pc: u32,
+    },
+    /// Execution ran to completion and produced a final value.
+    Terminated(Value),
+}
+
+/// Cold debug-hooked dispatch loop for interactive stepping and breakpoints.
+///
+/// Kept completely separate from [`dispatch_loop_table`] so normal Tier-0
+/// execution incurs zero extra branches or hook checks on the hot path.
+#[cold]
+pub fn dispatch_loop_debug<F>(
+    state: &mut InterpreterState,
+    mut on_instruction: F,
+) -> InterpreterResult<DebugRunOutcome>
+where
+    F: FnMut(&InterpreterState, FunctionId, u32) -> DebugControl,
+{
+    let saved = state.dispatch_deadline;
+    if saved.is_none() && state.config.timeout_ms > 0 {
+        state.dispatch_deadline = std::time::Instant::now()
+            .checked_add(std::time::Duration::from_millis(state.config.timeout_ms));
+    }
+    let result = dispatch_until_debug_stop(state, &mut on_instruction);
+    state.dispatch_deadline = saved;
+    if result.is_err()
+        && let Some(super::state::PendingException::RuntimePanic(_)) = &state.current_exception
+    {
+        handlers::exceptions::discard_unread_panic(state)?;
+    }
+    result
+}
+
+fn dispatch_until_debug_stop<F>(
+    state: &mut InterpreterState,
+    on_instruction: &mut F,
+) -> InterpreterResult<DebugRunOutcome>
+where
+    F: FnMut(&InterpreterState, FunctionId, u32) -> DebugControl,
+{
+    let timeout_deadline = state.dispatch_deadline;
+    let trace_mask = crate::interpreter::env_flags::dispatch_trace_mask();
+    let max_instructions = state.config.max_instructions;
+
+    loop {
+        let pinned_module = std::sync::Arc::clone(&state.module);
+        let module_ptr = std::sync::Arc::as_ptr(&pinned_module);
+        let module_bytecode: &[u8] = &pinned_module.bytecode;
+        let mut cached_func_id: Option<FunctionId> = None;
+        let mut cached_bc: &[u8] = &[];
+
+        loop {
+            if std::sync::Arc::as_ptr(&state.module) != module_ptr {
+                break;
+            }
+
+            let (func_id, pc, checked) = match state.call_stack.current() {
+                Some(frame) => (
+                    frame.function,
+                    frame.pc as usize,
+                    frame.parameter_convention_checked,
+                ),
+                None => return Ok(DebugRunOutcome::Terminated(Value::unit())),
+            };
+            if !checked {
+                validate_frame_parameter_convention(state)?;
+            }
+
+            if cached_func_id != Some(func_id) {
+                let Some(func) = pinned_module.get_function(func_id) else {
+                    return Ok(DebugRunOutcome::Terminated(Value::unit()));
+                };
+                let start = func.bytecode_offset as usize;
+                let Some(end) = start.checked_add(func.bytecode_length as usize) else {
+                    return Ok(DebugRunOutcome::Terminated(Value::unit()));
+                };
+                let Some(slice) = module_bytecode.get(start..end) else {
+                    return Ok(DebugRunOutcome::Terminated(Value::unit()));
+                };
+                cached_func_id = Some(func_id);
+                cached_bc = slice;
+                state.bc_cache.set_from_pinned(&pinned_module, func_id, slice);
+            }
+
+            if pc >= cached_bc.len() {
+                match do_return(state, Value::unit())? {
+                    DispatchResult::FinalReturn(value) => {
+                        return Ok(DebugRunOutcome::Terminated(value));
+                    }
+                    DispatchResult::Continue | DispatchResult::Return(_) => continue,
+                    DispatchResult::Yield(value) => return Ok(DebugRunOutcome::Terminated(value)),
+                    DispatchResult::Rethrow => {
+                        return Err(handlers::exceptions::take_unhandled_error(state)?);
+                    }
+                }
+            }
+
+            // Debug stop check BEFORE executing the instruction at `(func_id, pc)`.
+            if on_instruction(state, func_id, pc as u32) == DebugControl::Stop {
+                return Ok(DebugRunOutcome::Stopped {
+                    function: func_id,
+                    pc: pc as u32,
+                });
+            }
+
+            state.global_instruction_count += 1;
+            if state.global_instruction_count & 0xFF == 0 {
+                if let Some(ref flag) = state.config.cancel_flag
+                    && flag.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Err(InterpreterError::InstructionLimitExceeded {
+                        count: state.global_instruction_count,
+                        limit: 0,
+                    });
+                }
+                if let Some(deadline) = timeout_deadline
+                    && std::time::Instant::now() >= deadline
+                {
+                    return Err(InterpreterError::InstructionLimitExceeded {
+                        count: state.global_instruction_count,
+                        limit: 0,
+                    });
+                }
+            }
+            if max_instructions > 0 && state.global_instruction_count > max_instructions {
+                return Err(InterpreterError::InstructionLimitExceeded {
+                    count: state.global_instruction_count,
+                    limit: max_instructions,
+                });
+            }
+
+            let opcode_byte = cached_bc[pc];
+            state.call_stack.set_pc((pc + 1) as u32);
+            state.record_instruction();
+
+            if trace_mask != 0 {
+                run_dispatch_trace_hooks(state, trace_mask, pc, opcode_byte, cached_bc);
+            }
+
+            let handler = DISPATCH_TABLE[opcode_byte as usize];
+            let dispatched = if state.cbgr_diagnostics.is_none() {
+                handler(state)
+            } else {
+                let diagnostic_site = state.cbgr_dispatch_site(pc as u32, opcode_byte);
+                match handler(state) {
+                    Ok(res) => Ok(res),
+                    Err(error) => {
+                        if handle_dispatch_error(state, 0, diagnostic_site, pc, opcode_byte, error)?
+                        {
+                            continue;
+                        }
+                        unreachable!()
+                    }
+                }
+            };
+            let result = match dispatched {
+                Ok(res) => res,
+                Err(error) => {
+                    if handle_dispatch_error(state, 0, None, pc, opcode_byte, error)? {
+                        continue;
+                    }
+                    unreachable!()
+                }
+            };
+            match result {
+                DispatchResult::Continue => {
+                    if state.task_may_suspend && state.turn_yielded {
+                        return Ok(DebugRunOutcome::Terminated(Value::unit()));
+                    }
+                    continue;
+                }
+                DispatchResult::Return(_) => continue,
+                DispatchResult::FinalReturn(value) => {
+                    return Ok(DebugRunOutcome::Terminated(value));
+                }
+                DispatchResult::Rethrow => {
+                    return Err(handlers::exceptions::take_unhandled_error(state)?);
+                }
+                DispatchResult::Yield(value) => {
+                    return Ok(DebugRunOutcome::Terminated(value));
+                }
+            }
+        }
+    }
+}
+
 // ============================================================================
 // Tests
 // ============================================================================

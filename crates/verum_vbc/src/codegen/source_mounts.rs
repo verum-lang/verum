@@ -467,27 +467,36 @@ impl VbcCodegen {
                 Some((name.clone(), canonical))
             }).collect();
 
-        let Some(exports) = self.source_export_scope(owner) else { return Some(bindings) };
-        let mut pending: Vec<_> = exports.lexical_globs.keys()
-            .map(|path| path.select(self, owner).into_string()).collect();
-        let mut visited = HashSet::new();
-        let mut candidates = BTreeSet::new();
-        while let Some(path) = pending.pop() {
-            if !visited.insert(path.clone()) { continue; }
-            let Some(scope) = self.source_export_scope(&path) else { continue };
-            candidates.extend(scope.declarations.iter().filter(|(_, declarations)|
-                declarations.iter().any(|decl| decl.category.namespace() == DeclarationNamespace::Type))
-                .map(|(name, _)| name.clone()));
-            candidates.extend(scope.named.keys().cloned());
-            pending.extend(scope.globs.iter().map(|edge| edge.select(self, &path).into_string()));
-            pending.extend(scope.public_children.iter().cloned());
+        if let Some(exports) = self.source_export_scope(owner) {
+            let mut pending: Vec<_> = exports.lexical_globs.keys()
+                .map(|path| path.select(self, owner).into_string()).collect();
+            let mut visited = HashSet::new();
+            let mut candidates = BTreeSet::new();
+            while let Some(path) = pending.pop() {
+                if !visited.insert(path.clone()) { continue; }
+                let Some(scope) = self.source_export_scope(&path) else { continue };
+                candidates.extend(scope.declarations.iter().filter(|(_, declarations)|
+                    declarations.iter().any(|decl| decl.category.namespace() == DeclarationNamespace::Type))
+                    .map(|(name, _)| name.clone()));
+                candidates.extend(scope.named.keys().cloned());
+                pending.extend(scope.globs.iter().map(|edge| edge.select(self, &path).into_string()));
+                pending.extend(scope.public_children.iter().cloned());
+            }
+            for name in candidates {
+                if bindings.contains_key(&Text::from(name.as_str()))
+                    || self.type_name_to_id.contains_key(&format!("{owner}.{name}"))
+                { continue; }
+                if let Some(selected) = self.source_glob_type_path(&name, owner) {
+                    bindings.insert(name.into(), selected.map(Into::into));
+                }
+            }
         }
-        for name in candidates {
-            if bindings.contains_key(&Text::from(name.as_str()))
-                || self.type_name_to_id.contains_key(&format!("{owner}.{name}"))
-            { continue; }
-            if let Some(selected) = self.source_glob_type_path(&name, owner) {
-                bindings.insert(name.into(), selected.map(Into::into));
+        if let Some(globs) = self.bootstrap_glob_type_mounts.get(&Text::from(owner)) {
+            for (name, target) in globs {
+                if bindings.contains_key(name)
+                    || self.type_name_to_id.contains_key(&format!("{owner}.{name}"))
+                { continue; }
+                bindings.insert(name.clone(), target.clone());
             }
         }
         Some(bindings)

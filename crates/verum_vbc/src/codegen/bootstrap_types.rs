@@ -389,8 +389,13 @@ impl VbcCodegen {
                     if !candidates.is_empty() {
                         let selected = (candidates.len() == 1)
                             .then(|| candidates.first().unwrap().clone());
-                        self.source_type_mounts.entry(owner.as_str().into()).or_default()
-                            .insert(head.into(), selected.clone().map(Text::from).into());
+                        // Record glob/prelude resolutions separately from explicit
+                        // named mounts so `definition_lexical_scopes` hashes the
+                        // identical source lexical inputs in Pass 1 and Pass 2.
+                        self.bootstrap_glob_type_mounts
+                            .entry(owner.as_str().into())
+                            .or_default()
+                            .insert(head.into(), selected.clone().map(Text::from));
                         if let Some(selected) = selected {
                             names.insert(if tail.is_empty() { selected }
                                 else { format!("{selected}.{tail}") });
@@ -838,11 +843,22 @@ impl VbcCodegen {
                     self.canonical_source_export_type_id(mounted, owner)));
             }
             if let Some(selected) = self.source_glob_type_id(name, owner) { return Some(selected); }
+            if let Some(binding) = self.bootstrap_glob_type_binding(owner, name) {
+                return Some(binding.and_then(|mounted|
+                    self.canonical_source_export_type_id(mounted, owner)));
+            }
             owner = match self.lexical_type_parent(owner)? {
                 Some(parent) => parent,
                 None => return Some(None),
             };
         }
+    }
+
+    pub(super) fn bootstrap_glob_type_binding(&self, owner: &str, name: &str) -> Option<Option<&Text>> {
+        self.bootstrap_glob_type_mounts
+            .get(&Text::from(owner))
+            .and_then(|scope| scope.get(&Text::from(name)))
+            .map(Option::as_ref)
     }
 
     pub(super) fn source_type_binding(&self, owner: &str, name: &str) -> Option<Option<&Text>> {
@@ -870,6 +886,10 @@ impl VbcCodegen {
                 Ok(true) => return self.canonical_source_export_type_id(&format!("{namespace}.{tail}"), scope),
                 Err(_) => return None,
                 Ok(false) => {}
+            }
+            if let Some(binding) = self.bootstrap_glob_type_binding(owner, head) {
+                return binding.and_then(|mounted|
+                    self.canonical_source_export_type_id(&format!("{mounted}.{tail}"), scope));
             }
             owner = match self.lexical_type_parent(owner) {
                 Some(Some(parent)) => parent,

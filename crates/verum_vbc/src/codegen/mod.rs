@@ -1109,6 +1109,12 @@ pub struct VbcCodegen {
     /// through body compilation, which revisits each source after collection.
     // Blocked imports remain refusals; target sets preserve independent namespaces.
     source_type_mounts: Map<Text, Map<Text, source_mounts::SourceMountBinding>>,
+    /// Glob and implicit-prelude type resolutions precomputed during bootstrap
+    /// dependency import when no full `SourceExports` graph is loaded. Kept
+    /// separate from `source_type_mounts` so explicit named mounts remain the
+    /// exact lexical input hashed by `definition_lexical_scopes` across both
+    /// declaration-interface collection and per-module compilation.
+    bootstrap_glob_type_mounts: Map<Text, Map<Text, Option<Text>>>,
     source_exports: SourceExports,
     source_callable_names: std::collections::HashSet<String>,
     dependency_source_exports: Option<std::sync::Arc<SourceExports>>,
@@ -1906,10 +1912,25 @@ impl VbcCodegen {
         let owner = Text::from(owner);
         let name_key = Text::from(name);
         if self.source_type_mounts.contains_key(&owner) {
-            return self.source_type_binding(&owner, &name_key).flatten().map(Text::as_str);
+            if let Some(binding) = self.source_type_binding(&owner, &name_key) {
+                return binding.map(Text::as_str);
+            }
+            if let Some(binding) = self.bootstrap_glob_type_mounts
+                .get(&owner)
+                .and_then(|scope| scope.get(&name_key))
+            {
+                return binding.as_deref();
+            }
+            return None;
         }
         if let Some(scope) = self.imported_declaration_type_bindings.get(&owner) {
             return scope.as_ref()?.get(&name_key).and_then(Option::as_deref);
+        }
+        if let Some(binding) = self.bootstrap_glob_type_mounts
+            .get(&owner)
+            .and_then(|scope| scope.get(&name_key))
+        {
+            return binding.as_deref();
         }
         self.ctx.mounted_types.get(name).map(String::as_str)
     }
@@ -2438,6 +2459,7 @@ impl VbcCodegen {
             current_source_substitution: Default::default(),
             current_deferred_impl: None,
             source_type_mounts: Map::new(),
+            bootstrap_glob_type_mounts: Map::new(),
             source_exports: Default::default(),
             source_callable_names: Default::default(),
             dependency_source_exports: None,

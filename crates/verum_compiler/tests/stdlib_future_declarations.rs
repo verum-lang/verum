@@ -1187,3 +1187,43 @@ fn file_namespace_mounts_execute_the_declared_child_under_its_local_name() {
     let error = format!("{:#}", try_bootstrap(&core).unwrap_err());
     assert!(error.contains("core.model.control") && error.contains("inaccessible"), "{error}");
 }
+
+#[test]
+fn implicit_prelude_types_preserve_local_impl_source_definition_across_bootstrap() {
+    let root = tempfile::tempdir().unwrap();
+    let core = root.path().join("core");
+    for (file, source) in [
+        (
+            "mod.vr",
+            "module core; public module prelude; public module collections; public module diagnostics;",
+        ),
+        (
+            "collections/mod.vr",
+            "module core.collections; public type Frames<T> is { public len: Int }; implement<T> Frames<T> { public fn new() -> Frames<T> { Frames { len: 0 } } }",
+        ),
+        (
+            "prelude/mod.vr",
+            "module core.prelude; public mount core.collections.Frames;",
+        ),
+        (
+            "diagnostics.vr",
+            r#"
+            module core.diagnostics;
+            public type PanicReport is { public items: Frames<Int> };
+            implement PanicReport {
+                public fn from_info() -> PanicReport {
+                    PanicReport { items: Frames.new() }
+                }
+            }
+            "#,
+        ),
+    ] {
+        let path = core.join(file);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(path, source).unwrap();
+    }
+
+    let archive = bootstrap(&core);
+    let caller = "module app; mount core.diagnostics.PanicReport; fn main() -> Int { let r = PanicReport.from_info(); r.items.len + 73 }";
+    assert_eq!(execute(&archive, caller), 73);
+}
