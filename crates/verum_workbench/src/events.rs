@@ -30,6 +30,7 @@ pub enum StudioEvent {
     FilesChanged { paths: List<Text> },
     OperationUpdated { id: Text, status: Text },
     AgentUpdated { provider: Text },
+    DebugUpdated { status: Text },
     Resync,
 }
 
@@ -39,6 +40,7 @@ impl StudioEvent {
             Self::FilesChanged { .. } => "files_changed",
             Self::OperationUpdated { .. } => "operation_updated",
             Self::AgentUpdated { .. } => "agent_updated",
+            Self::DebugUpdated { .. } => "debug_updated",
             Self::Resync => "resync",
         }
     }
@@ -158,6 +160,12 @@ impl EventHub {
     pub fn emit_agent_updated(&self, provider: &str) {
         self.emit(StudioEvent::AgentUpdated {
             provider: Text::from(provider),
+        });
+    }
+
+    pub fn emit_debug_updated(&self, status: &str) {
+        self.emit(StudioEvent::DebugUpdated {
+            status: Text::from(status),
         });
     }
 

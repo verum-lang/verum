@@ -6,10 +6,12 @@ pub mod agent_tools;
 pub mod agent_runtime;
 pub mod checkpoints;
 pub mod codex;
+pub mod debug;
 pub mod events;
 mod evidence;
 mod handoffs;
 pub mod execution;
+pub mod inspect;
 pub mod jobs;
 pub mod language;
 pub mod project_files;
@@ -42,6 +44,7 @@ pub struct Studio {
     pub workspace: Mutex<workspace::Workspace>,
     pub jobs: Mutex<jobs::Jobs>,
     pub events: Arc<events::EventHub>,
+    pub debugger: debug::DebugService,
     language: language::Language,
     handoffs: handoffs::Handoffs,
     agent: Mutex<Option<Arc<codex::Codex>>>,
@@ -112,6 +115,7 @@ impl Studio {
             workspace: Mutex::new(workspace),
             jobs: Mutex::new(jobs),
             events,
+            debugger: debug::DebugService::spawn(),
             agent: Mutex::new(None),
             agy: Mutex::new(None),
             agy_executable,
@@ -586,6 +590,86 @@ impl Studio {
             }
             "operation.list" => Ok(self.jobs.lock().await.changes(&params["known"]).await),
             "operation.cancel" => self.jobs.lock().await.cancel(field(&params, "id")?).await,
+            "debug.start" => {
+                ensure!(owner.is_none(), "Interactive debugging requires direct user action");
+                let path = field(&params, "path")?;
+                let draft = params
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(Text::from);
+                let (_, source) = self.workspace.lock().await.source_input(path, draft)?;
+                let bps = params.get("breakpoints").and_then(Value::as_array).map(|arr| {
+                    arr.iter()
+                        .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                        .collect::<List<u32>>()
+                });
+                let stop_on_entry = params
+                    .get("stop_on_entry")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let snap = self
+                    .debugger
+                    .start(path, source.as_str(), bps, stop_on_entry)
+                    .await?;
+                self.events.emit_debug_updated(snap.status);
+                Ok(serde_json::to_value(snap)?)
+            }
+            "debug.breakpoints" => {
+                ensure!(owner.is_none(), "Setting breakpoints requires direct user action");
+                let path = field(&params, "path")?;
+                let _ = self.workspace.lock().await.path(path)?;
+                let lines: List<u32> = params["lines"]
+                    .as_array()
+                    .context("Expected breakpoint lines array")?
+                    .iter()
+                    .filter_map(|v| v.as_u64().and_then(|n| u32::try_from(n).ok()))
+                    .collect();
+                let list = self.debugger.set_breakpoints(path, lines).await?;
+                Ok(serde_json::to_value(list)?)
+            }
+            "debug.step" => {
+                ensure!(owner.is_none(), "Debugger stepping requires direct user action");
+                let action = debug::StepAction::parse(field(&params, "action")?)?;
+                let frame_id = params.get("frame_id").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let snap = self.debugger.step(action, frame_id).await?;
+                self.events.emit_debug_updated(snap.status);
+                Ok(serde_json::to_value(snap)?)
+            }
+            "debug.state" => {
+                let frame_id = params.get("frame_id").and_then(Value::as_u64).unwrap_or(0) as usize;
+                let snap = self.debugger.snapshot(frame_id).await?;
+                Ok(serde_json::to_value(snap)?)
+            }
+            "debug.stop" => {
+                ensure!(owner.is_none(), "Stopping the debugger requires direct user action");
+                let snap = self.debugger.stop().await?;
+                self.events.emit_debug_updated(snap.status);
+                Ok(serde_json::to_value(snap)?)
+            }
+            "inspect.cbgr_heatmap" => {
+                let path = field(&params, "path")?;
+                let draft = params
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(Text::from);
+                let (_, source) = self.workspace.lock().await.source_input(path, draft)?;
+                let report = inspect::cbgr_heatmap(source.as_str());
+                Ok(serde_json::to_value(report)?)
+            }
+            "inspect.proof_infoview" => {
+                let path = field(&params, "path")?;
+                let draft = params
+                    .get("source")
+                    .and_then(Value::as_str)
+                    .map(Text::from);
+                let (_, source) = self.workspace.lock().await.source_input(path, draft)?;
+                let cursor_line = params
+                    .get("line")
+                    .and_then(Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok());
+                let report = inspect::proof_infoview(source.as_str(), cursor_line);
+                Ok(serde_json::to_value(report)?)
+            }
             _ => bail!("Unknown Studio method"),
         }
     }

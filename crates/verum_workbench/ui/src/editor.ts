@@ -1,5 +1,5 @@
-import { EditorState, Compartment } from '@codemirror/state';
-import { EditorView, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, rectangularSelection, hoverTooltip, activateHover, closeHoverTooltips, hasHoverTooltips } from '@codemirror/view';
+import { EditorState, Compartment, StateEffect, StateField, RangeSet } from '@codemirror/state';
+import { EditorView, Decoration, type DecorationSet, gutter, GutterMarker, keymap, lineNumbers, highlightActiveLine, highlightActiveLineGutter, drawSelection, rectangularSelection, hoverTooltip, activateHover, closeHoverTooltips, hasHoverTooltips } from '@codemirror/view';
 import { diagnosticCount, lintGutter, nextDiagnostic, previousDiagnostic, setDiagnostics } from '@codemirror/lint';
 import { defaultKeymap, history, historyKeymap, undo, redo, toggleComment, isolateHistory } from '@codemirror/commands';
 import { searchKeymap, highlightSelectionMatches, searchPanelOpen, closeSearchPanel, openSearchPanel, gotoLine, SearchQuery, getSearchQuery, setSearchQuery } from '@codemirror/search';
@@ -11,6 +11,102 @@ import { currentLocale, m, t } from './i18n.ts';
 import { renderDiagnosticTooltip, languageRequest, sameRevision, positionAt, rangeOffsets, textEditChanges, type DocumentRevision, type Diagnostic, type Range } from './language.ts';
 import { editFileText } from './source.ts';
 import { renderHoverContent } from './hover-content.ts';
+import type { CbgrGutterBadge } from './debug-view.ts';
+
+const setBreakpointsEffect = StateEffect.define<number[]>();
+const setDebugLineEffect = StateEffect.define<number | null>();
+const setCbgrBadgesEffect = StateEffect.define<CbgrGutterBadge[]>();
+
+class BreakpointMarker extends GutterMarker {
+  override toDOM() {
+    const span = document.createElement('span');
+    span.className = 'cm-bp-dot';
+    span.textContent = '●';
+    span.title = 'Breakpoint (click to remove)';
+    return span;
+  }
+}
+const bpMarker = new BreakpointMarker();
+
+class CbgrTierMarker extends GutterMarker {
+  readonly badge: CbgrGutterBadge;
+  constructor(badge: CbgrGutterBadge) {
+    super();
+    this.badge = badge;
+  }
+  override eq(other: GutterMarker): boolean {
+    return other instanceof CbgrTierMarker
+      && other.badge.tier === this.badge.tier
+      && other.badge.promotable === this.badge.promotable
+      && other.badge.title === this.badge.title;
+  }
+  override toDOM() {
+    const span = document.createElement('span');
+    const cls = this.badge.promotable
+      ? 't0-promotable'
+      : this.badge.tier === 1
+        ? 't1'
+        : this.badge.tier === 2
+          ? 't2'
+          : 't0';
+    span.className = `cm-cbgr-badge ${cls}`;
+    span.textContent = this.badge.promotable ? 'T0↑' : `T${this.badge.tier}`;
+    span.title = this.badge.title;
+    return span;
+  }
+}
+
+const breakpointField = StateField.define<RangeSet<GutterMarker>>({
+  create: () => RangeSet.empty,
+  update(set, tr) {
+    let next = set.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (effect.is(setBreakpointsEffect)) {
+        const ranges = effect.value
+          .filter(line => line >= 1 && line <= tr.state.doc.lines)
+          .map(line => bpMarker.range(tr.state.doc.line(line).from));
+        next = RangeSet.of(ranges, true);
+      }
+    }
+    return next;
+  },
+});
+
+const cbgrGutterField = StateField.define<RangeSet<GutterMarker>>({
+  create: () => RangeSet.empty,
+  update(set, tr) {
+    let next = set.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (effect.is(setCbgrBadgesEffect)) {
+        const ranges = effect.value
+          .filter(b => b.line >= 1 && b.line <= tr.state.doc.lines)
+          .map(b => new CbgrTierMarker(b).range(tr.state.doc.line(b.line).from));
+        next = RangeSet.of(ranges, true);
+      }
+    }
+    return next;
+  },
+});
+
+const debugLineDeco = Decoration.line({ class: 'cm-debug-active-line' });
+const debugLineField = StateField.define<DecorationSet>({
+  create: () => Decoration.none,
+  update(decos, tr) {
+    let next = decos.map(tr.changes);
+    for (const effect of tr.effects) {
+      if (effect.is(setDebugLineEffect)) {
+        const line = effect.value;
+        if (line !== null && line >= 1 && line <= tr.state.doc.lines) {
+          next = Decoration.set([debugLineDeco.range(tr.state.doc.line(line).from)]);
+        } else {
+          next = Decoration.none;
+        }
+      }
+    }
+    return next;
+  },
+  provide: field => EditorView.decorations.from(field),
+});
 
 type Location = { uri: string; range: Range };
 type LanguageHooks = {
@@ -116,6 +212,7 @@ export type EditorSnapshot = {
 
 export function makeEditor(parent: HTMLElement, source: string, onChange: (source: string, mapPosition: (position: number, association: -1 | 1) => number) => void, onSelection: (line: number, column: number) => void) {
   let hooks: LanguageHooks | null = null;
+  let breakpointToggle: ((line: number) => void) | null = null;
   let originalSeparators = source.includes('\r') ? source : null;
   let verumEnabled = true;
   let hoverGeneration = 0, pendingHovers = 0;
@@ -164,7 +261,25 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     } catch { return null; }
     finally { pendingHovers--; }
   });
+  const bpGutter = gutter({
+    class: 'cm-bp-gutter',
+    markers: v => v.state.field(breakpointField),
+    initialSpacer: () => bpMarker,
+    domEventHandlers: {
+      mousedown(v, line) {
+        if (!verumEnabled || !breakpointToggle) return false;
+        const lineNo = v.state.doc.lineAt(line.from).number;
+        breakpointToggle(lineNo);
+        return true;
+      },
+    },
+  });
+  const cbgrGutter = gutter({
+    class: 'cm-cbgr-gutter',
+    markers: v => v.state.field(cbgrGutterField),
+  });
   const stateFor = (source: string) => EditorState.create({ doc: source, extensions: [
+      breakpointField, cbgrGutterField, debugLineField, bpGutter, cbgrGutter,
       lineNumbers(), lintGutter(), highlightActiveLineGutter(), history(), drawSelection(), rectangularSelection(),
       highlightActiveLine(), highlightSelectionMatches(), bracketMatching(), indentOnInput(), syntax.of(verumEnabled ? verum : []),
       autocompletion({ defaultKeymap: false, override: [async context => {
@@ -220,6 +335,22 @@ export function makeEditor(parent: HTMLElement, source: string, onChange: (sourc
     source: () => view.state.doc.toString(),
     fileSource: () => originalSeparators ?? view.state.doc.toString(),
     connectLanguage(value: LanguageHooks) { hooks = value; },
+    onToggleBreakpoint(cb: (line: number) => void) { breakpointToggle = cb; },
+    setBreakpoints(lines: number[]) {
+      view.dispatch({ effects: setBreakpointsEffect.of(lines) });
+    },
+    setDebugLine(line: number | null) {
+      const effects: StateEffect<unknown>[] = [setDebugLineEffect.of(line)];
+      if (line !== null && line >= 1 && line <= view.state.doc.lines) {
+        const pos = view.state.doc.line(line).from;
+        view.dispatch({ effects, selection: { anchor: pos }, scrollIntoView: true });
+      } else {
+        view.dispatch({ effects });
+      }
+    },
+    setCbgrBadges(badges: CbgrGutterBadge[]) {
+      view.dispatch({ effects: setCbgrBadgesEffect.of(badges) });
+    },
     document(path: string) { verumEnabled = path.endsWith('.vr'); view.dispatch({ effects: [syntax.reconfigure(verumEnabled ? verum : []), language.reconfigure(editorLanguage(verumEnabled))] }); },
     definition,
     format,

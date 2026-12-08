@@ -5,7 +5,10 @@
 
 use std::sync::Arc;
 
-use verum_vbc::interpreter::{InterpreterState, dispatch_loop_table};
+use verum_vbc::instruction::Reg;
+use verum_vbc::interpreter::{
+    DebugControl, DebugRunOutcome, InterpreterState, dispatch_loop_debug,
+};
 use verum_vbc::module::VbcModule;
 
 use crate::session::{DebugSession, StepMode, ThreadState};
@@ -192,8 +195,26 @@ impl DebugAdapter {
             }
         };
 
-        // Create the interpreter state.
-        let state = InterpreterState::new(module.clone());
+        // Create the interpreter state and initialize the entry frame if present.
+        let mut state = InterpreterState::new(module.clone());
+        let entry_id = module.find_function_by_name("main").or_else(|| {
+            module
+                .functions
+                .iter()
+                .find(|f| {
+                    module
+                        .get_string(f.name)
+                        .is_some_and(|n| n == "main" || n.ends_with(".main"))
+                })
+                .map(|f| f.id)
+        });
+        if let Some(fid) = entry_id
+            && let Some(desc) = module.get_function(fid)
+        {
+            let reg_count = desc.register_count.max(1);
+            let reg_base = state.registers.push_frame(reg_count);
+            let _ = state.call_stack.push_frame(fid, reg_count, reg_base, Reg(0));
+        }
 
         self.session.module = Some(module);
         self.interpreter = Some(state);
@@ -512,19 +533,69 @@ impl DebugAdapter {
         };
 
         self.session.thread_state = ThreadState::Running;
+        let step_mode = self.session.step_mode;
+        let start_depth = self.session.step_start_depth;
+        let start_line = self.session.step_start_line;
+        let start_frame = state.call_stack.current().map(|f| f.function);
+        let session = &self.session;
+        let mut skipped_first = false;
 
-        // Execute the program using the table-based dispatch loop.
-        //
-
-        // In a production implementation this would use the interpreter's debug hook
-        // callback mechanism for per-instruction breakpoint and step checking.
-        //
-
-        // For the initial implementation, we run the interpreter to completion.
-        // The breakpoint and stepping state is tracked and ready for integration
-        // when the per-instruction hook API is exposed.
-        match dispatch_loop_table(state) {
-            Ok(_) => {
+        match dispatch_loop_debug(state, |st, func_id, pc| {
+            if !skipped_first {
+                skipped_first = true;
+                return DebugControl::Continue;
+            }
+            if session.check_breakpoint(func_id, pc).is_some() {
+                return DebugControl::Stop;
+            }
+            let Some(mode) = step_mode else {
+                return DebugControl::Continue;
+            };
+            let depth = st.call_stack.depth();
+            let current_line = session
+                .lookup_source_location(func_id, pc)
+                .map(|(_, line, _)| line as u32);
+            match mode {
+                StepMode::In => {
+                    let changed_fn = start_frame.is_some_and(|sf| sf != func_id);
+                    let changed_line = match (start_line, current_line) {
+                        (Some(a), Some(b)) => a != b,
+                        _ => true,
+                    };
+                    if changed_fn || changed_line {
+                        DebugControl::Stop
+                    } else {
+                        DebugControl::Continue
+                    }
+                }
+                StepMode::Over => {
+                    if depth < start_depth {
+                        return DebugControl::Stop;
+                    }
+                    if depth == start_depth {
+                        let changed_line = match (start_line, current_line) {
+                            (Some(a), Some(b)) => a != b,
+                            _ => true,
+                        };
+                        if changed_line {
+                            return DebugControl::Stop;
+                        }
+                    }
+                    DebugControl::Continue
+                }
+                StepMode::Out => {
+                    if depth < start_depth {
+                        DebugControl::Stop
+                    } else {
+                        DebugControl::Continue
+                    }
+                }
+            }
+        }) {
+            Ok(DebugRunOutcome::Stopped { .. }) => {
+                self.session.thread_state = ThreadState::Stopped;
+            }
+            Ok(DebugRunOutcome::Terminated(_)) => {
                 self.session.thread_state = ThreadState::Terminated;
             }
             Err(e) => {

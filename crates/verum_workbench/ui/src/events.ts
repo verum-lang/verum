@@ -9,6 +9,7 @@ export type StudioPushEvent =
   | { kind: 'files_changed'; seq: number; paths: string[] }
   | { kind: 'operation_updated'; seq: number; id: string; status: string }
   | { kind: 'agent_updated'; seq: number; provider: string }
+  | { kind: 'debug_updated'; seq: number; status: string }
   | { kind: 'resync'; seq: number };
 
 /** Incrementally parse SSE wire text into complete frames and the trailing remainder. */
@@ -63,6 +64,9 @@ export function decodePushEvent(frame: SseFrame): StudioPushEvent | null {
   }
   if (kind === 'agent_updated' && typeof parsed.provider === 'string') {
     return { kind: 'agent_updated', seq, provider: parsed.provider };
+  }
+  if (kind === 'debug_updated' && typeof parsed.status === 'string') {
+    return { kind: 'debug_updated', seq, status: parsed.status };
   }
   return null;
 }

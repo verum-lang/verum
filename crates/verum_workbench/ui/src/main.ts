@@ -16,6 +16,15 @@ import { makeEditor, type EditorSnapshot } from './editor';
 import { StudioEventStream, type StudioPushEvent } from './events';
 import { TabManager } from './tabs';
 import { computeLineDiff, renderUnifiedDiff } from './diff';
+import {
+  buildCbgrGutterBadges,
+  buildCbgrPromotionEdits,
+  toggleBreakpointLine,
+  type BreakpointInfo,
+  type CbgrHeatmapReport,
+  type DebugSnapshot,
+  type ProofInfoviewReport,
+} from './debug-view';
 import { renderMarkdown } from './hover-content';
 import { NavigationHistory, NavigationRequests, type SourceBookmark } from './navigation';
 import { CommandRegistry, type CommandContext, type StudioCommand } from './commands';
@@ -112,13 +121,17 @@ const navigationRequests = new NavigationRequests();
 let navigatingHistory = false;
 const proofTargets = new ProofTargets();
 const tabs = new TabManager<EditorSnapshot>(24);
+let cursorLine = 1;
+let inspectTimer = 0;
 const documentRevision = () => ({ path: currentPath, editVersion });
 const editor = makeEditor($('editor'), STARTER, (source, mapPosition) => {
   const previous = currentSourceRevision; currentSourceRevision = sourceRevision(source);
   navigation.mapEdits(currentPath, previous, currentSourceRevision, mapPosition);
-  editVersion++; updateDocumentState(); scheduleHash(); scheduleAnalysis();
+  editVersion++; updateDocumentState(); scheduleHash(); scheduleAnalysis(); scheduleInspectRefresh();
 }, (line, column) => {
+  cursorLine = line;
   setText($('cursor-position'), m('Ln {line}, Col {column}', { line, column }));
+  if (!$('inspect-panel').hidden) scheduleInspectRefresh(180);
 });
 const panels = installPanels(() => editor.view.requestMeasure());
 explorer = installExplorer({ open: async path => { await openFile(path); }, review: reviewChanges, failure: fail, listed: (root, entries, directory) => {
@@ -150,8 +163,8 @@ function updateDocumentState() {
   explorer?.current(currentPath, dirty());
   updateNavigation();
   const verum = currentPath.endsWith('.vr');
-  for (const id of ['run', 'check', 'prove']) $<HTMLButtonElement>(id).disabled = !verum || starting;
-  for (const id of ['run-settings', 'architecture-toggle']) $<HTMLButtonElement>(id).disabled = !verum;
+  for (const id of ['run', 'debug-run', 'check', 'prove']) $<HTMLButtonElement>(id).disabled = !verum || starting;
+  for (const id of ['run-settings', 'architecture-toggle', 'start-debugger', 'dbg-start']) $<HTMLButtonElement>(id).disabled = !verum;
   setText($('document-kind'), verum ? 'vr' : '·');
   setText($('document-language'), verum ? sourceMode() === 'script' ? m('Verum script') : 'Verum' : m('Plain text'));
 }
@@ -212,7 +225,8 @@ function activateTab(path: string, snapshot: EditorSnapshot, saved: string | nul
   $<HTMLSelectElement>('source-mode').value = sourceMode();
   editor.restoreSnapshot(snapshot);
   currentSourceRevision = sourceRevision(editor.source());
-  scheduleHash(); scheduleAnalysis(); updateDocumentState();
+  scheduleHash(); scheduleAnalysis(); scheduleInspectRefresh(80); updateDocumentState();
+  syncBreakpointsToEditor();
   explorer?.reveal(path).catch(fail); setPane('editor'); sourceView(); editor.view.focus();
 }
 async function closeTab(path: string) {
@@ -680,19 +694,44 @@ window.addEventListener('focus', event => {
   leftWindow = false;
   if (isConnected() && currentPath.endsWith('.vr') && !analysisBusy && !analysisPending) void analyzeSource();
 });
-function resultView(diagnostics: boolean) {
-  $('operations-panel').hidden = diagnostics; $('diagnostics-panel').hidden = !diagnostics;
-  $('operations-tab').setAttribute('aria-selected', String(!diagnostics)); $('diagnostics-tab').setAttribute('aria-selected', String(diagnostics));
-  $('operations-tab').tabIndex = diagnostics ? -1 : 0; $('diagnostics-tab').tabIndex = diagnostics ? 0 : -1;
+type ResultTab = 'operations' | 'diagnostics' | 'debug' | 'inspect';
+const RESULT_TABS: readonly { id: ResultTab; tabId: string; panelId: string }[] = [
+  { id: 'operations', tabId: 'operations-tab', panelId: 'operations-panel' },
+  { id: 'diagnostics', tabId: 'diagnostics-tab', panelId: 'diagnostics-panel' },
+  { id: 'debug', tabId: 'debug-tab', panelId: 'debug-panel' },
+  { id: 'inspect', tabId: 'inspect-tab', panelId: 'inspect-panel' },
+];
+let activeResultTab: ResultTab = 'operations';
+function showResultTab(tab: ResultTab) {
+  activeResultTab = tab;
+  for (const entry of RESULT_TABS) {
+    const selected = entry.id === tab;
+    $(entry.panelId).hidden = !selected;
+    $(entry.tabId).setAttribute('aria-selected', String(selected));
+    $(entry.tabId).tabIndex = selected ? 0 : -1;
+  }
   renderResultSummary();
+  if (tab === 'inspect') void refreshInspectPanels().catch(fail);
 }
-bind('operations-tab', () => resultView(false)); bind('diagnostics-tab', () => resultView(true));
-for (const id of ['operations-tab', 'diagnostics-tab']) $(id).addEventListener('keydown', event => {
-  if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
-  event.preventDefault();
-  const diagnostics = event.key === 'End' || (event.key !== 'Home' && id === 'operations-tab');
-  resultView(diagnostics); $(diagnostics ? 'diagnostics-tab' : 'operations-tab').focus();
-});
+function resultView(diagnostics: boolean) {
+  showResultTab(diagnostics ? 'diagnostics' : 'operations');
+}
+for (const entry of RESULT_TABS) {
+  bind(entry.tabId, () => showResultTab(entry.id));
+  $(entry.tabId).addEventListener('keydown', event => {
+    if (event.isComposing || event.altKey || event.ctrlKey || event.metaKey || !['ArrowLeft', 'ArrowRight', 'Home', 'End'].includes(event.key)) return;
+    event.preventDefault();
+    const index = RESULT_TABS.findIndex(item => item.id === entry.id);
+    const nextIndex = event.key === 'Home'
+      ? 0
+      : event.key === 'End'
+        ? RESULT_TABS.length - 1
+        : (index + (event.key === 'ArrowRight' ? 1 : -1) + RESULT_TABS.length) % RESULT_TABS.length;
+    const next = RESULT_TABS[nextIndex];
+    showResultTab(next.id);
+    $(next.tabId).focus();
+  });
+}
 const lintScope = $<HTMLSelectElement>('diagnostics-scope');
 let lintReport: LintReport | null = null, lintRun = 0, lintBusy = false, lintLimit = 60;
 let fileCount = '…', lintCount = '…';
@@ -2264,6 +2303,337 @@ async function restoreCheckpointDialog() {
   }
   announce(m('Restored checkpoint: {label}', { label: chosen.label }));
 }
+// ── Studio S3: Interactive VBC Debugger ─────────────────────────────────────
+const breakpointsByPath = new Map<string, number[]>();
+let debugSnapshot: DebugSnapshot | null = null;
+let debugSelectedFrame = 0;
+
+function syncBreakpointsToEditor() {
+  editor.setBreakpoints(breakpointsByPath.get(currentPath) ?? []);
+  const activeLine = debugSnapshot?.status === 'stopped' && debugSnapshot.path === currentPath
+    ? debugSnapshot.line
+    : null;
+  editor.setDebugLine(activeLine);
+}
+
+async function toggleBreakpointAtLine(line: number) {
+  if (!currentPath.endsWith('.vr') || !isConnected()) return;
+  const next = toggleBreakpointLine(breakpointsByPath.get(currentPath) ?? [], line);
+  breakpointsByPath.set(currentPath, next);
+  editor.setBreakpoints(next);
+  try {
+    const resolved = await api<BreakpointInfo[]>('debug.breakpoints', { path: currentPath, lines: next });
+    const actual = resolved.map(bp => bp.verified ? bp.actual_line : bp.line);
+    breakpointsByPath.set(currentPath, [...new Set(actual)].sort((a, b) => a - b));
+    editor.setBreakpoints(breakpointsByPath.get(currentPath) ?? []);
+  } catch (error) {
+    fail(error);
+  }
+}
+
+editor.onToggleBreakpoint(line => { void toggleBreakpointAtLine(line); });
+
+function renderDebugPanel(snap: DebugSnapshot | null) {
+  debugSnapshot = snap;
+  const stopped = snap?.status === 'stopped';
+  const active = snap !== null && snap.status !== 'idle';
+  $<HTMLButtonElement>('dbg-continue').disabled = !stopped;
+  $<HTMLButtonElement>('dbg-next').disabled = !stopped;
+  $<HTMLButtonElement>('dbg-in').disabled = !stopped;
+  $<HTMLButtonElement>('dbg-out').disabled = !stopped;
+  $<HTMLButtonElement>('dbg-stop').disabled = !active;
+  setText($('debug-status-badge'), !snap || snap.status === 'idle' ? m('Idle') : snap.status);
+
+  if (!snap || snap.status === 'idle') {
+    setText($('dbg-summary'), m('Click the editor gutter to set breakpoints, then press Start.'));
+    $('dbg-cbgr-bar').hidden = true;
+    $('dbg-frames').replaceChildren(Object.assign(document.createElement('p'), { className: 'muted', textContent: t(m('No active stack frames.')) }));
+    $('dbg-vars').replaceChildren(Object.assign(document.createElement('p'), { className: 'muted', textContent: t(m('No local variables or active registers in this frame.')) }));
+    editor.setDebugLine(null);
+    return;
+  }
+
+  if (snap.status === 'stopped') {
+    const reason = snap.stop_reason ?? 'step';
+    setText($('dbg-summary'), snap.line !== null
+      ? m('Stopped at line {line} ({reason}) · {count} instrs', { line: snap.line, reason, count: snap.instructions_executed })
+      : m('Stopped ({reason}) · {count} instrs', { reason, count: snap.instructions_executed }));
+  } else if (snap.status === 'terminated') {
+    setText($('dbg-summary'), m('Terminated · result: {value} · {count} instrs', { value: snap.return_value ?? '()', count: snap.instructions_executed }));
+  } else {
+    setText($('dbg-summary'), m('Debugger error: {error}', { error: snap.error ?? 'Unknown error' }));
+  }
+
+  const cbgrBar = $('dbg-cbgr-bar');
+  cbgrBar.hidden = false;
+  setText(cbgrBar, m('CBGR runtime · checks: {checks} · Tier 0: {t0} · Tier 1: {t1} · Tier 2: {t2} · violations: {violations}', {
+    checks: snap.cbgr.cbgr_checks,
+    t0: snap.cbgr.tier0_refs,
+    t1: snap.cbgr.tier1_refs,
+    t2: snap.cbgr.tier2_refs,
+    violations: snap.cbgr.cbgr_violations,
+  }));
+
+  const framesEl = $('dbg-frames');
+  framesEl.replaceChildren();
+  if (!snap.frames.length) {
+    const empty = document.createElement('p'); empty.className = 'muted'; empty.textContent = t(m('No active stack frames.'));
+    framesEl.append(empty);
+  } else {
+    for (const frame of snap.frames) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      btn.className = `dbg-frame-btn${frame.id === snap.selected_frame ? ' active' : ''}`;
+      const nameSpan = document.createElement('span');
+      nameSpan.textContent = frame.name;
+      const locSpan = document.createElement('span');
+      locSpan.className = 'muted';
+      locSpan.textContent = frame.line !== null ? `Ln ${frame.line} · pc=${frame.pc}` : `pc=${frame.pc}`;
+      btn.append(nameSpan, locSpan);
+      btn.addEventListener('click', () => {
+        debugSelectedFrame = frame.id;
+        void api<DebugSnapshot>('debug.state', { frame_id: frame.id }).then(next => {
+          renderDebugPanel(next);
+          if (frame.line !== null && snap.path === currentPath) editor.setDebugLine(frame.line);
+        }).catch(fail);
+      });
+      framesEl.append(btn);
+    }
+  }
+
+  const varsEl = $('dbg-vars');
+  varsEl.replaceChildren();
+  if (!snap.variables.length) {
+    const empty = document.createElement('p'); empty.className = 'muted'; empty.textContent = t(m('No local variables or active registers in this frame.'));
+    varsEl.append(empty);
+  } else {
+    for (const variable of snap.variables) {
+      const row = document.createElement('div');
+      row.className = 'dbg-var-row';
+      const nameEl = document.createElement('strong');
+      nameEl.textContent = variable.is_parameter ? `${variable.name} (arg)` : variable.name;
+      const typeEl = document.createElement('span');
+      typeEl.className = 'muted';
+      typeEl.textContent = variable.ty;
+      const valEl = document.createElement('code');
+      valEl.textContent = variable.value;
+      row.append(nameEl, typeEl, valEl);
+      varsEl.append(row);
+    }
+  }
+
+  if (snap.status === 'stopped' && snap.path === currentPath) editor.setDebugLine(snap.line);
+  else editor.setDebugLine(null);
+}
+
+async function startDebugger() {
+  if (!currentPath.endsWith('.vr') || !isConnected()) return;
+  closeSettings();
+  debugSelectedFrame = 0;
+  const bps = breakpointsByPath.get(currentPath) ?? [];
+  const snap = await api<DebugSnapshot>('debug.start', {
+    path: currentPath,
+    source: editor.source(),
+    breakpoints: bps,
+    stop_on_entry: true,
+  });
+  showResultTab('debug');
+  setPane('results');
+  renderDebugPanel(snap);
+}
+
+async function stepDebugger(action: 'continue' | 'next' | 'step_in' | 'step_out') {
+  if (!isConnected()) return;
+  const snap = await api<DebugSnapshot>('debug.step', { action, frame_id: debugSelectedFrame });
+  renderDebugPanel(snap);
+}
+
+async function stopDebugger() {
+  if (!isConnected()) return;
+  const snap = await api<DebugSnapshot>('debug.stop', {});
+  renderDebugPanel(snap);
+}
+
+bind('debug-run', () => void startDebugger().catch(fail));
+bind('start-debugger', () => void startDebugger().catch(fail));
+bind('dbg-start', () => void startDebugger().catch(fail));
+bind('dbg-continue', () => void stepDebugger('continue').catch(fail));
+bind('dbg-next', () => void stepDebugger('next').catch(fail));
+bind('dbg-in', () => void stepDebugger('step_in').catch(fail));
+bind('dbg-out', () => void stepDebugger('step_out').catch(fail));
+bind('dbg-stop', () => void stopDebugger().catch(fail));
+
+// ── Studio S4: Live Proof Infoview & CBGR Reference Heatmap ─────────────────
+let latestCbgrReport: CbgrHeatmapReport | null = null;
+let latestProofReport: ProofInfoviewReport | null = null;
+let inspectRequestSeq = 0;
+
+function scheduleInspectRefresh(delayMs = 350) {
+  window.clearTimeout(inspectTimer);
+  if (!isConnected() || !currentPath.endsWith('.vr')) {
+    editor.setCbgrBadges([]);
+    return;
+  }
+  inspectTimer = window.setTimeout(() => {
+    void refreshInspectPanels().catch(fail);
+  }, delayMs);
+}
+
+async function refreshInspectPanels() {
+  if (!isConnected() || !currentPath.endsWith('.vr')) {
+    editor.setCbgrBadges([]);
+    return;
+  }
+  const seq = ++inspectRequestSeq;
+  const revision = documentRevision();
+  const source = editor.source();
+  const [cbgr, proof] = await Promise.all([
+    api<CbgrHeatmapReport>('inspect.cbgr_heatmap', { path: revision.path, source }),
+    api<ProofInfoviewReport>('inspect.proof_infoview', { path: revision.path, source, line: cursorLine }),
+  ]);
+  if (seq !== inspectRequestSeq || !sameDocumentRevision(revision, documentRevision())) return;
+  latestCbgrReport = cbgr;
+  latestProofReport = proof;
+  editor.setCbgrBadges(buildCbgrGutterBadges(cbgr));
+  renderInspectPanels(proof, cbgr);
+}
+
+function jumpToSourceLine(line: number) {
+  if (line < 1 || line > editor.view.state.doc.lines) return;
+  const pos = editor.view.state.doc.line(line).from;
+  editor.view.dispatch({ selection: { anchor: pos }, scrollIntoView: true });
+  setPane('editor');
+  sourceView();
+  editor.view.focus();
+}
+
+function promoteCbgrEntries(entries: readonly import('./debug-view').CbgrRefEntry[]) {
+  const source = editor.source();
+  const edits = buildCbgrPromotionEdits(source, entries);
+  if (!edits.length) {
+    notice(m('No promotable Tier-0 references found in this file.'));
+    return;
+  }
+  editor.applyEdits(edits, 'input.cbgr_promote');
+  notice(m('Promoted {count} reference(s) to &checked (0ns).', { count: edits.length }));
+  scheduleInspectRefresh(80);
+}
+
+function renderInspectPanels(proof: ProofInfoviewReport, cbgr: CbgrHeatmapReport) {
+  const totalCount = proof.items.length + cbgr.refs.length;
+  setText($('inspect-count'), String(totalCount));
+  $<HTMLButtonElement>('cbgr-promote-all').disabled = cbgr.summary.promotable_count === 0;
+  setText($('inspect-summary'), m('Theorems: {theorems} · Axioms: {axioms} · Contracts: {contracts} · Refs: {refs} ({promotable} promotable)', {
+    theorems: proof.summary.theorems,
+    axioms: proof.summary.axioms,
+    contracts: proof.summary.contract_fns,
+    refs: cbgr.summary.total_refs,
+    promotable: cbgr.summary.promotable_count,
+  }));
+
+  const proofBody = $('proof-infoview-body');
+  proofBody.replaceChildren();
+  if (!proof.items.length) {
+    const empty = document.createElement('p'); empty.className = 'muted';
+    empty.textContent = t(m('No theorems, axioms, or contract functions in this file.'));
+    proofBody.append(empty);
+  } else {
+    for (const item of proof.items) {
+      const card = document.createElement('div');
+      card.className = `inspect-card${item.active ? ' active' : ''}`;
+      const head = document.createElement('div');
+      head.className = 'inspect-card-head';
+      const titleBtn = document.createElement('button');
+      titleBtn.type = 'button';
+      titleBtn.className = 'quiet-button';
+      titleBtn.textContent = `${item.kind} ${item.name} · Ln ${item.line}`;
+      titleBtn.title = t(m('Jump to line {line}', { line: item.line }));
+      titleBtn.addEventListener('click', () => jumpToSourceLine(item.line));
+      const honesty = document.createElement('span');
+      honesty.className = `honesty-pill ${item.honesty_status}`;
+      honesty.textContent = item.honesty_status === 'sound'
+        ? t(m('PASS'))
+        : item.honesty_status === 'warn'
+          ? t(m('WARN'))
+          : t(m('BLOCKED'));
+      const modeBadge = document.createElement('span');
+      modeBadge.className = 'badge';
+      modeBadge.textContent = item.proof_mode ? `${item.verify_mode} · ${item.proof_mode}` : item.verify_mode;
+      head.append(titleBtn, honesty, modeBadge);
+      if (item.proof_profile) {
+        const proveBtn = document.createElement('button');
+        proveBtn.type = 'button';
+        proveBtn.className = 'quiet-button';
+        proveBtn.textContent = t(m('Check declaration'));
+        proveBtn.addEventListener('click', () => {
+          $<HTMLSelectElement>('proof-profile').value = item.proof_profile!;
+          proofTargets.select(languageRevision(), { profile: item.proof_profile!, declaration: item.name });
+          renderProofTargets();
+          void startOperation('proof').catch(fail);
+        });
+        head.append(proveBtn);
+      }
+      card.append(head);
+      for (const ob of item.obligations) {
+        const row = document.createElement('div');
+        row.className = 'inspect-obligation';
+        row.textContent = `${ob.kind} (Ln ${ob.line}): ${ob.text}`;
+        card.append(row);
+      }
+      for (const finding of item.findings) {
+        const frow = document.createElement('p');
+        frow.className = 'muted';
+        frow.textContent = `[${finding.code}] ${finding.message}`;
+        card.append(frow);
+      }
+      proofBody.append(card);
+    }
+  }
+
+  const cbgrBody = $('cbgr-heatmap-body');
+  cbgrBody.replaceChildren();
+  if (!cbgr.refs.length) {
+    const empty = document.createElement('p'); empty.className = 'muted';
+    empty.textContent = t(m('No CBGR references in this file.'));
+    cbgrBody.append(empty);
+  } else {
+    for (const ref of cbgr.refs) {
+      const card = document.createElement('div');
+      card.className = 'inspect-card';
+      const head = document.createElement('div');
+      head.className = 'inspect-card-head';
+      const jumpBtn = document.createElement('button');
+      jumpBtn.type = 'button';
+      jumpBtn.className = 'quiet-button';
+      jumpBtn.textContent = `${ref.function} · Ln ${ref.line}:${ref.column} · ${ref.sigil}`;
+      jumpBtn.addEventListener('click', () => jumpToSourceLine(ref.line));
+      const pill = document.createElement('span');
+      const cls = ref.promotable ? 't0-promotable' : ref.tier === 1 ? 't1' : ref.tier === 2 ? 't2' : 't0';
+      pill.className = `tier-pill ${cls}`;
+      pill.textContent = ref.tier_label;
+      head.append(jumpBtn, pill);
+      if (ref.promotable && ref.replacement) {
+        const promoteBtn = document.createElement('button');
+        promoteBtn.type = 'button';
+        promoteBtn.className = 'button primary';
+        promoteBtn.textContent = t(m('Promote → &checked'));
+        promoteBtn.addEventListener('click', () => promoteCbgrEntries([ref]));
+        head.append(promoteBtn);
+      }
+      const reason = document.createElement('p');
+      reason.className = 'muted';
+      reason.textContent = ref.reason;
+      card.append(head, reason);
+      cbgrBody.append(card);
+    }
+  }
+}
+
+bind('inspect-refresh', () => void refreshInspectPanels().catch(fail));
+bind('cbgr-promote-all', () => {
+  if (latestCbgrReport) promoteCbgrEntries(latestCbgrReport.refs);
+});
+
 const commandRegistry = new CommandRegistry([
   control('command-palette', m('Command palette'), 'Mod+Shift+P'),
   control('help', m('Keyboard shortcuts'), 'F1'), control('settings', m('Settings'), 'Mod+Comma'),
@@ -2318,6 +2688,18 @@ const commandRegistry = new CommandRegistry([
   command('verify.honesty', m('Verify current file honesty (ARH-001..007)'), 'Alt+Shift+V', verifyCurrentFileHonesty, ['editor'], () => currentPath.endsWith('.vr')),
   command('checkpoint.create', m('Checkpoints: Save snapshot'), '', createManualCheckpoint),
   command('checkpoint.restore', m('Checkpoints: Restore snapshot'), '', restoreCheckpointDialog),
+  command('debug.start', m('Debug: Start VBC debugger'), 'F5', () => { if (debugSnapshot?.status === 'stopped') void stepDebugger('continue').catch(fail); else void startDebugger().catch(fail); }, everywhere, () => currentPath.endsWith('.vr')),
+  command('debug.next', m('Debug: Step over'), 'F10', () => void stepDebugger('next').catch(fail), everywhere, () => debugSnapshot?.status === 'stopped'),
+  command('debug.in', m('Debug: Step into'), 'F11', () => void stepDebugger('step_in').catch(fail), everywhere, () => debugSnapshot?.status === 'stopped'),
+  command('debug.out', m('Debug: Step out'), 'Shift+F11', () => void stepDebugger('step_out').catch(fail), everywhere, () => debugSnapshot?.status === 'stopped'),
+  command('debug.breakpoint', m('Debug: Toggle breakpoint at cursor'), 'F9', () => void toggleBreakpointAtLine(cursorLine).catch(fail), ['editor'], () => currentPath.endsWith('.vr')),
+  command('debug.stop', m('Debug: Stop session'), 'Shift+F5', () => void stopDebugger().catch(fail), everywhere, () => debugSnapshot !== null && debugSnapshot.status !== 'idle'),
+  command('inspect.open', m('Open Proof Infoview & CBGR Heatmap'), 'Alt+Shift+P', () => { showResultTab('inspect'); setPane('results'); }, everywhere, () => currentPath.endsWith('.vr')),
+  command('cbgr.promoteAll', m('CBGR: Promote all safe references to &checked'), 'Alt+Shift+C', () => {
+    void refreshInspectPanels().then(() => {
+      if (latestCbgrReport) promoteCbgrEntries(latestCbgrReport.refs);
+    }).catch(fail);
+  }, ['editor'], () => currentPath.endsWith('.vr')),
 ]);
 const commands = installCommands(commandRegistry, fail, announce);
 let workspaceInitialized = false;
@@ -2369,6 +2751,9 @@ const eventStream = new StudioEventStream({
         if (sessionFailure(error)) return;
         const text = errorText(error); if (text !== lastPollError) { lastPollError = text; notice(m('Agent event stream: {error}', { error: text })); }
       });
+    }
+    if (event.kind === 'debug_updated') {
+      void api<DebugSnapshot>('debug.state', { frame_id: debugSelectedFrame }).then(renderDebugPanel).catch(fail);
     }
   },
 });
