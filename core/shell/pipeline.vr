@@ -18,9 +18,9 @@ mount core.time.instant.Instant;
 mount core.time.duration.Duration;
 mount core.shell.exec.sh_check;
 mount core.shell.result.{ShellResult, ShellError};
-mount core.base.iterator.{Reducer, ReduceResult, Transducer};
+mount core.base.iterator.Transducer;
 mount core.shell.transducer.{
-    mapping, filtering, taking, dropping, list_appender,
+    mapping, filtering, taking, dropping, transduce_list,
 };
 
 // =============================================================================
@@ -115,24 +115,18 @@ implement<A, B> Pipeline<A, B> {
     /// Number of stages. Useful for diagnostics.
     public fn len(&self) -> Int { self.stages.len() as Int }
 
-    /// Build the downstream reducers once, then drive the input until an endpoint stops.
+    /// Apply each line stage in declared order, preserving early termination within each stage.
     fn transform_lines(&self, lines: List<Text>) -> List<Text> {
-        let mut step: Reducer<Text, List<Text>> = list_appender();
-        let mut remaining = self.stages.len();
-        while remaining > 0 {
-            remaining -= 1;
-            if let Maybe.Some(transform) = self.stages[remaining].clone().into_line_transform() {
-                step = transform.apply(step);
+        let mut current = lines;
+        let mut idx = 0;
+        let n = self.stages.len();
+        while idx < n {
+            if let Maybe.Some(stage) = self.stages[idx].clone().into_line_transform() {
+                current = transduce_list(current, stage);
             }
+            idx += 1;
         }
-        let mut transformed: List<Text> = [];
-        for line in lines.into_iter() {
-            match step(transformed, line) {
-                ReduceResult.Continue(next) => transformed = next,
-                ReduceResult.Reduced(last) => { transformed = last; break; }
-            }
-        }
-        transformed
+        current
     }
 
     /// Connect the commands with shell pipes, then apply the line stages to

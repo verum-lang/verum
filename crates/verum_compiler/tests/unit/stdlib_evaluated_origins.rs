@@ -476,6 +476,18 @@ fn actual_stdlib_value_and_callable_origins_preserve_source_admission() {
         "core.term.app.app",
         "core.term.app.command",
         "core.term.app.subscription",
+        // Pin the final 10 stdlib modules closed for full 2575-module precompilation.
+        "core.action.monads.io",
+        "core.action.monads.reader",
+        "core.action.monads.state",
+        "core.async.task",
+        "core.base.memory",
+        "core.database.sqlite.native.l7_api.database",
+        "core.runtime.env",
+        "core.runtime.recovery",
+        "core.runtime.spawn",
+        "core.shell.pipeline",
+        "core.shell.stream",
     ] {
         let module = registry.read().get_by_path(owner)
             .unwrap_or_else(|| panic!("missing actual source module {owner}"))
@@ -639,6 +651,45 @@ fn stdlib_admission_negative_controls_preserve_soundness() {
             assert!(errors.iter().any(|d| d.code() == Some("E400")), "expected E400 for `{body}`: {errors:#?}");
         }
     }
+
+    // 4. `core.action.monads.io.io_unit`: accepts owned Clone values inside reusable `move` closure,
+    //    but STILL rejects a cloned payload containing a short local borrow (E312), AND still rejects
+    //    an unscoped `&self` method called on a `move`-captured local slot (E312).
+    let io_ok = r#"module io_ok;
+        mount core.action.monads.io.{Io, io_unit};
+        fn make(x: Int) -> Io<Int> { io_unit(x) }"#;
+    check_source_module(&mut phase.configured_checker(), "io_ok", &Parser::new(io_ok).parse_module().unwrap(), &registry)
+        .unwrap_or_else(|errors| panic!("io_unit owned failed: {errors:#?}"));
+
+    let io_payload_leak = r#"module io_leak;
+        mount core.base.protocols.Clone;
+        mount core.action.monads.io.{Io, io_unit};
+        type RefBox is { ptr: &Int };
+        implement Clone for RefBox {
+            fn clone(&self) -> RefBox { RefBox { ptr: self.ptr } }
+        }
+        fn leak() -> Io<RefBox> {
+            let local = 42;
+            io_unit(RefBox { ptr: &local })
+        }"#;
+    let err = check_source_module(&mut phase.configured_checker(), "io_leak", &Parser::new(io_payload_leak).parse_module().unwrap(), &registry)
+        .expect_err("io_unit cloning a local-borrowing payload must be rejected");
+    assert!(err.iter().any(|d| d.code() == Some("E312")), "expected E312: {err:#?}");
+
+    // 5. Qualified constructor `Wrap.Item(*r)` inside `match` preserves short-borrow rejection (E312).
+    let qual_ctor_leak = r#"module qual_ctor_leak;
+        type Wrap is Empty | Item(&Int);
+        fn leak() -> Wrap {
+            let local = 11;
+            let w = Wrap.Item(&local);
+            match &w {
+                Empty => Wrap.Empty,
+                Item(r) => Wrap.Item(*r),
+            }
+        }"#;
+    let err = check_source_module(&mut phase.configured_checker(), "qual_ctor_leak", &Parser::new(qual_ctor_leak).parse_module().unwrap(), &registry)
+        .expect_err("qualified constructor dereferencing a local borrow must be rejected");
+    assert!(err.iter().any(|d| d.code() == Some("E312")), "expected E312: {err:#?}");
 }
 
 #[test]

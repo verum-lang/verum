@@ -2126,6 +2126,26 @@ impl TypeChecker {
             self.borrowed_call_input_origins(receiver, AutoBorrowRoot::IncludeExclusive)?
         };
         if places.is_empty() { return Some(List::new()); }
+        if shared
+            && let Some(scope) = &self.closure_return_scope
+            && places.iter().all(|place| {
+                place.fields.is_empty()
+                    && scope.copied_slots.contains(&place.binding)
+                    && !scope.exclusive_targets.contains_key(&place.binding)
+                    && self.ctx.env.unverified_payload_write(place).is_none()
+            })
+        {
+            let mut origins = List::new();
+            for place in &places {
+                let stored = self.ctx.env.referent_value_origins(place)?;
+                for source in stored {
+                    if source.binding != place.binding && !origins.contains(&source) {
+                        origins.push(source);
+                    }
+                }
+            }
+            return Some(origins);
+        }
         self.exchanged_input_bounds(&places, span)
     }
 
@@ -2339,6 +2359,26 @@ impl TypeChecker {
                         ProjectionOrigins::Invalidated => return None,
                     }
                 }
+                ExprKind::Unary { op: UnOp::Deref, expr } => {
+                    let operand = unparen(expr);
+                    let Some(ty) = self.observed_operand_type(operand).or_else(|| {
+                        self.type_registry.lookup_expr(operand.span).cloned()
+                    }) else {
+                        return None;
+                    };
+                    let mut operand_origins = List::new();
+                    self.collect_reference_candidates(operand, &mut operand_origins);
+                    let Some((_, payloads)) =
+                        self.read_value_origins(ty, operand_origins, operand.span, true)
+                    else {
+                        return None;
+                    };
+                    for source in payloads {
+                        if !origins.contains(&source) {
+                            origins.push(source);
+                        }
+                    }
+                }
                 ExprKind::Call { args, .. } => {
                     if self.type_registry.constructed_value(value.span).is_some() {
                         pending.extend(args.iter());
@@ -2377,6 +2417,10 @@ impl TypeChecker {
                     }
                 }
                 ExprKind::MethodCall { args, .. } => {
+                    if self.type_registry.constructed_value(value.span).is_some() {
+                        pending.extend(args.iter());
+                        continue;
+                    }
                     // A static or direct instance declaration with empty contexts
                     // and only non-borrowing or safe managed-reference operands
                     // can only return loans already recorded in `evaluated_value_origins`

@@ -425,7 +425,26 @@ public(in super) fn drive_worker_future<F: Future>(future: F, task: Shared<Task<
     let config = AsyncRuntimeConfig.default().worker_threads(0).unwrap();
     let runtime = AsyncRuntime.with_config(config);
     let active = runtime.enter_main();
-    drive_main_future(JoinedTask { future: Maybe.Some(future), task }, &runtime.main_waker);
+    let mut engine_owner = create_current_io_engine();
+    let io_scope = IoEngineScope { previous: ctx_get(SLOT_IO_ENGINE) };
+    attach_io_engine(&mut engine_owner);
+    let mut cx = Context.from_waker(&runtime.main_waker);
+    let mut slot: Maybe<F> = Maybe.Some(future);
+    loop {
+        poll_workers();
+        drive_owner_tasks();
+        record_main_tick();
+        match drive_joined<F>(&mut slot, &task, &mut cx) {
+            Poll.Ready(()) => {
+                drop(io_scope);
+                mark_main_not_running();
+                return;
+            }
+            Poll.Pending => {
+                drive_main_pending_step();
+            }
+        }
+    }
 }
 
 // Each poll callback has exclusive access to the allocation produced by

@@ -229,12 +229,16 @@ implement ScopedTransactionCleanup {
     }
 }
 
+fn cleanup_scoped_connection(connection: ScopedConnection) {
+    let mut database = connection.lock_recover();
+    let _ = (*database).rollback();
+    let _ = (*database).close_storage();
+}
+
 implement Drop for ScopedTransactionCleanup {
     fn drop(&mut self) {
         if let Maybe.Some(connection) = self.access.replace_recover(Maybe.None) {
-            let mut database = connection.lock_recover();
-            let _ = (*database).rollback();
-            let _ = (*database).close_storage();
+            cleanup_scoped_connection(connection);
         }
     }
 }
