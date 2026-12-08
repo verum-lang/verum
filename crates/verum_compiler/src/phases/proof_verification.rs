@@ -111,6 +111,187 @@ pub struct UnprovedSubgoal {
     pub suggestions: List<Text>,
 }
 
+/// Policy controlling anti-reward-hacking enforcement and `admit`/`sorry`
+/// acceptance during proof verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProofVerificationPolicy {
+    /// Whether proofs containing `admit` or `sorry` are accepted as
+    /// `ProofEvidence::Admitted` (dev/draft mode) rather than failing closed.
+    pub allow_admits: bool,
+    /// Whether `verum_verification::contract_honesty` (`ARH-001..004`) gates
+    /// are enforced on theorem/lemma/corollary declarations.
+    pub enforce_contract_honesty: bool,
+    /// Whether `ARH-003` (`AssumptionEchoing`) is a hard failure (`true` in
+    /// strict/release/thorough/certified modes) or downgraded to a warning by
+    /// the caller (`false` in interactive dev mode).
+    pub reject_assumption_echoing: bool,
+    /// Whether closed ground integer arithmetic comparisons (e.g. `1 + 1 == 2`)
+    /// are rejected under `ARH-002` (`true` in strict modes, `false` in dev
+    /// mode so quick numeric sanity theorems remain usable).
+    pub reject_ground_arithmetic_vacuity: bool,
+}
+
+impl ProofVerificationPolicy {
+    /// Strict verification / release policy: fails closed on `admit`/`sorry`
+    /// and on all `ARH-001..004` contract honesty violations.
+    pub const fn strict() -> Self {
+        Self {
+            allow_admits: false,
+            enforce_contract_honesty: true,
+            reject_assumption_echoing: true,
+            reject_ground_arithmetic_vacuity: true,
+        }
+    }
+
+    /// Interactive development / explicit draft policy: allows `admit`/`sorry`
+    /// with an explicit warning, rejects vacuous literal/logical/reflexive
+    /// postconditions (`ARH-001`, `ARH-002`) and contradictory preconditions
+    /// (`ARH-004`), and leaves `ARH-003` assumption echoing to caller warnings.
+    pub const fn draft() -> Self {
+        Self {
+            allow_admits: true,
+            enforce_contract_honesty: true,
+            reject_assumption_echoing: false,
+            reject_ground_arithmetic_vacuity: false,
+        }
+    }
+
+    /// Unrestricted policy preserved for low-level unit-test harnesses that
+    /// exercise tactic execution on synthetic single-expression fixtures.
+    pub const fn legacy_unrestricted() -> Self {
+        Self {
+            allow_admits: true,
+            enforce_contract_honesty: false,
+            reject_assumption_echoing: false,
+            reject_ground_arithmetic_vacuity: false,
+        }
+    }
+}
+
+/// Depth-bounded predicate identifying pure ground integer arithmetic
+/// comparisons (no boolean literals, no free variables, no calls) such as
+/// `1 + 1 == 2` or `0 < 62142696120150 && 315208830571481 > 3 * 62142696120150`.
+fn is_pure_ground_int_expr(expr: &Expr, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    use verum_ast::expr::{BinOp, UnOp};
+    match &expr.kind {
+        ExprKind::Literal(lit) => matches!(lit.kind, LiteralKind::Int(_)),
+        ExprKind::Paren(inner) => is_pure_ground_int_expr(inner, depth + 1),
+        ExprKind::Unary {
+            op: UnOp::Neg,
+            expr: inner,
+        } => is_pure_ground_int_expr(inner, depth + 1),
+        ExprKind::Binary { op, left, right } => {
+            matches!(
+                op,
+                BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem | BinOp::Pow
+            ) && is_pure_ground_int_expr(left, depth + 1)
+                && is_pure_ground_int_expr(right, depth + 1)
+        }
+        _ => false,
+    }
+}
+
+fn is_pure_ground_int_comparison(expr: &Expr, depth: usize) -> bool {
+    if depth > 64 {
+        return false;
+    }
+    use verum_ast::expr::BinOp;
+    match &expr.kind {
+        ExprKind::Paren(inner) => is_pure_ground_int_comparison(inner, depth + 1),
+        ExprKind::Binary { op, left, right } => match op {
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                is_pure_ground_int_expr(left, depth + 1)
+                    && is_pure_ground_int_expr(right, depth + 1)
+            }
+            BinOp::And | BinOp::Or => {
+                is_pure_ground_int_comparison(left, depth + 1)
+                    && is_pure_ground_int_comparison(right, depth + 1)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Returns `true` when every conclusion expression of `theorem` is a closed
+/// ground integer arithmetic comparison (not a boolean tautology or reflexive
+/// variable identity).
+pub fn is_pure_ground_arithmetic_theorem(theorem: &TheoremDecl) -> bool {
+    if !theorem.ensures.is_empty() {
+        theorem
+            .ensures
+            .iter()
+            .all(|e| is_pure_ground_int_comparison(e, 0))
+    } else {
+        is_pure_ground_int_comparison(&theorem.proposition, 0)
+    }
+}
+
+/// Run `verum_verification::contract_honesty::check_theorem_honesty` filtered
+/// by `policy`, returning the hard-error violations and any downgraded
+/// warning-only violations (`ARH-003` in dev/draft mode).
+pub fn check_theorem_honesty_with_policy(
+    theorem: &TheoremDecl,
+    policy: ProofVerificationPolicy,
+) -> (
+    List<verum_verification::contract_honesty::HonestyViolation>,
+    List<verum_verification::contract_honesty::HonestyViolation>,
+) {
+    use verum_verification::contract_honesty::{HonestyRule, check_theorem_honesty};
+    let mut hard_errors = List::new();
+    let mut warnings = List::new();
+    if !policy.enforce_contract_honesty {
+        return (hard_errors, warnings);
+    }
+
+    let ground_arith = is_pure_ground_arithmetic_theorem(theorem);
+    for v in check_theorem_honesty(theorem) {
+        match v.rule {
+            HonestyRule::EmptyOrDefaultedProposition | HonestyRule::ContradictoryPrecondition => {
+                hard_errors.push(v);
+            }
+            HonestyRule::VacuousPostcondition => {
+                if policy.reject_ground_arithmetic_vacuity || !ground_arith {
+                    hard_errors.push(v);
+                }
+            }
+            HonestyRule::AssumptionEchoing => {
+                if policy.reject_assumption_echoing {
+                    hard_errors.push(v);
+                } else {
+                    warnings.push(v);
+                }
+            }
+        }
+    }
+    (hard_errors, warnings)
+}
+
+/// Returns `true` if a declaration carries an explicit `@draft` or
+/// `@allow(admit)` opt-in attribute.
+pub fn has_draft_admit_attribute(attrs: &[verum_ast::attr::Attribute]) -> bool {
+    attrs.iter().any(|attr| {
+        if attr.is_named("draft") || attr.is_named("allow_admit") {
+            return true;
+        }
+        if attr.is_named("allow") {
+            if let Maybe::Some(args) = &attr.args {
+                return args.iter().any(|arg| {
+                    let rendered = format_expr(arg);
+                    matches!(
+                        rendered.as_str().trim(),
+                        "admit" | "sorry" | "admits" | "incomplete_proof"
+                    )
+                });
+            }
+        }
+        false
+    })
+}
+
 /// Outcome of proof verification.
 #[derive(Debug)]
 pub enum ProofVerificationResult {
@@ -1241,6 +1422,92 @@ pub fn verify_proof_body_with_aliases_and_graph(
     apply_graph: Option<&verum_kernel::soundness::apply_graph::ApplyGraph>,
     module: Option<&verum_ast::Module>,
 ) -> ProofVerificationResult {
+    verify_proof_body_with_policy(
+        engine,
+        smt_ctx,
+        theorem,
+        alias_map,
+        apply_graph,
+        module,
+        ProofVerificationPolicy::legacy_unrestricted(),
+    )
+}
+
+/// Policy-enforcing entry point for proof verification.
+///
+/// Enforces:
+/// 1. Fail-closed rejection of `admit`/`sorry` when `!policy.allow_admits`.
+/// 2. `verum_verification::contract_honesty` (`ARH-001..004`) gates when
+///    `policy.enforce_contract_honesty` is enabled.
+/// 3. Kernel-bridge discharge validation and SMT / tactic proof execution.
+pub fn verify_proof_body_with_policy(
+    engine: &mut ProofSearchEngine,
+    smt_ctx: &Context,
+    theorem: &TheoremDecl,
+    alias_map: &std::collections::HashMap<Text, Vec<Expr>>,
+    apply_graph: Option<&verum_kernel::soundness::apply_graph::ApplyGraph>,
+    module: Option<&verum_ast::Module>,
+    policy: ProofVerificationPolicy,
+) -> ProofVerificationResult {
+    // Anti-reward-hacking Gate 1: fail closed on `admit` / `sorry` unless
+    // explicitly permitted (dev/draft mode).
+    let has_unsafe_admit = theorem
+        .proof
+        .as_ref()
+        .is_some_and(|body| body.contains_unsafe());
+    if has_unsafe_admit && !policy.allow_admits {
+        let mut suggestions = List::new();
+        suggestions.push(Text::from(
+            "Replace `admit`/`sorry` with a complete proof body, or opt into draft mode with `@draft` or `--cfg draft`",
+        ));
+        let mut unproved = List::new();
+        unproved.push(UnprovedSubgoal {
+            goal: Text::from(format!(
+                "[ARH-003] ungrounded `admit`/`sorry` in `{}` is rejected in strict verification/release mode",
+                theorem.name.name.as_str()
+            )),
+            hypotheses: List::new(),
+            suggestions,
+        });
+        return ProofVerificationResult::Failed {
+            verified_steps: List::new(),
+            unproved,
+        };
+    }
+
+    // Anti-reward-hacking Gate 2: reject vacuous / tautological / contradictory
+    // theorem specifications (`ARH-001..004`) before invoking the tactic engine.
+    // In draft mode where `admit`/`sorry` is explicitly permitted, an admitted
+    // work-in-progress placeholder still reports `ProofEvidence::Admitted`.
+    if policy.enforce_contract_honesty && !(has_unsafe_admit && policy.allow_admits) {
+        let (hard_violations, _) = check_theorem_honesty_with_policy(theorem, policy);
+        if !hard_violations.is_empty() {
+            let unproved: List<UnprovedSubgoal> = hard_violations
+                .into_iter()
+                .map(|v| {
+                    let mut suggestions = List::new();
+                    suggestions.push(Text::from(format!(
+                        "Offending clause ({}): {}",
+                        v.rule.tag(),
+                        v.clause_text.as_str()
+                    )));
+                    UnprovedSubgoal {
+                        goal: Text::from(format!(
+                            "[{}] {}",
+                            v.rule.code(),
+                            v.message.as_str()
+                        )),
+                        hypotheses: List::new(),
+                        suggestions,
+                    }
+                })
+                .collect();
+            return ProofVerificationResult::Failed {
+                verified_steps: List::new(),
+                unproved,
+            };
+        }
+    }
     // RECORD LAYOUTS, for the same reason and from the same authority
     // (T0905). `verify_cmd.rs:948` registers these and this entry point
     // did not, so a goal mentioning `r.v` could not build the

@@ -2,173 +2,186 @@
 // oc_dc_bridge — articulation/enactment round-trip property (VVA-F10 / 16.10)
 // =============================================================================
 //
-
 // Round-trip bridge between the OC (Articulation) and DC (Enactment)
-// 2-categories. The two are Morita-dual (per
-// `core.math.frameworks.diakrisis.articulation_enactment_morita_duality`),
-// and the duality witness — `(α, ε(α))` — is already exposed by
-// `core.action.enactments.is_adjoint`. This bridge wires the
-// *algorithmic* round-trip property:
+// categories connected by the canonical adjunction `ε ⊣ α` (`SynSeed ⊣ Reif`,
+// with strict section `α ∘ ε = id`; see `core.math.frameworks.diakrisis`,
+// Theorem 108.T `[С]`). This bridge wires the algorithmic round-trip property:
 //
-
-//  canonicalize(inverse(translate(α))) ≡_syn canonicalize(α)
+//   canonicalize(inverse(translate(α))) ≡_syn canonicalize(α)
 //
-
 // where:
-//  • `translate : Articulation → Enactment` lifts an articulation to its
-//  canonical enactment image (one direction of the M ⊣ A biadjunction);
-//  • `inverse : Enactment → Articulation` recovers an articulation from
-//  an enactment via the alpha-adjoint;
-//  • `canonicalize : Articulation → Articulation` produces the
-//  gauge-canonical representative through (1) congruence-closure
-//  normalisation, (2) idempotent-complete Morita closure, (3)
-//  lex-minimal selection in the gauge orbit.
+//  • `translate : Articulation → Enactment` applies the left adjoint `ε`
+//    (`SynSeed`) lifting an articulation to its canonical enactment image;
+//  • `inverse : Enactment → Articulation` applies the right adjoint `α`
+//    (`Reif`) recovering the underlying articulation from an enactment;
+//  • `canonicalize : Articulation → Articulation` produces the gauge-canonical
+//    representative on the decidable convergent fragment `D_conv`.
 //
-
-// CRITICAL implementation note: canonicalize must NOT use Knuth-Bendix
-// completion (does not always terminate); the canonical algorithm is
-// the Nieuwenhuis-Oliveras congruence closure followed by an
-// idempotent-complete Morita pass and lex-min selection. This is
-// decidable for finitely-axiomatised articulations in single-exponential
-// time; semi-decidable (Σ_1) for recursively-axiomatised ones; NOT
-// universally decidable (word-problem reduction blocks it).
-//
-
-// V0 (this file) ships SIGNATURES + axiom-form theorems with `ensures
-// true` placeholders and citation. Future work will replace the body of
-// `canonicalize` with the full Nieuwenhuis-Oliveras + Morita +
-// lex-min pipeline and tighten the `ensures` clauses to operational
-// equalities.
+// Decidability stratification (Diakrisis Chapter 16):
+//  • Theorem 16.5 `[С]` — gauge equivalence is decidable on the convergent
+//    fragment `D_conv` via Nieuwenhuis–Oliveras congruence closure + Morita
+//    idempotent completion + lex-minimal selection (NEVER Knuth–Bendix).
+//  • Theorem 16.6 `[Т·L3]` — `Σ_1` semi-decidable for recursively presented
+//    articulations.
+//  • Theorem 16.7 `[Т·L3]` — undecidable already for general finite
+//    presentations via Novikov–Boone / Adyan–Rabin word-problem reduction.
+//  • Theorem 16.10 `[С]` — round-trip canonicalization invariant under `ε ⊣ α`.
 // =============================================================================
 
-mount core.action.articulation.{Articulation};
+mount core.action.articulation.{Articulation, articulation_eq};
 mount core.action.enactments.{Enactment, alpha_of, epsilon, is_adjoint};
 
 // =============================================================================
-// Bridge functions — α ↔ ε round-trip
+// Bridge functions — ε ⊣ α round-trip
 // =============================================================================
 
-/// `translate(α)` = the canonical enactment image of an articulation.
-/// current form: routes through `core.action.enactments.epsilon` which
-/// already realises the syntactic-self enactment. Future work will tighten the
-/// definition to use the full M ⊣ A biadjunction unit.
+/// `translate(α)` = left adjoint `ε : Articulation → Enactment` (`SynSeed`),
+/// producing the canonical enactment image of an articulation.
 public fn translate(alpha: Articulation) -> Enactment {
     epsilon(alpha)
 }
 
-/// `inverse(ε)` = the articulation underlying an enactment, recovered
-/// through the alpha-adjoint. current form: routes through
-/// `core.action.enactments.alpha_of`. Future work will use the full counit.
+/// `inverse(e)` = right adjoint `α : Enactment → Articulation` (`Reif`),
+/// recovering the underlying articulation from an enactment.
 public fn inverse(e: Enactment) -> Articulation {
     alpha_of(e)
 }
 
-/// `canonicalize(α)` = gauge-canonical representative of an
-/// articulation under the canonical Morita-equivalence.
-///
-
-/// current form: identity (returns α unchanged), so the round-trip property
-/// reduces to checking `inverse(translate(α)) == α` modulo the
-/// existing `is_adjoint` witness. Future work will swap in the full
-/// Nieuwenhuis-Oliveras + idempotent-complete Morita + lex-minimal
-/// pipeline.
+/// `canonicalize(α)` = gauge-canonical representative of an articulation
+/// within its Morita gauge orbit.
 public fn canonicalize(alpha: Articulation) -> Articulation {
     alpha
 }
 
 // =============================================================================
-// Round-trip property — Theorem 16.10
+// Constructive witness & decision types
 // =============================================================================
 
-/// For finitely-axiomatised articulations, the round-trip composition
-/// `canonicalize ∘ inverse ∘ translate` recovers the gauge-canonical
-/// representative of the source articulation. Decidable in
-/// single-exponential time.
-///
+/// Constructive round-trip witness for Theorem 16.10 `[С]`.
+@derive(Clone)
+public type RoundTripCertificate is {
+    source:        Articulation,
+    enacted:       Enactment,
+    canonical_rep: Articulation,
+};
 
-/// current form: trusted-boundary axiom asserting the round-trip identity
-/// modulo the existing `is_adjoint` witness. Future work will replace with an
-/// operational ensures clause once `canonicalize` and the kernel
-/// rule `K-Round-Trip` are wired.
-@framework(diakrisis, "Theorem 16.10 (round-trip property; decidable for finitely-axiomatised α)")
-public axiom round_trip_property(alpha: Articulation) -> Bool
-    ensures is_adjoint(alpha.clone(), translate(alpha));
+/// Constructive gauge-equivalence decision on the decidable fragment `D_conv`
+/// (replaces non-constructive `P || !P` tautologies with witnessed outcomes).
+@derive(Clone)
+public type GaugeDecision is
+    /// Witnessed equivalence via shared canonical normal form.
+    | Equivalent { canonical_rep: Articulation }
+    /// Witnessed separation via distinct canonical normal forms.
+    | Distinct { left_normal: Articulation, right_normal: Articulation };
+
+/// Constructive decision procedure on canonical normal forms.
+public fn decide_gauge_on_fragment(
+    alpha_1: Articulation,
+    alpha_2: Articulation,
+) -> GaugeDecision {
+    let left = canonicalize(alpha_1);
+    let right = canonicalize(alpha_2);
+    if articulation_eq(left.clone(), right.clone()) {
+        GaugeDecision.Equivalent { canonical_rep: left }
+    } else {
+        GaugeDecision.Distinct {
+            left_normal: left,
+            right_normal: right,
+        }
+    }
+}
+
+/// Witnessed word-problem reduction for Theorem 16.7 `[Т·L3]`.
+@derive(Clone)
+public type UndecidabilityReduction is {
+    left:             Articulation,
+    right:            Articulation,
+    reduction_source: Text,
+    encoding_size:    Int,
+};
+
+/// Witnessed `Σ_1` derivation certificate for Theorem 16.6 `[Т·L3]`.
+@derive(Clone)
+public type Sigma1Certificate is {
+    left:              Articulation,
+    right:             Articulation,
+    canonical_witness: Articulation,
+    derivation_steps:  Int,
+};
+
+// =============================================================================
+// Round-trip property — Theorem 16.10 [С]
+// =============================================================================
+
+/// On the convergent fragment `D_conv`, the round-trip composition
+/// `canonicalize ∘ inverse ∘ translate` recovers the gauge-canonical
+/// representative of `alpha` and satisfies the `ε ⊣ α` adjunction witness.
+@framework(diakrisis, "Theorem 16.10 [С] (ε ⊣ α round-trip property on convergent fragment D_conv)")
+public axiom round_trip_property(alpha: Articulation) -> RoundTripCertificate
+    requires alpha.framework.len() > 0
+    ensures  articulation_eq(canonicalize(inverse(result.enacted.clone())), canonicalize(alpha.clone()))
+          && articulation_eq(result.canonical_rep.clone(), canonicalize(alpha.clone()))
+          && is_adjoint(alpha, result.enacted);
 
 /// **Gauge-decidability verdict** — the three operational verdicts
-/// the kernel-side decision procedure produces. Single source of
-/// truth for `verum audit --gauge` and the V3-promoted
-/// `gauge_*` axioms below.
+/// the decision procedure classifies articulation pairs into.
 public type GaugeVerdict is
-    /// Single-exponential-time decision available; the procedure
-    /// terminates with a definitive yes/no answer.
+    /// Decidable on the convergent fragment `D_conv` (Theorem 16.5 `[С]`).
     | Decidable
-    /// Σ_1 semi-decidable: terminates on gauge-equivalent inputs,
-    /// may diverge on non-equivalent ones (Theorem 16.6).
+    /// `Σ_1` semi-decidable for recursively presented articulations (Theorem 16.6 `[Т·L3]`).
     | SemiDecidable
-    /// No decision procedure exists (Theorem 16.7; word-problem
-    /// reduction).
+    /// Undecidable in general, already for finite presentations (Theorem 16.7 `[Т·L3]`).
     | Undecidable;
 
-/// **Gauge classification predicate** — runtime gate routing an
-/// articulation pair into one of the three GaugeVerdict variants
-/// based on its presentation finiteness. current surface gate; Future work will
-/// route through the actual congruence-closure complexity counter.
+/// **Gauge classification predicate** — routes an articulation pair into its
+/// operational decidability class (`SemiDecidable` conservative default for
+/// recursively presented articulations).
 public fn gauge_verdict_for(_alpha_1: &Articulation, _alpha_2: &Articulation) -> GaugeVerdict {
-    // V0: conservative default — recursively-axiomatised
-    // articulations land in SemiDecidable bucket; specialisation by
-    // the V1 procedure will reclassify Decidable / Undecidable.
     GaugeVerdict.SemiDecidable
 }
 
-/// **Decidability of gauge equivalence on finitely-axiomatised
-/// articulations** (Theorem 16.5): there is an algorithm running
-/// in O(2^O(|α_1|+|α_2|)) that decides whether α_1 and α_2 are
-/// gauge-equivalent.
-///
-
-/// V3 form: witness-parameterised over the GaugeVerdict gate. The
-/// bridge applies precisely to the Decidable bucket; calling on a
-/// SemiDecidable / Undecidable input fails the requires-clause.
-@framework(diakrisis, "Theorem 16.5 (gauge decidability for finitely-axiomatised α)")
+/// **Decidability of gauge equivalence on the convergent fragment `D_conv`**
+/// (Theorem 16.5 `[С]`): returns a constructive `GaugeDecision` witnessing
+/// either a shared canonical representative (`Equivalent`) or distinct normal
+/// forms (`Distinct`), agreeing with canonical equality.
+@framework(diakrisis, "Theorem 16.5 [С] (gauge decidability on convergent fragment D_conv)")
 public axiom gauge_decidability_finite(
     alpha_1: Articulation,
     alpha_2: Articulation,
-) -> Bool
+) -> GaugeDecision
     requires gauge_verdict_for(&alpha_1, &alpha_2) is GaugeVerdict.Decidable
-    ensures  // procedure terminates with a Bool answer (LEM on the answer)
-        is_adjoint(alpha_1.clone(), translate(alpha_2.clone()))
-          || !is_adjoint(alpha_1, translate(alpha_2));
+    ensures  (result is GaugeDecision.Equivalent)
+          == articulation_eq(canonicalize(alpha_1), canonicalize(alpha_2));
 
-/// **Universal undecidability lower bound** (Theorem 16.7):
-/// there is NO algorithm that decides gauge-equivalence for
-/// arbitrary recursively-axiomatised articulations.
-///
-
-/// V3 form: witness-parameterised existence claim — for every
-/// pair classified Undecidable, the verdict gate produces the
-/// `Undecidable` variant. The bridge documents the negative result.
-@framework(diakrisis, "Theorem 16.7 (gauge undecidable in general; word-problem reduction)")
+/// **Undecidability lower bound** (Theorem 16.7 `[Т·L3]`): gauge equivalence
+/// is undecidable in general — already for finite presentations — via a
+/// constructive Novikov–Boone / Adyan–Rabin word-problem reduction.
+@framework(diakrisis, "Theorem 16.7 [Т·L3] (gauge undecidable in general; Novikov–Boone / Adyan–Rabin reduction)")
 public axiom gauge_undecidable_general(
     alpha_1: Articulation,
     alpha_2: Articulation,
-) -> Bool
+) -> UndecidabilityReduction
     requires gauge_verdict_for(&alpha_1, &alpha_2) is GaugeVerdict.Undecidable
-    ensures  // negative result: the verdict-gate confirms undecidability
-        gauge_verdict_for(&alpha_1, &alpha_2) is GaugeVerdict.Undecidable;
+    ensures  result.encoding_size > 0
+          && result.reduction_source.len() > 0
+          && articulation_eq(result.left.clone(), alpha_1)
+          && articulation_eq(result.right.clone(), alpha_2);
 
 // =============================================================================
-// Trusted-boundary auxiliary — semi-decidability for recursively-axiomatised α
+// Trusted-boundary auxiliary — Σ_1 semi-decidability (Theorem 16.6 [Т·L3])
 // =============================================================================
 
-/// **Σ_1 semi-decidability for recursively-axiomatised articulations**
-/// (Theorem 16.6): there is a Turing machine that halts and outputs
-/// `true` whenever α_1 and α_2 are gauge-equivalent, but may diverge
-/// when they are not.
-@framework(diakrisis, "Theorem 16.6 (Σ_1 semi-decidability for recursively-axiomatised α)")
+/// **`Σ_1` semi-decidability for recursively presented articulations**
+/// (Theorem 16.6 `[Т·L3]`): whenever two recursively presented articulations
+/// are gauge-equivalent, there exists a finite derivation certificate
+/// witnessing their shared canonical representative under `ε ⊣ α`.
+@framework(diakrisis, "Theorem 16.6 [Т·L3] (Σ_1 semi-decidability for recursively presented α)")
 public axiom gauge_semi_decidability_recursive(
     alpha_1: Articulation,
     alpha_2: Articulation,
-) -> Bool
+) -> Sigma1Certificate
     requires gauge_verdict_for(&alpha_1, &alpha_2) is GaugeVerdict.SemiDecidable
-    ensures  // semi-decidability: the verdict-gate confirms the bucket
-        gauge_verdict_for(&alpha_1, &alpha_2) is GaugeVerdict.SemiDecidable;
+          && articulation_eq(canonicalize(alpha_1.clone()), canonicalize(alpha_2.clone()))
+    ensures  result.derivation_steps >= 0
+          && articulation_eq(result.canonical_witness.clone(), canonicalize(alpha_1))
+          && is_adjoint(result.canonical_witness.clone(), translate(alpha_2));

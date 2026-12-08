@@ -768,9 +768,44 @@ impl<'s> VerifyCommand<'s> {
             // Verify theorems, lemmas, and corollaries
             let (thm, kind_name) = match &item.kind {
                 ItemKind::Axiom(axiom) => {
-                    report.add_result(format!("axiom {}", axiom.name).into(), VerificationResult::Theorem {
-                        evidence: ProofEvidence::Assumed, elapsed: Duration::ZERO,
-                    });
+                    let opts = self.session.options();
+                    let is_strict = opts.is_release()
+                        || matches!(
+                            opts.verify_strategy,
+                            crate::options::VerifyStrategy::Thorough
+                                | crate::options::VerifyStrategy::Certified
+                        );
+                    let is_kernel_bridge = axiom
+                        .attributes
+                        .iter()
+                        .any(|a| a.is_named("kernel_discharge") || a.is_named("audit_anchor"));
+                    if is_strict && !is_kernel_bridge {
+                        let violations =
+                            verum_verification::contract_honesty::check_axiom_honesty(axiom);
+                        if let Some(first) = violations.first() {
+                            let reason = format!(
+                                "[{}] {} (clause: {})",
+                                first.rule.code(),
+                                first.message.as_str(),
+                                first.clause_text.as_str()
+                            );
+                            report.add_result(
+                                format!("axiom {}", axiom.name).into(),
+                                VerificationResult::Failed {
+                                    counterexample: Some(reason.to_text()),
+                                    elapsed: Duration::ZERO,
+                                },
+                            );
+                            continue;
+                        }
+                    }
+                    report.add_result(
+                        format!("axiom {}", axiom.name).into(),
+                        VerificationResult::Theorem {
+                            evidence: ProofEvidence::Assumed,
+                            elapsed: Duration::ZERO,
+                        },
+                    );
                     continue;
                 }
                 ItemKind::Theorem(t) => (t, "theorem"),
@@ -996,14 +1031,48 @@ impl<'s> VerifyCommand<'s> {
             proof_engine.register_variant_type(tname.clone(), ctors.clone());
         }
 
-        // Run the full proof verification pipeline
-        match crate::phases::proof_verification::verify_proof_body_with_aliases_and_graph(
+        // Determine anti-reward-hacking & admit policy for this theorem.
+        let opts = self.session.options();
+        let is_strict = opts.is_release()
+            || matches!(
+                opts.verify_strategy,
+                crate::options::VerifyStrategy::Thorough
+                    | crate::options::VerifyStrategy::Certified
+            );
+        let is_draft = opts
+            .cfg_features
+            .iter()
+            .any(|f| matches!(f.as_str(), "draft" | "allow_admits"))
+            || opts
+                .cfg_custom
+                .iter()
+                .any(|(k, v)| k.as_str() == "proof_mode" && v.as_str() == "draft")
+            || crate::phases::proof_verification::has_draft_admit_attribute(
+                module.attributes.as_slice(),
+            )
+            || crate::phases::proof_verification::has_draft_admit_attribute(
+                theorem.attributes.as_slice(),
+            );
+        let policy = if is_strict && !is_draft {
+            crate::phases::proof_verification::ProofVerificationPolicy::strict()
+        } else if is_strict && is_draft {
+            crate::phases::proof_verification::ProofVerificationPolicy {
+                allow_admits: true,
+                ..crate::phases::proof_verification::ProofVerificationPolicy::strict()
+            }
+        } else {
+            crate::phases::proof_verification::ProofVerificationPolicy::draft()
+        };
+
+        // Run the full proof verification pipeline under the active honesty/admit policy.
+        match crate::phases::proof_verification::verify_proof_body_with_policy(
             &mut proof_engine,
             &smt_ctx,
             theorem,
             alias_map,
             None,
             Some(module),
+            policy,
         ) {
             ProofVerificationResult::Verified(cert) => {
                 let has_incomplete = cert.has_incomplete_steps();
@@ -1086,6 +1155,38 @@ impl<'s> VerifyCommand<'s> {
         // precondition without repeating it in a `requires` clause.
         let has_requires = !func.requires.is_empty();
         let has_ensures = !func.ensures.is_empty();
+
+        // Anti-reward-hacking contract honesty gate (`ARH-001..004`) on function
+        // `requires`/`ensures` clauses before any SMT work or short-circuit.
+        if has_requires || has_ensures {
+            let honesty_violations =
+                verum_verification::contract_honesty::check_ast_contract_honesty(
+                    func.requires.as_slice(),
+                    func.ensures.as_slice(),
+                );
+            if let Some(first) = honesty_violations.first() {
+                let mut suggestions = List::new();
+                suggestions.push(Text::from(format!(
+                    "Offending clause ({}): {}",
+                    first.rule.tag(),
+                    first.clause_text.as_str()
+                )));
+                return Err(VerificationError::CannotProve {
+                    constraint: Text::from(format!(
+                        "[{}] {}",
+                        first.rule.code(),
+                        first.message.as_str()
+                    )),
+                    counterexample: None,
+                    cost: verum_smt::VerificationCost::new(
+                        func.name.as_str().into(),
+                        start.elapsed(),
+                        false,
+                    ),
+                    suggestions,
+                });
+            }
+        }
         let has_refined_params = self.has_refinement_types_in_params_with_aliases(func, alias_map);
         let has_refined_return =
             self.has_refinement_type_with_aliases(&func.return_type, alias_map);
@@ -1947,7 +2048,11 @@ impl<'s> VerifyCommand<'s> {
                     if let Some(bool_expr) = z3_expr.as_bool() {
                         solver.assert(&bool_expr);
                     } else {
-                        return Err(format!("Precondition is not boolean: {:?}", req).to_text());
+                        return Err(format!(
+                            "Precondition is not boolean: {}",
+                            verum_ast::pretty::format_expr(req)
+                        )
+                        .to_text());
                     }
                 }
                 Err(e) => {

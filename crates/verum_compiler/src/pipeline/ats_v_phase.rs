@@ -132,13 +132,14 @@ impl<'s> CompilationPipeline<'s> {
         // 1. Module-level @arch_module(...) — the primary surface.
         //   Use the registry-aware entry so cross-cog peer resolution
         //   (composed_foundations / cited_lifecycles / callee_tiers)
-        //   + body-level capability inference activate AP-001 /
-        //   AP-004 / AP-005 / AP-009 in production.
+        //   + body-level capability inference + AP-041..046 proof-honesty
+        //   analysis activate in production.
         if let Some(result) = self.run_arch_phase_for_attrs_registry_aware(
             &module.attributes,
             "<module>",
             &module_wide_foreign_constructs,
             &inferred_used_capabilities,
+            HonestyScope::Module(module),
         ) {
             total_violations += result.violations.len();
             self.emit_arch_phase_result(&result, module);
@@ -161,21 +162,28 @@ impl<'s> CompilationPipeline<'s> {
             // module-wide aggregates apply only at the module level.
             // A bodyless file header declares the enclosing module. Its
             // annotation constrains that module's bodies, not an empty item.
-            let item_foreign_constructs = if Some(index) == file_header {
+            let is_file_header = Some(index) == file_header;
+            let item_foreign_constructs = if is_file_header {
                 module_wide_foreign_constructs.clone()
             } else {
                 extract_foreign_foundation_constructs(&item.attributes)
             };
-            let item_inferred_caps = if Some(index) == file_header {
+            let item_inferred_caps = if is_file_header {
                 inferred_used_capabilities.clone()
             } else {
                 infer_used_capabilities_in_item(item)
+            };
+            let honesty_scope = if is_file_header {
+                HonestyScope::Module(module)
+            } else {
+                HonestyScope::Item(item, module)
             };
             if let Some(result) = self.run_arch_phase_for_attrs_registry_aware(
                 &item.attributes,
                 &item_name,
                 &item_foreign_constructs,
                 &item_inferred_caps,
+                honesty_scope,
             ) {
                 total_violations += result.violations.len();
                 self.emit_arch_phase_result(&result, module);
@@ -207,6 +215,7 @@ impl<'s> CompilationPipeline<'s> {
         module_name: &str,
         foreign_foundation_constructs: &[(String, verum_kernel::arch::Foundation)],
         inferred_used_capabilities: &[verum_kernel::arch::Capability],
+        honesty_scope: HonestyScope<'_>,
     ) -> Option<ModuleArchResult> {
         // First pass: locate the @arch_module attribute and parse it
         // to extract the Shape.  We need the Shape's composes_with /
@@ -264,6 +273,13 @@ impl<'s> CompilationPipeline<'s> {
                 (Vec::new(), Vec::new())
             };
 
+        // Proof-honesty & anti-reward-hacking extraction (AP-041..046).
+        let honesty = collect_proof_honesty_inputs(
+            honesty_scope,
+            parsed_shape.as_ref(),
+            module_name,
+        );
+
         // Body-level capability inference (Q5).  The walker is
         // invoked at the CompilationPipeline::phase_ats_v level
         // where the full `Module` AST is available.  Per-attribute
@@ -280,6 +296,12 @@ impl<'s> CompilationPipeline<'s> {
             inferred_used_capabilities: inferred_used_capabilities.to_vec(),
             transitive_lifecycle_regressions,
             foundation_downgrades,
+            vacuous_contracts: honesty.vacuous_contracts,
+            silent_admit_leaks: honesty.silent_admit_leaks,
+            bare_bool_witness_fields: honesty.bare_bool_witness_fields,
+            missing_non_vacuity_witnesses: honesty.missing_non_vacuity_witnesses,
+            uncertified_builtins_or_axioms: honesty.uncertified_builtins_or_axioms,
+            missing_negative_controls: honesty.missing_negative_controls,
         };
         Some(verum_kernel::arch_phase::run_arch_phase_one_with(
             module_name.to_string(),
@@ -717,6 +739,499 @@ fn extract_foreign_foundation_constructs(
             .unwrap_or_else(|| corpus_name.clone());
         out.push((label, foundation));
     }
+    out
+}
+
+// =============================================================================
+// Proof-honesty & anti-reward-hacking collectors (AP-041..046)
+// =============================================================================
+
+/// Scope over which AP-041..046 proof-honesty facts are collected.
+#[derive(Clone, Copy)]
+enum HonestyScope<'a> {
+    Module(&'a Module),
+    Item(&'a verum_ast::Item, &'a Module),
+}
+
+#[derive(Debug, Default)]
+struct ProofHonestyInputs {
+    vacuous_contracts: Vec<String>,
+    silent_admit_leaks: Vec<String>,
+    bare_bool_witness_fields: Vec<String>,
+    missing_non_vacuity_witnesses: Vec<String>,
+    uncertified_builtins_or_axioms: Vec<String>,
+    missing_negative_controls: Vec<String>,
+}
+
+fn type_is_bare_bool(ty: &verum_ast::Type) -> bool {
+    use verum_ast::ty::{PathSegment, TypeKind};
+    match &ty.kind {
+        TypeKind::Bool => true,
+        TypeKind::Path(path) => path.segments.last().is_some_and(|seg| match seg {
+            PathSegment::Name(id) => matches!(id.name.as_str(), "Bool" | "bool"),
+            _ => false,
+        }),
+        _ => false,
+    }
+}
+
+fn is_witness_type_name(name: &str) -> bool {
+    name.contains("Witness")
+        || name.contains("Proof")
+        || name.contains("Cert")
+        || name.contains("Candidate")
+        || name.contains("Condition")
+}
+
+fn is_witness_bool_member_name(name: &str) -> bool {
+    name.starts_with("has_")
+        || name.starts_with("is_")
+        || name.starts_with("satisfies_")
+        || name.starts_with("preserves_")
+        || name.starts_with("witness_")
+        || name.starts_with("unique")
+        || name.starts_with("equiv")
+        || name.starts_with("adjoint")
+        || matches!(name, "holds" | "valid" | "proven" | "verified")
+}
+
+fn has_attr_named(attrs: &[verum_ast::attr::Attribute], name: &str) -> bool {
+    attrs.iter().any(|a| a.is_named(name))
+}
+
+fn has_bare_bool_allow_attr(attrs: &[verum_ast::attr::Attribute]) -> bool {
+    attrs.iter().any(|a| {
+        if a.is_named("skeleton_only") || a.is_named("allow_bare_bool_witness") {
+            return true;
+        }
+        if a.is_named("allow") {
+            if let Maybe::Some(args) = &a.args {
+                return args.iter().any(|arg| {
+                    matches!(
+                        verum_ast::pretty::format_expr(arg).as_str().trim(),
+                        "bare_bool_witness" | "bare_bool_witness_field" | "AP-043"
+                    )
+                });
+            }
+        }
+        false
+    })
+}
+
+fn extract_kernel_discharge_names(attrs: &[verum_ast::attr::Attribute]) -> Vec<String> {
+    let mut names = Vec::new();
+    for attr in attrs {
+        if !attr.is_named("kernel_discharge") {
+            continue;
+        }
+        if let Maybe::Some(args) = &attr.args {
+            if let Some(first) = args.iter().next() {
+                if let Some(s) = expr_to_string_lit(first) {
+                    names.push(s);
+                }
+            }
+        }
+    }
+    names
+}
+
+fn item_is_non_vacuity_witness(item: &verum_ast::Item) -> bool {
+    if has_attr_named(&item.attributes, "non_vacuity")
+        || has_attr_named(&item.attributes, "witness")
+    {
+        return true;
+    }
+    let decl_attrs: &[verum_ast::attr::Attribute] = match &item.kind {
+        verum_ast::ItemKind::Function(f) => f.attributes.as_slice(),
+        verum_ast::ItemKind::Theorem(t)
+        | verum_ast::ItemKind::Lemma(t)
+        | verum_ast::ItemKind::Corollary(t) => t.attributes.as_slice(),
+        verum_ast::ItemKind::Type(td) => td.attributes.as_slice(),
+        _ => &[],
+    };
+    if has_attr_named(decl_attrs, "non_vacuity") || has_attr_named(decl_attrs, "witness") {
+        return true;
+    }
+    let lower = item_display_name(item).to_ascii_lowercase();
+    lower.contains("non_vacuity")
+        || lower.contains("nonvacuity")
+        || lower.contains("satisfiable")
+        || lower.contains("inhabitant")
+        || lower.contains("witness_instance")
+}
+
+fn item_is_test_or_gate(item: &verum_ast::Item) -> bool {
+    if has_attr_named(&item.attributes, "test")
+        || has_attr_named(&item.attributes, "verification_gate")
+    {
+        return true;
+    }
+    if let verum_ast::ItemKind::Function(f) = &item.kind {
+        return has_attr_named(&f.attributes, "test")
+            || has_attr_named(&f.attributes, "verification_gate");
+    }
+    false
+}
+
+fn item_is_negative_control(item: &verum_ast::Item) -> bool {
+    let check_attrs = |attrs: &[verum_ast::attr::Attribute]| -> bool {
+        attrs.iter().any(|a| {
+            if a.is_named("negative_control") || a.is_named("should_fail") {
+                return true;
+            }
+            if a.is_named("test") {
+                if let Maybe::Some(args) = &a.args {
+                    return args.iter().any(|arg| {
+                        let rendered = verum_ast::pretty::format_expr(arg);
+                        rendered.as_str().contains("should_fail")
+                            || rendered.as_str().contains("expect_fail")
+                            || rendered.as_str().contains("negative")
+                    });
+                }
+            }
+            false
+        })
+    };
+    if check_attrs(&item.attributes) {
+        return true;
+    }
+    if let verum_ast::ItemKind::Function(f) = &item.kind {
+        if check_attrs(&f.attributes) {
+            return true;
+        }
+    }
+    let lower = item_display_name(item).to_ascii_lowercase();
+    lower.contains("negative_control")
+        || lower.contains("negative")
+        || lower.contains("rejects")
+        || lower.contains("fails")
+        || lower.contains("invalid")
+        || lower.contains("counterexample")
+        || lower.contains("refutes")
+        || lower.contains("falsifies")
+}
+
+fn collect_proof_honesty_for_single_item(
+    item: &verum_ast::Item,
+    module_draft: bool,
+    is_strict_or_theorem: bool,
+    out: &mut ProofHonestyInputs,
+    specs_with_requires: &mut Vec<String>,
+) {
+    use verum_ast::decl::{ImplItemKind, ProtocolItemKind, TypeDeclBody};
+    use verum_verification::contract_honesty::{
+        HonestyRule, check_ast_contract_honesty, check_axiom_honesty, check_theorem_honesty,
+    };
+
+    let display = item_display_name(item);
+
+    // AP-045: unknown @kernel_discharge("...") on outer item attributes.
+    for intrinsic in extract_kernel_discharge_names(&item.attributes) {
+        if !verum_kernel::intrinsic_dispatch::is_known_intrinsic(&intrinsic) {
+            out.uncertified_builtins_or_axioms.push(format!(
+                "@kernel_discharge(\"{}\") on {}: unknown kernel intrinsic",
+                intrinsic, display
+            ));
+        }
+    }
+
+    match &item.kind {
+        verum_ast::ItemKind::Function(func) => {
+            for intrinsic in extract_kernel_discharge_names(&func.attributes) {
+                if !verum_kernel::intrinsic_dispatch::is_known_intrinsic(&intrinsic) {
+                    out.uncertified_builtins_or_axioms.push(format!(
+                        "@kernel_discharge(\"{}\") on fn {}: unknown kernel intrinsic",
+                        intrinsic,
+                        func.name.as_str()
+                    ));
+                }
+            }
+            if !func.requires.is_empty() {
+                specs_with_requires.push(format!("fn {}", func.name.as_str()));
+            }
+            if !func.requires.is_empty() || !func.ensures.is_empty() {
+                for v in check_ast_contract_honesty(
+                    func.requires.as_slice(),
+                    func.ensures.as_slice(),
+                ) {
+                    out.vacuous_contracts.push(format!(
+                        "fn {}: [{}] {}",
+                        func.name.as_str(),
+                        v.rule.code(),
+                        v.clause_text.as_str()
+                    ));
+                    if v.rule == HonestyRule::ContradictoryPrecondition {
+                        out.missing_non_vacuity_witnesses.push(format!(
+                            "fn {}: contradictory requires ({})",
+                            func.name.as_str(),
+                            v.clause_text.as_str()
+                        ));
+                    }
+                }
+            }
+        }
+        verum_ast::ItemKind::Impl(impl_decl) => {
+            for impl_item in &impl_decl.items {
+                if let ImplItemKind::Function(func) = &impl_item.kind {
+                    if !func.requires.is_empty() {
+                        specs_with_requires.push(format!("fn {}", func.name.as_str()));
+                    }
+                    if !func.requires.is_empty() || !func.ensures.is_empty() {
+                        for v in check_ast_contract_honesty(
+                            func.requires.as_slice(),
+                            func.ensures.as_slice(),
+                        ) {
+                            out.vacuous_contracts.push(format!(
+                                "method {}: [{}] {}",
+                                func.name.as_str(),
+                                v.rule.code(),
+                                v.clause_text.as_str()
+                            ));
+                            if v.rule == HonestyRule::ContradictoryPrecondition {
+                                out.missing_non_vacuity_witnesses.push(format!(
+                                    "method {}: contradictory requires ({})",
+                                    func.name.as_str(),
+                                    v.clause_text.as_str()
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        verum_ast::ItemKind::Theorem(thm)
+        | verum_ast::ItemKind::Lemma(thm)
+        | verum_ast::ItemKind::Corollary(thm) => {
+            for intrinsic in extract_kernel_discharge_names(&thm.attributes) {
+                if !verum_kernel::intrinsic_dispatch::is_known_intrinsic(&intrinsic) {
+                    out.uncertified_builtins_or_axioms.push(format!(
+                        "@kernel_discharge(\"{}\") on {}: unknown kernel intrinsic",
+                        intrinsic,
+                        thm.name.as_str()
+                    ));
+                }
+            }
+            if !thm.requires.is_empty() {
+                specs_with_requires.push(format!("theorem {}", thm.name.as_str()));
+            }
+            let item_draft = module_draft
+                || crate::phases::proof_verification::has_draft_admit_attribute(
+                    item.attributes.as_slice(),
+                )
+                || crate::phases::proof_verification::has_draft_admit_attribute(
+                    thm.attributes.as_slice(),
+                );
+            // AP-042: silent admit/sorry leak without explicit draft opt-in.
+            if thm.proof.as_ref().is_some_and(|b| b.contains_unsafe()) && !item_draft {
+                out.silent_admit_leaks.push(format!(
+                    "{}: proof body contains admit/sorry",
+                    thm.name.as_str()
+                ));
+            }
+            // AP-041 (+ AP-044 for contradictory requires).
+            for v in check_theorem_honesty(thm) {
+                out.vacuous_contracts.push(format!(
+                    "{}: [{}] {}",
+                    thm.name.as_str(),
+                    v.rule.code(),
+                    v.clause_text.as_str()
+                ));
+                if v.rule == HonestyRule::ContradictoryPrecondition {
+                    out.missing_non_vacuity_witnesses.push(format!(
+                        "{}: contradictory requires ({})",
+                        thm.name.as_str(),
+                        v.clause_text.as_str()
+                    ));
+                }
+            }
+        }
+        verum_ast::ItemKind::Axiom(axiom) => {
+            let kernel_names = extract_kernel_discharge_names(&axiom.attributes);
+            for intrinsic in &kernel_names {
+                if !verum_kernel::intrinsic_dispatch::is_known_intrinsic(intrinsic) {
+                    out.uncertified_builtins_or_axioms.push(format!(
+                        "@kernel_discharge(\"{}\") on axiom {}: unknown kernel intrinsic",
+                        intrinsic,
+                        axiom.name.as_str()
+                    ));
+                }
+            }
+            let has_kernel_bridge = !kernel_names.is_empty()
+                || has_attr_named(&item.attributes, "kernel_discharge")
+                || has_attr_named(&axiom.attributes, "audit_anchor")
+                || has_attr_named(&item.attributes, "audit_anchor");
+            let has_framework = has_attr_named(&axiom.attributes, "framework")
+                || has_attr_named(&item.attributes, "framework");
+
+            if is_strict_or_theorem && !has_kernel_bridge && !has_framework {
+                out.uncertified_builtins_or_axioms.push(format!(
+                    "axiom {}: bare axiom without @kernel_discharge or @framework citation",
+                    axiom.name.as_str()
+                ));
+            }
+            if !has_kernel_bridge {
+                for v in check_axiom_honesty(axiom) {
+                    out.vacuous_contracts.push(format!(
+                        "axiom {}: [{}] {}",
+                        axiom.name.as_str(),
+                        v.rule.code(),
+                        v.clause_text.as_str()
+                    ));
+                    if v.rule == HonestyRule::ContradictoryPrecondition {
+                        out.missing_non_vacuity_witnesses.push(format!(
+                            "axiom {}: contradictory requires ({})",
+                            axiom.name.as_str(),
+                            v.clause_text.as_str()
+                        ));
+                    }
+                }
+            }
+        }
+        verum_ast::ItemKind::Type(td) => {
+            if !has_bare_bool_allow_attr(&item.attributes)
+                && !has_bare_bool_allow_attr(&td.attributes)
+                && is_witness_type_name(td.name.as_str())
+            {
+                match &td.body {
+                    TypeDeclBody::Record(fields) => {
+                        for field in fields {
+                            if type_is_bare_bool(&field.ty)
+                                && is_witness_bool_member_name(field.name.as_str())
+                            {
+                                out.bare_bool_witness_fields.push(format!(
+                                    "{}.{}",
+                                    td.name.as_str(),
+                                    field.name.as_str()
+                                ));
+                            }
+                        }
+                    }
+                    TypeDeclBody::Protocol(pbody) => {
+                        for pitem in &pbody.items {
+                            if let ProtocolItemKind::Function { decl, default_impl } = &pitem.kind {
+                                if default_impl.is_none()
+                                    && decl.return_type.as_ref().is_some_and(type_is_bare_bool)
+                                    && is_witness_bool_member_name(decl.name.as_str())
+                                {
+                                    out.bare_bool_witness_fields.push(format!(
+                                        "{}.{}() -> Bool",
+                                        td.name.as_str(),
+                                        decl.name.as_str()
+                                    ));
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        verum_ast::ItemKind::Protocol(proto) => {
+            if !has_bare_bool_allow_attr(&item.attributes)
+                && is_witness_type_name(proto.name.as_str())
+            {
+                for pitem in &proto.items {
+                    if let ProtocolItemKind::Function { decl, default_impl } = &pitem.kind {
+                        if default_impl.is_none()
+                            && decl.return_type.as_ref().is_some_and(type_is_bare_bool)
+                            && is_witness_bool_member_name(decl.name.as_str())
+                        {
+                            out.bare_bool_witness_fields.push(format!(
+                                "{}.{}() -> Bool",
+                                proto.name.as_str(),
+                                decl.name.as_str()
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_proof_honesty_inputs(
+    scope: HonestyScope<'_>,
+    shape: Option<&verum_kernel::arch::Shape>,
+    module_name: &str,
+) -> ProofHonestyInputs {
+    let mut out = ProofHonestyInputs::default();
+    let is_strict = shape.is_some_and(|s| s.strict);
+    let is_strict_or_theorem = shape.is_some_and(|s| {
+        s.strict || matches!(s.lifecycle, verum_kernel::arch::Lifecycle::Theorem { .. })
+    });
+
+    match scope {
+        HonestyScope::Module(module) => {
+            let module_draft = crate::phases::proof_verification::has_draft_admit_attribute(
+                module.attributes.as_slice(),
+            );
+            let mut specs_with_requires = Vec::new();
+            let mut has_non_vacuity_witness = false;
+            let mut has_test_or_gate = false;
+            let mut has_negative_control = false;
+
+            for item in &module.items {
+                if item_is_non_vacuity_witness(item) {
+                    has_non_vacuity_witness = true;
+                }
+                if item_is_test_or_gate(item) {
+                    has_test_or_gate = true;
+                }
+                if item_is_negative_control(item) {
+                    has_negative_control = true;
+                }
+                collect_proof_honesty_for_single_item(
+                    item,
+                    module_draft,
+                    is_strict_or_theorem,
+                    &mut out,
+                    &mut specs_with_requires,
+                );
+            }
+
+            // AP-044: strict/theorem modules with conditional specifications must
+            // provide at least one non-vacuity witness showing preconditions are
+            // jointly satisfiable.
+            if is_strict_or_theorem && !specs_with_requires.is_empty() && !has_non_vacuity_witness {
+                for spec in specs_with_requires {
+                    let already_flagged = out
+                        .missing_non_vacuity_witnesses
+                        .iter()
+                        .any(|s| s.starts_with(&spec));
+                    if !already_flagged {
+                        out.missing_non_vacuity_witnesses.push(format!(
+                            "{}: requires clause without module non-vacuity witness",
+                            spec
+                        ));
+                    }
+                }
+            }
+
+            // AP-046: strict modules carrying @test / @verification_gate items must
+            // include at least one semantic negative control proving falsifiability.
+            if is_strict && has_test_or_gate && !has_negative_control {
+                out.missing_negative_controls.push(format!(
+                    "{}: verification/test suite has no semantic negative control",
+                    module_name
+                ));
+            }
+        }
+        HonestyScope::Item(item, module) => {
+            let module_draft = crate::phases::proof_verification::has_draft_admit_attribute(
+                module.attributes.as_slice(),
+            );
+            let mut specs_with_requires = Vec::new();
+            collect_proof_honesty_for_single_item(
+                item,
+                module_draft,
+                is_strict_or_theorem,
+                &mut out,
+                &mut specs_with_requires,
+            );
+        }
+    }
+
     out
 }
 

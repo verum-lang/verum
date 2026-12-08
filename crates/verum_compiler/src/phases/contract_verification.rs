@@ -38,8 +38,14 @@ use verum_smt::{
     FailureCategory, ProofResult, RslClause, RslClauseKind, RslParser, Translator, VerifyMode,
 };
 
+use super::contract_verification_diagnostics::{
+    CONTRACT_ERROR_CODE, CONTRACT_WARNING_CODE, ContractVerificationDiagnostic,
+};
 use super::{
     CompilationPhase, PhaseData, PhaseInput, PhaseMetrics, PhaseOutput, VerifiedContractRegistry,
+};
+use verum_verification::contract_honesty::{
+    check_ast_contract_honesty, check_axiom_honesty, check_theorem_honesty,
 };
 
 /// Contract verification phase
@@ -81,6 +87,8 @@ pub struct VerificationConfig {
     pub verify_protocols: bool,
     /// Whether to verify type invariants
     pub verify_type_invariants: bool,
+    /// Whether to enforce anti-reward-hacking contract honesty (`ARH-001..004`)
+    pub enforce_contract_honesty: bool,
     /// Maximum number of verification errors before stopping
     pub max_errors: usize,
 }
@@ -94,6 +102,7 @@ impl Default for VerificationConfig {
             mode: VerifyMode::Auto,
             verify_protocols: true,
             verify_type_invariants: true,
+            enforce_contract_honesty: true,
             max_errors: 100,
         }
     }
@@ -314,6 +323,61 @@ impl ContractVerificationPhase {
                 }
                 Ok(warnings)
             }
+            ItemKind::Theorem(thm) | ItemKind::Lemma(thm) | ItemKind::Corollary(thm) => {
+                if !self.config.enforce_contract_honesty {
+                    return Ok(List::new());
+                }
+                let kind_name = match &item.kind {
+                    ItemKind::Theorem(_) => "theorem",
+                    ItemKind::Lemma(_) => "lemma",
+                    ItemKind::Corollary(_) => "corollary",
+                    _ => "theorem",
+                };
+                let violations = check_theorem_honesty(thm);
+                if violations.is_empty() {
+                    return Ok(List::new());
+                }
+                let mut errors = List::new();
+                for v in &violations {
+                    stats.verification_failures += 1;
+                    errors.push(ContractVerificationDiagnostic::honesty_violation(
+                        kind_name,
+                        thm.name.as_str(),
+                        v,
+                        thm.span,
+                        Severity::Error,
+                    ));
+                }
+                Err(errors)
+            }
+            ItemKind::Axiom(axiom) => {
+                if !self.config.enforce_contract_honesty {
+                    return Ok(List::new());
+                }
+                let is_kernel_bridge = axiom
+                    .attributes
+                    .iter()
+                    .any(|a| a.is_named("kernel_discharge") || a.is_named("audit_anchor"));
+                if is_kernel_bridge {
+                    return Ok(List::new());
+                }
+                let violations = check_axiom_honesty(axiom);
+                if violations.is_empty() {
+                    return Ok(List::new());
+                }
+                let mut errors = List::new();
+                for v in &violations {
+                    stats.verification_failures += 1;
+                    errors.push(ContractVerificationDiagnostic::honesty_violation(
+                        "axiom",
+                        axiom.name.as_str(),
+                        v,
+                        axiom.span,
+                        Severity::Error,
+                    ));
+                }
+                Err(errors)
+            }
             _ => {
                 // No contracts to verify for other item types
                 Ok(List::new())
@@ -341,6 +405,29 @@ impl ContractVerificationPhase {
 
         let mut warnings = List::new();
         let mut errors = List::new();
+
+        // Anti-reward-hacking honesty check on direct AST `requires`/`ensures`
+        // clauses before any strategy short-circuit or SMT round.
+        if self.config.enforce_contract_honesty
+            && (!func.requires.is_empty() || !func.ensures.is_empty())
+        {
+            let ast_violations =
+                check_ast_contract_honesty(func.requires.as_slice(), func.ensures.as_slice());
+            if !ast_violations.is_empty() {
+                stats.functions_with_contracts += 1;
+                for v in &ast_violations {
+                    stats.verification_failures += 1;
+                    errors.push(ContractVerificationDiagnostic::honesty_violation(
+                        "function",
+                        func.name.as_str(),
+                        v,
+                        func.span,
+                        Severity::Error,
+                    ));
+                }
+                return Err(errors);
+            }
+        }
 
         // Extract per-function verification strategy from `@verify(...)`
         // attributes. Absent attribute → fall back to the phase-level
@@ -418,6 +505,7 @@ impl ContractVerificationPhase {
             Ok(spec) => spec,
             Err(e) => {
                 let diag = DiagnosticBuilder::error()
+                    .code(CONTRACT_ERROR_CODE)
                     .message(format!(
                         "Failed to parse contract for '{}': {}",
                         func.name, e
@@ -428,6 +516,33 @@ impl ContractVerificationPhase {
                 return Err(errors);
             }
         };
+
+        // Anti-reward-hacking honesty check on parsed `contract#"..."` clauses.
+        if self.config.enforce_contract_honesty {
+            let mut req_exprs: List<Expr> = List::new();
+            for pre in &merged_spec.preconditions {
+                req_exprs.push(pre.expr.clone());
+            }
+            let mut ens_exprs: List<Expr> = List::new();
+            for post in &merged_spec.postconditions {
+                ens_exprs.push(post.expr.clone());
+            }
+            let rsl_violations =
+                check_ast_contract_honesty(req_exprs.as_slice(), ens_exprs.as_slice());
+            if !rsl_violations.is_empty() {
+                for v in &rsl_violations {
+                    stats.verification_failures += 1;
+                    errors.push(ContractVerificationDiagnostic::honesty_violation(
+                        "function",
+                        func.name.as_str(),
+                        v,
+                        func.span,
+                        Severity::Error,
+                    ));
+                }
+                return Err(errors);
+            }
+        }
 
         // Build parameter bindings for SMT translation
         let param_bindings = self.extract_param_bindings(func);
@@ -467,6 +582,7 @@ impl ContractVerificationPhase {
                 ContractVerificationResult::Timeout { time_ms } => {
                     stats.verification_timeouts += 1;
                     let diag = DiagnosticBuilder::warning()
+                        .code(CONTRACT_WARNING_CODE)
                         .message(format!(
                             "Precondition verification for '{}' timed out after {}ms",
                             func.name, time_ms
@@ -478,6 +594,7 @@ impl ContractVerificationPhase {
                 }
                 ContractVerificationResult::Error { message } => {
                     let diag = DiagnosticBuilder::error()
+                        .code(CONTRACT_ERROR_CODE)
                         .message(format!(
                             "Error verifying precondition for '{}': {}",
                             func.name, message
@@ -526,6 +643,7 @@ impl ContractVerificationPhase {
                 ContractVerificationResult::Timeout { time_ms } => {
                     stats.verification_timeouts += 1;
                     let diag = DiagnosticBuilder::warning()
+                        .code(CONTRACT_WARNING_CODE)
                         .message(format!(
                             "Postcondition verification for '{}' timed out after {}ms",
                             func.name, time_ms
@@ -537,6 +655,7 @@ impl ContractVerificationPhase {
                 }
                 ContractVerificationResult::Error { message } => {
                     let diag = DiagnosticBuilder::error()
+                        .code(CONTRACT_ERROR_CODE)
                         .message(format!(
                             "Error verifying postcondition for '{}': {}",
                             func.name, message
@@ -577,6 +696,7 @@ impl ContractVerificationPhase {
                 ContractVerificationResult::Timeout { time_ms } => {
                     stats.verification_timeouts += 1;
                     let diag = DiagnosticBuilder::warning()
+                        .code(CONTRACT_WARNING_CODE)
                         .message(format!(
                             "Invariant verification for '{}' timed out after {}ms",
                             func.name, time_ms
@@ -587,6 +707,7 @@ impl ContractVerificationPhase {
                 }
                 ContractVerificationResult::Error { message } => {
                     let diag = DiagnosticBuilder::error()
+                        .code(CONTRACT_ERROR_CODE)
                         .message(format!(
                             "Error verifying invariant for '{}': {}",
                             func.name, message
@@ -904,11 +1025,12 @@ impl ContractVerificationPhase {
             }
             verum_smt::z3::SatResult::Sat => {
                 // Found a counterexample
+                let clause_pretty = verum_ast::pretty::format_expr(&clause.expr);
                 let model = solver.get_model();
                 let counterexample = model.map(|m| {
                     let extractor = verum_smt::CounterExampleExtractor::new(&m);
                     let var_names: List<Text> = bindings.iter().map(|(n, _)| n.clone()).collect();
-                    extractor.extract(&var_names, &format!("{:?}", clause.expr))
+                    extractor.extract(&var_names, clause_pretty.as_str())
                 });
 
                 let category = counterexample
@@ -919,7 +1041,7 @@ impl ContractVerificationPhase {
                 let suggestions = CounterExampleCategorizer::suggest_fixes(category);
 
                 ContractVerificationResult::Failed {
-                    message: format!("Postcondition can be violated: {:?}", clause.expr).into(),
+                    message: format!("Postcondition can be violated: {}", clause_pretty).into(),
                     counterexample,
                     suggestions,
                     category,
@@ -1000,6 +1122,7 @@ impl ContractVerificationPhase {
                             ContractVerificationResult::Failed { message, .. } => {
                                 stats.verification_failures += 1;
                                 let diag = DiagnosticBuilder::error()
+                                    .code(CONTRACT_ERROR_CODE)
                                     .message(format!(
                                         "Type invariant for field '{}' in '{}' is unsatisfiable: {}",
                                         field.name, type_decl.name, message
@@ -1011,6 +1134,7 @@ impl ContractVerificationPhase {
                             ContractVerificationResult::Timeout { time_ms } => {
                                 stats.verification_timeouts += 1;
                                 let diag = DiagnosticBuilder::warning()
+                                    .code(CONTRACT_WARNING_CODE)
                                     .message(format!(
                                         "Type invariant verification for '{}' timed out after {}ms",
                                         type_decl.name, time_ms
@@ -1021,6 +1145,7 @@ impl ContractVerificationPhase {
                             }
                             ContractVerificationResult::Error { message } => {
                                 let diag = DiagnosticBuilder::error()
+                                    .code(CONTRACT_ERROR_CODE)
                                     .message(format!(
                                         "Error verifying type invariant for '{}': {}",
                                         type_decl.name, message
@@ -1065,6 +1190,7 @@ impl ContractVerificationPhase {
                         ContractVerificationResult::Failed { message, .. } => {
                             stats.verification_failures += 1;
                             let diag = DiagnosticBuilder::error()
+                                .code(CONTRACT_ERROR_CODE)
                                 .message(format!(
                                     "Type invariant for '{}' is unsatisfiable: {}",
                                     type_decl.name, message
@@ -1076,6 +1202,7 @@ impl ContractVerificationPhase {
                         ContractVerificationResult::Timeout { time_ms } => {
                             stats.verification_timeouts += 1;
                             let diag = DiagnosticBuilder::warning()
+                                .code(CONTRACT_WARNING_CODE)
                                 .message(format!(
                                     "Type invariant verification for '{}' timed out after {}ms",
                                     type_decl.name, time_ms
@@ -1086,6 +1213,7 @@ impl ContractVerificationPhase {
                         }
                         ContractVerificationResult::Error { message } => {
                             let diag = DiagnosticBuilder::error()
+                                .code(CONTRACT_ERROR_CODE)
                                 .message(format!(
                                     "Error verifying type invariant for '{}': {}",
                                     type_decl.name, message
@@ -1151,7 +1279,7 @@ impl ContractVerificationPhase {
                         // For now, we skip verifying default implementations
                         // Full verification would require analyzing the implementation body
                         tracing::debug!(
-                            "Skipping default implementation verification for '{}::{}'",
+                            "Skipping default implementation verification for '{}.{}'",
                             protocol.name,
                             decl.name
                         );
@@ -1186,6 +1314,7 @@ impl ContractVerificationPhase {
                             ContractVerificationResult::Failed { message, .. } => {
                                 stats.verification_failures += 1;
                                 let diag = DiagnosticBuilder::error()
+                                    .code(CONTRACT_ERROR_CODE)
                                     .message(format!(
                                         "Associated const type invariant in '{}' is unsatisfiable: {}",
                                         protocol.name, message
@@ -1248,7 +1377,13 @@ impl ContractVerificationPhase {
         span: verum_ast::Span,
         severity: Severity,
     ) -> Diagnostic {
+        let code = match severity {
+            Severity::Error => CONTRACT_ERROR_CODE,
+            Severity::Warning => CONTRACT_WARNING_CODE,
+            _ => CONTRACT_WARNING_CODE,
+        };
         let mut builder = DiagnosticBuilder::new(severity)
+            .code(code)
             .message(format!(
                 "Contract violation in '{}': {} failed - {}",
                 func_name, contract_type, message

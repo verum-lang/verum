@@ -2,144 +2,195 @@
 // Diakrisis — framework axiom package
 // =============================================================================
 //
-
 // Trusted-axiom package exposing the five foundational meta-classification
-// theorems closed inside the Diakrisis corpus of foundations. Per the
+// results of the Diakrisis corpus of foundations. Per the
 // foundation-marketplace pattern used elsewhere in `core.math.frameworks.*`,
 // every axiom carries:
 //
-
 //  • A public name describing the *mathematical* structure it asserts —
-//  names are chosen for foundational meaning, NOT for corpus branding.
-//  • An `@framework(diakrisis, "<citation>")` annotation that records the
-//  trusted boundary so `verum audit --framework-axioms` can enumerate
-//  dependencies. The citation locates the theorem inside the Diakrisis
-//  catalogue (107.T / 108.T / 109.T / 138.T / 139.T).
+//    names are chosen for foundational meaning, NOT for corpus branding.
+//  • An `@framework(diakrisis, "<citation>")` annotation recording the
+//    trusted boundary and its epistemic status tag (`[Т·L3]`, `[С]`, `[П]`)
+//    so `verum audit --framework-axioms` can enumerate dependencies.
 //
-
-// Downstream code that cites these axioms is *rigorous in Verum modulo
-// Diakrisis* — same treatment as `lurie_htt` for HTT-dependent code.
+// Adjunction polarity (Diakrisis Actic §12.02–§12.04, Theorem 108.T / 124.T):
+//  • The canonical adjunction runs `ε ⊣ α` (`SynSeed ⊣ Reif`), where
+//    `ε : Articulation → Enactment` is the LEFT adjoint and
+//    `α : Enactment → Articulation` is the RIGHT adjoint, with strict
+//    section `α ∘ ε = id` and non-invertible counit prior to localization.
+//  • In the 1-categorical core this extends to the adjoint triple
+//    `SynSeed ⊣ Reif ⊣ Act` (`ε ⊣ α ⊣ Act`).
+//  • The meta-classifier `M` and activation modality `A` are intertwined
+//    (`ε ∘ M ≃ A ∘ ε`, Theorem 124.T) rather than adjoint to one another.
 //
-
-// The five axioms collectively establish the canonical-primitive
-// metaclassification structure on top of ZFC + 2 inaccessibles:
-//
-
-//  relative_consistency_under_2_inaccessibles (107.T) — relative-consistency baseline
-//  articulation_enactment_morita_duality (108.T) — M ⊣ A biadjunction
-//  no_universal_practice_dual (109.T) — dual no-go for absolute practice
-//  dual_gauge_surjection_kernel (138.T) — kernel of dual gauge surjection
-//  dual_primitive_initial_object (139.T) — initiality in classifier 2-category
-//
-
-// Together with `core.action.articulation` / `core.action.enactments`
-// these provide the OC/DC backbone every higher framework refines.
+// Epistemic status alignment across the five axioms:
+//  • `relative_consistency_under_2_inaccessibles` (107.T `[С]`) —
+//    conditional on the open 13-axiom model construction `131.T [П]`.
+//  • `articulation_enactment_morita_duality` (108.T `[С]`) —
+//    proved 1-cat/2-cat Pronk bicategory-of-fractions core; higher `(∞,n)`
+//    lifting conditional on `(O-AC1)–(O-AC5)` and `(O-AC5b) [П]`.
+//  • `no_universal_practice_dual` (109.T `[Т·L3]`) —
+//    unconditional Dual-AFN-T via direct Route 1a/1b (independent of 108.T).
+//  • `dual_gauge_surjection_kernel` (138.T `[С]`) —
+//    conditional under `108.T [С]`.
+//  • `dual_primitive_initial_object` (139.T `[С]`) —
+//    conditional under `108.T [С]` and `131.T [П]`.
 // =============================================================================
 
 mount core.action.articulation.{Articulation, articulation_eq};
 mount core.action.enactments.{Enactment, alpha_of, epsilon, is_adjoint};
 
 // =============================================================================
-// 107.T — Relative consistency over ZFC + 2 inaccessibles
+// Epistemic status tags & constructive witness certificates
+// =============================================================================
+
+/// Epistemic status classification aligned with the Diakrisis theorem catalogue:
+///  • `TheoremL3`   (`"[Т·L3]"`) — unconditional theorem at Level 3 rigour
+///  • `Conditional` (`"[С]"`)    — conditional theorem pending explicit hypotheses
+///  • `OpenProblem` (`"[П]"`)    — open mathematical problem / model hypothesis
+@derive(Clone)
+public type EpistemicTag is
+    | TheoremL3
+    | Conditional
+    | OpenProblem;
+
+/// Canonical glyph rendering of a Diakrisis epistemic tag.
+public fn epistemic_tag_glyph(tag: EpistemicTag) -> Text {
+    match tag {
+        EpistemicTag.TheoremL3   => "[Т·L3]",
+        EpistemicTag.Conditional => "[С]",
+        EpistemicTag.OpenProblem => "[П]",
+    }
+}
+
+/// Constructive interpretation witness for Theorem 107.T `[С]`.
+@derive(Clone)
+public type ConsistencyInterpretation is {
+    source_articulation: Articulation,
+    target_metatheory:   Text,
+    epistemic_status:    EpistemicTag,
+    open_dependency:     Text,
+};
+
+/// Constructive biadjunction witness for Theorem 108.T `[С]` (`ε ⊣ α`).
+@derive(Clone)
+public type MoritaBiadjunctionWitness is {
+    articulation:         Articulation,
+    enactment:            Enactment,
+    left_adjoint_symbol:  Text,
+    right_adjoint_symbol: Text,
+    epistemic_status:     EpistemicTag,
+};
+
+/// Constructive refutation certificate for Theorem 109.T `[Т·L3]` (Dual-AFN-T).
+@derive(Clone)
+public type DualNoGoRefutation is {
+    refuted_enactment: Enactment,
+    obstruction_rank:  Int,
+    epistemic_status:  EpistemicTag,
+};
+
+/// Constructive kernel equivalence certificate for Theorem 138.T `[С]`.
+@derive(Clone)
+public type GaugeKernelEquivalence is {
+    left:                Enactment,
+    right:               Enactment,
+    shared_articulation: Articulation,
+    epistemic_status:    EpistemicTag,
+};
+
+/// Constructive initial-object factorization witness for Theorem 139.T `[С]`.
+@derive(Clone)
+public type InitialObjectFactorization is {
+    raw_baseline:     Enactment,
+    canonical_target: Enactment,
+    epistemic_status: EpistemicTag,
+};
+
+// =============================================================================
+// 107.T [С] — Relative consistency over ZFC + 2 inaccessibles
 // =============================================================================
 
 /// The 13-axiom canonical-primitive system has consistency strength bounded
-/// above by the strength of `ZFC + 2 inaccessibles`. Stated in foundation-
-/// neutral form: there is a model-construction interpretation of the
-/// 13-axiom theory inside any model of `ZFC + κ_1 < κ_2 inaccessible`.
+/// above by `ZFC + 2 inaccessibles`, conditional `[С]` on the open model
+/// construction `131.T [П]` (existence of a standard model of the 13 axioms
+/// inside `ZFC + κ_1 < κ_2 inaccessible`).
 ///
-
-/// Operational consequence: any proof produced under this trusted boundary
-/// is at most as strong as `Con(ZFC + 2-inacc)`.
-/// V3: parameterised over an articulation; ensures the kernel α ⊣ ε
-/// round-trip. The relative-consistency claim is at the catalogue
-/// boundary — V4 will add the explicit interpretation function.
-@framework(diakrisis, "Theorem 107.T (relative consistency under 2 inaccessibles)")
-public axiom relative_consistency_under_2_inaccessibles(alpha: Articulation) -> Bool
-    requires true
-    ensures  articulation_eq(alpha_of(epsilon(alpha.clone())), alpha);
+/// Operational consequence: given a well-formed articulation `alpha`, the
+/// interpretation witnesses the strict left-inverse section `α ∘ ε = id`
+/// of the `ε ⊣ α` adjunction and records the `[С]` / `131.T [П]` dependency.
+@framework(diakrisis, "Theorem 107.T [С] (relative consistency under ZFC + 2 inaccessibles; conditional on 131.T [П])")
+public axiom relative_consistency_under_2_inaccessibles(alpha: Articulation) -> ConsistencyInterpretation
+    requires alpha.framework.len() > 0 && alpha.lineage.len() > 0
+    ensures  articulation_eq(alpha_of(epsilon(result.source_articulation.clone())), alpha)
+          && result.target_metatheory.eq("ZFC + 2-inacc")
+          && result.epistemic_status is EpistemicTag.Conditional;
 
 // =============================================================================
-// 108.T — Articulation / Enactment Morita duality (M ⊣ A biadjunction)
+// 108.T [С] — Articulation / Enactment Morita duality (ε ⊣ α biadjunction)
 // =============================================================================
 
-/// The articulation 2-category and the enactment 2-category are
-/// Morita-dual through the canonical biadjunction
+/// The articulation and enactment categories are related by the canonical
+/// adjunction `ε ⊣ α` (`SynSeed ⊣ Reif`), where `ε : Articulation → Enactment`
+/// is the left adjoint, `α : Enactment → Articulation` is the right adjoint,
+/// and `α ∘ ε = id` strictly. In the 1-categorical core this extends to the
+/// adjoint triple `SynSeed ⊣ Reif ⊣ Act`, and `M`/`A` are intertwined via
+/// `ε ∘ M ≃ A ∘ ε` (Theorem 124.T).
 ///
-
-///  M : Articulation ⇄ Enactment : A
-///
-
-/// where `M` is the meta-classifier (taking an articulation to the
-/// enactment of using it) and `A` is the activation modality (taking an
-/// enactment to the articulation it presupposes). The biadjunction is
-/// witnessed by the unit / counit pair already exposed in
-/// `core.action.enactments.is_adjoint`.
-///
-
-/// Operational form: for any `α : Articulation`, the canonical pair
-/// `(α, ε(α))` is biadjoint — `is_adjoint(α, ε(α))` holds — and this
-/// constitutes a Morita-duality witness.
-@framework(diakrisis, "Theorem 108.T (M ⊣ A biadjunction; AC/OC Morita duality)")
-public axiom articulation_enactment_morita_duality(alpha: Articulation) -> Bool
-    ensures is_adjoint(alpha.clone(), epsilon(alpha));
+/// Epistemic status `[С]`: the 1-cat and 2-cat Pronk bicategory-of-fractions
+/// equivalence is proved; the `(∞, n)` lifting is conditional on `(O-AC1)–(O-AC5)`
+/// and the open coherence problem `(O-AC5b) [П]`.
+@framework(diakrisis, "Theorem 108.T [С] (ε ⊣ α biadjunction; SynSeed ⊣ Reif Morita duality; conditional on (O-AC5b) [П])")
+public axiom articulation_enactment_morita_duality(alpha: Articulation) -> MoritaBiadjunctionWitness
+    requires alpha.framework.len() > 0
+    ensures  is_adjoint(alpha.clone(), result.enactment.clone())
+          && articulation_eq(alpha_of(result.enactment.clone()), alpha)
+          && result.left_adjoint_symbol.eq("ε")
+          && result.right_adjoint_symbol.eq("α")
+          && result.epistemic_status is EpistemicTag.Conditional;
 
 // =============================================================================
-// 109.T — Dual no-go for absolute practice (asymmetric to AFN-T)
+// 109.T [Т·L3] — Dual no-go for absolute practice (Dual-AFN-T)
 // =============================================================================
 
-/// There is no enactment that *absolutely* enacts every articulation —
-/// the dual of the AFN-T impossibility on the articulation side. The
-/// no-go is asymmetric: it constrains the practical (DC) side without
-/// forcing the same structural restriction on the articulation (OC) side.
+/// Unconditional theorem `[Т·L3]` (Dual-AFN-T, proved directly via Route 1a/1b
+/// without depending on `108.T [С]`): there is no enactment that absolutely
+/// enacts every articulation — `L_Abs^E = ∅`.
 ///
-
-/// Operational form: the proposition "there exists an enactment whose
-/// activation-image covers every articulation" is refuted under the
-/// 13-axiom canonical system.
-/// V3: parameterised over an enactment + claim flag — the no-go
-/// rejects the existential claim "this enactment is universal".
-@framework(diakrisis, "Theorem 109.T (dual no-go for absolute practice; dual-AFN-T)")
-public axiom no_universal_practice_dual(e: Enactment, claimed_universal: Bool) -> Bool
-    requires claimed_universal == false
-    ensures  claimed_universal == false
-          && is_adjoint(alpha_of(e.clone()), e);
+/// Operational form: assuming any well-formed enactment `e` with
+/// `claimed_universal == true` leads to contradiction (`ensures false`).
+@framework(diakrisis, "Theorem 109.T [Т·L3] (unconditional dual no-go for absolute practice; Dual-AFN-T via direct Route 1a/1b)")
+public axiom no_universal_practice_dual(e: Enactment, claimed_universal: Bool) -> DualNoGoRefutation
+    requires e.activation_rank() >= 0 && claimed_universal
+    ensures  false;
 
 // =============================================================================
-// 138.T — Kernel of the dual gauge surjection
+// 138.T [С] — Kernel of the dual gauge surjection
 // =============================================================================
 
-/// The dual gauge map (the projection identifying gauge-equivalent
-/// enactments) has a well-defined kernel — the equivalence class of
-/// enactments that are gauge-indistinguishable. The kernel is closed
-/// under composition and activation, making it a stable subobject in
-/// the enactment 2-category.
-///
-
-/// Operational form: for any enactment `e`, every enactment `e'`
-/// gauge-equivalent to `e` shares its articulation under `alpha_of`.
-@framework(diakrisis, "Theorem 138.T (kernel of dual gauge surjection)")
-public axiom dual_gauge_surjection_kernel(e: Enactment, e_prime: Enactment) -> Bool
+/// Conditional theorem `[С]` (under `108.T [С]`): the dual gauge surjection
+/// identifying gauge-equivalent enactments has a stable kernel closed under
+/// composition and activation. Any two enactments with equal right-adjoint
+/// projection `α(e) = α(e')` factor through a common canonical adjoint image
+/// under `ε ⊣ α`.
+@framework(diakrisis, "Theorem 138.T [С] (kernel of dual gauge surjection; conditional under 108.T [С])")
+public axiom dual_gauge_surjection_kernel(e: Enactment, e_prime: Enactment) -> GaugeKernelEquivalence
     requires articulation_eq(alpha_of(e.clone()), alpha_of(e_prime.clone()))
-    ensures  articulation_eq(alpha_of(e), alpha_of(e_prime));
+    ensures  is_adjoint(result.shared_articulation.clone(), epsilon(alpha_of(e)))
+          && is_adjoint(result.shared_articulation.clone(), epsilon(alpha_of(e_prime)))
+          && result.epistemic_status is EpistemicTag.Conditional;
 
 // =============================================================================
-// 139.T — Initiality of the dual primitive in the classifier 2-category
+// 139.T [С] — Initiality of the dual primitive in the classifier 2-category
 // =============================================================================
 
-/// The dual primitive — the raw, unarticulated baseline enactment — is
-/// an *initial* object in the meta-classifier 2-category equipped with
-/// the top extensional structure. Every articulated enactment sits
-/// uniquely above the raw baseline through a canonical 2-cell.
-///
-
-/// Operational form: there is at most one enactment morphism from the
-/// raw baseline into any specified target enactment (uniqueness of the
-/// initial-object factorisation).
-/// V3: parameterised over the candidate "raw baseline" enactment
-/// witness; ensures the α ⊣ ε round-trip on the witness anchors the
-/// initiality claim.
-@framework(diakrisis, "Theorem 139.T (initiality of dual primitive in Meta_Cls^⊤,E)")
-public axiom dual_primitive_initial_object(raw_baseline: Enactment) -> Bool
-    requires true
-    ensures  is_adjoint(alpha_of(raw_baseline.clone()), raw_baseline);
+/// Conditional theorem `[С]` (under `108.T [С]` and `131.T [П]`): the raw
+/// unarticulated baseline enactment (`activation_rank == 0`) is initial in
+/// the meta-classifier 2-category equipped with top extensional structure;
+/// every articulated enactment factors through it via the canonical `ε ⊣ α`
+/// unit/counit structure.
+@framework(diakrisis, "Theorem 139.T [С] (initiality of dual primitive in Meta_Cls^⊤,E; conditional under 108.T [С] and 131.T [П])")
+public axiom dual_primitive_initial_object(raw_baseline: Enactment) -> InitialObjectFactorization
+    requires raw_baseline.activation_rank() == 0
+    ensures  is_adjoint(alpha_of(raw_baseline), result.canonical_target.clone())
+          && result.epistemic_status is EpistemicTag.Conditional;

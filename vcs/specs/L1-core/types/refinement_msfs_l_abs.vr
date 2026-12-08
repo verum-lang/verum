@@ -20,10 +20,15 @@
 
 mount core.math.absolute_layer.{
     CategoricalLevel,
+    FormulaPresentationData,
     FSWitness,
+    GenerativityCertificate,
+    IrreducibilityObstruction,
+    ModelReductData,
     Pi4Witness,
     Pi3MaxWitness,
     RefinedLAbsWitness,
+    SubTheoryInclusionData,
     fs_witness_predicate,
     pi_4_witness_predicate,
     pi_3_max_witness_predicate,
@@ -38,17 +43,32 @@ fn build_well_formed_candidate() -> RefinedLAbsWitness {
     RefinedLAbsWitness {
         fs_witness: FSWitness {
             level: 1,
-            has_iota_F: true,
-            has_iota_F_star: true,
-            has_phi_X: true,
+            iota_F: Maybe.Some(SubTheoryInclusionData {
+                subtheory_name: "HoTT",
+                metatheory_name: "ZFC+2-inacc",
+            }),
+            iota_F_star: Maybe.Some(ModelReductData {
+                source_metatheory: "ZFC+2-inacc",
+                target_subtheory: "HoTT",
+            }),
+            phi_X: Maybe.Some(FormulaPresentationData {
+                formula_encoding: "Syn(HoTT)[phi_X]",
+                ambient_subtheory: "HoTT",
+            }),
         },
         pi_4_witness: Pi4Witness {
             level: 1,
-            is_irreducible_in_s_s: true,
+            obstruction: Maybe.Some(IrreducibilityObstruction {
+                target_class_tag: "s_S_1",
+                level: 1,
+            }),
         },
         pi_3_max_witness: Pi3MaxWitness {
             level: 1,
-            is_maximally_generative: true,
+            generativity: Maybe.Some(GenerativityCertificate {
+                generator_family_tag: "gen_1",
+                level: 1,
+            }),
         },
     }
 }
@@ -67,17 +87,32 @@ fn build_set_stratum_candidate() -> RefinedLAbsWitness {
     RefinedLAbsWitness {
         fs_witness: FSWitness {
             level: 0,
-            has_iota_F: true,
-            has_iota_F_star: true,
-            has_phi_X: true,
+            iota_F: Maybe.Some(SubTheoryInclusionData {
+                subtheory_name: "ZFC",
+                metatheory_name: "ZFC+inacc",
+            }),
+            iota_F_star: Maybe.Some(ModelReductData {
+                source_metatheory: "ZFC+inacc",
+                target_subtheory: "ZFC",
+            }),
+            phi_X: Maybe.Some(FormulaPresentationData {
+                formula_encoding: "Syn(ZFC)[phi_0]",
+                ambient_subtheory: "ZFC",
+            }),
         },
         pi_4_witness: Pi4Witness {
             level: 0,
-            is_irreducible_in_s_s: true,
+            obstruction: Maybe.Some(IrreducibilityObstruction {
+                target_class_tag: "s_S_0",
+                level: 0,
+            }),
         },
         pi_3_max_witness: Pi3MaxWitness {
             level: 0,
-            is_maximally_generative: true,
+            generativity: Maybe.Some(GenerativityCertificate {
+                generator_family_tag: "gen_0",
+                level: 0,
+            }),
         },
     }
 }

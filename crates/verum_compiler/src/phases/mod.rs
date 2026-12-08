@@ -919,20 +919,38 @@ pub fn ast_span_to_diagnostic_span(
     ast_span: verum_ast::Span,
     session_opt: Option<&crate::session::Session>,
 ) -> verum_diagnostics::Span {
-    match session_opt {
-        Some(session) => session.convert_span(ast_span),
-        None => {
-            // Fallback when session is not available (shouldn't happen in normal flow)
-            // This preserves backward compatibility for tests without full session
-            verum_diagnostics::Span::new("<unknown>", 1, 1, 1)
+    // Handle dummy/synthetic spans consistently whether or not a session is present.
+    if ast_span.is_dummy() {
+        return verum_diagnostics::Span::new("<generated>", 1, 1, 1);
+    }
+
+    // Prefer the explicit session source table when available and the file is registered there.
+    if let Some(session) = session_opt {
+        let converted = session.convert_span(ast_span);
+        if !converted.file.starts_with("<unknown file ") {
+            return converted;
         }
     }
+
+    // Resolve via the process-wide source registry populated by Session::load_file,
+    // Session::load_source_string, and LexicalParsingPhase.
+    if verum_common::global_get_filename(ast_span.file_id).is_some() {
+        let resolved = verum_common::global_span_to_line_col(ast_span);
+        if resolved.line > 0 {
+            return resolved;
+        }
+    }
+
+    // Last-resort fallback only when the FileId was never registered in any source table
+    // (never leak raw byte offsets as line/column numbers).
+    verum_diagnostics::Span::new("<unknown>", 1, 1, 1)
 }
 
 /// Convert a TypeError to a Diagnostic with proper source location information.
 ///
-/// This function uses the session to convert AST byte-offset spans to
-/// line/column diagnostic spans, enabling file:line:column error reporting.
+/// This function uses the session (or the global source registry fallback) to
+/// convert AST byte-offset spans to line/column diagnostic spans, enabling
+/// file:line:column error reporting.
 ///
 /// # Examples
 ///
@@ -949,13 +967,9 @@ pub fn type_error_to_diagnostic(
     error: &verum_types::TypeError,
     session_opt: Option<&crate::session::Session>,
 ) -> verum_diagnostics::Diagnostic {
-    // Create a span converter closure if we have a session
-    if let Some(session) = session_opt {
-        error.to_diagnostic_with_span(Some(|ast_span| session.convert_span(ast_span)))
-    } else {
-        // Fallback to diagnostic without span information
-        error.to_diagnostic()
-    }
+    error.to_diagnostic_with_span(Some(|ast_span| {
+        ast_span_to_diagnostic_span(ast_span, session_opt)
+    }))
 }
 
 #[cfg(test)]

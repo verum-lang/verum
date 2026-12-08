@@ -2,60 +2,35 @@
 // MSFS strata — L_Fnd / L_Cls / L_Cls_top / L_Abs
 // =============================================================================
 //
-
 // Source: A. Sereda, MSFS preprint, §2 — Stratified Hierarchy
 // (Definition 2.1, Proposition 2.2, Proposition 2.3).
 //
-
 // MSFS organises the universe of mathematical foundations into four
 // strata. They are NOT a nesting:
 //
-
-//  L_Fnd ──Cls──▶ L_Cls ⊋ L_Cls_top ──Gen──▶ L_Abs = ∅
-//  │              │       │                  │
-//  (R1)–(R5)      (M1)–(M5)  (Max-1)–(Max-4)  (F_S) ∧ (Π_4) ∧ (Π_3-max)
+//   L_Fnd ──Cls──▶ L_Cls ⊋ L_Cls_top ──Gen──▶ L_Abs = ∅
+//   │              │       │                  │
+//   (R1)–(R5)      (M1)–(M5)  (Max-1)–(Max-4)  (F_S) ∧ (Π_4) ∧ (Π_3-max)
 //
-
-// Read the arrows and the one ⊋ literally, because they mean different
-// things (Proposition 2.2 (ii)-(iii)):
+// Read the arrows and the one ⊋ literally (Proposition 2.2 (ii)-(iv)):
 //
-
 //  * `Cls` and `Gen` are META-OPERATIONS, not inclusions. L_Fnd and
 //    L_Cls are cut out by condition packages of DIFFERENT TYPE —
 //    (R1)–(R5) are first-order conditions on a formal system,
 //    (M1)–(M5) are 2-categorical conditions on a classifier — so
 //    neither contains the other. One object can inhabit both by
 //    carrying both structures: Univalent Foundations is in L_Cls while
-//    its underlying HoTT is in L_Fnd (Prop 2.2 (ii)). Membership is a
-//    SET of strata, `Stratum(X) ⊆ {L_Fnd, L_Cls, L_Cls_top, L_Abs}`.
+//    its underlying HoTT is in L_Fnd (Prop 2.2 (ii)).
 //  * The sole inclusion is `L_Cls_top ⊊ L_Cls`, and it is strict:
 //    (Max-1)–(Max-4) strengthen (M1)–(M5), and Theorem 4.2 exhibits
 //    ≥3 pairwise non-2-equivalent members of `L_Cls \ L_Cls_top`
 //    (∞-cosmoi, Univalent Foundations, the cohesive framework), each
 //    violating (Max-1) (Prop 2.2 (iii)).
 //  * `L_Abs` is EMPTY — the "Absolute Foundation No-Go Theorem"
-//    (AFN-T) Theorem 5.1, recorded as Prop 2.2 (iv). Emptiness is why
-//    the last arrow ends nowhere; it is not a fourth inclusion.
+//    (AFN-T) Theorem 5.1, recorded as Prop 2.2 (iv).
 //
-
-// This module installs the four strata as a sum type plus the
-// proper-inclusion + emptiness axioms. Concrete membership
-// predicates ((R1)–(R5), (M1)–(M5), (Max-i), (F_S), (Π_4), (Π_3-max))
-// land in the dedicated rich_s / cls / absolute_layer modules; here
-// we expose only the *strata themselves* and the structural facts
-// MSFS §2 establishes.
-//
-
-// Carrier protocols:
-//
-
-//  • `MathObject` — abstract carrier for any mathematical object
-//  that could potentially inhabit one of the strata.
-//
-
-// All strata-membership facts beyond the structural ones live in
-// downstream modules. This file is the *organisational scaffold*
-// the rest of the corpus pivots on.
+// All witnesses in this module carry constructive witness certificates
+// rather than bare `Bool` flags.
 // =============================================================================
 
 @arch_module(
@@ -72,9 +47,7 @@ module core.math.strata;
 /// Abstract carrier for mathematical objects classified by MSFS.
 /// Foundations (ZFC, HoTT, MLTT, …), classifiers (∞-cosmoi,
 /// Univalent Foundations, cohesive ∞-topos, …), and any putative
-/// `L_Abs` candidates inhabit this protocol. The protocol itself
-/// exposes only a stable identification handle — concrete properties
-/// are projected through dedicated predicates per stratum.
+/// `L_Abs` candidates inhabit this protocol.
 public type MathObject is protocol {
     /// Stable text identifier — used by audit reports and
     /// certificate exports to track provenance per object.
@@ -92,235 +65,223 @@ public type MathObject is protocol {
 /// different type (Prop 2.2 (ii)). The only inclusion among the four
 /// is `L_Cls_top ⊊ L_Cls` (Prop 2.2 (iii)), and `L_Abs` is empty by
 /// AFN-T (Theorem 5.1).
-///
-
-/// The variants are intentionally light on parameters: the (R)/(M)
-/// /(Max)/(F_S, Π_4, Π_3-max) conditions are predicates over a
-/// `MathObject` carrier; this enum tags *which* stratum a given
-/// witness inhabits without dragging the predicate proofs onto the
-/// type. Downstream code constructs `Stratum` values via the
-/// constructor functions that *take* a proof of the corresponding
-/// membership predicate.
+@derive(Clone)
 public type Stratum is
     /// L_Fnd — the bottom stratum: every Rich foundation satisfying
-    /// Definition 3.1 (R1)–(R5). Inhabitants: ZFC, HoTT, MLTT,
-    /// CIC, NCG, Eff, (∞,1)-topos, cohesive ∞-topos, etc.
+    /// Definition 3.1 (R1)–(R5).
     | L_Fnd
-    /// L_Cls — classifiers satisfying (M1)–(M5). Inhabitants:
-    /// ∞-cosmoi (Riehl–Verity), Univalent Foundations (Voevodsky),
-    /// cohesive higher-topos framework (Schreiber). All classify
-    /// strict sub-stacks of `M_stack`; none classifies all of it.
+    /// L_Cls — classifiers satisfying (M1)–(M5).
     | L_Cls
-    /// L_Cls_top — maximal classifiers (Max-1)..(Max-4). Conjectural
-    /// stratum: known classifiers fail Max-1 (full classification);
-    /// `L_Cls_top` ≠ ∅ iff *some* maximal classifier exists, which
-    /// is closed by Diakrisis 103.T (universal articulation).
+    /// L_Cls_top — maximal classifiers (Max-1)..(Max-4).
     | L_Cls_top
-    /// L_Abs — the absolute stratum: objects simultaneously
-    /// formally definable (F_S), non-reducible (Π_4), and maximally
-    /// generative (Π_3-max). MSFS Theorem 5.1 (AFN-T) proves
-    /// `L_Abs == ∅`.
+    /// L_Abs — the absolute stratum: `(F_S) ∧ (Π_4) ∧ (Π_3-max)`.
+    /// MSFS Theorem 5.1 (AFN-T) proves `L_Abs == ∅`.
     | L_Abs;
+
+/// Canonical string tag of a `Stratum`.
+public fn stratum_tag(s: Stratum) -> Text {
+    match s {
+        Stratum.L_Fnd     => "L_Fnd",
+        Stratum.L_Cls     => "L_Cls",
+        Stratum.L_Cls_top => "L_Cls_top",
+        Stratum.L_Abs     => "L_Abs",
+    }
+}
+
+// =============================================================================
+// Constructive witness types (replacing bare-Bool witness theater)
+// =============================================================================
+
+/// Constructive class-definability witness for MSFS Proposition 2.2 (i).
+@derive(Clone)
+public type StratumDefinabilityWitness is {
+    stratum:          Stratum,
+    defining_formula: Text,
+    metatheory_tag:   Text,
+};
+
+/// Constructive proof record that a named mathematical object inhabits a stratum
+/// by satisfying its defining condition package (e.g. `(M1)–(M5)` for `L_Cls`).
+@derive(Clone)
+public type StratumMembershipWitness is {
+    object_id:         Text,
+    stratum:           Stratum,
+    satisfied_package: Text,
+};
+
+/// Constructive refutation record that a named mathematical object fails a
+/// specific axiom of an excluded stratum (e.g. `(Max-1)` for `L_Cls_top`).
+@derive(Clone)
+public type StratumExclusionWitness is {
+    object_id:        Text,
+    excluded_stratum: Stratum,
+    violated_axiom:   Text,
+};
+
+/// Constructive emptiness witness for `L_Abs = ∅` (MSFS Prop 2.2 (iv) / Thm 5.1).
+@derive(Clone)
+public type EmptyStratumRefutation is {
+    target_stratum:     Stratum,
+    violating_morphism: Text,
+    source_theorem:     Text,
+};
+
+/// Constructive non-collapse witness for MSFS Proposition 2.3.
+@derive(Clone)
+public type NonCollapseWitness is {
+    source_stratum:        Stratum,
+    target_stratum:        Stratum,
+    obstruction_condition: Text,
+};
 
 // =============================================================================
 // Structural axioms — Proposition 2.2
 // =============================================================================
 
-/// MSFS Proposition 2.2 (i) — every stratum is class-definable
-/// inside ZFC + 2-inacc. V3 form: parameterised over a Stratum
-/// witness; ensures clause asserts the witness inhabits one of the
-/// four canonical strata.
+/// MSFS Proposition 2.2 (i) — every stratum is class-definable inside
+/// `ZFC + 2-inacc`, witnessed by an explicit defining formula over the
+/// metatheory.
 @framework(msfs, "MSFS Proposition 2.2 (i) — strata class-definable in ZFC + 2-inacc")
-public axiom msfs_strata_class_definable(s: Stratum) -> Bool
-    requires true
-    ensures  // every Stratum value is one of the four canonical names
-        s == Stratum.L_Fnd
-          || s == Stratum.L_Cls
-          || s == Stratum.L_Cls_top
-          || s == Stratum.L_Abs;
+public axiom msfs_strata_class_definable(s: Stratum) -> StratumDefinabilityWitness
+    ensures result.stratum == s
+         && result.defining_formula.len() > 0
+         && result.metatheory_tag.eq("ZFC + 2-inacc");
 
 // =============================================================================
-// StrictInclusionWitness carrier (M1.D-2)
+// StrictInclusionWitness carrier
 // =============================================================================
-//
 
-// MSFS Proposition 2.2 (iii) asserts ONE strict inclusion:
-//
-
-//  L_Cls_top ⊊ L_Cls
-//
-
-// "Strict" means: ∃ object inhabiting the OUTER stratum that does NOT
-// inhabit the INNER stratum. This carrier protocol abstracts that
-// inhabit-but-not-inhabit pair into a single witness type indexed by
-// outer/inner stratum names. The ∞-cosmoi witness below supplies the
-// implementation; the strict-inclusion axiom is parameterised on this
-// carrier so the kernel re-checks the witness's two flags at every
-// citation site.
-//
-
-// Pre-M1.D-2 the inclusion axiom was `() -> Bool ensures true` — it
-// recorded the *fact* of strictness without any propositional content.
-// The carrier-parameterised form makes the kernel see the
-// strict-inclusion claim as the conjunction of its two component flags.
-
-/// Witness of a strict inclusion `S_outer ⊋ S_inner` between MSFS
-/// strata. The witness exposes an exhibitor object plus two
-/// independent assertions: that the exhibitor inhabits the OUTER
-/// stratum and that it does NOT inhabit the INNER stratum.
-///
-
-/// The strata themselves are tagged by the `Stratum` enum (informally;
-/// the protocol surfaces only the boolean flags). Proposition 2.2 (iii)
-/// gives ONE strict inclusion, `L_Cls_top ⊊ L_Cls`, so there is one
-/// witness to instantiate — the protocol is the kernel-visible
-/// projection that downstream `apply` chains can dispatch against.
+/// Constructive witness of a strict inclusion `S_outer ⊋ S_inner` between MSFS
+/// strata. Rather than bare `Bool` flags, the witness supplies an explicit
+/// `StratumMembershipWitness` for the outer stratum and an explicit
+/// `StratumExclusionWitness` naming the axiom violated in the inner stratum.
 public type StrictInclusionWitness is protocol {
-    /// Exhibitor identifier — the named object that inhabits the
-    /// OUTER stratum and not the INNER stratum.
+    /// Exhibitor identifier — the named object inhabiting the outer stratum
+    /// and excluded from the inner stratum.
     fn exhibitor_identifier(self) -> Text;
 
-    /// Outer stratum tag (e.g., "L_Fnd", "L_Cls", "L_Cls_top").
+    /// Outer stratum value.
+    fn outer_stratum(self) -> Stratum;
+
+    /// Inner stratum value.
+    fn inner_stratum(self) -> Stratum;
+
+    /// Outer stratum tag (e.g., `"L_Cls"`).
     fn outer_stratum_tag(self) -> Text;
 
-    /// Inner stratum tag (e.g., "L_Cls", "L_Cls_top", "L_Abs").
+    /// Inner stratum tag (e.g., `"L_Cls_top"`).
     fn inner_stratum_tag(self) -> Text;
 
-    /// `exhibitor` inhabits the outer stratum.
-    fn exhibitor_in_outer_stratum(self) -> Bool;
+    /// Constructive membership proof in the outer stratum.
+    fn outer_membership_witness(self) -> StratumMembershipWitness;
 
-    /// `exhibitor` does NOT inhabit the inner stratum.
-    fn exhibitor_not_in_inner_stratum(self) -> Bool;
+    /// Constructive exclusion proof against the inner stratum.
+    fn inner_exclusion_witness(self) -> StratumExclusionWitness;
 };
 
-/// MSFS Proposition 2.2 (iii) — `L_Cls_top ⊊ L_Cls`, the SOLE
-/// inclusion among the four strata.
-///
+/// MSFS Proposition 2.2 (iii) — `L_Cls_top ⊊ L_Cls`, the SOLE inclusion among
+/// the four strata. Strictness is witnessed constructively by an inhabitant
+/// of `L_Cls` paired with the specific `(Max-i)` axiom it violates.
+@framework(msfs, "MSFS Proposition 2.2 (iii) — L_Cls_top ⊊ L_Cls (constructive ∞-cosmoi witness)")
+public axiom msfs_proper_inclusion_cls_clsmax(w: &StrictInclusionWitness) -> StratumExclusionWitness
+    requires w.outer_stratum() == Stratum.L_Cls
+          && w.inner_stratum() == Stratum.L_Cls_top
+    ensures  result.excluded_stratum == Stratum.L_Cls_top
+          && result.violated_axiom.len() > 0
+          && w.outer_membership_witness().stratum == Stratum.L_Cls;
 
-/// Inclusion holds because (Max-1)–(Max-4) strengthen (M1)–(M5).
-/// Strictness is witnessed by ∞-cosmoi: it satisfies (M1)–(M5) but
-/// fails (Max-1), its classification image being a strict sub-stack of
-/// `M_stack`. Theorem 4.2 supplies two more inhabitants of the
-/// complement — Univalent Foundations and the cohesive framework —
-/// pairwise non-2-equivalent, which is what makes the gap structural
-/// rather than incidental.
-///
-
-/// TWO SIBLING AXIOMS WERE REMOVED HERE, and their absence is the
-/// point. This file used to assert `L_Fnd ⊋ L_Cls` and
-/// `L_Cls_top ⊋ L_Abs` as further instances of Proposition 2.2 (iii).
-/// Neither is in the paper, and the first is FALSE:
-///
-///   * `L_Fnd ⊋ L_Cls` contradicts Prop 2.2 (ii). The two strata are
-///     cut out by condition packages of different type — first-order
-///     (R1)–(R5) on a formal system versus 2-categorical (M1)–(M5) on
-///     a classifier — and an object may satisfy both at once. The
-///     paper's own example: Univalent Foundations lies in `L_Cls`
-///     while its underlying HoTT lies in `L_Fnd`. `Cls` is a
-///     meta-operation from one stratum to the other, not a containment
-///     between them.
-///   * `L_Cls_top ⊋ L_Abs` is vacuous, not strict: `L_Abs = ∅` by
-///     Theorem 5.1, and emptiness is stated on its own below
-///     (Prop 2.2 (iv)). Dressing it as an inclusion asserted, in the
-///     shape of a witness, something the theorem already settles.
-@framework(msfs, "MSFS Proposition 2.2 (iii) — L_Cls_top ⊊ L_Cls (∞-cosmoi witness, parameterised)")
-public axiom msfs_proper_inclusion_cls_clsmax(w: &StrictInclusionWitness) -> Bool
-    requires w.outer_stratum_tag().eq("L_Cls")
-          && w.inner_stratum_tag().eq("L_Cls_top")
-    ensures  w.exhibitor_in_outer_stratum()
-          && w.exhibitor_not_in_inner_stratum();
-
-/// MSFS Proposition 2.2 (iv) — `L_Abs == ∅` is a *theorem* of MSFS
-/// (proven as Theorem 5.1 + Corollary 5.2). V3 form: takes a
-/// putative L_Abs witness candidate and asserts emptiness via
-/// the verified contradiction precondition (only callable when
-/// the upstream Theorem 5.1 has supplied its discharge witness).
+/// MSFS Proposition 2.2 (iv) — `L_Abs == ∅` (AFN-T α-part, Theorem 5.1).
+/// Returns the constructive refutation naming the identity equivalence
+/// `id_X : X → X` that violates `(Π_4)`.
 @framework(msfs, "MSFS Proposition 2.2 (iv) — L_Abs is empty (AFN-T α-part, Theorem 5.1)")
-public axiom msfs_L_abs_empty(stratum_tag: Stratum) -> Bool
+public axiom msfs_L_abs_empty(stratum_tag: Stratum) -> EmptyStratumRefutation
     requires stratum_tag == Stratum.L_Abs
-    ensures  // L_Abs is the empty stratum tag; no witness can inhabit it
-        stratum_tag == Stratum.L_Abs;
+    ensures  result.target_stratum == Stratum.L_Abs
+          && result.violating_morphism.len() > 0
+          && result.source_theorem.eq("MSFS Theorem 5.1");
 
 // =============================================================================
 // Proposition 2.3 — Non-collapse of horizontal meta
 // =============================================================================
 
 /// MSFS Proposition 2.3 — the horizontal meta-classification map
-/// `Cls: L_Fnd → L_Cls` does *not* embed into `L_Fnd` itself. In
-/// other words: `Cls(L_Fnd)` lives strictly above `L_Fnd`; the
-/// classifier of foundations is *not* itself a foundation. This is
-/// the structural reason for the existence of a separate `L_Cls`
-/// stratum.
-///
-
-/// Operationally: any putative collapse `Cls(L_Fnd) → L_Fnd` would
-/// have to violate (R1)–(R5) of the target — `Cls(L_Fnd)` is a
-/// 2-category whose objects are foundations, and that data does
-/// not satisfy (R5) (categorical semantics).
+/// `Cls: L_Fnd → L_Cls` does not embed into `L_Fnd`; any putative collapse
+/// violates `(R5)` (categorical semantics).
 @framework(msfs, "MSFS Proposition 2.3 — Cls(L_Fnd) ⊄ L_Fnd (no horizontal collapse)")
-public axiom msfs_no_horizontal_collapse(source_stratum: Stratum, target_stratum: Stratum) -> Bool
+public axiom msfs_no_horizontal_collapse(
+    source_stratum: Stratum,
+    target_stratum: Stratum,
+) -> NonCollapseWitness
     requires source_stratum == Stratum.L_Fnd
           && target_stratum == Stratum.L_Cls
-    ensures  // strict inclusion: source ≠ target
-        source_stratum == Stratum.L_Fnd
-          && target_stratum == Stratum.L_Cls
-          && (source_stratum != target_stratum);
+    ensures  result.source_stratum != result.target_stratum
+          && result.obstruction_condition.len() > 0;
 
 /// MSFS Proposition 2.3 (corollary) — `Cls(L_Fnd) ≠ L_Abs`.
-/// V3 form: parameterised over the (Cls(L_Fnd) ≃ L_Cls) and
-/// L_Abs strata; ensures clause asserts the inequality.
 @framework(msfs, "MSFS Proposition 2.3 (corollary) — Cls(L_Fnd) ≠ L_Abs")
-public axiom msfs_cls_not_in_l_abs(cls_stratum: Stratum, l_abs_stratum: Stratum) -> Bool
+public axiom msfs_cls_not_in_l_abs(
+    cls_stratum: Stratum,
+    l_abs_stratum: Stratum,
+) -> NonCollapseWitness
     requires cls_stratum == Stratum.L_Cls
           && l_abs_stratum == Stratum.L_Abs
-    ensures  cls_stratum != l_abs_stratum;
+    ensures  result.source_stratum != result.target_stratum
+          && result.obstruction_condition.len() > 0;
 
 // =============================================================================
-// Concrete StrictInclusionWitness instances (M3.B)
+// Concrete StrictInclusionWitness instance & non-vacuity witness
 // =============================================================================
-//
 
-// Three reference witnesses corresponding to the three strict inclusions
-// of MSFS Proposition 2.2 (iii). Each instance is a record-shape
-// `ConcreteStrictInclusionWitness` with the 5 protocol accessors fixed
-// at construction. Smart constructors return them ready for use as
-// `&StrictInclusionWitness` arguments.
-
-/// Concrete record-shape witness implementing `StrictInclusionWitness`.
-/// Drop-in instance for the three MSFS Proposition 2.2 (iii) strict
-/// inclusions; smart constructors below pin the three reference values.
+/// Concrete record-shape witness implementing `StrictInclusionWitness` using
+/// structured membership and exclusion witnesses (zero bare `Bool` fields).
 @derive(Clone)
 public type ConcreteStrictInclusionWitness is {
-    field_exhibitor_identifier: Text,
-    field_outer_stratum_tag: Text,
-    field_inner_stratum_tag: Text,
-    field_exhibitor_in_outer_stratum: Bool,
-    field_exhibitor_not_in_inner_stratum: Bool,
+    exhibitor_id:     Text,
+    outer:            Stratum,
+    inner:            Stratum,
+    outer_membership: StratumMembershipWitness,
+    inner_exclusion:  StratumExclusionWitness,
 };
 
 implement StrictInclusionWitness for ConcreteStrictInclusionWitness {
-    fn exhibitor_identifier(self) -> Text { self.field_exhibitor_identifier.clone() }
-    fn outer_stratum_tag(self) -> Text { self.field_outer_stratum_tag.clone() }
-    fn inner_stratum_tag(self) -> Text { self.field_inner_stratum_tag.clone() }
-    fn exhibitor_in_outer_stratum(self) -> Bool { self.field_exhibitor_in_outer_stratum }
-    fn exhibitor_not_in_inner_stratum(self) -> Bool { self.field_exhibitor_not_in_inner_stratum }
-}
-
-/// **∞-cosmoi witness — L_Cls ⊋ L_Cls_top (M3.B).**
-///
-
-/// Riehl-Verity's ∞-cosmoi satisfy (M1)–(M5) (every meta-classifier
-/// condition) but fail (Max-1) — their classification image is a
-/// strict sub-stack of `M_stack` (they classify (∞, 1)-categorical
-/// structure, not all foundations). Witnesses the strict inclusion
-/// L_Cls ⊋ L_Cls_top.
-public fn infty_cosmoi_no_max1_witness() -> ConcreteStrictInclusionWitness {
-    ConcreteStrictInclusionWitness {
-        field_exhibitor_identifier: "Riehl-Verity ∞-cosmoi",
-        field_outer_stratum_tag: "L_Cls",
-        field_inner_stratum_tag: "L_Cls_top",
-        field_exhibitor_in_outer_stratum: true,
-        field_exhibitor_not_in_inner_stratum: true,
+    fn exhibitor_identifier(self) -> Text { self.exhibitor_id.clone() }
+    fn outer_stratum(self) -> Stratum { self.outer }
+    fn inner_stratum(self) -> Stratum { self.inner }
+    fn outer_stratum_tag(self) -> Text { stratum_tag(self.outer) }
+    fn inner_stratum_tag(self) -> Text { stratum_tag(self.inner) }
+    fn outer_membership_witness(self) -> StratumMembershipWitness {
+        self.outer_membership.clone()
+    }
+    fn inner_exclusion_witness(self) -> StratumExclusionWitness {
+        self.inner_exclusion.clone()
     }
 }
 
+/// **∞-cosmoi witness — `L_Cls ⊋ L_Cls_top`.**
+///
+/// Riehl–Verity's ∞-cosmoi satisfy `(M1)–(M5)` (every meta-classifier
+/// condition) but fail `(Max-1)` — their classification image is a strict
+/// sub-stack of `M_stack` (`(∞, 1)`-categorical structure, not all foundations).
+public fn infty_cosmoi_no_max1_witness() -> ConcreteStrictInclusionWitness {
+    ConcreteStrictInclusionWitness {
+        exhibitor_id: "Riehl-Verity ∞-cosmoi",
+        outer: Stratum.L_Cls,
+        inner: Stratum.L_Cls_top,
+        outer_membership: StratumMembershipWitness {
+            object_id: "Riehl-Verity ∞-cosmoi",
+            stratum: Stratum.L_Cls,
+            satisfied_package: "(M1)-(M5)",
+        },
+        inner_exclusion: StratumExclusionWitness {
+            object_id: "Riehl-Verity ∞-cosmoi",
+            excluded_stratum: Stratum.L_Cls_top,
+            violated_axiom: "(Max-1)",
+        },
+    }
+}
+
+/// Non-vacuity witness showing the `L_Cls ⊋ L_Cls_top` strict-inclusion
+/// preconditions are jointly satisfiable.
+public fn strata_non_vacuity_witness() -> ConcreteStrictInclusionWitness {
+    infty_cosmoi_no_max1_witness()
+}

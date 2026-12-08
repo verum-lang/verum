@@ -29,11 +29,32 @@ impl<'s> CompilationPipeline<'s> {
     /// Process all `theorem`, `lemma`, and `corollary` declarations in
     /// the module.
     pub(super) fn verify_theorem_proofs(&self, module: &Module) -> Result<()> {
+        use crate::phases::contract_verification_diagnostics::ContractVerificationDiagnostic;
         use crate::phases::proof_verification::{
-            ProofVerificationResult, build_refinement_alias_map,
-            verify_proof_body_with_aliases_and_graph,
+            ProofVerificationPolicy, ProofVerificationResult, build_refinement_alias_map,
+            check_theorem_honesty_with_policy, has_draft_admit_attribute,
+            verify_proof_body_with_policy,
         };
+        use verum_diagnostics::Severity;
         use verum_smt::proof_search::{HintsDatabase, ProofSearchEngine};
+        use verum_verification::contract_honesty::{HonestyRule, check_axiom_honesty};
+
+        let opts = self.session.options();
+        let is_strict_verification = opts.is_release()
+            || matches!(
+                opts.verify_strategy,
+                crate::options::VerifyStrategy::Thorough
+                    | crate::options::VerifyStrategy::Certified
+            );
+        let session_draft_mode = opts
+            .cfg_features
+            .iter()
+            .any(|f| matches!(f.as_str(), "draft" | "allow_admits"))
+            || opts
+                .cfg_custom
+                .iter()
+                .any(|(k, v)| k.as_str() == "proof_mode" && v.as_str() == "draft")
+            || has_draft_admit_attribute(module.attributes.as_slice());
 
         // Flatten every nominal refinement alias in this module so
         // downstream `verify_proof_body_with_aliases` can materialise
@@ -194,6 +215,38 @@ impl<'s> CompilationPipeline<'s> {
             .transpose()?;
 
         for item in ordered {
+            if let verum_ast::ItemKind::Axiom(axiom) = &item.kind {
+                // Kernel-discharged bridge axioms carry their soundness proof in
+                // `verum_kernel::dispatch_intrinsic`, not in syntactic clauses.
+                let is_kernel_bridge = axiom
+                    .attributes
+                    .iter()
+                    .any(|a| a.is_named("kernel_discharge") || a.is_named("audit_anchor"));
+                if !is_kernel_bridge {
+                    for violation in check_axiom_honesty(axiom) {
+                        let severity = match violation.rule {
+                            HonestyRule::AssumptionEchoing if !is_strict_verification => {
+                                Severity::Warning
+                            }
+                            _ => Severity::Error,
+                        };
+                        if matches!(severity, Severity::Error) {
+                            failed_count += 1;
+                        }
+                        self.session.emit_diagnostic(
+                            ContractVerificationDiagnostic::honesty_violation(
+                                "axiom",
+                                axiom.name.name.as_str(),
+                                &violation,
+                                axiom.span,
+                                severity,
+                            ),
+                        );
+                    }
+                }
+                continue;
+            }
+
             let (thm, kind_name) = match &item.kind {
                 verum_ast::ItemKind::Theorem(t) => (t, "theorem"),
                 verum_ast::ItemKind::Lemma(t) => (t, "lemma"),
@@ -202,13 +255,90 @@ impl<'s> CompilationPipeline<'s> {
             };
             theorem_count += 1;
 
+            let item_draft =
+                session_draft_mode || has_draft_admit_attribute(thm.attributes.as_slice());
+            let policy = if is_strict_verification && !item_draft {
+                ProofVerificationPolicy::strict()
+            } else if is_strict_verification && item_draft {
+                ProofVerificationPolicy {
+                    allow_admits: true,
+                    ..ProofVerificationPolicy::strict()
+                }
+            } else {
+                ProofVerificationPolicy::draft()
+            };
+
+            let has_unsafe_admit = thm
+                .proof
+                .as_ref()
+                .is_some_and(|body| body.contains_unsafe());
+
             if thm.proof.is_none() {
                 axiom_count += 1;
+                let (hard_violations, warn_violations) =
+                    check_theorem_honesty_with_policy(thm, policy);
+                for v in &warn_violations {
+                    self.session.emit_diagnostic(
+                        ContractVerificationDiagnostic::honesty_violation(
+                            kind_name,
+                            thm.name.name.as_str(),
+                            v,
+                            thm.span,
+                            Severity::Warning,
+                        ),
+                    );
+                }
+                for v in &hard_violations {
+                    failed_count += 1;
+                    self.session.emit_diagnostic(
+                        ContractVerificationDiagnostic::honesty_violation(
+                            kind_name,
+                            thm.name.name.as_str(),
+                            v,
+                            thm.span,
+                            Severity::Error,
+                        ),
+                    );
+                }
                 debug!(
                     "{} '{}' accepted as axiom (no proof body)",
                     kind_name, thm.name.name
                 );
                 continue;
+            }
+
+            // Anti-reward-hacking contract honesty gate (`ARH-001..004`) runs
+            // before proof search / cache lookup so vacuous specifications
+            // cannot pass or poison the closure cache.
+            if !(has_unsafe_admit && policy.allow_admits) {
+                let (hard_violations, warn_violations) =
+                    check_theorem_honesty_with_policy(thm, policy);
+                for v in &warn_violations {
+                    self.session.emit_diagnostic(
+                        ContractVerificationDiagnostic::honesty_violation(
+                            kind_name,
+                            thm.name.name.as_str(),
+                            v,
+                            thm.span,
+                            Severity::Warning,
+                        ),
+                    );
+                }
+                if !hard_violations.is_empty() {
+                    failed_count += 1;
+                    for v in &hard_violations {
+                        self.session.emit_diagnostic(
+                            ContractVerificationDiagnostic::honesty_violation(
+                                kind_name,
+                                thm.name.name.as_str(),
+                                v,
+                                thm.span,
+                                Severity::Error,
+                            ),
+                        );
+                    }
+                    continue;
+                }
             }
 
             debug!(
@@ -229,11 +359,16 @@ impl<'s> CompilationPipeline<'s> {
                     CachedVerdict, ClosureFingerprint, cached_check,
                 };
                 // The module digest also binds the theorem to the source definitions
-                // visible during local reflection and word verification.
+                // visible during local reflection and word verification, plus the
+                // active verification policy so draft admits cannot poison strict builds.
                 let signature_payload = format!(
-                    "module={}|hints={}|{}|requires={:?}|ensures={:?}|prop={:?}",
+                    "module={}|hints={}|policy={}/{}/{}/{}|{}|requires={:?}|ensures={:?}|prop={:?}",
                     module_digest,
                     hint_digest.finalize(),
+                    policy.allow_admits as u8,
+                    policy.enforce_contract_honesty as u8,
+                    policy.reject_assumption_echoing as u8,
+                    policy.reject_ground_arithmetic_vacuity as u8,
                     thm.name.name.as_str(),
                     thm.requires,
                     thm.ensures,
@@ -261,13 +396,14 @@ impl<'s> CompilationPipeline<'s> {
                     // The verify closure: runs the actual SMT engine
                     // and projects its verdict onto CachedVerdict.
                     let verify_start = Instant::now();
-                    match verify_proof_body_with_aliases_and_graph(
+                    match verify_proof_body_with_policy(
                         &mut proof_engine,
                         &smt_ctx,
                         thm,
                         &alias_map,
                         Some(&apply_graph),
                         Some(module),
+                        policy,
                     ) {
                         ProofVerificationResult::Verified(cert) => {
                             let elapsed = verify_start.elapsed().as_millis() as u64;
@@ -341,13 +477,14 @@ impl<'s> CompilationPipeline<'s> {
                 }
                 None => {
                     // No cache configured — run the engine directly.
-                    match verify_proof_body_with_aliases_and_graph(
+                    match verify_proof_body_with_policy(
                         &mut proof_engine,
                         &smt_ctx,
                         thm,
                         &alias_map,
                         Some(&apply_graph),
                         Some(module),
+                        policy,
                     ) {
                         ProofVerificationResult::Verified(cert) => {
                             publish = !cert.has_incomplete_steps();

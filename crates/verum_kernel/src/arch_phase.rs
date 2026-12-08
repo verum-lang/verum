@@ -198,6 +198,24 @@ pub struct PhaseInputs {
     /// depth-1 case; AP-019 catches the deeper variants.
     pub foundation_downgrades:
         Vec<(String, crate::arch::Foundation, crate::arch::Foundation)>,
+    /// Vacuous contracts or tautological theorem/axiom clauses detected in
+    /// the cog (AP-041 input).
+    pub vacuous_contracts: Vec<String>,
+    /// Proof sites that silently admitted or sorried a goal without an
+    /// explicit draft opt-in (AP-042 input).
+    pub silent_admit_leaks: Vec<String>,
+    /// Witness structs or protocols carrying bare `Bool` flags in place of
+    /// constructive proof terms (AP-043 input).
+    pub bare_bool_witness_fields: Vec<String>,
+    /// Specifications or verification gates lacking a non-vacuity witness
+    /// demonstrating satisfiability (AP-044 input).
+    pub missing_non_vacuity_witnesses: Vec<String>,
+    /// Uncertified builtins, intrinsics, or bare axioms relied upon as proof
+    /// authority without kernel verification (AP-045 input).
+    pub uncertified_builtins_or_axioms: Vec<String>,
+    /// Verification claims or test suites lacking a semantic negative control
+    /// proving falsifiability (AP-046 input).
+    pub missing_negative_controls: Vec<String>,
 }
 
 /// Run the phase for a single module with caller-supplied inputs.
@@ -252,6 +270,13 @@ pub fn run_arch_phase_one_with(
     // session arch_shape_registry + arch_transitive DFS resolver.
     ctx.transitive_lifecycle_regressions = inputs.transitive_lifecycle_regressions.clone();
     ctx.foundation_downgrades = inputs.foundation_downgrades.clone();
+    // Proof-honesty & anti-reward-hacking band — AP-041..046 production wiring.
+    ctx.vacuous_contracts = inputs.vacuous_contracts.clone();
+    ctx.silent_admit_leaks = inputs.silent_admit_leaks.clone();
+    ctx.bare_bool_witness_fields = inputs.bare_bool_witness_fields.clone();
+    ctx.missing_non_vacuity_witnesses = inputs.missing_non_vacuity_witnesses.clone();
+    ctx.uncertified_builtins_or_axioms = inputs.uncertified_builtins_or_axioms.clone();
+    ctx.missing_negative_controls = inputs.missing_negative_controls.clone();
 
     let violations = check_all_anti_patterns(&shape_for_checks, &ctx);
 
