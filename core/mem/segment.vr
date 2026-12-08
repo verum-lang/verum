@@ -612,6 +612,42 @@ public fn segment_alloc(thread_id: UInt64) -> Result<&mut MemSegment, SegmentErr
     new_segment(thread_id, SEGMENT_NORMAL)
 }
 
+/// Zero commit mask words and mark slice 0 committed on raw OS-mapped memory.
+unsafe fn init_raw_segment_commit_mask(raw_segment: *mut MemSegment) {
+    let commit_ptr: *mut UInt64 = (&mut (*raw_segment).commit_mask) as *mut UInt64;
+    for i in 0..MASK_WORDS {
+        ptr_write<UInt64>(ptr_offset_mut<UInt64>(commit_ptr, i as ISize), 0 as UInt64);
+    }
+    // Mark slice 0 as committed (header)
+    ptr_write<UInt64>(commit_ptr, 1 as UInt64);
+}
+
+/// Zero purge mask words on raw OS-mapped memory.
+unsafe fn init_raw_segment_purge_mask(raw_segment: *mut MemSegment) {
+    let purge_ptr: *mut UInt64 = (&mut (*raw_segment).purge_mask) as *mut UInt64;
+    for i in 0..MASK_WORDS {
+        ptr_write<UInt64>(ptr_offset_mut<UInt64>(purge_ptr, i as ISize), 0 as UInt64);
+    }
+}
+
+/// Initialize per-slice descriptors on raw OS-mapped memory without a VBC header.
+unsafe fn init_raw_segment_slices(raw_segment: *mut MemSegment) {
+    let slices_ptr: *mut SliceInfo = (&mut (*raw_segment).slices) as *mut SliceInfo;
+    (*slices_ptr).state = SLICE_SPAN_START;
+    (*slices_ptr).span_count = 1 as UInt8;
+    (*slices_ptr).size_class = 0 as UInt8;
+    (*slices_ptr).flags = 0 as UInt8;
+    (*slices_ptr).reserved = 0 as UInt32;
+    for i in 1..SLICES_PER_SEGMENT {
+        let slot: *mut SliceInfo = ptr_offset_mut<SliceInfo>(slices_ptr, i as ISize);
+        (*slot).state = SLICE_FREE;
+        (*slot).span_count = 0 as UInt8;
+        (*slot).size_class = 0 as UInt8;
+        (*slot).flags = 0 as UInt8;
+        (*slot).reserved = 0 as UInt32;
+    }
+}
+
 /// Allocate a fresh mapping of the requested kind before publishing it.
 pub(in core.mem) fn new_segment(thread_id: UInt64, kind: UInt8) -> Result<&mut MemSegment, SegmentError> {
     let ptr = os_alloc_segment()?;
@@ -630,6 +666,11 @@ pub(in core.mem) fn new_segment(thread_id: UInt64, kind: UInt8) -> Result<&mut M
     }
 
     let raw_segment: *mut MemSegment = ptr as *mut MemSegment;
+    unsafe {
+        init_raw_segment_commit_mask(raw_segment);
+        init_raw_segment_purge_mask(raw_segment);
+        init_raw_segment_slices(raw_segment);
+    }
     let segment = unsafe { &mut *raw_segment };
 
     // Initialize segment
@@ -645,43 +686,12 @@ pub(in core.mem) fn new_segment(thread_id: UInt64, kind: UInt8) -> Result<&mut M
     segment.epoch = epoch;
     segment.creation_epoch = epoch as UInt64;
 
-    // Clear masks and mark slice 0 as committed (header) using raw
-    // field-address writes because `raw_segment` is raw OS-mapped memory
-    // with no VBC object header.
-    unsafe {
-        let commit_ptr: *mut UInt64 = (&mut (*raw_segment).commit_mask) as *mut UInt64;
-        let purge_ptr: *mut UInt64 = (&mut (*raw_segment).purge_mask) as *mut UInt64;
-        for i in 0..MASK_WORDS {
-            ptr_write<UInt64>(ptr_offset_mut<UInt64>(commit_ptr, i as ISize), 0 as UInt64);
-            ptr_write<UInt64>(ptr_offset_mut<UInt64>(purge_ptr, i as ISize), 0 as UInt64);
-        }
-        ptr_write<UInt64>(commit_ptr, 1 as UInt64);
-    }
-
     segment.purge_expire = 0;
     segment.last_access = get_monotonic_time();
     segment.next = 0 as *mut MemSegment;
     segment.prev = 0 as *mut MemSegment;
 
     segment.heap_next = 0 as *mut MemSegment;
-
-    // Initialize slice info via raw pointer offsets (headerless OS mapping).
-    unsafe {
-        let slices_ptr: *mut SliceInfo = (&mut (*raw_segment).slices) as *mut SliceInfo;
-        (*slices_ptr).state = SLICE_SPAN_START;
-        (*slices_ptr).span_count = 1 as UInt8;
-        (*slices_ptr).size_class = 0 as UInt8;
-        (*slices_ptr).flags = 0 as UInt8;
-        (*slices_ptr).reserved = 0 as UInt32;
-        for i in 1..SLICES_PER_SEGMENT {
-            let slot: *mut SliceInfo = ptr_offset_mut<SliceInfo>(slices_ptr, i as ISize);
-            (*slot).state = SLICE_FREE;
-            (*slot).span_count = 0 as UInt8;
-            (*slot).size_class = 0 as UInt8;
-            (*slot).flags = 0 as UInt8;
-            (*slot).reserved = 0 as UInt32;
-        }
-    }
 
     // Add to global list
     lock_segments();
