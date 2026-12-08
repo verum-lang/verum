@@ -283,8 +283,10 @@ impl VbcCodegen {
                 if let Some(result) = self.ctx.declared_result_types.get(&expr.span) {
                     return result.clone();
                 }
-                let left_type = nested(left, None)?;
-                let right_type = nested(right, None)?;
+                let left_type = nested(left, None)
+                    .or_else(|| self.refined_primitive_operand_type(left))?;
+                let right_type = nested(right, None)
+                    .or_else(|| self.refined_primitive_operand_type(right))?;
                 let primitive_left = self.expand_declared_alias(left_type.clone())?;
                 let primitive_right = self.expand_declared_alias(right_type.clone())?;
                 // A primitive shift takes its result width from the shifted value.
@@ -323,7 +325,9 @@ impl VbcCodegen {
                 self.bounded_binary_output(&left_type, protocol, member, &right_type)
             }
             ExprKind::Unary { op: UnOp::Not | UnOp::Neg | UnOp::BitNot, expr: operand } => {
-                let operand = self.expand_declared_alias(nested(operand, None)?)?;
+                let operand_ty = nested(operand, None)
+                    .or_else(|| self.refined_primitive_operand_type(operand))?;
+                let operand = self.expand_declared_alias(operand_ty)?;
                 if matches!(&expr.kind, ExprKind::Unary { op: UnOp::Neg, .. })
                     && let Some(method) = self.declared_negation_method(&operand)
                 {
@@ -577,7 +581,7 @@ impl VbcCodegen {
             _ => return None,
         };
         let info = self.ctx.lookup_function_by_id(crate::module::FunctionId(id))?;
-        if info.callable_signature.is_none() {
+        let Some((params, return_type)) = self.declared_call_signature(info) else {
             // The emitted call identifies the declaration. An independent
             // codomain can be exact even when a parameter has a refinement
             // that cannot be represented as a complete function TypeRef.
@@ -597,8 +601,7 @@ impl VbcCodegen {
                 if actual != formal { return None; }
             }
             return self.retained_formal_type(info, descriptor, signature, signature.return_type.as_ref()?);
-        }
-        let TypeRef::Function { params, return_type, .. } = info.callable_signature.as_ref()? else { return None; };
+        };
         if params.len() != usize::from(args.count) { return None; }
         let mut substitution = crate::mono::TypeSubstitution::empty();
         self.bind_source_type_arguments(info, type_args, &mut substitution).ok()?;
@@ -651,8 +654,8 @@ impl VbcCodegen {
         };
         // Layout-only archive returns and unbound slots remain unknown. In
         // particular, CallG's ABI witnesses cannot reconstruct reference layers.
-        if super::constructor_types::fully_bound(return_type, &substitution) {
-            return substitution.apply(return_type).ok();
+        if super::constructor_types::fully_bound(&return_type, &substitution) {
+            return substitution.apply(&return_type).ok();
         }
         // Temporaries such as literal arguments have no lexical binding. For a
         // direct call, independently instantiate the selected source signature
@@ -663,8 +666,8 @@ impl VbcCodegen {
         for (id, witness) in info.type_param_ids.iter().zip(witnesses) {
             substitution.bind(*id, witness.clone());
         }
-        (super::constructor_types::fully_bound(return_type, &substitution)
-            && result == substitution.apply(return_type).ok()?).then_some(result)
+        (super::constructor_types::fully_bound(&return_type, &substitution)
+            && result == substitution.apply(&return_type).ok()?).then_some(result)
     }
 
     pub(super) fn copy_type_is_value(&self, ty: &TypeRef) -> bool {
@@ -685,5 +688,26 @@ impl VbcCodegen {
             | TypeRef::Function { .. } | TypeRef::Rank2Function { .. } => true,
             _ => false,
         }
+    }
+
+    /// Recover the concrete primitive scalar carrier (`Int`, `Float`, `Bool`,
+    /// sized integers) stored in `refinement_storage` for a refined parameter
+    /// when it participates as an operand of a primitive arithmetic, bitwise,
+    /// or logical operator (`n - 1` where `n: Int{>= 1}`). Does NOT expose
+    /// refined carriers for bare parameter forwarding so generic refinement
+    /// checks remain strict.
+    pub(super) fn refined_primitive_operand_type(&self, expr: &Expr) -> Option<TypeRef> {
+        let name = Self::expr_ident_name(Self::normalized_place(expr))?;
+        let binding = self.ctx.lookup_var(&name)?;
+        if binding.kind != super::RegisterKind::Parameter {
+            return None;
+        }
+        let fact = self.ctx.registers.value_uses.active.get(&binding.reg)?;
+        if fact.id != binding.binding_id {
+            return None;
+        }
+        let expanded = self.expand_declared_alias(fact.refinement_storage.as_deref()?.clone())?;
+        matches!(expanded, TypeRef::Concrete(id) if id.is_numeric() || id == crate::types::TypeId::BOOL)
+            .then_some(expanded)
     }
 }

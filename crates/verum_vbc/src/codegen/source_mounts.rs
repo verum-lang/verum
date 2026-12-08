@@ -1161,6 +1161,60 @@ impl VbcCodegen {
         Some(Ok(selected))
     }
 
+    /// Resolve canonical value export targets for a bare name visible in `owner`
+    /// via explicit named mounts, written globs, or the implicit prelude.
+    /// Used by bootstrap import to pull free functions called from inherited
+    /// protocol default bodies (e.g. `core.prelude.assert` -> `core.base.panic.assert`).
+    pub(super) fn bootstrap_scope_value_targets(&self, owner: &str, name: &str) -> Vec<String> {
+        if name.contains('.') {
+            return Vec::new();
+        }
+        let mut results = Vec::new();
+        if let Some(SourceMountBinding::Targets(targets)) = self
+            .source_type_mounts
+            .get(&Text::from(owner))
+            .and_then(|bindings| bindings.get(&Text::from(name)))
+        {
+            for path in targets {
+                for target in self.bootstrap_value_export_targets(path, owner) {
+                    if !results.contains(&target) {
+                        results.push(target);
+                    }
+                }
+            }
+            if !results.is_empty() {
+                return results;
+            }
+        }
+        let Some(scope) = self.source_export_scope(owner) else {
+            return results;
+        };
+        if scope.declarations.get(name).is_some_and(|declarations| {
+            declarations
+                .iter()
+                .any(|d| d.category.namespace() == DeclarationNamespace::Value)
+        }) {
+            return results;
+        }
+        for rank in [GlobOrigin::Written, GlobOrigin::ImplicitPrelude] {
+            for (root, origin) in &scope.lexical_globs {
+                if *origin != rank {
+                    continue;
+                }
+                let path = format!("{}.{name}", root.select(self, owner));
+                for target in self.bootstrap_value_export_targets(&path, owner) {
+                    if !results.contains(&target) {
+                        results.push(target);
+                    }
+                }
+            }
+            if !results.is_empty() {
+                break;
+            }
+        }
+        results
+    }
+
     fn source_glob_value(
         &self, name: &str, owner: &str,
     ) -> Option<super::CodegenResult<SourceValueSelection<'_>>> {

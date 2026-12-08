@@ -1460,6 +1460,38 @@ impl VbcCodegen {
         output(function, None, type_args, args)
     }
 
+    /// Return `(params, return_type)` for a direct call declaration.
+    /// Non-contextual callables supply `function.callable_signature`; contextual
+    /// (`using [...]`) non-generator callables intentionally omit first-class
+    /// `callable_signature` (so archive-local `ContextRef`s never leak into
+    /// function values) but retain complete `semantic_params` and `semantic_return`
+    /// on their declared descriptor for direct call-site typing.
+    pub(super) fn declared_call_signature(
+        &self,
+        function: &FunctionInfo,
+    ) -> Option<(Vec<TypeRef>, TypeRef)> {
+        if let Some(TypeRef::Function { params, return_type, .. }) =
+            function.callable_signature.as_ref()
+        {
+            return Some((params.clone(), (**return_type).clone()));
+        }
+        if function.is_generator || function.contexts.is_empty() {
+            return None;
+        }
+        let descriptor = self.declared_callable_descriptors.get(&function.id)?;
+        if descriptor.is_generator || descriptor.contexts.is_empty() {
+            return None;
+        }
+        let return_type = descriptor.semantic_return.as_ref()?.clone();
+        let params: Vec<TypeRef> = descriptor
+            .semantic_params
+            .as_ref()?
+            .iter()
+            .map(Clone::clone)
+            .collect::<Option<_>>()?;
+        Some((params, return_type))
+    }
+
     pub(super) fn source_call_result(
         &self,
         function: &FunctionInfo,
@@ -1469,18 +1501,18 @@ impl VbcCodegen {
         expected: Option<&TypeRef>,
         depth: usize,
     ) -> Option<TypeRef> {
-        let TypeRef::Function { return_type, .. } = function.callable_signature.as_ref()? else { return None; };
+        let (_, return_type) = self.declared_call_signature(function)?;
         let bindings = self.source_call_bindings(function, receiver, type_args, args, expected, depth)?;
-        fully_bound(return_type, &bindings).then(|| bindings.apply(return_type).ok()).flatten()
+        fully_bound(&return_type, &bindings).then(|| bindings.apply(&return_type).ok()).flatten()
     }
 
     pub(super) fn source_call_bindings(
         &self, function: &FunctionInfo, receiver: Option<&TypeRef>,
         type_args: &[verum_ast::ty::GenericArg], args: &[Expr], expected: Option<&TypeRef>, depth: usize,
     ) -> Option<TypeSubstitution> {
-        let TypeRef::Function { params, return_type, .. } = function.callable_signature.as_ref()? else { return None; };
-        self.bind_source_call_operands(function, params, receiver, type_args, args,
-            expected.map(|expected| (return_type.as_ref(), expected)), depth)
+        let (params, return_type) = self.declared_call_signature(function)?;
+        self.bind_source_call_operands(function, &params, receiver, type_args, args,
+            expected.map(|expected| (&return_type, expected)), depth)
     }
 
     pub(super) fn bind_source_call_operands(

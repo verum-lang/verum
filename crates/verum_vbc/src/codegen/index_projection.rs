@@ -131,11 +131,41 @@ impl VbcCodegen {
                     .or_else(|| self.ctx.lookup_qualified_function(&key));
                 return Ok(function.map(|function| DeclaredReceiverMethod::Function(function, owner)));
             }
-            let Some(descriptor) = owner.base_type_id().and_then(|id| self.type_by_id(id)) else {
+            let Some(owner_id) = owner.base_type_id() else {
+                return Ok(None);
+            };
+            let Some(descriptor) = self.type_by_id(owner_id) else {
                 return Ok(None);
             };
             let Some(name) = self.type_declaration_identity(descriptor) else { return Ok(None); };
-            if let Some(key) = self.registered_receiver_method(&name, method) {
+            let resolved_key = self.registered_receiver_method(&name, method).or_else(|| {
+                if !owner_id.is_builtin() {
+                    return None;
+                }
+                // Built-in scalars (Int, Float, Bool, ...) can acquire local
+                // impl carriers (e.g. `core.text.format.Int`) that shadow
+                // `core.base.primitives.Int` in `type_index`. Probe every
+                // primitive carrier sharing this built-in `TypeId`, then the
+                // canonical scalar spelling.
+                for other in &self.types {
+                    if other.id != owner_id || other.kind != crate::types::TypeKind::Primitive {
+                        continue;
+                    }
+                    let Some(other_name) = self.type_declaration_identity(other) else {
+                        continue;
+                    };
+                    if other_name == name {
+                        continue;
+                    }
+                    if let Some(found) = self.registered_receiver_method(&other_name, method) {
+                        return Some(found);
+                    }
+                }
+                owner_id
+                    .well_known_name()
+                    .and_then(|scalar| self.registered_receiver_method(scalar, method))
+            });
+            if let Some(key) = resolved_key {
                 if let Some(application) = self.applied_receiver_method(&key, &owner, call, false)? {
                     return Ok(Some(DeclaredReceiverMethod::Application(application)));
                 }

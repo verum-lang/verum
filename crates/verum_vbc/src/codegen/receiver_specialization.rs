@@ -45,54 +45,86 @@ impl VbcCodegen {
         let mut selected: Option<(crate::module::FunctionId, String)> = None;
         let mut declared = false;
         for catalogue in self.types.iter().filter(|catalogue| catalogue.structural_method_kind() == Some(kind)) {
-            let Some(owner) = self.type_declaration_identity(catalogue) else {
-                continue;
-            };
-            // A synthesized structural catalogue can be registered under its
-            // local name. It may supply a method only while that name still
-            // denotes this exact descriptor in the caller's type table.
-            let key = self.registered_receiver_method(&owner, method).or_else(|| {
-                let name = self.ctx.strings.get(catalogue.name.0 as usize)?;
-                if self.type_name_to_id.get(name.as_str()) != Some(&catalogue.id) {
-                    return None;
+            let mut candidate_keys = Vec::new();
+            if let Some(owner) = self.type_declaration_identity(catalogue) {
+                // A synthesized structural catalogue can be registered under its
+                // local name. It may supply a method only while that name still
+                // denotes this exact descriptor in the caller's type table.
+                if let Some(key) = self.registered_receiver_method(&owner, method).or_else(|| {
+                    let name = self.ctx.strings.get(catalogue.name.0 as usize)?;
+                    if self.type_name_to_id.get(name.as_str()) != Some(&catalogue.id) {
+                        return None;
+                    }
+                    self.registered_receiver_method(name, method)
+                }) {
+                    candidate_keys.push(key);
                 }
-                self.registered_receiver_method(name, method)
-            });
-            let Some(key) = key else { continue };
-            let specialized = self.receiver_specialization(&key, Some(actual), arity, None)?;
-            let Some(function) = specialized.or_else(|| self.ctx.lookup_qualified_function(&key))
-            else {
-                continue;
-            };
-            declared = true;
-            if function.param_count != arity || !self.has_declared_method_receiver(function)? {
-                continue;
             }
-            let Some(pattern) = self
-                .ctx
-                .semantic_fn_params
-                .get(&function.id)
-                .and_then(|parameters| parameters.first()?.as_ref())
-            else {
-                return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
-                    format!("missing structural receiver declaration for {key}"),
-                )));
-            };
-            if !crate::mono::match_declared_types(
-                pointee(pattern),
-                actual,
-                &mut crate::mono::TypeSubstitution::empty(),
-            ) {
-                continue;
+            // Structural targets (`[T]`, `[T; N]`, tuples) may have impls
+            // across multiple stdlib modules (e.g. `core.collections.slice.Slice.iter`),
+            // while the catalogue descriptor carries a single `origin_module`.
+            // When the catalogue's own owner misses, consult declared base keys
+            // (deduped before `#implN` so `receiver_specialization` still orders
+            // inherent vs protocol siblings cleanly).
+            if candidate_keys.is_empty() {
+                for descriptor in self.declared_callable_descriptors.values() {
+                    if descriptor.parent_type != Some(catalogue.id) {
+                        continue;
+                    }
+                    let Some(identity) = &descriptor.declaration_identity else {
+                        continue;
+                    };
+                    if identity.lexical_parent.is_some()
+                        || self.ctx.strings.get(identity.source_name.0 as usize).map(String::as_str)
+                            != Some(method)
+                    {
+                        continue;
+                    }
+                    if let Some(key) = self.declared_callable_name(descriptor.id) {
+                        let key = key.as_str();
+                        let base = key.split_once("#impl").map_or(key, |(prefix, _)| prefix);
+                        if !candidate_keys.iter().any(|existing| existing == base) {
+                            candidate_keys.push(base.to_owned());
+                        }
+                    }
+                }
             }
-            if selected.as_ref().is_some_and(|(id, _)| *id != function.id) {
-                return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
-                    format!(
-                        "receiver {actual:?} does not select a unique implementation of {method}"
-                    ),
-                )));
+            for key in candidate_keys {
+                let specialized = self.receiver_specialization(&key, Some(actual), arity, None)?;
+                let Some(function) = specialized.or_else(|| self.ctx.lookup_qualified_function(&key))
+                else {
+                    continue;
+                };
+                declared = true;
+                if function.param_count != arity || !self.has_declared_method_receiver(function)? {
+                    continue;
+                }
+                let Some(pattern) = self
+                    .ctx
+                    .semantic_fn_params
+                    .get(&function.id)
+                    .and_then(|parameters| parameters.first()?.as_ref())
+                else {
+                    return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                        format!("missing structural receiver declaration for {key}"),
+                    )));
+                };
+                if !crate::mono::match_declared_types(
+                    pointee(pattern),
+                    actual,
+                    &mut crate::mono::TypeSubstitution::empty(),
+                ) {
+                    continue;
+                }
+                if selected.as_ref().is_some_and(|(id, _)| *id != function.id) {
+                    return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                        format!(
+                            "receiver {actual:?} does not select a unique implementation of {method}"
+                        ),
+                    )));
+                }
+                selected = Some((function.id, key));
             }
-            selected = Some((function.id, key));
         }
         if declared && selected.is_none() {
             return Err(CodegenError::new(CodegenErrorKind::InvalidSourceSignature(

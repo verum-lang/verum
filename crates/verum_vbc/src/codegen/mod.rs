@@ -3935,16 +3935,19 @@ impl VbcCodegen {
         self.compile_default_methods_with_policy(ItemFailurePolicy::Strict)
     }
 
-    /// Compile inherited bodies with the same failure policy as explicit bodies.
-    pub fn compile_default_methods_with_policy(
+    /// Register deferred inherited protocol default signatures (and optionally
+    /// blanket rows) without compiling their bodies.
+    pub(super) fn register_pending_default_methods(
         &mut self,
-        policy: ItemFailurePolicy,
+        include_blankets: bool,
     ) -> CodegenResult<()> {
         // T0701: late-register the deferred default-method
         // materialisations FIRST — the whole collect phase has run, so
         // every explicit impl body already owns its unsuffixed slot
         // and a default only fills slots that are still empty.
-        self.select_blanket_rows()?;
+        if include_blankets {
+            self.select_blanket_rows()?;
+        }
         let mut deferred = std::mem::take(&mut self.pending_default_registrations);
         // Preserve ordinary method linkage for direct implementations. Qualified
         // blanket slots can then register a distinct sibling with the same name.
@@ -3973,6 +3976,7 @@ impl VbcCodegen {
             // its declaring protocol owns that body's associated equations
             // and telescope. Selection is independent of source item order.
             if superseded { continue; }
+            if !include_blankets && method.blanket_row.is_some() { continue; }
             let default_func = &method.function;
             let type_name = &method.receiver_name;
             let full_method_name = Self::impl_method_key(
@@ -4020,7 +4024,18 @@ impl VbcCodegen {
         }
 
         self.bind_deferred_protocol_slots();
-        self.attach_blanket_rows()?;
+        if include_blankets {
+            self.attach_blanket_rows()?;
+        }
+        Ok(())
+    }
+
+    /// Compile inherited bodies with the same failure policy as explicit bodies.
+    pub fn compile_default_methods_with_policy(
+        &mut self,
+        policy: ItemFailurePolicy,
+    ) -> CodegenResult<()> {
+        self.register_pending_default_methods(true)?;
 
         // Take ownership of pending methods to avoid borrow conflicts
         let pending = std::mem::take(&mut self.pending_default_methods);
@@ -10675,15 +10690,23 @@ impl VbcCodegen {
             }
         };
         // The root has no qualified module spelling, but is still a source
-        // declaration scope. Recollection must reuse its own arity-owned ID.
+        // declaration scope. Recollection must reuse its own arity-owned ID,
+        // never a Stage-1..5 forward stub ID that a bootstrap pass may have
+        // left in scope.
         let reuse_id = if self.nested_function_scope.is_empty() {
-            self.ctx.lookup_declared_function_with_arity(&name, arity)
-                .map(|info| info.id).or(reuse_id)
+            self.ctx
+                .lookup_declared_function_with_arity(&name, arity)
+                .filter(|info| !crate::stub_ranges::is_stub_id(info.id.0))
+                .map(|info| info.id)
+                .or(reuse_id)
         } else if let Some(parent_id) = self.current_source_callable_parent {
             self.lookup_direct_nested_callable(parent_id, &base_name, arity)
+                .filter(|(_, info)| !crate::stub_ranges::is_stub_id(info.id.0))
                 .map(|(_, info)| info.id)
                 .or(reuse_id)
-        } else { reuse_id };
+        } else {
+            reuse_id
+        };
         let id = match reuse_id {
             Some(existing) => existing,
             None => {
@@ -18838,7 +18861,10 @@ impl VbcCodegen {
         });
         self.ctx.function_return_declaration = match func_info.callable_signature.as_ref() {
             Some(crate::types::TypeRef::Function { return_type, .. }) => Some((**return_type).clone()),
-            _ => None,
+            _ => self
+                .declared_callable_descriptors
+                .get(&func_info.id)
+                .and_then(|descriptor| descriptor.semantic_return.clone()),
         };
         // Inner generics of the return type drive variant disambiguation
         // for `Err(InnerVariant(...))` inside `Result<_, E>` returners
@@ -19707,18 +19733,8 @@ impl VbcCodegen {
         // built-in type; an unresolved name (e.g. impl target is
         // a generic parameter or a trait object) leaves
         // `parent_type` at None, which is the correct fallback.
-        if let Some(type_name) = impl_type_name {
-            descriptor.parent_type = match &self.current_impl_receiver {
-                Some(receiver) => match receiver.ty.structural_receiver_kind() {
-                    Some(kind) => self.declared_callable_descriptors.get(&func_info.id)
-                        .and_then(|declaration| declaration.parent_type)
-                        .filter(|parent| self.type_by_id(*parent).and_then(|catalogue| catalogue.structural_method_kind()) == Some(kind)),
-                    None => receiver.ty.base_type_id(),
-                },
-                None => self.type_name_to_id.get(type_name.as_str()).copied()
-                    .or_else(|| self.get_well_known_type_id(type_name)),
-            };
-        }
+        descriptor.parent_type =
+            self.resolve_callable_parent_type(impl_type_name.map(String::as_str), func_info.id);
         // Set return type from function info (default is UNIT)
         if let Some(ref ret_type) = func_info.return_type {
             descriptor.return_type = ret_type.clone();
@@ -19824,114 +19840,20 @@ impl VbcCodegen {
         let fixed_opcode = func_info.intrinsic_name.as_deref().and_then(crate::intrinsics::lookup_intrinsic)
             .is_some_and(|info| info.intrinsic.opcode_signature().is_some());
         for ((param_name, is_mut), param) in params_with_mutability.iter().zip(func.params.iter()) {
-            use verum_ast::FunctionParamKind;
-            use crate::types::{CbgrTier, Mutability};
-            let type_ref = match &param.kind {
-                FunctionParamKind::Regular { ty, .. } if fixed_opcode => {
-                    self.resolve_signature_type_ref(ty, &render_generic_param_map)?
-                }
-                FunctionParamKind::Regular { ty, .. } => {
-                    let resolved = self.resolve_field_type_ref(ty, &render_generic_param_map)?;
-                    // **Closure expected-return-type plumbing (#26 residual).**
-                    // When the user wrote `f: F` and the function declares
-                    // `F: fn(...) -> X`, the resolved TypeRef is
-                    // `TypeRef::Generic(F)` — losing the fn-bound shape at the
-                    // archive boundary.  Substitute with the bound's
-                    // `TypeRef::Function` so user-side codegen reading the
-                    // archive can recover the closure-arg's return-type
-                    // simple-name via
-                    // `archive_ctx_loader::extract_closure_return_type_from_typeref`
-                    // and drive the call-site disambig push for closure
-                    // arguments.  No-op when the param isn't a generic-param
-                    // path or when the generic carries no fn bound.
-                    let resolved = self.substitute_fn_bound_for_generic(resolved, ty, func, &render_generic_param_map)?;
-                    // task #41: a scalar `&T` param keeps TypeRef::Reference so the
-                    // AOT can deref a lone `&scalar` comparison operand (the
-                    // interpreter auto-derefs the CBGR-ref at CmpI/CmpG runtime; the
-                    // AOT otherwise stores it as a raw pointer indistinguishable from
-                    // an Int). `resolve_field_type_ref` strips the ref, so re-wrap
-                    // scalars here — PARAMS only, not struct fields.
-                    let should_wrap_ref = if matches!(&ty.kind, verum_ast::ty::TypeKind::Reference { .. }) {
-                        match &resolved {
-                            // Concrete scalar `&Int`/`&Float`/… — deref directly.
-                            TypeRef::Concrete(tid) => matches!(
-                                *tid,
-                                TypeId::INT
-                                    | TypeId::FLOAT
-                                    | TypeId::BOOL
-                                    | TypeId::U8
-                                    | TypeId::I8
-                                    | TypeId::U16
-                                    | TypeId::I16
-                                    | TypeId::U32
-                                    | TypeId::I32
-                                    | TypeId::U64
-                                    | TypeId::F32
-                            ),
-                            // Bare generic `&T`: mono/substitution.rs `apply` recurses
-                            // into the Reference wrapper (→ Reference{Concrete}), and
-                            // the AOT param-mark gates on a scalar inner — so only
-                            // scalar instantiations (e.g. Deque<Int>.contains(&value))
-                            // are derefed; T=struct/List stay unmarked & unaffected.
-                            TypeRef::Generic(_) => true,
-                            _ => false,
-                        }
-                    } else {
-                        false
-                    };
-                    if should_wrap_ref {
-                        TypeRef::reference(resolved, Mutability::Immutable, CbgrTier::default())
-                    } else {
-                        resolved
-                    }
-                }
-                FunctionParamKind::SelfRef | FunctionParamKind::SelfRefMut => TypeRef::Reference {
-                    inner: Box::new(self_type_ref.clone()),
-                    mutability: if matches!(param.kind, FunctionParamKind::SelfRefMut) {
-                        Mutability::Mutable
-                    } else {
-                        Mutability::Immutable
-                    },
-                    tier: CbgrTier::Tier0,
-                },
-                FunctionParamKind::SelfRefChecked | FunctionParamKind::SelfRefCheckedMut => TypeRef::Reference {
-                    inner: Box::new(self_type_ref.clone()),
-                    mutability: if matches!(param.kind, FunctionParamKind::SelfRefCheckedMut) {
-                        Mutability::Mutable
-                    } else {
-                        Mutability::Immutable
-                    },
-                    tier: CbgrTier::Tier1,
-                },
-                FunctionParamKind::SelfRefUnsafe | FunctionParamKind::SelfRefUnsafeMut => TypeRef::Reference {
-                    inner: Box::new(self_type_ref.clone()),
-                    mutability: if matches!(param.kind, FunctionParamKind::SelfRefUnsafeMut) {
-                        Mutability::Mutable
-                    } else {
-                        Mutability::Immutable
-                    },
-                    tier: CbgrTier::Tier2,
-                },
-                FunctionParamKind::SelfValue
-                | FunctionParamKind::SelfValueMut
-                | FunctionParamKind::SelfOwn
-                | FunctionParamKind::SelfOwnMut => self_type_ref.clone(),
-            };
+            let type_ref = self.resolve_descriptor_param_type_ref(
+                param,
+                func,
+                &render_generic_param_map,
+                &self_type_ref,
+                fixed_opcode,
+            )?;
             let param_name_id = StringId(self.intern_string(param_name));
             // BAKED-DEFAULT-ARG-1: carry literal defaults through the
             // (previously dormant) descriptor channel.
             let default = self.param_default_const_id(param, &type_ref)?;
             // Preserve the source receiver even when its implementation target
             // or ABI carrier cannot distinguish a copy from an exclusive borrow.
-            let type_name = match &param.kind {
-                FunctionParamKind::Regular { ty, .. } => self
-                    .extract_type_name_at(ty, false)
-                    .map(|n| StringId(self.intern_string(&n)))
-                    .unwrap_or(StringId::EMPTY),
-                kind => kind.receiver_type_spelling()
-                    .map(|ty| StringId(self.intern_string(ty)))
-                    .unwrap_or(StringId::EMPTY),
-            };
+            let type_name = self.resolve_descriptor_param_type_name(param);
             descriptor.params.push(ParamDescriptor {
                 name: param_name_id,
                 type_ref,
@@ -19946,16 +19868,13 @@ impl VbcCodegen {
         // `-> Result<T, E>`) preserve param refs as
         // TypeRef::Generic(idx) instead of degrading to
         // TypeRef::Concrete(PTR).
-        if let verum_common::Maybe::Some(ref ret_ty_ast) = func.return_type {
-            let resolved_return = self.resolve_callable_result_type(
-                ret_ty_ast, &render_generic_param_map, func_info.intrinsic_name.as_deref(),
-            )?;
-            descriptor.return_type = resolved_return;
-        } else if let Some(result) = descriptor.semantic_return.clone() {
-            // The completed source body supplies both the semantic contract and
-            // its executable result carrier. ABI defaults cannot supply either.
-            descriptor.return_type = result;
-        }
+        descriptor.return_type = self.resolve_descriptor_return_type(
+            func,
+            &render_generic_param_map,
+            func_info.intrinsic_name.as_deref(),
+            descriptor.semantic_return.as_ref(),
+            func_info.return_type.as_ref(),
+        )?;
 
         // Extract optimization hints from AST attributes (@inline, @cold, @hot, etc.)
         descriptor.optimization_hints = self.extract_optimization_hints(func);
@@ -21139,7 +21058,23 @@ impl VbcCodegen {
         if ty.source_declaration.is_some() {
             self.source_declaration_slots.insert(self.types.len());
         }
-        self.type_index.insert(ty.id.0, self.types.len());
+        let keep_canonical_scalar = ty.id.is_builtin()
+            && ty.kind == crate::types::TypeKind::Primitive
+            && self
+                .type_index
+                .get(&ty.id.0)
+                .and_then(|&idx| self.types.get(idx))
+                .is_some_and(|existing| {
+                    existing.id == ty.id
+                        && existing.kind == crate::types::TypeKind::Primitive
+                        && self.ctx.strings.get(existing.name.0 as usize).map(String::as_str)
+                            == ty.id.well_known_name()
+                        && self.ctx.strings.get(ty.name.0 as usize).map(String::as_str)
+                            != ty.id.well_known_name()
+                });
+        if !keep_canonical_scalar {
+            self.type_index.insert(ty.id.0, self.types.len());
+        }
         // The ONLY `self.types.push` in the crate — everything else goes
         // through this function, which is what keeps the index warm.
         self.types.push(ty);

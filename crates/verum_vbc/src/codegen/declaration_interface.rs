@@ -28,7 +28,9 @@ impl VbcCodegen {
         sources: &[(&str, &Module)],
     ) -> CodegenResult<VbcModule> {
         self.collecting_declaration_interface = true;
-        let collected = self.collect_owned_unit_declarations(sources);
+        let collected = self
+            .collect_owned_unit_declarations(sources)
+            .and_then(|()| self.register_pending_default_methods(false));
         self.collecting_declaration_interface = false;
         collected?;
         let mut module = self.build_module()?;
@@ -40,6 +42,179 @@ impl VbcCodegen {
             function.value_uses = None;
         }
         Ok(module)
+    }
+
+    pub(super) fn resolve_callable_parent_type(
+        &self,
+        parent: Option<&str>,
+        func_id: crate::module::FunctionId,
+    ) -> Option<TypeId> {
+        let name = parent?;
+        match &self.current_impl_receiver {
+            Some(receiver) => match receiver.ty.structural_receiver_kind() {
+                Some(kind) => self
+                    .declared_callable_descriptors
+                    .get(&func_id)
+                    .and_then(|declaration| declaration.parent_type)
+                    .filter(|parent| {
+                        self.type_by_id(*parent)
+                            .and_then(|catalogue| catalogue.structural_method_kind())
+                            == Some(kind)
+                    })
+                    .or_else(|| {
+                        let owner = self
+                            .ctx
+                            .current_source_module
+                            .as_deref()
+                            .unwrap_or(&self.config.module_name);
+                        self.nominal_type_id(&format!("{owner}.{name}"))
+                            .or_else(|| self.nominal_type_id(name))
+                            .filter(|parent| {
+                                self.type_by_id(*parent)
+                                    .and_then(|catalogue| catalogue.structural_method_kind())
+                                    == Some(kind)
+                            })
+                    }),
+                None => receiver.ty.base_type_id(),
+            },
+            None => self
+                .type_name_to_id
+                .get(name)
+                .copied()
+                .or_else(|| self.get_well_known_type_id(name))
+                .or_else(|| {
+                    let owner = self
+                        .ctx
+                        .current_source_module
+                        .as_deref()
+                        .unwrap_or(&self.config.module_name);
+                    self.nominal_type_id(&format!("{owner}.{name}"))
+                        .or_else(|| self.nominal_type_id(name))
+                }),
+        }
+    }
+
+    pub(super) fn resolve_descriptor_param_type_ref(
+        &self,
+        param: &verum_ast::FunctionParam,
+        func: &FunctionDecl,
+        render_generic_param_map: &std::collections::HashMap<String, u16>,
+        self_type_ref: &TypeRef,
+        fixed_opcode: bool,
+    ) -> CodegenResult<TypeRef> {
+        use crate::types::{CbgrTier, Mutability};
+        match &param.kind {
+            FunctionParamKind::Regular { ty, .. } if fixed_opcode => {
+                self.resolve_signature_type_ref(ty, render_generic_param_map)
+            }
+            FunctionParamKind::Regular { ty, .. } => {
+                let resolved = self.resolve_field_type_ref(ty, render_generic_param_map)?;
+                let resolved = self.substitute_fn_bound_for_generic(
+                    resolved,
+                    ty,
+                    func,
+                    render_generic_param_map,
+                )?;
+                let should_wrap_ref =
+                    if matches!(&ty.kind, verum_ast::ty::TypeKind::Reference { .. }) {
+                        match &resolved {
+                            TypeRef::Concrete(tid) => matches!(
+                                *tid,
+                                TypeId::INT
+                                    | TypeId::FLOAT
+                                    | TypeId::BOOL
+                                    | TypeId::U8
+                                    | TypeId::I8
+                                    | TypeId::U16
+                                    | TypeId::I16
+                                    | TypeId::U32
+                                    | TypeId::I32
+                                    | TypeId::U64
+                                    | TypeId::F32
+                            ),
+                            TypeRef::Generic(_) => true,
+                            _ => false,
+                        }
+                    } else {
+                        false
+                    };
+                Ok(if should_wrap_ref {
+                    TypeRef::reference(resolved, Mutability::Immutable, CbgrTier::default())
+                } else {
+                    resolved
+                })
+            }
+            FunctionParamKind::SelfRef | FunctionParamKind::SelfRefMut => Ok(TypeRef::Reference {
+                inner: Box::new(self_type_ref.clone()),
+                mutability: if matches!(param.kind, FunctionParamKind::SelfRefMut) {
+                    Mutability::Mutable
+                } else {
+                    Mutability::Immutable
+                },
+                tier: CbgrTier::Tier0,
+            }),
+            FunctionParamKind::SelfRefChecked | FunctionParamKind::SelfRefCheckedMut => {
+                Ok(TypeRef::Reference {
+                    inner: Box::new(self_type_ref.clone()),
+                    mutability: if matches!(param.kind, FunctionParamKind::SelfRefCheckedMut) {
+                        Mutability::Mutable
+                    } else {
+                        Mutability::Immutable
+                    },
+                    tier: CbgrTier::Tier1,
+                })
+            }
+            FunctionParamKind::SelfRefUnsafe | FunctionParamKind::SelfRefUnsafeMut => {
+                Ok(TypeRef::Reference {
+                    inner: Box::new(self_type_ref.clone()),
+                    mutability: if matches!(param.kind, FunctionParamKind::SelfRefUnsafeMut) {
+                        Mutability::Mutable
+                    } else {
+                        Mutability::Immutable
+                    },
+                    tier: CbgrTier::Tier2,
+                })
+            }
+            FunctionParamKind::SelfValue
+            | FunctionParamKind::SelfValueMut
+            | FunctionParamKind::SelfOwn
+            | FunctionParamKind::SelfOwnMut => Ok(self_type_ref.clone()),
+        }
+    }
+
+    pub(super) fn resolve_descriptor_param_type_name(
+        &mut self,
+        param: &verum_ast::FunctionParam,
+    ) -> StringId {
+        match &param.kind {
+            FunctionParamKind::Regular { ty, .. } => self
+                .extract_type_name_at(ty, false)
+                .map(|n| StringId(self.intern_string(&n)))
+                .unwrap_or(StringId::EMPTY),
+            kind => kind
+                .receiver_type_spelling()
+                .map(|ty| StringId(self.intern_string(ty)))
+                .unwrap_or(StringId::EMPTY),
+        }
+    }
+
+    pub(super) fn resolve_descriptor_return_type(
+        &self,
+        func: &FunctionDecl,
+        render_generic_param_map: &std::collections::HashMap<String, u16>,
+        intrinsic_name: Option<&str>,
+        semantic_return: Option<&TypeRef>,
+        fallback: Option<&TypeRef>,
+    ) -> CodegenResult<TypeRef> {
+        if let verum_common::Maybe::Some(ref ret_ty_ast) = func.return_type {
+            self.resolve_callable_result_type(ret_ty_ast, render_generic_param_map, intrinsic_name)
+        } else if let Some(result) = semantic_return {
+            Ok(result.clone())
+        } else if let Some(ret_type) = fallback {
+            Ok(ret_type.clone())
+        } else {
+            Ok(TypeRef::Concrete(TypeId::UNIT))
+        }
     }
 
     pub(super) fn capture_declaration_interface(
@@ -68,72 +243,80 @@ impl VbcCodegen {
         descriptor.has_source_body = info.has_source_body;
         descriptor.source_definition = self.callable_source_definition(source, self.current_source_callable_parent)?;
         descriptor.source_receiver = parent.and(self.current_impl_receiver.as_ref()).filter(|receiver| receiver.semantic).map(|receiver| receiver.ty.clone());
-        descriptor.parent_type = parent.and_then(|name| {
-            let owner = self
+        let saved_impl = if let Some(parent_name) = parent {
+            Some(self.ctx.current_impl_type_name.replace(parent_name.to_owned()))
+        } else {
+            None
+        };
+        let result = (|| -> CodegenResult<()> {
+            descriptor.parent_type = self.resolve_callable_parent_type(parent, info.id);
+            descriptor.type_params = self.declared_callable_type_parameters(source, dense, shadow)?;
+            descriptor.is_generic = !descriptor.type_params.is_empty();
+            descriptor.explicit_type_param_ids = Self::explicit_generic_param_ids(source, dense, shadow);
+            let declared_ids: List<_> = descriptor.type_params.iter().map(|p| p.id).collect();
+            descriptor.return_type_name = info
+                .return_type_name
+                .as_ref()
+                .map(|name| StringId(self.intern_string(name)));
+            descriptor.semantic_return = self.source_semantic_result(source, &scope, &declared_ids);
+            descriptor.return_type = self.resolve_descriptor_return_type(
+                source,
+                &scope,
+                info.intrinsic_name.as_deref(),
+                descriptor.semantic_return.as_ref(),
+                info.return_type.as_ref(),
+            )?;
+            let semantic = self
                 .ctx
-                .current_source_module
+                .semantic_fn_params
+                .get(&info.id)
+                .cloned()
+                .unwrap_or_else(|| (0..source.params.len()).map(|_| None).collect());
+            descriptor.semantic_params = Some(semantic);
+            let parent_tid: TypeId = parent
+                .and_then(|n| self.type_name_to_id.get(n).copied())
+                .or_else(|| parent.and_then(|n| self.get_well_known_type_id(n)))
+                .unwrap_or(TypeId::UNIT);
+            let self_type_ref = self
+                .impl_self_type_ref(dense)
+                .unwrap_or(TypeRef::Concrete(parent_tid));
+            let fixed_opcode = info
+                .intrinsic_name
                 .as_deref()
-                .unwrap_or(&self.config.module_name);
-            self.nominal_type_id(&format!("{owner}.{name}"))
-                .or_else(|| self.nominal_type_id(name))
-        });
-        descriptor.return_type = source
-            .return_type
-            .as_ref()
-            .and_then(|ty| self.semantic_formal_type(ty, &scope, &info.type_param_ids))
-            .or_else(|| info.return_type.clone())
-            .unwrap_or(TypeRef::Concrete(TypeId::UNIT));
-        descriptor.return_type_name = info
-            .return_type_name
-            .as_ref()
-            .map(|name| StringId(self.intern_string(name)));
-        descriptor.explicit_type_param_ids = info.explicit_type_param_ids.clone();
-        descriptor.semantic_return = self.source_semantic_result(source, &scope, &info.type_param_ids);
-        let semantic = self
-            .ctx
-            .semantic_fn_params
-            .get(&info.id)
-            .cloned()
-            .unwrap_or_else(|| (0..source.params.len()).map(|_| None).collect());
-        descriptor.semantic_params = Some(semantic.clone());
-        for (index, parameter) in source.params.iter().enumerate() {
-            let declared = match &parameter.kind {
-                FunctionParamKind::Regular { ty, .. } => Some(ty),
-                _ => None,
-            };
-            let resolved = match semantic[index].clone() {
-                Some(ty) => ty,
-                None => declared.map(|ty| self.resolve_field_type_ref(ty, &scope)).transpose()?
-                    .unwrap_or(TypeRef::Concrete(TypeId::UNIT)),
-            };
-            // The declaration interface carries the same callable bound as
-            // ordinary body compilation; the semantic slot still names O.
-            let type_ref = match declared {
-                Some(ty) => self.substitute_fn_bound_for_generic(resolved, ty, source, &scope)?,
-                None => resolved,
-            };
-            let default = self.param_default_const_id(parameter, &type_ref)?;
-            descriptor.params.push(ParamDescriptor {
-                name: StringId(self.intern_string(&info.param_names[index])),
-                type_ref,
-                type_name: declared
-                    .map(|ty| {
-                        let name = Self::render_scheme_type_name(ty, false, &|path| self.declared_dyn_path(path));
-                        StringId(self.intern_string(&name))
-                    })
-                    .or_else(|| {
-                        parameter.kind.receiver_type_spelling().map(|ty| StringId(self.intern_string(ty)))
-                    })
-                    .unwrap_or(StringId::EMPTY),
-                default,
-                is_mut: self.extract_param_name_and_mutable(parameter).is_some_and(|(_, mutable)| mutable),
-                ..Default::default()
-            });
+                .and_then(crate::intrinsics::lookup_intrinsic)
+                .is_some_and(|entry| entry.intrinsic.opcode_signature().is_some());
+            for (index, parameter) in source.params.iter().enumerate() {
+                let type_ref = self.resolve_descriptor_param_type_ref(
+                    parameter,
+                    source,
+                    &scope,
+                    &self_type_ref,
+                    fixed_opcode,
+                )?;
+                let default = self.param_default_const_id(parameter, &type_ref)?;
+                let type_name = self.resolve_descriptor_param_type_name(parameter);
+                descriptor.params.push(ParamDescriptor {
+                    name: StringId(self.intern_string(&info.param_names[index])),
+                    type_ref,
+                    type_name,
+                    default,
+                    is_mut: self
+                        .extract_param_name_and_mutable(parameter)
+                        .is_some_and(|(_, mutable)| mutable),
+                    ..Default::default()
+                });
+            }
+            Ok(())
+        })();
+        if let Some(previous) = saved_impl {
+            self.ctx.current_impl_type_name = previous;
         }
-        descriptor.type_params = self.declared_callable_type_parameters(source, dense, shadow)?;
-        descriptor.is_generic = !descriptor.type_params.is_empty();
+        result?;
         descriptor.is_generator = info.is_generator;
-        if info.is_generator { descriptor.properties |= crate::types::PropertySet::GENERATOR; }
+        if info.is_generator {
+            descriptor.properties |= crate::types::PropertySet::GENERATOR;
+            descriptor.yield_type = info.yield_type.clone();
+        }
         if parent.is_none() {
             descriptor.visibility = if matches!(source.visibility, verum_ast::Visibility::Public) {
                 crate::types::Visibility::Public
@@ -142,7 +325,6 @@ impl VbcCodegen {
         descriptor.optimization_hints = self.extract_optimization_hints(source);
         descriptor.is_test = self.propagate_test_attr && source.attributes.iter().any(|attribute| attribute.is_named("test"));
         descriptor.is_gpu_only = Self::function_is_gpu_only(&source.attributes);
-        descriptor.yield_type = info.yield_type.clone();
         if info.is_async { descriptor.properties |= crate::types::PropertySet::ASYNC; }
         descriptor.intrinsic_name = info.intrinsic_name.as_ref().map(|name| StringId(self.intern_string(name)));
         for context in &info.contexts {

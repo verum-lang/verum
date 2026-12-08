@@ -2717,10 +2717,14 @@ fn protocol_default_method_type_bindings_keep_pass1_and_pass2_source_definition_
     let cli_types = source(
         "module core.cli.types;
          public type ArgKind is Generic | IntKind;
+         public type ParseErr is BadInt;
+         public type ParseRes<T, E> is Ok(T) | Err(E);
          public type FromArg is protocol {
+             fn from_arg(s: &Text) -> ParseRes<Int, ParseErr>;
              fn arg_kind() -> ArgKind { ArgKind.Generic }
          };
          implement FromArg for Int {
+             fn from_arg(s: &Text) -> ParseRes<Int, ParseErr> { ParseRes.Ok(1) }
              fn arg_kind() -> ArgKind { ArgKind.IntKind }
          }",
     );
@@ -2800,4 +2804,465 @@ fn refined_intrinsic_return_preserves_concrete_float_storage_for_downstream_copy
     let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).expect("vm");
     // d=1 => sqrt(9)=3 => c=1/3 => v=4/3 => v3=64/27=2.37037 => +1=3.37037 => *100=337
     assert_eq!(vm.execute_function(run).unwrap().try_as_i64(), Some(337));
+}
+
+#[test]
+fn variant_field_propagates_rank2_and_rank1_closure_context_and_rejects_untyped() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+
+    let ok_src = source(
+        "module variant_closure_ok;
+         public type StepRes<R> is Cont(R) | Done(R);
+         public type Body<A, B, S> is
+             Step(fn<R>(R, A, &mut S, fn(R, B) -> StepRes<R>) -> StepRes<R>);
+         public type Boxed<A, B, S> is {
+             init: S,
+             body: Body<A, B, S>,
+         };
+         public type UnaryWrap is Fn(fn(Int) -> Int);
+         public fn take<A>(n: Int) -> Boxed<A, A, Int> {
+             Boxed {
+                 init: n,
+                 body: Body.Step(|acc, x, remaining, sink| {
+                     if *remaining <= 0 {
+                         StepRes.Done(acc)
+                     } else {
+                         *remaining = *remaining - 1;
+                         sink(acc, x)
+                     }
+                 }),
+             }
+         }
+         public fn make_unary() -> UnaryWrap {
+             UnaryWrap.Fn(|x| x + 1)
+         }",
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("variant_closure_ok"));
+    cg.collect_owned_unit_declarations(&[("variant_closure_ok", &ok_src)])
+        .expect("collect variant_closure_ok");
+    cg.compile_owned_unit_items(&[("variant_closure_ok", &ok_src)], ItemFailurePolicy::Strict)
+        .expect("variant payload must propagate rank-2 and rank-1 closure signatures");
+    cg.finalize_module_from_state().expect("finalize");
+
+    // Negative control: untyped closure outside any typed function context still fails.
+    let bad_src = source(
+        "module variant_closure_bad;
+         public fn loose() -> Int {
+             let f = |x| x + 1;
+             f(1)
+         }",
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("variant_closure_bad"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("variant_closure_bad", &bad_src)])
+        .expect("collect bad");
+    let err = bad_cg
+        .compile_owned_unit_items(&[("variant_closure_bad", &bad_src)], ItemFailurePolicy::Strict)
+        .expect_err("unannotated closure without expected function type must still fail");
+    assert!(
+        err.to_string().contains("owned closure parameter requires a complete declaration"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn retiring_match_transfers_affine_field_across_while_let_and_rejects_subject_use() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+
+    let ok_src = source(
+        "module retiring_while_ok;
+         public type affine Handle is { fd: Int };
+         public type Opt<T> is None | Some(T);
+         public fn next_handle(flag: Int) -> Opt<Handle> {
+             if flag > 0 { Opt.Some(Handle { fd: flag }) } else { Opt.None }
+         }
+         public fn take_last(n: Int) -> Opt<Handle> {
+             let first = next_handle(n);
+             match first {
+                 Opt.None => Opt.None,
+                 Opt.Some(val) => {
+                     let mut cur = val;
+                     let mut k = n - 1;
+                     while let Opt.Some(item) = next_handle(k) {
+                         cur = item;
+                         k = k - 1;
+                     }
+                     Opt.Some(cur)
+                 }
+             }
+         }",
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("retiring_while_ok"));
+    cg.collect_owned_unit_declarations(&[("retiring_while_ok", &ok_src)])
+        .expect("collect retiring_while_ok");
+    cg.compile_owned_unit_items(&[("retiring_while_ok", &ok_src)], ItemFailurePolicy::Strict)
+        .expect("while let that never references `first` must allow retiring transfer of `val`");
+    cg.finalize_module_from_state().expect("finalize");
+
+    // Negative control: if the while body references the match subject `first`,
+    // `val` MUST NOT transfer exclusively out of `first`.
+    let bad_src = source(
+        "module retiring_while_bad;
+         public type affine Handle is { fd: Int };
+         public type Opt<T> is None | Some(T);
+         public fn observe(x: &Opt<Handle>) -> Int { 0 }
+         public fn next_handle(flag: Int) -> Opt<Handle> {
+             if flag > 0 { Opt.Some(Handle { fd: flag }) } else { Opt.None }
+         }
+         public fn misuse(n: Int) -> Opt<Handle> {
+             let first = next_handle(n);
+             match first {
+                 Opt.None => Opt.None,
+                 Opt.Some(val) => {
+                     let mut cur = val;
+                     let mut k = 1;
+                     while k > 0 {
+                         let _ = observe(&first);
+                         k = 0;
+                     }
+                     Opt.Some(cur)
+                 }
+             }
+         }",
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("retiring_while_bad"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("retiring_while_bad", &bad_src)])
+        .expect("collect bad");
+    let err = bad_cg
+        .compile_owned_unit_items(&[("retiring_while_bad", &bad_src)], ItemFailurePolicy::Strict)
+        .expect_err("referencing `first` inside while loop must block exclusive transfer of `val`");
+    assert!(
+        err.to_string().contains("cannot transfer an exclusive value still owned by the scrutinee"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn refined_primitive_operand_arithmetic_types_call_argument_while_bare_refined_generic_fails() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+
+    let ok_src = source(
+        "module refined_arith_ok;
+         public type Graph<V> is { count: Int };
+         implement<V> Graph<V> {
+             public fn add_edge(&mut self, src: &V, dst: &V) {
+                 self.count = self.count + 1;
+             }
+         }
+         public fn cycle(n: Int{>= 1}) -> Graph<Int> {
+             let mut g: Graph<Int> = Graph { count: 0 };
+             g.add_edge(n - 1, 0);
+             g
+         }",
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("refined_arith_ok"));
+    cg.collect_owned_unit_declarations(&[("refined_arith_ok", &ok_src)])
+        .expect("collect refined_arith_ok");
+    cg.compile_owned_unit_items(&[("refined_arith_ok", &ok_src)], ItemFailurePolicy::Strict)
+        .expect("`n - 1` on refined `n: Int{>= 1}` must carry unrefined Int type for &Int arg");
+    cg.finalize_module_from_state().expect("finalize");
+
+    // Negative control: passing a bare refined param to an unbound generic param
+    // must still refuse rather than silently erasing the refinement.
+    let bad_src = source(
+        "module refined_arith_bad;
+         public fn id<T>(x: T) -> T { x }
+         public fn forward(n: Int{>= 1}) -> Int { id(n) }",
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("refined_arith_bad"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("refined_arith_bad", &bad_src)])
+        .expect("collect bad");
+    let err = bad_cg
+        .compile_owned_unit_items(&[("refined_arith_bad", &bad_src)], ItemFailurePolicy::Strict)
+        .expect_err("bare refined param forwarded into generic T must still be rejected");
+    assert!(
+        err.to_string().contains("missing source argument evidence"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn contextual_using_callable_preserves_semantic_return_and_isolates_intra_unit_stage3_stubs() {
+    use std::collections::HashMap;
+    use verum_vbc::codegen::{FunctionInfo, ItemFailurePolicy};
+    use verum_vbc::module::FunctionId;
+
+    let result_src = source(
+        "module core.base.result;
+         public type Result<T, E> is Ok(T) | Err(E);",
+    );
+    let logger_src = source(
+        "module pkg.log;
+         public context Logger { fn log(&self, msg: &Text); }",
+    );
+    let client_src = source(
+        "module pkg.redis.client;
+         mount core.base.result.{Result};
+         mount pkg.log.{Logger};
+         public type Conn is { fd: Int };
+         public type RedisErr is Fail;
+         public fn open() -> Result<Conn, RedisErr> { Result.Ok(Conn { fd: 3 }) }
+         public async fn connect(url: &Text) -> Result<Conn, RedisErr> using [Logger] {
+             let c = open()?;
+             Result.Ok(c)
+         }",
+    );
+    let facade_src = source(
+        "module pkg.redis;
+         public mount .client.{Conn, RedisErr, connect};",
+    );
+    let adapter_src = source(
+        "module pkg.adapter;
+         mount core.base.result.{Result};
+         mount pkg.log.{Logger};
+         mount pkg.redis.{Conn, RedisErr};
+         public type WrapErr is Wrapped;
+         fn to_wrap(_e: RedisErr) -> WrapErr { WrapErr.Wrapped }
+         public async fn connect_wrapped(url: &Text) -> Result<Conn, WrapErr> using [Logger] {
+             let res = pkg.redis.connect(url).await;
+             match res {
+                 Result.Ok(c) => Result.Ok(c),
+                 Result.Err(e) => Result.Err(to_wrap(e)),
+             }
+         }",
+    );
+
+    let all_sources = [
+        ("core.base", &result_src),
+        ("pkg.log", &logger_src),
+        ("pkg.redis", &client_src),
+        ("pkg.redis", &facade_src),
+        ("pkg.adapter", &adapter_src),
+    ];
+    let mut iface_cg = VbcCodegen::with_config(CodegenConfig::new("pkg"));
+    let interface = iface_cg
+        .collect_owned_declaration_interface(&all_sources)
+        .expect("collect interface");
+    let mut exports = verum_vbc::codegen::SourceExports::default();
+    iface_cg.publish_source_exports(&mut exports);
+    let exports = std::sync::Arc::new(exports);
+
+    // Negative control: contextual `connect` keeps `semantic_return = Some(...)`
+    // while intentionally withholding context-free `semantic_callable_signature()`.
+    let connect_desc = interface
+        .functions
+        .iter()
+        .find(|f| {
+            let name = interface.get_string(f.name).unwrap_or("");
+            let owner = f
+                .origin_module
+                .and_then(|id| interface.get_string(id))
+                .unwrap_or(&interface.name);
+            verum_vbc::module::qualify_module_name(owner, name) == "pkg.redis.client.connect"
+        })
+        .expect("connect descriptor in interface");
+    assert!(
+        connect_desc.semantic_return.is_some(),
+        "contextual using [...] callable must retain semantic_return"
+    );
+    assert!(
+        connect_desc.semantic_callable_signature().is_none(),
+        "contextual using [...] callable must not expose a context-free first-class callable signature"
+    );
+
+    // Simulate Stage-3 stub present in global_function_registry for pkg.redis.client.connect.
+    let mut stubs = HashMap::new();
+    stubs.insert(
+        "pkg.redis.client.connect".to_string(),
+        FunctionInfo {
+            id: FunctionId(verum_vbc::stub_ranges::STAGE3_BASE - 7),
+            param_count: 1,
+            param_names: vec!["_arg0".to_string()],
+            param_type_names: vec![String::new()],
+            is_async: true,
+            is_generator: false,
+            contexts: vec!["Logger".to_string()],
+            return_type: None,
+            yield_type: None,
+            intrinsic_name: None,
+            variant_tag: None,
+            parent_type_name: None,
+            variant_payload_types: None,
+            is_partial_pattern: false,
+            takes_self_mut_ref: false,
+            return_type_name: None,
+            return_type_inner: None,
+            is_const: false,
+            is_transparent_wrapper: false,
+            param_closure_return_type_names: vec![],
+            type_param_ids: vec![],
+            explicit_type_param_ids: vec![],
+            callable_signature: None,
+            foreign_declaration: None,
+            has_source_body: true,
+        },
+    );
+
+    // Step 1: compile pkg.redis (both facade + client) with Stage-3 stub in registry.
+    let redis_unit = [("pkg.redis", &facade_src), ("pkg.redis", &client_src)];
+    let mut redis_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.redis"));
+    redis_cg.set_source_exports(exports.clone());
+    redis_cg.import_functions(&stubs);
+    redis_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(&redis_unit, &[&interface], |_| None)
+        .expect("import deps for pkg.redis without intra-unit Stage-3 stub pollution");
+    redis_cg
+        .collect_owned_unit_declarations(&redis_unit)
+        .expect("collect pkg.redis");
+    redis_cg.resolve_pending_imports();
+    redis_cg
+        .compile_owned_unit_items(&redis_unit, ItemFailurePolicy::Strict)
+        .expect("pkg.redis.client.connect `?` must see its Result<Conn, Err> semantic_return");
+    let redis_mod = redis_cg.finalize_module_from_state().expect("finalize pkg.redis");
+    let redis_connect = redis_mod
+        .functions
+        .iter()
+        .find(|f| {
+            let name = redis_mod.get_string(f.name).unwrap_or("");
+            let owner = f
+                .origin_module
+                .and_then(|id| redis_mod.get_string(id))
+                .unwrap_or(&redis_mod.name);
+            verum_vbc::module::qualify_module_name(owner, name) == "pkg.redis.client.connect"
+        })
+        .expect("compiled connect");
+    assert!(
+        !verum_vbc::stub_ranges::is_stub_id(redis_connect.id.0),
+        "compiled local connect must never retain a Stage-3 stub ID"
+    );
+
+    // Step 2: compile pkg.adapter against interface alone (simulating order independence).
+    let mut adapter_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.adapter"));
+    adapter_cg.set_source_exports(exports);
+    adapter_cg.import_functions(&stubs);
+    adapter_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[("pkg.adapter", &adapter_src)],
+            &[&interface],
+            |_| None,
+        )
+        .expect("import deps for pkg.adapter");
+    adapter_cg
+        .collect_owned_unit_declarations(&[("pkg.adapter", &adapter_src)])
+        .expect("collect pkg.adapter");
+    adapter_cg.resolve_pending_imports();
+    adapter_cg
+        .compile_owned_unit_items(&[("pkg.adapter", &adapter_src)], ItemFailurePolicy::Strict)
+        .expect("direct .await on contextual pkg.redis.connect(url) must preserve Result<Conn, Err>");
+    adapter_cg.finalize_module_from_state().expect("finalize pkg.adapter");
+}
+
+#[test]
+fn bootstrap_imports_nominal_constructor_and_pass1_direct_inherited_default() {
+    use std::collections::HashMap;
+    use verum_vbc::codegen::{FunctionInfo, ItemFailurePolicy};
+    use verum_vbc::module::FunctionId;
+
+    let proto_src = source(
+        "module pkg.iter;
+         public type Opt<T> is None | Some(T);
+         public type Pair<T> is { item: T };
+         public type Iter is protocol {
+             type Item;
+             fn next(&mut self) -> Opt<Self.Item>;
+             fn pair_up(self, fallback: Self.Item) -> Pair<Self.Item> {
+                 Pair { item: fallback }
+             }
+         };",
+    );
+    let sys_src = source(
+        "module pkg.sys;
+         public type FileDesc is (Int);
+         public type FdIter is { fd: Int };
+         mount pkg.iter.{Iter, Opt};
+         implement Iter for FdIter {
+             type Item = Int;
+             fn next(&mut self) -> Opt<Int> { Opt.Some(self.fd) }
+         }",
+    );
+    let consumer_src = source(
+        "module pkg.darwin;
+         mount pkg.sys.{FileDesc, FdIter};
+         mount pkg.iter.{Iter};
+         public fn open_fd(raw: Int) -> FileDesc { FileDesc(raw) }
+         public fn pair_fd(it: FdIter) -> Int {
+             let p = it.pair_up(7);
+             p.item
+         }",
+    );
+    let all = [
+        ("pkg.iter", &proto_src),
+        ("pkg.sys", &sys_src),
+        ("pkg.darwin", &consumer_src),
+    ];
+    let mut iface_cg = VbcCodegen::with_config(CodegenConfig::new("pkg"));
+    let interface = iface_cg
+        .collect_owned_declaration_interface(&all)
+        .expect("collect interface including direct inherited defaults");
+    let mut exports = verum_vbc::codegen::SourceExports::default();
+    iface_cg.publish_source_exports(&mut exports);
+    let exports = std::sync::Arc::new(exports);
+
+    // Verify direct inherited default `pkg.sys.FdIter.pair_up` was published in Pass 1!
+    let pair_up = interface
+        .functions
+        .iter()
+        .find(|f| {
+            let name = interface.get_string(f.name).unwrap_or("");
+            let owner = f
+                .origin_module
+                .and_then(|id| interface.get_string(id))
+                .unwrap_or(&interface.name);
+            verum_vbc::module::qualify_module_name(owner, name) == "pkg.sys.FdIter.pair_up"
+        })
+        .expect("Pass-1 declaration interface must publish direct inherited default FdIter.pair_up");
+    let mut stubs = HashMap::new();
+    stubs.insert(
+        "pkg.sys.FdIter.pair_up".to_string(),
+        FunctionInfo {
+            id: FunctionId(verum_vbc::stub_ranges::STAGE1_BASE - 1),
+            param_count: pair_up.params.len(),
+            param_names: vec!["_arg0".to_string(), "_arg1".to_string()],
+            param_type_names: vec![String::new(), String::new()],
+            is_async: false,
+            is_generator: false,
+            contexts: vec![],
+            return_type: None,
+            yield_type: None,
+            intrinsic_name: None,
+            variant_tag: None,
+            parent_type_name: None,
+            variant_payload_types: None,
+            is_partial_pattern: false,
+            takes_self_mut_ref: false,
+            return_type_name: None,
+            return_type_inner: None,
+            is_const: false,
+            is_transparent_wrapper: false,
+            param_closure_return_type_names: vec![],
+            type_param_ids: vec![],
+            explicit_type_param_ids: vec![],
+            callable_signature: None,
+            foreign_declaration: None,
+            has_source_body: true,
+        },
+    );
+
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.darwin"));
+    cg.set_source_exports(exports);
+    cg.import_functions(&stubs);
+    cg.import_owned_bootstrap_nominal_dependencies_with_resolver(
+        &[("pkg.darwin", &consumer_src)],
+        &[&interface],
+        |_| None,
+    )
+    .expect("import FileDesc nominal constructor and Pass-1 FdIter.pair_up");
+    cg.collect_owned_unit_declarations(&[("pkg.darwin", &consumer_src)])
+        .expect("collect pkg.darwin");
+    cg.resolve_pending_imports();
+    cg.compile_owned_unit_items(&[("pkg.darwin", &consumer_src)], ItemFailurePolicy::Strict)
+        .expect("FileDesc(raw) and it.pair_up() must compile cleanly against declaration interface");
+    cg.finalize_module_from_state().expect("finalize pkg.darwin");
 }

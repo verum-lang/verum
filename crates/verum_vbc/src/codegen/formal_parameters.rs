@@ -209,6 +209,9 @@ impl VbcCodegen {
         receiver_scope: &std::collections::HashMap<String, u16>,
         declared_ids: &[TypeParamId],
     ) -> Option<TypeRef> {
+        if !function.contexts.is_empty() {
+            return None;
+        }
         let return_type = self.source_semantic_result(function, scope, declared_ids)?;
         let params = self.source_semantic_parameters(function, scope, receiver_scope, declared_ids)
             .into_iter().collect::<Option<List<_>>>()?;
@@ -240,7 +243,7 @@ impl VbcCodegen {
         scope: &std::collections::HashMap<String, u16>,
         declared_ids: &[TypeParamId],
     ) -> Option<TypeRef> {
-        if function.is_generator || !function.contexts.is_empty() {
+        if function.is_generator {
             return None;
         }
         if let Some(result) = &function.return_type {

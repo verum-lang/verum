@@ -3175,7 +3175,9 @@ impl VbcCodegen {
         if !Self::integer_result_can_widen(op) {
             return Ok(Some(reg));
         }
-        let declaration = self.declared_expression_result(left, None, 0, 0)
+        let declaration = self
+            .declared_expression_result(left, None, 0, 0)
+            .or_else(|| self.refined_primitive_operand_type(left))
             .and_then(|ty| self.expand_declared_alias(ty));
         let narrowed = match declaration {
             Some(crate::types::TypeRef::Concrete(id)) => self.narrow_numeric_result(op, id, reg)?,
@@ -11225,7 +11227,7 @@ impl VbcCodegen {
         let value = if copied_pointee.is_some() {
             self.compile_unary(UnOp::Deref, expr)?
         } else {
-            self.compile_expr(expr)?
+            self.compile_call_operand(expr, destination)?
         }.or_internal("variant constructor argument has no value")?;
         if let Some(parent) = parent {
             self.emit_variant_refinement_assert(value, parent, tag, field)?;
@@ -19982,7 +19984,39 @@ impl VbcCodegen {
     /// unhandled AST node or step-limit exhaustion so ownership transfer never
     /// under-approximates an observation of the match subject.
     fn expr_references_binding(body: &Expr, target: &str) -> bool {
-        use verum_ast::{ConditionKind, StmtKind};
+        use verum_ast::{Block, ConditionKind, PatternKind, StmtKind};
+        fn push_block<'a>(block: &'a Block, pending: &mut Vec<&'a Expr>) -> bool {
+            for stmt in &block.stmts {
+                match &stmt.kind {
+                    StmtKind::Let { value, .. } => {
+                        if let Some(expr) = value {
+                            pending.push(expr);
+                        }
+                    }
+                    StmtKind::LetElse { value, else_block, .. } => {
+                        pending.push(value);
+                        for s in &else_block.stmts {
+                            match &s.kind {
+                                StmtKind::Expr { expr, .. } => pending.push(expr),
+                                StmtKind::Let { value: Some(expr), .. } => pending.push(expr),
+                                StmtKind::Let { value: None, .. } | StmtKind::Empty => {}
+                                _ => return false,
+                            }
+                        }
+                        if let Some(expr) = &else_block.expr {
+                            pending.push(expr);
+                        }
+                    }
+                    StmtKind::Expr { expr, .. } | StmtKind::Defer(expr) => pending.push(expr),
+                    StmtKind::Empty => {}
+                    _ => return false,
+                }
+            }
+            if let Some(expr) = &block.expr {
+                pending.push(expr);
+            }
+            true
+        }
         let mut pending: Vec<&Expr> = vec![body];
         let mut steps = 0usize;
         const MAX_STEPS: usize = 8192;
@@ -20015,6 +20049,20 @@ impl VbcCodegen {
                 | ExprKind::Index { expr: left, index: right } => {
                     pending.push(left);
                     pending.push(right);
+                }
+                ExprKind::Range { start, end, .. } => {
+                    if let Some(expr) = start {
+                        pending.push(expr);
+                    }
+                    if let Some(expr) = end {
+                        pending.push(expr);
+                    }
+                }
+                ExprKind::Is { expr: inner, pattern, .. } => {
+                    pending.push(inner);
+                    if matches!(pattern.kind, PatternKind::Active { .. }) {
+                        return true;
+                    }
                 }
                 ExprKind::Return(value) | ExprKind::Break { value, .. } => {
                     if let Some(expr) = value {
@@ -20049,35 +20097,37 @@ impl VbcCodegen {
                         pending.push(base);
                     }
                 }
-                ExprKind::Block(block) => {
-                    for stmt in &block.stmts {
-                        match &stmt.kind {
-                            StmtKind::Let { value, .. } => {
-                                if let Some(expr) = value {
-                                    pending.push(expr);
-                                }
-                            }
-                            StmtKind::LetElse { value, else_block, .. } => {
-                                pending.push(value);
-                                for s in &else_block.stmts {
-                                    match &s.kind {
-                                        StmtKind::Expr { expr, .. } => pending.push(expr),
-                                        StmtKind::Let { value: Some(expr), .. } => pending.push(expr),
-                                        StmtKind::Let { value: None, .. } | StmtKind::Empty => {}
-                                        _ => return true,
-                                    }
-                                }
-                                if let Some(expr) = &else_block.expr {
-                                    pending.push(expr);
-                                }
-                            }
-                            StmtKind::Expr { expr, .. } | StmtKind::Defer(expr) => pending.push(expr),
-                            StmtKind::Empty => {}
-                            _ => return true,
-                        }
+                ExprKind::Block(block) | ExprKind::Unsafe(block) | ExprKind::Async(block) => {
+                    if !push_block(block, &mut pending) {
+                        return true;
                     }
-                    if let Some(expr) = &block.expr {
-                        pending.push(expr);
+                }
+                ExprKind::While { condition, body, invariants, decreases, .. } => {
+                    pending.push(condition);
+                    pending.extend(invariants.iter());
+                    pending.extend(decreases.iter());
+                    if !push_block(body, &mut pending) {
+                        return true;
+                    }
+                }
+                ExprKind::Loop { body, invariants, .. } => {
+                    pending.extend(invariants.iter());
+                    if !push_block(body, &mut pending) {
+                        return true;
+                    }
+                }
+                ExprKind::For { iter, body, invariants, decreases, .. } => {
+                    pending.push(iter);
+                    pending.extend(invariants.iter());
+                    pending.extend(decreases.iter());
+                    if !push_block(body, &mut pending) {
+                        return true;
+                    }
+                }
+                ExprKind::ForAwait { async_iterable, body, .. } => {
+                    pending.push(async_iterable);
+                    if !push_block(body, &mut pending) {
+                        return true;
                     }
                 }
                 ExprKind::If { condition, then_branch, else_branch } => {
@@ -20088,20 +20138,8 @@ impl VbcCodegen {
                             }
                         }
                     }
-                    for stmt in &then_branch.stmts {
-                        match &stmt.kind {
-                            StmtKind::Let { value, .. } => {
-                                if let Some(expr) = value {
-                                    pending.push(expr);
-                                }
-                            }
-                            StmtKind::Expr { expr, .. } | StmtKind::Defer(expr) => pending.push(expr),
-                            StmtKind::Empty => {}
-                            _ => return true,
-                        }
-                    }
-                    if let Some(expr) = &then_branch.expr {
-                        pending.push(expr);
+                    if !push_block(then_branch, &mut pending) {
+                        return true;
                     }
                     if let Some(else_expr) = else_branch {
                         pending.push(else_expr);
@@ -33075,14 +33113,24 @@ impl VbcCodegen {
                 if (*mode || !is_async) && inputs.len() == params.len() => Some((inputs, return_type)),
             _ => None,
         });
-        let expected_result = ranked_function.map(|(_, output)| (**output).clone()).or_else(||
-            hint_key.filter(|span| Some(*span) == self.ctx.expected_value_span)
+        let expected_function = hint_key
+            .filter(|span| Some(*span) == self.ctx.expected_value_span)
             .and_then(|_| self.ctx.expected_value_type.as_ref())
             .and_then(|expected| match expected {
-                crate::types::TypeRef::Function { params: inputs, is_async: mode, return_type, .. }
-                    if *mode == is_async && inputs.len() == params.len() => Some((**return_type).clone()),
+                crate::types::TypeRef::Function {
+                    params: inputs,
+                    is_async: mode,
+                    return_type,
+                    ..
+                } if *mode == is_async && inputs.len() == params.len() => {
+                    Some((inputs.clone(), (**return_type).clone()))
+                }
                 _ => None,
-            })).or(return_hint.declaration);
+            });
+        let expected_result = ranked_function
+            .map(|(_, output)| (**output).clone())
+            .or_else(|| expected_function.as_ref().map(|(_, output)| output.clone()))
+            .or(return_hint.declaration);
         // Step 1: Extract parameter info for the closure
         // For simple ident patterns, use the name directly
         // For complex patterns (tuple, etc.), generate synthetic names
@@ -33132,6 +33180,7 @@ impl VbcCodegen {
         let param_type_refs: verum_common::List<Option<crate::types::TypeRef>> = params.iter().enumerate()
             .map(|(index, p)| Ok(p.ty.as_ref().map(|ty| self.resolve_signature_type_ref(ty, &self.ctx.current_generic_param_ids)).transpose()?
                 .or_else(|| ranked_function.and_then(|(inputs, _)| inputs.get(index).cloned()))
+                .or_else(|| expected_function.as_ref().and_then(|(inputs, _)| inputs.get(index).cloned()))
                 .or_else(|| elem_hints.as_ref().and_then(|hints| hints.get(index)).cloned().flatten())))
             .collect::<CodegenResult<_>>()?;
         let param_type_names: Vec<Option<String>> = params.iter().enumerate()
@@ -45781,7 +45830,7 @@ impl VbcCodegen {
     }
 
     /// The bare identifier an expression names, if it is exactly one.
-    fn expr_ident_name(expr: &verum_ast::expr::Expr) -> Option<String> {
+    pub(super) fn expr_ident_name(expr: &verum_ast::expr::Expr) -> Option<String> {
         match &expr.kind {
             verum_ast::expr::ExprKind::Path(path) => {
                 path.as_ident().map(|i| i.name.to_string())
