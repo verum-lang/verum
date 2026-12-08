@@ -163,7 +163,120 @@ fn declaration_heading(item: &verum_ast::Item) -> Option<(&verum_ast::Ident, &'s
 }
 
 fn declaration_id(uri: &Url, item: &verum_ast::Item, kind: &str) -> String {
-    format!("{}#{}:{}:{}", uri, item.span.start, item.span.end, kind)
+    declaration_id_for_span(uri, item.span, kind)
+}
+
+fn declaration_id_for_span(uri: &Url, span: Span, kind: &str) -> String {
+    format!("{}#{}:{}:{}", uri, span.start, span.end, kind)
+}
+
+/// Project member declarations (methods, associated constants, associated types)
+/// inside an `implement` block so Studio's workspace/document index sees them.
+fn project_impl_declarations(
+    uri: &Url,
+    doc: &DocumentState,
+    impl_decl: &verum_ast::decl::ImplDecl,
+) -> List<(Declaration, Span)> {
+    use verum_ast::decl::ImplItemKind;
+    let Some((owner_type, protocol_name)) = crate::document::extract_impl_target_name(&impl_decl.kind) else {
+        return List::new();
+    };
+    let mut out = List::new();
+    for impl_item in &impl_decl.items {
+        match &impl_item.kind {
+            ImplItemKind::Function(func) => {
+                let qualified_name = format!("{}.{}", owner_type, func.name.as_str());
+                let kind = "method";
+                let requirements = func
+                    .contexts
+                    .iter()
+                    .map(|context| requirement(doc, context.span))
+                    .collect();
+                let preconditions = func
+                    .requires
+                    .iter()
+                    .map(|expr| requirement(doc, expr.span))
+                    .collect();
+                let postconditions = func
+                    .ensures
+                    .iter()
+                    .map(|expr| requirement(doc, expr.span))
+                    .collect();
+                let mut architecture = architecture_annotations(doc, &impl_item.attributes);
+                architecture.extend(architecture_annotations(doc, &func.attributes));
+                let type_display = doc
+                    .get_symbol(&qualified_name)
+                    .and_then(|symbol| symbol.ty.as_ref())
+                    .map(|ty| ty.to_string())
+                    .or_else(|| {
+                        let sig = crate::ast_format::format_function_signature(func);
+                        Some(match &protocol_name {
+                            Some(proto) => format!("{sig}  /* implement {proto} for {owner_type} */"),
+                            None => sig,
+                        })
+                    })
+                    .map(Text::from);
+                out.push((
+                    Declaration {
+                        id: declaration_id_for_span(uri, impl_item.span, kind).into(),
+                        name: qualified_name.into(),
+                        kind,
+                        type_display,
+                        range: ast_span_to_range(&impl_item.span, &doc.text),
+                        selection_range: ast_span_to_range(&func.name.span, &doc.text),
+                        requirements,
+                        preconditions,
+                        postconditions,
+                        architecture,
+                        record_fields: None,
+                    },
+                    impl_item.span,
+                ));
+            }
+            ImplItemKind::Const { name, ty, .. } => {
+                let qualified_name = format!("{}.{}", owner_type, name.as_str());
+                let kind = "constant";
+                out.push((
+                    Declaration {
+                        id: declaration_id_for_span(uri, impl_item.span, kind).into(),
+                        name: qualified_name.into(),
+                        kind,
+                        type_display: Some(crate::ast_format::format_type(ty).into()),
+                        range: ast_span_to_range(&impl_item.span, &doc.text),
+                        selection_range: ast_span_to_range(&name.span, &doc.text),
+                        requirements: List::new(),
+                        preconditions: List::new(),
+                        postconditions: List::new(),
+                        architecture: architecture_annotations(doc, &impl_item.attributes),
+                        record_fields: None,
+                    },
+                    impl_item.span,
+                ));
+            }
+            ImplItemKind::Type { name, ty, .. } => {
+                let qualified_name = format!("{}.{}", owner_type, name.as_str());
+                let kind = "type";
+                out.push((
+                    Declaration {
+                        id: declaration_id_for_span(uri, impl_item.span, kind).into(),
+                        name: qualified_name.into(),
+                        kind,
+                        type_display: Some(crate::ast_format::format_type(ty).into()),
+                        range: ast_span_to_range(&impl_item.span, &doc.text),
+                        selection_range: ast_span_to_range(&name.span, &doc.text),
+                        requirements: List::new(),
+                        preconditions: List::new(),
+                        postconditions: List::new(),
+                        architecture: architecture_annotations(doc, &impl_item.attributes),
+                        record_fields: None,
+                    },
+                    impl_item.span,
+                ));
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 fn analysis_scope(doc: &DocumentState) -> &'static str {
@@ -281,6 +394,10 @@ impl DocumentSnapshot {
                         heading,
                         semantic_fields_available,
                     ));
+                } else if let ItemKind::Impl(impl_decl) = &item.kind {
+                    for (decl, _span) in project_impl_declarations(uri, doc, impl_decl) {
+                        declarations.push(decl);
+                    }
                 } else if matches!(item.kind, ItemKind::Mount(_)) {
                     mounts.push(MountSnapshot {
                         declaration: requirement(doc, item.span),
@@ -344,14 +461,25 @@ fn document_evidence(
         // including its URI, on the candidate before returning any declaration.
         let start = id.strip_prefix(uri.as_str()).and_then(|s| s.strip_prefix('#'))
             .and_then(|suffix| suffix.split_once(':')).and_then(|(start, _)| start.parse::<u32>().ok());
-        let (item, heading) = doc.module.iter().flat_map(|m| &m.items)
+        let top_level = doc.module.iter().flat_map(|m| &m.items)
             .filter(|item| Some(item.span.start) == start)
             .filter_map(|item| Some((item, declaration_heading(item)?)))
             .find(|(item, (_, kind))| declaration_id(uri, item, kind) == *id)
+            .map(|(item, heading)| (project_declaration(uri, doc, item, heading, errors == 0), item.span));
+        let found = top_level.or_else(|| {
+            doc.module.iter().flat_map(|m| &m.items).find_map(|item| {
+                let ItemKind::Impl(impl_decl) = &item.kind else {
+                    return None;
+                };
+                project_impl_declarations(uri, doc, impl_decl)
+                    .into_iter()
+                    .find(|(decl, span)| Some(span.start) == start && decl.id.as_str() == id.as_str())
+            })
+        });
+        let (decl, span) = found
             .ok_or_else(|| jsonrpc::Error::invalid_params("Unknown declaration in this revision"))?;
-        let span = item.span;
         let bytes = doc.text.get(span.start as usize..span.end as usize).ok_or_else(jsonrpc::Error::internal_error)?;
-        Ok((project_declaration(uri, doc, item, heading, errors == 0),
+        Ok((decl,
             serde_json::json!({"start":span.start,"end":span.end,"sha256":hex::encode(Sha256::digest(bytes.as_bytes()))})))
     }).transpose()?;
     let (declaration, extent) = selected.unzip();

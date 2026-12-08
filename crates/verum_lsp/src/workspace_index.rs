@@ -132,8 +132,60 @@ impl WorkspaceIndex {
         // Clear old exports for this URI
         self.remove_exports_for_uri(uri);
 
-        // Extract exports (top-level items)
+        // Extract exports (top-level items and methods inside `implement` blocks)
         for item in module.items.iter() {
+            match &item.kind {
+                ItemKind::Impl(impl_decl) => {
+                    use verum_ast::decl::ImplItemKind;
+                    let owner = crate::document::extract_impl_target_name(&impl_decl.kind)
+                        .map(|(owner, _)| owner);
+                    for impl_item in &impl_decl.items {
+                        let (member_name, kind, span) = match &impl_item.kind {
+                            ImplItemKind::Function(func) => (
+                                func.name.as_str().to_string(),
+                                SymbolExportKind::Function,
+                                func.name.span,
+                            ),
+                            ImplItemKind::Const { name, .. } => (
+                                name.as_str().to_string(),
+                                SymbolExportKind::Constant,
+                                name.span,
+                            ),
+                            ImplItemKind::Type { name, .. } => (
+                                name.as_str().to_string(),
+                                SymbolExportKind::Type,
+                                name.span,
+                            ),
+                            _ => continue,
+                        };
+                        let range = ast_span_to_range(&span, text);
+                        if let Some(ref owner_name) = owner {
+                            let qualified = format!("{}.{}", owner_name, member_name);
+                            self.exports
+                                .entry(qualified.clone())
+                                .or_insert_with(Vec::new)
+                                .push(SymbolLocation {
+                                    uri: uri.clone(),
+                                    range,
+                                    kind,
+                                    name: qualified,
+                                });
+                        }
+                        self.exports
+                            .entry(member_name.clone())
+                            .or_insert_with(Vec::new)
+                            .push(SymbolLocation {
+                                uri: uri.clone(),
+                                range,
+                                kind,
+                                name: member_name,
+                            });
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+
             let (name, kind) = match &item.kind {
                 ItemKind::Function(func) => {
                     (func.name.as_str().to_string(), SymbolExportKind::Function)
@@ -145,9 +197,33 @@ impl WorkspaceIndex {
                     protocol.name.as_str().to_string(),
                     SymbolExportKind::Protocol,
                 ),
+                ItemKind::Context(ctx) => (
+                    ctx.name.as_str().to_string(),
+                    SymbolExportKind::Protocol,
+                ),
                 ItemKind::Const(const_decl) => (
                     const_decl.name.as_str().to_string(),
                     SymbolExportKind::Constant,
+                ),
+                ItemKind::Static(static_decl) => (
+                    static_decl.name.as_str().to_string(),
+                    SymbolExportKind::Constant,
+                ),
+                ItemKind::Theorem(decl) => (
+                    decl.name.as_str().to_string(),
+                    SymbolExportKind::Function,
+                ),
+                ItemKind::Lemma(decl) => (
+                    decl.name.as_str().to_string(),
+                    SymbolExportKind::Function,
+                ),
+                ItemKind::Corollary(decl) => (
+                    decl.name.as_str().to_string(),
+                    SymbolExportKind::Function,
+                ),
+                ItemKind::Axiom(decl) => (
+                    decl.name.as_str().to_string(),
+                    SymbolExportKind::Function,
                 ),
                 ItemKind::Module(mod_decl) => {
                     (mod_decl.name.as_str().to_string(), SymbolExportKind::Module)

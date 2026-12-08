@@ -599,3 +599,117 @@ fn test_import_completion() {
     assert!(completions.iter().any(|c| c.label == "core.collections"));
     assert!(!completions.iter().any(|c| c.label == "stdlib"));
 }
+
+#[test]
+fn test_dot_completion_on_user_type_instance_and_static_methods() {
+    let source = concat!(
+        "type Point is { x: Int, y: Int };\n",
+        "implement Point {\n",
+        "    fn origin() -> Point { Point { x: 0, y: 0 } }\n",
+        "    fn norm_sq(&self) -> Int\n",
+        "        requires self.x >= 0\n",
+        "        ensures result >= 0\n",
+        "    {\n",
+        "        self.x * self.x + self.y * self.y\n",
+        "    }\n",
+        "    fn scale(&self, factor: Int) -> Int { self.x * factor }\n",
+        "}\n",
+        "fn use_point(p: Point) -> Int {\n",
+        "    let q = Point.origin();\n",
+        "    let a = p.x;\n",
+        "    let b = q.norm_sq();\n",
+        "    a + b\n",
+        "}\n",
+    );
+    let doc = create_test_document(source);
+    assert!(doc.module.is_some(), "source must parse cleanly");
+    assert!(!doc.type_info.is_empty(), "DocumentState::type_info must be populated");
+
+    // 1. Instance receiver `p.` (line 13, right after `p.`)
+    let line13 = source.lines().nth(13).unwrap();
+    let p_dot_col = (line13.find("p.").unwrap() + 2) as u32;
+    let p_items = complete_at_position(&doc, Position::new(13, p_dot_col));
+    assert!(p_items.iter().any(|c| c.label == "x" && c.kind == Some(CompletionItemKind::FIELD)));
+    assert!(p_items.iter().any(|c| c.label == "y" && c.kind == Some(CompletionItemKind::FIELD)));
+    let norm = p_items
+        .iter()
+        .find(|c| c.label == "norm_sq")
+        .expect("expected instance method `norm_sq` on `p.`");
+    assert_eq!(norm.kind, Some(CompletionItemKind::METHOD));
+    let norm_doc = match &norm.documentation {
+        Some(Documentation::MarkupContent(mc)) => mc.value.as_str(),
+        _ => "",
+    };
+    assert!(norm_doc.contains("self.x >= 0"), "expected requires in method doc: {norm_doc}");
+    assert!(norm_doc.contains("result >= 0"), "expected ensures in method doc: {norm_doc}");
+    assert!(p_items.iter().any(|c| c.label == "scale"));
+    assert!(
+        !p_items.iter().any(|c| c.label == "origin"),
+        "static associated fn `origin` should not appear on instance receiver `p.`"
+    );
+
+    // 2. Local variable `q` initialized via `Point.origin()`: `q.` resolves to Point!
+    let line14 = source.lines().nth(14).unwrap();
+    let q_dot_col = (line14.find("q.").unwrap() + 2) as u32;
+    let q_items = complete_at_position(&doc, Position::new(14, q_dot_col));
+    assert!(q_items.iter().any(|c| c.label == "norm_sq"));
+    assert!(q_items.iter().any(|c| c.label == "x"));
+
+    // 3. Static type receiver `Point.` (line 12, right after `Point.`)
+    let line12 = source.lines().nth(12).unwrap();
+    let type_dot_col = (line12.find("Point.").unwrap() + "Point.".len()) as u32;
+    let static_items = complete_at_position(&doc, Position::new(12, type_dot_col));
+    assert!(
+        static_items.iter().any(|c| c.label == "origin"),
+        "expected static associated fn `origin` on `Point.`"
+    );
+
+    // 4. `self.` inside `implement Point` (line 7, right after `self.`)
+    let line7 = source.lines().nth(7).unwrap();
+    let self_dot_col = (line7.find("self.").unwrap() + "self.".len()) as u32;
+    let self_items = complete_at_position(&doc, Position::new(7, self_dot_col));
+    assert!(self_items.iter().any(|c| c.label == "x"));
+    assert!(self_items.iter().any(|c| c.label == "scale"));
+}
+
+#[test]
+fn test_dot_completion_on_stdlib_types_shows_real_methods() {
+    let source = concat!(
+        "fn inspect(items: List<Int>, label: Text, counts: Map<Text, Int>) {\n",
+        "    let n = items.len();\n",
+        "    let t = label.trim();\n",
+        "    let k = counts.len();\n",
+        "}\n",
+    );
+    let doc = create_test_document(source);
+
+    let line1 = source.lines().nth(1).unwrap();
+    let list_col = (line1.find("items.").unwrap() + "items.".len()) as u32;
+    let list_items = complete_at_position(&doc, Position::new(1, list_col));
+    for expected in ["push", "pop", "len", "is_empty", "get", "map", "filter"] {
+        assert!(
+            list_items.iter().any(|c| c.label == expected),
+            "expected stdlib List method `{expected}`"
+        );
+    }
+
+    let line2 = source.lines().nth(2).unwrap();
+    let text_col = (line2.find("label.").unwrap() + "label.".len()) as u32;
+    let text_items = complete_at_position(&doc, Position::new(2, text_col));
+    for expected in ["trim", "split", "contains", "starts_with", "len"] {
+        assert!(
+            text_items.iter().any(|c| c.label == expected),
+            "expected stdlib Text method `{expected}`"
+        );
+    }
+
+    let line3 = source.lines().nth(3).unwrap();
+    let map_col = (line3.find("counts.").unwrap() + "counts.".len()) as u32;
+    let map_items = complete_at_position(&doc, Position::new(3, map_col));
+    for expected in ["insert", "get", "remove", "contains_key", "keys"] {
+        assert!(
+            map_items.iter().any(|c| c.label == expected),
+            "expected stdlib Map method `{expected}`"
+        );
+    }
+}

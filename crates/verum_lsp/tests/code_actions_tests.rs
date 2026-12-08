@@ -986,3 +986,159 @@ fn cbgr_quick_fix_direction_never_inverts_tier0_and_tier1_safety() {
         "must not suggest `&checked` on use-after-free"
     );
 }
+
+#[test]
+fn suggested_fix_roundtrips_end_to_end_with_accurate_utf16_ranges() {
+    use verum_diagnostics::{DiagnosticBuilder, Severity, Span as DiagSpan, SuggestedFix};
+    use verum_lsp::diagnostics::to_lsp_diagnostic;
+
+    // 'λ' is 2 UTF-8 bytes / 1 UTF-16 unit; '😀' is 4 UTF-8 bytes / 2 UTF-16 units.
+    // "let λ = \"😀\"; let val = old_name;"
+    // Scalar columns (1-indexed):
+    //   1:'l' 2:'e' 3:'t' 4:' ' 5:'λ' 6:' ' 7:'=' 8:' ' 9:'"' 10:'😀' 11:'"' 12:';'
+    //   13:' ' 14:'l' 15:'e' 16:'t' 17:' ' 18:'v' 19:'a' 20:'l' 21:' ' 22:'=' 23:' '
+    //   24:'o'..'e'(31), exclusive end col = 32.
+    let source = "fn main() {\n    let λ = \"😀\"; let val = old_name;\n}\n";
+    let line1 = source.lines().nth(1).unwrap();
+    let old_byte_start = line1.find("old_name").unwrap();
+    let scalar_start = line1[..old_byte_start].chars().count() + 1;
+    let scalar_end = scalar_start + "old_name".chars().count();
+    let utf16_start = line1[..old_byte_start].encode_utf16().count() as u32;
+    let utf16_end = utf16_start + "old_name".encode_utf16().count() as u32;
+
+    let span = DiagSpan::new("test.vr", 2, scalar_start, scalar_end);
+    let verum_diag = DiagnosticBuilder::new(Severity::Error)
+        .code("E100")
+        .message("cannot find value `old_name` in this scope")
+        .span(span.clone())
+        .suggested_fix(SuggestedFix::machine_applicable(
+            "Replace with `new_name`",
+            span,
+            "new_name",
+        ))
+        .build();
+
+    let uri = create_test_uri();
+    let lsp_diag = to_lsp_diagnostic(&verum_diag, source, &uri);
+    assert_eq!(
+        lsp_diag.range,
+        Range::new(Position::new(1, utf16_start), Position::new(1, utf16_end)),
+        "diagnostic range must use UTF-16 code units after astral emoji"
+    );
+
+    let mut doc = create_test_document(source);
+    doc.diagnostics.push(verum_diag);
+
+    // 1. Round-trip with `diagnostic.data` preserved: emits exactly one quick fix with UTF-16 range.
+    let actions = code_actions(
+        &doc,
+        lsp_diag.range,
+        CodeActionContext {
+            diagnostics: vec![lsp_diag.clone()],
+            only: None,
+            trigger_kind: None,
+        },
+        &uri,
+    );
+    let suggested: Vec<_> = actions
+        .iter()
+        .filter_map(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) if ca.title == "Replace with `new_name`" => {
+                Some(ca)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        suggested.len(),
+        1,
+        "SuggestedFix must be emitted exactly once (deduplicated against document.diagnostics)"
+    );
+    assert_eq!(suggested[0].is_preferred, Some(true));
+    let edits = &suggested[0].edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri];
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].new_text, "new_name");
+    assert_eq!(
+        edits[0].range,
+        Range::new(Position::new(1, utf16_start), Position::new(1, utf16_end))
+    );
+
+    // 2. Fallback when an LSP client strips `diagnostic.data`: still recovers the SuggestedFix.
+    let mut stripped_diag = lsp_diag;
+    stripped_diag.data = None;
+    let fallback_actions = code_actions(
+        &doc,
+        stripped_diag.range,
+        CodeActionContext {
+            diagnostics: vec![stripped_diag],
+            only: None,
+            trigger_kind: None,
+        },
+        &uri,
+    );
+    let fallback_fix = fallback_actions
+        .iter()
+        .find_map(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) if ca.title == "Replace with `new_name`" => {
+                Some(ca)
+            }
+            _ => None,
+        })
+        .expect("SuggestedFix must still be emitted when client strips diagnostic.data");
+    let fb_edits = &fallback_fix.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri];
+    assert_eq!(
+        fb_edits[0].range,
+        Range::new(Position::new(1, utf16_start), Position::new(1, utf16_end))
+    );
+    assert_eq!(fb_edits[0].new_text, "new_name");
+}
+
+#[test]
+fn cbgr_generation_mismatch_never_promotes_tier0_and_prefers_downgrade() {
+    let uri = create_test_uri();
+
+    // Tier 0 `&data` with CBGR generation mismatch must NEVER suggest `&checked data`.
+    let doc_t0 = create_test_document("fn main() { let x = &data; }\n");
+    let range_t0 = Range::new(Position::new(0, 20), Position::new(0, 25));
+    let diag = create_diagnostic("CBGR generation mismatch on dereference", range_t0);
+    let actions = code_actions(
+        &doc_t0,
+        range_t0,
+        CodeActionContext {
+            diagnostics: vec![diag],
+            only: None,
+            trigger_kind: None,
+        },
+        &uri,
+    );
+    assert!(
+        !actions.iter().any(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) => ca.title.contains("checked reference"),
+            _ => false,
+        }),
+        "CBGR generation mismatch must never promote Tier 0 to `&checked`"
+    );
+
+    // Tier 1 `&checked data` with CBGR escape error prefers downgrade to Tier 0 `&data`.
+    let doc_t1 = create_test_document("fn main() { let x = &checked data; }\n");
+    let range_t1 = Range::new(Position::new(0, 20), Position::new(0, 33));
+    let diag_t1 = create_diagnostic("CBGR: &checked reference escapes scope", range_t1);
+    let actions_t1 = code_actions(
+        &doc_t1,
+        range_t1,
+        CodeActionContext {
+            diagnostics: vec![diag_t1],
+            only: None,
+            trigger_kind: None,
+        },
+        &uri,
+    );
+    let downgrade = actions_t1
+        .iter()
+        .find_map(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) if ca.title.contains("CBGR-managed") => Some(ca),
+            _ => None,
+        })
+        .expect("expected preferred downgrade to Tier 0 CBGR-managed reference");
+    assert_eq!(downgrade.is_preferred, Some(true));
+}

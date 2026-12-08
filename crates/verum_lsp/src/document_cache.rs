@@ -231,36 +231,16 @@ impl ParsedDocument {
         Ok(())
     }
 
-    /// Convert LSP position to byte offset
+    /// Convert LSP UTF-16 position to byte offset.
     fn position_to_offset(&self, position: Position) -> Result<usize, String> {
-        let mut offset = 0;
-        let mut current_line = 0u32;
-        let mut current_char = 0u32;
-
-        for ch in self.source.chars() {
-            if current_line == position.line && current_char == position.character {
-                return Ok(offset);
-            }
-
-            if ch == '\n' {
-                current_line += 1;
-                current_char = 0;
-            } else {
-                current_char += 1;
-            }
-
-            offset += ch.len_utf8();
-        }
-
-        // If we reached the end, return the end offset
-        if current_line == position.line && current_char == position.character {
-            Ok(offset)
-        } else {
-            Err(format!(
-                "Position {}:{} is out of bounds",
-                position.line, position.character
-            ))
-        }
+        verum_common::span_utils::lsp::lsp_position_to_offset(position, &self.source).ok_or_else(
+            || {
+                format!(
+                    "Position {}:{} is out of bounds",
+                    position.line, position.character
+                )
+            },
+        )
     }
 
     /// Get diagnostics for this document
@@ -408,7 +388,7 @@ impl DocumentCache {
     pub fn get_document_state(&self, uri: &Url) -> Option<crate::document::DocumentState> {
         let documents = self.documents.read();
         documents.get(uri).map(|doc| {
-            crate::document::DocumentState {
+            let mut state = crate::document::DocumentState {
                 diagnostic_sources: verum_common::Shared::new(verum_common::Map::new()),
                 source_mode: doc.source_mode,
                 library_metadata: None,
@@ -420,8 +400,11 @@ impl DocumentCache {
                 diagnostics: doc.parse_errors.clone(),
                 version: doc.version,
                 file_id: doc.file_id,
-                symbols: std::collections::HashMap::new(), // Built on demand
-                type_info: std::collections::HashMap::new(), // Built on demand
+                symbols: std::collections::HashMap::new(),
+                type_info: std::collections::HashMap::new(),
+                expr_types: verum_common::List::new(),
+                local_bindings: verum_common::List::new(),
+                type_methods: verum_common::Map::new(),
                 // This view reconstructs a DocumentState from a cache
                 // entry rather than parsing, so no clock ran for it.
                 // Zero here means "not measured", which is what the
@@ -429,7 +412,9 @@ impl DocumentCache {
                 last_parse_us: 0,
                 last_type_check_us: 0,
                 project_check_count: 0,
-            }
+            };
+            state.populate_ast_metadata();
+            state
         })
     }
 }

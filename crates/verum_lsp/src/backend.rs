@@ -121,6 +121,8 @@ impl Backend {
                     doc.project_bindings.clear();
                     doc.mount_resolutions.clear();
                     doc.type_info.clear();
+                    doc.expr_types.clear();
+                    doc.local_bindings.clear();
                     for symbol in doc.symbols.values_mut() {
                         symbol.ty = None;
                     }
@@ -811,7 +813,7 @@ impl LanguageServer for Backend {
                                     }));
                             }
                             if let Some(ty) = &symbol.ty {
-                                item.detail = Some(format!("{:?}", ty));
+                                item.detail = Some(ty.to_string());
                             }
                         }
                     });
@@ -1244,21 +1246,17 @@ impl LanguageServer for Backend {
 
                 let mut result = Vec::new();
 
-                // Add folding ranges for each function body
-                for item in module.items.iter() {
-                    if let verum_ast::ItemKind::Function(func) = &item.kind
-                        && let Some(body) = &func.body
-                        && let verum_ast::decl::FunctionBody::Block(block) = body
-                    {
-                        let (start_line, _) = verum_common::span_utils::offset_to_line_col(
-                            block.span.start as usize,
-                            &doc.text,
-                        );
-                        let (end_line, _) = verum_common::span_utils::offset_to_line_col(
-                            block.span.end as usize,
-                            &doc.text,
-                        );
-
+                // Add folding ranges for functions, impl blocks, types, protocols, and modules
+                let push_span_fold = |result: &mut Vec<FoldingRange>, span: verum_ast::Span| {
+                    let (start_line, _) = verum_common::span_utils::offset_to_line_col(
+                        span.start as usize,
+                        &doc.text,
+                    );
+                    let (end_line, _) = verum_common::span_utils::offset_to_line_col(
+                        span.end as usize,
+                        &doc.text,
+                    );
+                    if end_line > start_line {
                         result.push(FoldingRange {
                             start_line: start_line as u32,
                             start_character: None,
@@ -1267,6 +1265,34 @@ impl LanguageServer for Backend {
                             kind: Some(FoldingRangeKind::Region),
                             collapsed_text: None,
                         });
+                    }
+                };
+                for item in module.items.iter() {
+                    match &item.kind {
+                        verum_ast::ItemKind::Function(func) => {
+                            if let Some(verum_ast::decl::FunctionBody::Block(block)) = &func.body {
+                                push_span_fold(&mut result, block.span);
+                            }
+                        }
+                        verum_ast::ItemKind::Impl(impl_decl) => {
+                            push_span_fold(&mut result, item.span);
+                            for impl_item in &impl_decl.items {
+                                if let verum_ast::decl::ImplItemKind::Function(func) =
+                                    &impl_item.kind
+                                    && let Some(verum_ast::decl::FunctionBody::Block(block)) =
+                                        &func.body
+                                {
+                                    push_span_fold(&mut result, block.span);
+                                }
+                            }
+                        }
+                        verum_ast::ItemKind::Type(_)
+                        | verum_ast::ItemKind::Protocol(_)
+                        | verum_ast::ItemKind::Context(_)
+                        | verum_ast::ItemKind::Module(_) => {
+                            push_span_fold(&mut result, item.span);
+                        }
+                        _ => {}
                     }
                 }
 
@@ -1818,6 +1844,8 @@ impl LanguageServer for Backend {
         let cfg = self.config.snapshot();
         self.cbgr_hints
             .set_enabled(cfg.cbgr_show_optimization_hints);
+        self.cbgr_hints
+            .set_detailed_hints(cfg.cbgr_enable_profiling);
         self.refinement_validator.apply_config(&cfg);
 
         // Revalidate all open documents with potentially new settings

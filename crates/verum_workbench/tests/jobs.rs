@@ -296,3 +296,21 @@ async fn retained_receipts_restore_and_unchanged_output_is_not_retransmitted() {
         "Unbound retained input must not become current evidence"
     );
 }
+
+#[tokio::test]
+async fn subscribe_completion_notifies_immediately_without_polling() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut jobs = runner(dir.path(), "cat >/dev/null\nprintf 'done'");
+    let id = start(&mut jobs, "fast", 3000);
+    let mut rx = jobs
+        .subscribe_completion(&id["id"])
+        .await
+        .expect("completion channel for started job");
+    tokio::time::timeout(Duration::from_secs(5), rx.wait_for(|&finished| finished))
+        .await
+        .expect("completion watch must settle promptly")
+        .expect("watch sender must remain open until terminal state");
+    let receipt = jobs.read(&id["id"]).await.expect("completed receipt");
+    assert_eq!(receipt.status.as_str(), "succeeded");
+    assert_eq!(receipt.stdout.as_str(), "done");
+}

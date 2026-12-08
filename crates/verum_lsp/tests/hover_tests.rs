@@ -577,3 +577,102 @@ fn hover_displays_symbol_type_and_verum_module_keyword() {
         other => panic!("expected Markup hover, got: {other:?}"),
     }
 }
+
+#[test]
+fn test_hover_shows_using_contexts_and_contracts_on_functions_and_impl_methods() {
+    let source = concat!(
+        "context Logger { fn log(msg: Text); }\n",
+        "fn divide(a: Int, b: Int) -> Int using [Logger]\n",
+        "    requires b != 0\n",
+        "    ensures result * b <= a\n",
+        "{\n",
+        "    a / b\n",
+        "}\n",
+        "type Account is { balance: Int };\n",
+        "implement Account {\n",
+        "    fn withdraw(&mut self, amt: Int) -> Int using [Logger]\n",
+        "        requires amt > 0\n",
+        "        ensures result >= 0\n",
+        "    {\n",
+        "        self.balance - amt\n",
+        "    }\n",
+        "}\n",
+        "fn run(acct: &mut Account) -> Int using [Logger] {\n",
+        "    let remaining = acct.withdraw(10);\n",
+        "    remaining\n",
+        "}\n",
+    );
+    let doc = create_test_document(source);
+    assert!(doc.module.is_some());
+
+    // 1. Function hover shows signature, `using [Logger]`, `requires`, and `ensures`.
+    let fn_hover = hover_at_position(&doc, None, Position::new(1, 4)).expect("divide hover");
+    let fn_md = match fn_hover.contents {
+        HoverContents::Markup(m) => m.value,
+        other => panic!("expected markup, got {other:?}"),
+    };
+    assert!(fn_md.contains("fn divide(a: Int, b: Int) -> Int using [Logger]"), "{fn_md}");
+    assert!(fn_md.contains("requires b != 0"), "{fn_md}");
+    assert!(fn_md.contains("ensures result * b <= a"), "{fn_md}");
+
+    // 2. Method declaration hover inside `implement Account`.
+    let line9 = source.lines().nth(9).unwrap();
+    let method_col = line9.find("withdraw").unwrap() as u32;
+    let method_hover =
+        hover_at_position(&doc, None, Position::new(9, method_col + 2)).expect("method decl hover");
+    let method_md = match method_hover.contents {
+        HoverContents::Markup(m) => m.value,
+        other => panic!("expected markup, got {other:?}"),
+    };
+    assert!(method_md.contains("withdraw"), "{method_md}");
+    assert!(method_md.contains("using [Logger]"), "{method_md}");
+    assert!(method_md.contains("requires amt > 0"), "{method_md}");
+    assert!(method_md.contains("ensures result >= 0"), "{method_md}");
+    assert!(method_md.contains("Account"), "{method_md}");
+
+    // 3. Method call site hover (`acct.withdraw(10)`).
+    let line17 = source.lines().nth(17).unwrap();
+    let call_col = line17.find("withdraw").unwrap() as u32;
+    let call_hover =
+        hover_at_position(&doc, None, Position::new(17, call_col + 2)).expect("method call hover");
+    let call_md = match call_hover.contents {
+        HoverContents::Markup(m) => m.value,
+        other => panic!("expected markup, got {other:?}"),
+    };
+    assert!(call_md.contains("fn withdraw"), "{call_md}");
+    assert!(call_md.contains("using [Logger]"), "{call_md}");
+    assert!(call_md.contains("requires amt > 0"), "{call_md}");
+
+    // 4. Local variable `remaining` inferred via `DocumentState::type_info` / `local_bindings`.
+    let local_hover = hover_at_position(&doc, None, Position::new(18, 5)).expect("local hover");
+    let local_md = match local_hover.contents {
+        HoverContents::Markup(m) => m.value,
+        other => panic!("expected markup, got {other:?}"),
+    };
+    assert!(local_md.contains("let remaining: Int"), "{local_md}");
+}
+
+#[test]
+fn test_hover_protocol_and_reference_docs_have_no_rustisms() {
+    let source = concat!(
+        "type Comparable is protocol {\n",
+        "    fn compare(&self, other: &Self) -> Int;\n",
+        "};\n",
+    );
+    let doc = create_test_document(source);
+    let hover = hover_at_position(&doc, None, Position::new(0, 6)).expect("protocol hover");
+    let md = match hover.contents {
+        HoverContents::Markup(m) => m.value,
+        other => panic!("expected markup, got {other:?}"),
+    };
+    assert!(md.contains("type Comparable is protocol"), "{md}");
+    assert!(md.contains("fn compare"), "{md}");
+    assert!(!md.contains("// protocol methods"), "{md}");
+
+    let ref_md = verum_lsp::hover::format_reference_type_hover(
+        verum_lsp::hover::RefTier::Managed,
+        false,
+        "Int",
+    );
+    assert!(ref_md.contains("FatRef (32 bytes)"), "{ref_md}");
+}

@@ -29,7 +29,7 @@ import { initializeLanguage, setLocale, currentLocale, m, t, setText, setAttribu
 import { api, initialToken, isConnected, connectSession, onSessionChange } from './api';
 import { SessionAccessError, SessionChangedError } from './session';
 import type { SourceMode } from './model';
-import { STARTER, IDENTITY, sameDocumentRevision, replaceDocumentRevision, isStale, mergeReceipts, knownReceiptVersions, reviewedOperationId, safeAuthUrl, relativeVerumPath, approvalKind, approvalReply, parseArguments, type AgentReview, type Receipt, type RunPermissions, type ExecutionPlan } from './model';
+import { STARTER, IDENTITY, sameDocumentRevision, replaceDocumentRevision, isStale, mergeReceipts, knownReceiptVersions, receiptHistorySignature, receiptDetailSignature, reviewedOperationId, safeAuthUrl, relativeVerumPath, approvalKind, approvalReply, parseArguments, type AgentReview, type Receipt, type RunPermissions, type ExecutionPlan } from './model';
 
 // Register before command/editor handlers. The connection page keeps ordinary
 // text input and browser defaults, but cannot dispatch workspace commands.
@@ -1079,7 +1079,7 @@ function renderResults() {
   renderResultSummary(receipt);
   const running = receipts.filter(receipt => receipt.status === 'running').length;
   setText($('running-count'), running ? m('{count} running', { count: running }) : '');
-  const nextHistory = JSON.stringify(receipts.map(receipt => ({ id: receipt.id, kind: receipt.kind, path: receipt.path, status: receipt.status, seconds: Math.floor(elapsed(receipt) / 1000) }))) + selectedReceipt;
+  const nextHistory = receiptHistorySignature(receipts, selectedReceipt, receipt => Math.floor(elapsed(receipt) / 1000));
   if (nextHistory !== historySignature) {
     const restoreFocus = restoreFocusAfterRender($('history'));
     historySignature = nextHistory; $('history').replaceChildren();
@@ -1095,7 +1095,7 @@ function renderResults() {
     restoreFocus();
   }
   if (!receipt) return;
-  const nextDetail = JSON.stringify(receipt) + currentPath + currentHash + sourceMode() + Math.floor(elapsed(receipt) / 1000);
+  const nextDetail = receiptDetailSignature(receipt, currentPath, currentHash, sourceMode(), Math.floor(elapsed(receipt) / 1000));
   if (detailSignature === nextDetail) return;
   detailSignature = nextDetail;
   const detail = $('result-detail');

@@ -8,9 +8,13 @@
 //! - CBGR cost information (for references and functions)
 //! - Attribute documentation (for @attribute syntax)
 
-use crate::ast_format::{format_function_signature, format_type_decl, get_builtin_info};
+use crate::ast_format::{
+    format_context_requirement, format_expr, format_function_signature, format_protocol_decl,
+    format_type, format_type_decl, get_builtin_info,
+};
 use crate::cbgr_hints::CbgrHintProvider;
-use crate::document::{CbgrCostInfo, DocumentState, SymbolKind};
+use crate::document::{CbgrCostInfo, DocumentState, SymbolKind, extract_type_base_name};
+use crate::position_utils::ast_span_to_range;
 use tower_lsp::lsp_types::*;
 use verum_ast::attr::{ArgSpec, ArgType, AttributeTarget};
 use verum_types::attr::registry;
@@ -44,32 +48,326 @@ pub fn hover_at_position(
         return Some(attr_hover);
     }
 
-    // Get the word at the position
-    let word = document.word_at_position(position)?;
+    let offset = document.position_to_offset(position) as usize;
 
-    // Try to get info from the symbol table (includes CBGR cost)
-    if let Some(symbol) = document.get_symbol(&word) {
-        let info = format_symbol_hover(document, symbol, &word);
+    // Check if hovering directly on a method declaration inside an `implement` block
+    if let Some((func, owner, protocol, docs)) = document.find_method_at_offset(offset) {
+        let mut value = format_method_hover(func, owner.as_str(), protocol.as_deref());
+        let qualified = format!("{}.{}", owner, func.name.as_str());
+        if let Some(sym) = document.get_symbol(&qualified)
+            && let Some(ref cost) = sym.cbgr_cost
+        {
+            value.push_str(&format_cbgr_cost(cost));
+        }
+        if let Some(docs) = docs {
+            value.push_str("\n---\n");
+            value.push_str(&docs);
+        }
         return Some(Hover {
             contents: HoverContents::Markup(MarkupContent {
                 kind: MarkupKind::Markdown,
-                value: info,
+                value,
+            }),
+            range: Some(ast_span_to_range(&func.name.span, &document.text)),
+        });
+    }
+
+    // Get the word at the position
+    if let Some(word) = document.word_at_position(position) {
+        // Check if hovering on a member access (`receiver.member`)
+        if let Some(member_hover) = get_member_access_hover(document, position, offset, &word) {
+            return Some(member_hover);
+        }
+
+        // Check scoped local bindings and parameters (with resolved inferred types)
+        if let Some(binding) = find_local_binding_at(document, &word, offset) {
+            let mut value = format!("```verum\nlet {}: {}\n```\n", word, binding.ty);
+            if binding.is_param {
+                value.push_str("\n*function parameter*\n");
+            } else {
+                value.push_str("\n*local binding*\n");
+            }
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value,
+                }),
+                range: None,
+            });
+        }
+
+        // Try to get info from the symbol table (includes CBGR cost)
+        if let Some(symbol) = document.get_symbol(&word) {
+            let info = format_symbol_hover(document, symbol, &word);
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: info,
+                }),
+                range: None,
+            });
+        }
+
+        if let Some(binding) = document
+            .project_bindings
+            .iter()
+            .find(|binding| binding.name == word.as_str())
+        {
+            let value = if binding.source_module.is_empty() {
+                format!("```verum\n{}: {}\n```", binding.name, binding.type_display)
+            } else {
+                format!(
+                    "```verum\n{}: {}\n```\n\n*from `{}`*",
+                    binding.name, binding.type_display, binding.source_module
+                )
+            };
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value,
+                }),
+                range: None,
+            });
+        }
+
+        // Try to find information about this symbol from AST
+        if let Some(info) = get_symbol_info(document, &word) {
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: info,
+                }),
+                range: None,
+            });
+        }
+
+        // Check if it's a proof keyword or tactic
+        if let Some(info) = get_proof_keyword_hover(&word) {
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: info,
+                }),
+                range: None,
+            });
+        }
+
+        // Check if it's a reference-related keyword
+        if let Some(info) = get_reference_keyword_hover(&word) {
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: info,
+                }),
+                range: None,
+            });
+        }
+
+        // Check if it's a built-in type or keyword
+        if let Some(info) = get_builtin_info(&word) {
+            return Some(Hover {
+                contents: HoverContents::Markup(MarkupContent {
+                    kind: MarkupKind::Markdown,
+                    value: info,
+                }),
+                range: None,
+            });
+        }
+    }
+
+    // Fallback: expression hover using `DocumentState::type_info` / `expr_types`
+    // (only when cursor is over non-whitespace token text).
+    if let Some(ch) = document.text.get(offset..).and_then(|s| s.chars().next())
+        && !ch.is_whitespace()
+        && let Some((span, ty)) = document.get_type_span_at_offset(offset)
+    {
+        let start = span.start as usize;
+        let end = (span.end as usize).min(document.text.len());
+        if start < end
+            && document.text.is_char_boundary(start)
+            && document.text.is_char_boundary(end)
+        {
+            let raw_expr = document.text[start..end].trim();
+            if !raw_expr.is_empty() && !raw_expr.contains('\n') {
+                let preview = verum_common::text_utf8::truncate_chars(raw_expr, 60);
+                return Some(Hover {
+                    contents: HoverContents::Markup(MarkupContent {
+                        kind: MarkupKind::Markdown,
+                        value: format!("```verum\n{}: {}\n```\n", preview, ty),
+                    }),
+                    range: Some(ast_span_to_range(&span, &document.text)),
+                });
+            }
+        }
+    }
+
+    None
+}
+
+/// Find the innermost lexical `LocalBinding` matching `name` at `offset`.
+fn find_local_binding_at<'a>(
+    document: &'a DocumentState,
+    name: &str,
+    offset: usize,
+) -> Option<&'a crate::document::LocalBinding> {
+    let offset_u32 = u32::try_from(offset).ok()?;
+    let mut best: Option<&crate::document::LocalBinding> = None;
+    for binding in &document.local_bindings {
+        if binding.name.as_str() != name {
+            continue;
+        }
+        let in_scope = binding.scope_span.start <= offset_u32
+            && offset_u32 <= binding.scope_span.end
+            && (binding.is_param || binding.def_span.start <= offset_u32);
+        if !in_scope {
+            continue;
+        }
+        let replace = match best {
+            None => true,
+            Some(prev) => {
+                let prev_len = prev.scope_span.end.saturating_sub(prev.scope_span.start);
+                let cur_len = binding.scope_span.end.saturating_sub(binding.scope_span.start);
+                cur_len < prev_len
+                    || (cur_len == prev_len && binding.def_span.start >= prev.def_span.start)
+            }
+        };
+        if replace {
+            best = Some(binding);
+        }
+    }
+    best
+}
+
+/// Hover over a member access expression (`receiver.member`) — resolves both
+/// methods (user `implement` blocks + stdlib) and record fields.
+fn get_member_access_hover(
+    document: &DocumentState,
+    position: Position,
+    offset: usize,
+    member: &str,
+) -> Option<Hover> {
+    let (word_start, _) = verum_common::text_utf8::find_word_bounds(
+        document.text.as_str(),
+        offset,
+        |c| c.is_alphanumeric() || c == '_',
+    )?;
+    // Verify the character immediately before this word is `.` (not `..`).
+    let before = document.text.get(..word_start)?;
+    if !before.ends_with('.') || before.ends_with("..") {
+        return None;
+    }
+    let before_dot = &before[..before.len() - 1];
+    let mut recv_start = before_dot.len();
+    for (idx, ch) in before_dot.char_indices().rev() {
+        if ch.is_alphanumeric() || ch == '_' {
+            recv_start = idx;
+        } else {
+            break;
+        }
+    }
+    let receiver = &before_dot[recv_start..];
+    let recv_offset = before_dot.len().saturating_sub(1);
+
+    let owner_type = if receiver == "self" {
+        document.enclosing_impl_type_at(offset)
+    } else if !receiver.is_empty()
+        && document
+            .get_symbol(receiver)
+            .is_some_and(|s| s.kind == SymbolKind::Type)
+    {
+        Some(verum_common::Text::from(receiver))
+    } else if !receiver.is_empty()
+        && let Some(ty) = document.resolve_binding_type_at(receiver, offset)
+    {
+        extract_type_base_name(&ty)
+    } else {
+        document
+            .get_type_at_offset(recv_offset)
+            .and_then(extract_type_base_name)
+    }?;
+
+    // 1. Check AST method declaration (gives full signature, contexts, requires/ensures, docs).
+    if let Some((func, owner, protocol, docs)) =
+        document.find_method_decl(Some(owner_type.as_str()), member)
+    {
+        let mut value = format_method_hover(func, owner.as_str(), protocol.as_deref());
+        let qualified = format!("{}.{}", owner, member);
+        if let Some(sym) = document.get_symbol(&qualified)
+            && let Some(ref cost) = sym.cbgr_cost
+        {
+            value.push_str(&format_cbgr_cost(cost));
+        }
+        if let Some(docs) = docs {
+            value.push_str("\n---\n");
+            value.push_str(&docs);
+        }
+        let _ = position;
+        return Some(Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value,
             }),
             range: None,
         });
     }
 
-    if let Some(binding) = document
-        .project_bindings
-        .iter()
-        .find(|binding| binding.name == word.as_str())
+    // 2. Check TypeChecker / stdlib method table for `owner_type`.
+    let methods = document.methods_for_type(owner_type.as_str());
+    if let Some(method) = methods.iter().find(|m| m.name.as_str() == member) {
+        let mut value = format!("```verum\n{}\n```\n", method.signature);
+        if let Some(proto) = &method.protocol {
+            value.push_str(&format!("\n*implement `{}` for `{}`*\n", proto, method.owner_type));
+        } else {
+            value.push_str(&format!("\n*method on `{}`*\n", method.owner_type));
+        }
+        if !method.contexts.is_empty() {
+            let ctxs: Vec<&str> = method.contexts.iter().map(|c| c.as_str()).collect();
+            value.push_str(&format!("\n**Contexts:** `using [{}]`\n", ctxs.join(", ")));
+        }
+        if !method.requires.is_empty() {
+            value.push_str("\n**Preconditions:**\n");
+            for req in &method.requires {
+                value.push_str(&format!("- `requires {}`\n", req));
+            }
+        }
+        if !method.ensures.is_empty() {
+            value.push_str("\n**Postconditions:**\n");
+            for ens in &method.ensures {
+                value.push_str(&format!("- `ensures {}`\n", ens));
+            }
+        }
+        if let Some(docs) = &method.docs {
+            value.push_str("\n---\n");
+            value.push_str(docs.as_str());
+        }
+        return Some(Hover {
+            contents: HoverContents::Markup(MarkupContent {
+                kind: MarkupKind::Markdown,
+                value,
+            }),
+            range: None,
+        });
+    }
+
+    // 3. Check record field on `owner_type`.
+    let qualified_field = format!("{}.{}", owner_type, member);
+    if let Some(field_sym) = document.get_symbol(&qualified_field)
+        && field_sym.kind == SymbolKind::Field
     {
-        let value = if binding.source_module.is_empty() {
-            format!("```verum\n{}: {}\n```", binding.name, binding.type_display)
+        let ty_str = field_sym
+            .ty
+            .as_ref()
+            .map(|t| t.to_string())
+            .or_else(|| find_ast_record_field_type(document, owner_type.as_str(), member));
+        let value = if let Some(ty) = ty_str {
+            format!(
+                "```verum\n{}.{}: {}\n```\n\n*record field on `{}`*\n",
+                owner_type, member, ty, owner_type
+            )
         } else {
             format!(
-                "```verum\n{}: {}\n```\n\n*from `{}`*",
-                binding.name, binding.type_display, binding.source_module
+                "```verum\n{}.{}\n```\n\n*record field on `{}`*\n",
+                owner_type, member, owner_type
             )
         };
         return Some(Hover {
@@ -81,47 +379,43 @@ pub fn hover_at_position(
         });
     }
 
-    // Try to find information about this symbol from AST
-    if let Some(info) = get_symbol_info(document, &word) {
-        return Some(Hover {
-            contents: HoverContents::Markup(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: info,
-            }),
-            range: None,
-        });
-    }
+    None
+}
 
-    // Check if it's a proof keyword or tactic
-    if let Some(info) = get_proof_keyword_hover(&word) {
-        return Some(Hover {
-            contents: HoverContents::Markup(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: info,
-            }),
-            range: None,
-        });
+fn find_ast_record_field_type(
+    document: &DocumentState,
+    owner: &str,
+    field_name: &str,
+) -> Option<String> {
+    let module = document.module.as_ref()?;
+    for item in &module.items {
+        if let verum_ast::ItemKind::Type(type_decl) = &item.kind
+            && type_decl.name.as_str() == owner
+            && let verum_ast::decl::TypeDeclBody::Record(fields) = &type_decl.body
+        {
+            for field in fields {
+                if field.name.as_str() == field_name {
+                    return Some(format_type(&field.ty));
+                }
+            }
+        }
     }
+    None
+}
 
-    // Check if it's a reference-related keyword
-    if let Some(info) = get_reference_keyword_hover(&word) {
-        return Some(Hover {
-            contents: HoverContents::Markup(MarkupContent {
-                kind: MarkupKind::Markdown,
-                value: info,
-            }),
-            range: None,
-        });
+/// Format hover information for a method declared inside an `implement` block.
+fn format_method_hover(
+    func: &verum_ast::FunctionDecl,
+    owner: &str,
+    protocol: Option<&str>,
+) -> String {
+    let mut hover = format_function_hover(func);
+    if let Some(proto) = protocol {
+        hover.push_str(&format!("\n*implement `{}` for `{}`*\n", proto, owner));
+    } else {
+        hover.push_str(&format!("\n*method on `{}`*\n", owner));
     }
-
-    // Check if it's a built-in type or keyword
-    get_builtin_info(&word).map(|info| Hover {
-        contents: HoverContents::Markup(MarkupContent {
-            kind: MarkupKind::Markdown,
-            value: info,
-        }),
-        range: None,
-    })
+    hover
 }
 
 /// Format hover information for a symbol from the symbol table
@@ -280,13 +574,39 @@ fn get_symbol_info(document: &DocumentState, symbol: &str) -> Option<String> {
     None
 }
 
-/// Format hover information for a function
+/// Format hover information for a function, including `using [...]` contexts
+/// and `requires`/`ensures`/`decreases` contracts.
 fn format_function_hover(func: &verum_ast::FunctionDecl) -> String {
-    let signature = format_function_signature(func);
-    let hover = format!("```verum\n{}\n```\n", signature);
+    let mut sig = format_function_signature(func);
+    for req in &func.requires {
+        sig.push_str(&format!("\n    requires {}", format_expr(req)));
+    }
+    for ens in &func.ensures {
+        sig.push_str(&format!("\n    ensures {}", format_expr(ens)));
+    }
+    if !func.decreases.is_empty() {
+        let measures: Vec<String> = func.decreases.iter().map(format_expr).collect();
+        sig.push_str(&format!("\n    decreases {}", measures.join(", ")));
+    }
 
-    // Note: Verum AST doesn't have requires/ensures on FunctionDecl yet
-    // These would be in attributes or a separate verification section
+    let mut hover = format!("```verum\n{}\n```\n", sig);
+
+    if !func.contexts.is_empty() {
+        let ctxs: Vec<String> = func.contexts.iter().map(format_context_requirement).collect();
+        hover.push_str(&format!("\n**Contexts:** `using [{}]`\n", ctxs.join(", ")));
+    }
+    if !func.requires.is_empty() {
+        hover.push_str("\n**Preconditions:**\n");
+        for req in &func.requires {
+            hover.push_str(&format!("- `requires {}`\n", format_expr(req)));
+        }
+    }
+    if !func.ensures.is_empty() {
+        hover.push_str("\n**Postconditions:**\n");
+        for ens in &func.ensures {
+            hover.push_str(&format!("- `ensures {}`\n", format_expr(ens)));
+        }
+    }
 
     hover
 }
@@ -299,10 +619,7 @@ fn format_type_decl_hover(type_decl: &verum_ast::TypeDecl) -> String {
 
 /// Format hover information for a protocol
 fn format_protocol_hover(protocol: &verum_ast::ProtocolDecl) -> String {
-    let mut hover = format!("```verum\nprotocol {} {{\n", protocol.name.as_str());
-    hover.push_str("    // protocol methods...\n");
-    hover.push_str("}\n```\n");
-    hover
+    format!("```verum\n{}\n```\n", format_protocol_decl(protocol))
 }
 
 // =============================================================================
@@ -641,13 +958,13 @@ fn format_targets_hover(targets: AttributeTarget) -> String {
         items.push("- Record fields");
     }
     if targets.contains(AttributeTarget::Variant) {
-        items.push("- Enum variants");
+        items.push("- Sum-type variants");
     }
     if targets.contains(AttributeTarget::Param) {
         items.push("- Function parameters");
     }
     if targets.contains(AttributeTarget::Module) {
-        items.push("- Modules (`mod`)");
+        items.push("- Modules (`module`)");
     }
     if targets.contains(AttributeTarget::Protocol) {
         items.push("- Protocols (`protocol`)");
@@ -979,7 +1296,7 @@ pub fn format_reference_type_hover(tier: RefTier, is_mut: bool, inner_type: &str
             "~1.5ns per dereference (measured)",
             "**CBGR-managed reference** (Tier 0)\n\n\
             Full CBGR protection with generation tracking. \
-            Memory layout: ThinRef (16 bytes) or FatRef (24 bytes).",
+            Memory layout: ThinRef (16 bytes) or FatRef (32 bytes).",
             "> **Note**: CBGR-managed references provide runtime memory safety \
             with automatic generation tracking. The ~15ns overhead ensures \
             no use-after-free errors.",

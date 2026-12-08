@@ -13,25 +13,19 @@
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::mpsc;
 use tokio::time::{Instant, sleep};
 use tower_lsp::lsp_types::Url;
-
-/// A debounced event with its associated URI
-#[derive(Debug, Clone)]
-struct DebouncedEvent {
-    uri: Url,
-    timestamp: Instant,
-}
 
 /// Debouncer for document updates
 #[derive(Clone)]
 pub struct Debouncer {
-    /// Channel for sending debounce events
-    sender: mpsc::UnboundedSender<DebouncedEvent>,
-    /// Pending events by URI
-    pending: Arc<Mutex<HashMap<Url, Instant>>>,
+    /// Pending events by URI: `(monotonic_generation, timestamp)`
+    pending: Arc<Mutex<HashMap<Url, (u64, Instant)>>>,
+    /// Monotonic generation counter to distinguish rapid back-to-back events
+    /// even when `Instant::now()` returns the same tick.
+    next_generation: Arc<AtomicU64>,
     /// Debounce delay duration
     delay: Duration,
 }
@@ -39,24 +33,9 @@ pub struct Debouncer {
 impl Debouncer {
     /// Create a new debouncer with the given delay
     pub fn new(delay: Duration) -> Self {
-        let (sender, mut receiver) = mpsc::unbounded_channel::<DebouncedEvent>();
-        let pending = Arc::new(Mutex::new(HashMap::new()));
-        let pending_clone = Arc::clone(&pending);
-
-        // Spawn the debouncer task
-        tokio::spawn(async move {
-            while let Some(event) = receiver.recv().await {
-                // Record this event
-                {
-                    let mut pending = pending_clone.lock();
-                    pending.insert(event.uri.clone(), event.timestamp);
-                }
-            }
-        });
-
         Self {
-            sender,
-            pending,
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            next_generation: Arc::new(AtomicU64::new(1)),
             delay,
         }
     }
@@ -66,23 +45,21 @@ impl Debouncer {
         Self::new(Duration::from_millis(300))
     }
 
-    /// Debounce an event for a given URI
+    /// Debounce an event for a given URI.
     ///
-    /// Returns immediately. The caller should check `should_execute` after
-    /// waiting for the delay period to determine if the callback should run.
+    /// Records the event synchronously so immediate `cancel()` or `pending_count()`
+    /// calls observe consistent state with zero async channel race.
     pub fn debounce(&self, uri: Url) -> DebouncedTask {
+        let generation = self.next_generation.fetch_add(1, Ordering::SeqCst);
         let timestamp = Instant::now();
-        let event = DebouncedEvent {
-            uri: uri.clone(),
-            timestamp,
-        };
-
-        // Send the event (ignore errors if receiver is dropped)
-        let _ = self.sender.send(event);
+        {
+            let mut pending = self.pending.lock();
+            pending.insert(uri.clone(), (generation, timestamp));
+        }
 
         DebouncedTask {
             uri,
-            timestamp,
+            generation,
             delay: self.delay,
             pending: Arc::clone(&self.pending),
         }
@@ -92,7 +69,7 @@ impl Debouncer {
     pub fn should_execute(&self, uri: &Url, timestamp: Instant) -> bool {
         let pending = self.pending.lock();
         match pending.get(uri) {
-            Some(&last_timestamp) => last_timestamp == timestamp,
+            Some(&(_, last_timestamp)) => last_timestamp == timestamp,
             None => false, // Event was already processed
         }
     }
@@ -112,9 +89,9 @@ impl Debouncer {
 /// A debounced task that can be awaited
 pub struct DebouncedTask {
     uri: Url,
-    timestamp: Instant,
+    generation: u64,
     delay: Duration,
-    pending: Arc<Mutex<HashMap<Url, Instant>>>,
+    pending: Arc<Mutex<HashMap<Url, (u64, Instant)>>>,
 }
 
 impl DebouncedTask {
@@ -122,22 +99,15 @@ impl DebouncedTask {
     pub async fn wait(self) -> Option<Url> {
         sleep(self.delay).await;
 
-        // Check if this is still the latest event
-        let pending = self.pending.lock();
+        // Check and remove atomically under one lock acquisition so a concurrent
+        // `debounce()` cannot be accidentally cleared between check and remove.
+        let mut pending = self.pending.lock();
         match pending.get(&self.uri) {
-            Some(&last_timestamp) if last_timestamp == self.timestamp => {
-                // This is the latest event
-                drop(pending);
-
-                // Remove from pending
-                self.pending.lock().remove(&self.uri);
-
+            Some(&(last_generation, _)) if last_generation == self.generation => {
+                pending.remove(&self.uri);
                 Some(self.uri)
             }
-            _ => {
-                // Superseded by a newer event
-                None
-            }
+            _ => None,
         }
     }
 }
@@ -347,5 +317,36 @@ mod tests {
         tokio::task::yield_now().await;
         sleep(Duration::from_millis(10)).await;
         assert_eq!(debouncer.pending_count(), 2);
+    }
+
+    #[tokio::test]
+    async fn test_debouncer_immediate_cancel_has_no_channel_race() {
+        let debouncer = Debouncer::new(Duration::from_millis(50));
+        let uri = create_test_uri(99);
+
+        // Synchronous debounce -> immediate cancel without sleeping or yielding.
+        let task = debouncer.debounce(uri.clone());
+        assert_eq!(debouncer.pending_count(), 1);
+        debouncer.cancel(&uri);
+        assert_eq!(debouncer.pending_count(), 0);
+        assert!(task.wait().await.is_none());
+    }
+
+    #[tokio::test]
+    async fn test_debouncer_same_tick_burst_executes_only_last() {
+        let debouncer = Debouncer::new(Duration::from_millis(40));
+        let uri = create_test_uri(100);
+
+        let mut tasks = Vec::new();
+        for _ in 0..8 {
+            tasks.push(debouncer.debounce(uri.clone()));
+        }
+        let mut results = Vec::new();
+        for task in tasks {
+            results.push(task.wait().await);
+        }
+        let executed = results.iter().filter(|r| r.is_some()).count();
+        assert_eq!(executed, 1, "exactly the last burst event must execute");
+        assert!(results.last().unwrap().is_some());
     }
 }

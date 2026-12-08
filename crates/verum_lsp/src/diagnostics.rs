@@ -36,6 +36,147 @@ pub struct DependencyDiagnostic {
     pub diagnostic: LspDiagnostic,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct LspSuggestedFix {
+    pub message: Text,
+    pub range: Range,
+    pub replacement: Text,
+    pub is_machine_applicable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uri: Option<Url>,
+}
+
+/// Convert `VerumDiagnostic::suggested_fixes()` to UTF-16 LSP suggested fixes.
+fn convert_suggested_fixes(
+    diagnostic: &VerumDiagnostic,
+    text: &str,
+    uri: &Url,
+    by_uri: Option<&Map<&str, &DiagnosticSource>>,
+) -> List<LspSuggestedFix> {
+    let primary_file = diagnostic.primary_span().map(|span| span.file.as_str());
+    let mut fixes = List::new();
+    for fix in diagnostic.suggested_fixes() {
+        let fix_file = fix.span.file.as_str();
+        let (target_uri, target_text, explicit_uri) = if fix_file.is_empty()
+            || fix_file == uri.as_str()
+            || primary_file.is_some_and(|primary| primary == fix_file)
+        {
+            (uri, text, None)
+        } else if let Some(source) = by_uri.and_then(|map| map.get(&fix_file).copied()) {
+            (&source.uri, source.text.as_str(), Some(source.uri.clone()))
+        } else {
+            // Never interpret a foreign file's span against the wrong file's text.
+            continue;
+        };
+        let range = verum_span_to_range(&fix.span, target_text);
+        let uri_field = if target_uri == uri {
+            None
+        } else {
+            explicit_uri
+        };
+        fixes.push(LspSuggestedFix {
+            message: fix.message.clone(),
+            range,
+            replacement: fix.replacement.clone(),
+            is_machine_applicable: fix.is_machine_applicable,
+            uri: uri_field,
+        });
+    }
+    fixes
+}
+
+fn build_diagnostic_data(
+    diagnostic: &VerumDiagnostic,
+    suggested_fixes: &List<LspSuggestedFix>,
+) -> Option<serde_json::Value> {
+    if diagnostic.notes().is_empty()
+        && diagnostic.helps().is_empty()
+        && suggested_fixes.is_empty()
+    {
+        return None;
+    }
+    let messages = |labels: &[verum_diagnostics::Label]| -> Vec<_> {
+        labels.iter().map(|label| label.message.to_string()).collect()
+    };
+    let mut verum = serde_json::json!({
+        "notes": messages(diagnostic.notes()),
+        "help": messages(diagnostic.helps()),
+    });
+    if !suggested_fixes.is_empty()
+        && let Ok(serialized) = serde_json::to_value(suggested_fixes)
+    {
+        verum["suggestedFixes"] = serialized;
+    }
+    Some(serde_json::json!({ "verum": verum }))
+}
+
+/// Convert structured `LspSuggestedFix` entries into LSP `CodeAction`s.
+pub fn suggested_fixes_to_code_actions(
+    fixes: &[LspSuggestedFix],
+    diagnostic: Option<&LspDiagnostic>,
+    default_uri: &Url,
+) -> List<CodeAction> {
+    let mut actions = List::new();
+    for fix in fixes {
+        let target_uri = fix.uri.as_ref().unwrap_or(default_uri).clone();
+        let mut changes = std::collections::HashMap::new();
+        changes.insert(
+            target_uri,
+            vec![TextEdit {
+                range: fix.range,
+                new_text: fix.replacement.to_string(),
+            }],
+        );
+        actions.push(CodeAction {
+            title: fix.message.to_string(),
+            kind: Some(CodeActionKind::QUICKFIX),
+            diagnostics: diagnostic.map(|d| vec![d.clone()]),
+            edit: Some(WorkspaceEdit {
+                changes: Some(changes),
+                document_changes: None,
+                change_annotations: None,
+            }),
+            command: None,
+            is_preferred: Some(fix.is_machine_applicable),
+            disabled: None,
+            data: None,
+        });
+    }
+    actions
+}
+
+/// Extract `CodeAction`s from `diagnostic.data["verum"]["suggestedFixes"]`.
+pub fn extract_suggested_fix_actions(
+    diagnostic: &LspDiagnostic,
+    default_uri: &Url,
+) -> List<CodeAction> {
+    let Some(raw) = diagnostic
+        .data
+        .as_ref()
+        .and_then(|data| data.get("verum"))
+        .and_then(|verum| verum.get("suggestedFixes"))
+    else {
+        return List::new();
+    };
+    let Ok(fixes) = serde_json::from_value::<List<LspSuggestedFix>>(raw.clone()) else {
+        return List::new();
+    };
+    suggested_fixes_to_code_actions(&fixes, Some(diagnostic), default_uri)
+}
+
+/// Convert `VerumDiagnostic::suggested_fixes()` directly to LSP `CodeAction`s
+/// with accurate UTF-16 ranges against `text`.
+pub fn code_actions_from_verum_diagnostic(
+    diagnostic: &VerumDiagnostic,
+    text: &str,
+    uri: &Url,
+    lsp_diagnostic: Option<&LspDiagnostic>,
+) -> List<CodeAction> {
+    let fixes = convert_suggested_fixes(diagnostic, text, uri, None);
+    suggested_fixes_to_code_actions(&fixes, lsp_diagnostic, uri)
+}
+
 /// Keep foreign diagnostics visible without decorating unrelated local text.
 pub fn project_diagnostics(
     diagnostics: &[VerumDiagnostic],
@@ -53,6 +194,11 @@ pub fn project_diagnostics(
         let (owner, source_text) = source
             .map(|source| (&source.uri, source.text.as_str())).unwrap_or((uri, text));
         let mut converted = to_lsp_diagnostic(diagnostic, source_text, owner);
+        if !diagnostic.suggested_fixes().is_empty() {
+            let suggested_fixes =
+                convert_suggested_fixes(diagnostic, source_text, owner, Some(&by_uri));
+            converted.data = build_diagnostic_data(diagnostic, &suggested_fixes);
+        }
         let related: Vec<_> = diagnostic.secondary_labels().iter().filter_map(|label| {
             let (owner, text) = if label.span.file.is_empty() {
                 (uri, text)
@@ -106,6 +252,7 @@ pub fn to_lsp_diagnostic(diagnostic: &VerumDiagnostic, text: &str, uri: &Url) ->
         Severity::Help => DiagnosticSeverity::HINT,
     };
 
+    let suggested_fixes = convert_suggested_fixes(diagnostic, text, uri, None);
     let mut lsp_diagnostic = LspDiagnostic {
         range,
         severity: Some(severity),
@@ -117,15 +264,7 @@ pub fn to_lsp_diagnostic(diagnostic: &VerumDiagnostic, text: &str, uri: &Url) ->
         related_information: None,
         tags: None,
         code_description: None,
-        data: (!diagnostic.notes().is_empty() || !diagnostic.helps().is_empty()).then(|| {
-            let messages = |labels: &[verum_diagnostics::Label]| -> Vec<_> {
-                labels.iter().map(|label| label.message.to_string()).collect()
-            };
-            serde_json::json!({"verum": {
-                "notes": messages(diagnostic.notes()),
-                "help": messages(diagnostic.helps()),
-            }})
-        }),
+        data: build_diagnostic_data(diagnostic, &suggested_fixes),
     };
 
     // Add related information from secondary labels
@@ -497,6 +636,12 @@ pub fn generate_quick_fixes(
     uri: &Url,
 ) -> Vec<CodeAction> {
     let mut fixes = Vec::new();
+
+    // First emit any structured compiler SuggestedFix entries with exact UTF-16 ranges.
+    let lsp_diag = to_lsp_diagnostic(diagnostic, text, uri);
+    let structured = code_actions_from_verum_diagnostic(diagnostic, text, uri, Some(&lsp_diag));
+    fixes.extend(structured);
+
     let message = diagnostic.message().to_lowercase();
 
     // Quick fix: Import missing symbol

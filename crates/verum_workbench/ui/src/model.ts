@@ -64,6 +64,33 @@ export function knownReceiptVersions(receipts: Receipt[]): Record<string, number
   return Object.fromEntries(receipts.map(receipt => [receipt.id, receipt.version!]));
 }
 
+export function receiptHistorySignature(
+  receipts: Receipt[],
+  selectedReceipt: string | null,
+  elapsedSeconds: (receipt: Receipt) => number,
+): string {
+  const entries = receipts.map(receipt => {
+    const versionKey = receipt.version !== undefined ? `v${receipt.version}` : `${receipt.kind}:${receipt.path}:${receipt.status}`;
+    const timeKey = receipt.status === 'running' ? elapsedSeconds(receipt) : receipt.elapsed_ms;
+    return `${receipt.id}@${versionKey}:${timeKey}`;
+  });
+  return `${selectedReceipt ?? ''}|${entries.join(',')}`;
+}
+
+export function receiptDetailSignature(
+  receipt: Receipt,
+  currentPath: string,
+  currentHash: string | null,
+  mode: SourceMode,
+  elapsedSeconds: number,
+): string {
+  const versionKey = receipt.version !== undefined
+    ? `v${receipt.version}`
+    : `${receipt.status}:${receipt.stdout.length}:${receipt.stderr.length}:${receipt.exit_code ?? ''}:${receipt.termination ?? ''}`;
+  const timeKey = receipt.status === 'running' ? elapsedSeconds : receipt.elapsed_ms;
+  return `${receipt.id}@${versionKey}|${currentPath}|${currentHash ?? ''}|${mode}|${timeKey}`;
+}
+
 export function reviewedOperationId(value: unknown, review: AgentReview): string | null {
   const receipt = value as Partial<Receipt> | null;
   const agent = receipt?.agent;

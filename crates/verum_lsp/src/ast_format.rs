@@ -291,7 +291,7 @@ pub fn format_type(ty: &verum_ast::Type) -> String {
 }
 
 /// Format a path for display
-fn format_path(path: &verum_ast::Path) -> String {
+pub fn format_path(path: &verum_ast::Path) -> String {
     path.segments
         .iter()
         .map(|seg| match seg {
@@ -309,7 +309,7 @@ fn format_path(path: &verum_ast::Path) -> String {
 ///
 /// Handles all common expression kinds including binary, unary, call, field access,
 /// index, tuple, array, block, if, match, for, while, loop, closure, and more.
-fn format_expr(expr: &verum_ast::Expr) -> String {
+pub fn format_expr(expr: &verum_ast::Expr) -> String {
     use verum_ast::ExprKind;
     use verum_ast::expr::{ArrayExpr, BinOp, UnOp};
 
@@ -570,6 +570,39 @@ fn format_literal(lit: &verum_ast::Literal) -> String {
     }
 }
 
+/// Format a single context requirement (e.g. `Database`, `!Network`, `db: Database`).
+pub fn format_context_requirement(ctx: &verum_ast::context::ContextRequirement) -> String {
+    let mut out = String::new();
+    if ctx.is_negative {
+        out.push('!');
+    }
+    if let verum_common::Maybe::Some(name) = &ctx.name {
+        out.push_str(name.as_str());
+        out.push_str(": ");
+    }
+    out.push_str(&format_path(&ctx.path));
+    if !ctx.args.is_empty() {
+        let args: Vec<String> = ctx.args.iter().map(format_type).collect();
+        out.push('<');
+        out.push_str(&args.join(", "));
+        out.push('>');
+    }
+    if let verum_common::Maybe::Some(alias) = &ctx.alias {
+        out.push_str(" as ");
+        out.push_str(alias.as_str());
+    }
+    out
+}
+
+/// Format a `using [...]` clause for a function's context requirements.
+pub fn format_contexts(contexts: &[verum_ast::context::ContextRequirement]) -> Option<String> {
+    if contexts.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = contexts.iter().map(format_context_requirement).collect();
+    Some(format!("using [{}]", items.join(", ")))
+}
+
 /// Format a function signature for hover/completion
 ///
 /// # Examples
@@ -579,6 +612,24 @@ fn format_literal(lit: &verum_ast::Literal) -> String {
 /// // Output: "fn add(x: Int, y: Int) -> Int"
 /// ```
 pub fn format_function_signature(func: &verum_ast::FunctionDecl) -> String {
+    let mut prefix = String::new();
+    if func.is_pure {
+        prefix.push_str("pure ");
+    }
+    if func.is_async {
+        prefix.push_str("async ");
+    }
+    if func.is_unsafe {
+        prefix.push_str("unsafe ");
+    }
+    if func.is_meta {
+        if func.stage_level > 1 {
+            prefix.push_str(&format!("meta({}) ", func.stage_level));
+        } else {
+            prefix.push_str("meta ");
+        }
+    }
+    let fn_kw = if func.is_generator { "fn*" } else { "fn" };
     let params_str = format_params(&func.params);
 
     // Format throws clause if present
@@ -597,13 +648,47 @@ pub fn format_function_signature(func: &verum_ast::FunctionDecl) -> String {
         .map(format_type)
         .unwrap_or_else(|| "()".to_string());
 
+    let contexts_str = format_contexts(&func.contexts)
+        .map(|c| format!(" {c}"))
+        .unwrap_or_default();
+
     format!(
-        "fn {}({}){}-> {}",
+        "{}{} {}({}){} -> {}{}",
+        prefix,
+        fn_kw,
         func.name.as_str(),
         params_str,
         throws_str.unwrap_or_default(),
-        return_type
+        return_type,
+        contexts_str
     )
+}
+
+/// Format protocol body items for display.
+pub fn format_protocol_items(items: &[verum_ast::decl::ProtocolItem]) -> String {
+    use verum_ast::decl::ProtocolItemKind;
+    let mut out = String::new();
+    for item in items {
+        match &item.kind {
+            ProtocolItemKind::Function { decl, .. } => {
+                out.push_str(&format!("    {};\n", format_function_signature(decl)));
+            }
+            ProtocolItemKind::Type { name, default_type, .. } => {
+                if let verum_common::Maybe::Some(def) = default_type {
+                    out.push_str(&format!("    type {} = {};\n", name.as_str(), format_type(def)));
+                } else {
+                    out.push_str(&format!("    type {};\n", name.as_str()));
+                }
+            }
+            ProtocolItemKind::Const { name, ty } => {
+                out.push_str(&format!("    const {}: {};\n", name.as_str(), format_type(ty)));
+            }
+            ProtocolItemKind::Axiom(axiom) => {
+                out.push_str(&format!("    axiom {};\n", axiom.name.as_str()));
+            }
+        }
+    }
+    out
 }
 
 /// Format a type declaration for hover/completion
@@ -619,7 +704,7 @@ pub fn format_type_decl(type_decl: &verum_ast::TypeDecl) -> String {
     match &type_decl.body {
         TypeDeclBody::Alias(ty) => {
             result.push_str(&format!(
-                "type {} = {}",
+                "type {} is {}",
                 type_decl.name.as_str(),
                 format_type(ty)
             ));
@@ -661,12 +746,33 @@ pub fn format_type_decl(type_decl: &verum_ast::TypeDecl) -> String {
                 .collect();
             result.push_str(&variant_strs.join(" | "));
         }
+        TypeDeclBody::Protocol(body) => {
+            let ctx_prefix = if body.is_context { "context " } else { "" };
+            result.push_str(&format!(
+                "{}type {} is protocol {{\n",
+                ctx_prefix,
+                type_decl.name.as_str()
+            ));
+            result.push_str(&format_protocol_items(&body.items));
+            result.push_str("};");
+        }
         TypeDeclBody::Newtype(ty) => {
             result.push_str(&format!(
                 "type {} is ({})",
                 type_decl.name.as_str(),
                 format_type(ty)
             ));
+        }
+        TypeDeclBody::Tuple(types) => {
+            let elems: Vec<String> = types.iter().map(format_type).collect();
+            result.push_str(&format!(
+                "type {} is ({})",
+                type_decl.name.as_str(),
+                elems.join(", ")
+            ));
+        }
+        TypeDeclBody::Unit => {
+            result.push_str(&format!("type {} is ()", type_decl.name.as_str()));
         }
         _ => {
             result.push_str(&format!("type {}", type_decl.name.as_str()));
@@ -678,7 +784,15 @@ pub fn format_type_decl(type_decl: &verum_ast::TypeDecl) -> String {
 
 /// Format a protocol declaration for hover/completion
 pub fn format_protocol_decl(protocol: &verum_ast::ProtocolDecl) -> String {
-    format!("protocol {}", protocol.name.as_str())
+    let ctx_prefix = if protocol.is_context { "context " } else { "" };
+    let mut out = format!(
+        "{}type {} is protocol {{\n",
+        ctx_prefix,
+        protocol.name.as_str()
+    );
+    out.push_str(&format_protocol_items(&protocol.items));
+    out.push_str("};");
+    out
 }
 
 /// Get information about built-in types and keywords

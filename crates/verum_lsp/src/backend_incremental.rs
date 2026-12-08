@@ -399,23 +399,32 @@ impl LanguageServer for IncrementalBackend {
 
     async fn code_action(&self, params: CodeActionParams) -> Result<Option<CodeActionResponse>> {
         let uri = params.text_document.uri;
-        let _range = params.range;
-        let _context = params.context;
+        let range = params.range;
+        let context = params.context;
 
         tracing::debug!("Code actions requested: {}", uri);
 
-        // Get diagnostics and generate quick fixes
-        let verum_diagnostics = self.document_cache.get_diagnostics(&uri);
-        let text = self.document_cache.get_text(&uri);
+        if let Some(doc) = self.document_cache.get_document_state(&uri) {
+            let mut actions: Vec<CodeActionOrCommand> =
+                crate::code_actions::code_actions(&doc, range, context, &uri)
+                    .into_iter()
+                    .collect();
 
-        if let Some(text) = text {
-            let mut actions = Vec::new();
-
-            // Generate quick fixes for diagnostics in the requested range
-            for diag in verum_diagnostics.iter() {
-                let quick_fixes = diagnostics::generate_quick_fixes(diag, &text, &uri);
+            // Also include structured SuggestedFix quick fixes for any parsed
+            // diagnostics overlapping the requested range if not already emitted.
+            let mut seen_titles: verum_common::Set<verum_common::Text> = actions
+                .iter()
+                .filter_map(|a| match a {
+                    CodeActionOrCommand::CodeAction(ca) => Some(verum_common::Text::from(ca.title.as_str())),
+                    CodeActionOrCommand::Command(cmd) => Some(verum_common::Text::from(cmd.title.as_str())),
+                })
+                .collect();
+            for diag in &doc.diagnostics {
+                let quick_fixes = diagnostics::generate_quick_fixes(diag, &doc.text, &uri);
                 for fix in quick_fixes {
-                    actions.push(CodeActionOrCommand::CodeAction(fix));
+                    if seen_titles.insert(verum_common::Text::from(fix.title.as_str())) {
+                        actions.push(CodeActionOrCommand::CodeAction(fix));
+                    }
                 }
             }
 

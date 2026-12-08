@@ -20,7 +20,7 @@ pub mod workspace;
 use anyhow::{Context, Result, bail, ensure};
 use action_order::Step;
 use serde_json::{Value, json};
-use std::{path::PathBuf, sync::Arc, time::Duration};
+use std::{path::PathBuf, sync::Arc};
 use tokio::sync::Mutex;
 use verum_common::{List, Set, Text};
 
@@ -343,13 +343,25 @@ impl Studio {
         if method != "operation.start" {
             return Ok((true, result));
         }
-        loop {
-            let receipt = self.jobs.lock().await.read(&result["id"]).await.context(ReceiptUnavailable)?;
-            if receipt.status != "running" {
-                return Ok((receipt.status == "succeeded", serde_json::to_value(receipt)?));
-            }
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
+        let mut done = self
+            .jobs
+            .lock()
+            .await
+            .subscribe_completion(&result["id"])
+            .await
+            .context(ReceiptUnavailable)?;
+        let _ = done.wait_for(|&finished| finished).await;
+        let receipt = self
+            .jobs
+            .lock()
+            .await
+            .read(&result["id"])
+            .await
+            .context(ReceiptUnavailable)?;
+        Ok((
+            receipt.status == "succeeded",
+            serde_json::to_value(receipt)?,
+        ))
     }
 
     async fn workspace_operation(&self, method: &str, params: Value) -> Result<Value> {
@@ -452,17 +464,46 @@ impl Studio {
     async fn language_request(&self, params: &Value) -> Result<Value> {
         let draft = params.get("source").map(|value| value.as_str().map(Text::from).context("Expected source text")).transpose()?;
         let (path, source) = self.workspace.lock().await.source_input(field(params, "path")?, draft)?;
+        let method = params["method"].as_str().unwrap_or("analyze");
+        let argument = match method {
+            "textDocument/formatting" => params["options"].clone(),
+            "textDocument/documentSymbol" => Value::Null,
+            "textDocument/codeAction" => {
+                let context = if params.get("context").is_some_and(|v| !v.is_null()) {
+                    params["context"].clone()
+                } else {
+                    json!({
+                        "diagnostics": params.get("diagnostics").cloned().unwrap_or_else(|| json!([]))
+                    })
+                };
+                json!({
+                    "range": params["range"],
+                    "context": context,
+                })
+            }
+            "textDocument/references" => {
+                let include_declaration = params
+                    .get("includeDeclaration")
+                    .or_else(|| params.get("context").and_then(|c| c.get("includeDeclaration")))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                json!({
+                    "position": params["position"],
+                    "includeDeclaration": include_declaration,
+                })
+            }
+            "textDocument/rename" => json!({
+                "position": params["position"],
+                "newName": params["newName"],
+            }),
+            _ => params["position"].clone(),
+        };
         self.language
             .request_with_source_mode(
                 path,
                 source,
-                params["method"].as_str().unwrap_or("analyze"),
-                params[if params["method"] == "textDocument/formatting" {
-                    "options"
-                } else {
-                    "position"
-                }]
-                .clone(),
+                method,
+                argument,
                 params.get("source_mode").map(|value| serde_json::from_value(value.clone())).transpose()?.unwrap_or_default(),
             )
             .await

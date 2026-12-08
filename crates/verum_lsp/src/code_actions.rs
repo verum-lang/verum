@@ -11,11 +11,14 @@
 //! - Convert between reference tiers
 //! - Quick fixes from syntax tree ERROR nodes
 
-use crate::diagnostics::generate_error_node_fixes;
+use crate::diagnostics::{
+    code_actions_from_verum_diagnostic, extract_suggested_fix_actions, generate_error_node_fixes,
+};
 use crate::document::DocumentState;
+use crate::position_utils::verum_span_to_range;
 use crate::quick_fixes;
 use tower_lsp::lsp_types::*;
-use verum_common::{List, Maybe};
+use verum_common::{List, Maybe, Set, Text};
 
 /// Generate code actions for a given position and diagnostics
 pub fn code_actions(
@@ -111,6 +114,61 @@ fn add_diagnostic_quick_fixes(
     let mut emitted_import = false;
     let mut emitted_type_cast = false;
 
+    // 1. Emit structured compiler SuggestedFix code actions from diagnostic.data
+    //    (exact UTF-16 ranges produced by `diagnostics::to_lsp_diagnostic`).
+    let mut seen_suggested: Set<Text> = Set::new();
+    let mut push_suggested = |action: CodeAction| {
+        let key = action
+            .edit
+            .as_ref()
+            .and_then(|e| e.changes.as_ref())
+            .and_then(|changes| changes.iter().next())
+            .and_then(|(edit_uri, edits)| {
+                edits.first().map(|te| {
+                    Text::from(format!(
+                        "{}|{}|{}:{}-{}:{}|{}",
+                        action.title,
+                        edit_uri,
+                        te.range.start.line,
+                        te.range.start.character,
+                        te.range.end.line,
+                        te.range.end.character,
+                        te.new_text
+                    ))
+                })
+            })
+            .unwrap_or_else(|| Text::from(action.title.as_str()));
+        if seen_suggested.insert(key) {
+            actions.push(CodeActionOrCommand::CodeAction(action));
+        }
+    };
+
+    for fix_action in extract_suggested_fix_actions(diagnostic, uri) {
+        push_suggested(fix_action);
+    }
+
+    // Fallback for LSP clients that omit `diagnostic.data` in codeAction requests:
+    // match against the document's live Verum diagnostics and convert their
+    // `SuggestedFix` spans with accurate UTF-16 ranges.
+    for verum_diag in &document.diagnostics {
+        if verum_diag.suggested_fixes().is_empty() {
+            continue;
+        }
+        if verum_diag.message() != diagnostic.message {
+            continue;
+        }
+        let span_matches = verum_diag
+            .primary_span()
+            .is_none_or(|span| verum_span_to_range(span, &document.text) == diagnostic.range);
+        if span_matches {
+            for fix_action in
+                code_actions_from_verum_diagnostic(verum_diag, &document.text, uri, Some(diagnostic))
+            {
+                push_suggested(fix_action);
+            }
+        }
+    }
+
     // Check for syntax ERROR node fixes (Phase 6 enhancement)
     // These are diagnostics from the parser's ERROR nodes
     if diagnostic.source.as_deref() == Some("verum-parser") {
@@ -191,7 +249,12 @@ fn add_diagnostic_quick_fixes(
         || message_lower.contains("escape")
         || message_lower.contains("outlive")
         || message_lower.contains("double-free")
-        || message_lower.contains("double free");
+        || message_lower.contains("double free")
+        || message_lower.contains("generation mismatch")
+        || message_lower.contains("epoch")
+        || message_lower.contains("expired")
+        || message_lower.contains("freed")
+        || message_lower.contains("invalid reference");
     if message.contains("CBGR")
         || message_lower.contains("reference tier")
         || is_safety_or_escape_error
@@ -262,7 +325,13 @@ fn add_diagnostic_quick_fixes(
                         diagnostics: Some(vec![diagnostic.clone()]),
                         edit: Some(edit),
                         command: None,
-                        is_preferred: None,
+                        is_preferred: if is_safety_or_escape_error
+                            && title.starts_with("Use CBGR-managed reference")
+                        {
+                            Some(true)
+                        } else {
+                            None
+                        },
                         disabled: None,
                         data: None,
                     }));

@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { sameDocumentRevision, replaceDocumentRevision, isStale, mergeReceipts, knownReceiptVersions, reviewedOperationId, safeAuthUrl, relativeVerumPath, approvalKind, approvalReply, parseArguments, type Receipt } from '../src/model.ts';
+import { sameDocumentRevision, replaceDocumentRevision, isStale, mergeReceipts, knownReceiptVersions, receiptHistorySignature, receiptDetailSignature, reviewedOperationId, safeAuthUrl, relativeVerumPath, approvalKind, approvalReply, parseArguments, type Receipt } from '../src/model.ts';
 
 test('delayed document responses cannot replace intervening edits or a reopened document', async () => {
   for (const after of [{ path: 'a.vr', editVersion: 2 }, { path: 'b.vr', editVersion: 1 }, { path: 'a.vr', editVersion: 3 }]) {
@@ -110,4 +110,31 @@ test('tool arguments support both wire object and JSON string forms without eval
   assert.deepEqual(parseArguments('{"source":"<script>alert(1)</script>"}'), { source: '<script>alert(1)</script>' });
   assert.deepEqual(parseArguments({ path: 'file.vr' }), { path: 'file.vr' });
   for (const value of [null, false, 'not JSON', '[1,2]', '"scalar"']) assert.deepEqual(parseArguments(value), {});
+});
+
+test('receipt render signatures key on receipt.version without serializing receipt payloads', () => {
+  const v1: Receipt = { ...receipt, version: 1, status: 'running', elapsed_ms: 0 };
+  const v2: Receipt = { ...receipt, version: 2, status: 'succeeded', elapsed_ms: 120, proof: { huge: 'x'.repeat(10_000) } };
+  // Running receipt updates on elapsed second tick and on version bump.
+  assert.notEqual(
+    receiptDetailSignature(v1, 'identity.vr', 'revision-a', 'source', 1),
+    receiptDetailSignature(v1, 'identity.vr', 'revision-a', 'source', 2),
+  );
+  assert.notEqual(
+    receiptDetailSignature(v1, 'identity.vr', 'revision-a', 'source', 1),
+    receiptDetailSignature(v2, 'identity.vr', 'revision-a', 'source', 1),
+  );
+  // Completed receipt detail signature stays stable across ticks and changes on path/hash/mode/version.
+  const sig = receiptDetailSignature(v2, 'identity.vr', 'revision-a', 'source', 5);
+  assert.equal(sig, receiptDetailSignature(v2, 'identity.vr', 'revision-a', 'source', 99));
+  assert.ok(sig.length < 200, 'signature must not serialize proof payload');
+  assert.notEqual(sig, receiptDetailSignature({ ...v2, version: 3 }, 'identity.vr', 'revision-a', 'source', 5));
+  assert.notEqual(sig, receiptDetailSignature(v2, 'other.vr', 'revision-a', 'source', 5));
+  assert.notEqual(sig, receiptDetailSignature(v2, 'identity.vr', 'revision-b', 'source', 5));
+  assert.notEqual(sig, receiptDetailSignature(v2, 'identity.vr', 'revision-a', 'script', 5));
+  // History signature changes on selection change, version change, or running tick.
+  const h1 = receiptHistorySignature([v1, v2], 'one', () => 1);
+  assert.notEqual(h1, receiptHistorySignature([v1, v2], 'two', () => 1));
+  assert.notEqual(h1, receiptHistorySignature([v1, v2], 'one', () => 2));
+  assert.notEqual(h1, receiptHistorySignature([v1, { ...v2, version: 3 }], 'one', () => 1));
 });

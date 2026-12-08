@@ -4,11 +4,11 @@
 //! Includes member access completion for record/variant fields, module mount completion,
 //! and attribute completion with full registry support.
 
-use crate::ast_format::{format_params, format_type};
-use crate::document::{DocumentState, SymbolKind};
+use crate::ast_format::{format_function_signature, format_type};
+use crate::document::{DocumentState, MethodInfo, SymbolKind, extract_type_base_name};
 use tower_lsp::lsp_types::*;
 use verum_ast::attr::{ArgSpec, ArgType, AttributeTarget};
-use verum_common::List;
+use verum_common::{List, Set, Text};
 use verum_types::attr::{AttributeCategory, AttributeMetadata, registry};
 
 /// Keywords in the Verum language (canonical surface per `grammar/verum.ebnf`)
@@ -139,6 +139,9 @@ pub fn complete_at_position(document: &DocumentState, position: Position) -> Lis
         }
         Some(TriggerContext::Type) => {
             add_type_completions(&mut completions);
+            if let Some(module) = &document.module {
+                add_module_type_completions(&mut completions, module);
+            }
         }
         Some(TriggerContext::Expression) | None => {
             add_keyword_completions(&mut completions);
@@ -147,12 +150,13 @@ pub fn complete_at_position(document: &DocumentState, position: Position) -> Lis
             if let Some(module) = &document.module {
                 add_module_completions(&mut completions, module);
             }
+            add_local_binding_completions(&mut completions, document, position);
         }
         Some(TriggerContext::Member) => {
             if let Some(line_str) = line
                 && let Some(receiver) = get_receiver_name(line_str, position.character)
             {
-                add_member_completions(&mut completions, document, &receiver);
+                add_member_completions(&mut completions, document, &receiver, position);
             }
         }
         Some(TriggerContext::Import) => {
@@ -493,13 +497,7 @@ fn add_module_completions(completions: &mut List<CompletionItem>, module: &verum
         match &item.kind {
             ItemKind::Function(func) => {
                 let name = func.name.as_str();
-                let params_str = format_params(&func.params);
-                let return_type = func
-                    .return_type
-                    .as_ref()
-                    .map(format_type)
-                    .unwrap_or_else(|| "()".to_string());
-                let signature = format!("fn {}({}) -> {}", name, params_str, return_type);
+                let signature = format_function_signature(func);
 
                 let mut item = CompletionItem {
                     label: name.to_string(),
@@ -599,54 +597,269 @@ fn get_receiver_name(line: &str, character: u32) -> Option<String> {
     None
 }
 
-/// Add member completions for a receiver type
+/// Add user-defined types and protocols from the module for type-position completion.
+fn add_module_type_completions(completions: &mut List<CompletionItem>, module: &verum_ast::Module) {
+    use verum_ast::ItemKind;
+    for item in module.items.iter() {
+        match &item.kind {
+            ItemKind::Type(type_decl) => {
+                let name = type_decl.name.as_str();
+                if !completions.iter().any(|c| c.label == name) {
+                    completions.push(CompletionItem {
+                        label: name.to_string(),
+                        kind: Some(CompletionItemKind::CLASS),
+                        detail: Some(format!("type {}", name)),
+                        insert_text: Some(name.to_string()),
+                        insert_text_format: Some(InsertTextFormat::PLAIN_TEXT),
+                        ..Default::default()
+                    });
+                }
+            }
+            ItemKind::Protocol(protocol) => {
+                let name = protocol.name.as_str();
+                if !completions.iter().any(|c| c.label == name) {
+                    completions.push(CompletionItem {
+                        label: name.to_string(),
+                        kind: Some(CompletionItemKind::INTERFACE),
+                        detail: Some(format!("type {} is protocol", name)),
+                        insert_text: Some(name.to_string()),
+                        insert_text_format: Some(InsertTextFormat::PLAIN_TEXT),
+                        ..Default::default()
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Add local variables and parameters in lexical scope at `position`.
+fn add_local_binding_completions(
+    completions: &mut List<CompletionItem>,
+    document: &DocumentState,
+    position: Position,
+) {
+    let offset = document.position_to_offset(position);
+    let mut seen: Set<Text> = completions
+        .iter()
+        .map(|c| Text::from(c.label.as_str()))
+        .collect();
+    for binding in document.local_bindings.iter().rev() {
+        if binding.scope_span.start <= offset
+            && offset <= binding.scope_span.end
+            && (binding.is_param || binding.def_span.start <= offset)
+            && seen.insert(binding.name.clone())
+        {
+            completions.push(CompletionItem {
+                label: binding.name.to_string(),
+                kind: Some(CompletionItemKind::VARIABLE),
+                detail: Some(binding.ty.to_string()),
+                insert_text: Some(binding.name.to_string()),
+                insert_text_format: Some(InsertTextFormat::PLAIN_TEXT),
+                ..Default::default()
+            });
+        }
+    }
+}
+
+/// Format Markdown documentation for a method completion item (docs, contexts, contracts).
+fn format_method_completion_doc(method: &MethodInfo) -> Documentation {
+    let mut md = format!("```verum\n{}\n```", method.signature);
+    if let Some(proto) = &method.protocol {
+        md.push_str(&format!("\n\n*implement `{}` for `{}`*", proto, method.owner_type));
+    } else {
+        md.push_str(&format!("\n\n*method on `{}`*", method.owner_type));
+    }
+    if !method.contexts.is_empty() {
+        let ctxs: Vec<&str> = method.contexts.iter().map(|c| c.as_str()).collect();
+        md.push_str(&format!("\n\n**Contexts:** `using [{}]`", ctxs.join(", ")));
+    }
+    if !method.requires.is_empty() {
+        md.push_str("\n\n**Requires:**");
+        for req in &method.requires {
+            md.push_str(&format!("\n- `{}`", req));
+        }
+    }
+    if !method.ensures.is_empty() {
+        md.push_str("\n\n**Ensures:**");
+        for ens in &method.ensures {
+            md.push_str(&format!("\n- `{}`", ens));
+        }
+    }
+    if let Some(docs) = &method.docs {
+        md.push_str("\n\n---\n");
+        md.push_str(docs.as_str());
+    }
+    Documentation::MarkupContent(MarkupContent {
+        kind: MarkupKind::Markdown,
+        value: md,
+    })
+}
+
+/// Push a `MethodInfo` as an LSP `CompletionItem`, skipping duplicates.
+fn push_method_completion(
+    completions: &mut List<CompletionItem>,
+    emitted: &mut Set<Text>,
+    method: &MethodInfo,
+) {
+    if !emitted.insert(method.name.clone()) {
+        return;
+    }
+    let (insert_text, insert_format) = if method.has_non_self_params {
+        (format!("{}($1)", method.name), InsertTextFormat::SNIPPET)
+    } else {
+        (format!("{}()", method.name), InsertTextFormat::PLAIN_TEXT)
+    };
+    completions.push(CompletionItem {
+        label: method.name.to_string(),
+        kind: Some(if method.is_static {
+            CompletionItemKind::FUNCTION
+        } else {
+            CompletionItemKind::METHOD
+        }),
+        detail: Some(method.signature.to_string()),
+        documentation: Some(format_method_completion_doc(method)),
+        insert_text: Some(insert_text),
+        insert_text_format: Some(insert_format),
+        ..Default::default()
+    });
+}
+
+/// Heuristic fallback for incomplete buffers (e.g. while actively typing `p.`)
+/// where parsing failed and `document.module` is temporarily `None`.
+fn infer_receiver_type_from_text_fallback(text: &str, receiver: &str, offset: usize) -> Option<Text> {
+    let prefix = text.get(..offset.min(text.len())).unwrap_or(text);
+    // Look backwards for `<receiver>: <Type>` or `let <receiver> = <Type> {` / `let <receiver> = <Type>.`
+    for line in prefix.lines().rev() {
+        let trimmed = line.trim();
+        // Match parameter or typed let: `receiver: Type`
+        if let Some(pos) = trimmed.find(&format!("{}:", receiver)) {
+            let valid_boundary = pos == 0
+                || !trimmed[..pos]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| c.is_alphanumeric() || c == '_');
+            if valid_boundary {
+                let after = trimmed[pos + receiver.len() + 1..].trim_start();
+                let cleaned = after
+                    .trim_start_matches("&checked mut ")
+                    .trim_start_matches("&checked ")
+                    .trim_start_matches("&unsafe mut ")
+                    .trim_start_matches("&unsafe ")
+                    .trim_start_matches("&mut ")
+                    .trim_start_matches('&')
+                    .trim_start();
+                let ty_name: String = cleaned
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !ty_name.is_empty() && ty_name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                    return Some(Text::from(ty_name));
+                }
+            }
+        }
+        // Match `let receiver = Type {` or `let receiver = Type.` or `let mut receiver = Type`
+        for pat in [
+            format!("let {} =", receiver),
+            format!("let mut {} =", receiver),
+        ] {
+            if let Some(pos) = trimmed.find(&pat) {
+                let after = trimmed[pos + pat.len()..].trim_start();
+                let ty_name: String = after
+                    .chars()
+                    .take_while(|c| c.is_alphanumeric() || *c == '_')
+                    .collect();
+                if !ty_name.is_empty() && ty_name.chars().next().is_some_and(|c| c.is_uppercase()) {
+                    return Some(Text::from(ty_name));
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Add member completions for a receiver type (fields, variants, inherent & protocol
+/// methods, and standard-library methods).
 fn add_member_completions(
     completions: &mut List<CompletionItem>,
     document: &DocumentState,
     receiver: &str,
+    position: Position,
 ) {
     use verum_ast::decl::TypeDeclBody;
 
-    // First, try to find the receiver in the symbol table
-    if let Some(symbol) = document.get_symbol(receiver) {
-        // If it's a type, get its fields/variants
-        if symbol.kind == SymbolKind::Type
-            && let Some(module) = &document.module
-        {
+    let offset = document.position_to_offset(position) as usize;
+    let mut emitted: Set<Text> = Set::new();
+
+    // Resolve receiver to (owner_type_name, is_static_type_receiver).
+    let resolved: Option<(Text, bool)> = if receiver == "self" {
+        document
+            .enclosing_impl_type_at(offset)
+            .map(|ty| (ty, false))
+    } else if let Some(symbol) = document.get_symbol(receiver)
+        && symbol.kind == SymbolKind::Type
+    {
+        Some((Text::from(receiver), true))
+    } else if BUILTIN_TYPES.contains(&receiver) {
+        Some((Text::from(receiver), true))
+    } else if let Some(binding_ty) = document.resolve_binding_type_at(receiver, offset)
+        && let Some(base) = extract_type_base_name(&binding_ty)
+    {
+        Some((base, false))
+    } else {
+        // Try expression type immediately before the dot (e.g., `foo().` or chained field)
+        let dot_before = offset.saturating_sub(2);
+        document
+            .get_type_at_offset(dot_before)
+            .and_then(extract_type_base_name)
+            .map(|base| (base, false))
+            .or_else(|| {
+                infer_receiver_type_from_text_fallback(&document.text, receiver, offset)
+                    .map(|base| (base, false))
+            })
+    };
+
+    if let Some((owner_type, is_type_receiver)) = resolved {
+        // 1. Add record fields / variant constructors from AST declaration.
+        if let Some(module) = &document.module {
             for item in module.items.iter() {
                 if let verum_ast::ItemKind::Type(type_decl) = &item.kind
-                    && type_decl.name.as_str() == receiver
+                    && type_decl.name.as_str() == owner_type.as_str()
                 {
-                    // Add fields or variants as completions
                     match &type_decl.body {
                         TypeDeclBody::Record(fields) => {
                             for field in fields {
-                                let type_str = format_type(&field.ty);
-                                completions.push(CompletionItem {
-                                    label: field.name.as_str().to_string(),
-                                    kind: Some(CompletionItemKind::FIELD),
-                                    detail: Some(type_str.clone()),
-                                    documentation: Some(Documentation::String(format!(
-                                        "Field `{}` of type `{}`",
-                                        field.name.as_str(),
-                                        type_str
-                                    ))),
-                                    insert_text: Some(field.name.as_str().to_string()),
-                                    insert_text_format: Some(InsertTextFormat::PLAIN_TEXT),
-                                    ..Default::default()
-                                });
+                                let field_name = field.name.as_str();
+                                if emitted.insert(Text::from(field_name)) {
+                                    let type_str = format_type(&field.ty);
+                                    completions.push(CompletionItem {
+                                        label: field_name.to_string(),
+                                        kind: Some(CompletionItemKind::FIELD),
+                                        detail: Some(type_str.clone()),
+                                        documentation: Some(Documentation::String(format!(
+                                            "Field `{}` of type `{}`",
+                                            field_name, type_str
+                                        ))),
+                                        insert_text: Some(field_name.to_string()),
+                                        insert_text_format: Some(InsertTextFormat::PLAIN_TEXT),
+                                        ..Default::default()
+                                    });
+                                }
                             }
                         }
-                        TypeDeclBody::Variant(variants) => {
+                        TypeDeclBody::Variant(variants) if is_type_receiver => {
                             for variant in variants {
-                                completions.push(CompletionItem {
-                                    label: variant.name.as_str().to_string(),
-                                    kind: Some(CompletionItemKind::ENUM_MEMBER),
-                                    detail: Some(format!("variant of {}", receiver)),
-                                    insert_text: Some(variant.name.as_str().to_string()),
-                                    insert_text_format: Some(InsertTextFormat::PLAIN_TEXT),
-                                    ..Default::default()
-                                });
+                                let var_name = variant.name.as_str();
+                                if emitted.insert(Text::from(var_name)) {
+                                    completions.push(CompletionItem {
+                                        label: var_name.to_string(),
+                                        kind: Some(CompletionItemKind::ENUM_MEMBER),
+                                        detail: Some(format!("variant of {}", owner_type)),
+                                        insert_text: Some(var_name.to_string()),
+                                        insert_text_format: Some(InsertTextFormat::PLAIN_TEXT),
+                                        ..Default::default()
+                                    });
+                                }
                             }
                         }
                         _ => {}
@@ -655,29 +868,50 @@ fn add_member_completions(
                 }
             }
         }
+
+        // 2. Add real methods / associated functions from `implement` blocks,
+        //    `TypeChecker::get_inherent_methods()`, and Verum stdlib methods.
+        let methods = document.methods_for_type(owner_type.as_str());
+        for method in &methods {
+            if is_type_receiver {
+                if method.is_static {
+                    push_method_completion(completions, &mut emitted, method);
+                }
+            } else if !method.is_static {
+                push_method_completion(completions, &mut emitted, method);
+            }
+        }
     }
 
     // Also look for fields prefixed with the receiver name (for record access patterns)
-    for (name, _symbol) in document.symbols.iter() {
-        if name.starts_with(&format!("{}.", receiver)) {
-            let field_name = name.strip_prefix(&format!("{}.", receiver)).unwrap_or(name);
+    let prefix = format!("{}.", receiver);
+    for (name, symbol) in document.symbols.iter() {
+        if let Some(member_name) = name.strip_prefix(&prefix)
+            && symbol.kind == SymbolKind::Field
+            && emitted.insert(Text::from(member_name))
+        {
+            let detail = symbol
+                .ty
+                .as_ref()
+                .map(|t| t.to_string())
+                .unwrap_or_else(|| "field".to_string());
             completions.push(CompletionItem {
-                label: field_name.to_string(),
+                label: member_name.to_string(),
                 kind: Some(CompletionItemKind::FIELD),
-                detail: Some("field".to_string()),
-                insert_text: Some(field_name.to_string()),
+                detail: Some(detail),
+                insert_text: Some(member_name.to_string()),
                 insert_text_format: Some(InsertTextFormat::PLAIN_TEXT),
                 ..Default::default()
             });
         }
     }
 
-    // Add common methods available on all types
-    add_common_methods(completions);
+    // Add common methods available on all types (deduplicated)
+    add_common_methods(completions, &mut emitted);
 }
 
 /// Add common methods available on most types
-fn add_common_methods(completions: &mut List<CompletionItem>) {
+fn add_common_methods(completions: &mut List<CompletionItem>, emitted: &mut Set<Text>) {
     let common_methods = [
         (
             "clone",
@@ -697,6 +931,9 @@ fn add_common_methods(completions: &mut List<CompletionItem>) {
     ];
 
     for (name, signature, doc) in common_methods {
+        if !emitted.insert(Text::from(name)) {
+            continue;
+        }
         completions.push(CompletionItem {
             label: name.to_string(),
             kind: Some(CompletionItemKind::METHOD),
@@ -1419,7 +1656,7 @@ const FORMAT_TAGS: &[(&str, &str, &str)] = &[
     ("ipv6", "IPv6 address", "ipv6#\"::1\""),
     ("jwt", "JWT token", "jwt#\"eyJhbGciOiJIUzI1NiJ9...\""),
     // Shell command literal — auto-escapes ${expr} interpolations through
-    // ShellEscape::shell_quote. See `the shell-scripting spec`.
+    // ShellEscape.shell_quote. See `the shell-scripting spec`.
     (
         "sh",
         "Shell command (auto-escaped interpolation)",

@@ -49,6 +49,9 @@ pub struct Receipt {
 pub struct Job {
     pub receipt: Arc<Mutex<Receipt>>,
     cancel: watch::Sender<bool>,
+    /// Signals `true` once the job reaches a terminal state and its receipt
+    /// has been updated and persisted (eliminates sleep-loop polling).
+    done: watch::Sender<bool>,
 }
 pub struct Jobs {
     pub jobs: List<Job>,
@@ -117,9 +120,11 @@ impl Jobs {
             .rev()
         {
             let (cancel, _) = watch::channel(false);
+            let (done, _) = watch::channel(true);
             self.jobs.push(Job {
                 receipt: Arc::new(Mutex::new(receipt)),
                 cancel,
+                done,
             });
         }
         Ok(())
@@ -220,11 +225,15 @@ impl Jobs {
             version: 0,
         }));
         let (cancel, receiver) = watch::channel(false);
+        let (done, _) = watch::channel(false);
+        let done_signal = done.clone();
         self.jobs.push(Job {
             receipt: receipt.clone(),
             cancel,
+            done,
         });
         tokio::spawn(async move {
+            let _finish_guard = FinishSignal(done_signal);
             {
                 let record = receipt.lock().await;
                 let _ = persist(&record);
@@ -261,6 +270,15 @@ impl Jobs {
             let receipt = job.receipt.lock().await;
             if id.as_str() == Some(receipt.id.as_str()) {
                 return Some(receipt.clone());
+            }
+        }
+        None
+    }
+    /// Subscribe to terminal-state notification for a running or finished job.
+    pub async fn subscribe_completion(&self, id: &Value) -> Option<watch::Receiver<bool>> {
+        for job in &self.jobs {
+            if id.as_str() == Some(job.receipt.lock().await.id.as_str()) {
+                return Some(job.done.subscribe());
             }
         }
         None
@@ -446,6 +464,13 @@ fn persist(receipt: &Receipt) -> Result<()> {
     file.persist(receipt.evidence_path.join("receipt.json"))?;
     Ok(())
 }
+struct FinishSignal(watch::Sender<bool>);
+impl Drop for FinishSignal {
+    fn drop(&mut self) {
+        let _ = self.0.send(true);
+    }
+}
+
 pub(crate) struct ProcessGroup(pub(crate) Option<u32>);
 impl Drop for ProcessGroup {
     fn drop(&mut self) {

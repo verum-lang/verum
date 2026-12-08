@@ -493,3 +493,183 @@ async fn receiver_diagnostic_links_to_the_projection_in_the_current_buffer() {
     let fixed = studio.call("language.request", json!({"path":"records.vr", "source":valid})).await.unwrap();
     assert!(fixed["result"]["diagnostics"].as_array().unwrap().iter().all(|d| d["severity"] != 1), "{fixed}");
 }
+
+#[tokio::test]
+async fn impl_block_methods_are_indexed_in_document_snapshot_and_evidence() {
+    let root = tempfile::tempdir().unwrap();
+    let source = concat!(
+        "context Logger { fn log(msg: Text); }\n",
+        "type Counter is { value: Int };\n",
+        "implement Counter {\n",
+        "    fn increment(&mut self, by: Int) -> Int using [Logger]\n",
+        "        requires by > 0\n",
+        "        ensures result >= by\n",
+        "    {\n",
+        "        self.value + by\n",
+        "    }\n",
+        "}\n",
+    );
+    std::fs::write(root.path().join("counter.vr"), source).unwrap();
+    let studio = studio(root.path());
+    let reply = studio
+        .call("language.request", json!({"path":"counter.vr", "source":source}))
+        .await
+        .unwrap();
+    let snapshot = &reply["result"];
+    assert_eq!(snapshot["parsed"], true, "{reply}");
+    let declarations = snapshot["declarations"].as_array().unwrap();
+    let method = declarations
+        .iter()
+        .find(|d| d["name"] == "Counter.increment")
+        .unwrap_or_else(|| panic!("expected Counter.increment in declarations: {snapshot:#}"));
+    assert_eq!(method["kind"], "method");
+    assert_eq!(method["requirements"][0]["source"], "Logger");
+    assert_eq!(method["preconditions"][0]["source"], "by > 0");
+    assert_eq!(method["postconditions"][0]["source"], "result >= by");
+    let line3 = source.lines().nth(3).unwrap();
+    let inc_col = line3.find("increment").unwrap();
+    assert_eq!(method["selection_range"]["start"], json!({"line": 3, "character": inc_col}));
+
+    // Verify `evidence.packet` accepts the `declaration_id` of an impl method too.
+    let packet = studio
+        .call(
+            "evidence.packet",
+            json!({
+                "path": "counter.vr",
+                "expected_source_hash": reply["source_hash"],
+                "expected_project_revision": snapshot["project_revision"],
+                "declaration_id": method["id"],
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(packet["analysis"]["declaration"]["name"], "Counter.increment");
+    assert_eq!(packet["analysis"]["declaration"]["kind"], "method");
+}
+
+#[tokio::test]
+async fn studio_language_request_supports_navigation_refactoring_and_signature_help() {
+    let root = tempfile::tempdir().unwrap();
+    let studio = studio(root.path());
+    let source = concat!(
+        "type Point is { x: Int, y: Int };\n",
+        "implement Point {\n",
+        "    fn scale(&self, factor: Int) -> Int { self.x * factor }\n",
+        "}\n",
+        "fn add(left: Int, right: Int) -> Int { left + right }\n",
+        "fn main() -> Int {\n",
+        "    let sum = add(1, 2);\n",
+        "    add(sum, 3)\n",
+        "}\n",
+    );
+
+    // 1. textDocument/documentSymbol
+    let symbols = studio
+        .call(
+            "language.request",
+            json!({"path":"nav.vr", "source":source, "method":"textDocument/documentSymbol"}),
+        )
+        .await
+        .unwrap();
+    let sym_list = symbols["result"].as_array().expect("documentSymbol array");
+    assert!(sym_list.iter().any(|s| s["name"] == "add"), "{symbols}");
+    assert!(sym_list.iter().any(|s| s["name"] == "Point.scale"), "{symbols}");
+
+    // 2. textDocument/signatureHelp inside `add(1, 2)` on second arg
+    let line6 = source.lines().nth(6).unwrap();
+    let second_arg_col = line6.find("2)").unwrap();
+    let sig_help = studio
+        .call(
+            "language.request",
+            json!({
+                "path":"nav.vr", "source":source,
+                "method":"textDocument/signatureHelp",
+                "position":{"line":6,"character":second_arg_col}
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(sig_help["result"]["activeParameter"], 1, "{sig_help}");
+    assert!(
+        sig_help["result"]["signatures"][0]["label"]
+            .as_str()
+            .is_some_and(|l| l.contains("add") && l.contains("right: Int")),
+        "{sig_help}"
+    );
+
+    // 3. textDocument/references on `add`
+    let refs = studio
+        .call(
+            "language.request",
+            json!({
+                "path":"nav.vr", "source":source,
+                "method":"textDocument/references",
+                "position":{"line":4,"character":4},
+                "includeDeclaration": true
+            }),
+        )
+        .await
+        .unwrap();
+    let ref_locs = refs["result"].as_array().expect("references array");
+    assert!(ref_locs.len() >= 2, "expected declaration + call sites: {refs}");
+
+    // 4. textDocument/rename returns read-only WorkspaceEdit without writing disk
+    let rename = studio
+        .call(
+            "language.request",
+            json!({
+                "path":"nav.vr", "source":source,
+                "method":"textDocument/rename",
+                "position":{"line":4,"character":4},
+                "newName":"sum_pair"
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(rename["result"]["changes"].is_object(), "{rename}");
+    assert!(!root.path().join("nav.vr").exists(), "rename must not write files");
+
+    // Reject invalid identifier on rename
+    assert!(
+        studio
+            .call(
+                "language.request",
+                json!({
+                    "path":"nav.vr", "source":source,
+                    "method":"textDocument/rename",
+                    "position":{"line":4,"character":4},
+                    "newName":"123invalid"
+                }),
+            )
+            .await
+            .is_err()
+    );
+
+    // 5. textDocument/codeAction returns edits for valid range and rejects out-of-bounds range
+    let actions = studio
+        .call(
+            "language.request",
+            json!({
+                "path":"nav.vr", "source":source,
+                "method":"textDocument/codeAction",
+                "range":{"start":{"line":4,"character":0},"end":{"line":4,"character":10}},
+                "diagnostics":[]
+            }),
+        )
+        .await
+        .unwrap();
+    assert!(actions["result"].is_array(), "{actions}");
+    assert!(
+        studio
+            .call(
+                "language.request",
+                json!({
+                    "path":"nav.vr", "source":source,
+                    "method":"textDocument/codeAction",
+                    "range":{"start":{"line":99,"character":0},"end":{"line":99,"character":1}}
+                }),
+            )
+            .await
+            .is_err()
+    );
+}

@@ -22,6 +22,16 @@ pub(super) const DOCUMENT_QUERIES: &[&str] = &[
     "textDocument/completion",
 ];
 
+/// Additional read-only LSP navigation/refactoring requests supported by Studio's
+/// embedded language session (return proposals/symbols/locations without disk writes).
+pub(super) const STUDIO_LSP_METHODS: &[&str] = &[
+    "textDocument/codeAction",
+    "textDocument/documentSymbol",
+    "textDocument/references",
+    "textDocument/rename",
+    "textDocument/signatureHelp",
+];
+
 struct Command {
     source_mode: SourceMode,
     control: verum_lsp::AnalysisControl,
@@ -106,7 +116,9 @@ impl Language {
             "Source exceeds editor limit"
         );
         ensure!(
-            DOCUMENT_QUERIES.contains(&method) || matches!(method, "project" | "evidence" | "textDocument/formatting"),
+            DOCUMENT_QUERIES.contains(&method)
+                || STUDIO_LSP_METHODS.contains(&method)
+                || matches!(method, "project" | "evidence" | "textDocument/formatting"),
             "Unsupported language operation"
         );
         let control = verum_lsp::AnalysisControl::with_deadline(
@@ -277,6 +289,90 @@ impl Session {
             self.rpc(
                 "verum/documentSnapshot",
                 json!({"textDocument":{"uri":uri},"version":version}),
+                true,
+            )
+            .await?
+        } else if command.method == "textDocument/documentSymbol" {
+            self.rpc(
+                "textDocument/documentSymbol",
+                json!({"textDocument":{"uri":uri}}),
+                true,
+            )
+            .await?
+        } else if command.method == "textDocument/codeAction" {
+            let range: tower_lsp::lsp_types::Range =
+                serde_json::from_value(command.argument["range"].clone())
+                    .context("Expected LSP range for codeAction")?;
+            ensure!(
+                verum_common::span_utils::lsp::lsp_range_to_span(
+                    range,
+                    &command.source,
+                    verum_common::span::FileId::new(0),
+                )
+                .is_some(),
+                "Range outside source"
+            );
+            let context: tower_lsp::lsp_types::CodeActionContext =
+                if command.argument.get("context").is_some_and(|v| !v.is_null()) {
+                    serde_json::from_value(command.argument["context"].clone())
+                        .context("Expected LSP codeAction context")?
+                } else {
+                    tower_lsp::lsp_types::CodeActionContext::default()
+                };
+            self.rpc(
+                "textDocument/codeAction",
+                json!({"textDocument":{"uri":uri},"range":range,"context":context}),
+                true,
+            )
+            .await?
+        } else if command.method == "textDocument/references" {
+            let position: tower_lsp::lsp_types::Position =
+                serde_json::from_value(command.argument["position"].clone())
+                    .context("Expected LSP position for references")?;
+            ensure!(
+                verum_common::span_utils::lsp::lsp_position_to_offset(position, &command.source)
+                    .is_some(),
+                "Position outside source"
+            );
+            let include_declaration = command
+                .argument
+                .get("includeDeclaration")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
+            self.rpc(
+                "textDocument/references",
+                json!({
+                    "textDocument":{"uri":uri},
+                    "position":position,
+                    "context":{"includeDeclaration":include_declaration}
+                }),
+                true,
+            )
+            .await?
+        } else if command.method == "textDocument/rename" {
+            let position: tower_lsp::lsp_types::Position =
+                serde_json::from_value(command.argument["position"].clone())
+                    .context("Expected LSP position for rename")?;
+            ensure!(
+                verum_common::span_utils::lsp::lsp_position_to_offset(position, &command.source)
+                    .is_some(),
+                "Position outside source"
+            );
+            let new_name = command.argument["newName"]
+                .as_str()
+                .context("Expected newName for rename")?;
+            ensure!(
+                !new_name.is_empty()
+                    && new_name
+                        .chars()
+                        .next()
+                        .is_some_and(|c| c.is_alphabetic() || c == '_')
+                    && new_name.chars().all(|c| c.is_alphanumeric() || c == '_'),
+                "Expected valid Verum identifier for rename"
+            );
+            self.rpc(
+                "textDocument/rename",
+                json!({"textDocument":{"uri":uri},"position":position,"newName":new_name}),
                 true,
             )
             .await?
