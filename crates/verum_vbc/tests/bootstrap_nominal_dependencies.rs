@@ -1320,3 +1320,220 @@ fn transitive_umbrella_copy_never_shadows_witnessed_declaration_interface_slots(
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn nested_helpers_in_sibling_and_imported_protocol_impls_keep_local_lexical_parents() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let clone_proto = source(
+        "module core.base.protocols;
+         public type Clone is protocol {
+             fn clone(&self) -> Self;
+         };",
+    );
+    let core_diag = source(
+        "module core.diagnostics;
+         mount core.base.protocols.Clone;
+         public type Item is { public v: Int };
+         implement Clone for Item {
+             fn clone(&self) -> Item { Item { v: self.v } }
+         }
+         public type PanicReport is { public item: Item };
+         implement Clone for PanicReport {
+             fn clone(&self) -> PanicReport {
+                 fn __verum_clone_field<Member: Clone>(@noescape member: &Member) -> Member {
+                     member.clone()
+                 }
+                 PanicReport { item: __verum_clone_field<Item>(&self.item) }
+             }
+         }",
+    );
+    let monads_pure = source(
+        "module core.action.monads.pure;
+         mount core.base.protocols.Clone;
+         public type Pure<A> is { public value: A };
+         implement<A: Clone> Clone for Pure<A> {
+             fn clone(&self) -> Pure<A> {
+                 fn __verum_clone_field<Member: Clone>(@noescape member: &Member) -> Member {
+                     member.clone()
+                 }
+                 Pure { value: __verum_clone_field<A>(&self.value) }
+             }
+         }",
+    );
+    let monads_other = source(
+        "module core.action.monads.other;
+         mount core.base.protocols.Clone;
+         mount core.diagnostics.{Item, PanicReport};
+         mount core.action.monads.pure.Pure;
+         public type Other<A> is { public inner: A };
+         implement<A: Clone> Clone for Other<A> {
+             fn clone(&self) -> Other<A> {
+                 fn __verum_clone_field<Member: Clone>(@noescape member: &Member) -> Member {
+                     member.clone()
+                 }
+                 Other { inner: __verum_clone_field<A>(&self.inner) }
+             }
+         }
+         public fn touch_report(r: &PanicReport) -> Int {
+             r.item.v
+         }
+         public fn run_both() -> Int {
+             let p = Pure { value: Item { v: 19 } };
+             let o = Other { inner: Item { v: 23 } };
+             p.clone().value.v + o.clone().inner.v
+         }",
+    );
+
+    // Compile `core` first (contains `PanicReport.clone` with nested `__verum_clone_field`).
+    let mut core_cg = VbcCodegen::with_config(CodegenConfig::new("core"));
+    core_cg
+        .collect_owned_unit_declarations(&[("core.base", &clone_proto), ("core", &core_diag)])
+        .expect("collect core");
+    core_cg
+        .compile_owned_unit_items(
+            &[("core.base", &clone_proto), ("core", &core_diag)],
+            ItemFailurePolicy::Strict,
+        )
+        .expect("compile core");
+    let compiled_core = core_cg.finalize_module_from_state().expect("finalize core");
+    let global_fns = core_cg.export_functions();
+    let global_protocols = core_cg.export_protocols();
+
+    // Compile `core.action.monads` importing `core`'s global functions AND
+    // bootstrap nominal dependencies (including `PanicReport`), while declaring
+    // TWO sibling `Clone` impls of its own.
+    let mut monads_cg = VbcCodegen::with_config(CodegenConfig::new("core.action.monads"));
+    monads_cg.import_functions(&global_fns);
+    monads_cg.import_protocol_declarations(&global_protocols);
+    monads_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[
+                ("core.action.monads", &monads_pure),
+                ("core.action.monads", &monads_other),
+            ],
+            &[&compiled_core],
+            |_| None,
+        )
+        .expect("import deps for monads");
+    monads_cg
+        .collect_owned_unit_declarations(&[
+            ("core.action.monads", &monads_pure),
+            ("core.action.monads", &monads_other),
+        ])
+        .expect("collect monads");
+    monads_cg
+        .compile_owned_unit_items(
+            &[
+                ("core.action.monads", &monads_pure),
+                ("core.action.monads", &monads_other),
+            ],
+            ItemFailurePolicy::Strict,
+        )
+        .expect("compile monads");
+    let finalized = monads_cg
+        .finalize_module_from_state()
+        .expect("finalize monads must relocate every nested helper to its own local lexical parent");
+    verum_vbc::callable_identity::validate_module(&finalized)
+        .expect("callable identity validation must succeed for finalized monads");
+
+    // Verify both nested helpers were emitted with distinct, valid local parents.
+    let helpers: Vec<_> = finalized
+        .functions
+        .iter()
+        .filter(|f| {
+            f.declaration_identity.as_ref().is_some_and(|id| {
+                finalized.strings.get(id.source_name) == Some("__verum_clone_field")
+            })
+        })
+        .collect();
+    assert_eq!(helpers.len(), 2, "expected one __verum_clone_field per Clone impl");
+    let parents: std::collections::HashSet<_> = helpers
+        .iter()
+        .map(|f| f.declaration_identity.as_ref().unwrap().lexical_parent.unwrap())
+        .collect();
+    assert_eq!(parents.len(), 2, "each __verum_clone_field must keep its own distinct Clone parent");
+    for parent in &parents {
+        assert!(
+            finalized.get_function(*parent).is_some(),
+            "relocated lexical_parent {} must exist in finalized module",
+            parent.0
+        );
+    }
+
+    // Negative control: corrupting a nested helper's lexical parent to an
+    // unrelocated/foreign FunctionId must STILL be rejected by module validation.
+    let mut forged = finalized.clone();
+    let helper_idx = forged
+        .functions
+        .iter()
+        .position(|f| {
+            f.declaration_identity.as_ref().is_some_and(|id| {
+                forged.strings.get(id.source_name) == Some("__verum_clone_field")
+            })
+        })
+        .expect("helper index");
+    forged.functions[helper_idx]
+        .declaration_identity
+        .as_mut()
+        .unwrap()
+        .lexical_parent = Some(verum_vbc::FunctionId(999_999));
+    assert!(
+        verum_vbc::callable_identity::validate_module(&forged).is_err(),
+        "forged unrelocated lexical_parent must be rejected"
+    );
+
+    // Also verify runtime execution in a self-contained single module with all
+    // three Clone impls (`PanicReport`, `Pure`, `Other`) AND nested-in-nested
+    // + closure-capturing-parent-scope calls without clobbering top-level fns!
+    let nested_scoping = source(
+        "module core.action.monads.scoping;
+         public fn helper() -> Int { 100 }
+         public fn nested_calls() -> Int {
+             fn helper() -> Int { 10 }
+             fn mid() -> Int {
+                 let f = || helper() + 1;
+                 f()
+             }
+             mid()
+         }
+         public fn run_scoping() -> Int {
+             helper() + nested_calls()
+         }",
+    );
+    let mut single_cg = VbcCodegen::with_config(CodegenConfig::new("single"));
+    single_cg
+        .collect_owned_unit_declarations(&[
+            ("core.base", &clone_proto),
+            ("core", &core_diag),
+            ("core.action.monads", &monads_pure),
+            ("core.action.monads", &monads_other),
+            ("core.action.monads", &nested_scoping),
+        ])
+        .expect("collect single");
+    single_cg
+        .compile_owned_unit_items(
+            &[
+                ("core.base", &clone_proto),
+                ("core", &core_diag),
+                ("core.action.monads", &monads_pure),
+                ("core.action.monads", &monads_other),
+                ("core.action.monads", &nested_scoping),
+            ],
+            ItemFailurePolicy::Strict,
+        )
+        .expect("compile single");
+    let single = single_cg.finalize_module_from_state().expect("finalize single");
+    verum_vbc::callable_identity::validate_module(&single)
+        .expect("callable identity validation must succeed for single module");
+    let run_both = single
+        .find_function_by_name("core.action.monads.other.run_both")
+        .expect("run_both");
+    let run_scoping = single
+        .find_function_by_name("core.action.monads.scoping.run_scoping")
+        .expect("run_scoping");
+    let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(single)).expect("vm");
+    assert_eq!(vm.execute_function(run_both).unwrap().try_as_i64(), Some(42));
+    assert_eq!(vm.execute_function(run_scoping).unwrap().try_as_i64(), Some(111));
+}

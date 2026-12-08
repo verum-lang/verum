@@ -10597,9 +10597,21 @@ impl VbcCodegen {
             .map_err(|message| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.to_string())))?;
         let base_name = func.name.name.to_string();
 
-        // Mangle the name if we're inside a nested function scope
+        // Mangle the name if we're inside a nested function scope.
+        // Include the lexical parent's FunctionId so sibling and imported
+        // implementations sharing a bare method name (such as `@derive(Clone)`'s
+        // `fn clone` expanding `fn __verum_clone_field`) never collide on one
+        // `clone$<helper>` slot. Use `$` rather than `#` (`#` is reserved for
+        // arity keys in `CodegenContext::canonical_index`).
         let name = if self.nested_function_scope.is_empty() {
             base_name.clone()
+        } else if let Some(parent_id) = self.current_source_callable_parent {
+            format!(
+                "{}$fn{}${}",
+                self.nested_function_scope.join("$"),
+                parent_id.0,
+                base_name
+            )
         } else {
             format!("{}${}", self.nested_function_scope.join("$"), base_name)
         };
@@ -10661,6 +10673,10 @@ impl VbcCodegen {
         let reuse_id = if self.nested_function_scope.is_empty() {
             self.ctx.lookup_declared_function_with_arity(&name, arity)
                 .map(|info| info.id).or(reuse_id)
+        } else if let Some(parent_id) = self.current_source_callable_parent {
+            self.lookup_direct_nested_callable(parent_id, &base_name, arity)
+                .map(|(_, info)| info.id)
+                .or(reuse_id)
         } else { reuse_id };
         let id = match reuse_id {
             Some(existing) => existing,
@@ -11024,14 +11040,14 @@ impl VbcCodegen {
             }
         }
 
-        // Also register under the base name for local lookup within the parent function.
-        // This allows code in the outer function to call `inner()` directly.
+        // Also register under the base name only when no binding already holds
+        // it, so a nested helper cannot overwrite a top-level or imported bare
+        // function. Callers inside the parent resolve lexically through
+        // `lookup_lexical_nested_callable` via `lexical_parent` first.
         if !self.nested_function_scope.is_empty() {
-            // Register a lookup alias from base_name -> mangled name
-            // This is handled by also registering under the base name
-            // Note: The context already has the mangled name, so we need to
-            // make the lookup work for the short name too
-            if let Some(mangled_info) = self.ctx.lookup_function(&name).cloned() {
+            if self.ctx.lookup_function(&base_name).is_none()
+                && let Some(mangled_info) = self.ctx.lookup_function(&name).cloned()
+            {
                 self.ctx.register_function(base_name, mangled_info);
             }
         }
@@ -13418,6 +13434,11 @@ impl VbcCodegen {
         parent_id: FunctionId,
     ) -> CodegenResult<()> {
         let previous_parent = self.current_source_callable_parent.replace(parent_id);
+        // Protocol impl collection enables `prefer_existing_functions` so
+        // inherent methods outrank protocol defaults; nested declarations own
+        // their enclosing callable's lexical scope and must not inherit that
+        // policy or yield to an earlier/imported sibling's helper slot.
+        let previous_prefer = std::mem::replace(&mut self.ctx.prefer_existing_functions, false);
         // Push the parent function name onto the scope stack for name mangling
         self.nested_function_scope.push(parent_name.to_string());
 
@@ -13426,6 +13447,7 @@ impl VbcCodegen {
             FunctionBody::Expr(_) => Ok(()),
         };
         self.nested_function_scope.pop();
+        self.ctx.prefer_existing_functions = previous_prefer;
         self.current_source_callable_parent = previous_parent;
         result
     }
@@ -18564,8 +18586,19 @@ impl VbcCodegen {
         let lexical_parent = self.current_source_callable_parent;
         let base_name = func.name.name.to_string();
 
+        let param_count = func.params.len();
+        let nested_direct_lookup = if impl_type_name.is_none()
+            && let Some(parent_id) = lexical_parent
+        {
+            self.lookup_direct_nested_callable(parent_id, &base_name, param_count)
+        } else {
+            None
+        };
+
         // Build the lookup name - use qualified name for impl functions
-        let mut lookup_name = if let Some(type_name) = impl_type_name {
+        let mut lookup_name = if let Some((ref key, _)) = nested_direct_lookup {
+            key.clone()
+        } else if let Some(type_name) = impl_type_name {
             format!("{}.{}", type_name, base_name)
         } else if !self.nested_function_scope.is_empty() {
             // NESTED-LEXICAL-FIRST-1: a nested fn REGISTERED under the
@@ -18586,7 +18619,7 @@ impl VbcCodegen {
             let mangled = format!("{}${}", self.nested_function_scope.join("$"), base_name);
             if self
                 .ctx
-                .lookup_function_with_arity(&mangled, func.params.len())
+                .lookup_function_with_arity(&mangled, param_count)
                 .is_some()
             {
                 mangled
@@ -18619,12 +18652,14 @@ impl VbcCodegen {
         // Mirror compile_call's resolution: try
         // `<source_module>.<base_name>` first when we have a source
         // module and the lookup is for a bare top-level fn.
-        let param_count = func.params.len();
-        // Nested fns resolve ONLY through their mangled key — the
+        // Nested fns resolve ONLY through their lexical parent/mangled key — the
         // module-qualified mirror ('test.produce_residual') collapses
         // same-named nested fns from sibling parents onto one slot
         // (NESTED-LEXICAL-FIRST-1).
-        let qualified_lookup = if impl_type_name.is_none() && self.nested_function_scope.is_empty() {
+        let qualified_lookup = if nested_direct_lookup.is_none()
+            && impl_type_name.is_none()
+            && self.nested_function_scope.is_empty()
+        {
             self.ctx
                 .current_source_module
                 .as_deref()
@@ -18638,7 +18673,7 @@ impl VbcCodegen {
         } else {
             None
         };
-        let declared_lookup = if self.nested_function_scope.is_empty() {
+        let declared_lookup = if nested_direct_lookup.is_none() && self.nested_function_scope.is_empty() {
             if let Some(type_name) = impl_type_name {
                 self.ctx.lookup_function_with_arity(&self.source_impl_method_key(type_name, &base_name), param_count).cloned()
             } else {
@@ -18668,12 +18703,18 @@ impl VbcCodegen {
                 param_count,
                 qn,
                 self.ctx.lookup_function(&qn).map(|f| (f.id.0, f.param_count)),
-                if declared_lookup.is_some() { "source-declaration" }
+                if nested_direct_lookup.is_some() { "nested-lexical" }
+                    else if declared_lookup.is_some() { "source-declaration" }
                     else if qualified_lookup.is_some() { "qualified" } else { "bare-fallback" },
-                declared_lookup.as_ref().or(qualified_lookup.as_ref()).map(|i| i.id.0),
+                nested_direct_lookup.as_ref().map(|(_, i)| i.id.0)
+                    .or_else(|| declared_lookup.as_ref().or(qualified_lookup.as_ref()).map(|i| i.id.0)),
             );
         }
-        let func_info = match declared_lookup.or(qualified_lookup) {
+        let func_info = match nested_direct_lookup
+            .map(|(_, info)| info)
+            .or(declared_lookup)
+            .or(qualified_lookup)
+        {
             Some(info) => info,
             None => self
                 .ctx

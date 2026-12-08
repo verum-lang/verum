@@ -124,6 +124,114 @@ impl VbcCodegen {
         Ok(Some(StaticMethodValue { entry: function.id, lexical_types, signature }))
     }
 
+    /// Resolve a nested function declared directly inside `parent_id` by its
+    /// retained source name and parameter count, bypassing ambient bare-name
+    /// and bare-parent mangled slots.
+    pub(super) fn lookup_direct_nested_callable(
+        &self,
+        parent_id: FunctionId,
+        name: &str,
+        arity: usize,
+    ) -> Option<(String, FunctionInfo)> {
+        let family = FunctionValueFamily {
+            scope: FunctionValueScope::Callable(parent_id),
+            name: name.into(),
+        };
+        let ids = self.declared_function_value_families.get(&family)?;
+        for id in ids {
+            let Some(declaration) = self.declared_callable_descriptors.get(id) else {
+                continue;
+            };
+            let Some(key) = self.ctx.strings.get(declaration.name.0 as usize) else {
+                continue;
+            };
+            let info = self
+                .ctx
+                .lookup_function_with_arity(key, arity)
+                .filter(|info| info.id == *id)
+                .or_else(|| self.ctx.lookup_function_by_id(*id));
+            if let Some(info) = info
+                && info.param_count == arity
+            {
+                return Some((key.clone(), info.clone()));
+            }
+        }
+        None
+    }
+
+    /// Resolve a lexically enclosing nested function by walking
+    /// `current_source_callable_parent` up its retained `lexical_parent` chain.
+    ///
+    /// When `arity` is `Some(argc)`, prefers an exact/admitted arity match in
+    /// the innermost enclosing scope that declares `name`, falling back to a
+    /// unique declaration in that scope so wrong-arity calls report an arity
+    /// error rather than silently jumping to an outer or global binding.
+    pub(super) fn lookup_lexical_nested_callable(
+        &self,
+        name: &str,
+        arity: Option<usize>,
+    ) -> Option<(String, FunctionInfo)> {
+        let mut parent = self.current_source_callable_parent;
+        let mut visited = Set::new();
+        while let Some(parent_id) = parent {
+            if !visited.insert(parent_id) || visited.len() > crate::types::MAX_TYPE_REF_DEPTH {
+                break;
+            }
+            let family = FunctionValueFamily {
+                scope: FunctionValueScope::Callable(parent_id),
+                name: name.into(),
+            };
+            if let Some(ids) = self.declared_function_value_families.get(&family) {
+                let mut exact = None;
+                let mut fallback = None;
+                let mut candidate_count = 0usize;
+                for id in ids {
+                    let Some(declaration) = self.declared_callable_descriptors.get(id) else {
+                        continue;
+                    };
+                    let Some(key) = self.ctx.strings.get(declaration.name.0 as usize) else {
+                        continue;
+                    };
+                    let info = match arity {
+                        Some(argc) => self
+                            .ctx
+                            .lookup_function_with_arity(key, argc)
+                            .filter(|info| info.id == *id)
+                            .or_else(|| self.ctx.lookup_function_by_id(*id)),
+                        None => self
+                            .ctx
+                            .lookup_function(key)
+                            .filter(|info| info.id == *id)
+                            .or_else(|| self.ctx.lookup_function_by_id(*id)),
+                    };
+                    let Some(info) = info else {
+                        continue;
+                    };
+                    candidate_count += 1;
+                    if arity.is_none_or(|argc| self.ctx.arity_admits(key, info, argc)) {
+                        exact = Some((key.clone(), info.clone()));
+                        break;
+                    }
+                    if fallback.is_none() {
+                        fallback = Some((key.clone(), info.clone()));
+                    }
+                }
+                if exact.is_some() {
+                    return exact;
+                }
+                if candidate_count == 1 && fallback.is_some() {
+                    return fallback;
+                }
+            }
+            parent = self
+                .declared_callable_descriptors
+                .get(&parent_id)
+                .and_then(|declaration| declaration.declaration_identity.as_ref())
+                .and_then(|identity| identity.lexical_parent);
+        }
+        None
+    }
+
     /// A local value shadows functions. Nested callables are selected by their
     /// retained lexical parent IDs; module functions use the source index.
     /// Neither search consults an ambient bare-name function registration.
