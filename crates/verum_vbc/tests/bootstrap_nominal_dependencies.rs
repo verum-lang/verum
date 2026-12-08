@@ -1115,3 +1115,208 @@ fn await_imports_registered_protocol_await_driver_return_types() {
         .expect("run_done compiled");
     assert!(run_done.bytecode_length > 0);
 }
+
+#[test]
+fn transitive_umbrella_copy_never_shadows_witnessed_declaration_interface_slots() {
+    use verum_vbc::codegen::{FunctionInfo, ItemFailurePolicy};
+    use verum_vbc::module::{FunctionId, qualify_module_name};
+
+    let core_mod = source(
+        "module core;
+         public module base;
+         public module collections;
+         public module action;
+         public module prelude {
+             public mount super.base.maybe.Maybe;
+             public mount super.base.iterator.{Iterator, IntoIterator};
+             public mount super.collections.list.List;
+         }",
+    );
+    let core_diag = source(
+        "module core.diagnostics;
+         public type PanicReport is { public items: List<Int> };
+         implement PanicReport {
+             public fn count(&self) -> Int { self.items.len }
+         }",
+    );
+    let base_maybe = source("module core.base.maybe; public type Maybe<T> is None | Some(T);");
+    let base_iter = source(
+        "module core.base.iterator;
+         mount core.base.maybe.Maybe;
+         public type Iterator is protocol {
+             type Item;
+             fn next(&mut self) -> Maybe<Self.Item>;
+         };
+         public type IntoIterator is protocol {
+             type Item;
+             type IntoIter: Iterator<Item = Self.Item>;
+             fn into_iter(self) -> Self.IntoIter;
+         };
+         implement<I: Iterator> IntoIterator for I {
+             type Item = I.Item;
+             type IntoIter = I;
+             fn into_iter(self) -> I { self }
+         }",
+    );
+    let coll_list = source(
+        "module core.collections.list;
+         public type List<T> is { public len: Int };
+         implement<T> List<T> {
+             public fn new() -> List<T> { List { len: 0 } }
+         }
+         public type IntoList<T> is { public remaining: Int };
+         implement<T> Iterator for IntoList<T> {
+             type Item = T;
+             fn next(&mut self) -> Maybe<T> { Maybe.None }
+         }
+         implement<T> IntoIterator for List<T> {
+             type Item = T;
+             type IntoIter = IntoList<T>;
+             fn into_iter(self) -> IntoList<T> { IntoList { remaining: self.len } }
+         }",
+    );
+    let nondeterm = source(
+        "public type Nondeterm<A> is { public candidates: List<A> };
+         public fn nondeterm_bind<A, B, F: fn(A) -> Nondeterm<B>>(m: Nondeterm<A>, f: F) -> Int {
+             let mut count = 0;
+             for a in m.candidates {
+                 let _ = f(a);
+                 count = count + 1;
+             }
+             count
+         }",
+    );
+
+    // Pass 1: declaration interface over all units (module.name == "core").
+    let mut decls = VbcCodegen::with_config(CodegenConfig::new("core"));
+    let all_sources = [
+        ("core", &core_mod),
+        ("core", &core_diag),
+        ("core.base", &base_maybe),
+        ("core.base", &base_iter),
+        ("core.collections", &coll_list),
+        ("core.action.monads", &nondeterm),
+    ];
+    let interface = decls
+        .collect_owned_declaration_interface(&all_sources)
+        .expect("declaration interface");
+
+    let mut global_fns: std::collections::HashMap<String, FunctionInfo> =
+        std::collections::HashMap::new();
+    let exports = decls.export_function_view();
+    let mut next_method = verum_vbc::stub_ranges::STAGE1_BASE;
+    for method in &interface.functions {
+        if method.parent_type.is_none() || !method.has_source_body {
+            continue;
+        }
+        let Some(owner) = method.origin_module.and_then(|id| interface.strings.get(id)) else {
+            continue;
+        };
+        let Some(leaf) = interface.strings.get(method.name) else {
+            continue;
+        };
+        let key = qualify_module_name(owner, leaf);
+        let Some(&src) = exports.get(&verum_common::Text::from(key.as_str())) else {
+            continue;
+        };
+        if !src.has_source_body || global_fns.contains_key(&key) {
+            continue;
+        }
+        let mut forward = src.clone();
+        forward.id = FunctionId(next_method);
+        forward.callable_signature = None;
+        forward.return_type = None;
+        forward.yield_type = None;
+        global_fns.insert(key, forward);
+        next_method -= 1;
+    }
+    let mut source_exports = verum_vbc::codegen::SourceExports::default();
+    decls.publish_source_exports(&mut source_exports);
+    let source_exports = std::sync::Arc::new(source_exports);
+    let global_protocols = decls.export_protocols();
+
+    let resolver = |written: &str| match written {
+        "core.prelude.List" => Some(verum_common::Text::from("core.collections.list.List")),
+        "core.prelude.Maybe" => Some(verum_common::Text::from("core.base.maybe.Maybe")),
+        "core.prelude.Iterator" => Some(verum_common::Text::from("core.base.iterator.Iterator")),
+        "core.prelude.IntoIterator" => Some(verum_common::Text::from("core.base.iterator.IntoIterator")),
+        _ => None,
+    };
+
+    // Compile `core` (module.name == "core") BEFORE `core.collections`: it imports a
+    // transitive copy of `List` whose IntoIterator slot holds a remapped stub ID.
+    let mut core_cg = VbcCodegen::with_config(CodegenConfig::new("core"));
+    core_cg.set_source_exports(source_exports.clone());
+    core_cg.import_functions(&global_fns);
+    core_cg.import_protocol_declarations(&global_protocols);
+    core_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[("core", &core_mod), ("core.diagnostics", &core_diag)],
+            &[&interface],
+            resolver,
+        )
+        .expect("import deps for core");
+    core_cg
+        .collect_owned_unit_declarations(&[("core", &core_mod), ("core.diagnostics", &core_diag)])
+        .expect("collect core");
+    core_cg
+        .compile_owned_unit_items(
+            &[("core", &core_mod), ("core.diagnostics", &core_diag)],
+            ItemFailurePolicy::Strict,
+        )
+        .expect("compile core");
+    let compiled_core = core_cg.finalize_module_from_state().expect("finalize core");
+
+    // Both module orderings must select `interface` for `List` (preserving its
+    // locally witnessed IntoIterator.into_iter slot) regardless of iteration order.
+    for available in [[&compiled_core, &interface], [&interface, &compiled_core]] {
+        let mut consumer = VbcCodegen::with_config(CodegenConfig::new("core.action.monads"));
+        consumer.set_source_exports(source_exports.clone());
+        consumer.import_functions(&global_fns);
+        consumer.import_protocol_declarations(&global_protocols);
+        consumer
+            .import_owned_bootstrap_nominal_dependencies_with_resolver(
+                &[("core.action.monads.nondeterm", &nondeterm)],
+                &available,
+                resolver,
+            )
+            .expect("import deps for nondeterm");
+        consumer
+            .collect_owned_unit_declarations(&[("core.action.monads.nondeterm", &nondeterm)])
+            .expect("collect nondeterm");
+        consumer
+            .compile_owned_unit_items(
+                &[("core.action.monads.nondeterm", &nondeterm)],
+                ItemFailurePolicy::Strict,
+            )
+            .expect("nondeterm_bind must resolve List's witnessed IntoIterator.into_iter slot");
+    }
+
+    // Negative control: if ONLY the transitive copy without locally witnessed method
+    // descriptors is supplied, `proven_iteration_conversion` must STILL reject it.
+    let mut unwitnessed = VbcCodegen::with_config(CodegenConfig::new("core.action.monads"));
+    unwitnessed.set_source_exports(source_exports);
+    unwitnessed.import_functions(&global_fns);
+    unwitnessed.import_protocol_declarations(&global_protocols);
+    unwitnessed
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[("core.action.monads.nondeterm", &nondeterm)],
+            &[&compiled_core],
+            resolver,
+        )
+        .expect("import transitive copy");
+    unwitnessed
+        .collect_owned_unit_declarations(&[("core.action.monads.nondeterm", &nondeterm)])
+        .expect("collect unwitnessed");
+    let err = unwitnessed
+        .compile_owned_unit_items(
+            &[("core.action.monads.nondeterm", &nondeterm)],
+            ItemFailurePolicy::Strict,
+        )
+        .expect_err("unwitnessed IntoIterator slot must still be refused");
+    assert!(
+        err.to_string()
+            .contains("selected IntoIterator implementation has no into_iter body"),
+        "unexpected error: {err}"
+    );
+}

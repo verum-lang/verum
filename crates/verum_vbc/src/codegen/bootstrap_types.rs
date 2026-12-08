@@ -9,7 +9,7 @@ use crate::types::{TypeDescriptor, TypeId, TypeKind, TypeRef};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use verum_ast::{ItemKind, Visitor};
 use super::source_mounts::{visit_named_mounts, mount_path_parts};
-use verum_common::{Map, Text};
+use verum_common::{Map, Set, Text};
 
 pub(super) fn identity(module: &VbcModule, ty: &TypeDescriptor) -> Option<String> {
     let name = module.strings.get(ty.name)?;
@@ -300,6 +300,70 @@ impl VbcCodegen {
                 name.clone(),
             )
         };
+        // Pre-index each available module's authored callable IDs and per-type
+        // owned method counts once. A compiled umbrella unit (e.g. `core`) can
+        // carry a transitive copy of a later submodule's type (`core.collections.list.List`)
+        // whose protocol/lifecycle slots only hold remapped external stub IDs;
+        // catalog selection must prefer the module that actually witnesses the
+        // type's declared methods and protocol slots over an imported copy.
+        let mut authored_fn_ids: Vec<Set<u32>> = Vec::with_capacity(available.len());
+        let mut owned_method_counts: Vec<Map<TypeId, (usize, bool)>> = Vec::with_capacity(available.len());
+        for module in available {
+            let mut fn_ids = Set::with_capacity(module.functions.len());
+            let mut methods = Map::<TypeId, (usize, bool)>::new();
+            for function in &module.functions {
+                if function.source_signature.is_some() {
+                    fn_ids.insert(function.id.0);
+                }
+                if let Some(parent) = function.parent_type {
+                    let entry = methods.entry(parent).or_insert((0, false));
+                    entry.0 += 1;
+                    entry.1 |= function.bytecode_length > 0;
+                }
+            }
+            authored_fn_ids.push(fn_ids);
+            owned_method_counts.push(methods);
+        }
+        let type_rank = |index: usize, ty: &TypeDescriptor, key: &str| {
+            let module = available[index];
+            let fn_ids = &authored_fn_ids[index];
+            let mut total_slots = 0usize;
+            let mut witnessed_slots = 0usize;
+            for id in ty.protocols.iter().chain(&ty.blanket_implementations)
+                .flat_map(|row| row.methods.iter().copied())
+                .chain(ty.drop_fn)
+                .chain(ty.clone_fn)
+                .filter(|&id| id != u32::MAX)
+            {
+                total_slots += 1;
+                if fn_ids.contains(&id) {
+                    witnessed_slots += 1;
+                }
+            }
+            let (owned_methods, has_compiled_methods) = owned_method_counts[index]
+                .get(&ty.id)
+                .copied()
+                .unwrap_or((0, false));
+            let all_slots_witnessed = total_slots == witnessed_slots;
+            let has_local_members = owned_methods > 0 || witnessed_slots > 0;
+            (
+                ty.source_declaration.is_some(),
+                declaration_priority(module, ty),
+                all_slots_witnessed,
+                has_local_members,
+                score(index, key),
+                has_compiled_methods,
+                !module.bytecode.is_empty(),
+            )
+        };
+        let fn_rank = |index: usize, function: &FunctionDescriptor, key: &str| {
+            (
+                function.source_signature.is_some(),
+                function.has_source_body,
+                score(index, key),
+                function.bytecode_length > 0,
+            )
+        };
         for (mi, module) in available.iter().enumerate() {
             if let Err(message) = crate::declaration_bindings_codec::validate_module(module) {
                 self.reject_source_declaration(message)?;
@@ -312,9 +376,8 @@ impl VbcCodegen {
                 // Prefer the defining unit over an imported copy. Resolve ties
                 // independently of the caller's module iteration order.
                 if catalog.get(&key).is_none_or(|&(old, old_type)| {
-                    (declaration_priority(module, ty), score(mi, &key))
-                        > (declaration_priority(available[old], &available[old].types[old_type]),
-                            score(old, &key))
+                    type_rank(mi, ty, &key)
+                        > type_rank(old, &available[old].types[old_type], &key)
                 })
                 {
                     catalog.insert(key, (mi, ti));
@@ -327,10 +390,10 @@ impl VbcCodegen {
                 let Some(key) = function_identity(module, function) else {
                     continue;
                 };
-                if functions
-                    .get(&key)
-                    .is_none_or(|&(old, _)| score(mi, &key) > score(old, &key))
-                {
+                if functions.get(&key).is_none_or(|&(old, old_fn)| {
+                    fn_rank(mi, function, &key)
+                        > fn_rank(old, &available[old].functions[old_fn], &key)
+                }) {
                     functions.insert(key, (mi, fi));
                 }
             }
