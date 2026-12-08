@@ -16,9 +16,11 @@ mod callable_results;
 pub use callable_results::{checked_callable_results, needs_checked_callable_results, needs_pure_callable_results, has_protocol_pure_callable_results, mark_protocol_pure_callable_results, set_checked_callable_results};
 mod borrowed_callback_results;
 pub use borrowed_callback_results::{
-    BorrowedCallbackResult, borrowed_callback_parameters, checked_borrowed_callback_results,
-    nested_callback_parameters, returns_callback_parameter, set_checked_borrowed_callback_results,
-    checked_captured_callback_results, set_checked_captured_callback_results,
+    BorrowedCallbackResult, borrowed_callback_parameters, borrowed_callback_parameters_with_owner,
+    checked_borrowed_callback_results, nested_callback_parameters,
+    nested_callback_parameters_with_owner, returns_callback_parameter,
+    set_checked_borrowed_callback_results, checked_captured_callback_results,
+    set_checked_captured_callback_results,
 };
 mod delegated_receiver;
 pub use delegated_receiver::{DelegatedReceiverResult, can_delegate_receiver_result, checked_delegated_results,

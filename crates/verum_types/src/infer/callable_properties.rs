@@ -400,6 +400,7 @@ mod selected_callable_evidence;
 mod borrowed_call_fields;
 #[path = "forwarded_borrowed_results.rs"]
 mod forwarded_borrowed_results;
+pub(in crate::infer) use forwarded_borrowed_results::SelectedBorrowedResult;
 #[path = "applied_source_queue.rs"]
 pub(super) mod applied_source_queue;
 #[path = "captured_result_conditions.rs"]
@@ -715,6 +716,7 @@ impl TypeChecker {
                 .and_then(|value| forwarded_parameter_index(function, value));
             let stored_input = self.transferred_raw_store_input(function);
             let slot_init_input = self.transferred_slot_init_input(function);
+            let variant_return_input = self.transferred_returned_variant_input(function, result);
             for (position, (parameter, input)) in function.params.iter().zip(inputs).enumerate() {
                 use verum_ast::FunctionParamKind::*;
                 let (ty, binding) = match &parameter.kind {
@@ -734,12 +736,14 @@ impl TypeChecker {
                     || (Some(position) == transferred && self.returned_input_type_matches(&ty, result)) { continue; }
                 if Some(position) == stored_input && self.type_contains_affine(&ty) { continue; }
                 if Some(position) == slot_init_input { continue; }
+                if Some(position) == variant_return_input { continue; }
                 if binding.is_some_and(|name| self.tuple_transfers_input(tuple_owner.as_ref(), name, &ty)) { continue; }
                 if let Some(field) = binding.and_then(|name| stored.as_ref()?.get(name))
                     && self.returned_copy_keeps_callables(&ty, field, parameter.span) { continue; }
                 if let Some(name) = binding
                     && let Some(tail) = Self::source_forwarding_expression(function)
-                    && self.returned_cubical_refl_witness(tail, name, result)
+                    && (self.returned_cubical_refl_witness(tail, name, result)
+                        || Self::moved_into_returned_closure(tail, name))
                 {
                     continue;
                 }
@@ -827,7 +831,19 @@ impl TypeChecker {
     /// whose other statements never inspect or drop that parameter — transfers ownership
     /// without invoking `Drop` on the element type.
     pub(super) fn transferred_slot_init_input(&self, function: &FunctionDecl) -> Option<usize> {
+        self.transferred_slot_init_input_bounded(function, None, 0)
+    }
+
+    fn transferred_slot_init_input_bounded(
+        &self,
+        function: &FunctionDecl,
+        owner_type: Option<&Text>,
+        depth: u8,
+    ) -> Option<usize> {
         use verum_ast::{StmtKind, decl::FunctionBody};
+        if depth > 3 {
+            return None;
+        }
         fn direct_slot_init(function: &FunctionDecl) -> Option<usize> {
             let root = match function.body.as_ref()? {
                 FunctionBody::Block(b) => match (b.stmts.as_slice(), b.expr.as_deref()) {
@@ -939,31 +955,92 @@ impl TypeChecker {
         let mut transfer: Option<(usize, usize, &str)> = None;
         for (stmt_idx, raw_expr) in exprs.iter().enumerate() {
             let Some(expr) = unwrap_single_expr(raw_expr) else { continue };
-            let (call_span, args, has_receiver) = match &expr.kind {
-                ExprKind::Call { args, .. } => (expr.span, args.as_slice(), false),
-                ExprKind::MethodCall { args, .. } => (expr.span, args.as_slice(), true),
+            let (target_decl, callee_owner, args, has_receiver) = match &expr.kind {
+                ExprKind::Call { func, args, .. } => {
+                    let decl = self
+                        .type_registry
+                        .callable_declaration(expr.span)
+                        .map(|(_, d)| d.clone())
+                        .or_else(|| {
+                            let ExprKind::Path(path) = &func.kind else { return None };
+                            let name = path.as_ident()?.as_str();
+                            self.ctx
+                                .env
+                                .lookup(name)
+                                .and_then(|scheme| scheme.callable_source.as_ref())
+                                .map(|(_, d)| d.clone())
+                                .or_else(|| {
+                                    // Local lexical declarations or core.intrinsics.memory (e.g. `list_storage_write`).
+                                    self.source_type_registration
+                                        .local_declarations
+                                        .iter()
+                                        .rev()
+                                        .flat_map(|(_, m)| m.items.iter())
+                                        .find_map(|item| match &item.kind {
+                                            ItemKind::Function(f) if f.name.as_str() == name => {
+                                                Some(verum_common::Shared::new(f.clone()))
+                                            }
+                                            _ => None,
+                                        })
+                                        .or_else(|| {
+                                            let registry = self.module_registry.read();
+                                            let intrinsics = registry.get_by_path_aliased("core.intrinsics.memory")?;
+                                            intrinsics.ast.items.iter().find_map(|item| match &item.kind {
+                                                ItemKind::Function(f) if f.name.as_str() == name => {
+                                                    Some(verum_common::Shared::new(f.clone()))
+                                                }
+                                                _ => None,
+                                            })
+                                        })
+                                })
+                        });
+                    let Some(decl) = decl else { continue };
+                    (decl, None, args.as_slice(), false)
+                }
+                ExprKind::MethodCall { receiver, method, args, .. } => {
+                    let direct = self
+                        .type_registry
+                        .callable_declaration(expr.span)
+                        .map(|(_, d)| d.clone());
+                    let resolved_owner: Option<Text> = self
+                        .type_registry
+                        .lookup_expr(receiver.span)
+                        .and_then(|ty| self.get_exact_type_name(ty))
+                        .or_else(|| {
+                            if let ExprKind::Path(p) = &receiver.kind
+                                && p.as_ident().is_some_and(|id| id.as_str() == "self")
+                            {
+                                owner_type.cloned()
+                            } else {
+                                None
+                            }
+                        });
+                    let decl = direct.or_else(|| {
+                        let owner = resolved_owner.as_ref()?;
+                        let methods = self.inherent_methods.read();
+                        methods
+                            .get(owner)
+                            .or_else(|| {
+                                owner
+                                    .rsplit_once('.')
+                                    .and_then(|(_, short)| methods.get(&Text::from(short)))
+                            })
+                            .and_then(|m| m.get(&method.name))
+                            .and_then(|scheme| scheme.callable_source.as_ref())
+                            .map(|(_, d)| d.clone())
+                    });
+                    let Some(decl) = decl else { continue };
+                    (decl, resolved_owner, args.as_slice(), true)
+                }
                 _ => continue,
             };
-            let Some((_, target_decl)) = self.type_registry.callable_declaration(call_span) else {
+            let Some(target_param_idx) = self.transferred_slot_init_input_bounded(
+                &target_decl,
+                callee_owner.as_ref(),
+                depth + 1,
+            ) else {
                 continue;
             };
-            let target_slot = direct_slot_init(target_decl).or_else(|| {
-                // Allow one extra wrapper hop (e.g. List.push -> append_within_capacity -> list_storage_write).
-                let FunctionBody::Block(tb) = target_decl.body.as_ref()? else { return None };
-                for s in &tb.stmts {
-                    if let StmtKind::Expr { expr: se, .. } = &s.kind
-                        && let Some(inner) = unwrap_single_expr(se)
-                        && let ExprKind::Call { args: ia, .. } = &inner.kind
-                        && let Some((_, leaf)) = self.type_registry.callable_declaration(inner.span)
-                        && let Some(leaf_idx) = direct_slot_init(leaf)
-                        && let Some(arg) = ia.get(leaf_idx)
-                    {
-                        return forwarded_parameter_index(target_decl, arg);
-                    }
-                }
-                None
-            });
-            let Some(target_param_idx) = target_slot else { continue };
             let arg_idx = if has_receiver {
                 target_param_idx.checked_sub(1)?
             } else {
@@ -990,6 +1067,70 @@ impl TypeChecker {
                 return None;
             }
         }
+        Some(param_idx)
+    }
+
+    /// A straight-line block whose tail constructs a variant carrying one
+    /// owned parameter directly (`{ acc.push(x); ReduceResult.Continue(acc) }`)
+    /// moves that parameter into the result without dropping it locally,
+    /// provided earlier statements only borrow it as a method receiver.
+    pub(super) fn transferred_returned_variant_input(
+        &self,
+        function: &FunctionDecl,
+        result: &Type,
+    ) -> Option<usize> {
+        use verum_ast::{StmtKind, decl::FunctionBody};
+        let FunctionBody::Block(block) = function.body.as_ref()? else { return None };
+        if block.stmts.len() > 4 {
+            return None;
+        }
+        let mut tail = block.expr.as_deref()?;
+        for _ in 0..4 {
+            match &tail.kind {
+                ExprKind::Paren(inner) => tail = inner,
+                _ => break,
+            }
+        }
+        if self.type_registry.constructed_value(tail.span).is_none() {
+            return None;
+        }
+        let args = match &tail.kind {
+            ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } => args.as_slice(),
+            _ => return None,
+        };
+        if args.len() != 1 {
+            return None;
+        }
+        let param_idx = forwarded_parameter_index(function, &args[0])?;
+        let param_name = match &function.params.get(param_idx)?.kind {
+            verum_ast::FunctionParamKind::Regular { pattern, .. } => match &pattern.kind {
+                PatternKind::Ident { name, .. } => name.as_str(),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        // Earlier statements must be plain expression statements that do not
+        // move, drop, or return early; borrowing `param_name` as a method receiver
+        // leaves the owned value intact for the tail constructor.
+        for stmt in &block.stmts {
+            if !stmt.attributes.is_empty() {
+                return None;
+            }
+            let StmtKind::Expr { expr, .. } = &stmt.kind else { return None };
+            match &expr.kind {
+                ExprKind::MethodCall { receiver, args, .. } => {
+                    let recv_is_param = forwarded_parameter_index(function, receiver) == Some(param_idx);
+                    if !recv_is_param {
+                        return None;
+                    }
+                    if args.iter().any(|arg| forwarded_parameter_index(function, arg) == Some(param_idx)) {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        let _ = (param_name, result);
         Some(param_idx)
     }
 

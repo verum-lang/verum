@@ -1024,6 +1024,13 @@ impl TypeChecker {
                     let Some((name, arguments)) = self.conversion_nominal_head(&ty) else {
                         return false;
                     };
+                    let owner = if name.contains(".") {
+                        name.clone()
+                    } else if let Some((declaration, module)) = self.declaring_source_type_declaration(&name) {
+                        Self::source_type_declaration_key(&module, &declaration.name.name)
+                    } else {
+                        name.clone()
+                    };
                     // This call site checks each monomorphic declaration's
                     // fields and Drop obligations once. An active expansion
                     // cannot serve as evidence for another occurrence.
@@ -1031,15 +1038,15 @@ impl TypeChecker {
                         && arguments.is_empty()
                         && self
                             .source_type_registration
-                            .completed_declaration(&name)
+                            .completed_declaration(&owner)
                             .is_some_and(|declaration| declaration.generics.is_empty())
                     {
-                        if complete.contains(&name) {
+                        if complete.contains(&owner) {
                             continue;
                         }
-                        pending.push(Step::Complete(name.clone()));
+                        pending.push(Step::Complete(owner.clone()));
                     }
-                    if self.source_type_registration.completed_declaration(&name)
+                    if self.source_type_registration.completed_declaration(&owner)
                         .is_some_and(|declaration| matches!(declaration.body, TypeDeclBody::Alias(_)))
                         && (calls.is_some() || self.write_value_has_no_selected_drop(&ty, span))
                     {
@@ -1048,7 +1055,8 @@ impl TypeChecker {
                         pending.push(Step::Inspect(target));
                         continue;
                     }
-                    if let Some(storage) = self.declared_runtime_storage_carrier(&name) {
+                    let storage = self.declared_runtime_storage_carrier(&owner);
+                    if let Some(storage) = storage {
                         // Retiring an owned backing allocation retires each owned
                         // element. Check their actual cleanup before admitting it.
                         let owned = storage.owned_storage_parameters();
@@ -1062,23 +1070,44 @@ impl TypeChecker {
                         {
                             return false;
                         }
-                        for argument in arguments {
-                            // A backing allocation owns smaller runtime values. Both
-                            // cleanup proofs check each distinct payload, including
-                            // every alternative of a recursively stored sum.
-                            if elements.contains(argument) { continue; }
-                            let mut element = argument.clone();
-                            let mut shape = List::from_single(&mut element);
-                            while let Some(node) = shape.pop() {
-                                let Some(next) = remaining.checked_sub(1) else { return false; };
-                                remaining = next;
-                                node.for_each_child_mut(|child| shape.push(child));
+                        // Weak<T>::drop only releases weak-count bookkeeping and
+                        // frees the SharedInner shell; T was already retired when
+                        // the last strong Shared<T> dropped.
+                        if storage != verum_common::well_known_types::WellKnownType::Weak {
+                            for argument in arguments {
+                                // A backing allocation owns smaller runtime values. Both
+                                // cleanup proofs check each distinct payload, including
+                                // every alternative of a recursively stored sum.
+                                if elements.contains(argument) { continue; }
+                                let mut element = argument.clone();
+                                let mut shape = List::from_single(&mut element);
+                                while let Some(node) = shape.pop() {
+                                    let Some(next) = remaining.checked_sub(1) else { return false; };
+                                    remaining = next;
+                                    node.for_each_child_mut(|child| shape.push(child));
+                                }
+                                drop(shape);
+                                elements.push(element);
+                                pending.push(Step::Inspect(argument.clone()));
                             }
-                            drop(shape);
-                            elements.push(element);
-                            pending.push(Step::Inspect(argument.clone()));
                         }
                         if builtin_spine { continue; }
+                        // Heap<T>::drop and Shared<T>::drop destroy their payload T
+                        // (already queued into `pending` above) and release the
+                        // backing allocation synchronously via cbgr_dealloc /
+                        // release_shared_allocation. Concrete T is still inspected
+                        // above, so Heap/Shared of AsyncDrop, dyn Protocol, and
+                        // generic T remain rejected.
+                        if calls.is_some()
+                            && matches!(
+                                storage,
+                                verum_common::well_known_types::WellKnownType::Heap
+                                    | verum_common::well_known_types::WellKnownType::Shared
+                            )
+                            && arguments.len() == 1
+                        {
+                            continue;
+                        }
                     }
                     if !self.write_value_has_no_selected_drop(&ty, span) {
                         let Some(calls) = calls.as_deref_mut() else { return false; };
@@ -1088,7 +1117,21 @@ impl TypeChecker {
                         ) else { return false; };
                         calls.push(drop);
                     }
-                    let Some(source) = self.source_type_registration.completed_declaration(&name)
+                    // Shared<T> and Weak<T> are @opaque handles whose own fields
+                    // are raw pointer + generation/epoch scalars. Their Drop impl
+                    // (and for Shared<T>, the payload T) is already queued above.
+                    if calls.is_some()
+                        && matches!(
+                            storage,
+                            Some(
+                                verum_common::well_known_types::WellKnownType::Shared
+                                    | verum_common::well_known_types::WellKnownType::Weak
+                            )
+                        )
+                    {
+                        continue;
+                    }
+                    let Some(source) = self.source_type_registration.completed_declaration(&owner)
                     else {
                         return false;
                     };

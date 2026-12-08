@@ -294,6 +294,8 @@ pub struct TypeScheme {
     pub(crate) unsafe_descriptor_name: Option<Text>,
     /// A directly declared receiver method takes precedence over protocol entries in the dispatch cache.
     pub(crate) declared_inherent: bool,
+    /// True only for `ItemKind::Axiom` logical proof declarations (zero runtime destructor).
+    pub(crate) is_logical_axiom: bool,
     /// The lexical protocol implementation that supplied this callable. Its
     /// declaring module is retained by `callable_source`.
     pub(crate) protocol_implementation: Option<Span>,
@@ -766,6 +768,7 @@ impl TypeScheme {
             callable_source: None,
             unsafe_descriptor_name: None,
             declared_inherent: false,
+            is_logical_axiom: false,
             protocol_implementation: None,
             inherited_scoped_inputs: None,
             receiver_writes: List::new(),

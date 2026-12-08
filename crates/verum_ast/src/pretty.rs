@@ -3832,7 +3832,7 @@ mod tests {
 
         printer.reset();
         printer.format_visibility(&Visibility::PublicCrate);
-        assert_eq!(printer.output, "public(crate) ");
+        assert_eq!(printer.output, "public(cog) ");
 
         printer.reset();
         printer.format_visibility(&Visibility::Internal);

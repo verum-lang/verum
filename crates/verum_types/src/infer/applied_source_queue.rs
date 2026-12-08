@@ -624,6 +624,14 @@ impl TypeChecker {
                     &mut function, awaited, checker.type_registry.awaited_applications(entry.source.span),
                 );
             }
+            if !selected_protocol && !entry.static_member && !entry.source.is_method() {
+                if let Some(conditions) = checker.type_registry.checked_callable_results(entry.source.span) {
+                    verum_ast::source_signature::set_checked_callable_results(&mut function, conditions);
+                }
+                if let Some(conditions) = checker.type_registry.checked_receiver_results(entry.source.span) {
+                    verum_ast::source_signature::set_checked_receiver_results(&mut function, conditions);
+                }
+            }
             // Only a fully verified body may contribute a reusable lexical
             // scope. A deferred or rejected body leaves speculative facts.
             if !entry.static_member && entry.default_owner.is_none() {

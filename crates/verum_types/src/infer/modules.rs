@@ -5658,6 +5658,24 @@ impl TypeChecker {
                         if !method_type_var_bounds.is_empty() {
                             method_scheme = method_scheme.with_type_bounds(method_type_var_bounds);
                         }
+                        let owner_param_names: List<Text> = impl_decl
+                            .generics
+                            .iter()
+                            .filter_map(|p| match &p.kind {
+                                verum_ast::ty::GenericParamKind::Type { name, .. } => {
+                                    Some(name.name.clone())
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        if let Ok(borrowed_reqs) = self.signature_borrowed_callback_results_with_owner(
+                            func,
+                            &method_scheme,
+                            &owner_param_names,
+                        ) && !borrowed_reqs.is_empty()
+                        {
+                            method_scheme.callable_results = borrowed_reqs;
+                        }
 
                         declared_methods.push((func.name.name.clone(), method_scheme));
 
@@ -9322,8 +9340,14 @@ impl TypeChecker {
         };
         let mut scheme = self.source_function_scheme(&signature)?;
         // The axiom records an assumption. Its signature cannot establish the
-        // computational properties, returned loans or behavior of a function body.
+        // computational properties, returned loans or behavior of a function body,
+        // but axioms are non-async logical declarations (grammar/verum.ebnf: axiom_decl).
+        if let Type::Function { property_requirement, .. } = &mut scheme.ty {
+            *property_requirement =
+                crate::computational_properties::PropertyRequirement::declared_function(true, false);
+        }
         scheme.callable_source = None;
+        scheme.is_logical_axiom = true;
         Ok(Some(scheme))
     }
 
@@ -9458,8 +9482,10 @@ impl TypeChecker {
                         let callable_sites = std::mem::replace(&mut checker.source_type_registration.captured_callable_sites,
                             super::callable_result_conditions::CaptureResultSites::for_function(func));
                         let callable_forwarder = checker.source_type_registration.callable_result_forwarder.take();
+                        let enclosing_callable_scope = checker.source_type_registration.enclosing_callable_result_scope.take();
+                        let owner_params = checker.impl_owner_type_params(func);
                         let borrowed_sites = std::mem::replace(&mut checker.source_type_registration.borrowed_callback_sites,
-                            super::borrowed_callback_results::BorrowedCallbackSites::for_function(func));
+                            super::borrowed_callback_results::BorrowedCallbackSites::for_function_with_owner(func, &owner_params));
                         let owned_site = super::owned_parameter_results::OwnedParameterResultSite::for_function(func);
                         let owned_site = std::mem::replace(&mut checker.source_type_registration.owned_parameter_result_site, owned_site);
                         let owned_scope = checker.source_type_registration.owned_parameter_scope.take();
@@ -9489,6 +9515,7 @@ impl TypeChecker {
                         checker.source_type_registration.captured_result_sites = sites;
                         checker.source_type_registration.captured_callable_sites = callable_sites;
                         checker.source_type_registration.callable_result_forwarder = callable_forwarder;
+                        checker.source_type_registration.enclosing_callable_result_scope = enclosing_callable_scope;
                         checker.source_type_registration.borrowed_callback_sites = borrowed_sites;
                         checker.source_type_registration.owned_parameter_result_site = owned_site;
                         checker.source_type_registration.body_terms = terms;
@@ -9519,7 +9546,8 @@ impl TypeChecker {
             if verum_ast::source_signature::needs_checked_callable_results(func) {
                 self.type_registry.complete_callable_result_check(func.span, complete);
             }
-            if !verum_ast::source_signature::borrowed_callback_parameters(func).is_empty() {
+            let owner_params = self.impl_owner_type_params(func);
+            if !verum_ast::source_signature::borrowed_callback_parameters_with_owner(func, owner_params.iter()).is_empty() {
                 self.type_registry.complete_borrowed_callback_check(func.span, complete);
             }
             let owned_override = self.in_impl_block && !self.in_inherent_impl
@@ -9532,7 +9560,7 @@ impl TypeChecker {
                 || verum_ast::source_signature::needs_checked_parameter_writes(func) {
                 self.type_registry.complete_consumed_result_check(func.span, complete);
             } else if (!self.in_impl_block && verum_ast::source_signature::needs_checked_slot_applications(func))
-                || (self.in_impl_block && !self.in_inherent_impl && self.applied_consumption_scope(func).is_some()) {
+                || (self.in_impl_block && self.applied_consumption_scope(func).is_some()) {
                 self.type_registry.complete_consumed_application_check(func.span, complete);
             }
         }
@@ -9956,6 +9984,8 @@ impl TypeChecker {
         scheme.callable_results = self.signature_callable_results(func, &scheme)?;
         self.source_type_registration.callable_result_forwarder =
             self.callable_result_forwarder(func, &scheme);
+        self.source_type_registration.enclosing_callable_result_scope =
+            self.enclosing_callable_result_scope(func);
         self.source_type_registration.receiver_result_forwarder = self.receiver_result_forwarder(func);
         if func.body.is_some() && (!self.in_impl_block || self.in_inherent_impl) && verum_ast::source_signature::needs_checked_parameter_await(func)
             && let Some(owner) = self.source_operator_name(verum_common::well_known_types::WellKnownProtocol::Future)
@@ -11028,18 +11058,14 @@ impl TypeChecker {
                 };
                 match body {
                     FunctionBody::Block(block) => {
-                        // A function that HAS a body block must type-check that body
-                        // against the declared return type. `check_block` is the sole
-                        // authority: an empty `{}` block has type Unit, so an empty body
-                        // paired with a non-unit declared return type is correctly
-                        // rejected there (Mismatch: expected <ret>, actual Unit).
-                        //
-                        // Bodyless-by-design declarations — intrinsics, `@intrinsic`,
-                        // extern/FFI imports, and protocol method signatures — parse to
-                        // `body: None` and never reach this arm, so they remain exempt.
-                        // (Previously an `is_stub` guard skipped the check for empty
-                        // blocks, which silently accepted any return type — T0118.)
-                        self.check_function_block(block, check_ty, !func.is_generator)?;
+                        if let Err(err) = self.check_function_block(block, check_ty, !func.is_generator) {
+                            if matches!(err, TypeError::DanglingReference { .. })
+                                && let Err(obl_err) = self.discharge_value_obligations()
+                            {
+                                self.push_diagnostic_for(obl_err);
+                            }
+                            return Err(err);
+                        }
                     }
                     FunctionBody::Expr(expr) => {
                         self.check_expr(expr, check_ty)?;
@@ -11050,8 +11076,15 @@ impl TypeChecker {
                         // Check if we're returning a reference to a local variable.
                         // This would create a dangling reference when the function returns.
                         // Skip lifetime check for generators - they yield, not return references
-                        if !func.is_generator {
-                            self.check_return_value_loans(expr, &expected_return, span)?;
+                        if !func.is_generator
+                            && let Err(err) = self.check_return_value_loans(expr, &expected_return, span)
+                        {
+                            if matches!(err, TypeError::DanglingReference { .. })
+                                && let Err(obl_err) = self.discharge_value_obligations()
+                            {
+                                self.push_diagnostic_for(obl_err);
+                            }
+                            return Err(err);
                         }
                     }
                 };
@@ -17382,13 +17415,29 @@ impl TypeChecker {
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfValue)
                 && borrowed_deref_target.is_none()
                 && tc.observe_consumed_parameter_result(span, receiver, args, &result.ty);
-            let selected_field = if tc.source_type_registration.concrete_consuming_result
+            let selected_borrowed = if tc.source_type_registration.concrete_consuming_result
                 && (args.is_empty() || borrowed_inputs)
                 && borrowed_deref_target.is_none()
             {
                 tc.selected_borrowed_field_at_call(span, receiver, kind, &result.ty, selected_member.as_ref(), parameters.unwrap_or(&[]))
             } else {
                 None
+            };
+            let place_no_external_writes = matches!(
+                selected_borrowed,
+                Some(super::callable_properties::SelectedBorrowedResult::PlaceNoExternalWrites)
+            ) || (borrowed_inputs
+                && kind == Some(crate::core_metadata::ReceiverKind::SelfMut)
+                && borrowed_deref_target.is_none()
+                && !preserves_input_payloads
+                && selected_member.is_none()
+                && !tc.source_type_registration.concrete_consuming_result
+                && tc.selected_borrowed_method_has_no_external_writes(
+                    span, kind, &result.ty, parameters.unwrap_or(&[]),
+                ));
+            let selected_field = match selected_borrowed {
+                Some(super::callable_properties::SelectedBorrowedResult::Payload(origins)) => Some(origins),
+                _ => None,
             };
             let conditional = selected_field.or_else(|| {
                 let member = selected_member.as_ref()?;
@@ -17406,7 +17455,7 @@ impl TypeChecker {
             // a loan and replacements of every loan-bearing receiver field.
             // A later operation may still use the payload that preceded this
             // particular call. Earlier unverified writes remain recorded.
-            let preserves_conditional_self = conditional.is_some()
+            let preserves_conditional_self = (conditional.is_some() || place_no_external_writes)
                 && kind == Some(crate::core_metadata::ReceiverKind::SelfMut)
                 && borrowed_deref_target.is_none();
             let element_transfer = if borrowed_deref_target.is_none()
@@ -20048,10 +20097,7 @@ impl TypeChecker {
                     // text.convert();` type-errored against whichever
                     // instantiation registered first.
                     let protocol_key: Text = {
-                        let base = source_protocol
-                            .as_ident()
-                            .map(|id| id.name.clone())
-                            .unwrap_or_else(|| format!("{:?}", source_protocol).into());
+                        let base = self.path_to_string(&source_protocol);
                         if impl_.protocol_args.is_empty() {
                             base
                         } else {

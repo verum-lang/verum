@@ -158,6 +158,14 @@ impl CaptureResultSites {
                     // An arm introduces new bindings. Visit only the scrutinee.
                     work.push((expr, scope));
                 }
+                ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. }
+                    if scope.is_none() =>
+                {
+                    if args.len().saturating_add(work.len()) > *remaining {
+                        return None;
+                    }
+                    work.extend(args.iter().map(|arg| (arg, scope)));
+                }
                 ExprKind::Call { args, .. } | ExprKind::MethodCall { args, .. } => {
                     let Some(params) = scope else { continue };
                     *remaining = remaining.checked_sub(args.len())?;
@@ -179,6 +187,128 @@ impl CaptureResultSites {
                                 .or_default()
                                 .push(site.clone());
                         }
+                    }
+                }
+                _ => {}
+            }
+        }
+        Some(())
+    }
+
+    /// Detect rank-2 step delegation in a returned record/closure such as
+    /// `Transducer.compose2(first, second)`:
+    /// `Record { field: move |acc, a, sink| helper(first, second, acc, a, sink) }`.
+    /// Only records a candidate; `condition_rank2_delegation` verifies the full
+    /// rigid rank-2 parametricity invariant at type-checking time.
+    pub(super) fn rank2_delegation_calls(
+        &mut self,
+        function: &FunctionDecl,
+        value: &Expr,
+        inputs: &Map<Text, u16>,
+        binders: &Map<Text, u16>,
+        remaining: &mut usize,
+    ) -> Option<()> {
+        let output_binder = function.return_type.as_ref().and_then(|ty| {
+            let TypeKind::Generic { args, .. } = &ty.kind else {
+                return None;
+            };
+            let GenericArg::Type(last) = args.last()? else {
+                return None;
+            };
+            plain_result(last)
+        });
+        let Some(output_binder) = output_binder else {
+            return Some(());
+        };
+        let Some(&output_parameter) = binders.get(output_binder) else {
+            return Some(());
+        };
+        let mut work = List::from_single(value);
+        while let Some(expr) = work.pop() {
+            *remaining = remaining.checked_sub(1)?;
+            if work.len() > *remaining {
+                return None;
+            }
+            match &unparen(expr).kind {
+                ExprKind::Record {
+                    fields, base: None, ..
+                } if fields.len().saturating_add(work.len()) <= *remaining => {
+                    work.extend(fields.iter().filter_map(|f| f.value.as_ref()));
+                }
+                ExprKind::Closure {
+                    move_: true,
+                    async_: false,
+                    contexts,
+                    params,
+                    body,
+                    ..
+                } if contexts.is_empty() && params.len() == 3 => {
+                    let param_names: List<&Text> = params
+                        .iter()
+                        .filter_map(|p| binding(&p.pattern))
+                        .collect();
+                    if param_names.len() != 3
+                        || param_names.iter().any(|p| inputs.contains_key(*p))
+                    {
+                        continue;
+                    }
+                    let sink_name = param_names[2];
+                    let body_expr = match &unparen(body).kind {
+                        ExprKind::Block(block) if block.stmts.is_empty() => {
+                            let Some(tail) = block.expr.as_deref() else {
+                                continue;
+                            };
+                            unparen(tail)
+                        }
+                        _ => unparen(body),
+                    };
+                    let ExprKind::Call { func, args, .. } = &body_expr.kind else {
+                        continue;
+                    };
+                    if name(func).is_some_and(|n| inputs.contains_key(n) || param_names.contains(&n))
+                    {
+                        continue;
+                    }
+                    let mut captured_args = List::new();
+                    let mut sink_arg = None;
+                    let mut all_plain = true;
+                    for (idx, arg) in args.iter().enumerate() {
+                        let Some(arg_name) = name(arg) else {
+                            all_plain = false;
+                            break;
+                        };
+                        if inputs.contains_key(arg_name) {
+                            if !captured_args.contains(arg_name) {
+                                captured_args.push(arg_name.clone());
+                            }
+                        } else if arg_name == sink_name {
+                            if sink_arg.is_some() {
+                                all_plain = false;
+                                break;
+                            }
+                            sink_arg = Some(idx);
+                        } else if !param_names.contains(&arg_name) {
+                            all_plain = false;
+                            break;
+                        }
+                    }
+                    if all_plain
+                        && !captured_args.is_empty()
+                        && let Some(sink_arg) = sink_arg
+                    {
+                        self.rank2_delegations.insert(
+                            body_expr.span,
+                            Rank2DelegationSite {
+                                function: function.span,
+                                captured_args,
+                                sink_arg,
+                                condition_binder: output_binder.clone(),
+                                condition: CallableResultCondition {
+                                    parameter: output_parameter,
+                                    source: None,
+                                },
+                            },
+                        );
                     }
                 }
                 _ => {}

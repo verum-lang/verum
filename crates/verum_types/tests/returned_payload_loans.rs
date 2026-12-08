@@ -99,7 +99,7 @@ fn returned_callables_keep_the_selected_field_and_the_actual_referent() {
 #[test]
 fn invoking_two_callbacks_checks_the_shared_copy_of_their_argument() {
     let declarations = r#"
-        type Action<R, A> is { run: fn(R) -> A };
+        type Action<R, A> is { run: async fn(R) -> A };
         type Duplicate is protocol { fn duplicate(&self) -> Self; };
         type Reading is { number: Int };
         implement Duplicate for Reading {
@@ -797,7 +797,7 @@ fn retaining_a_named_body_keeps_the_ascribed_callable_monomorphic() {
 fn a_returned_closure_checks_the_concrete_member_on_its_owned_capture() {
     let api = "public type Duplicate is protocol { fn duplicate(&self)->Self; };
         public type Other is protocol { fn duplicate(&self)->Self; };
-        public type Work<T> is { public run:fn()->T };
+        public type Work<T> is { public run:async fn()->T };
         public fn prepare<T:Duplicate>(item:T)->Work<T> {
             Work {run:move || -> T {item.duplicate()}}
         }

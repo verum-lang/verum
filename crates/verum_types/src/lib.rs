@@ -2308,13 +2308,7 @@ impl TypeError {
                 // IDE reading the module directly. Pinned by
                 // verum_diagnostics/tests/type_mismatch_advice_tests.rs.
                 for action in verum_diagnostics::recovery::ErrorRecovery::new()
-                    .suggest_fixes_for_type_mismatch(
-                        &expected.to_string(),
-                        &actual.to_string(),
-                        "assignment",
-                    )
-                    .iter()
-                    .filter(|a| a.code_change.is_some())
+                    .suggest_type_specific_fixes(&expected.to_string(), &actual.to_string())
                 {
                     builder = builder.help(action.description.clone());
                 }
@@ -3735,6 +3729,9 @@ impl TypeError {
                 if read_span != write_span && let Some(write) = related_span(*write_span) {
                     builder = builder.secondary_span(write, "this write could replace the stored reference");
                 }
+                builder = builder.help(
+                    "ensure the write does not alias or overwrite references stored in this value, or mark non-escaping borrow parameters with `@noescape`",
+                );
                 builder.build()
             }
 

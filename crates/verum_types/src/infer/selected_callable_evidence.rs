@@ -794,6 +794,7 @@ impl TypeChecker {
                     continue;
                 }
                 if self.returned_cubical_refl_witness(tail, binding, &result) { continue; }
+                if self.parameter_transferred_to_call(body, tail, binding) { continue; }
                 if self.type_contains_affine(&ty)
                     && let Some(call) = self.consuming_parameter_call(tail, binding)
                 {
@@ -962,10 +963,53 @@ impl TypeChecker {
         (returned, pushed)
     }
 
-    /// A cubical `refl(x)` / `refl(refl(x))` proof witness constructs a constant
-    /// path term without running a runtime destructor on `x`.
+    /// Cubical proof-witness terms (`refl(x)`, `transport(p, x)`, and logical
+    /// `axiom` calls returning `HottPath`/`Path`) construct or transport proof
+    /// terms without running a runtime destructor on `binding`.
     pub(super) fn returned_cubical_refl_witness(&self, mut expr: &Expr, binding: &Text, result: &Type) -> bool {
         use super::write_places::unparen;
+        let top = unparen(expr);
+        // 1. `@builtin_transport(p, x)` or a 2-arg synchronous wrapper whose body is
+        //    `@builtin_transport(p, x)` moves `x` along path `p` without dropping it.
+        match &top.kind {
+            ExprKind::MetaFunction { name, args, .. }
+                if name.as_str() == "builtin_transport" && args.len() == 2 =>
+            {
+                if let ExprKind::Path(path) = &unparen(&args[1]).kind
+                    && path.as_ident().is_some_and(|id| &id.name == binding)
+                {
+                    return true;
+                }
+            }
+            ExprKind::Call { args, .. } if args.len() == 2 => {
+                if let ExprKind::Path(path) = &unparen(&args[1]).kind
+                    && path.as_ident().is_some_and(|id| &id.name == binding)
+                {
+                    let is_transport = self
+                        .type_registry
+                        .callable_declaration(top.span)
+                        .and_then(|(_, decl)| decl.body.as_ref())
+                        .is_some_and(|body| {
+                            let inner = match body {
+                                verum_ast::FunctionBody::Expr(e) => Some(unparen(e)),
+                                verum_ast::FunctionBody::Block(b) if b.stmts.is_empty() => {
+                                    b.expr.as_deref().map(unparen)
+                                }
+                                _ => None,
+                            };
+                            matches!(
+                                inner.map(|e| &e.kind),
+                                Some(ExprKind::MetaFunction { name, args, .. })
+                                    if name.as_str() == "builtin_transport" && args.len() == 2
+                            )
+                        });
+                    if is_transport {
+                        return true;
+                    }
+                }
+            }
+            _ => {}
+        }
         let is_path_result = matches!(result, Type::PathType { .. })
             || self.conversion_nominal_head(result).is_some_and(|(name, _)| {
                 matches!(name.as_str(), "Path" | "HottPath")
@@ -974,6 +1018,57 @@ impl TypeChecker {
             });
         if !is_path_result {
             return false;
+        }
+        // 2. Cubical path built-ins (`@builtin_sym`, `@builtin_trans`, `@builtin_ap`,
+        //    `@builtin_apd`) and direct wrappers (`cong`, `concat`) construct a `Path` /
+        //    `HottPath` witness without dropping their endpoint witness parameters.
+        if matches!(
+            &top.kind,
+            ExprKind::MetaFunction { name, .. }
+                if matches!(
+                    name.as_str(),
+                    "builtin_sym" | "builtin_trans" | "builtin_ap" | "builtin_apd"
+                )
+        ) {
+            return true;
+        }
+        if let ExprKind::Call { args, .. } = &top.kind
+            && self.type_registry.callable_declaration(top.span)
+                .and_then(|(_, decl)| decl.body.as_ref())
+                .is_some_and(|body| {
+                    let inner = match body {
+                        verum_ast::FunctionBody::Expr(e) => Some(unparen(e)),
+                        verum_ast::FunctionBody::Block(b) if b.stmts.is_empty() => {
+                            b.expr.as_deref().map(unparen)
+                        }
+                        _ => None,
+                    };
+                    matches!(
+                        inner.map(|e| &e.kind),
+                        Some(ExprKind::MetaFunction { name, .. })
+                            if matches!(
+                                name.as_str(),
+                                "builtin_sym" | "builtin_trans" | "builtin_ap" | "builtin_apd"
+                            )
+                    )
+                })
+            && args.iter().any(|arg| {
+                matches!(&unparen(arg).kind, ExprKind::Path(path)
+                    if path.as_ident().is_some_and(|id| &id.name == binding))
+            })
+        {
+            return true;
+        }
+        // 3. A logical `ItemKind::Axiom` returning `Path`/`HottPath` has no runtime
+        //    body and runs no destructor on its direct path arguments.
+        if let ExprKind::Call { args, .. } = &top.kind
+            && self.type_registry.is_logical_axiom_call(top.span)
+            && args.iter().any(|arg| {
+                matches!(&unparen(arg).kind, ExprKind::Path(path)
+                    if path.as_ident().is_some_and(|id| &id.name == binding))
+            })
+        {
+            return true;
         }
         let mut saw_refl = false;
         for _ in 0..4 {
@@ -1043,6 +1138,148 @@ impl TypeChecker {
                     expr = &args[0];
                 }
                 _ => return false,
+            }
+        }
+        false
+    }
+
+    /// True when a statement-free returned expression (`Closure { move_: true }`
+    /// or `Record { field: move |...| ... }`) moves parameter `binding` into the
+    /// returned closure, so the enclosing function does not drop `binding` itself.
+    pub(super) fn moved_into_returned_closure(tail: &Expr, binding: &Text) -> bool {
+        use super::write_places::unparen;
+        let mut closures = List::new();
+        let mut work = List::from_single(unparen(tail));
+        let mut remaining = MAX_SOURCE_CALL_STEPS;
+        while let Some(expr) = work.pop() {
+            let Some(next) = remaining.checked_sub(1) else {
+                return false;
+            };
+            remaining = next;
+            match &unparen(expr).kind {
+                ExprKind::Record { fields, base: None, .. }
+                    if fields.len().saturating_add(work.len()) <= remaining =>
+                {
+                    work.extend(fields.iter().filter_map(|f| f.value.as_ref()));
+                }
+                ExprKind::Tuple(items) if items.len().saturating_add(work.len()) <= remaining => {
+                    work.extend(items.iter());
+                }
+                ExprKind::Closure { move_: true, params, body, .. } => {
+                    let shadowed = params.iter().any(|p| {
+                        matches!(&p.pattern.kind, PatternKind::Ident { name, .. } if &name.name == binding)
+                    });
+                    if !shadowed {
+                        closures.push(body.as_ref());
+                    }
+                }
+                _ => {}
+            }
+        }
+        struct FindIdent<'a> {
+            target: &'a Text,
+            found: bool,
+        }
+        impl Visitor for FindIdent<'_> {
+            fn visit_expr(&mut self, expr: &Expr) {
+                if self.found {
+                    return;
+                }
+                if let ExprKind::Path(path) = &expr.kind
+                    && path.as_ident().is_some_and(|id| &id.name == self.target)
+                {
+                    self.found = true;
+                    return;
+                }
+                walk_expr(self, expr);
+            }
+        }
+        let mut finder = FindIdent { target: binding, found: false };
+        for body in closures {
+            finder.visit_expr(body);
+            if finder.found {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// True when a statement-free closure body transfers `binding` by value into
+    /// a call expression whose own property contract was already joined into `bound`
+    /// (for example `move |a: A| -> C { (e2.forward)((e1.forward)(a)) }` or
+    /// `move |q: Q| q_all(f(g(q)), q)`). Rejects unused parameters, reference
+    /// borrows (`&a`), and statement bodies where the closure could retire `binding`.
+    fn parameter_transferred_to_call(&self, body: &Expr, tail: &Expr, binding: &Text) -> bool {
+        use super::write_places::unparen;
+        let has_stmts = matches!(
+            &unparen(body).kind,
+            ExprKind::Block(block) if !block.stmts.is_empty()
+        );
+        if has_stmts {
+            return false;
+        }
+        let mut work = List::from_single((unparen(tail), false));
+        let mut remaining = MAX_SOURCE_CALL_STEPS;
+        while let Some((expr, in_value_arg)) = work.pop() {
+            let Some(next) = remaining.checked_sub(1) else {
+                return false;
+            };
+            remaining = next;
+            let expr = unparen(expr);
+            match &expr.kind {
+                ExprKind::Path(path) if in_value_arg => {
+                    if path.as_ident().is_some_and(|id| &id.name == binding) {
+                        return true;
+                    }
+                }
+                ExprKind::Call { args, .. } => {
+                    let target = self
+                        .type_registry
+                        .lookup_call_target(expr.span)
+                        .map(|ty| self.unifier.apply(ty));
+                    let params = match target {
+                        Some(Type::Function { params, .. }) if params.len() == args.len() => Some(params),
+                        _ => None,
+                    };
+                    if args.len().saturating_add(work.len()) > remaining {
+                        return false;
+                    }
+                    for (idx, arg) in args.iter().enumerate() {
+                        let by_value = params
+                            .as_ref()
+                            .and_then(|ps| ps.get(idx))
+                            .is_some_and(|p| p.reference_parts().is_none());
+                        if by_value {
+                            work.push((arg, true));
+                        }
+                    }
+                }
+                ExprKind::MetaFunction { name, args, .. }
+                    if matches!(
+                        name.as_str(),
+                        "builtin_refl" | "builtin_sym" | "builtin_trans" | "builtin_ap" | "builtin_apd" | "builtin_transport"
+                    ) =>
+                {
+                    if args.len().saturating_add(work.len()) > remaining {
+                        return false;
+                    }
+                    for arg in args {
+                        work.push((arg, true));
+                    }
+                }
+                ExprKind::Record { fields, base: None, .. } if in_value_arg => {
+                    if fields.len().saturating_add(work.len()) > remaining {
+                        return false;
+                    }
+                    for field in fields {
+                        if let Some(value) = &field.value {
+                            work.push((value, true));
+                        } else if &field.name.name == binding {
+                            return true;
+                        }
+                    }
+                }
+                _ => {}
             }
         }
         false
@@ -1147,6 +1384,7 @@ impl TypeChecker {
         }
         let stored_input = self.transferred_raw_store_input(function);
         let slot_init_input = self.transferred_slot_init_input(function);
+        let variant_return_input = result.and_then(|ty| self.transferred_returned_variant_input(function, ty));
         let mut actuals = instance.parameters.iter().enumerate();
         let self_name = Text::from("self");
         let mut retired = List::new();
@@ -1201,6 +1439,7 @@ impl TypeChecker {
             }
             if Some(position) == stored_input && self.type_contains_affine(&formal) { continue; }
             if Some(position) == slot_init_input { continue; }
+            if Some(position) == variant_return_input { continue; }
             if index.is_some() && self.tuple_transfers_input(tuple_owner.as_ref(), name, &formal) { continue; }
             if index.is_some() && !self.return_value_has_trivial_cleanup(&formal)
                 && let Some(target) = stored.as_ref().and_then(|fields| fields.get(name))

@@ -53,7 +53,14 @@ fn input_depth<'a>(
     else {
         return None;
     };
-    let depth = local(locals, name(expr)?)?.depth;
+    let mut base = unparen(expr);
+    for _ in 0..8 {
+        match &base.kind {
+            ExprKind::Field { expr: inner, .. } => base = unparen(inner),
+            _ => break,
+        }
+    }
+    let depth = local(locals, name(base)?)?.depth;
     calls.push(value);
     Some(depth)
 }
@@ -249,6 +256,9 @@ pub(super) fn retained_calls<'a>(
                     {
                         required |= source > destination.depth;
                     }
+                }
+                ExprKind::Call { .. } | ExprKind::MethodCall { .. } => {
+                    required |= returns_scoped_payload(value, &locals, remaining)?;
                 }
                 _ => {}
             },

@@ -174,9 +174,13 @@ fn field_cloner(ctx: &DeriveContext, name: &str) -> Stmt {
         ))),
         span,
     };
+    let mut member_param = ctx.param("member", reference(ty.clone(), span), span);
+    member_param
+        .attributes
+        .push(verum_ast::Attribute::simple("noescape".into(), span));
     let mut function = ctx.method(
         name,
-        List::from_iter([ctx.param("member", reference(ty.clone(), span), span)]),
+        List::from_iter([member_param]),
         ty,
         body,
         span,

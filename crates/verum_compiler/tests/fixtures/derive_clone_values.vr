@@ -1,5 +1,5 @@
 @no_implicit_prelude module core.base.protocols;
-public type Clone is protocol { fn clone(&self) -> Self; };
+public type Clone is protocol { fn clone(@noescape &self) -> Self; };
 public type Copy is protocol extends Clone {};
 implement Clone for Int { fn clone(&self)->Int { *self } }
 implement Copy for Int {}

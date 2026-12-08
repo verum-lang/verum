@@ -1,7 +1,10 @@
 mod scoped_cache;
 use super::{TypeChecker, callable_properties::MAX_SOURCE_CALL_STEPS, write_places::unparen};
 use crate::Type;
-use verum_ast::source_signature::{BorrowedCallbackResult, borrowed_callback_parameters};
+use verum_ast::source_signature::{
+    BorrowedCallbackResult, borrowed_callback_parameters_with_owner,
+    nested_callback_parameters_with_owner,
+};
 use verum_ast::{
     Block, Expr, ExprKind, FunctionBody, FunctionDecl, FunctionParamKind, Pattern, PatternKind,
     Span, StmtKind, UnOp,
@@ -153,15 +156,28 @@ pub(super) struct BorrowedCallbackSite {
 
 impl BorrowedCallbackSites {
     pub(super) fn for_function(function: &FunctionDecl) -> Self {
-        Self::for_body(function, function.body.as_ref())
+        Self::for_body_with_owner(function, function.body.as_ref(), &[])
+    }
+
+    pub(super) fn for_function_with_owner(function: &FunctionDecl, owner_params: &[Text]) -> Self {
+        Self::for_body_with_owner(function, function.body.as_ref(), owner_params)
     }
 
     pub(super) fn for_body(function: &FunctionDecl, body: Option<&FunctionBody>) -> Self {
+        Self::for_body_with_owner(function, body, &[])
+    }
+
+    pub(super) fn for_body_with_owner(
+        function: &FunctionDecl,
+        body: Option<&FunctionBody>,
+        owner_params: &[Text],
+    ) -> Self {
         let mut sites = Self::default();
         if function
             .params
             .len()
             .saturating_add(function.generics.len())
+            .saturating_add(owner_params.len())
             > MAX_SOURCE_CALL_STEPS
         {
             return sites;
@@ -178,19 +194,27 @@ impl BorrowedCallbackSites {
                 _ => None,
             })
             .collect();
-        let nested = verum_ast::source_signature::nested_callback_parameters(function);
-        for condition in borrowed_callback_parameters(function) {
+        let nested = nested_callback_parameters_with_owner(function, owner_params.iter());
+        for condition in borrowed_callback_parameters_with_owner(function, owner_params.iter()) {
             let Some(callback) = parameters
                 .get(usize::from(condition.callback))
                 .and_then(|p| binding(p))
             else {
                 continue;
             };
-            let Some(verum_ast::ty::GenericParamKind::Type { name: result, .. }) = function
-                .generics
-                .get(usize::from(condition.result_parameter))
-                .map(|parameter| &parameter.kind)
-            else {
+            let result_name = if let Some(verum_ast::ty::GenericParamKind::Type { name: result, .. }) =
+                function
+                    .generics
+                    .get(usize::from(condition.result_parameter))
+                    .map(|parameter| &parameter.kind)
+            {
+                &result.name
+            } else if let Some(owner_name) = usize::from(condition.result_parameter)
+                .checked_sub(function.generics.len())
+                .and_then(|offset| owner_params.get(offset))
+            {
+                owner_name
+            } else {
                 continue;
             };
             let mut work = if verum_ast::source_signature::returns_callback_parameter(function, condition) {
@@ -221,7 +245,7 @@ impl BorrowedCallbackSites {
                                 .push(BorrowedCallbackSite {
                                     function: function.span,
                                     callback: callback.clone(),
-                                    result: result.name.clone(),
+                                    result: result_name.clone(),
                                     nested: nested.as_slice().binary_search(&condition).is_ok(),
                                     captured: !function.is_method() && captured.contains(&value.span)
                                         && nested.as_slice().binary_search(&condition).is_ok(),
@@ -330,14 +354,37 @@ impl TypeChecker {
         Ok(return_type.as_ref().clone())
     }
 
+    pub(super) fn impl_owner_type_params(&self, function: &FunctionDecl) -> List<Text> {
+        if !function.is_method() {
+            return List::new();
+        }
+        let Some(frame) = self.decl_param_frames.last() else {
+            return List::new();
+        };
+        frame
+            .iter()
+            .filter_map(|(name, ty)| matches!(ty, Type::Var(_)).then(|| name.clone()))
+            .collect()
+    }
+
     pub(super) fn signature_borrowed_callback_results(
         &self,
         function: &FunctionDecl,
         scheme: &crate::context::TypeScheme,
     ) -> crate::Result<List<crate::context::CallableResultRequirement>> {
+        let owner_params = self.impl_owner_type_params(function);
+        self.signature_borrowed_callback_results_with_owner(function, scheme, &owner_params)
+    }
+
+    pub(super) fn signature_borrowed_callback_results_with_owner(
+        &self,
+        function: &FunctionDecl,
+        scheme: &crate::context::TypeScheme,
+        owner_params: &[Text],
+    ) -> crate::Result<List<crate::context::CallableResultRequirement>> {
         let mut required = List::new();
-        let possible = borrowed_callback_parameters(function);
-        let nested = verum_ast::source_signature::nested_callback_parameters(function);
+        let possible = borrowed_callback_parameters_with_owner(function, owner_params.iter());
+        let nested = nested_callback_parameters_with_owner(function, owner_params.iter());
         if possible.is_empty() {
             return Ok(required);
         }
@@ -358,7 +405,7 @@ impl TypeChecker {
             conditions.extend(possible.iter().copied());
         }
         if function.body.is_some() {
-            let sites = BorrowedCallbackSites::for_function(function);
+            let sites = BorrowedCallbackSites::for_function_with_owner(function, owner_params);
             conditions.extend(sites.conditions());
             captured.extend(sites.calls.values().flatten().filter(|site| site.captured).map(|site| site.condition));
             captured.extend(self.type_registry.captured_callback_results(function.span).iter().copied());
@@ -379,16 +426,24 @@ impl TypeChecker {
             if !possible.contains(&condition) {
                 return Err(invalid());
             }
-            let Some(verum_ast::ty::GenericParamKind::Type { name, .. }) = function
-                .generics
-                .get(usize::from(condition.result_parameter))
-                .map(|parameter| &parameter.kind)
-            else {
+            let name_str = if let Some(verum_ast::ty::GenericParamKind::Type { name, .. }) =
+                function
+                    .generics
+                    .get(usize::from(condition.result_parameter))
+                    .map(|parameter| &parameter.kind)
+            {
+                name.as_str()
+            } else if let Some(owner_name) = usize::from(condition.result_parameter)
+                .checked_sub(function.generics.len())
+                .and_then(|offset| owner_params.get(offset))
+            {
+                owner_name.as_str()
+            } else {
                 return Err(invalid());
             };
             let subject = self
                 .ctx
-                .lookup_type(name.as_str())
+                .lookup_type(name_str)
                 .cloned()
                 .ok_or_else(invalid)?;
             let subject = if nested.as_slice().binary_search(&condition).is_ok() {

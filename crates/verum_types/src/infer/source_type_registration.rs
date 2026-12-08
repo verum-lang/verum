@@ -46,6 +46,8 @@ pub(crate) struct SourceTypeRegistration {
         Map<verum_ast::Span, verum_common::Set<verum_ast::ty::CallableResultInput>>,
     pub(super) callable_result_forwarder:
         Option<super::callable_result_conditions::CallableResultForwarder>,
+    pub(super) enclosing_callable_result_scope:
+        Option<(verum_ast::Span, Map<crate::ty::TypeVar, u16>)>,
     pub(super) receiver_result_forwarder: Option<ReceiverResultForwarder>,
     pub(super) applied_consumption:
         Option<super::applied_consumed_results::AppliedConsumptionScope>,

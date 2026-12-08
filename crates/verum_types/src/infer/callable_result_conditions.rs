@@ -17,10 +17,20 @@ pub(super) struct ResultSite {
     condition: CallableResultCondition,
 }
 
+#[derive(Clone, Debug)]
+pub(super) struct Rank2DelegationSite {
+    function: Span,
+    captured_args: List<Text>,
+    sink_arg: usize,
+    condition_binder: Text,
+    condition: CallableResultCondition,
+}
+
 #[derive(Default, Debug)]
 pub(super) struct CaptureResultSites {
     calls: Map<Span, List<ResultSite>>,
     later_reads: Map<Span, (Text, ResultSite)>,
+    rank2_delegations: Map<Span, Rank2DelegationSite>,
 }
 
 #[derive(Debug)]
@@ -29,7 +39,7 @@ pub(super) struct CallableResultForwarder {
     call: Span,
     callee: Span,
     binders: Map<crate::ty::TypeVar, u16>,
-    inputs: List<u16>,
+    inputs: List<Option<u16>>,
     nested_results: List<(verum_ast::source_signature::BorrowedCallbackResult, Type)>,
 }
 
@@ -142,6 +152,12 @@ impl CaptureResultSites {
         let mut remaining = MAX_SOURCE_CALL_STEPS;
         if sites
             .composed_calls(function, value, &inputs, &binders, &mut remaining)
+            .is_none()
+        {
+            return Self::default();
+        }
+        if sites
+            .rank2_delegation_calls(function, value, &inputs, &binders, &mut remaining)
             .is_none()
         {
             return Self::default();
@@ -424,7 +440,9 @@ impl CaptureResultSites {
     }
 
     pub(super) fn has_sites(&self) -> bool {
-        !self.calls.is_empty() || !self.later_reads.is_empty()
+        !self.calls.is_empty()
+            || !self.later_reads.is_empty()
+            || !self.rank2_delegations.is_empty()
     }
 
     fn conditions(&self) -> impl Iterator<Item = &CallableResultCondition> {
@@ -433,10 +451,34 @@ impl CaptureResultSites {
             .flatten()
             .chain(self.later_reads.values().map(|(_, site)| site))
             .map(|site| &site.condition)
+            .chain(self.rank2_delegations.values().map(|site| &site.condition))
     }
 }
 
 impl TypeChecker {
+    pub(super) fn enclosing_callable_result_scope(
+        &self,
+        function: &FunctionDecl,
+    ) -> Option<(Span, Map<crate::ty::TypeVar, u16>)> {
+        if self.in_impl_block || !verum_ast::source_signature::needs_checked_callable_results(function) {
+            return None;
+        }
+        let binders: Map<_, _> = function
+            .generics
+            .iter()
+            .enumerate()
+            .filter_map(|(i, param)| {
+                let GenericParamKind::Type { name, .. } = &param.kind else {
+                    return None;
+                };
+                let Type::Var(variable) = self.ctx.lookup_type(name.as_str())? else {
+                    return None;
+                };
+                Some((*variable, u16::try_from(i).ok()?))
+            })
+            .collect();
+        (!binders.is_empty()).then_some((function.span, binders))
+    }
     pub(super) fn callable_result_forwarder(
         &self,
         function: &FunctionDecl,
@@ -462,12 +504,13 @@ impl TypeChecker {
         let inputs = args
             .iter()
             .map(|arg| {
-                u16::try_from(super::callable_properties::forwarded_parameter_index(
-                    function, arg,
-                )?)
-                .ok()
+                super::callable_properties::forwarded_parameter_index(function, arg)
+                    .and_then(|index| u16::try_from(index).ok())
             })
-            .collect::<Option<List<_>>>()?;
+            .collect::<List<_>>();
+        if !inputs.iter().any(Option::is_some) {
+            return None;
+        }
         let binders = function
             .generics
             .iter()
@@ -601,6 +644,20 @@ impl TypeChecker {
             };
             Self::source_type_declaration_key(&module, &declaration.name.name)
         };
+        if let Some(storage) = self.declared_runtime_storage_carrier(&owner) {
+            let retained = storage.retained_storage_parameters();
+            if !retained.is_empty() && retained.len() == args.len() {
+                let payloads = Type::Tuple(
+                    retained
+                        .iter()
+                        .filter_map(|&index| args.get(index).cloned())
+                        .collect(),
+                );
+                if covers_result_product(&payloads, expected) {
+                    return true;
+                }
+            }
+        }
         let Some((parameters, Type::Variant(cases))) =
             self.unifier.declared_variant_template(&owner)
         else {
@@ -864,7 +921,10 @@ impl TypeChecker {
         {
             let mut source = requirement.condition.source.clone();
             if let Some(source) = &mut source {
-                source.input = *forwarder.inputs.get(usize::from(source.input))
+                source.input = forwarder
+                    .inputs
+                    .get(usize::from(source.input))
+                    .and_then(|entry| *entry)
                     .ok_or_else(|| TypeError::OtherWithCodeSpanned {
                         code: "E312".into(),
                         msg: "missing forwarded input for the captured callable result".into(),
@@ -899,6 +959,21 @@ impl TypeChecker {
                 self.type_registry.retain_callable_result(forwarder.function, CallableResultCondition { parameter, source });
                 return Ok(());
             }
+        }
+        if requirement.condition.source.is_none()
+            && requirement.borrowed_argument.is_none()
+            && let Some((enclosing_fn, binders)) = &self.source_type_registration.enclosing_callable_result_scope
+            && let Type::Var(variable) = &subject
+            && let Some(&parameter) = binders.get(variable)
+        {
+            self.type_registry.retain_callable_result(
+                *enclosing_fn,
+                CallableResultCondition {
+                    parameter,
+                    source: None,
+                },
+            );
+            return Ok(());
         }
         if let Some(argument) = requirement.borrowed_argument
             && (!requirement.check_environment || !borrowed_ok)
@@ -958,9 +1033,19 @@ impl TypeChecker {
         &mut self,
         span: Span,
         operation: &Expr,
+        args: &[Expr],
         result: &Type,
         origins: &mut List<crate::ty::RecordReceiver>,
     ) -> bool {
+        if let Some(site) = self
+            .source_type_registration
+            .captured_callable_sites
+            .rank2_delegations
+            .get(&span)
+            .cloned()
+        {
+            return self.condition_rank2_delegation(span, operation, args, result, origins, &site);
+        }
         let Some(sites) = self
             .source_type_registration
             .captured_callable_sites
@@ -1034,6 +1119,199 @@ impl TypeChecker {
                 .retain_callable_result(site.function, site.condition);
         }
         true
+    }
+
+    /// Parametric rank-2 delegation: inside a closure `move |acc, a, sink| helper(captured..., acc, a, sink)`
+    /// returning `Wrap<R>`, where `R` is a rigid rank-2 accumulator absent from every captured
+    /// argument's type and `sink: (R, C) -> Wrap<R>` is the sole channel into `R`, any loan from
+    /// the captured slots can enter `Wrap<R>` only through `C`. Publishing
+    /// `CallableResultCondition { parameter: C, source: None }` therefore soundly discharges the
+    /// captured slots' invocation-local `copied_slots` while retaining all external and caller loans.
+    fn condition_rank2_delegation(
+        &mut self,
+        span: Span,
+        operation: &Expr,
+        args: &[Expr],
+        result: &Type,
+        origins: &mut List<crate::ty::RecordReceiver>,
+        site: &Rank2DelegationSite,
+    ) -> bool {
+        let Some(scope) = &self.closure_return_scope else {
+            return false;
+        };
+        let Some(Type::Var(c_var)) = self.ctx.lookup_type(site.condition_binder.as_str()).cloned() else {
+            return false;
+        };
+        if !self.unifier.is_rigid(c_var) {
+            return false;
+        }
+        let callee_ty = self
+            .type_registry
+            .lookup_call_target(span)
+            .cloned()
+            .or_else(|| self.observed_operand_type(operation))
+            .or_else(|| self.type_registry.lookup_expr(operation.span).cloned())
+            .map(|ty| self.unifier.apply(&ty));
+        let Some(Type::Function {
+            params,
+            return_type,
+            contexts,
+            ..
+        }) = callee_ty
+        else {
+            return false;
+        };
+        if params.len() != args.len()
+            || !contexts.as_ref().is_none_or(|cs| cs.is_empty())
+            || !self.types_equivalent(&return_type, result)
+        {
+            return false;
+        }
+        let Some(sink_expr) = args.get(site.sink_arg) else {
+            return false;
+        };
+        let sink_ty = self
+            .observed_operand_type(sink_expr)
+            .or_else(|| self.type_registry.lookup_expr(sink_expr.span).cloned())
+            .map(|ty| self.unifier.apply(&ty));
+        let Some(Type::Function {
+            params: sink_params,
+            return_type: sink_ret,
+            contexts: sink_contexts,
+            ..
+        }) = sink_ty
+        else {
+            return false;
+        };
+        if !sink_contexts.as_ref().is_none_or(|cs| cs.is_empty())
+            || !self.types_equivalent(&sink_ret, result)
+        {
+            return false;
+        }
+        let [r_param, c_param] = sink_params.as_slice() else {
+            return false;
+        };
+        let r_ty = self.unifier.apply(r_param);
+        let is_rank2_skolem = matches!(
+            &r_ty,
+            Type::Named { path, args }
+                if args.is_empty()
+                    && path
+                        .as_ident()
+                        .is_some_and(|id| id.as_str().starts_with("?forall-bound#"))
+        );
+        if !is_rank2_skolem {
+            return false;
+        }
+        let Ok(resolved_c) = self.unifier.try_apply(c_param, span) else {
+            return false;
+        };
+        let mut expected_c = Set::new();
+        expected_c.insert(c_var);
+        if !self.covers_callable_result(&resolved_c, &expected_c) {
+            return false;
+        }
+        let Ok(resolved_result) = self.unifier.try_apply(result, span) else {
+            return false;
+        };
+        if !self.covers_skolem_result(&resolved_result, &r_ty) {
+            return false;
+        }
+        let mut captured_bindings = Set::new();
+        for captured_name in &site.captured_args {
+            let Some(slot) = self.ctx.env.record_source(captured_name, false) else {
+                return false;
+            };
+            if !scope.copied_slots.contains(&slot.binding) {
+                return false;
+            }
+            let Some(scheme) = self.ctx.env.lookup(captured_name) else {
+                return false;
+            };
+            let Ok(captured_ty) = self.unifier.try_apply(&scheme.ty, span) else {
+                return false;
+            };
+            if captured_ty.contains_type(|part| part == &r_ty) {
+                return false;
+            }
+            captured_bindings.insert(slot.binding);
+        }
+        origins.retain(|place| !captured_bindings.contains(&place.binding));
+        self.type_registry
+            .retain_callable_result(site.function, site.condition.clone());
+        true
+    }
+
+    /// True when every non-Unit payload leaf of `result` (directly or through a
+    /// declared sum variant) equals the rank-2 skolem type `skolem`.
+    fn covers_skolem_result(&self, result: &Type, skolem: &Type) -> bool {
+        fn all_leaves_equal(ty: &Type, skolem: &Type) -> bool {
+            let mut found = false;
+            let mut work = List::from_single(ty);
+            let mut remaining = MAX_SOURCE_CALL_STEPS;
+            while let Some(part) = work.pop() {
+                let Some(left) = remaining.checked_sub(1) else {
+                    return false;
+                };
+                remaining = left;
+                match part {
+                    Type::Tuple(parts) if parts.len().saturating_add(work.len()) <= remaining => {
+                        work.extend(parts);
+                    }
+                    other if other == skolem => {
+                        found = true;
+                    }
+                    _ => return false,
+                }
+            }
+            found
+        }
+        if all_leaves_equal(result, skolem) {
+            return true;
+        }
+        let Some((name, args)) = self.conversion_nominal_head(result) else {
+            return false;
+        };
+        let owner = if name.contains(".") {
+            name
+        } else {
+            let Some((declaration, module)) = self.declaring_source_type_declaration(&name) else {
+                return false;
+            };
+            Self::source_type_declaration_key(&module, &declaration.name.name)
+        };
+        let Some((parameters, Type::Variant(cases))) =
+            self.unifier.declared_variant_template(&owner)
+        else {
+            return false;
+        };
+        if parameters.len() != args.len()
+            || parameters.len() > MAX_SOURCE_CALL_STEPS
+            || cases.is_empty()
+            || cases.len() > MAX_SOURCE_CALL_STEPS
+        {
+            return false;
+        }
+        let mut substitutions = crate::ty::Substitution::new();
+        for (parameter, argument) in parameters.iter().zip(args) {
+            let Type::Var(variable) = parameter else {
+                return false;
+            };
+            if parameter != argument {
+                substitutions.insert(*variable, argument.clone());
+            }
+        }
+        let payloads = Type::Tuple(
+            cases
+                .values()
+                .filter(|part| **part != Type::Unit)
+                .cloned()
+                .collect(),
+        );
+        match payloads.try_apply_subst(&substitutions) {
+            Ok(instantiated) => all_leaves_equal(&instantiated, skolem),
+            Err(_) => false,
+        }
     }
 
     pub(super) fn condition_copied_argument_read(

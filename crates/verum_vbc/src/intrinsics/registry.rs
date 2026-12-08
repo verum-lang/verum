@@ -1872,6 +1872,7 @@ impl Intrinsic {
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::HeapSlotInit | InlineSequenceId::HeapSlotTake
                 | InlineSequenceId::HeapSlotBorrow { .. } | InlineSequenceId::Forget
+                | InlineSequenceId::PtrReadRaw | InlineSequenceId::PtrReadVolatile
                 | InlineSequenceId::PtrWriteRaw | InlineSequenceId::PtrWriteVolatile
                 | InlineSequenceId::CbgrDeallocUser
                 // The old and incoming owners exchange places without invoking
@@ -1924,6 +1925,16 @@ impl Intrinsic {
             | CodegenStrategy::InlineSequence(
                 InlineSequenceId::FutexWait | InlineSequenceId::FutexWake
                 | InlineSequenceId::FutexWakeOneSeq | InlineSequenceId::FutexWakeAllSeq,
+            )
+            // OS clock reads, thread sleeps, and CPU spin hints complete synchronously on the caller's stack.
+            | CodegenStrategy::InlineSequence(
+                InlineSequenceId::MonotonicNanos | InlineSequenceId::RealtimeSecs
+                | InlineSequenceId::RealtimeNanos | InlineSequenceId::RealtimeNanosSeq
+                | InlineSequenceId::TimeMonotonicMicros | InlineSequenceId::TimeMonotonicMillis
+                | InlineSequenceId::TimeUnixTimestamp | InlineSequenceId::SleepNanosSeq
+                | InlineSequenceId::SleepMillisSeq | InlineSequenceId::TimeSleepMs
+                | InlineSequenceId::TimeSleepUs | InlineSequenceId::TimeSleepDuration
+                | InlineSequenceId::SpinHintSeq,
             )
             | CodegenStrategy::InlineSequence(InlineSequenceId::FenceSeq | InlineSequenceId::CompilerFenceSeq)
             | CodegenStrategy::InlineSequence(InlineSequenceId::PanicAt)

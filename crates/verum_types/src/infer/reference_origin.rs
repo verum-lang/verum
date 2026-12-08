@@ -1880,7 +1880,7 @@ impl TypeChecker {
             })
         } else { false };
         let conditioned = callable.is_some_and(|operation|
-            self.condition_captured_call_result(span, operation, result, &mut found));
+            self.condition_captured_call_result(span, operation, args, result, &mut found));
         self.record_owned_value_origins(span, Some(found), complete || conditioned);
         Ok(())
     }
@@ -2293,6 +2293,7 @@ impl TypeChecker {
             let inner = unparen(value);
             if !inner.span.is_empty()
                 && let Some(observed) = self.evaluated_value_origins.get(&inner.span)
+                && observed.complete
                 && let Some(sources) = observed.origins.as_ref()
             {
                 for source in sources {
@@ -2338,17 +2339,83 @@ impl TypeChecker {
                         ProjectionOrigins::Invalidated => return None,
                     }
                 }
-                ExprKind::MethodCall { args, .. } => {
-                    // The selected static declaration has no receiver, so a
-                    // caller-local loan must enter through an argument or a
-                    // provided context. Use the selected *parameter* types:
-                    // an implicit borrow need not appear in the argument AST.
+                ExprKind::Call { args, .. } => {
+                    if self.type_registry.constructed_value(value.span).is_some() {
+                        pending.extend(args.iter());
+                        continue;
+                    }
+                    if self.type_registry.callable_declaration(value.span).is_none() {
+                        return None;
+                    }
                     let Type::Function { params, contexts, .. } =
-                        self.type_registry.explicit_input_target(value.span)? else { return None };
+                        self.type_registry.lookup_call_target(value.span)? else { return None };
                     if params.len() != args.len()
                         || contexts.as_ref().is_some_and(|contexts| !contexts.is_empty())
-                        || params.iter().any(|ty| self.may_supply_call_borrow(ty))
                     {
+                        return None;
+                    }
+                    if params.iter().all(|ty| !self.may_supply_call_borrow(ty)) {
+                        // No parameter can supply a borrow.
+                    } else if params.iter().all(|ty| {
+                        !self.may_supply_call_borrow(ty)
+                            || matches!(
+                                self.unifier.apply(ty),
+                                Type::Reference { .. } | Type::CheckedReference { .. }
+                            )
+                    }) && let Some(sources) = self
+                        .evaluated_value_origins
+                        .get(&value.span)
+                        .and_then(|observed| observed.origins.as_ref())
+                    {
+                        for source in sources {
+                            if !origins.contains(source) {
+                                origins.push(source.clone());
+                            }
+                        }
+                    } else {
+                        return None;
+                    }
+                }
+                ExprKind::MethodCall { args, .. } => {
+                    // A static or direct instance declaration with empty contexts
+                    // and only non-borrowing or safe managed-reference operands
+                    // can only return loans already recorded in `evaluated_value_origins`
+                    // (which respects `@noescape` parameters).
+                    let is_static = self.type_registry.explicit_input_target(value.span).is_some();
+                    let target = if is_static {
+                        self.type_registry.explicit_input_target(value.span)?
+                    } else {
+                        if self.type_registry.callable_declaration(value.span).is_none() {
+                            return None;
+                        }
+                        self.type_registry.lookup_call_target(value.span)?
+                    };
+                    let Type::Function { params, contexts, .. } = target else { return None };
+                    let expected_len = if is_static { args.len() } else { args.len().checked_add(1)? };
+                    if (params.len() != args.len() && params.len() != expected_len)
+                        || contexts.as_ref().is_some_and(|contexts| !contexts.is_empty())
+                    {
+                        return None;
+                    }
+                    if is_static && params.iter().all(|ty| !self.may_supply_call_borrow(ty)) {
+                        // No parameter can supply a borrow.
+                    } else if params.iter().all(|ty| {
+                        !self.may_supply_call_borrow(ty)
+                            || matches!(
+                                self.unifier.apply(ty),
+                                Type::Reference { .. } | Type::CheckedReference { .. }
+                            )
+                    }) && let Some(sources) = self
+                        .evaluated_value_origins
+                        .get(&value.span)
+                        .and_then(|observed| observed.origins.as_ref())
+                    {
+                        for source in sources {
+                            if !origins.contains(source) {
+                                origins.push(source.clone());
+                            }
+                        }
+                    } else {
                         return None;
                     }
                 }
@@ -3985,6 +4052,25 @@ impl TypeChecker {
         }
     }
 
+    /// True when the callee type's declared computational contract excludes
+    /// mutating caller or captured storage (e.g., `pure fn` with empty contexts).
+    pub(super) fn callable_excludes_mutation(&self, ty: &Type) -> bool {
+        let applied = self.unifier.apply(ty);
+        let signature = match &applied {
+            Type::Var(variable) => self.unifier.rigid_fn_bound_ref(*variable),
+            other => Some(other),
+        };
+        matches!(
+            signature,
+            Some(Type::Function {
+                contexts,
+                property_requirement,
+                ..
+            }) if contexts.as_ref().is_none_or(|cs| cs.is_empty())
+                && property_requirement.excludes_mutation()
+        )
+    }
+
     /// An unknown callee can store an incoming loan in each writable carrier.
     /// Retain that loan in the carrier's region before allowing later reads to
     /// reuse its payload facts. Scalar-only destinations cannot retain loans.
@@ -4056,6 +4142,11 @@ impl TypeChecker {
         let mut unknown_write_can_alias_local = false;
         let mut missing_scoped_source = None;
         let bounded_call = bounded_parameter.is_some() || receiver.is_some_and(|(_, _, _, _, bounded)| bounded);
+        let pure_callee = callable.is_some_and(|callee| {
+            self.observed_operand_type(callee)
+                .or_else(|| self.type_registry.lookup_expr(callee.span).cloned())
+                .is_some_and(|ty| self.callable_excludes_mutation(&ty))
+        });
         let mut bounded_place = None;
         for (argument, receiver_mode, declared, is_callee, fields, scoped_input, bounded_input) in receiver.into_iter()
             .map(|(value, mode, ty, fields, bounded)| (value, Some(mode), ty, false, fields, scoped.receiver, bounded))
@@ -4183,8 +4274,10 @@ impl TypeChecker {
             let storage = concrete.as_ref().unwrap_or(payload);
             let writes_payload = mode == Some(true) && self.carries_stored_loan(storage);
             let writes_through_value = mode.is_none() && writable_source
+                && !pure_callee
                 && !self.callable_has_closed_environment(argument)
-                && !self.callable_has_readonly_captures(argument);
+                && !self.callable_has_readonly_captures(argument)
+                && !(is_callee && self.callable_excludes_mutation(&head));
             if is_callee && writes_through_value {
                 // A copied callable's slot limits the lifetime of its lending
                 // result. Its hidden environment can still mutate caller storage.

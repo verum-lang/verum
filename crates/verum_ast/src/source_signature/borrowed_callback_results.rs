@@ -109,16 +109,37 @@ fn output_binders(ty: &Type, parameters: &Map<Text, u16>, nested_only: bool) -> 
 /// only the references already stored in it. The signature names both the
 /// callback and the generic result type on which this requirement depends.
 pub fn borrowed_callback_parameters(function: &FunctionDecl) -> List<BorrowedCallbackResult> {
-    callback_parameters(function, false)
+    callback_parameters(function, std::iter::empty(), false)
 }
 
 pub fn nested_callback_parameters(function: &FunctionDecl) -> List<BorrowedCallbackResult> {
-    callback_parameters(function, true)
+    callback_parameters(function, std::iter::empty(), true)
 }
 
-fn callback_parameters(function: &FunctionDecl, nested_only: bool) -> List<BorrowedCallbackResult> {
+/// Include enclosing `implement<...>` type parameters after `function.generics`
+/// when resolving a method callback's generic result type (e.g. `F: fn(&K) -> V`).
+pub fn borrowed_callback_parameters_with_owner<'a>(
+    function: &FunctionDecl,
+    owner_type_params: impl IntoIterator<Item = &'a Text>,
+) -> List<BorrowedCallbackResult> {
+    callback_parameters(function, owner_type_params, false)
+}
+
+pub fn nested_callback_parameters_with_owner<'a>(
+    function: &FunctionDecl,
+    owner_type_params: impl IntoIterator<Item = &'a Text>,
+) -> List<BorrowedCallbackResult> {
+    callback_parameters(function, owner_type_params, true)
+}
+
+fn callback_parameters<'a>(
+    function: &FunctionDecl,
+    owner_type_params: impl IntoIterator<Item = &'a Text>,
+    nested_only: bool,
+) -> List<BorrowedCallbackResult> {
     let mut subjects = List::new();
-    if function.generics.is_empty()
+    let owner_params: List<&Text> = owner_type_params.into_iter().collect();
+    if (function.generics.is_empty() && owner_params.is_empty())
         || function.is_async
         || function.is_generator
         || function.is_unsafe
@@ -138,6 +159,14 @@ fn callback_parameters(function: &FunctionDecl, nested_only: bool) -> List<Borro
             let mut selected = None;
             collect_bound(bounds, &mut selected);
             callbacks.insert(name.name.clone(), selected);
+        }
+    }
+    let base = function.generics.len();
+    for (offset, owner_name) in owner_params.iter().enumerate() {
+        if !result_parameters.contains_key(*owner_name)
+            && let Ok(index) = u16::try_from(base.saturating_add(offset))
+        {
+            result_parameters.insert((*owner_name).clone(), index);
         }
     }
     for predicate in function

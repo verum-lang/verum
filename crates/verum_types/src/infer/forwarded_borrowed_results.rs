@@ -6,7 +6,88 @@ use crate::ty::RecordReceiver;
 use verum_ast::Span;
 use verum_common::{List, Set, Shared, Text};
 
+pub(in crate::infer) enum SelectedBorrowedResult {
+    Payload(List<RecordReceiver>),
+    PlaceNoExternalWrites,
+}
+
 impl TypeChecker {
+    /// Proves that a concrete `&mut self` protocol method with borrowed operands
+    /// (such as `Future.poll(&mut self, cx: &mut Context)`) never writes through
+    /// its borrowed operands and never modifies loan-bearing receiver fields, so
+    /// calling it cannot leak `self`'s storage into caller-owned operands.
+    pub(in crate::infer) fn selected_borrowed_method_has_no_external_writes(
+        &mut self,
+        span: Span,
+        kind: Option<ReceiverKind>,
+        output: &Type,
+        operands: &[Type],
+    ) -> bool {
+        if kind != Some(ReceiverKind::SelfMut) || operands.is_empty() {
+            return false;
+        }
+        let has_writable_loan_operand = operands.iter().any(|ty| match self.unifier.apply(ty) {
+            Type::Reference { mutable: true, inner }
+            | Type::CheckedReference { mutable: true, inner } => self.carries_stored_loan(&inner),
+            _ => false,
+        });
+        if !has_writable_loan_operand {
+            return false;
+        }
+        let Some(declared) = self.type_registry.declared_receiver(span).cloned() else {
+            return false;
+        };
+        let Type::Reference { inner, .. } = &declared else {
+            return false;
+        };
+        let subject = self.unifier.apply(inner);
+        if !self.protocol_dispatch_type_is_known(&subject) {
+            return false;
+        }
+        let Some((owner, method)) = self.type_registry.callable_declaration(span).cloned() else {
+            return false;
+        };
+        let Ok((premises, callables)) = self.method_dispatch_premises(span) else {
+            return false;
+        };
+        let environment = self
+            .source_type_registration
+            .proof_environment(&premises, &callables);
+        let protocol = {
+            let catalogue = self.protocol_checker.read();
+            let mut selected_protocol = None;
+            for implementation in catalogue.get_implementations_in_environment(&subject, environment) {
+                if !implementation.protocol_args.is_empty() { continue; }
+                let Some((actual_owner, block, index)) = catalogue
+                    .method_source_for_implementation(implementation, &method.name.name) else { continue };
+                if actual_owner != owner { continue; }
+                let Some(verum_ast::decl::ImplItemKind::Function(selected)) =
+                    block.items.get(index).map(|item| &item.kind) else { continue };
+                if selected.span != method.span
+                    || !super::applied_source_queue::same_consuming_declaration(&owner, selected, &method, span).ok().unwrap_or(false)
+                {
+                    continue;
+                }
+                let Some((actual, _)) = catalogue
+                    .find_impl_for_instantiation(&subject, &implementation.protocol, &[]) else { continue };
+                if !std::ptr::eq(actual, implementation) { continue; }
+                let Some(protocol) = catalogue.lookup_protocol(&actual.protocol).map(|p| p.name.clone()) else { continue };
+                if selected_protocol.replace(protocol).is_some() { return false; }
+            }
+            let Some(protocol) = selected_protocol else { return false; };
+            protocol
+        };
+        let mut budget = super::MAX_SOURCE_CALL_STEPS;
+        let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
+        let Some(body) = self.checked_borrowed_method_result(
+            &subject, &protocol, &method.name.name, ReceiverKind::SelfMut,
+            operands.len(), &graph, &mut budget,
+        ) else {
+            return false;
+        };
+        self.borrowed_result_receiver_loan(&body, &subject, operands, output, span).is_some()
+    }
+
     pub(in crate::infer) fn selected_borrowed_field_at_call(
         &mut self,
         span: Span,
@@ -15,7 +96,7 @@ impl TypeChecker {
         output: &Type,
         bound: Option<&crate::type_registry::BoundMember>,
         operands: &[Type],
-    ) -> Option<List<RecordReceiver>> {
+    ) -> Option<SelectedBorrowedResult> {
         let kind = kind?;
         if !kind.meta().is_borrowed || !self.carries_stored_loan(output) {
             return None;
@@ -70,9 +151,17 @@ impl TypeChecker {
             let graph = Shared::new(parking_lot::RwLock::new(self.module_registry.read().clone()));
             let body = self.checked_borrowed_method_result(&subject, &protocol, &member,
                 kind, operands.len(), &graph, &mut budget)?;
-            if !self.borrowed_method_returns_payload(&body, &subject, operands, output,
-                kind == ReceiverKind::SelfMut, span) { return None; }
-            return self.lexical_self_payload(expression);
+            if self.borrowed_method_returns_payload(&body, &subject, operands, output,
+                kind == ReceiverKind::SelfMut, span)
+            {
+                return self.lexical_self_payload(expression).map(SelectedBorrowedResult::Payload);
+            }
+            if kind == ReceiverKind::SelfMut
+                && self.borrowed_result_receiver_loan(&body, &subject, operands, output, span).is_some()
+            {
+                return Some(SelectedBorrowedResult::PlaceNoExternalWrites);
+            }
+            return None;
         }
         let fields = self.borrowed_member_field_result(
             &subject,
@@ -87,6 +176,7 @@ impl TypeChecker {
             return None;
         }
         self.selected_field_contents(expression, &declared, &fields, span)
+            .map(SelectedBorrowedResult::Payload)
     }
 
     /// A completely selected borrower may return a previously stored shared

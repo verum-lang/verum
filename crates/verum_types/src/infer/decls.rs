@@ -5251,6 +5251,8 @@ impl TypeChecker {
                                     // registrations keep last-write-wins and may
                                     // reclaim a protocol-poisoned slot.
                                     publish_domain(&mut method_scheme);
+                                    method_scheme.callable_results =
+                                        checker.signature_borrowed_callback_results(func, &method_scheme)?;
                                     checker.register_inherent_method_guarded(
                                         type_name_text.clone(),
                                         method_name_text.clone(),

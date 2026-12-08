@@ -238,6 +238,18 @@ impl PropertyRequirement {
         }
     }
 
+    /// True when the callable contract excludes mutating caller or captured storage
+    /// (no `Mutates`, `IO`, `WritesExternal`, or `FFI`).
+    pub fn excludes_mutation(&self) -> bool {
+        use ComputationalProperty::*;
+        const WRITE_PROPERTIES: [ComputationalProperty; 4] = [Mutates, IO, WritesExternal, FFI];
+        match self {
+            Self::Unrestricted => false,
+            Self::Excludes(forbidden) => WRITE_PROPERTIES.iter().all(|p| forbidden.contains(p)),
+            Self::AtMost(allowed) => WRITE_PROPERTIES.iter().all(|p| !allowed.contains(p)),
+        }
+    }
+
     /// Pure denotes the absence of hazards, rather than a positive hazard.
     pub fn accepts(&self, actual: &PropertySet) -> bool {
         match self {

@@ -55,7 +55,7 @@ fn qualified(name: &str) -> bool {
 pub(super) fn valid(function: &FunctionDecl, conditions: &[ConsumedApplicationCondition]) -> bool {
     // A consuming protocol default has no free-function telescope. Its empty
     // marker attests that the checked body also tracked scalar-result mutation.
-    if function.is_method() {
+    if function.is_method() && function.generics.is_empty() {
         return conditions.is_empty() && super::needs_checked_consumed_default(function);
     }
     valid_function_parts(function, conditions, true)

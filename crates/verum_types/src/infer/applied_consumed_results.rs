@@ -62,6 +62,36 @@ impl TypeChecker {
         use verum_ast::source_signature::{needs_checked_consumed_results, needs_checked_slot_applications};
         if self.in_impl_block {
             let delegated_call = Self::delegated_field_call(function);
+            let owner_has_type_vars = matches!(
+                self.current_self_type.as_ref(),
+                Some(Type::Named { args, .. } | Type::Generic { args, .. })
+                    if args.iter().any(|arg| matches!(arg, Type::Var(_)))
+            );
+            if !owner_has_type_vars
+                && !function.generics.is_empty()
+                && !function.is_async
+                && !function.is_generator
+                && !function.is_unsafe
+                && !function.is_variadic
+                && function.extern_abi.is_none()
+            {
+                let mut binders = Map::new();
+                for (index, parameter) in function.generics.iter().enumerate() {
+                    if let GenericParamKind::Type { name, .. } = &parameter.kind {
+                        let Type::Var(binder) = self.ctx.lookup_type(name.name.as_str())? else {
+                            return None;
+                        };
+                        binders.insert(*binder, u16::try_from(index).ok()?);
+                    }
+                }
+                if !binders.is_empty() {
+                    return Some(AppliedConsumptionScope {
+                        function: function.span,
+                        binders,
+                        delegated_call: None,
+                    });
+                }
+            }
             if self.in_inherent_impl || (delegated_call.is_none() && (!function.generics.is_empty()
                 || !function.params.first().is_some_and(|p| matches!(p.kind, verum_ast::FunctionParamKind::SelfRefMut)))) {
                 return None;
@@ -555,7 +585,9 @@ impl TypeChecker {
     ) -> crate::Result<List<ReceiverResultRequirement>> {
         let published = verum_ast::source_signature::checked_consumed_applications(function)
             .unwrap_or_default();
-        let inferred = if !function.is_method() && function.body.is_some() {
+        let inferred = if function.body.is_some()
+            && (!function.is_method() || !function.generics.is_empty())
+        {
             self.type_registry
                 .inferred_consumed_applications(function.span)
         } else {

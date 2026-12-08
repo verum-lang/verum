@@ -133,7 +133,16 @@ fn immediate(ty: &Type, inspection: StorageInspection) -> Option<bool> {
         | Type::Universe { .. }
         | Type::Prop
         | Type::Interval
+        | Type::PathType { .. }
         | Type::Lifetime { .. } => Some(false),
+        Type::Named { path, args }
+            if args.is_empty()
+                && path
+                    .as_ident()
+                    .is_some_and(|id| matches!(id.as_str(), "Path" | "Glue")) =>
+        {
+            Some(false)
+        }
         _ => None,
     }
 }
