@@ -183,7 +183,7 @@ implement IdlePool {
     }
 }
 
-type PoolState is {
+type UpstreamPoolState is {
     config: HttpPoolConfig,
     idle: Mutex<IdlePool>,
 };
@@ -192,7 +192,7 @@ type PoolState is {
 public type affine ConnectionLease is {
     conn: Maybe<IdleConn>,
     upstream: PoolKey,
-    pool: Shared<PoolState>,
+    pool: Shared<UpstreamPoolState>,
 };
 
 implement ConnectionLease {
@@ -209,13 +209,13 @@ implement ConnectionLease {
 
 /// Per-origin idle connections shared by all leases from this pool.
 public type UpstreamPool is {
-    state: Shared<PoolState>,
+    state: Shared<UpstreamPoolState>,
 };
 
 implement UpstreamPool {
     public fn new(config: HttpPoolConfig) -> UpstreamPool {
         let idle = IdlePool { by_origin: Map.new(), count: 0 };
-        UpstreamPool { state: Shared.new(PoolState { config: config, idle: Mutex.new(idle) }) }
+        UpstreamPool { state: Shared.new(UpstreamPoolState { config: config, idle: Mutex.new(idle) }) }
     }
 
     /// Defaults to 100 idle streams, 10 per origin and 90 seconds of idle time.

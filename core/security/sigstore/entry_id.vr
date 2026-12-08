@@ -1,5 +1,10 @@
 /// Rekor v1 entry identifiers contain the RFC 6962 leaf hash and may carry
 /// an eight-byte tree identifier before it.
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
 module core.security.sigstore.entry_id;
 
 mount core.encoding.hex.{decode as hex_decode};

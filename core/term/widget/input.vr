@@ -98,7 +98,7 @@ implement Styled for TextInput {
 // =============================================================================
 
 /// Contents and selection before an edit.
-type Snapshot is { value: Text, cursor: Int, anchor: Int };
+type InputSnapshot is { value: Text, cursor: Int, anchor: Int };
 
 /// Bounded undo history (default capacity).
 const DEFAULT_HISTORY_CAP: Int = 64;
@@ -109,8 +109,8 @@ public type TextInputState is {
     cursor: Int,             // byte offset
     anchor: Int,             // byte offset — equal to `cursor` when no selection
     scroll_offset: Int,      // byte offset of leftmost visible grapheme
-    undo: List<Snapshot>,
-    redo: List<Snapshot>,
+    undo: List<InputSnapshot>,
+    redo: List<InputSnapshot>,
     history_cap: Int,
 };
 
@@ -186,11 +186,11 @@ implement TextInputState {
 
     // ---- history -----------------------------------------------------------
 
-    fn current_snapshot(&self) -> Snapshot {
-        Snapshot { value: self.value.clone(), cursor: self.cursor, anchor: self.anchor }
+    fn current_snapshot(&self) -> InputSnapshot {
+        InputSnapshot { value: self.value.clone(), cursor: self.cursor, anchor: self.anchor }
     }
 
-    fn restore(&mut self, previous: Snapshot) {
+    fn restore(&mut self, previous: InputSnapshot) {
         self.value = previous.value;
         self.cursor = previous.cursor;
         self.anchor = previous.anchor;

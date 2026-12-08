@@ -1,4 +1,9 @@
 // Exact decimal conversion for values outside the short-significand path.
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LFnd,
+    lifecycle: Lifecycle.Definition
+)
 module core.text.binary64;
 
 mount core.intrinsics.conversion.f64_from_bits;

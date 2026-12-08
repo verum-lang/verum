@@ -93,7 +93,7 @@ fn duplicated_protocol_names_are_the_known_set() {
     // `epsilon_delta`. The analytic one is now `AnalyticLimit`.
     // The instruction below is the one that applies: a name removed
     // shrinks the list.
-    let expected = ["DecidableEq"];
+    let expected: [&str; 0] = [];
     assert_eq!(
         dupes,
         expected,

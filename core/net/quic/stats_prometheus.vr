@@ -54,7 +54,7 @@ mount core.net.quic.stats.{QuicStats, QuicCounter, QuicGauge, EndpointStats, End
 /// is the free-form label value identifying the owner (typically the
 /// CID hex or a user-chosen connection tag).
 public fn render_connection(stats: &QuicStats, conn_label: &Text) -> Text {
-    let mut out = TextBuilder.new();
+    let mut out = PromTextBuilder.new();
     emit_connection(&mut out, stats, conn_label);
     out.finish()
 }
@@ -62,7 +62,7 @@ public fn render_connection(stats: &QuicStats, conn_label: &Text) -> Text {
 /// Render endpoint-level + aggregate stats. The aggregate appears
 /// with the label `conn="aggregate"`.
 public fn render_endpoint(stats: &EndpointStats) -> Text {
-    let mut out = TextBuilder.new();
+    let mut out = PromTextBuilder.new();
 
     emit_counter(&mut out,
         "verum_quic_endpoint_connections_opened_total",
@@ -106,7 +106,7 @@ public fn render_endpoint(stats: &EndpointStats) -> Text {
 // Per-connection emission — both for one connection and for the aggregate
 // =============================================================================
 
-fn emit_connection(out: &mut TextBuilder, s: &QuicStats, conn_label: &Text) {
+fn emit_connection(out: &mut PromTextBuilder, s: &QuicStats, conn_label: &Text) {
     let labels = build_conn_labels(conn_label);
 
     emit_counter(out, "verum_quic_datagrams_sent_total", "Datagrams sent", s.counter(QuicCounter.DatagramsSent), labels.as_slice());
@@ -165,7 +165,7 @@ fn build_conn_labels(conn_label: &Text) -> List<(Text, Text)> {
 // =============================================================================
 
 fn emit_counter(
-    out: &mut TextBuilder,
+    out: &mut PromTextBuilder,
     name: &Text,
     help: &Text,
     value: UInt64,
@@ -176,7 +176,7 @@ fn emit_counter(
 }
 
 fn emit_gauge(
-    out: &mut TextBuilder,
+    out: &mut PromTextBuilder,
     name: &Text,
     help: &Text,
     value: UInt64,
@@ -186,7 +186,7 @@ fn emit_gauge(
     emit_sample(out, name, labels, value);
 }
 
-fn emit_help_type(out: &mut TextBuilder, name: &Text, help: &Text, ty: &Text) {
+fn emit_help_type(out: &mut PromTextBuilder, name: &Text, help: &Text, ty: &Text) {
     out.push_str("# HELP ");
     out.push_str(name);
     out.push_str(" ");
@@ -199,7 +199,7 @@ fn emit_help_type(out: &mut TextBuilder, name: &Text, help: &Text, ty: &Text) {
 }
 
 fn emit_sample(
-    out: &mut TextBuilder,
+    out: &mut PromTextBuilder,
     name: &Text,
     labels: &[(Text, Text)],
     value: UInt64,
@@ -228,12 +228,12 @@ fn emit_sample(
 // TextBuilder — Text accumulator
 // =============================================================================
 
-type TextBuilder is {
+type PromTextBuilder is {
     parts: List<Text>,
 };
 
-implement TextBuilder {
-    fn new() -> TextBuilder { TextBuilder { parts: [] } }
+implement PromTextBuilder {
+    fn new() -> PromTextBuilder { PromTextBuilder { parts: [] } }
 
     fn push_str(&mut self, s: &Text) {
         self.parts.push(Text.from(s));

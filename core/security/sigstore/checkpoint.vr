@@ -1,4 +1,9 @@
 /// A Rekor shard root and its global index range, authenticated by the caller.
+@arch_module(
+    foundation: Foundation.ZfcTwoInacc,
+    stratum: MsfsStratum.LCls,
+    lifecycle: Lifecycle.Definition
+)
 module core.security.sigstore.checkpoint;
 
 mount core.encoding.hex.{decode as hex_decode};

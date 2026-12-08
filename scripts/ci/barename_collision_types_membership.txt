@@ -35,7 +35,6 @@ CpuFeatures	intrinsics/lowlevel/aarch64.vr,intrinsics/lowlevel/x86_64.vr
 Cursor	io/buffer.vr,redis/protocol.vr
 Database	database/common/db_handle.vr,database/sqlite/native/l7_api/database.vr
 DeadlineTimer	sys/darwin/time.vr,sys/linux/time.vr,sys/windows/time.vr
-DecidableEq	math/hott.vr,math/logic.vr
 Decision	architecture/mtac.vr,database/sqlite/native/authorizer_api/decision.vr
 Derivation	verify/kernel_soundness/judgment.vr,verify/kernel_v0/judgment.vr
 Document	math/rag.vr,search/types.vr

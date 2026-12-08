@@ -258,12 +258,12 @@ implement<T> Future for TaskHandle<T> {
     }
 }
 
-type Child is { id: Int, control: Shared<ChildControl> };
+type NurseryChild is { id: Int, control: Shared<ChildControl> };
 type NurseryChildren is {
     closed: Bool,
     cancelled: Bool,
-    running: List<Child>,
-    cancellable: List<Child>,
+    running: List<NurseryChild>,
+    cancellable: List<NurseryChild>,
     spawned: Int,
     completed: Int,
     errors: List<Heap<Error>>,
@@ -282,15 +282,15 @@ implement NurseryChildren {
 
     fn publish(&mut self, id: Int, control: Shared<ChildControl>) -> Int {
         let number = self.spawned;
-        self.cancellable.push(Child { id, control: control.clone() });
-        self.running.push(Child { id, control });
+        self.cancellable.push(NurseryChild { id, control: control.clone() });
+        self.running.push(NurseryChild { id, control });
         self.spawned = number + 1;
         number
     }
 
-    fn next_cancellation(&mut self) -> Maybe<Child> { self.cancellable.pop() }
+    fn next_cancellation(&mut self) -> Maybe<NurseryChild> { self.cancellable.pop() }
 
-    fn retire(&mut self, id: Int, cancel_on_error: Bool) -> (Child, Bool) {
+    fn retire(&mut self, id: Int, cancel_on_error: Bool) -> (NurseryChild, Bool) {
         let mut index = 0;
         while index < self.running.len() && self.running[index].id != id { index = index + 1; }
         if index == self.running.len() { panic("retired task is missing from nursery"); }
@@ -438,7 +438,7 @@ implement Nursery {
 
     fn cancel_children(&self) {
         loop {
-            let signal: Maybe<Child> = {
+            let signal: Maybe<NurseryChild> = {
                 let mut children: MutexGuard<NurseryChildren> = lock_children(&self.children);
                 (*children).next_cancellation()
             };

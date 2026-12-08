@@ -127,7 +127,7 @@ implement Clone for ArenaPoolConfig {
 /// Mutex around the free list is contended only on acquire/release
 /// boundaries — inside the request, the handler owns the arena
 /// exclusively.
-type PoolState is {
+type ArenaPoolState is {
     config: ArenaPoolConfig,
     free: Mutex<List<GenerationalArena>>,
     /// Total allocated (warm + leased). Bounded by `config.max_total`.
@@ -140,7 +140,7 @@ type PoolState is {
 };
 
 public type ArenaPool is {
-    state: Shared<PoolState>,
+    state: Shared<ArenaPoolState>,
 };
 
 implement ArenaPool {
@@ -152,7 +152,7 @@ implement ArenaPool {
             i = i + 1;
         }
         ArenaPool {
-            state: Shared.new(PoolState {
+            state: Shared.new(ArenaPoolState {
                 config: config.clone(),
                 free: Mutex.new(warm),
                 total: AtomicInt.new(config.warm_count),
@@ -224,7 +224,7 @@ implement Clone for ArenaPool {
 
 public type ArenaLease is {
     arena: Maybe<GenerationalArena>,
-    pool: Shared<PoolState>,
+    pool: Shared<ArenaPoolState>,
 };
 
 implement ArenaLease {

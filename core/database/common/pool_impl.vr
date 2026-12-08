@@ -152,10 +152,10 @@ implement<C> ConnectionSource<C> for CallbackSource<C> {
 
 public(in core.database) type ConfiguredPool<C, S> is {
     source: S,
-    state: PoolState<C>,
+    state: DbPoolState<C>,
 };
 
-type PoolState<C> is {
+type DbPoolState<C> is {
     config: PoolConfig,
     inner: Mutex<PoolInner<C>>,
     /// Acquirer wakeup primitive. Every `release_healthy` /
@@ -225,7 +225,7 @@ implement<C, S: ConnectionSource<C>> ConfiguredPool<C, S> {
             total_errors: 0,
             total_arena_resets: 0,
         };
-        let state: PoolState<C> = PoolState {
+        let state: DbPoolState<C> = DbPoolState {
             config: config,
             inner: Mutex.new(inner),
             cond: Condvar.new(),
@@ -267,7 +267,7 @@ implement<C, S: ConnectionSource<C>> ConfiguredPool<C, S> {
     }
 }
 
-implement<C> PoolState<C> {
+implement<C> DbPoolState<C> {
     /// Reserve capacity and assign the checkout identity under one lock.
     /// The guard is gone by the time the caller invokes the connection factory.
     fn reserve(&self) -> Result<Reservation<C>, DbError> {
@@ -473,7 +473,7 @@ implement<C> PoolState<C> {
 /// explicitly, including on error paths.
 public type affine PooledConnection<C> is {
     slot: PoolSlot<C>,
-    pool: &PoolState<C>,
+    pool: &DbPoolState<C>,
     id: Int,
 }
 

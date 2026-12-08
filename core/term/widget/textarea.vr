@@ -109,7 +109,7 @@ implement Pos {
 // TextAreaState
 // =============================================================================
 
-type Snapshot is { lines: List<Text>, cursor: Pos, anchor: Pos };
+type TextAreaSnapshot is { lines: List<Text>, cursor: Pos, anchor: Pos };
 
 const HISTORY_CAP: Int = 64;
 
@@ -121,8 +121,8 @@ public type TextAreaState is {
     scroll_row: Int,
     scroll_col: Int,
     // history
-    undo: List<Snapshot>,
-    redo: List<Snapshot>,
+    undo: List<TextAreaSnapshot>,
+    redo: List<TextAreaSnapshot>,
 };
 
 implement TextAreaState {
@@ -179,11 +179,11 @@ implement TextAreaState {
 
     // ---- history -----------------------------------------------------------
 
-    fn current_snapshot(&self) -> Snapshot {
-        Snapshot { lines: self.lines.clone(), cursor: self.cursor, anchor: self.anchor }
+    fn current_snapshot(&self) -> TextAreaSnapshot {
+        TextAreaSnapshot { lines: self.lines.clone(), cursor: self.cursor, anchor: self.anchor }
     }
 
-    fn restore(&mut self, previous: Snapshot) {
+    fn restore(&mut self, previous: TextAreaSnapshot) {
         self.lines = previous.lines;
         self.cursor = previous.cursor;
         self.anchor = previous.anchor;
