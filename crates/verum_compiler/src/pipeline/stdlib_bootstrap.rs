@@ -693,6 +693,9 @@ one module and therefore never seeded",
         )?;
 
         phase.next("Stdlib body compilation");
+        let report_all = std::env::var("VERUM_BAKE_REPORT_ALL")
+            .is_ok_and(|value| matches!(value.as_str(), "1" | "true" | "yes"));
+        let mut body_failures: Vec<String> = Vec::new();
         for (module_name, ast_modules_with_paths) in &all_parsed_modules {
             let module_start = std::time::Instant::now();
             let mounted_module = StdlibModule {
@@ -714,13 +717,22 @@ one module and therefore never seeded",
             let ast_modules: Vec<_> = ast_modules_with_paths.iter()
                 .map(|file| (file.owner.as_str(), &file.ast)).collect();
 
-            let (vbc_module, funcs) = self.compile_core_module_from_ast(
+            let (vbc_module, funcs) = match self.compile_core_module_from_ast(
                 module,
                 ast_modules.as_slice(),
                 &config,
                 &target,
                 &declaration_interfaces,
-            )?;
+            ) {
+                Ok(compiled) => compiled,
+                Err(error) if report_all => {
+                    let message = format!("{error}");
+                    eprintln!("[stdlib-body-error] {}: {}", module.name, message);
+                    body_failures.push(message);
+                    continue;
+                }
+                Err(error) => return Err(error),
+            };
             functions_compiled += funcs;
 
             // [diag] VERUM_DUMP_FN=<substring>: print the disassembly
@@ -755,6 +767,13 @@ one module and therefore never seeded",
             self.session.record_module_metrics(&module.name, duration, funcs);
             self.compiled_stdlib_modules
                 .insert(module.name.clone(), vbc_module);
+        }
+        if !body_failures.is_empty() {
+            anyhow::bail!(
+                "stdlib body compilation failed in {} module(s):\n{}",
+                body_failures.len(),
+                body_failures.join("\n")
+            );
         }
 
         // ====================================================================
@@ -1333,8 +1352,27 @@ one module and therefore never seeded",
             info.id = verum_vbc::module::FunctionId(id);
             info.callable_signature = None;
             // Nominal IDs belong to the declaration interface's pool. Its
-            // importer remaps them; this name registry carries only builtins.
-            if !matches!(info.return_type, Some(verum_vbc::types::TypeRef::Concrete(id)) if id.is_builtin()) {
+            // importer remaps them; this name registry carries only builtin-only
+            // types (scalars and builtin arrays/slices/tuples/refs such as `[Byte; N]`).
+            fn type_ref_is_builtin_only(root: &verum_vbc::types::TypeRef) -> bool {
+                use verum_vbc::types::TypeRef;
+                let mut stack = vec![root];
+                let mut steps = 0usize;
+                while let Some(ty) = stack.pop() {
+                    steps += 1;
+                    if steps > 64 { return false; }
+                    match ty {
+                        TypeRef::Concrete(id) if id.is_builtin() => {}
+                        TypeRef::Array { element, .. }
+                        | TypeRef::Slice(element)
+                        | TypeRef::Reference { inner: element, .. } => stack.push(element),
+                        TypeRef::Tuple(parts) => stack.extend(parts.iter()),
+                        _ => return false,
+                    }
+                }
+                true
+            }
+            if !info.return_type.as_ref().is_some_and(type_ref_is_builtin_only) {
                 info.return_type = None;
             }
             info.yield_type = None;
