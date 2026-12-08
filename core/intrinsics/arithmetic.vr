@@ -35,7 +35,7 @@ module core.intrinsics.arithmetic;
 // bitwise primitives.
 mount core.base.maybe.Maybe;
 mount core.base.protocols.Integer;
-mount core.intrinsics.bitwise.{ashr, lshr, shl, clz};
+mount core.intrinsics.bitwise.{ashr, bitxor, lshr, shl, clz};
 
 // =============================================================================
 // SECTION 1: Basic Arithmetic
@@ -512,7 +512,7 @@ public fn borrowing_sub<T: Integer>(a: T, b: T, borrow: Bool) -> (T, Bool) {
 /// bit (arithmetic shift replicates the sign), so `clz` of that pattern
 /// counts them plus the sign position itself.
 public fn leading_sign_bits<T>(x: T) -> Int {
-    clz(x ^ ashr(x, 63 as UInt32)) - 1
+    clz(bitxor(x, ashr(x, 63 as UInt32))) - 1
 }
 
 /// Integer log2 (floor)
