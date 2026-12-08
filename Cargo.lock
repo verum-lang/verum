@@ -5048,11 +5048,14 @@ dependencies = [
  "tower 0.4.13",
  "tower-lsp",
  "uuid",
+ "verum_ast",
  "verum_common",
  "verum_diagnostics",
  "verum_error",
+ "verum_fast_parser",
  "verum_lsp",
  "verum_source_proof",
+ "verum_verification",
 ]
 
 [[package]]

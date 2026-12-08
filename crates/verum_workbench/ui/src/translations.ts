@@ -734,6 +734,23 @@ export const translations = {
   'Next editor tab': 'Следующая вкладка редактора',
   'Previous editor tab': 'Предыдущая вкладка редактора',
   'Close current tab': 'Закрыть текущую вкладку',
+  'Anti-Reward-Hacking Gate': 'Контроль честности спецификаций',
+  'PASS': 'ПРОЙДЕНО',
+  'WARN': 'ПРЕДУПРЕЖДЕНИЕ',
+  'BLOCKED': 'ЗАБЛОКИРОВАНО',
+  'Contracts: {before} → {after} · Theorems: {tbefore} → {tafter}': 'Контракты: {before} → {after} · Теоремы: {tbefore} → {tafter}',
+  'Unified diff (+{added} / −{removed})': 'Дифф (+{added} / −{removed})',
+  'Verify current file honesty (ARH-001..007)': 'Проверить честность спецификаций (ARH-001..007)',
+  'Checkpoints: Save snapshot': 'Контрольные точки: сохранить снимок',
+  'Checkpoints: Restore snapshot': 'Контрольные точки: откатить снимок',
+  'Checkpoint label': 'Название контрольной точки',
+  'Create checkpoint': 'Создать контрольную точку',
+  'Saved checkpoint: {label}': 'Контрольная точка сохранена: {label}',
+  'No checkpoints retained yet.': 'Сохранённых контрольных точек пока нет.',
+  'Restore checkpoint': 'Восстановить контрольную точку',
+  'Restored checkpoint: {label}': 'Откачено к контрольной точке: {label}',
+  'Honesty check · {path}': 'Проверка честности · {path}',
+  'No anti-reward-hacking violations found.': 'Нарушений честности спецификаций и доказательств не обнаружено.',
 } as const;
 
 export type Message = keyof typeof translations;

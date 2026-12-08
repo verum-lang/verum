@@ -15,6 +15,7 @@ import { executionPreviewView, operationLabel, permissionLabel, type ExecutionPr
 import { makeEditor, type EditorSnapshot } from './editor';
 import { StudioEventStream, type StudioPushEvent } from './events';
 import { TabManager } from './tabs';
+import { computeLineDiff, renderUnifiedDiff } from './diff';
 import { renderMarkdown } from './hover-content';
 import { NavigationHistory, NavigationRequests, type SourceBookmark } from './navigation';
 import { CommandRegistry, type CommandContext, type StudioCommand } from './commands';
@@ -1783,14 +1784,29 @@ async function showApproval(c: Conversation, reviewId: string, method: string, p
     content.append(node('p', '', kind === 'unsupported' ? m('This request is outside the Verum tool boundary. Decline it to let the agent continue.') : `${String(params.tool || method)}${typeof args.path === 'string' ? ` · ${args.path}` : ''}`));
   }
   if (kind === 'source') {
+    let beforeText = '';
     let before: Content = m('(A new file is proposed; the server will check that it does not already exist.)');
     if (typeof args.path === 'string' && args.expected_hash !== null) {
-      try { const file = await api<SourceFile>('workspace.read', { path: args.path }); before = file.source; }
+      try { const file = await api<SourceFile>('workspace.read', { path: args.path }); before = file.source; beforeText = file.source; }
       catch (error) { before = m('Current source could not be read: {error}', { error: errorText(error) }); reviewAvailable = false; }
     }
     if (typeof args.source !== 'string' || typeof args.path !== 'string' || !('expected_hash' in args)) reviewAvailable = false;
     if (args.path === currentPath && dirty()) content.append(node('p', '', m('You have unsaved editor changes. Accepting writes the file on disk; your editor draft will be preserved.')));
-    content.append(node('span', 'approval-source-label', m('Before · saved workspace source')), node('pre', '', before), node('span', 'approval-source-label', m('Proposed source')), node('pre', '', typeof args.source === 'string' ? args.source : m('(Missing source)')));
+    if (typeof args.path === 'string' && typeof args.source === 'string') {
+      try {
+        const verdict = await api<ProposalVerdict>('proposal.verify', {
+          path: args.path,
+          source: args.source,
+          before: args.expected_hash === null ? undefined : beforeText,
+        });
+        content.append(renderVerdictCard(verdict));
+      } catch { /* fallback to diff view */ }
+      const diff = computeLineDiff(beforeText, args.source);
+      content.append(node('span', 'approval-source-label', m('Unified diff (+{added} / −{removed})', { added: diff.added, removed: diff.removed })));
+      content.append(renderUnifiedDiff(diff, document));
+    } else {
+      content.append(node('span', 'approval-source-label', m('Before · saved workspace source')), node('pre', '', before), node('span', 'approval-source-label', m('Proposed source')), node('pre', '', m('(Missing source)')));
+    }
     content.append(node('p', '', m('Expected file revision: {revision}', { revision: args.expected_hash === null ? m('new file') : typeof args.expected_hash === 'string' ? args.expected_hash : m('not supplied') })));
   } else if (!needsPreview) appendDetails(content, m('Request details'), params, 'request', kind === 'read');
   const actions = node('div', 'approval-actions');
@@ -2155,6 +2171,99 @@ async function commitStagedChanges() {
   await refreshFiles();
   announce(m('Committed staged changes.'));
 }
+type ProposalVerdict = {
+  verdict: 'pass' | 'warn' | 'block';
+  findings: Array<{ code: string; severity: 'block' | 'warn'; symbol: string; message: string; detail: string }>;
+  summary: { declarations_before: number; declarations_after: number; contracts_before: number; contracts_after: number; theorems_before: number; theorems_after: number; parse_errors: number };
+};
+function renderVerdictCard(verdict: ProposalVerdict): HTMLElement {
+  const card = node('div', `verify-gate verify-gate-${verdict.verdict}`);
+  const header = node('div', 'verify-gate-header');
+  const title = node('span', '', m('Anti-Reward-Hacking Gate'));
+  const badgeLabel = verdict.verdict === 'pass' ? m('PASS') : verdict.verdict === 'warn' ? m('WARN') : m('BLOCKED');
+  const badge = node('span', 'verify-gate-badge', badgeLabel);
+  header.append(title, badge);
+  card.append(header);
+  card.append(node('p', 'muted', m('Contracts: {before} → {after} · Theorems: {tbefore} → {tafter}', {
+    before: verdict.summary.contracts_before,
+    after: verdict.summary.contracts_after,
+    tbefore: verdict.summary.theorems_before,
+    tafter: verdict.summary.theorems_after,
+  })));
+  if (verdict.findings.length === 0) {
+    card.append(node('p', 'muted', m('No anti-reward-hacking violations found.')));
+  } else {
+    for (const f of verdict.findings) {
+      const row = node('div', 'verify-gate-finding');
+      const line = document.createElement('div');
+      const code = document.createElement('span'); code.className = 'verify-gate-code'; code.textContent = `[${f.code}]`;
+      const sym = document.createElement('strong'); sym.textContent = `${f.symbol}: `;
+      line.append(code, sym, document.createTextNode(f.message));
+      row.append(line);
+      if (f.detail) row.append(node('span', 'muted', f.detail));
+      card.append(row);
+    }
+  }
+  return card;
+}
+async function verifyCurrentFileHonesty() {
+  if (!currentPath.endsWith('.vr')) return;
+  const verdict = await api<ProposalVerdict>('proposal.verify', {
+    path: currentPath,
+    source: editor.source(),
+    before: savedSource ?? undefined,
+  });
+  await dialog(m('Honesty check · {path}', { path: currentPath }), renderVerdictCard(verdict), [{ value: 'close', label: m('Done'), primary: true }]);
+}
+async function createManualCheckpoint() {
+  if (!currentPath) return;
+  const box = node('div');
+  const label = node('label', '', m('Checkpoint label'));
+  const field = document.createElement('input');
+  field.value = `Snapshot of ${currentPath}`;
+  field.autocomplete = 'off';
+  label.append(field); box.append(label);
+  if (await dialog(m('Create checkpoint'), box, [{ value: 'cancel', label: m('Cancel') }, { value: 'create', label: m('Create'), primary: true }]) !== 'create') return;
+  const text = field.value.trim();
+  if (!text) return;
+  const paths = tabs.list().map(entry => entry.path);
+  if (!paths.includes(currentPath)) paths.push(currentPath);
+  await api('checkpoint.create', { label: text, paths });
+  announce(m('Saved checkpoint: {label}', { label: text }));
+}
+async function restoreCheckpointDialog() {
+  type CpSummary = { id: string; created_unix_ms: number; label: string; file_count: number; paths: string[] };
+  const list = await api<CpSummary[]>('checkpoint.list', {});
+  const box = node('div', 'studio-picker');
+  const container = node('div', 'studio-picker-list');
+  const picked: { value: CpSummary | null } = { value: null };
+  if (!list.length) {
+    container.append(node('p', 'muted', m('No checkpoints retained yet.')));
+  } else {
+    for (const cp of list) {
+      const row = document.createElement('button');
+      row.type = 'button'; row.className = 'studio-picker-item';
+      const title = document.createElement('span'); title.textContent = cp.label;
+      const meta = document.createElement('span'); meta.className = 'studio-picker-meta';
+      const ts = new Date(cp.created_unix_ms).toLocaleTimeString();
+      meta.textContent = `${cp.paths.join(', ')} · ${ts}`;
+      row.append(title, meta);
+      row.addEventListener('click', () => { picked.value = cp; $<HTMLDialogElement>('dialog').close('restore'); });
+      container.append(row);
+    }
+  }
+  box.append(container);
+  const res = await dialog(m('Restore checkpoint'), box, [{ value: 'cancel', label: m('Cancel') }]);
+  const chosen = picked.value;
+  if (res !== 'restore' || !chosen) return;
+  await api('checkpoint.restore', { id: chosen.id });
+  await refreshFiles();
+  if (chosen.paths.includes(currentPath)) {
+    const file = await api<SourceFile>('document.read', { path: currentPath });
+    loadDocument(file.path, file.source, file.hash);
+  }
+  announce(m('Restored checkpoint: {label}', { label: chosen.label }));
+}
 const commandRegistry = new CommandRegistry([
   control('command-palette', m('Command palette'), 'Mod+Shift+P'),
   control('help', m('Keyboard shortcuts'), 'F1'), control('settings', m('Settings'), 'Mod+Comma'),
@@ -2206,6 +2315,9 @@ const commandRegistry = new CommandRegistry([
   command('tabs.next', m('Next editor tab'), 'F6', () => { const next = tabs.cycle(1); if (next) void openFile(next).catch(fail); }),
   command('tabs.previous', m('Previous editor tab'), 'Shift+F6', () => { const prev = tabs.cycle(-1); if (prev) void openFile(prev).catch(fail); }),
   command('tabs.close', m('Close current tab'), 'Alt+Shift+W', () => closeTab(currentPath)),
+  command('verify.honesty', m('Verify current file honesty (ARH-001..007)'), 'Alt+Shift+V', verifyCurrentFileHonesty, ['editor'], () => currentPath.endsWith('.vr')),
+  command('checkpoint.create', m('Checkpoints: Save snapshot'), '', createManualCheckpoint),
+  command('checkpoint.restore', m('Checkpoints: Restore snapshot'), '', restoreCheckpointDialog),
 ]);
 const commands = installCommands(commandRegistry, fail, announce);
 let workspaceInitialized = false;

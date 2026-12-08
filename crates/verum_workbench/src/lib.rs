@@ -4,6 +4,7 @@ mod antigravity;
 mod action_order;
 pub mod agent_tools;
 pub mod agent_runtime;
+pub mod checkpoints;
 pub mod codex;
 pub mod events;
 mod evidence;
@@ -16,6 +17,7 @@ pub mod project_git;
 mod providers;
 pub mod server;
 pub mod runtime_diagnostics;
+pub mod verify_gate;
 pub mod workspace;
 
 use anyhow::{Context, Result, bail, ensure};
@@ -475,14 +477,74 @@ impl Studio {
             "project.inspect" => self.project(&params).await,
             "evidence.packet" => self.evidence_packet(params).await,
             "workspace.read" => self.workspace.lock().await.read(field(&params, "path")?),
+            "proposal.verify" => {
+                let path = field(&params, "path")?;
+                let after = field(&params, "source")?;
+                ensure!(after.len() <= workspace::SOURCE_LIMIT, "Source exceeds editor limit");
+                let explicit_before = params
+                    .get("before")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let before = match explicit_before {
+                    Some(text) => Some(text),
+                    None => self
+                        .workspace
+                        .lock()
+                        .await
+                        .read(path)
+                        .ok()
+                        .and_then(|val| val["source"].as_str().map(str::to_owned)),
+                };
+                let verdict = verify_gate::verify_proposal(before.as_deref(), after);
+                Ok(serde_json::to_value(verdict)?)
+            }
+            "checkpoint.create" => {
+                ensure!(owner.is_none(), "Creating manual checkpoints requires direct user action");
+                let label = field(&params, "label")?;
+                let paths: List<Text> = params["paths"]
+                    .as_array()
+                    .context("Expected paths array")?
+                    .iter()
+                    .map(|v| v.as_str().map(Text::from).context("Expected string path"))
+                    .collect::<Result<_>>()?;
+                let workspace = self.workspace.lock().await;
+                let summary = checkpoints::create(&workspace, label, &paths)?;
+                Ok(serde_json::to_value(summary)?)
+            }
+            "checkpoint.list" => {
+                let root = self.workspace.lock().await.root.clone();
+                let list = checkpoints::list(&root)?;
+                Ok(serde_json::to_value(list)?)
+            }
+            "checkpoint.restore" => {
+                ensure!(owner.is_none(), "Restoring checkpoints requires direct user action");
+                let id = field(&params, "id")?;
+                let workspace = self.workspace.lock().await;
+                let summary = checkpoints::restore(&workspace, id)?;
+                drop(workspace);
+                self.events.emit(events::StudioEvent::Resync);
+                Ok(serde_json::to_value(summary)?)
+            }
             "workspace.write" => {
                 let path = field(&params, "path")?;
                 let workspace = self.workspace.lock().await;
-                let write = || workspace.write(
-                    path,
-                    field(&params, "source")?,
-                    expected_hash(&params)?,
-                );
+                let write = || {
+                    if owner.is_some() {
+                        // Automatic pre-apply safety net before every approved agent edit.
+                        let mut paths = List::new();
+                        paths.push(Text::from(path));
+                        let _ = checkpoints::create(
+                            &workspace,
+                            &format!("Before agent edit: {path}"),
+                            &paths,
+                        );
+                    }
+                    workspace.write(
+                        path,
+                        field(&params, "source")?,
+                        expected_hash(&params)?,
+                    )
+                };
                 let result = match owner {
                     Some(owner) => owner.admit(write),
                     None => write(),
