@@ -1,7 +1,7 @@
 //! Auto-completion support
 //!
 //! Provides context-aware code completions for keywords, types, functions, and variables.
-//! Includes member access completion for struct/enum fields, module import completion,
+//! Includes member access completion for record/variant fields, module mount completion,
 //! and attribute completion with full registry support.
 
 use crate::ast_format::{format_params, format_type};
@@ -11,12 +11,14 @@ use verum_ast::attr::{ArgSpec, ArgType, AttributeTarget};
 use verum_common::List;
 use verum_types::attr::{AttributeCategory, AttributeMetadata, registry};
 
-/// Keywords in the Verum language
+/// Keywords in the Verum language (canonical surface per `grammar/verum.ebnf`)
 const KEYWORDS: &[&str] = &[
     // Core language constructs
     "fn",
     "let",
     "mut",
+    "const",
+    "static",
     "if",
     "else",
     "match",
@@ -27,14 +29,20 @@ const KEYWORDS: &[&str] = &[
     "continue",
     "return",
     "type",
-    "struct",
-    "enum",
+    "is",
+    "where",
     "protocol",
-    "impl",
     "implement",
-    "mod",
-    "use",
+    "extends",
+    "module",
+    "mount",
+    "public",
     "pub",
+    "internal",
+    "protected",
+    "private",
+    "pure",
+    "ffi",
     // Async/concurrency keywords
     "async",
     "await",
@@ -42,9 +50,11 @@ const KEYWORDS: &[&str] = &[
     "nursery",
     "select",
     "stream",
+    "yield",
     // Error handling keywords
     "defer",
     "errdefer",
+    "try",
     "throws",
     "recover",
     "finally",
@@ -63,14 +73,14 @@ const KEYWORDS: &[&str] = &[
     "ref",
     "checked",
     "unsafe",
-    // Operators and misc
+    // Operators and path keywords
     "as",
     "in",
-    "is",
     "true",
     "false",
-    "null",
     "self",
+    "super",
+    "cog",
     // Proof keywords
     "theorem",
     "lemma",
@@ -190,6 +200,48 @@ pub fn attach_resolve_data(item: &mut CompletionItem, uri: &str, name: &str) {
     }));
 }
 
+/// Return the UTF-8 slice of `line` ending at LSP UTF-16 code-unit column `character`.
+fn utf16_line_prefix(line: &str, character: u32) -> &str {
+    let mut units = 0u32;
+    for (byte_idx, ch) in line.char_indices() {
+        if units >= character {
+            return &line[..byte_idx];
+        }
+        units += ch.len_utf16() as u32;
+    }
+    line
+}
+
+/// Check whether `prefix` is inside a Verum `mount` (or legacy `link`) import statement.
+fn is_mount_import_prefix(prefix: &str) -> bool {
+    let trimmed = prefix.trim_start();
+    trimmed.starts_with("mount ")
+        || trimmed.starts_with("public mount ")
+        || trimmed.starts_with("pub mount ")
+        || trimmed.starts_with("link ")
+        || trimmed.starts_with("public link ")
+        || trimmed.starts_with("pub link ")
+}
+
+/// Strip leading Verum import keywords (`mount`, `public mount`, `pub mount`, `link`)
+/// and return the partial module path typed so far.
+fn strip_mount_prefix(line: &str) -> &str {
+    let trimmed = line.trim_start();
+    for kw in [
+        "public mount ",
+        "pub mount ",
+        "mount ",
+        "public link ",
+        "pub link ",
+        "link ",
+    ] {
+        if let Some(rest) = trimmed.strip_prefix(kw) {
+            return rest;
+        }
+    }
+    ""
+}
+
 /// Context in which completion was triggered
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TriggerContext {
@@ -197,7 +249,7 @@ pub enum TriggerContext {
     Type,
     /// After a dot (member access)
     Member,
-    /// After 'use' keyword (import)
+    /// After 'mount' keyword (import)
     Import,
     /// After '@' (attribute)
     Attribute {
@@ -216,19 +268,19 @@ pub enum TriggerContext {
     TaggedLiteral,
 }
 
-/// Determine the trigger context from the line content
+/// Determine the trigger context from the line content (with LSP UTF-16 `character`)
 ///
 /// The order of checks is important:
 /// 1. Attribute context must be checked first (after '@')
 /// 2. Proof tactic context (after 'by' in proof context)
 /// 3. Using context (inside using [...])
 /// 4. Tagged literal context (after tag#)
-/// 5. Import context (because "use std::" ends with ':' but should be import, not type)
+/// 5. Import context (`mount core.` ends with '.' but must be Import, not Member)
 /// 6. Type context (after ':' in type annotations, or after '->')
 /// 7. Member access (after '.')
 /// 8. Default: expression context
 pub fn get_trigger_context(line: &str, character: u32) -> Option<TriggerContext> {
-    let prefix = verum_common::text_utf8::safe_prefix(line, character as usize);
+    let prefix = utf16_line_prefix(line, character);
 
     // Check for attribute context FIRST (after '@')
     if let Some(attr_context) = check_attribute_context(prefix) {
@@ -250,9 +302,9 @@ pub fn get_trigger_context(line: &str, character: u32) -> Option<TriggerContext>
         return Some(TriggerContext::TaggedLiteral);
     }
 
-    // Check for import context (takes priority over type context for "use path::")
-    // This ensures "use std::" is recognized as Import, not Type
-    if prefix.contains("use ") {
+    // Check for Verum `mount` import context (takes priority over '.' member access
+    // so `mount core.` is recognized as Import, not Member)
+    if is_mount_import_prefix(prefix) {
         return Some(TriggerContext::Import);
     }
 
@@ -468,12 +520,12 @@ fn add_module_completions(completions: &mut List<CompletionItem>, module: &verum
                 let name = type_decl.name.as_str();
                 let detail = match &type_decl.body {
                     TypeDeclBody::Alias(ty) => {
-                        format!("type {} = {}", name, format_type(ty))
+                        format!("type {} is {}", name, format_type(ty))
                     }
                     TypeDeclBody::Record(_) => format!("type {} (record)", name),
                     TypeDeclBody::Variant(_) => format!("type {} (variant)", name),
                     TypeDeclBody::Newtype(ty) => {
-                        format!("type {} = {}", name, format_type(ty))
+                        format!("type {} is ({})", name, format_type(ty))
                     }
                     _ => format!("type {}", name),
                 };
@@ -490,10 +542,10 @@ fn add_module_completions(completions: &mut List<CompletionItem>, module: &verum
                 item.data = Some(serde_json::json!({ "name": name }));
                 completions.push(item);
 
-                // Add variants for variant types
+                // Add variants for variant types (Verum dot-qualified constructors)
                 if let TypeDeclBody::Variant(variants) = &type_decl.body {
                     for variant in variants {
-                        let variant_label = format!("{}::{}", name, variant.name.as_str());
+                        let variant_label = format!("{}.{}", name, variant.name.as_str());
                         completions.push(CompletionItem {
                             label: variant_label.clone(),
                             kind: Some(CompletionItemKind::ENUM_MEMBER),
@@ -512,7 +564,7 @@ fn add_module_completions(completions: &mut List<CompletionItem>, module: &verum
 
 /// Get the receiver name before a dot for member access
 fn get_receiver_name(line: &str, character: u32) -> Option<String> {
-    let prefix = verum_common::text_utf8::safe_prefix(line, character as usize);
+    let prefix = utf16_line_prefix(line, character);
 
     // Find the dot and get the identifier before it. `rfind` returns
     // a byte offset at a char boundary, so the slice is always safe.
@@ -657,25 +709,27 @@ fn add_common_methods(completions: &mut List<CompletionItem>) {
     }
 }
 
-/// Add import completions for use statements
+/// Add import completions for Verum `mount` statements
 fn add_import_completions(
     completions: &mut List<CompletionItem>,
     document: &DocumentState,
     line: &str,
 ) {
-    // Standard library modules
-    let std_modules = [
-        ("stdlib", "Verum standard library"),
+    // Standard library modules (`core.*`)
+    let core_modules = [
+        ("core", "Verum core standard library"),
+        ("core.base", "Core primitives, Maybe, Result, Heap, Shared"),
+        ("core.collections", "List, Map, Set, Deque"),
+        ("core.text", "UTF-8 Text and formatting"),
         ("core.io", "I/O operations"),
         ("core.fs", "File system operations"),
         ("core.net", "Networking primitives"),
         ("core.sync", "Synchronization primitives"),
         ("core.async", "Async runtime and utilities"),
-        ("core.collections", "Additional collections"),
-        ("core.math", "Mathematical functions"),
+        ("core.math", "Mathematical functions and foundations"),
     ];
 
-    // Core types that can be imported from verum_common
+    // Core types that can be mounted from `core`
     let core_types = [
         ("List", "Dynamic array type"),
         ("Text", "UTF-8 string type"),
@@ -687,15 +741,26 @@ fn add_import_completions(
         ("Shared", "Thread-safe shared reference"),
     ];
 
-    // Determine what's already typed to filter completions
-    let prefix = line.trim_start().strip_prefix("use ").unwrap_or("");
+    // Determine what's already typed after `mount ` / `link `
+    let prefix = strip_mount_prefix(line);
 
-    // If starting with stdlib, show submodules
-    if prefix.starts_with("core.") {
-        let remaining = prefix.strip_prefix("core.").unwrap_or("");
-
+    if let Some(remaining) = prefix.strip_prefix("core.") {
+        // Show matching `core.*` submodules
+        for (module, doc) in &core_modules[1..] {
+            if let Some(sub) = module.strip_prefix("core.") {
+                if remaining.is_empty() || sub.starts_with(remaining) {
+                    completions.push(CompletionItem {
+                        label: sub.to_string(),
+                        kind: Some(CompletionItemKind::MODULE),
+                        detail: Some((*doc).to_string()),
+                        insert_text: Some(sub.to_string()),
+                        insert_text_format: Some(InsertTextFormat::PLAIN_TEXT),
+                        ..Default::default()
+                    });
+                }
+            }
+        }
         if remaining.is_empty() {
-            // Show core types
             for (name, doc) in core_types {
                 completions.push(CompletionItem {
                     label: name.to_string(),
@@ -708,8 +773,8 @@ fn add_import_completions(
             }
         }
     } else {
-        // Show available modules
-        for (module, doc) in std_modules {
+        // Show available standard library modules
+        for (module, doc) in core_modules {
             completions.push(CompletionItem {
                 label: module.to_string(),
                 kind: Some(CompletionItemKind::MODULE),
@@ -1318,7 +1383,7 @@ const FORMAT_TAGS: &[(&str, &str, &str)] = &[
         "Regular expression (alias)",
         "regex#\"\\\\d{3}-\\\\d{4}\"",
     ),
-    ("glob", "Glob pattern", "glob#\"**/*.rs\""),
+    ("glob", "Glob pattern", "glob#\"**/*.vr\""),
     // Identifiers and URIs
     (
         "url",

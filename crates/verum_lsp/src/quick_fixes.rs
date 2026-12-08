@@ -44,7 +44,7 @@ pub enum QuickFixKind {
     InlineRefinement,
     /// Convert to dependent pair (Sigma type)
     SigmaType,
-    /// Add runtime assertion (assert!)
+    /// Add runtime assertion (`assert(...)`)
     Assertion,
     /// Relax overly strict constraint
     WeakenRefinement,
@@ -710,7 +710,7 @@ impl<'a> QuickFixGenerator<'a> {
     ) -> QuickFix {
         // Generate proper runtime check code based on wrapper function
         let new_text = if wrapper_fn.contains("try_from") {
-            // Pattern: let validated = Type::try_from(value)?;
+            // Pattern: let validated = Type.try_from(value)?;
             format!(
                 "let {} = {}({})?",
                 var_name.as_str(),
@@ -723,7 +723,7 @@ impl<'a> QuickFixGenerator<'a> {
         } else if wrapper_fn == "validate" {
             // Generic validation pattern
             format!(
-                "if !validate({}) {{\n    return Err(ValidationError::InvalidInput);\n}}",
+                "if !validate({}) {{\n    return Err(ValidationError.InvalidInput);\n}}",
                 var_name.as_str()
             )
         } else {
@@ -889,7 +889,7 @@ impl<'a> QuickFixGenerator<'a> {
         };
 
         let indent = self.get_line_indent(diagnostic.range.start.line);
-        let assertion_code = format!("{}assert!({}, \"{}\");\n", indent, condition, message);
+        let assertion_code = format!("{}assert({}, \"{}\");\n", indent, condition, message);
 
         let edit = TextEdit {
             range: Range {
@@ -995,16 +995,74 @@ impl<'a> QuickFixGenerator<'a> {
     }
 
     fn generate_promote_to_checked_fix(&self, fixes: &mut List<QuickFix>, diagnostic: &Diagnostic) {
-        // Promote &T to &checked T with proper type extraction
-        // Try to extract the actual type from the diagnostic context
+        // Respect Verum's Three-Tier CBGR Reference Model:
+        //   Tier 0 (`&T` / `&mut T`): default, full runtime CBGR protection
+        //   Tier 1 (`&checked T`):    0ns, requires static escape-analysis proof
+        //   Tier 2 (`&unsafe T`):     0ns, requires manual safety proof
+        //
+        // Never invert Tier 0 / Tier 1 safety: if the diagnostic reports a
+        // safety/escape/use-after-free failure, a Tier 0 reference must NOT be
+        // promoted to `&checked`, and `&checked` / `&unsafe` references should
+        // instead be relaxed to Tier 0 CBGR-managed `&T` / `&mut T`.
         let type_text = self.extract_reference_type_from_diagnostic(diagnostic);
+        let trimmed = type_text.trim();
+        let msg_lower = diagnostic.message.to_lowercase();
+        let is_safety_or_escape_failure = msg_lower.contains("use-after-free")
+            || msg_lower.contains("use after free")
+            || msg_lower.contains("dangling")
+            || msg_lower.contains("escape")
+            || msg_lower.contains("outlive")
+            || msg_lower.contains("double-free")
+            || msg_lower.contains("double free")
+            || msg_lower.contains("lifetime");
 
-        let new_text = if type_text.starts_with('&') {
-            // Already a reference, insert 'checked' keyword
-            type_text.replacen("&", "&checked ", 1)
+        if is_safety_or_escape_failure {
+            let managed_replacement = if let Some(rest) = trimmed.strip_prefix("&checked mut ") {
+                Some(format!("&mut {}", rest.trim_start()))
+            } else if let Some(rest) = trimmed.strip_prefix("&checked ") {
+                Some(format!("&{}", rest.trim_start()))
+            } else if let Some(rest) = trimmed.strip_prefix("&unsafe mut ") {
+                Some(format!("&mut {}", rest.trim_start()))
+            } else if let Some(rest) = trimmed.strip_prefix("&unsafe ") {
+                Some(format!("&{}", rest.trim_start()))
+            } else {
+                // Already Tier 0 `&T` (or non-reference): do NOT promote to `&checked`.
+                None
+            };
+
+            if let Some(new_text) = managed_replacement {
+                let edits = List::from(vec![TextEdit {
+                    range: diagnostic.range,
+                    new_text,
+                }]);
+                fixes.push(QuickFix::new(
+                    "Use CBGR-managed reference (&T)",
+                    QuickFixKind::RuntimeCheck,
+                    2,
+                    FixImpact::Safe,
+                    "Converts to a Tier 0 CBGR-managed reference with runtime generational validation.",
+                    edits,
+                ));
+            }
+            return;
+        }
+
+        // Non-escape case: only promote Tier 0 (`&T` / `&mut T`) or tighten Tier 2
+        // (`&unsafe T`) to Tier 1 (`&checked T`). Skip if already `&checked`.
+        if trimmed.starts_with("&checked ") || trimmed == "&checked" {
+            return;
+        }
+
+        let new_text = if let Some(rest) = trimmed.strip_prefix("&unsafe mut ") {
+            format!("&checked mut {}", rest.trim_start())
+        } else if let Some(rest) = trimmed.strip_prefix("&unsafe ") {
+            format!("&checked {}", rest.trim_start())
+        } else if let Some(rest) = trimmed.strip_prefix("&mut ") {
+            format!("&checked mut {}", rest.trim_start())
+        } else if let Some(rest) = trimmed.strip_prefix('&') {
+            format!("&checked {}", rest.trim_start())
         } else {
-            // Add &checked prefix
-            format!("&checked {}", type_text)
+            format!("&checked {}", trimmed)
         };
 
         let mut edits = List::new();
@@ -1012,12 +1070,12 @@ impl<'a> QuickFixGenerator<'a> {
         // Edit 1: Change reference type
         edits.push(TextEdit {
             range: diagnostic.range,
-            new_text: new_text.clone(),
+            new_text,
         });
 
-        // Edit 2: Add SAFETY comment explaining why this is safe
+        // Edit 2: Add SAFETY comment directly above the diagnostic line
         let comment_line = Position {
-            line: diagnostic.range.start.line.saturating_sub(1),
+            line: diagnostic.range.start.line,
             character: 0,
         };
         let indent = self.get_line_indent(diagnostic.range.start.line);
@@ -1037,7 +1095,7 @@ impl<'a> QuickFixGenerator<'a> {
             QuickFixKind::PromoteToChecked,
             5,
             FixImpact::Safe,
-            "Converts to statically-verified reference with 0ns overhead. \
+            "Converts to statically-verified Tier 1 reference with 0ns overhead. \
              Requires escape analysis to prove safety.",
             edits,
         );
@@ -1048,28 +1106,21 @@ impl<'a> QuickFixGenerator<'a> {
     /// Extract reference type from diagnostic using AST analysis
     ///
     /// Performs accurate extraction of reference types by:
-    /// 1. First trying to get the code text at the diagnostic range
+    /// 1. First trying to get the code text at the diagnostic range (UTF-16 aware)
     /// 2. Analyzing the AST to find the exact type at that location
     /// 3. Handling various reference forms: &T, &mut T, &checked T, &unsafe T
     fn extract_reference_type_from_diagnostic(&self, diagnostic: &Diagnostic) -> String {
-        // First, try to read the actual code at the diagnostic range.
-        // Stale or malformed diagnostic ranges can land start/end
-        // inside a multi-byte UTF-8 sequence; clamp both DOWN to char
-        // boundaries via the shared verum_common primitive.
-        if let Some(line) = self.document.get_line(diagnostic.range.start.line) {
-            let start = verum_common::text_utf8::clamp_to_char_boundary(
-                line,
-                diagnostic.range.start.character as usize,
-            );
-            let end = verum_common::text_utf8::clamp_to_char_boundary(
-                line,
-                diagnostic.range.end.character as usize,
-            );
-            if start < end {
-                let code_fragment = &line[start..end];
-                if code_fragment.starts_with('&') {
-                    return code_fragment.to_string();
-                }
+        // First, try to read the actual code at the diagnostic range using UTF-16 offsets.
+        let start = self.document.position_to_offset(diagnostic.range.start) as usize;
+        let end = self.document.position_to_offset(diagnostic.range.end) as usize;
+        if start < end
+            && end <= self.document.text.len()
+            && self.document.text.is_char_boundary(start)
+            && self.document.text.is_char_boundary(end)
+        {
+            let code_fragment = self.document.text[start..end].trim();
+            if code_fragment.starts_with('&') {
+                return code_fragment.to_string();
             }
         }
 
@@ -1203,7 +1254,7 @@ impl<'a> QuickFixGenerator<'a> {
                     _ => None,
                 })
                 .collect::<Vec<_>>()
-                .join("::"),
+                .join("."),
             TypeKind::Tuple(types) => {
                 let inner: Vec<String> = types.iter().map(|t| self.format_inner_type(t)).collect();
                 format!("({})", inner.join(", "))
@@ -1244,26 +1295,11 @@ impl<'a> QuickFixGenerator<'a> {
 
     /// Extract reference type from diagnostic message
     fn extract_reference_from_message(&self, message: &str) -> Option<String> {
-        // Common patterns in refinement error messages
-        let patterns = [
-            ("reference `", "`"),
-            ("type `&", "`"),
-            ("type `&mut ", "`"),
-            ("type `&checked ", "`"),
-            ("type `&unsafe ", "`"),
-        ];
-
-        for (start_pattern, end_pattern) in patterns {
-            if let Some(start_idx) = message.find(start_pattern) {
-                let after_start = &message[start_idx + start_pattern.len()..];
-                if let Some(end_idx) = after_start.find(end_pattern) {
-                    let extracted = &after_start[..end_idx];
-                    if start_pattern.contains("&") {
-                        return Some(format!(
-                            "&{}",
-                            start_pattern.strip_prefix("type `").unwrap_or(extracted)
-                        ));
-                    }
+        for prefix in ["reference `", "type `"] {
+            if let Some(start_idx) = message.find(prefix) {
+                let after_start = &message[start_idx + prefix.len()..];
+                if let Some(end_idx) = after_start.find('`') {
+                    let extracted = after_start[..end_idx].trim();
                     if extracted.starts_with('&') {
                         return Some(extracted.to_string());
                     }
@@ -1274,16 +1310,9 @@ impl<'a> QuickFixGenerator<'a> {
         None
     }
 
-    /// Convert line/character position to byte offset
+    /// Convert LSP UTF-16 line/character position to byte offset
     fn position_to_offset(&self, line: u32, character: u32) -> u32 {
-        let mut offset = 0u32;
-        for (line_num, line_text) in self.document.text.lines().enumerate() {
-            if line_num == line as usize {
-                return offset + character;
-            }
-            offset += line_text.len() as u32 + 1; // +1 for newline
-        }
-        offset
+        self.document.position_to_offset(Position { line, character })
     }
 
     // ==================== Helper Methods ====================
@@ -1488,29 +1517,29 @@ impl<'a> QuickFixGenerator<'a> {
         // Pattern 5: Arithmetic operations
         if context.contains("+") || context.contains("*") || context.contains("-") {
             return format!(
-                "if !{}.is_valid() {{ return Err(ValidationError::InvalidValue); }}",
+                "if !{}.is_valid() {{ return Err(ValidationError.InvalidValue); }}",
                 var_name
             );
         }
 
         // Pattern 6: Type-specific validation
-        if context.contains("String") || context.contains("Text") {
+        if context.contains("Text") {
             return format!(
-                "if {}.is_empty() {{ return Err(ValidationError::EmptyString); }}",
+                "if {}.is_empty() {{ return Err(ValidationError.EmptyText); }}",
                 var_name
             );
         }
 
-        if context.contains("List") || context.contains("Array") || context.contains("Vec") {
+        if context.contains("List") || context.contains("Array") {
             return format!(
-                "if {}.is_empty() {{ return Err(ValidationError::EmptyCollection); }}",
+                "if {}.is_empty() {{ return Err(ValidationError.EmptyCollection); }}",
                 var_name
             );
         }
 
         // Default: Generic constraint validation
         format!(
-            "if !validate_constraint({}) {{ return Err(ValidationError::ConstraintViolation); }}",
+            "if !validate_constraint({}) {{ return Err(ValidationError.ConstraintViolation); }}",
             var_name
         )
     }
@@ -1524,32 +1553,32 @@ impl<'a> QuickFixGenerator<'a> {
         if has_lower && has_upper {
             // Range constraint
             format!(
-                "if {} < MIN_VALUE || {} > MAX_VALUE {{ return Err(ValidationError::OutOfRange); }}",
+                "if {} < MIN_VALUE || {} > MAX_VALUE {{ return Err(ValidationError.OutOfRange); }}",
                 var_name, var_name
             )
         } else if has_lower {
             // Lower bound only
             if context.contains(">=") {
                 format!(
-                    "if {} < 0 {{ return Err(ValidationError::NegativeValue); }}",
+                    "if {} < 0 {{ return Err(ValidationError.NegativeValue); }}",
                     var_name
                 )
             } else {
                 format!(
-                    "if {} <= 0 {{ return Err(ValidationError::NonPositive); }}",
+                    "if {} <= 0 {{ return Err(ValidationError.NonPositive); }}",
                     var_name
                 )
             }
         } else if has_upper {
             // Upper bound only
             format!(
-                "if {} >= MAX_VALUE {{ return Err(ValidationError::ValueTooLarge); }}",
+                "if {} >= MAX_VALUE {{ return Err(ValidationError.ValueTooLarge); }}",
                 var_name
             )
         } else {
             // Fallback
             format!(
-                "if !is_in_valid_range({}) {{ return Err(ValidationError::OutOfRange); }}",
+                "if !is_in_valid_range({}) {{ return Err(ValidationError.OutOfRange); }}",
                 var_name
             )
         }
@@ -1559,17 +1588,17 @@ impl<'a> QuickFixGenerator<'a> {
     fn generate_equality_validation(&self, context: &str, var_name: &str) -> String {
         if context.contains("!= 0") || context.contains("== 0") {
             format!(
-                "if {} == 0 {{ return Err(ValidationError::ZeroNotAllowed); }}",
+                "if {} == 0 {{ return Err(ValidationError.ZeroNotAllowed); }}",
                 var_name
             )
-        } else if context.contains("!= null") || context.contains("== null") {
+        } else if context.contains("!= None") || context.contains("== None") {
             format!(
-                "if {}.is_none() {{ return Err(ValidationError::NullValue); }}",
+                "if {}.is_none() {{ return Err(ValidationError.NoneValue); }}",
                 var_name
             )
         } else {
             format!(
-                "if {} == INVALID_VALUE {{ return Err(ValidationError::InvalidValue); }}",
+                "if {} == INVALID_VALUE {{ return Err(ValidationError.InvalidValue); }}",
                 var_name
             )
         }
@@ -1579,22 +1608,22 @@ impl<'a> QuickFixGenerator<'a> {
     fn generate_collection_validation(&self, context: &str, var_name: &str) -> String {
         if context.contains("len()") && (context.contains("> 0") || context.contains("!= 0")) {
             format!(
-                "if {}.is_empty() {{ return Err(ValidationError::EmptyCollection); }}",
+                "if {}.is_empty() {{ return Err(ValidationError.EmptyCollection); }}",
                 var_name
             )
         } else if context.contains("len()") && context.contains("<") {
             format!(
-                "if {}.len() >= MAX_SIZE {{ return Err(ValidationError::CollectionTooLarge); }}",
+                "if {}.len() >= MAX_SIZE {{ return Err(ValidationError.CollectionTooLarge); }}",
                 var_name
             )
         } else if context.contains("contains") {
             format!(
-                "if !{}.contains(&required_element) {{ return Err(ValidationError::MissingElement); }}",
+                "if !{}.contains(&required_element) {{ return Err(ValidationError.MissingElement); }}",
                 var_name
             )
         } else {
             format!(
-                "if !validate_collection({}) {{ return Err(ValidationError::InvalidCollection); }}",
+                "if !validate_collection({}) {{ return Err(ValidationError.InvalidCollection); }}",
                 var_name
             )
         }
@@ -1604,27 +1633,27 @@ impl<'a> QuickFixGenerator<'a> {
     fn generate_boolean_property_validation(&self, context: &str, var_name: &str) -> String {
         if context.contains("is_some()") {
             format!(
-                "if {}.is_none() {{ return Err(ValidationError::NoneValue); }}",
+                "if {}.is_none() {{ return Err(ValidationError.NoneValue); }}",
                 var_name
             )
         } else if context.contains("is_none()") {
             format!(
-                "if {}.is_some() {{ return Err(ValidationError::UnexpectedValue); }}",
+                "if {}.is_some() {{ return Err(ValidationError.UnexpectedValue); }}",
                 var_name
             )
         } else if context.contains("is_empty()") {
             format!(
-                "if !{}.is_empty() {{ return Err(ValidationError::NotEmpty); }}",
+                "if !{}.is_empty() {{ return Err(ValidationError.NotEmpty); }}",
                 var_name
             )
         } else if context.contains("is_valid()") {
             format!(
-                "if !{}.is_valid() {{ return Err(ValidationError::InvalidState); }}",
+                "if !{}.is_valid() {{ return Err(ValidationError.InvalidState); }}",
                 var_name
             )
         } else {
             format!(
-                "if !{}.check_property() {{ return Err(ValidationError::PropertyViolation); }}",
+                "if !{}.check_property() {{ return Err(ValidationError.PropertyViolation); }}",
                 var_name
             )
         }
@@ -2110,5 +2139,166 @@ mod tests {
 
         let i: crate::refinement_validation::QuickFixImpact = FixImpact::Safe;
         assert_eq!(i, FixImpact::Safe);
+    }
+
+    #[test]
+    fn quick_fixes_emit_verum_syntax_without_rust_isms() {
+        use crate::document::DocumentState;
+
+        let source = "fn divide(x: Int, y: Int) -> Int {\n    x / y\n}\n";
+        let doc = DocumentState::new(source.to_string(), 1, verum_ast::FileId::new(0));
+        let uri = Url::parse("file:///test.vr").unwrap();
+        let generator = QuickFixGenerator::new(&doc, &uri);
+        let diagnostic = Diagnostic {
+            range: Range::new(Position::new(1, 4), Position::new(1, 9)),
+            severity: Some(DiagnosticSeverity::ERROR),
+            code: Some(NumberOrString::String("E500".to_string())),
+            source: Some("verum".to_string()),
+            message: "Refinement violation: constraint 'y != 0' violated".to_string(),
+            related_information: None,
+            tags: None,
+            code_description: None,
+            data: None,
+        };
+
+        let mut assignments = Map::new();
+        assignments.insert(Text::from("y"), CounterExampleValue::Int(0));
+        let ce = CounterExample::new(assignments, Text::from("y != 0"));
+        let fixes = generator.generate_for_refinement_violation(
+            &diagnostic,
+            Maybe::Some(&ce),
+            "y != 0",
+        );
+
+        let assertion = fixes
+            .iter()
+            .find(|f| f.kind == QuickFixKind::Assertion)
+            .expect("expected Assertion quick fix");
+        assert!(
+            assertion.edits[0].new_text.contains("assert(y != 0,"),
+            "Verum assertion must not use Rust `assert!`: {}",
+            assertion.edits[0].new_text
+        );
+        assert!(!assertion.edits[0].new_text.contains("assert!"));
+
+        // Validation helper emits Verum dot syntax, never `::`
+        let generic_fixes =
+            generator.generate_for_refinement_violation(&diagnostic, Maybe::None, "x > 0");
+        for fix in &generic_fixes {
+            for edit in &fix.edits {
+                assert!(
+                    !edit.new_text.contains("::") && !edit.new_text.contains("assert!"),
+                    "quick fix `{}` emitted Rust syntax: {}",
+                    fix.title,
+                    edit.new_text
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cbgr_quick_fix_preserves_three_tier_safety_direction() {
+        use crate::document::DocumentState;
+
+        let uri = Url::parse("file:///cbgr.vr").unwrap();
+
+        // 1. Tier 0 `&Int` with non-escape diagnostic promotes to `&checked Int`
+        let doc_t0 = DocumentState::new(
+            "fn f(x: &Int) -> Int { *x }\n".to_string(),
+            1,
+            verum_ast::FileId::new(0),
+        );
+        let gen_t0 = QuickFixGenerator::new(&doc_t0, &uri);
+        let diag_ok = Diagnostic {
+            range: Range::new(Position::new(0, 8), Position::new(0, 12)),
+            severity: Some(DiagnosticSeverity::HINT),
+            code: None,
+            source: Some("verum".to_string()),
+            message: "CBGR reference optimization available for type `&Int`".to_string(),
+            related_information: None,
+            tags: None,
+            code_description: None,
+            data: None,
+        };
+        let mut fixes = List::new();
+        gen_t0.generate_promote_to_checked_fix(&mut fixes, &diag_ok);
+        assert_eq!(fixes.len(), 1);
+        assert_eq!(fixes[0].kind, QuickFixKind::PromoteToChecked);
+        assert_eq!(fixes[0].edits[0].new_text, "&checked Int");
+
+        // 2. Tier 0 `&Int` with use-after-free / escape MUST NOT promote to `&checked Int`
+        let diag_uaf = Diagnostic {
+            range: Range::new(Position::new(0, 8), Position::new(0, 12)),
+            severity: Some(DiagnosticSeverity::ERROR),
+            code: Some(NumberOrString::String("E315".to_string())),
+            source: Some("verum".to_string()),
+            message: "use-after-free on reference `&Int`".to_string(),
+            related_information: None,
+            tags: None,
+            code_description: None,
+            data: None,
+        };
+        let mut fixes_uaf = List::new();
+        gen_t0.generate_promote_to_checked_fix(&mut fixes_uaf, &diag_uaf);
+        assert!(
+            fixes_uaf.is_empty(),
+            "must NOT suggest promoting Tier 0 `&Int` to `&checked Int` on use-after-free: {fixes_uaf:?}"
+        );
+
+        // 3. Tier 1 `&checked Int` that may escape relaxes safely to Tier 0 `&Int` (never `&checked checked Int`)
+        let doc_t1 = DocumentState::new(
+            "fn f(x: &checked Int) -> &Int { x }\n".to_string(),
+            1,
+            verum_ast::FileId::new(0),
+        );
+        let gen_t1 = QuickFixGenerator::new(&doc_t1, &uri);
+        let diag_escape = Diagnostic {
+            range: Range::new(Position::new(0, 8), Position::new(0, 20)),
+            severity: Some(DiagnosticSeverity::ERROR),
+            code: Some(NumberOrString::String("E310".to_string())),
+            source: Some("verum".to_string()),
+            message: "reference `&checked Int` may escape function scope".to_string(),
+            related_information: None,
+            tags: None,
+            code_description: None,
+            data: None,
+        };
+        let mut fixes_t1 = List::new();
+        gen_t1.generate_promote_to_checked_fix(&mut fixes_t1, &diag_escape);
+        assert_eq!(fixes_t1.len(), 1);
+        assert_eq!(fixes_t1[0].edits[0].new_text, "&Int");
+
+        // 4. Tier 2 `&unsafe mut Int` with use-after-free converts to Tier 0 `&mut Int` (never `&checked unsafe`)
+        let doc_t2 = DocumentState::new(
+            "fn f(x: &unsafe mut Int) {}\n".to_string(),
+            1,
+            verum_ast::FileId::new(0),
+        );
+        let gen_t2 = QuickFixGenerator::new(&doc_t2, &uri);
+        let diag_t2 = Diagnostic {
+            range: Range::new(Position::new(0, 8), Position::new(0, 23)),
+            severity: Some(DiagnosticSeverity::ERROR),
+            code: Some(NumberOrString::String("E315".to_string())),
+            source: Some("verum".to_string()),
+            message: "use-after-free on type `&unsafe mut Int`".to_string(),
+            related_information: None,
+            tags: None,
+            code_description: None,
+            data: None,
+        };
+        let mut fixes_t2 = List::new();
+        gen_t2.generate_promote_to_checked_fix(&mut fixes_t2, &diag_t2);
+        assert_eq!(fixes_t2.len(), 1);
+        assert_eq!(fixes_t2[0].edits[0].new_text, "&mut Int");
+
+        // 5. extract_reference_from_message extracts the actual type rather than `&&`
+        assert_eq!(
+            gen_t0.extract_reference_from_message("expected type `&mut Int`"),
+            Some("&mut Int".to_string())
+        );
+        assert_eq!(
+            gen_t0.extract_reference_from_message("type `&checked Text` may escape"),
+            Some("&checked Text".to_string())
+        );
     }
 }

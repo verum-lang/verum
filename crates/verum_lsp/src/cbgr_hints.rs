@@ -380,40 +380,15 @@ impl CbgrHintProvider {
         refs
     }
 
-    /// Convert LSP Position to byte offset
+    /// Convert LSP UTF-16 Position to byte offset
     fn position_to_offset(&self, pos: &Position, text: &str) -> usize {
-        let mut current_line = 0u32;
-        let mut current_col = 0u32;
-        for (i, c) in text.char_indices() {
-            if current_line == pos.line && current_col == pos.character {
-                return i;
-            }
-            if c == '\n' {
-                current_line += 1;
-                current_col = 0;
-            } else {
-                current_col += 1;
-            }
-        }
-        text.len()
+        verum_common::span_utils::lsp::lsp_position_to_offset(*pos, text).unwrap_or(text.len())
     }
 
-    /// Convert byte offset to (line, col)
+    /// Convert byte offset to LSP UTF-16 (line, col)
     fn offset_to_line_col(&self, text: &str, offset: usize) -> (u32, u32) {
-        let mut line = 0u32;
-        let mut col = 0u32;
-        for (i, c) in text.char_indices() {
-            if i >= offset {
-                break;
-            }
-            if c == '\n' {
-                line += 1;
-                col = 0;
-            } else {
-                col += 1;
-            }
-        }
-        (line, col)
+        let pos = verum_common::span_utils::lsp::offset_to_lsp_position(offset, text);
+        (pos.line, pos.character)
     }
 
     /// Check if a position is within a range
@@ -522,11 +497,20 @@ impl CbgrHintProvider {
         }
     }
 
-    /// Create promotion code action
+    /// Create promotion code action (only valid for Tier 0 `&` / `&mut` references)
     fn create_promotion_action(&self, uri: &Url, ref_info: ReferenceInfo) -> CodeActionOrCommand {
+        let new_text = if ref_info.text.starts_with("&checked") {
+            ref_info.text.clone()
+        } else if let Some(rest) = ref_info.text.strip_prefix("&mut") {
+            format!("&checked mut{rest}")
+        } else if let Some(rest) = ref_info.text.strip_prefix('&') {
+            format!("&checked {rest}")
+        } else {
+            format!("&checked {}", ref_info.text)
+        };
         let edit = TextEdit {
             range: ref_info.range,
-            new_text: ref_info.text.replace("&", "&checked "),
+            new_text,
         };
 
         let mut changes = HashMap::new();

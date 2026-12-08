@@ -45,7 +45,7 @@ fn test_get_trigger_context() {
         Some(TriggerContext::Member)
     );
     assert_eq!(
-        get_trigger_context("use std::", 9),
+        get_trigger_context("mount core.", 11),
         Some(TriggerContext::Import)
     );
     assert_eq!(
@@ -91,13 +91,13 @@ fn test_trigger_context_member_access() {
 
 #[test]
 fn test_trigger_context_import() {
-    assert_eq!(get_trigger_context("use ", 4), Some(TriggerContext::Import));
+    assert_eq!(get_trigger_context("mount ", 6), Some(TriggerContext::Import));
     assert_eq!(
-        get_trigger_context("use std::", 9),
+        get_trigger_context("mount core.", 11),
         Some(TriggerContext::Import)
     );
     assert_eq!(
-        get_trigger_context("use verum_common::collections::", 29),
+        get_trigger_context("public mount core.collections.", 30),
         Some(TriggerContext::Import)
     );
 }
@@ -148,7 +148,7 @@ fn test_keyword_completions_all_keywords() {
     let mut completions = List::new();
     add_keyword_completions(&mut completions);
 
-    // Keywords that are actually defined in the completion module
+    // Canonical Verum keywords defined in the completion module
     let expected_keywords = vec![
         "fn",
         "let",
@@ -163,12 +163,13 @@ fn test_keyword_completions_all_keywords() {
         "break",
         "continue",
         "type",
-        "struct",
-        "enum",
+        "is",
+        "where",
         "protocol",
-        "impl",
-        "mod",
-        "use",
+        "implement",
+        "module",
+        "mount",
+        "public",
         "pub",
         "async",
         "await",
@@ -185,11 +186,11 @@ fn test_keyword_completions_all_keywords() {
         "unsafe",
         "as",
         "in",
-        "is",
         "true",
         "false",
-        "null",
         "self",
+        "super",
+        "cog",
     ];
 
     for kw in expected_keywords {
@@ -199,6 +200,49 @@ fn test_keyword_completions_all_keywords() {
             kw
         );
     }
+
+    // Rust-only keywords must NEVER be offered in Verum completions
+    for forbidden in ["struct", "enum", "impl", "mod", "use", "null"] {
+        assert!(
+            !completions.iter().any(|c| c.label == forbidden),
+            "Rust-ism keyword '{}' must NOT appear in Verum completions",
+            forbidden
+        );
+    }
+}
+
+#[test]
+fn test_completions_purge_rust_types_and_use_verum_dot_variants() {
+    let source = "type Color is Red | Green | Blue;\nfn main() {\n    \n}\n";
+    let doc = create_test_document(source);
+    let completions = complete_at_position(&doc, Position::new(2, 4));
+
+    // Must not offer Rust std types or macro syntax
+    for forbidden in ["Box", "Vec", "String", "HashMap", "HashSet", "println!", "struct", "impl", "use"] {
+        assert!(
+            !completions.iter().any(|c| c.label == forbidden),
+            "Forbidden Rust-ism '{}' found in completions",
+            forbidden
+        );
+    }
+    // Variant completions must use Verum dot syntax (`Color.Red`), not Rust `Color::Red`
+    assert!(
+        completions.iter().any(|c| c.label == "Color.Red"),
+        "expected Verum dot-qualified variant `Color.Red`"
+    );
+    assert!(
+        !completions.iter().any(|c| c.label.contains("::")),
+        "completions must not contain Rust `::` path separator"
+    );
+}
+
+#[test]
+fn test_trigger_context_utf16_after_unicode_symbols() {
+    // `let λ = "→😀"; obj.`
+    // UTF-16 column of `.` is: `let ` (4) + `λ` (1) + ` = "` (4) + `→` (1) + `😀` (2) + `"; obj.` (7) = 19
+    let line = "let λ = \"→😀\"; obj.";
+    let col_u16 = line.encode_utf16().count() as u32;
+    assert_eq!(get_trigger_context(line, col_u16), Some(TriggerContext::Member));
 }
 
 #[test]
@@ -542,14 +586,16 @@ fn test(p: Point) {
 
 #[test]
 fn test_import_completion() {
-    let source = "use \n";
+    let source = "mount \n";
     let doc = create_test_document(source);
 
     let position = Position {
         line: 0,
-        character: 4,
+        character: 6,
     };
 
     let completions = complete_at_position(&doc, position);
-    // Should include module names
+    assert!(completions.iter().any(|c| c.label == "core"));
+    assert!(completions.iter().any(|c| c.label == "core.collections"));
+    assert!(!completions.iter().any(|c| c.label == "stdlib"));
 }

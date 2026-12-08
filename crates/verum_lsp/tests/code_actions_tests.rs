@@ -904,3 +904,85 @@ fn three_digit_error_codes_produce_verum_quick_fixes() {
     );
     assert!(!text.contains("::"), "must not emit Rust `::`: {text}");
 }
+
+#[test]
+fn cbgr_quick_fix_direction_never_inverts_tier0_and_tier1_safety() {
+    let uri = create_test_uri();
+
+    // 1. Tier 0 `&data` with use-after-free MUST NOT suggest `&checked data`
+    let doc_t0 = create_test_document("fn main() { let x = &data; }\n");
+    let range_t0 = Range::new(Position::new(0, 20), Position::new(0, 25));
+    let diag_uaf = create_diagnostic("CBGR: use-after-free detected", range_t0);
+    let actions_uaf = code_actions(
+        &doc_t0,
+        range_t0,
+        CodeActionContext {
+            diagnostics: vec![diag_uaf],
+            only: None,
+            trigger_kind: None,
+        },
+        &uri,
+    );
+    assert!(
+        !actions_uaf.iter().any(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) => ca.title.contains("checked reference"),
+            _ => false,
+        }),
+        "must NOT suggest converting Tier 0 `&data` to `&checked data` on use-after-free"
+    );
+
+    // 2. Tier 1 `&checked data` that may escape relaxes to Tier 0 CBGR-managed `&data`
+    let doc_t1 = create_test_document("fn main() { let x = &checked data; }\n");
+    let range_t1 = Range::new(Position::new(0, 20), Position::new(0, 33));
+    let diag_escape = create_diagnostic("CBGR: &checked reference may escape scope", range_t1);
+    let actions_escape = code_actions(
+        &doc_t1,
+        range_t1,
+        CodeActionContext {
+            diagnostics: vec![diag_escape],
+            only: None,
+            trigger_kind: None,
+        },
+        &uri,
+    );
+    let downgrade = actions_escape
+        .iter()
+        .find_map(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) if ca.title.contains("CBGR-managed") => Some(ca),
+            _ => None,
+        })
+        .expect("expected CBGR-managed Tier 0 downgrade for escaping `&checked`");
+    let new_text = &downgrade.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0].new_text;
+    assert_eq!(new_text, "&data");
+
+    // 3. Tier 2 `&unsafe mut data` on use-after-free upgrades safety to Tier 0 `&mut data`
+    let doc_t2 = create_test_document("fn main() { let x = &unsafe mut data; }\n");
+    let range_t2 = Range::new(Position::new(0, 20), Position::new(0, 36));
+    let diag_unsafe_uaf = create_diagnostic("use-after-free on &unsafe reference", range_t2);
+    let actions_t2 = code_actions(
+        &doc_t2,
+        range_t2,
+        CodeActionContext {
+            diagnostics: vec![diag_unsafe_uaf],
+            only: None,
+            trigger_kind: None,
+        },
+        &uri,
+    );
+    let safe_fix = actions_t2
+        .iter()
+        .find_map(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) if ca.title.contains("CBGR-managed") => Some(ca),
+            _ => None,
+        })
+        .expect("expected CBGR-managed Tier 0 fix for `&unsafe mut data` use-after-free");
+    let t2_text = &safe_fix.edit.as_ref().unwrap().changes.as_ref().unwrap()[&uri][0].new_text;
+    assert_eq!(t2_text, "&mut data");
+    assert!(
+        !actions_t2.iter().any(|a| match a {
+            CodeActionOrCommand::CodeAction(ca) => ca.title.contains("checked reference"),
+            _ => false,
+        }),
+        "must not suggest `&checked` on use-after-free"
+    );
+}

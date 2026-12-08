@@ -268,9 +268,10 @@ fn test_generated_code_patterns() {
     let runtime_pattern = "if !validate";
     assert!(runtime_pattern.contains("if"));
 
-    // Assertion pattern
-    let assertion_pattern = "assert!";
+    // Assertion pattern (Verum built-in `assert(...)`, no Rust `!`)
+    let assertion_pattern = "assert(";
     assert!(assertion_pattern.contains("assert"));
+    assert!(!assertion_pattern.contains("assert!"));
 
     // Safe accessor pattern
     let safe_accessor = ".get(";

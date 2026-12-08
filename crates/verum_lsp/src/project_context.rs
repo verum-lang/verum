@@ -200,6 +200,9 @@ impl ProjectContext {
     pub fn library_identity(&self) -> Option<&crate::library_metadata::LibraryIdentity> {
         self.library.as_ref().map(|library| &library.identity)
     }
+    pub fn root(&self) -> Option<&Path> {
+        self.root.as_deref()
+    }
     pub fn configure(&mut self, root: PathBuf, options: Option<&serde_json::Value>) {
         self.root = Some(root);
         self.library_roots.clear();

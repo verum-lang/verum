@@ -1,6 +1,6 @@
 use serde_json::json;
 use std::path::PathBuf;
-use verum_workbench::{Config, Studio, explain_diagnostic};
+use verum_workbench::{Config, Studio, explain_diagnostic, list_diagnostics, search_diagnostics};
 
 fn test_studio() -> (tempfile::TempDir, Studio) {
     let dir = tempfile::tempdir().unwrap();
@@ -83,6 +83,32 @@ async fn diagnostic_explain_rpc_falls_back_to_registry_and_reports_unknown_codes
     assert_eq!(warn["source"], "registry");
     assert_eq!(warn["code"], "W0319");
 
+    // Compile-time meta / quote-hygiene (`M*`) codes normalize without prepending `E`
+    for (input, expected) in [
+        ("M400", "M400"),
+        ("m402", "M402"),
+        ("M001", "M001"),
+        ("m601", "M601"),
+    ] {
+        let meta = studio
+            .call("diagnostic.explain", json!({ "code": input }))
+            .await
+            .unwrap();
+        assert_eq!(meta["not_found"], false, "expected hit for {input}: {meta}");
+        assert_eq!(meta["source"], "registry");
+        assert_eq!(meta["category"], "meta");
+        assert_eq!(meta["code"], expected);
+        assert!(meta["title"].as_str().is_some_and(|s| !s.is_empty()));
+    }
+
+    // Unknown M-prefixed code keeps its M prefix (must NOT become "EM999")
+    let unknown_meta = studio
+        .call("diagnostic.explain", json!({ "code": "m999" }))
+        .await
+        .unwrap();
+    assert_eq!(unknown_meta["not_found"], true);
+    assert_eq!(unknown_meta["code"], "M999");
+
     // Unknown code returns structured not_found
     let unknown = studio
         .call("diagnostic.explain", json!({ "code": "E9999" }))
@@ -100,6 +126,73 @@ async fn diagnostic_explain_rpc_falls_back_to_registry_and_reports_unknown_codes
     );
     assert!(studio.call("diagnostic.explain", json!({})).await.is_err());
     assert!(explain_diagnostic("").is_err());
+}
+
+#[tokio::test]
+async fn diagnostic_list_and_search_unify_explanations_and_registry() {
+    let (_dir, studio) = test_studio();
+
+    let listed = studio.call("diagnostic.list", json!({})).await.unwrap();
+    assert_eq!(listed, list_diagnostics());
+    let items = listed["diagnostics"].as_array().unwrap();
+    assert!(
+        items.len() >= verum_error::registry::count(),
+        "list must include every registry entry, got {} < {}",
+        items.len(),
+        verum_error::registry::count()
+    );
+    let codes: std::collections::HashSet<&str> = items
+        .iter()
+        .map(|item| item["code"].as_str().unwrap())
+        .collect();
+    assert_eq!(codes.len(), items.len(), "diagnostic.list must not emit duplicates");
+    for required in ["E0312", "E400", "E408", "W0319", "M400", "M402"] {
+        assert!(
+            codes.contains(required),
+            "diagnostic.list missing {required}"
+        );
+    }
+
+    // Search registry-only code by code and by description
+    let by_code = studio
+        .call("diagnostic.search", json!({ "query": "E400" }))
+        .await
+        .unwrap();
+    assert_eq!(by_code["diagnostics"][0]["code"], "E400");
+
+    let by_desc = studio
+        .call("diagnostic.search", json!({ "query": "dependent value-argument" }))
+        .await
+        .unwrap();
+    assert!(
+        by_desc["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "E408"),
+        "expected E408 in search results: {by_desc}"
+    );
+
+    // Search meta / quote hygiene codes by keyword and by category label
+    let by_hygiene = search_diagnostics("hygiene").unwrap();
+    assert!(
+        by_hygiene["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "M402")
+    );
+    let by_category = search_diagnostics("meta").unwrap();
+    assert!(
+        by_category["diagnostics"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["code"] == "M400")
+    );
+
+    assert!(search_diagnostics("   ").is_err());
+    assert!(studio.call("diagnostic.search", json!({ "query": "" })).await.is_err());
 }
 
 #[test]

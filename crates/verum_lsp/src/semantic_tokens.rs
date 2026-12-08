@@ -153,7 +153,7 @@ impl SemanticTokenProvider {
         tokens.sort_by_key(|a| a.start);
 
         // Convert to relative positions
-        let relative_tokens = self.to_relative_tokens(&tokens, &line_index);
+        let relative_tokens = self.to_relative_tokens(&tokens, &line_index, None);
 
         SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,
@@ -181,17 +181,8 @@ impl SemanticTokenProvider {
         // Sort by position
         tokens.sort_by_key(|a| a.start);
 
-        // Filter to range
-        let filtered: Vec<_> = tokens
-            .into_iter()
-            .filter(|t| {
-                let pos = line_index.position_at(t.start);
-                pos.line >= range.start.line && pos.line <= range.end.line
-            })
-            .collect();
-
-        // Convert to relative positions
-        let relative_tokens = self.to_relative_tokens(&filtered, &line_index);
+        // Convert to relative positions, filtering per-line segments to the requested range
+        let relative_tokens = self.to_relative_tokens(&tokens, &line_index, Some(range));
 
         SemanticTokensResult::Tokens(SemanticTokens {
             result_id: None,
@@ -204,7 +195,7 @@ impl SemanticTokenProvider {
     fn collect_tokens_contextual(
         &self,
         node: &SyntaxNode,
-        line_index: &LineIndex,
+        line_index: &LineIndex<'_>,
         tokens: &mut Vec<RawSemanticToken>,
         context: Option<NodeContext>,
     ) {
@@ -598,38 +589,46 @@ impl SemanticTokenProvider {
         Some((SemanticTokenType::Variable, 0))
     }
 
-    /// Convert absolute tokens to relative (LSP format).
+    /// Convert absolute byte-offset tokens to LSP UTF-16 delta-encoded tokens.
     fn to_relative_tokens(
         &self,
         tokens: &[RawSemanticToken],
-        line_index: &LineIndex,
+        line_index: &LineIndex<'_>,
+        range_filter: Option<Range>,
     ) -> Vec<SemanticToken> {
         let mut result = Vec::new();
         let mut prev_line = 0u32;
         let mut prev_char = 0u32;
 
         for token in tokens {
-            let pos = line_index.position_at(token.start);
-            let line = pos.line;
-            let character = pos.character;
+            for (pos, utf16_len) in line_index.split_token_segments(token.start, token.len) {
+                if let Some(range) = range_filter {
+                    if pos.line < range.start.line || pos.line > range.end.line {
+                        continue;
+                    }
+                }
 
-            let delta_line = line - prev_line;
-            let delta_start = if delta_line == 0 {
-                character - prev_char
-            } else {
-                character
-            };
+                let line = pos.line;
+                let character = pos.character;
 
-            result.push(SemanticToken {
-                delta_line,
-                delta_start,
-                length: token.len,
-                token_type: token.token_type,
-                token_modifiers_bitset: token.modifiers,
-            });
+                let delta_line = line.saturating_sub(prev_line);
+                let delta_start = if delta_line == 0 {
+                    character.saturating_sub(prev_char)
+                } else {
+                    character
+                };
 
-            prev_line = line;
-            prev_char = character;
+                result.push(SemanticToken {
+                    delta_line,
+                    delta_start,
+                    length: utf16_len,
+                    token_type: token.token_type,
+                    token_modifiers_bitset: token.modifiers,
+                });
+
+                prev_line = line;
+                prev_char = character;
+            }
         }
 
         result
@@ -695,33 +694,96 @@ struct RawSemanticToken {
     modifiers: u32,
 }
 
-/// Line index for position calculations.
-struct LineIndex {
+/// Line index for LSP UTF-16 position and token length calculations.
+struct LineIndex<'a> {
+    text: &'a str,
     line_starts: Vec<u32>,
 }
 
-impl LineIndex {
-    fn new(text: &str) -> Self {
+impl<'a> LineIndex<'a> {
+    fn new(text: &'a str) -> Self {
         let mut line_starts = vec![0];
         for (i, c) in text.char_indices() {
             if c == '\n' {
                 line_starts.push((i + 1) as u32);
             }
         }
-        Self { line_starts }
+        Self { text, line_starts }
+    }
+
+    fn clamp_boundary(&self, offset: u32) -> usize {
+        let mut end = (offset as usize).min(self.text.len());
+        while end > 0 && !self.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        end
     }
 
     fn position_at(&self, offset: u32) -> Position {
+        let offset_usize = self.clamp_boundary(offset);
         let line = self
             .line_starts
-            .binary_search(&offset)
+            .binary_search(&(offset_usize as u32))
             .unwrap_or_else(|i| i.saturating_sub(1));
-        let line_start = self.line_starts[line];
-        let character = offset - line_start;
+        let line_start = self.line_starts[line] as usize;
+        let character: u32 = self.text[line_start..offset_usize]
+            .chars()
+            .filter(|&c| c != '\r' && c != '\n')
+            .map(|c| c.len_utf16() as u32)
+            .sum();
         Position {
             line: line as u32,
             character,
         }
+    }
+
+    /// Split a UTF-8 byte span into single-line `(LSP UTF-16 Position, UTF-16 length)` segments.
+    fn split_token_segments(&self, start: u32, byte_len: u32) -> Vec<(Position, u32)> {
+        let s = self.clamp_boundary(start);
+        let e = self.clamp_boundary(start.saturating_add(byte_len));
+        if s >= e {
+            return Vec::new();
+        }
+        let slice = &self.text[s..e];
+        if !slice.contains('\n') {
+            let len: u32 = slice
+                .chars()
+                .filter(|&c| c != '\r')
+                .map(|c| c.len_utf16() as u32)
+                .sum();
+            if len == 0 {
+                return Vec::new();
+            }
+            return vec![(self.position_at(s as u32), len)];
+        }
+
+        let mut segments = Vec::new();
+        let mut seg_start = s;
+        for (rel_idx, ch) in slice.char_indices() {
+            if ch == '\n' {
+                let seg_end = s + rel_idx;
+                let seg_len: u32 = self.text[seg_start..seg_end]
+                    .chars()
+                    .filter(|&c| c != '\r')
+                    .map(|c| c.len_utf16() as u32)
+                    .sum();
+                if seg_len > 0 {
+                    segments.push((self.position_at(seg_start as u32), seg_len));
+                }
+                seg_start = seg_end + 1;
+            }
+        }
+        if seg_start < e {
+            let seg_len: u32 = self.text[seg_start..e]
+                .chars()
+                .filter(|&c| c != '\r')
+                .map(|c| c.len_utf16() as u32)
+                .sum();
+            if seg_len > 0 {
+                segments.push((self.position_at(seg_start as u32), seg_len));
+            }
+        }
+        segments
     }
 }
 
@@ -942,5 +1004,133 @@ mod tests {
             }
             _ => panic!("Expected tokens"),
         }
+    }
+
+    /// Decode LSP delta-encoded semantic tokens into `(line, col_utf16, len_utf16, type)` tuples.
+    fn decode_tokens(tokens: &[SemanticToken]) -> Vec<(u32, u32, u32, u32)> {
+        let mut out = Vec::with_capacity(tokens.len());
+        let mut line = 0u32;
+        let mut col = 0u32;
+        for t in tokens {
+            line += t.delta_line;
+            col = if t.delta_line == 0 {
+                col + t.delta_start
+            } else {
+                t.delta_start
+            };
+            out.push((line, col, t.length, t.token_type));
+        }
+        out
+    }
+
+    #[test]
+    fn test_utf16_columns_and_lengths_after_unicode_math_comment() {
+        // `/* λ → ≃ ∀ ∃ */` is 24 UTF-8 bytes, but 15 UTF-16 code units.
+        // Followed by ` fn foo() {}`: `fn` starts at UTF-16 column 16, `foo` at 19.
+        let source = "/* λ → ≃ ∀ ∃ */ fn foo() {}";
+        let provider = SemanticTokenProvider::new();
+        let SemanticTokensResult::Tokens(tokens) = provider.compute(source, FileId::new(0)) else {
+            panic!("Expected semantic tokens");
+        };
+        let decoded = decode_tokens(&tokens.data);
+
+        assert_eq!(
+            decoded[0],
+            (0, 0, 15, SemanticTokenType::Comment as u32),
+            "comment length must be 15 UTF-16 units, not 24 UTF-8 bytes: {decoded:?}"
+        );
+        let fn_tok = decoded
+            .iter()
+            .find(|(_, _, _, ty)| *ty == SemanticTokenType::Keyword as u32)
+            .expect("expected `fn` keyword token");
+        assert_eq!(
+            *fn_tok,
+            (0, 16, 2, SemanticTokenType::Keyword as u32),
+            "`fn` must start at UTF-16 column 16: {decoded:?}"
+        );
+        let foo_tok = decoded
+            .iter()
+            .find(|(_, _, _, ty)| *ty == SemanticTokenType::Function as u32)
+            .expect("expected `foo` function token");
+        assert_eq!(
+            *foo_tok,
+            (0, 19, 3, SemanticTokenType::Function as u32),
+            "`foo` must start at UTF-16 column 19: {decoded:?}"
+        );
+    }
+
+    #[test]
+    fn test_utf16_surrogate_pairs_and_unicode_math_in_string() {
+        // `"λ→≃∀∃😀"` has: `"` (1) + 5 BMP math chars (5) + `😀` (2 UTF-16 units) + `"` (1) = 9 UTF-16 units
+        // (vs 20 UTF-8 bytes and 8 Rust chars).
+        let source = "fn main() { let s = \"λ→≃∀∃😀\"; let y = 42; }";
+        let provider = SemanticTokenProvider::new();
+        let SemanticTokensResult::Tokens(tokens) = provider.compute(source, FileId::new(0)) else {
+            panic!("Expected semantic tokens");
+        };
+        let decoded = decode_tokens(&tokens.data);
+
+        let string_tok = decoded
+            .iter()
+            .find(|(_, _, _, ty)| *ty == SemanticTokenType::String as u32)
+            .expect("expected string token");
+        // Prefix `fn main() { let s = ` is 20 ASCII chars -> col 20, length 9 UTF-16 units.
+        assert_eq!(
+            *string_tok,
+            (0, 20, 9, SemanticTokenType::String as u32),
+            "string with BMP math + astral emoji must have UTF-16 length 9: {decoded:?}"
+        );
+
+        let num_tok = decoded
+            .iter()
+            .find(|(_, _, _, ty)| *ty == SemanticTokenType::Number as u32)
+            .expect("expected number token `42`");
+        // After `"λ→≃∀∃😀"` (col 20..29), `; let y = ` is 10 UTF-16 units -> `42` starts at col 39.
+        assert_eq!(
+            *num_tok,
+            (0, 39, 2, SemanticTokenType::Number as u32),
+            "`42` after astral emoji must start at UTF-16 column 39: {decoded:?}"
+        );
+    }
+
+    #[test]
+    fn test_utf16_non_ascii_identifiers_and_multiline_comment() {
+        let source = "/* λ →\n≃ ∀ ∃ */\nfn main() { let λ = 1; let αβ = λ; }";
+        let provider = SemanticTokenProvider::new();
+        let SemanticTokensResult::Tokens(tokens) = provider.compute(source, FileId::new(0)) else {
+            panic!("Expected semantic tokens");
+        };
+        let decoded = decode_tokens(&tokens.data);
+
+        // Multiline block comment must emit one segment per line with exact UTF-16 lengths.
+        assert_eq!(decoded[0], (0, 0, 6, SemanticTokenType::Comment as u32));
+        assert_eq!(decoded[1], (1, 0, 8, SemanticTokenType::Comment as u32));
+
+        // On line 2: `fn main() { let λ = 1; let αβ = λ; }`
+        // `fn` at 0..2, `λ` at 16..17, `1` at 20..21, `αβ` at 27..29, `λ` at 32..33.
+        let line2: Vec<_> = decoded.iter().copied().filter(|(l, _, _, _)| *l == 2).collect();
+        let one_tok = line2
+            .iter()
+            .find(|(_, _, _, ty)| *ty == SemanticTokenType::Number as u32)
+            .expect("expected number `1` on line 2");
+        assert_eq!(
+            *one_tok,
+            (2, 20, 1, SemanticTokenType::Number as u32),
+            "`1` after Unicode identifier `λ` must start at UTF-16 column 20: {line2:?}"
+        );
+    }
+
+    #[test]
+    fn test_line_index_utf16_with_unicode_and_crlf() {
+        let text = "λ→😀x\r\n∀∃y";
+        let index = LineIndex::new(text);
+
+        // `λ` (2 bytes, 1 u16), `→` (3 bytes, 1 u16), `😀` (4 bytes, 2 u16), `x` at byte 9 -> u16 col 4.
+        let x_byte = text.find('x').unwrap() as u32;
+        assert_eq!(index.position_at(x_byte), Position::new(0, 4));
+
+        // Line 1: `∀` (3 bytes, 1 u16), `∃` (3 bytes, 1 u16), `y` -> u16 col 2.
+        let y_byte = text.find('y').unwrap() as u32;
+        assert_eq!(index.position_at(y_byte), Position::new(1, 2));
     }
 }

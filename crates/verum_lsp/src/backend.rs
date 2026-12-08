@@ -1174,80 +1174,7 @@ impl LanguageServer for Backend {
 
         let help = self
             .documents
-            .with_document(&uri, |doc| {
-                // Find the function being called at this position
-                let Some(module) = &doc.module else {
-                    return None;
-                };
-
-                // Get word at position to find function name
-                let word = doc.word_at_position(position)?;
-
-                // Look up function in symbols
-                let symbol = doc.symbols.get(&word)?;
-
-                if symbol.kind != VerumSymbolKind::Function {
-                    return None;
-                }
-
-                // Build signature from AST
-                let mut label = format!("fn {}(", word);
-                let mut parameters = Vec::new();
-
-                // Find function in AST to get parameter info
-                for item in module.items.iter() {
-                    if let verum_ast::ItemKind::Function(func) = &item.kind
-                        && func.name.as_str() == word
-                    {
-                        let mut param_strs = Vec::new();
-                        for (i, param) in func.params.iter().enumerate() {
-                            if let verum_ast::decl::FunctionParamKind::Regular {
-                                pattern, ty, ..
-                            } = &param.kind
-                            {
-                                let param_name = match &pattern.kind {
-                                    verum_ast::PatternKind::Ident { name, .. } => {
-                                        name.as_str().to_string()
-                                    }
-                                    _ => format!("arg{}", i),
-                                };
-                                let type_str = format!("{:?}", ty.kind);
-                                let param_str = format!("{}: {}", param_name, type_str);
-                                param_strs.push(param_str.clone());
-
-                                parameters.push(ParameterInformation {
-                                    label: ParameterLabel::Simple(param_str),
-                                    documentation: None,
-                                });
-                            }
-                        }
-                        label.push_str(&param_strs.join(", "));
-                        break;
-                    }
-                }
-
-                label.push(')');
-
-                if parameters.is_empty() {
-                    return None;
-                }
-
-                Some(SignatureHelp {
-                    signatures: vec![SignatureInformation {
-                        label,
-                        documentation: symbol.docs.as_ref().map(|d| {
-                            Documentation::MarkupContent(MarkupContent {
-                                kind: MarkupKind::Markdown,
-                                value: d.clone(),
-                            })
-                        }),
-                        parameters: Some(parameters),
-                        active_parameter: None,
-                    }],
-                    active_signature: Some(0),
-                    active_parameter: None,
-                })
-            })
+            .with_document(&uri, |doc| crate::signature_help::signature_help(doc, position))
             .flatten();
 
         Ok(help)
@@ -1809,32 +1736,11 @@ impl LanguageServer for Backend {
         let uri = params.text_document.uri;
         tracing::debug!("Document links requested for: {}", uri);
 
+        let workspace_root = self.project.lock().root().map(|p| p.to_path_buf());
         let links = self
             .documents
             .with_document(&uri, |doc| {
-                let module = doc.module.as_ref()?;
-                let mut result = Vec::new();
-                for item in module.items.iter() {
-                    if let verum_ast::ItemKind::Mount(mount) = &item.kind {
-                        let range = crate::position_utils::ast_span_to_range(&item.span, &doc.text);
-                        // Extract module path from mount tree and resolve relative to workspace
-                        let span_start = item.span.start as usize;
-                        let span_end = (item.span.end as usize).min(doc.text.len());
-                        let module_text = &doc.text[span_start..span_end];
-                        let _ = mount; // suppress unused warning
-                        result.push(DocumentLink {
-                            range,
-                            target: None, // Resolved on click via documentLink/resolve
-                            tooltip: Some(format!("Module: {}", module_text.trim())),
-                            data: None,
-                        });
-                    }
-                }
-                if result.is_empty() {
-                    None
-                } else {
-                    Some(result)
-                }
+                crate::document_link::document_links(doc, &uri, workspace_root.as_deref())
             })
             .flatten();
 

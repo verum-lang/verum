@@ -229,6 +229,52 @@ pub fn format_type(ty: &verum_ast::Type) -> String {
                 format!("&{}", format_type(inner))
             }
         }
+        TypeKind::CheckedReference { inner, mutable } => {
+            if *mutable {
+                format!("&checked mut {}", format_type(inner))
+            } else {
+                format!("&checked {}", format_type(inner))
+            }
+        }
+        TypeKind::UnsafeReference { inner, mutable } => {
+            if *mutable {
+                format!("&unsafe mut {}", format_type(inner))
+            } else {
+                format!("&unsafe {}", format_type(inner))
+            }
+        }
+        TypeKind::Pointer { inner, mutable } => {
+            if *mutable {
+                format!("*mut {}", format_type(inner))
+            } else {
+                format!("*const {}", format_type(inner))
+            }
+        }
+        TypeKind::Generic { base, args } => {
+            let args_str = args
+                .iter()
+                .map(|arg| match arg {
+                    verum_ast::ty::GenericArg::Type(t) => format_type(t),
+                    verum_ast::ty::GenericArg::Const(e) => format_expr(e),
+                    verum_ast::ty::GenericArg::Lifetime(lt) => format!("'{}", lt.name.as_str()),
+                    verum_ast::ty::GenericArg::Binding(b) => {
+                        format!("{} = {}", b.name.as_str(), format_type(&b.ty))
+                    }
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("{}<{}>", format_type(base), args_str)
+        }
+        TypeKind::Refined { base, predicate } => {
+            let base_str = format_type(base);
+            let pred_str = format_expr(&predicate.expr);
+            match &predicate.binding {
+                verum_common::Maybe::Some(binder) => {
+                    format!("{}: {} where {}", binder.as_str(), base_str, pred_str)
+                }
+                verum_common::Maybe::None => format!("{}{{{}}}", base_str, pred_str),
+            }
+        }
         TypeKind::Array { element, size } => {
             use verum_common::Maybe;
             match size.as_ref() {
@@ -617,7 +663,7 @@ pub fn format_type_decl(type_decl: &verum_ast::TypeDecl) -> String {
         }
         TypeDeclBody::Newtype(ty) => {
             result.push_str(&format!(
-                "type {} = {}",
+                "type {} is ({})",
                 type_decl.name.as_str(),
                 format_type(ty)
             ));
@@ -666,14 +712,19 @@ pub fn get_builtin_info(symbol: &str) -> Option<String> {
         "break" => "**break** - Exit from loop",
         "continue" => "**continue** - Skip to next iteration",
         "return" => "**return** - Return from function",
-        "type" => "**type** - Type alias declaration",
-        "struct" => "**struct** - Struct declaration",
-        "enum" => "**enum** - Enum declaration",
-        "protocol" => "**protocol** - Protocol (trait) declaration",
-        "impl" => "**impl** - Implementation block",
-        "mod" => "**mod** - Module declaration",
-        "use" => "**use** - Import statement",
-        "pub" => "**pub** - Public visibility modifier",
+        "type" => "**type** - Unified type declaration (`type Name is ...`)",
+        "is" => "**is** - Type definition body or pattern test operator (`x is Pattern`)",
+        "protocol" => "**protocol** - Protocol declaration (`type Name is protocol { ... }`)",
+        "implement" => "**implement** - Implementation block (`implement Protocol for Type`)",
+        "module" => "**module** - Module declaration",
+        "mount" => "**mount** - Import statement (`mount core.io;`)",
+        "public" => "**public** - Public visibility modifier",
+        "pub" => "**pub** - Public visibility modifier (alias for `public`)",
+        "where" => "**where** - Generic or refinement constraint clause",
+        "using" => "**using** - Context dependency clause (`using [Database, Logger]`)",
+        "context" => "**context** - Runtime dependency injection context declaration",
+        "provide" => "**provide** - Provide a runtime context value for a lexical scope",
+        "cog" => "**cog** - Root package / module path qualifier",
         "async" => "**async** - Async function/block",
         "await" => "**await** - Await async expression",
         "defer" => "**defer** - Defer statement execution (runs at scope exit)",
@@ -685,14 +736,13 @@ pub fn get_builtin_info(symbol: &str) -> Option<String> {
         "requires" => "**requires** - Precondition specification",
         "ensures" => "**ensures** - Postcondition specification",
         "invariant" => "**invariant** - Loop/type invariant",
-        "assert" => "**assert** - Runtime assertion",
+        "assert" => "**assert** - Runtime assertion (`assert(cond)`)",
         "assume" => "**assume** - Verification assumption",
-        "ref" => "**ref** - CBGR-managed reference",
-        "checked" => "**checked** - Runtime bounds-checked reference",
-        "unsafe" => "**unsafe** - Unchecked reference (zero-cost)",
+        "ref" => "**ref** - Reference binding modifier; default `&T` is Tier 0 CBGR-managed (~15ns)",
+        "checked" => "**checked** - Tier 1 statically verified reference (`&checked T`, 0ns overhead, compiler-proven via escape analysis)",
+        "unsafe" => "**unsafe** - Tier 2 unchecked reference (`&unsafe T`, 0ns, manual safety proof) or unsafe block",
         "true" => "**true** - Boolean true value",
         "false" => "**false** - Boolean false value",
-        "null" => "**null** - Null value",
         "self" => "**self** - Current instance reference",
 
         _ => return None,

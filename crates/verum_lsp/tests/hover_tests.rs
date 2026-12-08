@@ -67,7 +67,7 @@ fn test_builtin_info_all_types() {
 
 #[test]
 fn test_builtin_info_keywords() {
-    // Keywords that are actually defined in get_builtin_info
+    // Keywords that are actually defined in get_builtin_info (Verum surface)
     let keywords = vec![
         "fn",
         "let",
@@ -82,13 +82,18 @@ fn test_builtin_info_keywords() {
         "break",
         "continue",
         "type",
-        "struct",
-        "enum",
+        "is",
         "protocol",
-        "impl",
-        "mod",
-        "use",
+        "implement",
+        "module",
+        "mount",
+        "public",
         "pub",
+        "where",
+        "using",
+        "context",
+        "provide",
+        "cog",
         "async",
         "await",
         "defer",
@@ -104,7 +109,6 @@ fn test_builtin_info_keywords() {
         "unsafe",
         "true",
         "false",
-        "null",
         "self",
     ];
 
@@ -112,6 +116,22 @@ fn test_builtin_info_keywords() {
         let info = get_builtin_info(kw);
         assert!(info.is_some(), "Expected builtin info for keyword '{}'", kw);
     }
+
+    // Rust-only keywords must not have Verum builtin docs
+    for rust_kw in ["struct", "enum", "impl", "mod", "use"] {
+        assert!(
+            get_builtin_info(rust_kw).is_none(),
+            "Rust keyword '{}' should not appear in Verum builtin info",
+            rust_kw
+        );
+    }
+
+    // `&checked` is Tier 1 statically verified (0ns), NOT runtime bounds-checked
+    let checked_info = get_builtin_info("checked").unwrap();
+    assert!(
+        checked_info.contains("Tier 1") && checked_info.contains("statically verified"),
+        "checked hover info must describe Tier 1 static verification: {checked_info}"
+    );
 }
 
 #[test]

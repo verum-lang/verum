@@ -22,7 +22,7 @@ use action_order::Step;
 use serde_json::{Value, json};
 use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::Mutex;
-use verum_common::{List, Text};
+use verum_common::{List, Set, Text};
 
 pub(crate) fn data_home() -> Option<PathBuf> {
     std::env::var_os("VERUM_STUDIO_DATA_HOME").map(PathBuf::from).or_else(dirs::data_local_dir)
@@ -395,6 +395,8 @@ impl Studio {
             }
             "language.request" => self.language_request(&params).await,
             "diagnostic.explain" => explain_diagnostic(field(&params, "code")?),
+            "diagnostic.list" => Ok(list_diagnostics()),
+            "diagnostic.search" => search_diagnostics(field(&params, "query")?),
             "project.inspect" => self.project(&params).await,
             "evidence.packet" => self.evidence_packet(params).await,
             "workspace.read" => self.workspace.lock().await.read(field(&params, "path")?),
@@ -534,9 +536,45 @@ fn field<'a>(value: &'a Value, name: &str) -> Result<&'a str> {
         .with_context(|| format!("Expected {name}"))
 }
 
+fn normalize_diagnostic_code(trimmed: &str) -> String {
+    let upper = trimmed.to_ascii_uppercase();
+    if matches!(upper.chars().next(), Some('E') | Some('W') | Some('M')) {
+        upper
+    } else {
+        format!("E{upper}")
+    }
+}
+
+fn diagnostic_summary_json(code: &str) -> Value {
+    let explanation = verum_diagnostics::get_explanation(code);
+    let registry_entry = verum_error::registry::lookup(code);
+    let category = registry_entry.map(|entry| entry.category.label()).unwrap_or(
+        if code.starts_with('M') {
+            "meta"
+        } else {
+            "other"
+        },
+    );
+    let (source, title) = if let Some(exp) = explanation {
+        ("explanation", exp.title.as_str())
+    } else if let Some(entry) = registry_entry {
+        ("registry", entry.description)
+    } else {
+        ("unknown", "")
+    };
+    json!({
+        "code": code,
+        "category": category,
+        "title": title,
+        "source": source,
+    })
+}
+
 /// Read-only structured lookup of a Verum diagnostic explanation by code.
 ///
-/// Checks `verum_diagnostics::get_explanation` first, falls back to the
+/// Supports `'E'` (error), `'W'` (warning), and `'M'` (compile-time meta /
+/// quote hygiene) prefixes as well as bare numeric codes. Checks
+/// `verum_diagnostics::get_explanation` first, falls back to the
 /// `verum_error::registry` one-line summary when no long-form explanation
 /// exists, and returns a structured `{ not_found: true, ... }` payload for
 /// unknown codes.
@@ -544,15 +582,10 @@ pub fn explain_diagnostic(raw_code: &str) -> Result<Value> {
     let trimmed = raw_code.trim();
     ensure!(!trimmed.is_empty(), "Expected diagnostic code");
 
-    let upper = trimmed.to_ascii_uppercase();
-    let normalized = if matches!(upper.chars().next(), Some('E') | Some('W')) {
-        upper
-    } else {
-        format!("E{upper}")
-    };
+    let normalized = normalize_diagnostic_code(trimmed);
 
     if let Some(explanation) = verum_diagnostics::get_explanation(&normalized) {
-        let examples: Vec<Value> = explanation
+        let examples: List<Value> = explanation
             .examples
             .iter()
             .map(|ex| {
@@ -563,7 +596,7 @@ pub fn explain_diagnostic(raw_code: &str) -> Result<Value> {
                 })
             })
             .collect();
-        let solutions: Vec<Value> = explanation
+        let solutions: List<Value> = explanation
             .solutions
             .iter()
             .map(|sol| {
@@ -574,7 +607,7 @@ pub fn explain_diagnostic(raw_code: &str) -> Result<Value> {
                 })
             })
             .collect();
-        let see_also: Vec<&str> = explanation.see_also.iter().map(|s| s.as_str()).collect();
+        let see_also: List<&str> = explanation.see_also.iter().map(|s| s.as_str()).collect();
         return Ok(json!({
             "not_found": false,
             "source": "explanation",
@@ -613,6 +646,76 @@ pub fn explain_diagnostic(raw_code: &str) -> Result<Value> {
         "examples": [],
         "solutions": [],
         "see_also": [],
+    }))
+}
+
+/// List all known Verum diagnostic codes, unifying `verum_diagnostics`
+/// long-form explanations and `verum_error::registry::REGISTRY`.
+pub fn list_diagnostics() -> Value {
+    let mut codes: Set<Text> = Set::new();
+    for code in verum_diagnostics::list_error_codes() {
+        codes.insert(code);
+    }
+    for registered in verum_error::registry::REGISTRY.keys() {
+        codes.insert(Text::from(*registered));
+    }
+
+    let mut sorted: List<Text> = codes.into_iter().collect();
+    sorted.sort();
+
+    let diagnostics: List<Value> = sorted
+        .iter()
+        .map(|code| diagnostic_summary_json(code.as_str()))
+        .collect();
+
+    json!({
+        "count": diagnostics.len(),
+        "diagnostics": diagnostics,
+    })
+}
+
+/// Search Verum diagnostic codes across BOTH `verum_diagnostics` explanations
+/// and `verum_error::registry::REGISTRY` (matching code, title/description,
+/// and category label, case-insensitively).
+pub fn search_diagnostics(raw_query: &str) -> Result<Value> {
+    let query = raw_query.trim();
+    ensure!(!query.is_empty(), "Expected diagnostic search query");
+    let query_lower = query.to_lowercase();
+
+    let mut matched: Set<Text> = Set::new();
+    for code in verum_diagnostics::search_errors(&query_lower) {
+        matched.insert(code);
+    }
+    for code in verum_diagnostics::list_error_codes() {
+        if code.as_str().to_lowercase().contains(&query_lower) {
+            matched.insert(code);
+        }
+    }
+    for entry in verum_error::registry::REGISTRY.values() {
+        if entry.code.to_lowercase().contains(&query_lower)
+            || entry.description.to_lowercase().contains(&query_lower)
+            || entry.category.label().to_lowercase().contains(&query_lower)
+        {
+            matched.insert(Text::from(entry.code));
+        }
+    }
+
+    let mut sorted: List<Text> = matched.into_iter().collect();
+    sorted.sort_by(|a, b| {
+        let a_exact = a.as_str().eq_ignore_ascii_case(&query_lower);
+        let b_exact = b.as_str().eq_ignore_ascii_case(&query_lower);
+        b_exact.cmp(&a_exact).then_with(|| a.as_str().cmp(b.as_str()))
+    });
+
+    let diagnostics: List<Value> = sorted
+        .iter()
+        .map(|code| diagnostic_summary_json(code.as_str()))
+        .collect();
+
+    Ok(json!({
+        "query": query,
+        "count": diagnostics.len(),
+        "diagnostics": diagnostics,
     }))
 }
 fn expected_hash(value: &Value) -> Result<Option<&str>> {

@@ -66,6 +66,7 @@ pub mod debouncer;
 pub mod diagnostics;
 pub mod document;
 pub mod document_cache;
+pub mod document_link;
 pub mod exhaustiveness; // Exhaustiveness checking integration
 pub mod formatting;
 pub mod goto_definition;
@@ -87,6 +88,7 @@ pub mod script; // Script/REPL parsing with incremental caching
 mod source_parsing;
 pub mod selection_range;
 pub mod semantic_tokens;
+pub mod signature_help;
 pub mod smt_worker;
 pub mod type_hierarchy;
 pub mod workspace_index;

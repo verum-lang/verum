@@ -171,28 +171,84 @@ fn add_diagnostic_quick_fixes(
         }
     }
 
-    // Handle CBGR-related errors with a real WorkspaceEdit
+    // Handle CBGR-related errors with a real WorkspaceEdit.
+    //
+    // Verum's Three-Tier Reference Model:
+    //   Tier 0 (`&T` / `&mut T`): default CBGR-managed (~15ns, full runtime safety)
+    //   Tier 1 (`&checked T`):    0ns, requires compiler escape-analysis proof
+    //   Tier 2 (`&unsafe T`):     0ns, manual safety proof required
+    //
+    // Never invert Tier 0 / Tier 1 safety:
+    // - On safety/escape failures (`use-after-free`, `dangling`, `escape`, etc.),
+    //   downgrade `&checked`/`&unsafe` to Tier 0 `&T` (adding runtime CBGR checks)
+    //   and NEVER promote Tier 0 `&T` to `&checked T`.
+    // - On tier-mismatch / promotion diagnostics (not safety/escape failures),
+    //   Tier 0 `&T` may be promoted to `&checked T`, while `&checked T` may be
+    //   relaxed to `&T` and `&unsafe T` tightened to `&T` or `&checked T`.
+    let is_safety_or_escape_error = message_lower.contains("use-after-free")
+        || message_lower.contains("use after free")
+        || message_lower.contains("dangling")
+        || message_lower.contains("escape")
+        || message_lower.contains("outlive")
+        || message_lower.contains("double-free")
+        || message_lower.contains("double free");
     if message.contains("CBGR")
         || message_lower.contains("reference tier")
-        || message_lower.contains("use-after-free")
+        || is_safety_or_escape_error
     {
         if let Some(expr_text) = slice_range(document, diagnostic.range) {
             let trimmed = expr_text.trim();
-            if !trimmed.is_empty() {
-                let replacement = if let Some(rest) = trimmed.strip_prefix("&mut ") {
-                    format!("&checked mut {rest}")
+            if !trimmed.is_empty() && trimmed.starts_with('&') {
+                let mut suggestions: Vec<(&'static str, String)> = Vec::new();
+                if let Some(rest) = trimmed.strip_prefix("&checked mut ") {
+                    suggestions.push((
+                        "Use CBGR-managed reference (&mut T)",
+                        format!("&mut {}", rest.trim_start()),
+                    ));
+                } else if let Some(rest) = trimmed.strip_prefix("&checked ") {
+                    suggestions.push((
+                        "Use CBGR-managed reference (&T)",
+                        format!("&{}", rest.trim_start()),
+                    ));
                 } else if let Some(rest) = trimmed.strip_prefix("&unsafe mut ") {
-                    format!("&checked mut {rest}")
+                    suggestions.push((
+                        "Use CBGR-managed reference (&mut T)",
+                        format!("&mut {}", rest.trim_start()),
+                    ));
+                    if !is_safety_or_escape_error {
+                        suggestions.push((
+                            "Convert to checked reference (&checked T)",
+                            format!("&checked mut {}", rest.trim_start()),
+                        ));
+                    }
                 } else if let Some(rest) = trimmed.strip_prefix("&unsafe ") {
-                    format!("&checked {rest}")
-                } else if trimmed.starts_with("&checked ") {
-                    trimmed.to_string()
-                } else if let Some(rest) = trimmed.strip_prefix('&') {
-                    format!("&checked {rest}")
-                } else {
-                    format!("&checked {trimmed}")
-                };
-                if replacement != trimmed {
+                    suggestions.push((
+                        "Use CBGR-managed reference (&T)",
+                        format!("&{}", rest.trim_start()),
+                    ));
+                    if !is_safety_or_escape_error {
+                        suggestions.push((
+                            "Convert to checked reference (&checked T)",
+                            format!("&checked {}", rest.trim_start()),
+                        ));
+                    }
+                } else if !is_safety_or_escape_error {
+                    let replacement = if let Some(rest) = trimmed.strip_prefix("&mut ") {
+                        format!("&checked mut {}", rest.trim_start())
+                    } else if let Some(rest) = trimmed.strip_prefix('&') {
+                        format!("&checked {}", rest.trim_start())
+                    } else {
+                        trimmed.to_string()
+                    };
+                    if replacement != trimmed {
+                        suggestions.push((
+                            "Convert to checked reference (&checked T)",
+                            replacement,
+                        ));
+                    }
+                }
+
+                for (title, replacement) in suggestions {
                     let edit = single_file_edit(
                         uri,
                         vec![TextEdit {
@@ -201,7 +257,7 @@ fn add_diagnostic_quick_fixes(
                         }],
                     );
                     actions.push(CodeActionOrCommand::CodeAction(CodeAction {
-                        title: "Convert to checked reference (&checked T)".to_string(),
+                        title: title.to_string(),
                         kind: Some(CodeActionKind::QUICKFIX),
                         diagnostics: Some(vec![diagnostic.clone()]),
                         edit: Some(edit),
@@ -744,7 +800,8 @@ fn extract_violated_constraint(message: &str) -> String {
 /// Check if a range is valid for function extraction
 pub fn is_valid_extraction_range(_document: &DocumentState, range: Range) -> bool {
     // Simple check: must span multiple lines or be a complex expression
-    range.start.line < range.end.line || range.end.character - range.start.character > 20
+    range.start.line < range.end.line
+        || range.end.character.saturating_sub(range.start.character) > 20
 }
 
 /// Create an "extract function" refactoring action with full semantic analysis
@@ -755,10 +812,8 @@ fn create_extract_function_action(
 ) -> CodeActionOrCommand {
     let mut changes = std::collections::HashMap::new();
 
-    // Extract the selected code from the document
-    let start_offset = document.position_to_offset(range.start) as usize;
-    let end_offset = document.position_to_offset(range.end) as usize;
-    let extracted_code = document.text[start_offset..end_offset].to_string();
+    // Extract the selected code from the document (UTF-16 and char-boundary safe)
+    let extracted_code = slice_range(document, range).unwrap_or("").to_string();
 
     // Analyze the extracted code to determine:
     // 1. Free variables (need to be parameters)
@@ -1257,7 +1312,7 @@ fn format_refinement_predicate(expr: &verum_ast::Expr) -> String {
                 _ => None,
             })
             .collect::<Vec<_>>()
-            .join("::"),
+            .join("."),
         verum_ast::ExprKind::Call { func, args, .. } => {
             let args_str: Vec<String> = args.iter().map(format_refinement_predicate).collect();
             format!(
@@ -1292,7 +1347,7 @@ fn format_expr_simple(expr: &verum_ast::Expr) -> String {
                 _ => None,
             })
             .collect::<Vec<_>>()
-            .join("::"),
+            .join("."),
         verum_ast::ExprKind::Binary { left, op, right } => {
             let op_str = match op {
                 verum_ast::expr::BinOp::Add => "+",
@@ -1356,10 +1411,9 @@ fn infer_expression_type(expr: &str) -> String {
 
     // Check for string/text literals
     if (trimmed.starts_with('"') && trimmed.ends_with('"'))
-        || trimmed.starts_with("text!")
+        || trimmed.starts_with("f\"")
         || trimmed.starts_with("t\"")
         || trimmed.contains(".to_text()")
-        || trimmed.contains(".to_string()")
     {
         return "Text".to_string();
     }
@@ -1425,7 +1479,7 @@ fn infer_expression_type(expr: &str) -> String {
     }
 
     // Check for collection types
-    if trimmed.starts_with("List::") || trimmed.starts_with("list![") || trimmed.starts_with('[') {
+    if trimmed.starts_with("List.") || trimmed.starts_with('[') {
         // Try to infer element type
         if let Some(element_type) = infer_collection_element_type(trimmed, '[', ']') {
             return format!("List<{}>", element_type);
@@ -1433,7 +1487,7 @@ fn infer_expression_type(expr: &str) -> String {
         return "List<_>".to_string();
     }
 
-    if trimmed.starts_with("Map::") || trimmed.starts_with("map!{") || trimmed.starts_with('{') {
+    if trimmed.starts_with("Map.") || trimmed.starts_with('{') {
         // Try to infer key/value types
         if let Some((key_type, val_type)) = infer_map_types(trimmed) {
             return format!("Map<{}, {}>", key_type, val_type);
@@ -1441,17 +1495,17 @@ fn infer_expression_type(expr: &str) -> String {
         return "Map<_, _>".to_string();
     }
 
-    if trimmed.starts_with("Set::") || trimmed.starts_with("set![") {
+    if trimmed.starts_with("Set.") {
         return "Set<_>".to_string();
     }
 
     // Check for option/maybe types
-    if trimmed.starts_with("Maybe::Some(")
+    if trimmed.starts_with("Maybe.Some(")
         || trimmed.starts_with("Some(")
         || trimmed == "None"
-        || trimmed == "Maybe::None"
+        || trimmed == "Maybe.None"
     {
-        if trimmed.starts_with("Some(") || trimmed.starts_with("Maybe::Some(") {
+        if trimmed.starts_with("Some(") || trimmed.starts_with("Maybe.Some(") {
             // Extract inner type
             if let Some(inner) = extract_constructor_arg(trimmed, "Some(") {
                 let inner_type = infer_expression_type(inner);
@@ -1462,9 +1516,9 @@ fn infer_expression_type(expr: &str) -> String {
     }
 
     // Check for result types
-    if trimmed.starts_with("Result::Ok(")
+    if trimmed.starts_with("Result.Ok(")
         || trimmed.starts_with("Ok(")
-        || trimmed.starts_with("Result::Err(")
+        || trimmed.starts_with("Result.Err(")
         || trimmed.starts_with("Err(")
     {
         return "Result<_, _>".to_string();
@@ -1619,7 +1673,7 @@ fn split_top_level(s: &str, delimiter: char) -> Vec<&str> {
             ')' | ']' | '}' | '>' => depth -= 1,
             c if c == delimiter && depth == 0 => {
                 parts.push(&s[last_split..i]);
-                last_split = i + 1;
+                last_split = i + c.len_utf8();
             }
             _ => {}
         }
