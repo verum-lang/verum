@@ -215,7 +215,9 @@ impl AstSink {
         for child in node.children() {
             match child {
                 SyntaxElement::Token(token) => match token.kind() {
-                    SyntaxKind::PUB_KW => visibility = Visibility::Public,
+                    kind if Self::visibility_from_token(kind).is_some() => {
+                        visibility = Self::visibility_from_token(kind).unwrap();
+                    }
                     SyntaxKind::ASYNC_KW => is_async = true,
                     SyntaxKind::META_KW => is_meta = true,
                     SyntaxKind::PURE_KW => is_pure = true,
@@ -233,6 +235,9 @@ impl AstSink {
                 },
                 SyntaxElement::Node(child_node) => {
                     match child_node.kind() {
+                        SyntaxKind::VISIBILITY => {
+                            visibility = self.convert_visibility(&child_node);
+                        }
                         SyntaxKind::GENERIC_PARAMS => {
                             generics = self.convert_generic_params(&child_node);
                         }
@@ -343,7 +348,9 @@ impl AstSink {
         for child in node.children() {
             match child {
                 SyntaxElement::Token(token) => match token.kind() {
-                    SyntaxKind::PUB_KW | SyntaxKind::PUBLIC_KW => visibility = Visibility::Public,
+                    kind if Self::visibility_from_token(kind).is_some() => {
+                        visibility = Self::visibility_from_token(kind).unwrap();
+                    }
                     SyntaxKind::AFFINE_KW => {
                         resource_modifier = Maybe::Some(verum_ast::ResourceModifier::Affine);
                     }
@@ -359,6 +366,9 @@ impl AstSink {
                 },
                 SyntaxElement::Node(child_node) => {
                     match child_node.kind() {
+                        SyntaxKind::VISIBILITY => {
+                            visibility = self.convert_visibility(&child_node);
+                        }
                         SyntaxKind::GENERIC_PARAMS => {
                             generics = self.convert_generic_params(&child_node);
                         }
@@ -881,30 +891,51 @@ impl AstSink {
         let mut pattern = None;
         let mut ty = Maybe::None;
         let mut init = Maybe::None;
+        let mut seen_colon = false;
+        let mut seen_eq = false;
 
-        for child in node.child_nodes() {
-            match child.kind() {
-                SyntaxKind::IDENT_PAT
-                | SyntaxKind::TUPLE_PAT
-                | SyntaxKind::RECORD_PAT
-                | SyntaxKind::WILDCARD_PAT => {
-                    if pattern.is_none() {
-                        pattern = self.convert_pattern(&child);
+        for child in node.children() {
+            match child {
+                SyntaxElement::Token(token) => match token.kind() {
+                    SyntaxKind::COLON => seen_colon = true,
+                    SyntaxKind::EQ => seen_eq = true,
+                    _ => {}
+                },
+                SyntaxElement::Node(child_node) => match child_node.kind() {
+                    SyntaxKind::IDENT_PAT
+                    | SyntaxKind::TUPLE_PAT
+                    | SyntaxKind::RECORD_PAT
+                    | SyntaxKind::WILDCARD_PAT
+                        if pattern.is_none() =>
+                    {
+                        pattern = self.convert_pattern(&child_node);
                     }
-                }
-                kind if kind.can_start_type() && ty.is_none() => {
-                    ty = self
-                        .convert_type(&child)
-                        .map(Maybe::Some)
-                        .unwrap_or(Maybe::None);
-                }
-                kind if kind.can_start_expr() && pattern.is_some() => {
-                    init = self
-                        .convert_expr(&child)
-                        .map(Maybe::Some)
-                        .unwrap_or(Maybe::None);
-                }
-                _ => {}
+                    _ if seen_colon && !seen_eq && ty.is_none() => {
+                        ty = self
+                            .convert_type(&child_node)
+                            .map(Maybe::Some)
+                            .unwrap_or(Maybe::None);
+                    }
+                    _ if seen_eq && init.is_none() => {
+                        init = self
+                            .convert_expr(&child_node)
+                            .map(Maybe::Some)
+                            .unwrap_or(Maybe::None);
+                    }
+                    kind if kind.can_start_type() && ty.is_none() => {
+                        ty = self
+                            .convert_type(&child_node)
+                            .map(Maybe::Some)
+                            .unwrap_or(Maybe::None);
+                    }
+                    kind if kind.can_start_expr() && pattern.is_some() && init.is_none() => {
+                        init = self
+                            .convert_expr(&child_node)
+                            .map(Maybe::Some)
+                            .unwrap_or(Maybe::None);
+                    }
+                    _ => {}
+                },
             }
         }
 
@@ -1187,12 +1218,77 @@ impl AstSink {
             SyntaxKind::GT_EQ => Some(BinOp::Ge),
             SyntaxKind::AMP_AMP => Some(BinOp::And),
             SyntaxKind::PIPE_PIPE => Some(BinOp::Or),
+            SyntaxKind::IMPLIES_KW => Some(BinOp::Imply),
+            SyntaxKind::IFF => Some(BinOp::Iff),
             SyntaxKind::AMP => Some(BinOp::BitAnd),
             SyntaxKind::PIPE => Some(BinOp::BitOr),
             SyntaxKind::CARET => Some(BinOp::BitXor),
             SyntaxKind::LT_LT => Some(BinOp::Shl),
             SyntaxKind::GT_GT => Some(BinOp::Shr),
             _ => None,
+        }
+    }
+
+    /// Map a standalone visibility keyword token to [`Visibility`].
+    fn visibility_from_token(kind: SyntaxKind) -> Option<Visibility> {
+        match kind {
+            SyntaxKind::PUB_KW | SyntaxKind::PUBLIC_KW => Some(Visibility::Public),
+            SyntaxKind::INTERNAL_KW => Some(Visibility::Internal),
+            SyntaxKind::PROTECTED_KW => Some(Visibility::Protected),
+            SyntaxKind::PRIVATE_KW => Some(Visibility::Private),
+            _ => None,
+        }
+    }
+
+    /// Convert a `SyntaxKind::VISIBILITY` CST node to an AST [`Visibility`].
+    ///
+    /// Handles all forms in `grammar/verum.ebnf`:
+    /// `public`, `pub`, `public(cog)`, `public(crate)`, `public(super)`,
+    /// `public(in path)`, `internal`, `protected`, and `private`.
+    fn convert_visibility(&mut self, node: &SyntaxNode) -> Visibility {
+        let mut has_pub = false;
+        let mut has_lparen = false;
+        let mut has_cog = false;
+        let mut has_super = false;
+        let mut has_in = false;
+        let mut restriction_path = None;
+
+        for child in node.children() {
+            match child {
+                SyntaxElement::Token(token) => match token.kind() {
+                    SyntaxKind::PUB_KW | SyntaxKind::PUBLIC_KW => has_pub = true,
+                    SyntaxKind::INTERNAL_KW => return Visibility::Internal,
+                    SyntaxKind::PROTECTED_KW => return Visibility::Protected,
+                    SyntaxKind::PRIVATE_KW => return Visibility::Private,
+                    SyntaxKind::L_PAREN => has_lparen = true,
+                    SyntaxKind::COG_KW => has_cog = true,
+                    SyntaxKind::SUPER_KW => has_super = true,
+                    SyntaxKind::IN_KW => has_in = true,
+                    _ => {}
+                },
+                SyntaxElement::Node(child_node) => {
+                    if child_node.kind() == SyntaxKind::PATH {
+                        restriction_path = self.convert_path(&child_node);
+                    }
+                }
+            }
+        }
+
+        if has_pub {
+            if has_lparen {
+                if has_in {
+                    if let Some(path) = restriction_path {
+                        return Visibility::PublicIn(path);
+                    }
+                } else if has_cog {
+                    return Visibility::PublicCrate;
+                } else if has_super {
+                    return Visibility::PublicSuper;
+                }
+            }
+            Visibility::Public
+        } else {
+            Visibility::Private
         }
     }
 
@@ -1397,7 +1493,9 @@ impl AstSink {
         for child in node.children() {
             match child {
                 SyntaxElement::Token(token) => match token.kind() {
-                    SyntaxKind::PUB_KW => visibility = Visibility::Public,
+                    kind if Self::visibility_from_token(kind).is_some() => {
+                        visibility = Self::visibility_from_token(kind).unwrap();
+                    }
                     SyntaxKind::CONTEXT_KW => is_context = true,
                     SyntaxKind::IDENT => {
                         if name.is_none() {
@@ -1409,6 +1507,9 @@ impl AstSink {
                 },
                 SyntaxElement::Node(child_node) => {
                     match child_node.kind() {
+                        SyntaxKind::VISIBILITY => {
+                            visibility = self.convert_visibility(&child_node);
+                        }
                         SyntaxKind::GENERIC_PARAMS => {
                             generics = self.convert_generic_params(&child_node);
                         }
@@ -1792,10 +1893,16 @@ impl AstSink {
 
         // First pass: collect modifiers
         for child in node.children() {
-            if let SyntaxElement::Token(token) = child {
-                if token.kind() == SyntaxKind::PUB_KW {
-                    visibility = Visibility::Public;
+            match child {
+                SyntaxElement::Token(token) => {
+                    if let Some(vis) = Self::visibility_from_token(token.kind()) {
+                        visibility = vis;
+                    }
                 }
+                SyntaxElement::Node(child_node) if child_node.kind() == SyntaxKind::VISIBILITY => {
+                    visibility = self.convert_visibility(&child_node);
+                }
+                _ => {}
             }
         }
 
@@ -1941,7 +2048,9 @@ impl AstSink {
             match child {
                 SyntaxElement::Token(token) => {
                     match token.kind() {
-                        SyntaxKind::PUB_KW => visibility = Visibility::Public,
+                        kind if Self::visibility_from_token(kind).is_some() => {
+                            visibility = Self::visibility_from_token(kind).unwrap();
+                        }
                         // Check for alias after 'as' keyword
                         SyntaxKind::IDENT => {
                             // This could be the alias (after 'as')
@@ -1952,6 +2061,9 @@ impl AstSink {
                 }
                 SyntaxElement::Node(child_node) => {
                     match child_node.kind() {
+                        SyntaxKind::VISIBILITY => {
+                            visibility = self.convert_visibility(&child_node);
+                        }
                         SyntaxKind::MOUNT_TREE => {
                             tree = self.convert_mount_tree(&child_node);
                         }
@@ -2144,7 +2256,9 @@ impl AstSink {
         for child in node.children() {
             match child {
                 SyntaxElement::Token(token) => match token.kind() {
-                    SyntaxKind::PUB_KW => visibility = Visibility::Public,
+                    kind if Self::visibility_from_token(kind).is_some() => {
+                        visibility = Self::visibility_from_token(kind).unwrap();
+                    }
                     SyntaxKind::IDENT if name.is_none() => {
                         name = Some(self.token_to_ident(&token));
                     }
@@ -2153,7 +2267,9 @@ impl AstSink {
                     _ => {}
                 },
                 SyntaxElement::Node(child_node) => {
-                    if seen_colon && !seen_eq && ty.is_none() {
+                    if child_node.kind() == SyntaxKind::VISIBILITY {
+                        visibility = self.convert_visibility(&child_node);
+                    } else if seen_colon && !seen_eq && ty.is_none() {
                         // Type comes after colon, before equals
                         if child_node.kind().can_start_type() {
                             ty = self.convert_type(&child_node);
@@ -2204,7 +2320,9 @@ impl AstSink {
         for child in node.children() {
             match child {
                 SyntaxElement::Token(token) => match token.kind() {
-                    SyntaxKind::PUB_KW => visibility = Visibility::Public,
+                    kind if Self::visibility_from_token(kind).is_some() => {
+                        visibility = Self::visibility_from_token(kind).unwrap();
+                    }
                     SyntaxKind::MUT_KW => is_mut = true,
                     SyntaxKind::IDENT if name.is_none() => {
                         name = Some(self.token_to_ident(&token));
@@ -2214,7 +2332,9 @@ impl AstSink {
                     _ => {}
                 },
                 SyntaxElement::Node(child_node) => {
-                    if seen_colon && !seen_eq && ty.is_none() {
+                    if child_node.kind() == SyntaxKind::VISIBILITY {
+                        visibility = self.convert_visibility(&child_node);
+                    } else if seen_colon && !seen_eq && ty.is_none() {
                         // Type comes after colon, before equals
                         if child_node.kind().can_start_type() {
                             ty = self.convert_type(&child_node);
@@ -2265,7 +2385,9 @@ impl AstSink {
         for child in node.children() {
             match child {
                 SyntaxElement::Token(token) => match token.kind() {
-                    SyntaxKind::PUB_KW => visibility = Visibility::Public,
+                    kind if Self::visibility_from_token(kind).is_some() => {
+                        visibility = Self::visibility_from_token(kind).unwrap();
+                    }
                     SyntaxKind::ASYNC_KW => is_async = true,
                     SyntaxKind::IDENT if name.is_none() => {
                         name = Some(self.token_to_ident(&token));
@@ -2274,6 +2396,9 @@ impl AstSink {
                 },
                 SyntaxElement::Node(child_node) => {
                     match child_node.kind() {
+                        SyntaxKind::VISIBILITY => {
+                            visibility = self.convert_visibility(&child_node);
+                        }
                         SyntaxKind::GENERIC_PARAMS => {
                             generics = self.convert_generic_params(&child_node);
                         }
@@ -2336,7 +2461,9 @@ impl AstSink {
         for child in node.children() {
             match child {
                 SyntaxElement::Token(token) => match token.kind() {
-                    SyntaxKind::PUB_KW => visibility = Visibility::Public,
+                    kind if Self::visibility_from_token(kind).is_some() => {
+                        visibility = Self::visibility_from_token(kind).unwrap();
+                    }
                     SyntaxKind::IDENT if name.is_none() => {
                         name = Some(self.token_to_ident(&token));
                     }
@@ -2344,6 +2471,9 @@ impl AstSink {
                 },
                 SyntaxElement::Node(child_node) => {
                     match child_node.kind() {
+                        SyntaxKind::VISIBILITY => {
+                            visibility = self.convert_visibility(&child_node);
+                        }
                         // Module body contains items
                         kind if kind.can_start_item() => {
                             let item_list = items.unwrap_or_else(List::new);
@@ -2784,8 +2914,8 @@ impl AstSink {
             for elem in child.children() {
                 match elem {
                     SyntaxElement::Token(token) => match token.kind() {
-                        SyntaxKind::PUB_KW => {
-                            visibility = Visibility::Public;
+                        kind if Self::visibility_from_token(kind).is_some() => {
+                            visibility = Self::visibility_from_token(kind).unwrap();
                         }
                         SyntaxKind::IDENT => {
                             if field_name.is_none() {
@@ -2795,6 +2925,9 @@ impl AstSink {
                         _ => {}
                     },
                     SyntaxElement::Node(child_node) => match child_node.kind() {
+                        SyntaxKind::VISIBILITY => {
+                            visibility = self.convert_visibility(&child_node);
+                        }
                         // Explicit type node kinds that EventBasedParser emits
                         SyntaxKind::PATH_TYPE
                         | SyntaxKind::REFERENCE_TYPE
@@ -2849,10 +2982,14 @@ impl AstSink {
             for elem in child.children() {
                 match elem {
                     SyntaxElement::Token(token) => {
-                        // Variant names can be IDENT, NONE_KW, or SOME_KW
+                        // Variant names can be IDENT, NONE_KW, SOME_KW, OK_KW, or ERR_KW
                         if matches!(
                             token.kind(),
-                            SyntaxKind::IDENT | SyntaxKind::NONE_KW | SyntaxKind::SOME_KW
+                            SyntaxKind::IDENT
+                                | SyntaxKind::NONE_KW
+                                | SyntaxKind::SOME_KW
+                                | SyntaxKind::OK_KW
+                                | SyntaxKind::ERR_KW
                         ) && variant_name.is_none()
                         {
                             variant_name = Some(self.token_to_ident(&token));

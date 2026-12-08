@@ -6,11 +6,11 @@ import { searchKeymap, highlightSelectionMatches, searchPanelOpen, closeSearchPa
 import { autocompletion, completionKeymap, snippet, startCompletion } from '@codemirror/autocomplete';
 import { StreamLanguage, syntaxHighlighting, HighlightStyle, bracketMatching, indentOnInput } from '@codemirror/language';
 import { tags } from '@lezer/highlight';
-import { translations } from './translations';
-import { currentLocale, m, t } from './i18n';
-import { renderDiagnosticTooltip, languageRequest, sameRevision, positionAt, rangeOffsets, textEditChanges, type DocumentRevision, type Diagnostic, type Range } from './language';
-import { editFileText } from './source';
-import { renderHoverContent } from './hover-content';
+import { translations } from './translations.ts';
+import { currentLocale, m, t } from './i18n.ts';
+import { renderDiagnosticTooltip, languageRequest, sameRevision, positionAt, rangeOffsets, textEditChanges, type DocumentRevision, type Diagnostic, type Range } from './language.ts';
+import { editFileText } from './source.ts';
+import { renderHoverContent } from './hover-content.ts';
 
 type Location = { uri: string; range: Range };
 type LanguageHooks = {
@@ -22,7 +22,24 @@ type LanguageHooks = {
 };
 type CompletionItem = { label: string; detail?: string; insertText?: string; insertTextFormat?: number; textEdit?: { range: Range; newText: string }; additionalTextEdits?: unknown[] };
 
-const keywords = new Set('let fn is type implement mount module cog pub public return if else match for while loop break continue async await spawn select using provide with mut const pure unsafe where theorem lemma axiom proof by forall exists invariant requires ensures decreases'.split(' '));
+// Canonical Verum keyword set per grammar/verum.ebnf (no Rust keywords such as pub/struct/enum/impl/trait/use/crate).
+export const VERUM_KEYWORDS: ReadonlySet<string> = new Set([
+  // Core reserved & primary
+  'let', 'fn', 'is', 'type', 'where', 'using',
+  // Control flow
+  'if', 'else', 'match', 'return', 'for', 'while', 'loop', 'break', 'continue',
+  // Async, structured concurrency & error handling
+  'async', 'await', 'spawn', 'select', 'nursery', 'defer', 'errdefer', 'try', 'throw', 'throws', 'recover', 'finally', 'yield',
+  // Visibility & modifiers (Verum uses `public`, not Rust's `pub`)
+  'public', 'internal', 'protected', 'private', 'mut', 'const', 'static', 'volatile', 'unsafe', 'pure', 'meta', 'affine', 'linear', 'checked', 'ref', 'move',
+  // Modules, protocols, contexts & FFI
+  'module', 'mount', 'implement', 'protocol', 'extends', 'context', 'provide', 'inject', 'layer', 'ffi', 'extern', 'self', 'super', 'cog',
+  // Metaprogramming & type constructs
+  'quote', 'stage', 'lift', 'stream', 'tensor', 'set', 'gen', 'as', 'in', 'with', 'unknown', 'typeof', 'view', 'pattern', 'some', 'inductive', 'coinductive', 'cofix',
+  // Verification & formal proofs
+  'theorem', 'lemma', 'axiom', 'corollary', 'proof', 'calc', 'have', 'show', 'suffices', 'obtain', 'by', 'qed', 'induction', 'cases', 'contradiction', 'forall', 'exists', 'implies', 'invariant', 'requires', 'ensures', 'decreases', 'result',
+]);
+const keywords = VERUM_KEYWORDS;
 // Lexical coloring only. Compiler diagnostics and semantic claims come from Verum.
 const verum = StreamLanguage.define({
   startState: () => ({ commentDepth: 0 }),

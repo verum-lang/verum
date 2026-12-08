@@ -321,7 +321,9 @@ pub enum SyntaxKind {
     /// `_`
     UNDERSCORE = 201,
 
-    // === Operators (210-239) ===
+    // === Operators (209-234) ===
+    /// `<->` biconditional / if-and-only-if operator (formal proofs & contracts)
+    IFF = 209,
     /// `+`
     PLUS = 210,
     /// `-`
@@ -1109,6 +1111,7 @@ impl SyntaxKind {
             SyntaxKind::QUESTION_QUESTION => "??",
             SyntaxKind::QUESTION_QUESTION_BANG => "??!",
             SyntaxKind::UNDERSCORE => "_",
+            SyntaxKind::IFF => "<->",
             SyntaxKind::PLUS => "+",
             SyntaxKind::MINUS => "-",
             SyntaxKind::STAR => "*",

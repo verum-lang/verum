@@ -38,7 +38,7 @@ use crate::ParseError;
 use crate::RecursiveParser;
 use crate::recovery::{
     EventRecovery, Recoverable, RecoveryResult, RecoverySet, recovery_sets,
-    token_kind_to_syntax_kind as recovery_token_to_syntax,
+    token_kind_to_syntax_kind,
 };
 
 /// Result of lossless parsing - includes both AST and syntax tree.
@@ -525,11 +525,19 @@ impl EventBasedParser {
 
         match &token.token.kind {
             // Visibility modifier - look ahead to determine item type
-            TokenKind::Pub | TokenKind::Public => {
+            TokenKind::Pub
+            | TokenKind::Public
+            | TokenKind::Internal
+            | TokenKind::Protected
+            | TokenKind::Private => {
                 self.parse_item_with_visibility(source, tokens, start_pos, builder)
             }
             // Function modifiers - look ahead to determine if it's a function
-            TokenKind::Async | TokenKind::Pure | TokenKind::Meta | TokenKind::Unsafe => {
+            TokenKind::Async
+            | TokenKind::Pure
+            | TokenKind::Meta
+            | TokenKind::Unsafe
+            | TokenKind::Cofix => {
                 self.parse_item_with_modifiers(source, tokens, start_pos, builder)
             }
             // Function definition
@@ -576,7 +584,219 @@ impl EventBasedParser {
         }
     }
 
-    /// Parse an item that starts with a visibility modifier (pub).
+    /// Return the token index immediately following a visibility modifier
+    /// (including any `(cog)` / `(crate)` / `(super)` / `(in path)` restriction),
+    /// or `start_pos` if no visibility modifier starts at `start_pos`.
+    ///
+    /// Grammar (`grammar/verum.ebnf`):
+    /// ```text
+    /// visibility             = ( 'public' | 'pub' ) , [ visibility_restriction ]
+    ///                        | 'internal' | 'protected' | 'private' | epsilon ;
+    /// visibility_restriction = '(' , ( 'cog' | crate_alias | 'super' | 'in' , path ) , ')' ;
+    /// ```
+    fn skip_visibility(
+        &self,
+        tokens: &[&RichToken],
+        start_pos: usize,
+        allow_field_colon_disambig: bool,
+    ) -> usize {
+        if start_pos >= tokens.len() {
+            return start_pos;
+        }
+        match &tokens[start_pos].token.kind {
+            TokenKind::Public | TokenKind::Pub => {
+                let mut pos = start_pos + 1;
+                if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::LParen) {
+                    pos += 1;
+                    let mut depth = 1usize;
+                    while pos < tokens.len() && depth > 0 {
+                        match &tokens[pos].token.kind {
+                            TokenKind::LParen => depth += 1,
+                            TokenKind::RParen => depth -= 1,
+                            TokenKind::LBrace | TokenKind::Semicolon | TokenKind::Eof => break,
+                            _ => {}
+                        }
+                        pos += 1;
+                    }
+                }
+                pos
+            }
+            TokenKind::Internal | TokenKind::Protected => {
+                if allow_field_colon_disambig
+                    && start_pos + 1 < tokens.len()
+                    && matches!(tokens[start_pos + 1].token.kind, TokenKind::Colon)
+                {
+                    start_pos
+                } else {
+                    start_pos + 1
+                }
+            }
+            TokenKind::Private => start_pos + 1,
+            _ => start_pos,
+        }
+    }
+
+    /// Parse an optional visibility modifier into a `SyntaxKind::VISIBILITY` node.
+    ///
+    /// Implements the full `visibility` production in `grammar/verum.ebnf`:
+    /// `public`, `pub`, `public(cog)`, `public(crate)`, `public(super)`,
+    /// `public(in path)`, `internal`, `protected`, and `private`.
+    fn parse_visibility_events(
+        &self,
+        tokens: &[&RichToken],
+        start_pos: usize,
+        builder: &mut EventBuilder,
+        allow_field_colon_disambig: bool,
+    ) -> (usize, bool) {
+        if start_pos >= tokens.len() {
+            return (start_pos, false);
+        }
+
+        let mut pos = start_pos;
+        match &tokens[pos].token.kind {
+            TokenKind::Public | TokenKind::Pub => {
+                let vis_marker = builder.start();
+                builder.token(token_kind_to_syntax_kind(&tokens[pos].token.kind));
+                pos += 1;
+
+                // Optional visibility_restriction: '(' ( 'cog' | 'crate' | 'super' | 'in' path ) ')'
+                if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::LParen) {
+                    builder.token(SyntaxKind::L_PAREN);
+                    pos += 1;
+
+                    if pos < tokens.len() {
+                        match &tokens[pos].token.kind {
+                            TokenKind::Cog | TokenKind::Super => {
+                                builder.token(token_kind_to_syntax_kind(&tokens[pos].token.kind));
+                                pos += 1;
+                            }
+                            TokenKind::In => {
+                                builder.token(SyntaxKind::IN_KW);
+                                pos += 1;
+                                let path_marker = builder.start();
+                                let mut parsed_segment = false;
+
+                                if pos < tokens.len()
+                                    && matches!(tokens[pos].token.kind, TokenKind::Dot)
+                                {
+                                    builder.token(SyntaxKind::DOT);
+                                    pos += 1;
+                                }
+
+                                while pos < tokens.len() {
+                                    match &tokens[pos].token.kind {
+                                        TokenKind::Ident(_)
+                                        | TokenKind::SelfValue
+                                        | TokenKind::Super
+                                        | TokenKind::Cog => {
+                                            builder.token(token_kind_to_syntax_kind(
+                                                &tokens[pos].token.kind,
+                                            ));
+                                            pos += 1;
+                                            parsed_segment = true;
+                                            if pos < tokens.len()
+                                                && matches!(
+                                                    tokens[pos].token.kind,
+                                                    TokenKind::Dot | TokenKind::ColonColon
+                                                )
+                                            {
+                                                builder.token(token_kind_to_syntax_kind(
+                                                    &tokens[pos].token.kind,
+                                                ));
+                                                pos += 1;
+                                            } else {
+                                                break;
+                                            }
+                                        }
+                                        _ => break,
+                                    }
+                                }
+
+                                if parsed_segment {
+                                    path_marker.complete(builder, SyntaxKind::PATH);
+                                } else {
+                                    path_marker.abandon(builder);
+                                    builder.error(
+                                        "expected module path after 'in' in visibility restriction",
+                                    );
+                                }
+                            }
+                            TokenKind::RParen => {
+                                builder.error(
+                                    "expected 'cog', 'super', or 'in path' in visibility restriction",
+                                );
+                            }
+                            _ => {
+                                builder.error(
+                                    "expected 'cog', 'super', or 'in path' in visibility restriction",
+                                );
+                                while pos < tokens.len()
+                                    && !matches!(
+                                        tokens[pos].token.kind,
+                                        TokenKind::RParen
+                                            | TokenKind::LBrace
+                                            | TokenKind::Semicolon
+                                            | TokenKind::Eof
+                                    )
+                                {
+                                    builder
+                                        .token(token_kind_to_syntax_kind(&tokens[pos].token.kind));
+                                    pos += 1;
+                                }
+                            }
+                        }
+                    }
+
+                    while pos < tokens.len()
+                        && !matches!(
+                            tokens[pos].token.kind,
+                            TokenKind::RParen
+                                | TokenKind::LBrace
+                                | TokenKind::Semicolon
+                                | TokenKind::Eof
+                        )
+                    {
+                        builder.error("unexpected token in visibility restriction");
+                        builder.token(token_kind_to_syntax_kind(&tokens[pos].token.kind));
+                        pos += 1;
+                    }
+
+                    if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::RParen) {
+                        builder.token(SyntaxKind::R_PAREN);
+                        pos += 1;
+                    } else {
+                        builder.error("expected ')' to close visibility restriction");
+                    }
+                }
+
+                vis_marker.complete(builder, SyntaxKind::VISIBILITY);
+                (pos, true)
+            }
+            TokenKind::Internal | TokenKind::Protected => {
+                if allow_field_colon_disambig
+                    && pos + 1 < tokens.len()
+                    && matches!(tokens[pos + 1].token.kind, TokenKind::Colon)
+                {
+                    return (start_pos, false);
+                }
+                let vis_marker = builder.start();
+                builder.token(token_kind_to_syntax_kind(&tokens[pos].token.kind));
+                pos += 1;
+                vis_marker.complete(builder, SyntaxKind::VISIBILITY);
+                (pos, true)
+            }
+            TokenKind::Private => {
+                let vis_marker = builder.start();
+                builder.token(SyntaxKind::PRIVATE_KW);
+                pos += 1;
+                vis_marker.complete(builder, SyntaxKind::VISIBILITY);
+                (pos, true)
+            }
+            _ => (start_pos, false),
+        }
+    }
+
+    /// Parse an item that starts with a visibility modifier.
     fn parse_item_with_visibility(
         &self,
         source: &str,
@@ -584,18 +804,8 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
-        let pos = start_pos;
-
-        // Look ahead to find the actual item
-        if pos >= tokens.len()
-            || !matches!(tokens[pos].token.kind, TokenKind::Pub | TokenKind::Public)
-        {
-            return (start_pos, false);
-        }
-
-        // Peek at what follows pub
-        let next_pos = pos + 1;
-        if next_pos >= tokens.len() {
+        let next_pos = self.skip_visibility(tokens, start_pos, false);
+        if next_pos == start_pos || next_pos >= tokens.len() {
             return (start_pos, false);
         }
 
@@ -604,16 +814,18 @@ impl EventBasedParser {
             | TokenKind::Async
             | TokenKind::Pure
             | TokenKind::Meta
-            | TokenKind::Unsafe => self.parse_fn_def_events(source, tokens, pos, builder),
-            TokenKind::Type => self.parse_type_def_events(source, tokens, pos, builder),
-            TokenKind::Const => self.parse_const_def_events(tokens, pos, builder),
-            TokenKind::Static => self.parse_static_def_events(tokens, pos, builder),
-            TokenKind::Implement => self.parse_impl_block_events(source, tokens, pos, builder),
+            | TokenKind::Unsafe
+            | TokenKind::Cofix => self.parse_fn_def_events(source, tokens, start_pos, builder),
+            TokenKind::Type => self.parse_type_def_events(source, tokens, start_pos, builder),
+            TokenKind::Const => self.parse_const_def_events(tokens, start_pos, builder),
+            TokenKind::Static => self.parse_static_def_events(tokens, start_pos, builder),
+            TokenKind::Implement => self.parse_impl_block_events(source, tokens, start_pos, builder),
+            TokenKind::Using => self.parse_using_stmt_events(source, tokens, start_pos, builder),
             _ => (start_pos, false),
         }
     }
 
-    /// Parse an item that starts with function modifiers (async, pure, meta, unsafe).
+    /// Parse an item that starts with function modifiers (async, pure, meta, unsafe, cofix).
     fn parse_item_with_modifiers(
         &self,
         source: &str,
@@ -622,14 +834,14 @@ impl EventBasedParser {
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
         // Look ahead to see if this is a function definition
-        let mut look_ahead = start_pos;
+        let mut look_ahead = self.skip_visibility(tokens, start_pos, false);
         while look_ahead < tokens.len() {
             match &tokens[look_ahead].token.kind {
                 TokenKind::Async
                 | TokenKind::Pure
                 | TokenKind::Meta
                 | TokenKind::Unsafe
-                | TokenKind::Pub => {
+                | TokenKind::Cofix => {
                     look_ahead += 1;
                 }
                 TokenKind::Fn => {
@@ -713,7 +925,7 @@ impl EventBasedParser {
     }
 
     /// Parse a function definition using events.
-    /// Handles: [pub] [async|pure|meta|unsafe]* fn[*] name[<generics>](params) [-> Type] [where ...] { body }
+    /// Handles: [visibility] [async|pure|meta|unsafe|cofix]* fn[*] name[<generics>](params) [-> Type] [where ...] { body }
     fn parse_fn_def_events(
         &self,
         source: &str,
@@ -721,18 +933,42 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
+        // Look ahead past optional visibility and modifiers before emitting any events
+        // so that backtracking never double-emits tokens.
+        let mut look_ahead = self.skip_visibility(tokens, start_pos, false);
+        while look_ahead < tokens.len()
+            && matches!(
+                tokens[look_ahead].token.kind,
+                TokenKind::Async
+                    | TokenKind::Pure
+                    | TokenKind::Meta
+                    | TokenKind::Unsafe
+                    | TokenKind::Cofix
+            )
+        {
+            look_ahead += 1;
+        }
+        if look_ahead >= tokens.len() || !matches!(tokens[look_ahead].token.kind, TokenKind::Fn) {
+            return (start_pos, false);
+        }
+        let mut name_pos = look_ahead + 1;
+        if name_pos < tokens.len() && matches!(tokens[name_pos].token.kind, TokenKind::Star) {
+            name_pos += 1;
+        }
+        if name_pos >= tokens.len() || !matches!(tokens[name_pos].token.kind, TokenKind::Ident(_)) {
+            return (start_pos, false);
+        }
+
         let mut pos = start_pos;
 
         // Start FN_DEF node
         let fn_marker = builder.start();
 
-        // Optional visibility: pub
-        if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::Pub) {
-            builder.token(SyntaxKind::PUB_KW);
-            pos += 1;
-        }
+        // Optional visibility (public, pub, public(cog|crate|super|in path), internal, protected, private)
+        let (new_pos, _) = self.parse_visibility_events(tokens, pos, builder, false);
+        pos = new_pos;
 
-        // Optional modifiers: async, pure, meta, unsafe (can have multiple)
+        // Optional modifiers: async, pure, meta, unsafe, cofix (can have multiple)
         while pos < tokens.len() {
             match &tokens[pos].token.kind {
                 TokenKind::Async => {
@@ -760,10 +996,6 @@ impl EventBasedParser {
         }
 
         // Expect 'fn'
-        if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Fn) {
-            fn_marker.abandon(builder);
-            return (start_pos, false);
-        }
         builder.token(SyntaxKind::FN_KW);
         pos += 1;
 
@@ -773,11 +1005,7 @@ impl EventBasedParser {
             pos += 1;
         }
 
-        // Expect identifier (function name)
-        if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Ident(_)) {
-            fn_marker.abandon(builder);
-            return (start_pos, false);
-        }
+        // Function name identifier
         builder.token(SyntaxKind::IDENT);
         pos += 1;
 
@@ -1059,24 +1287,21 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
+        let after_vis = self.skip_visibility(tokens, start_pos, false);
+        if after_vis >= tokens.len() || !matches!(tokens[after_vis].token.kind, TokenKind::Type) {
+            return (start_pos, false);
+        }
+
         let mut pos = start_pos;
 
         // Start TYPE_DEF node
         let type_marker = builder.start();
 
-        // Optional visibility: public (or pub)
-        if pos < tokens.len()
-            && matches!(tokens[pos].token.kind, TokenKind::Pub | TokenKind::Public)
-        {
-            builder.token(token_kind_to_syntax_kind(&tokens[pos].token.kind));
-            pos += 1;
-        }
+        // Optional visibility
+        let (new_pos, _) = self.parse_visibility_events(tokens, pos, builder, false);
+        pos = new_pos;
 
-        // Expect 'type'
-        if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Type) {
-            type_marker.abandon(builder);
-            return (start_pos, false);
-        }
+        // Consume 'type'
         builder.token(SyntaxKind::TYPE_KW);
         pos += 1;
 
@@ -1242,7 +1467,7 @@ impl EventBasedParser {
         (pos, true)
     }
 
-    /// Parse a single field: [pub] name: Type
+    /// Parse a single field: [visibility] name: Type
     fn parse_field_events(
         &self,
         source: &str,
@@ -1250,33 +1475,35 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
-        let mut pos = start_pos;
-
-        if pos >= tokens.len() {
+        if start_pos >= tokens.len() {
             return (start_pos, false);
         }
 
+        let after_vis = self.skip_visibility(tokens, start_pos, true);
+        let is_field_name = after_vis < tokens.len()
+            && matches!(
+                tokens[after_vis].token.kind,
+                TokenKind::Ident(_) | TokenKind::Internal | TokenKind::Protected
+            );
+        if !is_field_name
+            || after_vis + 1 >= tokens.len()
+            || !matches!(tokens[after_vis + 1].token.kind, TokenKind::Colon)
+        {
+            return (start_pos, false);
+        }
+
+        let mut pos = start_pos;
         let field_marker = builder.start();
 
         // Optional visibility
-        if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::Pub) {
-            builder.token(SyntaxKind::PUB_KW);
-            pos += 1;
-        }
+        let (new_pos, _) = self.parse_visibility_events(tokens, pos, builder, true);
+        pos = new_pos;
 
-        // Expect identifier (field name)
-        if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Ident(_)) {
-            field_marker.abandon(builder);
-            return (start_pos, false);
-        }
+        // Field name (identifiers, or contextual `internal` / `protected` followed by `:`)
         builder.token(SyntaxKind::IDENT);
         pos += 1;
 
-        // Expect colon
-        if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Colon) {
-            field_marker.abandon(builder);
-            return (start_pos, false);
-        }
+        // Colon
         builder.token(SyntaxKind::COLON);
         pos += 1;
 
@@ -1334,11 +1561,15 @@ impl EventBasedParser {
     ) -> (usize, bool) {
         let mut pos = start_pos;
 
-        // Variant names can be identifiers or the special keywords None/Some
+        // Variant names can be identifiers or the special core variant keywords None/Some/Ok/Err
         let is_variant_name = pos < tokens.len()
             && matches!(
                 tokens[pos].token.kind,
-                TokenKind::Ident(_) | TokenKind::None | TokenKind::Some
+                TokenKind::Ident(_)
+                    | TokenKind::None
+                    | TokenKind::Some
+                    | TokenKind::Ok
+                    | TokenKind::Err
             );
         if !is_variant_name {
             return (start_pos, false);
@@ -1349,6 +1580,8 @@ impl EventBasedParser {
         let kind = match &tokens[pos].token.kind {
             TokenKind::None => SyntaxKind::NONE_KW,
             TokenKind::Some => SyntaxKind::SOME_KW,
+            TokenKind::Ok => SyntaxKind::OK_KW,
+            TokenKind::Err => SyntaxKind::ERR_KW,
             _ => SyntaxKind::IDENT,
         };
         builder.token(kind);
@@ -1387,7 +1620,7 @@ impl EventBasedParser {
     }
 
     /// Parse an implement block using events.
-    /// Format: implement [Protocol for] Type { items }
+    /// Format: [visibility] implement [Protocol for] Type { items }
     fn parse_impl_block_events(
         &self,
         source: &str,
@@ -1395,22 +1628,23 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
+        let after_vis = self.skip_visibility(tokens, start_pos, false);
+        if after_vis >= tokens.len()
+            || !matches!(tokens[after_vis].token.kind, TokenKind::Implement)
+        {
+            return (start_pos, false);
+        }
+
         let mut pos = start_pos;
 
         // Start IMPL_BLOCK node
         let impl_marker = builder.start();
 
         // Optional visibility
-        if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::Pub) {
-            builder.token(SyntaxKind::PUB_KW);
-            pos += 1;
-        }
+        let (new_pos, _) = self.parse_visibility_events(tokens, pos, builder, false);
+        pos = new_pos;
 
-        // Expect 'implement'
-        if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Implement) {
-            impl_marker.abandon(builder);
-            return (start_pos, false);
-        }
+        // Consume 'implement'
         builder.token(SyntaxKind::IMPLEMENT_KW);
         pos += 1;
 
@@ -1441,7 +1675,7 @@ impl EventBasedParser {
     }
 
     /// Parse a using statement (context group alias) using events.
-    /// Format: using Name = [Context1, Context2];
+    /// Format: [visibility] using Name = [Context1, Context2];
     fn parse_using_stmt_events(
         &self,
         _source: &str,
@@ -1449,16 +1683,21 @@ impl EventBasedParser {
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
+        let after_vis = self.skip_visibility(tokens, start_pos, false);
+        if after_vis >= tokens.len() || !matches!(tokens[after_vis].token.kind, TokenKind::Using) {
+            return (start_pos, false);
+        }
+
         let mut pos = start_pos;
 
         // Start USING_STMT node
         let using_marker = builder.start();
 
-        // Expect 'using'
-        if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Using) {
-            using_marker.abandon(builder);
-            return (start_pos, false);
-        }
+        // Optional visibility
+        let (new_pos, _) = self.parse_visibility_events(tokens, pos, builder, false);
+        pos = new_pos;
+
+        // Consume 'using'
         builder.token(SyntaxKind::USING_KW);
         pos += 1;
 
@@ -1478,29 +1717,28 @@ impl EventBasedParser {
     }
 
     /// Parse a const definition using events.
-    /// Format: [pub] const NAME: Type = value;
+    /// Format: [visibility] const NAME: Type = value;
     fn parse_const_def_events(
         &self,
         tokens: &[&RichToken],
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
+        let after_vis = self.skip_visibility(tokens, start_pos, false);
+        if after_vis >= tokens.len() || !matches!(tokens[after_vis].token.kind, TokenKind::Const) {
+            return (start_pos, false);
+        }
+
         let mut pos = start_pos;
 
         // Start CONST_DEF node
         let const_marker = builder.start();
 
         // Optional visibility
-        if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::Pub) {
-            builder.token(SyntaxKind::PUB_KW);
-            pos += 1;
-        }
+        let (new_pos, _) = self.parse_visibility_events(tokens, pos, builder, false);
+        pos = new_pos;
 
-        // Expect 'const'
-        if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Const) {
-            const_marker.abandon(builder);
-            return (start_pos, false);
-        }
+        // Consume 'const'
         builder.token(SyntaxKind::CONST_KW);
         pos += 1;
 
@@ -1520,29 +1758,28 @@ impl EventBasedParser {
     }
 
     /// Parse a static definition using events.
-    /// Format: [pub] static NAME: Type = value;
+    /// Format: [visibility] static NAME: Type = value;
     fn parse_static_def_events(
         &self,
         tokens: &[&RichToken],
         start_pos: usize,
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
+        let after_vis = self.skip_visibility(tokens, start_pos, false);
+        if after_vis >= tokens.len() || !matches!(tokens[after_vis].token.kind, TokenKind::Static) {
+            return (start_pos, false);
+        }
+
         let mut pos = start_pos;
 
         // Start STATIC_DEF node
         let static_marker = builder.start();
 
         // Optional visibility
-        if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::Pub) {
-            builder.token(SyntaxKind::PUB_KW);
-            pos += 1;
-        }
+        let (new_pos, _) = self.parse_visibility_events(tokens, pos, builder, false);
+        pos = new_pos;
 
-        // Expect 'static'
-        if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::Static) {
-            static_marker.abandon(builder);
-            return (start_pos, false);
-        }
+        // Consume 'static'
         builder.token(SyntaxKind::STATIC_KW);
         pos += 1;
 
@@ -2036,14 +2273,14 @@ impl EventBasedParser {
         (pos, true)
     }
 
-    /// Parse a block using events.
-    fn parse_block_events(
+    /// Parse a block using events, returning its completed marker.
+    fn parse_block_events_marked(
         &self,
         source: &str,
         tokens: &[&RichToken],
         start_pos: usize,
         builder: &mut EventBuilder,
-    ) -> (usize, bool) {
+    ) -> (usize, Option<CompletedMarker>) {
         let mut pos = start_pos;
 
         // Start BLOCK node
@@ -2052,7 +2289,7 @@ impl EventBasedParser {
         // Expect '{'
         if pos >= tokens.len() || !matches!(tokens[pos].token.kind, TokenKind::LBrace) {
             block_marker.abandon(builder);
-            return (start_pos, false);
+            return (start_pos, None);
         }
         builder.token(SyntaxKind::L_BRACE);
         pos += 1;
@@ -2077,8 +2314,20 @@ impl EventBasedParser {
             pos += 1;
         }
 
-        block_marker.complete(builder, SyntaxKind::BLOCK);
-        (pos, true)
+        let completed = block_marker.complete(builder, SyntaxKind::BLOCK);
+        (pos, Some(completed))
+    }
+
+    /// Parse a block using events.
+    fn parse_block_events(
+        &self,
+        source: &str,
+        tokens: &[&RichToken],
+        start_pos: usize,
+        builder: &mut EventBuilder,
+    ) -> (usize, bool) {
+        let (pos, completed) = self.parse_block_events_marked(source, tokens, start_pos, builder);
+        (pos, completed.is_some())
     }
 
     /// Parse a statement using events.
@@ -2138,7 +2387,7 @@ impl EventBasedParser {
         }
     }
 
-    /// Parse an expression using events (simplified - handles basic cases).
+    /// Parse an expression using events (handles primary and binary operators).
     fn parse_expr_events(
         &self,
         source: &str,
@@ -2147,26 +2396,31 @@ impl EventBasedParser {
         builder: &mut EventBuilder,
     ) -> (usize, bool) {
         // Parse primary expression first
-        let (mut pos, parsed) = self.parse_primary_expr_events(source, tokens, start_pos, builder);
-        if !parsed {
+        let (mut pos, lhs_marker) =
+            self.parse_primary_expr_events(source, tokens, start_pos, builder);
+        let Some(mut lhs) = lhs_marker else {
             return (start_pos, false);
-        }
+        };
 
-        // Check for binary operators (simplified - uses precede pattern)
+        // Wrap binary operations via CompletedMarker::precede into BINARY_EXPR nodes
         while pos < tokens.len() {
             match &tokens[pos].token.kind {
                 TokenKind::Plus
                 | TokenKind::Minus
                 | TokenKind::Star
                 | TokenKind::Slash
+                | TokenKind::Percent
                 | TokenKind::EqEq
                 | TokenKind::BangEq
                 | TokenKind::Lt
                 | TokenKind::Gt
                 | TokenKind::LtEq
-                | TokenKind::GtEq => {
-                    // This is where the precede pattern shines!
-                    // We already emitted the left operand, now we wrap it in a binary expr
+                | TokenKind::GtEq
+                | TokenKind::AmpersandAmpersand
+                | TokenKind::PipePipe
+                | TokenKind::Implies
+                | TokenKind::Iff => {
+                    let bin_marker = lhs.precede(builder);
                     let op_kind = token_kind_to_syntax_kind(&tokens[pos].token.kind);
                     builder.token(op_kind);
                     pos += 1;
@@ -2174,6 +2428,7 @@ impl EventBasedParser {
                     // Parse right operand
                     let (new_pos, _) = self.parse_primary_expr_events(source, tokens, pos, builder);
                     pos = new_pos;
+                    lhs = bin_marker.complete(builder, SyntaxKind::BINARY_EXPR);
                 }
                 _ => break,
             }
@@ -2182,16 +2437,16 @@ impl EventBasedParser {
         (pos, true)
     }
 
-    /// Parse a primary expression using events.
+    /// Parse a primary expression using events, returning its completed marker.
     fn parse_primary_expr_events(
         &self,
         source: &str,
         tokens: &[&RichToken],
         start_pos: usize,
         builder: &mut EventBuilder,
-    ) -> (usize, bool) {
+    ) -> (usize, Option<CompletedMarker>) {
         if start_pos >= tokens.len() {
-            return (start_pos, false);
+            return (start_pos, None);
         }
 
         let mut pos = start_pos;
@@ -2202,32 +2457,32 @@ impl EventBasedParser {
             TokenKind::Integer(_) => {
                 builder.token(SyntaxKind::INT_LITERAL);
                 pos += 1;
-                expr_marker.complete(builder, SyntaxKind::LITERAL_EXPR);
-                (pos, true)
+                let completed = expr_marker.complete(builder, SyntaxKind::LITERAL_EXPR);
+                (pos, Some(completed))
             }
             TokenKind::Float(_) => {
                 builder.token(SyntaxKind::FLOAT_LITERAL);
                 pos += 1;
-                expr_marker.complete(builder, SyntaxKind::LITERAL_EXPR);
-                (pos, true)
+                let completed = expr_marker.complete(builder, SyntaxKind::LITERAL_EXPR);
+                (pos, Some(completed))
             }
             TokenKind::Text(_) => {
                 builder.token(SyntaxKind::STRING_LITERAL);
                 pos += 1;
-                expr_marker.complete(builder, SyntaxKind::LITERAL_EXPR);
-                (pos, true)
+                let completed = expr_marker.complete(builder, SyntaxKind::LITERAL_EXPR);
+                (pos, Some(completed))
             }
             TokenKind::True => {
                 builder.token(SyntaxKind::TRUE_KW);
                 pos += 1;
-                expr_marker.complete(builder, SyntaxKind::LITERAL_EXPR);
-                (pos, true)
+                let completed = expr_marker.complete(builder, SyntaxKind::LITERAL_EXPR);
+                (pos, Some(completed))
             }
             TokenKind::False => {
                 builder.token(SyntaxKind::FALSE_KW);
                 pos += 1;
-                expr_marker.complete(builder, SyntaxKind::LITERAL_EXPR);
-                (pos, true)
+                let completed = expr_marker.complete(builder, SyntaxKind::LITERAL_EXPR);
+                (pos, Some(completed))
             }
             // Identifiers (paths)
             TokenKind::Ident(_) => {
@@ -2235,15 +2490,15 @@ impl EventBasedParser {
                 pos += 1;
 
                 // Check for function call
-                if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::LParen) {
-                    // Convert to CALL_EXPR
-                    let (new_pos, _) = self.parse_arg_list_events(source, tokens, pos, builder);
-                    pos = new_pos;
-                    expr_marker.complete(builder, SyntaxKind::CALL_EXPR);
-                } else {
-                    expr_marker.complete(builder, SyntaxKind::PATH_EXPR);
-                }
-                (pos, true)
+                let completed =
+                    if pos < tokens.len() && matches!(tokens[pos].token.kind, TokenKind::LParen) {
+                        let (new_pos, _) = self.parse_arg_list_events(source, tokens, pos, builder);
+                        pos = new_pos;
+                        expr_marker.complete(builder, SyntaxKind::CALL_EXPR)
+                    } else {
+                        expr_marker.complete(builder, SyntaxKind::PATH_EXPR)
+                    };
+                (pos, Some(completed))
             }
             // Parenthesized expression
             TokenKind::LParen => {
@@ -2259,17 +2514,17 @@ impl EventBasedParser {
                     pos += 1;
                 }
 
-                expr_marker.complete(builder, SyntaxKind::PAREN_EXPR);
-                (pos, true)
+                let completed = expr_marker.complete(builder, SyntaxKind::PAREN_EXPR);
+                (pos, Some(completed))
             }
             // Block expression
             TokenKind::LBrace => {
                 expr_marker.abandon(builder);
-                self.parse_block_events(source, tokens, pos, builder)
+                self.parse_block_events_marked(source, tokens, pos, builder)
             }
             _ => {
                 expr_marker.abandon(builder);
-                (start_pos, false)
+                (start_pos, None)
             }
         }
     }
@@ -2492,238 +2747,8 @@ fn trivia_kind_to_syntax_kind(kind: LexerTriviaKind) -> SyntaxKind {
     }
 }
 
-/// Convert token kind to syntax kind.
-fn token_kind_to_syntax_kind(kind: &TokenKind) -> SyntaxKind {
-    match kind {
-        // Reserved Keywords
-        TokenKind::Let => SyntaxKind::LET_KW,
-        TokenKind::Fn => SyntaxKind::FN_KW,
-        TokenKind::Is => SyntaxKind::IS_KW,
-
-        // Primary Keywords
-        TokenKind::Type => SyntaxKind::TYPE_KW,
-        TokenKind::Where => SyntaxKind::WHERE_KW,
-        TokenKind::Match => SyntaxKind::MATCH_KW,
-        TokenKind::Mount => SyntaxKind::MOUNT_KW,
-
-        // Control Flow Keywords
-        TokenKind::If => SyntaxKind::IF_KW,
-        TokenKind::Else => SyntaxKind::ELSE_KW,
-        TokenKind::While => SyntaxKind::WHILE_KW,
-        TokenKind::For => SyntaxKind::FOR_KW,
-        TokenKind::Loop => SyntaxKind::LOOP_KW,
-        TokenKind::Break => SyntaxKind::BREAK_KW,
-        TokenKind::Continue => SyntaxKind::CONTINUE_KW,
-        TokenKind::Return => SyntaxKind::RETURN_KW,
-        TokenKind::Yield => SyntaxKind::YIELD_KW,
-
-        // Async/Context Keywords
-        TokenKind::Async => SyntaxKind::ASYNC_KW,
-        TokenKind::Await => SyntaxKind::AWAIT_KW,
-        TokenKind::Spawn => SyntaxKind::SPAWN_KW,
-        TokenKind::Select => SyntaxKind::SELECT_KW,
-        TokenKind::Nursery => SyntaxKind::NURSERY_KW,
-        TokenKind::Defer => SyntaxKind::DEFER_KW,
-        TokenKind::Errdefer => SyntaxKind::ERRDEFER_KW,
-        TokenKind::Try => SyntaxKind::TRY_KW,
-        TokenKind::Throw => SyntaxKind::THROW_KW,
-        TokenKind::Throws => SyntaxKind::THROWS_KW,
-        TokenKind::Recover => SyntaxKind::RECOVER_KW,
-        TokenKind::Finally => SyntaxKind::FINALLY_KW,
-
-        // Modifier Keywords
-        TokenKind::Pub => SyntaxKind::PUB_KW,
-        TokenKind::Public => SyntaxKind::PUBLIC_KW,
-        TokenKind::Internal => SyntaxKind::INTERNAL_KW,
-        TokenKind::Protected => SyntaxKind::PROTECTED_KW,
-        TokenKind::Private => SyntaxKind::PRIVATE_KW,
-        TokenKind::Mut => SyntaxKind::MUT_KW,
-        TokenKind::Const => SyntaxKind::CONST_KW,
-        TokenKind::Volatile => SyntaxKind::VOLATILE_KW,
-        TokenKind::Static => SyntaxKind::STATIC_KW,
-        TokenKind::Unsafe => SyntaxKind::UNSAFE_KW,
-        TokenKind::Meta => SyntaxKind::META_KW,
-        TokenKind::QuoteKeyword => SyntaxKind::QUOTE_KW,
-        TokenKind::Stage => SyntaxKind::STAGE_KW,
-        TokenKind::Lift => SyntaxKind::LIFT_KW,
-        TokenKind::Pure => SyntaxKind::PURE_KW,
-        TokenKind::Affine => SyntaxKind::AFFINE_KW,
-        TokenKind::Linear => SyntaxKind::LINEAR_KW,
-
-        // Module/Type Keywords
-        TokenKind::Module => SyntaxKind::MODULE_KW,
-        TokenKind::Implement => SyntaxKind::IMPLEMENT_KW,
-        TokenKind::Protocol => SyntaxKind::PROTOCOL_KW,
-        TokenKind::Extends => SyntaxKind::EXTENDS_KW,
-        TokenKind::Context => SyntaxKind::CONTEXT_KW,
-        TokenKind::Provide => SyntaxKind::PROVIDE_KW,
-        TokenKind::Inject => SyntaxKind::IDENT,
-        TokenKind::Layer => SyntaxKind::IDENT,
-        TokenKind::Ffi => SyntaxKind::FFI_KW,
-        TokenKind::Extern => SyntaxKind::EXTERN_KW,
-        TokenKind::Stream => SyntaxKind::STREAM_KW,
-        TokenKind::Tensor => SyntaxKind::TENSOR_KW,
-        TokenKind::Set => SyntaxKind::SET_KW,
-        TokenKind::Gen => SyntaxKind::GEN_KW,
-        TokenKind::Using => SyntaxKind::USING_KW,
-
-        // Reference/Value Keywords
-        TokenKind::SelfValue => SyntaxKind::SELF_VALUE_KW,
-        TokenKind::SelfType => SyntaxKind::SELF_TYPE_KW,
-        TokenKind::Super => SyntaxKind::SUPER_KW,
-        TokenKind::Cog => SyntaxKind::COG_KW,
-        TokenKind::Ref => SyntaxKind::REF_KW,
-        TokenKind::Move => SyntaxKind::MOVE_KW,
-        TokenKind::As => SyntaxKind::AS_KW,
-        TokenKind::In => SyntaxKind::IN_KW,
-        TokenKind::Checked => SyntaxKind::CHECKED_KW,
-
-        // Verification Keywords
-        TokenKind::Requires => SyntaxKind::REQUIRES_KW,
-        TokenKind::Ensures => SyntaxKind::ENSURES_KW,
-        TokenKind::Invariant => SyntaxKind::INVARIANT_KW,
-        TokenKind::Decreases => SyntaxKind::DECREASES_KW,
-        TokenKind::Result => SyntaxKind::RESULT_KW,
-        TokenKind::View => SyntaxKind::VIEW_KW,
-        TokenKind::ActivePattern => SyntaxKind::PATTERN_KW,
-        TokenKind::With => SyntaxKind::WITH_KW,
-        TokenKind::Unknown => SyntaxKind::UNKNOWN_KW,
-        TokenKind::Typeof => SyntaxKind::TYPEOF_KW,
-
-        // Proof Keywords
-        TokenKind::Theorem => SyntaxKind::THEOREM_KW,
-        TokenKind::Axiom => SyntaxKind::AXIOM_KW,
-        TokenKind::Lemma => SyntaxKind::LEMMA_KW,
-        TokenKind::Corollary => SyntaxKind::COROLLARY_KW,
-        TokenKind::Proof => SyntaxKind::PROOF_KW,
-        TokenKind::Calc => SyntaxKind::CALC_KW,
-        TokenKind::Have => SyntaxKind::HAVE_KW,
-        TokenKind::Show => SyntaxKind::SHOW_KW,
-        TokenKind::Suffices => SyntaxKind::SUFFICES_KW,
-        TokenKind::Obtain => SyntaxKind::OBTAIN_KW,
-        TokenKind::By => SyntaxKind::BY_KW,
-        TokenKind::Induction => SyntaxKind::INDUCTION_KW,
-        TokenKind::Cases => SyntaxKind::CASES_KW,
-        TokenKind::Contradiction => SyntaxKind::CONTRADICTION_KW,
-        TokenKind::Trivial => SyntaxKind::TRIVIAL_KW,
-        TokenKind::Assumption => SyntaxKind::ASSUMPTION_KW,
-        TokenKind::Simp => SyntaxKind::SIMP_KW,
-        TokenKind::Ring => SyntaxKind::RING_KW,
-        TokenKind::Field => SyntaxKind::FIELD_KW,
-        TokenKind::Omega => SyntaxKind::OMEGA_KW,
-        TokenKind::Auto => SyntaxKind::AUTO_KW,
-        TokenKind::Blast => SyntaxKind::BLAST_KW,
-        TokenKind::Smt => SyntaxKind::SMT_KW,
-        TokenKind::Qed => SyntaxKind::QED_KW,
-        TokenKind::Forall => SyntaxKind::FORALL_KW,
-        TokenKind::Exists => SyntaxKind::EXISTS_KW,
-        TokenKind::Cofix => SyntaxKind::COFIX_KW,
-        TokenKind::Implies => SyntaxKind::IMPLIES_KW,
-
-        // Boolean Literals
-        TokenKind::True => SyntaxKind::TRUE_KW,
-        TokenKind::False => SyntaxKind::FALSE_KW,
-        TokenKind::None => SyntaxKind::NONE_KW,
-        TokenKind::Some => SyntaxKind::SOME_KW,
-        TokenKind::Ok => SyntaxKind::OK_KW,
-        TokenKind::Err => SyntaxKind::ERR_KW,
-
-        // Delimiters
-        TokenKind::LParen => SyntaxKind::L_PAREN,
-        TokenKind::RParen => SyntaxKind::R_PAREN,
-        TokenKind::LBracket => SyntaxKind::L_BRACKET,
-        TokenKind::RBracket => SyntaxKind::R_BRACKET,
-        TokenKind::LBrace => SyntaxKind::L_BRACE,
-        TokenKind::RBrace => SyntaxKind::R_BRACE,
-
-        // Punctuation
-        TokenKind::Semicolon => SyntaxKind::SEMICOLON,
-        TokenKind::Comma => SyntaxKind::COMMA,
-        TokenKind::Colon => SyntaxKind::COLON,
-        TokenKind::ColonColon => SyntaxKind::COLON_COLON,
-        TokenKind::Dot => SyntaxKind::DOT,
-        TokenKind::DotDot => SyntaxKind::DOT_DOT,
-        TokenKind::DotDotDot => SyntaxKind::DOT_DOT, // Use DOT_DOT as placeholder since there's no DOT_DOT_DOT
-        TokenKind::DotDotEq => SyntaxKind::DOT_DOT_EQ,
-        TokenKind::At => SyntaxKind::AT,
-        TokenKind::Hash => SyntaxKind::HASH,
-        TokenKind::Question => SyntaxKind::QUESTION,
-        TokenKind::QuestionDot => SyntaxKind::QUESTION_DOT,
-        TokenKind::QuestionQuestion => SyntaxKind::QUESTION_QUESTION,
-        TokenKind::Dollar => SyntaxKind::IDENT, // Treat as identifier context
-
-        // Operators
-        TokenKind::Plus => SyntaxKind::PLUS,
-        TokenKind::Minus => SyntaxKind::MINUS,
-        TokenKind::Star => SyntaxKind::STAR,
-        TokenKind::Slash => SyntaxKind::SLASH,
-        TokenKind::Percent => SyntaxKind::PERCENT,
-        TokenKind::StarStar => SyntaxKind::STAR_STAR,
-        TokenKind::Eq => SyntaxKind::EQ,
-        TokenKind::EqEq => SyntaxKind::EQ_EQ,
-        TokenKind::BangEq => SyntaxKind::BANG_EQ,
-        TokenKind::Lt => SyntaxKind::L_ANGLE,
-        TokenKind::Gt => SyntaxKind::R_ANGLE,
-        TokenKind::LtEq => SyntaxKind::LT_EQ,
-        TokenKind::GtEq => SyntaxKind::GT_EQ,
-        TokenKind::AmpersandAmpersand => SyntaxKind::AMP_AMP,
-        TokenKind::PipePipe => SyntaxKind::PIPE_PIPE,
-        TokenKind::Bang => SyntaxKind::BANG,
-        TokenKind::Ampersand => SyntaxKind::AMP,
-        TokenKind::Pipe => SyntaxKind::PIPE,
-        TokenKind::Caret => SyntaxKind::CARET,
-        TokenKind::Tilde => SyntaxKind::TILDE,
-        TokenKind::LtLt => SyntaxKind::LT_LT,
-        TokenKind::GtGt => SyntaxKind::GT_GT,
-        TokenKind::RArrow => SyntaxKind::ARROW,
-        TokenKind::FatArrow => SyntaxKind::FAT_ARROW,
-        TokenKind::PipeGt => SyntaxKind::PIPE_GT,
-
-        // Compound Assignment
-        TokenKind::PlusEq => SyntaxKind::PLUS_EQ,
-        TokenKind::MinusEq => SyntaxKind::MINUS_EQ,
-        TokenKind::StarEq => SyntaxKind::STAR_EQ,
-        TokenKind::SlashEq => SyntaxKind::SLASH_EQ,
-        TokenKind::PercentEq => SyntaxKind::PERCENT_EQ,
-        TokenKind::AmpersandEq => SyntaxKind::AMP_EQ,
-        TokenKind::PipeEq => SyntaxKind::PIPE_EQ,
-        TokenKind::CaretEq => SyntaxKind::CARET_EQ,
-        TokenKind::LtLtEq => SyntaxKind::LT_LT_EQ,
-        TokenKind::GtGtEq => SyntaxKind::GT_GT_EQ,
-
-        // Literals
-        TokenKind::Integer(_) => SyntaxKind::INT_LITERAL,
-        TokenKind::Float(_) => SyntaxKind::FLOAT_LITERAL,
-        TokenKind::Text(_) => SyntaxKind::STRING_LITERAL,
-        TokenKind::Char(_) => SyntaxKind::CHAR_LITERAL,
-        TokenKind::ByteChar(_) => SyntaxKind::CHAR_LITERAL,
-        TokenKind::ByteString(_) => SyntaxKind::BYTE_STRING_LITERAL,
-        TokenKind::InterpolatedString(_) => SyntaxKind::INTERPOLATED_STRING,
-        TokenKind::TaggedLiteral(_) => SyntaxKind::TAGGED_LITERAL,
-        TokenKind::ContractLiteral(_) => SyntaxKind::CONTRACT_LITERAL,
-        TokenKind::HexColor(_) => SyntaxKind::HEX_COLOR,
-
-        // Identifiers
-        TokenKind::Ident(_) => SyntaxKind::IDENT,
-        TokenKind::Lifetime(_) => SyntaxKind::IDENT, // Treat as identifier
-
-        // Comments (when not trivia)
-        TokenKind::BlockComment => SyntaxKind::BLOCK_COMMENT,
-
-        // Dependent type keywords (future v2.0+)
-        TokenKind::Inductive => SyntaxKind::IDENT,
-        TokenKind::Coinductive => SyntaxKind::IDENT,
-
-
-        // Biconditional
-        TokenKind::Iff => SyntaxKind::LT_EQ, // <-> maps to LT_EQ in legacy parser
-
-        // Special
-        TokenKind::Eof => SyntaxKind::EOF,
-        TokenKind::Error => SyntaxKind::ERROR,
-        TokenKind::Link => SyntaxKind::ERROR, // Link token treated as error in legacy parser
-    }
-}
+// Note: `token_kind_to_syntax_kind` is imported from `crate::recovery`, which
+// owns the single authoritative exhaustive TokenKind -> SyntaxKind table.
 
 #[cfg(test)]
 mod tests {

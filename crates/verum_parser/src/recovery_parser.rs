@@ -37,7 +37,7 @@ use verum_syntax::{
     EventBuilder, GreenNode, GreenTreeSink, SyntaxKind, SyntaxNode, TokenSource, TriviaSource,
 };
 
-use crate::recovery::{EventRecovery, recovery_sets};
+use crate::recovery::{EventRecovery, recovery_sets, token_kind_to_syntax_kind};
 
 /// Event-based parser with comprehensive error recovery.
 #[derive(Debug)]
@@ -190,6 +190,10 @@ impl RecoveringEventParser {
                             | TokenKind::Module
                             | TokenKind::Mount
                             | TokenKind::Pub
+                            | TokenKind::Public
+                            | TokenKind::Internal
+                            | TokenKind::Protected
+                            | TokenKind::Private
                             | TokenKind::At
                             | TokenKind::Eof
                     ) {
@@ -230,11 +234,51 @@ impl RecoveringEventParser {
             TokenKind::Fn => self.parse_fn_with_recovery(source, tokens, start_pos, builder),
             TokenKind::Type => self.parse_type_def_with_recovery(tokens, start_pos, builder),
             TokenKind::Let => self.parse_let_with_recovery(source, tokens, start_pos, builder),
-            TokenKind::Pub | TokenKind::At => {
+            TokenKind::Pub
+            | TokenKind::Public
+            | TokenKind::Internal
+            | TokenKind::Protected
+            | TokenKind::Private
+            | TokenKind::At => {
                 let mut pos = start_pos;
-                if matches!(token.token.kind, TokenKind::Pub) {
-                    builder.token(SyntaxKind::PUB_KW);
+                if matches!(
+                    token.token.kind,
+                    TokenKind::Pub
+                        | TokenKind::Public
+                        | TokenKind::Internal
+                        | TokenKind::Protected
+                        | TokenKind::Private
+                ) {
+                    let vis_marker = builder.start();
+                    let is_pub = matches!(token.token.kind, TokenKind::Pub | TokenKind::Public);
+                    builder.token(token_kind_to_syntax_kind(&token.token.kind));
                     pos += 1;
+                    if is_pub
+                        && pos < tokens.len()
+                        && matches!(tokens[pos].token.kind, TokenKind::LParen)
+                    {
+                        builder.token(SyntaxKind::L_PAREN);
+                        pos += 1;
+                        while pos < tokens.len()
+                            && !matches!(
+                                tokens[pos].token.kind,
+                                TokenKind::RParen
+                                    | TokenKind::LBrace
+                                    | TokenKind::Semicolon
+                                    | TokenKind::Eof
+                            )
+                        {
+                            builder.token(token_kind_to_syntax_kind(&tokens[pos].token.kind));
+                            pos += 1;
+                        }
+                        if pos < tokens.len()
+                            && matches!(tokens[pos].token.kind, TokenKind::RParen)
+                        {
+                            builder.token(SyntaxKind::R_PAREN);
+                            pos += 1;
+                        }
+                    }
+                    vis_marker.complete(builder, SyntaxKind::VISIBILITY);
                 } else if matches!(token.token.kind, TokenKind::At) {
                     let (new_pos, _) = self.parse_attribute(tokens, pos, builder);
                     pos = new_pos;
@@ -730,12 +774,17 @@ impl RecoveringEventParser {
                 | TokenKind::Minus
                 | TokenKind::Star
                 | TokenKind::Slash
+                | TokenKind::Percent
                 | TokenKind::EqEq
                 | TokenKind::BangEq
                 | TokenKind::Lt
                 | TokenKind::Gt
                 | TokenKind::LtEq
-                | TokenKind::GtEq => {
+                | TokenKind::GtEq
+                | TokenKind::AmpersandAmpersand
+                | TokenKind::PipePipe
+                | TokenKind::Implies
+                | TokenKind::Iff => {
                     let op_kind = token_kind_to_syntax_kind(&tokens[pos].token.kind);
                     builder.token(op_kind);
                     pos += 1;
@@ -969,10 +1018,7 @@ fn trivia_kind_to_syntax_kind(kind: LexerTriviaKind) -> SyntaxKind {
     }
 }
 
-/// Convert token kind to syntax kind.
-fn token_kind_to_syntax_kind(kind: &TokenKind) -> SyntaxKind {
-    crate::recovery::token_kind_to_syntax_kind(kind)
-}
+// `token_kind_to_syntax_kind` is imported directly from `crate::recovery`.
 
 /// Helper function to convert tokens to TokenSource format.
 fn convert_tokens_to_sources(source: &str, tokens: &List<RichToken>) -> Vec<TokenSource> {

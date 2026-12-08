@@ -28,11 +28,8 @@ fn registry_covers_every_parser_code() {
     for code in ErrorCode::ALL {
         let s = code.as_str();
         seen += 1;
-        // Meta codes (`M…`) are a separate numbering space with its own
-        // table; this gate covers the E-space.
-        if !s.starts_with('E') {
-            continue;
-        }
+        // Both E-codes and M-codes (meta/quote-hygiene) live in the unified
+        // registry; every code the parser can emit must be explainable.
         if !verum_error::registry::is_known(s) {
             missing.push(s);
         }

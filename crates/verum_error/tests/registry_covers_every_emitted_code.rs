@@ -119,16 +119,18 @@ fn codes_in(source: &str) -> BTreeSet<String> {
 /// and E0811 after both had been retired.
 fn message_prefix_codes(source: &str) -> BTreeSet<String> {
     let mut found = BTreeSet::new();
-    let mut rest = source;
-    while let Some(at) = rest.find("\"E") {
-        let after = &rest[at + 1..];
-        if let Some(colon) = after.find(": ") {
-            let lit = &after[1..colon];
-            if !lit.is_empty() && lit.len() <= 4 && lit.chars().all(|c| c.is_ascii_digit()) {
-                found.insert(format!("E{lit}"));
+    for (needle, prefix) in [("\"E", 'E'), ("\"M", 'M')] {
+        let mut rest = source;
+        while let Some(at) = rest.find(needle) {
+            let after = &rest[at + 1..];
+            if let Some(colon) = after.find(": ") {
+                let lit = &after[1..colon];
+                if !lit.is_empty() && lit.len() <= 4 && lit.chars().all(|c| c.is_ascii_digit()) {
+                    found.insert(format!("{prefix}{lit}"));
+                }
             }
+            rest = &rest[at + 2..];
         }
-        rest = &rest[at + 2..];
     }
     found
 }
@@ -214,11 +216,7 @@ fn without_inline_tests(source: &str) -> String {
 }
 
 fn is_error_code(s: &str) -> bool {
-    let mut chars = s.chars();
-    matches!(chars.next(), Some('E') | Some('W'))
-        && s.len() >= 4
-        && s.len() <= 5
-        && chars.all(|c| c.is_ascii_digit())
+    verum_error::registry::is_error_code(s)
 }
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
@@ -364,10 +362,14 @@ fn code_literal_recogniser_accepts_both_widths_and_rejects_neighbours() {
     // can look up is exactly as unhelpful as an error nobody can look up
     // (T1035).
     assert!(is_error_code("W1003"), "warnings reach a user and must be lookupable");
+    assert!(is_error_code("M400"), "meta/quote-hygiene codes reach a user and must be lookupable");
+    assert!(is_error_code("M402"), "meta/quote-hygiene codes reach a user and must be lookupable");
+    assert!(is_error_code("M409"), "meta/quote-hygiene codes reach a user and must be lookupable");
     assert!(!is_error_code("E40"), "too short to be a code");
+    assert!(!is_error_code("M40"), "too short to be a code");
     assert!(!is_error_code("E40000"), "too long to be a code");
     assert!(!is_error_code("Error"), "letters after E are not a code");
-    assert!(!is_error_code("X0319"), "only E and W name codes");
+    assert!(!is_error_code("X0319"), "only E, W and M name codes");
     assert!(!is_error_code(""), "the empty string is not a code");
 }
 
@@ -527,6 +529,16 @@ const MEASURED_PAIRS: &[(&str, &str)] = &[
     ("E412", "not a function: Heap"),
     ("E0319", "theorem 'T' proof failed verification: 1 unproved goal(s)"),
     ("E0601", "non-exhaustive patterns: `X` not covered"),
+    ("M400", "unbound splice variable `x` - not in scope at quote evaluation"),
+    ("M401", "splice/unquote `${x}` used outside of quote block"),
+    ("M402", "accidental variable capture - `x` in quote shadows outer binding"),
+    ("M403", "gensym collision - generated symbol `__tmp_1` collides with user-defined name"),
+    ("M404", "scope resolution failure - cannot resolve `x` in quote"),
+    ("M405", "stage mismatch - expected stage 1, found stage 2"),
+    ("M406", "cannot lift type `Fn` - closures cannot be lifted"),
+    ("M407", "invalid stage escape - target stage exceeds current stage"),
+    ("M408", "undeclared capture of meta-level binding `x` - use $var or lift(var)"),
+    ("M409", "repetition mismatch - iterables have different lengths"),
 ];
 
 #[test]

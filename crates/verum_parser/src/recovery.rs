@@ -123,56 +123,147 @@ impl RecoverySet {
 // TokenKind to SyntaxKind Conversion
 // =============================================================================
 
-/// Convert a TokenKind to the corresponding SyntaxKind.
+/// Convert a [`TokenKind`] to its canonical [`SyntaxKind`].
+///
+/// This is the single authoritative token-to-syntax mapping shared by
+/// `LosslessParser`, `EventBasedParser`, `RecoveringEventParser`, and
+/// `RecoverySet`. The match is intentionally exhaustive (no wildcard arm) so
+/// that adding any new lexer token forces an explicit syntax-kind mapping.
 pub fn token_kind_to_syntax_kind(kind: &TokenKind) -> SyntaxKind {
     match kind {
-        // Keywords
-        TokenKind::Fn => SyntaxKind::FN_KW,
+        // Reserved Keywords
         TokenKind::Let => SyntaxKind::LET_KW,
+        TokenKind::Fn => SyntaxKind::FN_KW,
+        TokenKind::Is => SyntaxKind::IS_KW,
+
+        // Primary Keywords
         TokenKind::Type => SyntaxKind::TYPE_KW,
-        TokenKind::Protocol => SyntaxKind::PROTOCOL_KW,
-        TokenKind::Implement => SyntaxKind::IMPLEMENT_KW,
+        TokenKind::Where => SyntaxKind::WHERE_KW,
+        TokenKind::Match => SyntaxKind::MATCH_KW,
+        TokenKind::Mount => SyntaxKind::MOUNT_KW,
+        TokenKind::Link => SyntaxKind::MOUNT_KW,
+
+        // Control Flow Keywords
         TokenKind::If => SyntaxKind::IF_KW,
         TokenKind::Else => SyntaxKind::ELSE_KW,
         TokenKind::While => SyntaxKind::WHILE_KW,
         TokenKind::For => SyntaxKind::FOR_KW,
-        TokenKind::In => SyntaxKind::IN_KW,
-        TokenKind::Match => SyntaxKind::MATCH_KW,
-        TokenKind::Return => SyntaxKind::RETURN_KW,
+        TokenKind::Loop => SyntaxKind::LOOP_KW,
         TokenKind::Break => SyntaxKind::BREAK_KW,
         TokenKind::Continue => SyntaxKind::CONTINUE_KW,
-        TokenKind::Loop => SyntaxKind::LOOP_KW,
-        TokenKind::True => SyntaxKind::TRUE_KW,
-        TokenKind::False => SyntaxKind::FALSE_KW,
-        TokenKind::Pub => SyntaxKind::PUB_KW,
-        TokenKind::Mut => SyntaxKind::MUT_KW,
-        TokenKind::Ref => SyntaxKind::REF_KW,
-        TokenKind::Where => SyntaxKind::WHERE_KW,
-        TokenKind::As => SyntaxKind::AS_KW,
-        TokenKind::Const => SyntaxKind::CONST_KW,
-        TokenKind::Static => SyntaxKind::STATIC_KW,
+        TokenKind::Return => SyntaxKind::RETURN_KW,
+        TokenKind::Yield => SyntaxKind::YIELD_KW,
+
+        // Async/Context Keywords
         TokenKind::Async => SyntaxKind::ASYNC_KW,
         TokenKind::Await => SyntaxKind::AWAIT_KW,
         TokenKind::Spawn => SyntaxKind::SPAWN_KW,
         TokenKind::Select => SyntaxKind::SELECT_KW,
         TokenKind::Nursery => SyntaxKind::NURSERY_KW,
-        TokenKind::Module => SyntaxKind::MODULE_KW,
-        TokenKind::Mount => SyntaxKind::MOUNT_KW,
-        TokenKind::Extern => SyntaxKind::EXTERN_KW,
         TokenKind::Defer => SyntaxKind::DEFER_KW,
-        TokenKind::Provide => SyntaxKind::PROVIDE_KW,
-        TokenKind::Context => SyntaxKind::CONTEXT_KW,
-        TokenKind::Using => SyntaxKind::USING_KW,
+        TokenKind::Errdefer => SyntaxKind::ERRDEFER_KW,
         TokenKind::Try => SyntaxKind::TRY_KW,
         TokenKind::Throw => SyntaxKind::THROW_KW,
+        TokenKind::Throws => SyntaxKind::THROWS_KW,
+        TokenKind::Recover => SyntaxKind::RECOVER_KW,
+        TokenKind::Finally => SyntaxKind::FINALLY_KW,
+
+        // Modifier Keywords
+        TokenKind::Pub => SyntaxKind::PUB_KW,
+        TokenKind::Public => SyntaxKind::PUBLIC_KW,
+        TokenKind::Internal => SyntaxKind::INTERNAL_KW,
+        TokenKind::Protected => SyntaxKind::PROTECTED_KW,
+        TokenKind::Private => SyntaxKind::PRIVATE_KW,
+        TokenKind::Mut => SyntaxKind::MUT_KW,
+        TokenKind::Const => SyntaxKind::CONST_KW,
+        TokenKind::Volatile => SyntaxKind::VOLATILE_KW,
+        TokenKind::Static => SyntaxKind::STATIC_KW,
+        TokenKind::Unsafe => SyntaxKind::UNSAFE_KW,
+        TokenKind::Meta => SyntaxKind::META_KW,
+        TokenKind::QuoteKeyword => SyntaxKind::QUOTE_KW,
+        TokenKind::Stage => SyntaxKind::STAGE_KW,
+        TokenKind::Lift => SyntaxKind::LIFT_KW,
+        TokenKind::Pure => SyntaxKind::PURE_KW,
+        TokenKind::Affine => SyntaxKind::AFFINE_KW,
+        TokenKind::Linear => SyntaxKind::LINEAR_KW,
+
+        // Module/Type Keywords
+        TokenKind::Module => SyntaxKind::MODULE_KW,
+        TokenKind::Implement => SyntaxKind::IMPLEMENT_KW,
+        TokenKind::Protocol => SyntaxKind::PROTOCOL_KW,
+        TokenKind::Extends => SyntaxKind::EXTENDS_KW,
+        TokenKind::Context => SyntaxKind::CONTEXT_KW,
+        TokenKind::Provide => SyntaxKind::PROVIDE_KW,
+        TokenKind::Inject => SyntaxKind::IDENT,
+        TokenKind::Layer => SyntaxKind::IDENT,
+        TokenKind::Ffi => SyntaxKind::FFI_KW,
+        TokenKind::Extern => SyntaxKind::EXTERN_KW,
         TokenKind::Stream => SyntaxKind::STREAM_KW,
-        TokenKind::Yield => SyntaxKind::YIELD_KW,
-        TokenKind::Some => SyntaxKind::SOME_KW,
-        TokenKind::None => SyntaxKind::NONE_KW,
-        TokenKind::Ok => SyntaxKind::OK_KW,
-        TokenKind::Err => SyntaxKind::ERR_KW,
+        TokenKind::Tensor => SyntaxKind::TENSOR_KW,
+        TokenKind::Set => SyntaxKind::SET_KW,
+        TokenKind::Gen => SyntaxKind::GEN_KW,
+        TokenKind::Using => SyntaxKind::USING_KW,
+
+        // Reference/Value Keywords
         TokenKind::SelfValue => SyntaxKind::SELF_VALUE_KW,
         TokenKind::SelfType => SyntaxKind::SELF_TYPE_KW,
+        TokenKind::Super => SyntaxKind::SUPER_KW,
+        TokenKind::Cog => SyntaxKind::COG_KW,
+        TokenKind::Ref => SyntaxKind::REF_KW,
+        TokenKind::Move => SyntaxKind::MOVE_KW,
+        TokenKind::As => SyntaxKind::AS_KW,
+        TokenKind::In => SyntaxKind::IN_KW,
+        TokenKind::Checked => SyntaxKind::CHECKED_KW,
+
+        // Verification Keywords
+        TokenKind::Requires => SyntaxKind::REQUIRES_KW,
+        TokenKind::Ensures => SyntaxKind::ENSURES_KW,
+        TokenKind::Invariant => SyntaxKind::INVARIANT_KW,
+        TokenKind::Decreases => SyntaxKind::DECREASES_KW,
+        TokenKind::Result => SyntaxKind::RESULT_KW,
+        TokenKind::View => SyntaxKind::VIEW_KW,
+        TokenKind::ActivePattern => SyntaxKind::PATTERN_KW,
+        TokenKind::With => SyntaxKind::WITH_KW,
+        TokenKind::Unknown => SyntaxKind::UNKNOWN_KW,
+        TokenKind::Typeof => SyntaxKind::TYPEOF_KW,
+
+        // Proof Keywords
+        TokenKind::Theorem => SyntaxKind::THEOREM_KW,
+        TokenKind::Axiom => SyntaxKind::AXIOM_KW,
+        TokenKind::Lemma => SyntaxKind::LEMMA_KW,
+        TokenKind::Corollary => SyntaxKind::COROLLARY_KW,
+        TokenKind::Proof => SyntaxKind::PROOF_KW,
+        TokenKind::Calc => SyntaxKind::CALC_KW,
+        TokenKind::Have => SyntaxKind::HAVE_KW,
+        TokenKind::Show => SyntaxKind::SHOW_KW,
+        TokenKind::Suffices => SyntaxKind::SUFFICES_KW,
+        TokenKind::Obtain => SyntaxKind::OBTAIN_KW,
+        TokenKind::By => SyntaxKind::BY_KW,
+        TokenKind::Induction => SyntaxKind::INDUCTION_KW,
+        TokenKind::Cases => SyntaxKind::CASES_KW,
+        TokenKind::Contradiction => SyntaxKind::CONTRADICTION_KW,
+        TokenKind::Trivial => SyntaxKind::TRIVIAL_KW,
+        TokenKind::Assumption => SyntaxKind::ASSUMPTION_KW,
+        TokenKind::Simp => SyntaxKind::SIMP_KW,
+        TokenKind::Ring => SyntaxKind::RING_KW,
+        TokenKind::Field => SyntaxKind::FIELD_KW,
+        TokenKind::Omega => SyntaxKind::OMEGA_KW,
+        TokenKind::Auto => SyntaxKind::AUTO_KW,
+        TokenKind::Blast => SyntaxKind::BLAST_KW,
+        TokenKind::Smt => SyntaxKind::SMT_KW,
+        TokenKind::Qed => SyntaxKind::QED_KW,
+        TokenKind::Forall => SyntaxKind::FORALL_KW,
+        TokenKind::Exists => SyntaxKind::EXISTS_KW,
+        TokenKind::Cofix => SyntaxKind::COFIX_KW,
+        TokenKind::Implies => SyntaxKind::IMPLIES_KW,
+
+        // Boolean & Core Variant Literals
+        TokenKind::True => SyntaxKind::TRUE_KW,
+        TokenKind::False => SyntaxKind::FALSE_KW,
+        TokenKind::None => SyntaxKind::NONE_KW,
+        TokenKind::Some => SyntaxKind::SOME_KW,
+        TokenKind::Ok => SyntaxKind::OK_KW,
+        TokenKind::Err => SyntaxKind::ERR_KW,
 
         // Delimiters
         TokenKind::LParen => SyntaxKind::L_PAREN,
@@ -181,47 +272,52 @@ pub fn token_kind_to_syntax_kind(kind: &TokenKind) -> SyntaxKind {
         TokenKind::RBracket => SyntaxKind::R_BRACKET,
         TokenKind::LBrace => SyntaxKind::L_BRACE,
         TokenKind::RBrace => SyntaxKind::R_BRACE,
-        TokenKind::Lt => SyntaxKind::L_ANGLE,
-        TokenKind::Gt => SyntaxKind::R_ANGLE,
 
         // Punctuation
         TokenKind::Semicolon => SyntaxKind::SEMICOLON,
         TokenKind::Comma => SyntaxKind::COMMA,
         TokenKind::Colon => SyntaxKind::COLON,
+        TokenKind::ColonColon => SyntaxKind::COLON_COLON,
         TokenKind::Dot => SyntaxKind::DOT,
         TokenKind::DotDot => SyntaxKind::DOT_DOT,
+        TokenKind::DotDotDot => SyntaxKind::DOT_DOT,
         TokenKind::DotDotEq => SyntaxKind::DOT_DOT_EQ,
-        TokenKind::RArrow => SyntaxKind::ARROW,
-        TokenKind::FatArrow => SyntaxKind::FAT_ARROW,
         TokenKind::At => SyntaxKind::AT,
-        TokenKind::Pipe => SyntaxKind::PIPE,
-        TokenKind::PipePipe => SyntaxKind::PIPE_PIPE,
-        TokenKind::Ampersand => SyntaxKind::AMP,
-        TokenKind::AmpersandAmpersand => SyntaxKind::AMP_AMP,
+        TokenKind::Hash => SyntaxKind::HASH,
         TokenKind::Question => SyntaxKind::QUESTION,
         TokenKind::QuestionDot => SyntaxKind::QUESTION_DOT,
         TokenKind::QuestionQuestion => SyntaxKind::QUESTION_QUESTION,
-        TokenKind::Hash => SyntaxKind::HASH,
-        TokenKind::Dollar => SyntaxKind::AT,
-        TokenKind::PipeGt => SyntaxKind::PIPE_GT,
+        TokenKind::Dollar => SyntaxKind::IDENT,
 
         // Operators
-        TokenKind::Eq => SyntaxKind::EQ,
-        TokenKind::EqEq => SyntaxKind::EQ_EQ,
-        TokenKind::BangEq => SyntaxKind::BANG_EQ,
-        TokenKind::LtEq => SyntaxKind::LT_EQ,
-        TokenKind::GtEq => SyntaxKind::GT_EQ,
         TokenKind::Plus => SyntaxKind::PLUS,
         TokenKind::Minus => SyntaxKind::MINUS,
         TokenKind::Star => SyntaxKind::STAR,
-        TokenKind::StarStar => SyntaxKind::STAR_STAR,
         TokenKind::Slash => SyntaxKind::SLASH,
         TokenKind::Percent => SyntaxKind::PERCENT,
+        TokenKind::StarStar => SyntaxKind::STAR_STAR,
+        TokenKind::Eq => SyntaxKind::EQ,
+        TokenKind::EqEq => SyntaxKind::EQ_EQ,
+        TokenKind::BangEq => SyntaxKind::BANG_EQ,
+        TokenKind::Lt => SyntaxKind::L_ANGLE,
+        TokenKind::Gt => SyntaxKind::R_ANGLE,
+        TokenKind::LtEq => SyntaxKind::LT_EQ,
+        TokenKind::GtEq => SyntaxKind::GT_EQ,
+        TokenKind::AmpersandAmpersand => SyntaxKind::AMP_AMP,
+        TokenKind::PipePipe => SyntaxKind::PIPE_PIPE,
+        TokenKind::Bang => SyntaxKind::BANG,
+        TokenKind::Ampersand => SyntaxKind::AMP,
+        TokenKind::Pipe => SyntaxKind::PIPE,
         TokenKind::Caret => SyntaxKind::CARET,
         TokenKind::Tilde => SyntaxKind::TILDE,
-        TokenKind::Bang => SyntaxKind::BANG,
         TokenKind::LtLt => SyntaxKind::LT_LT,
         TokenKind::GtGt => SyntaxKind::GT_GT,
+        TokenKind::RArrow => SyntaxKind::ARROW,
+        TokenKind::FatArrow => SyntaxKind::FAT_ARROW,
+        TokenKind::PipeGt => SyntaxKind::PIPE_GT,
+        TokenKind::Iff => SyntaxKind::IFF,
+
+        // Compound Assignment
         TokenKind::PlusEq => SyntaxKind::PLUS_EQ,
         TokenKind::MinusEq => SyntaxKind::MINUS_EQ,
         TokenKind::StarEq => SyntaxKind::STAR_EQ,
@@ -230,6 +326,8 @@ pub fn token_kind_to_syntax_kind(kind: &TokenKind) -> SyntaxKind {
         TokenKind::AmpersandEq => SyntaxKind::AMP_EQ,
         TokenKind::PipeEq => SyntaxKind::PIPE_EQ,
         TokenKind::CaretEq => SyntaxKind::CARET_EQ,
+        TokenKind::LtLtEq => SyntaxKind::LT_LT_EQ,
+        TokenKind::GtGtEq => SyntaxKind::GT_GT_EQ,
 
         // Literals
         TokenKind::Integer(_) => SyntaxKind::INT_LITERAL,
@@ -237,19 +335,26 @@ pub fn token_kind_to_syntax_kind(kind: &TokenKind) -> SyntaxKind {
         TokenKind::Text(_) => SyntaxKind::STRING_LITERAL,
         TokenKind::Char(_) => SyntaxKind::CHAR_LITERAL,
         TokenKind::ByteChar(_) => SyntaxKind::CHAR_LITERAL,
+        TokenKind::ByteString(_) => SyntaxKind::BYTE_STRING_LITERAL,
         TokenKind::InterpolatedString(_) => SyntaxKind::INTERPOLATED_STRING,
+        TokenKind::TaggedLiteral(_) => SyntaxKind::TAGGED_LITERAL,
+        TokenKind::ContractLiteral(_) => SyntaxKind::CONTRACT_LITERAL,
+        TokenKind::HexColor(_) => SyntaxKind::HEX_COLOR,
 
         // Identifiers
         TokenKind::Ident(_) => SyntaxKind::IDENT,
+        TokenKind::Lifetime(_) => SyntaxKind::IDENT,
 
-        // Trivia
+        // Comments (when not trivia)
         TokenKind::BlockComment => SyntaxKind::BLOCK_COMMENT,
+
+        // Dependent type keywords
+        TokenKind::Inductive => SyntaxKind::IDENT,
+        TokenKind::Coinductive => SyntaxKind::IDENT,
 
         // Special
         TokenKind::Eof => SyntaxKind::EOF,
-
-        // Default fallback
-        _ => SyntaxKind::ERROR,
+        TokenKind::Error => SyntaxKind::ERROR,
     }
 }
 
@@ -274,6 +379,9 @@ pub mod recovery_sets {
             SyntaxKind::CONTEXT_KW,
             SyntaxKind::PUB_KW,
             SyntaxKind::PUBLIC_KW,
+            SyntaxKind::INTERNAL_KW,
+            SyntaxKind::PROTECTED_KW,
+            SyntaxKind::PRIVATE_KW,
             SyntaxKind::MODULE_KW,
             SyntaxKind::MOUNT_KW,
             SyntaxKind::EXTERN_KW,
@@ -486,6 +594,10 @@ pub mod recovery_sets {
         tokens: &[
             SyntaxKind::IDENT,
             SyntaxKind::PUB_KW,
+            SyntaxKind::PUBLIC_KW,
+            SyntaxKind::INTERNAL_KW,
+            SyntaxKind::PROTECTED_KW,
+            SyntaxKind::PRIVATE_KW,
             SyntaxKind::AT,
             SyntaxKind::COMMA,
             SyntaxKind::R_BRACE,

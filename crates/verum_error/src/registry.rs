@@ -28,6 +28,7 @@
 //! | E6xx  | Context system | E600 context not provided, E603 context mismatch |
 //! | E8xx  | FFI | E800 unsafe FFI violation, E803 inline-asm operand |
 //! | E9xx  | Internal | E900 ICE, E901 compiler assertion failed |
+//! | Mxxx  | Meta / Quote Hygiene | M400 unbound splice / invalid quote, M402 accidental capture |
 //! | four-digit | Lint / phase | E0900–E0906, E1000–E1005 denied lints |
 //!
 //! E7xx (Async) is reserved and currently emitted by nothing.
@@ -94,6 +95,8 @@ pub enum ErrorCategory {
     /// `E1001` already meant "stage mismatch" to the lint table and
     /// "use-after-free" to `verum_cbgr`'s diagnostics at the same time.
     Lint,
+    /// Compile-time metaprogramming, staged evaluation, sandbox, and quote-hygiene errors (M0xx–M6xx).
+    Meta,
 }
 
 impl ErrorCategory {
@@ -111,6 +114,7 @@ impl ErrorCategory {
             Self::Ffi => "ffi",
             Self::Internal => "internal",
             Self::Lint => "lint",
+            Self::Meta => "meta",
         }
     }
 }
@@ -387,10 +391,11 @@ pub static REGISTRY: Lazy<HashMap<&'static str, ErrorCodeEntry>> = Lazy::new(|| 
         ErrorCodeEntry { code: "E613", numeric: 613, category: ErrorCategory::Context, description: "context used but not declared in the function signature" },
         ErrorCodeEntry { code: "E612", numeric: 612, category: ErrorCategory::Context, description: "context alias conflict" },
 
-        // ── E7xx: Async ───────────────────────────────────────────────────────
+        // ── E7xx: Async & Unsafe Boundaries ───────────────────────────────────
         ErrorCodeEntry { code: "E700", numeric: 700, category: ErrorCategory::Async, description: "future cancelled unexpectedly" },
         ErrorCodeEntry { code: "E701", numeric: 701, category: ErrorCategory::Async, description: "async boundary violation" },
         ErrorCodeEntry { code: "E702", numeric: 702, category: ErrorCategory::Async, description: "task join error" },
+        ErrorCodeEntry { code: "E707", numeric: 707, category: ErrorCategory::Type, description: "unsafe function call or unsafe protocol implementation requires an `unsafe` block or `unsafe implement`" },
 
         // ── E8xx: FFI ─────────────────────────────────────────────────────────
         ErrorCodeEntry { code: "E800", numeric: 800, category: ErrorCategory::Ffi, description: "unsafe FFI violation" },
@@ -653,6 +658,99 @@ pub static REGISTRY: Lazy<HashMap<&'static str, ErrorCodeEntry>> = Lazy::new(|| 
         ErrorCodeEntry { code: "E0316", numeric: 5316, category: ErrorCategory::Verification, description: "resource already consumed" },
         ErrorCodeEntry { code: "E0318", numeric: 5318, category: ErrorCategory::Verification, description: "precondition not established" },
         ErrorCodeEntry { code: "E0501", numeric: 5501, category: ErrorCategory::Verification, description: "security violation detected" },
+
+        // ── Mxxx: Compile-time Meta, Sandbox & Quote Hygiene ──────────────────
+        //
+        // Compile-time metaprogramming diagnostics (`M0xx`–`M6xx`) emitted by
+        // `verum_types` (quote hygiene M400–M409), `verum_fast_parser`
+        // (`ErrorCode::Meta*`), `verum_compiler::hygiene`, and
+        // `verum_compiler::meta` (`MetaError` and `SandboxError`).
+        // Sort keys sit in the 4xxx band (`4000`–`4699`) so `by_category(Meta)`
+        // returns entries in code order without colliding with `E`/`W` bands.
+
+        // M0xx: Core meta errors
+        ErrorCodeEntry { code: "M000", numeric: 4000, category: ErrorCategory::Meta, description: "uncategorised compile-time meta error or macro-emitted diagnostic" },
+        ErrorCodeEntry { code: "M001", numeric: 4001, category: ErrorCategory::Meta, description: "meta function not found" },
+        ErrorCodeEntry { code: "M002", numeric: 4002, category: ErrorCategory::Meta, description: "meta function called with wrong number of arguments" },
+        ErrorCodeEntry { code: "M003", numeric: 4003, category: ErrorCategory::Meta, description: "type mismatch during compile-time meta evaluation" },
+        ErrorCodeEntry { code: "M004", numeric: 4004, category: ErrorCategory::Meta, description: "compile-time meta evaluation failed" },
+        ErrorCodeEntry { code: "M005", numeric: 4005, category: ErrorCategory::Meta, description: "circular dependency between compile-time meta definitions" },
+        ErrorCodeEntry { code: "M006", numeric: 4006, category: ErrorCategory::Meta, description: "invalid meta stage level" },
+        ErrorCodeEntry { code: "M007", numeric: 4007, category: ErrorCategory::Meta, description: "meta stage mismatch between caller and callee" },
+        ErrorCodeEntry { code: "M008", numeric: 4008, category: ErrorCategory::Meta, description: "meta function is not pure" },
+
+        // M1xx: Meta builtin errors
+        ErrorCodeEntry { code: "M101", numeric: 4101, category: ErrorCategory::Meta, description: "unknown compile-time meta builtin" },
+        ErrorCodeEntry { code: "M102", numeric: 4102, category: ErrorCategory::Meta, description: "meta builtin called with wrong number of arguments" },
+        ErrorCodeEntry { code: "M103", numeric: 4103, category: ErrorCategory::Meta, description: "type mismatch in argument to compile-time meta builtin" },
+        ErrorCodeEntry { code: "M104", numeric: 4104, category: ErrorCategory::Meta, description: "compile-time meta builtin evaluation error" },
+        ErrorCodeEntry { code: "M105", numeric: 4105, category: ErrorCategory::Meta, description: "compile-time meta builtin is not available in this context" },
+        ErrorCodeEntry { code: "M106", numeric: 4106, category: ErrorCategory::Meta, description: "compile-time meta assertion failed" },
+
+        // M2xx: Meta context errors
+        ErrorCodeEntry { code: "M201", numeric: 4201, category: ErrorCategory::Meta, description: "required meta context not provided" },
+        ErrorCodeEntry { code: "M202", numeric: 4202, category: ErrorCategory::Meta, description: "unknown meta context" },
+        ErrorCodeEntry { code: "M203", numeric: 4203, category: ErrorCategory::Meta, description: "meta context capability denied" },
+        ErrorCodeEntry { code: "M204", numeric: 4204, category: ErrorCategory::Meta, description: "meta context scope violation" },
+        ErrorCodeEntry { code: "M205", numeric: 4205, category: ErrorCategory::Meta, description: "duplicate meta context in `using` clause" },
+
+        // M3xx: Meta sandbox & resource-limit errors
+        ErrorCodeEntry { code: "M301", numeric: 4301, category: ErrorCategory::Meta, description: "forbidden operation in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M302", numeric: 4302, category: ErrorCategory::Meta, description: "compile-time meta memory limit exceeded" },
+        ErrorCodeEntry { code: "M303", numeric: 4303, category: ErrorCategory::Meta, description: "compile-time meta recursion limit exceeded" },
+        ErrorCodeEntry { code: "M304", numeric: 4304, category: ErrorCategory::Meta, description: "compile-time meta iteration limit exceeded" },
+        ErrorCodeEntry { code: "M305", numeric: 4305, category: ErrorCategory::Meta, description: "compile-time meta evaluation timeout exceeded" },
+        ErrorCodeEntry { code: "M306", numeric: 4306, category: ErrorCategory::Meta, description: "I/O operation not allowed in compile-time meta evaluation" },
+        ErrorCodeEntry { code: "M307", numeric: 4307, category: ErrorCategory::Meta, description: "unsafe operation not allowed in compile-time meta evaluation" },
+        ErrorCodeEntry { code: "M308", numeric: 4308, category: ErrorCategory::Meta, description: "path traversal blocked in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M310", numeric: 4310, category: ErrorCategory::Meta, description: "filesystem access violation in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M311", numeric: 4311, category: ErrorCategory::Meta, description: "network access violation in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M312", numeric: 4312, category: ErrorCategory::Meta, description: "process execution violation in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M313", numeric: 4313, category: ErrorCategory::Meta, description: "system time access violation in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M314", numeric: 4314, category: ErrorCategory::Meta, description: "environment variable access violation in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M315", numeric: 4315, category: ErrorCategory::Meta, description: "non-deterministic randomness violation in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M316", numeric: 4316, category: ErrorCategory::Meta, description: "compile-time asset loading not allowed without declared capability" },
+        ErrorCodeEntry { code: "M317", numeric: 4317, category: ErrorCategory::Meta, description: "invalid asset path in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M318", numeric: 4318, category: ErrorCategory::Meta, description: "I/O violation in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M319", numeric: 4319, category: ErrorCategory::Meta, description: "I/O operation disallowed inside async compile-time meta function" },
+        ErrorCodeEntry { code: "M320", numeric: 4320, category: ErrorCategory::Meta, description: "sandbox execution timeout exceeded during meta evaluation" },
+        ErrorCodeEntry { code: "M321", numeric: 4321, category: ErrorCategory::Meta, description: "sandbox iteration limit exceeded during meta evaluation" },
+        ErrorCodeEntry { code: "M322", numeric: 4322, category: ErrorCategory::Meta, description: "sandbox stack depth limit exceeded during meta evaluation" },
+        ErrorCodeEntry { code: "M323", numeric: 4323, category: ErrorCategory::Meta, description: "sandbox memory limit exceeded during meta evaluation" },
+        ErrorCodeEntry { code: "M330", numeric: 4330, category: ErrorCategory::Meta, description: "unsafe block violation in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M331", numeric: 4331, category: ErrorCategory::Meta, description: "FFI call violation in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M332", numeric: 4332, category: ErrorCategory::Meta, description: "unsafe operation violation in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M333", numeric: 4333, category: ErrorCategory::Meta, description: "forbidden function called in compile-time meta sandbox" },
+        ErrorCodeEntry { code: "M334", numeric: 4334, category: ErrorCategory::Meta, description: "forbidden module accessed in compile-time meta sandbox" },
+
+        // M4xx: Quote & Hygiene errors (M400–M409)
+        ErrorCodeEntry { code: "M400", numeric: 4400, category: ErrorCategory::Meta, description: "unbound splice variable or invalid quote syntax — bind the spliced name in the enclosing meta scope and verify the `quote { ... }` block form" },
+        ErrorCodeEntry { code: "M401", numeric: 4401, category: ErrorCategory::Meta, description: "unquote or splice operator (`$`) used outside of a `quote` block — move `${...}` / `$var` inside a `quote` expression" },
+        ErrorCodeEntry { code: "M402", numeric: 4402, category: ErrorCategory::Meta, description: "quote hygiene violation: accidental variable capture or shadow conflict in `quote` block — rename the binding, splice explicitly with `$`, or generate a hygienic identifier with `gensym`" },
+        ErrorCodeEntry { code: "M403", numeric: 4403, category: ErrorCategory::Meta, description: "gensym collision: generated hygienic symbol collides with a user-defined identifier — avoid reserved gensym prefixes" },
+        ErrorCodeEntry { code: "M404", numeric: 4404, category: ErrorCategory::Meta, description: "scope resolution failure: cannot resolve identifier in `quote` context under macro hygiene rules — ensure the name is bound and visible at the target stage" },
+        ErrorCodeEntry { code: "M405", numeric: 4405, category: ErrorCategory::Meta, description: "quote stage mismatch: stage escape or splice does not match the quote's target compilation stage — use `$(stage N){ ... }` matching the enclosing stage" },
+        ErrorCodeEntry { code: "M406", numeric: 4406, category: ErrorCategory::Meta, description: "lift type mismatch: cannot lift a value of this type into generated syntax via `lift(...)` — splice code values with `$` or convert to a liftable representation" },
+        ErrorCodeEntry { code: "M407", numeric: 4407, category: ErrorCategory::Meta, description: "invalid stage escape or malformed token tree in `quote` block — check stage escape nesting and token-tree delimiters" },
+        ErrorCodeEntry { code: "M408", numeric: 4408, category: ErrorCategory::Meta, description: "undeclared capture of meta-level binding in `quote` block — reference compile-time bindings explicitly via `$var` or `lift(var)`" },
+        ErrorCodeEntry { code: "M409", numeric: 4409, category: ErrorCategory::Meta, description: "repetition mismatch: iterables in `$[for ...]` quote repetition have differing lengths — ensure every repeated collection has the same length" },
+
+        // M5xx: Type-level meta errors
+        ErrorCodeEntry { code: "M501", numeric: 4501, category: ErrorCategory::Meta, description: "type-level reduction failed during meta evaluation" },
+        ErrorCodeEntry { code: "M502", numeric: 4502, category: ErrorCategory::Meta, description: "type-level normalization diverged" },
+        ErrorCodeEntry { code: "M503", numeric: 4503, category: ErrorCategory::Meta, description: "SMT verification failed during compile-time meta evaluation" },
+        ErrorCodeEntry { code: "M504", numeric: 4504, category: ErrorCategory::Meta, description: "proof construction failed during compile-time meta evaluation" },
+        ErrorCodeEntry { code: "M505", numeric: 4505, category: ErrorCategory::Meta, description: "refinement constraint violated during compile-time meta evaluation" },
+        ErrorCodeEntry { code: "M506", numeric: 4506, category: ErrorCategory::Meta, description: "meta `where` constraint not satisfied" },
+
+        // M6xx: Const evaluation errors
+        ErrorCodeEntry { code: "M601", numeric: 4601, category: ErrorCategory::Meta, description: "non-const expression in compile-time constant evaluation" },
+        ErrorCodeEntry { code: "M602", numeric: 4602, category: ErrorCategory::Meta, description: "arithmetic overflow during compile-time constant evaluation" },
+        ErrorCodeEntry { code: "M603", numeric: 4603, category: ErrorCategory::Meta, description: "division by zero during compile-time constant evaluation" },
+        ErrorCodeEntry { code: "M604", numeric: 4604, category: ErrorCategory::Meta, description: "type mismatch during compile-time constant evaluation" },
+        ErrorCodeEntry { code: "M605", numeric: 4605, category: ErrorCategory::Meta, description: "index out of bounds during compile-time constant evaluation" },
+        ErrorCodeEntry { code: "M606", numeric: 4606, category: ErrorCategory::Meta, description: "non-exhaustive pattern match during compile-time constant evaluation" },
+        ErrorCodeEntry { code: "M607", numeric: 4607, category: ErrorCategory::Meta, description: "no matching pattern arm during compile-time constant evaluation" },
     ];
 
     let mut map = HashMap::with_capacity(entries.len());
@@ -687,6 +785,17 @@ pub fn count() -> usize {
 /// Returns true iff the given string is a known error code.
 pub fn is_known(code: &str) -> bool {
     REGISTRY.contains_key(code)
+}
+
+/// Returns true iff `code` has the syntactic form of a Verum diagnostic code:
+/// prefix `'E'` (error), `'W'` (warning), or `'M'` (compile-time meta / quote
+/// hygiene), followed by 3 or 4 ASCII digits (for example `"E400"`, `"E1001"`,
+/// `"W0319"`, or `"M402"`).
+pub fn is_error_code(code: &str) -> bool {
+    let mut chars = code.chars();
+    matches!(chars.next(), Some('E') | Some('W') | Some('M'))
+        && (4..=5).contains(&code.len())
+        && chars.all(|c| c.is_ascii_digit())
 }
 
 #[cfg(test)]
