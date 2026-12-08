@@ -24893,6 +24893,58 @@ impl VbcCodegen {
                         self.ctx.emit(load);
                         return Ok(Some(result));
                     }
+                    // Non-scalar associated constants (e.g. `Modifiers.CTRL`,
+                    // `Style.DEFAULT`) are compiled as 0-arg `is_const` functions
+                    // without `__const_val_*` scalar payloads. Resolve via the
+                    // declaring type's canonical owner first (for re-exported types),
+                    // then the same qualified/suffix keys, before falling into the
+                    // strict sum-variant check.
+                    let is_callable_const = |fi: &FunctionInfo| {
+                        fi.is_const
+                            && fi.param_count == 0
+                            && !fi.is_async
+                            && !fi.is_generator
+                            && fi.variant_tag.is_none()
+                    };
+                    let canonical_const = self
+                        .nominal_type_id(&type_name)
+                        .and_then(|id| self.type_by_id(id))
+                        .and_then(|ty| self.type_declaration_identity(ty))
+                        .and_then(|identity| {
+                            let key = format!("{}.{}", identity, field);
+                            self.ctx
+                                .lookup_function(&key)
+                                .filter(|fi| is_callable_const(fi))
+                                .cloned()
+                        });
+                    let non_scalar_const = canonical_const
+                        .or_else(|| {
+                            self.ctx
+                                .lookup_function(&qualified_colon)
+                                .filter(|fi| is_callable_const(fi))
+                                .cloned()
+                        })
+                        .or_else(|| {
+                            self.ctx
+                                .lookup_function(&qualified_dot)
+                                .filter(|fi| is_callable_const(fi))
+                                .cloned()
+                        })
+                        .or_else(|| {
+                            self.ctx
+                                .find_function_by_suffix(&suffix_dot)
+                                .filter(|fi| is_callable_const(fi))
+                                .cloned()
+                        });
+                    if let Some(const_info) = non_scalar_const {
+                        let result = self.ctx.alloc_temp();
+                        self.ctx.emit(Instruction::Call {
+                            dst: result,
+                            func_id: const_info.id.0,
+                            args: crate::instruction::RegRange::new(Reg(0), 0),
+                        });
+                        return Ok(Some(result));
+                    }
                 }
 
                 // ── T0545 STRICT QUALIFIED ACCESS (name-resolution
@@ -31974,9 +32026,28 @@ impl VbcCodegen {
                             }
                         }
 
-                        // Check if it's an intrinsic function
+                        // Look up regular arity-matched Verum functions in scope
+                        // BEFORE falling back to the global intrinsic alias table.
+                        // Otherwise a local function whose name collides with a
+                        // math intrinsic alias (e.g. `fn round(acc: UInt64, x: UInt64) -> UInt64`
+                        // vs 1-arg `round_f64`) is mistyped as Float and breaks
+                        // integer/bitwise ops on its result.
+                        if let Some(func_info) = self
+                            .ctx
+                            .lookup_function_with_arity_in_scope(&func_name, args.len())
+                            && func_info.intrinsic_name.is_none()
+                            && let Some(ref ret_name) = func_info.return_type_name
+                            && let Some(kind) = self.type_name_to_type_kind(ret_name)
+                        {
+                            return Some(kind);
+                        }
+
+                        // Check if it's an intrinsic function (requiring arity match
+                        // so a 2-arg local function cannot inherit a 1-arg intrinsic's
+                        // return type even when its return_type_name is absent).
                         if let Some(intrinsic_info) =
                             crate::intrinsics::lookup_intrinsic(&func_name)
+                            && usize::from(intrinsic_info.intrinsic.param_count) == args.len()
                         {
                             // Infer return type from intrinsic name suffix
                             // _f64 or _f32 suffix indicates float return type

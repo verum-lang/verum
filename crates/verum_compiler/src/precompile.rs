@@ -3322,7 +3322,7 @@ fn inject_declared_module_free_fn_keys(
                     if let Some(conditions) = verum_ast::source_signature::checked_borrowed_parameter_results(signature) {
                         verum_ast::source_signature::set_checked_borrowed_parameter_results(&mut source_signature, conditions);
                     }
-                    if !verum_ast::source_signature::semantically_equal_signatures(&source_signature, signature)
+                    if !verum_ast::source_signature::semantically_equal_signatures(&source_signature, signature, false)
                         .map_err(|error| anyhow::anyhow!("{qualified}: {error}"))?
                     {
                         anyhow::bail!("semantic universe signature differs from declaring source for {qualified}");

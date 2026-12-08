@@ -131,6 +131,7 @@ impl VbcCodegen {
             });
         }
         descriptor.type_params = self.declared_callable_type_parameters(source, dense, shadow)?;
+        descriptor.is_generic = !descriptor.type_params.is_empty();
         descriptor.is_generator = info.is_generator;
         if info.is_generator { descriptor.properties |= crate::types::PropertySet::GENERATOR; }
         if parent.is_none() {

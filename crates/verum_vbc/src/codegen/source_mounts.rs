@@ -808,6 +808,9 @@ impl VbcCodegen {
                         || self.source_export_scope(&declaration.target).is_some())
                     .map(|declaration| declaration.category.namespace()));
             }
+            if Self::is_builtin_primitive_type_export(owner, name) {
+                found.insert(DeclarationNamespace::Type);
+            }
             if let Some(targets) = source.named.get(name) {
                 pending.extend(targets.iter().map(|target| (target.select(self, owner).into_string(), true)));
             }
@@ -816,6 +819,12 @@ impl VbcCodegen {
             pending.extend(source.public_children.iter().map(|child| (format!("{child}.{name}"), false)));
         }
         found
+    }
+
+    fn is_builtin_primitive_type_export(owner: &str, name: &str) -> bool {
+        matches!(owner, "core.base" | "core.base.primitives")
+            && name.starts_with(|c: char| c.is_ascii_uppercase())
+            && verum_common::well_known_types::type_names::is_primitive_value_type(name)
     }
 
     fn source_export_candidates(&self, path: &str, consumer: Option<&str>) -> ExportCandidates {
@@ -899,6 +908,12 @@ impl VbcCodegen {
                 }
             }
             if named_selected { continue; }
+            if namespace == DeclarationNamespace::Type
+                && Self::is_builtin_primitive_type_export(owner, name)
+            {
+                found.insert(path, DeclarationCategory::Type);
+                continue;
+            }
             pending.extend(source.globs.iter()
                 .map(|module| (format!("{}.{name}", module.select(self, owner)), true, namespace)));
             pending.extend(source.public_children.iter().map(|child| (format!("{child}.{name}"), false, namespace)));

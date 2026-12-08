@@ -56,6 +56,12 @@ impl VbcCodegen {
         };
         let mut selected = None;
         for id in candidates {
+            // Sentinel Stage-1..4 forward stubs are external placeholders, never
+            // reusable local definition IDs; a declaring unit must allocate its
+            // own real FunctionId and reclaim the stub on registration.
+            if crate::stub_ranges::is_stub_id(id.0) {
+                continue;
+            }
             let Some(descriptor) = self.declared_callable_descriptors.get(&id) else {
                 continue;
             };

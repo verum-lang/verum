@@ -1,7 +1,7 @@
 //! Nominal dependencies of a source unit compiled against earlier bootstrap units.
 
 use super::{
-    CodegenError, CodegenResult, FunctionInfo, VbcCodegen, copy_remapped_data_type_carriers,
+    CodegenError, CodegenResult, FunctionInfo, VbcCodegen,
     remap_type_ref_archive,
 };
 use crate::module::{FunctionDescriptor, FunctionId, VbcModule};
@@ -766,7 +766,6 @@ impl VbcCodegen {
                 .is_some_and(|name| module.types[ti].is_impl_only_scalar_carrier(name));
             let remap = &maps[mi];
             let tr = |value: &TypeRef| remap_type_ref_archive(value, remap);
-            copy_remapped_data_type_carriers(&module.types[ti], &mut ty, remap);
             for implementation in ty.protocols.iter_mut().chain(&mut ty.blanket_implementations) {
                 implementation.methods = self.import_protocol_slots(module, &module.types[ti], implementation)?;
                 if let Some(head) = &mut implementation.application {
@@ -786,15 +785,16 @@ impl VbcCodegen {
                 .origin_module
                 .and_then(|id| module.strings.get(id))
                 .unwrap_or(&module.name);
-            // Keep `implementation.protocol` in the source module's ID space so
-            // `import_archive_type_with_carrier_eligibility` validates `ty`
-            // against its archive-local `ty.id` (e.g. open blanket rows check
-            // `row.protocol.0 == descriptor.id.0`) before translating protocol
-            // IDs into local codegen space through `protocol_maps[mi]`.
+            // Keep `implementation.protocol` and field/alias/projection TypeRefs
+            // in the source module's ID space so `import_archive_type_with_carrier_eligibility`
+            // validates `ty` against its archive-local `ty.id` (including open blanket
+            // `row.protocol.0 == descriptor.id.0` and `RecordFieldProjection.owner == descriptor.id`)
+            // before remapping them into local codegen ID space.
             self.import_archive_type_with_carrier_eligibility(
                 &ty,
                 &module.strings,
                 &protocol_maps[mi],
+                Some(remap),
                 Some(owner),
                 Some(carrier_eligible),
             );

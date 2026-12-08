@@ -72,8 +72,21 @@ impl VbcCodegen {
             })
         { return Ok(false); }
         match (&left.source_signature, &right.source_signature) {
-            (Some(left), Some(right)) => verum_ast::source_signature::semantically_equal_signatures(left, right)
-                .map_err(|message| CodegenError::new(CodegenErrorKind::InvalidSourceSignature(message.into_string()))),
+            (Some(left_sig), Some(right_sig)) => {
+                let is_method = left.parent_type.is_some()
+                    || left.source_receiver.is_some()
+                    || left
+                        .source_definition
+                        .is_some_and(|d| d.implementation_scope.is_some());
+                verum_ast::source_signature::semantically_equal_signatures(
+                    left_sig, right_sig, is_method,
+                )
+                .map_err(|message| {
+                    CodegenError::new(CodegenErrorKind::InvalidSourceSignature(
+                        message.into_string(),
+                    ))
+                })
+            }
             // Synthetic descriptors and legacy metadata can carry no source
             // signature; equality never upgrades that absence to source proof.
             (None, None) => Ok(true),

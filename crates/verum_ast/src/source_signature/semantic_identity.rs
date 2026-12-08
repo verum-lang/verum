@@ -15,9 +15,10 @@ const MAX_IDENTITY_BYTES: usize = 16 * 1024 * 1024;
 pub fn semantically_equal_signatures(
     left: &FunctionDecl,
     right: &FunctionDecl,
+    is_method: bool,
 ) -> Result<bool, Text> {
-    validate_source_signature(left, left.is_method())?;
-    validate_source_signature(right, right.is_method())?;
+    validate_source_signature(left, is_method)?;
+    validate_source_signature(right, is_method)?;
     let mut encoded = Output::new(None);
     left.serialize(&mut encoded).map_err(|error| error.0)?;
     let mut compared = Output::new(Some(&encoded.bytes));

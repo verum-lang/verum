@@ -16441,8 +16441,12 @@ impl VbcCodegen {
             let qualified = crate::module::qualify_module_name(owner, name);
             let alternate = qualified.replace('.', "::");
             for key in [qualified, alternate] {
-                if self.ctx.lookup_function(&key).is_none() {
-                    self.ctx.register_function(key, info.clone());
+                match self.ctx.lookup_function(&key) {
+                    None => self.ctx.register_function(key, info.clone()),
+                    Some(existing) if crate::stub_ranges::in_stage4(existing.id.0) => {
+                        self.ctx.register_function_authoritative(key, info.clone());
+                    }
+                    Some(_) => {}
                 }
             }
         }
@@ -24727,7 +24731,7 @@ impl VbcCodegen {
         module_prefix: Option<&str>,
     ) {
         self.import_archive_type_with_carrier_eligibility(
-            ty, archive_strings, protocol_id_remap, module_prefix, None,
+            ty, archive_strings, protocol_id_remap, None, module_prefix, None,
         );
     }
 
@@ -24736,6 +24740,7 @@ impl VbcCodegen {
         ty: &TypeDescriptor,
         archive_strings: &crate::module::StringTable,
         protocol_id_remap: &std::collections::HashMap<TypeId, TypeId>,
+        data_type_remap: Option<&std::collections::HashMap<u32, u32>>,
         module_prefix: Maybe<&str>,
         original_carrier_eligible: Maybe<bool>,
     ) {
@@ -25047,7 +25052,7 @@ impl VbcCodegen {
         };
         let new_protocols = ty.protocols.iter().map(&mut remap_protocol).collect();
         let blanket_implementations = ty.blanket_implementations.iter().map(remap_protocol).collect();
-        let imported = crate::types::TypeDescriptor {
+        let mut imported = crate::types::TypeDescriptor {
             id: new_id,
             name: new_name_id,
             kind: ty.kind.clone(),
@@ -25090,6 +25095,9 @@ impl VbcCodegen {
             blanket_implementations,
             source_inherent_implementations: ty.source_inherent_implementations.clone(),
         };
+        if let Some(remap) = data_type_remap {
+            copy_remapped_data_type_carriers(ty, &mut imported, remap);
+        }
 
         // Restore the codegen-local newtype fast-cache from the
         // canonical descriptor flag.  Without this, archive-loaded

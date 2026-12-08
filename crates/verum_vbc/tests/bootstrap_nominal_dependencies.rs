@@ -1869,3 +1869,253 @@ fn bootstrap_imports_forward_callable_contracts_for_super_qualified_calls_in_fil
         "expected compilation failure for missing super target"
     );
 }
+
+#[test]
+fn bootstrap_import_remaps_dependent_record_field_projection_after_validation() {
+    // Mirrors core/math/hott.vr::NType<N> (`carrier: Type`, `truncation: IsTrunc<carrier, N>`)
+    // imported across remapped archive->local TypeIds.
+    let provider_src = source(
+        "module core.math.hott;
+         public type IsTrunc<A, N: meta Int> is { witness: Int };
+         public type NType<N: meta Int> is {
+             carrier: Type,
+             truncation: IsTrunc<carrier, N>,
+         };",
+    );
+    let pad_src = source(
+        "module core.pad;
+         public type Pad1 is { a: Int };
+         public type Pad2 is { b: Int };",
+    );
+    let consumer_src = source(
+        "module core.math.consumer;
+         mount core.math.hott.NType;
+         public type Holder is { item: NType<0> };",
+    );
+    let mut decl_cg = VbcCodegen::with_config(CodegenConfig::new("core"));
+    let interface = decl_cg
+        .collect_owned_declaration_interface(&[
+            ("core.pad", &pad_src),
+            ("core.math", &provider_src),
+            ("core.math", &consumer_src),
+        ])
+        .expect("collect declaration interface with NType");
+
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.math"));
+    cg.import_owned_bootstrap_nominal_dependencies_with_resolver(
+        &[("core.math", &consumer_src)],
+        &[&interface],
+        |_| None,
+    )
+    .expect("importing NType across remapped TypeIds must validate before carrier remap");
+}
+
+#[test]
+fn primitive_mounts_from_core_base_survive_bare_variant_collisions_and_refuse_lowercase() {
+    use std::collections::HashMap;
+    use verum_vbc::FunctionId;
+    use verum_vbc::codegen::{FunctionInfo, ItemFailurePolicy};
+
+    // Mirror core/base/mod.vr (`public module data;`) + core/base/data.vr (`Data.{Bool,Int,Float}`).
+    // Also declare `Bogus` and lowercase `fn bool()` in `core.base.data` so the global
+    // `source_callable_names` set contains all of them, forcing `source_value_mount` to validate
+    // every mount against `core.base`'s real exports.
+    let base_src = source(
+        "module core.base;
+         public module data;",
+    );
+    let data_src = source(
+        "module core.base.data;
+         public type Data is Bool(Int) | Int(Int) | Float(Int) | Bogus(Int);
+         public fn bool() -> Int { 0 }",
+    );
+    let consumer_src = source(
+        "module core.consumer;
+         mount core.base.{Bool, Int, Float};
+         public fn ok(a: Int, b: Bool) -> Int { if b { a + 1 } else { a } }",
+    );
+    let bad_lowercase_src = source(
+        "module core.bad_lowercase;
+         mount core.base.bool;
+         public fn bad() -> Int { 0 }",
+    );
+    let bad_non_primitive_src = source(
+        "module core.bad_non_primitive;
+         mount core.base.Bogus;
+         public fn bad() -> Int { 0 }",
+    );
+    let mut decl_cg = VbcCodegen::with_config(CodegenConfig::new("core"));
+    let interface = decl_cg
+        .collect_owned_declaration_interface(&[
+            ("core.base", &base_src),
+            ("core.base", &data_src),
+        ])
+        .expect("collect core.base interface");
+    let mut exports = verum_vbc::codegen::SourceExports::default();
+    decl_cg.publish_source_exports(&mut exports);
+    let exports = std::sync::Arc::new(exports);
+
+    // Seed bare colliding variant constructors ("Bool", "Int", "Float", "Bogus", "bool") just like stdlib_bootstrap.
+    let mut variant_stubs = HashMap::new();
+    for (idx, name) in ["Bool", "Int", "Float", "Bogus", "bool"].iter().enumerate() {
+        let mut info = FunctionInfo {
+            has_source_body: false,
+            foreign_declaration: None,
+            callable_signature: None,
+            type_param_ids: Vec::new(),
+            explicit_type_param_ids: Vec::new(),
+            id: FunctionId(verum_vbc::stub_ranges::STAGE2_BASE - idx as u32),
+            param_count: 1,
+            param_names: vec!["arg0".to_string()],
+            param_type_names: Vec::new(),
+            is_async: false,
+            is_generator: false,
+            contexts: Vec::new(),
+            return_type: None,
+            yield_type: None,
+            intrinsic_name: None,
+            variant_tag: Some(idx as u32),
+            parent_type_name: Some("Data".to_string()),
+            variant_payload_types: None,
+            is_partial_pattern: false,
+            takes_self_mut_ref: false,
+            return_type_name: Some("Data".to_string()),
+            return_type_inner: None,
+            is_const: false,
+            is_transparent_wrapper: false,
+            param_closure_return_type_names: Vec::new(),
+        };
+        variant_stubs.insert((*name).to_string(), info.clone());
+        info.parent_type_name = Some("Data".to_string());
+        variant_stubs.insert(format!("Data.{name}"), info);
+    }
+
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.consumer"));
+    cg.set_source_exports(exports.clone());
+    cg.import_functions(&variant_stubs);
+    cg.import_owned_bootstrap_nominal_dependencies_with_resolver(
+        &[("core.consumer", &consumer_src)],
+        &[&interface],
+        |_| None,
+    )
+    .expect("import deps");
+    cg.collect_owned_unit_declarations(&[("core.consumer", &consumer_src)])
+        .expect("collect");
+    cg.resolve_pending_imports();
+    cg.compile_owned_unit_items(&[("core.consumer", &consumer_src)], ItemFailurePolicy::Strict)
+        .expect("canonical core.base.{Bool, Int, Float} mount must succeed despite Data.{Bool,Int,Float}");
+    let module = cg.finalize_module_from_state().expect("finalize core.consumer");
+    assert!(module.find_function_by_name("core.consumer.ok").is_some());
+
+    // Negative control 1: lowercase `core.base.bool` must fail closed (not treated as builtin primitive).
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("core.bad_lowercase"));
+    bad_cg.set_source_exports(exports.clone());
+    bad_cg.import_functions(&variant_stubs);
+    bad_cg
+        .collect_owned_unit_declarations(&[("core.bad_lowercase", &bad_lowercase_src)])
+        .expect("collect bad_lowercase");
+    bad_cg.resolve_pending_imports();
+    let bad_res = bad_cg
+        .compile_owned_unit_items(&[("core.bad_lowercase", &bad_lowercase_src)], ItemFailurePolicy::Strict)
+        .and_then(|()| bad_cg.finalize_module_from_state().map(|_| ()));
+    let err = bad_res.expect_err("lowercase core.base.bool must fail closed");
+    assert!(
+        err.to_string().contains("no callable declaration for mount `core.base.bool`"),
+        "unexpected error for lowercase core.base.bool: {err}"
+    );
+
+    // Negative control 2: uppercase non-primitive `core.base.Bogus` must fail closed.
+    let mut bad_cg2 = VbcCodegen::with_config(CodegenConfig::new("core.bad_non_primitive"));
+    bad_cg2.set_source_exports(exports);
+    bad_cg2.import_functions(&variant_stubs);
+    bad_cg2
+        .collect_owned_unit_declarations(&[("core.bad_non_primitive", &bad_non_primitive_src)])
+        .expect("collect bad_non_primitive");
+    bad_cg2.resolve_pending_imports();
+    let bad_res2 = bad_cg2
+        .compile_owned_unit_items(&[("core.bad_non_primitive", &bad_non_primitive_src)], ItemFailurePolicy::Strict)
+        .and_then(|()| bad_cg2.finalize_module_from_state().map(|_| ()));
+    let err2 = bad_res2.expect_err("non-primitive core.base.Bogus must fail closed");
+    assert!(
+        err2.to_string().contains("no callable declaration for mount `core.base.Bogus`"),
+        "unexpected error for non-primitive core.base.Bogus: {err2}"
+    );
+}
+
+#[test]
+fn non_scalar_associated_const_dispatches_via_const_fn_and_rejects_missing() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        "module style_test;
+         public type Style is { fg: Int, bg: Int };
+         implement Style {
+             public const DEFAULT: Style = Style { fg: 7, bg: 2 };
+         }
+         public fn read_default_fg() -> Int {
+             let s = Style.DEFAULT;
+             s.fg * 10 + s.bg
+         }",
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("style_test"));
+    cg.collect_owned_unit_declarations(&[("style_test", &src)])
+        .expect("collect style_test");
+    cg.compile_owned_unit_items(&[("style_test", &src)], ItemFailurePolicy::Strict)
+        .expect("non-scalar associated const Style.DEFAULT must compile");
+    let module = cg.finalize_module_from_state().expect("finalize");
+    let entry = module
+        .find_function_by_name("style_test.read_default_fg")
+        .expect("read_default_fg");
+    let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).expect("vm");
+    assert_eq!(vm.execute_function(entry).unwrap().try_as_i64(), Some(72));
+
+    // Negative control: unknown associated member on record type still fails closed.
+    let bad_src = source(
+        "module style_bad;
+         public type Style is { fg: Int };
+         public fn bad() -> Int {
+             let s = Style.MISSING;
+             s.fg
+         }",
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("style_bad"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("style_bad", &bad_src)])
+        .expect("collect style_bad");
+    let err = bad_cg
+        .compile_owned_unit_items(&[("style_bad", &bad_src)], ItemFailurePolicy::Strict)
+        .expect_err("Style.MISSING must fail closed");
+    assert!(
+        err.to_string().contains("Style") || err.to_string().contains("MISSING"),
+        "unexpected error for Style.MISSING: {err}"
+    );
+}
+
+#[test]
+fn local_two_arg_round_function_is_not_mistyped_as_float_intrinsic_on_bitxor() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        "module hash_test;
+         fn round(acc: UInt64, x: UInt64) -> UInt64 { acc + x }
+         public fn merge_round(acc: UInt64, v: UInt64) -> UInt64 {
+             let v2 = round(0_u64, v);
+             (acc ^ v2) + 1_u64
+         }
+         public fn run() -> Int {
+             merge_round(10_u64, 3_u64) as Int
+         }",
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("hash_test"));
+    cg.collect_owned_unit_declarations(&[("hash_test", &src)])
+        .expect("collect hash_test");
+    cg.compile_owned_unit_items(&[("hash_test", &src)], ItemFailurePolicy::Strict)
+        .expect("local 2-arg round must not be typed as Float intrinsic");
+    let module = cg.finalize_module_from_state().expect("finalize");
+    let run = module.find_function_by_name("hash_test.run").expect("run");
+    let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).expect("vm");
+    // (10 ^ 3) + 1 = 9 + 1 = 10
+    assert_eq!(vm.execute_function(run).unwrap().try_as_i64(), Some(10));
+}
