@@ -4,6 +4,7 @@ use super::super::super::error::InterpreterResult;
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::super::do_return;
+use super::arith_helpers::inline_int_i64;
 use super::bytecode_io::*;
 use super::string_helpers::deep_value_eq;
 use crate::value::Value;
@@ -129,13 +130,16 @@ pub(in super::super) fn handle_jump_if_not(
 pub(in super::super) fn handle_jump_eq(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
+    let (a, b) = read_reg2(state)?;
     let offset = read_signed_varint(state)? as i32;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
-    // Use deep equality for proper type handling
-    if deep_value_eq(&va, &vb, state)? {
+    let is_eq = if va.is_inline_int() && vb.is_inline_int() {
+        va.to_bits() == vb.to_bits()
+    } else {
+        deep_value_eq(&va, &vb, state)?
+    };
+    if is_eq {
         let new_pc = (state.pc() as i64 + offset as i64) as u32;
         state.set_pc(new_pc);
     }
@@ -146,13 +150,16 @@ pub(in super::super) fn handle_jump_eq(
 pub(in super::super) fn handle_jump_ne(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
+    let (a, b) = read_reg2(state)?;
     let offset = read_signed_varint(state)? as i32;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
-    // Use deep equality for proper type handling
-    if !deep_value_eq(&va, &vb, state)? {
+    let is_ne = if va.is_inline_int() && vb.is_inline_int() {
+        va.to_bits() != vb.to_bits()
+    } else {
+        !deep_value_eq(&va, &vb, state)?
+    };
+    if is_ne {
         let new_pc = (state.pc() as i64 + offset as i64) as u32;
         state.set_pc(new_pc);
     }
@@ -163,12 +170,16 @@ pub(in super::super) fn handle_jump_ne(
 pub(in super::super) fn handle_jump_lt(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
+    let (a, b) = read_reg2(state)?;
     let offset = read_signed_varint(state)? as i32;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
-    if va.as_i64() < vb.as_i64() {
+    let cond = if va.is_inline_int() && vb.is_inline_int() {
+        inline_int_i64(va) < inline_int_i64(vb)
+    } else {
+        va.as_i64() < vb.as_i64()
+    };
+    if cond {
         let new_pc = (state.pc() as i64 + offset as i64) as u32;
         state.set_pc(new_pc);
     }
@@ -179,12 +190,16 @@ pub(in super::super) fn handle_jump_lt(
 pub(in super::super) fn handle_jump_le(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
+    let (a, b) = read_reg2(state)?;
     let offset = read_signed_varint(state)? as i32;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
-    if va.as_i64() <= vb.as_i64() {
+    let cond = if va.is_inline_int() && vb.is_inline_int() {
+        inline_int_i64(va) <= inline_int_i64(vb)
+    } else {
+        va.as_i64() <= vb.as_i64()
+    };
+    if cond {
         let new_pc = (state.pc() as i64 + offset as i64) as u32;
         state.set_pc(new_pc);
     }
@@ -195,12 +210,16 @@ pub(in super::super) fn handle_jump_le(
 pub(in super::super) fn handle_jump_gt(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
+    let (a, b) = read_reg2(state)?;
     let offset = read_signed_varint(state)? as i32;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
-    if va.as_i64() > vb.as_i64() {
+    let cond = if va.is_inline_int() && vb.is_inline_int() {
+        inline_int_i64(va) > inline_int_i64(vb)
+    } else {
+        va.as_i64() > vb.as_i64()
+    };
+    if cond {
         let new_pc = (state.pc() as i64 + offset as i64) as u32;
         state.set_pc(new_pc);
     }
@@ -211,12 +230,16 @@ pub(in super::super) fn handle_jump_gt(
 pub(in super::super) fn handle_jump_ge(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
+    let (a, b) = read_reg2(state)?;
     let offset = read_signed_varint(state)? as i32;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
-    if va.as_i64() >= vb.as_i64() {
+    let cond = if va.is_inline_int() && vb.is_inline_int() {
+        inline_int_i64(va) >= inline_int_i64(vb)
+    } else {
+        va.as_i64() >= vb.as_i64()
+    };
+    if cond {
         let new_pc = (state.pc() as i64 + offset as i64) as u32;
         state.set_pc(new_pc);
     }

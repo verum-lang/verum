@@ -16,8 +16,7 @@ use crate::value::Value;
 pub(in super::super) fn handle_mov(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let src = read_reg(state)?;
+    let (dst, src) = read_reg2(state)?;
     let value = state.get_reg(src);
     // SELF-REF WRITE context (#48 forensics, opt-in): name the fn+pc
     // that Movs a register-ref into its own referent slot (pairs with

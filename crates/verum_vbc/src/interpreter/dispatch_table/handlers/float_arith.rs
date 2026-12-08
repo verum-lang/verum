@@ -7,7 +7,7 @@ use super::super::super::autodiff_record::{
 use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
-use super::arith_helpers::arith_operand;
+use super::arith_helpers::{fast_as_f64, resolve_arith_value};
 use super::bytecode_io::*;
 use crate::value::Value;
 
@@ -15,59 +15,69 @@ use crate::value::Value;
 // Handler Implementations - Float Arithmetic
 // ============================================================================
 
+#[inline(always)]
+fn float_operand(state: &InterpreterState, reg: crate::instruction::Reg) -> InterpreterResult<f64> {
+    let raw = state.get_reg(reg);
+    if raw.is_float() && !raw.is_nan_float() {
+        Ok(f64::from_bits(raw.to_bits()))
+    } else {
+        Ok(fast_as_f64(resolve_arith_value(state, raw)?))
+    }
+}
+
 pub(in super::super) fn handle_addf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let av = arith_operand(state, a)?.as_f64();
-    let bv = arith_operand(state, b)?.as_f64();
+    let (dst, a, b) = read_reg3(state)?;
+    let av = float_operand(state, a)?;
+    let bv = float_operand(state, b)?;
     let result = av + bv;
     state.set_reg(dst, Value::from_f64(result));
-    record_binop(state, TapeOp::Add, dst, a, b, av, bv, result);
+    if state.grad_recording {
+        record_binop(state, TapeOp::Add, dst, a, b, av, bv, result);
+    }
     Ok(DispatchResult::Continue)
 }
 
 pub(in super::super) fn handle_subf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let av = arith_operand(state, a)?.as_f64();
-    let bv = arith_operand(state, b)?.as_f64();
+    let (dst, a, b) = read_reg3(state)?;
+    let av = float_operand(state, a)?;
+    let bv = float_operand(state, b)?;
     let result = av - bv;
     state.set_reg(dst, Value::from_f64(result));
-    record_binop(state, TapeOp::Sub, dst, a, b, av, bv, result);
+    if state.grad_recording {
+        record_binop(state, TapeOp::Sub, dst, a, b, av, bv, result);
+    }
     Ok(DispatchResult::Continue)
 }
 
 pub(in super::super) fn handle_mulf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let av = arith_operand(state, a)?.as_f64();
-    let bv = arith_operand(state, b)?.as_f64();
+    let (dst, a, b) = read_reg3(state)?;
+    let av = float_operand(state, a)?;
+    let bv = float_operand(state, b)?;
     let result = av * bv;
     state.set_reg(dst, Value::from_f64(result));
-    record_binop(state, TapeOp::Mul, dst, a, b, av, bv, result);
+    if state.grad_recording {
+        record_binop(state, TapeOp::Mul, dst, a, b, av, bv, result);
+    }
     Ok(DispatchResult::Continue)
 }
 
 pub(in super::super) fn handle_divf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let av = arith_operand(state, a)?.as_f64();
-    let bv = arith_operand(state, b)?.as_f64();
+    let (dst, a, b) = read_reg3(state)?;
+    let av = float_operand(state, a)?;
+    let bv = float_operand(state, b)?;
     let result = av / bv;
     state.set_reg(dst, Value::from_f64(result));
-    record_binop(state, TapeOp::Div, dst, a, b, av, bv, result);
+    if state.grad_recording {
+        record_binop(state, TapeOp::Div, dst, a, b, av, bv, result);
+    }
     Ok(DispatchResult::Continue)
 }
 
@@ -117,10 +127,9 @@ pub(in super::super) fn handle_negf(
 ) -> InterpreterResult<DispatchResult> {
     // Read sub-opcode byte for the specific unary float operation
     let sub_op = read_u8(state)?;
-    let dst = read_reg(state)?;
-    let src = read_reg(state)?;
+    let (dst, src) = read_reg2(state)?;
 
-    let x = arith_operand(state, src)?.as_f64();
+    let x = float_operand(state, src)?;
 
     let result = match sub_op {
         // Basic operations (0-10)
@@ -189,14 +198,14 @@ pub(in super::super) fn handle_negf(
 pub(in super::super) fn handle_powf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let base = read_reg(state)?;
-    let exp = read_reg(state)?;
-    let bv = arith_operand(state, base)?.as_f64();
-    let ev = arith_operand(state, exp)?.as_f64();
+    let (dst, base, exp) = read_reg3(state)?;
+    let bv = float_operand(state, base)?;
+    let ev = float_operand(state, exp)?;
     let result = bv.powf(ev);
     state.set_reg(dst, Value::from_f64(result));
-    record_binop(state, TapeOp::Pow, dst, base, exp, bv, ev, result);
+    if state.grad_recording {
+        record_binop(state, TapeOp::Pow, dst, base, exp, bv, ev, result);
+    }
     Ok(DispatchResult::Continue)
 }
 
@@ -204,10 +213,8 @@ pub(in super::super) fn handle_powf(
 pub(in super::super) fn handle_modf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let result = arith_operand(state, a)?.as_f64() % arith_operand(state, b)?.as_f64();
+    let (dst, a, b) = read_reg3(state)?;
+    let result = float_operand(state, a)? % float_operand(state, b)?;
     state.set_reg(dst, Value::from_f64(result));
     note_unsupported(state, "float modulo has no VJP rule");
     Ok(DispatchResult::Continue)
@@ -217,11 +224,12 @@ pub(in super::super) fn handle_modf(
 pub(in super::super) fn handle_absf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let src = read_reg(state)?;
-    let x = arith_operand(state, src)?.as_f64();
+    let (dst, src) = read_reg2(state)?;
+    let x = float_operand(state, src)?;
     let result = x.abs();
     state.set_reg(dst, Value::from_f64(result));
-    record_unop(state, TapeOp::Abs, dst, src, x, result);
+    if state.grad_recording {
+        record_unop(state, TapeOp::Abs, dst, src, x, result);
+    }
     Ok(DispatchResult::Continue)
 }

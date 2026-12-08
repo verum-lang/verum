@@ -23,7 +23,7 @@
 //!  * `Char.make_ascii_uppercase(&mut self)`
 //!  * `Char.make_ascii_lowercase(&mut self)`
 
-use super::super::super::error::InterpreterResult;
+use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
 use super::cbgr_helpers::{decode_cbgr_ref, is_cbgr_ref};
 use crate::instruction::Reg;
@@ -293,17 +293,18 @@ fn write_utf8_bytes_to_buf(buf_val: Value, src: &[u8; 4], n_bytes: usize) -> Int
         }
         return Ok(());
     }
-    if !buf_val.is_ptr() || buf_val.is_nil() {
-        if buf_val.is_thin_ref() {
-            let thin = buf_val.raw_thin_ref()?;
-            if !thin.ptr.is_null() {
-                for (i, b) in src.iter().enumerate().take(n_bytes) {
-                    unsafe {
-                        *thin.ptr.add(i) = *b;
-                    }
+    if buf_val.is_thin_ref() {
+        let thin = buf_val.raw_thin_ref()?;
+        if !thin.ptr.is_null() {
+            for (i, b) in src.iter().enumerate().take(n_bytes) {
+                unsafe {
+                    *thin.ptr.add(i) = *b;
                 }
             }
         }
+        return Ok(());
+    }
+    if !buf_val.is_regular_ptr() {
         return Ok(());
     }
 
@@ -314,7 +315,11 @@ fn write_utf8_bytes_to_buf(buf_val: Value, src: &[u8; 4], n_bytes: usize) -> Int
         buf_ptr.add(super::super::super::heap::OBJECT_HEADER_SIZE) as *mut Value
     };
     if header.type_id == crate::types::TypeId::BYTE_LIST {
-        let backing_ptr = unsafe { (*header_data.add(2)).as_ptr::<u8>() };
+        let backing_val = unsafe { *header_data.add(2) };
+        if !backing_val.is_regular_ptr() {
+            return Err(InterpreterError::NullPointer);
+        }
+        let backing_ptr = backing_val.as_ptr::<u8>();
         let dst_bytes = unsafe {
             backing_ptr.add(super::super::super::heap::OBJECT_HEADER_SIZE) as *mut u8
         };
@@ -324,7 +329,11 @@ fn write_utf8_bytes_to_buf(buf_val: Value, src: &[u8; 4], n_bytes: usize) -> Int
             }
         }
     } else if header.type_id == crate::types::TypeId::LIST {
-        let backing_ptr = unsafe { (*header_data.add(2)).as_ptr::<u8>() };
+        let backing_val = unsafe { *header_data.add(2) };
+        if !backing_val.is_regular_ptr() {
+            return Err(InterpreterError::NullPointer);
+        }
+        let backing_ptr = backing_val.as_ptr::<u8>();
         let dst_vals = unsafe {
             backing_ptr.add(super::super::super::heap::OBJECT_HEADER_SIZE)
                 as *mut Value
@@ -370,17 +379,18 @@ fn write_utf16_units_to_buf(buf_val: Value, src: &[u16; 2], n_units: usize) -> I
         }
         return Ok(());
     }
-    if !buf_val.is_ptr() || buf_val.is_nil() {
-        if buf_val.is_thin_ref() {
-            let thin = buf_val.raw_thin_ref()?;
-            if !thin.ptr.is_null() {
-                for (i, u) in src.iter().enumerate().take(n_units) {
-                    unsafe {
-                        *(thin.ptr as *mut u16).add(i) = *u;
-                    }
+    if buf_val.is_thin_ref() {
+        let thin = buf_val.raw_thin_ref()?;
+        if !thin.ptr.is_null() {
+            for (i, u) in src.iter().enumerate().take(n_units) {
+                unsafe {
+                    *(thin.ptr as *mut u16).add(i) = *u;
                 }
             }
         }
+        return Ok(());
+    }
+    if !buf_val.is_regular_ptr() {
         return Ok(());
     }
 
@@ -392,7 +402,11 @@ fn write_utf16_units_to_buf(buf_val: Value, src: &[u16; 2], n_units: usize) -> I
     };
     if header.type_id == crate::types::TypeId::LIST {
         // Verum-side `&mut [Int]`: NaN-boxed Value per element.
-        let backing_ptr = unsafe { (*header_data.add(2)).as_ptr::<u8>() };
+        let backing_val = unsafe { *header_data.add(2) };
+        if !backing_val.is_regular_ptr() {
+            return Err(InterpreterError::NullPointer);
+        }
+        let backing_ptr = backing_val.as_ptr::<u8>();
         let dst_vals = unsafe {
             backing_ptr.add(super::super::super::heap::OBJECT_HEADER_SIZE)
                 as *mut Value

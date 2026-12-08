@@ -176,7 +176,7 @@ pub(in super::super) fn handle_attenuate(
             let attenuated = strip_cbgr_ref_mutability(src_val);
             state.set_reg(dst, attenuated);
         }
-    } else if src_val.is_ptr() && !src_val.is_nil() {
+    } else if src_val.is_regular_ptr() {
         let ptr_addr = src_val.as_ptr::<u8>() as usize;
         let can_write = (mask & caps::WRITE) != 0;
         if !can_write {
@@ -203,7 +203,7 @@ pub(in super::super) fn handle_has_capability(
     let has_all_caps = if is_cbgr_ref(&ref_val) {
         let is_mut = is_cbgr_ref_mutable(ref_val);
         check_capabilities_for_mutability(cap_mask, is_mut)
-    } else if ref_val.is_ptr() && !ref_val.is_nil() {
+    } else if ref_val.is_regular_ptr() {
         let ptr_addr = ref_val.as_ptr::<u8>() as usize;
         let is_mut = state.cbgr_mutable_ptrs.contains(&ptr_addr);
         check_capabilities_for_mutability(cap_mask, is_mut)
@@ -246,7 +246,7 @@ pub(in super::super) fn handle_require_capability(
             check_capabilities_for_mutability(cap_mask, is_mut),
             abs_index as usize,
         )
-    } else if ref_val.is_ptr() && !ref_val.is_nil() {
+    } else if ref_val.is_regular_ptr() {
         let ptr_addr = ref_val.as_ptr::<u8>() as usize;
         let is_mut = state.cbgr_mutable_ptrs.contains(&ptr_addr);
         (

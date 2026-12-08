@@ -551,8 +551,13 @@ fn mem_extended_body(
             let dst = read_reg(state)?;
             let list_reg = read_reg(state)?;
             let value = super::cbgr_helpers::resolve_receiver(state, state.get_reg(list_reg))?;
+            if !value.is_regular_ptr() {
+                return Err(InterpreterError::Panic {
+                    message: "list_storage_stride requires a live List object".into(),
+                });
+            }
             let ptr = value.as_ptr::<heap::ObjectHeader>();
-            if ptr.is_null() || !state.heap.contains(ptr) {
+            if !state.heap.contains(ptr) {
                 return Err(InterpreterError::Panic {
                     message: "list_storage_stride requires a live List object".into(),
                 });
@@ -892,14 +897,25 @@ fn mem_extended_body(
             let dst = read_reg(state)?;
             let ptr_reg = read_reg(state)?;
 
-            let ptr = state.get_reg(ptr_reg).as_ptr::<*mut u8>();
+            let ptr_val = state.get_reg(ptr_reg);
+            if ptr_val.is_nil() {
+                return Err(InterpreterError::NullPointer);
+            }
+            if !ptr_val.is_regular_ptr() {
+                return Err(InterpreterError::TypeMismatch {
+                    expected: "raw pointer",
+                    got: "non-pointer",
+                    operation: "DerefRawPtr",
+                });
+            }
+            let ptr = ptr_val.as_ptr::<*mut u8>();
             if ptr.is_null() {
                 return Err(InterpreterError::NullPointer);
             }
 
-            // SAFETY: `ptr` is non-null (checked above) and is a pointer-to-pointer
-            // produced by the caller. Aligned reads of a `*mut u8` are sound so
-            // long as the target holds a valid pointer bit-pattern, per the FFI
+            // SAFETY: `ptr` is a verified non-null regular pointer produced by
+            // the caller. Aligned reads of a `*mut u8` are sound so long as
+            // the target holds a valid pointer bit-pattern, per the FFI
             // contract for `DerefRawPtr`.
             let value_ptr = unsafe { *ptr };
             state.set_reg(dst, Value::from_ptr(value_ptr));
@@ -1703,10 +1719,18 @@ unsafe {
             let packed = read_packed_array(state, PackedArrayLayout::Bytes)?;
             let [dst, arr_reg, idx_reg] = packed.regs;
 
-            let arr_ptr = state.get_reg(arr_reg).as_ptr::<u8>();
-            if arr_ptr.is_null() {
+            let arr_val = state.get_reg(arr_reg);
+            if arr_val.is_nil() {
                 return Err(InterpreterError::NullPointer);
             }
+            if !arr_val.is_regular_ptr() || !state.heap.contains(arr_val.as_ptr()) {
+                return Err(InterpreterError::TypeMismatch {
+                    expected: "byte array (TypeId::U8)",
+                    got: "non-pointer",
+                    operation: "ByteArrayElementAddr",
+                });
+            }
+            let arr_ptr = arr_val.as_ptr::<u8>();
 
             let idx = state.get_reg(idx_reg).as_i64();
 
@@ -1750,10 +1774,18 @@ unsafe {
             let packed = read_packed_array(state, PackedArrayLayout::Bytes)?;
             let [dst, arr_reg, idx_reg] = packed.regs;
 
-            let arr_ptr = state.get_reg(arr_reg).as_ptr::<u8>();
-            if arr_ptr.is_null() {
+            let arr_val = state.get_reg(arr_reg);
+            if arr_val.is_nil() {
                 return Err(InterpreterError::NullPointer);
             }
+            if !arr_val.is_regular_ptr() || !state.heap.contains(arr_val.as_ptr()) {
+                return Err(InterpreterError::TypeMismatch {
+                    expected: "byte array (TypeId::U8)",
+                    got: "non-pointer",
+                    operation: "ByteArrayLoad",
+                });
+            }
+            let arr_ptr = arr_val.as_ptr::<u8>();
 
             let idx = state.get_reg(idx_reg).as_i64();
 
@@ -1796,10 +1828,18 @@ unsafe {
             let packed = read_packed_array(state, PackedArrayLayout::Bytes)?;
             let [arr_reg, idx_reg, val_reg] = packed.regs;
 
-            let arr_ptr = state.get_reg(arr_reg).as_ptr::<u8>();
-            if arr_ptr.is_null() {
+            let arr_val = state.get_reg(arr_reg);
+            if arr_val.is_nil() {
                 return Err(InterpreterError::NullPointer);
             }
+            if !arr_val.is_regular_ptr() || !state.heap.contains(arr_val.as_ptr()) {
+                return Err(InterpreterError::TypeMismatch {
+                    expected: "byte array (TypeId::U8)",
+                    got: "non-pointer",
+                    operation: "ByteArrayStore",
+                });
+            }
+            let arr_ptr = arr_val.as_ptr::<u8>();
 
             let idx = state.get_reg(idx_reg).as_i64();
             let val = state.get_reg(val_reg).as_i64() as u8;
@@ -1960,10 +2000,18 @@ unsafe {
             let [dst, arr_reg, idx_reg] = packed.regs;
             let elem_size = packed.format as usize;
 
-            let arr_ptr = state.get_reg(arr_reg).as_ptr::<u8>();
-            if arr_ptr.is_null() {
+            let arr_val = state.get_reg(arr_reg);
+            if arr_val.is_nil() {
                 return Err(InterpreterError::NullPointer);
             }
+            if !arr_val.is_regular_ptr() || !state.heap.contains(arr_val.as_ptr()) {
+                return Err(InterpreterError::TypeMismatch {
+                    expected: "typed array pointer",
+                    got: "non-pointer",
+                    operation: "TypedArrayElementAddr",
+                });
+            }
+            let arr_ptr = arr_val.as_ptr::<u8>();
 
             let idx = state.get_reg(idx_reg).as_i64();
             if idx < 0 {
@@ -2014,10 +2062,18 @@ unsafe {
             let elem_size = (elem_byte & 0x7F) as usize;
             let is_float = elem_byte & 0x80 != 0;
 
-            let arr_ptr = state.get_reg(arr_reg).as_ptr::<u8>();
-            if arr_ptr.is_null() {
+            let arr_val = state.get_reg(arr_reg);
+            if arr_val.is_nil() {
                 return Err(InterpreterError::NullPointer);
             }
+            if !arr_val.is_regular_ptr() || !state.heap.contains(arr_val.as_ptr()) {
+                return Err(InterpreterError::TypeMismatch {
+                    expected: "typed array pointer",
+                    got: "non-pointer",
+                    operation: "TypedArrayLoad",
+                });
+            }
+            let arr_ptr = arr_val.as_ptr::<u8>();
             let idx = state.get_reg(idx_reg).as_i64();
             if idx < 0 {
                 return Err(InterpreterError::IndexOutOfBounds { index: idx, length: 0 });
@@ -2086,10 +2142,18 @@ unsafe {
             let [arr_reg, idx_reg, val_reg] = packed.regs;
             let elem_size = packed.format as usize;
 
-            let arr_ptr = state.get_reg(arr_reg).as_ptr::<u8>();
-            if arr_ptr.is_null() {
+            let arr_val = state.get_reg(arr_reg);
+            if arr_val.is_nil() {
                 return Err(InterpreterError::NullPointer);
             }
+            if !arr_val.is_regular_ptr() || !state.heap.contains(arr_val.as_ptr()) {
+                return Err(InterpreterError::TypeMismatch {
+                    expected: "typed array pointer",
+                    got: "non-pointer",
+                    operation: "TypedArrayStore",
+                });
+            }
+            let arr_ptr = arr_val.as_ptr::<u8>();
             let idx = state.get_reg(idx_reg).as_i64();
             if idx < 0 {
                 return Err(InterpreterError::IndexOutOfBounds {

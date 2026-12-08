@@ -426,7 +426,7 @@ fn receiver_is_a_deref_wrapper_for_another_type(
         .module
         .get_function(fid)
         .and_then(|f| state.module.strings.get(f.name))
-        .and_then(|n| n.strip_suffix(&format!(".{bare_method_name}")))
+        .and_then(|n| n.strip_suffix(bare_method_name).and_then(|p| p.strip_suffix('.')))
     else {
         return false;
     };
@@ -554,6 +554,194 @@ fn enter_declared_numeric_method(
     state.set_pc(0);
     state.record_call();
     Ok(DispatchResult::Continue)
+}
+
+/// Stack-allocated small string buffer for `CallM` method names so the hot
+/// dispatch path performs zero heap allocations while releasing the immutable
+/// borrow on `state.module.strings` before mutating `state`.
+enum StackMethodName {
+    Inline { buf: [u8; 128], len: u8 },
+    Heap(String),
+}
+
+impl StackMethodName {
+    #[inline]
+    fn from_str(s: &str) -> Self {
+        let bytes = s.as_bytes();
+        if bytes.len() <= 128 {
+            let mut buf = [0u8; 128];
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Self::Inline {
+                buf,
+                len: bytes.len() as u8,
+            }
+        } else {
+            Self::Heap(s.to_string())
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match self {
+            Self::Inline { buf, len } => {
+                // SAFETY: `buf[..*len]` was copied verbatim from a valid `&str`.
+                unsafe { std::str::from_utf8_unchecked(&buf[..usize::from(*len)]) }
+            }
+            Self::Heap(s) => s.as_str(),
+        }
+    }
+}
+
+/// Borrowed slice wrapper providing `.as_str()` ergonomics for zero-alloc
+/// bare method names inside `handle_call_method`.
+#[derive(Clone, Copy)]
+struct MethodStr<'a>(&'a str);
+
+impl<'a> MethodStr<'a> {
+    #[inline(always)]
+    fn as_str(self) -> &'a str {
+        self.0
+    }
+}
+
+impl std::ops::Deref for MethodStr<'_> {
+    type Target = str;
+    #[inline(always)]
+    fn deref(&self) -> &str {
+        self.0
+    }
+}
+
+impl AsRef<str> for MethodStr<'_> {
+    #[inline(always)]
+    fn as_ref(&self) -> &str {
+        self.0
+    }
+}
+
+impl std::fmt::Display for MethodStr<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl PartialEq<&str> for MethodStr<'_> {
+    #[inline(always)]
+    fn eq(&self, other: &&str) -> bool {
+        self.0 == *other
+    }
+}
+
+impl PartialEq<str> for MethodStr<'_> {
+    #[inline(always)]
+    fn eq(&self, other: &str) -> bool {
+        self.0 == other
+    }
+}
+
+/// Zero-alloc `Cow<'a, str>` wrapper for `method_name` inside `handle_call_method`.
+struct MethodName<'a>(std::borrow::Cow<'a, str>);
+
+impl<'a> MethodName<'a> {
+    #[inline(always)]
+    fn as_str(&self) -> &str {
+        self.0.as_ref()
+    }
+
+    #[inline]
+    fn slice_from(self, start: usize) -> Self {
+        match self.0 {
+            std::borrow::Cow::Borrowed(s) => Self(std::borrow::Cow::Borrowed(&s[start..])),
+            std::borrow::Cow::Owned(s) => Self(std::borrow::Cow::Owned(s[start..].to_string())),
+        }
+    }
+}
+
+impl std::ops::Deref for MethodName<'_> {
+    type Target = str;
+    #[inline(always)]
+    fn deref(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+
+impl AsRef<str> for MethodName<'_> {
+    #[inline(always)]
+    fn as_ref(&self) -> &str {
+        self.0.as_ref()
+    }
+}
+
+impl std::fmt::Display for MethodName<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0.as_ref())
+    }
+}
+
+impl PartialEq<&str> for MethodName<'_> {
+    #[inline(always)]
+    fn eq(&self, other: &&str) -> bool {
+        self.0.as_ref() == *other
+    }
+}
+
+impl PartialEq<str> for MethodName<'_> {
+    #[inline(always)]
+    fn eq(&self, other: &str) -> bool {
+        self.0.as_ref() == other
+    }
+}
+
+impl PartialEq<MethodName<'_>> for &str {
+    #[inline(always)]
+    fn eq(&self, other: &MethodName<'_>) -> bool {
+        *self == other.0.as_ref()
+    }
+}
+
+impl PartialEq<MethodName<'_>> for String {
+    #[inline(always)]
+    fn eq(&self, other: &MethodName<'_>) -> bool {
+        self.as_str() == other.0.as_ref()
+    }
+}
+
+impl PartialEq<MethodStr<'_>> for MethodName<'_> {
+    #[inline(always)]
+    fn eq(&self, other: &MethodStr<'_>) -> bool {
+        self.0.as_ref() == other.0
+    }
+}
+
+#[inline(always)]
+fn matches_method_suffix(func_name: &str, method_name: &str, is_already_qualified: bool) -> bool {
+    if is_already_qualified {
+        func_name.ends_with(method_name)
+    } else {
+        func_name
+            .strip_suffix(method_name)
+            .is_some_and(|prefix| prefix.ends_with('.'))
+    }
+}
+
+/// Checked pointer extraction for `Set` binary-method `other` operands (T0379).
+#[inline]
+fn checked_set_operand_ptr(other_val: Value, op: &'static str) -> InterpreterResult<*mut u8> {
+    if other_val.is_nil() {
+        return Err(InterpreterError::NullPointer);
+    }
+    if !other_val.is_regular_ptr() {
+        return Err(InterpreterError::TypeMismatch {
+            expected: "Set pointer",
+            got: "non-pointer",
+            operation: op,
+        });
+    }
+    let ptr = other_val.as_ptr::<u8>();
+    if ptr.is_null() {
+        return Err(InterpreterError::NullPointer);
+    }
+    Ok(ptr)
 }
 
 pub(in super::super) fn handle_call_method(
@@ -804,21 +992,17 @@ fn execute_method_call(
     // a `"Shared.foo"` name to `"AtomicInt.foo"` (or whatever
     // the inner type is) so the qualified-lookup walker finds
     // the user-compiled body on the inner type.
-    let mut method_name = state
-        .module
-        .strings
-        .get(StringId(method_id))
-        .unwrap_or("")
-        .to_string();
-    // Extract bare method name by stripping type prefix (e.g., "List.pop" -> "pop").
-    // VBC codegen qualifies method names with the receiver type for dispatch,
-    // but builtin handlers match on bare names. Keep the original for compiled
-    // function lookup, use bare name for builtin dispatch.
-    let bare_method_name: String = if let Some(dot_pos) = method_name.rfind('.') {
-        method_name[dot_pos + 1..].to_string()
-    } else {
-        method_name.clone()
-    };
+    // Resolve method name from string table into a stack buffer (zero heap
+    // allocation on the hot CallM path for names <= 128 bytes).
+    let orig_method_name = StackMethodName::from_str(
+        state.module.strings.get(StringId(method_id)).unwrap_or(""),
+    );
+    let bare_start = orig_method_name
+        .as_str()
+        .rfind('.')
+        .map_or(0, |dot_pos| dot_pos + 1);
+    let bare_method_name = MethodStr(&orig_method_name.as_str()[bare_start..]);
+    let mut method_name = MethodName(std::borrow::Cow::Borrowed(orig_method_name.as_str()));
 
     // The interpreter's Map stores adjacent key/value slots. Keep the cursor's
     // original receiver until its write permission has been checked.
@@ -1901,7 +2085,9 @@ fn execute_method_call(
                         .and_then(|ty| state.module.strings.get(ty.name))
                         .filter(|name| !name.is_empty())
                     {
-                        method_name = format!("{name}.{base_method}");
+                        method_name = MethodName(std::borrow::Cow::Owned(format!(
+                            "{name}.{base_method}"
+                        )));
                     }
                 }
             }
@@ -2203,23 +2389,25 @@ fn execute_method_call(
     if bare_method_name == "from_le_bytes" || bare_method_name == "from_be_bytes" {
         let caller_base = state.reg_base();
         let bytes_val = state.registers.get(caller_base, Reg(args.start.0));
-        let bytes_ptr = bytes_val.as_ptr::<u8>();
-        if !bytes_ptr.is_null() {
-            let data = unsafe { bytes_ptr.add(heap::OBJECT_HEADER_SIZE) };
-            let header = unsafe { heap::ObjectHeader::ref_or_stub(bytes_ptr) };
-            let byte_count = header.size as usize;
-            let mut buf = [0u8; 8];
-            let n = byte_count.min(8);
-            for (i, byte) in buf.iter_mut().enumerate().take(n) {
-                *byte = unsafe { *data.add(i) };
+        if bytes_val.is_regular_ptr() {
+            let bytes_ptr = bytes_val.as_ptr::<u8>();
+            if !bytes_ptr.is_null() {
+                let data = unsafe { bytes_ptr.add(heap::OBJECT_HEADER_SIZE) };
+                let header = unsafe { heap::ObjectHeader::ref_or_stub(bytes_ptr) };
+                let byte_count = header.size as usize;
+                let mut buf = [0u8; 8];
+                let n = byte_count.min(8);
+                for (i, byte) in buf.iter_mut().enumerate().take(n) {
+                    *byte = unsafe { *data.add(i) };
+                }
+                let result = if bare_method_name == "from_le_bytes" {
+                    i64::from_le_bytes(buf)
+                } else {
+                    i64::from_be_bytes(buf)
+                };
+                state.set_reg(dst, Value::from_i64(result));
+                return Ok(DispatchResult::Continue);
             }
-            let result = if bare_method_name == "from_le_bytes" {
-                i64::from_le_bytes(buf)
-            } else {
-                i64::from_be_bytes(buf)
-            };
-            state.set_reg(dst, Value::from_i64(result));
-            return Ok(DispatchResult::Continue);
         }
     }
 
@@ -2395,9 +2583,8 @@ fn execute_method_call(
             None
         };
     let mut method_name = if method_name.starts_with("dyn:") || method_name.starts_with("ctx:") {
-        let rest = &method_name[4..];
-        if let Some(dot) = rest.rfind('.') {
-            rest[dot + 1..].to_string()
+        if let Some(dot) = method_name[4..].rfind('.') {
+            method_name.slice_from(4 + dot + 1)
         } else {
             method_name
         }
@@ -2425,7 +2612,7 @@ fn execute_method_call(
             // T0245: a protocol-qualified token IS dyn dispatch — carry
             // the protocol name for the unit-receiver resolution too.
             dyn_protocol = Some(qualifier.to_string());
-            method_name = method_name[dot + 1..].to_string();
+            method_name = method_name.slice_from(dot + 1);
         }
     }
     let was_dyn_dispatch = was_dyn_dispatch;
@@ -2572,16 +2759,11 @@ fn execute_method_call(
             .unwrap_or(prefix)
             .trim();
         if bare.starts_with('[') && bare.ends_with(']') {
-            method_name = format!("Slice{rest}");
+            method_name = MethodName(std::borrow::Cow::Owned(format!("Slice{rest}")));
         }
     }
 
     let is_already_qualified = method_name.contains('.') || method_name.contains("::");
-    let method_suffix = if is_already_qualified {
-        method_name.clone()
-    } else {
-        format!(".{}", method_name)
-    };
     let mut found_func_id: Option<FunctionId> = None;
 
     // Method dispatch cache: check if we've resolved this (method, receiver-type)
@@ -3093,7 +3275,7 @@ fn execute_method_call(
                 // legacy path: a free fn registered under the bare method
                 // name. Safe regardless of receiver type.
                 found_func_id = Some(func_id);
-            } else if func_name.ends_with(&method_suffix)
+            } else if matches_method_suffix(func_name, method_name.as_str(), is_already_qualified)
                 && func_id_parent_compatible_with_receiver(state, func, &dispatch_receiver)
             {
                 // Suffix match — only accept when the function's
@@ -3413,9 +3595,11 @@ fn execute_method_call(
                         // For qualified names, require the qualified suffix to match
                         // (prevents "Result.unwrap_or" matching when looking for
                         // "Maybe.unwrap_or").
-                        func_name == method_name || func_name.ends_with(&method_suffix)
+                        func_name == method_name
+                            || matches_method_suffix(func_name, method_name.as_str(), true)
                     } else {
-                        func_name.ends_with(&method_suffix) && func_name.contains('.')
+                        matches_method_suffix(func_name, method_name.as_str(), false)
+                            && func_name.contains('.')
                     };
                     if matches {
                         // Type-bounds gate (#335): reject methods whose
@@ -7847,12 +8031,15 @@ pub(super) fn dispatch_primitive_method(
                         unsafe { self_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
                     // Read other entries
-                    let other_ptr = other_val.as_ptr::<u8>();
+                    let other_ptr = checked_set_operand_ptr(other_val, "Set.union")?;
                     let other_header =
                         unsafe { other_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
                     let other_count = unsafe { (*other_header).as_i64() } as usize;
                     let other_cap = unsafe { (*other_header.add(1)).as_i64() } as usize;
-                    let other_entries_ptr = unsafe { (*other_header.add(2)).as_ptr::<u8>() };
+                    let other_entries_ptr = checked_set_operand_ptr(
+                        unsafe { *other_header.add(2) },
+                        "Set.union",
+                    )?;
                     let other_entries =
                         unsafe { other_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
@@ -7936,11 +8123,14 @@ pub(super) fn dispatch_primitive_method(
                         unsafe { self_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
                     // Read other entries (for lookup)
-                    let other_ptr = other_val.as_ptr::<u8>();
+                    let other_ptr = checked_set_operand_ptr(other_val, "Set.intersection")?;
                     let other_header =
                         unsafe { other_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
                     let other_cap = unsafe { (*other_header.add(1)).as_i64() } as usize;
-                    let other_entries_ptr = unsafe { (*other_header.add(2)).as_ptr::<u8>() };
+                    let other_entries_ptr = checked_set_operand_ptr(
+                        unsafe { *other_header.add(2) },
+                        "Set.intersection",
+                    )?;
                     let other_entries =
                         unsafe { other_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
@@ -8027,11 +8217,14 @@ pub(super) fn dispatch_primitive_method(
                         unsafe { self_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
                     // Read other entries (for lookup)
-                    let other_ptr = other_val.as_ptr::<u8>();
+                    let other_ptr = checked_set_operand_ptr(other_val, "Set.difference")?;
                     let other_header =
                         unsafe { other_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
                     let other_cap = unsafe { (*other_header.add(1)).as_i64() } as usize;
-                    let other_entries_ptr = unsafe { (*other_header.add(2)).as_ptr::<u8>() };
+                    let other_entries_ptr = checked_set_operand_ptr(
+                        unsafe { *other_header.add(2) },
+                        "Set.difference",
+                    )?;
                     let other_entries =
                         unsafe { other_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
@@ -8122,11 +8315,14 @@ pub(super) fn dispatch_primitive_method(
                     let self_entries =
                         unsafe { self_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
-                    let other_ptr = other_val.as_ptr::<u8>();
+                    let other_ptr = checked_set_operand_ptr(other_val, "Set.is_subset")?;
                     let other_header =
                         unsafe { other_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
                     let other_cap = unsafe { (*other_header.add(1)).as_i64() } as usize;
-                    let other_entries_ptr = unsafe { (*other_header.add(2)).as_ptr::<u8>() };
+                    let other_entries_ptr = checked_set_operand_ptr(
+                        unsafe { *other_header.add(2) },
+                        "Set.is_subset",
+                    )?;
                     let other_entries =
                         unsafe { other_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
@@ -8173,11 +8369,14 @@ pub(super) fn dispatch_primitive_method(
                     let self_entries =
                         unsafe { self_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
-                    let other_ptr = other_val.as_ptr::<u8>();
+                    let other_ptr = checked_set_operand_ptr(other_val, "Set.is_superset")?;
                     let other_header =
                         unsafe { other_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
                     let other_cap = unsafe { (*other_header.add(1)).as_i64() } as usize;
-                    let other_entries_ptr = unsafe { (*other_header.add(2)).as_ptr::<u8>() };
+                    let other_entries_ptr = checked_set_operand_ptr(
+                        unsafe { *other_header.add(2) },
+                        "Set.is_superset",
+                    )?;
                     let other_entries =
                         unsafe { other_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
@@ -8225,11 +8424,14 @@ pub(super) fn dispatch_primitive_method(
                     let self_entries =
                         unsafe { self_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
-                    let other_ptr = other_val.as_ptr::<u8>();
+                    let other_ptr = checked_set_operand_ptr(other_val, "Set.symmetric_difference")?;
                     let other_header =
                         unsafe { other_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
                     let other_cap = unsafe { (*other_header.add(1)).as_i64() } as usize;
-                    let other_entries_ptr = unsafe { (*other_header.add(2)).as_ptr::<u8>() };
+                    let other_entries_ptr = checked_set_operand_ptr(
+                        unsafe { *other_header.add(2) },
+                        "Set.symmetric_difference",
+                    )?;
                     let other_entries =
                         unsafe { other_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
@@ -8339,11 +8541,14 @@ pub(super) fn dispatch_primitive_method(
                     let self_entries =
                         unsafe { self_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
-                    let other_ptr = other_val.as_ptr::<u8>();
+                    let other_ptr = checked_set_operand_ptr(other_val, "Set.is_disjoint")?;
                     let other_header =
                         unsafe { other_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
                     let other_cap = unsafe { (*other_header.add(1)).as_i64() } as usize;
-                    let other_entries_ptr = unsafe { (*other_header.add(2)).as_ptr::<u8>() };
+                    let other_entries_ptr = checked_set_operand_ptr(
+                        unsafe { *other_header.add(2) },
+                        "Set.is_disjoint",
+                    )?;
                     let other_entries =
                         unsafe { other_entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 

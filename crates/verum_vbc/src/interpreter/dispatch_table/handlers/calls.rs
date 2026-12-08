@@ -11,7 +11,7 @@ use super::bytecode_io::*;
 use super::ctx_runtime::EXPLICIT_LIFETIME_DEPTH;
 use crate::instruction::Reg;
 use crate::module::FunctionId;
-use crate::types::{StringId, TypeId};
+use crate::types::TypeId;
 use crate::value::Value;
 
 // ============================================================================
@@ -232,7 +232,6 @@ pub(in super::super) fn handle_call(
     let reg_count = func.register_count;
     let has_intrinsic_marker = func.intrinsic_name.is_some();
     let declared_intrinsic = func.requires_intrinsic_implementation();
-    let declared_text_mutator = func.source_mutates(&state.module, crate::types::TypeId::TEXT);
 
     if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceCalls) {
         let func_name: String = state
@@ -275,15 +274,14 @@ pub(in super::super) fn handle_call(
         .unwrap_or(IV_UNKNOWN);
     if iv == IV_WRAPPER_ONLY {
         let caller_base = state.reg_base();
-        let func_name: String = state
+        let wrapper = state
             .module
             .strings
             .get(func_name_id)
-            .map(|s| s.to_string())
-            .unwrap_or_default();
+            .and_then(super::wrapper_runtime::heap_cell_method);
         if let Some(result) = super::wrapper_runtime::try_intercept_wrapper_call(
             state,
-            super::wrapper_runtime::heap_cell_method(&func_name),
+            wrapper,
             args.start.0,
             args.count,
             caller_base,
@@ -410,6 +408,12 @@ pub(in super::super) fn handle_call(
                 return Ok(DispatchResult::Continue);
             }
             // Remaining runtime Text operations.
+            // Hoisted into IV_UNKNOWN (Track D4): only consulted on the cold
+            // first-call classification path, never on cached IV_NONE calls.
+            let declared_text_mutator = state
+                .module
+                .get_function(func_id)
+                .is_some_and(|f| f.source_mutates(&state.module, crate::types::TypeId::TEXT));
             if !declared_text_mutator && let Some(result) = super::text_static_runtime::try_intercept_text_static_runtime(
                 state,
                 &func_name,
@@ -1098,12 +1102,23 @@ pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: 
     // with `TypeMismatch: expected closure got non-pointer`.
     let (func_id, capture_count, base_ptr_opt) = if closure_val.is_func_ref() {
         (closure_val.as_func_id(), 0usize, None)
-    } else if closure_val.is_ptr() && !closure_val.is_nil() {
+    } else if closure_val.is_regular_ptr()
+        && state.heap.contains(closure_val.as_ptr())
+    {
         let base_ptr = closure_val.as_ptr::<u8>();
-        // SAFETY: validated non-null heap pointer; `closure_header`
-        // reads (func_id, capture_count) at the canonical offsets
-        // pinned by `verum_common::layout` and produced by
-        // `handle_make_closure`.
+        // SAFETY: exact live heap membership verified above; ObjectHeader is
+        // readable at base_ptr.
+        let header = unsafe { &*base_ptr.cast::<super::super::super::heap::ObjectHeader>() };
+        if header.type_id != TypeId(0xC000) || header.size < 8 || !header.is_valid() {
+            return Err(InterpreterError::TypeMismatch {
+                expected: "closure",
+                got: "non-closure object",
+                operation: "call_closure",
+            });
+        }
+        // SAFETY: validated live closure heap object with size >= 8;
+        // `closure_header` reads (func_id, capture_count) at the canonical
+        // offsets pinned by `verum_common::layout`.
         let (raw_func_id, capture_count_u32) = unsafe {
             super::super::super::heap::closure_header(base_ptr)
         };
@@ -1115,7 +1130,7 @@ pub(super) fn call_closure(state: &mut InterpreterState, dst: Reg, closure_reg: 
     } else {
         return Err(InterpreterError::TypeMismatch {
             expected: "closure",
-            got: "non-pointer",
+            got: if closure_val.is_nil() { "nil" } else { "non-pointer" },
             operation: "call_closure",
         });
     };

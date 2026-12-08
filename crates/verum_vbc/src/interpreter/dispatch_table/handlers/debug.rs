@@ -250,7 +250,7 @@ fn format_value_for_print_depth(state: &InterpreterState, value: Value, depth: u
     }
 
     // Check for heap-allocated objects (strings, lists, variants, maps, etc.)
-    if value.is_ptr() && !value.is_nil() && !value.is_boxed_int() {
+    if value.is_regular_ptr() {
         let base_ptr = value.as_ptr::<u8>();
         if !base_ptr.is_null() {
             // T0602 — interior field reference (`&self.field`).  A bare
@@ -489,7 +489,7 @@ fn format_list_for_print_depth(
         let len = (*data_ptr).as_i64() as usize;
         // Field 2 is backing array pointer
         let backing_val = *data_ptr.add(2);
-        if !backing_val.is_ptr() || backing_val.is_nil() {
+        if !backing_val.is_regular_ptr() {
             return "[]".to_string();
         }
         let backing_ptr = backing_val.as_ptr::<u8>();
@@ -651,7 +651,7 @@ fn format_map_for_print_depth(
             return "{}".to_string();
         }
         let entries_val = *data_ptr.add(2);
-        if !entries_val.is_ptr() || entries_val.is_nil() {
+        if !entries_val.is_regular_ptr() {
             return "{}".to_string();
         }
         let entries_ptr = entries_val.as_ptr::<u8>();
@@ -698,7 +698,7 @@ fn format_set_for_print_depth(
             return "{}".to_string();
         }
         let entries_val = *data_ptr.add(2);
-        if !entries_val.is_ptr() || entries_val.is_nil() {
+        if !entries_val.is_regular_ptr() {
             return "{}".to_string();
         }
         let entries_ptr = entries_val.as_ptr::<u8>();

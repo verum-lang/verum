@@ -89,3 +89,29 @@ pub(crate) fn get(flag: Flag) -> Option<&'static str> {
 pub(crate) fn is_set(flag: Flag) -> bool {
     get(flag).is_some()
 }
+
+/// Bitmask bit for `VERUM_TRACE_DEREF` in [`dispatch_trace_mask`].
+pub(crate) const DISPATCH_TRACE_DEREF: u8 = 1 << 0;
+
+/// Bitmask bit for `VERUM_TRACE_PC` in [`dispatch_trace_mask`].
+pub(crate) const DISPATCH_TRACE_PC: u8 = 1 << 1;
+
+static DISPATCH_TRACE_MASK: OnceLock<u8> = OnceLock::new();
+
+/// Combined bitmask for the per-instruction trace hooks polled by
+/// `dispatch_until_return`. Computed once per process so the hot loop checks
+/// a single register-held byte instead of polling multiple `OnceLock` slots
+/// on every opcode.
+#[inline(always)]
+pub(crate) fn dispatch_trace_mask() -> u8 {
+    *DISPATCH_TRACE_MASK.get_or_init(|| {
+        let mut mask = 0u8;
+        if is_set(Flag::TraceDeref) {
+            mask |= DISPATCH_TRACE_DEREF;
+        }
+        if is_set(Flag::TracePc) {
+            mask |= DISPATCH_TRACE_PC;
+        }
+        mask
+    })
+}

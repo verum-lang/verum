@@ -1246,6 +1246,158 @@ pub fn dispatch_loop_table_with_entry_depth(
     result
 }
 
+#[cold]
+#[inline(never)]
+fn validate_frame_parameter_convention(state: &mut InterpreterState) -> InterpreterResult<()> {
+    if let Some(frame) = state.call_stack.current() {
+        let callee = state
+            .module
+            .get_function(frame.function)
+            .ok_or(InterpreterError::FunctionNotFound(frame.function))?;
+        let validity = if let Some(parent) = state.call_stack.parent() {
+            let caller = state
+                .module
+                .get_function(parent.function)
+                .ok_or(InterpreterError::FunctionNotFound(parent.function))?;
+            state.module.validate_parameter_call(caller, callee)
+        } else {
+            crate::parameter_convention::validate_body(callee)
+        };
+        validity.map_err(|message| InterpreterError::InvalidBytecode {
+            pc: 0,
+            message: message.into_string(),
+        })?;
+        state
+            .call_stack
+            .current_mut()
+            .expect("validated current frame")
+            .parameter_convention_checked = true;
+    }
+    Ok(())
+}
+
+#[cold]
+#[inline(never)]
+fn run_dispatch_trace_hooks(
+    state: &InterpreterState,
+    trace_mask: u8,
+    pc: usize,
+    opcode_byte: u8,
+    func_bytecode: &[u8],
+) {
+    if (trace_mask & crate::interpreter::env_flags::DISPATCH_TRACE_DEREF) != 0 {
+        let fname = state
+            .call_stack
+            .current_function_name(&state.module)
+            .unwrap_or_default();
+        handlers::cbgr::shared_watch_check(&format!("{fname}@pc={pc} op={opcode_byte:#04x}"));
+    }
+
+    if (trace_mask & crate::interpreter::env_flags::DISPATCH_TRACE_PC) != 0
+        && let Some(pcfilter) =
+            crate::interpreter::env_flags::get(crate::interpreter::env_flags::Flag::TracePc)
+    {
+        let fname = state
+            .call_stack
+            .current_function_name(&state.module)
+            .unwrap_or_default();
+        if fname.contains(pcfilter) {
+            let cls = |r: u16| -> String {
+                let v = state.get_reg(Reg(r));
+                if v.is_nil() {
+                    "nil".to_string()
+                } else if v.is_int() {
+                    format!("int({})", v.as_i64())
+                } else if v.is_ptr() {
+                    let p = v.as_ptr::<u8>();
+                    if v.is_regular_ptr() && state.heap.contains(p.cast()) {
+                        // SAFETY: exact live membership precedes diagnostic
+                        // reads too; tracing must never inspect retired data.
+                        let h = unsafe { &*p.cast::<super::heap::ObjectHeader>() };
+                        if h.flags.contains(super::heap::ObjectFlags::VARIANT) && h.size >= 8 {
+                            let vtag = unsafe { super::heap::variant_tag(p) };
+                            format!("ptr(@{:#x} tid={} vtag={})", p as usize, h.type_id.0, vtag)
+                        } else {
+                            format!("ptr(@{:#x} tid={})", p as usize, h.type_id.0)
+                        }
+                    } else {
+                        format!("ptr(@{:#x} unowned)", p as usize)
+                    }
+                } else if v.is_bool() {
+                    format!("bool({})", v.as_bool())
+                } else {
+                    "other".to_string()
+                }
+            };
+            let decoded = if crate::interpreter::env_flags::is_set(
+                crate::interpreter::env_flags::Flag::TracePcDecode,
+            ) {
+                let mut off = pc;
+                crate::bytecode::decode_instruction(func_bytecode, &mut off)
+                    .map(|ins| format!(" | {:?}", ins))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            eprintln!(
+                "[pc] {} pc={} op=0x{:02x} | r1={} r2={} r3={}{}",
+                fname,
+                pc,
+                opcode_byte,
+                cls(1),
+                cls(2),
+                cls(3),
+                decoded
+            );
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn handle_dispatch_error(
+    state: &mut InterpreterState,
+    entry_depth: usize,
+    diagnostic_site: Option<super::diagnostics::DispatchSite>,
+    pc: usize,
+    opcode_byte: u8,
+    error: InterpreterError,
+) -> InterpreterResult<bool> {
+    state.observe_cbgr_dispatch(diagnostic_site, &error);
+    // T1536: panic-class errors follow the bytecode handler stack too.
+    // A synchronous nested dispatch must propagate to its Rust caller
+    // before entering a handler owned by that caller's bytecode frame.
+    if catch_runtime_panic(state, entry_depth, &error)? {
+        return Ok(true);
+    }
+    Err(match error {
+        InterpreterError::NotImplemented {
+            feature: _,
+            opcode: None,
+        } => InterpreterError::InvalidOpcode {
+            opcode: opcode_byte,
+            pc,
+        },
+        // Enrich bare `NullPointer` with the PC and opcode so the
+        // developer gets enough context to map the error back to
+        // a specific instruction. Without this every null deref
+        // surfaces as a single line "Null pointer dereference"
+        // with no way to locate the failing site.
+        InterpreterError::NullPointer => {
+            let site = state
+                .call_stack
+                .current_function_name(&state.module)
+                .unwrap_or_else(|| "<unknown>".to_string());
+            InterpreterError::NullPointerAt {
+                op: format!("opcode 0x{:02x}", opcode_byte),
+                site,
+                pc: pc as u32,
+            }
+        }
+        other => other,
+    })
+}
+
 fn dispatch_until_return(
     state: &mut InterpreterState,
     entry_depth: usize,
@@ -1259,76 +1411,165 @@ fn dispatch_until_return(
     // could spin past the documented budget without the
     // dispatch loop ever sampling time.
     let timeout_deadline = state.dispatch_deadline;
+    // Combined bitmask of per-instruction trace flags, sampled once per entry
+    // (env_flags is process-lifetime OnceLock-cached).
+    let trace_mask = crate::interpreter::env_flags::dispatch_trace_mask();
+    let max_instructions = state.config.max_instructions;
 
+    // Outer loop pins the active `Arc<VbcModule>` so the inner hot loop borrows
+    // `&module.bytecode` directly without per-instruction `Arc` derefs or
+    // `FunctionDescriptor` lookups. Any cross-module swap (`Arc::as_ptr` change)
+    // breaks to the outer loop and refreshes immediately.
     loop {
-        state.global_instruction_count += 1;
-        // Cooperative cancellation: check external flag every 256 instructions (~2.5μs)
-        if state.global_instruction_count & 0xFF == 0 {
-            if let Some(ref flag) = state.config.cancel_flag
-                && flag.load(std::sync::atomic::Ordering::Relaxed)
-            {
+        let pinned_module = std::sync::Arc::clone(&state.module);
+        let module_ptr = std::sync::Arc::as_ptr(&pinned_module);
+        let module_bytecode: &[u8] = &pinned_module.bytecode;
+        let mut cached_func_id: Option<FunctionId> = None;
+        let mut cached_bc: &[u8] = &[];
+
+        loop {
+            state.global_instruction_count += 1;
+            // Cooperative cancellation: check external flag every 256 instructions (~2.5μs)
+            if state.global_instruction_count & 0xFF == 0 {
+                if let Some(ref flag) = state.config.cancel_flag
+                    && flag.load(std::sync::atomic::Ordering::Relaxed)
+                {
+                    return Err(InterpreterError::InstructionLimitExceeded {
+                        count: state.global_instruction_count,
+                        limit: 0,
+                    });
+                }
+                // Wall-clock timeout: surface as
+                // `InstructionLimitExceeded` with `limit = 0` since
+                // the time-based ceiling has no instruction-count
+                // analogue. The interpreter API uses one fail-closed
+                // error shape for any "abort because budget
+                // exhausted" case — consistent triage in the caller.
+                if let Some(deadline) = timeout_deadline
+                    && std::time::Instant::now() >= deadline
+                {
+                    return Err(InterpreterError::InstructionLimitExceeded {
+                        count: state.global_instruction_count,
+                        limit: 0,
+                    });
+                }
+            }
+            if max_instructions > 0 && state.global_instruction_count > max_instructions {
                 return Err(InterpreterError::InstructionLimitExceeded {
                     count: state.global_instruction_count,
-                    limit: 0,
+                    limit: max_instructions,
                 });
             }
-            // Wall-clock timeout: surface as
-            // `InstructionLimitExceeded` with `limit = 0` since
-            // the time-based ceiling has no instruction-count
-            // analogue. The interpreter API uses one fail-closed
-            // error shape for any "abort because budget
-            // exhausted" case — consistent triage in the caller.
-            if let Some(deadline) = timeout_deadline
-                && std::time::Instant::now() >= deadline
-            {
-                return Err(InterpreterError::InstructionLimitExceeded {
-                    count: state.global_instruction_count,
-                    limit: 0,
-                });
-            }
-        }
-        if state.global_instruction_count > state.config.max_instructions
-            && state.config.max_instructions > 0
-        {
-            return Err(InterpreterError::InstructionLimitExceeded {
-                count: state.global_instruction_count,
-                limit: state.config.max_instructions,
-            });
-        }
-        // Every selected frame, including dynamic methods and synchronous
-        // runtime callbacks, is checked before its first instruction executes.
-        // Checking the actual frame avoids guessing an owner from a call name.
-        if state.call_stack.current().is_some_and(|frame| !frame.parameter_convention_checked) {
-            if let Some(frame) = state.call_stack.current() {
-                let callee = state.module.get_function(frame.function)
-                    .ok_or(InterpreterError::FunctionNotFound(frame.function))?;
-                let validity = if let Some(parent) = state.call_stack.parent() {
-                    let caller = state.module.get_function(parent.function)
-                        .ok_or(InterpreterError::FunctionNotFound(parent.function))?;
-                    state.module.validate_parameter_call(caller, callee)
-                } else { crate::parameter_convention::validate_body(callee) };
-                validity.map_err(|message| InterpreterError::InvalidBytecode {
-                    pc: 0, message: message.into_string(),
-                })?;
-                state.call_stack.current_mut().expect("validated current frame")
-                    .parameter_convention_checked = true;
-            }
-        }
-        // Check if we have bytecode
-        let bytecode = match state.current_bytecode() {
-            Some(bc) => bc,
-            None => return Ok(Value::unit()),
-        };
 
-        let pc = state.pc() as usize;
+            // Refresh outer pinned module if a handler swapped `state.module`.
+            if std::sync::Arc::as_ptr(&state.module) != module_ptr {
+                // Undo the speculative increment for this iteration before re-entering.
+                state.global_instruction_count -= 1;
+                break;
+            }
 
-        // End of function check - handle implicit return unit
-        if pc >= bytecode.len() {
-            match do_return(state, Value::unit())? {
-                DispatchResult::FinalReturn(value) => return Ok(value),
+            // Single call-stack top lookup for parameter validation, function
+            // identity, and PC fetch.
+            let (func_id, pc, checked) = match state.call_stack.current() {
+                Some(frame) => (frame.function, frame.pc as usize, frame.parameter_convention_checked),
+                None => return Ok(Value::unit()),
+            };
+            // Every selected frame, including dynamic methods and synchronous
+            // runtime callbacks, is checked before its first instruction executes.
+            // Checking the actual frame avoids guessing an owner from a call name.
+            if !checked {
+                validate_frame_parameter_convention(state)?;
+            }
+
+            // Refresh cached function bytecode slice only when the active function changes.
+            if cached_func_id != Some(func_id) {
+                let Some(func) = pinned_module.get_function(func_id) else {
+                    return Ok(Value::unit());
+                };
+                let start = func.bytecode_offset as usize;
+                let Some(end) = start.checked_add(func.bytecode_length as usize) else {
+                    return Ok(Value::unit());
+                };
+                let Some(slice) = module_bytecode.get(start..end) else {
+                    return Ok(Value::unit());
+                };
+                cached_func_id = Some(func_id);
+                cached_bc = slice;
+                state.bc_cache.set_from_pinned(&pinned_module, func_id, slice);
+            }
+
+            // End of function check - handle implicit return unit
+            if pc >= cached_bc.len() {
+                match do_return(state, Value::unit())? {
+                    DispatchResult::FinalReturn(value) => return Ok(value),
+                    DispatchResult::Continue => {
+                        if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
+                            return Ok(Value::unit());
+                        }
+                        continue;
+                    }
+                    DispatchResult::Return(value) => {
+                        if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
+                            return Ok(value);
+                        }
+                        continue;
+                    }
+                    DispatchResult::Yield(value) => return Ok(value),
+                    DispatchResult::Rethrow => {
+                        return Err(handlers::exceptions::take_unhandled_error(state)?);
+                    }
+                }
+            }
+
+            // Fetch opcode from the cached slice and advance PC.
+            let opcode_byte = cached_bc[pc];
+            state.call_stack.set_pc((pc + 1) as u32);
+            state.record_instruction();
+
+            if trace_mask != 0 {
+                run_dispatch_trace_hooks(state, trace_mask, pc, opcode_byte, cached_bc);
+            }
+
+            // Dispatch via table lookup - O(1) array indexing
+            let handler = DISPATCH_TABLE[opcode_byte as usize];
+            let dispatched = if state.cbgr_diagnostics.is_none() {
+                handler(state)
+            } else {
+                let diagnostic_site = state.cbgr_dispatch_site(pc as u32, opcode_byte);
+                match handler(state) {
+                    Ok(res) => Ok(res),
+                    Err(error) => {
+                        if handle_dispatch_error(
+                            state,
+                            entry_depth,
+                            diagnostic_site,
+                            pc,
+                            opcode_byte,
+                            error,
+                        )? {
+                            continue;
+                        }
+                        unreachable!()
+                    }
+                }
+            };
+            let result = match dispatched {
+                Ok(res) => res,
+                Err(error) => {
+                    if handle_dispatch_error(state, entry_depth, None, pc, opcode_byte, error)? {
+                        continue;
+                    }
+                    unreachable!()
+                }
+            };
+            match result {
                 DispatchResult::Continue => {
-                    if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
+                    if state.task_may_suspend && state.turn_yielded {
                         return Ok(Value::unit());
+                    }
+                    if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
+                        let ret_val = state.get_reg(Reg(0));
+                        return Ok(ret_val);
                     }
                     continue;
                 }
@@ -1338,165 +1579,15 @@ fn dispatch_until_return(
                     }
                     continue;
                 }
-                DispatchResult::Yield(value) => return Ok(value),
-                DispatchResult::Rethrow => return Err(handlers::exceptions::take_unhandled_error(state)?),
-            }
-        }
-
-        // Fetch opcode
-        let opcode_byte = bytecode[pc];
-        state.advance_pc(1);
-        state.record_instruction();
-
-        // PER-INSTRUCTION WATCHPOINT (`VERUM_TRACE_DEREF=1`).  The carrier
-        // watch below reports a change at the next TRACED event, and the
-        // traced events are field reads — so a change that happens between
-        // two of them is attributed to whichever read comes after, which is
-        // not where it happened.  Checking every instruction removes the
-        // attribution error entirely: the report then names the function and
-        // the pc of the instruction that ran.
-        // Through the cache, NOT `env::var`.  This module's own docstring
-        // records why: per-instruction `getenv` takes the process-global
-        // environment lock and cost ~70% of the hot loop's wall time
-        // (T0852).  A diagnostic that reintroduces that is not free when
-        // switched off, which is the only condition under which it is
-        // acceptable to leave in the dispatch loop at all.
-        if crate::interpreter::env_flags::is_set(
-            crate::interpreter::env_flags::Flag::TraceDeref,
-        ) {
-            let fname = state
-                .call_stack
-                .current_function_name(&state.module)
-                .unwrap_or_default();
-            handlers::cbgr::shared_watch_check(&format!(
-                "{}@pc={} op={:#04x}",
-                fname, pc, opcode_byte
-            ));
-        }
-
-        // Opt-in per-instruction trace (VERUM_TRACE_PC=<fn-name-substr>):
-        // prints pc + opcode + classification of r1/r2/r3 for the matching
-        // function, so a same-bytecode/different-result divergence between
-        // two functions is directly observable.
-        if let Some(pcfilter) = crate::interpreter::env_flags::get(crate::interpreter::env_flags::Flag::TracePc) {
-            let fname = state
-                .call_stack
-                .current_function_name(&state.module)
-                .unwrap_or_default();
-            if fname.contains(pcfilter) {
-                let cls = |r: u16| -> String {
-                    let v = state.get_reg(Reg(r));
-                    if v.is_nil() { "nil".to_string() }
-                    else if v.is_int() { format!("int({})", v.as_i64()) }
-                    else if v.is_ptr() {
-                        let p = v.as_ptr::<u8>();
-                        if v.is_regular_ptr() && state.heap.contains(p.cast()) {
-                            // SAFETY: exact live membership precedes diagnostic
-                            // reads too; tracing must never inspect retired data.
-                            let h = unsafe { &*p.cast::<super::heap::ObjectHeader>() };
-                            if h.flags.contains(super::heap::ObjectFlags::VARIANT) && h.size >= 8 {
-                                let vtag = unsafe { super::heap::variant_tag(p) };
-                                format!("ptr(@{:#x} tid={} vtag={})", p as usize, h.type_id.0, vtag)
-                            } else {
-                                format!("ptr(@{:#x} tid={})", p as usize, h.type_id.0)
-                            }
-                        } else { format!("ptr(@{:#x} unowned)", p as usize) }
-                    }
-                    else if v.is_bool() { format!("bool({})", v.as_bool()) }
-                    else { "other".to_string() }
-                };
-                // VERUM_TRACE_PC_DECODE=1 additionally prints the fully
-                // decoded instruction (operands included) — bytecode is
-                // re-decoded at this pc only when tracing, zero cost
-                // otherwise.
-                let decoded = if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TracePcDecode) {
-                    // Re-fetch the slice: `bytecode` above ends its borrow
-                    // before advance_pc; reusing it here would extend the
-                    // immutable borrow across the mutable calls (E0502).
-                    match state.current_bytecode() {
-                        Some(bc) => {
-                            let mut off = pc;
-                            crate::bytecode::decode_instruction(bc, &mut off)
-                                .map(|ins| format!(" | {:?}", ins))
-                                .unwrap_or_default()
-                        }
-                        None => String::new(),
-                    }
-                } else {
-                    String::new()
-                };
-                eprintln!(
-                    "[pc] {} pc={} op=0x{:02x} | r1={} r2={} r3={}{}",
-                    fname, pc, opcode_byte, cls(1), cls(2), cls(3), decoded
-                );
-            }
-        }
-
-        // Dispatch via table lookup - O(1) array indexing
-        let handler = DISPATCH_TABLE[opcode_byte as usize];
-        let diagnostic_site = state.cbgr_dispatch_site(pc as u32, opcode_byte);
-        let dispatched = handler(state);
-        if let Err(error) = &dispatched {
-            state.observe_cbgr_dispatch(diagnostic_site, error);
-        }
-        // T1536: panic-class errors follow the bytecode handler stack too.
-        // A synchronous nested dispatch must propagate to its Rust caller
-        // before entering a handler owned by that caller's bytecode frame.
-        if let Err(error) = &dispatched
-            && catch_runtime_panic(state, entry_depth, error)? {
-            continue;
-        }
-        let result = dispatched.map_err(|e| {
-            match e {
-                InterpreterError::NotImplemented {
-                    feature: _,
-                    opcode: None,
-                } => InterpreterError::InvalidOpcode {
-                    opcode: opcode_byte,
-                    pc,
-                },
-                // Enrich bare `NullPointer` with the PC and opcode so the
-                // developer gets enough context to map the error back to
-                // a specific instruction. Without this every null deref
-                // surfaces as a single line "Null pointer dereference"
-                // with no way to locate the failing site.
-                InterpreterError::NullPointer => {
-                    let site = state
-                        .call_stack
-                        .current_function_name(&state.module)
-                        .unwrap_or_else(|| "<unknown>".to_string());
-                    InterpreterError::NullPointerAt {
-                        op: format!("opcode 0x{:02x}", opcode_byte),
-                        site,
-                        pc: pc as u32,
-                    }
-                }
-                other => other,
-            }
-        })?;
-        match result {
-            DispatchResult::Continue => {
-                if state.task_may_suspend && state.turn_yielded {
-                    return Ok(Value::unit());
-                }
-                if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
-                    let ret_val = state.get_reg(Reg(0));
-                    return Ok(ret_val);
-                }
-                continue;
-            }
-            DispatchResult::Return(value) => {
-                if entry_depth > 0 && state.call_stack.depth() <= entry_depth {
+                DispatchResult::FinalReturn(value) => {
                     return Ok(value);
                 }
-                continue;
-            }
-            DispatchResult::FinalReturn(value) => {
-                return Ok(value);
-            }
-            DispatchResult::Rethrow => return Err(handlers::exceptions::take_unhandled_error(state)?),
-            DispatchResult::Yield(value) => {
-                return Ok(value);
+                DispatchResult::Rethrow => {
+                    return Err(handlers::exceptions::take_unhandled_error(state)?);
+                }
+                DispatchResult::Yield(value) => {
+                    return Ok(value);
+                }
             }
         }
     }

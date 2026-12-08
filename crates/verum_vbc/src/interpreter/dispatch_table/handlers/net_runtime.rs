@@ -2297,7 +2297,7 @@ fn intercept_udp_recv_from(
 ///   * Tag 0 → V4 → payload = SocketAddrV4 record.
 ///   * Tag 1 → V6 → payload = SocketAddrV6 record.
 fn read_socket_addr_value(v: Value) -> Option<(String, i64)> {
-    if !v.is_ptr() || v.is_nil() {
+    if !v.is_regular_ptr() {
         return None;
     }
     let ptr = v.as_ptr::<u8>();
@@ -2320,7 +2320,7 @@ fn read_socket_addr_value(v: Value) -> Option<(String, i64)> {
 /// invariant: the inner `(Byte, Byte, Byte, Byte)` is inlined as
 /// 4 Value slots inside the Ipv4Addr record.
 fn decode_socket_addr_v4_record(payload: Value) -> Option<(String, i64)> {
-    if !payload.is_ptr() || payload.is_nil() {
+    if !payload.is_regular_ptr() {
         return None;
     }
     let v4_ptr = payload.as_ptr::<u8>();
@@ -2331,7 +2331,7 @@ fn decode_socket_addr_v4_record(payload: Value) -> Option<(String, i64)> {
         unsafe { v4_ptr.add(crate::interpreter::heap::OBJECT_HEADER_SIZE) as *const Value };
     let ip_v = unsafe { *v4_base };
     let port_v = unsafe { *v4_base.add(1) };
-    if !ip_v.is_ptr() || ip_v.is_nil() {
+    if !ip_v.is_regular_ptr() {
         return None;
     }
     let ip_ptr = ip_v.as_ptr::<u8>();
@@ -2354,7 +2354,7 @@ fn decode_socket_addr_v4_record(payload: Value) -> Option<(String, i64)> {
 /// the Ipv6Addr record.  Uses `std::net::Ipv6Addr::Display` for
 /// canonical RFC 5952 output (with `::` zero-run compression).
 fn decode_socket_addr_v6_record(payload: Value) -> Option<(String, i64)> {
-    if !payload.is_ptr() || payload.is_nil() {
+    if !payload.is_regular_ptr() {
         return None;
     }
     let v6_ptr = payload.as_ptr::<u8>();
@@ -2369,7 +2369,7 @@ fn decode_socket_addr_v6_record(payload: Value) -> Option<(String, i64)> {
     // stringification path but documented for parity with the
     // encode side and any future caller that needs the full
     // SocketAddrV6 fidelity.
-    if !ip_v.is_ptr() || ip_v.is_nil() {
+    if !ip_v.is_regular_ptr() {
         return None;
     }
     let ip_ptr = ip_v.as_ptr::<u8>();
@@ -2407,7 +2407,7 @@ fn read_tcpstream_fd(state: &InterpreterState, v: Value) -> Option<i64> {
     } else {
         v
     };
-    if !v.is_ptr() || v.is_nil() {
+    if !v.is_regular_ptr() {
         return None;
     }
     let ptr = v.as_ptr::<u8>();
@@ -2421,7 +2421,7 @@ fn read_tcpstream_fd(state: &InterpreterState, v: Value) -> Option<i64> {
         return Some(fd_v.as_i64());
     }
     // Wrapper-record path: read field 0 of the FileDesc record.
-    if fd_v.is_ptr() && !fd_v.is_nil() {
+    if fd_v.is_regular_ptr() {
         let fd_ptr = fd_v.as_ptr::<u8>();
         if !fd_ptr.is_null() {
             let raw_v = unsafe {

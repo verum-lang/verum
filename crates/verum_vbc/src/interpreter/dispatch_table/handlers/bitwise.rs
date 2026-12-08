@@ -4,7 +4,7 @@ use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::super::format_value_for_print;
-use super::arith_helpers::arith_operand;
+use super::arith_helpers::{arith_operand, inline_int_i64, resolve_arith_value};
 use super::bytecode_io::*;
 use super::integer_arith::{i128_result_signed, is_i128_op};
 use crate::value::Value;
@@ -182,11 +182,16 @@ pub(in super::super) fn handle_divg(
 pub(in super::super) fn handle_band(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = arith_operand(state, a)?;
-    let vb = arith_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let result = inline_int_i64(raw_a) & inline_int_i64(raw_b);
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     if is_i128_op(va, vb) {
         let result = va.as_i128_raw() & vb.as_i128_raw();
         state.set_reg(
@@ -203,11 +208,16 @@ pub(in super::super) fn handle_band(
 pub(in super::super) fn handle_bor(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = arith_operand(state, a)?;
-    let vb = arith_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let result = inline_int_i64(raw_a) | inline_int_i64(raw_b);
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     if is_i128_op(va, vb) {
         let result = va.as_i128_raw() | vb.as_i128_raw();
         state.set_reg(
@@ -224,11 +234,16 @@ pub(in super::super) fn handle_bor(
 pub(in super::super) fn handle_bxor(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = arith_operand(state, a)?;
-    let vb = arith_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let result = inline_int_i64(raw_a) ^ inline_int_i64(raw_b);
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     if is_i128_op(va, vb) {
         let result = va.as_i128_raw() ^ vb.as_i128_raw();
         state.set_reg(
@@ -245,11 +260,17 @@ pub(in super::super) fn handle_bxor(
 pub(in super::super) fn handle_shl(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = arith_operand(state, a)?;
-    let vb = arith_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let shift = (inline_int_i64(raw_b) & 63) as u32;
+        let result = inline_int_i64(raw_a).wrapping_shl(shift);
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     // 128-bit arm (T0272): shift the full 128-bit value; the shift amount is
     // masked mod 128 (vs mod 64 for the i64 path).
     if va.is_boxed_i128() {
@@ -272,11 +293,17 @@ pub(in super::super) fn handle_shl(
 pub(in super::super) fn handle_shr(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = arith_operand(state, a)?;
-    let vb = arith_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let shift = (inline_int_i64(raw_b) & 63) as u32;
+        let result = inline_int_i64(raw_a).wrapping_shr(shift);
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     // 128-bit arm (T0272): arithmetic (sign-preserving) shift of the full
     // 128-bit value, amount masked mod 128.
     if va.is_boxed_i128() {
@@ -299,11 +326,17 @@ pub(in super::super) fn handle_shr(
 pub(in super::super) fn handle_ushr(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = arith_operand(state, a)?;
-    let vb = arith_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let shift = (inline_int_i64(raw_b) & 63) as u32;
+        let result = (inline_int_i64(raw_a) as u64).wrapping_shr(shift) as i64;
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     // 128-bit arm (T0272): logical (zero-fill) shift of the full 128-bit
     // value, amount masked mod 128. Result is unsigned.
     if va.is_boxed_i128() {
@@ -323,10 +356,13 @@ pub(in super::super) fn handle_bnot(
 ) -> InterpreterResult<DispatchResult> {
     // Bnot uses 3-register encoding (dst, a, b) for consistency with other bitwise ops
     // but b is ignored for NOT operation
-    let dst = read_reg(state)?;
-    let src = read_reg(state)?;
-    let _ignored = read_reg(state)?; // b register is ignored for NOT
-    let sv = arith_operand(state, src)?;
+    let (dst, src, _ignored) = read_reg3(state)?;
+    let raw = state.get_reg(src);
+    if raw.is_inline_int() {
+        state.set_reg(dst, Value::from_i64(!inline_int_i64(raw)));
+        return Ok(DispatchResult::Continue);
+    }
+    let sv = resolve_arith_value(state, raw)?;
     // 128-bit arm (T0272): complement the full 128 bits.
     if sv.is_boxed_i128() {
         let result = !sv.as_i128_raw();

@@ -14,6 +14,24 @@ use crate::value::Value;
 // GPU Extended Handler (0xF8)
 // ============================================================================
 
+/// Validate a GPU buffer pointer operand before extracting its raw pointer (T0379).
+/// Nil is permitted and maps to null (preserving no-op semantics); non-pointers
+/// return `InterpreterError::TypeMismatch` instead of triggering `as_ptr` UB.
+#[inline]
+fn checked_gpu_ptr(val: Value, op: &'static str) -> InterpreterResult<*mut u8> {
+    if val.is_nil() {
+        Ok(std::ptr::null_mut())
+    } else if val.is_regular_ptr() {
+        Ok(val.as_ptr::<u8>())
+    } else {
+        Err(InterpreterError::TypeMismatch {
+            expected: "GPU buffer pointer",
+            got: "non-pointer",
+            operation: op,
+        })
+    }
+}
+
 /// Handler for GpuExtended opcode (0xF8).
 ///
 /// This dispatches to GPU operations based on the GpuSubOpcode byte.
@@ -420,7 +438,7 @@ fn gpu_extended_body(
         Some(GpuSubOpcode::Free) => {
             let dst = read_reg(state)?;
             let ptr_reg = read_reg(state)?;
-            let ptr = state.get_reg(ptr_reg).as_ptr::<u8>();
+            let ptr = checked_gpu_ptr(state.get_reg(ptr_reg), "GpuFree")?;
             let ptr_addr = ptr as usize;
             // Look up the allocation size and deallocate properly.
             //
@@ -491,9 +509,15 @@ fn gpu_extended_body(
             let dst_ptr_reg = read_reg(state)?;
             let src_ptr_reg = read_reg(state)?;
             let size_reg = read_reg(state)?;
-            let dst_ptr = state.get_reg(dst_ptr_reg).as_ptr::<u8>();
-            let src_ptr = state.get_reg(src_ptr_reg).as_ptr::<u8>();
-            let size = state.get_reg(size_reg).as_i64() as usize;
+            let dst_ptr = checked_gpu_ptr(state.get_reg(dst_ptr_reg), "GpuMemcpy")?;
+            let src_ptr = checked_gpu_ptr(state.get_reg(src_ptr_reg), "GpuMemcpy")?;
+            let size = state
+                .get_reg(size_reg)
+                .try_as_i64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "GpuMemcpy size must be a nonnegative Int".into(),
+                })?;
             if !dst_ptr.is_null() && !src_ptr.is_null() && size > 0 {
                 unsafe {
                     std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, size);
@@ -512,9 +536,15 @@ fn gpu_extended_body(
             let src_ptr_reg = read_reg(state)?;
             let size_reg = read_reg(state)?;
             let _stream_reg = read_reg(state)?;
-            let dst_ptr = state.get_reg(dst_ptr_reg).as_ptr::<u8>();
-            let src_ptr = state.get_reg(src_ptr_reg).as_ptr::<u8>();
-            let size = state.get_reg(size_reg).as_i64() as usize;
+            let dst_ptr = checked_gpu_ptr(state.get_reg(dst_ptr_reg), "GpuMemcpyAsync")?;
+            let src_ptr = checked_gpu_ptr(state.get_reg(src_ptr_reg), "GpuMemcpyAsync")?;
+            let size = state
+                .get_reg(size_reg)
+                .try_as_i64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "GpuMemcpyAsync size must be a nonnegative Int".into(),
+                })?;
             if !dst_ptr.is_null() && !src_ptr.is_null() && size > 0 {
                 unsafe {
                     std::ptr::copy_nonoverlapping(src_ptr, dst_ptr, size);
@@ -557,9 +587,15 @@ fn gpu_extended_body(
             let ptr_reg = read_reg(state)?;
             let value_reg = read_reg(state)?;
             let size_reg = read_reg(state)?;
-            let ptr = state.get_reg(ptr_reg).as_ptr::<u8>();
+            let ptr = checked_gpu_ptr(state.get_reg(ptr_reg), "GpuMemset")?;
             let value = state.get_reg(value_reg).as_i64() as u8;
-            let size = state.get_reg(size_reg).as_i64() as usize;
+            let size = state
+                .get_reg(size_reg)
+                .try_as_i64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "GpuMemset size must be a nonnegative Int".into(),
+                })?;
             if !ptr.is_null() && size > 0 {
                 unsafe {
                     std::ptr::write_bytes(ptr, value, size);
@@ -578,9 +614,15 @@ fn gpu_extended_body(
             let value_reg = read_reg(state)?;
             let size_reg = read_reg(state)?;
             let _stream_reg = read_reg(state)?;
-            let ptr = state.get_reg(ptr_reg).as_ptr::<u8>();
+            let ptr = checked_gpu_ptr(state.get_reg(ptr_reg), "GpuMemsetAsync")?;
             let value = state.get_reg(value_reg).as_i64() as u8;
-            let size = state.get_reg(size_reg).as_i64() as usize;
+            let size = state
+                .get_reg(size_reg)
+                .try_as_i64()
+                .and_then(|n| usize::try_from(n).ok())
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "GpuMemsetAsync size must be a nonnegative Int".into(),
+                })?;
             if !ptr.is_null() && size > 0 {
                 unsafe {
                     std::ptr::write_bytes(ptr, value, size);

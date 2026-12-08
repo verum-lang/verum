@@ -13,24 +13,94 @@ use verum_common::List;
 // ============================================================================
 
 /// Decode against the active function and publish the new PC only on success.
+///
+/// Uses `InterpreterState::cached_function_bytecode` to avoid repeated `Arc`
+/// derefs and `FunctionDescriptor` lookups across operands of an instruction.
 #[inline(always)]
 pub(super) fn read_operand<T>(
     state: &mut InterpreterState,
     decode: impl FnOnce(&[u8], &mut usize) -> VbcResult<T>,
 ) -> InterpreterResult<T> {
-    let pc = state.pc() as usize;
-    let bytes = state.operand_bytecode().ok_or_else(|| InterpreterError::InvalidBytecode {
-        pc,
-        message: "missing current function bytecode".to_string(),
+    let (func_id, pc, operand_end) = match state.call_stack.current() {
+        Some(frame) => (frame.function, frame.pc as usize, frame.operand_end as usize),
+        None => {
+            return Err(InterpreterError::InvalidBytecode {
+                pc: 0,
+                message: "missing current function bytecode".to_string(),
+            });
+        }
+    };
+    let bytes = state.cached_function_bytecode(func_id).ok_or_else(|| {
+        InterpreterError::InvalidBytecode {
+            pc,
+            message: "missing current function bytecode".to_string(),
+        }
     })?;
+    let limit = operand_end.min(bytes.len());
     let mut next = pc;
-    let value = decode(bytes, &mut next).map_err(|error| InterpreterError::InvalidBytecode {
+    let value = decode(&bytes[..limit], &mut next).map_err(|error| InterpreterError::InvalidBytecode {
         pc,
         message: error.to_string(),
     })?;
     // A function descriptor bounds the slice length to u32.
-    state.set_pc(next as u32);
+    state.call_stack.set_pc(next as u32);
     Ok(value)
+}
+
+/// Reads two consecutive register indices with a single cached-slice check.
+///
+/// Fast-paths 1-byte register indices (`r0..r127`) and falls back to `read_reg`
+/// for 2-byte registers or boundary/error cases (preserving exact error PCs).
+#[inline(always)]
+pub(super) fn read_reg2(state: &mut InterpreterState) -> InterpreterResult<(Reg, Reg)> {
+    if let Some(frame) = state.call_stack.current() {
+        let func_id = frame.function;
+        let pc = frame.pc as usize;
+        let operand_end = frame.operand_end as usize;
+        if let Some(bytes) = state.cached_function_bytecode(func_id) {
+            let limit = operand_end.min(bytes.len());
+            if pc + 2 <= limit {
+                let b0 = bytes[pc];
+                let b1 = bytes[pc + 1];
+                if (b0 | b1) & 0x80 == 0 {
+                    state.call_stack.set_pc((pc + 2) as u32);
+                    return Ok((Reg(b0 as u16), Reg(b1 as u16)));
+                }
+            }
+        }
+    }
+    let r0 = read_reg(state)?;
+    let r1 = read_reg(state)?;
+    Ok((r0, r1))
+}
+
+/// Reads three consecutive register indices with a single cached-slice check.
+///
+/// Fast-paths 1-byte register indices (`r0..r127`) and falls back to `read_reg`
+/// for 2-byte registers or boundary/error cases (preserving exact error PCs).
+#[inline(always)]
+pub(super) fn read_reg3(state: &mut InterpreterState) -> InterpreterResult<(Reg, Reg, Reg)> {
+    if let Some(frame) = state.call_stack.current() {
+        let func_id = frame.function;
+        let pc = frame.pc as usize;
+        let operand_end = frame.operand_end as usize;
+        if let Some(bytes) = state.cached_function_bytecode(func_id) {
+            let limit = operand_end.min(bytes.len());
+            if pc + 3 <= limit {
+                let b0 = bytes[pc];
+                let b1 = bytes[pc + 1];
+                let b2 = bytes[pc + 2];
+                if (b0 | b1 | b2) & 0x80 == 0 {
+                    state.call_stack.set_pc((pc + 3) as u32);
+                    return Ok((Reg(b0 as u16), Reg(b1 as u16), Reg(b2 as u16)));
+                }
+            }
+        }
+    }
+    let r0 = read_reg(state)?;
+    let r1 = read_reg(state)?;
+    let r2 = read_reg(state)?;
+    Ok((r0, r1, r2))
 }
 
 /// Reads a register index from bytecode.
@@ -72,6 +142,22 @@ pub(super) fn read_varint(state: &mut InterpreterState) -> InterpreterResult<u64
 /// Reads a variable-length signed integer (signed varint) from bytecode.
 #[inline(always)]
 pub(super) fn read_signed_varint(state: &mut InterpreterState) -> InterpreterResult<i64> {
+    if let Some(frame) = state.call_stack.current() {
+        let func_id = frame.function;
+        let pc = frame.pc as usize;
+        let operand_end = frame.operand_end as usize;
+        if let Some(bytes) = state.cached_function_bytecode(func_id) {
+            let limit = operand_end.min(bytes.len());
+            if pc < limit {
+                let b = bytes[pc];
+                if b & 0x80 == 0 {
+                    state.call_stack.set_pc((pc + 1) as u32);
+                    let zz = b as u64;
+                    return Ok(((zz >> 1) as i64) ^ -((zz & 1) as i64));
+                }
+            }
+        }
+    }
     read_operand(state, encoding::decode_signed_varint)
 }
 

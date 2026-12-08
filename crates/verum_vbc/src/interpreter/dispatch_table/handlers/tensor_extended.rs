@@ -17,6 +17,28 @@ use crate::value::Value;
 // Tensor Extended Handler (0xFC)
 // ============================================================================
 
+/// Checked raw-handle extraction for tensor extended kernel handles (T0379).
+/// Nil maps to null (preserving existing nil-in -> nil-out behavior);
+/// non-pointer values return `InterpreterError::TypeMismatch`.
+#[inline]
+fn checked_kernel_handle_ptr<T>(
+    val: Value,
+    expected: &'static str,
+    operation: &'static str,
+) -> InterpreterResult<*mut T> {
+    if val.is_nil() {
+        Ok(std::ptr::null_mut())
+    } else if val.is_regular_ptr() {
+        Ok(val.as_ptr::<T>())
+    } else {
+        Err(InterpreterError::TypeMismatch {
+            expected,
+            got: "non-pointer",
+            operation,
+        })
+    }
+}
+
 /// Handler for TensorExtended opcode (0xFC).
 ///
 /// This dispatches to tensor operations based on the sub-opcode byte.
@@ -1886,7 +1908,11 @@ fn tensor_extended_body(
             let text_reg = read_reg(state)?;
 
             let tokenizer_val = state.get_reg(tokenizer_reg);
-            let tokenizer_ptr = tokenizer_val.as_ptr::<TokenizerHandle>();
+            let tokenizer_ptr = checked_kernel_handle_ptr::<TokenizerHandle>(
+                tokenizer_val,
+                "TokenizerHandle pointer",
+                "TensorExtended::Tokenizer",
+            )?;
             let text_val = state.get_reg(text_reg);
             let text_id = if text_val.is_int() {
                 text_val.as_i64() as u32
@@ -1924,7 +1950,11 @@ fn tensor_extended_body(
             let tokens_reg = read_reg(state)?;
 
             let tokenizer_val = state.get_reg(tokenizer_reg);
-            let tokenizer_ptr = tokenizer_val.as_ptr::<TokenizerHandle>();
+            let tokenizer_ptr = checked_kernel_handle_ptr::<TokenizerHandle>(
+                tokenizer_val,
+                "TokenizerHandle pointer",
+                "TensorExtended::Tokenizer",
+            )?;
             let tokens_val = state.get_reg(tokens_reg);
             let tokens_ptr = tensor_handle_ptr(tokens_val);
 
@@ -1990,7 +2020,11 @@ fn tensor_extended_body(
             let text_reg = read_reg(state)?;
 
             let tokenizer_val = state.get_reg(tokenizer_reg);
-            let tokenizer_ptr = tokenizer_val.as_ptr::<TokenizerHandle>();
+            let tokenizer_ptr = checked_kernel_handle_ptr::<TokenizerHandle>(
+                tokenizer_val,
+                "TokenizerHandle pointer",
+                "TensorExtended::Tokenizer",
+            )?;
             let text_val = state.get_reg(text_reg);
             let text_id = if text_val.is_int() {
                 text_val.as_i64() as u32
@@ -2027,7 +2061,11 @@ fn tensor_extended_body(
             let tokens_reg = read_reg(state)?;
 
             let tokenizer_val = state.get_reg(tokenizer_reg);
-            let tokenizer_ptr = tokenizer_val.as_ptr::<TokenizerHandle>();
+            let tokenizer_ptr = checked_kernel_handle_ptr::<TokenizerHandle>(
+                tokenizer_val,
+                "TokenizerHandle pointer",
+                "TensorExtended::Tokenizer",
+            )?;
             let tokens_val = state.get_reg(tokens_reg);
             let tokens_ptr = tensor_handle_ptr(tokens_val);
 
@@ -2286,7 +2324,11 @@ fn tensor_extended_body(
             let tensor_val = state.get_reg(tensor_reg);
             let group_val = state.get_reg(group_reg);
             let tensor_ptr = tensor_handle_ptr(tensor_val);
-            let group_ptr = group_val.as_ptr::<ProcessGroupHandle>();
+            let group_ptr = checked_kernel_handle_ptr::<ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "TensorExtended::ProcessGroup",
+            )?;
 
             // Convert u8 to ReduceOp
             let op = match op_byte {
@@ -2321,7 +2363,11 @@ fn tensor_extended_body(
             let tensor_val = state.get_reg(tensor_reg);
             let group_val = state.get_reg(group_reg);
             let tensor_ptr = tensor_handle_ptr(tensor_val);
-            let group_ptr = group_val.as_ptr::<ProcessGroupHandle>();
+            let group_ptr = checked_kernel_handle_ptr::<ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "TensorExtended::ProcessGroup",
+            )?;
 
             if !tensor_ptr.is_null() && !group_ptr.is_null() {
                 let tensor_handle = unsafe { &*tensor_ptr };
@@ -2347,7 +2393,11 @@ fn tensor_extended_body(
             let tensor_val = state.get_reg(tensor_reg);
             let group_val = state.get_reg(group_reg);
             let tensor_ptr = tensor_handle_ptr(tensor_val);
-            let group_ptr = group_val.as_ptr::<ProcessGroupHandle>();
+            let group_ptr = checked_kernel_handle_ptr::<ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "TensorExtended::ProcessGroup",
+            )?;
             let src_rank_val = state.get_reg(src_rank_reg);
             let src_rank = if src_rank_val.is_int() {
                 src_rank_val.as_i64() as usize
@@ -2379,7 +2429,11 @@ fn tensor_extended_body(
             let tensor_val = state.get_reg(tensor_reg);
             let group_val = state.get_reg(group_reg);
             let tensor_ptr = tensor_handle_ptr(tensor_val);
-            let group_ptr = group_val.as_ptr::<ProcessGroupHandle>();
+            let group_ptr = checked_kernel_handle_ptr::<ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "TensorExtended::ProcessGroup",
+            )?;
 
             // Convert u8 to ReduceOp
             let op = match op_byte {
@@ -2409,7 +2463,11 @@ fn tensor_extended_body(
         Some(TensorSubOpcode::Barrier) => {
             let group_reg = read_reg(state)?;
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<ProcessGroupHandle>();
+            let group_ptr = checked_kernel_handle_ptr::<ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "TensorExtended::ProcessGroup",
+            )?;
 
             if !group_ptr.is_null() {
                 let group_handle = unsafe { &*group_ptr };
@@ -2615,7 +2673,11 @@ fn tensor_extended_body(
             let group_reg = read_reg(state)?;
 
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<ProcessGroupHandle>();
+            let group_ptr = checked_kernel_handle_ptr::<ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "TensorExtended::ProcessGroup",
+            )?;
 
             if !group_ptr.is_null() {
                 let group_handle = unsafe { &*group_ptr };
@@ -2638,7 +2700,11 @@ fn tensor_extended_body(
             let tensor_val = state.get_reg(tensor_reg);
             let group_val = state.get_reg(group_reg);
             let tensor_ptr = tensor_handle_ptr(tensor_val);
-            let group_ptr = group_val.as_ptr::<ProcessGroupHandle>();
+            let group_ptr = checked_kernel_handle_ptr::<ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "TensorExtended::ProcessGroup",
+            )?;
             let dst_rank_val = state.get_reg(dst_rank_reg);
             let dst_rank = if dst_rank_val.is_int() {
                 dst_rank_val.as_i64() as usize
@@ -2660,7 +2726,11 @@ fn tensor_extended_body(
             let group_reg = read_reg(state)?;
 
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<ProcessGroupHandle>();
+            let group_ptr = checked_kernel_handle_ptr::<ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "TensorExtended::ProcessGroup",
+            )?;
             let src_rank_val = state.get_reg(src_rank_reg);
             let src_rank = if src_rank_val.is_int() {
                 src_rank_val.as_i64() as usize
@@ -2694,7 +2764,11 @@ fn tensor_extended_body(
             let tensor_val = state.get_reg(tensor_reg);
             let group_val = state.get_reg(group_reg);
             let tensor_ptr = tensor_handle_ptr(tensor_val);
-            let group_ptr = group_val.as_ptr::<ProcessGroupHandle>();
+            let group_ptr = checked_kernel_handle_ptr::<ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "TensorExtended::ProcessGroup",
+            )?;
             let dst_rank_val = state.get_reg(dst_rank_reg);
             let dst_rank = if dst_rank_val.is_int() {
                 dst_rank_val.as_i64() as usize
@@ -2728,7 +2802,11 @@ fn tensor_extended_body(
             let tensor_val = state.get_reg(tensor_reg);
             let group_val = state.get_reg(group_reg);
             let tensor_ptr = tensor_handle_ptr(tensor_val);
-            let group_ptr = group_val.as_ptr::<ProcessGroupHandle>();
+            let group_ptr = checked_kernel_handle_ptr::<ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "TensorExtended::ProcessGroup",
+            )?;
             let src_rank_val = state.get_reg(src_rank_reg);
             let src_rank = if src_rank_val.is_int() {
                 src_rank_val.as_i64() as usize
@@ -2793,7 +2871,11 @@ fn tensor_extended_body(
             let param_reg = read_reg(state)?;
 
             let param_val = state.get_reg(param_reg);
-            let param_ptr = param_val.as_ptr::<ParameterHandle>();
+            let param_ptr = checked_kernel_handle_ptr::<ParameterHandle>(
+                param_val,
+                "ParameterHandle pointer",
+                "TensorExtended::Parameter",
+            )?;
 
             if !param_ptr.is_null() {
                 let param_handle = unsafe { &*param_ptr };
@@ -2815,7 +2897,11 @@ fn tensor_extended_body(
 
             let param_val = state.get_reg(param_reg);
             let grad_val = state.get_reg(grad_reg);
-            let param_ptr = param_val.as_ptr::<ParameterHandle>();
+            let param_ptr = checked_kernel_handle_ptr::<ParameterHandle>(
+                param_val,
+                "ParameterHandle pointer",
+                "TensorExtended::Parameter",
+            )?;
             let grad_ptr = tensor_handle_ptr(grad_val);
 
             if !param_ptr.is_null() && !grad_ptr.is_null() {
@@ -2864,7 +2950,11 @@ fn tensor_extended_body(
 
             let mesh_val = state.get_reg(mesh_reg);
             let coords_val = state.get_reg(coords_reg);
-            let mesh_ptr = mesh_val.as_ptr::<ActorMeshHandle>();
+            let mesh_ptr = checked_kernel_handle_ptr::<ActorMeshHandle>(
+                mesh_val,
+                "ActorMeshHandle pointer",
+                "TensorExtended::ActorMesh",
+            )?;
             let coords_ptr = tensor_handle_ptr(coords_val);
 
             if !mesh_ptr.is_null() && !coords_ptr.is_null() {
@@ -2926,7 +3016,11 @@ fn tensor_extended_body(
             let rdma_ref_reg = read_reg(state)?;
 
             let rdma_ref_val = state.get_reg(rdma_ref_reg);
-            let rdma_ref_ptr = rdma_ref_val.as_ptr::<RdmaRefHandle>();
+            let rdma_ref_ptr = checked_kernel_handle_ptr::<RdmaRefHandle>(
+                rdma_ref_val,
+                "RdmaRefHandle pointer",
+                "TensorExtended::RdmaRef",
+            )?;
 
             if !rdma_ref_ptr.is_null() {
                 let rdma_ref_handle = unsafe { &*rdma_ref_ptr };
@@ -2948,7 +3042,11 @@ fn tensor_extended_body(
 
             let rdma_ref_val = state.get_reg(rdma_ref_reg);
             let tensor_val = state.get_reg(tensor_reg);
-            let rdma_ref_ptr = rdma_ref_val.as_ptr::<RdmaRefHandle>();
+            let rdma_ref_ptr = checked_kernel_handle_ptr::<RdmaRefHandle>(
+                rdma_ref_val,
+                "RdmaRefHandle pointer",
+                "TensorExtended::RdmaRef",
+            )?;
             let tensor_ptr = tensor_handle_ptr(tensor_val);
 
             if !rdma_ref_ptr.is_null() && !tensor_ptr.is_null() {
@@ -2964,7 +3062,11 @@ fn tensor_extended_body(
             let rdma_ref_reg = read_reg(state)?;
 
             let rdma_ref_val = state.get_reg(rdma_ref_reg);
-            let rdma_ref_ptr = rdma_ref_val.as_ptr::<RdmaRefHandle>();
+            let rdma_ref_ptr = checked_kernel_handle_ptr::<RdmaRefHandle>(
+                rdma_ref_val,
+                "RdmaRefHandle pointer",
+                "TensorExtended::RdmaRef",
+            )?;
 
             if !rdma_ref_ptr.is_null() {
                 let rdma_ref_handle = unsafe { &*rdma_ref_ptr };

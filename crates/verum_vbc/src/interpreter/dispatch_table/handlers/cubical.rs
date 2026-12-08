@@ -115,14 +115,15 @@ fn try_call_value(
 /// (graceful degradation).
 fn read_object_field(obj: Value, field_idx: usize) -> Value {
     use super::super::super::heap::{OBJECT_HEADER_SIZE, ObjectHeader};
-    if !obj.is_ptr() || obj.is_nil() {
+    if !obj.is_regular_ptr() {
         return Value::unit();
     }
     let ptr = obj.as_ptr::<u8>();
-    // Bounds check: read the ObjectHeader to get data size and verify
-    // the field index is within bounds.
-    // SAFETY: `ptr` is a live heap object starting with ObjectHeader.
-    let header = unsafe { &*(ptr as *const ObjectHeader) };
+    // Bounds check: alignment-checked header read before accessing fields.
+    // SAFETY: `ptr` is a non-null regular pointer; `try_from_ptr` checks alignment.
+    let Some(header) = (unsafe { ObjectHeader::try_from_ptr(ptr) }) else {
+        return Value::unit();
+    };
     let field_offset = field_idx * std::mem::size_of::<Value>();
     let field_end = field_offset + std::mem::size_of::<Value>();
     if field_end > header.size as usize {

@@ -3,6 +3,7 @@
 use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
+use super::arith_helpers::{fast_as_f64, inline_int_i64, resolve_arith_value};
 use super::bytecode_io::*;
 use super::string_helpers::{deep_value_eq, extract_string, is_byte_slice_value};
 use crate::instruction::Reg;
@@ -17,9 +18,7 @@ use crate::value::Value;
 pub(in super::super) fn handle_eqi(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
+    let (dst, a, b) = read_reg3(state)?;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
     if crate::interpreter::env_flags::is_set(crate::interpreter::env_flags::Flag::TraceEqRuntime) {
@@ -27,6 +26,10 @@ pub(in super::super) fn handle_eqi(
             "[eqi-entry] va.is_ptr={} vb.is_ptr={} va.bits=0x{:x} vb.bits=0x{:x}",
             va.is_ptr(), vb.is_ptr(), va.to_bits(), vb.to_bits(),
         );
+    }
+    if va.is_inline_int() && vb.is_inline_int() {
+        state.set_reg(dst, Value::from_bool(va.to_bits() == vb.to_bits()));
+        return Ok(DispatchResult::Continue);
     }
     let result = deep_value_eq(&va, &vb, state)?;
     state.set_reg(dst, Value::from_bool(result));
@@ -36,11 +39,13 @@ pub(in super::super) fn handle_eqi(
 pub(in super::super) fn handle_nei(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
+    let (dst, a, b) = read_reg3(state)?;
     let va = state.get_reg(a);
     let vb = state.get_reg(b);
+    if va.is_inline_int() && vb.is_inline_int() {
+        state.set_reg(dst, Value::from_bool(va.to_bits() != vb.to_bits()));
+        return Ok(DispatchResult::Continue);
+    }
     let result = !deep_value_eq(&va, &vb, state)?;
     state.set_reg(dst, Value::from_bool(result));
     Ok(DispatchResult::Continue)
@@ -92,11 +97,15 @@ fn i128_ordering(a: Value, b: Value) -> std::cmp::Ordering {
 pub(in super::super) fn handle_lti(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = ord_operand(state, a)?;
-    let vb = ord_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        state.set_reg(dst, Value::from_bool(inline_int_i64(raw_a) < inline_int_i64(raw_b)));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     let result = if is_i128_cmp(va, vb) {
         i128_ordering(va, vb) == std::cmp::Ordering::Less
     } else {
@@ -109,11 +118,15 @@ pub(in super::super) fn handle_lti(
 pub(in super::super) fn handle_lei(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = ord_operand(state, a)?;
-    let vb = ord_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        state.set_reg(dst, Value::from_bool(inline_int_i64(raw_a) <= inline_int_i64(raw_b)));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     let result = if is_i128_cmp(va, vb) {
         i128_ordering(va, vb) != std::cmp::Ordering::Greater
     } else {
@@ -126,11 +139,15 @@ pub(in super::super) fn handle_lei(
 pub(in super::super) fn handle_gti(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = ord_operand(state, a)?;
-    let vb = ord_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        state.set_reg(dst, Value::from_bool(inline_int_i64(raw_a) > inline_int_i64(raw_b)));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     let result = if is_i128_cmp(va, vb) {
         i128_ordering(va, vb) == std::cmp::Ordering::Greater
     } else {
@@ -143,11 +160,15 @@ pub(in super::super) fn handle_gti(
 pub(in super::super) fn handle_gei(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = ord_operand(state, a)?;
-    let vb = ord_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        state.set_reg(dst, Value::from_bool(inline_int_i64(raw_a) >= inline_int_i64(raw_b)));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     let result = if is_i128_cmp(va, vb) {
         i128_ordering(va, vb) != std::cmp::Ordering::Less
     } else {
@@ -160,10 +181,8 @@ pub(in super::super) fn handle_gei(
 pub(in super::super) fn handle_eqf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let result = state.get_reg(a).as_f64() == state.get_reg(b).as_f64();
+    let (dst, a, b) = read_reg3(state)?;
+    let result = fast_as_f64(state.get_reg(a)) == fast_as_f64(state.get_reg(b));
     state.set_reg(dst, Value::from_bool(result));
     Ok(DispatchResult::Continue)
 }
@@ -171,10 +190,8 @@ pub(in super::super) fn handle_eqf(
 pub(in super::super) fn handle_nef(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let result = state.get_reg(a).as_f64() != state.get_reg(b).as_f64();
+    let (dst, a, b) = read_reg3(state)?;
+    let result = fast_as_f64(state.get_reg(a)) != fast_as_f64(state.get_reg(b));
     state.set_reg(dst, Value::from_bool(result));
     Ok(DispatchResult::Continue)
 }
@@ -182,44 +199,60 @@ pub(in super::super) fn handle_nef(
 pub(in super::super) fn handle_ltf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let result = ord_operand(state, a)?.as_f64() < ord_operand(state, b)?.as_f64();
-    state.set_reg(dst, Value::from_bool(result));
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    let (av, bv) = if raw_a.is_float() && raw_b.is_float() {
+        (fast_as_f64(raw_a), fast_as_f64(raw_b))
+    } else {
+        (fast_as_f64(ord_operand(state, a)?), fast_as_f64(ord_operand(state, b)?))
+    };
+    state.set_reg(dst, Value::from_bool(av < bv));
     Ok(DispatchResult::Continue)
 }
 
 pub(in super::super) fn handle_lef(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let result = ord_operand(state, a)?.as_f64() <= ord_operand(state, b)?.as_f64();
-    state.set_reg(dst, Value::from_bool(result));
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    let (av, bv) = if raw_a.is_float() && raw_b.is_float() {
+        (fast_as_f64(raw_a), fast_as_f64(raw_b))
+    } else {
+        (fast_as_f64(ord_operand(state, a)?), fast_as_f64(ord_operand(state, b)?))
+    };
+    state.set_reg(dst, Value::from_bool(av <= bv));
     Ok(DispatchResult::Continue)
 }
 
 pub(in super::super) fn handle_gtf(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let result = ord_operand(state, a)?.as_f64() > ord_operand(state, b)?.as_f64();
-    state.set_reg(dst, Value::from_bool(result));
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    let (av, bv) = if raw_a.is_float() && raw_b.is_float() {
+        (fast_as_f64(raw_a), fast_as_f64(raw_b))
+    } else {
+        (fast_as_f64(ord_operand(state, a)?), fast_as_f64(ord_operand(state, b)?))
+    };
+    state.set_reg(dst, Value::from_bool(av > bv));
     Ok(DispatchResult::Continue)
 }
 
 pub(in super::super) fn handle_gef(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let result = ord_operand(state, a)?.as_f64() >= ord_operand(state, b)?.as_f64();
-    state.set_reg(dst, Value::from_bool(result));
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    let (av, bv) = if raw_a.is_float() && raw_b.is_float() {
+        (fast_as_f64(raw_a), fast_as_f64(raw_b))
+    } else {
+        (fast_as_f64(ord_operand(state, a)?), fast_as_f64(ord_operand(state, b)?))
+    };
+    state.set_reg(dst, Value::from_bool(av >= bv));
     Ok(DispatchResult::Continue)
 }
 
@@ -330,13 +363,11 @@ pub(in super::super) fn handle_eqg(
     };
 
     if let Some(type_name) = resolved_type_name.as_deref() {
-        // Use dot separator to match how impl methods are registered (e.g., "Point.eq")
-        let eq_func_name = format!("{}.eq", type_name);
-        // Search for the eq function in the module
+        // Search for "<type_name>.eq" in the module without heap-allocating the key.
         let mut found_func_id: Option<FunctionId> = None;
         for func in &state.module.functions {
             let func_name = state.module.strings.get(func.name).unwrap_or("");
-            if func_name == eq_func_name {
+            if func_name.strip_suffix(".eq") == Some(type_name) {
                 found_func_id = Some(func.id);
                 break;
             }
@@ -527,16 +558,16 @@ pub(in super::super) fn handle_cmp_extended(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
     let sub_op_byte = read_u8(state)?;
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
+    let (dst, a, b) = read_reg3(state)?;
 
     // 128-bit arm (T0272): a UInt128 comparison decodes both operands at full
     // width and compares as u128 (this IS the unsigned opcode). Pre-fix the
     // `as_i64 as u64` narrowing made `UInt128::MAX < 1` read as `0xFFFF… < 1`.
     let vao = state.get_reg(a);
     let vbo = state.get_reg(b);
-    if vao.is_boxed_i128() || vbo.is_boxed_i128() {
+    let (va, vb) = if vao.is_inline_int() && vbo.is_inline_int() {
+        (inline_int_i64(vao) as u64, inline_int_i64(vbo) as u64)
+    } else if vao.is_boxed_i128() || vbo.is_boxed_i128() {
         let ua = vao.as_i128_raw();
         let ub = vbo.as_i128_raw();
         let result = match sub_op_byte {
@@ -553,19 +584,9 @@ pub(in super::super) fn handle_cmp_extended(
         };
         state.set_reg(dst, Value::from_bool(result));
         return Ok(DispatchResult::Continue);
-    }
-
-    // ONE extraction authority with the SIGNED orderings above, which have
-    // always used `as_integer_compatible`.  This arm used `as_i64`, whose
-    // `debug_assert!(is_int())` made a non-integer operand behave in two
-    // incompatible ways: an interpreter ICE in a debug build ("Expected int,
-    // got Some(0)"), and — because `debug_assert` compiles out — a silent
-    // mis-decode of the tagged payload in release.  The same operand reaching
-    // `Lt`/`Ge` was handled totally and quietly.  That split is what turned a
-    // nil-returning intrinsic into an unexplained batch crash on the unsigned
-    // comparison alone while its signed twin passed vacuously.
-    let va = vao.as_integer_compatible() as u64;
-    let vb = vbo.as_integer_compatible() as u64;
+    } else {
+        (vao.as_integer_compatible() as u64, vbo.as_integer_compatible() as u64)
+    };
 
     let result = match sub_op_byte {
         0x00 => va < vb,  // LtU

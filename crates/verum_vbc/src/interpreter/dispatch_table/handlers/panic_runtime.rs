@@ -210,7 +210,9 @@ pub(in super::super) fn try_intercept_catch_unwind(
         .registers
         .get(caller_base, Reg(args_start_reg));
     if !closure_val.is_func_ref() {
-        if !closure_val.is_ptr() || closure_val.is_nil() { return Ok(None); }
+        if !closure_val.is_regular_ptr() || !state.heap.contains(closure_val.as_ptr()) {
+            return Ok(None);
+        }
         let header = unsafe { super::super::super::heap::ObjectHeader::ref_or_stub(closure_val.as_ptr::<u8>()) };
         if header.type_id != crate::types::TypeId(0xC000) { return Ok(None); }
     }

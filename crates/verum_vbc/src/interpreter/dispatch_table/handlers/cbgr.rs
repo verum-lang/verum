@@ -2351,9 +2351,18 @@ fn thin_ref_struct_check(state: &InterpreterState, ref_addr: i64, require_write:
     if ref_addr <= 0 {
         return false;
     }
-    // SAFETY: the unsafe intrinsic requires a readable ThinRef prefix for the
-    // complete call. Allocation-header lifetime is checked independently below.
-    let reference = unsafe { (ref_addr as usize as *const crate::value::ThinRef).read_unaligned() };
+    let addr = ref_addr as usize;
+    // T0379: verify `addr` names at least `size_of::<ThinRef>()` readable bytes
+    // inside a live CBGR bridge allocation before dereferencing. Without this
+    // check, passing an arbitrary Int (e.g. 42) or a freed address segfaults.
+    if bridge_extent_room(state, addr)
+        .is_none_or(|room| room < std::mem::size_of::<crate::value::ThinRef>())
+    {
+        return false;
+    }
+    // SAFETY: `bridge_extent_room` proved a live, readable `ThinRef` prefix
+    // resides at `addr`. Allocation-header lifetime is checked below.
+    let reference = unsafe { (addr as *const crate::value::ThinRef).read_unaligned() };
     let required = if require_write { Capabilities::WRITE } else { Capabilities::READ };
     super::cbgr_helpers::bridge_reference_capabilities(state, reference)
         .is_ok_and(|capabilities| capabilities.0 & required == required)
@@ -2428,6 +2437,16 @@ fn cbgr_extended_body(
                 return Ok(DispatchResult::Continue);
             }
 
+            if list_val.is_nil() {
+                return Err(InterpreterError::NullPointer);
+            }
+            if !list_val.is_regular_ptr() {
+                return Err(InterpreterError::TypeMismatch {
+                    expected: "list or array pointer",
+                    got: "non-pointer",
+                    operation: "RefListElement",
+                });
+            }
             let ptr = list_val.as_ptr::<u8>();
             if ptr.is_null() {
                 return Err(InterpreterError::NullPointer);
@@ -3001,12 +3020,18 @@ fn cbgr_extended_body(
             let field_offset = read_u32(state)?;
 
             let base = state.get_reg(base_reg);
-            if base.is_ptr() && !base.is_nil() {
+            if base.is_regular_ptr() {
                 let base_ptr = base.as_ptr::<u8>();
                 let field_ptr = unsafe { base_ptr.add(field_offset as usize) };
                 state.set_reg(dst, Value::from_ptr(field_ptr));
-            } else {
+            } else if base.is_nil() {
                 state.set_reg(dst, Value::nil());
+            } else {
+                return Err(InterpreterError::TypeMismatch {
+                    expected: "pointer",
+                    got: "non-pointer",
+                    operation: "RefInterior",
+                });
             }
             Ok(DispatchResult::Continue)
         }
@@ -3019,15 +3044,38 @@ fn cbgr_extended_body(
             let index_reg = read_reg(state)?;
 
             let base = state.get_reg(base_reg);
-            let index = state.get_reg(index_reg).as_i64() as usize;
+            let index_i64 = state
+                .get_reg(index_reg)
+                .try_as_i64()
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "RefArrayElement index must be an Int".into(),
+                })?;
+            if index_i64 < 0 {
+                return Err(InterpreterError::IndexOutOfBounds {
+                    index: index_i64,
+                    length: 0,
+                });
+            }
+            let index = index_i64 as usize;
 
-            if base.is_ptr() && !base.is_nil() {
+            if base.is_regular_ptr() {
                 let base_ptr = base.as_ptr::<u8>();
+                let byte_offset = index
+                    .checked_mul(std::mem::size_of::<Value>())
+                    .ok_or(InterpreterError::IntegerOverflow {
+                        operation: "RefArrayElement",
+                    })?;
                 // Assume Value-sized elements (8 bytes)
-                let elem_ptr = unsafe { base_ptr.add(index * std::mem::size_of::<Value>()) };
+                let elem_ptr = unsafe { base_ptr.add(byte_offset) };
                 state.set_reg(dst, Value::from_ptr(elem_ptr));
-            } else {
+            } else if base.is_nil() {
                 state.set_reg(dst, Value::nil());
+            } else {
+                return Err(InterpreterError::TypeMismatch {
+                    expected: "array pointer",
+                    got: "non-pointer",
+                    operation: "RefArrayElement",
+                });
             }
             Ok(DispatchResult::Continue)
         }
@@ -3452,7 +3500,7 @@ fn cbgr_extended_body(
                 // For register-based refs, bump the generation to invalidate source
                 let (abs_index, _) = decode_cbgr_ref(src);
                 state.registers.bump_generation(abs_index);
-            } else if src.is_ptr() && !src.is_nil() {
+            } else if src.is_regular_ptr() {
                 // For heap-based refs, remove from mutable set
                 let ptr_addr = src.as_ptr::<u8>() as usize;
                 state.cbgr_mutable_ptrs.remove(&ptr_addr);
@@ -3473,7 +3521,7 @@ fn cbgr_extended_body(
             let has_cap = if is_cbgr_ref(&src_val) {
                 let is_mut = is_cbgr_ref_mutable(src_val);
                 check_capabilities_for_mutability(cap, is_mut)
-            } else if src_val.is_ptr() && !src_val.is_nil() {
+            } else if src_val.is_regular_ptr() {
                 let ptr_addr = src_val.as_ptr::<u8>() as usize;
                 let is_mut = state.cbgr_mutable_ptrs.contains(&ptr_addr);
                 check_capabilities_for_mutability(cap, is_mut)
@@ -3504,7 +3552,7 @@ fn cbgr_extended_body(
                     // Immutable ref: READ | BORROWED | DELEGATE
                     caps::READ | caps::BORROWED | caps::DELEGATE
                 }
-            } else if src_val.is_ptr() && !src_val.is_nil() {
+            } else if src_val.is_regular_ptr() {
                 let ptr_addr = src_val.as_ptr::<u8>() as usize;
                 let is_mut = state.cbgr_mutable_ptrs.contains(&ptr_addr);
                 if is_mut {
@@ -3534,7 +3582,7 @@ fn cbgr_extended_body(
                 // Strip mutability to create shared reference
                 let shared = strip_cbgr_ref_mutability(src);
                 state.set_reg(dst, shared);
-            } else if src.is_ptr() && !src.is_nil() {
+            } else if src.is_regular_ptr() {
                 // Remove from mutable set to create shared reference
                 let ptr_addr = src.as_ptr::<u8>() as usize;
                 state.cbgr_mutable_ptrs.remove(&ptr_addr);
@@ -3558,7 +3606,7 @@ fn cbgr_extended_body(
                 let (abs_index, generation) = decode_cbgr_ref(src);
                 let exclusive = encode_cbgr_ref_mut(abs_index, generation);
                 state.set_reg(dst, exclusive);
-            } else if src.is_ptr() && !src.is_nil() {
+            } else if src.is_regular_ptr() {
                 // Add to mutable set to mark as exclusive
                 let ptr_addr = src.as_ptr::<u8>() as usize;
                 state.cbgr_mutable_ptrs.insert(ptr_addr);
@@ -3584,15 +3632,30 @@ fn cbgr_extended_body(
                 // Register-based ref: extract generation from encoded value
                 let (_, ref_gen) = decode_cbgr_ref(src_val);
                 ref_gen as i64
-            } else if src_val.is_ptr() && !src_val.is_nil() {
-                // Heap-based ref: read generation from AllocationHeader.
-                let ptr_addr = src_val.as_ptr::<u8>() as usize;
+            } else if src_val.is_thin_ref() {
+                state.heap.thin_ref(src_val).map(|tr| tr.generation as i64).unwrap_or(0)
+            } else if src_val.is_fat_ref() {
+                src_val.as_fat_ref().generation() as i64
+            } else if src_val.is_regular_ptr() {
+                // T0379: verify allocation membership before reading header memory.
+                // Reading `ptr_addr - 32` blindly on a non-CBGR heap object or
+                // unowned pointer underflows the allocation.
+                let ptr = src_val.as_ptr::<u8>();
+                let ptr_addr = ptr as usize;
                 let header_addr = ptr_addr
                     .wrapping_sub(verum_common::layout::ALLOCATION_HEADER_SIZE as usize);
-                let gen_ptr = (header_addr
-                    + verum_common::layout::ALLOCATION_HEADER_GENERATION_OFFSET as usize)
-                    as *const u32;
-                unsafe { *gen_ptr as i64 }
+                if state.cbgr_allocations.contains(&header_addr) {
+                    let gen_ptr = (header_addr
+                        + verum_common::layout::ALLOCATION_HEADER_GENERATION_OFFSET as usize)
+                        as *const u32;
+                    // SAFETY: `header_addr` is a verified live CBGR allocation header.
+                    unsafe { *gen_ptr as i64 }
+                } else if state.heap.contains(ptr.cast()) {
+                    // SAFETY: `ptr` is a verified live heap ObjectHeader.
+                    unsafe { (*ptr.cast::<heap::ObjectHeader>()).generation as i64 }
+                } else {
+                    0
+                }
             } else {
                 0 // Null or non-reference: no generation
             };
@@ -3613,15 +3676,32 @@ fn cbgr_extended_body(
                 // Register-based ref: get epoch from register file
                 let (abs_index, _) = decode_cbgr_ref(src_val);
                 state.registers.get_epoch(abs_index) as i64
-            } else if src_val.is_ptr() && !src_val.is_nil() {
-                // Heap-based ref: read epoch from AllocationHeader.
-                let ptr_addr = src_val.as_ptr::<u8>() as usize;
+            } else if src_val.is_thin_ref() {
+                state
+                    .heap
+                    .thin_ref(src_val)
+                    .map(|tr| tr.epoch() as i64)
+                    .unwrap_or_else(|_| state.heap.epoch() as i64)
+            } else if src_val.is_fat_ref() {
+                src_val.as_fat_ref().epoch() as i64
+            } else if src_val.is_regular_ptr() {
+                // T0379: verify allocation membership before reading header memory.
+                let ptr = src_val.as_ptr::<u8>();
+                let ptr_addr = ptr as usize;
                 let header_addr = ptr_addr
                     .wrapping_sub(verum_common::layout::ALLOCATION_HEADER_SIZE as usize);
-                let epoch_ptr = (header_addr
-                    + verum_common::layout::ALLOCATION_HEADER_EPOCH_OFFSET as usize)
-                    as *const u16;
-                unsafe { *epoch_ptr as i64 }
+                if state.cbgr_allocations.contains(&header_addr) {
+                    let epoch_ptr = (header_addr
+                        + verum_common::layout::ALLOCATION_HEADER_EPOCH_OFFSET as usize)
+                        as *const u16;
+                    // SAFETY: `header_addr` is a verified live CBGR allocation header.
+                    unsafe { *epoch_ptr as i64 }
+                } else if state.heap.contains(ptr.cast()) {
+                    // SAFETY: `ptr` is a verified live heap ObjectHeader.
+                    unsafe { (*ptr.cast::<heap::ObjectHeader>()).epoch as i64 }
+                } else {
+                    state.heap.epoch() as i64
+                }
             } else {
                 state.heap.epoch() as i64 // For non-refs, return current epoch
             };
@@ -3648,16 +3728,38 @@ fn cbgr_extended_body(
                 // the SOLE modulo-2^22 authority (matches the deref validator).
                 regref_generation_matches(ref_gen, current_gen)
                     && validate_epoch_window(ref_epoch, global_epoch, EPOCH_WINDOW_SIZE)
-            } else if src_val.is_ptr() && !src_val.is_nil() {
-                // Heap-based ref: validate epoch using window comparison
-                let ptr_addr = src_val.as_ptr::<u8>() as usize;
+            } else if src_val.is_thin_ref() {
+                state
+                    .heap
+                    .thin_ref(src_val)
+                    .map(|tr| validate_epoch_window(tr.epoch(), state.heap.epoch(), EPOCH_WINDOW_SIZE))
+                    .unwrap_or(false)
+            } else if src_val.is_fat_ref() {
+                validate_epoch_window(
+                    src_val.as_fat_ref().epoch(),
+                    state.heap.epoch(),
+                    EPOCH_WINDOW_SIZE,
+                )
+            } else if src_val.is_regular_ptr() {
+                // T0379: verify allocation membership before reading header memory.
+                let ptr = src_val.as_ptr::<u8>();
+                let ptr_addr = ptr as usize;
                 let header_addr = ptr_addr
                     .wrapping_sub(verum_common::layout::ALLOCATION_HEADER_SIZE as usize);
-                let epoch_ptr = (header_addr
-                    + verum_common::layout::ALLOCATION_HEADER_EPOCH_OFFSET as usize)
-                    as *const u16;
-                let ref_epoch = unsafe { *epoch_ptr };
-                validate_epoch_window(ref_epoch, state.heap.epoch(), EPOCH_WINDOW_SIZE)
+                if state.cbgr_allocations.contains(&header_addr) {
+                    let epoch_ptr = (header_addr
+                        + verum_common::layout::ALLOCATION_HEADER_EPOCH_OFFSET as usize)
+                        as *const u16;
+                    // SAFETY: `header_addr` is a verified live CBGR allocation header.
+                    let ref_epoch = unsafe { *epoch_ptr };
+                    validate_epoch_window(ref_epoch, state.heap.epoch(), EPOCH_WINDOW_SIZE)
+                } else if state.heap.contains(ptr.cast()) {
+                    // SAFETY: `ptr` is a verified live heap ObjectHeader.
+                    let ref_epoch = unsafe { (*ptr.cast::<heap::ObjectHeader>()).epoch };
+                    validate_epoch_window(ref_epoch, state.heap.epoch(), EPOCH_WINDOW_SIZE)
+                } else {
+                    false
+                }
             } else if src_val.is_nil() {
                 false // Null references are always invalid
             } else {
@@ -3822,7 +3924,7 @@ fn cbgr_extended_body(
                 state.set_reg(dst, Value::from_i64(verdict as i64));
                 return Ok(DispatchResult::Continue);
             }
-            let is_valid = if src.is_ptr() && !src.is_nil() {
+            let is_valid = if src.is_regular_ptr() {
                 // Check CBGR FREED flag for data pointers — see
                 // `verum_common::cbgr::flags::FREED` and the
                 // `ALLOCATION_HEADER_FLAGS_OFFSET` canonical constant.
@@ -3839,6 +3941,10 @@ fn cbgr_extended_body(
                 } else {
                     true
                 }
+            } else if src.is_thin_ref() {
+                state.heap.thin_ref(src).is_ok()
+            } else if src.is_fat_ref() {
+                !src.as_fat_ref().ptr().is_null()
             } else if is_cbgr_ref(&src) {
                 // Register-based reference: check generation
                 let (abs_index, generation) = decode_cbgr_ref(src);

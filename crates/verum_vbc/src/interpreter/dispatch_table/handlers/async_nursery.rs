@@ -778,7 +778,7 @@ fn nursery_failure(
     let Some(error_type) = state.type_name_index.get("core.async.nursery.NurseryError").copied() else {
         return Err(cause);
     };
-    if let Some(value) = thrown.filter(Value::is_ptr) {
+    if let Some(value) = thrown.filter(Value::is_regular_ptr) {
         let payload = value.as_ptr::<u8>().wrapping_add(crate::interpreter::heap::OBJECT_HEADER_SIZE);
         if state.heap.get_object(payload).is_some_and(|object| object.type_id() == error_type) {
             return Ok(value);

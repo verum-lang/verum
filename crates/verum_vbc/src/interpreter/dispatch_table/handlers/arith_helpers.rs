@@ -382,10 +382,46 @@ pub(super) fn saturating_mul(a: i64, b: i64, width: u8, signed: bool) -> i64 {
 /// PAYLOAD BITS for a pointer, which is an ADDRESS, so the wrong answer is
 /// silent and plausible rather than a crash.  Reading every operand through
 /// one function is what keeps the family from drifting apart again. (T0730)
+/// Sign-extend an inline 48-bit integer Value directly to `i64`.
+///
+/// PRECONDITION: `v.is_inline_int()` MUST be true. Equivalent to the inline arm
+/// of `Value::as_i64` without boxed-int / boxed-i128 / type-dispatch checks.
+#[inline(always)]
+pub(super) fn inline_int_i64(v: crate::value::Value) -> i64 {
+    debug_assert!(v.is_inline_int());
+    ((v.to_bits() as i64) << 16) >> 16
+}
+
+/// Fast-path `f64` extraction for normal IEEE floats without invoking
+/// `Value::as_f64`'s unguarded `VERUM_TRACE_ASF64` environment lookup.
+/// Falls back to `Value::as_f64()` for boxed NaNs and non-float operands,
+/// preserving exact semantics and diagnostic tracing on type mismatches.
+#[inline(always)]
+pub(super) fn fast_as_f64(v: crate::value::Value) -> f64 {
+    if v.is_float() && !v.is_nan_float() {
+        f64::from_bits(v.to_bits())
+    } else {
+        v.as_f64()
+    }
+}
+
+/// Resolve an already-loaded operand `Value` for arithmetic/comparison ops,
+/// short-circuiting inline integers (which are never references).
+#[inline(always)]
+pub(super) fn resolve_arith_value(
+    state: &super::super::super::state::InterpreterState,
+    val: crate::value::Value,
+) -> crate::interpreter::InterpreterResult<crate::value::Value> {
+    if val.is_inline_int() {
+        return Ok(val);
+    }
+    super::cbgr_helpers::resolve_arg_value(state, val)
+}
+
 #[inline(always)]
 pub(super) fn arith_operand(
     state: &super::super::super::state::InterpreterState,
     reg: crate::instruction::Reg,
 ) -> crate::interpreter::InterpreterResult<crate::value::Value> {
-    super::cbgr_helpers::resolve_arg_value(state, state.get_reg(reg))
+    resolve_arith_value(state, state.get_reg(reg))
 }

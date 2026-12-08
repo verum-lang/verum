@@ -1174,7 +1174,7 @@ pub(in super::super) fn handle_get_index(
             return Ok(DispatchResult::Continue);
         }
         // Range index: `[ObjectHeader][start][end][inclusive]` RANGE object.
-        if idx_raw.is_ptr() && !idx_raw.is_nil() {
+        if idx_raw.is_regular_ptr() {
             let idx_ptr = idx_raw.as_ptr::<u8>();
             if unsafe { heap::ObjectHeader::try_type_id(idx_ptr) } == Some(TypeId::RANGE) {
                 let range_data =
@@ -1209,7 +1209,10 @@ pub(in super::super) fn handle_get_index(
         });
     }
 
-    if !arr_val.is_ptr() {
+    if arr_val.is_nil() {
+        return Err(InterpreterError::NullPointer);
+    }
+    if !arr_val.is_regular_ptr() {
         // Transparent newtype access: .0 on a scalar value returns the value itself.
         let idx_val = state.get_reg(idx);
         if idx_val.is_int() && idx_val.as_i64() == 0 {
@@ -1254,7 +1257,15 @@ pub(in super::super) fn handle_get_index(
         let key = state.get_reg(idx);
         let header_ptr = unsafe { ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
         let capacity = unsafe { (*header_ptr.add(1)).as_i64() } as usize;
-        let entries_ptr = unsafe { (*header_ptr.add(2)).as_ptr::<u8>() };
+        if capacity == 0 {
+            state.set_reg(dst, Value::unit());
+            return Ok(DispatchResult::Continue);
+        }
+        let entries_val = unsafe { *header_ptr.add(2) };
+        if !entries_val.is_regular_ptr() {
+            return Err(InterpreterError::NullPointer);
+        }
+        let entries_ptr = entries_val.as_ptr::<u8>();
         let entries_data = unsafe { entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
         let hash = value_hash(key, state);
         let mut map_idx = hash % capacity;
@@ -1279,7 +1290,7 @@ pub(in super::super) fn handle_get_index(
     } else {
         // Check if index is a Range object (for slicing: arr[start..end])
         let idx_val = state.get_reg(idx);
-        let is_range = idx_val.is_ptr() && {
+        let is_range = idx_val.is_regular_ptr() && {
             let idx_ptr = idx_val.as_ptr::<u8>();
             !idx_ptr.is_null() && {
                 let idx_header = unsafe { heap::ObjectHeader::ref_or_stub(idx_ptr) };
@@ -1590,10 +1601,7 @@ pub(in super::super) fn handle_set_index(
         arr_val
     };
 
-    let ptr = arr_val.as_ptr::<u8>();
-    if ptr.is_null() {
-        return Err(InterpreterError::NullPointer);
-    }
+    let ptr = checked_collection_ptr(arr_val, "array/list/map pointer", "SetE")?;
 
     let value = state.get_reg(val);
 
@@ -2032,6 +2040,31 @@ pub(in super::super) fn handle_new_list(
 ///   * `TypeId::LIST` — canonical 8-byte-Value-per-element backing.
 ///   * `TypeId::BYTE_LIST` — packed 1-byte-per-element backing
 ///     (red-team §4 fix).  Value's low byte is written directly.
+/// Validate that a collection operand is a live non-null regular pointer before
+/// extracting its raw address (T0379).
+#[inline]
+fn checked_collection_ptr(
+    val: Value,
+    expected: &'static str,
+    operation: &'static str,
+) -> InterpreterResult<*mut u8> {
+    if val.is_nil() {
+        return Err(InterpreterError::NullPointer);
+    }
+    if !val.is_regular_ptr() {
+        return Err(InterpreterError::TypeMismatch {
+            expected,
+            got: "non-pointer",
+            operation,
+        });
+    }
+    let ptr = val.as_ptr::<u8>();
+    if ptr.is_null() {
+        return Err(InterpreterError::NullPointer);
+    }
+    Ok(ptr)
+}
+
 pub(in super::super) fn handle_list_push(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
@@ -2039,10 +2072,7 @@ pub(in super::super) fn handle_list_push(
     let val_reg = read_reg(state)?;
     super::super::super::autodiff_record::reject_hessian_store(state, val_reg);
 
-    let ptr = state.get_reg(list_reg).as_ptr::<u8>();
-    if ptr.is_null() {
-        return Err(InterpreterError::NullPointer);
-    }
+    let ptr = checked_collection_ptr(state.get_reg(list_reg), "List pointer", "ListPush")?;
 
     let value = state.get_reg(val_reg);
 
@@ -2128,10 +2158,7 @@ pub(in super::super) fn handle_list_pop(
     let dst = read_reg(state)?;
     let list_reg = read_reg(state)?;
 
-    let ptr = state.get_reg(list_reg).as_ptr::<u8>();
-    if ptr.is_null() {
-        return Err(InterpreterError::NullPointer);
-    }
+    let ptr = checked_collection_ptr(state.get_reg(list_reg), "List pointer", "ListPop")?;
 
     let header = unsafe { heap::ObjectHeader::ref_or_stub(ptr) };
     let is_byte_list = header.type_id == TypeId::BYTE_LIST;
@@ -2593,17 +2620,19 @@ pub(in super::super) fn handle_map_get(
     let map_reg = read_reg(state)?;
     let key_reg = read_reg(state)?;
 
-    let map_ptr = state.get_reg(map_reg).as_ptr::<u8>();
-    if map_ptr.is_null() {
-        return Err(InterpreterError::NullPointer);
-    }
+    let map_ptr = checked_collection_ptr(state.get_reg(map_reg), "Map pointer", "MapGet")?;
 
     let key = state.get_reg(key_reg);
 
     // Read map header
     let header_ptr = unsafe { map_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
     let capacity = unsafe { (*header_ptr.add(1)).as_i64() } as usize;
-    let entries_ptr = unsafe { (*header_ptr.add(2)).as_ptr::<u8>() };
+    if capacity == 0 {
+        state.set_reg(dst, Value::from_i64(0));
+        return Ok(DispatchResult::Continue);
+    }
+    let entries_ptr =
+        checked_collection_ptr(unsafe { *header_ptr.add(2) }, "Map entries", "MapGet")?;
 
     let entries_data = unsafe { entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
@@ -2668,17 +2697,19 @@ pub(in super::super) fn handle_map_contains(
     let map_reg = read_reg(state)?;
     let key_reg = read_reg(state)?;
 
-    let map_ptr = state.get_reg(map_reg).as_ptr::<u8>();
-    if map_ptr.is_null() {
-        return Err(InterpreterError::NullPointer);
-    }
+    let map_ptr = checked_collection_ptr(state.get_reg(map_reg), "Map pointer", "MapContains")?;
 
     let key = state.get_reg(key_reg);
 
     // Read map header
     let header_ptr = unsafe { map_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
     let capacity = unsafe { (*header_ptr.add(1)).as_i64() } as usize;
-    let entries_ptr = unsafe { (*header_ptr.add(2)).as_ptr::<u8>() };
+    if capacity == 0 {
+        state.set_reg(dst, Value::from_bool(false));
+        return Ok(DispatchResult::Continue);
+    }
+    let entries_ptr =
+        checked_collection_ptr(unsafe { *header_ptr.add(2) }, "Map entries", "MapContains")?;
 
     let entries_data = unsafe { entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
@@ -3102,10 +3133,7 @@ pub(in super::super) fn handle_set_insert(
     let set_reg = read_reg(state)?;
     let elem_reg = read_reg(state)?;
 
-    let set_ptr = state.get_reg(set_reg).as_ptr::<u8>();
-    if set_ptr.is_null() {
-        return Err(InterpreterError::NullPointer);
-    }
+    let set_ptr = checked_collection_ptr(state.get_reg(set_reg), "Set pointer", "SetInsert")?;
 
     let elem = state.get_reg(elem_reg);
 
@@ -3113,7 +3141,8 @@ pub(in super::super) fn handle_set_insert(
     let header_ptr = unsafe { set_ptr.add(heap::OBJECT_HEADER_SIZE) as *mut Value };
     let mut count = unsafe { (*header_ptr).as_i64() } as usize;
     let mut capacity = unsafe { (*header_ptr.add(1)).as_i64() } as usize;
-    let mut entries_ptr = unsafe { (*header_ptr.add(2)).as_ptr::<u8>() };
+    let mut entries_ptr =
+        checked_collection_ptr(unsafe { *header_ptr.add(2) }, "Set entries", "SetInsert")?;
 
     // Check load factor and grow if needed (> 70% full)
     if count * 10 >= capacity * 7 {
@@ -3209,17 +3238,19 @@ pub(in super::super) fn handle_set_contains(
     let set_reg = read_reg(state)?;
     let elem_reg = read_reg(state)?;
 
-    let set_ptr = state.get_reg(set_reg).as_ptr::<u8>();
-    if set_ptr.is_null() {
-        return Err(InterpreterError::NullPointer);
-    }
+    let set_ptr = checked_collection_ptr(state.get_reg(set_reg), "Set pointer", "SetContains")?;
 
     let elem = state.get_reg(elem_reg);
 
     // Read set header
     let header_ptr = unsafe { set_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
     let capacity = unsafe { (*header_ptr.add(1)).as_i64() } as usize;
-    let entries_ptr = unsafe { (*header_ptr.add(2)).as_ptr::<u8>() };
+    if capacity == 0 {
+        state.set_reg(dst, Value::from_bool(false));
+        return Ok(DispatchResult::Continue);
+    }
+    let entries_ptr =
+        checked_collection_ptr(unsafe { *header_ptr.add(2) }, "Set entries", "SetContains")?;
 
     let entries_data = unsafe { entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *const Value };
 
@@ -3263,10 +3294,7 @@ pub(in super::super) fn handle_set_remove(
     let set_reg = read_reg(state)?;
     let elem_reg = read_reg(state)?;
 
-    let set_ptr = state.get_reg(set_reg).as_ptr::<u8>();
-    if set_ptr.is_null() {
-        return Err(InterpreterError::NullPointer);
-    }
+    let set_ptr = checked_collection_ptr(state.get_reg(set_reg), "Set pointer", "SetRemove")?;
 
     let elem = state.get_reg(elem_reg);
 
@@ -3274,7 +3302,11 @@ pub(in super::super) fn handle_set_remove(
     let header_ptr = unsafe { set_ptr.add(heap::OBJECT_HEADER_SIZE) as *mut Value };
     let mut count = unsafe { (*header_ptr).as_i64() } as usize;
     let capacity = unsafe { (*header_ptr.add(1)).as_i64() } as usize;
-    let entries_ptr = unsafe { (*header_ptr.add(2)).as_ptr::<u8>() };
+    if capacity == 0 {
+        return Ok(DispatchResult::Continue);
+    }
+    let entries_ptr =
+        checked_collection_ptr(unsafe { *header_ptr.add(2) }, "Set entries", "SetRemove")?;
 
     let entries_data = unsafe { entries_ptr.add(heap::OBJECT_HEADER_SIZE) as *mut Value };
 

@@ -696,7 +696,7 @@ pub(in super::super) fn field_named_object(
 ) -> InterpreterResult<(crate::types::TypeId, *const u8)> {
     let obj_val = super::cbgr_helpers::resolve_receiver_place(state, obj_val)?
         .into_record(state)?.value;
-    if !obj_val.is_ptr() || obj_val.is_nil() {
+    if !obj_val.is_regular_ptr() {
         return Err(InterpreterError::Panic {
             message: format!(
                 "{}: receiver is not a heap object (kind={})",

@@ -4,7 +4,7 @@ use super::super::super::error::{InterpreterError, InterpreterResult};
 use super::super::super::state::InterpreterState;
 use super::super::DispatchResult;
 use super::super::format_value_for_print;
-use super::arith_helpers::arith_operand;
+use super::arith_helpers::{fast_as_f64, inline_int_i64, resolve_arith_value};
 use super::bytecode_io::*;
 use crate::value::Value;
 
@@ -27,7 +27,7 @@ use crate::value::Value;
 #[inline]
 fn operand_as_f64(v: Value) -> f64 {
     if v.is_float() {
-        v.as_f64()
+        fast_as_f64(v)
     } else {
         v.as_integer_compatible() as f64
     }
@@ -60,18 +60,24 @@ pub(super) fn i128_result_signed(a: Value, b: Value) -> bool {
 pub(in super::super) fn handle_addi(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let val_a = arith_operand(state, a)?;
-    let val_b = arith_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
 
-    // Fast path: both are inline integers (most common case)
-    // Check tag bits directly via is_inline_int() to skip the string check entirely
+    // Pre-`arith_operand` fast path: inline integers (TAG_INTEGER) are disjoint
+    // from every reference encoding, float, boxed int, string, and pointer.
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let result = inline_int_i64(raw_a).wrapping_add(inline_int_i64(raw_b));
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
+
+    let val_a = resolve_arith_value(state, raw_a)?;
+    let val_b = resolve_arith_value(state, raw_b)?;
+
+    // Post-resolve fast path (e.g. `&Int + Int` after deref):
     if val_a.is_inline_int() && val_b.is_inline_int() {
-        let result = val_a
-            .as_integer_compatible()
-            .wrapping_add(val_b.as_integer_compatible());
+        let result = inline_int_i64(val_a).wrapping_add(inline_int_i64(val_b));
         state.set_reg(dst, Value::from_i64(result));
         return Ok(DispatchResult::Continue);
     }
@@ -160,11 +166,21 @@ pub(in super::super) fn handle_addi(
 pub(in super::super) fn handle_subi(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = arith_operand(state, a)?;
-    let vb = arith_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let result = inline_int_i64(raw_a).wrapping_sub(inline_int_i64(raw_b));
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
+    if va.is_inline_int() && vb.is_inline_int() {
+        let result = inline_int_i64(va).wrapping_sub(inline_int_i64(vb));
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
     // FLOAT arm (T0497): generic `a - b` on `Float` type-params erases to
     // SubI; without this the integer path truncates the operands. See
     // `handle_addi` for the full rationale.
@@ -211,11 +227,21 @@ pub(in super::super) fn handle_subi(
 pub(in super::super) fn handle_muli(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = arith_operand(state, a)?;
-    let vb = arith_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let result = inline_int_i64(raw_a).wrapping_mul(inline_int_i64(raw_b));
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
+    if va.is_inline_int() && vb.is_inline_int() {
+        let result = inline_int_i64(va).wrapping_mul(inline_int_i64(vb));
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
     // FLOAT arm (T0497): generic `a * b` on `Float` type-params erases to
     // MulI; see `handle_addi`.
     if va.is_float() || vb.is_float() {
@@ -258,11 +284,20 @@ pub(in super::super) fn handle_muli(
 pub(in super::super) fn handle_divi(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = arith_operand(state, a)?;
-    let vb = arith_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let divisor = inline_int_i64(raw_b);
+        if divisor == 0 {
+            return Err(InterpreterError::DivisionByZero);
+        }
+        let result = inline_int_i64(raw_a).wrapping_div(divisor);
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     // FLOAT arm (T0497): generic `a / b` on `Float` type-params erases to
     // DivI; see `handle_addi`. Divide-by-zero is guarded consistently with
     // the integer path below.
@@ -315,11 +350,20 @@ pub(in super::super) fn handle_divi(
 pub(in super::super) fn handle_modi(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
-    let va = arith_operand(state, a)?;
-    let vb = arith_operand(state, b)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let divisor = inline_int_i64(raw_b);
+        if divisor == 0 {
+            return Err(InterpreterError::DivisionByZero);
+        }
+        let result = inline_int_i64(raw_a).wrapping_rem(divisor);
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     // FLOAT arm (T0497): generic `a % b` on `Float` type-params erases to
     // ModI; see `handle_addi`. Divide-by-zero is guarded consistently with
     // the integer path below.
@@ -377,12 +421,21 @@ pub(in super::super) fn handle_modi(
 pub(in super::super) fn handle_udivi(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let divisor = inline_int_i64(raw_b) as u64;
+        if divisor == 0 {
+            return Err(InterpreterError::DivisionByZero);
+        }
+        let result = (inline_int_i64(raw_a) as u64).wrapping_div(divisor) as i64;
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
     // 128-bit arm (T0272): unsigned full-width division for UInt128 operands.
-    let va = arith_operand(state, a)?;
-    let vb = arith_operand(state, b)?;
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     if is_i128_op(va, vb) {
         let divisor = vb.as_i128_raw();
         if divisor == 0 {
@@ -407,12 +460,21 @@ pub(in super::super) fn handle_udivi(
 pub(in super::super) fn handle_umodi(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let a = read_reg(state)?;
-    let b = read_reg(state)?;
+    let (dst, a, b) = read_reg3(state)?;
+    let raw_a = state.get_reg(a);
+    let raw_b = state.get_reg(b);
+    if raw_a.is_inline_int() && raw_b.is_inline_int() {
+        let divisor = inline_int_i64(raw_b) as u64;
+        if divisor == 0 {
+            return Err(InterpreterError::DivisionByZero);
+        }
+        let result = (inline_int_i64(raw_a) as u64).wrapping_rem(divisor) as i64;
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
     // 128-bit arm (T0272): unsigned full-width remainder for UInt128 operands.
-    let va = arith_operand(state, a)?;
-    let vb = arith_operand(state, b)?;
+    let va = resolve_arith_value(state, raw_a)?;
+    let vb = resolve_arith_value(state, raw_b)?;
     if is_i128_op(va, vb) {
         let divisor = vb.as_i128_raw();
         if divisor == 0 {
@@ -439,13 +501,17 @@ pub(in super::super) fn handle_umodi(
 pub(in super::super) fn handle_negi(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let src = read_reg(state)?;
-    let sv = arith_operand(state, src)?;
+    let (dst, src) = read_reg2(state)?;
+    let raw = state.get_reg(src);
+    if raw.is_inline_int() {
+        state.set_reg(dst, Value::from_i64(inline_int_i64(raw).wrapping_neg()));
+        return Ok(DispatchResult::Continue);
+    }
+    let sv = resolve_arith_value(state, raw)?;
     // FLOAT arm (T0497): generic unary `-x` on a `Float` type-param erases
     // to NegI; see `handle_addi`.
     if sv.is_float() {
-        state.set_reg(dst, Value::from_f64(-sv.as_f64()));
+        state.set_reg(dst, Value::from_f64(-fast_as_f64(sv)));
         return Ok(DispatchResult::Continue);
     }
     // 128-bit arm (T0272): full-width negation (two's complement), preserving
@@ -479,11 +545,22 @@ pub(in super::super) fn handle_negi(
 pub(in super::super) fn handle_powi(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let base = read_reg(state)?;
-    let exp = read_reg(state)?;
-    let base_v = arith_operand(state, base)?;
-    let exp_v = arith_operand(state, exp)?;
+    let (dst, base, exp) = read_reg3(state)?;
+    let raw_base = state.get_reg(base);
+    let raw_exp = state.get_reg(exp);
+    if raw_base.is_inline_int() && raw_exp.is_inline_int() {
+        let base_val = inline_int_i64(raw_base);
+        let exp_val = inline_int_i64(raw_exp);
+        let result = if exp_val >= 0 && exp_val <= u32::MAX as i64 {
+            base_val.wrapping_pow(exp_val as u32)
+        } else {
+            0
+        };
+        state.set_reg(dst, Value::from_i64(result));
+        return Ok(DispatchResult::Continue);
+    }
+    let base_v = resolve_arith_value(state, raw_base)?;
+    let exp_v = resolve_arith_value(state, raw_exp)?;
     // FLOAT arm (T0497): generic `a ** b` on `Float` type-params erases to
     // PowI; compute via `f64::powf`. See `handle_addi`.
     if base_v.is_float() || exp_v.is_float() {
@@ -523,13 +600,17 @@ pub(in super::super) fn handle_powi(
 pub(in super::super) fn handle_absi(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let src = read_reg(state)?;
-    let src_val = arith_operand(state, src)?;
+    let (dst, src) = read_reg2(state)?;
+    let raw = state.get_reg(src);
+    if raw.is_inline_int() {
+        state.set_reg(dst, Value::from_i64(inline_int_i64(raw).wrapping_abs()));
+        return Ok(DispatchResult::Continue);
+    }
+    let src_val = resolve_arith_value(state, raw)?;
     // FLOAT arm (T0497): generic `|x|` on a `Float` type-param erases to
     // AbsI; see `handle_addi`.
     if src_val.is_float() {
-        state.set_reg(dst, Value::from_f64(src_val.as_f64().abs()));
+        state.set_reg(dst, Value::from_f64(fast_as_f64(src_val).abs()));
         return Ok(DispatchResult::Continue);
     }
     // 128-bit arm (T0272): full-width absolute value. An unsigned value is
@@ -554,9 +635,13 @@ pub(in super::super) fn handle_absi(
 pub(in super::super) fn handle_inc(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let src = read_reg(state)?;
-    let sv = arith_operand(state, src)?;
+    let (dst, src) = read_reg2(state)?;
+    let raw = state.get_reg(src);
+    if raw.is_inline_int() {
+        state.set_reg(dst, Value::from_i64(inline_int_i64(raw).wrapping_add(1)));
+        return Ok(DispatchResult::Continue);
+    }
+    let sv = resolve_arith_value(state, raw)?;
     // 128-bit arm (T0272): keep a boxed Int128 at full width across `+ 1`.
     if sv.is_boxed_i128() {
         let result = sv.as_i128_raw().wrapping_add(1);
@@ -575,9 +660,13 @@ pub(in super::super) fn handle_inc(
 pub(in super::super) fn handle_dec(
     state: &mut InterpreterState,
 ) -> InterpreterResult<DispatchResult> {
-    let dst = read_reg(state)?;
-    let src = read_reg(state)?;
-    let sv = arith_operand(state, src)?;
+    let (dst, src) = read_reg2(state)?;
+    let raw = state.get_reg(src);
+    if raw.is_inline_int() {
+        state.set_reg(dst, Value::from_i64(inline_int_i64(raw).wrapping_sub(1)));
+        return Ok(DispatchResult::Continue);
+    }
+    let sv = resolve_arith_value(state, raw)?;
     // 128-bit arm (T0272): keep a boxed Int128 at full width across `- 1`.
     if sv.is_boxed_i128() {
         let result = sv.as_i128_raw().wrapping_sub(1);

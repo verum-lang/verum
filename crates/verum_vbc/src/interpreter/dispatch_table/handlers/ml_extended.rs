@@ -10,6 +10,29 @@ use super::envelope::dispatch_enveloped;
 use super::string_helpers::{alloc_string_value, extract_string};
 use crate::value::Value;
 
+/// Checked raw-handle extraction for ML extended ops (T0379).
+/// Nil maps to null (preserving existing nil-in -> nil-out behavior);
+/// non-pointer values return `InterpreterError::TypeMismatch` instead of
+/// panicking or invoking `as_ptr` on a non-pointer tag.
+#[inline]
+fn checked_ml_handle_ptr<T>(
+    val: Value,
+    expected: &'static str,
+    operation: &'static str,
+) -> InterpreterResult<*mut T> {
+    if val.is_nil() {
+        Ok(std::ptr::null_mut())
+    } else if val.is_regular_ptr() {
+        Ok(val.as_ptr::<T>())
+    } else {
+        Err(InterpreterError::TypeMismatch {
+            expected,
+            got: "non-pointer",
+            operation,
+        })
+    }
+}
+
 /// Handler for MlExtended opcode (0xFD).
 ///
 /// This dispatches to ML operations based on the sub-opcode byte.
@@ -273,8 +296,11 @@ fn ml_extended_body(
             let text_reg = read_reg(state)?;
 
             let tok_val = state.get_reg(tokenizer_reg);
-            let tok_ptr =
-                tok_val.as_ptr::<super::super::super::kernel::tokenizer::TokenizerHandle>();
+            let tok_ptr = checked_ml_handle_ptr::<super::super::super::kernel::tokenizer::TokenizerHandle>(
+                tok_val,
+                "TokenizerHandle pointer",
+                "MlExtended::Tokenizer",
+            )?;
             let text = extract_string(&state.get_reg(text_reg), state);
 
             if !tok_ptr.is_null() {
@@ -309,8 +335,11 @@ fn ml_extended_body(
             let tokens_reg = read_reg(state)?;
 
             let tok_val = state.get_reg(tokenizer_reg);
-            let tok_ptr =
-                tok_val.as_ptr::<super::super::super::kernel::tokenizer::TokenizerHandle>();
+            let tok_ptr = checked_ml_handle_ptr::<super::super::super::kernel::tokenizer::TokenizerHandle>(
+                tok_val,
+                "TokenizerHandle pointer",
+                "MlExtended::Tokenizer",
+            )?;
             let tokens_val = state.get_reg(tokens_reg);
             let tokens_tensor_ptr =
                 tensor_handle_ptr(tokens_val);
@@ -362,8 +391,11 @@ fn ml_extended_body(
             let text_reg = read_reg(state)?;
 
             let tok_val = state.get_reg(tokenizer_reg);
-            let tok_ptr =
-                tok_val.as_ptr::<super::super::super::kernel::tokenizer::TokenizerHandle>();
+            let tok_ptr = checked_ml_handle_ptr::<super::super::super::kernel::tokenizer::TokenizerHandle>(
+                tok_val,
+                "TokenizerHandle pointer",
+                "MlExtended::Tokenizer",
+            )?;
             let text = extract_string(&state.get_reg(text_reg), state);
 
             if !tok_ptr.is_null() {
@@ -397,8 +429,11 @@ fn ml_extended_body(
             let tokens_reg = read_reg(state)?;
 
             let tok_val = state.get_reg(tokenizer_reg);
-            let tok_ptr =
-                tok_val.as_ptr::<super::super::super::kernel::tokenizer::TokenizerHandle>();
+            let tok_ptr = checked_ml_handle_ptr::<super::super::super::kernel::tokenizer::TokenizerHandle>(
+                tok_val,
+                "TokenizerHandle pointer",
+                "MlExtended::Tokenizer",
+            )?;
             let tokens_val = state.get_reg(tokens_reg);
             let tokens_tensor_ptr =
                 tensor_handle_ptr(tokens_val);
@@ -716,7 +751,11 @@ fn ml_extended_body(
             let tensor_val = state.get_reg(tensor_reg);
             let tensor_ptr = tensor_handle_ptr(tensor_val);
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<super::super::super::kernel::ProcessGroupHandle>();
+            let group_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "MlExtended::ProcessGroup",
+            )?;
 
             if !tensor_ptr.is_null() && !group_ptr.is_null() {
                 let tensor = unsafe { &*tensor_ptr };
@@ -745,7 +784,11 @@ fn ml_extended_body(
             let tensor_val = state.get_reg(tensor_reg);
             let tensor_ptr = tensor_handle_ptr(tensor_val);
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<super::super::super::kernel::ProcessGroupHandle>();
+            let group_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "MlExtended::ProcessGroup",
+            )?;
 
             if !tensor_ptr.is_null() && !group_ptr.is_null() {
                 let tensor = unsafe { &*tensor_ptr };
@@ -774,7 +817,11 @@ fn ml_extended_body(
             let tensor_ptr = tensor_handle_ptr(tensor_val);
             let src_rank = state.get_reg(src_reg).as_i64() as usize;
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<super::super::super::kernel::ProcessGroupHandle>();
+            let group_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "MlExtended::ProcessGroup",
+            )?;
 
             if !tensor_ptr.is_null() && !group_ptr.is_null() {
                 let tensor = unsafe { &*tensor_ptr };
@@ -802,7 +849,11 @@ fn ml_extended_body(
             let tensor_val = state.get_reg(tensor_reg);
             let tensor_ptr = tensor_handle_ptr(tensor_val);
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<super::super::super::kernel::ProcessGroupHandle>();
+            let group_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "MlExtended::ProcessGroup",
+            )?;
 
             if !tensor_ptr.is_null() && !group_ptr.is_null() {
                 let tensor = unsafe { &*tensor_ptr };
@@ -827,7 +878,11 @@ fn ml_extended_body(
             let group_reg = read_reg(state)?;
 
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<super::super::super::kernel::ProcessGroupHandle>();
+            let group_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "MlExtended::ProcessGroup",
+            )?;
 
             if !group_ptr.is_null() {
                 let group = unsafe { &*group_ptr };
@@ -1011,7 +1066,11 @@ fn ml_extended_body(
             let group_reg = read_reg(state)?;
 
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<super::super::super::kernel::ProcessGroupHandle>();
+            let group_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "MlExtended::ProcessGroup",
+            )?;
 
             if !group_ptr.is_null() {
                 let group = unsafe { &*group_ptr };
@@ -1051,7 +1110,11 @@ fn ml_extended_body(
             let tensor_ptr = tensor_handle_ptr(tensor_val);
             let dst_rank = state.get_reg(dst_rank_reg).as_i64() as usize;
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<super::super::super::kernel::ProcessGroupHandle>();
+            let group_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "MlExtended::ProcessGroup",
+            )?;
 
             if !tensor_ptr.is_null() && !group_ptr.is_null() {
                 let tensor = unsafe { &*tensor_ptr };
@@ -1068,7 +1131,11 @@ fn ml_extended_body(
 
             let src_rank = state.get_reg(src_rank_reg).as_i64() as usize;
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<super::super::super::kernel::ProcessGroupHandle>();
+            let group_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "MlExtended::ProcessGroup",
+            )?;
 
             if !group_ptr.is_null() {
                 let group = unsafe { &*group_ptr };
@@ -1096,7 +1163,11 @@ fn ml_extended_body(
             let tensor_ptr = tensor_handle_ptr(tensor_val);
             let dst_rank = state.get_reg(dst_rank_reg).as_i64() as usize;
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<super::super::super::kernel::ProcessGroupHandle>();
+            let group_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "MlExtended::ProcessGroup",
+            )?;
 
             if !tensor_ptr.is_null() && !group_ptr.is_null() {
                 let tensor = unsafe { &*tensor_ptr };
@@ -1118,7 +1189,11 @@ fn ml_extended_body(
 
             let src_rank = state.get_reg(src_rank_reg).as_i64() as usize;
             let group_val = state.get_reg(group_reg);
-            let group_ptr = group_val.as_ptr::<super::super::super::kernel::ProcessGroupHandle>();
+            let group_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ProcessGroupHandle>(
+                group_val,
+                "ProcessGroupHandle pointer",
+                "MlExtended::ProcessGroup",
+            )?;
 
             if !group_ptr.is_null() {
                 let group = unsafe { &*group_ptr };
@@ -1168,7 +1243,11 @@ fn ml_extended_body(
             let param_reg = read_reg(state)?;
 
             let param_val = state.get_reg(param_reg);
-            let param_ptr = param_val.as_ptr::<super::super::super::kernel::ParameterHandle>();
+            let param_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ParameterHandle>(
+                param_val,
+                "ParameterHandle pointer",
+                "MlExtended::Parameter",
+            )?;
 
             if !param_ptr.is_null() {
                 let param = unsafe { &*param_ptr };
@@ -1189,7 +1268,11 @@ fn ml_extended_body(
             let grad_reg = read_reg(state)?;
 
             let param_val = state.get_reg(param_reg);
-            let param_ptr = param_val.as_ptr::<super::super::super::kernel::ParameterHandle>();
+            let param_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ParameterHandle>(
+                param_val,
+                "ParameterHandle pointer",
+                "MlExtended::Parameter",
+            )?;
             let grad_val = state.get_reg(grad_reg);
             let grad_ptr = tensor_handle_ptr(grad_val);
 
@@ -1228,7 +1311,11 @@ fn ml_extended_body(
             let coords_reg = read_reg(state)?;
 
             let mesh_val = state.get_reg(mesh_reg);
-            let mesh_ptr = mesh_val.as_ptr::<super::super::super::kernel::ActorMeshHandle>();
+            let mesh_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ActorMeshHandle>(
+                mesh_val,
+                "ActorMeshHandle pointer",
+                "MlExtended::ActorMesh",
+            )?;
             let coords_val = state.get_reg(coords_reg);
             let coords_ptr = tensor_handle_ptr(coords_val);
 
@@ -1289,7 +1376,11 @@ fn ml_extended_body(
             let mesh_reg = read_reg(state)?;
 
             let mesh_val = state.get_reg(mesh_reg);
-            let mesh_ptr = mesh_val.as_ptr::<super::super::super::kernel::ActorMeshHandle>();
+            let mesh_ptr = checked_ml_handle_ptr::<super::super::super::kernel::ActorMeshHandle>(
+                mesh_val,
+                "ActorMeshHandle pointer",
+                "MlExtended::ActorMesh",
+            )?;
 
             if !mesh_ptr.is_null() {
                 let mesh = unsafe { &*mesh_ptr };
@@ -1337,7 +1428,11 @@ fn ml_extended_body(
             let rdma_ref_reg = read_reg(state)?;
 
             let ref_val = state.get_reg(rdma_ref_reg);
-            let ref_ptr = ref_val.as_ptr::<super::super::super::kernel::RdmaRefHandle>();
+            let ref_ptr = checked_ml_handle_ptr::<super::super::super::kernel::RdmaRefHandle>(
+                ref_val,
+                "RdmaRefHandle pointer",
+                "MlExtended::RdmaRef",
+            )?;
 
             if !ref_ptr.is_null() {
                 let rdma_ref = unsafe { &*ref_ptr };
@@ -1358,7 +1453,11 @@ fn ml_extended_body(
             let tensor_reg = read_reg(state)?;
 
             let ref_val = state.get_reg(rdma_ref_reg);
-            let ref_ptr = ref_val.as_ptr::<super::super::super::kernel::RdmaRefHandle>();
+            let ref_ptr = checked_ml_handle_ptr::<super::super::super::kernel::RdmaRefHandle>(
+                ref_val,
+                "RdmaRefHandle pointer",
+                "MlExtended::RdmaRef",
+            )?;
             let tensor_val = state.get_reg(tensor_reg);
             let tensor_ptr = tensor_handle_ptr(tensor_val);
 
@@ -1375,7 +1474,11 @@ fn ml_extended_body(
             let rdma_ref_reg = read_reg(state)?;
 
             let ref_val = state.get_reg(rdma_ref_reg);
-            let ref_ptr = ref_val.as_ptr::<super::super::super::kernel::RdmaRefHandle>();
+            let ref_ptr = checked_ml_handle_ptr::<super::super::super::kernel::RdmaRefHandle>(
+                ref_val,
+                "RdmaRefHandle pointer",
+                "MlExtended::RdmaRef",
+            )?;
 
             if !ref_ptr.is_null() {
                 let rdma_ref = unsafe { &*ref_ptr };

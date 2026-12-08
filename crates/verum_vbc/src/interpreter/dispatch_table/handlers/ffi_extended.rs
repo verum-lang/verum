@@ -70,6 +70,11 @@ fn unpack_native_return(
     let layout = symbol.signature.return_layout_idx
         .and_then(|idx| module.ffi_layouts.get(idx as usize))
         .ok_or_else(|| InterpreterError::FfiRuntimeError("missing native return layout".into()))?;
+    if !value.is_regular_ptr() {
+        return Err(InterpreterError::FfiRuntimeError(
+            "missing native return buffer".into(),
+        ));
+    }
     let ptr = std::ptr::NonNull::new(value.as_ptr::<u8>())
         .ok_or_else(|| InterpreterError::FfiRuntimeError("missing native return buffer".into()))?;
     // SAFETY: the FFI call transferred a NativeRecord allocated for this exact return layout.
@@ -760,8 +765,30 @@ fn ffi_extended_body(
             // Format: ptr:reg, size:reg
             let ptr_reg = read_reg(state)?;
             let size_reg = read_reg(state)?;
-            let ptr = state.get_reg(ptr_reg).as_ptr::<u8>();
-            let size = state.get_reg(size_reg).as_i64() as usize;
+            let ptr_val = state.get_reg(ptr_reg);
+            if ptr_val.is_nil() {
+                return Ok(DispatchResult::Continue);
+            }
+            if !ptr_val.is_regular_ptr() {
+                return Err(InterpreterError::TypeMismatch {
+                    expected: "pointer",
+                    got: "non-pointer",
+                    operation: "CFree",
+                });
+            }
+            let ptr = ptr_val.as_ptr::<u8>();
+            let size_i64 = state
+                .get_reg(size_reg)
+                .try_as_i64()
+                .ok_or_else(|| InterpreterError::InvalidOperand {
+                    message: "CFree: size must be an Int".into(),
+                })?;
+            if size_i64 < 0 {
+                return Err(InterpreterError::InvalidOperand {
+                    message: format!("invalid deallocation size: {}", size_i64),
+                });
+            }
+            let size = size_i64 as usize;
 
             if !ptr.is_null() && size > 0 {
                 let layout = std::alloc::Layout::from_size_align(size, 8).map_err(|_| {
@@ -771,8 +798,8 @@ fn ffi_extended_body(
                 })?;
                 // SAFETY: Caller warrants that `ptr` was returned from a
                 // previous `CAlloc` with the same `size`/alignment, and is not
-                // deallocated twice. We null-checked `ptr` and rejected
-                // `size == 0`, so the `Layout` precondition is satisfied.
+                // deallocated twice. We validated regular-ptr + non-null and
+                // rejected `size <= 0`, so the `Layout` precondition is satisfied.
                 unsafe { std::alloc::dealloc(ptr, layout) };
             }
             Ok(DispatchResult::Continue)
@@ -846,7 +873,10 @@ fn ffi_extended_body(
             #[cfg(feature = "ffi")]
             {
                 let arr_val = state.get_reg(arr_reg);
-                if !arr_val.is_ptr() {
+                if arr_val.is_nil() {
+                    return Err(InterpreterError::NullPointer);
+                }
+                if !arr_val.is_regular_ptr() || !state.heap.contains(arr_val.as_ptr()) {
                     return Err(InterpreterError::TypeMismatch {
                         expected: "array pointer",
                         got: "non-pointer",
@@ -2117,10 +2147,12 @@ fn ffi_extended_body(
 /// address as NULL — so `ptr_add(p, 1)` on a cast pointer produced address
 /// 8 and every downstream atomic/deref through it null-faulted.
 pub(in crate::interpreter::dispatch_table) fn value_as_addr(v: Value) -> usize {
-    if v.is_ptr() {
+    if v.is_regular_ptr() {
         v.as_ptr::<u8>() as usize
-    } else {
+    } else if v.is_int() {
         v.as_i64() as usize
+    } else {
+        0
     }
 }
 
@@ -2412,13 +2444,10 @@ pub(in super::super) fn extract_memprot_flags(_state: &InterpreterState, val: Va
     const PROT_EXEC: i32 = 4;
 
     let mut flags: i32 = 0;
-    if val.is_ptr() && !val.is_nil() {
+    if val.is_regular_ptr() {
         let ptr = val.as_ptr::<u8>();
-        if !ptr.is_null() {
-            // SAFETY: `val.is_ptr()` and `!ptr.is_null()` have both been
-            // checked; all VBC pointer-tagged Values originate from
-            // `state.heap.alloc()`, so the object starts with ObjectHeader.
-            let header = unsafe { &*(ptr as *const super::super::super::heap::ObjectHeader) };
+        if let Some(header) = unsafe { super::super::super::heap::ObjectHeader::try_from_ptr(ptr) }
+        {
             let header_size = super::super::super::heap::OBJECT_HEADER_SIZE;
             let val_size = std::mem::size_of::<Value>();
             let slot_count = header.size as usize / val_size;
@@ -2442,9 +2471,9 @@ pub(in super::super) fn extract_memprot_flags(_state: &InterpreterState, val: Va
                 }
             }
         }
-    } else {
+    } else if let Some(raw) = val.try_as_i64() {
         // Scalar: treat as raw int flags
-        flags = val.as_i64() as i32;
+        flags = raw as i32;
     }
     flags
 }
@@ -2467,11 +2496,10 @@ pub(in super::super) fn extract_mapflags(_state: &InterpreterState, val: Value) 
     const MAP_FIXED: i32 = 0x10;
 
     let mut flags: i32 = 0;
-    if val.is_ptr() && !val.is_nil() {
+    if val.is_regular_ptr() {
         let ptr = val.as_ptr::<u8>();
-        if !ptr.is_null() {
-            // SAFETY: See extract_memprot_flags — same invariants.
-            let header = unsafe { &*(ptr as *const super::super::super::heap::ObjectHeader) };
+        if let Some(header) = unsafe { super::super::super::heap::ObjectHeader::try_from_ptr(ptr) }
+        {
             let header_size = super::super::super::heap::OBJECT_HEADER_SIZE;
             let val_size = std::mem::size_of::<Value>();
             let slot_count = header.size as usize / val_size;
@@ -2491,9 +2519,9 @@ pub(in super::super) fn extract_mapflags(_state: &InterpreterState, val: Value) 
                 }
             }
         }
-    } else {
+    } else if let Some(raw) = val.try_as_i64() {
         // Scalar: treat as raw int flags
-        flags = val.as_i64() as i32;
+        flags = raw as i32;
     }
     flags
 }
@@ -2502,30 +2530,26 @@ pub(in super::super) fn extract_mapflags(_state: &InterpreterState, val: Value) 
 /// FileDesc is a newtype (Int) — may be stored as a variant with tag or directly as Int.
 pub(in super::super) fn extract_filedesc(state: &InterpreterState, val: Value) -> i32 {
     let _ = state;
-    if val.is_ptr() && !val.is_nil() {
+    if val.is_regular_ptr() {
         let ptr = val.as_ptr::<u8>();
-        if !ptr.is_null() {
+        if let Some(header) = unsafe { super::super::super::heap::ObjectHeader::try_from_ptr(ptr) }
+        {
             let header_size = super::super::super::heap::OBJECT_HEADER_SIZE;
             // Check if synthetic-id variant — see
             // `verum_common::layout::is_synthetic_variant_type_id`.
-            // SAFETY: `val.is_ptr()` and `!ptr.is_null()` checked above;
-            // the pointer refers to a live heap object with ObjectHeader
-            // as its prefix.
-            let header = unsafe { &*(ptr as *const super::super::super::heap::ObjectHeader) };
             if verum_common::layout::is_synthetic_variant_type_id(header.type_id.0) {
                 // Variant: extract payload[0]
                 let payload_offset = header_size + 8; // skip tag + padding
-                // SAFETY: Variant objects are laid out as [header, tag:u64,
-                // payload...] — the payload lies at `header_size + 8` and
-                // the first Value is initialized at construction time.
-                let inner = unsafe { *(ptr.add(payload_offset) as *const Value) };
-                return inner.as_i64() as i32;
+                if header.size as usize >= 8 + std::mem::size_of::<Value>() {
+                    let inner = unsafe { *(ptr.add(payload_offset) as *const Value) };
+                    return inner.try_as_i64().unwrap_or(-1) as i32;
+                }
             }
-            // Record: field 0 is the inner Int
-            // SAFETY: Records place their first field immediately after the
-            // header; field 0 is always present for a FileDesc newtype.
-            let inner = unsafe { *(ptr.add(header_size) as *const Value) };
-            return inner.as_i64() as i32;
+            if header.size as usize >= std::mem::size_of::<Value>() {
+                // Record: field 0 is the inner Int
+                let inner = unsafe { *(ptr.add(header_size) as *const Value) };
+                return inner.try_as_i64().unwrap_or(-1) as i32;
+            }
         }
     }
     // Scalar int

@@ -383,12 +383,88 @@ pub struct HostCallContext {
     pub(crate) host_fns: HashMap<String, super::script_engine::HostCallable>,
 }
 
+/// Cached bytecode slice for the active function frame.
+///
+/// Self-validating: a hit requires `module_ptr == Arc::as_ptr(&state.module)`,
+/// `func_id == frame.function`, and `!ptr.is_null()`. Because `pinned_module`
+/// retains a strong `Arc<VbcModule>` reference whenever `ptr` is non-null, a
+/// pointer-identity match guarantees `strong_count >= 2` for that exact
+/// `VbcModule` allocation, so `module.bytecode` cannot be moved, reallocated,
+/// or dropped while cached. Any module swap, call, return, tail call, unwind,
+/// generator switch, or task switch automatically misses and refreshes.
+pub(super) struct ActiveBytecodeCache {
+    pinned_module: Option<Arc<VbcModule>>,
+    module_ptr: *const VbcModule,
+    func_id: crate::module::FunctionId,
+    ptr: *const u8,
+    len: usize,
+}
+
+// SAFETY: `module_ptr` and `ptr` point into the immutable `VbcModule` owned by
+// `pinned_module` (`Arc<VbcModule>`, which is `Send + Sync`). Moving the cache
+// across threads preserves ownership of `pinned_module` and validity of `ptr`.
+unsafe impl Send for ActiveBytecodeCache {}
+
+impl Default for ActiveBytecodeCache {
+    fn default() -> Self {
+        Self {
+            pinned_module: None,
+            module_ptr: std::ptr::null(),
+            func_id: crate::module::FunctionId(u32::MAX),
+            ptr: std::ptr::null(),
+            len: 0,
+        }
+    }
+}
+
+impl std::fmt::Debug for ActiveBytecodeCache {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ActiveBytecodeCache")
+            .field("valid", &(!self.ptr.is_null()))
+            .field("func_id", &self.func_id)
+            .field("len", &self.len)
+            .finish()
+    }
+}
+
+impl ActiveBytecodeCache {
+    #[inline]
+    pub(super) fn invalidate(&mut self) {
+        self.pinned_module = None;
+        self.module_ptr = std::ptr::null();
+        self.func_id = crate::module::FunctionId(u32::MAX);
+        self.ptr = std::ptr::null();
+        self.len = 0;
+    }
+
+    /// Populate the cache from an already-pinned `Arc<VbcModule>` and resolved slice.
+    #[inline]
+    pub(super) fn set_from_pinned(
+        &mut self,
+        module: &Arc<VbcModule>,
+        func_id: crate::module::FunctionId,
+        slice: &[u8],
+    ) {
+        let mod_ptr = Arc::as_ptr(module);
+        if self.module_ptr != mod_ptr {
+            self.pinned_module = Some(Arc::clone(module));
+            self.module_ptr = mod_ptr;
+        }
+        self.func_id = func_id;
+        self.ptr = slice.as_ptr();
+        self.len = slice.len();
+    }
+}
+
 /// Mutable execution state of one interpreter instance: registers, frames, heap, contexts and the CBGR bookkeeping shared by every dispatch handler.
 pub struct InterpreterState {
     linux_signal_watches: super::linux_signal::OwnedWatches,
     pub(super) blocking_pools: super::task_pool::TaskPools,
     /// Current module being executed.
     pub module: Arc<VbcModule>,
+
+    /// Cached bytecode slice for the active function frame (Track D4).
+    pub(super) bc_cache: ActiveBytecodeCache,
 
     /// Loaded modules (for cross-module calls).
     pub modules: HashMap<String, Arc<VbcModule>>,
@@ -2847,6 +2923,7 @@ impl InterpreterState {
         let protocol_name_index = build_protocol_name_index(&modules);
         Self {
             module,
+            bc_cache: ActiveBytecodeCache::default(),
             modules,
             host_globals: HashMap::new(),
             host_call_ctx: None,
@@ -3337,6 +3414,7 @@ impl InterpreterState {
     }
 
     /// Gets the current register base.
+    #[inline]
     pub fn reg_base(&self) -> u32 {
         self.call_stack.reg_base()
     }
@@ -3354,27 +3432,92 @@ impl InterpreterState {
     }
 
     /// Gets the current program counter.
+    #[inline]
     pub fn pc(&self) -> u32 {
         self.call_stack.pc()
     }
 
     /// Sets the program counter.
+    #[inline]
     pub fn set_pc(&mut self, pc: u32) {
         self.call_stack.set_pc(pc);
     }
 
     /// Advances the program counter.
+    #[inline]
     pub fn advance_pc(&mut self, delta: u32) {
         self.call_stack.advance_pc(delta);
     }
 
     /// Gets the bytecode for the current function.
+    #[inline]
     pub fn current_bytecode(&self) -> Option<&[u8]> {
         let frame = self.call_stack.current()?;
+        if !self.bc_cache.ptr.is_null()
+            && self.bc_cache.module_ptr == Arc::as_ptr(&self.module)
+            && self.bc_cache.func_id == frame.function
+        {
+            // SAFETY: `bc_cache.pinned_module` holds a strong Arc reference to
+            // the same VbcModule as `self.module`, so `(ptr, len)` remains a
+            // valid immutable subslice of `module.bytecode` for `&self`.
+            return Some(unsafe {
+                std::slice::from_raw_parts(self.bc_cache.ptr, self.bc_cache.len)
+            });
+        }
         let func = self.module.get_function(frame.function)?;
         let start = func.bytecode_offset as usize;
         let end = start.checked_add(func.bytecode_length as usize)?;
         self.module.bytecode.get(start..end)
+    }
+
+    /// Refresh `bc_cache` for `func_id` against the current `self.module`.
+    #[cold]
+    #[inline(never)]
+    fn refresh_bc_cache(&mut self, func_id: crate::module::FunctionId) -> bool {
+        let slice_bounds = self.module.get_function(func_id).and_then(|func| {
+            let start = func.bytecode_offset as usize;
+            let end = start.checked_add(func.bytecode_length as usize)?;
+            let slice = self.module.bytecode.get(start..end)?;
+            Some((slice.as_ptr(), slice.len()))
+        });
+        match slice_bounds {
+            Some((ptr, len)) => {
+                let mod_ptr = Arc::as_ptr(&self.module);
+                if self.bc_cache.module_ptr != mod_ptr {
+                    self.bc_cache.pinned_module = Some(Arc::clone(&self.module));
+                    self.bc_cache.module_ptr = mod_ptr;
+                }
+                self.bc_cache.func_id = func_id;
+                self.bc_cache.ptr = ptr;
+                self.bc_cache.len = len;
+                true
+            }
+            None => {
+                self.bc_cache.invalidate();
+                false
+            }
+        }
+    }
+
+    /// Returns the cached bytecode slice for `func_id`, refreshing on miss.
+    #[inline(always)]
+    pub(super) fn cached_function_bytecode(
+        &mut self,
+        func_id: crate::module::FunctionId,
+    ) -> Option<&[u8]> {
+        let mod_ptr = Arc::as_ptr(&self.module);
+        if self.bc_cache.ptr.is_null()
+            || self.bc_cache.module_ptr != mod_ptr
+            || self.bc_cache.func_id != func_id
+        {
+            if !self.refresh_bc_cache(func_id) {
+                return None;
+            }
+        }
+        // SAFETY: `bc_cache.pinned_module` holds a strong reference to the
+        // exact `VbcModule` at `mod_ptr` (`strong_count >= 2`), and `(ptr, len)`
+        // came from a bounds-checked subslice of `module.bytecode`.
+        Some(unsafe { std::slice::from_raw_parts(self.bc_cache.ptr, self.bc_cache.len) })
     }
 
     /// Bytes addressable by the current instruction, including its length envelope.
@@ -3397,6 +3540,7 @@ impl InterpreterState {
     /// method cache, output buffers, nurseries, exception handlers, TLS slots)
     /// to prevent unbounded memory growth across repeated executions.
     pub fn reset(&mut self) {
+        self.bc_cache.invalidate();
         self.cbgr_diagnostics = None;
         self.method_profile = None;
         self.host_callable_lifetime = Arc::new(());

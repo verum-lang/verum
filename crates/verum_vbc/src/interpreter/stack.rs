@@ -233,6 +233,7 @@ impl CallStack {
     }
 
     /// Returns the current (topmost) frame.
+    #[inline]
     pub fn current(&self) -> Option<&CallFrame> {
         self.frames.last()
     }
@@ -268,11 +269,13 @@ impl CallStack {
     }
 
     /// Returns a mutable reference to the current frame.
+    #[inline]
     pub fn current_mut(&mut self) -> Option<&mut CallFrame> {
         self.frames.last_mut()
     }
 
     /// Returns the parent frame (one level up).
+    #[inline]
     pub fn parent(&self) -> Option<&CallFrame> {
         if self.frames.len() >= 2 {
             self.frames.get(self.frames.len() - 2)
@@ -291,11 +294,13 @@ impl CallStack {
     }
 
     /// Returns the current stack depth.
+    #[inline]
     pub fn depth(&self) -> usize {
         self.frames.len()
     }
 
     /// Returns true if the stack is empty.
+    #[inline]
     pub fn is_empty(&self) -> bool {
         self.frames.is_empty()
     }
@@ -326,6 +331,7 @@ impl CallStack {
     }
 
     /// Returns the current register base.
+    #[inline]
     pub fn reg_base(&self) -> u32 {
         self.frames.last().map(|f| f.reg_base).unwrap_or(0)
     }

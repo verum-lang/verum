@@ -179,7 +179,7 @@ fn readonly_heap_references_reject_both_store_paths() {
             Err(InterpreterError::CapabilityDenied { .. })
         ));
         assert!(matches!(
-            super::super::cbgr::store_referent(&mut state, reference, value),
+            super::super::cbgr::store_referent(&mut state, reference, value, None),
             Err(InterpreterError::CapabilityDenied { .. })
         ));
         assert_eq!(slot.as_i64(), 17);
