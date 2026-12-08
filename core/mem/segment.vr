@@ -46,7 +46,7 @@ module core.mem.segment;
 mount super.epoch.{GLOBAL_EPOCH};
 
 // Import intrinsics as functions (from submodules directly for reliable resolution)
-mount core.intrinsics.memory.{ptr_offset};
+mount core.intrinsics.memory.{ptr_offset, ptr_offset_mut, ptr_write};
 mount core.intrinsics.platform.{spin_hint};
 mount core.intrinsics.atomic.{
     atomic_load_u64, atomic_store_u64, atomic_exchange_u64, atomic_compare_exchange_u64,
@@ -392,22 +392,6 @@ implement MemSegment {
         self.purge_mask[word] = self.purge_mask[word] | (1 << bit);
     }
 
-    /// Zero all commit and purge mask words during segment initialization.
-    pub(in core.mem) fn clear_masks(&mut self) {
-        for i in 0..MASK_WORDS {
-            self.commit_mask[i] = 0;
-            self.purge_mask[i] = 0;
-        }
-    }
-
-    /// Initialize slice descriptors (slice 0 = header span, remaining slices free).
-    pub(in core.mem) fn init_slices(&mut self) {
-        self.slices[0] = SliceInfo.span_start(1, 0);
-        for i in 1..SLICES_PER_SEGMENT {
-            self.slices[i] = SliceInfo.free();
-        }
-    }
-
     /// Check if segment is abandoned
     @inline
     public fn is_abandoned(&self) -> Bool {
@@ -661,11 +645,18 @@ pub(in core.mem) fn new_segment(thread_id: UInt64, kind: UInt8) -> Result<&mut M
     segment.epoch = epoch;
     segment.creation_epoch = epoch as UInt64;
 
-    // Clear masks
-    segment.clear_masks();
-
-    // Mark slice 0 as committed (header)
-    segment.set_committed(0);
+    // Clear masks and mark slice 0 as committed (header) using raw
+    // field-address writes because `raw_segment` is raw OS-mapped memory
+    // with no VBC object header.
+    unsafe {
+        let commit_ptr: *mut UInt64 = (&mut (*raw_segment).commit_mask) as *mut UInt64;
+        let purge_ptr: *mut UInt64 = (&mut (*raw_segment).purge_mask) as *mut UInt64;
+        for i in 0..MASK_WORDS {
+            ptr_write<UInt64>(ptr_offset_mut<UInt64>(commit_ptr, i as ISize), 0 as UInt64);
+            ptr_write<UInt64>(ptr_offset_mut<UInt64>(purge_ptr, i as ISize), 0 as UInt64);
+        }
+        ptr_write<UInt64>(commit_ptr, 1 as UInt64);
+    }
 
     segment.purge_expire = 0;
     segment.last_access = get_monotonic_time();
@@ -674,8 +665,23 @@ pub(in core.mem) fn new_segment(thread_id: UInt64, kind: UInt8) -> Result<&mut M
 
     segment.heap_next = 0 as *mut MemSegment;
 
-    // Initialize slice info
-    segment.init_slices();
+    // Initialize slice info via raw pointer offsets (headerless OS mapping).
+    unsafe {
+        let slices_ptr: *mut SliceInfo = (&mut (*raw_segment).slices) as *mut SliceInfo;
+        (*slices_ptr).state = SLICE_SPAN_START;
+        (*slices_ptr).span_count = 1 as UInt8;
+        (*slices_ptr).size_class = 0 as UInt8;
+        (*slices_ptr).flags = 0 as UInt8;
+        (*slices_ptr).reserved = 0 as UInt32;
+        for i in 1..SLICES_PER_SEGMENT {
+            let slot: *mut SliceInfo = ptr_offset_mut<SliceInfo>(slices_ptr, i as ISize);
+            (*slot).state = SLICE_FREE;
+            (*slot).span_count = 0 as UInt8;
+            (*slot).size_class = 0 as UInt8;
+            (*slot).flags = 0 as UInt8;
+            (*slot).reserved = 0 as UInt32;
+        }
+    }
 
     // Add to global list
     lock_segments();

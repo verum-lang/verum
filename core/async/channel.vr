@@ -1125,10 +1125,10 @@ implement Eq for RecvError {}
 // an explicit `ChannelInner.deref()` call in baked code; the identity
 // implementation satisfies it and hands back a correctly-typed
 // receiver for the subsequent field read.
-implement Deref for ChannelInner {
-    type Target is ChannelInner;
+implement<T> Deref for ChannelInner<T> {
+    type Target is ChannelInner<T>;
 
-    fn deref(&self) -> &ChannelInner {
+    fn deref(&self) -> &ChannelInner<T> {
         self
     }
 }

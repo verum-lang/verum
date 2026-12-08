@@ -343,7 +343,7 @@ fn clone_value(v: &JsonValue) -> JsonValue {
             loop {
                 match keys.next() {
                     Maybe.Some(k) => {
-                        match m.get_key_value(&k) {
+                        match m.get_key_value(k) {
                             Maybe.Some((_, val)) => { out.insert(k.clone(), clone_value(val)); },
                             Maybe.None => {},
                         }
