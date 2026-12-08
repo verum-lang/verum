@@ -37044,7 +37044,7 @@ impl VbcCodegen {
         if value.is_some() && let Some(span) = self.ctx.selected_call_result_span
             && let Some(ty) = self.source_call_result(
                 function, receiver, type_args, args, self.ctx.expected_value_type.as_ref(), 0,
-            )
+            ).or_else(|| self.refined_return_carrier(function))
         {
             self.ctx.declared_result_types.insert(span, Some(ty));
         }

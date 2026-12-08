@@ -583,6 +583,7 @@ impl VbcCodegen {
         }
         let mut resolved_exports = Map::<Text, Text>::new();
         let mut function_sites = BTreeSet::new();
+        let mut free_callable_exports: Vec<(String, String)> = Vec::new();
         for (consumer_owner, candidate_name) in scoped_value_names {
             if !candidate_name.contains('.') {
                 continue;
@@ -607,6 +608,14 @@ impl VbcCodegen {
                     .or_else(|| functions.get(&format!("core.{target}")))
                 {
                     function_sites.insert(site);
+                    let canonical = if functions.contains_key(&target) {
+                        target
+                    } else {
+                        format!("core.{target}")
+                    };
+                    if candidate_name != canonical {
+                        free_callable_exports.push((candidate_name.clone(), canonical));
+                    }
                 }
             }
         }
@@ -939,7 +948,8 @@ impl VbcCodegen {
         // FunctionInfo is another pool-owned TypeRef carrier: leaving its
         // return in the source pool would undo the type import on a call chain.
         let mut signatures = Map::new();
-        let mut callable_exports = Vec::new();
+        let mut callable_exports = free_callable_exports;
+        let mut scoped_free_declarations: Vec<(String, String, FunctionId)> = Vec::new();
         for (mi, fi) in function_sites {
             let module = available[mi];
             let function = &module.functions[fi];
@@ -950,6 +960,23 @@ impl VbcCodegen {
             }
             if let Some(info) = self.bootstrap_function(module, function.id.0).cloned() {
                 let id = info.id.0;
+                if function.parent_type.is_none()
+                    && let Some(identity) = &function.declaration_identity
+                    && identity.lexical_parent.is_none()
+                    && let Some(source_name) = module.strings.get(identity.source_name)
+                    && let Some(signature) = &function.source_signature
+                    && signature.name.name == source_name
+                {
+                    let owner = function
+                        .origin_module
+                        .and_then(|sid| module.strings.get(sid))
+                        .unwrap_or(&module.name);
+                    scoped_free_declarations.push((
+                        owner.to_owned(),
+                        source_name.to_owned(),
+                        info.id,
+                    ));
+                }
                 let parent = function.declaration_identity.as_ref().and_then(|identity| identity.lexical_parent)
                     .and_then(|parent| self.bootstrap_function(module, parent.0).map(|info| info.id));
                 let descriptor = self.import_forward_declaration(module, function, info.id, &maps[mi], parent)?;
@@ -1024,6 +1051,12 @@ impl VbcCodegen {
             }
         }
         apply_function_signatures(self.ctx.functions.values_mut(), &signatures);
+        for (owner, source_name, id) in scoped_free_declarations {
+            if let Some(info) = self.ctx.lookup_function_by_id(id).cloned() {
+                self.ctx
+                    .register_function_declaration(&owner, &source_name, &info);
+            }
+        }
         for (export, canonical) in callable_exports {
             if let Some(info) = self.ctx.lookup_qualified_function(&canonical).cloned() {
                 self.ctx.register_function_authoritative(export, info);

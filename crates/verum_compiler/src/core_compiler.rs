@@ -1095,13 +1095,22 @@ impl StdlibModuleResolver {
                         Some(m) => m.as_str(),
                         None => continue,
                     };
-                    // Only absolute `core.*` paths produce a stdlib-
-                    // module edge. Relative paths (`super.`, `self.`,
-                    // bare `X.Y` for in-crate aliases) are intra-module
-                    // and irrelevant to the topological sort.
-                    if !path.starts_with("core.") {
+                    // Absolute `core.*` paths and `core`-relative stdlib paths
+                    // (e.g. `mount net.tcp.{TcpStream};`, `mount base.{...};`)
+                    // produce stdlib-module edges. Truly relative paths
+                    // (`super.`, `self.`, `cog.`, `.`) remain intra-module.
+                    let normalized: std::borrow::Cow<'_, str> = if path.starts_with("core.") {
+                        std::borrow::Cow::Borrowed(path)
+                    } else if let Some(first) = path.split('.').next()
+                        && !first.is_empty()
+                        && !matches!(first, "super" | "self" | "cog")
+                        && self.modules.contains_key(&format!("core.{first}"))
+                    {
+                        std::borrow::Cow::Owned(format!("core.{path}"))
+                    } else {
                         continue;
-                    }
+                    };
+                    let path = normalized.as_ref();
                     // Extract the top-level module prefix
                     // (`core.X` — possibly `core.X.Y` for sub-modules
                     // that the discoverer registered separately, e.g.

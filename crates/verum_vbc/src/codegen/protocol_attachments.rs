@@ -274,11 +274,7 @@ impl VbcCodegen {
             let Some(source) = row.source_implementation.as_ref() else { continue; };
             let protocol = TypeId(row.protocol.0);
             let Some(declaration) = self.type_by_id(protocol) else { continue; };
-            let names: verum_common::List<_> = declaration.variants.iter()
-                .filter_map(|member| self.ctx.strings.get(member.name.0 as usize))
-                .collect();
-            // Missing strings must not compact the vtable slot numbering.
-            if names.len() != declaration.variants.len() { continue; }
+            let names = self.implementation_member_names(Some(declaration), std::iter::empty())?;
             let Some(method) = self.declared_lifecycle_method(protocol, &names, &row.methods)?
                 else { continue; };
             let retained = match method {

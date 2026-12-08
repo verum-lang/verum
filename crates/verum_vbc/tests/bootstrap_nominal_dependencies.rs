@@ -2705,3 +2705,99 @@ fn glob_mounted_free_function_and_nominal_const_remap_via_declaration_interface(
     let compiled = cg.finalize_module_from_state().expect("finalize consumer");
     assert!(compiled.find_function_by_name("pkg.consumer.eval_from_glob").is_some());
 }
+
+#[test]
+fn protocol_default_method_type_bindings_keep_pass1_and_pass2_source_definition_identical() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+
+    // Mirrors `core/cli/types.vr`: local `ArgKind`, protocol `FromArg` with
+    // default `fn arg_kind() -> ArgKind`, and `implement FromArg for Int`.
+    // Pass 1 (`declaration_interface`) and Pass 2 (compiled module) must agree
+    // on `source_definition` when both are imported into a downstream module.
+    let cli_types = source(
+        "module core.cli.types;
+         public type ArgKind is Generic | IntKind;
+         public type FromArg is protocol {
+             fn arg_kind() -> ArgKind { ArgKind.Generic }
+         };
+         implement FromArg for Int {
+             fn arg_kind() -> ArgKind { ArgKind.IntKind }
+         }",
+    );
+    let consumer_src = source(
+        "module core.encoding;
+         mount core.cli.types.{ArgKind, FromArg};
+         public fn probe() -> Int { 1 }",
+    );
+
+    let mut iface_cg = VbcCodegen::with_config(CodegenConfig::new("core"));
+    let interface = iface_cg
+        .collect_owned_declaration_interface(&[
+            ("core.cli", &cli_types),
+            ("core.encoding", &consumer_src),
+        ])
+        .expect("collect declaration interface");
+
+    let mut cli_cg = VbcCodegen::with_config(CodegenConfig::new("core.cli"));
+    cli_cg
+        .collect_owned_unit_declarations(&[("core.cli", &cli_types)])
+        .expect("collect cli");
+    cli_cg
+        .compile_owned_unit_items(&[("core.cli", &cli_types)], ItemFailurePolicy::Strict)
+        .expect("compile cli");
+    let cli_mod = cli_cg.finalize_module_from_state().expect("finalize cli");
+    let cli_exports = cli_cg.export_functions();
+
+    // Downstream module receives BOTH declaration interface and compiled core.cli.
+    let mut enc_cg = VbcCodegen::with_config(CodegenConfig::new("core.encoding"));
+    enc_cg.import_functions(&cli_exports);
+    enc_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[("core.encoding", &consumer_src)],
+            &[&interface, &cli_mod],
+            |_| None,
+        )
+        .expect("core.cli.types.Int.arg_kind must have identical source_definition across Pass 1 and Pass 2");
+    assert!(
+        cli_mod
+            .declaration_type_bindings
+            .get(&verum_common::Text::from("core.cli.types"))
+            .and_then(|scope| scope.get(&verum_common::Text::from("ArgKind")))
+            .is_some_and(|target| target.as_deref() == Some("core.cli.types.ArgKind")),
+        "default-method local type ArgKind must still publish in declaration_type_bindings for foreign implementors"
+    );
+}
+
+#[test]
+fn refined_intrinsic_return_preserves_concrete_float_storage_for_downstream_copy() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        "module refined_math_test;
+         @intrinsic(\"llvm.sqrt.f64\")
+         public fn my_sqrt(x: Float{>= 0.0}) -> Float{>= 0.0};
+         public fn take_pos(x: Float{> 0.0}) -> Float { x + 1.0 }
+         public fn compute(d: Float) -> Float {
+             let c = 1.0 / my_sqrt(9.0 * d);
+             let v = 1.0 + c;
+             let v3 = v * v * v;
+             take_pos(v3)
+         }
+         public fn run() -> Int {
+             (compute(1.0) * 100.0) as Int
+         }",
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("refined_math_test"));
+    cg.collect_owned_unit_declarations(&[("refined_math_test", &src)])
+        .expect("collect refined_math_test");
+    cg.compile_owned_unit_items(&[("refined_math_test", &src)], ItemFailurePolicy::Strict)
+        .expect("inlined refined-return sqrt must preserve Float storage across arithmetic into take_pos");
+    let module = cg.finalize_module_from_state().expect("finalize");
+    let run = module
+        .find_function_by_name("refined_math_test.run")
+        .expect("run");
+    let mut vm = Interpreter::try_new_validated(std::sync::Arc::new(module)).expect("vm");
+    // d=1 => sqrt(9)=3 => c=1/3 => v=4/3 => v3=64/27=2.37037 => +1=3.37037 => *100=337
+    assert_eq!(vm.execute_function(run).unwrap().try_as_i64(), Some(337));
+}

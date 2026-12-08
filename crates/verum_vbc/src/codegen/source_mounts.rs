@@ -440,8 +440,15 @@ impl VbcCodegen {
         &self,
         owner: &str,
     ) -> Option<verum_common::OrderedMap<Text, Option<Text>>> {
-        let named = self.source_type_mounts.get(&Text::from(owner))?;
-        let mut bindings: verum_common::OrderedMap<Text, Option<Text>> = named.iter()
+        let owner_key = Text::from(owner);
+        let named = self.source_type_mounts.get(&owner_key);
+        let default_methods = self.default_method_type_bindings.get(&owner_key);
+        if named.is_none() && default_methods.is_none() {
+            return None;
+        }
+        let mut bindings: verum_common::OrderedMap<Text, Option<Text>> = named
+            .into_iter()
+            .flat_map(|entries| entries.iter())
             .filter_map(|(name, binding)| {
                 let selected = self.select_type_mount(binding, owner)?;
                 let canonical = selected.and_then(|target| {
@@ -491,12 +498,17 @@ impl VbcCodegen {
                 }
             }
         }
-        if let Some(globs) = self.bootstrap_glob_type_mounts.get(&Text::from(owner)) {
+        if let Some(globs) = self.bootstrap_glob_type_mounts.get(&owner_key) {
             for (name, target) in globs {
                 if bindings.contains_key(name)
                     || self.type_name_to_id.contains_key(&format!("{owner}.{name}"))
                 { continue; }
                 bindings.insert(name.clone(), target.clone());
+            }
+        }
+        if let Some(entries) = default_methods {
+            for (name, target) in entries {
+                bindings.entry(name.clone()).or_insert_with(|| target.clone());
             }
         }
         Some(bindings)

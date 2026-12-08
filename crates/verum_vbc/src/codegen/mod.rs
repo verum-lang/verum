@@ -1115,6 +1115,11 @@ pub struct VbcCodegen {
     /// exact lexical input hashed by `definition_lexical_scopes` across both
     /// declaration-interface collection and per-module compilation.
     bootstrap_glob_type_mounts: Map<Text, Map<Text, Option<Text>>>,
+    /// Nominal types referenced inside protocol default methods, published into
+    /// `module.declaration_type_bindings` for foreign implementors without
+    /// mutating `source_type_mounts` (which `definition_lexical_scopes` hashes
+    /// across Pass 1 declaration-interface collection and Pass 2 body emission).
+    default_method_type_bindings: Map<Text, Map<Text, Option<Text>>>,
     source_exports: SourceExports,
     source_callable_names: std::collections::HashSet<String>,
     dependency_source_exports: Option<std::sync::Arc<SourceExports>>,
@@ -2460,6 +2465,7 @@ impl VbcCodegen {
             current_deferred_impl: None,
             source_type_mounts: Map::new(),
             bootstrap_glob_type_mounts: Map::new(),
+            default_method_type_bindings: Map::new(),
             source_exports: Default::default(),
             source_callable_names: Default::default(),
             dependency_source_exports: None,
@@ -24871,6 +24877,8 @@ impl VbcCodegen {
                     && (ty.source_declaration.is_none()
                         || (existing.source_declaration.is_some()
                             && self.type_declaration_identity(existing).as_deref() == Some(q)))
+                    && !(existing.variants.is_empty() && !ty.variants.is_empty())
+                    && !(existing.fields.is_empty() && !ty.fields.is_empty())
             })
         {
             if let Some(bundle_key) = bundle_key {

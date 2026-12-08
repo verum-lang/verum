@@ -376,6 +376,26 @@ impl VbcCodegen {
         self.retained_formal_type(function, descriptor, signature, carrier)
     }
 
+    /// Concrete storage base for a non-generic refined return type (e.g.
+    /// `sqrt(x: Float{>= 0.0}) -> Float{>= 0.0}`). Used only for value-copy/
+    /// storage tracking of inlined declared intrinsics, never published as
+    /// semantic_return or used to bind generic parameters.
+    pub(super) fn refined_return_carrier(
+        &self,
+        function: &super::FunctionInfo,
+    ) -> Option<TypeRef> {
+        use verum_ast::TypeKind;
+        let descriptor = self.declared_callable_descriptors.get(&function.id)?;
+        let signature = descriptor.source_signature.as_ref()?;
+        let ty = signature.return_type.as_ref()?;
+        if !matches!(ty.kind, TypeKind::Refined { .. }) {
+            return None;
+        }
+        let carrier = Self::parameter_storage_base(ty).ok()?;
+        let resolved = self.retained_formal_type(function, descriptor, signature, carrier)?;
+        (!resolved.is_generic()).then_some(resolved)
+    }
+
     pub(super) fn retained_formal_type(
         &self, function: &super::FunctionInfo, descriptor: &crate::module::FunctionDescriptor,
         signature: &FunctionDecl, ty: &verum_ast::Type,
