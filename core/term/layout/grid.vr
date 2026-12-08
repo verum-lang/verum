@@ -97,12 +97,12 @@ implement GridLayout {
         let col_sizes = resolve_tracks(&self.columns, area.width(), self.column_gap);
         let row_sizes = resolve_tracks(&self.rows, area.height(), self.row_gap);
 
-        let mut result = List.new();
+        let mut result: List<List<Rect>> = List.new();
         let mut y = area.y;
 
         let mut ri = 0;
         while ri < row_sizes.len() {
-            let mut row = List.new();
+            let mut row: List<Rect> = List.new();
             let mut x = area.x;
             let mut ci = 0;
             while ci < col_sizes.len() {
@@ -139,7 +139,7 @@ fn resolve_tracks(tracks: &List<GridTrack>, available: Int, gap: Int) -> List<In
     let total_gap = if n > 1 { gap * (n - 1) } else { 0 };
     let usable = (available - total_gap).max(0);
 
-    let mut sizes = List.new();
+    let mut sizes: List<Int> = List.new();
     let mut remaining = usable;
     let mut total_fr = 0.0;
 

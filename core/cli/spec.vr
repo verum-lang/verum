@@ -49,6 +49,7 @@ mount core.base.protocols.{Clone, Default};
 
 /// Arity of an argument or flag — how many argv tokens it consumes.
 /// Zero arity means the presence of the flag itself is the value (Bool switch).
+@derive(Clone)
 public type Arity is
     | Exactly(Int)              // ровно N значений
     | AtMost(Int)               // 0..=N
@@ -107,6 +108,7 @@ implement Arity {
 /// Argument group — a named bag of flags with a relational constraint.
 /// The constraint is checked after parsing and surfaced as a `ParseError`
 /// rather than a panic.
+@derive(Clone)
 public type ArgGroup is {
     /// ArgGroup identifier — used in error messages and `requires`/`conflicts_with`.
     public(in core.cli) name: Text,
@@ -119,6 +121,7 @@ public type ArgGroup is {
 };
 
 /// Kind of relational constraint a `ArgGroup` enforces.
+@derive(Clone)
 public type GroupKind is
     | Exclusive                 // не более одного из членов одновременно
     | Required                  // ровно один обязателен
@@ -148,6 +151,7 @@ implement ArgGroup {
 // =============================================================================
 
 /// Where the completion machinery should look for candidate values.
+@derive(Clone)
 public type CompletionSource is
     | NoCompletion
     | Static(List<Text>)        // фиксированный список
@@ -167,6 +171,7 @@ implement Default for CompletionSource {
 // =============================================================================
 
 /// Interactive fallback when a required arg/flag is missing.
+@derive(Clone)
 public type InteractivePolicy is
     | Never
     | OnTty
@@ -181,24 +186,28 @@ implement Default for InteractivePolicy {
 // =============================================================================
 
 /// Color emission policy.
+@derive(Clone)
 public type ColorChoice is
     | AutoColor                 // detect via core.term — color if stdout.is_tty()
     | AlwaysColor
     | NeverColor;
 
 /// Error output format.
+@derive(Clone)
 public type ErrorFormat is
     | HumanError                // styled, multiline, with hints
     | JsonError                 // machine-readable JSON
     | RawError;                 // single-line, no formatting
 
 /// Subcommand topic separator (cf. oclif `app topic:command` vs git `app topic command`).
+@derive(Clone)
 public type TopicSeparator is
     | SpaceSep
     | ColonSep
     | SlashSep;
 
 /// Top-level invocation style — affects help layout and discovery hints.
+@derive(Clone)
 public type InvocationStyle is
     | GitStyle                  // git-style: nested subcommands
     | DockerStyle               // docker-style: action-object
@@ -206,6 +215,7 @@ public type InvocationStyle is
     | KubectlStyle;             // kubectl-style: verb-resource
 
 /// Per-command settings.
+@derive(Clone)
 public type CommandSettings is {
     args_override_self:        Bool,    // последний `--x` побеждает (default true)
     propagate_version:         Bool,    // подкоманды наследуют --version
@@ -255,6 +265,7 @@ implement Default for CommandSettings {
 // =============================================================================
 
 /// A help-line example: pair of `command line` and `description`.
+@derive(Clone)
 public type Example is {
     public(in core.cli) command:     Text,
     public(in core.cli) description: Text,
@@ -267,6 +278,7 @@ implement Example {
 }
 
 /// Deprecation note for commands or flags being phased out.
+@derive(Clone)
 public type DeprecationNote is {
     since:       Text,          // версия, в которой появилось предупреждение
     removed_in:  Maybe<Text>,   // версия, в которой будет удалено
@@ -281,6 +293,7 @@ public type DeprecationNote is {
 /// Opaque handle to a refinement predicate attached to an arg/flag.
 /// Phase 0 stores only the human-readable expression; Phase 2 wires
 /// runtime predicates through this handle to validate parsed values.
+@derive(Clone)
 public type RefinementHandle is {
     /// Human-readable predicate (e.g. "1 <= port && port <= 65535").
     /// Surfaced in error messages and help placeholders.
@@ -306,6 +319,7 @@ implement RefinementHandle {
 /// after successful parsing. Phase 0 ships a tag-only reference; the
 /// runtime resolves it via a registered closure. Phase 1 derive macros
 /// fill this in automatically.
+@derive(Clone)
 public type HandlerRef is
     | NoHandler
     | NamedHandler(Text);       // имя в HandlerRegistry
@@ -319,6 +333,7 @@ implement Default for HandlerRef {
 // =============================================================================
 
 /// A positional argument descriptor.
+@derive(Clone)
 public type ArgSpec is {
     public(in core.cli) name:           Text,           // имя поля (для help / диагностики)
     public(in core.cli) arity:          Arity,
@@ -376,6 +391,7 @@ implement ArgSpec {
 // =============================================================================
 
 /// A named flag descriptor.
+@derive(Clone)
 public type FlagSpec is {
     public(in core.cli) long:            Maybe<Text>,
     public(in core.cli) short:           Maybe<Char>,
@@ -485,6 +501,7 @@ implement FlagSpec {
 // =============================================================================
 
 /// Root or subcommand descriptor.
+@derive(Clone)
 public type CommandSpec is {
     public(in core.cli) name:        Text,
     public(in core.cli) version:     Maybe<Text>,

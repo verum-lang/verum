@@ -20,7 +20,7 @@ mount super.constraint.{LayoutConstraint as Constraint, TermLayout};
 
 /// Split into header, body, footer areas.
 public fn header_body_footer(area: Rect, header_h: Int, footer_h: Int) -> (Rect, Rect, Rect) {
-    let mut constraints = List.new();
+    let mut constraints: List<Constraint> = List.new();
     constraints.push(Constraint.Length(header_h));
     constraints.push(Constraint.Fill(1));
     constraints.push(Constraint.Length(footer_h));
@@ -30,7 +30,7 @@ public fn header_body_footer(area: Rect, header_h: Int, footer_h: Int) -> (Rect,
 
 /// Split into sidebar and main content.
 public fn sidebar_main(area: Rect, sidebar_width: Int) -> (Rect, Rect) {
-    let mut constraints = List.new();
+    let mut constraints: List<Constraint> = List.new();
     constraints.push(Constraint.Length(sidebar_width));
     constraints.push(Constraint.Fill(1));
     let areas = TermLayout.horizontal().constraints(constraints).split(area);
@@ -44,28 +44,28 @@ public fn centered(area: Rect, width: Int, height: Int) -> Rect {
 
 /// Create N equal-width columns.
 public fn equal_columns(area: Rect, n: Int) -> List<Rect> {
-    let mut constraints = List.new();
+    let mut constraints: List<Constraint> = List.new();
     for _ in 0..n { constraints.push(Constraint.Fill(1)); }
     TermLayout.horizontal().constraints(constraints).spacing(1).split(area)
 }
 
 /// Create N equal-height rows.
 public fn equal_rows(area: Rect, n: Int) -> List<Rect> {
-    let mut constraints = List.new();
+    let mut constraints: List<Constraint> = List.new();
     for _ in 0..n { constraints.push(Constraint.Fill(1)); }
     TermLayout.vertical().constraints(constraints).split(area)
 }
 
 /// Create a percentage-based horizontal split.
 public fn percentage_split(area: Rect, percentages: &List<Int>) -> List<Rect> {
-    let mut constraints = List.new();
+    let mut constraints: List<Constraint> = List.new();
     for p in percentages { constraints.push(Constraint.Percentage(p)); }
     TermLayout.horizontal().constraints(constraints).split(area)
 }
 
 /// Create a percentage-based vertical split.
 public fn percentage_rows(area: Rect, percentages: &List<Int>) -> List<Rect> {
-    let mut constraints = List.new();
+    let mut constraints: List<Constraint> = List.new();
     for p in percentages { constraints.push(Constraint.Percentage(p)); }
     TermLayout.vertical().constraints(constraints).split(area)
 }

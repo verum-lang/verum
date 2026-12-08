@@ -116,7 +116,7 @@ implement TermLayout {
         let adjusted_sizes = apply_flex(&self.flex, &sizes, remaining, n);
 
         // Build output rectangles along the chosen direction
-        let mut result = List.with_capacity(n);
+        let mut result: List<Rect> = List.with_capacity(n);
         let mut pos = match self.direction {
             Horizontal => inner.x,
             Vertical => inner.y,
@@ -140,7 +140,7 @@ implement TermLayout {
 /// Priority order: Length -> Min/Max -> Percentage -> Ratio -> Fill.
 fn resolve_constraints(constraints: &List<LayoutConstraint>, available: Int) -> List<Int> {
     let n = constraints.len();
-    let mut sizes = List.with_capacity(n);
+    let mut sizes: List<Int> = List.with_capacity(n);
     for _ in 0..n { sizes.push(0); }
     let mut remaining = available;
 
@@ -268,7 +268,7 @@ fn apply_flex(flex: &Flex, sizes: &List<Int>, remaining: Int, n: Int) -> List<In
     // For the constraint solver, flex distribution is handled in split()
     // by adjusting the starting position. The sizes themselves don't change.
     // We return a copy of sizes as-is.
-    let mut result = List.with_capacity(n);
+    let mut result: List<Int> = List.with_capacity(n);
     for i in 0..n {
         result.push(sizes[i]);
     }

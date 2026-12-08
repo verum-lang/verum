@@ -186,7 +186,7 @@ implement FlexLayout {
         // =====================================================================
         // Phase 1: Determine hypothetical main sizes (flex base sizes)
         // =====================================================================
-        let mut hyp_sizes = List.with_capacity(n);
+        let mut hyp_sizes: List<Int> = List.with_capacity(n);
         for i in 0..n {
             let item = items[i];
             let base = match item.basis {
@@ -202,7 +202,7 @@ implement FlexLayout {
         // Phase 2: Collect items into flex lines
         // =====================================================================
         // Each line is a (start_index, end_index_exclusive) pair.
-        let mut lines = List.new();
+        let mut lines: List<(Int, Int)> = List.new();
         let can_wrap = match self.wrap {
             NoWrap => false,
             _ => true,
@@ -233,7 +233,7 @@ implement FlexLayout {
         // =====================================================================
         // Phase 3: Resolve flexible lengths per line (grow/shrink with freeze)
         // =====================================================================
-        let mut final_sizes = List.with_capacity(n);
+        let mut final_sizes: List<Int> = List.with_capacity(n);
         for i in 0..n {
             final_sizes.push(hyp_sizes[i]);
         }
@@ -256,7 +256,7 @@ implement FlexLayout {
             if free_space > 0 {
                 // Grow: distribute extra space by flex-grow factor
                 // Use iterative freeze algorithm from CSS spec
-                let mut frozen = List.with_capacity(line_count);
+                let mut frozen: List<Bool> = List.with_capacity(line_count);
                 for _ in 0..line_count { frozen.push(false); }
 
                 let mut iterations = 0;
@@ -311,7 +311,7 @@ implement FlexLayout {
                 }
             } else if free_space < 0 {
                 // Shrink: reduce items by flex-shrink weighted by base size
-                let mut frozen = List.with_capacity(line_count);
+                let mut frozen: List<Bool> = List.with_capacity(line_count);
                 for _ in 0..line_count { frozen.push(false); }
 
                 let mut iterations = 0;
@@ -370,7 +370,7 @@ implement FlexLayout {
         // =====================================================================
         // Phase 4: Determine cross sizes per line
         // =====================================================================
-        let mut line_cross_sizes = List.with_capacity(num_lines);
+        let mut line_cross_sizes: List<Int> = List.with_capacity(num_lines);
         if num_lines == 1 {
             // Single line: cross size is the full container cross size
             line_cross_sizes.push(cross_size);
@@ -386,7 +386,7 @@ implement FlexLayout {
         }
 
         // Apply align-content to adjust line cross positions
-        let mut line_cross_positions = List.with_capacity(num_lines);
+        let mut line_cross_positions: List<Int> = List.with_capacity(num_lines);
         let total_line_cross = sum_int_list(&line_cross_sizes);
         let cross_remaining = (cross_size - total_line_cross).max(0);
 
@@ -443,7 +443,7 @@ implement FlexLayout {
         // =====================================================================
         // Phase 5: Position items along main axis (justify-content) per line
         // =====================================================================
-        let mut main_positions = List.with_capacity(n);
+        let mut main_positions: List<Int> = List.with_capacity(n);
         for _ in 0..n { main_positions.push(0); }
 
         for line_idx in 0..num_lines {
@@ -507,7 +507,7 @@ implement FlexLayout {
             _ => false,
         };
 
-        let mut result = List.with_capacity(n);
+        let mut result: List<Rect> = List.with_capacity(n);
         // Pre-fill so we can index directly
         for _ in 0..n {
             result.push(Rect.new(0, 0, 0, 0));

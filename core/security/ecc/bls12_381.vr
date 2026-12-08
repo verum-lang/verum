@@ -553,21 +553,21 @@ implement BlsSecretKey {
     /// `MinPk` the pk lives in G1 (sk · G1_gen); for `MinSig` it lives
     /// in G2 (sk · G2_gen).
     public fn public_key(&self, suite: BlsCipherSuite) -> BlsPublicKey {
-        let bytes = @intrinsic("verum.crypto.bls12_381_sk_to_pk", self, suite);
+        let bytes: List<Byte> = @intrinsic("verum.crypto.bls12_381_sk_to_pk", self, suite);
         BlsPublicKey { suite, bytes }
     }
 
     /// IETF draft §2.6 — Sign(SK, message) → signature.
     /// Deterministic: same (sk, message, suite) → same signature.
     public fn sign(&self, suite: BlsCipherSuite, message: &[Byte]) -> BlsSignature {
-        let bytes = @intrinsic("verum.crypto.bls12_381_sign", self, suite, message);
+        let bytes: List<Byte> = @intrinsic("verum.crypto.bls12_381_sign", self, suite, message);
         BlsSignature { suite, bytes }
     }
 
     /// IETF draft §3.3 — PopProve(SK). Required before adding the
     /// matching public key to a multi-sig aggregator.
     public fn prove_possession(&self, suite: BlsCipherSuite) -> BlsProofOfPossession {
-        let bytes = @intrinsic("verum.crypto.bls12_381_pop_prove", self, suite);
+        let bytes: List<Byte> = @intrinsic("verum.crypto.bls12_381_pop_prove", self, suite);
         BlsProofOfPossession { suite, bytes }
     }
 }
@@ -632,7 +632,7 @@ public fn aggregate_signatures(
             return Err(AggregateMismatch("mixed-suite signatures"));
         }
     }
-    let bytes = @intrinsic("verum.crypto.bls12_381_aggregate_sigs", signatures);
+    let bytes: List<Byte> = @intrinsic("verum.crypto.bls12_381_aggregate_sigs", signatures);
     Ok(BlsSignature { suite, bytes })
 }
 
@@ -651,7 +651,7 @@ public fn aggregate_public_keys(
             return Err(AggregateMismatch("mixed-suite public keys"));
         }
     }
-    let bytes = @intrinsic("verum.crypto.bls12_381_aggregate_pks", public_keys);
+    let bytes: List<Byte> = @intrinsic("verum.crypto.bls12_381_aggregate_pks", public_keys);
     Ok(BlsPublicKey { suite, bytes })
 }
 
@@ -737,7 +737,7 @@ implement ThresholdShare {
         id:           ThresholdId,
         message:      &[Byte],
     ) -> ThresholdShare {
-        let bytes = @intrinsic(
+        let bytes: List<Byte> = @intrinsic(
             "verum.crypto.bls12_381_threshold_sign",
             secret_share, suite, id, message
         );
@@ -762,7 +762,7 @@ public fn threshold_combine(
             return Err(ThresholdRebuildFailed("mixed-suite shares"));
         }
     }
-    let bytes = @intrinsic(
+    let bytes: List<Byte> = @intrinsic(
         "verum.crypto.bls12_381_threshold_combine",
         shares, threshold
     );
