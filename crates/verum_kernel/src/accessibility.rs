@@ -69,13 +69,33 @@ impl KappaAccessibleCategory {
     }
 }
 
+/// Refusal reasons for rank-scope validation of a declared λ-filtered diagram
+/// against a κ-accessible target category (Adámek–Rosický §1.26, Lurie HTT
+/// §§5.3–5.4, MSFS §6 β-part).
+///
+/// Each variant records a missing or violated rank hypothesis; passing this
+/// check establishes only that the declared cardinal bounds satisfy `κ ≤ λ`
+/// for infinite regular cardinals and makes no claim about colimit existence
+/// or object presentability.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FilteredDiagramError {
+    /// The target category's accessibility rank `κ` is not an infinite regular
+    /// cardinal (e.g., finite or singular ordinal notation).
     InvalidCategoryRank,
+    /// The diagram's reported filtering rank `λ` is not an infinite regular
+    /// cardinal.
     InvalidDiagramRank,
+    /// The diagram's declared target category name does not match the checked
+    /// `KappaAccessibleCategory::name`.
     TargetMismatch,
+    /// The diagram reports no objects (`diagram_objects` is empty), so no
+    /// non-trivial cocone source is presented.
     NoReportedObject,
+    /// The producer did not report the indexing category as λ-filtered
+    /// (`is_lambda_filtered == false`).
     FilteringUnreported,
+    /// The reported filtering rank `λ` falls strictly below the target
+    /// category's accessibility rank `κ` (violating `κ ≤ λ`).
     InsufficientFilteringRank,
 }
 

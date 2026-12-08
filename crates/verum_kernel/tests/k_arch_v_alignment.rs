@@ -474,7 +474,20 @@ fn pin_anti_pattern_code_count_canonical() {
         "ImplicitSubstrate",
         "AnchoringOverextension",
         "SelfReferenceWithoutOperator",
+        // Proof-honesty & anti-reward-hacking band (AP-041..046) —
+        // operationalises ARH proof-honesty discipline across both sides.
+        "VacuousContract",
+        "SilentAdmitLeak",
+        "BareBoolWitnessField",
+        "MissingNonVacuityWitness",
+        "UncertifiedBuiltinOrAxiom",
+        "MissingNegativeControl",
     ];
+    assert_eq!(
+        names.len(),
+        46,
+        "Verum-side AntiPatternCode pin list must cover all 46 canonical codes"
+    );
     for n in &names {
         assert_variant_in(&vr, n, "core/architecture/anti_patterns.vr (AntiPatternCode)");
     }

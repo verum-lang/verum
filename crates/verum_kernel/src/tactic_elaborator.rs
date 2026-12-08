@@ -607,10 +607,11 @@ pub fn close_over_axioms(ctx: &ElabContext, body: Term, body_type: Term) -> (Ter
 /// doesn't type-check at the claimed type, return
 /// [`ElabError::KernelRejection`] with the kernel's error message.
 ///
-/// **De Bruijn criterion**: this is the load-bearing step. Until
-/// [`Certificate::verify`] succeeds, the elaborator's output is
-/// *suspected* — the trust base is the kernel checker, not this
-/// module.
+/// **De Bruijn criterion**: this is the load-bearing step. Until BOTH
+/// [`Certificate::verify`] (Algorithm A: substitution checker) AND
+/// [`crate::proof_checker_nbe::verify_certificate`] (Algorithm B: NbE checker)
+/// succeed, the elaborator's output is *suspected* — the trust base is the
+/// dual native kernel (`verum-native/1`), not this module.
 pub fn finalise_certificate(
     term: Term,
     claimed_type: Term,
@@ -623,6 +624,8 @@ pub fn finalise_certificate(
     };
     cert.verify()
         .map_err(|e| ElabError::KernelRejection(format!("{:?}", e)))?;
+    crate::proof_checker_nbe::verify_certificate(&cert)
+        .map_err(|e| ElabError::KernelRejection(format!("nbe kernel rejected: {:?}", e)))?;
     Ok(cert)
 }
 
@@ -756,9 +759,13 @@ pub fn elaborate_tactic(tactic: &TacticExpr, ctx: &mut ElabContext) -> Result<Te
         TacticExpr::Focus(_) => Err(ElabError::UnsupportedTactic("Focus".into())),
         TacticExpr::Named { .. } => Err(ElabError::UnsupportedTactic("Named".into())),
         TacticExpr::Let { .. } => Err(ElabError::UnsupportedTactic("Let".into())),
-        _ => Err(ElabError::UnsupportedTactic(
-            "unknown TacticExpr variant".into(),
-        )),
+        TacticExpr::Done => Err(ElabError::UnsupportedTactic("Done".into())),
+        TacticExpr::Admit => Err(ElabError::UnsupportedTactic("Admit".into())),
+        TacticExpr::Sorry => Err(ElabError::UnsupportedTactic("Sorry".into())),
+        TacticExpr::Contradiction => Err(ElabError::UnsupportedTactic("Contradiction".into())),
+        TacticExpr::Match { .. } => Err(ElabError::UnsupportedTactic("Match".into())),
+        TacticExpr::If { .. } => Err(ElabError::UnsupportedTactic("If".into())),
+        TacticExpr::Fail { .. } => Err(ElabError::UnsupportedTactic("Fail".into())),
     }
 }
 
@@ -868,7 +875,13 @@ fn tactic_variant_name(t: &TacticExpr) -> &'static str {
         TacticExpr::Focus(_) => "Focus",
         TacticExpr::Named { .. } => "Named",
         TacticExpr::Let { .. } => "Let",
-        _ => "<unknown>",
+        TacticExpr::Done => "Done",
+        TacticExpr::Admit => "Admit",
+        TacticExpr::Sorry => "Sorry",
+        TacticExpr::Contradiction => "Contradiction",
+        TacticExpr::Match { .. } => "Match",
+        TacticExpr::If { .. } => "If",
+        TacticExpr::Fail { .. } => "Fail",
     }
 }
 

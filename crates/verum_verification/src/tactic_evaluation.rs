@@ -1635,10 +1635,16 @@ impl TacticEvaluator {
             TacticExpr::Seq(tactics) => self.apply_sequence(tactics),
             TacticExpr::Alt(tactics) => self.apply_alternative(tactics),
             TacticExpr::Try(inner) => self.apply_try(inner),
-            TacticExpr::TryElse { body, fallback } => match self.apply_try(body) {
-                ok @ Ok(_) => ok,
-                Err(_) => self.apply_tactic(fallback),
-            },
+            TacticExpr::TryElse { body, fallback } => {
+                let snapshot = self.state.clone();
+                match self.apply_tactic(body) {
+                    Ok(()) => Ok(()),
+                    Err(_) => {
+                        self.state = snapshot;
+                        self.apply_tactic(fallback)
+                    }
+                }
+            }
             TacticExpr::Repeat(inner) => self.apply_repeat(inner),
             TacticExpr::AllGoals(inner) => self.apply_all_goals(inner),
             TacticExpr::Focus(inner) => self.apply_focus(inner),
@@ -2952,8 +2958,8 @@ impl TacticEvaluator {
         let proof_str = format!("{:?}", proof.kind);
         let goal_str = format!("{:?}", goal_prop.kind);
 
-        // Case 1: proof is a Path naming a hypothesis whose proposition
-        // matches the goal.
+        // Case 1: proof is a Path naming a local or global hypothesis whose
+        // proposition matches the goal.
         if let ExprKind::Path(p) = &proof.kind {
             if let Some(name) = p.segments.first().and_then(|seg| {
                 if let verum_ast::ty::PathSegment::Name(ident) = seg {
@@ -2962,7 +2968,7 @@ impl TacticEvaluator {
                     None
                 }
             }) {
-                for hyp in hypotheses.iter() {
+                for hyp in hypotheses.iter().chain(self.state.global_hypotheses.iter()) {
                     if hyp.name == name
                         && expr_structural_equal(&hyp.proposition, &goal_prop, &mut HashMap::new())
                     {
@@ -2973,12 +2979,33 @@ impl TacticEvaluator {
             }
         }
 
-        // Case 2/3/4: structural equality between the proof term and
-        // the goal — covers literal `true ⊢ true`, reflexive
-        // equalities, and the user re-stating the goal verbatim.
+        // Case 2: verbatim proof expression matching the goal is accepted ONLY
+        // when the goal itself is directly valid without unproven assumptions:
+        //  - literal `true`,
+        //  - reflexive equality `a == b` where `a` and `b` are structurally equal,
+        //  - an already-available local or global hypothesis proposition.
+        // Restating an arbitrary or false goal (`exact false`, `exact (0 == 1)`,
+        // `exact (x > 0)` without a matching hypothesis) MUST be rejected.
         if expr_structural_equal(proof, &goal_prop, &mut HashMap::new()) {
-            self.state.prove_current_goal()?;
-            return Ok(());
+            let is_directly_valid = match &goal_prop.kind {
+                ExprKind::Literal(lit) => matches!(lit.kind, LiteralKind::Bool(true)),
+                ExprKind::Binary {
+                    op: BinOp::Eq,
+                    left,
+                    right,
+                } => expr_structural_equal(left, right, &mut HashMap::new()),
+                _ => false,
+            };
+            let matches_hypothesis = hypotheses
+                .iter()
+                .chain(self.state.global_hypotheses.iter())
+                .any(|hyp| {
+                    expr_structural_equal(&hyp.proposition, &goal_prop, &mut HashMap::new())
+                });
+            if is_directly_valid || matches_hypothesis {
+                self.state.prove_current_goal()?;
+                return Ok(());
+            }
         }
 
         Err(TacticError::Failed(
@@ -4841,8 +4868,70 @@ impl TacticEvaluator {
             }
 
             ExprKind::Binary { op, left, right } => {
-                let z3_left = Self::translate_expr_to_z3(left, var_map)?;
-                let z3_right = Self::translate_expr_to_z3(right, var_map)?;
+                // Helper: if `e` is a bare non-constant identifier not yet in `var_map`,
+                // return its name so boolean/typed operators can declare it with the
+                // matching Z3 sort instead of defaulting to Int and triggering SortDiffers.
+                fn fresh_var_name(
+                    e: &Expr,
+                    var_map: &HashMap<Text, z3::ast::Dynamic>,
+                ) -> Option<Text> {
+                    if let ExprKind::Path(path) = &e.kind {
+                        let name = if let Some(ident) = path.as_ident() {
+                            Text::from(ident.as_str())
+                        } else {
+                            return None;
+                        };
+                        if name.as_str() != "true"
+                            && name.as_str() != "false"
+                            && !var_map.contains_key(&name)
+                        {
+                            return Some(name);
+                        }
+                    }
+                    None
+                }
+
+                // For boolean connectives, declare fresh path operands as Bool.
+                if matches!(op, BinOp::And | BinOp::Or | BinOp::Imply | BinOp::Iff) {
+                    for side in [left.as_ref(), right.as_ref()] {
+                        if let Some(name) = fresh_var_name(side, var_map) {
+                            let bvar = Bool::new_const(name.as_str());
+                            var_map.insert(name, Dynamic::from_ast(&bvar));
+                        }
+                    }
+                }
+
+                let (z3_left, z3_right) = if matches!(op, BinOp::Eq | BinOp::Ne) {
+                    if let Some(lname) = fresh_var_name(left, var_map)
+                        && fresh_var_name(right, var_map).is_none()
+                    {
+                        let r = Self::translate_expr_to_z3(right, var_map)?;
+                        if r.as_bool().is_some() {
+                            let bvar = Bool::new_const(lname.as_str());
+                            var_map.insert(lname, Dynamic::from_ast(&bvar));
+                        }
+                        let l = Self::translate_expr_to_z3(left, var_map)?;
+                        (l, r)
+                    } else if let Some(rname) = fresh_var_name(right, var_map)
+                        && fresh_var_name(left, var_map).is_none()
+                    {
+                        let l = Self::translate_expr_to_z3(left, var_map)?;
+                        if l.as_bool().is_some() {
+                            let bvar = Bool::new_const(rname.as_str());
+                            var_map.insert(rname, Dynamic::from_ast(&bvar));
+                        }
+                        let r = Self::translate_expr_to_z3(right, var_map)?;
+                        (l, r)
+                    } else {
+                        let l = Self::translate_expr_to_z3(left, var_map)?;
+                        let r = Self::translate_expr_to_z3(right, var_map)?;
+                        (l, r)
+                    }
+                } else {
+                    let l = Self::translate_expr_to_z3(left, var_map)?;
+                    let r = Self::translate_expr_to_z3(right, var_map)?;
+                    (l, r)
+                };
 
                 match op {
                     // Logical operators
@@ -4865,9 +4954,19 @@ impl TacticEvaluator {
                         Ok(Dynamic::from_ast(&Bool::or(&[&l, &r])))
                     }
 
-                    // Comparison operators
-                    BinOp::Eq => Ok(Dynamic::from_ast(&z3_left.eq(&z3_right))),
-                    BinOp::Ne => Ok(Dynamic::from_ast(&z3_left.eq(&z3_right).not())),
+                    // Comparison operators (guard against Z3 SortDiffers panic)
+                    BinOp::Eq => {
+                        if z3_left.get_sort() != z3_right.get_sort() {
+                            return Err(Text::from("equality operands have mismatched Z3 sorts"));
+                        }
+                        Ok(Dynamic::from_ast(&z3_left.eq(&z3_right)))
+                    }
+                    BinOp::Ne => {
+                        if z3_left.get_sort() != z3_right.get_sort() {
+                            return Err(Text::from("inequality operands have mismatched Z3 sorts"));
+                        }
+                        Ok(Dynamic::from_ast(&z3_left.eq(&z3_right).not()))
+                    }
                     BinOp::Lt => {
                         let l = z3_left
                             .as_int()
@@ -4952,7 +5051,7 @@ impl TacticEvaluator {
                         Ok(Dynamic::from_ast(&l.rem(&r)))
                     }
 
-                    // Implication (for logical formulas)
+                    // Implication and biconditional (for logical formulas)
                     BinOp::Imply => {
                         let l = z3_left
                             .as_bool()
@@ -4961,6 +5060,15 @@ impl TacticEvaluator {
                             .as_bool()
                             .ok_or_else(|| Text::from("=> requires bool"))?;
                         Ok(Dynamic::from_ast(&l.implies(&r)))
+                    }
+                    BinOp::Iff => {
+                        let l = z3_left
+                            .as_bool()
+                            .ok_or_else(|| Text::from("<=> requires bool"))?;
+                        let r = z3_right
+                            .as_bool()
+                            .ok_or_else(|| Text::from("<=> requires bool"))?;
+                        Ok(Dynamic::from_ast(&l.iff(&r)))
                     }
 
                     _ => Err(Text::from(format!("unsupported binary operator: {:?}", op))),
@@ -4988,6 +5096,54 @@ impl TacticEvaluator {
             }
 
             ExprKind::Paren(inner) => Self::translate_expr_to_z3(inner, var_map),
+
+            ExprKind::Field { expr: base, field } => {
+                // Project a dotted path chain `a.b.c` to a deterministic Z3 scalar
+                // symbol so record-field equations (e.g. `0 + a.v == a.v`) can be
+                // discharged or refuted directly by SMT.
+                fn dotted_field_name(e: &Expr, depth: usize) -> Option<Text> {
+                    if depth > 64 {
+                        return None;
+                    }
+                    match &e.kind {
+                        ExprKind::Paren(inner) => dotted_field_name(inner, depth + 1),
+                        ExprKind::Path(path) => {
+                            let mut parts: List<&str> = List::new();
+                            for seg in path.segments.iter() {
+                                match seg {
+                                    verum_ast::ty::PathSegment::Name(id) => parts.push(id.as_str()),
+                                    verum_ast::ty::PathSegment::SelfValue => parts.push("self"),
+                                    _ => return None,
+                                }
+                            }
+                            if parts.is_empty() {
+                                None
+                            } else {
+                                Some(parts.join("."))
+                            }
+                        }
+                        ExprKind::Field {
+                            expr: inner,
+                            field: f,
+                        } => {
+                            let prefix = dotted_field_name(inner, depth + 1)?;
+                            Some(Text::from(format!("{}.{}", prefix.as_str(), f.as_str())))
+                        }
+                        _ => None,
+                    }
+                }
+                let prefix = dotted_field_name(base, 0)
+                    .ok_or_else(|| Text::from("unsupported field projection base in Z3 translation"))?;
+                let full_name = Text::from(format!("{}.{}", prefix.as_str(), field.as_str()));
+                if let Some(z3_var) = var_map.get(&full_name) {
+                    Ok(z3_var.clone())
+                } else {
+                    let int_var = Int::new_const(full_name.as_str());
+                    let dyn_var = Dynamic::from_ast(&int_var);
+                    var_map.insert(full_name, dyn_var.clone());
+                    Ok(dyn_var)
+                }
+            }
 
             ExprKind::If {
                 condition,
@@ -5065,28 +5221,34 @@ impl TacticEvaluator {
         Ok(())
     }
 
-    /// Apply alternative tactics (try each until one succeeds)
+    /// Apply alternative tactics (try each until one succeeds, restoring state on failure)
     fn apply_alternative(&mut self, tactics: &List<TacticExpr>) -> TacticResult<()> {
+        let snapshot = self.state.clone();
         for tactic in tactics {
             if self.apply_tactic(tactic).is_ok() {
                 return Ok(());
             }
+            self.state = snapshot.clone();
         }
         Err(TacticError::Failed(Text::from("all alternatives failed")))
     }
 
-    /// Try a tactic, continue if it fails
+    /// Try a tactic, restoring state and continuing if it fails
     fn apply_try(&mut self, inner: &Heap<TacticExpr>) -> TacticResult<()> {
-        // Try the tactic, but don't fail if it doesn't work
-        let _ = self.apply_tactic(inner);
+        let snapshot = self.state.clone();
+        if self.apply_tactic(inner).is_err() {
+            self.state = snapshot;
+        }
         Ok(())
     }
 
-    /// Repeat a tactic until it fails
+    /// Repeat a tactic until it fails (rolling back the failing iteration)
     fn apply_repeat(&mut self, inner: &Heap<TacticExpr>) -> TacticResult<()> {
         let max_iterations = self.config.max_repeat_iterations;
         for _ in 0..max_iterations {
+            let snapshot = self.state.clone();
             if self.apply_tactic(inner).is_err() {
+                self.state = snapshot;
                 break;
             }
         }
@@ -5695,17 +5857,57 @@ impl TacticEvaluator {
         self.apply_auto(&List::new())
     }
 
-    /// T1-W: `let name: T = value;` — bind a local name inside the
-    /// current tactic's context so subsequent tactic expressions in
-    /// the same sequence can reference it. The binding is recorded as
-    /// a hypothesis of the current goal; type annotation (if present)
-    /// is accepted but not enforced beyond what the expression's
-    /// own type-inference already does.
+    /// T1-W: `let name: T = value;` — bind a fresh local definition inside the
+    /// current tactic's context so subsequent tactics (`unfold`, `auto`, etc.)
+    /// can reference it via the conservative definitional equality
+    /// `name == value`.
+    ///
+    /// **Soundness**:
+    /// - Never injects `value` itself as an unproven proposition (`let h = false`
+    ///   yields `h == false`, NOT `false`).
+    /// - Rejects self-referential bindings (`let x = x + 1`) and bindings that
+    ///   shadow or constrain any variable/hypothesis already occurring in the
+    ///   current goal or hypotheses (preventing unsound specialization of
+    ///   universally quantified goal variables).
     fn apply_let(&mut self, name: &verum_ast::Ident, value: &Heap<Expr>) -> TacticResult<()> {
+        let binding_name = name.as_str();
+        if expr_mentions_ident(value, binding_name) {
+            return Err(TacticError::Failed(Text::from(format!(
+                "tactic let: binding '{}' cannot reference itself",
+                binding_name
+            ))));
+        }
+
+        {
+            let goal = self.state.current_goal()?;
+            let in_goal = expr_mentions_ident(&goal.proposition, binding_name);
+            let in_local_hyps = goal.hypotheses.iter().any(|h| {
+                h.name.as_str() == binding_name || expr_mentions_ident(&h.proposition, binding_name)
+            });
+            let in_global_hyps = self.state.global_hypotheses.iter().any(|h| {
+                h.name.as_str() == binding_name || expr_mentions_ident(&h.proposition, binding_name)
+            });
+            if in_goal || in_local_hyps || in_global_hyps {
+                return Err(TacticError::Failed(Text::from(format!(
+                    "tactic let: binding '{}' shadows or constrains an existing variable or hypothesis in scope",
+                    binding_name
+                ))));
+            }
+        }
+
+        let def_eq = Expr::new(
+            ExprKind::Binary {
+                op: BinOp::Eq,
+                left: Heap::new(Expr::path(verum_ast::ty::Path::single(name.clone()))),
+                right: value.clone(),
+            },
+            name.span,
+        );
+
         let goal = self.state.current_goal_mut()?;
         goal.hypotheses.push(Hypothesis {
-            name: Text::from(name.as_str()),
-            proposition: value.clone(),
+            name: Text::from(binding_name),
+            proposition: Heap::new(def_eq),
             ty: Maybe::None,
             source: HypothesisSource::Generated,
         });
@@ -5810,6 +6012,146 @@ impl TacticEvaluator {
         };
         Err(TacticError::Failed(msg_text))
     }
+}
+
+/// Conservatively check whether `ident` appears anywhere in `root` using an
+/// explicit bounded worklist (no recursive stack growth). If the structural
+/// node budget is exceeded, conservatively returns `true` so freshness checks
+/// fail closed.
+fn expr_mentions_ident(root: &Expr, ident: &str) -> bool {
+    const MAX_WORKLIST_NODES: usize = 16_384;
+    let mut stack: List<&Expr> = List::new();
+    stack.push(root);
+    let mut visited = 0usize;
+
+    while let Some(expr) = stack.pop() {
+        visited += 1;
+        if visited > MAX_WORKLIST_NODES {
+            return true;
+        }
+        match &expr.kind {
+            ExprKind::Path(path) => {
+                for seg in path.segments.iter() {
+                    if let verum_ast::ty::PathSegment::Name(id) = seg
+                        && id.as_str() == ident
+                    {
+                        return true;
+                    }
+                }
+            }
+            ExprKind::Binary { left, right, .. } => {
+                stack.push(left);
+                stack.push(right);
+            }
+            ExprKind::Unary { expr: inner, .. }
+            | ExprKind::Paren(inner)
+            | ExprKind::Field { expr: inner, .. }
+            | ExprKind::TupleIndex { expr: inner, .. }
+            | ExprKind::Cast { expr: inner, .. }
+            | ExprKind::Try(inner)
+            | ExprKind::Await(inner) => {
+                stack.push(inner);
+            }
+            ExprKind::Call { func, args, .. } => {
+                stack.push(func);
+                for a in args.iter() {
+                    stack.push(a);
+                }
+            }
+            ExprKind::MethodCall { receiver, args, .. } => {
+                stack.push(receiver);
+                for a in args.iter() {
+                    stack.push(a);
+                }
+            }
+            ExprKind::Index { expr: base, index } => {
+                stack.push(base);
+                stack.push(index);
+            }
+            ExprKind::Tuple(elems) => {
+                for el in elems.iter() {
+                    stack.push(el);
+                }
+            }
+            ExprKind::Array(arr) => match arr {
+                verum_ast::expr::ArrayExpr::List(elems) => {
+                    for el in elems.iter() {
+                        stack.push(el);
+                    }
+                }
+                verum_ast::expr::ArrayExpr::Repeat { value, count } => {
+                    stack.push(value);
+                    stack.push(count);
+                }
+            },
+            ExprKind::Record { fields, base, .. } => {
+                for f in fields.iter() {
+                    if let Maybe::Some(v) = &f.value {
+                        stack.push(v);
+                    } else if f.name.as_str() == ident {
+                        return true;
+                    }
+                }
+                if let Maybe::Some(b) = base {
+                    stack.push(b);
+                }
+            }
+            ExprKind::Forall { bindings, body } | ExprKind::Exists { bindings, body } => {
+                for b in bindings.iter() {
+                    if let Maybe::Some(dom) = &b.domain {
+                        stack.push(dom);
+                    }
+                    if let Maybe::Some(guard) = &b.guard {
+                        stack.push(guard);
+                    }
+                }
+                stack.push(body);
+            }
+            ExprKind::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                for c in condition.conditions.iter() {
+                    match c {
+                        verum_ast::expr::ConditionKind::Expr(e) => stack.push(e),
+                        verum_ast::expr::ConditionKind::Let { value, .. } => stack.push(value),
+                    }
+                }
+                if let Maybe::Some(e) = &then_branch.expr {
+                    stack.push(e);
+                }
+                if let Maybe::Some(e) = else_branch {
+                    stack.push(e);
+                }
+            }
+            ExprKind::Block(block) => {
+                for stmt in block.stmts.iter() {
+                    match &stmt.kind {
+                        verum_ast::stmt::StmtKind::Let { value, .. } => {
+                            if let Maybe::Some(v) = value {
+                                stack.push(v);
+                            }
+                        }
+                        verum_ast::stmt::StmtKind::Expr { expr: e, .. } => stack.push(e),
+                        _ => {}
+                    }
+                }
+                if let Maybe::Some(e) = &block.expr {
+                    stack.push(e);
+                }
+            }
+            ExprKind::Literal(_) => {}
+            _ => {
+                // Unrecognized expression form: conservatively fail closed if the
+                // debug representation mentions the identifier token.
+                if format!("{:?}", expr.kind).contains(ident) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Extract the last path-segment name from a callee expression.

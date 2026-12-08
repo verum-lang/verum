@@ -334,12 +334,23 @@ pub struct GodelEncoding {
 
 /// A finite input can encode many zero-valued children. Resource refusal is
 /// distinct from an invalid arity tag or a noncanonical nonzero tail.
+///
+/// Mirrors the bounded-resource syntax-tree decoding invariant for Cantor
+/// Gödel coding (Math-Foundations `StrongAFNT` / `GodelCantor.lean`): every
+/// canonical code decodes uniquely with zero remainder, while resource ceilings
+/// are surfaced distinctly from structural malformation.
 #[derive(Debug, Copy, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum GodelDecodeError {
+    /// Nonzero payload bits remained after decoding the declared number of
+    /// child sub-terms, indicating a noncanonical Cantor-list encoding.
     #[error("nonzero payload remains after the declared children")]
     TrailingPayload,
+    /// Expanding the declared children would exceed the caller-supplied
+    /// `node_limit` budget (enforced prior to child-vector allocation).
     #[error("decoded tree would exceed the node limit")]
     NodeLimit,
+    /// Memory reservation (`try_reserve_exact`) failed while allocating space
+    /// for a node's decoded children.
     #[error("allocation failed while decoding a syntax tree")]
     Allocation,
 }

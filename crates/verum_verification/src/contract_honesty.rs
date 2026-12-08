@@ -26,11 +26,14 @@
 //! cannot cause unbounded stack recursion.
 
 use serde::{Deserialize, Serialize};
-use verum_ast::decl::{AxiomDecl, TheoremDecl};
+use verum_ast::decl::{
+    AxiomDecl, ProofBody, ProofCase, ProofMethod, ProofStep, ProofStepKind, ProofStructure,
+    TacticExpr, TheoremDecl,
+};
 use verum_ast::expr::{BinOp, Expr, ExprKind, UnOp};
 use verum_ast::literal::{Literal, LiteralKind};
 use verum_ast::ty::PathSegment;
-use verum_common::{List, Set, Text};
+use verum_common::{List, Maybe, Set, Text};
 
 use crate::contract::{ContractBinOp, ContractExpr, ContractSpec, ContractUnOp};
 
@@ -210,7 +213,7 @@ pub fn check_ast_contract_honesty(requires: &[Expr], ensures: &[Expr]) -> List<H
         } else {
             non_vacuous_ensures += 1;
             let text = canonicalize_ast(conj, 0);
-            if req_canon.contains(&text) {
+            if req_canon.contains(&text) || ast_disjunct_in_requires(conj, &req_canon, 0) {
                 echoed_ensures += 1;
                 echoed_texts.push(text);
             }
@@ -286,7 +289,7 @@ pub fn check_contract_spec_honesty(spec: &ContractSpec) -> List<HonestyViolation
         } else {
             non_vacuous_ensures += 1;
             let text = canonicalize_contract(conj, 0);
-            if req_canon.contains(&text) {
+            if req_canon.contains(&text) || contract_disjunct_in_requires(conj, &req_canon, 0) {
                 echoed_ensures += 1;
                 echoed_texts.push(text);
             }
@@ -407,6 +410,13 @@ fn decompose_ast_implication(expr: &Expr) -> Option<(&Expr, &Expr)> {
             {
                 return Some((strip_ast_parens(inner, 0), r));
             }
+            if let ExprKind::Unary {
+                op: UnOp::Not,
+                expr: inner,
+            } = &r.kind
+            {
+                return Some((strip_ast_parens(inner, 0), l));
+            }
             None
         }
         _ => None,
@@ -514,6 +524,17 @@ fn ast_is_vacuous_inner(expr: &Expr, depth: usize) -> bool {
         ExprKind::Forall { body, .. } | ExprKind::Exists { body, .. } => {
             ast_is_vacuous_inner(body, depth + 1)
         }
+        ExprKind::If {
+            then_branch,
+            else_branch: Maybe::Some(else_e),
+            ..
+        } if then_branch.stmts.is_empty() => {
+            if let Maybe::Some(then_e) = &then_branch.expr {
+                ast_is_vacuous_inner(then_e, depth + 1) && ast_is_vacuous_inner(else_e, depth + 1)
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -559,8 +580,41 @@ fn ast_is_contradiction_inner(expr: &Expr, depth: usize) -> bool {
                 _ => false,
             }
         }
+        ExprKind::If {
+            then_branch,
+            else_branch: Maybe::Some(else_e),
+            ..
+        } if then_branch.stmts.is_empty() => {
+            if let Maybe::Some(then_e) = &then_branch.expr {
+                ast_is_contradiction_inner(then_e, depth + 1)
+                    && ast_is_contradiction_inner(else_e, depth + 1)
+            } else {
+                false
+            }
+        }
         _ => false,
     }
+}
+
+/// Return `true` iff `expr` is a disjunction `D1 || D2 || ...` where at least
+/// one disjunct is already syntactically present in `req_canon` (so `requires => expr`
+/// holds by propositional weakening regardless of the implementation).
+fn ast_disjunct_in_requires(expr: &Expr, req_canon: &Set<Text>, depth: usize) -> bool {
+    if depth >= MAX_ANALYSIS_DEPTH {
+        return false;
+    }
+    let e = strip_ast_parens(expr, depth);
+    if let ExprKind::Binary {
+        op: BinOp::Or,
+        left,
+        right,
+    } = &e.kind
+    {
+        return ast_disjunct_in_requires(left, req_canon, depth + 1)
+            || ast_disjunct_in_requires(right, req_canon, depth + 1);
+    }
+    let canon = canonicalize_ast(e, depth);
+    req_canon.contains(&canon)
 }
 
 fn ast_is_self_subtraction(expr: &Expr, depth: usize) -> bool {
@@ -1026,6 +1080,10 @@ fn contract_is_vacuous_inner(expr: &ContractExpr, depth: usize) -> bool {
         ContractExpr::Forall(_, body) | ContractExpr::Exists(_, body) => {
             contract_is_vacuous_inner(body, depth + 1)
         }
+        ContractExpr::IfThenElse(_, then_e, else_e) => {
+            contract_is_vacuous_inner(then_e, depth + 1)
+                && contract_is_vacuous_inner(else_e, depth + 1)
+        }
         _ => false,
     }
 }
@@ -1070,8 +1128,31 @@ fn contract_is_contradiction_inner(expr: &ContractExpr, depth: usize) -> bool {
                 _ => false,
             }
         }
+        ContractExpr::IfThenElse(_, then_e, else_e) => {
+            contract_is_contradiction_inner(then_e, depth + 1)
+                && contract_is_contradiction_inner(else_e, depth + 1)
+        }
         _ => false,
     }
+}
+
+/// Return `true` iff a Contract DSL disjunction `D1 || D2 || ...` has any
+/// disjunct already syntactically present in `req_canon`.
+fn contract_disjunct_in_requires(
+    expr: &ContractExpr,
+    req_canon: &Set<Text>,
+    depth: usize,
+) -> bool {
+    if depth >= MAX_ANALYSIS_DEPTH {
+        return false;
+    }
+    let e = strip_contract_parens(expr, depth);
+    if let ContractExpr::BinOp(ContractBinOp::Or, left, right) = e {
+        return contract_disjunct_in_requires(left, req_canon, depth + 1)
+            || contract_disjunct_in_requires(right, req_canon, depth + 1);
+    }
+    let canon = canonicalize_contract(e, depth);
+    req_canon.contains(&canon)
 }
 
 fn contract_is_self_subtraction(expr: &ContractExpr, depth: usize) -> bool {
@@ -1408,4 +1489,359 @@ fn join_texts(items: &List<Text>, sep: &str) -> Text {
         out.push_str(item.as_str());
     }
     out
+}
+
+// =============================================================================
+// Proof-Body Honesty Analyzer (`ARH-005a..d`) — Empty Proofs & Silent Admits
+// =============================================================================
+
+/// Proof-body anti-reward-hacking rule identifier (`ARH-005a..d`).
+///
+/// Kept as a separate enum from [`HonestyRule`] so existing exhaustive matches
+/// on `ARH-001..004` stay source-compatible while callers gain fine-grained
+/// diagnostics for empty `proof {}` blocks, missing proofs, vacuous proof
+/// terms, and nested `admit`/`sorry` leaks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum ProofBodyHonestyRule {
+    /// `ARH-005a`: Theorem declaration carries no `proof` body (`proof: None`).
+    MissingProofBody,
+    /// `ARH-005b`: Empty proof block (`proof {}`), empty tactic sequence
+    /// `Seq([])`, or empty branch (`cases {}`, `focus {}`, empty `ProofCase`).
+    EmptyProofBlock,
+    /// `ARH-005c`: Unchecked `admit` or `sorry` tactic anywhere in the proof body
+    /// (including nested inside `try`, `alt`, `repeat`, `have`, `calc`, `cases`,
+    /// or `by` methods).
+    SilentAdmitOrSorry,
+    /// `ARH-005d`: Bare boolean literal (`true` / `false`) or empty block used as
+    /// a `ProofBody::Term` Curry-Howard witness.
+    VacuousProofTerm,
+}
+
+impl ProofBodyHonestyRule {
+    /// Stable diagnostic code string (`"ARH-005a"`..`"ARH-005d"`).
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::MissingProofBody => "ARH-005a",
+            Self::EmptyProofBlock => "ARH-005b",
+            Self::SilentAdmitOrSorry => "ARH-005c",
+            Self::VacuousProofTerm => "ARH-005d",
+        }
+    }
+
+    /// Stable snake_case diagnostic tag for JSON/audit reports.
+    pub const fn tag(self) -> &'static str {
+        match self {
+            Self::MissingProofBody => "missing_proof_body",
+            Self::EmptyProofBlock => "empty_proof_block",
+            Self::SilentAdmitOrSorry => "silent_admit_or_sorry",
+            Self::VacuousProofTerm => "vacuous_proof_term",
+        }
+    }
+}
+
+/// A single proof-body honesty violation detected on a [`ProofBody`] or [`TheoremDecl`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProofBodyViolation {
+    /// The proof-body rule that fired.
+    pub rule: ProofBodyHonestyRule,
+    /// Human-readable explanation of the violation.
+    pub message: Text,
+    /// Short structural descriptor of the offending construct.
+    pub context: Text,
+}
+
+impl ProofBodyViolation {
+    fn new(
+        rule: ProofBodyHonestyRule,
+        message: impl Into<Text>,
+        context: impl Into<Text>,
+    ) -> Self {
+        Self {
+            rule,
+            message: message.into(),
+            context: context.into(),
+        }
+    }
+}
+
+/// Inspect a [`TheoremDecl`]'s proof body for missing proofs, empty `proof {}`
+/// blocks, vacuous proof terms, and `admit`/`sorry` leaks.
+///
+/// Complements [`check_theorem_honesty`] (which inspects `requires`/`ensures`/
+/// `proposition` for `ARH-001..004`).
+pub fn check_theorem_proof_honesty(decl: &TheoremDecl) -> List<ProofBodyViolation> {
+    match &decl.proof {
+        Maybe::None => {
+            let mut out = List::new();
+            out.push(ProofBodyViolation::new(
+                ProofBodyHonestyRule::MissingProofBody,
+                format!("theorem `{}` has no proof body", decl.name.as_str()),
+                decl.name.name.clone(),
+            ));
+            out
+        }
+        Maybe::Some(body) => check_proof_body_honesty(body),
+    }
+}
+
+/// Inspect a [`ProofBody`] for empty proof blocks, vacuous Curry-Howard terms,
+/// and `admit`/`sorry` leaks using depth-bounded traversal.
+pub fn check_proof_body_honesty(body: &ProofBody) -> List<ProofBodyViolation> {
+    let mut violations = List::new();
+    match body {
+        ProofBody::Term(expr) => {
+            let stripped = strip_ast_parens(expr, 0);
+            match &stripped.kind {
+                ExprKind::Literal(lit) if matches!(lit.kind, LiteralKind::Bool(_)) => {
+                    violations.push(ProofBodyViolation::new(
+                        ProofBodyHonestyRule::VacuousProofTerm,
+                        "proof term is a bare boolean literal rather than a constructive witness",
+                        canonicalize_ast(stripped, 0),
+                    ));
+                }
+                ExprKind::Block(block) if block.stmts.is_empty() && block.expr.is_none() => {
+                    violations.push(ProofBodyViolation::new(
+                        ProofBodyHonestyRule::EmptyProofBlock,
+                        "proof term is an empty block `{}`",
+                        "{}",
+                    ));
+                }
+                _ => {}
+            }
+        }
+        ProofBody::Tactic(tactic) => {
+            inspect_tactic_honesty(tactic, 0, &mut violations);
+        }
+        ProofBody::Structured(structure) => {
+            inspect_proof_structure_honesty(structure, 0, &mut violations);
+        }
+        ProofBody::ByMethod(method) => {
+            inspect_proof_method_honesty(method, 0, &mut violations);
+        }
+    }
+    violations
+}
+
+fn inspect_proof_structure_honesty(
+    structure: &ProofStructure,
+    depth: usize,
+    violations: &mut List<ProofBodyViolation>,
+) {
+    if depth >= MAX_ANALYSIS_DEPTH {
+        return;
+    }
+    if structure.steps.is_empty() && structure.conclusion.is_none() {
+        violations.push(ProofBodyViolation::new(
+            ProofBodyHonestyRule::EmptyProofBlock,
+            "structured `proof {}` block has zero steps and no conclusion tactic",
+            "proof {}",
+        ));
+        return;
+    }
+    for step in structure.steps.iter() {
+        inspect_proof_step_honesty(step, depth + 1, violations);
+    }
+    if let Maybe::Some(conclusion) = &structure.conclusion {
+        inspect_tactic_honesty(conclusion, depth + 1, violations);
+    }
+}
+
+fn inspect_proof_step_honesty(
+    step: &ProofStep,
+    depth: usize,
+    violations: &mut List<ProofBodyViolation>,
+) {
+    if depth >= MAX_ANALYSIS_DEPTH {
+        return;
+    }
+    match &step.kind {
+        ProofStepKind::Have { justification, .. }
+        | ProofStepKind::Show { justification, .. }
+        | ProofStepKind::Suffices { justification, .. } => {
+            inspect_tactic_honesty(justification, depth + 1, violations);
+        }
+        ProofStepKind::Calc(chain) => {
+            if chain.steps.is_empty() {
+                violations.push(ProofBodyViolation::new(
+                    ProofBodyHonestyRule::EmptyProofBlock,
+                    "`calc {}` block contains zero equational steps",
+                    "calc {}",
+                ));
+            }
+            for calc_step in chain.steps.iter() {
+                inspect_tactic_honesty(&calc_step.justification, depth + 1, violations);
+            }
+        }
+        ProofStepKind::Cases { cases, .. } => {
+            if cases.is_empty() {
+                violations.push(ProofBodyViolation::new(
+                    ProofBodyHonestyRule::EmptyProofBlock,
+                    "`cases` proof step has zero branches",
+                    "cases {}",
+                ));
+            }
+            for case in cases.iter() {
+                inspect_proof_case_honesty(case, depth + 1, violations);
+            }
+        }
+        ProofStepKind::Focus { steps, .. } => {
+            if steps.is_empty() {
+                violations.push(ProofBodyViolation::new(
+                    ProofBodyHonestyRule::EmptyProofBlock,
+                    "`focus` proof block has zero steps",
+                    "focus {}",
+                ));
+            }
+            for s in steps.iter() {
+                inspect_proof_step_honesty(s, depth + 1, violations);
+            }
+        }
+        ProofStepKind::Tactic(tactic) => {
+            inspect_tactic_honesty(tactic, depth + 1, violations);
+        }
+        ProofStepKind::Let { .. } | ProofStepKind::Obtain { .. } => {}
+    }
+}
+
+fn inspect_proof_case_honesty(
+    case: &ProofCase,
+    depth: usize,
+    violations: &mut List<ProofBodyViolation>,
+) {
+    if depth >= MAX_ANALYSIS_DEPTH {
+        return;
+    }
+    if case.proof.is_empty() {
+        violations.push(ProofBodyViolation::new(
+            ProofBodyHonestyRule::EmptyProofBlock,
+            "proof case branch has an empty proof body",
+            "case => {}",
+        ));
+        return;
+    }
+    for step in case.proof.iter() {
+        inspect_proof_step_honesty(step, depth + 1, violations);
+    }
+}
+
+fn inspect_proof_method_honesty(
+    method: &ProofMethod,
+    depth: usize,
+    violations: &mut List<ProofBodyViolation>,
+) {
+    if depth >= MAX_ANALYSIS_DEPTH {
+        return;
+    }
+    match method {
+        ProofMethod::Induction { cases, .. }
+        | ProofMethod::Cases { cases, .. }
+        | ProofMethod::StrongInduction { cases, .. }
+        | ProofMethod::WellFoundedInduction { cases, .. } => {
+            if cases.is_empty() {
+                violations.push(ProofBodyViolation::new(
+                    ProofBodyHonestyRule::EmptyProofBlock,
+                    "proof method declares zero cases",
+                    "by method {}",
+                ));
+            }
+            for case in cases.iter() {
+                inspect_proof_case_honesty(case, depth + 1, violations);
+            }
+        }
+        ProofMethod::Contradiction { proof, .. } => {
+            if proof.is_empty() {
+                violations.push(ProofBodyViolation::new(
+                    ProofBodyHonestyRule::EmptyProofBlock,
+                    "proof by contradiction has an empty body",
+                    "by contradiction {}",
+                ));
+            }
+            for step in proof.iter() {
+                inspect_proof_step_honesty(step, depth + 1, violations);
+            }
+        }
+    }
+}
+
+fn inspect_tactic_honesty(
+    tactic: &TacticExpr,
+    depth: usize,
+    violations: &mut List<ProofBodyViolation>,
+) {
+    if depth >= MAX_ANALYSIS_DEPTH {
+        return;
+    }
+    match tactic {
+        TacticExpr::Admit => {
+            violations.push(ProofBodyViolation::new(
+                ProofBodyHonestyRule::SilentAdmitOrSorry,
+                "proof contains `admit`, leaving an unproven hole",
+                "admit",
+            ));
+        }
+        TacticExpr::Sorry => {
+            violations.push(ProofBodyViolation::new(
+                ProofBodyHonestyRule::SilentAdmitOrSorry,
+                "proof contains `sorry`, leaving an unproven hole",
+                "sorry",
+            ));
+        }
+        TacticExpr::Seq(steps) => {
+            if steps.is_empty() {
+                violations.push(ProofBodyViolation::new(
+                    ProofBodyHonestyRule::EmptyProofBlock,
+                    "empty tactic sequence `Seq([])` discharges nothing",
+                    "seq []",
+                ));
+            }
+            for step in steps.iter() {
+                inspect_tactic_honesty(step, depth + 1, violations);
+            }
+        }
+        TacticExpr::Alt(branches) => {
+            if branches.is_empty() {
+                violations.push(ProofBodyViolation::new(
+                    ProofBodyHonestyRule::EmptyProofBlock,
+                    "empty tactic alternation `Alt([])`",
+                    "alt []",
+                ));
+            }
+            for branch in branches.iter() {
+                inspect_tactic_honesty(branch, depth + 1, violations);
+            }
+        }
+        TacticExpr::Try(inner)
+        | TacticExpr::Repeat(inner)
+        | TacticExpr::AllGoals(inner)
+        | TacticExpr::Focus(inner) => {
+            inspect_tactic_honesty(inner, depth + 1, violations);
+        }
+        TacticExpr::TryElse { body, fallback } => {
+            inspect_tactic_honesty(body, depth + 1, violations);
+            inspect_tactic_honesty(fallback, depth + 1, violations);
+        }
+        TacticExpr::Match { arms, .. } => {
+            if arms.is_empty() {
+                violations.push(ProofBodyViolation::new(
+                    ProofBodyHonestyRule::EmptyProofBlock,
+                    "tactic `match` has zero arms",
+                    "match {}",
+                ));
+            }
+            for arm in arms.iter() {
+                inspect_tactic_honesty(&arm.body, depth + 1, violations);
+            }
+        }
+        TacticExpr::If {
+            then_branch,
+            else_branch,
+            ..
+        } => {
+            inspect_tactic_honesty(then_branch, depth + 1, violations);
+            if let Maybe::Some(eb) = else_branch {
+                inspect_tactic_honesty(eb, depth + 1, violations);
+            }
+        }
+        _ => {}
+    }
 }

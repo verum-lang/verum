@@ -321,6 +321,31 @@ pub struct LadderObligation {
     /// CoreTerm, SMT, trivial-decider) take over.
     #[serde(default)]
     pub kernel_recheck_outcome: Option<KernelRecheckOutcome>,
+    /// **Statement-bound `verum_proof` (`verum-native/1`) certificate payload**.
+    /// When present, `Proof` / `Thorough` / `Reliable` / `Certified` /
+    /// `Coherent*` strategies verify statement binding plus dual substitution +
+    /// NbE replay via [`crate::kernel_recheck::KernelRecheck::verify_native_certificate_dual`].
+    #[serde(skip)]
+    pub native_certificate: Option<NativeCertificatePayload>,
+}
+
+/// Statement-bound portable native proof certificate for `verum_proof` dual
+/// replay (`verum-native/1` substitution + NbE consensus).
+#[derive(Debug, Clone)]
+pub struct NativeCertificatePayload {
+    /// Exact expected statement (`cert.claimed_type` MUST equal this).
+    pub statement: verum_kernel::proof_checker::Term,
+    /// Portable native certificate checked by both `proof_checker` and `proof_checker_nbe`.
+    pub certificate: verum_kernel::proof_checker::Certificate,
+}
+
+impl PartialEq for NativeCertificatePayload {
+    fn eq(&self, other: &Self) -> bool {
+        self.statement == other.statement
+            && self.certificate.term == other.certificate.term
+            && self.certificate.claimed_type == other.certificate.claimed_type
+            && self.certificate.metadata == other.certificate.metadata
+    }
 }
 
 /// Pre-computed outcome of a `KernelRecheck::recheck_theorem` call,
@@ -414,6 +439,7 @@ impl PartialEq for LadderObligation {
             && self.ast_assertions == other.ast_assertions
             && self.epsilon_claim == other.epsilon_claim
             && self.kernel_recheck_outcome == other.kernel_recheck_outcome
+            && self.native_certificate == other.native_certificate
         // axiom_registry intentionally excluded — Arc identity is
         // not part of the obligation's structural identity.
     }
@@ -439,7 +465,22 @@ impl LadderObligation {
             ast_assertions: Vec::new(),
             epsilon_claim: None,
             kernel_recheck_outcome: None,
+            native_certificate: None,
         }
+    }
+
+    /// Attach a statement-bound `verum_proof` (`verum-native/1`) certificate for
+    /// dual substitution + NbE kernel replay.
+    pub fn with_native_certificate(
+        mut self,
+        statement: verum_kernel::proof_checker::Term,
+        certificate: verum_kernel::proof_checker::Certificate,
+    ) -> Self {
+        self.native_certificate = Some(NativeCertificatePayload {
+            statement,
+            certificate,
+        });
+        self
     }
 
     /// Attach a pre-computed kernel re-check outcome. When
@@ -735,6 +776,12 @@ impl LadderDispatcher for DefaultLadderDispatcher {
                         },
                     };
                 }
+                // Statement-bound `verum_proof` dual-kernel replay (substitution + NbE).
+                if let Some(verdict) =
+                    dispatch_native_certificate_via_dual_kernel(obligation, LadderStrategy::Proof)
+                {
+                    return verdict;
+                }
                 // Typed kernel re-check requires `core_term` + `expected_type` + `axiom_registry`.
                 if let Some(verdict) = dispatch_proof_via_kernel(obligation, LadderStrategy::Proof)
                 {
@@ -743,11 +790,17 @@ impl LadderDispatcher for DefaultLadderDispatcher {
                 LadderVerdict::DispatchPending {
                     strategy: LadderStrategy::Proof,
                     note: Text::from(
-                        "V1: typed `core_term` + `expected_type` + `axiom_registry` required for kernel re-check",
+                        "V1: typed `core_term` + `expected_type` + `axiom_registry` (or native certificate) required for kernel re-check",
                     ),
                 }
             }
             LadderStrategy::Thorough => {
+                if let Some(verdict) = dispatch_native_certificate_via_dual_kernel(
+                    obligation,
+                    LadderStrategy::Thorough,
+                ) {
+                    return verdict;
+                }
                 if let Some(verdict) =
                     dispatch_proof_via_kernel(obligation, LadderStrategy::Thorough)
                 {
@@ -765,6 +818,12 @@ impl LadderDispatcher for DefaultLadderDispatcher {
                 }
             }
             LadderStrategy::Reliable => {
+                if let Some(verdict) = dispatch_native_certificate_via_dual_kernel(
+                    obligation,
+                    LadderStrategy::Reliable,
+                ) {
+                    return verdict;
+                }
                 if let Some(verdict) =
                     dispatch_proof_via_kernel(obligation, LadderStrategy::Reliable)
                 {
@@ -782,6 +841,12 @@ impl LadderDispatcher for DefaultLadderDispatcher {
                 }
             }
             LadderStrategy::Certified => {
+                if let Some(verdict) = dispatch_native_certificate_via_dual_kernel(
+                    obligation,
+                    LadderStrategy::Certified,
+                ) {
+                    return verdict;
+                }
                 if let Some(verdict) =
                     dispatch_proof_via_kernel(obligation, LadderStrategy::Certified)
                 {
@@ -928,6 +993,36 @@ pub fn trivial_tautology_rule(obligation_text: &str) -> Option<&'static str> {
 // =============================================================================
 // Kernel re-check dispatcher (#113 hardening)
 // =============================================================================
+
+/// Replay a statement-bound `verum_proof` (`verum-native/1`) certificate
+/// through BOTH independent native checkers (Algorithm A: substitution checker,
+/// Algorithm B: NbE checker) via
+/// [`crate::kernel_recheck::KernelRecheck::verify_native_certificate_dual`].
+///
+/// Returns `None` when the obligation carries no `native_certificate` payload.
+pub fn dispatch_native_certificate_via_dual_kernel(
+    obligation: &LadderObligation,
+    strategy: LadderStrategy,
+) -> Option<LadderVerdict> {
+    let payload = obligation.native_certificate.as_ref()?;
+    let started = std::time::Instant::now();
+    let outcome = crate::kernel_recheck::KernelRecheck::verify_native_certificate_dual(
+        &payload.statement,
+        &payload.certificate,
+    );
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    match outcome {
+        Ok(()) => Some(LadderVerdict::Closed {
+            strategy,
+            witness: Text::from("verum-native/1: dual substitution+NbE kernel verified"),
+            elapsed_ms,
+        }),
+        Err(err) => Some(LadderVerdict::Open {
+            strategy,
+            reason: Text::from(format!("{}", err)),
+        }),
+    }
+}
 
 /// Route a `Proof`-strategy obligation through the real kernel
 /// re-check when typed payload (`core_term` + `axiom_registry`) is
@@ -1150,6 +1245,16 @@ pub fn dispatch_coherent_via_alpha_epsilon(
     // Must discharge via real kernel re-check (with expected_type) or real
     // SMT solver. Never accepts text-only trivial tautologies on α-side.
     let alpha_outcome = (|| -> Result<Text, Text> {
+        if let Some(verdict) = dispatch_native_certificate_via_dual_kernel(obligation, strategy) {
+            return match verdict {
+                LadderVerdict::Closed { witness, .. } => Ok(witness),
+                LadderVerdict::Open { reason, .. } => Err(reason),
+                LadderVerdict::DispatchPending { note, .. } => Err(note),
+                LadderVerdict::Timeout { budget_ms, .. } => {
+                    Err(Text::from(format!("kernel timed out after {}ms", budget_ms)))
+                }
+            };
+        }
         if let Some(verdict) = dispatch_proof_via_kernel(obligation, strategy) {
             return match verdict {
                 LadderVerdict::Closed { witness, .. } => Ok(witness),

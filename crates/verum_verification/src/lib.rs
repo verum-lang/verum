@@ -157,6 +157,8 @@ pub mod proof_drafting;
 /// CLI batch mode + IDE / TUI integrations.
 pub mod proof_repl;
 pub mod proof_validator;
+/// Model-theoretic discharge of protocol axioms at `implement P for T` sites (`T0989`).
+pub mod protocol_axioms;
 pub mod separation_logic;
 pub mod ssa;
 pub mod subsumption;
@@ -262,9 +264,11 @@ pub use contract::{
     validate_contract,
 };
 pub use contract_honesty::{
-    HonestyRule, HonestyViolation, ast_expr_is_contradiction, ast_expr_is_vacuous_tautology,
-    check_ast_contract_honesty, check_axiom_honesty, check_contract_spec_honesty,
-    check_theorem_honesty, contract_expr_is_contradiction, contract_expr_is_vacuous_tautology,
+    HonestyRule, HonestyViolation, ProofBodyHonestyRule, ProofBodyViolation,
+    ast_expr_is_contradiction, ast_expr_is_vacuous_tautology, check_ast_contract_honesty,
+    check_axiom_honesty, check_contract_spec_honesty, check_proof_body_honesty,
+    check_theorem_honesty, check_theorem_proof_honesty, contract_expr_is_contradiction,
+    contract_expr_is_vacuous_tautology,
 };
 pub use cost::{
     CostModel, CostReport, CostThreshold, DecisionCriteria, VerificationCost, VerificationDecision,
@@ -301,7 +305,7 @@ pub use integration::{
     LabeledVerificationResult, SepLogicVerificationResult, SeparationLogicZ3Verifier,
     SmtIntegration, TypeSystemIntegration, VarSort,
 };
-pub use kernel_recheck::{KernelRecheck, KernelRecheckError};
+pub use kernel_recheck::{KernelRecheck, KernelRecheckError, NativeCertificateError};
 pub use level::{
     ProofLevel, RuntimeLevel, StaticLevel, VerificationConfig, VerificationLevel, VerificationMode,
 };
@@ -377,6 +381,10 @@ pub use passes::{
 pub use proof_validator::{
     CertificateFormat, HypothesisContext, ProofCertificateGenerator, ProofValidator,
     ValidationConfig, ValidationError, ValidationResult,
+};
+pub use protocol_axioms::{
+    ProtocolAxiomOutcome, ProtocolAxiomReport, ProtocolAxiomStatus, verify_impl_protocol_axioms,
+    verify_module_protocol_axioms,
 };
 pub use separation_logic::{
     // Core types

@@ -92,6 +92,32 @@ pub enum KernelRecheckError {
     },
 }
 
+/// Errors surfaced by statement-bound dual-checker replay against `verum_proof`
+/// (`verum-native/1` substitution + NbE consensus).
+#[derive(Debug, Clone, PartialEq, Eq, Error)]
+pub enum NativeCertificateError {
+    /// The certificate's `claimed_type` does not match the caller-supplied
+    /// exact statement (blocks proof-substitution attacks).
+    #[error(
+        "native-certificate: certificate claimed_type does not match the expected statement"
+    )]
+    StatementMismatch,
+    /// Algorithm A (`verum_proof::proof_checker::Certificate::verify`) rejected
+    /// the certificate.
+    #[error("native-certificate: substitution kernel rejected: {detail}")]
+    SubstitutionKernelRejected {
+        /// Kernel diagnostic rendering.
+        detail: Text,
+    },
+    /// Algorithm B (`verum_proof::proof_checker_nbe::verify_certificate`)
+    /// rejected the certificate.
+    #[error("native-certificate: NbE kernel rejected: {detail}")]
+    NbeKernelRejected {
+        /// NbE kernel diagnostic rendering.
+        detail: Text,
+    },
+}
+
 /// Public façade — every verification phase that wants to invoke a
 /// K-rule goes through one of the methods below. The façade is
 /// stateless; it lives as a unit struct so call-sites read like
@@ -306,6 +332,38 @@ impl KernelRecheck {
                 source: err,
             }),
         }
+    }
+
+    /// Statement-bound dual-kernel replay against `verum_proof` (`verum-native/1`).
+    ///
+    /// Enforces three fail-closed checks:
+    /// 1. **Statement binding**: `cert.claimed_type == *statement` so a valid
+    ///    certificate for a different theorem can never discharge `statement`.
+    /// 2. **Algorithm A (substitution kernel)**:
+    ///    `verum_kernel::proof_checker::Certificate::verify`.
+    /// 3. **Algorithm B (NbE kernel)**:
+    ///    `verum_kernel::proof_checker_nbe::verify_certificate`.
+    ///
+    /// Returns `Ok(())` ONLY when statement binding AND both independent native
+    /// checkers agree on acceptance.
+    pub fn verify_native_certificate_dual(
+        statement: &verum_kernel::proof_checker::Term,
+        cert: &verum_kernel::proof_checker::Certificate,
+    ) -> Result<(), NativeCertificateError> {
+        if cert.claimed_type != *statement {
+            return Err(NativeCertificateError::StatementMismatch);
+        }
+        cert.verify().map_err(|e| {
+            NativeCertificateError::SubstitutionKernelRejected {
+                detail: Text::from(format!("{:?}", e)),
+            }
+        })?;
+        verum_kernel::proof_checker_nbe::verify_certificate(cert).map_err(|e| {
+            NativeCertificateError::NbeKernelRejected {
+                detail: Text::from(format!("{:?}", e)),
+            }
+        })?;
+        Ok(())
     }
 
     /// convenience — directly recheck a refinement type

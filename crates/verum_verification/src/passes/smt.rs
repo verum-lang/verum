@@ -16,6 +16,9 @@ use crate::context::VerificationContext;
 use crate::integration::HoareZ3Verifier;
 use crate::kernel_recheck::KernelRecheck;
 use crate::level::VerificationLevel;
+use crate::protocol_axioms::{
+    ProtocolAxiomOutcome, ProtocolAxiomStatus, verify_module_protocol_axioms,
+};
 use crate::vcgen::VCGenerator;
 
 use super::{VerificationError, VerificationPass, VerificationResult};
@@ -37,8 +40,13 @@ pub struct SmtVerificationPass {
     /// this pass constructs; per-function `@verify(thorough)` /
     /// `@verify(certified)` attributes force it regardless. (T0671)
     mandatory_termination: bool,
+    /// Whether `admit`/`sorry` tactics are allowed in protocol axiom proofs
+    /// (fail-closed `false` by default).
+    allow_admits: bool,
     /// Verification results
     results: List<SmtVerificationResult>,
+    /// Protocol axiom obligation outcomes collected across `implement` blocks (`T0989`).
+    protocol_axiom_outcomes: List<ProtocolAxiomOutcome>,
     /// Statistics
     stats: SmtVerificationStats,
 }
@@ -134,9 +142,23 @@ impl SmtVerificationPass {
             timeout_ms: 30000, // 30 second default timeout
             generate_proofs: false,
             mandatory_termination: false,
+            allow_admits: false,
             results: List::new(),
+            protocol_axiom_outcomes: List::new(),
             stats: SmtVerificationStats::default(),
         }
+    }
+
+    /// Configure whether `admit`/`sorry` tactics are permitted during protocol
+    /// axiom verification (fail-closed `false` by default).
+    pub fn with_allow_admits(mut self, allow: bool) -> Self {
+        self.allow_admits = allow;
+        self
+    }
+
+    /// Protocol axiom outcomes from the most recent pass run (`T0989`).
+    pub fn protocol_axiom_outcomes(&self) -> &List<ProtocolAxiomOutcome> {
+        &self.protocol_axiom_outcomes
     }
 
     /// Set verification timeout in milliseconds.
@@ -307,6 +329,15 @@ impl SmtVerificationPass {
             time_ms: start.elapsed().as_millis() as u64,
         }
     }
+
+    fn record_function_result(&mut self, result: SmtVerificationResult) {
+        self.stats.total_vcs += result.vc_count;
+        self.stats.proven += result.proven_count;
+        self.stats.failed += result.failed_count;
+        self.stats.unknown += result.unknown_count;
+        self.stats.total_time_ms += result.time_ms;
+        self.results.push(result);
+    }
 }
 
 impl Default for SmtVerificationPass {
@@ -328,41 +359,87 @@ impl VerificationPass for SmtVerificationPass {
 
         // Reset results
         self.results = List::new();
+        self.protocol_axiom_outcomes = List::new();
         self.stats = SmtVerificationStats::default();
 
         // Every sibling's contract, so call-site precondition
         // obligations fire inside each function body.
         let contract_table = VCGenerator::build_module_contract_table(module);
 
-        // Verify each function in the module
+        // Verify each function and impl method in the module
         for item in module.items.iter() {
-            if let verum_ast::decl::ItemKind::Function(func) = &item.kind {
-                let result = self.verify_function(func, ctx, &smt_context, &contract_table);
-
-                // Update stats
-                self.stats.total_vcs += result.vc_count;
-                self.stats.proven += result.proven_count;
-                self.stats.failed += result.failed_count;
-                self.stats.unknown += result.unknown_count;
-                self.stats.total_time_ms += result.time_ms;
-
-                // Check for failures
-                if result.failed_count > 0 {
-                    // Mark function as having verification failures
-                    for vc_result in result.vc_results.iter() {
-                        if vc_result.status == VCStatus::Invalid {
-                            // Could emit warning/error here
+            match &item.kind {
+                verum_ast::decl::ItemKind::Function(func) => {
+                    let result = self.verify_function(func, ctx, &smt_context, &contract_table);
+                    self.record_function_result(result);
+                }
+                verum_ast::decl::ItemKind::Impl(impl_decl) => {
+                    for impl_item in impl_decl.items.iter() {
+                        if let verum_ast::decl::ImplItemKind::Function(func) = &impl_item.kind {
+                            let result =
+                                self.verify_function(func, ctx, &smt_context, &contract_table);
+                            self.record_function_result(result);
                         }
                     }
                 }
-
-                self.results.push(result);
+                _ => {}
             }
         }
 
+        // Verify protocol axiom obligations at every `implement P for T` site (T0989).
+        // Protocol axioms are static model-theoretic laws (never runtime-checked), so
+        // they are always discharged whenever `SmtVerificationPass` runs.
+        let proto_report = verify_module_protocol_axioms(module, self.timeout_ms, self.allow_admits);
+        for outcome in proto_report.outcomes.iter() {
+            let label = Text::from(format!(
+                "implement {} for {} :: axiom {}",
+                outcome.protocol_name.as_str(),
+                outcome.for_type_name.as_str(),
+                outcome.axiom_name.as_str()
+            ));
+            let (status, counterexample) = match &outcome.status {
+                ProtocolAxiomStatus::Discharged { .. } => (VCStatus::Valid, None),
+                ProtocolAxiomStatus::Refuted { reason } => (VCStatus::Invalid, Some(reason.clone())),
+                ProtocolAxiomStatus::DisallowedAdmit { tactic } => (
+                    VCStatus::Invalid,
+                    Some(Text::from(format!(
+                        "protocol axiom proof uses `{}` while allow_admits = false",
+                        tactic.as_str()
+                    ))),
+                ),
+                ProtocolAxiomStatus::UnknownProofClause => (
+                    VCStatus::Invalid,
+                    Some(Text::from(format!(
+                        "`proof {}` names no axiom of protocol `{}`",
+                        outcome.axiom_name.as_str(),
+                        outcome.protocol_name.as_str()
+                    ))),
+                ),
+            };
+            let proven_count = usize::from(status == VCStatus::Valid);
+            let failed_count = usize::from(status == VCStatus::Invalid);
+            let mut vc_results = List::new();
+            vc_results.push(VCVerificationResult {
+                description: label.clone(),
+                status,
+                counterexample,
+                time_ms: 0,
+            });
+            self.record_function_result(SmtVerificationResult {
+                function_name: label,
+                vc_count: 1,
+                proven_count,
+                failed_count,
+                unknown_count: 0,
+                vc_results,
+                time_ms: 0,
+            });
+        }
+        self.protocol_axiom_outcomes = proto_report.outcomes;
+
         let duration = start.elapsed();
 
-        // Determine overall verification level
+        // Determine overall verification level and pass verdict (fail-closed on any failed VC/axiom)
         let level = if self.stats.failed > 0 {
             VerificationLevel::Runtime // Some proofs failed
         } else if self.stats.unknown > 0 {
@@ -371,8 +448,13 @@ impl VerificationPass for SmtVerificationPass {
             VerificationLevel::Proof // All proofs succeeded
         };
 
-        let mut result = VerificationResult::success(level, duration, List::new());
+        let mut result = if self.stats.failed > 0 {
+            VerificationResult::failure(level, duration)
+        } else {
+            VerificationResult::success(level, duration, List::new())
+        };
         result.functions_verified = self.results.len();
+        result.obligations_generated = self.stats.total_vcs;
 
         Ok(result)
     }
