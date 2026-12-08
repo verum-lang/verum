@@ -890,3 +890,77 @@ fn completing_a_carrier_preserves_distinct_protocol_instantiations_once() {
     }).collect();
     assert_eq!(arguments, ["Int", "Float"]);
 }
+
+#[test]
+fn importing_open_blanket_protocol_across_remapped_type_ids_preserves_integrity() {
+    let provider_ast = source("module base.protocols;
+        public type FillerA is { a: Int };
+        public type FillerB is { b: Int };
+        public type From<T> is protocol {
+            fn from(value: T) -> Self;
+        };
+        implement<T> From<T> for T {
+            fn from(value: T) -> T { value }
+        }");
+    let mut first = VbcCodegen::with_config(CodegenConfig::new("base.protocols"));
+    let provider = first.collect_declaration_interface(&[&provider_ast]).unwrap();
+    let provider_from_id = provider
+        .types
+        .iter()
+        .find(|ty| provider.get_string(ty.name).is_some_and(|n| n.ends_with("From")))
+        .expect("provider From descriptor")
+        .id;
+
+    // Consumer imports only `From`, so its local TypeId differs from `provider_from_id`.
+    let consumer_ast = source("module user.app;
+        mount base.protocols.From;
+        public type Wrapper is { x: Int };
+        public fn probe<X: From<Int>>(value: X) -> Wrapper {
+            Wrapper { x: 0 }
+        }");
+    let mut consumer = VbcCodegen::with_config(CodegenConfig::new("user.app"));
+    consumer
+        .import_bootstrap_nominal_dependencies(&[&consumer_ast], &[&provider])
+        .expect("bootstrap import of protocol with open blanket impl must succeed across remapped IDs");
+    let imported = consumer
+        .collect_declaration_interface(&[&consumer_ast])
+        .expect("consumer declaration interface must validate cleanly");
+    let imported_from = imported
+        .types
+        .iter()
+        .find(|ty| imported.get_string(ty.name).is_some_and(|n| n.ends_with("From")))
+        .expect("imported From descriptor");
+    assert_ne!(imported_from.id, provider_from_id, "test must exercise TypeId remapping");
+    assert_eq!(imported_from.blanket_implementations.len(), 1);
+    assert_eq!(
+        imported_from.blanket_implementations[0].protocol.0,
+        imported_from.id.0,
+        "remapped open blanket row must reference the protocol's local TypeId"
+    );
+    verum_vbc::validate::validate_module(&imported).expect("imported module must pass VBC validation");
+
+    // Negative control: a genuinely corrupted archive descriptor where a blanket row
+    // points at a different protocol ID in the same archive must still be refused.
+    let filler_a_id = provider
+        .types
+        .iter()
+        .find(|ty| provider.get_string(ty.name).is_some_and(|n| n.ends_with("FillerA")))
+        .expect("provider FillerA descriptor")
+        .id;
+    let mut corrupted = provider;
+    let corrupt_from = corrupted
+        .types
+        .iter_mut()
+        .find(|ty| ty.id == provider_from_id)
+        .unwrap();
+    corrupt_from.blanket_implementations[0].protocol.0 = filler_a_id.0;
+    let mut rejected = VbcCodegen::with_config(CodegenConfig::new("user.app"));
+    let err = rejected
+        .import_bootstrap_nominal_dependencies(&[&consumer_ast], &[&corrupted])
+        .expect_err("corrupt open blanket protocol ID must be rejected");
+    assert!(
+        err.to_string()
+            .contains("open protocol implementation lacks its declaration, application or unconstrained receiver"),
+        "{err}"
+    );
+}

@@ -640,6 +640,10 @@ impl VbcCodegen {
         for ((owner, source), key) in referenced {
             maps[owner].insert(source.0, target_ids[key].0);
         }
+        let protocol_maps: Vec<HashMap<TypeId, TypeId>> = maps
+            .iter()
+            .map(|remap| remap.iter().map(|(&src, &dst)| (TypeId(src), TypeId(dst))).collect())
+            .collect();
         for key in &selected {
             let (mi, ti) = catalog[key];
             let module = available[mi];
@@ -654,9 +658,6 @@ impl VbcCodegen {
             copy_remapped_data_type_carriers(&module.types[ti], &mut ty, remap);
             for implementation in ty.protocols.iter_mut().chain(&mut ty.blanket_implementations) {
                 implementation.methods = self.import_protocol_slots(module, &module.types[ti], implementation)?;
-                implementation.protocol.0 = *remap
-                    .get(&implementation.protocol.0)
-                    .unwrap_or(&implementation.protocol.0);
                 if let Some(head) = &mut implementation.application {
                     for argument in &mut head.arguments { *argument = tr(argument); }
                 }
@@ -674,13 +675,19 @@ impl VbcCodegen {
                 .origin_module
                 .and_then(|id| module.strings.get(id))
                 .unwrap_or(&module.name);
+            // Keep `implementation.protocol` in the source module's ID space so
+            // `import_archive_type_with_carrier_eligibility` validates `ty`
+            // against its archive-local `ty.id` (e.g. open blanket rows check
+            // `row.protocol.0 == descriptor.id.0`) before translating protocol
+            // IDs into local codegen space through `protocol_maps[mi]`.
             self.import_archive_type_with_carrier_eligibility(
                 &ty,
                 &module.strings,
-                &HashMap::new(),
+                &protocol_maps[mi],
                 Some(owner),
                 Some(carrier_eligible),
             );
+            self.check_source_declaration_error()?;
             if self.source_type_visibility.contains_key(key) {
                 self.bootstrap_local_forwards.insert(Text::from(key.as_str()));
             }

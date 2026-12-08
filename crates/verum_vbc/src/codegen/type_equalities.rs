@@ -459,17 +459,33 @@ impl VbcCodegen {
     pub(super) fn collect_declaration_equalities(
         &self, clause: Maybe<&verum_ast::ty::WhereClause>,
         scope: &std::collections::HashMap<String, u16>,
-        declared_ids: &[crate::types::TypeParamId], output: &mut DeclarationEqualities,
+        declared_ids: &[crate::types::TypeParamId],
+        declaration: &super::formal_parameters::DeclarationTypeScope<'_>,
+        qualify_deferred_protocol: bool,
+        output: &mut DeclarationEqualities,
     ) -> CodegenResult<()> {
         use verum_ast::ty::{TypeBoundKind, WherePredicateKind};
         for predicate in clause.into_iter().flat_map(|clause| &clause.predicates) {
             let WherePredicateKind::Type { ty, bounds } = &predicate.kind else { continue; };
             for bound in bounds {
                 let TypeBoundKind::Equality(target) = &bound.kind else { continue; };
-                let left = self.semantic_formal_type(ty, scope, declared_ids)
+                let mut left = self
+                    .semantic_formal_type_in_declaration(ty, scope, declared_ids, &Default::default(), declaration)
                     .ok_or_else(|| invalid("declared type equality subject has no source declaration"))?;
-                let right = self.semantic_formal_type(target, scope, declared_ids)
+                let mut right = self
+                    .semantic_formal_type_in_declaration(target, scope, declared_ids, &Default::default(), declaration)
                     .ok_or_else(|| invalid("declared type equality target has no source declaration"))?;
+                // A materialized default method's `where Self.Item = ...` belongs
+                // to the declaring protocol's hierarchy, not a homonymous member
+                // from an unrelated protocol implemented on the same receiver.
+                if qualify_deferred_protocol {
+                    if let Some(qualified) = self.deferred_protocol_result(left.clone()) {
+                        left = qualified;
+                    }
+                    if let Some(qualified) = self.deferred_protocol_result(right.clone()) {
+                        right = qualified;
+                    }
+                }
                 output.add(self, left, right)?;
             }
         }

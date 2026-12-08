@@ -593,8 +593,11 @@ impl VbcCodegen {
         let Some(descriptor) = self.type_by_id(receiver) else {
             return false;
         };
-        let (mut scope, shadow) =
-            self.function_generic_param_maps(function, Some(receiver_name), &[]);
+        let (mut scope, shadow) = self.function_generic_param_maps(
+            function,
+            Some(receiver_name),
+            &self.ctx.generic_type_params_ordered,
+        );
         let declared_ids = Self::ordered_generic_param_ids(&scope, &shadow);
         scope.extend(shadow);
 
@@ -630,6 +633,38 @@ impl VbcCodegen {
                     return facts
                         .get(member.as_str())
                         .is_some_and(|actual| actual.contradicts(&required, self));
+                }
+                // Impl-scoped associated bindings (e.g. `implement<T, I: Iterator<Item = T>>
+                // Iterator for WindowsIter<I> { type Item = List<T>; }`) reference impl-only
+                // parameters not in the nominal owner's telescope, so they are omitted from
+                // `descriptor.protocols[*].associated_types` but ARE present in the active
+                // implementation's `current_impl_associated_equalities`. Check them when
+                // `instance` did not already decide a concrete specialization, so rigid
+                // constructor contradictions (e.g. `List<T>` vs `&U`) exclude unreachable
+                // conditional defaults instead of crashing body equality solving.
+                if let Some(actual) = self
+                    .current_impl_associated_equalities
+                    .iter()
+                    .find_map(|(subject, target)| match subject {
+                        TypeRef::AssociatedProjection {
+                            base,
+                            qualifier: None,
+                            assoc,
+                            args,
+                        } if args.is_empty()
+                            && assoc == member.as_str()
+                            && self
+                                .current_impl_receiver
+                                .as_ref()
+                                .is_none_or(|receiver| base.as_ref() == &receiver.ty) =>
+                        {
+                            Some(target)
+                        }
+                        _ => None,
+                    })
+                    && self.declared_types_disjoint(actual, &required)
+                {
+                    return true;
                 }
                 let mut implementations = descriptor
                     .protocols

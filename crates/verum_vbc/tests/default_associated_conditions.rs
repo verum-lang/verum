@@ -405,3 +405,124 @@ fn a_projected_initializer_types_a_sibling_callback_in_a_generic_method() {
         .execute_function(entry).unwrap();
     assert_eq!(value.try_as_i64(), Some(27));
 }
+
+#[test]
+fn impl_scoped_associated_binding_excludes_contradicted_default_and_keeps_compatible_one() {
+    let ast = Parser::new(r#"
+        module impl_scope_defaults;
+        type Bundle<T> is { item: T };
+        type Source is protocol {
+            type Item;
+            fn next_item(&self) -> Self.Item;
+            fn ref_only<U>(&self) -> Bool where Self.Item = &U { true }
+            fn bundle_only<U>(&self) -> Bool where Self.Item = Bundle<U> { true }
+            fn always_ok(&self) -> Bool { true }
+        };
+        type Window<I> is { inner: I };
+        implement<T, I: Source<Item = T>> Source for Window<I> {
+            type Item = Bundle<T>;
+            fn next_item(&self) -> Bundle<T> { Bundle { item: self.inner.next_item() } }
+        }
+        type UnitSrc is { v: Int };
+        implement Source for UnitSrc {
+            type Item = Int;
+            fn next_item(&self) -> Int { self.v }
+        }
+        fn main() -> Int {
+            let w = Window { inner: UnitSrc { v: 7 } };
+            if w.bundle_only<Int>() && w.always_ok() { 42 } else { 0 }
+        }
+    "#).parse_module().unwrap();
+    let mut codegen = VbcCodegen::with_config(CodegenConfig::new("impl_scope_defaults"));
+    codegen.collect_unit_declarations(&[&ast]).unwrap();
+    codegen.resolve_pending_imports();
+    codegen.compile_default_methods_with_policy(ItemFailurePolicy::Strict).unwrap();
+    codegen.compile_unit_items(&[&ast], ItemFailurePolicy::Strict).unwrap();
+    let module = codegen.finalize_module_from_state().unwrap();
+    let present = |ty: &str, method: &str| {
+        let name = format!("{ty}.{method}");
+        module.functions.iter().any(|f| {
+            module
+                .get_string(f.name)
+                .is_some_and(|key| key == name || key.ends_with(&format!(".{name}")))
+        })
+    };
+    assert!(!present("Window", "ref_only"), "Bundle<T> contradicts &U so ref_only must be skipped");
+    assert!(present("Window", "bundle_only"), "Bundle<T> is compatible with Bundle<U> so bundle_only must be kept");
+    assert!(present("Window", "always_ok"));
+    let entry = module.find_function_by_name("impl_scope_defaults.main").unwrap();
+    let value = verum_vbc::interpreter::Interpreter::new(std::sync::Arc::new(module))
+        .execute_function(entry)
+        .unwrap();
+    assert_eq!(value.try_as_i64(), Some(42));
+}
+
+#[test]
+fn cross_module_blanket_default_preserves_impl_module_associated_bounds() {
+    // Module `proto_mod` defines `Base` and blanket `BaseExt.run` (which calls `self.step()`).
+    // `Stream` is NOT in scope in `proto_mod`; it is only declared in `impl_mod`.
+    // Materializing `BaseExt.run` for `implement<A, S: Stream<Item = A>, C: Sink<A>> Base for Collector<S, C>`
+    // must resolve `S: Stream<Item = A>` in `impl_mod`'s lexical scope so `self.step()` infers `A`.
+    let proto_mod = Parser::new(r#"
+        module proto_mod;
+        public type Base is protocol {
+            type Output;
+            fn step(&mut self) -> Self.Output;
+        };
+        public type BaseExt is protocol extends Base {
+            fn run(mut self) -> Self.Output {
+                self.step()
+            }
+        };
+        implement<F: Base> BaseExt for F {}
+    "#).parse_module().unwrap();
+    let impl_mod = Parser::new(r#"
+        module impl_mod;
+        mount proto_mod.{Base, BaseExt};
+        public type Stream is protocol {
+            type Item;
+            fn next_item(&mut self) -> Self.Item;
+        };
+        public type Sink<A> is protocol {
+            fn accept(self, item: A) -> Self;
+        };
+        public type Collector<S: Stream, C> is {
+            stream: S,
+            sink: C,
+        };
+        fn drive<A, S: Stream<Item = A>, C: Sink<A>>(s: &mut S, c: C) -> C {
+            let item: A = s.next_item();
+            c.accept(item)
+        }
+        implement<A, S: Stream<Item = A>, C: Sink<A>> Base for Collector<S, C> {
+            type Output = C;
+            fn step(&mut self) -> C {
+                drive<A, S, C>(&mut self.stream, self.sink)
+            }
+        }
+        public type ConstStream is { v: Int };
+        implement Stream for ConstStream {
+            type Item = Int;
+            fn next_item(&mut self) -> Int { self.v }
+        }
+        public type Acc is { total: Int };
+        implement Sink<Int> for Acc {
+            fn accept(self, item: Int) -> Acc { Acc { total: self.total + item } }
+        }
+        public fn probe() -> Int {
+            let c = Collector { stream: ConstStream { v: 30 }, sink: Acc { total: 12 } };
+            c.run().total
+        }
+    "#).parse_module().unwrap();
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("cross_unit"));
+    cg.collect_owned_unit_declarations(&[("proto_mod", &proto_mod), ("impl_mod", &impl_mod)]).unwrap();
+    cg.resolve_pending_imports();
+    cg.compile_default_methods_with_policy(ItemFailurePolicy::Strict).unwrap();
+    cg.compile_owned_unit_items(&[("proto_mod", &proto_mod), ("impl_mod", &impl_mod)], ItemFailurePolicy::Strict).unwrap();
+    let module = cg.finalize_module_from_state().unwrap();
+    let entry = module.find_function_by_name("impl_mod.probe").unwrap();
+    let value = verum_vbc::interpreter::Interpreter::new(std::sync::Arc::new(module))
+        .execute_function(entry)
+        .unwrap();
+    assert_eq!(value.try_as_i64(), Some(42));
+}

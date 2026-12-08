@@ -4019,7 +4019,10 @@ impl VbcCodegen {
                 // a class that means "never skipped" but IS skipped at one
                 // site is worse than no class at all.
                 if policy == ItemFailurePolicy::Strict || class == SkipClass::Fatal {
-                    return Err(e);
+                    return Err(e.with_context(format!(
+                        "in inherited default {type_name}.{} (receiver {:?})",
+                        default_func.name.name, method.implementation.receiver.ty
+                    )));
                 }
                 tracing::warn!(
                     "[lenient] SKIP default-body {}.{} ({}): {} — runtime calls \
@@ -18853,30 +18856,64 @@ impl VbcCodegen {
         let declared_ids: verum_common::List<_> = caller_generics.values()
             .chain(caller_shadows.values()).copied().map(crate::types::TypeParamId).collect();
         caller_generics.extend(caller_shadows.clone());
-        let mut equalities = if impl_type_name.is_some() {
-            let mut equalities = self.implementation_equalities()?;
+        let empty_impl_substitution = source_substitution::SourceTypeSubstitution::default();
+        // Impl-level generic bounds and where clauses belong to the implementing
+        // module's lexical scope (with no protocol parameter substitution), while
+        // method-level bounds belong to the method's declaring lexical scope
+        // (which for materialized protocol defaults is the protocol's module).
+        let equalities = {
+            let impl_declaration_scope = formal_parameters::DeclarationTypeScope {
+                owner: self.ctx.current_source_module.as_deref().unwrap_or(&self.config.module_name),
+                substitution: &empty_impl_substitution,
+                receiver: self.current_impl_receiver.as_ref(),
+            };
+            let method_declaration_scope = formal_parameters::DeclarationTypeScope {
+                owner: self.lexical_type_scope(),
+                substitution: &self.current_source_substitution,
+                receiver: self.current_impl_receiver.as_ref(),
+            };
+            let mut equalities = if impl_type_name.is_some() {
+                let mut equalities = self.implementation_equalities()?;
+                self.collect_declaration_equalities(
+                    self.current_impl_where_clause.as_ref(), &receiver_generics, &declared_ids,
+                    &impl_declaration_scope, false, &mut equalities,
+                )?;
+                equalities
+            } else {
+                type_equalities::DeclarationEqualities::default()
+            };
             self.collect_declaration_equalities(
-                self.current_impl_where_clause.as_ref(), &receiver_generics, &declared_ids, &mut equalities,
+                func.generic_where_clause.as_ref(), &caller_generics, &declared_ids,
+                &method_declaration_scope, self.current_deferred_impl.is_some(), &mut equalities,
             )?;
             equalities
-        } else {
-            type_equalities::DeclarationEqualities::default()
         };
-        self.collect_declaration_equalities(
-            func.generic_where_clause.as_ref(), &caller_generics, &declared_ids, &mut equalities,
-        )?;
         self.current_type_equalities = equalities;
         let mut bounds = Map::new();
-        if impl_type_name.is_some() {
+        {
+            let impl_declaration_scope = formal_parameters::DeclarationTypeScope {
+                owner: self.ctx.current_source_module.as_deref().unwrap_or(&self.config.module_name),
+                substitution: &empty_impl_substitution,
+                receiver: self.current_impl_receiver.as_ref(),
+            };
+            let method_declaration_scope = formal_parameters::DeclarationTypeScope {
+                owner: self.lexical_type_scope(),
+                substitution: &self.current_source_substitution,
+                receiver: self.current_impl_receiver.as_ref(),
+            };
+            if impl_type_name.is_some() {
+                self.collect_receiver_protocols(
+                    self.current_impl_ast_generics.as_deref().unwrap_or_default(),
+                    self.current_impl_where_clause.as_ref(), &receiver_generics, &declared_ids,
+                    &impl_declaration_scope, &mut bounds, None,
+                );
+            }
             self.collect_receiver_protocols(
-                self.current_impl_ast_generics.as_deref().unwrap_or_default(),
-                self.current_impl_where_clause.as_ref(), &receiver_generics, &declared_ids, &mut bounds, None,
+                &func.generics, func.generic_where_clause.as_ref(), &caller_generics, &declared_ids,
+                &method_declaration_scope, &mut bounds,
+                self.default_method_protocols.contains_key(&func_info.id).then_some(&func_info),
             );
         }
-        self.collect_receiver_protocols(
-            &func.generics, func.generic_where_clause.as_ref(), &caller_generics, &declared_ids, &mut bounds,
-            self.default_method_protocols.contains_key(&func_info.id).then_some(&func_info),
-        );
         self.current_protocol_bounds = bounds;
         self.bind_body_member_equalities()?;
         self.ctx.current_generic_param_ids = caller_generics;
