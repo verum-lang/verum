@@ -3266,3 +3266,122 @@ fn bootstrap_imports_nominal_constructor_and_pass1_direct_inherited_default() {
         .expect("FileDesc(raw) and it.pair_up() must compile cleanly against declaration interface");
     cg.finalize_module_from_state().expect("finalize pkg.darwin");
 }
+
+#[test]
+fn imported_structural_inherited_default_recovers_exact_array_and_tuple_owner_rosters() {
+    use std::collections::HashMap;
+    use verum_vbc::codegen::{FunctionInfo, ItemFailurePolicy};
+    use verum_vbc::module::FunctionId;
+
+    let proto_src = source(
+        "module pkg.protocols;
+         public type Eq is protocol {
+             fn eq(&self, other: &Self) -> Bool;
+             fn ne(&self, other: &Self) -> Bool { !self.eq(other) }
+         };
+         implement<T: Eq, N: meta USize> Eq for [T; N] {
+             fn eq(&self, _other: &[T; N]) -> Bool { true }
+         }
+         implement<A: Eq, B: Eq> Eq for (A, B) {
+             fn eq(&self, _other: &(A, B)) -> Bool { true }
+         }
+         implement<A: Eq, B: Eq, C: Eq> Eq for (A, B, C) {
+             fn eq(&self, _other: &(A, B, C)) -> Bool { true }
+         }",
+    );
+    let consumer_src = source(
+        "module pkg.consumer;
+         mount pkg.protocols.{Eq};
+         public fn use_structural(arr: [Int; 4], pair: (Int, Bool), triple: (Int, Bool, Int)) -> Int {
+             let _ = (arr, pair, triple);
+             1
+         }",
+    );
+    let all = [("pkg.protocols", &proto_src), ("pkg.consumer", &consumer_src)];
+    let mut iface_cg = VbcCodegen::with_config(CodegenConfig::new("pkg"));
+    let interface = iface_cg
+        .collect_owned_declaration_interface(&all)
+        .expect("collect interface with structural Array.ne and Tuple.ne defaults");
+
+    // Seed Stage-1 stubs for every function in `interface`, mirroring
+    // `stdlib_bootstrap::collect_core_declaration_interfaces`, so bootstrap
+    // import exercises `imported_callable_generic_roster` on `Array.ne` and `(_, _).ne`.
+    let mut stubs = HashMap::new();
+    for (idx, func) in interface.functions.iter().enumerate() {
+        let name = interface.get_string(func.name).unwrap_or("");
+        let owner = func
+            .origin_module
+            .and_then(|id| interface.get_string(id))
+            .unwrap_or(&interface.name);
+        let key = verum_vbc::module::qualify_module_name(owner, name);
+        stubs.insert(
+            key,
+            FunctionInfo {
+                id: FunctionId(verum_vbc::stub_ranges::STAGE1_BASE - idx as u32),
+                param_count: func.params.len(),
+                param_names: (0..func.params.len()).map(|i| format!("_arg{i}")).collect(),
+                param_type_names: vec![String::new(); func.params.len()],
+                is_async: false,
+                is_generator: false,
+                contexts: vec![],
+                return_type: None,
+                yield_type: None,
+                intrinsic_name: None,
+                variant_tag: None,
+                parent_type_name: None,
+                variant_payload_types: None,
+                is_partial_pattern: false,
+                takes_self_mut_ref: false,
+                return_type_name: None,
+                return_type_inner: None,
+                is_const: false,
+                is_transparent_wrapper: false,
+                param_closure_return_type_names: vec![],
+                type_param_ids: vec![],
+                explicit_type_param_ids: vec![],
+                callable_signature: None,
+                foreign_declaration: None,
+                has_source_body: true,
+            },
+        );
+    }
+
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.consumer"));
+    cg.import_functions(&stubs);
+    cg.import_owned_bootstrap_nominal_dependencies_with_resolver(
+        &[("pkg.consumer", &consumer_src)],
+        &[&interface],
+        |_| None,
+    )
+    .expect("import structural inherited defaults [T; N].ne, (A, B).ne, (A, B, C).ne");
+    cg.collect_owned_unit_declarations(&[("pkg.consumer", &consumer_src)])
+        .expect("collect consumer declarations");
+    cg.compile_owned_unit_items(&[("pkg.consumer", &consumer_src)], ItemFailurePolicy::Strict)
+        .expect("compile consumer");
+    cg.finalize_module_from_state().expect("finalize consumer");
+
+    // Negative control: clearing the bound slot in the archive breaks ownership
+    // authority and must still reject rather than guessing an implementation.
+    let mut corrupted = interface.clone();
+    for ty in &mut corrupted.types {
+        for row in &mut ty.protocols {
+            for slot in &mut row.methods {
+                *slot = u32::MAX;
+            }
+        }
+    }
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.consumer"));
+    bad_cg.import_functions(&stubs);
+    let err = bad_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[("pkg.consumer", &consumer_src)],
+            &[&corrupted],
+            |_| None,
+        )
+        .and_then(|_| bad_cg.collect_owned_unit_declarations(&[("pkg.consumer", &consumer_src)]))
+        .expect_err("unbound structural default slot must fail owner-roster verification");
+    assert!(
+        err.to_string().contains("selected method requires one exact retained implementation"),
+        "unexpected error: {err}"
+    );
+}

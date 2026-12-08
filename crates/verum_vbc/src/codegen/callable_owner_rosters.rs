@@ -191,6 +191,42 @@ impl VbcCodegen {
                 verum_ast::decl::ImplItemKind::Function(method) if method == source))
             { matches.push(declaration); }
         }
+        if matches.is_empty() {
+            // Inherited protocol default methods (e.g. `Eq.ne` on `[T; N]` or
+            // `(A, B)`) are not written inside `declaration.items`, but
+            // `bind_deferred_protocol_slots` binds this exact `descriptor.id`
+            // into the declaring member's slot on the owning `ProtocolImpl`.
+            let mut seen_defaults = std::collections::HashSet::new();
+            for implementation in &parent.protocols {
+                let Some(carrier) = implementation.source_implementation.as_ref() else {
+                    continue;
+                };
+                if carrier.origin_module() != owner || !seen_defaults.insert(carrier) {
+                    continue;
+                }
+                let Some(protocol) = module.get_type(crate::types::TypeId(implementation.protocol.0))
+                else {
+                    continue;
+                };
+                let binds_default = protocol.variants.iter().any(|member| {
+                    module.strings.get(member.name) == Some(source.name.name.as_str())
+                        && implementation.methods.get(member.tag as usize) == Some(&descriptor.id.0)
+                });
+                if !binds_default {
+                    continue;
+                }
+                let declaration = carrier
+                    .declaration()
+                    .map_err(|_| invalid("malformed implementation authority"))?;
+                if !declaration.items.iter().any(|item| matches!(
+                    &item.kind,
+                    verum_ast::decl::ImplItemKind::Function(method)
+                        if method.name.name == source.name.name
+                )) {
+                    matches.push(declaration);
+                }
+            }
+        }
         if matches.len() != 1 { return Err(invalid("selected method requires one exact retained implementation")); }
         let implementation = matches.pop().unwrap();
         let target = remap.get(&parent_id.0).copied().map(crate::types::TypeId)
