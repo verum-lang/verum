@@ -28,8 +28,15 @@
 module core.term.app.subscription;
 
 mount core.time.{Duration, Instant};
-mount core.async.stream.Stream;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
 mount core.base.memory.Heap;
+
+/// A stream whose emitted messages do not borrow the stream or its poll
+/// context, allowing the application loop to forward them safely to `update`.
+public type AppStream<Msg> is protocol {
+    fn poll_msg_next(@noescape &mut self, @noescape cx: &mut Context) -> Poll<Maybe<Msg>>;
+};
 
 /// External message source that produces `Msg` values into the application
 /// message channel. The runtime spawns a detached task for each subscription
@@ -48,7 +55,7 @@ public type Subscription<Msg> is
     | Interval(Duration, fn() -> Msg)
     | Every(Duration, fn(Instant) -> Msg)
     | Once(Duration, fn() -> Msg)
-    | StreamSub(Heap<dyn Stream<Item = Msg>>)
+    | StreamSub(Heap<dyn AppStream<Msg>>)
     | Batch(List<Subscription<Msg>>);
 
 // =============================================================================
@@ -77,7 +84,7 @@ public fn once<Msg>(delay: Duration, f: fn() -> Msg) -> Subscription<Msg> {
 
 /// Wrap an arbitrary `Stream<Item = Msg>` as a subscription.
 /// The runtime pipes every produced item into the message channel.
-public fn from_stream<Msg>(s: Heap<dyn Stream<Item = Msg>>) -> Subscription<Msg> {
+public fn from_stream<Msg>(s: Heap<dyn AppStream<Msg>>) -> Subscription<Msg> {
     Subscription.StreamSub(s)
 }
 

@@ -29,17 +29,18 @@ module core.term.app.app;
 
 mount core.time.{Duration, Instant};
 mount core.io.IoResult;
-mount core.base.memory.{Heap, replace};
+mount core.base.memory.{Heap, replace, drop};
 mount core.collections.deque.Deque;
+mount core.async.executor.block_on;
 mount core.async.future.Future;
 mount core.async.stream.Stream;
 mount core.async.poll.Poll;
-mount core.async.waker.noop_context;
+mount core.async.waker.{Context, Waker, noop_context};
 
 mount super.super.event.{Event, EventStream};
 mount super.super.render.frame.{Terminal, Frame};
-mount super.command.Command;
-mount super.subscription.Subscription;
+mount super.command.{AppFuture, Command};
+mount super.subscription.{AppStream, Subscription};
 
 // =============================================================================
 // AppMessage — the message envelope observed by the runtime
@@ -67,31 +68,31 @@ public type Model is protocol {
     type Msg;
 
     /// Initial command dispatched on startup.
-    fn init(&self) -> Command<Self.Msg> {
+    fn init(@noescape &self) -> Command<Self.Msg> {
         Command.Noop
     }
 
     /// Update state: `(self, Msg) -> Command`. Must be pure — all side effects
     /// are described by the returned Command.
-    fn update(&mut self, msg: Self.Msg) -> Command<Self.Msg>;
+    fn update(@noescape &mut self, msg: Self.Msg) -> Command<Self.Msg>;
 
     /// Render the UI into the current frame (immediate mode).
-    fn view(&self, frame: &mut Frame);
+    fn view(@noescape &self, @noescape frame: &mut Frame);
 
     /// Map a raw terminal event to a user Msg (or Maybe.None to ignore).
-    fn handle_event(&self, event: Event) -> Maybe<Self.Msg> {
+    fn handle_event(@noescape &self, event: Event) -> Maybe<Self.Msg> {
         Maybe.None
     }
 
     /// External message sources: timers, streams, signals.
     /// Created when the loop starts and dropped when it exits.
-    fn subscriptions(&self) -> Subscription<Self.Msg> {
+    fn subscriptions(@noescape &self) -> Subscription<Self.Msg> {
         Subscription.None
     }
 
     /// Invoked after the event loop exits and before the terminal is restored.
     /// Use this for persistence, final flush, etc.
-    fn on_quit(&mut self) {}
+    fn on_quit(@noescape &mut self) {}
 };
 
 // =============================================================================
@@ -104,17 +105,33 @@ public type Model is protocol {
 /// This is the recommended entry point for `main` functions. If you need to
 /// integrate with other futures, use `run_async` instead.
 public fn run<M: Model>(model: M) -> IoResult<()> {
-    run_async(model)
+    run_loop(model)
 }
 
 /// Drive the Elm loop from async code and return its terminal I/O result.
-public async fn run_async<M: Model>(mut model: M) -> IoResult<()> {
+public async fn run_async<M: Model>(model: M) -> IoResult<()> {
+    run_loop(model)
+}
+
+fn run_loop<M: Model>(mut model: M) -> IoResult<()> {
     let mut terminal = Terminal.new()?;
     terminal.init()?;
     let mut events = EventStream.stdin();
-    let mut active: Deque<AppPlan<M.Msg>> = Deque.new();
-    active.push_back(AppPlan.new(AppWork.Cmd(model.init())));
-    active.push_back(AppPlan.new(AppWork.Sub(model.subscriptions())));
+    let mut active: List<AppPlan<M.Msg>> = List.new();
+    let mut init_ready = Deque.new();
+    init_ready.push_back(0);
+    active.push(AppPlan {
+        nodes: [AppNode { parent: -1, successor: -1, children: 0, work: AppWork.Cmd(model.init()) }],
+        ready: init_ready,
+        complete: false,
+    });
+    let mut sub_ready = Deque.new();
+    sub_ready.push_back(0);
+    active.push(AppPlan {
+        nodes: [AppNode { parent: -1, successor: -1, children: 0, work: AppWork.Sub(model.subscriptions()) }],
+        ready: sub_ready,
+        complete: false,
+    });
     let frame_budget = Duration.from_millis(16);
     let mut quit = false;
     let result: IoResult<()> = loop {
@@ -123,21 +140,32 @@ public async fn run_async<M: Model>(mut model: M) -> IoResult<()> {
         if let Result.Err(error) = terminal.present() { break Result.Err(error); }
 
         let now = Instant.now();
-        let mut messages: List<M.Msg> = List.new();
         let mut pending = active.len();
-        while pending > 0 {
-            if let Maybe.Some(mut plan) = active.pop_front() {
-                if plan.step(now, &mut messages) { quit = true; break; }
-                if !plan.complete { active.push_back(plan); }
+        while pending > 0 && !quit {
+            if !active.is_empty() {
+                let mut plan = active.remove(0);
+                let mut steps = 0;
+                while steps < 64 && !quit {
+                    steps = steps + 1;
+                    match plan.step(now) {
+                        AppStepOutcome.Quit => { quit = true; break; },
+                        AppStepOutcome.Idle => break,
+                        AppStepOutcome.Message(msg) => {
+                            let command = model.update(msg);
+                            if command is Command.Quit { quit = true; break; }
+                            let mut cmd_ready = Deque.new();
+                            cmd_ready.push_back(0);
+                            active.push(AppPlan {
+                                nodes: [AppNode { parent: -1, successor: -1, children: 0, work: AppWork.Cmd(command) }],
+                                ready: cmd_ready,
+                                complete: false,
+                            });
+                        },
+                    }
+                }
+                if !plan.complete { active.push(plan); }
             }
             pending = pending - 1;
-        }
-        if quit { break Result.Ok(()); }
-        messages.reverse();
-        while let Maybe.Some(msg) = messages.pop() {
-            let command = model.update(msg);
-            if command is Command.Quit { quit = true; break; }
-            active.push_back(AppPlan.new(AppWork.Cmd(command)));
         }
         if quit { break Result.Ok(()); }
 
@@ -145,13 +173,22 @@ public async fn run_async<M: Model>(mut model: M) -> IoResult<()> {
             Result.Err(error) => break Result.Err(error),
             Result.Ok(Maybe.None) => {},
             Result.Ok(Maybe.Some(event)) => {
-                if let Event.Key(key) = &event {
-                    if key.is_ctrl_c() { break Result.Ok(()); }
-                }
-                if let Maybe.Some(msg) = model.handle_event(event) {
+                let is_ctrl_c = match &event {
+                    Event.Key(key) => key.is_ctrl_c(),
+                    _ => false,
+                };
+                if is_ctrl_c { break Result.Ok(()); }
+                let maybe_msg = model.handle_event(event);
+                if let Maybe.Some(msg) = maybe_msg {
                     let command = model.update(msg);
                     if command is Command.Quit { break Result.Ok(()); }
-                    active.push_back(AppPlan.new(AppWork.Cmd(command)));
+                    let mut evt_ready = Deque.new();
+                    evt_ready.push_back(0);
+                    active.push(AppPlan {
+                        nodes: [AppNode { parent: -1, successor: -1, children: 0, work: AppWork.Cmd(command) }],
+                        ready: evt_ready,
+                        complete: false,
+                    });
                 }
             },
         }
@@ -161,13 +198,52 @@ public async fn run_async<M: Model>(mut model: M) -> IoResult<()> {
     match result { Result.Err(error) => Result.Err(error), Result.Ok(_) => restored }
 }
 
+type AppStepOutcome<Msg> is
+    | Quit
+    | Message(Msg)
+    | Idle;
+
+type FuturePollResult<Msg> is
+    | Ready(Msg)
+    | Pending(Heap<dyn AppFuture<Msg>>);
+
+type StreamItemPoll<Msg> is
+    | Emit(Msg, Heap<dyn AppStream<Msg>>)
+    | Finished
+    | Parked(Heap<dyn AppStream<Msg>>);
+
+fn poll_app_future<Msg>(@noescape target: &mut dyn AppFuture<Msg>) -> Poll<Msg> {
+    let mut cx = noop_context();
+    target.poll_msg(&mut cx)
+}
+
+fn poll_app_stream<Msg>(@noescape target: &mut dyn AppStream<Msg>) -> Poll<Maybe<Msg>> {
+    let mut cx = noop_context();
+    target.poll_msg_next(&mut cx)
+}
+
+fn poll_future_owned<Msg>(mut future: Heap<dyn AppFuture<Msg>>) -> FuturePollResult<Msg> {
+    match poll_app_future(future.as_mut()) {
+        Poll.Ready(msg) => FuturePollResult.Ready(msg),
+        Poll.Pending => FuturePollResult.Pending(future),
+    }
+}
+
+fn poll_stream_owned<Msg>(mut stream: Heap<dyn AppStream<Msg>>) -> StreamItemPoll<Msg> {
+    match poll_app_stream(stream.as_mut()) {
+        Poll.Ready(Maybe.None) => StreamItemPoll.Finished,
+        Poll.Ready(Maybe.Some(msg)) => StreamItemPoll.Emit(msg, stream),
+        Poll.Pending => StreamItemPoll.Parked(stream),
+    }
+}
+
 // Each command or subscription owns one operation. A group wakes its parent
 // after its last child, and a sequence wakes one successor at a time.
 type AppWork<Msg> is
     | Cmd(Command<Msg>)
     | Sub(Subscription<Msg>)
-    | FutureWork(Heap<dyn Future<Output = Msg>>)
-    | StreamWork(Heap<dyn Stream<Item = Msg>>)
+    | FutureWork(Heap<dyn AppFuture<Msg>>)
+    | StreamWork(Heap<dyn AppStream<Msg>>)
     | Timer(Instant, Duration, fn() -> Msg, Bool)
     | Clock(Instant, Duration, fn(Instant) -> Msg)
     | Idle;
@@ -185,6 +261,10 @@ type AppPlan<Msg> is {
     complete: Bool,
 };
 
+fn requeue_ready(ready: &mut Deque<Int>, parked: List<Int>) {
+    for id in parked { ready.push_back(id); }
+}
+
 implement<Msg> AppPlan<Msg> {
     fn new(work: AppWork<Msg>) -> AppPlan<Msg> {
         let mut ready = Deque.new();
@@ -196,7 +276,11 @@ implement<Msg> AppPlan<Msg> {
         }
     }
 
-    fn add(&mut self, parent: Int, previous: Int, work: AppWork<Msg>) -> Int {
+    fn set_work(@noescape &mut self, id: Int, work: AppWork<Msg>) {
+        drop(replace(&mut self.nodes[id].work, work));
+    }
+
+    fn add(@noescape &mut self, parent: Int, previous: Int, work: AppWork<Msg>) -> Int {
         let id = self.nodes.len();
         self.nodes.push(AppNode { parent: parent, successor: -1, children: 0, work: work });
         if parent >= 0 { self.nodes[parent].children = self.nodes[parent].children + 1; }
@@ -208,7 +292,7 @@ implement<Msg> AppPlan<Msg> {
         id
     }
 
-    fn finish(&mut self, mut id: Int) {
+    fn finish(@noescape &mut self, mut id: Int) {
         loop {
             let next = self.nodes[id].successor;
             if next >= 0 { self.ready.push_back(next); }
@@ -220,7 +304,7 @@ implement<Msg> AppPlan<Msg> {
         }
     }
 
-    fn commands(&mut self, id: Int, children: List<Command<Msg>>, sequential: Bool) {
+    fn commands(@noescape &mut self, id: Int, children: List<Command<Msg>>, sequential: Bool) {
         if children.is_empty() { self.finish(id); return; }
         let mut previous = -1;
         for child in children {
@@ -229,14 +313,13 @@ implement<Msg> AppPlan<Msg> {
         }
     }
 
-    fn subscriptions(&mut self, id: Int, children: List<Subscription<Msg>>) {
+    fn subscriptions(@noescape &mut self, id: Int, children: List<Subscription<Msg>>) {
         if children.is_empty() { self.finish(id); return; }
         for child in children { self.add(id, -1, AppWork.Sub(child)); }
     }
 
-    fn step(&mut self, now: Instant, messages: &mut List<Msg>) -> Bool {
+    fn step(@noescape &mut self, now: Instant) -> AppStepOutcome<Msg> {
         let mut parked: List<Int> = List.new();
-        let mut cx = noop_context();
         let mut count = 0;
         while count < 64 {
             let id = match self.ready.pop_front() {
@@ -248,14 +331,18 @@ implement<Msg> AppPlan<Msg> {
             match work {
                 AppWork.Cmd(command) => match command {
                     Command.Noop => self.finish(id),
-                    Command.Quit => return true,
-                    Command.Perform(f) => { messages.push(f()); self.finish(id); },
+                    Command.Quit => { requeue_ready(&mut self.ready, parked); return AppStepOutcome.Quit; },
+                    Command.Perform(f) => {
+                        self.finish(id);
+                        requeue_ready(&mut self.ready, parked);
+                        return AppStepOutcome.Message(f());
+                    },
                     Command.Async(future) => {
-                        self.nodes[id].work = AppWork.FutureWork(future);
+                        self.set_work(id, AppWork.FutureWork(future));
                         self.ready.push_back(id);
                     },
                     Command.Tick(delay, f) => {
-                        self.nodes[id].work = AppWork.Timer(now, delay, f, false);
+                        self.set_work(id, AppWork.Timer(now, delay, f, false));
                         self.ready.push_back(id);
                     },
                     Command.Sequence(children) => self.commands(id, children, true),
@@ -264,57 +351,79 @@ implement<Msg> AppPlan<Msg> {
                 AppWork.Sub(subscription) => match subscription {
                     Subscription.None => self.finish(id),
                     Subscription.Once(delay, f) => {
-                        self.nodes[id].work = AppWork.Timer(now, delay, f, false);
+                        self.set_work(id, AppWork.Timer(now, delay, f, false));
                         self.ready.push_back(id);
                     },
                     Subscription.Interval(period, f) => {
-                        self.nodes[id].work = AppWork.Timer(now, period, f, true);
+                        self.set_work(id, AppWork.Timer(now, period, f, true));
                         self.ready.push_back(id);
                     },
                     Subscription.Every(period, f) => {
-                        self.nodes[id].work = AppWork.Clock(now, period, f);
+                        self.set_work(id, AppWork.Clock(now, period, f));
                         self.ready.push_back(id);
                     },
                     Subscription.StreamSub(stream) => {
-                        self.nodes[id].work = AppWork.StreamWork(stream);
+                        self.set_work(id, AppWork.StreamWork(stream));
                         self.ready.push_back(id);
                     },
                     Subscription.Batch(children) => self.subscriptions(id, children),
                 },
-                AppWork.FutureWork(mut future) => match future.as_mut().poll(&mut cx) {
-                    Poll.Ready(msg) => { messages.push(msg); self.finish(id); },
-                    Poll.Pending => { self.nodes[id].work = AppWork.FutureWork(future); parked.push(id); },
+                AppWork.FutureWork(future) => match poll_future_owned(future) {
+                    FuturePollResult.Ready(msg) => {
+                        self.finish(id);
+                        requeue_ready(&mut self.ready, parked);
+                        return AppStepOutcome.Message(msg);
+                    },
+                    FuturePollResult.Pending(pending) => {
+                        self.set_work(id, AppWork.FutureWork(pending));
+                        parked.push(id);
+                    },
                 },
-                AppWork.StreamWork(mut stream) => {
-                    match stream.as_mut().poll_next(&mut cx) {
-                        Poll.Ready(Maybe.None) => { self.finish(id); continue; },
-                        Poll.Ready(Maybe.Some(msg)) => messages.push(msg),
-                        Poll.Pending => {},
-                    }
-                    self.nodes[id].work = AppWork.StreamWork(stream);
-                    parked.push(id);
+                AppWork.StreamWork(stream) => match poll_stream_owned(stream) {
+                    StreamItemPoll.Finished => self.finish(id),
+                    StreamItemPoll.Emit(msg, remaining) => {
+                        self.set_work(id, AppWork.StreamWork(remaining));
+                        parked.push(id);
+                        requeue_ready(&mut self.ready, parked);
+                        return AppStepOutcome.Message(msg);
+                    },
+                    StreamItemPoll.Parked(remaining) => {
+                        self.set_work(id, AppWork.StreamWork(remaining));
+                        parked.push(id);
+                    },
                 },
                 AppWork.Timer(started, delay, f, repeat) => {
                     let elapsed = now.duration_since(started).unwrap_or(Duration.zero());
                     if elapsed >= delay {
-                        messages.push(f());
-                        if !repeat { self.finish(id); continue; }
-                        self.nodes[id].work = AppWork.Timer(now, delay, f, repeat);
-                    } else { self.nodes[id].work = AppWork.Timer(started, delay, f, repeat); }
-                    parked.push(id);
+                        if !repeat {
+                            self.finish(id);
+                        } else {
+                            self.set_work(id, AppWork.Timer(now, delay, f, repeat));
+                            parked.push(id);
+                        }
+                        requeue_ready(&mut self.ready, parked);
+                        return AppStepOutcome.Message(f());
+                    } else {
+                        self.set_work(id, AppWork.Timer(started, delay, f, repeat));
+                        parked.push(id);
+                    }
                 },
                 AppWork.Clock(started, period, f) => {
                     let elapsed = now.duration_since(started).unwrap_or(Duration.zero());
                     if elapsed >= period {
-                        messages.push(f(now));
-                        self.nodes[id].work = AppWork.Clock(now, period, f);
-                    } else { self.nodes[id].work = AppWork.Clock(started, period, f); }
-                    parked.push(id);
+                        self.set_work(id, AppWork.Clock(now, period, f));
+                        parked.push(id);
+                        requeue_ready(&mut self.ready, parked);
+                        return AppStepOutcome.Message(f(now));
+                    } else {
+                        self.set_work(id, AppWork.Clock(started, period, f));
+                        parked.push(id);
+                    }
                 },
                 AppWork.Idle => {},
             }
         }
-        for id in parked { self.ready.push_back(id); }
-        false
+        requeue_ready(&mut self.ready, parked);
+        AppStepOutcome.Idle
     }
 }

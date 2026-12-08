@@ -21,8 +21,9 @@ public module accessibility;
 
 // Re-exports
 public mount .app.{Model, AppMessage, run, run_async};
-public mount .command.{Command, none, perform, task, batch, sequence, tick, quit};
+public mount .command.{AppFuture, Command, none, perform, task, batch, sequence, tick, quit};
 public mount .subscription.{
+    AppStream,
     Subscription,
     none as sub_none,
     interval, every, once,

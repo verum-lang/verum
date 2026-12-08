@@ -29,14 +29,21 @@
 module core.term.app.command;
 
 mount core.time.Duration;
-mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
 mount core.base.memory.Heap;
+
+/// A future whose resolved message does not borrow the future or its poll
+/// context, allowing the application loop to retire the task on completion.
+public type AppFuture<Msg> is protocol {
+    fn poll_msg(@noescape &mut self, @noescape cx: &mut Context) -> Poll<Msg>;
+};
 
 /// A deferred side effect that produces a `Msg`.
 public type Command<Msg> is
     | Noop
     | Perform(fn() -> Msg)
-    | Async(Heap<dyn Future<Output = Msg>>)
+    | Async(Heap<dyn AppFuture<Msg>>)
     | Batch(List<Command<Msg>>)
     | Sequence(List<Command<Msg>>)
     | Tick(Duration, fn() -> Msg)
@@ -59,7 +66,7 @@ public fn perform<Msg>(f: fn() -> Msg) -> Command<Msg> {
 
 /// Spawn a future on the async runtime. When the future resolves, its output
 /// is routed to `update` as a Msg.
-public fn task<Msg, F: Future<Output = Msg>>(fut: F) -> Command<Msg> {
+public fn task<Msg, F: AppFuture<Msg>>(fut: F) -> Command<Msg> {
     Command.Async(Heap.new(fut))
 }
 
