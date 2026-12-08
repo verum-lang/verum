@@ -1385,7 +1385,7 @@ impl TypeChecker {
             move |base: &Type, assoc: &str| {
                 let assoc_text: Text = assoc.into();
                 let out = checker.read().try_find_associated_type(base, &assoc_text);
-                if std::env::var_os("VERUM_TRACE_PROJ").is_some() {
+                if crate::env_flag_set!("VERUM_TRACE_PROJ") {
                     eprintln!("[proj] {}::{} -> {:?}", base.to_text(), assoc, out.as_ref().map(|t| t.to_text()));
                 }
                 out
@@ -1429,7 +1429,7 @@ impl TypeChecker {
         // Takes `Arc<CoreMetadata>` so production callers (which
         // hold an `Arc` from the pipeline's lazy embedded sidecar)
         // hand off the metadata in O(1) — no 15ms 3MB deep clone.
-        let trace = std::env::var_os("VERUM_TRACE_LOADCOST").is_some();
+        let trace = crate::env_flag_set!("VERUM_TRACE_LOADCOST");
         let t = std::time::Instant::now();
         let mut checker = Self::with_minimal_context();
         if trace {
@@ -1774,7 +1774,7 @@ impl TypeChecker {
     ) -> verum_common::Map<Text, crate::protocol::AssociatedType> {
         let mut out: verum_common::Map<Text, crate::protocol::AssociatedType> =
             verum_common::Map::new();
-        if std::env::var("VERUM_TRACE_ASSOC_BOUNDS").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_ASSOC_BOUNDS") {
             // Entry line, BEFORE any narrowing: a silent trace inside the
             // loop cannot distinguish "no bounds carried" from "this
             // reader never runs". Five layers of this defect have each
@@ -1789,7 +1789,7 @@ impl TypeChecker {
             if assoc.bounds.is_empty() {
                 continue;
             }
-            if std::env::var("VERUM_TRACE_ASSOC_BOUNDS").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_ASSOC_BOUNDS") {
                 eprintln!(
                     "[assoc-read]   {} : {} bound(s)",
                     assoc.name,
@@ -2055,7 +2055,7 @@ impl TypeChecker {
         let declaring_key = self.metadata_registration_key(key, descriptor);
         let key = declaring_key.as_ref().unwrap_or(key);
         let target_ty = parse_descriptor_type_string(target.as_str());
-        if std::env::var("VERUM_TRACE_ALIAS").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_ALIAS") {
             eprintln!(
                 "[alias-trace] lazy register alias '{}' -> '{}' (parsed: {:?})",
                 key, target, target_ty
@@ -3412,7 +3412,7 @@ impl TypeChecker {
             // parameter list for implementations, so the bound
             // `F: fn(I.Item) -> B` that `type_param_fn_bounds` would be
             // built from is not merely unread — it is not there (T0997).
-            if std::env::var("VERUM_TRACE_IMPLLOAD").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_IMPLLOAD") {
                 eprintln!(
                     "[impl-load] for={} proto={} params={} bounds={:?}",
                     impl_desc.target_type,
@@ -4383,7 +4383,7 @@ impl TypeChecker {
                     // then reported nothing when asked with one — an
                     // instrument that is silent for the wrong reason is
                     // worse than none.
-                    if std::env::var("VERUM_TRACE_SCHEME_VARS").is_ok() {
+                    if crate::env_flag_set!("VERUM_TRACE_SCHEME_VARS") {
                         // DEEP enumeration, independent of the collector.
                         // Scanning the Debug text for `TypeVar(` finds every
                         // occurrence wherever it sits, including positions
@@ -4439,7 +4439,7 @@ impl TypeChecker {
                             free
                         );
                     }
-                    if std::env::var("VERUM_TRACE_METHOD_LOOKUP").is_ok() {
+                    if crate::env_flag_set!("VERUM_TRACE_METHOD_LOOKUP") {
                         let p0 = if let crate::ty::Type::Function { params, .. } = &fn_ty {
                             params.first().map(|p| format!("{:?}", p)).unwrap_or_default()
                         } else { String::new() };

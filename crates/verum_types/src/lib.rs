@@ -279,6 +279,29 @@ pub fn ctor_trace_enabled() -> bool {
     *ONCE.get_or_init(|| std::env::var("VERUM_TRACE_CTOR").is_ok())
 }
 
+/// Check whether a process-static diagnostic/trace environment variable is set,
+/// cached once per call site in a lock-free `OnceLock<bool>`.
+///
+/// Eliminates global `ENV_LOCK` contention and linear `environ` scans on hot
+/// type-checking and unification paths across parallel Rayon workers.
+#[macro_export]
+macro_rules! env_flag_set {
+    ($name:literal) => {{
+        static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ONCE.get_or_init(|| std::env::var_os($name).is_some())
+    }};
+}
+
+/// Read a process-static diagnostic/trace environment variable once per call
+/// site into a lock-free `OnceLock<Option<String>>`, returning `Option<&'static str>`.
+#[macro_export]
+macro_rules! env_var_cached {
+    ($name:literal) => {{
+        static ONCE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+        ONCE.get_or_init(|| std::env::var($name).ok()).as_deref()
+    }};
+}
+
 // New features (Spec compliance)
 pub mod affine; // Spec 1.12: Affine type system
 pub mod aliasing; // Spec 4.2.3: Reference aliasing detection
@@ -2070,7 +2093,7 @@ impl TypeError {
         actual: usize,
         span: verum_ast::span::Span,
     ) -> TypeError {
-        if std::env::var("VERUM_TRACE_ARITY").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_ARITY") {
             eprintln!(
                 "[arity] method={method} expected={expected} actual={actual} built at {}",
                 std::panic::Location::caller()
@@ -2277,7 +2300,7 @@ impl TypeError {
                 // LITERAL-SIZED-ALIAS-COERCE-1 oracle: E400s from deep
                 // resolution stacks are hard to attribute — surface the
                 // construction stack on demand.
-                if std::env::var("VERUM_TRACE_E400").is_ok() {
+                if crate::env_flag_set!("VERUM_TRACE_E400") {
                     eprintln!(
                         "[e400] expected='{}' actual='{}'\n{}",
                         expected,

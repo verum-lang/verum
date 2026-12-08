@@ -1275,7 +1275,7 @@ impl TypeChecker {
         // names WHICH one ran: an instrument that can only see one of
         // them reports a fix as inert when it is merely in the other
         // half of the pair.
-        if std::env::var_os("VERUM_TRACE_AFFINE").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_AFFINE") {
             eprintln!("[affine] match walker=CHECK arm-loop, {} arms", arms.len());
         }
         let mut affine_per_arm: Vec<crate::affine::AffineAlternatives> = Vec::new();
@@ -2158,7 +2158,7 @@ impl TypeChecker {
                             {
                                 continue;
                             }
-                            if std::env::var_os("VERUM_TRACE_MISSING_FIELD").is_some() {
+                            if crate::env_flag_set!("VERUM_TRACE_MISSING_FIELD") {
                                 eprintln!(
                                     "[missing-field] {}.{} ({}) omitted in {}",
                                     type_name,
@@ -2373,7 +2373,7 @@ impl TypeChecker {
         // Check literal range before equality can accept an integer coercion.
         self.check_integer_literal_fits(expr, expected)?;
         self.check_value_conversion_obligations(&result.ty, expected, expr.span)?;
-        if std::env::var("VERUM_TRACE_QUALPATH").is_ok()
+        if crate::env_flag_set!("VERUM_TRACE_QUALPATH")
             && matches!(&expr.kind, ExprKind::MethodCall { .. })
         {
             eprintln!(
@@ -5855,7 +5855,7 @@ impl TypeChecker {
         use crate::refinement_evidence::{PathCondition, PathConditionKind};
         let ExprKind::Match { expr: scrutinee, arms } = &expr.kind
             else { unreachable!() };
-        if std::env::var_os("VERUM_TRACE_AFFINE").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_AFFINE") {
             eprintln!("[affine] match walker=SYNTH (infer_match_expr), {} arms", arms.len());
         }
 
@@ -5903,7 +5903,7 @@ impl TypeChecker {
                     if self.dependent_enabled {
                         let is_dependent = self.is_dependent_type(&scrut_ty);
                         if is_dependent {
-                            if std::env::var_os("VERUM_TRACE_AFFINE").is_some() {
+                            if crate::env_flag_set!("VERUM_TRACE_AFFINE") {
                                 eprintln!("[affine] match walker=SYNTH -> DEPENDENT, early return");
                             }
                             self.consume_affine_call_args(std::slice::from_ref(scrutinee), std::slice::from_ref(&binding_ty))?;
@@ -5940,7 +5940,7 @@ impl TypeChecker {
                     let mut writes = MatchPayloadWrites::at_scrutinee(&self.ctx.env);
                     let mut joined_evidence = None;
                     let mut escaping_loans = loans_at_match.clone_for_branch();
-                    if std::env::var_os("VERUM_TRACE_AFFINE").is_some() {
+                    if crate::env_flag_set!("VERUM_TRACE_AFFINE") {
                         eprintln!("[affine] match walker=SYNTH arm-loop, {} arms", arms.len());
                     }
                     let mut affine_per_arm: Vec<crate::affine::AffineAlternatives> = Vec::new();
@@ -7428,7 +7428,7 @@ impl TypeChecker {
         // simply not on that path. An instrument must print on EVERY
         // input it claims to cover, which means it goes BEFORE the
         // branch and names which arm was taken.
-        let trace_callee = std::env::var("VERUM_TRACE_CALLEE").is_ok();
+        let trace_callee = crate::env_flag_set!("VERUM_TRACE_CALLEE");
         if trace_callee {
             let (arm, shown) = match (&effective_func_name, &callee_name) {
                 (Some(r), _) => ("redirect", r.as_str().to_string()),
@@ -8332,7 +8332,7 @@ impl TypeChecker {
         // `contexts` arrived as `None`, and no diagnostic, test or
         // suite could tell that apart from "the caller was fine".
         // One line here answers it in a second (T0935).
-        if std::env::var("VERUM_TRACE_CTXCALL").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_CTXCALL") {
             let callee_name = if let ExprKind::Path(p) = &func.kind {
                 p.segments
                     .last()
@@ -12801,7 +12801,7 @@ impl TypeChecker {
             // The second is the A/B this task needs: "what breaks if it
             // speaks" becomes a list of names rather than an estimate.
             unknown => {
-                if std::env::var_os("VERUM_TRACE_META_FN").is_some()
+                if crate::env_flag_set!("VERUM_TRACE_META_FN")
                     || std::env::var_os("VERUM_STRICT_META_FN").is_some()
                 {
                     eprintln!(

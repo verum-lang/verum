@@ -185,7 +185,7 @@ pub fn get_cached_stdlib_registry() -> Option<ModuleRegistry> {
 /// `ModuleRegistry::register_path_alias(...)` for project-local
 /// overrides; the registry probes user aliases AFTER the canonical
 /// path so this baseline cannot accidentally shadow user choices.
-fn install_canonical_module_aliases(registry: &mut ModuleRegistry) {
+fn install_canonical_module_aliases(registry: &mut ModuleRegistry, target_os: &str) {
     // Semantic shorthand aliases — let user code address well-known
     // modules under intuitive short names without having to memorise
     // their exact submodule path.
@@ -225,15 +225,12 @@ fn install_canonical_module_aliases(registry: &mut ModuleRegistry) {
     // Channel module alias (tests use core.sync.mpsc but it's
     // core.async.channel under the canonical layout).
     registry.register_path_alias("core.sync.mpsc", "core.async.channel");
-    // Platform-dependent thread module: resolve to host platform.
-    let platform_thread: Option<&str> = if cfg!(target_os = "macos") {
-        Some("core.sys.darwin.thread")
-    } else if cfg!(target_os = "linux") {
-        Some("core.sys.linux.thread")
-    } else if cfg!(target_os = "windows") {
-        Some("core.sys.windows.thread")
-    } else {
-        None
+    // Platform-dependent thread module: resolve from the active target OS (never host cfg!).
+    let platform_thread: Option<&str> = match target_os {
+        "macos" | "ios" | "darwin" => Some("core.sys.darwin.thread"),
+        "linux" | "android" => Some("core.sys.linux.thread"),
+        "windows" => Some("core.sys.windows.thread"),
+        _ => None,
     };
     if let Some(canonical) = platform_thread {
         registry.register_path_alias("core.thread", canonical);
@@ -954,7 +951,7 @@ impl<'s> CompilationPipeline<'s> {
             // per-call. This is the single funnel point for all alias
             // decisions (loader + resolver + audit CLI all go through
             // ModuleRegistry::get_by_path_aliased).
-            install_canonical_module_aliases(&mut reg);
+            install_canonical_module_aliases(&mut reg, session.target_config().target_os.as_str());
         }
         // Capture git revision + build time once at pipeline
         // construction so per-meta-eval sites don't fork `git
@@ -1075,7 +1072,7 @@ impl<'s> CompilationPipeline<'s> {
             // MOD-CRIT-1: same alias-install as the user-pipeline path
             // (line ~804). Stdlib bootstrap also benefits from the
             // shared alias map.
-            install_canonical_module_aliases(&mut reg);
+            install_canonical_module_aliases(&mut reg, session.target_config().target_os.as_str());
         }
         let resolver = StdlibModuleResolver::with_target(&config.stdlib_path, session.target_config().clone());
         // Create a shared lazy resolver for on-demand module loading.

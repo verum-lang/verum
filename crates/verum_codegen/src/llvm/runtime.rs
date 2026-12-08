@@ -15713,11 +15713,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
             .or_llvm_err()?;
 
         builder.position_at_end(init_bb);
-        let memset_fn = self.get_or_declare_fn(
-            module,
-            "memset",
-            ptr_type.fn_type(&[ptr_type.into(), i32_type.into(), i64_type.into()], false),
-        );
+        let memset_fn = self.get_or_declare_memset(module)?;
         builder
             .build_call(
                 memset_fn,
@@ -16264,11 +16260,7 @@ impl<'ctx> RuntimeLowering<'ctx> {
 
         // copy + free old
         builder.position_at_end(copy_bb);
-        let memcpy_fn = self.get_or_declare_fn(
-            module,
-            "memcpy",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i64_type.into()], false),
-        );
+        let memcpy_fn = self.get_or_declare_memcpy(module);
         builder
             .build_call(
                 memcpy_fn,

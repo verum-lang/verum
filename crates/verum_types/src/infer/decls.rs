@@ -2142,7 +2142,7 @@ impl TypeChecker {
             return;
         }
         let type_name: verum_common::Text = type_decl.name.name.as_str().into();
-        if std::env::var_os("VERUM_TRACE_DEPAPP").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_DEPAPP") {
             eprintln!(
                 "[depapp] record family {} -> {}",
                 type_name,
@@ -5118,7 +5118,7 @@ impl TypeChecker {
                                     // Record how many ordered vars are impl-level so method-level params
                                     // (e.g., method's own <U>) aren't bound from receiver type args at call time.
                                     func_scheme.impl_var_count = type_param_names.len();
-                                    if std::env::var("VERUM_TRACE_METHOD_LOOKUP").is_ok() { eprintln!("[implvc-set] site=decls.rs:5179 count={}", type_param_names.len()); }
+                                    if crate::env_flag_set!("VERUM_TRACE_METHOD_LOOKUP") { eprintln!("[implvc-set] site=decls.rs:5179 count={}", type_param_names.len()); }
 
                                     publish_domain(&mut func_scheme);
                                     func_scheme.receiver_results = checker.borrowed_parameter_requirements(func, &func_scheme)?;
@@ -5244,7 +5244,7 @@ impl TypeChecker {
                                     method_scheme.impl_var_count = impl_vars_in_for_type.len();
                                     method_scheme.impl_self_type = Some(self_type.clone());
                                     checker.record_inherent_method_declaration(&mut method_scheme, func);
-                                    if std::env::var("VERUM_TRACE_METHOD_LOOKUP").is_ok() { eprintln!("[implvc-set] site=decls.rs:5370 count={}", impl_vars_in_for_type.len()); }
+                                    if crate::env_flag_set!("VERUM_TRACE_METHOD_LOOKUP") { eprintln!("[implvc-set] site=decls.rs:5370 count={}", impl_vars_in_for_type.len()); }
 
                                     // Register in inherent_methods map — guarded ONE
                                     // write-path (T0585 ERROR-14); inherent
@@ -5585,7 +5585,7 @@ impl TypeChecker {
                                 if let Some(declaration) = self.protocol_checker.read().get_protocol(&protocol_identity).and_then(|protocol| protocol.methods.get(&func.name.name)) {
                                     self.attach_protocol_method_requirements(&mut method_scheme, declaration, &resolved_protocol_args, self.current_self_type.as_ref().ok_or_else(|| TypeError::Other("protocol implementation receiver scope is missing".into()))?, func.span)?;
                                 }
-                                if std::env::var("VERUM_TRACE_METHOD_LOOKUP").is_ok() { eprintln!("[implvc-set] site=decls.rs:5671 count={}", impl_vars_in_for_type.len()); }
+                                if crate::env_flag_set!("VERUM_TRACE_METHOD_LOOKUP") { eprintln!("[implvc-set] site=decls.rs:5671 count={}", impl_vars_in_for_type.len()); }
 
                                 // Add type bounds for closure type inference
                                 if !method_type_var_bounds.is_empty() {
@@ -5741,7 +5741,7 @@ impl TypeChecker {
                                 if let Some(declaration) = self.protocol_checker.read().get_protocol(&protocol_identity).and_then(|protocol| protocol.methods.get(&func.name.name)) {
                                     self.attach_protocol_method_requirements(&mut method_scheme, declaration, &resolved_protocol_args, self.current_self_type.as_ref().ok_or_else(|| TypeError::Other("protocol implementation receiver scope is missing".into()))?, func.span)?;
                                 }
-                                if std::env::var("VERUM_TRACE_METHOD_LOOKUP").is_ok() { eprintln!("[implvc-set] site=decls.rs:5802 count={}", impl_vars_in_for_type.len()); }
+                                if crate::env_flag_set!("VERUM_TRACE_METHOD_LOOKUP") { eprintln!("[implvc-set] site=decls.rs:5802 count={}", impl_vars_in_for_type.len()); }
 
                                 // Add type bounds for closure type inference
                                 let (method_clauses, method_equalities) =
@@ -6721,7 +6721,7 @@ impl TypeChecker {
     /// The probe prints on EVERY method, pinned or not, so silence means the
     /// loop was never reached — it cannot be read as "nothing was pinned".
     fn trace_impl_param_pinning(&mut self, owner: &indexmap::IndexMap<Text, Type>, method: &str) {
-        if std::env::var_os("VERUM_TRACE_IMPL_PARAM").is_none() {
+        if !crate::env_flag_set!("VERUM_TRACE_IMPL_PARAM") {
             return;
         }
         for name in owner.keys() {
@@ -6954,7 +6954,7 @@ impl TypeChecker {
         // (an implementation split across blocks, a superprotocol
         // default, a blanket impl, a derived method) are cheaper to
         // measure over core/ than to argue about.
-        if std::env::var("VERUM_TRACE_PROTO_MISSING").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_PROTO_MISSING") {
             let guard = self.protocol_checker.read();
             if let verum_common::Maybe::Some(protocol) = guard.get_protocol(&proto_ident) {
                 let provided: Vec<Text> = impl_decl
@@ -7014,7 +7014,7 @@ impl TypeChecker {
         // (protocol.rs:5015 `register_protocol` keeps it, 7458
         // `get_protocol` returns it) and `function_decl_to_type` turns
         // the implementation's declaration into the same shape.
-        if std::env::var("VERUM_TRACE_PROTO_SIG").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_PROTO_SIG") {
             self.report_protocol_signature_drift(impl_decl, &proto_ident);
         }
 
@@ -7117,7 +7117,7 @@ impl TypeChecker {
             // from. Identity by module path, not by name — a same-named
             // stranger is a standing hazard in this codebase (T0782 counts
             // 136 colliding type names in core/).
-            if std::env::var("VERUM_TRACE_PROTO_ORIGIN").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_PROTO_ORIGIN") {
                 eprintln!(
                     "[proto-origin] {}::{} raw=`{}` protocol_span={:?}",
                     proto_ident.as_str(),
@@ -7253,7 +7253,7 @@ impl TypeChecker {
                 // so "did not know" and "nothing to do" are the same value.
                 // That is this session's own class inside the mechanism, and
                 // the only way to see it is to notice the identity.
-                if std::env::var("VERUM_TRACE_PROTO_SIG_MISS").is_ok()
+                if crate::env_flag_set!("VERUM_TRACE_PROTO_SIG_MISS")
                     && matches!(other, Type::Variant(_))
                     && normalised.to_text() == other.to_text()
                 {
@@ -7567,7 +7567,7 @@ impl TypeChecker {
         if proto_params.contains(ta.as_str()) {
             return None;
         }
-        if std::env::var("VERUM_TRACE_PROTO_SIG_KIND").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_PROTO_SIG_KIND") {
             // The miss-trace fired ZERO times while 49 disagreements were
             // reported, so the thing rendering as `None(Unit) | Some(Int)`
             // is not a `Type::Variant` and never reaches the arm that would

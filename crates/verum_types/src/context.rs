@@ -3556,7 +3556,7 @@ impl TypeContext {
                 .entry(name.clone())
                 .or_insert_with(|| self.type_defs.get(&name).cloned());
         }
-        if let Ok(filter) = std::env::var("VERUM_TRACE_DEFTYPE")
+        if let Some(filter) = crate::env_var_cached!("VERUM_TRACE_DEFTYPE")
             && (filter == "1" || filter == name.as_str())
         {
             eprintln!(
@@ -3660,7 +3660,7 @@ impl TypeContext {
                 .entry(name.clone())
                 .or_insert_with(|| self.type_defs.get(name).cloned());
         }
-        if let Ok(filter) = std::env::var("VERUM_TRACE_DEFTYPE")
+        if let Some(filter) = crate::env_var_cached!("VERUM_TRACE_DEFTYPE")
             && (filter == "1" || filter == name.as_str())
         {
             eprintln!(

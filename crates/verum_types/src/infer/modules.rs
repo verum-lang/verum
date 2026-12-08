@@ -545,7 +545,7 @@ impl TypeChecker {
     /// Name resolution across modules: qualified paths, import disambiguation, re-exports, path resolution in imports — Import Resolution
     pub(super) fn check_import(&mut self, import: &verum_ast::MountDecl) -> Result<()> {
         use verum_ast::MountTreeKind;
-        if std::env::var("VERUM_TRACE_TASK20").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_TASK20") {
             let dbg = match &import.tree.kind {
                 MountTreeKind::Path(p) => format!("Path({:?})", p.segments.len()),
                 MountTreeKind::Nested { prefix, trees } => format!(
@@ -871,7 +871,7 @@ impl TypeChecker {
         path_str: &str,
         has_crate_prefix: bool,
     ) -> Option<(String, String)> {
-        if std::env::var("VERUM_TRACE_TASK20").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_TASK20") {
             eprintln!("[task20] find_inline_module: path='{}' has_crate={}", path_str, has_crate_prefix);
         }
         // Try splitting at each dot from right to left to find the longest matching module
@@ -1167,7 +1167,7 @@ impl TypeChecker {
             return Ok(false);
         }
         let count = self.metadata_name_index()?.type_keys_ending_with(item_name).count();
-        if std::env::var("VERUM_TRACE_TASK21").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_TASK21") {
             eprintln!(
                 "[task21] contested: mod='{}' item='{}' keys_ending={} this_module_seen={}",
                 module_path, item_name, count, seen_this_module,
@@ -1711,7 +1711,7 @@ impl TypeChecker {
         registry: &verum_modules::ModuleRegistry,
     ) -> Result<()> {
         use verum_ast::MountTreeKind;
-        if std::env::var("VERUM_TRACE_TASK20").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_TASK20") {
             let dbg = match &import.tree.kind {
                 MountTreeKind::Path(p) => format!("Path({:?})",
                     p.segments.iter().map(|s| format!("{:?}", s)).collect::<Vec<_>>().join(".")),
@@ -1886,7 +1886,7 @@ impl TypeChecker {
                 // T1006 instrument: which authority knows this path, and under
                 // which spelling? Reading the code answered this wrongly twice,
                 // and the repair built on the second answer measured inert.
-                if std::env::var("VERUM_TRACE_MODNORM").is_ok() {
+                if crate::env_flag_set!("VERUM_TRACE_MODNORM") {
                     let reg_canon = match registry.get_by_path(path_str) {
                         verum_common::Maybe::Some(m) => m.path.to_string(),
                         verum_common::Maybe::None => "-".to_string(),
@@ -2340,7 +2340,7 @@ impl TypeChecker {
         import_span: Option<Span>,
     ) -> Result<()> {
         self.check_analysis_control()?;
-        if std::env::var("VERUM_TRACE_IMPORT").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_IMPORT") {
             eprintln!(
                 "[trace-import] inner entry: module='{}' item='{}' local='{:?}' span={}",
                 module_path.as_str(),
@@ -2430,7 +2430,7 @@ impl TypeChecker {
         // values are published by that declaration's transaction, not by
         // registering the consumer's alias as another nominal type.
 
-        if std::env::var("VERUM_TRACE_IMPORT").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_IMPORT") {
             let in_env = self
                 .ctx
                 .env
@@ -2522,7 +2522,7 @@ impl TypeChecker {
             self.get_module_with_path_aliases(module_path.as_str(), registry)
         {
             let probed_name_text: Text = item_name.to_string().into();
-            if std::env::var("VERUM_TRACE_TASK21").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_TASK21") {
                 eprintln!(
                     "[task21] gate: mod='{}' item='{}' exports_len={} export_hit={} span={} raw_kind={:?}",
                     module_path.as_str(),
@@ -2682,7 +2682,7 @@ impl TypeChecker {
                             true
                         })
                         .unwrap_or(false);
-                    if std::env::var("VERUM_TRACE_TASK21").is_ok() {
+                    if crate::env_flag_set!("VERUM_TRACE_TASK21") {
                         eprintln!(
                             "[task21] gate early-return: mod='{}' item='{}' bound_after={}",
                             module_path.as_str(),
@@ -2723,7 +2723,7 @@ impl TypeChecker {
                         let available_items = probed_module_info.exports.public_export_names();
                         // T0555 module-surface trace: names WHICH of the three
                         // surface sources answered (and with what) before this E401.
-                        if std::env::var("VERUM_TRACE_MODSURFACE").is_ok() {
+                        if crate::env_flag_set!("VERUM_TRACE_MODSURFACE") {
                             eprintln!(
                                 "[modsurface] site=probed-exports module={} item={} surface=probed_module_info.exports count={}",
                                 module_path.as_str(), item_name, available_items.len()
@@ -2902,7 +2902,7 @@ impl TypeChecker {
         register_name: &str,
     ) -> Result<()> {
         use verum_modules::ExportKind;
-        if std::env::var("VERUM_TRACE_TASK20").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_TASK20") {
             eprintln!("[task20] body entry: mod='{}' item='{}'", module_path.as_str(), item_name);
         }
         let _ = (local_name, register_name); // shadow for body
@@ -2991,7 +2991,7 @@ impl TypeChecker {
                                 resolved_module_path.as_str(),
                                 item_name,
                             );
-                            if std::env::var("VERUM_TRACE_TASK20").is_ok() {
+                            if crate::env_flag_set!("VERUM_TRACE_TASK20") {
                                 eprintln!(
                                     "[task20] fallback fire: mod='{}' item='{}' hit={}",
                                     resolved_module_path.as_str(),
@@ -3047,7 +3047,7 @@ impl TypeChecker {
                             // alias — but always bind the result under THIS
                             // level's `register_name`, since that (not
                             // `true_name`) is what the caller asked for.
-                            if std::env::var("VERUM_TRACE_TASK20").is_ok() {
+                            if crate::env_flag_set!("VERUM_TRACE_TASK20") {
                                 eprintln!(
                                     "[task20] registry recurse: mod='{}' item='{}' -> true_name='{}' source='{}'",
                                     resolved_module_path.as_str(),
@@ -3108,7 +3108,7 @@ impl TypeChecker {
                                 s.as_str() != resolved_module_path.as_str() || t.as_str() != item_name
                             })
                         {
-                            if std::env::var("VERUM_TRACE_TASK20").is_ok() {
+                            if crate::env_flag_set!("VERUM_TRACE_TASK20") {
                                 eprintln!(
                                     "[task20] type registry recurse: mod='{}' item='{}' -> true_name='{}' source='{}'",
                                     resolved_module_path.as_str(),
@@ -3391,7 +3391,7 @@ impl TypeChecker {
 
                             // T0555 module-surface trace: names WHICH of the three
                             // surface sources answered (and with what) before this E401.
-                            if std::env::var("VERUM_TRACE_MODSURFACE").is_ok() {
+                            if crate::env_flag_set!("VERUM_TRACE_MODSURFACE") {
                                 eprintln!(
                                     "[modsurface] site=module_info-exports module={} item={} surface=ModuleInfo.exports count={}",
                                     resolved_module_path.as_str(), item_name, available_items.len()
@@ -3649,7 +3649,7 @@ impl TypeChecker {
                 {
                     // T0555 module-surface trace: names WHICH of the three
                     // surface sources answered (and with what) before this E401.
-                    if std::env::var("VERUM_TRACE_MODSURFACE").is_ok() {
+                    if crate::env_flag_set!("VERUM_TRACE_MODSURFACE") {
                         eprintln!(
                             "[modsurface] site=T0528-metadata module={} item={} surface=metadata_known_module_items count={}",
                             module_path.as_str(), item_name, available_items.len()
@@ -3841,7 +3841,7 @@ impl TypeChecker {
                 continue;
             }
             if probe(sp) || sp.strip_prefix("core.").is_some_and(&probe) {
-                if std::env::var("VERUM_TRACE_MOUNTMISS").is_ok() {
+                if crate::env_flag_set!("VERUM_TRACE_MOUNTMISS") {
                     // Named for the DECISION, not the line: this is the
                     // authority that says "treat `<n>` as a module".
                     eprintln!("[mountmiss] module-target {:?} -> {:?} via=metadata-prefix", candidate, sp);
@@ -5652,7 +5652,7 @@ impl TypeChecker {
                         method_scheme.impl_var_count = impl_type_vars.len();
                         method_scheme.impl_self_type = self.current_self_type.clone();
                         self.record_callable_declaration(&mut method_scheme, func);
-                        if std::env::var("VERUM_TRACE_METHOD_LOOKUP").is_ok() { eprintln!("[implvc-set] site=modules.rs:4465 count={}", impl_type_vars.len()); }
+                        if crate::env_flag_set!("VERUM_TRACE_METHOD_LOOKUP") { eprintln!("[implvc-set] site=modules.rs:4465 count={}", impl_type_vars.len()); }
 
                         // CRITICAL: Add type bounds for closure type inference
                         if !method_type_var_bounds.is_empty() {
@@ -6712,15 +6712,24 @@ impl TypeChecker {
                 Work::Enter(mut scope) => {
                     // Relative mounts, declaration identity and cycle detection
                     // belong to the canonical owner, not an alias spelling.
-                    if let Some(module) = self.get_module_with_path_aliases(&scope.owner, registry) {
-                        scope.owner = Text::from(module.path.to_string());
-                        // Reuse this canonical-owner read to retain its exact
-                        // AST. A different lexical AST with the same spelling
-                        // still requires its own ownership boundary.
-                        if matches!(&scope.source, Source::Borrowed(items) if std::ptr::eq(module.ast.items.as_slice(), *items)) {
-                            scope.source = Source::Registered(module);
+                    // Reuse an already-registered module instead of querying the
+                    // module registry and re-formatting `module.path` twice.
+                    let resolved_module = match &scope.source {
+                        Source::Registered(module) => Some(module.clone()),
+                        Source::Borrowed(_) => {
+                            let found = self.get_module_with_path_aliases(&scope.owner, registry);
+                            if let Some(module) = &found {
+                                scope.owner = Text::from(module.path.to_string());
+                                // Reuse this canonical-owner read to retain its exact
+                                // AST. A different lexical AST with the same spelling
+                                // still requires its own ownership boundary.
+                                if matches!(&scope.source, Source::Borrowed(items) if std::ptr::eq(module.ast.items.as_slice(), *items)) {
+                                    scope.source = Source::Registered(module.clone());
+                                }
+                            }
+                            found
                         }
-                    }
+                    };
                     let key = (scope.owner.clone(), scope.name.clone());
                     let entered = if consumer.is_some() && !scope.reject_inaccessible {
                         visited_globs.insert(key)
@@ -6731,8 +6740,7 @@ impl TypeChecker {
 
                     let mut origin = None;
                     if require_exported_source && !scope.allow_local_mounts {
-                        let Some(module) = self.get_module_with_path_aliases(&scope.owner, registry)
-                        else {
+                        let Some(module) = resolved_module else {
                             continue;
                         };
                         let Some(export) = module.exports.get(&scope.name) else {
@@ -6866,9 +6874,10 @@ impl TypeChecker {
                 }
                 Work::Mount { path, name, reject_inaccessible } => {
                     if let Some(module) = self.get_module_with_path_aliases(&path, registry) {
+                        let canonical_owner = Text::from(module.path.to_string());
                         work.push(Work::Enter(Scope {
                             source: Source::Registered(module),
-                            owner: path,
+                            owner: canonical_owner,
                             name,
                             allow_local_mounts: false,
                             reject_inaccessible,
@@ -7025,7 +7034,7 @@ impl TypeChecker {
             // probe below lands on the definer's descriptor in one shot.
             // `leaves_opt` stays bound only for the trace line below.
             let src_opt = reexport_redirect;
-            if std::env::var("VERUM_TRACE_TASK20").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_TASK20") {
                 eprintln!(
                     "[task20] metadata_reexport: mod='{}' item='{}' reexport_key_present={} leaf_count={} true_name_src={:?}",
                     module_path,
@@ -7038,7 +7047,7 @@ impl TypeChecker {
             src_opt.and_then(|(true_name, source_module)| {
                 let qualified = format!("{}.{}", source_module.as_str(), true_name.as_str());
                 let q_hit = metadata.functions.get(&Text::from(qualified.as_str()));
-                if std::env::var("VERUM_TRACE_TASK20").is_ok() {
+                if crate::env_flag_set!("VERUM_TRACE_TASK20") {
                     eprintln!(
                         "[task20] metadata_reexport: qualified='{}' functions_has={}",
                         qualified,
@@ -7121,7 +7130,7 @@ impl TypeChecker {
                         .first()
                         .and_then(|k| metadata.functions.get(*k))
                 });
-            if std::env::var("VERUM_TRACE_TASK21").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_TASK21") {
                 eprintln!(
                     "[task21] onehop probe: mod='{}' item='{}' candidates={} hit={}",
                     module_path,
@@ -7330,7 +7339,7 @@ impl TypeChecker {
         // trailing params — same prefix rule as the AST path in
         // decls.rs. Computed here (under the fd borrow), inserted
         // after the borrow ends.
-        if std::env::var("VERUM_TRACE_TASK21").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_TASK21") {
             let flags: Vec<String> = fd
                 .params
                 .iter()
@@ -9673,7 +9682,7 @@ impl TypeChecker {
         // the DECISION point, the list is empty for such a method and holds the
         // parameter for the identical body in a generic function — so either
         // this loop is not reached here, or it runs on another checker.
-        if std::env::var_os("VERUM_TRACE_AMBIG_FREE").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_AMBIG_FREE") {
             eprintln!(
                 "[ambig-fill] entering func_type_param_vars fill, generics={}",
                 func.generics.len()
@@ -10055,7 +10064,7 @@ impl TypeChecker {
                 *bounded = true;
             }
         }
-        if std::env::var_os("VERUM_TRACE_RIGID").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_RIGID") {
             eprintln!(
                 "[rigid] scope for `{}`: {:?}",
                 func.name.name.as_str(),
@@ -10136,7 +10145,7 @@ impl TypeChecker {
         // main's 14 recorded candidates with it — the spec reported
         // 1 E404 instead of 15).
         let ambiguity_mark = self.pending_ambiguity.len();
-        if std::env::var_os("VERUM_TRACE_VARCOUNTER").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_VARCOUNTER") {
             eprintln!(
                 "[varcounter] fn={} counter={}",
                 func.name.name.as_str(),
@@ -10508,7 +10517,7 @@ impl TypeChecker {
                             span: param.span,
                         });
                     }
-                    if std::env::var_os("VERUM_TRACE_CAPS").is_some() {
+                    if crate::env_flag_set!("VERUM_TRACE_CAPS") {
                         // T0918: what the binding ACTUALLY holds.
                         // Structural, not Display — Display was one of
                         // the two channels under suspicion, and printing
@@ -10944,7 +10953,7 @@ impl TypeChecker {
                 // The graph grows as functions are walked, so a cycle
                 // shows up on the call that closes it; duplicates are
                 // expected and deduped by the reader.
-                if std::env::var("VERUM_TRACE_MUTUAL_REC").is_ok() {
+                if crate::env_flag_set!("VERUM_TRACE_MUTUAL_REC") {
                     if let Err(cycle_err) = self.termination_checker.check_mutual_recursion() {
                         eprintln!("[mutual-rec] {:?}", cycle_err);
                     }
@@ -11246,7 +11255,7 @@ impl TypeChecker {
             // reported "not fully determined by this function" (T0708
             // acceptance; the same E404 read as a protocol-signature
             // defect for days).
-            if std::env::var("VERUM_TRACE_AMBIG").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_AMBIG") {
                 eprintln!(
                     "[ambig] bind={} resolved={} free={:?} fn_params={:?}",
                     bind_name,
@@ -11286,7 +11295,7 @@ impl TypeChecker {
             // this distinguishes the last two — either the declared-parameter
             // list is EMPTY here for an impl method (so the seeding path is not
             // reached), or the decision consults something else entirely.
-            if std::env::var_os("VERUM_TRACE_AMBIG_FREE").is_some() {
+            if crate::env_flag_set!("VERUM_TRACE_AMBIG_FREE") {
                 eprintln!(
                     "[ambig-free] free={} func_type_param_vars={} param_reprs={}",
                     free.len(),
@@ -13579,7 +13588,7 @@ impl TypeChecker {
                 // collisions have been detected and recorded all along
                 // and never read.  Until an emitter consumes them, this
                 // trace is the only way to see the population.
-                if std::env::var("VERUM_TRACE_VARCOLLIDE").is_ok() {
+                if crate::env_flag_set!("VERUM_TRACE_VARCOLLIDE") {
                     eprintln!(
                         "[varcollide] sig={} kept={} dropped={}",
                         sig.as_str(),
@@ -13728,7 +13737,7 @@ impl TypeChecker {
         // the method's impl-level parameter can be bound to them. An
         // empty answer here and a fresh, unbound return variable are the
         // same observation from two ends.
-        let trace = std::env::var("VERUM_TRACE_VARARGS").is_ok();
+        let trace = crate::env_flag_set!("VERUM_TRACE_VARARGS");
         // Step 1: Get variant signature
         let sig = match Self::variant_type_signature(substituted_ty) {
             Some(s) => s,
@@ -14959,7 +14968,7 @@ impl TypeChecker {
                 // binding as itself and is refused with "Pattern expects a
                 // variant type" — and the two registries disagreeing is
                 // the shape that produced A157.
-                if std::env::var("VERUM_TRACE_ALIASEXP").is_ok() {
+                if crate::env_flag_set!("VERUM_TRACE_ALIASEXP") {
                     eprintln!(
                         "[aliasexp] Generic name={} args={} lookup_type={} resolve_alias={}",
                         name.as_str(),
@@ -15014,7 +15023,7 @@ impl TypeChecker {
                 let type_key = self.path_to_string(path);
                 let type_name = type_key.as_str();
 
-                if std::env::var("VERUM_TRACE_ALIASEXP").is_ok() {
+                if crate::env_flag_set!("VERUM_TRACE_ALIASEXP") {
                     eprintln!(
                         "[aliasexp] Named name={} args={} lookup_type={} resolve_alias={}",
                         type_name,
@@ -16107,7 +16116,7 @@ impl TypeChecker {
             // blind — a plausible fix here would be inert, and the
             // next reader would draw the opposite conclusion from that
             // inertness.
-            if std::env::var("VERUM_TRACE_CTORPARAM").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_CTORPARAM") {
                 let params_key: verum_common::Text =
                     format!("__type_params_{}", parent_name).into();
                 let parent_order: Vec<String> =
@@ -16141,7 +16150,7 @@ impl TypeChecker {
         } else {
             let params_key: verum_common::Text =
                 format!("__type_params_{}", parent_name).into();
-            if std::env::var("VERUM_TRACE_CTORPARAM").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_CTORPARAM") {
                 eprintln!(
                     "[ctorparam-else] {}.{} ctor.args={:?} fresh={} parent_params={:?}",
                     parent_name.as_str(),
@@ -17243,7 +17252,7 @@ impl TypeChecker {
         // above it counted the context's OWN registration as a competing
         // user type, so the check was unreachable for every declared
         // context. Four flags, one line, one second (T1027).
-        if std::env::var("VERUM_TRACE_CTXUSE").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_CTXUSE") {
             eprintln!(
                 "[ctxuse] name={} shadowed={} declared={} available={} lenient={}",
                 context_name,
@@ -18344,7 +18353,7 @@ impl TypeChecker {
         // showed no `early-inherent` and no `inherent-resolver` line,
         // and those two trace only their SUCCESS paths — "did not
         // print" was compatible with three different stories.
-        if std::env::var("VERUM_TRACE_MRESOLVE").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_MRESOLVE") {
             // Rendered AND identified. `to_text` prints EVERY variable as
             // `_`, so `Some(_)` is the same picture whether the payload is
             // the caller's `T` or a fresh unrelated var — and telling those
@@ -20904,7 +20913,7 @@ impl TypeChecker {
                 }
             );
         }
-        if std::env::var("VERUM_TRACE_CLAIMANT").is_ok()
+        if crate::env_flag_set!("VERUM_TRACE_CLAIMANT")
             && let Type::Variant(variants) = &recv_ty
         {
             let pc = self.protocol_checker.read();
@@ -24260,7 +24269,7 @@ impl TypeChecker {
         span: Span,
     ) -> Result<Option<InferResult>> {
         let base_bound = self.ctx.env.lookup(segments[0]).is_some();
-        if std::env::var("VERUM_TRACE_QUALPATH").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_QUALPATH") {
             eprintln!(
                 "[qualpath] segments={:?} base_bound={} meta={}",
                 segments,
@@ -24389,14 +24398,14 @@ impl TypeChecker {
                         .find(|(local, _, _)| local.as_str() == item_part)?;
                     let key: verum_common::Text =
                         format!("{}.{}", source_module.as_str(), true_name.as_str()).into();
-                    if std::env::var("VERUM_TRACE_QUALPATH").is_ok() {
+                    if crate::env_flag_set!("VERUM_TRACE_QUALPATH") {
                         eprintln!("[qualpath]   reexport {} -> {}", cand, key);
                     }
                     meta.functions
                         .get(&key)
                         .and_then(|fd| self.scheme_from_function_descriptor(fd, &meta))
                 }));
-            if std::env::var("VERUM_TRACE_QUALPATH").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_QUALPATH") {
                 eprintln!("[qualpath]   cand={} hit={}", cand, scheme.is_some());
                 if let Some(s) = &scheme {
                     eprintln!(

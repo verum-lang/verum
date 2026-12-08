@@ -415,7 +415,7 @@ impl AffineTracker {
     pub fn bind(&mut self, name: impl Into<Text>, ty: Type, span: Span) {
         let name = name.into();
         let resource_kind = self.get_type_resource_kind(&ty);
-        if std::env::var_os("VERUM_TRACE_AFFINE").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_AFFINE") {
             eprintln!(
                 "[affine] bind '{}' kind={:?} ty={}",
                 name, resource_kind, ty
@@ -688,7 +688,7 @@ impl AffineTracker {
     /// Also returns an error if the value is from outer scope and we're in a loop.
     /// Also returns an error if any field has been moved out (partial move).
     pub fn use_value(&mut self, name: &str, span: Span) -> Result<(), TypeError> {
-        if std::env::var_os("VERUM_TRACE_AFFINE").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_AFFINE") {
             eprintln!(
                 "[affine] use '{}' tracked={} consumed={:?}",
                 name,
@@ -970,7 +970,7 @@ impl AffineTracker {
     ///
     /// Allowed for immutable borrows that don't move the value.
     pub fn borrow_value(&mut self, name: &str, _span: Span) -> Result<(), TypeError> {
-        if std::env::var_os("VERUM_TRACE_AFFINE").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_AFFINE") {
             eprintln!(
                 "[affine] borrow '{}' tracked={} consumed={:?}",
                 name,
@@ -1123,7 +1123,7 @@ impl AffineTracker {
         for (store, &moved) in self.replacements.iter_mut().zip(&at.moved_replacements) {
             store.moved = moved;
         }
-        if std::env::var_os("VERUM_TRACE_AFFINE").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_AFFINE") {
             eprintln!("[affine] restore {} states", at.states.len());
         }
         for (name, s) in at.states.iter() {
@@ -1193,7 +1193,7 @@ impl AffineTracker {
             b.moved_fields = moved_fields;
             b.moved_indices = moved_indices;
         }
-        if std::env::var_os("VERUM_TRACE_AFFINE").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_AFFINE") {
             eprintln!(
                 "[affine] merge {} alternatives -> {}",
                 branches.len(),

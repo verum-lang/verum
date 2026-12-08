@@ -37,7 +37,7 @@
 //! check for a deliberate large run.
 
 use std::alloc::{GlobalAlloc, Layout, System};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicUsize, Ordering};
 
 /// Ceiling used when `VERUM_MEMORY_CEILING_GB` is unset.
 ///
@@ -56,23 +56,96 @@ const BYTES_PER_MB: usize = 1024 * 1024;
 /// script can tell "ran out of room" from "rejected the program".
 pub const EXIT_CODE_MEMORY_CEILING: i32 = 101;
 
-static LIVE_BYTES: AtomicUsize = AtomicUsize::new(0);
-static PEAK_BYTES: AtomicUsize = AtomicUsize::new(0);
-static ABORTING: AtomicBool = AtomicBool::new(false);
+/// Number of cache-line-isolated accounting shards.
+///
+/// Must be a power of two. 64 shards × 128-byte Apple Silicon / x86_64
+/// cache-line padding = 8 KiB static BSS: zero allocation, zero TLS
+/// initialization re-entrancy, and eliminates cross-core cache-line
+/// ping-pong on multi-threaded compilation (previously ~70% of CPU in
+/// 8-thread stdlib precompilation).
+const SHARD_COUNT: usize = 64;
+const SHARD_MASK: usize = SHARD_COUNT - 1;
+const DEFAULT_SYNC_STRIDE: usize = 256 * 1024;
+const MIN_SYNC_STRIDE: usize = 4 * 1024;
+
+#[repr(align(128))]
+struct BudgetShard {
+    /// Net signed live bytes attributed to this shard (`alloc` adds, `dealloc`
+    /// subtracts). Summing all shards yields the exact process live bytes, even
+    /// when memory is allocated on one thread and freed on another.
+    live_delta: AtomicIsize,
+    /// Cumulative bytes allocated on this shard since its last peak/ceiling sync.
+    alloc_since_sync: AtomicUsize,
+}
+
+impl BudgetShard {
+    const fn new() -> Self {
+        Self {
+            live_delta: AtomicIsize::new(0),
+            alloc_since_sync: AtomicUsize::new(0),
+        }
+    }
+}
+
+#[repr(align(128))]
+struct AlignedAtomicUsize(AtomicUsize);
+
+#[repr(align(128))]
+struct AlignedAtomicBool(AtomicBool);
+
+static SHARDS: [BudgetShard; SHARD_COUNT] = [const { BudgetShard::new() }; SHARD_COUNT];
+static PEAK_BYTES: AlignedAtomicUsize = AlignedAtomicUsize(AtomicUsize::new(0));
+static ABORTING: AlignedAtomicBool = AlignedAtomicBool(AtomicBool::new(false));
+
+#[inline]
+fn shard_index() -> usize {
+    #[cfg(unix)]
+    let raw = {
+        // SAFETY: `pthread_self()` returns the calling thread's opaque handle
+        // via a TLS register read without allocating or locking.
+        unsafe { libc_pthread_self() as usize }
+    };
+    #[cfg(not(unix))]
+    let raw = {
+        let stack_marker = 0u8;
+        (&stack_marker as *const u8 as usize) >> 19
+    };
+    let mixed = (raw ^ (raw >> 12)).wrapping_mul(0x9E37_79B9_7F4A_7C15_usize);
+    (mixed >> (usize::BITS - 6)) & SHARD_MASK
+}
+
+#[inline]
+fn sync_stride(ceiling: usize) -> usize {
+    if ceiling == 0 || ceiling >= 64 * BYTES_PER_MB {
+        DEFAULT_SYNC_STRIDE
+    } else {
+        (ceiling / 256).clamp(MIN_SYNC_STRIDE, DEFAULT_SYNC_STRIDE)
+    }
+}
 
 /// Live bytes currently allocated through the budgeted allocator.
 pub fn live_bytes() -> usize {
-    LIVE_BYTES.load(Ordering::Relaxed)
+    let mut total: isize = 0;
+    for shard in &SHARDS {
+        total = total.wrapping_add(shard.live_delta.load(Ordering::Relaxed));
+    }
+    total.max(0) as usize
 }
 
 /// The high-water mark since process start.
 pub fn peak_bytes() -> usize {
-    PEAK_BYTES.load(Ordering::Relaxed)
+    let live = live_bytes();
+    let prev = PEAK_BYTES.0.load(Ordering::Relaxed);
+    if live > prev {
+        PEAK_BYTES.0.fetch_max(live, Ordering::Relaxed).max(live)
+    } else {
+        prev
+    }
 }
 
 /// Sentinel meaning "not read yet" — a real ceiling is never `usize::MAX`.
 const CEILING_UNSET: usize = usize::MAX;
-static CEILING: AtomicUsize = AtomicUsize::new(CEILING_UNSET);
+static CEILING: AlignedAtomicUsize = AlignedAtomicUsize(AtomicUsize::new(CEILING_UNSET));
 
 /// The ceiling in bytes, read from the environment WITHOUT allocating.
 ///
@@ -87,7 +160,7 @@ static CEILING: AtomicUsize = AtomicUsize::new(CEILING_UNSET);
 /// plain `AtomicUsize` cannot deadlock. A benign race where two threads
 /// both parse and store the same value is fine.
 fn ceiling_bytes() -> usize {
-    let cached = CEILING.load(Ordering::Relaxed);
+    let cached = CEILING.0.load(Ordering::Relaxed);
     if cached != CEILING_UNSET {
         return cached;
     }
@@ -102,7 +175,7 @@ fn ceiling_bytes() -> usize {
             .unwrap_or(DEFAULT_CEILING_GB)
             .saturating_mul(BYTES_PER_GB),
     };
-    CEILING.store(value, Ordering::Relaxed);
+    CEILING.0.store(value, Ordering::Relaxed);
     value
 }
 
@@ -238,6 +311,9 @@ unsafe extern "C" {
     fn libc_exit(code: i32) -> !;
     #[link_name = "getenv"]
     fn libc_getenv(name: *const std::ffi::c_char) -> *mut std::ffi::c_char;
+    #[cfg(unix)]
+    #[link_name = "pthread_self"]
+    fn libc_pthread_self() -> *mut std::ffi::c_void;
 }
 
 /// A `System` allocator that counts, and refuses to help the process
@@ -257,23 +333,39 @@ impl BudgetedAllocator {
 
     #[inline]
     fn account(&self, added: usize) {
-        let live = LIVE_BYTES.fetch_add(added, Ordering::Relaxed) + added;
-        // The peak only increases. A stale observation can cause an extra
-        // fetch_max, but cannot hide a new maximum: if live <= observed_peak,
-        // the actual peak is already at least live. Keep exact accounting and
-        // the ceiling check below even when no peak update is necessary.
-        if live > PEAK_BYTES.load(Ordering::Relaxed) {
-            PEAK_BYTES.fetch_max(live, Ordering::Relaxed);
-        }
-
+        let shard = &SHARDS[shard_index()];
+        shard.live_delta.fetch_add(added as isize, Ordering::Relaxed);
+        let since = shard
+            .alloc_since_sync
+            .fetch_add(added, Ordering::Relaxed)
+            .saturating_add(added);
         let ceiling = ceiling_bytes();
+        if since >= sync_stride(ceiling) {
+            self.sync_peak_and_ceiling(shard, ceiling);
+        }
+    }
+
+    #[inline]
+    fn release(&self, removed: usize) {
+        let shard = &SHARDS[shard_index()];
+        shard.live_delta.fetch_sub(removed as isize, Ordering::Relaxed);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn sync_peak_and_ceiling(&self, shard: &BudgetShard, ceiling: usize) {
+        shard.alloc_since_sync.store(0, Ordering::Relaxed);
+        let live = live_bytes();
+        if live > PEAK_BYTES.0.load(Ordering::Relaxed) {
+            PEAK_BYTES.0.fetch_max(live, Ordering::Relaxed);
+        }
         if ceiling == 0 || live <= ceiling {
             return;
         }
         // One thread reports; the rest would only interleave their
         // messages into the same stderr while the machine is already in
         // trouble.
-        if ABORTING.swap(true, Ordering::SeqCst) {
+        if ABORTING.0.swap(true, Ordering::SeqCst) {
             return;
         }
         report_and_exit(live, ceiling);
@@ -293,7 +385,7 @@ unsafe impl GlobalAlloc for BudgetedAllocator {
     }
 
     unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        LIVE_BYTES.fetch_sub(layout.size(), Ordering::Relaxed);
+        self.release(layout.size());
         unsafe { System.dealloc(ptr, layout) }
     }
 
@@ -311,7 +403,7 @@ unsafe impl GlobalAlloc for BudgetedAllocator {
             if new_size >= layout.size() {
                 self.account(new_size - layout.size());
             } else {
-                LIVE_BYTES.fetch_sub(layout.size() - new_size, Ordering::Relaxed);
+                self.release(layout.size() - new_size);
             }
         }
         new_ptr

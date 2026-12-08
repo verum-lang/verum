@@ -1964,6 +1964,12 @@ pub struct ProtocolChecker {
     impl_index: Map<(Text, Text), List<usize>>,
     /// Overlap candidates by protocol and proven nominal target constructor.
     impls_by_protocol: Map<Text, ImplOverlapIndex>,
+    /// Indices into `self.impls` grouped by `make_protocol_key(&impl_.protocol)`
+    /// for O(impls_for_protocol) Stage-2 generic/specialization lookup.
+    impls_by_protocol_key: Map<Text, List<usize>>,
+    /// Indices into `self.impls` grouped by `make_type_key(&impl_.for_type)`
+    /// for O(impls_for_type) sub-protocol hierarchy lookup.
+    impls_by_type_key: Map<Text, List<usize>>,
     #[cfg(test)]
     registration_overlap_comparisons: usize,
     /// Derivable protocols (can be automatically derived)
@@ -2163,6 +2169,8 @@ impl ProtocolChecker {
             source_impl_owners: Map::new(),
             impl_index: Map::new(),
             impls_by_protocol: Map::new(),
+            impls_by_protocol_key: Map::new(),
+            impls_by_type_key: Map::new(),
             #[cfg(test)]
             registration_overlap_comparisons: 0,
             derivable: Set::new(),
@@ -2205,6 +2213,8 @@ impl ProtocolChecker {
             source_impl_owners: Map::new(),
             impl_index: Map::new(),
             impls_by_protocol: Map::new(),
+            impls_by_protocol_key: Map::new(),
+            impls_by_type_key: Map::new(),
             #[cfg(test)]
             registration_overlap_comparisons: 0,
             derivable: Set::new(),
@@ -4423,7 +4433,7 @@ impl ProtocolChecker {
         // #51 oracle, entry leg: fires for the watched method BEFORE the
         // registry probe so a miss (extract_type_info=None / absent key)
         // is visible too.
-        if std::env::var("VERUM_TRACE_SLICE_LOOKUP").is_ok()
+        if crate::env_flag_set!("VERUM_TRACE_SLICE_LOOKUP")
             && method_name
                 == std::env::var("VERUM_SLICE_LOOKUP_METHOD")
                     .as_deref()
@@ -4438,7 +4448,7 @@ impl ProtocolChecker {
         let (type_name, type_args) = self.extract_type_info(ty)?;
 
         let key = (type_name.clone(), Text::from(method_name));
-        if std::env::var("VERUM_TRACE_SLICE_LOOKUP").is_ok()
+        if crate::env_flag_set!("VERUM_TRACE_SLICE_LOOKUP")
             && method_name
                 == std::env::var("VERUM_SLICE_LOOKUP_METHOD")
                     .as_deref()
@@ -4460,7 +4470,7 @@ impl ProtocolChecker {
             // Dump the exact registry signature + substitution for the
             // watched method so the wrong-return source is attributable
             // (registry fill vs substitution vs post-adjustment).
-            if std::env::var("VERUM_TRACE_SLICE_LOOKUP").is_ok()
+            if crate::env_flag_set!("VERUM_TRACE_SLICE_LOOKUP")
                 && method_name
                     == std::env::var("VERUM_SLICE_LOOKUP_METHOD")
                         .as_deref()
@@ -4960,7 +4970,7 @@ impl ProtocolChecker {
                     // over twelve files, 978 passes, 8 of them are the
                     // case the old guard refused: head known, argument
                     // open.
-                    if std::env::var("VERUM_TRACE_PROJSITE").is_ok() {
+                    if crate::env_flag_set!("VERUM_TRACE_PROJSITE") {
                         eprintln!(
                             "[proj-site] head_open={} had_vars={} base={}",
                             self.type_head_is_unresolved(base_type),
@@ -5106,7 +5116,7 @@ impl ProtocolChecker {
                 };
 
                 // Add Self mapping for Self references in method signatures
-                if std::env::var("VERUM_TRACE_SELFSUBST").is_ok() {
+                if crate::env_flag_set!("VERUM_TRACE_SELFSUBST") {
                     // INSTRUMENT: which of the five `Self` bindings fires, and
                     // with WHAT. R3 answers `PeekableIter<ISize>` where the
                     // receiver is `Range<Int>`, so one of these maps `Self` to
@@ -5620,7 +5630,7 @@ impl ProtocolChecker {
         // mount). So the question is whether this function is called for
         // it at all, and printing here is the only answer that is not a
         // guess about which of the six call sites ran.
-        if std::env::var("VERUM_TRACE_REGIMPL").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_REGIMPL") {
             // WHICH of the six call sites ran.  `#[track_caller]` makes
             // the origin a fact rather than a guess — the same idiom
             // `TypeError::wrong_arg_count` uses for its inline
@@ -5677,6 +5687,15 @@ impl ProtocolChecker {
         }
 
         let idx = self.impls.len();
+        let bare_protocol_key = self.make_protocol_key(&impl_.protocol);
+        self.impls_by_type_key
+            .entry(key.0.clone())
+            .or_default()
+            .push(idx);
+        self.impls_by_protocol_key
+            .entry(bare_protocol_key)
+            .or_default()
+            .push(idx);
         self.impl_index.entry(key).or_default().push(idx);
         // Populate in every mode, including Off, so a later mode change or
         // cloned checker sees every admitted implementation exactly once.
@@ -5860,9 +5879,11 @@ impl ProtocolChecker {
         if let Some(target_name) = protocol.as_ident().map(|i| i.as_str()) {
             let target_text: Text = target_name.into();
             let type_key = self.make_type_key(ty);
-            for impl_ in self.impls.iter() {
-                let impl_type_key = self.make_type_key(&impl_.for_type);
-                if impl_type_key == type_key {
+            if let Some(indices) = self.impls_by_type_key.get(&type_key) {
+                for &idx in indices {
+                    let Some(impl_) = self.impls.get(idx) else {
+                        continue;
+                    };
                     if let Some(impl_proto_name) = impl_.protocol.as_ident().map(|i| i.as_str()) {
                         let impl_proto_text: Text = impl_proto_name.into();
                         if self.inherits_from(&impl_proto_text, &target_text)
@@ -6044,26 +6065,30 @@ impl ProtocolChecker {
             return Maybe::None;
         }
 
-        // Stage 2: Try generic/conditional matching
+        // Stage 2: Try generic/conditional matching (indexed by protocol_key)
         let mut candidates: List<(usize, &ProtocolImpl, Substitution)> = List::new();
 
-        for (idx, impl_) in self.impls.iter().enumerate() {
-            if self.make_protocol_key(&impl_.protocol) != protocol_key
-                || !self.paths_equal(&impl_.protocol, protocol)
-            {
-                continue;
-            }
+        if let Some(indices) = self.impls_by_protocol_key.get(&protocol_key) {
+            for &idx in indices {
+                let Some(impl_) = self.impls.get(idx) else {
+                    continue;
+                };
+                if !self.paths_equal(&impl_.protocol, protocol) {
+                    continue;
+                }
 
-            // Honour `[protocols].blanket_impls = false` — sibling
-            // gate to the one in `find_impl`. Skip type-variable
-            // for_types when blanket impls are disabled.
-            if !self.blanket_impls && matches!(&impl_.for_type, Type::Var(_)) {
-                continue;
-            }
+                // Honour `[protocols].blanket_impls = false` — sibling
+                // gate to the one in `find_impl`. Skip type-variable
+                // for_types when blanket impls are disabled.
+                if !self.blanket_impls && matches!(&impl_.for_type, Type::Var(_)) {
+                    continue;
+                }
 
-            if let Some(substitution) = self.instantiate_applicable_implementation(impl_, ty, args)
-            {
-                candidates.push((idx, impl_, substitution));
+                if let Some(substitution) =
+                    self.instantiate_applicable_implementation(impl_, ty, args)
+                {
+                    candidates.push((idx, impl_, substitution));
+                }
             }
         }
 
@@ -7249,7 +7274,7 @@ impl ProtocolChecker {
                     // over twelve files, 978 passes, 8 of them are the
                     // case the old guard refused: head known, argument
                     // open.
-                    if std::env::var("VERUM_TRACE_PROJSITE").is_ok() {
+                    if crate::env_flag_set!("VERUM_TRACE_PROJSITE") {
                         eprintln!(
                             "[proj-site] head_open={} had_vars={} base={}",
                             self.type_head_is_unresolved(base_type),
@@ -7871,18 +7896,20 @@ impl ProtocolChecker {
         // Check if we have an implementation for a subprotocol that inherits this protocol
         // (This handles cases where impl Ord automatically satisfies Eq requirement)
         let type_key = self.make_type_key(ty);
-        for impl_ in self.impls.iter() {
-            let impl_type_key = self.make_type_key(&impl_.for_type);
-            if impl_type_key == type_key
-                && let Some(impl_protocol_name) = impl_.protocol.as_ident().map(|i| i.as_str())
-            {
-                let impl_proto_text: Text = impl_protocol_name.into();
-                if self.inherits_from(&impl_proto_text, protocol_name)
-                    && self
-                        .find_impl_for_instantiation(ty, &impl_.protocol, &impl_.protocol_args)
-                        .is_some()
-                {
-                    return Ok(true);
+        if let Some(indices) = self.impls_by_type_key.get(&type_key) {
+            for &idx in indices {
+                let Some(impl_) = self.impls.get(idx) else {
+                    continue;
+                };
+                if let Some(impl_protocol_name) = impl_.protocol.as_ident().map(|i| i.as_str()) {
+                    let impl_proto_text: Text = impl_protocol_name.into();
+                    if self.inherits_from(&impl_proto_text, protocol_name)
+                        && self
+                            .find_impl_for_instantiation(ty, &impl_.protocol, &impl_.protocol_args)
+                            .is_some()
+                    {
+                        return Ok(true);
+                    }
                 }
             }
         }
@@ -8500,8 +8527,8 @@ impl ProtocolChecker {
         // substitution tracers built for it fire at all.
         //
         // Needs RUST_BACKTRACE=1 alongside, like any `force_capture`.
-        if let Ok(want) = std::env::var("VERUM_TRACE_ASSOC_WHERE")
-            && ty.to_text().contains(want.as_str())
+        if let Some(want) = crate::env_var_cached!("VERUM_TRACE_ASSOC_WHERE")
+            && ty.to_text().contains(want)
         {
             eprintln!(
                 "[assoc-where] ::{} of {}\n{}",
@@ -8511,7 +8538,7 @@ impl ProtocolChecker {
             );
         }
         let out = self.try_find_associated_type_impl(ty, assoc_name);
-        if std::env::var("VERUM_TRACE_ASSOC").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_ASSOC") {
             eprintln!(
                 "[assoc-answer] ::{} of {} -> {}",
                 assoc_name,
@@ -8588,7 +8615,7 @@ impl ProtocolChecker {
 
         // Get all implementations for this type (no hardcoded fallbacks - pure registration-based)
         let impls = self.get_implementations(ty);
-        if std::env::var("VERUM_TRACE_ASSOC").is_ok() {
+        if crate::env_flag_set!("VERUM_TRACE_ASSOC") {
             eprintln!(
                 "[assoc-trace] resolve ::{} for type_key='{}' — {} impl(s) registered",
                 assoc_name,
@@ -8741,7 +8768,7 @@ impl ProtocolChecker {
                 // `::`-named Generic and prints BEFORE and AFTER, which is
                 // the pair that says whether the substitution introduced the
                 // base or merely carried it.
-                if name.as_str().starts_with("::") && std::env::var("VERUM_TRACE_PROJSUBST").is_ok()
+                if name.as_str().starts_with("::") && crate::env_flag_set!("VERUM_TRACE_PROJSUBST")
                 {
                     let before: Vec<String> =
                         args.iter().map(|a| a.to_text().to_string()).collect();
@@ -8773,7 +8800,7 @@ impl ProtocolChecker {
                     // over twelve files, 978 passes, 8 of them are the
                     // case the old guard refused: head known, argument
                     // open.
-                    if std::env::var("VERUM_TRACE_PROJSITE").is_ok() {
+                    if crate::env_flag_set!("VERUM_TRACE_PROJSITE") {
                         eprintln!(
                             "[proj-site] head_open={} had_vars={} base={}",
                             self.type_head_is_unresolved(base_type),
@@ -8992,7 +9019,7 @@ impl ProtocolChecker {
                     // not the path that reduces `Item<MappedIter<…>>` there.
                     // That is the datum: the reduction which returns the
                     // first call site's answer happens somewhere else.
-                    if std::env::var("VERUM_TRACE_ASSOC").is_ok() {
+                    if crate::env_flag_set!("VERUM_TRACE_ASSOC") {
                         eprintln!(
                             "[assoc-result] ::{} of {} -> {}",
                             assoc_name,
@@ -10808,7 +10835,7 @@ impl ProtocolChecker {
             // protocol method's `Self`/`Self.Item` references stay symbolic
             // and the call-site param-type unification fails.
             let mut self_subst: Map<Text, Type> = Map::new();
-            if std::env::var("VERUM_TRACE_SELFSUBST").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_SELFSUBST") {
                 // INSTRUMENT: which of the five `Self` bindings fires, and
                 // with WHAT. R3 answers `PeekableIter<ISize>` where the
                 // receiver is `Range<Int>`, so one of these maps `Self` to
@@ -11561,8 +11588,8 @@ impl ProtocolChecker {
                 // So the question is not "is the receiver missing" but
                 // "whose method is this": print the receiver kind, the
                 // parameter count and every method the registration holds.
-                if std::env::var("VERUM_TRACE_OBJSAFE")
-                    .is_ok_and(|v| v == "1" || v.as_str() == protocol_name.as_str())
+                if crate::env_var_cached!("VERUM_TRACE_OBJSAFE")
+                    .is_some_and(|v| v == "1" || v == protocol_name.as_str())
                 {
                     eprintln!(
                         "[objsafe] {}::{} receiver_kind={:?} params={} type_params={} -> {:?}",
@@ -12637,13 +12664,12 @@ impl ProtocolChecker {
         let type_key = self.make_type_key(ty);
         let protocol_key = self.make_protocol_key(protocol);
 
-        // Collect all implementations that could apply
-        for (idx, impl_) in self.impls.iter().enumerate() {
-            let impl_type_key = self.make_type_key(&impl_.for_type);
-            let impl_protocol_key = self.make_protocol_key(&impl_.protocol);
-
-            if impl_protocol_key == protocol_key {
-                // Check if types could unify (impl could apply)
+        // Collect all implementations that could apply (indexed by protocol_key)
+        if let Some(indices) = self.impls_by_protocol_key.get(&protocol_key) {
+            for &idx in indices {
+                let Some(impl_) = self.impls.get(idx) else {
+                    continue;
+                };
                 if self.types_could_unify(&impl_.for_type, ty) {
                     applicable.insert(idx);
                 }

@@ -93,7 +93,7 @@ impl TypeChecker {
                 verum_ast::ty::TypeKind::Generic { base, .. } => &base.kind,
                 other => other,
             };
-            if std::env::var_os("VERUM_TRACE_DEPAPP").is_some() {
+            if crate::env_flag_set!("VERUM_TRACE_DEPAPP") {
                 eprintln!(
                     "[depapp] arm carrier={:?} supplied={} map_len={}",
                     std::mem::discriminant(base_kind),

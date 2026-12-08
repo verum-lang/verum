@@ -33,6 +33,12 @@ pub(super) const SPAWN_MAX_ARGS: u8 = 8;
 
 // A pool queue slot holds the callable, argument and optional completion pointer.
 const POOL_QUEUE_CAPACITY: u64 = 1024;
+
+#[inline]
+pub(super) fn aot_trace_runtime_enabled() -> bool {
+    static ONCE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ONCE.get_or_init(|| std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some())
+}
 const POOL_ENTRY_BYTES: u64 = 3 * 8;
 
 /// Manifest-driven runtime configuration values that flow from
@@ -386,147 +392,147 @@ impl<'ctx> PlatformIR<'ctx> {
     ) -> super::error::Result<super::native_intrinsic::NativeIntrinsicImplementations<'ctx>> {
         let mut intrinsics = super::native_intrinsic::NativeIntrinsicImplementations::default();
         // Core OS primitives
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_core_declarations"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_core_declarations"); }
         self.emit_core_declarations(module)?;
 
         // verum_raw_open3 — thin wrapper for variadic open() on ARM64
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_raw_open3"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_raw_open3"); }
         self.emit_raw_open3(module)?;
 
         // verum_num_cpus — ONE CPU-count authority (AOT-NUM-CPUS-LEG-1)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_num_cpus"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_num_cpus"); }
         self.emit_num_cpus(module, &mut intrinsics)?;
 
         // Memory allocator (bump allocator with spinlock)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_allocator"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_allocator"); }
         self.emit_allocator(module)?;
 
         // Runtime globals and initialization
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_runtime_globals"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_runtime_globals"); }
         self.emit_runtime_globals(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_runtime_bridge_getters"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_runtime_bridge_getters"); }
         self.emit_runtime_bridge_getters(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_store_args"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_store_args"); }
         self.emit_store_args(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_get_argc"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_get_argc"); }
         self.emit_get_argc(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_get_argv"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_get_argv"); }
         self.emit_get_argv(module)?;
         // T1082 — emitted unconditionally, like its neighbours: the
         // function is small and only CALLED on the Linux leg, so
         // gating its emission on the triple would add a second place
         // where the platform decision lives.
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_getenv_linux"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_getenv_linux"); }
         self.emit_getenv_linux(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_runtime_init"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_runtime_init"); }
         self.emit_runtime_init(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_stack_frame_stubs"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_stack_frame_stubs"); }
         self.emit_stack_frame_stubs(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_tls_operations"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_tls_operations"); }
         self.emit_tls_operations(module)?;
 
         // Synchronization primitives (mutex, condvar)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_sync_primitives"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_sync_primitives"); }
         self.emit_sync_primitives(module)?;
 
         // Exception handling declarations (setjmp/longjmp)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_exception_handling"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_exception_handling"); }
         self.emit_exception_handling(module)?;
 
         // Threading (spawn/join via pthread)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_threading"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_threading"); }
         self.emit_threading(module)?;
 
         // Channels (built on mutex/condvar)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_channels"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_channels"); }
         self.emit_channels(module)?;
 
         // Panic handler
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_panic"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_panic"); }
         self.emit_panic(module)?;
 
         // Context system
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_context_system_decls"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_context_system_decls"); }
         self.emit_context_system_decls(module)?;
 
         // CBGR memory safety (stub implementations)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_cbgr_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_cbgr_ir"); }
         self.emit_cbgr_ir(module)?;
 
         // Futex primitives (macOS __ulock / Linux futex)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_futex_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_futex_ir"); }
         self.emit_futex_ir(module)?;
 
         // Args list construction (extern C)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_args_list_decl"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_args_list_decl"); }
         self.emit_args_list_decl(module)?;
 
         // Defer cleanup
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_defer"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_defer"); }
         self.emit_defer(module)?;
 
         // File I/O — full LLVM IR implementations
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_file_io"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_file_io"); }
         self.emit_file_io(module)?;
 
         // TCP/UDP networking — full LLVM IR implementations
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_networking"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_networking"); }
         self.emit_networking(module)?;
 
         // Process management — full LLVM IR implementations
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_process_io"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_process_io"); }
         self.emit_process_io(module)?;
 
         // Socket options — full LLVM IR implementations
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_socket_options"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_socket_options"); }
         self.emit_socket_options(module)?;
 
         // Channels — full LLVM IR implementations
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_channels_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_channels_ir"); }
         self.emit_channels_ir(module)?;
 
         // Nursery + WaitGroup — full LLVM IR implementations
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_nursery_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_nursery_ir"); }
         self.emit_nursery_ir(module)?;
 
         // Select — spin-poll over channels
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_select_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_select_ir"); }
         self.emit_select_ir(module)?;
 
         // Generators (stackful coroutines)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_generators_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_generators_ir"); }
         self.emit_generators_ir(module)?;
 
         // Threading — LLVM IR bodies (spawn/join/is_done)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_threading_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_threading_ir"); }
         self.emit_threading_ir(module)?;
 
         // Process spawn — full LLVM IR (fork/exec/pipe/dup2)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_process_spawn_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_process_spawn_ir"); }
         self.emit_process_spawn_ir(module)?;
 
         // Exception/Defer — extern C declarations
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_exception_defer_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_exception_defer_ir"); }
         self.emit_exception_defer_ir(module)?;
 
         // Context system declarations
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_context_system_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_context_system_ir"); }
         self.emit_context_system_ir(module)?;
 
         // I/O Engine (kqueue on macOS)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_io_engine_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_io_engine_ir"); }
         self.emit_io_engine_ir(module)?;
 
         // Thread Pool
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_pool_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_pool_ir"); }
         self.emit_pool_ir(module, &mut intrinsics)?;
 
         // Async I/O (submit + poll + syscall)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_async_io_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_async_io_ir"); }
         self.emit_async_io_ir(module)?;
 
         // I/O declarations
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_io_declarations"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_io_declarations"); }
         self.emit_io_declarations(module)?;
 
         // Time helpers (verum_time_monotonic_nanos / verum_time_realtime_nanos /
@@ -540,70 +546,70 @@ impl<'ctx> PlatformIR<'ctx> {
 
         // Platform-specific declarations. TARGET-triple dispatch.
         if target_is_darwin(module) {
-            if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_macos_declarations"); }
+            if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_macos_declarations"); }
         self.emit_macos_declarations(module)?;
         }
 
         // GROUP 1: TLS + get_or_create_context (full LLVM IR bodies)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_tls_and_context_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_tls_and_context_ir"); }
         self.emit_tls_and_context_ir(module)?;
 
         // GROUP 2: Stack frames + panic (full LLVM IR bodies)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_stack_frame_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_stack_frame_ir"); }
         self.emit_stack_frame_ir(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_panic_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_panic_ir"); }
         self.emit_panic_ir(module)?;
 
         // GROUP 3: Exception/Defer (full LLVM IR bodies)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_exception_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_exception_ir"); }
         self.emit_exception_ir(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_defer_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_defer_ir"); }
         self.emit_defer_ir(module)?;
 
         // GROUP 4: Context provide/pop (full LLVM IR bodies)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_context_provide_pop_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_context_provide_pop_ir"); }
         self.emit_context_provide_pop_ir(module)?;
 
         // GROUP 5: Text helpers + args list
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_create_args_list_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_create_args_list_ir"); }
         self.emit_create_args_list_ir(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_i64_to_str_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_i64_to_str_ir"); }
         self.emit_i64_to_str_ir(module)?;
 
         // GROUP 6: Write helpers
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_write_helpers_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_write_helpers_ir"); }
         self.emit_write_helpers_ir(module)?;
 
         // GROUP 7: Generator sync primitives (gen_mtx_*, gen_cv_*)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_gen_sync_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_gen_sync_ir"); }
         self.emit_gen_sync_ir(module)?;
 
         // GROUP 8: Generator thread_entry + yield
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_gen_thread_entry_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_gen_thread_entry_ir"); }
         self.emit_gen_thread_entry_ir(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_gen_yield_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_gen_yield_ir"); }
         self.emit_gen_yield_ir(module)?;
 
         // GROUP 9: Threading entry trampolines
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_thread_entry_darwin_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_thread_entry_darwin_ir"); }
         self.emit_thread_entry_darwin_ir(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_spawn_trampoline_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_spawn_trampoline_ir"); }
         self.emit_spawn_trampoline_ir(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_thread_spawn_multi_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_thread_spawn_multi_ir"); }
         self.emit_thread_spawn_multi_ir(module)?;
 
         // GROUP 10: Mutex lock/unlock + condvar (enable real bodies)
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_mutex_lock"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_mutex_lock"); }
         self.emit_mutex_lock(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_mutex_unlock"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_mutex_unlock"); }
         self.emit_mutex_unlock(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_cond_signal"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_cond_signal"); }
         self.emit_cond_signal(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_cond_broadcast"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_cond_broadcast"); }
         self.emit_cond_broadcast(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_cond_wait_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_cond_wait_ir"); }
         self.emit_cond_wait_ir(module)?;
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir] emit_cond_timedwait_ir"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir] emit_cond_timedwait_ir"); }
         self.emit_cond_timedwait_ir(module)?;
         Ok(intrinsics)
     }
@@ -4910,7 +4916,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let ptr_type = ctx.ptr_type(AddressSpace::default());
 
         let fn_type = i64_type.fn_type(&[ptr_type.into(), i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_tcp_connect"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_tcp_connect"); }
         let func = self.get_or_declare_fn(module, "verum_tcp_connect", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5017,7 +5023,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let i32_type = ctx.i32_type();
 
         let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_tcp_listen"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_tcp_listen"); }
         let func = self.get_or_declare_fn(module, "verum_tcp_listen", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5152,7 +5158,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let i8_type = ctx.i8_type();
 
         let fn_type = i64_type.fn_type(&[i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_tcp_accept"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_tcp_accept"); }
         let func = self.get_or_declare_fn(module, "verum_tcp_accept", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5202,7 +5208,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let ptr_type = ctx.ptr_type(AddressSpace::default());
 
         let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_tcp_send_text"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_tcp_send_text"); }
         let func = self.get_or_declare_fn(module, "verum_tcp_send_text", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5286,7 +5292,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let ptr_type = ctx.ptr_type(AddressSpace::default());
 
         let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_tcp_recv_text"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_tcp_recv_text"); }
         let func = self.get_or_declare_fn(module, "verum_tcp_recv_text", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5502,7 +5508,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let i64_type = ctx.i64_type();
         let fn_type =
             i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_tcp_recv_timeout"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_tcp_recv_timeout"); }
         let func = self.get_or_declare_fn(module, "verum_tcp_recv_timeout", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5551,7 +5557,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let i64_type = ctx.i64_type();
         let fn_type =
             i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_tcp_send_timeout"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_tcp_send_timeout"); }
         let func = self.get_or_declare_fn(module, "verum_tcp_send_timeout", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5601,7 +5607,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let ctx = self.context;
         let i64_type = ctx.i64_type();
         let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_tcp_accept_timeout"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_tcp_accept_timeout"); }
         let func = self.get_or_declare_fn(module, "verum_tcp_accept_timeout", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5651,7 +5657,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let ptr_type = ctx.ptr_type(AddressSpace::default());
         let fn_type =
             i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_tcp_connect_timeout"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_tcp_connect_timeout"); }
         let func = self.get_or_declare_fn(module, "verum_tcp_connect_timeout", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5715,7 +5721,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let i64_type = ctx.i64_type();
         let fn_type =
             i64_type.fn_type(&[i64_type.into(), i64_type.into(), i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_udp_recv_timeout"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_udp_recv_timeout"); }
         let func = self.get_or_declare_fn(module, "verum_udp_recv_timeout", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5771,7 +5777,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let i32_type = ctx.i32_type();
         let i8_type = ctx.i8_type();
         let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_io_wait_readable"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_io_wait_readable"); }
         let func = self.get_or_declare_fn(module, "verum_io_wait_readable", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5875,7 +5881,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let i64_type = ctx.i64_type();
         let i8_type = ctx.i8_type();
         let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_io_wait_writable"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_io_wait_writable"); }
         let func = self.get_or_declare_fn(module, "verum_io_wait_writable", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5937,7 +5943,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let _i32_type = ctx.i32_type();
 
         let fn_type = i64_type.fn_type(&[i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_tcp_close"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_tcp_close"); }
         let func = self.get_or_declare_fn(module, "verum_tcp_close", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -5968,7 +5974,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let i32_type = ctx.i32_type();
 
         let fn_type = i64_type.fn_type(&[i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_udp_bind"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_udp_bind"); }
         let func = self.get_or_declare_fn(module, "verum_udp_bind", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -6055,7 +6061,7 @@ impl<'ctx> PlatformIR<'ctx> {
             ],
             false,
         );
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_udp_send_text"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_udp_send_text"); }
         let func = self.get_or_declare_fn(module, "verum_udp_send_text", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -6156,7 +6162,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let ptr_type = ctx.ptr_type(AddressSpace::default());
 
         let fn_type = i64_type.fn_type(&[i64_type.into(), i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_udp_recv_text"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_udp_recv_text"); }
         let func = self.get_or_declare_fn(module, "verum_udp_recv_text", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -6270,7 +6276,7 @@ impl<'ctx> PlatformIR<'ctx> {
         let _i32_type = ctx.i32_type();
 
         let fn_type = i64_type.fn_type(&[i64_type.into()], false);
-        if std::env::var_os("VERUM_AOT_TRACE_RUNTIME").is_some() { eprintln!("[platform-ir]   net:verum_udp_close"); }
+        if aot_trace_runtime_enabled() { eprintln!("[platform-ir]   net:verum_udp_close"); }
         let func = self.get_or_declare_fn(module, "verum_udp_close", fn_type);
         if func.count_basic_blocks() > 0 {
             return Ok(());
@@ -6398,11 +6404,7 @@ impl<'ctx> PlatformIR<'ctx> {
             ctx.void_type()
                 .fn_type(&[ptr_type.into(), i64_type.into()], false),
         );
-        let memcpy_fn = self.get_or_declare_fn(
-            module,
-            "memcpy",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i64_type.into()], false),
-        );
+        let memcpy_fn = super::runtime::RuntimeLowering::new(ctx).get_or_declare_memcpy(module);
         let read_fn = module.get_function("verum_internal_read").or_missing_fn("verum_internal_read")?;
 
         let builder = ctx.create_builder();
@@ -6939,25 +6941,26 @@ impl<'ctx> PlatformIR<'ctx> {
             .build_return(Some(&i64_type.const_zero()))
             .or_llvm_err()?;
         builder.position_at_end(check_errno);
-        // errno address-fn: Darwin/BSD `__error`, Linux/glibc `__errno_location`.
-        let efn = if target_is_linux(module) {
-            "__errno_location"
+        let ev64 = if target_is_linux(module) {
+            // Linux direct syscall wrapper (`emit_libc_free_socket_wrapper`)
+            // returns `-errno` directly in `cr` without calling glibc `__errno_location`.
+            builder.build_int_neg(cr, "ev64").or_llvm_err()?
         } else {
-            "__error"
+            // Darwin/BSD libSystem stub returns `-1` and stores errno in `__error()`.
+            let errno_fn = self.get_or_declare_fn(module, "__error", ptr_type.fn_type(&[], false));
+            let ep = builder
+                .build_call(errno_fn, &[], "ep")
+                .or_llvm_err()?
+                .basic_value_or("expected basic value")?
+                .into_pointer_value();
+            let ev = builder
+                .build_load(i32_type, ep, "ev")
+                .or_llvm_err()?
+                .into_int_value();
+            builder
+                .build_int_z_extend(ev, i64_type, "ev64")
+                .or_llvm_err()?
         };
-        let errno_fn = self.get_or_declare_fn(module, efn, ptr_type.fn_type(&[], false));
-        let ep = builder
-            .build_call(errno_fn, &[], "ep")
-            .or_llvm_err()?
-            .basic_value_or("expected basic value")?
-            .into_pointer_value();
-        let ev = builder
-            .build_load(i32_type, ep, "ev")
-            .or_llvm_err()?
-            .into_int_value();
-        let ev64 = builder
-            .build_int_z_extend(ev, i64_type, "ev64")
-            .or_llvm_err()?;
         let ip = builder
             .build_int_compare(
                 IntPredicate::EQ,
@@ -12531,11 +12534,7 @@ impl<'ctx> PlatformIR<'ctx> {
             "verum_alloc",
             ptr_type.fn_type(&[i64_type.into()], false),
         );
-        let memcpy_fn = self.get_or_declare_fn(
-            module,
-            "memcpy",
-            ptr_type.fn_type(&[ptr_type.into(), ptr_type.into(), i64_type.into()], false),
-        );
+        let memcpy_fn = super::runtime::RuntimeLowering::new(ctx).get_or_declare_memcpy(module);
         let gen_mtx_init_fn = self.get_or_declare_fn(
             module,
             "gen_mtx_init",

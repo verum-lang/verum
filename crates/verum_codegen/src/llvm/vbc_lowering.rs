@@ -751,6 +751,9 @@ pub struct VbcToLlvmLowering<'ctx> {
     config: LoweringConfig,
     /// Function map (VBC function ID → LLVM function).
     functions: HashMap<u32, FunctionValue<'ctx>>,
+    /// Shared read-only snapshot of `self.functions` built lazily once per
+    /// declaration pass, avoiding O(F²) HashMap cloning across functions.
+    functions_arc: Option<std::sync::Arc<HashMap<u32, FunctionValue<'ctx>>>>,
     signal_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
     x25519_runtime: std::cell::OnceCell<FunctionValue<'ctx>>,
     retained_counters: std::cell::OnceCell<super::retained_counter::EmittedCounters<'ctx>>,
@@ -782,6 +785,9 @@ pub struct VbcToLlvmLowering<'ctx> {
     /// When set, provides per-instruction tier decisions that override
     /// the LLVM-side local/unknown heuristic for Ref/RefMut instructions.
     escape_analysis: Option<verum_vbc::cbgr_analysis::EscapeAnalysisResult>,
+    /// Escape analysis decisions pre-bucketed by VBC `FunctionId` so per-function
+    /// lowering is O(decisions_in_fn) instead of O(total_decisions).
+    escape_tiers_by_func: HashMap<verum_vbc::module::FunctionId, HashMap<usize, RefTier>>,
 
     /// AOT permission policy promoted to `Arc` so each function
     /// context in the module shares one allocation. Mirrors
@@ -1011,6 +1017,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             types,
             config,
             functions: HashMap::new(),
+            functions_arc: None,
             signal_runtime: Default::default(),
             x25519_runtime: Default::default(),
             retained_counters: Default::default(),
@@ -1026,6 +1033,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             di_compile_unit,
             di_file,
             escape_analysis: None,
+            escape_tiers_by_func: HashMap::new(),
             permission_policy_arc,
         }
     }
@@ -1036,6 +1044,17 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
     /// function during LLVM lowering. References that the escape analysis
     /// proves non-escaping are promoted from Tier 0 (~15ns) to Tier 1 (0ns).
     pub fn set_escape_analysis(&mut self, result: verum_vbc::cbgr_analysis::EscapeAnalysisResult) {
+        let mut by_func: HashMap<verum_vbc::module::FunctionId, HashMap<usize, RefTier>> =
+            HashMap::new();
+        for (&(fid, offset), &cbgr_tier) in &result.decisions {
+            let ref_tier = match cbgr_tier {
+                verum_vbc::types::CbgrTier::Tier0 => RefTier::Tier0,
+                verum_vbc::types::CbgrTier::Tier1 => RefTier::Tier1,
+                verum_vbc::types::CbgrTier::Tier2 => RefTier::Tier2,
+            };
+            by_func.entry(fid).or_default().insert(offset, ref_tier);
+        }
+        self.escape_tiers_by_func = by_func;
         self.escape_analysis = Some(result);
     }
 
@@ -2172,6 +2191,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
                     // int128_full_width). Purge every map entry naming
                     // the stub BEFORE deleting it.
                     self.functions.retain(|_, f| *f != existing);
+                    self.functions_arc = None;
                     // SAFETY: the symbol has no LLVM uses or reserved source
                     // body, and every id-map reference was removed above.
                     unsafe { existing.delete() };
@@ -2296,6 +2316,7 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
             }
 
             self.functions.insert(func_desc.id.0, llvm_fn);
+            self.functions_arc = None;
             if func_desc.has_source_body
                 || func_desc.bytecode_length > 0
                 || func_desc.instructions.as_ref().is_some_and(|body| !body.is_empty())
@@ -2985,25 +3006,13 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         // Set default tier from config
         ctx.set_tier(self.config.default_tier);
 
-        // Apply VBC escape analysis tier decisions for this function.
-        // Converts (FunctionId, instruction_offset) → CbgrTier decisions
-        // into per-instruction-offset → RefTier map on the FunctionContext.
-        if let Some(ref ea) = self.escape_analysis {
-            let vbc_func_id = verum_vbc::module::FunctionId(func_id);
-            let mut tiers = HashMap::new();
-            for (&(fid, offset), &cbgr_tier) in &ea.decisions {
-                if fid == vbc_func_id {
-                    let ref_tier = match cbgr_tier {
-                        verum_vbc::types::CbgrTier::Tier0 => RefTier::Tier0,
-                        verum_vbc::types::CbgrTier::Tier1 => RefTier::Tier1,
-                        verum_vbc::types::CbgrTier::Tier2 => RefTier::Tier2,
-                    };
-                    tiers.insert(offset, ref_tier);
-                }
-            }
-            if !tiers.is_empty() {
-                ctx.set_vbc_escape_tiers(tiers);
-            }
+        // Apply pre-bucketed VBC escape analysis tier decisions for this function.
+        if let Some(tiers) = self
+            .escape_tiers_by_func
+            .get(&verum_vbc::module::FunctionId(func_id))
+            && !tiers.is_empty()
+        {
+            ctx.set_vbc_escape_tiers(tiers.clone());
         }
 
         // Set pre-built function name index for O(1) lookups
@@ -3015,9 +3024,12 @@ impl<'ctx> VbcToLlvmLowering<'ctx> {
         }
 
         // Share func_id → LLVM function map for collision-safe Call resolution.
-        // When user and stdlib functions share a name, the arity-suffixed LLVM
-        // function can only be found via func_id, not by name.
-        ctx.set_func_id_map(Arc::new(self.functions.clone()));
+        // Reuses one Arc snapshot across all lowered functions in the module.
+        let func_id_map = self
+            .functions_arc
+            .get_or_insert_with(|| Arc::new(self.functions.clone()))
+            .clone();
+        ctx.set_func_id_map(func_id_map);
         ctx.set_vbc_function_id(vbc_func.descriptor.id);
         ctx.initialize_array_storage(
             self.array_returns.clone(),

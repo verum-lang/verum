@@ -1936,7 +1936,7 @@ fn substitute_refinement_binder(
         let inner_result = self.synth_expr(inner_expr)?;
         self.affine_tracker.check_residual_exit(try_span)?;
         let inner_ty = self.unifier.apply(&inner_result.ty);
-        if std::env::var_os("VERUM_TRACE_TRY").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_TRY") {
             // T0927: the SAME source gives 0 errors on 32 runs of 40 and
             // 20 on the other 8, and the surviving diagnostic is E0203
             // against a residual whose error parameter is sometimes an
@@ -2132,7 +2132,7 @@ fn substitute_refinement_binder(
         // one of them short-circuits to Ok. The trace names WHICH answered,
         // because two runs of the same file disagree and the inputs to this
         // step are byte-identical — so the divergence is one of these four.
-        let trace_gates = std::env::var_os("VERUM_TRACE_TRYGATE").is_some();
+        let trace_gates = crate::env_flag_set!("VERUM_TRACE_TRYGATE");
         let role = verum_common::well_known_types::WellKnownProtocol::FromResidual;
         if function_return_type.free_vars().is_empty() && inner_try.residual.free_vars().is_empty()
             && let Some(protocol) = ProtocolChecker::operator_protocol_source_name(role)
@@ -2968,7 +2968,7 @@ fn substitute_refinement_binder(
             type_params,
         } = &method_ty
         {
-            if std::env::var("VERUM_TRACE_METHOD_LOOKUP").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_METHOD_LOOKUP") {
                 eprintln!(
                     "[inst-mtp] type_params={} ret={:?}",
                     type_params.len(),
@@ -2980,7 +2980,7 @@ fn substitute_refinement_binder(
             // concrete element type here on the SECOND call, the pinning
             // happened upstream — at the fetch — and not in the
             // substitution below (T0997).
-            if std::env::var("VERUM_TRACE_SCHEME_VARS").is_ok() {
+            if crate::env_flag_set!("VERUM_TRACE_SCHEME_VARS") {
                 let ps: Vec<String> = params.iter().map(|p| p.to_text().to_string()).collect();
                 eprintln!(
                     "[inst-in] tparams=[{}] params={:?} ret={}",
@@ -4968,13 +4968,13 @@ fn substitute_refinement_binder(
                 // substitution — or already as `PeekableIter<ISize>`, which
                 // would move the defect back to wherever the adapter's
                 // return type was instantiated.
-                if let Ok(want) = std::env::var("VERUM_TRACE_NAMEDNORM") {
+                if let Some(want) = crate::env_var_cached!("VERUM_TRACE_NAMEDNORM") {
                     let rendered = args
                         .iter()
                         .map(|a| a.to_text().to_string())
                         .collect::<Vec<_>>()
                         .join(", ");
-                    if type_name.contains(want.as_str()) || rendered.contains(want.as_str()) {
+                    if type_name.contains(want) || rendered.contains(want) {
                         eprintln!("[namednorm] {}<{}> depth={}", type_name, rendered, depth);
                     }
                 }
@@ -8041,7 +8041,7 @@ fn substitute_refinement_binder(
                 // that hands back the first call site's element type is
                 // indistinguishable from a correct one until both are shown
                 // (T0997).
-                if std::env::var("VERUM_TRACE_ASSOC").is_ok() {
+                if crate::env_flag_set!("VERUM_TRACE_ASSOC") {
                     eprintln!(
                         "[reduce-shape] ::{} of {} -> {}",
                         assoc,

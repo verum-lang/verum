@@ -38,8 +38,8 @@ impl<'ctx> MetalIR<'ctx> {
 
     /// Emit all Metal runtime functions into the module.
     pub fn emit_metal_functions(&self, module: &Module<'ctx>) -> Result<()> {
-        // Only emit on macOS — Metal is Apple-only
-        if !cfg!(target_os = "macos") {
+        // Only emit on Darwin targets — Metal is Apple-only (inspect target triple, never host cfg!).
+        if !super::target_triple::target_is_darwin(module) {
             self.emit_stubs(module)?;
             return Ok(());
         }

@@ -231,8 +231,8 @@ impl TypeChecker {
             }
         }
         if let Some((ty, key)) = self.resolve_type_name_mount_scoped_with_parameter_key(name) {
-            if std::env::var("VERUM_TRACE_MOUNT_AUTH")
-                .is_ok_and(|v| v == "1" || v == name)
+            if crate::env_var_cached!("VERUM_TRACE_MOUNT_AUTH")
+                .is_some_and(|v| v == "1" || v == name)
             {
                 eprintln!(
                     "[mount-auth] resolve_type_name('{}') step 0.5 -> {:?}",
@@ -245,8 +245,8 @@ impl TypeChecker {
         // Step 1: Try current module first (fast path)
         if let Maybe::Some(ty) = self.ctx.lookup_type(name) {
             self.report_ambient_use(name, &ty);
-            if std::env::var("VERUM_TRACE_MOUNT_AUTH")
-                .is_ok_and(|v| v == "1" || v == name)
+            if crate::env_var_cached!("VERUM_TRACE_MOUNT_AUTH")
+                .is_some_and(|v| v == "1" || v == name)
             {
                 eprintln!(
                     "[mount-auth] resolve_type_name('{}') step 1 flat -> {:?}",

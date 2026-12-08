@@ -338,7 +338,7 @@ impl TypeChecker {
         &mut self,
         qualified_name: &str,
     ) -> Option<crate::context::TypeScheme> {
-        if std::env::var_os("VERUM_TRACE_STATIC_LAZY").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_STATIC_LAZY") {
             eprintln!("[static-lazy] probe '{qualified_name}'");
         }
         if let Some(scheme) = self.ctx.env.lookup(qualified_name) {
@@ -690,8 +690,8 @@ impl TypeChecker {
         let owner = Self::metadata_function_owner(fd, metadata);
         // LITERAL-SIZED-ALIAS-COERCE-1 oracle: dump the RAW descriptor
         // strings for a named fn (`VERUM_TRACE_FNSCHEME=ptr_add`).
-        if let Ok(want) = std::env::var("VERUM_TRACE_FNSCHEME") {
-            if fd.name.as_str().contains(want.as_str()) {
+        if let Some(want) = crate::env_var_cached!("VERUM_TRACE_FNSCHEME") {
+            if fd.name.as_str().contains(want) {
                 let params: Vec<String> = fd
                     .params
                     .iter()
@@ -2328,7 +2328,7 @@ impl TypeChecker {
         &self, ty: &Type, method_name: &Text, environment: crate::protocol::ConstraintEnvironment<'_>,
     ) -> bool {
         let answer = self.type_or_dyn_has_method_impl(ty, method_name, environment);
-        if std::env::var_os("VERUM_TRACE_HASMETHOD").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_HASMETHOD") {
             eprintln!(
                 "[hasmethod] ty={} method={} -> {}",
                 ty.to_text(),
@@ -12805,7 +12805,7 @@ with .to_float() or .to_int() (at {:?})",
                 target = self.protocol_checker.read().resolve_associated_type(ty, &path, &member).ok();
             }
         }
-        if std::env::var_os("VERUM_TRACE_DEREF").is_some() {
+        if crate::env_flag_set!("VERUM_TRACE_DEREF") {
             eprintln!(
                 "[deref] ty={} -> {}",
                 ty,

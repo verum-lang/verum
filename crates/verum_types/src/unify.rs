@@ -1637,7 +1637,7 @@ impl Unifier {
         // types + the RAISE stack under VERUM_TRACE_E400.
         if self.unify_depth == 1
             && let Err(crate::TypeError::Mismatch { .. }) = result
-            && std::env::var("VERUM_TRACE_E400").is_ok()
+            && crate::env_flag_set!("VERUM_TRACE_E400")
         {
             eprintln!(
                 "[e400-unify] t1={:?} t2={:?}\n{}",
@@ -1686,8 +1686,14 @@ impl Unifier {
             Err(_) => return result,
         };
 
-        // Compose with accumulated substitution
-        self.substitution = self.substitution.compose(&new_subst).map_err(|message| TypeError::UniverseBinding { message, span })?;
+        // Compose with accumulated substitution (fast-skip empty substitutions
+        // to avoid quadratic HashMap re-traversal when unification adds no bindings).
+        if !new_subst.is_empty() {
+            self.substitution = self
+                .substitution
+                .compose(&new_subst)
+                .map_err(|message| TypeError::UniverseBinding { message, span })?;
+        }
 
         Ok(new_subst)
     }
@@ -1717,9 +1723,9 @@ impl Unifier {
         // T0722 sites were exactly that shape: the unifier said Err and
         // something downstream shrugged. `-> Err` next to a program that
         // compiles anyway is the signature to look for.
-        if let Ok(want) = std::env::var("VERUM_TRACE_UNIFY") {
+        if let Some(want) = crate::env_var_cached!("VERUM_TRACE_UNIFY") {
             let (a, b) = (Self::shape_of(t1), Self::shape_of(t2));
-            if want.is_empty() || a.contains(&want) || b.contains(&want) {
+            if want.is_empty() || a.contains(want) || b.contains(want) {
                 let verdict = match &result {
                     Ok(_) => "Ok",
                     Err(_) => "Err",
@@ -1759,18 +1765,9 @@ impl Unifier {
         // bail, or a `return` from deep inside the 3000-line match. Enable it
         // with `VERUM_TRACE_UNIFY_ENTRY`; a pair printed here with no matching
         // `[unify] ... ->` line below it did not come back.
-        if let Ok(want) = std::env::var("VERUM_TRACE_UNIFY_ENTRY") {
-            // Render the SHAPE, not `{:?}`. Every Named/Generic carries a
-            // `Span` per segment, and the debug dump spends its first two
-            // hundred characters on source offsets — the earlier version of
-            // this probe truncated at 120 and printed `Named { path: Path {
-            // segments: [Name(Ident { name: Text { inner: "Maybe" }, span:
-            // Span { start: 0, end`, cutting off exactly the type ARGUMENTS
-            // the probe exists to show. Reading that output, `Maybe<Int>`
-            // and `Maybe<Maybe<Int>>` are indistinguishable, which is the
-            // one distinction T0722 turns on.
+        if let Some(want) = crate::env_var_cached!("VERUM_TRACE_UNIFY_ENTRY") {
             let (a, b) = (Self::shape_of(t1), Self::shape_of(t2));
-            if want.is_empty() || a.contains(&want) || b.contains(&want) {
+            if want.is_empty() || a.contains(want) || b.contains(want) {
                 eprintln!("[unify-enter] t1={a} | t2={b}");
             }
         }
@@ -3233,7 +3230,7 @@ impl Unifier {
         // which unification puts `ISize` into an unbound var.
         //
         // Needs RUST_BACKTRACE=1 alongside, like any `force_capture`.
-        if let Ok(want) = std::env::var("VERUM_TRACE_BINDTO")
+        if let Some(want) = crate::env_var_cached!("VERUM_TRACE_BINDTO")
             && format!("{}", ty) == want
         {
             eprintln!(
@@ -3309,7 +3306,7 @@ impl Unifier {
             // recovery paths that answer `Ok(expected)`. VERUM_TRACE_RIGID
             // says the refusal HAPPENED, which separates "the guard never
             // saw this case" from "the guard fired and someone recovered".
-            if std::env::var_os("VERUM_TRACE_RIGID").is_some() {
+            if crate::env_flag_set!("VERUM_TRACE_RIGID") {
                 eprintln!(
                     "[rigid] refuse bind {} := {}",
                     self.rigid_name(var),
@@ -4047,7 +4044,7 @@ impl Unifier {
                 // the first call site's element type has to be reached from
                 // somewhere, and this is the one the raise stack passes
                 // through.
-                if std::env::var("VERUM_TRACE_ASSOC").is_ok() {
+                if crate::env_flag_set!("VERUM_TRACE_ASSOC") {
                     eprintln!(
                         "[unify-norm] {} -> {}",
                         ty.to_text(),
