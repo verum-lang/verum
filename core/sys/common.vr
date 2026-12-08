@@ -1742,7 +1742,7 @@ public fn get_arg(index: Int) -> Maybe<Text> {
         while *(arg_ptr as &UInt8).offset(len) != 0 {
             len = len + 1;
         }
-        let arg_bytes = core.intrinsics.memory.slice_from_raw_parts(arg_ptr as &Byte, len);
+        let arg_bytes: &[Byte] = core.intrinsics.memory.slice_from_raw_parts(arg_ptr as *const Byte, len as USize);
         Maybe.Some(Text.from_utf8_lossy(arg_bytes))
     }
 }
@@ -1791,7 +1791,7 @@ public fn get_env(name: &[Byte]) -> Maybe<Text> {
                     while *value_ptr.offset(value_len) != 0 {
                         value_len = value_len + 1;
                     }
-                    let value_bytes = core.intrinsics.memory.slice_from_raw_parts(value_ptr as &Byte, value_len);
+                    let value_bytes: &[Byte] = core.intrinsics.memory.slice_from_raw_parts(value_ptr as *const Byte, value_len as USize);
                     return Maybe.Some(Text.from_utf8_lossy(value_bytes));
                 }
 

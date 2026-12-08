@@ -1360,50 +1360,6 @@ implement<E: Debug, A: Debug> Debug for Validated<E, A> {
 }
 
 // =============================================================================
-// Validated Helpers Module
-// =============================================================================
-
-/// Helper functions for validating collections.
-public module Validated {
-    /// Validate all items, accumulating errors.
-    public fn validate_all<E, A>(items: List<Validated<E, A>>) -> Validated<E, List<A>>
-    where E: Clone, A: Clone {
-        let mut values: List<A> = List.new();
-        let mut all_errors: List<E> = List.new();
-
-        for item in items {
-            match item {
-                Valid(a) => values.push(a),
-                Invalid(errors) => {
-                    for error in errors { all_errors.push(error); }
-                },
-            }
-        }
-
-        if all_errors.is_empty() {
-            Valid(values)
-        } else {
-            Invalid(all_errors)
-        }
-    }
-
-    /// Traverse a list with a validating function.
-    public fn traverse<A, B, E, F: fn(A) -> Validated<E, B>>(
-        items: List<A>,
-        f: F
-    ) -> Validated<E, List<B>>
-    where E: Clone, B: Clone {
-        validate_all(map_owned(items, f))
-    }
-
-    /// Sequence a list of Validated into Validated of list.
-    public fn sequence<E, A>(items: List<Validated<E, A>>) -> Validated<E, List<A>>
-    where E: Clone, A: Clone {
-        validate_all(items)
-    }
-}
-
-// =============================================================================
 // Transposition Functions
 // =============================================================================
 

@@ -113,8 +113,8 @@ implement Send for Text {}
 implement Sync for Text {}
 
 // Collection types: Send/Sync when element types are Send/Sync
-implement Send for List<T> where T: Send {}
-implement Sync for List<T> where T: Send + Sync {}
+implement<T: Send> Send for List<T> {}
+implement<T: Send + Sync> Sync for List<T> {}
 
 implement<K: Hash + Eq + Send, V: Send> Send for Map<K, V> {}
 implement<K: Hash + Eq + Send + Sync, V: Send + Sync> Sync for Map<K, V> {}
@@ -123,20 +123,20 @@ implement<T: Hash + Eq + Send> Send for Set<T> {}
 implement<T: Hash + Eq + Send + Sync> Sync for Set<T> {}
 
 // Heap<T> (owned heap allocation) — Send if T is Send
-implement Send for Heap<T> where T: Send {}
-implement Sync for Heap<T> where T: Send + Sync {}
+implement<T: Send> Send for Heap<T> {}
+implement<T: Send + Sync> Sync for Heap<T> {}
 
 // Shared<T> (atomic reference counted) — Send + Sync if T is Send + Sync
-implement Send for Shared<T> where T: Send + Sync {}
-implement Sync for Shared<T> where T: Send + Sync {}
+implement<T: Send + Sync> Send for Shared<T> {}
+implement<T: Send + Sync> Sync for Shared<T> {}
 
 // Mutex<T> — always Sync (that's its purpose), Send if T is Send
-implement Send for Mutex<T> where T: Send {}
-implement Sync for Mutex<T> where T: Send {}
+implement<T: Send> Send for Mutex<T> {}
+implement<T: Send> Sync for Mutex<T> {}
 
 // Maybe<T> / Result<T, E> — Send/Sync if contents are
-implement Send for Maybe<T> where T: Send {}
-implement Sync for Maybe<T> where T: Send + Sync {}
+implement<T: Send> Send for Maybe<T> {}
+implement<T: Send + Sync> Sync for Maybe<T> {}
 
 implement<T: Send, E: Send> Send for Result<T, E> {}
 implement<T: Send + Sync, E: Send + Sync> Sync for Result<T, E> {}

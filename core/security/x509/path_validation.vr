@@ -436,9 +436,9 @@ fn chain_to_path_error_signature(
 ) -> Result<(), PathError> {
     match r {
         Result.Ok(())                                       => Result.Ok(()),
-        Result.Err(ChainError.BadSignature(_))              => Result.Err(SignatureFailed { index: cert_index_rfc }),
+        Result.Err(ChainError.BadSignature(_))              => Result.Err(PathError.SignatureFailed { index: cert_index_rfc }),
         Result.Err(ChainError.UnsupportedAlgorithm(_))      => Result.Err(PathError.UnsupportedAlgorithm { index: cert_index_rfc }),
-        Result.Err(_)                                       => Result.Err(SignatureFailed { index: cert_index_rfc }),
+        Result.Err(_)                                       => Result.Err(PathError.SignatureFailed { index: cert_index_rfc }),
     }
 }
 

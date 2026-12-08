@@ -91,29 +91,29 @@
 
 // See docs/verification/framework-axioms for the full story.
 
-public mount core.math.frameworks.lurie_htt;
-public mount core.math.frameworks.schreiber_dcct;
-public mount core.math.frameworks.connes_reconstruction;
-public mount core.math.frameworks.petz_classification;
-public mount core.math.frameworks.arnold_catastrophe;
-public mount core.math.frameworks.baez_dolan;
-public mount core.math.frameworks.owl2_fs;
+public module lurie_htt;
+public module schreiber_dcct;
+public module connes_reconstruction;
+public module petz_classification;
+public module arnold_catastrophe;
+public module baez_dolan;
+public module owl2_fs;
 
 // Meta-classifier package (L5+ canonical-primitive metaclassification)
 // — defines the (Framework, ν, τ) coordinate space of VVA §10.4 in
 // which the six coordinate-point frameworks above live. See
 // `core.math.frameworks.diakrisis` for the five foundational axioms
 // and VVA §10.4.1 for the architectural relationship.
-public mount core.math.frameworks.diakrisis;
+public module diakrisis;
 
 // Meta-classifier extension packages — carry further structural
 // theorems atop the canonical-primitive five. Each axiom name is
 // foundation-neutral; framework annotation cites the corpus theorem
 // for trusted-boundary audit.
-public mount core.math.frameworks.diakrisis_biadjunction;
-public mount core.math.frameworks.diakrisis_stack_model;
-public mount core.math.frameworks.diakrisis_extensions;
-public mount core.math.frameworks.diakrisis_acts;
+public module diakrisis_biadjunction;
+public module diakrisis_stack_model;
+public module diakrisis_extensions;
+public module diakrisis_acts;
 
 // Weak-stratum coordinate-point frameworks — bounded-arithmetic systems
 // (V_0 / V_1 / S^1_2 / V_NP / V_PH / IΔ_0) at the ν^weak ∈ [0, ω-1]
@@ -122,7 +122,7 @@ public mount core.math.frameworks.diakrisis_acts;
 // content of Theorem 137.T. Used by VVA-8 @verify(complexity_typed)
 // strategy for polynomial-time verification of bounded-arithmetic
 // programs.
-public mount core.math.frameworks.bounded_arithmetic;
+public module bounded_arithmetic;
 
 // VVA §18.7 — foundation-marketplace runtime registry. Self-describing
 // catalogue of every framework with its (Fw, ν, τ) coordinate +
@@ -131,7 +131,7 @@ public mount core.math.frameworks.bounded_arithmetic;
 // + sample population for the canonical Standard six-pack + meta-
 // classifier + bounded-arithmetic family. CLI wiring (`verum
 // frameworks list / show / validate`) is V1 work.
-public mount core.math.frameworks.registry;
+public module registry;
 
 // MSFS (Modular Stratification Framework System) — Convention 1.X /
 // Definition 1.X axiom catalogues across baseline / key_symbols /
@@ -139,4 +139,4 @@ public mount core.math.frameworks.registry;
 // `mod.vr` re-exporting the four child files but the umbrella
 // declaration was missing here, so `mount core.math.frameworks.msfs;`
 // silently failed to resolve through the parent namespace.
-public mount core.math.frameworks.msfs;
+public module msfs;

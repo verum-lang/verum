@@ -983,7 +983,8 @@ implement BsonDocumentBuilder {
     }
 
     public fn build(self) -> BsonDocument {
-        BsonDocument { fields: self.fields }
+        let BsonDocumentBuilder { fields } = self;
+        BsonDocument { fields }
     }
 }
 

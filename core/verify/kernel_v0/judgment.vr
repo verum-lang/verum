@@ -275,7 +275,8 @@ public fn extend_context(ctx: &Context, domain: &Derivation) -> Maybe<Context> {
         return Maybe.None;
     }
     let ty = term_of(domain)?;
-    return Maybe.Some(ctx.extend(ty));
+    let next = ctx.extend(ty);
+    return Maybe.Some(next);
 }
 
 public fn introduce_univ(ctx: Context, level: Int{>= 0}) -> Maybe<Derivation> {
