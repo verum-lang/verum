@@ -1803,6 +1803,8 @@ impl<'s> CompilationPipeline<'s> {
     /// re-invoking `git rev-parse HEAD` on every call.
     fn fresh_meta_ctx_with_version_stamp(&self) -> crate::meta::MetaContext {
         let mut ctx = crate::meta::MetaContext::new();
+        ctx.target_config = self.session.target_config().clone();
+        ctx.runtime_info.is_debug = ctx.target_config.debug_assertions;
         ctx.syntax_sources = Some(crate::meta::SyntaxSources::Pipeline(self.session.syntax_sources()));
         ctx.project_info.git_revision = self.cached_version_stamp.0.clone();
         ctx.project_info.build_time_unix_ms = self.cached_version_stamp.1;

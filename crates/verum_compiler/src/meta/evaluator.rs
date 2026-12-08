@@ -497,6 +497,9 @@ impl MetaContext {
                 message: "typed cast carrier is unsupported by compile-time runtime-value materialization".into(),
             }),
             ExprKind::TypeProperty { ty, property } => self.eval_type_property(ty, *property).map(MetaExpr::Literal),
+            ExprKind::MetaFunction { name, args, .. } => {
+                self.eval_meta_function_form(name.as_str(), args, expr.span).map(MetaExpr::Literal)
+            }
             ExprKind::Quote { .. } => Ok(MetaExpr::Quote(expr.clone())),
             ExprKind::Literal(lit) => {
                 if self.source_constants.materializing && !matches!(&lit.kind,
@@ -1883,6 +1886,126 @@ impl MetaContext {
     /// ```ignore
     /// let size = ctx.eval_type_property(&ty, TypeProperty::Size)?;
     /// ```
+    /// Evaluate closed compile-time `@name(...)` forms supported directly by
+    /// the standalone meta evaluator (target-configured `CompileTimeConstant`
+    /// platform intrinsics and source-location macros). All other or malformed
+    /// `@name(...)` calls fail closed.
+    fn eval_meta_function_form(
+        &self,
+        name: &str,
+        args: &[Expr],
+        span: Span,
+    ) -> Result<ConstValue, MetaError> {
+        let unsupported = |message: String| MetaError::MetaEvaluationFailed {
+            message: Text::from(message),
+        };
+        match name {
+            "intrinsic" => {
+                if args.len() != 1 {
+                    return Err(unsupported(format!(
+                        "@intrinsic compile-time evaluation expects 1 string literal name, got {} argument(s)",
+                        args.len()
+                    )));
+                }
+                let intrinsic_name = match &args[0].kind {
+                    ExprKind::Literal(lit) => match &lit.kind {
+                        verum_ast::LiteralKind::Text(text) => text.as_str(),
+                        _ => {
+                            return Err(unsupported(
+                                "@intrinsic compile-time evaluation requires a string literal intrinsic name".to_string(),
+                            ));
+                        }
+                    },
+                    _ => {
+                        return Err(unsupported(
+                            "@intrinsic compile-time evaluation requires a string literal intrinsic name".to_string(),
+                        ));
+                    }
+                };
+                // Mirror `VbcCodegen::emit_intrinsic_compile_time_constant`
+                // strictly for the 6 zero-arg `CodegenStrategy::CompileTimeConstant`
+                // platform intrinsics, reading `self.target_config` (never host cfg!).
+                match intrinsic_name {
+                    "is_debug" => Ok(ConstValue::Bool(self.target_config.debug_assertions)),
+                    "is_release" => Ok(ConstValue::Bool(!self.target_config.debug_assertions)),
+                    "target_os" => {
+                        let os_code: u128 = match self.target_config.target_os.as_str() {
+                            "linux" => 1,
+                            "macos" => 2,
+                            "windows" => 3,
+                            "wasi" | "wasm" => 4,
+                            "freebsd" => 5,
+                            _ => 0,
+                        };
+                        Ok(ConstValue::UInt(os_code))
+                    }
+                    "target_arch" => {
+                        let arch_code: u128 = match self.target_config.target_arch.as_str() {
+                            "x86_64" => 1,
+                            "aarch64" => 2,
+                            "riscv64" => 3,
+                            "wasm32" => 4,
+                            "arm" => 5,
+                            _ => 0,
+                        };
+                        Ok(ConstValue::UInt(arch_code))
+                    }
+                    "target_pointer_width" => {
+                        let declared = &self.target_config.target_pointer_width;
+                        let width = declared
+                            .parse::<u16>()
+                            .ok()
+                            .filter(|width| *width != 0)
+                            .ok_or_else(|| {
+                                unsupported(format!(
+                                    "target pointer width '{declared}' is not a positive bit width"
+                                ))
+                            })?;
+                        Ok(ConstValue::UInt(u128::from(width)))
+                    }
+                    "target_is_little_endian" => match self.target_config.target_endian.as_str() {
+                        "little" => Ok(ConstValue::Bool(true)),
+                        "big" => Ok(ConstValue::Bool(false)),
+                        value => Err(unsupported(format!("unknown target byte order '{value}'"))),
+                    },
+                    other => Err(unsupported(format!(
+                        "@intrinsic(\"{other}\") is not a zero-argument compile-time constant intrinsic"
+                    ))),
+                }
+            }
+            "file" | "line" | "column" | "module" => {
+                if !args.is_empty() {
+                    return Err(unsupported(format!(
+                        "@{name} takes no arguments, got {}",
+                        args.len()
+                    )));
+                }
+                let lc = verum_common::global_span_to_line_col(span);
+                match name {
+                    "file" => {
+                        let file = if !span.is_dummy() {
+                            lc.file
+                        } else if let Some(ref src) = self.source_file {
+                            src.clone()
+                        } else if !self.current_module.is_empty() {
+                            self.current_module.clone()
+                        } else {
+                            lc.file
+                        };
+                        Ok(ConstValue::Text(file))
+                    }
+                    "line" => Ok(ConstValue::Int(lc.line as i128)),
+                    "column" => Ok(ConstValue::Int(lc.column as i128)),
+                    "module" => Ok(ConstValue::Text(self.current_module.clone())),
+                    _ => unreachable!(),
+                }
+            }
+            other => Err(unsupported(format!(
+                "Meta function @{other} is not supported by this meta evaluator; use explicit quote to produce syntax"
+            ))),
+        }
+    }
+
     pub fn eval_type_property(
         &self,
         ty: &Type,

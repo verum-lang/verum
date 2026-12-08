@@ -235,6 +235,9 @@ pub struct MetaContext {
     /// reflection cannot be circumvented by individual function
     /// declarations.
     ///
+    /// Target configuration for target-aware compile-time platform intrinsics.
+    pub target_config: verum_ast::cfg::TargetConfig,
+
     /// Default `false` (reflection allowed). Wired through
     /// `MacroExpansionPhase::with_reflection_enabled(false)`.
     pub reflection_disabled: bool,
@@ -309,6 +312,7 @@ impl MetaContext {
             current_module: Text::from(""),
             allowlist: AllowlistRegistry::new(),
             is_transparent: false,
+            target_config: verum_ast::cfg::TargetConfig::host(),
             reflection_disabled: false,
         }
     }
