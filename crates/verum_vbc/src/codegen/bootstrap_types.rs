@@ -431,6 +431,10 @@ impl VbcCodegen {
                 Self::resolve_module_path_head_in_scope(&parts, &owner)
                     .map(|parts| parts.join(".")).unwrap_or(written)
             };
+            // Resolve dotted `super.*` / `.*` / `cog.*` expression paths against
+            // this file or inline module's own lexical owner rather than the
+            // enclosing directory unit (`config.module_name`).
+            let previous_source_module = self.ctx.current_source_module.replace(owner.clone());
             let mut paths = SourceNames {
                 names: BTreeSet::new(),
                 codegen: Some(self),
@@ -456,8 +460,10 @@ impl VbcCodegen {
                         }));
                 }
             }
+            let discovered_names = paths.names;
+            self.ctx.current_source_module = previous_source_module;
             names.extend(bindings.values().cloned().map(&qualify));
-            for name in paths.names {
+            for name in discovered_names {
                 let (head, tail) = name.split_once('.').unwrap_or((&name, ""));
                 if !bindings.contains_key(head) && (!globs.is_empty() || prelude.is_some()) {
                     // Resolve only the written glob's public exports. Retain

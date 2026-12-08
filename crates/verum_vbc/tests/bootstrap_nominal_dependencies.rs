@@ -1726,3 +1726,146 @@ fn protocol_impl_reclaims_stage1_stub_without_clobbering_real_inherent_or_foreig
         "real inherent Boxed.clone must retain precedence over protocol impl Clone for Boxed"
     );
 }
+
+#[test]
+fn bootstrap_imports_forward_callable_contracts_for_super_qualified_calls_in_file_and_inline_scopes() {
+    use std::collections::HashMap;
+    use verum_vbc::FunctionId;
+    use verum_vbc::codegen::{FunctionInfo, ItemFailurePolicy};
+
+    // Mirrors core/sys/common.vr (`module core.sys.common;` inside directory unit `core.sys`)
+    // calling `super.darwin.libsystem.safe_mmap(...)` before `core.sys.darwin` has compiled.
+    let callee_src = source(
+        "module core.sys.darwin.libsystem;
+         public fn safe_mmap(addr: Int, len: Int, prot: Int, flags: Int, fd: Int, offset: Int) -> Int {
+             addr + len + prot + flags + fd + offset
+         }",
+    );
+    let decoy_src = source(
+        "module core.darwin.libsystem;
+         public fn safe_mmap(only_one: Int) -> Int { only_one }",
+    );
+    let caller_src = source(
+        "module core.sys.common;
+         public fn os_alloc(size: Int, align: Int) -> Int {
+             super.darwin.libsystem.safe_mmap(0, size, 3, 4, -1, align)
+         }
+         module nested_entry {
+             public fn call_parent(size: Int) -> Int {
+                 super.super.darwin.libsystem.safe_mmap(1, size, 2, 3, 4, 5)
+             }
+         }",
+    );
+
+    // Build the declaration interface containing both the real sibling subtree and a decoy
+    // at directory-parent `core.darwin.libsystem` (where the buggy directory-level `super` landed).
+    let mut decl_cg = VbcCodegen::with_config(CodegenConfig::new("core"));
+    let interface = decl_cg
+        .collect_owned_declaration_interface(&[
+            ("core.sys.darwin", &callee_src),
+            ("core.darwin", &decoy_src),
+            ("core.sys", &caller_src),
+        ])
+        .expect("collect declaration interface");
+
+    // Seed forward stubs the same way stdlib_bootstrap::pre_register_all_free_functions does
+    // (param_count present, no semantic_fn_params or declared_callable_descriptors yet).
+    let make_free_stub = |id: FunctionId, param_count: usize| FunctionInfo {
+        has_source_body: true,
+        foreign_declaration: None,
+        callable_signature: None,
+        type_param_ids: Vec::new(),
+        explicit_type_param_ids: Vec::new(),
+        id,
+        param_count,
+        param_names: Vec::new(),
+        param_type_names: Vec::new(),
+        is_async: false,
+        is_generator: false,
+        contexts: Vec::new(),
+        return_type: None,
+        yield_type: None,
+        intrinsic_name: None,
+        variant_tag: None,
+        parent_type_name: None,
+        variant_payload_types: None,
+        is_partial_pattern: false,
+        takes_self_mut_ref: false,
+        return_type_name: None,
+        return_type_inner: None,
+        is_const: false,
+        is_transparent_wrapper: false,
+        param_closure_return_type_names: Vec::new(),
+    };
+    let mut stubs = HashMap::new();
+    stubs.insert(
+        "core.sys.darwin.libsystem.safe_mmap".to_string(),
+        make_free_stub(FunctionId(verum_vbc::stub_ranges::STAGE1_BASE - 10), 6),
+    );
+    stubs.insert(
+        "core.darwin.libsystem.safe_mmap".to_string(),
+        make_free_stub(FunctionId(verum_vbc::stub_ranges::STAGE1_BASE - 11), 1),
+    );
+
+    // Compile `core.sys` directory unit containing `core.sys.common`.
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.sys"));
+    cg.import_functions(&stubs);
+    cg.import_owned_bootstrap_nominal_dependencies_with_resolver(
+        &[("core.sys", &caller_src)],
+        &[&interface],
+        |_| None,
+    )
+    .expect("import super-qualified bootstrap dependencies");
+    cg.collect_owned_unit_declarations(&[("core.sys", &caller_src)])
+        .expect("collect core.sys declarations");
+    cg.compile_owned_unit_items(&[("core.sys", &caller_src)], ItemFailurePolicy::Strict)
+        .expect("os_alloc and nested_entry must receive safe_mmap's 6-param forward contract");
+    let compiled = cg
+        .finalize_module_from_state()
+        .expect("finalize core.sys with super-qualified call");
+
+    // Verify the decoy `core.darwin.libsystem.safe_mmap` was NOT imported as a dependency
+    // while `core.sys.darwin.libsystem.safe_mmap` WAS linked cleanly.
+    assert!(
+        compiled
+            .external_function_names
+            .iter()
+            .any(|(_, sid)| compiled.strings.get(*sid) == Some("core.sys.darwin.libsystem.safe_mmap")),
+        "real sibling super.darwin.libsystem.safe_mmap must be referenced"
+    );
+    assert!(
+        !compiled
+            .external_function_names
+            .iter()
+            .any(|(_, sid)| compiled.strings.get(*sid) == Some("core.darwin.libsystem.safe_mmap")),
+        "decoy core.darwin.libsystem.safe_mmap must not be resolved by file-scoped super"
+    );
+
+    // Negative control: an unimported forward stub whose `super` path points to an unknown
+    // module must still be refused rather than silently fabricating parameter ownership.
+    let bad_caller = source(
+        "module core.sys.common;
+         public fn bad() -> Int {
+             super.missing.libsystem.safe_mmap(1, 2, 3, 4, 5, 6)
+         }",
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("core.sys"));
+    bad_cg.import_functions(&stubs);
+    bad_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[("core.sys", &bad_caller)],
+            &[&interface],
+            |_| None,
+        )
+        .expect("import for bad caller");
+    bad_cg
+        .collect_owned_unit_declarations(&[("core.sys", &bad_caller)])
+        .expect("collect bad caller");
+    let err = bad_cg
+        .compile_owned_unit_items(&[("core.sys", &bad_caller)], ItemFailurePolicy::Strict)
+        .expect_err("missing super target must still fail closed");
+    assert!(
+        !err.to_string().is_empty(),
+        "expected compilation failure for missing super target"
+    );
+}
