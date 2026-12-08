@@ -364,6 +364,20 @@ pub fn set_checked_borrowed_callback_results(
     }
 }
 
+/// Returns `true` iff `conditions` can be published on `function`'s standalone
+/// signature without referencing enclosing `implement<...>` type parameters.
+pub fn can_publish_borrowed_callback_results(
+    function: &FunctionDecl,
+    conditions: &[BorrowedCallbackResult],
+) -> bool {
+    let nested = !nested_callback_parameters(function).is_empty();
+    let retained = !nested && checks_retained_results(function);
+    let mut sorted = List::from(conditions);
+    sorted.sort_unstable();
+    sorted.dedup();
+    valid(function, &sorted, retained, nested)
+}
+
 pub(super) fn valid(
     function: &FunctionDecl,
     conditions: &[BorrowedCallbackResult],

@@ -17,8 +17,8 @@ pub use callable_results::{checked_callable_results, needs_checked_callable_resu
 mod borrowed_callback_results;
 pub use borrowed_callback_results::{
     BorrowedCallbackResult, borrowed_callback_parameters, borrowed_callback_parameters_with_owner,
-    checked_borrowed_callback_results, nested_callback_parameters,
-    nested_callback_parameters_with_owner, returns_callback_parameter,
+    can_publish_borrowed_callback_results, checked_borrowed_callback_results,
+    nested_callback_parameters, nested_callback_parameters_with_owner, returns_callback_parameter,
     set_checked_borrowed_callback_results, checked_captured_callback_results,
     set_checked_captured_callback_results,
 };

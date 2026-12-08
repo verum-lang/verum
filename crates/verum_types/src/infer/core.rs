@@ -477,6 +477,7 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                 }
                 if let Some((registry, _)) = table.inferred
                     && let Some(conditions) = registry.checked_borrowed_callback_results(func.span)
+                    && verum_ast::source_signature::can_publish_borrowed_callback_results(func, conditions)
                 {
                     verum_ast::source_signature::set_checked_borrowed_callback_results(func, conditions);
                     verum_ast::source_signature::set_checked_captured_callback_results(func, registry.captured_callback_results(func.span));
@@ -584,6 +585,7 @@ fn commit_resolved_in_items(items: &mut [verum_ast::decl::Item], table: &CommitT
                         }
                         if let Some((registry, _)) = table.inferred
                             && let Some(conditions) = registry.checked_borrowed_callback_results(func.span)
+                            && verum_ast::source_signature::can_publish_borrowed_callback_results(func, conditions)
                         {
                             verum_ast::source_signature::set_checked_borrowed_callback_results(func, conditions);
                         }
@@ -634,6 +636,7 @@ fn commit_resolved_in_protocol_items(
             }
             if let Some((registry, _)) = table.inferred
                 && let Some(conditions) = registry.checked_borrowed_callback_results(decl.span)
+                && verum_ast::source_signature::can_publish_borrowed_callback_results(decl, conditions)
             {
                 verum_ast::source_signature::set_checked_borrowed_callback_results(decl, conditions);
             }
