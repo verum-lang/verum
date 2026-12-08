@@ -550,3 +550,51 @@ fn unrelated_glob_without_the_type_does_not_block_a_valid_import() {
     replay(true, imports, false);
     replay(true, imports, true);
 }
+
+#[test]
+fn full_core_stdlib_declaration_graph_resolves_cleanly() {
+    let core_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
+    let mut stack = vec![core_root.clone()];
+    let mut paths = Vec::new();
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("vr") {
+                let rel = path.strip_prefix(&core_root).unwrap().to_string_lossy().replace('\\', "/");
+                if rel == "sys/embedded.vr"
+                    || rel.starts_with("sys/embedded/")
+                    || rel == "sys/no_runtime.vr"
+                    || rel.starts_with("sys/no_runtime/")
+                {
+                    continue;
+                }
+                paths.push((rel, path));
+            }
+        }
+    }
+    paths.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut parsed = Vec::with_capacity(paths.len());
+    for (rel, path) in &paths {
+        let stem = rel.strip_suffix(".vr").unwrap();
+        let owner = if stem == "mod" {
+            "core".to_string()
+        } else if let Some(prefix) = stem.strip_suffix("/mod") {
+            format!("core.{}", prefix.replace('/', "."))
+        } else {
+            format!("core.{}", stem.replace('/', "."))
+        };
+        let src = std::fs::read_to_string(path).unwrap();
+        let ast = Parser::new(&src)
+            .parse_module()
+            .unwrap_or_else(|e| panic!("failed to parse {rel}: {e:?}"));
+        parsed.push((owner, ast));
+    }
+    let sources: Vec<(&str, &verum_ast::Module)> =
+        parsed.iter().map(|(owner, ast)| (owner.as_str(), ast)).collect();
+    let config = CodegenConfig::new("core").with_target(verum_ast::cfg::TargetConfig::host());
+    VbcCodegen::with_config(config)
+        .collect_owned_declaration_interface(&sources)
+        .expect("full core/ declaration graph must resolve with zero unresolved types");
+}
