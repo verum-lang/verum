@@ -402,3 +402,80 @@ fn a_checked_receiver_method_preserves_its_implementations_associated_item() {
         assert!(error.to_string().contains("argument"), "{premise} {component}: {error}");
     }
 }
+
+#[test]
+fn conditional_impl_with_checked_receiver_contract_proves_associated_item() {
+    fn compile(attach_impl: bool, attach_delegated: bool, component: &str) -> Result<VbcModule, CodegenError> {
+        let impl_allowed = if attach_impl {
+            "implement Allowed for Token {}"
+        } else {
+            ""
+        };
+        let source = format!(r#"
+            module fixture.conditional_selected;
+            type Allowed is protocol {{}};
+            type Token is {{ tag: Int }};
+            {impl_allowed}
+            type Source is protocol {{
+                type Element;
+                fn observe(&mut self) -> Int;
+                fn forward<U>(self, value: U) -> U;
+            }};
+            type Packet<C> is {{ cancel: C }};
+            implement<C: Allowed> Source for Packet<C> {{
+                type Element = Int;
+                fn observe(&mut self) -> Int {{ 0 }}
+                fn forward<U>(self, value: U) -> U {{ value }}
+            }}
+            fn selected<T, S: Source<Element = T>>(source: S) -> Int {{ 89 }}
+            fn probe() -> Int {{
+                let packet: Packet<Token> = Packet {{ cancel: Token {{ tag: 1 }} }};
+                selected<{component}, Packet<Token>>(packet)
+            }}
+        "#);
+        let mut module = Parser::new(&source).parse_module().unwrap();
+        let implementation = module.items.iter_mut().find_map(|item| match &mut item.kind {
+            verum_ast::ItemKind::Impl(implementation)
+                if matches!(&implementation.kind, verum_ast::decl::ImplKind::Protocol { protocol, .. }
+                    if protocol.to_string().ends_with("Source")) => Some(implementation),
+            _ => None,
+        }).unwrap();
+        if attach_delegated {
+            verum_ast::source_signature::set_checked_delegated_results(
+                implementation, Default::default(),
+            );
+        } else {
+            verum_ast::source_signature::set_checked_implementation_applications(
+                implementation, Default::default(),
+            );
+        }
+        VbcCodegen::with_config(CodegenConfig::new("fixture.conditional_selected")).compile_module(&module)
+    }
+
+    // Positive controls: both ImplementationReceiverApplications and
+    // DelegatedReceiverResults on a conditional `implement<C: Allowed>` must
+    // still discharge `C: Allowed` and prove `Packet<Token>.Element == Int`.
+    for attach_delegated in [false, true] {
+        let source = compile(true, attach_delegated, "Int")
+            .expect("conditional impl with checked receiver contract must prove Element = Int");
+        let wire = deserialize_module_validated(&serialize_module(&source).unwrap()).unwrap();
+        for module in [source, wire] {
+            let probe = module.find_function_by_name("fixture.conditional_selected.probe").unwrap();
+            let mut vm = Interpreter::try_new_validated(module.into()).unwrap();
+            assert_eq!(vm.execute_function(probe).unwrap().try_as_i64(), Some(89));
+        }
+    }
+
+    // Negative controls: missing `Allowed` impl on `Token` or mismatched
+    // associated type `Bool` must still fail closed.
+    for (attach_impl, attach_delegated, component) in [
+        (false, false, "Int"),
+        (false, true, "Int"),
+        (true, false, "Bool"),
+        (true, true, "Bool"),
+    ] {
+        let error = compile(attach_impl, attach_delegated, component)
+            .expect_err("missing prerequisite or mismatched associated type must fail closed");
+        assert!(error.to_string().contains("argument"), "{error}");
+    }
+}

@@ -529,3 +529,41 @@ fn borrowed_fixed_array_literals_bind_generic_slice_parameters() {
         }
     }
 }
+
+#[test]
+fn generic_static_from_slice_binds_borrowed_fixed_array_literals() {
+    let source = r#"
+        type Bucket<T> is { count: Int };
+        implement<T> Bucket<T> {
+            fn from_slice(slice: &[T]) -> Bucket<T> {
+                Bucket { count: slice.len() }
+            }
+        }
+        fn probe() -> Int {
+            let x = Bucket.from_slice(&[-0.5773502691896257, 0.5773502691896257]);
+            let w = Bucket.from_slice(&[1.0, 1.0, 1.0]);
+            let r = Bucket.from_slice(&[2.5; 4]);
+            x.count * 100 + w.count * 10 + r.count
+        }
+    "#;
+    run(source, 234);
+
+    for bad_body in [
+        "let _ = Bucket.from_slice(&[1.0, true]); 0",
+        "let _ = Bucket.from_slice(&[]); 0",
+    ] {
+        let bad = format!(
+            "type Bucket<T> is {{ count: Int }};\nimplement<T> Bucket<T> {{ fn from_slice(slice: &[T]) -> Bucket<T> {{ Bucket {{ count: slice.len() }} }} }}\nfn probe() -> Int {{ {bad_body} }}"
+        );
+        for unit in [false, true] {
+            let error = compile(&bad, unit)
+                .expect_err("heterogeneous or empty unconstrained static from_slice literal must fail closed");
+            assert!(
+                error.to_string().contains("slice")
+                    || error.to_string().contains("evidence")
+                    || error.to_string().contains("infer"),
+                "unit={unit}, bad={bad_body}: {error}"
+            );
+        }
+    }
+}

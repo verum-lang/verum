@@ -282,7 +282,12 @@ impl VbcCodegen {
         }
         let id = actual.base_type_id()?;
         let implementation = source.declaration().ok()?;
-        if implementation.specialize_attr.is_some() || implementation.meta_where_clause.is_some() {
+        if implementation.specialize_attr.is_some()
+            || implementation
+                .meta_where_clause
+                .as_ref()
+                .is_some_and(|clause| !clause.predicates.is_empty())
+        {
             return None;
         }
         let ImplKind::Protocol {
@@ -391,18 +396,24 @@ impl VbcCodegen {
         }
         if let Some(clause) = &implementation.generic_where_clause {
             for predicate in &clause.predicates {
-                let WherePredicateKind::Type { ty, bounds } = &predicate.kind else {
-                    return None;
-                };
-                let subject = self.semantic_formal_type_in_declaration(
-                    ty,
-                    &parameters,
-                    &ids,
-                    &Default::default(),
-                    &lexical,
-                )?;
-                for bound in bounds {
-                    obligations.push((subject.clone(), bound));
+                match &predicate.kind {
+                    WherePredicateKind::Type { ty, bounds } => {
+                        let subject = self.semantic_formal_type_in_declaration(
+                            ty,
+                            &parameters,
+                            &ids,
+                            &Default::default(),
+                            &lexical,
+                        )?;
+                        for bound in bounds {
+                            obligations.push((subject.clone(), bound));
+                        }
+                    }
+                    // Receiver-result conditions are discharged at the source use.
+                    // They do not select a different runtime implementation.
+                    WherePredicateKind::ImplementationReceiverApplications(_)
+                    | WherePredicateKind::DelegatedReceiverResults(_) => {}
+                    _ => return None,
                 }
             }
         }

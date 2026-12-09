@@ -328,10 +328,28 @@ impl VbcCodegen {
                 return Err(invalid("a mutable slice parameter requires a mutable source borrow"));
             }
             // A fresh literal has no prior element declaration. Construct its
-            // storage using the same element contract as an array initializer.
-            let storage = TypeRef::Instantiated {
-                base: crate::types::TypeId::ARRAY,
-                args: vec![element.clone()],
+            // storage using the same fixed-length element contract as an array
+            // initializer so post-operand declaration receipts retain the extent.
+            let storage = match array {
+                verum_ast::ArrayExpr::List(items) => TypeRef::Array {
+                    element: Box::new(element.clone()),
+                    length: items.len() as u64,
+                },
+                verum_ast::ArrayExpr::Repeat { count, .. } => match self
+                    .const_eval_i64(count)
+                    .ok()
+                    .flatten()
+                    .and_then(|n| u64::try_from(n).ok())
+                {
+                    Some(length) => TypeRef::Array {
+                        element: Box::new(element.clone()),
+                        length,
+                    },
+                    None => TypeRef::Instantiated {
+                        base: crate::types::TypeId::ARRAY,
+                        args: vec![element.clone()],
+                    },
+                },
             };
             if let verum_ast::ArrayExpr::Repeat { value, .. } = array
                 && self.source_expression_declaration(value, Some(&element), 0).as_ref() != Some(&element)
@@ -348,6 +366,9 @@ impl VbcCodegen {
             for register in [source, start, length] {
                 self.ctx.free_temp(register);
             }
+            self.ctx
+                .declared_result_types
+                .insert(argument.span, Some(expected.clone()));
             return Ok(Some(view));
         }
         if let ExprKind::Unary {
