@@ -5475,3 +5475,264 @@ public fn bad_vjp<T: RealField>(
         .compile_owned_unit_items(&bad_files, ItemFailurePolicy::Strict)
         .expect_err("mismatched cast `axis as Float` for `ISize` param must fail closed");
 }
+
+#[test]
+fn unimported_blanket_impl_does_not_poison_unrelated_protocol_obligations() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let async_src = source(
+        r#"
+module other.async_mod;
+
+public type Future is protocol {
+    type Output;
+    fn poll(&mut self) -> Self.Output;
+};
+
+public type FutureExt is protocol extends Future {
+    fn tag(&self) -> Int { 7 }
+};
+
+implement<F: Future> FutureExt for F {}
+"#,
+    );
+    let mut async_cg = VbcCodegen::with_config(CodegenConfig::new("other.async_mod"));
+    async_cg
+        .collect_owned_unit_declarations(&[("other.async_mod", &async_src)])
+        .expect("collect other.async_mod");
+    let imported_blankets = async_cg.blanket_impls().to_vec();
+    assert!(!imported_blankets.is_empty(), "expected blanket impl from other.async_mod");
+
+    let client_src = source(
+        r#"
+module client.render;
+
+public type Widget is protocol {
+    fn measure(&self) -> Int;
+};
+
+public type Paragraph is { width: Int };
+
+implement Widget for Paragraph {
+    fn measure(&self) -> Int { self.width }
+}
+
+fn render_widget(widget: &(dyn Widget)) -> Int {
+    widget.measure()
+}
+
+public fn run_draw() -> Int {
+    let p = Paragraph { width: 42 };
+    render_widget(&p)
+}
+"#,
+    );
+
+    // Path 1: `import_blanket_impls` (stdlib bootstrap path) with an unimported
+    // module's blanket impl must not break unrelated `dyn Widget` proof obligations.
+    let mut client_cg = VbcCodegen::with_config(CodegenConfig::new("client.render"));
+    client_cg.import_blanket_impls(&imported_blankets);
+    client_cg
+        .collect_owned_unit_declarations(&[("client.render", &client_src)])
+        .expect("collect client.render");
+    client_cg
+        .compile_owned_unit_items(&[("client.render", &client_src)], ItemFailurePolicy::Strict)
+        .expect("unimported blanket must not poison unrelated dyn Widget obligation");
+    let module = Arc::new(client_cg.finalize_module_from_state().expect("finalize client"));
+    let fid = module
+        .find_function_by_name("client.render.run_draw")
+        .expect("run_draw");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    assert_eq!(vm.execute_function(fid).unwrap().try_as_i64(), Some(42));
+
+    // Path 2: `collect_seeded_blanket_impls` (user-program stdlib blanket seeding path)
+    // must likewise leave unimported blankets out of local obligation headers.
+    let mut seeded_cg = VbcCodegen::with_config(CodegenConfig::new("client.render"));
+    seeded_cg
+        .collect_seeded_blanket_impls(&async_src)
+        .expect("seed blankets");
+    seeded_cg
+        .collect_owned_unit_declarations(&[("client.render", &client_src)])
+        .expect("collect seeded client.render");
+    seeded_cg
+        .compile_owned_unit_items(&[("client.render", &client_src)], ItemFailurePolicy::Strict)
+        .expect("seeded unimported blanket must not poison unrelated dyn Widget obligation");
+    seeded_cg
+        .finalize_module_from_state()
+        .expect("finalize seeded client");
+
+    // Negative control: a LOCAL broken blanket inside `client.render` itself
+    // must still fail with `unresolved protocol obligation`.
+    let broken_local_src = source(
+        r#"
+module client.broken;
+
+public type Widget is protocol {
+    fn measure(&self) -> Int;
+};
+
+public type Paragraph is { width: Int };
+
+implement Widget for Paragraph {
+    fn measure(&self) -> Int { self.width }
+}
+
+implement<F: MissingBase> MissingDerived for F {}
+
+fn render_widget(widget: &(dyn Widget)) -> Int {
+    widget.measure()
+}
+
+public fn run_draw() -> Int {
+    let p = Paragraph { width: 42 };
+    render_widget(&p)
+}
+"#,
+    );
+    let mut broken_cg = VbcCodegen::with_config(CodegenConfig::new("client.broken"));
+    broken_cg
+        .collect_owned_unit_declarations(&[("client.broken", &broken_local_src)])
+        .expect("collect broken_local");
+    let err = broken_cg
+        .compile_owned_unit_items(&[("client.broken", &broken_local_src)], ItemFailurePolicy::Strict)
+        .expect_err("local unresolved blanket must still fail closed");
+    assert!(
+        err.to_string().contains("unresolved protocol obligation"),
+        "unexpected error for broken local blanket: {err}"
+    );
+}
+
+#[test]
+fn imported_blanket_default_method_with_bound_only_owner_param_recovers_trigger_roles() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+
+    let provider_src = source(
+        r#"
+module core.async_sim;
+
+public type Future is protocol {
+    type Output;
+    fn poll(&mut self) -> Self.Output;
+};
+
+public type ReadyFuture<T> is { value: T };
+
+implement<T> Future for ReadyFuture<T> {
+    type Output = T;
+    fn poll(&mut self) -> T { self.value }
+}
+
+public type AndThenFuture<Fut1, F, Fut2> is {
+    first: Fut1,
+    next: F,
+    second: Maybe<Fut2>,
+};
+
+implement<A, Fut1: Future<Output = A>, F: fn(A) -> Fut2, Fut2: Future> Future for AndThenFuture<Fut1, F, Fut2> {
+    type Output = Fut2.Output;
+    fn poll(&mut self) -> Self.Output {
+        let v = self.first.poll();
+        let mut fut2 = (self.next)(v);
+        fut2.poll()
+    }
+}
+
+public type FutureExt is protocol extends Future {
+    fn and_then<Fut2: Future, F: fn(Self.Output) -> Fut2>(self, f: F) -> AndThenFuture<Self, F, Fut2> {
+        AndThenFuture { first: self, next: f, second: Maybe.None }
+    }
+};
+
+implement<F: Future> FutureExt for F {}
+"#,
+    );
+    let mut provider_cg = VbcCodegen::with_config(CodegenConfig::new("core.async_sim"));
+    provider_cg
+        .collect_owned_unit_declarations(&[("core.async_sim", &provider_src)])
+        .expect("collect provider");
+    provider_cg
+        .compile_owned_unit_items(&[("core.async_sim", &provider_src)], ItemFailurePolicy::Strict)
+        .expect("compile provider items");
+    provider_cg
+        .compile_default_methods_with_policy(ItemFailurePolicy::Strict)
+        .expect("compile provider default methods");
+    let provider_exports = provider_cg.export_function_view().into_iter()
+        .map(|(k, v)| (k.into_string(), v.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let provider_protocols = provider_cg.export_protocols();
+    let provider_mod = provider_cg.finalize_module_from_state().expect("finalize provider");
+    let and_then_id = provider_mod
+        .find_function_by_name("core.async_sim.AndThenFuture.and_then")
+        .expect("expected materialized blanket default AndThenFuture.and_then in provider");
+    let and_then_desc = provider_mod.get_function(and_then_id).expect("and_then descriptor");
+    let param_names: Vec<_> = and_then_desc
+        .type_params
+        .iter()
+        .filter_map(|p| provider_mod.strings.get(p.name))
+        .collect();
+    assert!(
+        param_names.contains(&"A") && param_names.contains(&"Fut1"),
+        "expected bound-only impl param A on AndThenFuture.and_then, got: {param_names:?}"
+    );
+
+    let consumer_src = source(
+        r#"
+module consumer.ctx;
+
+mount core.async_sim.{Future, FutureExt, ReadyFuture, AndThenFuture};
+
+public fn touch(x: ReadyFuture<Int>) -> ReadyFuture<Int> {
+    x
+}
+"#,
+    );
+    let run_consumer = |available: &VbcModule| -> CodegenResult<VbcModule> {
+        let mut cg = VbcCodegen::with_config(CodegenConfig::new("consumer.ctx"));
+        cg.import_functions(&provider_exports);
+        cg.import_protocol_declarations(&provider_protocols);
+        cg.import_bootstrap_nominal_dependencies(&[&consumer_src], &[available])?;
+        cg.collect_owned_unit_declarations(&[("consumer.ctx", &consumer_src)])?;
+        cg.compile_owned_unit_items(&[("consumer.ctx", &consumer_src)], ItemFailurePolicy::Strict)?;
+        cg.finalize_module_from_state()
+    };
+
+    // Positive: importing `core.async_sim` (carrying materialized blanket default
+    // `AndThenFuture.and_then` whose owner param `A` is bound-only on the
+    // triggering `Future for AndThenFuture<Fut1, F, Fut2>` impl) must succeed.
+    let _consumer_mod = run_consumer(&provider_mod)
+        .expect("importing materialized blanket default with bound-only owner param must succeed");
+
+    // Negative control: corrupting the triggering `Future` row's cryptographic
+    // `application.scope` on `AndThenFuture` must cause the consumer to reject
+    // the tampered import rather than accepting an unproved owner implementation.
+    let mut tampered = provider_mod.clone();
+    let future_proto = tampered
+        .types
+        .iter()
+        .find(|ty| tampered.strings.get(ty.name) == Some("Future"))
+        .expect("Future descriptor")
+        .id;
+    let target_ty = tampered
+        .types
+        .iter_mut()
+        .find(|ty| tampered.strings.get(ty.name) == Some("AndThenFuture"))
+        .expect("AndThenFuture descriptor");
+    let mut corrupted = false;
+    for row in &mut target_ty.protocols {
+        if row.protocol.0 == future_proto.0 {
+            if let Some(app) = row.application.as_mut() {
+                app.scope[0] ^= 0xFF;
+                corrupted = true;
+            }
+        }
+    }
+    assert!(corrupted, "expected Future ProtocolImpl application scope on AndThenFuture");
+    let err = run_consumer(&tampered)
+        .expect_err("tampered blanket trigger scope must fail closed on import");
+    assert!(
+        matches!(err.kind, CodegenErrorKind::InvalidSourceSignature(_)),
+        "expected InvalidSourceSignature on tampered trigger scope, got: {err}"
+    );
+}

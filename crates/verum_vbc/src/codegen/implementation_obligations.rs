@@ -872,15 +872,55 @@ impl VbcCodegen {
     ) -> CodegenResult<bool> {
         const MAX_GOALS: usize = 4096;
         const MAX_EDGES: usize = 32768;
-        while self.obligation_blanket_cursor < self.blanket_impls.len() {
-            let blanket = self.blanket_impls[self.obligation_blanket_cursor].clone();
+        for index in 0..self.blanket_impls.len() {
+            if self.recorded_obligation_blankets.contains(&index) {
+                continue;
+            }
+            let blanket = self.blanket_impls[index].clone();
             let owner = blanket
                 .source_module
                 .unwrap_or_else(|| self.config.module_name.clone());
-            self.with_protocol_source_scope(Some(owner.clone()), Default::default(), None, |cg| {
-                cg.record_implementation_header(&blanket.declaration, &owner)
-            })?;
-            self.obligation_blanket_cursor += 1;
+            // Imported blankets (e.g. `core.async.future`'s `FutureExt`) may be
+            // seeded across modules whose dependency closure omits those
+            // protocols. Local declarations were already recorded during
+            // collection; promote an imported blanket into the obligation
+            // roster only when both its derived and prerequisite protocols
+            // exist in this unit's nominal type pool.
+            let available = self.with_protocol_source_scope(
+                Some(owner.clone()),
+                Default::default(),
+                None,
+                |cg| {
+                    let derived_available = match &blanket.declaration.kind {
+                        ImplKind::Protocol { protocol, .. } => {
+                            cg.protocol_declaration_identity(protocol).0.is_some()
+                        }
+                        _ => false,
+                    };
+                    let prerequisite_available = match &blanket.prerequisite.kind {
+                        TypeBoundKind::Protocol(path) => {
+                            cg.protocol_declaration_identity(path).0.is_some()
+                        }
+                        TypeBoundKind::GenericProtocol(ty) => {
+                            Self::protocol_application_parts(ty)
+                                .ok()
+                                .is_some_and(|(path, _)| {
+                                    cg.protocol_declaration_identity(path).0.is_some()
+                                })
+                        }
+                        _ => false,
+                    };
+                    if derived_available && prerequisite_available {
+                        cg.record_implementation_header(&blanket.declaration, &owner)?;
+                        Ok(true)
+                    } else {
+                        Ok(false)
+                    }
+                },
+            )?;
+            if available {
+                self.recorded_obligation_blankets.insert(index);
+            }
         }
         // The caller owns this preparation for one method-selection pass.
         // Registration and alias changes happen outside that lifetime. Only

@@ -1354,7 +1354,7 @@ pub struct VbcCodegen {
     blanket_impls: Vec<BlanketImpl>,
     implementation_headers: verum_common::List<implementation_obligations::ImplementationHeader>,
     implementation_head_preparation: Option<implementation_obligations::ProtocolHeadPreparation>,
-    obligation_blanket_cursor: usize,
+    recorded_obligation_blankets: verum_common::Set<usize>,
 
     /// Static variable initializer function IDs.
     /// These are registered as global constructors so they run before main().
@@ -2681,7 +2681,7 @@ impl VbcCodegen {
             blanket_impls: Vec::new(),
             implementation_headers: Default::default(),
             implementation_head_preparation: None,
-            obligation_blanket_cursor: 0,
+            recorded_obligation_blankets: verum_common::Set::new(),
             // Static variable initializer functions (become global constructors)
             static_init_functions: Vec::new(),
             // Pending @thread_local static initializations
@@ -5382,6 +5382,34 @@ impl VbcCodegen {
                 match &item.kind {
                     ItemKind::Impl(declaration) => {
                         self.record_implementation_header(declaration, &owner)?;
+                        self.record_blanket_impl(item, Some(owner.clone()))?;
+                    }
+                    ItemKind::Module(child) => {
+                        if let Some(items) = &child.items {
+                            let child_owner = if owner.is_empty() { child.name.name.to_string() }
+                                else { format!("{owner}.{}", child.name.name) };
+                            pending.push((items.as_slice(), child_owner));
+                        }
+                    }
+                    _ => {},
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Seed blanket declarations from an external stdlib AST without injecting
+    /// unimported module implementations into local obligation headers.
+    /// Obligation proofs promote a seeded blanket only once both its derived
+    /// and prerequisite protocols exist in this unit's nominal type pool.
+    pub fn collect_seeded_blanket_impls(&mut self, module: &Module) -> CodegenResult<()> {
+        let owner = self.source_file_owner(module, &self.config.module_name);
+        let mut pending = verum_common::List::from_iter([(module.items.as_slice(), owner)]);
+        while let Some((items, owner)) = pending.pop() {
+            for item in items {
+                if !self.should_compile_item(item) { continue; }
+                match &item.kind {
+                    ItemKind::Impl(_) => {
                         self.record_blanket_impl(item, Some(owner.clone()))?;
                     }
                     ItemKind::Module(child) => {

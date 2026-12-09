@@ -1174,7 +1174,7 @@ fn seed_stdlib_blanket_impls(codegen: &mut VbcCodegen) -> verum_vbc::codegen::Co
             continue;
         };
         parsed += 1;
-        codegen.collect_blanket_impls(&module)?;
+        codegen.collect_seeded_blanket_impls(&module)?;
     }
 
     if trace {

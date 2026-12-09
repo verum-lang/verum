@@ -317,20 +317,20 @@ impl VbcCodegen {
     }
 }
 
+pub(super) fn qualify_blanket_scope(original: [u8; 32], blanket: [u8; 32]) -> [u8; 32] {
+    let mut hash = blake3::Hasher::new_derive_key("Verum materialized blanket definition v1");
+    hash.update(&original);
+    hash.update(&blanket);
+    *hash.finalize().as_bytes()
+}
+
 fn blanket_definition(
     mut definition: crate::module::SourceDefinitionIdentity, blanket: crate::module::SourceDefinitionIdentity,
 ) -> crate::module::SourceDefinitionIdentity {
-    let qualify = |original: [u8; 32], blanket: [u8; 32]| {
-        let mut hash =
-            blake3::Hasher::new_derive_key("Verum materialized blanket definition v1");
-        hash.update(&original);
-        hash.update(&blanket);
-        *hash.finalize().as_bytes()
-    };
-    definition.digest = qualify(definition.digest, blanket.digest);
+    definition.digest = qualify_blanket_scope(definition.digest, blanket.digest);
     definition.implementation_scope = definition
         .implementation_scope
         .zip(blanket.implementation_scope)
-        .map(|(trigger, source)| qualify(trigger, source));
+        .map(|(trigger, source)| qualify_blanket_scope(trigger, source));
     definition
 }

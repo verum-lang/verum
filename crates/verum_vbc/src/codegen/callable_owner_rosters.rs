@@ -182,28 +182,58 @@ impl VbcCodegen {
         // this implementation with different local dispatch slots. Generic
         // parameters belong to its exact source declaration.
         let mut seen = std::collections::HashSet::new();
-        for carrier in parent.source_inherent_implementations.iter().chain(
-            parent.protocols.iter().filter_map(|implementation| implementation.source_implementation.as_ref()))
-        {
+        let mut seen_triggers = std::collections::HashSet::new();
+        for carrier in &parent.source_inherent_implementations {
             if carrier.origin_module() != owner || !seen.insert(carrier) { continue; }
             let declaration = carrier.declaration().map_err(|_| invalid("malformed implementation authority"))?;
             if declaration.items.iter().any(|item| matches!(&item.kind,
                 verum_ast::decl::ImplItemKind::Function(method) if method == source))
             { matches.push(declaration); }
         }
+        for implementation in &parent.protocols {
+            let Some(carrier) = implementation.source_implementation.as_ref() else { continue; };
+            let declaration = carrier.declaration().map_err(|_| invalid("malformed implementation authority"))?;
+            if Self::is_blanket_impl_declaration(&declaration) {
+                let Some(protocol) = module.get_type(crate::types::TypeId(implementation.protocol.0)) else {
+                    continue;
+                };
+                let binds_method = protocol.variants.iter().any(|member| {
+                    module.strings.get(member.name) == Some(source.name.name.as_str())
+                        && implementation.methods.get(member.tag as usize) == Some(&descriptor.id.0)
+                });
+                if binds_method
+                    && declaration.items.iter().any(|item| matches!(&item.kind,
+                        verum_ast::decl::ImplItemKind::Function(method) if method == source))
+                {
+                    self.collect_blanket_trigger_implementations(
+                        parent,
+                        owner,
+                        descriptor,
+                        implementation,
+                        carrier,
+                        &declaration,
+                        &mut seen_triggers,
+                        &mut matches,
+                        &invalid,
+                    )?;
+                }
+                continue;
+            }
+            if carrier.origin_module() != owner || !seen.insert(carrier) { continue; }
+            if declaration.items.iter().any(|item| matches!(&item.kind,
+                verum_ast::decl::ImplItemKind::Function(method) if method == source))
+            { matches.push(declaration); }
+        }
         if matches.is_empty() {
             // Inherited protocol default methods (e.g. `Eq.ne` on `[T; N]` or
-            // `(A, B)`) are not written inside `declaration.items`, but
-            // `bind_deferred_protocol_slots` binds this exact `descriptor.id`
-            // into the declaring member's slot on the owning `ProtocolImpl`.
+            // `FutureExt.and_then` via blanket `implement<F: Future> FutureExt for F`)
+            // are not written inside `declaration.items`, but slot binding records
+            // this exact `descriptor.id` on the owning `ProtocolImpl`.
             let mut seen_defaults = std::collections::HashSet::new();
             for implementation in &parent.protocols {
                 let Some(carrier) = implementation.source_implementation.as_ref() else {
                     continue;
                 };
-                if carrier.origin_module() != owner || !seen_defaults.insert(carrier) {
-                    continue;
-                }
                 let Some(protocol) = module.get_type(crate::types::TypeId(implementation.protocol.0))
                 else {
                     continue;
@@ -218,13 +248,31 @@ impl VbcCodegen {
                 let declaration = carrier
                     .declaration()
                     .map_err(|_| invalid("malformed implementation authority"))?;
-                if !declaration.items.iter().any(|item| matches!(
+                if declaration.items.iter().any(|item| matches!(
                     &item.kind,
                     verum_ast::decl::ImplItemKind::Function(method)
                         if method.name.name == source.name.name
                 )) {
-                    matches.push(declaration);
+                    continue;
                 }
+                if Self::is_blanket_impl_declaration(&declaration) {
+                    self.collect_blanket_trigger_implementations(
+                        parent,
+                        owner,
+                        descriptor,
+                        implementation,
+                        carrier,
+                        &declaration,
+                        &mut seen_triggers,
+                        &mut matches,
+                        &invalid,
+                    )?;
+                    continue;
+                }
+                if carrier.origin_module() != owner || !seen_defaults.insert(carrier) {
+                    continue;
+                }
+                matches.push(declaration);
             }
         }
         if matches.len() != 1 { return Err(invalid("selected method requires one exact retained implementation")); }
@@ -409,6 +457,100 @@ impl VbcCodegen {
                 }
             }
             _ => (),
+        }
+        Ok(())
+    }
+
+    fn is_blanket_impl_declaration(declaration: &verum_ast::decl::ImplDecl) -> bool {
+        let verum_ast::decl::ImplKind::Protocol { for_type, .. } = &declaration.kind else {
+            return false;
+        };
+        let Some(param_name) = Self::for_type_generic_param_name(for_type) else {
+            return false;
+        };
+        declaration.generics.iter().any(|param| {
+            matches!(&param.kind, GenericParamKind::Type { name, .. } if name.name.as_str() == param_name)
+        })
+    }
+
+    fn blanket_declaration_scope(
+        &self,
+        carrier: &verum_ast::source_implementation::AssociatedImplementationSource,
+        declaration: &verum_ast::decl::ImplDecl,
+    ) -> Option<[u8; 32]> {
+        let blanket_owner = carrier.origin_module();
+        if let Some(blanket) = self.blanket_impls.iter().find(|blanket| {
+            blanket.source_module.as_deref() == Some(blanket_owner)
+                && *blanket.declaration == *declaration
+        }) {
+            return blanket.definition.implementation_scope;
+        }
+        let synthetic = verum_ast::Item {
+            kind: verum_ast::ItemKind::Impl(declaration.clone()),
+            attributes: Default::default(),
+            span: declaration.span,
+        };
+        let mut hasher = blake3::Hasher::new();
+        verum_ast::source_definition::encode_implementation_scope(
+            &synthetic,
+            blanket_owner,
+            verum_ast::source_definition::Limits::default(),
+            &mut |bytes| {
+                hasher.update(bytes);
+            },
+        )
+        .ok()?;
+        Some(*hasher.finalize().as_bytes())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_blanket_trigger_implementations<'a>(
+        &self,
+        parent: &'a crate::types::TypeDescriptor,
+        owner: &str,
+        descriptor: &FunctionDescriptor,
+        blanket_row: &crate::types::ProtocolImpl,
+        blanket_carrier: &verum_ast::source_implementation::AssociatedImplementationSource,
+        blanket_decl: &verum_ast::decl::ImplDecl,
+        seen_triggers: &mut std::collections::HashSet<&'a verum_ast::source_implementation::AssociatedImplementationSource>,
+        matches: &mut Vec<verum_ast::decl::ImplDecl>,
+        invalid: &impl Fn(&str) -> CodegenError,
+    ) -> CodegenResult<()> {
+        let Some(materialized_scope) = blanket_row.application.as_ref().map(|app| app.scope) else {
+            return Ok(());
+        };
+        if descriptor
+            .source_definition
+            .and_then(|definition| definition.implementation_scope)
+            != Some(materialized_scope)
+        {
+            return Ok(());
+        }
+        let Some(blanket_scope) = self.blanket_declaration_scope(blanket_carrier, blanket_decl) else {
+            return Ok(());
+        };
+        for candidate in &parent.protocols {
+            let Some(trigger_carrier) = candidate.source_implementation.as_ref() else {
+                continue;
+            };
+            if trigger_carrier.origin_module() != owner {
+                continue;
+            }
+            let Some(trigger_scope) = candidate.application.as_ref().map(|app| app.scope) else {
+                continue;
+            };
+            if super::blanket_impls::qualify_blanket_scope(trigger_scope, blanket_scope)
+                != materialized_scope
+            {
+                continue;
+            }
+            if !seen_triggers.insert(trigger_carrier) {
+                continue;
+            }
+            let trigger_decl = trigger_carrier
+                .declaration()
+                .map_err(|_| invalid("malformed implementation authority"))?;
+            matches.push(trigger_decl);
         }
         Ok(())
     }
