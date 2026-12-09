@@ -406,7 +406,7 @@ public fn native_fd_write_all(fd: Int, data: &[Byte]) -> Result<Int, Text> {
             }
             let mut written = 0;
             while written < size {
-                match write_descriptor(FileDesc.from_raw(fd as Int32), &buffer[written..size]) {
+                match write_descriptor(FileDesc.from_raw(fd), &buffer[written..size]) {
                     Result.Ok(0) => return Result.Err("write returned 0"),
                     Result.Ok(count) => written += count,
                     Result.Err(error) => if !error.interrupted() {
@@ -432,7 +432,7 @@ public fn native_fd_read_chunk(fd: Int, max: Int) -> Result<List<Byte>, Text> {
         if max == 0 { return Result.Ok([]); }
         let size: Int = max.min(PIPE_CHUNK_SIZE);
         if (fd as Int32) as Int != fd { return Result.Err("file descriptor does not fit a POSIX C int"); }
-        let descriptor = FileDesc.from_raw(fd as Int32);
+        let descriptor = FileDesc.from_raw(fd);
         let mut storage: [Byte; 4096] = [0; 4096];
         let destination = &mut storage[..size];
         return read_pipe_bytes(descriptor, destination);

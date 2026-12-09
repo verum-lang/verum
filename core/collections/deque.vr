@@ -1218,7 +1218,7 @@ implement<T> Deque<T> {
     public fn filter<F: fn(&T) -> Bool>(&self, f: F) -> Deque<T>
     where T: Clone
     {
-        let mut result = Deque.new();
+        let mut result: Deque<T> = Deque.new();
         for i in range(0, self.len) {
             let item: &T = self.index(i);
             if f(item) {
@@ -1243,8 +1243,8 @@ implement<T> Deque<T> {
     public fn partition<F: fn(&T) -> Bool>(&self, f: F) -> (Deque<T>, Deque<T>)
     where T: Clone
     {
-        let mut yes = Deque.new();
-        let mut no = Deque.new();
+        let mut yes: Deque<T> = Deque.new();
+        let mut no: Deque<T> = Deque.new();
         for i in range(0, self.len) {
             let item: &T = self.index(i);
             if f(item) {
@@ -1393,7 +1393,7 @@ implement<T> Deque<T> {
         if self.len <= 1 {
             return self.clone();
         }
-        let mut result = Deque.with_capacity(self.len * 2 - 1);
+        let mut result: Deque<T> = Deque.with_capacity(self.len * 2 - 1);
         for i in range(0, self.len) {
             if i > 0 {
                 result.push_back(separator.clone());
@@ -1410,7 +1410,7 @@ implement<T> Deque<T> {
         if self.len <= 1 {
             return self.clone();
         }
-        let mut result = Deque.with_capacity(self.len * 2 - 1);
+        let mut result: Deque<T> = Deque.with_capacity(self.len * 2 - 1);
         for i in range(0, self.len) {
             if i > 0 {
                 result.push_back(separator());
@@ -1611,7 +1611,7 @@ implement<T> Drop for Deque<T> {
 
 implement<T: Clone> Clone for Deque<T> {
     fn clone(&self) -> Deque<T> {
-        let mut new_deque = Deque.with_capacity(self.len);
+        let mut new_deque: Deque<T> = Deque.with_capacity(self.len);
         for i in range(0, self.len) {
             new_deque.push_back(self.index(i).clone());
         }
@@ -1988,7 +1988,7 @@ implement<T> IndexMut<Int> for Deque<T> {
 
 implement<T> From<List<T>> for Deque<T> {
     fn from(list: List<T>) -> Deque<T> {
-        let mut deque = Deque.with_capacity(list.len());
+        let mut deque: Deque<T> = Deque.with_capacity(list.len());
         for item in list {
             deque.push_back(item);
         }

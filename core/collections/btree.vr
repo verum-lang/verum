@@ -115,7 +115,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     public fn from_entries(entries: &List<(K, V)>) -> BTreeMap<K, V>
     where K: Clone, V: Clone
     {
-        let mut map = BTreeMap.new();
+        let mut map: BTreeMap<K, V> = BTreeMap.new();
         let mut i = 0;
         while i < entries.len() {
             let pair = &entries[i];
@@ -200,7 +200,7 @@ implement<K: Ord, V> BTreeMap<K, V> {
     }
 
     fn from_pair_list(mut pairs: List<(K, V)>) -> BTreeMap<K, V> {
-        let mut map = BTreeMap.new();
+        let mut map: BTreeMap<K, V> = BTreeMap.new();
         while !pairs.is_empty() {
             let (k, v) = pairs.remove(0);
             map.insert(k, v);
@@ -1273,7 +1273,7 @@ implement<K: Ord + Debug, V: Debug> Debug for BTreeMap<K, V> {
 
 implement<K: Ord + Clone, V: Clone> Clone for BTreeMap<K, V> {
     fn clone(&self) -> BTreeMap<K, V> {
-        let mut new_map = BTreeMap.new();
+        let mut new_map: BTreeMap<K, V> = BTreeMap.new();
         let mut iter = self.iter();
         loop {
             match iter.next() {
@@ -1906,7 +1906,7 @@ implement<T: Ord> BTreeSet<T> {
     public fn intersection(@noescape &self, @noescape other: &BTreeSet<T>) -> BTreeSet<T>
     where T: Clone
     {
-        let mut result = BTreeSet.new();
+        let mut result: BTreeSet<T> = BTreeSet.new();
         for x in self.iter() {
             if other.contains(x) {
                 result.insert(x.clone());
@@ -1919,7 +1919,7 @@ implement<T: Ord> BTreeSet<T> {
     public fn difference(@noescape &self, @noescape other: &BTreeSet<T>) -> BTreeSet<T>
     where T: Clone
     {
-        let mut result = BTreeSet.new();
+        let mut result: BTreeSet<T> = BTreeSet.new();
         for x in self.iter() {
             if !other.contains(x) {
                 result.insert(x.clone());
@@ -1932,7 +1932,7 @@ implement<T: Ord> BTreeSet<T> {
     public fn symmetric_difference(@noescape &self, @noescape other: &BTreeSet<T>) -> BTreeSet<T>
     where T: Clone
     {
-        let mut result = BTreeSet.new();
+        let mut result: BTreeSet<T> = BTreeSet.new();
         for x in self.iter() {
             if !other.contains(x) {
                 result.insert(x.clone());
@@ -2356,7 +2356,7 @@ implement<T: Ord> BTreeSet<T> {
     public fn filter<F: fn(&T) -> Bool>(&self, f: F) -> BTreeSet<T>
     where T: Clone
     {
-        let mut result = BTreeSet.new();
+        let mut result: BTreeSet<T> = BTreeSet.new();
         for v in self.iter() {
             if f(v) {
                 result.insert(v.clone());
@@ -2378,8 +2378,8 @@ implement<T: Ord> BTreeSet<T> {
     public fn partition<F: fn(&T) -> Bool>(&self, f: F) -> (BTreeSet<T>, BTreeSet<T>)
     where T: Clone
     {
-        let mut yes = BTreeSet.new();
-        let mut no = BTreeSet.new();
+        let mut yes: BTreeSet<T> = BTreeSet.new();
+        let mut no: BTreeSet<T> = BTreeSet.new();
         for v in self.iter() {
             if f(v) {
                 yes.insert(v.clone());
@@ -2481,7 +2481,7 @@ implement<T: Ord + Debug> Debug for BTreeSet<T> {
 
 implement<T: Ord + Clone> Clone for BTreeSet<T> {
     fn clone(&self) -> BTreeSet<T> {
-        let mut new_set = BTreeSet.new();
+        let mut new_set: BTreeSet<T> = BTreeSet.new();
         for x in self.iter() {
             new_set.insert(x.clone());
         }
@@ -2763,7 +2763,7 @@ implement<K: Ord, V> FromIterator<(K, V)> for BTreeMap<K, V> {
 
 implement<T: Ord> FromIterator<T> for BTreeSet<T> {
     fn from_iter<I: Iterator<Item = T>>(mut iter: I) -> BTreeSet<T> {
-        let mut set = BTreeSet.new();
+        let mut set: BTreeSet<T> = BTreeSet.new();
         while let Maybe.Some(x) = iter.next() {
             set.insert(x);
         }
@@ -3138,7 +3138,7 @@ implement<K: Ord, V> BTreeEntry<K, V> {
 
 implement<K: Ord, V> From<List<(K, V)>> for BTreeMap<K, V> {
     fn from(list: List<(K, V)>) -> BTreeMap<K, V> {
-        let mut m = BTreeMap.new();
+        let mut m: BTreeMap<K, V> = BTreeMap.new();
         for pair in list {
             m.insert(pair.0, pair.1);
         }
@@ -3148,7 +3148,7 @@ implement<K: Ord, V> From<List<(K, V)>> for BTreeMap<K, V> {
 
 implement<T: Ord> From<List<T>> for BTreeSet<T> {
     fn from(list: List<T>) -> BTreeSet<T> {
-        let mut s = BTreeSet.new();
+        let mut s: BTreeSet<T> = BTreeSet.new();
         for item in list {
             s.insert(item);
         }

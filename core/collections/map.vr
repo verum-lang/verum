@@ -431,7 +431,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     public fn from_entries(entries: &List<(K, V)>) -> Map<K, V>
     where K: Clone, V: Clone
     {
-        let mut map = Map.with_capacity(entries.len());
+        let mut map: Map<K, V> = Map.with_capacity(entries.len());
         let mut i = 0;
         while i < entries.len() {
             let pair = &entries[i];
@@ -608,7 +608,7 @@ implement<K: Hash + Eq, V> Map<K, V> {
     }
 
     fn from_pair_list(mut pairs: List<(K, V)>) -> Map<K, V> {
-        let mut map = Map.with_capacity(pairs.len());
+        let mut map: Map<K, V> = Map.with_capacity(pairs.len());
         while !pairs.is_empty() {
             let (k, v) = pairs.remove(0);
             map.insert(k, v);
@@ -2417,7 +2417,7 @@ implement<K: Hash + Eq, V> FusedIterator for MapIntoIter<K, V> {}
 
 implement<K: Hash + Eq, V> From<List<(K, V)>> for Map<K, V> {
     fn from(list: List<(K, V)>) -> Map<K, V> {
-        let mut m = Map.with_capacity(list.len());
+        let mut m: Map<K, V> = Map.with_capacity(list.len());
         for pair in list {
             m.insert(pair.0, pair.1);
         }

@@ -63,7 +63,7 @@ mount core.intrinsics.runtime.text.{
 };
 
 // Popcount and bitreverse: provide as direct intrinsic calls
-fn popcnt<T>(x: T) -> T { @intrinsic("ctpop", x) }
+fn popcnt<T>(x: T) -> Int { @intrinsic("ctpop", x) }
 
 // Each limb uses the fixed-width byte conversion intrinsics. The target order
 // selects both the order of the limbs and the order of the bytes in each limb.

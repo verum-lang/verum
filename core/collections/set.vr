@@ -56,7 +56,7 @@ implement<T: Hash + Eq> Set<T> {
     /// assert(s.contains(1));
     /// ```
     public fn from(values: [T; _]) -> Set<T> {
-        let mut s = Set.with_capacity(values.len());
+        let mut s: Set<T> = Set.with_capacity(values.len());
         for value in values {
             s.insert(value);
         }
@@ -487,7 +487,7 @@ implement<T: Hash + Eq> Set<T> {
     public fn filter<F: fn(&T) -> Bool>(&self, f: F) -> Set<T>
     where T: Clone
     {
-        let mut result = Set.new();
+        let mut result: Set<T> = Set.new();
         for v in self.iter() {
             if f(v) {
                 result.insert(v.clone());
@@ -511,8 +511,8 @@ implement<T: Hash + Eq> Set<T> {
     public fn partition<F: fn(&T) -> Bool>(&self, f: F) -> (Set<T>, Set<T>)
     where T: Clone
     {
-        let mut yes = Set.new();
-        let mut no = Set.new();
+        let mut yes: Set<T> = Set.new();
+        let mut no: Set<T> = Set.new();
         for v in self.iter() {
             if f(v) {
                 yes.insert(v.clone());
@@ -783,7 +783,7 @@ implement<T: Hash + Eq> Eq for Set<T> {}
 
 implement<T: Hash + Eq> FromIterator<T> for Set<T> {
     fn from_iter<I: Iterator<Item = T>>(mut iter: I) -> Set<T> {
-        let mut set = Set.new();
+        let mut set: Set<T> = Set.new();
         while let Maybe.Some(v) = iter.next() {
             set.insert(v);
         }
@@ -873,7 +873,7 @@ implement<T: Hash + Eq + Clone> BitXorAssign<&Set<T>> for Set<T> {
 
 implement<T: Hash + Eq> From<List<T>> for Set<T> {
     fn from(list: List<T>) -> Set<T> {
-        let mut s = Set.with_capacity(list.len());
+        let mut s: Set<T> = Set.with_capacity(list.len());
         for item in list {
             s.insert(item);
         }

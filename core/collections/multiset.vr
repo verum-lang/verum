@@ -143,7 +143,8 @@ implement<T: Hash + Eq> Multiset<T> {
     /// assert_eq(m.count(&3), 3);
     /// ```
     public fn from(values: [T; _]) -> Multiset<T> {
-        Multiset.with_capacity(values.len()).with_values(values)
+        let m: Multiset<T> = Multiset.with_capacity(values.len());
+        m.with_values(values)
     }
 
     fn with_values(mut self, values: [T; _]) -> Multiset<T> {
@@ -155,7 +156,8 @@ implement<T: Hash + Eq> Multiset<T> {
     /// are silently dropped — the multiset invariant is "every key has
     /// strictly positive count".
     public fn from_counts(pairs: [(T, Int); _]) -> Multiset<T> {
-        Multiset.with_capacity(pairs.len()).with_counts(pairs)
+        let m: Multiset<T> = Multiset.with_capacity(pairs.len());
+        m.with_counts(pairs)
     }
 
     fn with_counts(mut self, pairs: [(T, Int); _]) -> Multiset<T> {
@@ -337,8 +339,8 @@ implement<T: Hash + Eq> Multiset<T> {
             (self, other)
         } else { (other, self) };
 
-        Multiset.with_capacity(small.distinct_len())
-            .accumulate(small, large, CountContribution.Common)
+        let m: Multiset<T> = Multiset.with_capacity(small.distinct_len());
+        m.accumulate(small, large, CountContribution.Common)
     }
 
     /// `A ⊎ B` — multiset sum (per-element count_A + count_B).
@@ -354,8 +356,8 @@ implement<T: Hash + Eq> Multiset<T> {
     public fn difference(&self, other: &Multiset<T>) -> Multiset<T>
     where T: Clone
     {
-        Multiset.with_capacity(self.distinct_len())
-            .accumulate(self, other, CountContribution.Excess)
+        let m: Multiset<T> = Multiset.with_capacity(self.distinct_len());
+        m.accumulate(self, other, CountContribution.Excess)
     }
 
     fn accumulate(mut self, source: &Multiset<T>, other: &Multiset<T>,
