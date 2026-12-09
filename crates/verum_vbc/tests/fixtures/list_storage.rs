@@ -218,6 +218,7 @@ pub fn source_module_with_dependencies(
                 } else {
                     [
                         "new",
+                        "append_within_capacity",
                         "len",
                         "get_mut",
                         "pop_front",
