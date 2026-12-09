@@ -22391,9 +22391,26 @@ impl VbcCodegen {
                 subpattern,
                 by_ref,
             } => {
-                if !*by_ref && !*mutable && subpattern.is_none()
-                    && self.bare_pattern_variant_tag(name.as_str()).is_some()
-                {
+                let is_unit_variant_pattern = !*by_ref
+                    && !*mutable
+                    && subpattern.is_none()
+                    && !self.binding_irrefutable_let
+                    && match declaration
+                        .and_then(crate::types::TypeRef::base_type_id)
+                        .and_then(|id| self.type_by_id(id))
+                    {
+                        Some(descriptor) => {
+                            descriptor.kind == crate::types::TypeKind::Sum
+                                && descriptor.variants.iter().any(|variant| {
+                                    variant.kind == crate::types::VariantKind::Unit
+                                        && self.ctx.strings.get(variant.name.0 as usize)
+                                            .map(String::as_str)
+                                            == Some(name.as_str())
+                                })
+                        }
+                        None => self.bare_pattern_variant_tag(name.as_str()).is_some(),
+                    };
+                if is_unit_variant_pattern {
                     return Ok(());
                 }
                 let var_reg = self.ctx.define_var(&name.name, *mutable);

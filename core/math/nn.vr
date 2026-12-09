@@ -199,7 +199,7 @@ implement Parameter {
 
     // Normal initialization with given standard deviation
     public fn normal_init(&mut self, std: Float) using [Random, ComputeDevice] {
-        self.data = mul(&randn(self.data.shape()), &full_like(&self.data, std));
+        self.data = mul(&randn<Float>(self.data.shape()), &full_like(&self.data, std));
     }
 
     // Zero all accumulated gradients
@@ -1204,10 +1204,12 @@ public fn sinusoidal_encoding(max_len: USize, dim: USize) -> DynTensor<Float> us
         let mut column: USize = 0;
         while column < dim {
             let angle = (pos as Float) / pow(10000.0, (column as Float) / (dim as Float));
-            pe.set(&[pos as USize, column], sin(angle));
+            let s: Float = sin(angle);
+            pe.set(&[pos as USize, column], s);
             column += 1;
             if column < dim {
-                pe.set(&[pos as USize, column], cos(angle));
+                let c: Float = cos(angle);
+                pe.set(&[pos as USize, column], c);
                 column += 1;
             }
         }
@@ -1258,8 +1260,19 @@ implement RoPE {
 // Helper for RoPE: rotate half of the features
 fn rotate_half(x: &DynTensor<Float>) -> DynTensor<Float> {
     let d = x.shape()[x.rank() - 1];
-    let x1 = slice(x, &[.., .., .., 0..(d/2)]);
-    let x2 = slice(x, &[.., .., .., (d/2)..d]);
+    let half = d / 2;
+    let x1 = x.slice(&[
+        (Maybe.None, Maybe.None),
+        (Maybe.None, Maybe.None),
+        (Maybe.None, Maybe.None),
+        (Maybe.Some(0 as USize), Maybe.Some(half)),
+    ]);
+    let x2 = x.slice(&[
+        (Maybe.None, Maybe.None),
+        (Maybe.None, Maybe.None),
+        (Maybe.None, Maybe.None),
+        (Maybe.Some(half), Maybe.Some(d)),
+    ]);
     cat(&[&neg(&x2), &x1], -1)
 }
 

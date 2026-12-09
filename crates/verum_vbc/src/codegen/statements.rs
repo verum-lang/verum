@@ -1686,11 +1686,15 @@ impl VbcCodegen {
                 }
                 _ => reg,
             }};
-            if let Some(declaration) = &pattern_declaration {
-                self.bind_typed_pattern(pattern, bound, declaration, None)?;
+            let previous_irrefutable_let = self.binding_irrefutable_let;
+            self.binding_irrefutable_let = matches!(pattern.kind, verum_ast::PatternKind::Ident { .. });
+            let bind_result = if let Some(declaration) = &pattern_declaration {
+                self.bind_typed_pattern(pattern, bound, declaration, None)
             } else {
-                self.compile_pattern_bind(pattern, bound)?;
-            }
+                self.compile_pattern_bind(pattern, bound)
+            };
+            self.binding_irrefutable_let = previous_irrefutable_let;
+            bind_result?;
             if let Some((owner, steps)) = record {
                 self.retire_record_pattern_fields(owner, steps.as_slice());
             }

@@ -1657,3 +1657,48 @@ fn a_static_call_uses_the_receivers_declared_protocol_arguments() {
         assert!(errors.iter().any(|error| error.contains(expected)), "{wrong}: {errors:?}");
     }
 }
+
+#[test]
+fn module_alias_mount_does_not_hijack_explicit_numeric_mount() {
+    let modules = [
+        (
+            "demo.intrinsics_float",
+            "public fn pow<T>(x: T, y: T) -> T { x }",
+        ),
+        (
+            "demo.elementary",
+            "public fn pow(x: Float, y: Float) -> Float { x * y }",
+        ),
+    ];
+    let source = r#"
+        mount demo.intrinsics_float as float_intrinsics;
+        mount demo.elementary.{pow};
+        fn compute(a: Float, b: Float) -> Float {
+            pow(a, b)
+        }
+    "#;
+    let (mut checker, errors) = check_with_checker(source, &modules);
+    assert!(errors.is_empty(), "{errors:?}");
+    let bindings = checker.take_resolved_mount_bindings();
+    assert_ne!(
+        bindings.get(&Text::from("pow")).map(Text::as_str),
+        Some("demo.intrinsics_float.pow"),
+        "module alias mount leaked demo.intrinsics_float.pow into explicit pow binding: {bindings:?}"
+    );
+    // Negative control: explicitly mounting demo.intrinsics_float.{pow} DOES bind it.
+    let explicit_intrinsics = r#"
+        mount demo.intrinsics_float.{pow};
+        fn compute(a: Float, b: Float) -> Float {
+            pow(a, b)
+        }
+    "#;
+    let (mut checker_explicit, errors_explicit) = check_with_checker(explicit_intrinsics, &modules);
+    assert!(errors_explicit.is_empty(), "{errors_explicit:?}");
+    assert_eq!(
+        checker_explicit
+            .take_resolved_mount_bindings()
+            .get(&Text::from("pow"))
+            .map(Text::as_str),
+        Some("demo.intrinsics_float.pow"),
+    );
+}

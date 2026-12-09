@@ -2083,7 +2083,18 @@ impl TypeChecker {
                         }
                     }
                     namespace_access?;
-                    self.import_all_from_module(&full_normalized, registry)?;
+                    // A module-alias mount (`mount M as alias;`) introduces a
+                    // namespace alias rather than bare value bindings; it must
+                    // not overwrite `resolved_mount_bindings` with bare member
+                    // names from `M` that could later hijack explicit mounts.
+                    let saved_mount_bindings = top_level_alias
+                        .is_some()
+                        .then(|| self.resolved_mount_bindings.clone());
+                    let import_result = self.import_all_from_module(&full_normalized, registry);
+                    if let Some(saved) = saved_mount_bindings {
+                        self.resolved_mount_bindings = saved;
+                    }
+                    import_result?;
                     if let Some(local) = local {
                         self.module_aliases.insert(local, full_normalized);
                     }
@@ -15287,8 +15298,19 @@ impl TypeChecker {
             return None;
         }
         let local = Text::from(name);
-        let qualified = self.resolved_mount_bindings.get(&local).cloned()
-            .unwrap_or_else(|| verum_common::qualified_name::qualify_module_name(canonical, name));
+        let default_qualified =
+            verum_common::qualified_name::qualify_module_name(canonical, name);
+        let canonical_prefix = format!("{canonical}.");
+        let qualified = self
+            .resolved_mount_bindings
+            .get(&local)
+            .filter(|bound| {
+                bound.as_str() == default_qualified.as_str()
+                    || bound.as_str().starts_with(canonical_prefix.as_str())
+                    || self.reexport_source_module_for(canonical, name).is_some()
+            })
+            .cloned()
+            .unwrap_or(default_qualified);
         if let Some(s) = self.ctx.env.lookup(qualified.as_str()) {
             if crate::ctor_trace_enabled() {
                 eprintln!("[ctor-trace] mount-auth '{}' -> env '{}'", name, qualified);

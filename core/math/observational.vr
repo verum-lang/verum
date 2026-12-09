@@ -79,11 +79,11 @@ public fn ott_decide(ty: OttType, lhs: OttValue, rhs: OttValue) -> OttEqResult {
             OttValue.OttPair { first: la, second: lb },
             OttValue.OttPair { first: ra, second: rb },
         ) => {
-            let left_eq = ott_decide(*ty_a, *la, *ra);
+            let left_eq = ott_decide(ty_a.into_inner(), la.into_inner(), ra.into_inner());
             match left_eq {
                 OttEqResult.OttFalse => OttEqResult.OttFalse,
                 _ => {
-                    let right_eq = ott_decide(*ty_b, *lb, *rb);
+                    let right_eq = ott_decide(ty_b.into_inner(), lb.into_inner(), rb.into_inner());
                     match (left_eq, right_eq) {
                         (OttEqResult.OttTrue, OttEqResult.OttTrue) => OttEqResult.OttTrue,
                         (_, OttEqResult.OttFalse)                  => OttEqResult.OttFalse,

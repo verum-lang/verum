@@ -946,7 +946,7 @@ implement BM25Index {
 implement SparseIndex for BM25Index {
     fn add(&mut self, doc: &Document) {
         let terms = self.tokenize(&doc.content);
-        let doc_len = terms.len();
+        let doc_len: USize = terms.len() as USize;
 
         // Update document length tracking
         self.doc_lengths.insert(doc.id.clone(), doc_len);
@@ -959,7 +959,7 @@ implement SparseIndex for BM25Index {
         // Count term frequencies
         let mut term_freqs: Map<Text, USize> = Map.new();
         for term in terms {
-            *term_freqs.entry(term).or_insert(0) += 1;
+            *term_freqs.entry(term).or_insert(0 as USize) += 1;
         }
 
         // Update inverted index
@@ -982,8 +982,8 @@ implement SparseIndex for BM25Index {
 
         let mut scores: List<(Text, Float)> = List.new();
         for id in self.documents.keys() {
-            let score = self.score(&id, query_terms.as_slice());
-            if score > 0.0 { scores.push((id, score)); }
+            let score = self.score(id, query_terms.as_slice());
+            if score > 0.0 { scores.push((id.clone(), score)); }
         }
         scores.sort_by(descending_score);
 

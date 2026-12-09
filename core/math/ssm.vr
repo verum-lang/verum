@@ -121,21 +121,21 @@ implement<D: meta USize{D > 0}, N: meta USize{N > 0}> StateSpaceKernel<D, N> {
                 let A_discrete = matrix_exp(&A_scaled);
                 // B̄ = (Ā - I) @ A^{-1} @ B
                 let A_inv = matrix_inverse(&self.A);
-                let B_discrete = matmul(&matmul(&sub(&A_discrete, &eye(N)), &A_inv), &self.B);
+                let B_discrete = matmul(&matmul(&sub(&A_discrete, &eye<Float>(N)), &A_inv), &self.B);
                 (A_discrete, B_discrete)
             },
             DiscretizationMethod.Bilinear => {
                 // Bilinear (Tustin): Ā = (I + A·Δt/2)(I - A·Δt/2)^{-1}
                 let half_dt: DynTensor<Float> = mul(dt, &full(dt.shape(), 0.5));
                 let half_dt_A = mul(&self.A, &half_dt.unsqueeze(-1).unsqueeze(-1));
-                let I = eye(N);
+                let I = eye<Float>(N);
                 let A_discrete = matmul(&add(&I, &half_dt_A), &matrix_inverse(&sub(&I, &half_dt_A)));
                 let B_discrete = matmul(&mul(&dt.unsqueeze(-1), &sub(&I, &half_dt_A)), &self.B);
                 (A_discrete, B_discrete)
             },
             DiscretizationMethod.Euler => {
                 // Forward Euler: Ā = I + A·Δt
-                let A_discrete = add(&eye(N), &mul(&self.A, &dt.unsqueeze(-1).unsqueeze(-1)));
+                let A_discrete = add(&eye<Float>(N), &mul(&self.A, &dt.unsqueeze(-1).unsqueeze(-1)));
                 let B_discrete = mul(&self.B, &dt.unsqueeze(-1));
                 (A_discrete, B_discrete)
             },

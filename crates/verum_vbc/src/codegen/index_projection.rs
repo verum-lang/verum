@@ -222,13 +222,20 @@ impl VbcCodegen {
         }
         // Parameters carry explicit source declarations. Their legacy display
         // hint can erase wrappers and is never a replacement for a missing one.
+        // Refined locals also retain storage-only scalar carriers without
+        // exposing a plain declaration_type to generic transfer checks.
         if let Some(binding) = Self::expr_ident_name(base)
             .and_then(|name| self.ctx.lookup_var(&name))
-            .filter(|binding| binding.kind == crate::codegen::RegisterKind::Parameter)
         {
-            let fact = self.ctx.registers.value_uses.active.get(&binding.reg)?;
-            if fact.id != binding.binding_id { return None; }
-            return self.expand_declared_alias(fact.refinement_storage.as_deref()?.clone());
+            if let Some(fact) = self.ctx.registers.value_uses.active.get(&binding.reg)
+                && fact.id == binding.binding_id
+                && let Some(storage) = fact.refinement_storage.as_deref()
+            {
+                return self.expand_declared_alias(storage.clone());
+            }
+            if binding.kind == crate::codegen::RegisterKind::Parameter {
+                return None;
+            }
         }
         self.extract_expr_type_name(base)
             .and_then(|name| self.semantic_type_in_current_scope(&name))

@@ -192,3 +192,82 @@ fn real_hott_and_cubical_modules_compile_with_dependent_storage_and_reject_inval
         );
     }
 }
+
+#[test]
+fn refined_local_reassignment_and_irrefutable_uppercase_let_shadow_colliding_variants() {
+    use verum_ast::FileId;
+    use verum_fast_parser::VerumParser;
+    use verum_vbc::{codegen::VbcCodegen, validate::validate_module};
+    let parser = VerumParser::new();
+
+    // Positive 1: mutable local initialized from refined-return function can be reassigned,
+    // while refined local still refuses unconstrained generic transfer (negative control below).
+    let refined_reassign = r#"
+        fn pow_mod(base: Int, exp: Int{>= 0}, m: Int{> 0}) -> Int{>= 0} {
+            let mut res = 1;
+            let mut b = base % m;
+            let mut e = exp;
+            while e > 0 {
+                if e % 2 == 1 { res = (res * b) % m; }
+                b = (b * b) % m;
+                e = e / 2;
+            }
+            res
+        }
+        fn check_mr(n: Int{> 1}) -> Bool {
+            let mut x = pow_mod(2, n - 1, n);
+            x = pow_mod(x, 2, n);
+            x == 1
+        }
+    "#;
+    let ast = parser.parse_module_str(refined_reassign, FileId::new(10)).unwrap();
+    let module = VbcCodegen::new().compile_module(&ast).unwrap();
+    validate_module(&module).unwrap();
+
+    // Negative control 1: bare refined local still refuses unconstrained generic `id<T>(x)`.
+    let refined_generic_bad = r#"
+        fn id<T>(x: T) -> T { x }
+        fn positive(n: Int) -> Int{>= 0} { if n < 0 { 0 } else { n } }
+        fn leak(n: Int) -> Int {
+            let x = positive(n);
+            id(x)
+        }
+    "#;
+    let ast = parser.parse_module_str(refined_generic_bad, FileId::new(11)).unwrap();
+    assert!(
+        VbcCodegen::new().compile_module(&ast).is_err(),
+        "refined local must still refuse unconstrained generic transfer"
+    );
+
+    // Positive 2: irrefutable uppercase `let C = ...` shadows ambiguous bare enum variants `C`.
+    let uppercase_let_ok = r#"
+        type Abi is C | Rust;
+        type Repr is C | Packed;
+        type Pair is { a: Int, c: Int };
+        fn make_pair() -> Pair { Pair { a: 1, c: 2 } }
+        fn use_upper() -> Int {
+            let C: Pair = make_pair();
+            let C2 = make_pair();
+            C.c + C2.a
+        }
+    "#;
+    let ast = parser.parse_module_str(uppercase_let_ok, FileId::new(12)).unwrap();
+    let module = VbcCodegen::new().compile_module(&ast).unwrap();
+    validate_module(&module).unwrap();
+
+    // Negative control 2: bare `C` without a local binding still fails with E431.
+    let bare_c_ambiguous = r#"
+        type Abi is C | Rust;
+        type Repr is C | Packed;
+        fn bad() -> Int {
+            let x = C;
+            0
+        }
+    "#;
+    let ast = parser.parse_module_str(bare_c_ambiguous, FileId::new(13)).unwrap();
+    let err = VbcCodegen::new().compile_module(&ast).unwrap_err();
+    assert!(
+        err.to_string().contains("E431") && err.to_string().contains("bare constructor 'C'"),
+        "expected E431 ambiguous bare constructor for unbound C, got: {err}"
+    );
+}

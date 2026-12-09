@@ -1176,6 +1176,10 @@ pub struct VbcCodegen {
     /// is a name-only HashSet, hence this parallel carry.
     current_impl_ast_generics: Option<verum_common::List<verum_ast::ty::GenericParam>>,
     current_impl_definition: Option<crate::module::SourceDefinitionIdentity>,
+    /// True while binding an irrefutable top-level `let <Ident> = ...` target,
+    /// where bare uppercase names are fresh local bindings (T0253) rather than
+    /// unit-variant pattern tests against unrelated sum types.
+    binding_irrefutable_let: bool,
     /// The implementation's where predicates travel with its inline bounds.
     current_impl_where_clause: Option<verum_ast::ty::WhereClause>,
     /// Equations from this implementation, in its own declaration telescope.
@@ -2477,6 +2481,7 @@ impl VbcCodegen {
             default_method_protocols: HashMap::new(),
             current_impl_ast_generics: None,
             current_impl_definition: None,
+            binding_irrefutable_let: false,
             current_impl_where_clause: None,
             current_impl_associated_equalities: Default::default(),
             current_protocol_bounds: Default::default(),

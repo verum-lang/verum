@@ -1040,7 +1040,9 @@ implement GuardrailBuilder {
 
     // Build the guardrail chain
     public fn build(self) -> GuardrailChain {
-        self.chain
+        match self {
+            GuardrailBuilder { chain } => chain,
+        }
     }
 }
 
