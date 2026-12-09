@@ -5055,6 +5055,7 @@ dependencies = [
  "verum_fast_parser",
  "verum_lsp",
  "verum_source_proof",
+ "verum_vbc",
  "verum_verification",
 ]
 
