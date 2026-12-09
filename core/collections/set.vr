@@ -78,7 +78,8 @@ implement<T: Hash + Eq> Set<T> {
     /// Returns `Result.Err(AllocError.OutOfMemory)` instead of panicking
     /// when the allocator cannot satisfy the request.
     public fn try_with_capacity(capacity: Int) -> Result<Set<T>, AllocError> {
-        match Map.try_with_capacity(capacity) {
+        let allocated: Result<Map<T, ()>, AllocError> = Map.try_with_capacity(capacity);
+        match allocated {
             Result.Ok(inner) => Result.Ok(Set { inner: inner }),
             Result.Err(e) => Result.Err(e),
         }

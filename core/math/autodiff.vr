@@ -26,7 +26,7 @@
 )
 module core.math.autodiff;
 
-mount super.tensor.{DynTensor, Tensor, zeros, ones, full, zeros_like, ones_like, full_like};
+mount super.tensor.{CompareOp, DynTensor, Tensor, zeros, ones, full, zeros_like, ones_like, full_like};
 mount super.tensor.{add, sub, mul, div, neg, tensor_pow, tensor_exp, tensor_log, tensor_sqrt, tensor_sin, tensor_cos, tensor_tanh};
 mount super.tensor.{matmul, transpose, softmax, sum_axis, sum_keepdim, mean_axis, unsqueeze, require_same_shape, narrow, cat, mul_scalar};
 mount super.linalg.{Vector, Matrix};
@@ -1214,15 +1214,6 @@ fn sigmoid<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
 fn reshape<T: RealField>(x: &DynTensor<T>, shape: &[USize]) -> DynTensor<T> {
     @vbc(TENSOR_RESHAPE, x, shape)
 }
-
-// Comparison operations
-type CompareOp is
-    | Eq
-    | Ne
-    | Lt
-    | Le
-    | Gt
-    | Ge;
 
 // =============================================================================
 // VBC Autodiff Opcodes Reference

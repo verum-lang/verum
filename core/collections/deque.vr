@@ -122,7 +122,8 @@ implement<T> Deque<T> {
 
     // Create with pre-allocated capacity.
     public fn with_capacity(capacity: Int) -> Deque<T> {
-        match Deque.try_with_capacity(capacity) {
+        let allocated: Maybe<Deque<T>> = Deque.try_with_capacity(capacity);
+        match allocated {
             Maybe.Some(deque) => deque,
             Maybe.None => panic(f"Deque capacity {capacity} could not be allocated"),
         }

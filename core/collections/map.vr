@@ -400,7 +400,8 @@ implement<K: Hash + Eq, V> Map<K, V> {
     // Panics on allocation failure. For a fallible counterpart see
     // `try_with_capacity`.
     public fn with_capacity(capacity: Int) -> Map<K, V> {
-        match Map.try_with_capacity(capacity) {
+        let allocated: Result<Map<K, V>, AllocError> = Map.try_with_capacity(capacity);
+        match allocated {
             Result.Ok(map) => map,
             Result.Err(error) => panic(error.message()),
         }
