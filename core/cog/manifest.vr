@@ -63,10 +63,67 @@ mount configuration.toml as toml_format;
 // Domain types
 // =============================================================================
 
+// Validate cog name syntax: `^(@[a-z0-9][a-z0-9-]{0,63}/)?[a-z][a-z0-9_-]{0,63}$`.
+public fn is_valid_cog_name(name: &Text) -> Bool {
+    let bytes = name.as_bytes();
+    let len = bytes.len();
+    if len == 0 {
+        return false;
+    }
+    let mut i = 0;
+    if (bytes[0] as Int) == 64 {
+        // Optional `@scope/` prefix: `@` + [a-z0-9] + [a-z0-9-]{0,63} + `/`
+        i = 1;
+        if i >= len {
+            return false;
+        }
+        let first = bytes[i] as Int;
+        let first_ok = (first >= 97 && first <= 122) || (first >= 48 && first <= 57);
+        if !first_ok {
+            return false;
+        }
+        i = i + 1;
+        let mut scope_tail = 0;
+        while i < len && (bytes[i] as Int) != 47 {
+            let b = bytes[i] as Int;
+            let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 45;
+            if !ok || scope_tail >= 63 {
+                return false;
+            }
+            scope_tail = scope_tail + 1;
+            i = i + 1;
+        }
+        if i >= len || (bytes[i] as Int) != 47 {
+            return false;
+        }
+        i = i + 1;
+    }
+    // Name part: [a-z][a-z0-9_-]{0,63}
+    if i >= len {
+        return false;
+    }
+    let head = bytes[i] as Int;
+    if head < 97 || head > 122 {
+        return false;
+    }
+    i = i + 1;
+    let mut name_tail = 0;
+    while i < len {
+        let b = bytes[i] as Int;
+        let ok = (b >= 97 && b <= 122) || (b >= 48 && b <= 57) || b == 95 || b == 45;
+        if !ok || name_tail >= 63 {
+            return false;
+        }
+        name_tail = name_tail + 1;
+        i = i + 1;
+    }
+    true
+}
+
 // Refinement on cog name: lowercase ascii alphanumeric + hyphen + underscore,
 // optional `@scope/name` form. Per spec/registry §"Naming".
 public type CogName is Text {
-    self.matches("^(@[a-z0-9][a-z0-9-]{0,63}/)?[a-z][a-z0-9_-]{0,63}$")
+    is_valid_cog_name(&self)
 };
 
 public type LanguageProfile is

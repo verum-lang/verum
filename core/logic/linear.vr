@@ -203,15 +203,15 @@ fn lin_negate(f: LinForm) -> LinForm {
     match f {
         LinForm.Atom { name } => LinForm.Dual { inner: Heap.new(LinForm.Atom { name }) },
         LinForm.MTensor { left, right } =>
-            lin_par(lin_negate(*left), lin_negate(*right)),
+            lin_par(lin_negate(left.into_inner()), lin_negate(right.into_inner())),
         LinForm.Par { left, right } =>
-            lin_tensor(lin_negate(*left), lin_negate(*right)),
+            lin_tensor(lin_negate(left.into_inner()), lin_negate(right.into_inner())),
         LinForm.With { left, right } =>
-            lin_plus(lin_negate(*left), lin_negate(*right)),
+            lin_plus(lin_negate(left.into_inner()), lin_negate(right.into_inner())),
         LinForm.Plus { left, right } =>
-            lin_with(lin_negate(*left), lin_negate(*right)),
-        LinForm.OfCourse { inner } => lin_why_not(lin_negate(*inner)),
-        LinForm.WhyNot { inner } => lin_of_course(lin_negate(*inner)),
+            lin_with(lin_negate(left.into_inner()), lin_negate(right.into_inner())),
+        LinForm.OfCourse { inner } => lin_why_not(lin_negate(inner.into_inner())),
+        LinForm.WhyNot { inner } => lin_of_course(lin_negate(inner.into_inner())),
         LinForm.One => LinForm.Bottom,
         LinForm.Bottom => LinForm.One,
         LinForm.Top => LinForm.Zero,
@@ -219,7 +219,7 @@ fn lin_negate(f: LinForm) -> LinForm {
         // Dual of Dual collapses by involutivity — but we then
         // *recursively normalise* the inner form so the result is
         // in NNF (in case the inner had its own duals to push).
-        LinForm.Dual { inner } => lin_to_nnf(*inner),
+        LinForm.Dual { inner } => lin_to_nnf(inner.into_inner()),
     }
 }
 
@@ -235,15 +235,15 @@ public fn lin_to_nnf(f: LinForm) -> LinForm {
     match f {
         LinForm.Atom { name } => LinForm.Atom { name },
         LinForm.MTensor { left, right } =>
-            lin_tensor(lin_to_nnf(*left), lin_to_nnf(*right)),
+            lin_tensor(lin_to_nnf(left.into_inner()), lin_to_nnf(right.into_inner())),
         LinForm.Par { left, right } =>
-            lin_par(lin_to_nnf(*left), lin_to_nnf(*right)),
+            lin_par(lin_to_nnf(left.into_inner()), lin_to_nnf(right.into_inner())),
         LinForm.With { left, right } =>
-            lin_with(lin_to_nnf(*left), lin_to_nnf(*right)),
+            lin_with(lin_to_nnf(left.into_inner()), lin_to_nnf(right.into_inner())),
         LinForm.Plus { left, right } =>
-            lin_plus(lin_to_nnf(*left), lin_to_nnf(*right)),
-        LinForm.OfCourse { inner } => lin_of_course(lin_to_nnf(*inner)),
-        LinForm.WhyNot { inner } => lin_why_not(lin_to_nnf(*inner)),
+            lin_plus(lin_to_nnf(left.into_inner()), lin_to_nnf(right.into_inner())),
+        LinForm.OfCourse { inner } => lin_of_course(lin_to_nnf(inner.into_inner())),
+        LinForm.WhyNot { inner } => lin_why_not(lin_to_nnf(inner.into_inner())),
         LinForm.One => LinForm.One,
         LinForm.Bottom => LinForm.Bottom,
         LinForm.Top => LinForm.Top,
@@ -251,7 +251,7 @@ public fn lin_to_nnf(f: LinForm) -> LinForm {
         // Push the dual through the inner form — `lin_negate`
         // handles every connective and recurses via `lin_to_nnf`
         // for nested duals (involutivity).
-        LinForm.Dual { inner } => lin_negate(*inner),
+        LinForm.Dual { inner } => lin_negate(inner.into_inner()),
     }
 }
 
@@ -261,20 +261,20 @@ public fn lin_to_nnf(f: LinForm) -> LinForm {
 public fn lin_is_nnf(f: LinForm) -> Bool {
     match f {
         LinForm.Atom { name: _ } => true,
-        LinForm.Dual { inner } => match *inner {
+        LinForm.Dual { inner } => match inner.as_ref() {
             LinForm.Atom { name: _ } => true,
             _ => false,
         },
         LinForm.MTensor { left, right } =>
-            lin_is_nnf(*left) && lin_is_nnf(*right),
+            lin_is_nnf(left.into_inner()) && lin_is_nnf(right.into_inner()),
         LinForm.Par { left, right } =>
-            lin_is_nnf(*left) && lin_is_nnf(*right),
+            lin_is_nnf(left.into_inner()) && lin_is_nnf(right.into_inner()),
         LinForm.With { left, right } =>
-            lin_is_nnf(*left) && lin_is_nnf(*right),
+            lin_is_nnf(left.into_inner()) && lin_is_nnf(right.into_inner()),
         LinForm.Plus { left, right } =>
-            lin_is_nnf(*left) && lin_is_nnf(*right),
-        LinForm.OfCourse { inner } => lin_is_nnf(*inner),
-        LinForm.WhyNot { inner } => lin_is_nnf(*inner),
+            lin_is_nnf(left.into_inner()) && lin_is_nnf(right.into_inner()),
+        LinForm.OfCourse { inner } => lin_is_nnf(inner.into_inner()),
+        LinForm.WhyNot { inner } => lin_is_nnf(inner.into_inner()),
         LinForm.One => true,
         LinForm.Bottom => true,
         LinForm.Top => true,
@@ -300,32 +300,7 @@ public fn lin_is_nnf(f: LinForm) -> Bool {
 /// equivalence pass through `lin_to_nnf` first and rely on the
 /// canonical shape produced there.
 public fn lin_eq(a: LinForm, b: LinForm) -> Bool {
-    match (a, b) {
-        (LinForm.Atom { name: na }, LinForm.Atom { name: nb }) => na == nb,
-        (LinForm.MTensor { left: la, right: ra },
-         LinForm.MTensor { left: lb, right: rb }) =>
-            lin_eq(*la, *lb) && lin_eq(*ra, *rb),
-        (LinForm.Par { left: la, right: ra },
-         LinForm.Par { left: lb, right: rb }) =>
-            lin_eq(*la, *lb) && lin_eq(*ra, *rb),
-        (LinForm.With { left: la, right: ra },
-         LinForm.With { left: lb, right: rb }) =>
-            lin_eq(*la, *lb) && lin_eq(*ra, *rb),
-        (LinForm.Plus { left: la, right: ra },
-         LinForm.Plus { left: lb, right: rb }) =>
-            lin_eq(*la, *lb) && lin_eq(*ra, *rb),
-        (LinForm.OfCourse { inner: ia }, LinForm.OfCourse { inner: ib }) =>
-            lin_eq(*ia, *ib),
-        (LinForm.WhyNot { inner: ia }, LinForm.WhyNot { inner: ib }) =>
-            lin_eq(*ia, *ib),
-        (LinForm.Dual { inner: ia }, LinForm.Dual { inner: ib }) =>
-            lin_eq(*ia, *ib),
-        (LinForm.One, LinForm.One) => true,
-        (LinForm.Bottom, LinForm.Bottom) => true,
-        (LinForm.Top, LinForm.Top) => true,
-        (LinForm.Zero, LinForm.Zero) => true,
-        _ => false,
-    }
+    a.eq(&b)
 }
 
 /// Size of a formula: count of non-leaf connectives. Each binary
@@ -343,13 +318,13 @@ public fn lin_size(f: LinForm) -> Int {
         LinForm.Bottom => 0,
         LinForm.Top => 0,
         LinForm.Zero => 0,
-        LinForm.MTensor { left, right } => 1 + lin_size(*left) + lin_size(*right),
-        LinForm.Par { left, right } => 1 + lin_size(*left) + lin_size(*right),
-        LinForm.With { left, right } => 1 + lin_size(*left) + lin_size(*right),
-        LinForm.Plus { left, right } => 1 + lin_size(*left) + lin_size(*right),
-        LinForm.OfCourse { inner } => 1 + lin_size(*inner),
-        LinForm.WhyNot { inner } => 1 + lin_size(*inner),
-        LinForm.Dual { inner } => 1 + lin_size(*inner),
+        LinForm.MTensor { left, right } => 1 + lin_size(left.into_inner()) + lin_size(right.into_inner()),
+        LinForm.Par { left, right } => 1 + lin_size(left.into_inner()) + lin_size(right.into_inner()),
+        LinForm.With { left, right } => 1 + lin_size(left.into_inner()) + lin_size(right.into_inner()),
+        LinForm.Plus { left, right } => 1 + lin_size(left.into_inner()) + lin_size(right.into_inner()),
+        LinForm.OfCourse { inner } => 1 + lin_size(inner.into_inner()),
+        LinForm.WhyNot { inner } => 1 + lin_size(inner.into_inner()),
+        LinForm.Dual { inner } => 1 + lin_size(inner.into_inner()),
     }
 }
 
@@ -363,16 +338,16 @@ public fn lin_atom_count(f: LinForm) -> Int {
         LinForm.Top => 0,
         LinForm.Zero => 0,
         LinForm.MTensor { left, right } =>
-            lin_atom_count(*left) + lin_atom_count(*right),
+            lin_atom_count(left.into_inner()) + lin_atom_count(right.into_inner()),
         LinForm.Par { left, right } =>
-            lin_atom_count(*left) + lin_atom_count(*right),
+            lin_atom_count(left.into_inner()) + lin_atom_count(right.into_inner()),
         LinForm.With { left, right } =>
-            lin_atom_count(*left) + lin_atom_count(*right),
+            lin_atom_count(left.into_inner()) + lin_atom_count(right.into_inner()),
         LinForm.Plus { left, right } =>
-            lin_atom_count(*left) + lin_atom_count(*right),
-        LinForm.OfCourse { inner } => lin_atom_count(*inner),
-        LinForm.WhyNot { inner } => lin_atom_count(*inner),
-        LinForm.Dual { inner } => lin_atom_count(*inner),
+            lin_atom_count(left.into_inner()) + lin_atom_count(right.into_inner()),
+        LinForm.OfCourse { inner } => lin_atom_count(inner.into_inner()),
+        LinForm.WhyNot { inner } => lin_atom_count(inner.into_inner()),
+        LinForm.Dual { inner } => lin_atom_count(inner.into_inner()),
     }
 }
 

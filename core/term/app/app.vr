@@ -178,8 +178,7 @@ fn run_loop<M: Model>(mut model: M) -> IoResult<()> {
                     _ => false,
                 };
                 if is_ctrl_c { break Result.Ok(()); }
-                let maybe_msg = model.handle_event(event);
-                if let Maybe.Some(msg) = maybe_msg {
+                if let Maybe.Some(msg) = model.handle_event(event) {
                     let command = model.update(msg);
                     if command is Command.Quit { break Result.Ok(()); }
                     let mut evt_ready: Deque<Int> = Deque.new();
@@ -327,47 +326,42 @@ implement<Msg> AppPlan<Msg> {
                 Maybe.None => break,
             };
             count = count + 1;
-            let work = replace(&mut self.nodes[id].work, AppWork.Idle);
-            match work {
-                AppWork.Cmd(command) => match command {
-                    Command.Noop => self.finish(id),
-                    Command.Quit => { requeue_ready(&mut self.ready, parked); return AppStepOutcome.Quit; },
-                    Command.Perform(f) => {
-                        self.finish(id);
-                        requeue_ready(&mut self.ready, parked);
-                        return AppStepOutcome.Message(f());
-                    },
-                    Command.Async(future) => {
-                        self.set_work(id, AppWork.FutureWork(future));
-                        self.ready.push_back(id);
-                    },
-                    Command.Tick(delay, f) => {
-                        self.set_work(id, AppWork.Timer(now, delay, f, false));
-                        self.ready.push_back(id);
-                    },
-                    Command.Sequence(children) => self.commands(id, children, true),
-                    Command.Batch(children) => self.commands(id, children, false),
+            match replace(&mut self.nodes[id].work, AppWork.Idle) {
+                AppWork.Cmd(Command.Noop) => self.finish(id),
+                AppWork.Cmd(Command.Quit) => { requeue_ready(&mut self.ready, parked); return AppStepOutcome.Quit; },
+                AppWork.Cmd(Command.Perform(f)) => {
+                    self.finish(id);
+                    requeue_ready(&mut self.ready, parked);
+                    return AppStepOutcome.Message(f());
                 },
-                AppWork.Sub(subscription) => match subscription {
-                    Subscription.None => self.finish(id),
-                    Subscription.Once(delay, f) => {
-                        self.set_work(id, AppWork.Timer(now, delay, f, false));
-                        self.ready.push_back(id);
-                    },
-                    Subscription.Interval(period, f) => {
-                        self.set_work(id, AppWork.Timer(now, period, f, true));
-                        self.ready.push_back(id);
-                    },
-                    Subscription.Every(period, f) => {
-                        self.set_work(id, AppWork.Clock(now, period, f));
-                        self.ready.push_back(id);
-                    },
-                    Subscription.StreamSub(stream) => {
-                        self.set_work(id, AppWork.StreamWork(stream));
-                        self.ready.push_back(id);
-                    },
-                    Subscription.Batch(children) => self.subscriptions(id, children),
+                AppWork.Cmd(Command.Async(future)) => {
+                    self.set_work(id, AppWork.FutureWork(future));
+                    self.ready.push_back(id);
                 },
+                AppWork.Cmd(Command.Tick(delay, f)) => {
+                    self.set_work(id, AppWork.Timer(now, delay, f, false));
+                    self.ready.push_back(id);
+                },
+                AppWork.Cmd(Command.Sequence(children)) => self.commands(id, children, true),
+                AppWork.Cmd(Command.Batch(children)) => self.commands(id, children, false),
+                AppWork.Sub(Subscription.None) => self.finish(id),
+                AppWork.Sub(Subscription.Once(delay, f)) => {
+                    self.set_work(id, AppWork.Timer(now, delay, f, false));
+                    self.ready.push_back(id);
+                },
+                AppWork.Sub(Subscription.Interval(period, f)) => {
+                    self.set_work(id, AppWork.Timer(now, period, f, true));
+                    self.ready.push_back(id);
+                },
+                AppWork.Sub(Subscription.Every(period, f)) => {
+                    self.set_work(id, AppWork.Clock(now, period, f));
+                    self.ready.push_back(id);
+                },
+                AppWork.Sub(Subscription.StreamSub(stream)) => {
+                    self.set_work(id, AppWork.StreamWork(stream));
+                    self.ready.push_back(id);
+                },
+                AppWork.Sub(Subscription.Batch(children)) => self.subscriptions(id, children),
                 AppWork.FutureWork(future) => match poll_future_owned(future) {
                     FuturePollResult.Ready(msg) => {
                         self.finish(id);

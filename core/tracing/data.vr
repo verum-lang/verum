@@ -1205,16 +1205,17 @@ fn process_batch_message(state: &mut BatchState, message: BatchMessage) -> Batch
             if state.batch.len() >= state.config.max_export_batch_size {
                 let _ = flush_batch(&state.exporter, &mut state.batch, state.config.max_export_batch_size);
             }
+            BatchStep.Advanced
         }
         BatchMessage.BatchFlush(reply, deadline) => {
             confirm_exporter_control(&state.exporter, &mut state.batch, state.config.max_export_batch_size, reply, deadline, false);
+            BatchStep.Advanced
         }
         BatchMessage.BatchShutdown(reply, deadline) => {
             confirm_exporter_control(&state.exporter, &mut state.batch, state.config.max_export_batch_size, reply, deadline, true);
-            return BatchStep.Finished;
+            BatchStep.Finished
         }
     }
-    BatchStep.Advanced
 }
 
 fn confirm_exporter_control(

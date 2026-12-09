@@ -127,7 +127,7 @@ implement Digest {
 public fn digest_sha256(bytes: &List<Byte>) -> Digest {
     Digest {
         algorithm: "sha256".to_text(),
-        hex: hex_encode(&hash.crypto.sha256.digest(bytes.as_slice())),
+        hex: hex_encode(&digest(bytes.as_slice())),
     }
 }
 
