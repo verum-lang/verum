@@ -4825,3 +4825,361 @@ public fn probe_conflict(d: &mut Dual) -> Int {
         .compile_owned_unit_items(&[("pkg.sem_future_conflict", &bad_src)], ItemFailurePolicy::Strict)
         .expect_err("genuinely conflicting Output associated types across ProtoA and ProtoB must fail closed");
 }
+
+#[test]
+fn transducer_compose_fold_binds_closure_accumulator_from_expected_return() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let base_src = source(
+        r#"
+module core.base.iterator;
+
+mount core.collections.list.List;
+
+public type Maybe<T> is None | Some(T);
+
+public type Iterator is protocol {
+    type Item;
+    fn next(&mut self) -> Maybe<Self.Item>;
+    fn fold<B, F: fn(B, Self.Item) -> B>(mut self, init: B, f: F) -> B {
+        let mut acc = init;
+        while let Maybe.Some(item) = self.next() {
+            acc = f(acc, item);
+        }
+        acc
+    }
+};
+
+public type IntoIterator is protocol {
+    type Item;
+    type IntoIter: Iterator<Item = Self.Item>;
+    fn into_iter(self) -> Self.IntoIter;
+};
+
+public type Boxed<A, B> is {
+    tag: Int,
+};
+
+public module Boxed {
+    public fn identity<A>() -> Boxed<A, A> {
+        Boxed { tag: 1 }
+    }
+
+    public fn compose2<A, B, C>(first: Boxed<A, B>, second: Boxed<B, C>) -> Boxed<A, C> {
+        Boxed { tag: first.tag + second.tag }
+    }
+
+    public fn compose<A>(items: List<Boxed<A, A>>) -> Boxed<A, A> {
+        items.into_iter().fold(
+            identity(),
+            |acc, t| compose2(acc, t)
+        )
+    }
+}
+"#,
+    );
+    let list_src = source(
+        r#"
+module core.collections.list;
+
+mount core.base.iterator.{Maybe, Iterator, IntoIterator, Boxed};
+
+public type List<T> is {
+    first: T,
+    second: T,
+};
+
+public type IntoList<T> is {
+    idx: Int,
+    first: T,
+    second: T,
+};
+
+implement<T> IntoIterator for List<T> {
+    type Item = T;
+    type IntoIter = IntoList<T>;
+
+    fn into_iter(self) -> IntoList<T> {
+        IntoList { idx: 0, first: self.first, second: self.second }
+    }
+}
+
+implement<T> Iterator for IntoList<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Maybe<T> {
+        if self.idx == 0 {
+            self.idx = 1;
+            Maybe.Some(self.first)
+        } else if self.idx == 1 {
+            self.idx = 2;
+            Maybe.Some(self.second)
+        } else {
+            Maybe.None
+        }
+    }
+}
+
+public fn run_compose() -> Int {
+    let items: List<Boxed<Int, Int>> = List {
+        first: Boxed { tag: 10 },
+        second: Boxed { tag: 20 },
+    };
+    Boxed.compose(items).tag
+}
+"#,
+    );
+
+    let all_sources = [
+        ("core.base.iterator", &base_src),
+        ("core.collections.list", &list_src),
+    ];
+    let mut iface_cg = VbcCodegen::with_config(CodegenConfig::new("core"));
+    let iface = iface_cg
+        .collect_owned_declaration_interface(&all_sources)
+        .expect("collect interface");
+    let exports = iface_cg.export_function_view();
+
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.base"));
+    // Seed forward stubs for methods in declaration_interface just like stdlib_bootstrap.
+    let mut stubs = std::collections::HashMap::new();
+    let mut next_stub = verum_vbc::stub_ranges::STAGE1_BASE;
+    for method in &iface.functions {
+        if method.parent_type.is_none() || !method.has_source_body {
+            continue;
+        }
+        let Some(owner) = method.origin_module.and_then(|id| iface.strings.get(id)) else {
+            continue;
+        };
+        let Some(leaf) = iface.strings.get(method.name) else {
+            continue;
+        };
+        let key = verum_vbc::module::qualify_module_name(owner, leaf);
+        if let Some(&source_info) = exports.get(&verum_common::Text::from(key.as_str())) {
+            let mut forward = source_info.clone();
+            forward.id = verum_vbc::module::FunctionId(next_stub);
+            forward.callable_signature = None;
+            forward.return_type = None;
+            forward.yield_type = None;
+            stubs.insert(key, forward);
+            next_stub -= 1;
+        }
+    }
+    cg.import_functions(&stubs);
+    cg.import_owned_bootstrap_nominal_dependencies_with_resolver(
+        &[("core.base.iterator", &base_src)],
+        &[&iface],
+        |_| None,
+    )
+    .expect("import bootstrap deps");
+    cg.collect_owned_unit_declarations(&[("core.base.iterator", &base_src)])
+        .expect("collect core.base");
+    cg.resolve_pending_imports();
+    cg.compile_default_methods_with_policy(ItemFailurePolicy::Strict)
+        .expect("compile default methods");
+    cg.compile_owned_unit_items(&[("core.base.iterator", &base_src)], ItemFailurePolicy::Strict)
+        .expect("compose should infer closure accumulator type from fold expected return");
+    cg.finalize_module_from_state().expect("finalize");
+
+    // Combined execution check: compile a real 2-element iterable and execute `Boxed.compose`.
+    let exec_src = source(
+        r#"
+module pkg.compose_exec;
+
+public type Maybe<T> is None | Some(T);
+
+public type Iterator is protocol {
+    type Item;
+    fn next(&mut self) -> Maybe<Self.Item>;
+    fn fold<B, F: fn(B, Self.Item) -> B>(mut self, init: B, f: F) -> B {
+        let mut acc = init;
+        while let Maybe.Some(item) = self.next() {
+            acc = f(acc, item);
+        }
+        acc
+    }
+};
+
+public type IntoIterator is protocol {
+    type Item;
+    type IntoIter: Iterator<Item = Self.Item>;
+    fn into_iter(self) -> Self.IntoIter;
+};
+
+public type PairSeq<T> is { first: T, second: T };
+public type PairIter<T> is { idx: Int, first: T, second: T };
+
+implement<T> IntoIterator for PairSeq<T> {
+    type Item = T;
+    type IntoIter = PairIter<T>;
+    fn into_iter(self) -> PairIter<T> {
+        PairIter { idx: 0, first: self.first, second: self.second }
+    }
+}
+
+implement<T> Iterator for PairIter<T> {
+    type Item = T;
+    fn next(&mut self) -> Maybe<T> {
+        if self.idx == 0 {
+            self.idx = 1;
+            Maybe.Some(self.first)
+        } else if self.idx == 1 {
+            self.idx = 2;
+            Maybe.Some(self.second)
+        } else {
+            Maybe.None
+        }
+    }
+}
+
+public type Boxed<A, B> is { tag: Int };
+
+public module Boxed {
+    public fn identity<A>() -> Boxed<A, A> {
+        Boxed { tag: 1 }
+    }
+
+    public fn compose2<A, B, C>(first: Boxed<A, B>, second: Boxed<B, C>) -> Boxed<A, C> {
+        Boxed { tag: first.tag + second.tag }
+    }
+
+    public fn compose<A>(items: PairSeq<Boxed<A, A>>) -> Boxed<A, A> {
+        items.into_iter().fold(
+            identity(),
+            |acc, t| compose2(acc, t)
+        )
+    }
+}
+"#,
+    );
+    let user_src = source(
+        r#"
+module pkg.compose_user;
+
+mount pkg.compose_exec.{PairSeq, Boxed};
+
+public fn run_compose() -> Int {
+    let items: PairSeq<Boxed<Int, Int>> = PairSeq {
+        first: Boxed { tag: 10 },
+        second: Boxed { tag: 20 },
+    };
+    Boxed.compose(items).tag
+}
+"#,
+    );
+    let exec_files = [
+        ("pkg.compose_exec", &exec_src),
+        ("pkg.compose_user", &user_src),
+    ];
+    let mut exec_cg = VbcCodegen::with_config(CodegenConfig::new("pkg"));
+    exec_cg
+        .collect_owned_unit_declarations(&exec_files)
+        .expect("collect exec");
+    exec_cg.resolve_pending_imports();
+    exec_cg
+        .compile_default_methods_with_policy(ItemFailurePolicy::Strict)
+        .expect("compile exec defaults");
+    exec_cg
+        .compile_owned_unit_items(&exec_files, ItemFailurePolicy::Strict)
+        .expect("compile exec items");
+    let module = Arc::new(exec_cg.finalize_module_from_state().expect("finalize exec"));
+    let fid = module
+        .find_function_by_name("pkg.compose_user.run_compose")
+        .expect("run_compose");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    assert_eq!(vm.execute_function(fid).unwrap().try_as_i64(), Some(31));
+
+    // Negative control 1: with no expected return type and unconstrained `identity()`,
+    // the closure accumulator type must remain unknown and fail closed.
+    let unconstrained_src = source(
+        r#"
+module core.base.bad_compose_unconstrained;
+
+public type Maybe<T> is None | Some(T);
+public type Iterator is protocol {
+    type Item;
+    fn next(&mut self) -> Maybe<Self.Item>;
+    fn fold<B, F: fn(B, Self.Item) -> B>(mut self, init: B, f: F) -> B {
+        let mut acc = init;
+        while let Maybe.Some(item) = self.next() {
+            acc = f(acc, item);
+        }
+        acc
+    }
+};
+public type Boxed<A, B> is { tag: Int };
+public type Single<T> is { item: T, done: Bool };
+implement<T> Iterator for Single<T> {
+    type Item = T;
+    fn next(&mut self) -> Maybe<T> {
+        if self.done { Maybe.None } else { self.done = true; Maybe.Some(self.item) }
+    }
+}
+fn identity<A>() -> Boxed<A, A> { Boxed { tag: 1 } }
+fn compose2<A, B, C>(first: Boxed<A, B>, second: Boxed<B, C>) -> Boxed<A, C> {
+    Boxed { tag: first.tag + second.tag }
+}
+public fn bad_discard<A>(iter: Single<Boxed<A, A>>) -> Int {
+    let _ = iter.fold(identity(), |acc, t| compose2(acc, t));
+    0
+}
+"#,
+    );
+    let mut bad1 = VbcCodegen::with_config(CodegenConfig::new("core.base"));
+    bad1.collect_owned_unit_declarations(&[("core.base.bad_compose_unconstrained", &unconstrained_src)])
+        .expect("collect bad1");
+    bad1.compile_default_methods_with_policy(ItemFailurePolicy::Strict)
+        .expect("defaults bad1");
+    bad1.compile_owned_unit_items(
+        &[("core.base.bad_compose_unconstrained", &unconstrained_src)],
+        ItemFailurePolicy::Strict,
+    )
+    .expect_err("unconstrained fold(identity(), |acc, t| ...) without expected return must fail closed");
+
+    // Negative control 2: when sibling `init` conflicts with the expected return type,
+    // binding must reject the contradiction rather than silently accepting a mismatched closure.
+    let conflict_src = source(
+        r#"
+module core.base.bad_compose_conflict;
+
+public type Maybe<T> is None | Some(T);
+public type Iterator is protocol {
+    type Item;
+    fn next(&mut self) -> Maybe<Self.Item>;
+    fn fold<B, F: fn(B, Self.Item) -> B>(mut self, init: B, f: F) -> B {
+        let mut acc = init;
+        while let Maybe.Some(item) = self.next() {
+            acc = f(acc, item);
+        }
+        acc
+    }
+};
+public type Boxed<A, B> is { tag: Int };
+public type Single<T> is { item: T, done: Bool };
+implement<T> Iterator for Single<T> {
+    type Item = T;
+    fn next(&mut self) -> Maybe<T> {
+        if self.done { Maybe.None } else { self.done = true; Maybe.Some(self.item) }
+    }
+}
+fn compose2<A, B, C>(first: Boxed<A, B>, second: Boxed<B, C>) -> Boxed<A, C> {
+    Boxed { tag: first.tag + second.tag }
+}
+public fn bad_conflict<A>(iter: Single<Boxed<A, A>>) -> Boxed<A, A> {
+    iter.fold(42, |acc, t| compose2(acc, t))
+}
+"#,
+    );
+    let mut bad2 = VbcCodegen::with_config(CodegenConfig::new("core.base"));
+    bad2.collect_owned_unit_declarations(&[("core.base.bad_compose_conflict", &conflict_src)])
+        .expect("collect bad2");
+    bad2.compile_default_methods_with_policy(ItemFailurePolicy::Strict)
+        .expect("defaults bad2");
+    bad2.compile_owned_unit_items(
+        &[("core.base.bad_compose_conflict", &conflict_src)],
+        ItemFailurePolicy::Strict,
+    )
+    .expect_err("sibling init conflicting with expected return type must fail closed");
+}

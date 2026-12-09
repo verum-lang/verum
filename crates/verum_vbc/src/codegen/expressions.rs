@@ -33165,6 +33165,27 @@ impl VbcCodegen {
                 substitution.bind(*id, ty);
             }
         }
+        // A call's expected return type can constrain accumulator/output generics
+        // before lowering callback operands (e.g. `iter.fold(identity(), |acc, x| ...)`).
+        // Use the same tentative binding rule as `contextual_call_parameters` so an
+        // unrelated surrounding expectation never leaks partial substitutions.
+        let call_return_type = match info.callable_signature.as_ref() {
+            Some(TypeRef::Function { return_type, .. }) => Some(return_type.as_ref()),
+            _ => info.return_type.as_ref(),
+        };
+        if let (Some(call_return), Some(expected)) = (
+            call_return_type,
+            self.ctx.expected_value_type.as_ref().filter(|_| {
+                self.ctx
+                    .expected_value_span
+                    .is_none_or(|owner| Some(owner) == self.ctx.selected_call_result_span)
+            }),
+        ) {
+            let mut result_bindings = substitution.clone();
+            if self.bind_source_declaration(call_return, expected, &mut result_bindings) {
+                substitution = result_bindings;
+            }
+        }
         // Sibling operands contribute evidence before lowering a closure. An
         // accumulator determined by a declared constructor can constrain both
         // callback inputs and its result independently of source argument order.
