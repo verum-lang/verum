@@ -292,13 +292,14 @@ public fn introduce_var(ctx: Context, i: Int{>= 0}) -> Maybe<Derivation> {
 
 /// The capability binds its proposition and context to the admitting authority.
 public fn introduce_fwax(ctx: Context, witness: ForwardAxiomWitness) -> Maybe<Derivation> {
-    if !ctx.same(&witness.context) {
+    let ForwardAxiomWitness { context, name, proposition } = witness;
+    if !ctx.same(&context) {
         return Maybe.None;
     }
     return Maybe.Some(Derivation.FwAx {
         context: ctx,
-        axiom_name: witness.name,
-        result_type: witness.proposition,
+        axiom_name: name,
+        result_type: proposition,
     });
 }
 

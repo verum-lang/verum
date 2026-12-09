@@ -199,7 +199,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
             headers.insert("if-match".to_text(), et.clone());
         }
         for (k, v) in options.user_metadata.as_map().iter() {
-            headers.insert(f"x-amz-meta-{k}", v);
+            headers.insert(f"x-amz-meta-{k}", v.clone());
         }
 
         let resp = self.request(Method.Put, Some(key), &List.new(), headers, data.clone()).await?;
@@ -325,7 +325,7 @@ implement<C: HttpClient> ObjectStore for S3Client<C> {
 fn request_with_signed_headers(method: Method, url: Text, headers: &Map<Text, Text>) -> Request {
     let mut req = Request.new(method, url);
     for (name, value) in headers.iter() {
-        req = req.header(&name, &value);
+        req = req.header(name, value);
     }
     req
 }

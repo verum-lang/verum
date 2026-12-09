@@ -169,6 +169,9 @@ mount core.sys.darwin.libsystem.{
     MSG_PEEK, MSG_DONTWAIT,
 };
 
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
 mount core.net.readiness.AsyncIoReady;
 mount core.io.{IoError, IoErrorKind};
 mount core.io.protocols.{io_error_kind_from_os_code};
@@ -773,6 +776,38 @@ implement Debug for UdpSocket {
 // =============================================================================
 
 implement UdpSocket {
+    /// Poll for a single incoming UDP datagram without blocking.
+    /// Registers readiness with `cx` and returns `Poll.Pending` on `WouldBlock`.
+    public fn poll_recv_from(&self, cx: &mut Context, buf: &mut [Byte]) -> Poll<Result<(Int, SocketAddr), IoError>> {
+        if let Result.Err(e) = self.set_nonblocking(true) {
+            return Poll.Ready(Result.Err(e));
+        }
+
+        let mut addr_buf: [Byte; 128] = [0; 128];
+        let mut addr_len: UInt32 = 128;
+
+        @cfg(any(target_os = "linux", target_os = "windows"))
+        let result = recvfrom(self.fd, buf, 0, &mut addr_buf[..], &mut addr_len);
+
+        @cfg(target_os = "macos")
+        let result = sys_recvfrom(self.fd, buf, 0, &mut addr_buf[..], &mut addr_len);
+
+        match result {
+            Result.Ok(n) => match deserialize_socket_addr(&addr_buf[..(addr_len as Int)]) {
+                Result.Ok(src_addr) => Poll.Ready(Result.Ok((n, src_addr))),
+                Result.Err(err) => Poll.Ready(Result.Err(err)),
+            },
+            Result.Err(e) if io_error_kind_from_os_code(e.code) == IoErrorKind.WouldBlock => {
+                let mut ready = AsyncIoReady.readable(self.fd);
+                if ready.poll(cx) is Poll.Ready(_) {
+                    cx.waker().wake_by_ref();
+                }
+                Poll.Pending
+            }
+            Result.Err(e) => Poll.Ready(Result.Err(IoError.from_os(e))),
+        }
+    }
+
     /// Receive a datagram asynchronously.
     ///
 

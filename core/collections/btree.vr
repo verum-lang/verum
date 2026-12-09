@@ -1147,6 +1147,13 @@ implement<K: Ord, V> BTreeNode<K, V> {
         BTreeNode<K, V>.lookup_mut(node.children[at].as_mut(), key)
     }
 
+    fn lookup_ref<'a>(node: &'a BTreeNode<K, V>, @noescape key: &K) -> Maybe<&'a V> {
+        let (at, found) = BTreeNode<K, V>.position(node, key);
+        if found { return Maybe.Some(&node.values[at]); }
+        if node.is_leaf { return Maybe.None; }
+        BTreeNode<K, V>.lookup_ref(node.children[at].as_ref(), key)
+    }
+
     fn lookup(@noescape node: &BTreeNode<K, V>, @noescape key: &K) -> Maybe<V> {
         let (at, found) = BTreeNode<K, V>.position(node, key);
         if found { return Maybe.Some(node.values[at]); }
@@ -1394,7 +1401,11 @@ implement<K: Ord, V> Index<K> for BTreeMap<K, V> {
     type Output = V;
 
     fn index(&self, key: K) -> &V {
-        self.get(&key).expect("Key not found in BTreeMap")
+        let found = match &self.root {
+            Maybe.Some(root) => BTreeNode<K, V>.lookup_ref(root.as_ref(), &key),
+            Maybe.None => Maybe.None,
+        };
+        found.expect("Key not found in BTreeMap")
     }
 }
 

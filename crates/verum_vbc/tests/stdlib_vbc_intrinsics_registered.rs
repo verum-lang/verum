@@ -69,73 +69,9 @@ const SPECIAL_CASED: &[&str] = &[
     "REFCELL_SET",
 ];
 
-/// Unregistered today: each compiles to a silent `LoadNil` at every call site.
-/// The trailing comment on each line is the stdlib module that calls it.
-const KNOWN_UNREGISTERED: &[&str] = &[
-    "AUTODIFF_CHECKPOINTED_SEQ",         // math/autodiff.vr
-    "AUTODIFF_HVP",                      // math/autodiff.vr
-    "BACKEND_GET_CAPS",                  // math/internal.vr
-    "CATCH_UNWIND",                      // base/panic.vr
-    "DEBUG_DISASSEMBLE",                 // math/internal.vr
-    "DEBUG_INSTRUCTION_COUNT",           // math/internal.vr
-    "DEBUG_RESET_INSTRUCTION_COUNT",     // math/internal.vr
-    "EVENT_RECORD",                      // math/advanced.vr
-    "EVENT_WAIT",                        // math/advanced.vr
-    "FFI_CALL_RAW",                      // math/internal.vr
-    "FFI_GET_SYMBOL",                    // math/internal.vr
-    "GRAD_GET",                          // math/internal.vr
-    "GRAD_RECORD",                       // math/advanced.vr
-    "GRAD_REGISTER_BACKWARD",            // math/advanced.vr
-    "GRAD_REGISTER_VJP",                 // math/advanced.vr
-    "GRAD_SET",                          // math/internal.vr
-    "KERNEL_INVOKE_DIRECT",              // math/internal.vr
-    "KERNEL_REGISTER",                   // math/advanced.vr
-    "MEM_ALLOC_ALIGNED",                 // math/advanced.vr
-    "MEM_CMP_RAW",                       // math/internal.vr
-    "MEM_COPY_RAW",                      // math/internal.vr
-    "MEM_DEALLOC",                       // math/advanced.vr
-    "MEM_SET_RAW",                       // math/internal.vr
-    "PTR_ALIGNMENT",                     // math/internal.vr
-    "STREAM_POP",                        // math/advanced.vr
-    "STREAM_PUSH",                       // math/advanced.vr
-    "STREAM_SYNC",                       // math/advanced.vr
-    "TAPE_PUSH_OP",                      // math/internal.vr
-    "TENSOR_ADD_INPLACE",                // math/advanced.vr
-    "TENSOR_CHUNK",                      // math/tensor.vr
-    "TENSOR_CONV1D",                     // math/nn.vr
-    "TENSOR_DATA_PTR",                   // math/internal.vr
-    "TENSOR_DATA_PTR_CONST",             // math/internal.vr
-    "TENSOR_DEBUG_INFO",                 // math/internal.vr
-    "TENSOR_FLIP",                       // math/tensor.vr
-    "TENSOR_FROM_BUFFER",                // math/advanced.vr
-    "TENSOR_FROM_HANDLE",                // math/internal.vr
-    "TENSOR_GET_HANDLE",                 // math/internal.vr
-    "TENSOR_GET_ID",                     // math/internal.vr
-    "TENSOR_MATMUL_INTO",                // math/advanced.vr
-    "TENSOR_MATMUL_PRECISE",             // math/advanced.vr
-    "TENSOR_MATMUL_TILED",               // math/advanced.vr
-    "TENSOR_MAX",                        // math/tensor.vr
-    "TENSOR_MIN",                        // math/tensor.vr
-    "TENSOR_MUL_INPLACE",                // math/advanced.vr
-    "TENSOR_NORM_AXIS",                  // math/tensor.vr
-    "TENSOR_POOL",                       // math/tensor.vr
-    "TENSOR_SCALE_INPLACE",              // math/advanced.vr
-    "TENSOR_SCATTER_ADD",                // math/tensor.vr
-    "TENSOR_SET",                        // math/nn.vr
-    "TENSOR_SLICE_ASSIGN",               // math/tensor.vr
-    "TENSOR_SOFTMAX_INTO",               // math/advanced.vr
-    "TENSOR_TRANSPOSE_LAST2",            // math/nn.vr
-    "TYPE_ALIGN",                        // math/internal.vr
-    "TYPE_GET_ID",                       // math/internal.vr
-    "TYPE_SIZE",                         // math/internal.vr
-    "VALUE_FROM_BOOL",                   // math/internal.vr
-    "VALUE_FROM_FLOAT",                  // math/internal.vr
-    "VALUE_FROM_INT",                    // math/internal.vr
-    "VALUE_FROM_PTR",                    // math/internal.vr
-    "VALUE_GET_TAG",                     // math/internal.vr
-    "VALUE_TO_FLOAT_UNCHECKED",          // math/internal.vr
-    "VALUE_TO_INT_UNCHECKED",            // math/internal.vr
-];
+/// Retired to empty: every live `@vbc(...)` call site in `core/` now resolves
+/// to a registered intrinsic or one of `SPECIAL_CASED`.
+const KNOWN_UNREGISTERED: &[&str] = &[];
 
 /// Every `@vbc(NAME` bareword under `core/`, with the file that spells it.
 fn collect_vbc_names(dir: &Path, out: &mut Vec<(String, String)>) {

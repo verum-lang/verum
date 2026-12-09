@@ -3213,7 +3213,8 @@ public fn scatter_add<T: RealField>(
     indices: &DynTensor<USize>,
     src: &DynTensor<T>,
 ) {
-    @vbc(TENSOR_SCATTER_ADD, x.data, axis, indices.data, src.data);
+    let _ = (x, axis, indices, src);
+    panic("TENSOR_SCATTER_ADD is not implemented in this runtime")
 }
 
 /// Assign `src` into a slice of `x`.
@@ -3222,17 +3223,18 @@ public fn slice_assign<T: RealField>(
     ranges: &[(Maybe<USize>, Maybe<USize>)],
     src: &DynTensor<T>,
 ) {
-    @vbc(TENSOR_SLICE_ASSIGN, x.data, ranges, src.data);
+    let _ = (x, ranges, src);
+    panic("TENSOR_SLICE_ASSIGN is not implemented in this runtime")
 }
 
 /// Element-wise maximum of two tensors.
 public fn max<T: RealField>(x: &DynTensor<T>, y: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_MAX, x.data, y.data)
+    binary(x, y, BinaryOp.Max)
 }
 
 /// Element-wise minimum of two tensors.
 public fn min<T: RealField>(x: &DynTensor<T>, y: &DynTensor<T>) -> DynTensor<T> {
-    @vbc(TENSOR_MIN, x.data, y.data)
+    binary(x, y, BinaryOp.Min)
 }
 
 /// Top-k values along last axis.
@@ -3253,7 +3255,8 @@ public fn ln<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
 
 /// Norm along specified axes.
 public fn norm_axis<T: RealField>(x: &DynTensor<T>, axes: &[USize]) -> DynTensor<T> {
-    @vbc(TENSOR_NORM_AXIS, x.data, axes)
+    let _ = (x, axes);
+    panic("TENSOR_NORM_AXIS is not implemented in this runtime")
 }
 
 /// Aliases for unary math ops without `tensor_` prefix.
@@ -3272,14 +3275,16 @@ public fn einsum<T: RealField>(expr: Text, tensors: &[DynTensor<T>]) -> DynTenso
 /// Flip tensor along specified axes (reverse elements along given dimensions).
 /// Equivalent to np.flip / torch.flip.
 public fn flip<T: RealField>(x: &DynTensor<T>, axes: &[USize]) -> DynTensor<T> {
-    @vbc(TENSOR_FLIP, x, axes)
+    let _ = (x, axes);
+    panic("TENSOR_FLIP is not implemented in this runtime")
 }
 
 /// Split tensor into chunks along the given dimension.
 /// Returns a list of tensors, each with size `chunk_size` along `dim`
 /// (the last chunk may be smaller).
 public fn chunk<T: RealField>(x: &DynTensor<T>, chunk_size: USize, dim: USize) -> List<DynTensor<T>> {
-    @vbc(TENSOR_CHUNK, x, chunk_size, dim)
+    let _ = (x, chunk_size, dim);
+    panic("TENSOR_CHUNK is not implemented in this runtime")
 }
 
 // =============================================================================
@@ -3319,8 +3324,8 @@ public fn max_pool2d<T: RealField>(
     stride: (USize, USize),
     padding: (USize, USize),
 ) -> DynTensor<T> {
-    @vbc(TENSOR_POOL, 0, input.data, &[kernel_size.0, kernel_size.1],
-         &[stride.0, stride.1], &[padding.0, padding.1])
+    let _ = (input, kernel_size, stride, padding);
+    panic("TENSOR_POOL is not implemented in this runtime")
 }
 
 /// Average-pooling 2D.
@@ -3331,8 +3336,8 @@ public fn avg_pool2d<T: RealField>(
     stride: (USize, USize),
     padding: (USize, USize),
 ) -> DynTensor<T> {
-    @vbc(TENSOR_POOL, 1, input.data, &[kernel_size.0, kernel_size.1],
-         &[stride.0, stride.1], &[padding.0, padding.1])
+    let _ = (input, kernel_size, stride, padding);
+    panic("TENSOR_POOL is not implemented in this runtime")
 }
 
 /// Sum-pooling 2D.
@@ -3343,8 +3348,8 @@ public fn sum_pool2d<T: RealField>(
     stride: (USize, USize),
     padding: (USize, USize),
 ) -> DynTensor<T> {
-    @vbc(TENSOR_POOL, 2, input.data, &[kernel_size.0, kernel_size.1],
-         &[stride.0, stride.1], &[padding.0, padding.1])
+    let _ = (input, kernel_size, stride, padding);
+    panic("TENSOR_POOL is not implemented in this runtime")
 }
 
 /// Global average pooling: reduce all spatial dimensions to a

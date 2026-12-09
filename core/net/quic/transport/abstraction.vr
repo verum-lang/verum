@@ -38,6 +38,9 @@
 )
 module core.net.quic.transport.abstraction;
 
+mount core.async.future.Future;
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
 mount core.collections.list.{List};
 mount core.sync.mutex.{Mutex};
 mount core.net.resolve.ToSocketAddrs;
@@ -137,6 +140,7 @@ implement EcnCodepoint {
 /// `send` may queue under backpressure.
 public type UdpTransport is protocol {
     async fn recv(&self) -> Result<InboundDatagram, TransportError>;
+    fn poll_recv(&self, cx: &mut Context) -> Poll<Result<InboundDatagram, TransportError>>;
     async fn send(&self, data: &[Byte], to: &SocketAddr, ecn: EcnCodepoint)
         -> Result<(), TransportError>;
     fn local_addr(&self) -> SocketAddr;
@@ -144,6 +148,25 @@ public type UdpTransport is protocol {
     /// Closing consumes the endpoint and releases its owned socket.
     async fn close(self) -> Result<(), TransportError>;
 };
+
+/// Explicit selectable Future wrapping `UdpTransport.poll_recv`.
+public type UdpRecvFuture<T: UdpTransport> is {
+    transport: &T,
+};
+
+implement<T: UdpTransport> UdpRecvFuture<T> {
+    public fn new(transport: &T) -> UdpRecvFuture<T> {
+        UdpRecvFuture { transport: transport }
+    }
+}
+
+implement<T: UdpTransport> Future for UdpRecvFuture<T> {
+    type Output = Result<InboundDatagram, TransportError>;
+
+    fn poll(&mut self, cx: &mut Context) -> Poll<Result<InboundDatagram, TransportError>> {
+        self.transport.poll_recv(cx)
+    }
+}
 
 // =============================================================================
 // RealUdpTransport — wraps core.net.udp.UdpSocket
@@ -194,6 +217,10 @@ implement UdpTransport for RealUdpTransport {
         receive_datagram(&self.socket, self.max_size).await
     }
 
+    fn poll_recv(&self, cx: &mut Context) -> Poll<Result<InboundDatagram, TransportError>> {
+        poll_receive_datagram(&self.socket, self.max_size, cx)
+    }
+
     async fn send(&self, data: &[Byte], to: &SocketAddr, ecn: EcnCodepoint) -> Result<(), TransportError> {
         if data.len() > self.max_size {
             return Result.Err(TransportError.TooLarge(data.len()));
@@ -225,6 +252,22 @@ implement UdpTransport for RealUdpTransport {
 }
 
 /// Keep one extra byte so a truncated datagram never appears to be complete.
+pub(in core.net.quic.transport) fn poll_receive_datagram(socket: &UdpSocket, limit: Int, cx: &mut Context)
+    -> Poll<Result<InboundDatagram, TransportError>>
+{
+    let mut data: List<Byte> = [];
+    data.resize(limit + 1, 0_u8);
+    match socket.poll_recv_from(cx, data.as_mut_slice()) {
+        Poll.Pending => Poll.Pending,
+        Poll.Ready(Result.Err(_)) => Poll.Ready(Result.Err(TransportError.IoFailed("recv_from"))),
+        Poll.Ready(Result.Ok((n, peer))) => {
+            if n > limit { return Poll.Ready(Result.Err(TransportError.TooLarge(n))); }
+            data.truncate(n);
+            Poll.Ready(Result.Ok(InboundDatagram { data: data, peer_addr: peer, ecn: EcnCodepoint.NotEct }))
+        }
+    }
+}
+
 pub(in core.net.quic.transport) async fn receive_datagram(socket: &UdpSocket, limit: Int)
     -> Result<InboundDatagram, TransportError>
 {
@@ -351,6 +394,27 @@ implement SimUdpTransport {
 }
 
 implement UdpTransport for SimUdpTransport {
+    fn poll_recv(&self, cx: &mut Context) -> Poll<Result<InboundDatagram, TransportError>> {
+        let mut net = self.network.lock().unwrap_or_else(|p| p.into_inner());
+        let mut idx: Int = 0;
+        while idx < net.inflight.len() {
+            let (_, to, _, _) = &net.inflight[idx];
+            if addr_eq(to, &self.addr) { break; }
+            idx = idx + 1;
+        }
+        if idx < net.inflight.len() {
+            let (from, _, data, ecn) = net.inflight.remove(idx);
+            return Poll.Ready(Result.Ok(InboundDatagram {
+                data:      data,
+                peer_addr: from,
+                ecn:       ecn,
+            }));
+        }
+        drop(net);
+        cx.waker().wake_by_ref();
+        Poll.Pending
+    }
+
     async fn recv(&self) -> Result<InboundDatagram, TransportError> {
         loop {
             let mut net = self.network.lock().unwrap_or_else(|p| p.into_inner());

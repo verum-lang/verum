@@ -93,7 +93,7 @@ implement SignedHeaders {
     public fn as_map(&self) -> &Map<Text, Text> { &self.headers }
 
     public fn apply_to(&self, target: &mut Map<Text, Text>) {
-        for (name, value) in self.headers.iter() { target.insert(name, value); }
+        for (name, value) in self.headers.iter() { target.insert(name.clone(), value.clone()); }
     }
 }
 
@@ -298,7 +298,7 @@ fn pair_less(a: &(Text, Text), b: &(Text, Text)) -> Bool {
 fn canonical_headers_and_signed(headers: &Map<Text, Text>) -> (Text, Text) {
     let mut entries: List<(Text, Text)> = List.with_capacity(headers.len());
     for (name, value) in headers.iter() {
-        if name != "authorization" { entries.push((name, value)); }
+        if name != "authorization" { entries.push((name.clone(), value.clone())); }
     }
     sort_pairs(&mut entries);
     let mut canonical = Text.new();

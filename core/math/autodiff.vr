@@ -788,8 +788,15 @@ public fn checkpointed_sequential<T: RealField>(
     x: &DynTensor<T>,
     checkpoint_every: USize,
 ) -> DynTensor<T> {
-    // Apply layers sequentially with checkpointing via VBC intrinsic
-    @vbc(AUTODIFF_CHECKPOINTED_SEQ, layers, x, checkpoint_every)
+    let _ = checkpoint_every;
+    let mut current = x.clone();
+    let mut i: USize = 0;
+    while i < layers.len() {
+        let layer = layers[i];
+        current = layer(&current);
+        i += 1;
+    }
+    current
 }
 
 // Optimal checkpointing for O(√n) memory

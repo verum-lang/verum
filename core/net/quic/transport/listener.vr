@@ -37,7 +37,7 @@ mount core.net.quic.crypto.initial.derive_initial_secrets;
 mount core.net.quic.connection_sm.{ConnState, QuicRole, QuicSpaceKeys, StreamInput};
 mount core.net.quic.connection_sm.handshake_driver.{HandshakeDriver};
 mount core.net.quic.transport.abstraction.{
-    RealUdpTransport, UdpTransport, InboundDatagram, TransportError,
+    RealUdpTransport, UdpTransport, UdpRecvFuture, InboundDatagram, TransportError,
 };
 mount core.net.quic.transport.pump.{ConnectionPump, PumpPhase, PumpError, StreamOutput};
 
@@ -248,7 +248,7 @@ implement ServerListener {
         loop {
             select {
                 _ = cancel.cancelled().await => { return Result.Ok(()); },
-                packet = self.transport.recv().await => {
+                packet = UdpRecvFuture.new(&self.transport).await => {
                     match packet {
                         Result.Ok(dg) => self.route_datagram(dg).await?,
                         Result.Err(TransportError.TooLarge(_)) => {},

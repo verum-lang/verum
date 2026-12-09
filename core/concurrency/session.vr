@@ -108,19 +108,19 @@ public fn dual(p: Protocol) -> Protocol {
     match p {
         Protocol.Send { payload, rest } => Protocol.Recv {
             payload,
-            rest: Heap.new(dual(*rest)),
+            rest: Heap.new(dual(rest.into_inner())),
         },
         Protocol.Recv { payload, rest } => Protocol.Send {
             payload,
-            rest: Heap.new(dual(*rest)),
+            rest: Heap.new(dual(rest.into_inner())),
         },
         Protocol.Offer { left, right } => Protocol.Select {
-            left: Heap.new(dual(*left)),
-            right: Heap.new(dual(*right)),
+            left: Heap.new(dual(left.into_inner())),
+            right: Heap.new(dual(right.into_inner())),
         },
         Protocol.Select { left, right } => Protocol.Offer {
-            left: Heap.new(dual(*left)),
-            right: Heap.new(dual(*right)),
+            left: Heap.new(dual(left.into_inner())),
+            right: Heap.new(dual(right.into_inner())),
         },
         Protocol.End => Protocol.End,
     }
@@ -143,16 +143,16 @@ public fn protocols_equal(a: Protocol, b: Protocol) -> Bool {
     match (a, b) {
         (Protocol.Send { payload: pa, rest: ra },
          Protocol.Send { payload: pb, rest: rb }) =>
-            pa == pb && protocols_equal(*ra, *rb),
+            pa == pb && protocols_equal(ra.into_inner(), rb.into_inner()),
         (Protocol.Recv { payload: pa, rest: ra },
          Protocol.Recv { payload: pb, rest: rb }) =>
-            pa == pb && protocols_equal(*ra, *rb),
+            pa == pb && protocols_equal(ra.into_inner(), rb.into_inner()),
         (Protocol.Offer { left: la, right: ra },
          Protocol.Offer { left: lb, right: rb }) =>
-            protocols_equal(*la, *lb) && protocols_equal(*ra, *rb),
+            protocols_equal(la.into_inner(), lb.into_inner()) && protocols_equal(ra.into_inner(), rb.into_inner()),
         (Protocol.Select { left: la, right: ra },
          Protocol.Select { left: lb, right: rb }) =>
-            protocols_equal(*la, *lb) && protocols_equal(*ra, *rb),
+            protocols_equal(la.into_inner(), lb.into_inner()) && protocols_equal(ra.into_inner(), rb.into_inner()),
         (Protocol.End, Protocol.End) => true,
         (_, _) => false,
     }

@@ -375,12 +375,12 @@ public fn create_graphics_renderer(
     w: &mut (dyn EscapeWriter),
 ) -> Heap<dyn GraphicsRenderer> {
     if caps.supports_kitty_graphics() {
-        Heap.new(KittyGraphics.new(w))
+        Heap.new(KittyGraphics.new(w)) as Heap<dyn GraphicsRenderer>
     } else if caps.supports_sixel() {
-        Heap.new(SixelGraphics.new(w))
+        Heap.new(SixelGraphics.new(w)) as Heap<dyn GraphicsRenderer>
     } else if caps.supports_iterm_images() {
-        Heap.new(ItermGraphics.new(w))
+        Heap.new(ItermGraphics.new(w)) as Heap<dyn GraphicsRenderer>
     } else {
-        Heap.new(BrailleGraphics.new(w))
+        Heap.new(BrailleGraphics.new(w)) as Heap<dyn GraphicsRenderer>
     }
 }

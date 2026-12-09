@@ -2548,7 +2548,7 @@ public fn emit_expr(st: &mut CgState, e: &Expr, dst: Int) -> Result<(), CodegenE
             // Named parameter `:name` / `@name` / `$name` — parser
             // strips the sigil before reaching codegen. Intern the
             // name into the constant pool, emit `VariableNamed`.
-            let idx = st.program.add_constant(KText(name.clone()));
+            let idx = st.program.add_constant(ConstantEntry.KText(name.clone()));
             let _ = st.program.emit(VariableNamed(dst, idx));
             Result.Ok(())
         }
@@ -2871,21 +2871,21 @@ fn emit_literal(st: &mut CgState, lit: &SqlLiteral, dst: Int) -> Result<(), Code
         LNull  => { let _ = st.program.emit(Null(dst, dst)); Result.Ok(()) }
         LInt(i) => {
             // Fits in i32? use Integer opcode; else Int64 via constant.
-            if i >= -2147483648_i64 && i <= 2147483647_i64 {
-                let _ = st.program.emit(Integer(i as Int, dst));
+            if *i >= -2147483648_i64 && *i <= 2147483647_i64 {
+                let _ = st.program.emit(Integer(*i as Int, dst));
             } else {
-                let idx = st.program.add_constant(KInt(i));
+                let idx = st.program.add_constant(ConstantEntry.KInt(*i));
                 let _ = st.program.emit(Int64(idx, dst));
             }
             Result.Ok(())
         }
         LReal(x) => {
-            let idx = st.program.add_constant(KReal(x));
+            let idx = st.program.add_constant(ConstantEntry.KReal(*x));
             let _ = st.program.emit(Real(idx, dst));
             Result.Ok(())
         }
         LText(ref s) => {
-            let idx = st.program.add_constant(KText(s.clone()));
+            let idx = st.program.add_constant(ConstantEntry.KText(s.clone()));
             let _ = st.program.emit(String8(idx, dst));
             Result.Ok(())
         }
@@ -2893,7 +2893,7 @@ fn emit_literal(st: &mut CgState, lit: &SqlLiteral, dst: Int) -> Result<(), Code
             let mut out: List<Byte> = List.new();
             let mut i: Int = 0;
             while i < b.len() { out.push(b[i]); i = i + 1; }
-            let idx = st.program.add_constant(KBlob(out));
+            let idx = st.program.add_constant(ConstantEntry.KBlob(out));
             let _ = st.program.emit(BlobLit(idx, dst));
             Result.Ok(())
         }

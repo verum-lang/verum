@@ -48,10 +48,12 @@
 )
 module core.net.quic.transport.batch_io;
 
+mount core.async.poll.Poll;
+mount core.async.waker.Context;
 mount core.collections.list.{List};
 mount core.net.resolve.ToSocketAddrs;
 mount core.net.addr.{SocketAddr};
-mount core.net.quic.transport.abstraction.{receive_datagram, send_datagram};
+mount core.net.quic.transport.abstraction.{poll_receive_datagram, receive_datagram, send_datagram};
 mount core.net.quic.transport.abstraction.{
     UdpTransport, InboundDatagram, EcnCodepoint, TransportError,
 };
@@ -178,6 +180,10 @@ implement RealBatchUdp {
 implement UdpTransport for RealBatchUdp {
     async fn recv(&self) -> Result<InboundDatagram, TransportError> {
         receive_datagram(&self.socket, self.max_datagram_size()).await
+    }
+
+    fn poll_recv(&self, cx: &mut Context) -> Poll<Result<InboundDatagram, TransportError>> {
+        poll_receive_datagram(&self.socket, self.max_datagram_size(), cx)
     }
 
     async fn send(&self, data: &[Byte], to: &SocketAddr, ecn: EcnCodepoint)

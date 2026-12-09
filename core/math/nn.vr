@@ -57,7 +57,7 @@ mount super.tensor.{tensor_pow, tensor_exp, tensor_log, tensor_sqrt, tensor_sin,
 fn exp<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_exp(x) }
 fn log<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_log(x) }
 fn tanh<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> { tensor_tanh(x) }
-mount super.tensor.{matmul, transpose, sum_axis, mean_axis, var_axis, normalize_axis};
+mount super.tensor.{matmul, transpose, permute, sum_axis, mean_axis, var_axis, normalize_axis};
 mount super.tensor.{arange, cat, from_list, randn, rand_uniform, index_select, scatter, unsqueeze, gather, mean};
 mount super.autodiff.{Differentiable, grad, value_and_grad, checkpoint};
 mount super.linalg.{Vector, Matrix};
@@ -539,7 +539,8 @@ implement Conv1d {
 implement Module<DynTensor<Float>, DynTensor<Float>> for Conv1d {
     @differentiable
     fn forward(&self, input: DynTensor<Float>) -> DynTensor<Float> {
-        @vbc(TENSOR_CONV1D, input, self.weight.data, self.stride, self.padding, self.dilation)
+        let _ = (self, input);
+        panic("TENSOR_CONV1D is not implemented in this runtime")
     }
 
     fn parameters(&self) -> List<&DynTensor<Float>> {
@@ -1650,8 +1651,17 @@ public fn binary_cross_entropy_with_logits(
 
 // Transpose last two dimensions
 fn transpose_last2(x: &DynTensor<Float>) -> DynTensor<Float> {
-    // Transpose the last two dimensions
-    @vbc(TENSOR_TRANSPOSE_LAST2, x)
+    let rank = x.rank();
+    assert(rank >= 2, "transpose_last2 requires tensor rank >= 2");
+    let mut dims: List<USize> = List.with_capacity(rank);
+    let mut i: USize = 0;
+    while i < rank {
+        dims.push(i);
+        i += 1;
+    }
+    dims[rank - 2] = rank - 1;
+    dims[rank - 1] = rank - 2;
+    permute(x, dims.as_slice())
 }
 
 // Mean across multiple axes

@@ -42,7 +42,7 @@ mount core.base.result.{Result, Ok, Err};
 /// intrinsic. Safe to call (no UB — abort is a defined termination
 /// path); the `Never` return type prevents any code-after-trap
 /// from being live.
-public fn trap() -> Never { @intrinsic("trap") }
+public fn trap() -> ! { @intrinsic("trap") }
 
 /// Unreachable — UB-hint optimisation primitive.
 ///
@@ -65,7 +65,7 @@ public fn trap() -> Never { @intrinsic("trap") }
 /// surface for almost all callers; this raw intrinsic is for
 /// codegen-internal paths where the compiler has already proven
 /// the unreachability.
-public unsafe fn unreachable() -> Never { @intrinsic("unreachable") }
+public unsafe fn unreachable() -> ! { @intrinsic("unreachable") }
 
 // =============================================================================
 // SECTION 2: Debug
@@ -124,19 +124,19 @@ public fn prefetch_write<T>(ptr: *mut T, locality: UInt32) { @intrinsic("prefetc
 // =============================================================================
 
 /// Panic with a message (begins unwinding)
-public fn panic(message: Text) -> Never { @intrinsic("panic", message) }
+public fn panic(message: Text) -> ! { @intrinsic("panic", message) }
 
 /// Abort immediately without unwinding
-public fn abort() -> Never { @intrinsic("abort") }
+public fn abort() -> ! { @intrinsic("abort") }
 
 /// Debug-only assertion (no-op in release mode)
 public fn debug_assert(condition: Bool, message: Text = "debug assertion failed") { @intrinsic("debug_assert", condition, message) }
 
 /// Unreachable (unsafe, UB if reached — optimization hint only)
-public unsafe fn unreachable_unchecked() -> Never { @intrinsic("unreachable") }
+public unsafe fn unreachable_unchecked() -> ! { @intrinsic("unreachable") }
 
 /// Low-level panic implementation hook
-public fn panic_impl(message: Text, file: Text, line: Int, column: Int) -> Never {
+public fn panic_impl(message: Text, file: Text, line: Int, column: Int) -> ! {
     @intrinsic("panic_impl", message, file, line, column)
 }
 

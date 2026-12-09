@@ -115,11 +115,11 @@ implement AggregateFn for SumInt {
         if args.len() == 0 { return; }
         match &args[0] {
             core.database.sqlite.native.l4_vdbe.register.RInt(x) => {
-                st.acc = st.acc + x;
+                st.acc = st.acc + *x;
                 st.has_value = true;
             }
             core.database.sqlite.native.l4_vdbe.register.RReal(x) => {
-                st.acc = st.acc + (x as Int64);
+                st.acc = st.acc + (*x as Int64);
                 st.has_value = true;
             }
             _ => {}
@@ -145,12 +145,12 @@ implement AggregateFn for MaxInt {
     fn step(&self, st: &mut Maybe<Int64>, args: &List<Register>) {
         if args.len() == 0 { return; }
         let v: Int64 = match &args[0] {
-            core.database.sqlite.native.l4_vdbe.register.RInt(x) => x,
-            core.database.sqlite.native.l4_vdbe.register.RReal(x) => x as Int64,
+            core.database.sqlite.native.l4_vdbe.register.RInt(x) => *x,
+            core.database.sqlite.native.l4_vdbe.register.RReal(x) => *x as Int64,
             _ => { return; }
         };
         match st {
-            Maybe.Some(cur) => { if v > cur { *st = Maybe.Some(v); } }
+            Maybe.Some(cur) => { if v > *cur { *st = Maybe.Some(v); } }
             Maybe.None      => { *st = Maybe.Some(v); }
         }
     }

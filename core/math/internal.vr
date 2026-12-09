@@ -140,22 +140,26 @@ public type MemRefLayout is
 
 // Get raw pointer to tensor data (unsafe: pointer validity not guaranteed)
 public fn tensor_ptr<T>(t: &DynTensor<T>) -> USize {
-    @vbc(TENSOR_DATA_PTR, t)
+    let _ = t;
+    panic("TENSOR_DATA_PTR is not implemented in this runtime")
 }
 
 // Get raw pointer to tensor data with const qualifier
 public fn tensor_ptr_const<T>(t: &DynTensor<T>) -> USize {
-    @vbc(TENSOR_DATA_PTR_CONST, t)
+    let _ = t;
+    panic("TENSOR_DATA_PTR_CONST is not implemented in this runtime")
 }
 
 //Get raw TensorHandle from DynTensor
 public fn tensor_handle<T>(t: &DynTensor<T>) -> &TensorHandle {
-    @vbc(TENSOR_GET_HANDLE, t)
+    let _ = t;
+    panic("TENSOR_GET_HANDLE is not implemented in this runtime")
 }
 
 //Create DynTensor from TensorHandle (takes ownership)
 public fn tensor_from_handle<T>(handle: TensorHandle) -> DynTensor<T> {
-    @vbc(TENSOR_FROM_HANDLE, handle)
+    let _ = handle;
+    panic("TENSOR_FROM_HANDLE is not implemented in this runtime")
 }
 
 // =============================================================================
@@ -164,22 +168,26 @@ public fn tensor_from_handle<T>(handle: TensorHandle) -> DynTensor<T> {
 
 // Direct memory copy (no bounds checking)
 public fn memcpy_raw(dst: USize, src: USize, size: USize) {
-    @vbc(MEM_COPY_RAW, dst, src, size)
+    let _ = (dst, src, size);
+    panic("MEM_COPY_RAW is not implemented in this runtime")
 }
 
 // Direct memory set
 public fn memset_raw(dst: USize, value: U8, size: USize) {
-    @vbc(MEM_SET_RAW, dst, value, size)
+    let _ = (dst, value, size);
+    panic("MEM_SET_RAW is not implemented in this runtime")
 }
 
 // Direct memory compare
 public fn memcmp_raw(a: USize, b: USize, size: USize) -> ISize {
-    @vbc(MEM_CMP_RAW, a, b, size)
+    let _ = (a, b, size);
+    panic("MEM_CMP_RAW is not implemented in this runtime")
 }
 
 // Get memory alignment of a pointer
 public fn ptr_alignment(ptr: USize) -> USize {
-    @vbc(PTR_ALIGNMENT, ptr)
+    let _ = ptr;
+    panic("PTR_ALIGNMENT is not implemented in this runtime")
 }
 
 // =============================================================================
@@ -212,7 +220,8 @@ public fn cbgr_bypass<T, F: fn() -> T>(f: F) -> T {
 
 //Access gradient tape directly
 public fn tape_push_op(op: TapeOp, inputs: &[TensorId], output: TensorId) {
-    @vbc(TAPE_PUSH_OP, op, inputs, output)
+    let _ = (op, inputs, output);
+    panic("TAPE_PUSH_OP is not implemented in this runtime")
 }
 
 //Tensor ID for gradient tracking
@@ -245,17 +254,20 @@ public type TapeOp is
 
 //Get tensor ID for gradient tracking
 public fn tensor_id<T>(t: &DynTensor<T>) -> TensorId {
-    @vbc(TENSOR_GET_ID, t)
+    let _ = t;
+    panic("TENSOR_GET_ID is not implemented in this runtime")
 }
 
 //Get accumulated gradient for a tensor
 public fn get_grad<T>(tensor_id: TensorId) -> Maybe<DynTensor<T>> {
-    @vbc(GRAD_GET, tensor_id)
+    let _ = tensor_id;
+    panic("GRAD_GET is not implemented in this runtime")
 }
 
 //Set gradient for a tensor
 public fn set_grad<T>(tensor_id: TensorId, grad: DynTensor<T>) {
-    @vbc(GRAD_SET, tensor_id, grad)
+    let _ = (tensor_id, grad);
+    panic("GRAD_SET is not implemented in this runtime")
 }
 
 // =============================================================================
@@ -268,12 +280,13 @@ public fn invoke_kernel_direct(
     args: &[USize],
     arg_sizes: &[USize],
 ) -> Value {
-    @vbc(KERNEL_INVOKE_DIRECT, kernel_ptr, args, arg_sizes)
+    let _ = (kernel_ptr, args, arg_sizes);
+    panic("KERNEL_INVOKE_DIRECT is not implemented in this runtime")
 }
 
 //Get current backend capabilities
 public fn get_backend_capabilities() -> BackendCapabilities {
-    @vbc(BACKEND_GET_CAPS)
+    panic("BACKEND_GET_CAPS is not implemented in this runtime")
 }
 
 //Backend capability flags
@@ -299,22 +312,24 @@ public type BackendCapabilities is {
 
 //Print VBC bytecode for a function
 public fn disassemble_function(func_id: FunctionId) -> Text {
-    @vbc(DEBUG_DISASSEMBLE, func_id)
+    let _ = func_id;
+    panic("DEBUG_DISASSEMBLE is not implemented in this runtime")
 }
 
 //Get interpreter instruction count
 public fn instruction_count() -> U64 {
-    @vbc(DEBUG_INSTRUCTION_COUNT)
+    panic("DEBUG_INSTRUCTION_COUNT is not implemented in this runtime")
 }
 
 //Reset interpreter instruction count
 public fn reset_instruction_count() {
-    @vbc(DEBUG_RESET_INSTRUCTION_COUNT)
+    panic("DEBUG_RESET_INSTRUCTION_COUNT is not implemented in this runtime")
 }
 
 //Dump tensor storage info
 public fn tensor_debug_info<T>(t: &DynTensor<T>) -> TensorDebugInfo {
-    @vbc(TENSOR_DEBUG_INFO, t)
+    let _ = t;
+    panic("TENSOR_DEBUG_INFO is not implemented in this runtime")
 }
 
 //Debug information for a tensor
@@ -338,7 +353,8 @@ public type TensorDebugInfo is {
 
 // Get function pointer for FFI symbol
 public fn ffi_symbol(library: Text, symbol: Text) -> USize {
-    @vbc(FFI_GET_SYMBOL, library, symbol)
+    let _ = (library, symbol);
+    panic("FFI_GET_SYMBOL is not implemented in this runtime")
 }
 
 // Call FFI function with raw arguments
@@ -348,7 +364,8 @@ public fn ffi_call_raw(
     ret_ptr: USize,
     abi: FFIAbi,
 ) {
-    @vbc(FFI_CALL_RAW, func_ptr, args, ret_ptr, abi)
+    let _ = (func_ptr, args, ret_ptr, abi);
+    panic("FFI_CALL_RAW is not implemented in this runtime")
 }
 
 //FFI calling conventions
@@ -369,38 +386,45 @@ public type Value is U64;
 
 implement Value {
     //Create value from integer
-        public fn from_int(i: I64) -> Self {
-        @vbc(VALUE_FROM_INT, i)
+    public fn from_int(i: I64) -> Self {
+        let _ = i;
+        panic("VALUE_FROM_INT is not implemented in this runtime")
     }
 
     //Create value from float
-        public fn from_float(f: Float) -> Self {
-        @vbc(VALUE_FROM_FLOAT, f)
+    public fn from_float(f: Float) -> Self {
+        let _ = f;
+        panic("VALUE_FROM_FLOAT is not implemented in this runtime")
     }
 
     //Create value from bool
-        public fn from_bool(b: Bool) -> Self {
-        @vbc(VALUE_FROM_BOOL, b)
+    public fn from_bool(b: Bool) -> Self {
+        let _ = b;
+        panic("VALUE_FROM_BOOL is not implemented in this runtime")
     }
 
     // Create value from pointer
     public fn from_ptr(p: USize) -> Self {
-        @vbc(VALUE_FROM_PTR, p)
+        let _ = p;
+        panic("VALUE_FROM_PTR is not implemented in this runtime")
     }
 
     // Extract integer (unchecked)
     public fn to_int_unchecked(self) -> I64 {
-        @vbc(VALUE_TO_INT_UNCHECKED, self)
+        let _ = self;
+        panic("VALUE_TO_INT_UNCHECKED is not implemented in this runtime")
     }
 
     // Extract float (unchecked)
     public fn to_float_unchecked(self) -> Float {
-        @vbc(VALUE_TO_FLOAT_UNCHECKED, self)
+        let _ = self;
+        panic("VALUE_TO_FLOAT_UNCHECKED is not implemented in this runtime")
     }
 
     //Get value tag
-        public fn tag(self) -> ValueTag {
-        @vbc(VALUE_GET_TAG, self)
+    public fn tag(self) -> ValueTag {
+        let _ = self;
+        panic("VALUE_GET_TAG is not implemented in this runtime")
     }
 }
 

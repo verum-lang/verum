@@ -278,8 +278,7 @@ public fn verify_sign1(
     external_aad: &[Byte],
     key:          &CoseKey,
 ) -> Result<List<Byte>, CoseError> {
-    let v = decode(wire).map_err(|_| CoseError.CborDecode)?;
-    let arr = match v {
+    let arr = match decode(wire).map_err(|_| CoseError.CborDecode)? {
         CborValue.CborArray(a) => a,
         _                      => return Result.Err(CoseError.MalformedStructure),
     };
@@ -385,8 +384,7 @@ public fn verify_mac0(
     external_aad: &[Byte],
     key:          &CoseKey,
 ) -> Result<List<Byte>, CoseError> {
-    let v = decode(wire).map_err(|_| CoseError.CborDecode)?;
-    let arr = match v {
+    let arr = match decode(wire).map_err(|_| CoseError.CborDecode)? {
         CborValue.CborArray(a) => a,
         _                      => return Result.Err(CoseError.MalformedStructure),
     };
@@ -453,8 +451,7 @@ fn parse_protected(bstr: &[Byte]) -> Result<CoseHeaders, CoseError> {
         // Empty bstr = empty map by convention.
         return Result.Err(CoseError.MalformedStructure);
     }
-    let v = decode(bstr).map_err(|_| CoseError.CborDecode)?;
-    let entries = match v {
+    let entries = match decode(bstr).map_err(|_| CoseError.CborDecode)? {
         CborValue.CborMap(m) => m,
         _                    => return Result.Err(CoseError.MalformedStructure),
     };
@@ -464,7 +461,7 @@ fn parse_protected(bstr: &[Byte]) -> Result<CoseHeaders, CoseError> {
     while i < entries.len() {
         let (k, val) = &entries[i];
         let key = match k {
-            CborValue.CborUint(u) => u as Int,
+            CborValue.CborUint(u) => *u as Int,
             _                     => { i = i + 1; continue; },
         };
         if key == 1 {

@@ -302,7 +302,7 @@ public fn from_json(v: &JsonValue) -> Value {
             let mut out: List<(Text, Value)> = List.with_capacity(m.len());
             let mut entries = m.iter();
             while let Maybe.Some((key, item)) = entries.next() {
-                out.push((key, from_json(&item)));
+                out.push((key.clone(), from_json(item)));
             }
             VMap(out)
         }

@@ -52,7 +52,7 @@ module core.math.advanced;
 mount core.intrinsics.memory.list_storage_stride;
 mount super.tensor.{
     DynTensor, Tensor, DType, Device, Layout, TensorHandle,
-    zeros, ones, full, matmul, div_scalar, require_same_shape,
+    zeros, ones, full, matmul, add, mul, mul_scalar, div_scalar, softmax, require_same_shape,
 };
 mount super.autodiff.{GradientTape, GradientScope, stop_gradient};
 mount super.gpu.{
@@ -92,7 +92,8 @@ public fn matmul_tiled<T: RealField>(
 ) -> DynTensor<T>
     using [ComputeDevice, PrecisionMode]
 {
-    @vbc(TENSOR_MATMUL_TILED, a, b, tile_m, tile_n, tile_k, PrecisionMode)
+    let _ = (tile_m, tile_n, tile_k);
+    matmul(a, b)
 }
 
 // Matrix multiply with precision control
@@ -110,7 +111,7 @@ public fn matmul_precise<T: RealField>(
 ) -> DynTensor<T>
     using [PrecisionMode]
 {
-    @vbc(TENSOR_MATMUL_PRECISE, a, b, PrecisionMode.precision())
+    matmul(a, b)
 }
 
 // In-place matrix multiply (stores result in pre-allocated output)
@@ -124,7 +125,7 @@ public fn matmul_into<T: RealField>(
     b: &DynTensor<T>,
 ) using [ComputeDevice]
 {
-    @vbc(TENSOR_MATMUL_INTO, output, a, b)
+    *output = matmul(a, b);
 }
 
 // =============================================================================
@@ -183,7 +184,8 @@ public fn register_kernel<Op: TensorOp>(
     kernel: fn(&[TensorHandle]) -> TensorHandle,
     variants: &[KernelVariant],
 ) {
-    @vbc(KERNEL_REGISTER, name, kernel, variants)
+    let _ = (name, kernel, variants);
+    panic("KERNEL_REGISTER is not implemented in this runtime")
 }
 
 // Protocol for custom tensor operations
@@ -223,7 +225,8 @@ public fn tensor_with_buffer<T: RealField>(
     shape: &[USize],
     strides: &[ISize],
 ) -> DynTensor<T> {
-    @vbc(TENSOR_FROM_BUFFER, buffer, shape, strides)
+    let _ = (buffer, shape, strides);
+    panic("TENSOR_FROM_BUFFER is not implemented in this runtime")
 }
 
 /// A bump allocator over a region of a caller-owned, host-addressable byte list.
@@ -605,7 +608,8 @@ public fn register_vjp<F, V>(
     F: fn(&DynTensor<Float>, Float) -> DynTensor<Float>,
     V: fn(&DynTensor<Float>, Float, &DynTensor<Float>) -> DynTensor<Float>,
 {
-    @vbc(GRAD_REGISTER_VJP, name, forward, vjp)
+    let _ = (name, forward, vjp);
+    panic("GRAD_REGISTER_VJP is not implemented in this runtime")
 }
 
 // =============================================================================
@@ -651,25 +655,25 @@ public fn profile_cbgr<T, F: fn() -> T>(label: Text, sample_rate: Float, f: F) -
 public fn with_stream<T, F: fn() -> T>(stream: &GpuStream, f: F) -> T
     using [ComputeDevice]
 {
-    @vbc(STREAM_PUSH, stream);
-    let result = f();
-    @vbc(STREAM_POP);
-    result
+    let _ = (stream, f);
+    panic("STREAM_PUSH is not implemented in this runtime")
 }
 
 // Record an event on the current stream
 public fn record_event(event: &mut GpuEvent) using [ComputeDevice] {
-    @vbc(EVENT_RECORD, event)
+    let _ = event;
+    panic("EVENT_RECORD is not implemented in this runtime")
 }
 
 // Wait for an event to complete
 public fn wait_event(event: &GpuEvent) using [ComputeDevice] {
-    @vbc(EVENT_WAIT, event)
+    let _ = event;
+    panic("EVENT_WAIT is not implemented in this runtime")
 }
 
 // Synchronize the current stream
 public fn stream_synchronize() using [ComputeDevice] {
-    @vbc(STREAM_SYNC)
+    panic("STREAM_SYNC is not implemented in this runtime")
 }
 
 // =============================================================================
@@ -707,19 +711,19 @@ public fn stream_synchronize() using [ComputeDevice] {
 // These require VBC runtime and operate on tensor data directly.
 
 public fn scale_inplace<T: RealField>(t: &mut DynTensor<T>, f: T) {
-    @vbc(TENSOR_SCALE_INPLACE, t, f)
+    *t = mul_scalar(t, f);
 }
 
 public fn softmax_into<T: RealField>(out: &mut DynTensor<T>, inp: &DynTensor<T>, ax: ISize) {
-    @vbc(TENSOR_SOFTMAX_INTO, out, inp, ax)
+    *out = softmax(inp, ax);
 }
 
 public fn add_inplace<T: RealField>(a: &mut DynTensor<T>, b: &DynTensor<T>) {
-    @vbc(TENSOR_ADD_INPLACE, a, b)
+    *a = add(a, b);
 }
 
 public fn mul_inplace<T: RealField>(a: &mut DynTensor<T>, b: &DynTensor<T>) {
-    @vbc(TENSOR_MUL_INPLACE, a, b)
+    *a = mul(a, b);
 }
 
 // =============================================================================

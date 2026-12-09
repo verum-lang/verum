@@ -118,14 +118,14 @@ fn run_loop<M: Model>(mut model: M) -> IoResult<()> {
     terminal.init()?;
     let mut events = EventStream.stdin();
     let mut active: List<AppPlan<M.Msg>> = List.new();
-    let mut init_ready = Deque.new();
+    let mut init_ready: Deque<Int> = Deque.new();
     init_ready.push_back(0);
     active.push(AppPlan {
         nodes: [AppNode { parent: -1, successor: -1, children: 0, work: AppWork.Cmd(model.init()) }],
         ready: init_ready,
         complete: false,
     });
-    let mut sub_ready = Deque.new();
+    let mut sub_ready: Deque<Int> = Deque.new();
     sub_ready.push_back(0);
     active.push(AppPlan {
         nodes: [AppNode { parent: -1, successor: -1, children: 0, work: AppWork.Sub(model.subscriptions()) }],
@@ -153,7 +153,7 @@ fn run_loop<M: Model>(mut model: M) -> IoResult<()> {
                         AppStepOutcome.Message(msg) => {
                             let command = model.update(msg);
                             if command is Command.Quit { quit = true; break; }
-                            let mut cmd_ready = Deque.new();
+                            let mut cmd_ready: Deque<Int> = Deque.new();
                             cmd_ready.push_back(0);
                             active.push(AppPlan {
                                 nodes: [AppNode { parent: -1, successor: -1, children: 0, work: AppWork.Cmd(command) }],
@@ -182,7 +182,7 @@ fn run_loop<M: Model>(mut model: M) -> IoResult<()> {
                 if let Maybe.Some(msg) = maybe_msg {
                     let command = model.update(msg);
                     if command is Command.Quit { break Result.Ok(()); }
-                    let mut evt_ready = Deque.new();
+                    let mut evt_ready: Deque<Int> = Deque.new();
                     evt_ready.push_back(0);
                     active.push(AppPlan {
                         nodes: [AppNode { parent: -1, successor: -1, children: 0, work: AppWork.Cmd(command) }],
@@ -267,7 +267,7 @@ fn requeue_ready(ready: &mut Deque<Int>, parked: List<Int>) {
 
 implement<Msg> AppPlan<Msg> {
     fn new(work: AppWork<Msg>) -> AppPlan<Msg> {
-        let mut ready = Deque.new();
+        let mut ready: Deque<Int> = Deque.new();
         ready.push_back(0);
         AppPlan {
             nodes: [AppNode { parent: -1, successor: -1, children: 0, work: work }],

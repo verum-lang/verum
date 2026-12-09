@@ -72,7 +72,7 @@ mount core.net.quic.pacer.{Pacer, PacerDecision};
 mount core.net.quic.idle_timeout.{IdleTimeoutTracker, TickResult as IdleTickResult};
 
 mount core.net.quic.transport.abstraction.{
-    UdpTransport, InboundDatagram, TransportError, EcnCodepoint,
+    UdpTransport, UdpRecvFuture, InboundDatagram, TransportError, EcnCodepoint,
 };
 
 mount core.net.tls13.cipher_suite.{HashKind, AeadKind};
@@ -251,7 +251,7 @@ implement ConnectionPump {
             if self.is_drained(Instant.now()) { return Result.Ok(()); }
             select {
                 _ = cancel.cancelled().await => { return Result.Err(PumpError.Cancelled); },
-                packet = transport.recv().await => {
+                packet = UdpRecvFuture.new(transport).await => {
                     match packet {
                         Result.Ok(dg) => { let _ = self.process_datagram(dg, Maybe.None)?; },
                         Result.Err(TransportError.TooLarge(_)) => {},

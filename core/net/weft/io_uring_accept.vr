@@ -549,9 +549,9 @@ public fn select_accept_strategy(
         // wiring V1, replace this block with the MultiShot
         // construction + io_uring_queue_init error-handling fall-back
         // (record fallback, return Blocking on init failure).
-        Heap.new(BlockingAcceptStrategy.new())
+        Heap.new(BlockingAcceptStrategy.new()) as Heap<dyn IoUringAcceptStrategy>
     } else {
-        Heap.new(BlockingAcceptStrategy.new())
+        Heap.new(BlockingAcceptStrategy.new()) as Heap<dyn IoUringAcceptStrategy>
     }
 }
 

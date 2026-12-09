@@ -59,6 +59,13 @@
 )
 module core.configuration;
 
+public module value;
+public module error;
+public module format;
+public module toml;
+public module json;
+public module convert;
+
 mount collections.{List, Map};
 mount base.{Result, Ok, Err, Maybe, Some, None, Text};
 mount core.base.memory.Shared;

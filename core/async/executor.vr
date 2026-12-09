@@ -1938,14 +1938,14 @@ implement AsyncRuntime {
 
         // Hazard 3 + 6: extract the pool atomically, notify, then
         // RELEASE the lock before joining.
-        let pool_taken = take_worker_pool(&self.worker_pool);
-        if let Maybe.Some(pool) = pool_taken {
+        if let Maybe.Some(pool) = take_worker_pool(&self.worker_pool) {
             pool.shutdown_flag.store(true, MemoryOrdering.Release);
             pool.notify_all();
-            for handle in pool.handles.into_iter() { let _ = handle.join(); }
+            let WorkerPool { handles, slots, .. } = pool;
+            for handle in handles.into_iter() { let _ = handle.join(); }
             // All owners and thieves have exited. Every remaining deque slot
             // must release the same typed allocation that spawn installed.
-            for slot in pool.slots.into_iter() {
+            for slot in slots.into_iter() {
                 while let Maybe.Some(entry) = slot.pop_local() { self.abandon_entry(entry); }
             }
         }
