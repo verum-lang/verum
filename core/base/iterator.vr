@@ -733,10 +733,11 @@ public type Iterator is protocol {
     fn try_collect<T, E, C: Default + Extend<T>>(mut self) -> Result<C, E>
     where Self.Item = Result<T, E> {
         let mut acc = C.default();
-        while let Maybe.Some(item) = self.next() {
-            match item {
-                Result.Ok(v) => { acc.extend_one(v); }
-                Result.Err(e) => { return Result.Err(e); }
+        loop {
+            match self.next() {
+                Maybe.Some(Result.Ok(v)) => { acc.extend_one(v); }
+                Maybe.Some(Result.Err(e)) => { return Result.Err(e); }
+                Maybe.None => break,
             }
         }
         Result.Ok(acc)

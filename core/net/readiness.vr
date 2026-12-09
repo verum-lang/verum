@@ -36,6 +36,12 @@ implement AsyncIoReady {
     public(in core.net) fn writable(fd: FileDesc) -> AsyncIoReady {
         AsyncIoReady.new(fd, IOInterest.Write)
     }
+
+    public(in core.net) fn probe_readable(fd: FileDesc, cx: &mut Context) {
+        let ready = __io_wait_readable_raw(fd.as_raw(), 0);
+        if ready < 0 { panic("I/O readiness probe failed"); }
+        cx.waker().wake_by_ref();
+    }
 }
 
 implement Future for AsyncIoReady {

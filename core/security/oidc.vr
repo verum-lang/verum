@@ -245,7 +245,7 @@ fn parse_provider_config(value: &JsonValue, expected_issuer: &Text) -> Result<Oi
     })
 }
 
-fn parse_string_array(opt: Maybe<&JsonValue>) -> List<Text> {
+fn parse_string_array(opt: Maybe<JsonValue>) -> List<Text> {
     match opt {
         Maybe.Some(v) => match v.as_array() {
             Maybe.Some(arr) => {

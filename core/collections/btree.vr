@@ -1401,11 +1401,13 @@ implement<K: Ord, V> Index<K> for BTreeMap<K, V> {
     type Output = V;
 
     fn index(&self, key: K) -> &V {
-        let found = match &self.root {
-            Maybe.Some(root) => BTreeNode<K, V>.lookup_ref(root.as_ref(), &key),
-            Maybe.None => Maybe.None,
-        };
-        found.expect("Key not found in BTreeMap")
+        match &self.root {
+            Maybe.Some(root) => match BTreeNode<K, V>.lookup_ref(root.as_ref(), &key) {
+                Maybe.Some(value) => value,
+                Maybe.None => panic("Key not found in BTreeMap"),
+            },
+            Maybe.None => panic("Key not found in BTreeMap"),
+        }
     }
 }
 
@@ -2298,7 +2300,8 @@ implement<T: Ord> BTreeSet<T> {
 
     /// Consume the set and return its elements as a sorted List.
     public fn into_list(self) -> List<T> {
-        self.map.into_keys()
+        let BTreeSet { map } = self;
+        map.into_keys()
     }
 
     /// Drain all elements from the set, returning an iterator over them.

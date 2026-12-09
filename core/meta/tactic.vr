@@ -126,11 +126,11 @@ fn meta_term_is_value(t: &MetaTerm) -> Bool {
 public fn references_elaborator(t: MetaTerm, name: Text) -> Bool {
     match t {
         MetaTerm.Custom { name: n, arg: a } =>
-            n == name || references_elaborator(*a, name),
-        MetaTerm.Splice { inner } => references_elaborator(*inner, name),
+            n == name || references_elaborator(a.into_inner(), name),
+        MetaTerm.Splice { inner } => references_elaborator(inner.into_inner(), name),
         MetaTerm.Seq { first, second } =>
-            references_elaborator(*first, name)
-                || references_elaborator(*second, name),
+            references_elaborator(first.into_inner(), name)
+                || references_elaborator(second.into_inner(), name),
         _ => false,
     }
 }
@@ -145,7 +145,7 @@ public fn references_elaborator(t: MetaTerm, name: Text) -> Bool {
 public fn beta_cancel(t: MetaTerm) -> MetaTerm {
     match t {
         MetaTerm.Splice { inner } => {
-            match *inner {
+            match inner.into_inner() {
                 MetaTerm.Quote { payload } => MetaTerm.Quote { payload },
                 other => MetaTerm.Splice { inner: Heap.new(other) },
             }
@@ -175,16 +175,16 @@ public fn meta_normalise(t: MetaTerm) -> MetaTerm {
         MetaTerm.Const { payload } => MetaTerm.Const { payload },
         MetaTerm.Reflect { goal_name } => MetaTerm.Reflect { goal_name },
         MetaTerm.Splice { inner } => {
-            let inner_n = meta_normalise(*inner);
+            let inner_n = meta_normalise(inner.into_inner());
             beta_cancel(MetaTerm.Splice { inner: Heap.new(inner_n) })
         },
         MetaTerm.Custom { name, arg } => {
-            let arg_n = meta_normalise(*arg);
+            let arg_n = meta_normalise(arg.into_inner());
             MetaTerm.Custom { name, arg: Heap.new(arg_n) }
         },
         MetaTerm.Seq { first, second } => {
-            let first_n = meta_normalise(*first);
-            let second_n = meta_normalise(*second);
+            let first_n = meta_normalise(first.into_inner());
+            let second_n = meta_normalise(second.into_inner());
             if meta_term_is_value(&first_n) {
                 second_n
             } else {
@@ -202,9 +202,9 @@ public fn meta_is_normal(t: MetaTerm) -> Bool {
         MetaTerm.Quote { payload: _ } => true,
         MetaTerm.Const { payload: _ } => true,
         MetaTerm.Reflect { goal_name: _ } => true,
-        MetaTerm.Custom { name: _, arg } => meta_is_normal(*arg),
+        MetaTerm.Custom { name: _, arg } => meta_is_normal(arg.into_inner()),
         MetaTerm.Splice { inner } => {
-            match *inner {
+            match inner.into_inner() {
                 MetaTerm.Quote { payload: _ } => false,
                 other => meta_is_normal(other),
             }
@@ -213,7 +213,7 @@ public fn meta_is_normal(t: MetaTerm) -> Bool {
             if meta_term_is_value(first.as_ref()) {
                 false
             } else {
-                meta_is_normal(*first) && meta_is_normal(*second)
+                meta_is_normal(first.into_inner()) && meta_is_normal(second.into_inner())
             }
         },
     }

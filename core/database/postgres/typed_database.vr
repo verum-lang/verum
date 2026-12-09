@@ -226,24 +226,26 @@ implement TxScope<PgPool> {
     /// underlying connection returns to the pool's idle queue
     /// (healthy state — commit succeeded).
     public fn commit(mut self) -> Result<(), DbError> {
-        let result = core.database.postgres.transaction.commit_tx(self.handle.conn_mut(), self.tx);
+        let TxScope { tx, handle: mut handle } = self;
+        let result = core.database.postgres.transaction.commit_tx(handle.conn_mut(), tx);
         // Release after the wire COMMIT so the connection's state
         // is observed Ready again before the next acquire reuses
         // it. On commit failure the connection is in an ambiguous
         // state — discard it.
         match &result {
-            Result.Ok(_)  => self.handle.release_healthy(),
-            Result.Err(e) => self.handle.release_discard(format_err_reason(e)),
+            Result.Ok(_)  => handle.release_healthy(),
+            Result.Err(e) => handle.release_discard(format_err_reason(e)),
         }
         result
     }
 
     /// ROLLBACK the transaction and release the pool checkout.
     public fn rollback(mut self) -> Result<(), DbError> {
-        let result = core.database.postgres.transaction.rollback_tx(self.handle.conn_mut(), self.tx);
+        let TxScope { tx, handle: mut handle } = self;
+        let result = core.database.postgres.transaction.rollback_tx(handle.conn_mut(), tx);
         match &result {
-            Result.Ok(_)  => self.handle.release_healthy(),
-            Result.Err(e) => self.handle.release_discard(format_err_reason(e)),
+            Result.Ok(_)  => handle.release_healthy(),
+            Result.Err(e) => handle.release_discard(format_err_reason(e)),
         }
         result
     }

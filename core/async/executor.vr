@@ -3080,8 +3080,7 @@ fn worker_main(runtime_ptr: &unsafe Byte, worker_id: Int) {
             if owner_has_tasks() || core.async.cancellation.next_owner_deadline().is_some() {
                 runtime.drain_expired_timers(monotonic_nanos());
             }
-            let task_opt = runtime.pop_local_task(worker_id);
-            match task_opt {
+            match runtime.pop_local_task(worker_id) {
                 Maybe.Some(task) => {
                     runtime.poll_one_task(task);
                     polled_any = true;

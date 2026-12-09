@@ -156,13 +156,13 @@ implement PreparedStatement {
     }
 
     public fn bind_null(&mut self, idx: Int) { self.bind_value(idx, Register.RNull); }
-    public fn bind_int(&mut self, idx: Int, value: Int64) { self.bind_value(idx, RInt(value)); }
-    public fn bind_real(&mut self, idx: Int, value: Float64) { self.bind_value(idx, RReal(value)); }
-    public fn bind_text(&mut self, idx: Int, value: Text) { self.bind_value(idx, RText(value)); }
-    public fn bind_blob(&mut self, idx: Int, value: List<Byte>) { self.bind_value(idx, RBlob(value)); }
+    public fn bind_int(&mut self, idx: Int, value: Int64) { self.bind_value(idx, Register.RInt(value)); }
+    public fn bind_real(&mut self, idx: Int, value: Float64) { self.bind_value(idx, Register.RReal(value)); }
+    public fn bind_text(&mut self, idx: Int, value: Text) { self.bind_value(idx, Register.RText(value)); }
+    public fn bind_blob(&mut self, idx: Int, value: List<Byte>) { self.bind_value(idx, Register.RBlob(value)); }
 
-    public fn bind_int_named(&mut self, name: Text, value: Int64) { self.bind_named_value(name, RInt(value)); }
-    public fn bind_text_named(&mut self, name: Text, value: Text) { self.bind_named_value(name, RText(value)); }
+    public fn bind_int_named(&mut self, name: Text, value: Int64) { self.bind_named_value(name, Register.RInt(value)); }
+    public fn bind_text_named(&mut self, name: Text, value: Text) { self.bind_named_value(name, Register.RText(value)); }
 
     // -------------------------------------------------------------------------
     // Step / row access

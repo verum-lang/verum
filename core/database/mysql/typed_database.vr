@@ -272,20 +272,22 @@ implement MysqlTxScope<MysqlPool> {
     /// state is ambiguous; discard so the next acquire opens a
     /// fresh one.
     public fn commit(mut self) -> Result<(), DbError> {
-        let result = commit_tx(self.handle.conn_mut(), self.tx);
+        let MysqlTxScope { tx, handle: mut handle } = self;
+        let result = commit_tx(handle.conn_mut(), tx);
         match &result {
-            Result.Ok(_)  => self.handle.release_healthy(),
-            Result.Err(e) => self.handle.release_discard(e.message()),
+            Result.Ok(_)  => handle.release_healthy(),
+            Result.Err(e) => handle.release_discard(e.message()),
         }
         result
     }
 
     /// ROLLBACK and release. Symmetric to `commit`.
     public fn rollback(mut self) -> Result<(), DbError> {
-        let result = rollback_tx(self.handle.conn_mut(), self.tx);
+        let MysqlTxScope { tx, handle: mut handle } = self;
+        let result = rollback_tx(handle.conn_mut(), tx);
         match &result {
-            Result.Ok(_)  => self.handle.release_healthy(),
-            Result.Err(e) => self.handle.release_discard(e.message()),
+            Result.Ok(_)  => handle.release_healthy(),
+            Result.Err(e) => handle.release_discard(e.message()),
         }
         result
     }

@@ -324,7 +324,7 @@ implement AsyncPgoutputBufferedConsumer {
     fn handle_stream_commit(&self, commit: StreamCommitMessage) -> BufferedChange {
         let xid = commit.xid;
         self.clear_dropped(xid);
-        let changes = {
+        let changes: List<PgoutputChange> = {
             let mut bufs = self.buffers.lock().unwrap_or_else(|p| p.into_inner());
             match bufs.remove(xid) {
                 Maybe.Some(tx) => tx.changes,

@@ -774,7 +774,7 @@ implement<R: BufRead> Iterator for SplitIter<R> {
             Result.Ok(0) => Maybe.None,
             Result.Ok(_) => {
                 // Remove delimiter if present
-                if buf.last() == Maybe.Some(&self.delim) {
+                if buf.last() == Maybe.Some(self.delim) {
                     buf.pop();
                 }
                 Maybe.Some(Result.Ok(buf))

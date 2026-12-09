@@ -309,8 +309,15 @@ public fn format_value(m: &CogManifest) -> ConfigValue {
 // Field parsers
 // =============================================================================
 
+fn table_get<'a>(t: &'a Map<Text, ConfigValue>, @noescape key: &Text) -> Maybe<&'a ConfigValue> {
+    match t.get_key_value(key) {
+        Maybe.Some((_, value)) => Maybe.Some(value),
+        Maybe.None => Maybe.None,
+    }
+}
+
 fn parse_cog_identity(root: &Map<Text, ConfigValue>) -> Result<CogIdentity, ManifestError> {
-    let cog_v = match root.get(&"cog".to_text()) {
+    let cog_v = match table_get(root, &"cog".to_text()) {
         Maybe.Some(v) => v,
         Maybe.None    => return Result.Err(ManifestError.MissingField("cog".to_text())),
     };
@@ -347,10 +354,10 @@ fn parse_cog_identity(root: &Map<Text, ConfigValue>) -> Result<CogIdentity, Mani
 }
 
 fn parse_language_config(root: &Map<Text, ConfigValue>) -> LanguageConfig {
-    let lang_v = root.get(&"language".to_text());
+    let lang_v = table_get(root, &"language".to_text());
     let profile = match lang_v {
         Maybe.Some(ConfigValue.ConfigTable(t)) => {
-            match t.get(&"profile".to_text()) {
+            match table_get(t, &"profile".to_text()) {
                 Maybe.Some(ConfigValue.ConfigString(s)) =>
                     parse_language_profile(s).unwrap_or(LanguageProfile.Application),
                 _ => LanguageProfile.Application,
@@ -365,7 +372,7 @@ fn parse_dependencies(
     root: &Map<Text, ConfigValue>,
     section: &Text,
 ) -> Result<Map<Text, DependencySpec>, ManifestError> {
-    let v = match root.get(section) {
+    let v = match table_get(root, section) {
         Maybe.Some(v) => v,
         Maybe.None    => return Result.Ok(Map.new()),
     };
@@ -381,10 +388,11 @@ fn parse_dependencies(
     let keys = t.keys_list();
     let mut i = 0;
     while i < keys.len() {
-        let k = keys.get(i).unwrap();
-        let dv = t.get(k).unwrap();
-        let spec = parse_dep_spec(dv, k)?;
-        deps.insert(k.clone(), spec);
+        let k = &keys[i];
+        if let Maybe.Some(dv) = table_get(t, k) {
+            let spec = parse_dep_spec(dv, k)?;
+            deps.insert(k.clone(), spec);
+        }
         i = i + 1;
     }
     Result.Ok(deps)
@@ -408,7 +416,7 @@ fn parse_dep_spec(v: &ConfigValue, dep_name: &Text) -> Result<DependencySpec, Ma
         }
         // Detailed form: { version = "...", path = "...", git = "...", ... }
         ConfigValue.ConfigTable(t) => {
-            let constraint = match t.get(&"version".to_text()) {
+            let constraint = match table_get(t, &"version".to_text()) {
                 Maybe.Some(ConfigValue.ConfigString(s)) => match parse_constraint(s) {
                     Result.Ok(c)  => Maybe.Some(c),
                     Result.Err(e) => return Result.Err(ManifestError.InvalidConstraint(f"{dep_name}: {e}")),
@@ -421,37 +429,37 @@ fn parse_dep_spec(v: &ConfigValue, dep_name: &Text) -> Result<DependencySpec, Ma
                 Maybe.None => Maybe.None,
             };
             // Source: precedence path > git > workspace > registry.
-            let source = if let Maybe.Some(ConfigValue.ConfigString(p)) = t.get(&"path".to_text()) {
+            let source = if let Maybe.Some(ConfigValue.ConfigString(p)) = table_get(t, &"path".to_text()) {
                 DependencySource.Path { rel_path: p.clone() }
-            } else if let Maybe.Some(ConfigValue.ConfigString(g)) = t.get(&"git".to_text()) {
-                let rev = if let Maybe.Some(ConfigValue.ConfigString(b)) = t.get(&"branch".to_text()) {
+            } else if let Maybe.Some(ConfigValue.ConfigString(g)) = table_get(t, &"git".to_text()) {
+                let rev = if let Maybe.Some(ConfigValue.ConfigString(b)) = table_get(t, &"branch".to_text()) {
                     GitRevision.Branch(b.clone())
-                } else if let Maybe.Some(ConfigValue.ConfigString(tg)) = t.get(&"tag".to_text()) {
+                } else if let Maybe.Some(ConfigValue.ConfigString(tg)) = table_get(t, &"tag".to_text()) {
                     GitRevision.Tag(tg.clone())
-                } else if let Maybe.Some(ConfigValue.ConfigString(c)) = t.get(&"rev".to_text()) {
+                } else if let Maybe.Some(ConfigValue.ConfigString(c)) = table_get(t, &"rev".to_text()) {
                     GitRevision.Commit(c.clone())
                 } else {
                     GitRevision.Default
                 };
                 DependencySource.Git { url: g.clone(), revision: rev }
-            } else if let Maybe.Some(ConfigValue.ConfigBool(true)) = t.get(&"workspace".to_text()) {
+            } else if let Maybe.Some(ConfigValue.ConfigBool(true)) = table_get(t, &"workspace".to_text()) {
                 DependencySource.Workspace
             } else {
-                let reg = match t.get(&"registry".to_text()) {
+                let reg = match table_get(t, &"registry".to_text()) {
                     Maybe.Some(ConfigValue.ConfigString(u)) => Maybe.Some(u.clone()),
                     _ => Maybe.None,
                 };
                 DependencySource.Registry { registry_url: reg }
             };
-            let features = match t.get(&"features".to_text()) {
+            let features = match table_get(t, &"features".to_text()) {
                 Maybe.Some(ConfigValue.ConfigArray(a)) => string_array(a),
                 _ => List.new(),
             };
-            let optional = match t.get(&"optional".to_text()) {
+            let optional = match table_get(t, &"optional".to_text()) {
                 Maybe.Some(ConfigValue.ConfigBool(b)) => *b,
                 _ => false,
             };
-            let default_features = match t.get(&"default-features".to_text()) {
+            let default_features = match table_get(t, &"default-features".to_text()) {
                 Maybe.Some(ConfigValue.ConfigBool(b)) => *b,
                 _ => true,
             };
@@ -474,15 +482,14 @@ fn parse_dep_spec(v: &ConfigValue, dep_name: &Text) -> Result<DependencySpec, Ma
 fn parse_features(root: &Map<Text, ConfigValue>) -> (Map<Text, List<Text>>, List<Text>) {
     let mut feats: Map<Text, List<Text>> = Map.new();
     let mut defaults: List<Text> = List.new();
-    if let Maybe.Some(ConfigValue.ConfigTable(t)) = root.get(&"features".to_text()) {
+    if let Maybe.Some(ConfigValue.ConfigTable(t)) = table_get(root, &"features".to_text()) {
         let keys = t.keys_list();
         let mut i = 0;
         while i < keys.len() {
-            let k = keys.get(i).unwrap();
-            let v = t.get(k).unwrap();
-            if let ConfigValue.ConfigArray(a) = v {
+            let k = &keys[i];
+            if let Maybe.Some(ConfigValue.ConfigArray(a)) = table_get(t, k) {
                 let arr = string_array(a);
-                if k == &"default".to_text() { defaults = arr; }
+                if *k == "default".to_text() { defaults = arr; }
                 else { feats.insert(k.clone(), arr); }
             }
             i = i + 1;
@@ -516,9 +523,10 @@ fn format_dependencies(deps: &Map<Text, DependencySpec>) -> ConfigValue {
     let keys = deps.keys_list();
     let mut i = 0;
     while i < keys.len() {
-        let k = keys.get(i).unwrap();
-        let s = deps.get(k).unwrap();
-        out.insert(k.clone(), format_dep_spec(s));
+        let k = &keys[i];
+        if let Maybe.Some((_, s)) = deps.get_key_value(k) {
+            out.insert(k.clone(), format_dep_spec(s));
+        }
         i = i + 1;
     }
     ConfigValue.ConfigTable(out)
@@ -582,7 +590,7 @@ fn format_dep_spec(s: &DependencySpec) -> ConfigValue {
 // =============================================================================
 
 fn require_string(t: &Map<Text, ConfigValue>, full_name: &Text, key: &Text) -> Result<Text, ManifestError> {
-    match t.get(key) {
+    match table_get(t, key) {
         Maybe.Some(ConfigValue.ConfigString(s)) => Result.Ok(s.clone()),
         Maybe.Some(other) => Result.Err(ManifestError.TypeMismatch {
             field: full_name.clone(),
@@ -594,14 +602,14 @@ fn require_string(t: &Map<Text, ConfigValue>, full_name: &Text, key: &Text) -> R
 }
 
 fn optional_string(t: &Map<Text, ConfigValue>, key: &Text) -> Maybe<Text> {
-    match t.get(key) {
+    match table_get(t, key) {
         Maybe.Some(ConfigValue.ConfigString(s)) => Maybe.Some(s.clone()),
         _ => Maybe.None,
     }
 }
 
 fn optional_string_list(t: &Map<Text, ConfigValue>, key: &Text) -> List<Text> {
-    match t.get(key) {
+    match table_get(t, key) {
         Maybe.Some(ConfigValue.ConfigArray(a)) => string_array(a),
         _ => List.new(),
     }
@@ -611,7 +619,7 @@ fn string_array(a: &List<ConfigValue>) -> List<Text> {
     let mut out: List<Text> = List.new();
     let mut i = 0;
     while i < a.len() {
-        if let ConfigValue.ConfigString(s) = a.get(i).unwrap() {
+        if let ConfigValue.ConfigString(s) = &a[i] {
             out.push(s.clone());
         }
         i = i + 1;

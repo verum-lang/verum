@@ -257,7 +257,8 @@ pub(in core.net.quic.transport) fn poll_receive_datagram(socket: &UdpSocket, lim
 {
     let mut data: List<Byte> = [];
     data.resize(limit + 1, 0_u8);
-    match socket.poll_recv_from(cx, data.as_mut_slice()) {
+    let polled = socket.poll_recv_from(cx, data.as_mut_slice());
+    match polled {
         Poll.Pending => Poll.Pending,
         Poll.Ready(Result.Err(_)) => Poll.Ready(Result.Err(TransportError.IoFailed("recv_from"))),
         Poll.Ready(Result.Ok((n, peer))) => {

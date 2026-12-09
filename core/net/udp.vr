@@ -778,7 +778,7 @@ implement Debug for UdpSocket {
 implement UdpSocket {
     /// Poll for a single incoming UDP datagram without blocking.
     /// Registers readiness with `cx` and returns `Poll.Pending` on `WouldBlock`.
-    public fn poll_recv_from(&self, cx: &mut Context, buf: &mut [Byte]) -> Poll<Result<(Int, SocketAddr), IoError>> {
+    public fn poll_recv_from(&self, cx: &mut Context, @noescape buf: &mut [Byte]) -> Poll<Result<(Int, SocketAddr), IoError>> {
         if let Result.Err(e) = self.set_nonblocking(true) {
             return Poll.Ready(Result.Err(e));
         }
@@ -798,10 +798,7 @@ implement UdpSocket {
                 Result.Err(err) => Poll.Ready(Result.Err(err)),
             },
             Result.Err(e) if io_error_kind_from_os_code(e.code) == IoErrorKind.WouldBlock => {
-                let mut ready = AsyncIoReady.readable(self.fd);
-                if ready.poll(cx) is Poll.Ready(_) {
-                    cx.waker().wake_by_ref();
-                }
+                AsyncIoReady.probe_readable(self.fd, cx);
                 Poll.Pending
             }
             Result.Err(e) => Poll.Ready(Result.Err(IoError.from_os(e))),
