@@ -628,9 +628,35 @@ impl VbcCodegen {
         if params.len() != usize::from(args.count) { return None; }
         let mut substitution = crate::mono::TypeSubstitution::empty();
         self.bind_source_type_arguments(info, type_args, &mut substitution).ok()?;
+        let source_offset = if params.len() == source_args.len() {
+            Some(0usize)
+        } else if params.len() == source_args.len() + 1
+            && info.param_names.first().is_some_and(|name| name == "self")
+        {
+            Some(1usize)
+        } else {
+            None
+        };
         for (offset, formal) in params.iter().enumerate() {
             let argument = Reg(args.start.0.checked_add(u16::try_from(offset).ok()?)?);
-            let Some(actual) = self.copy_argument_declaration(argument, start, index) else { continue; };
+            // A representation-preserving cast (`axis as ISize`) can reuse the
+            // operand register (`axis: USize`), so the source cast target owns
+            // the argument's post-cast declaration instead of the pre-cast binding.
+            let cast_target = source_offset
+                .and_then(|shift| offset.checked_sub(shift))
+                .and_then(|arg_index| source_args.get(arg_index))
+                .and_then(|operand| match &Self::normalized_place(operand).kind {
+                    ExprKind::Cast { ty, .. } => Some(self.source_type_in_current_scope(ty)),
+                    _ => None,
+                });
+            let actual = match cast_target {
+                Some(Some(ty)) => ty,
+                Some(None) => continue,
+                None => {
+                    let Some(ty) = self.copy_argument_declaration(argument, start, index) else { continue; };
+                    ty
+                }
+            };
             // The declaration's self parameter permits the same outer auto-borrow
             // as the selected method call. Nested generic arguments are not peeled.
             let (formal, actual) = if offset == 0

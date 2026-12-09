@@ -5183,3 +5183,295 @@ public fn bad_conflict<A>(iter: Single<Boxed<A, A>>) -> Boxed<A, A> {
     )
     .expect_err("sibling init conflicting with expected return type must fail closed");
 }
+
+#[test]
+fn protocol_associated_projection_bound_resolves_splice_and_merged_stream() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        r#"
+module pkg.assoc_bounds;
+
+public type Maybe<T> is None | Some(T);
+public type Poll<T> is Pending | Ready(T);
+
+public type Iterator is protocol {
+    type Item;
+    fn next(&mut self) -> Maybe<Self.Item>;
+};
+
+public type IntoIterator is protocol {
+    type Item;
+    type IntoIter: Iterator<Item = Self.Item>;
+    fn into_iter(self) -> Self.IntoIter;
+};
+
+public type BoxBag<T> is { count: Int, last: Maybe<T> };
+implement<T> BoxBag<T> {
+    public fn new() -> BoxBag<T> { BoxBag { count: 0, last: Maybe.None } }
+
+    fn collect_iter<I: Iterator<Item = T>>(mut iter: I) -> BoxBag<T> {
+        let mut out: BoxBag<T> = BoxBag.new();
+        while let Maybe.Some(item) = iter.next() {
+            out.count = out.count + 1;
+            out.last = Maybe.Some(item);
+        }
+        out
+    }
+
+    public fn splice<I: IntoIterator<Item = T>>(&mut self, replacement: I) -> Int {
+        let collected = BoxBag<T>.collect_iter(replacement.into_iter());
+        self.count = self.count + collected.count;
+        self.count
+    }
+}
+
+public type OneShot<T> is { item: Maybe<T> };
+implement<T> Iterator for OneShot<T> {
+    type Item = T;
+    fn next(&mut self) -> Maybe<T> {
+        let out = self.item;
+        self.item = Maybe.None;
+        out
+    }
+}
+implement<T> IntoIterator for OneShot<T> {
+    type Item = T;
+    type IntoIter = OneShot<T>;
+    fn into_iter(self) -> OneShot<T> { self }
+}
+
+public type Stream is protocol {
+    type Item;
+    fn poll_next(&mut self) -> Poll<Maybe<Self.Item>>;
+};
+
+fn poll_merged_pair<A, Fst: Stream<Item = A>, Snd: Stream<Item = A>>(
+    first: &mut Fst,
+    second: &mut Snd,
+) -> Poll<Maybe<A>> {
+    match first.poll_next() {
+        Poll.Ready(Maybe.Some(v)) => Poll.Ready(Maybe.Some(v)),
+        _ => second.poll_next(),
+    }
+}
+
+public type MergedStream<S1: Stream, S2: Stream<Item = S1.Item>> is {
+    stream1: S1,
+    stream2: S2,
+    prefer_first: Bool,
+};
+
+implement<S1: Stream, S2: Stream<Item = S1.Item>> Stream for MergedStream<S1, S2> {
+    type Item = S1.Item;
+
+    fn poll_next(&mut self) -> Poll<Maybe<S1.Item>> {
+        let prefer = self.prefer_first;
+        self.prefer_first = !prefer;
+        if prefer {
+            poll_merged_pair<S1.Item, S1, S2>(&mut self.stream1, &mut self.stream2)
+        } else {
+            poll_merged_pair<S1.Item, S2, S1>(&mut self.stream2, &mut self.stream1)
+        }
+    }
+}
+
+public type ConstStream is { val: Int, done: Bool };
+implement Stream for ConstStream {
+    type Item = Int;
+    fn poll_next(&mut self) -> Poll<Maybe<Int>> {
+        if self.done {
+            Poll.Ready(Maybe.None)
+        } else {
+            self.done = true;
+            Poll.Ready(Maybe.Some(self.val))
+        }
+    }
+}
+
+public fn run_both() -> Int {
+    let mut bag: BoxBag<Int> = BoxBag.new();
+    let n = bag.splice(OneShot { item: Maybe.Some(7) });
+    let mut merged: MergedStream<ConstStream, ConstStream> = MergedStream {
+        stream1: ConstStream { val: 10, done: false },
+        stream2: ConstStream { val: 20, done: false },
+        prefer_first: true,
+    };
+    let a = match merged.poll_next() {
+        Poll.Ready(Maybe.Some(v)) => v,
+        _ => 0,
+    };
+    let b = match merged.poll_next() {
+        Poll.Ready(Maybe.Some(v)) => v,
+        _ => 0,
+    };
+    n * 100 + a + b
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.assoc_bounds"));
+    cg.collect_owned_unit_declarations(&[("pkg.assoc_bounds", &src)])
+        .expect("collect assoc_bounds");
+    cg.compile_owned_unit_items(&[("pkg.assoc_bounds", &src)], ItemFailurePolicy::Strict)
+        .expect("associated projection I.IntoIter and symbolic Stream.Item bounds must resolve cleanly");
+    let module = Arc::new(cg.finalize_module_from_state().expect("finalize"));
+    let fid = module
+        .find_function_by_name("pkg.assoc_bounds.run_both")
+        .expect("run_both");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    assert_eq!(vm.execute_function(fid).unwrap().try_as_i64(), Some(130));
+
+    // Negative control: mismatched Stream.Item types (Int vs Bool) must still fail closed.
+    let bad_src = source(
+        r#"
+module pkg.assoc_bounds_bad;
+
+public type Maybe<T> is None | Some(T);
+public type Poll<T> is Pending | Ready(T);
+public type Stream is protocol {
+    type Item;
+    fn poll_next(&mut self) -> Poll<Maybe<Self.Item>>;
+};
+fn poll_pair<A, Fst: Stream<Item = A>, Snd: Stream<Item = A>>(
+    first: &mut Fst,
+    second: &mut Snd,
+) -> Poll<Maybe<A>> {
+    let _ = second;
+    first.poll_next()
+}
+public fn bad_merge<S1: Stream<Item = Int>, S2: Stream<Item = Bool>>(
+    a: &mut S1,
+    b: &mut S2,
+) -> Poll<Maybe<Int>> {
+    poll_pair<Int, S1, S2>(a, b)
+}
+"#,
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.assoc_bounds_bad"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("pkg.assoc_bounds_bad", &bad_src)])
+        .expect("collect bad");
+    bad_cg
+        .compile_owned_unit_items(&[("pkg.assoc_bounds_bad", &bad_src)], ItemFailurePolicy::Strict)
+        .expect_err("mismatched Stream.Item (Int vs Bool) must fail closed");
+}
+
+#[test]
+fn representation_preserving_cast_argument_preserves_call_result_declaration() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let tensor_src = source(
+        r#"
+module core.math.tensor;
+
+public type RealField is protocol {};
+implement RealField for Int {}
+public type DynTensor<T> is { tag: Int };
+public fn unsqueeze<T: RealField>(x: &DynTensor<T>, dim: ISize) -> DynTensor<T> {
+    DynTensor { tag: x.tag + (dim as Int) }
+}
+"#,
+    );
+    let simple_src = source(
+        r#"
+module core.math.simple;
+
+public type SimpleTensor is { tag: Int };
+public fn unsqueeze(a: &SimpleTensor, dim: ISize) -> SimpleTensor {
+    SimpleTensor { tag: a.tag + (dim as Int) }
+}
+"#,
+    );
+    let nn_src = source(
+        r#"
+module core.math.nn;
+
+mount super.tensor.DynTensor;
+
+fn unsqueeze(x: &DynTensor<Float>, axis: USize) -> DynTensor<Float> {
+    let _ = axis;
+    DynTensor { tag: x.tag }
+}
+"#,
+    );
+    let autodiff_src = source(
+        r#"
+module core.math.autodiff;
+
+mount super.tensor.{DynTensor, RealField, unsqueeze};
+
+fn broadcast_to<T: RealField>(x: &DynTensor<T>, factor: Int) -> DynTensor<T> {
+    DynTensor { tag: x.tag * factor }
+}
+
+public fn sum_axis_vjp<T: RealField>(
+    axis: USize,
+    grad_out: &DynTensor<T>,
+) -> DynTensor<T> {
+    let expanded = unsqueeze(grad_out, axis as ISize);
+    broadcast_to(&expanded, 10)
+}
+
+public fn run_vjp() -> Int {
+    let g: DynTensor<Int> = DynTensor { tag: 5 };
+    sum_axis_vjp(3_usize, &g).tag
+}
+"#,
+    );
+    let files = [
+        ("core.math.autodiff", &autodiff_src),
+        ("core.math.nn", &nn_src),
+        ("core.math.simple", &simple_src),
+        ("core.math.tensor", &tensor_src),
+    ];
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.math"));
+    cg.collect_owned_unit_declarations(&files)
+        .expect("collect math");
+    cg.resolve_pending_imports();
+    cg.compile_owned_unit_items(&files, ItemFailurePolicy::Strict)
+        .expect("sum_axis_vjp should keep DynTensor<T> after representation-preserving cast argument");
+    let module = Arc::new(cg.finalize_module_from_state().expect("finalize math"));
+    let fid = module
+        .find_function_by_name("core.math.autodiff.run_vjp")
+        .expect("run_vjp");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    assert_eq!(vm.execute_function(fid).unwrap().try_as_i64(), Some(80));
+
+    // Negative control: casting `axis as Float` where `dim: ISize` is expected must
+    // still fail closed rather than recovering `DynTensor<T>` from a mismatched call.
+    let bad_autodiff_src = source(
+        r#"
+module core.math.bad_autodiff;
+
+mount super.tensor.{DynTensor, RealField, unsqueeze};
+
+fn broadcast_to<T: RealField>(x: &DynTensor<T>, factor: Int) -> DynTensor<T> {
+    DynTensor { tag: x.tag * factor }
+}
+
+public fn bad_vjp<T: RealField>(
+    axis: USize,
+    grad_out: &DynTensor<T>,
+) -> DynTensor<T> {
+    let expanded = unsqueeze(grad_out, axis as Float);
+    broadcast_to(&expanded, 10)
+}
+"#,
+    );
+    let bad_files = [
+        ("core.math.bad_autodiff", &bad_autodiff_src),
+        ("core.math.tensor", &tensor_src),
+    ];
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("core.math"));
+    bad_cg
+        .collect_owned_unit_declarations(&bad_files)
+        .expect("collect bad math");
+    bad_cg.resolve_pending_imports();
+    bad_cg
+        .compile_owned_unit_items(&bad_files, ItemFailurePolicy::Strict)
+        .expect_err("mismatched cast `axis as Float` for `ISize` param must fail closed");
+}

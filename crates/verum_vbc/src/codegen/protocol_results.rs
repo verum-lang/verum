@@ -514,10 +514,12 @@ impl VbcCodegen {
         };
         let member_owner = self.bound_member_owner(List::from_iter([application.clone().into()]), &subject, member)?;
         let mut selected = None;
-        if let Some(bounds) = self.current_protocol_bounds.get(&subject) {
+        let mut proved_in_bounds = false;
+        if let Some(bounds) = self.receiver_protocol_bounds(&subject) {
             for bound in bounds {
-                let hierarchy = self.protocol_hierarchy(List::from_iter([bound.clone()]), Some(&subject))?;
+                let hierarchy = self.protocol_hierarchy(List::from_iter([bound]), Some(&subject))?;
                 if !hierarchy.iter().any(|bound| bound.application == application) { continue; }
+                proved_in_bounds = true;
                 for bound in hierarchy.iter().filter(|bound| bound.application == member_owner) {
                     let Some(target) = bound.associated.get(member) else { continue; };
                     let target = self.body_declaration_type(target)?;
@@ -528,20 +530,43 @@ impl VbcCodegen {
         }
         if selected.is_some() { return selected; }
         let inherited = self.selected_protocol_implementation_member(&subject, owner, args, member);
-        if member_owner == application { return inherited; }
-        if inherited.is_none() && !self.has_unconditional_implementation(&subject, owner, args) {
-            return None;
-        }
-        let (declaring, arguments) = match &member_owner {
-            TypeRef::Concrete(id) => (*id, &[][..]),
-            TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
-            _ => return None,
+        let concrete = if member_owner == application {
+            inherited
+        } else if inherited.is_none() && !self.has_unconditional_implementation(&subject, owner, args) {
+            None
+        } else {
+            let (declaring, arguments) = match &member_owner {
+                TypeRef::Concrete(id) => (*id, &[][..]),
+                TypeRef::Instantiated { base, args } => (*base, args.as_slice()),
+                _ => return None,
+            };
+            let parent = self.selected_protocol_implementation_member(&subject, declaring, arguments, member);
+            match (inherited, parent) {
+                (Some(child), Some(parent)) if child != parent => return None,
+                (child, parent) => parent.or(child),
+            }
         };
-        let parent = self.selected_protocol_implementation_member(&subject, declaring, arguments, member);
-        match (inherited, parent) {
-            (Some(child), Some(parent)) if child != parent => None,
-            (child, parent) => parent.or(child),
+        if concrete.is_some() {
+            return concrete;
         }
+        if proved_in_bounds {
+            let (declaring, arguments) = match &member_owner {
+                TypeRef::Concrete(id) => (*id, Default::default()),
+                TypeRef::Instantiated { base, args } => (*base, args.clone()),
+                _ => return None,
+            };
+            let projection = TypeRef::AssociatedProjection {
+                base: Box::new(subject),
+                qualifier: Some(crate::types::ProtocolApplication {
+                    protocol: crate::types::ProtocolId(declaring.0),
+                    args: arguments,
+                }),
+                assoc: member.to_owned(),
+                args: Default::default(),
+            };
+            return self.body_declaration_type(&projection);
+        }
+        None
     }
 
     /// A retained implementation equation can identify a projected subject
