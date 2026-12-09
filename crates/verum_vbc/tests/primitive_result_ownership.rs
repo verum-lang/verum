@@ -90,6 +90,260 @@ fn extended_result_authority_requires_complete_operands() {
     assert!(operation(operands).intrinsic_result_type().is_none());
 }
 
+#[test]
+fn checked_arithmetic_intrinsics_retain_maybe_declarations_across_match() {
+    run(
+        r#"
+        type Maybe<T> is None | Some(T);
+        type CheckedResult<T> is Ok(T) | Overflow;
+
+        fn checked_add(a: Int64, b: Int64) -> CheckedResult<Int64> {
+            match @intrinsic("llvm.sadd.with.overflow.i64", a, b) {
+                Maybe.Some(value) => CheckedResult.Ok(value),
+                Maybe.None => CheckedResult.Overflow,
+            }
+        }
+
+        fn checked_sub(a: Int64, b: Int64) -> CheckedResult<Int64> {
+            match @intrinsic("llvm.ssub.with.overflow.i64", a, b) {
+                Maybe.Some(value) => CheckedResult.Ok(value),
+                Maybe.None => CheckedResult.Overflow,
+            }
+        }
+
+        fn checked_mul(a: Int64, b: Int64) -> CheckedResult<Int64> {
+            match @intrinsic("llvm.smul.with.overflow.i64", a, b) {
+                Maybe.Some(value) => CheckedResult.Ok(value),
+                Maybe.None => CheckedResult.Overflow,
+            }
+        }
+
+        fn checked_add_u(a: UInt64, b: UInt64) -> CheckedResult<UInt64> {
+            match @intrinsic("checked_add_u64", a, b) {
+                Maybe.Some(value) => CheckedResult.Ok(value),
+                Maybe.None => CheckedResult.Overflow,
+            }
+        }
+
+        fn checked_add_i32(a: Int32, b: Int32) -> CheckedResult<Int32> {
+            let sum: Int64 = (a as Int64) + (b as Int64);
+            if sum < (Int32.MIN as Int64) || sum > (Int32.MAX as Int64) {
+                CheckedResult.Overflow
+            } else {
+                CheckedResult.Ok(sum as Int32)
+            }
+        }
+
+        fn checked_mul_i32(a: Int32, b: Int32) -> CheckedResult<Int32> {
+            let prod: Int64 = (a as Int64) * (b as Int64);
+            if prod < (Int32.MIN as Int64) || prod > (Int32.MAX as Int64) {
+                CheckedResult.Overflow
+            } else {
+                CheckedResult.Ok(prod as Int32)
+            }
+        }
+
+        fn checked_add_u32(a: UInt32, b: UInt32) -> CheckedResult<UInt32> {
+            let sum: UInt64 = (a as UInt64) + (b as UInt64);
+            if sum > (UInt32.MAX as UInt64) {
+                CheckedResult.Overflow
+            } else {
+                CheckedResult.Ok(sum as UInt32)
+            }
+        }
+
+        fn probe() -> Int {
+            let s1 = match checked_add(100_i64, 200_i64) {
+                CheckedResult.Ok(v) => v,
+                CheckedResult.Overflow => -1,
+            };
+            let s2 = match checked_add(9223372036854775807_i64, 1_i64) {
+                CheckedResult.Ok(_) => -10,
+                CheckedResult.Overflow => 1,
+            };
+            let s3 = match checked_sub(300_i64, 100_i64) {
+                CheckedResult.Ok(v) => v,
+                CheckedResult.Overflow => -1,
+            };
+            let s4 = match checked_mul(20_i64, 3_i64) {
+                CheckedResult.Ok(v) => v,
+                CheckedResult.Overflow => -1,
+            };
+            let u1 = match checked_add_u(0x7FFFFFFFFFFFFFFF_u64, 1_u64) {
+                CheckedResult.Ok(v) => if v == 0x8000000000000000_u64 { 1 } else { -100 },
+                CheckedResult.Overflow => -200,
+            };
+            let u2 = match checked_add_u(0xFFFFFFFFFFFFFFFF_u64, 1_u64) {
+                CheckedResult.Ok(_) => -300,
+                CheckedResult.Overflow => 1,
+            };
+            let i32_ok = match checked_add_i32(10_i32, 20_i32) {
+                CheckedResult.Ok(v) => v as Int,
+                CheckedResult.Overflow => -400,
+            };
+            let i32_ovf = match checked_add_i32(Int32.MAX, 1_i32) {
+                CheckedResult.Ok(_) => -500,
+                CheckedResult.Overflow => 1,
+            };
+            let i32_mul_ovf = match checked_mul_i32(Int32.MIN, Int32.MIN) {
+                CheckedResult.Ok(_) => -600,
+                CheckedResult.Overflow => 1,
+            };
+            let u32_ovf = match checked_add_u32(UInt32.MAX, 1_u32) {
+                CheckedResult.Ok(_) => -700,
+                CheckedResult.Overflow => 1,
+            };
+            s1 + s2 + s3 + s4 + u1 + u2 + i32_ok + i32_ovf + i32_mul_ovf + u32_ovf
+        }
+    "#,
+        596,
+    );
+}
+
+#[test]
+fn target_and_type_query_intrinsics_retain_declarations_in_record_fields() {
+    use std::sync::Arc;
+    use verum_vbc::target::TargetCapabilities;
+
+    let source = r#"
+        type CpuInfo is {
+            has_sse2: Bool,
+            has_neon: Bool,
+            has_atomic_u64: Bool,
+            word_size: Int,
+            word_id: UInt64,
+            word_name: Text,
+            word_drops: Bool,
+        };
+
+        fn detect() -> CpuInfo {
+            let has_sse2 = @intrinsic("target_has_feature", "sse2");
+            let has_neon = @intrinsic("target_has_feature", "neon");
+            let has_atomic_u64 = @intrinsic("target_has_atomic", UInt64);
+            let word_size = @intrinsic("size_of", UInt64);
+            let word_id = @intrinsic("type_id", UInt64);
+            let word_name = @intrinsic("type_name", UInt64);
+            let word_drops = @intrinsic("needs_drop", UInt64);
+            CpuInfo {
+                has_sse2,
+                has_neon,
+                has_atomic_u64,
+                word_size,
+                word_id,
+                word_name,
+                word_drops,
+            }
+        }
+
+        fn probe() -> Int {
+            let info = detect();
+            let a = if info.has_sse2 { 1 } else { 0 };
+            let b = if info.has_neon { 10 } else { 0 };
+            let c = if info.has_atomic_u64 { 100 } else { 0 };
+            let d = if info.word_drops { 1000 } else { 0 };
+            let e = if info.word_id != 0_u64 { 2 } else { 0 };
+            a + b + c + d + e + info.word_size + info.word_name.len()
+        }
+    "#;
+    let ast = Parser::new(source).parse_module().unwrap();
+    for unit in [false, true] {
+        let mut compiler = VbcCodegen::with_config(CodegenConfig::new("primitive_result"));
+        let module = if unit {
+            compiler.collect_unit_declarations(&[&ast]).unwrap();
+            compiler
+                .compile_unit_items(&[&ast], ItemFailurePolicy::Strict)
+                .unwrap();
+            compiler.finalize_module_from_state().unwrap()
+        } else {
+            compiler.compile_module(&ast).unwrap()
+        };
+        let wire = verum_vbc::deserialize::deserialize_module(
+            &verum_vbc::serialize::serialize_module(&module).unwrap(),
+        )
+        .unwrap();
+        let mut facts = TargetCapabilities {
+            max_atomic_bits: 64,
+            pointer_bits: 64,
+            features: Default::default(),
+        };
+        facts.features.insert("neon".into(), true);
+        let target = Arc::new(facts);
+        for module in [module, wire] {
+            verum_vbc::validate::validate_module(&module).unwrap();
+            let probe = module
+                .find_function_by_name("primitive_result.probe")
+                .unwrap();
+            let mut vm = Interpreter::new(module.into());
+            vm.state.config.target_capabilities = Some(target.clone());
+            let result = vm.execute_function(probe).unwrap();
+            // has_sse2(0) + has_neon(10) + has_atomic_u64(100) + word_drops(0) + word_id(2) + size(8) + "UInt64".len()(6) = 126
+            assert_eq!(result.try_as_i64(), Some(126), "unit={unit}");
+        }
+    }
+}
+
+#[test]
+fn checked_unsigned_opcode_requires_complete_operands_and_generic_signed_opcode_stays_untyped() {
+    use verum_vbc::{
+        Instruction, TypeId, TypeRef,
+        instruction::{ArithSubOpcode, Reg},
+    };
+    let mut operands = Vec::new();
+    verum_vbc::encoding::encode_reg(Reg(300), &mut operands);
+    verum_vbc::encoding::encode_reg(Reg(1), &mut operands);
+    verum_vbc::encoding::encode_reg(Reg(2), &mut operands);
+
+    for sub_op in [
+        ArithSubOpcode::CheckedAddU,
+        ArithSubOpcode::CheckedSubU,
+        ArithSubOpcode::CheckedMulU,
+    ] {
+        let operation = |operands| Instruction::ArithExtended {
+            sub_op: sub_op as u8,
+            operands,
+        };
+        assert_eq!(
+            operation(operands.clone()).intrinsic_result_type(),
+            Some((
+                Reg(300),
+                TypeRef::Instantiated {
+                    base: TypeId::MAYBE,
+                    args: vec![TypeRef::Concrete(TypeId::U64)],
+                }
+            ))
+        );
+        for end in 0..operands.len() {
+            assert!(operation(operands[..end].to_vec()).intrinsic_result_type().is_none());
+        }
+        let mut extra = operands.clone();
+        extra.push(0);
+        assert!(operation(extra).intrinsic_result_type().is_none());
+    }
+
+    // Negative control: CheckedAddI is shared by generic checked_add<T> and
+    // therefore must NOT fabricate a concrete Int64 declaration at opcode level.
+    let signed_op = Instruction::ArithExtended {
+        sub_op: ArithSubOpcode::CheckedAddI as u8,
+        operands,
+    };
+    assert!(signed_op.intrinsic_result_type().is_none());
+
+    // Negative control: unregistered @intrinsic fails closed at value-copy boundary.
+    let bad = r#"
+        type Maybe<T> is None | Some(T);
+        type CheckedResult<T> is Ok(T) | Overflow;
+        fn broken(a: Int64, b: Int64) -> CheckedResult<Int64> {
+            match @intrinsic("llvm.nonexistent.overflow.i64", a, b) {
+                Maybe.Some(value) => CheckedResult.Ok(value),
+                Maybe.None => CheckedResult.Overflow,
+            }
+        }
+    "#;
+    let ast = Parser::new(bad).parse_module().unwrap();
+    let mut compiler = VbcCodegen::with_config(CodegenConfig::new("primitive_result"));
+    assert!(compiler.compile_module(&ast).is_err());
+}
+
 fn run(source: &str, expected: i64) {
     let ast = Parser::new(source).parse_module().unwrap();
     for unit in [false, true] {

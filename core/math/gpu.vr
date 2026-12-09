@@ -1569,7 +1569,7 @@ public fn capture_graph<T>(f: fn() -> T) -> (CudaGraph, T) {
 // Enable peer access between GPUs
 public fn enable_peer_access(from: DeviceId, to: DeviceId) -> Bool {
     let scope = enter_device(from);
-    let result = @vbc(GPU_ENABLE_PEER, to.raw());
+    let result: Bool = @vbc(GPU_ENABLE_PEER, to.raw());
     drop(scope);
     result
 }
@@ -1584,7 +1584,7 @@ public fn disable_peer_access(from: DeviceId, to: DeviceId) {
 // Check if peer access is possible
 public fn can_access_peer(from: DeviceId, to: DeviceId) -> Bool {
     let scope = enter_device(from);
-    let result = @vbc(GPU_CAN_PEER, to.raw());
+    let result: Bool = @vbc(GPU_CAN_PEER, to.raw());
     drop(scope);
     result
 }
@@ -1620,7 +1620,7 @@ public type MemoryInfo is {
 
 // Get memory info for current device
 public fn get_memory_info() -> MemoryInfo {
-    let (free, total) = @vbc(GPU_MEM_INFO);
+    let (free, total): (USize, USize) = @vbc(GPU_MEM_INFO);
     MemoryInfo { free, total }
 }
 

@@ -14259,6 +14259,43 @@ impl Instruction {
                 }
                 (destination, crate::types::TypeId::I64)
             }
+            Self::ArithExtended { sub_op, operands }
+                if matches!(
+                    ArithSubOpcode::from_byte(*sub_op),
+                    Some(
+                        ArithSubOpcode::CheckedAddU
+                            | ArithSubOpcode::CheckedSubU
+                            | ArithSubOpcode::CheckedMulU
+                    )
+                ) =>
+            {
+                let mut cursor = 0;
+                let destination = crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+                crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+                crate::encoding::decode_reg(operands, &mut cursor).ok()?;
+                if cursor != operands.len() {
+                    return None;
+                }
+                return Some((
+                    destination,
+                    TypeRef::Instantiated {
+                        base: crate::types::TypeId::MAYBE,
+                        args: vec![TypeRef::Concrete(crate::types::TypeId::U64)],
+                    },
+                ));
+            }
+            Self::TargetHasAtomic { dst, .. } | Self::TargetHasFeature { dst, .. } => {
+                (*dst, crate::types::TypeId::BOOL)
+            }
+            Self::TypeIdentity { dst, .. } => (*dst, crate::types::TypeId::U64),
+            Self::TypeLayout { dst, .. } | Self::TypeResource { dst, .. } => {
+                (*dst, crate::types::TypeId::INT)
+            }
+            Self::TypeInspect { dst, query, type_ref } => match query {
+                TypeInspection::Name => (*dst, crate::types::TypeId::TEXT),
+                TypeInspection::NeedsDrop => (*dst, crate::types::TypeId::BOOL),
+                TypeInspection::Min | TypeInspection::Max => return Some((*dst, type_ref.clone())),
+            },
             Self::ToString { dst, .. } | Self::Concat { dst, .. } => {
                 (*dst, crate::types::TypeId::TEXT)
             }

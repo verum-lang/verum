@@ -1823,7 +1823,7 @@ impl VbcCodegen {
 
             // === Meta expressions ===
             ExprKind::Meta(block) => self.compile_meta_block(block),
-            ExprKind::MetaFunction { name, args, .. } => self.compile_meta_function(name, args),
+            ExprKind::MetaFunction { name, args, .. } => self.compile_meta_function(name, args, expr.span),
             ExprKind::MacroCall { path, args } => self.compile_macro_call(path, args),
             ExprKind::Quote {
                 target_stage,
@@ -36360,6 +36360,7 @@ impl VbcCodegen {
         &mut self,
         name: &verum_ast::ty::Ident,
         args: &verum_common::List<Expr>,
+        expr_span: verum_ast::Span,
     ) -> CodegenResult<Option<Reg>> {
         // Standalone VBC consumers can lower AST without the source checker.
         // The shared registry's refusal must hold at this boundary as well.
@@ -36451,13 +36452,13 @@ impl VbcCodegen {
             "intrinsic" => {
                 // @intrinsic("name", arg1, arg2, ...) - compile intrinsic call
                 // Note: This is an escape hatch. Prefer importing intrinsic functions normally.
-                return self.compile_intrinsic_call(args, dest);
+                return self.compile_intrinsic_call(args, dest, expr_span);
             }
             "vbc" => {
                 // @vbc(INTRINSIC_NAME, arg1, arg2, ...) - compile VBC intrinsic call
                 // Unlike @intrinsic, the first argument is an identifier (bareword), not a string literal.
                 // This is the canonical way to call VBC intrinsics from core/math/*.vr files.
-                return self.compile_vbc_intrinsic_call(args, dest);
+                return self.compile_vbc_intrinsic_call(args, dest, expr_span);
             }
             // Runtime intrinsics callable via @name(args) syntax
             "get_tag" => {
@@ -37017,6 +37018,7 @@ impl VbcCodegen {
         &mut self,
         args: &verum_common::List<Expr>,
         dest: Reg,
+        expr_span: verum_ast::Span,
     ) -> CodegenResult<Option<Reg>> {
         let Some(name) = args.first().and_then(|op| Self::intrinsic_operand_name("intrinsic", op)) else {
             self.ctx.emit(Instruction::LoadNil { dst: dest });
@@ -37120,7 +37122,44 @@ impl VbcCodegen {
             return Ok(None);
         }
 
+        self.record_concrete_intrinsic_result(intrinsic_info.intrinsic.name, expr_span);
+
         Ok(Some(dest))
+    }
+
+    fn record_concrete_intrinsic_result(&mut self, intrinsic_name: &str, expr_span: verum_ast::Span) {
+        if expr_span.start >= expr_span.end {
+            return;
+        }
+        let concrete_result = match intrinsic_name {
+            "checked_add_i64" | "checked_sub_i64" | "checked_mul_i64" | "checked_div_i64" => {
+                Some(crate::types::TypeRef::Instantiated {
+                    base: crate::types::TypeId::MAYBE,
+                    args: vec![crate::types::TypeRef::Concrete(crate::types::TypeId::I64)],
+                })
+            }
+            "checked_add_u64" | "checked_sub_u64" | "checked_mul_u64" => {
+                Some(crate::types::TypeRef::Instantiated {
+                    base: crate::types::TypeId::MAYBE,
+                    args: vec![crate::types::TypeRef::Concrete(crate::types::TypeId::U64)],
+                })
+            }
+            "f32_to_bits" => Some(crate::types::TypeRef::Concrete(crate::types::TypeId::U32)),
+            "f64_to_bits" => Some(crate::types::TypeRef::Concrete(crate::types::TypeId::U64)),
+            "f32_from_bits" => Some(crate::types::TypeRef::Concrete(crate::types::TypeId::F32)),
+            "f64_from_bits" => Some(crate::types::TypeRef::Concrete(crate::types::TypeId::F64)),
+            "GPU_ENABLE_PEER" | "GPU_CAN_PEER" => {
+                Some(crate::types::TypeRef::Concrete(crate::types::TypeId::BOOL))
+            }
+            "GPU_MEM_INFO" => Some(crate::types::TypeRef::Tuple(vec![
+                crate::types::TypeRef::Concrete(crate::types::TypeId::USIZE),
+                crate::types::TypeRef::Concrete(crate::types::TypeId::USIZE),
+            ])),
+            _ => None,
+        };
+        if let Some(ty) = concrete_result {
+            self.ctx.declared_result_types.insert(expr_span, Some(ty));
+        }
     }
 
     /// Both operands carry declarations; a spelling or an expected return type
@@ -37172,6 +37211,7 @@ impl VbcCodegen {
         &mut self,
         args: &verum_common::List<Expr>,
         dest: Reg,
+        expr_span: verum_ast::Span,
     ) -> CodegenResult<Option<Reg>> {
         let intrinsic_name = args.first().and_then(|op| Self::intrinsic_operand_name("vbc", op))
             .ok_or_else(|| CodegenError::unsupported_expr("@vbc requires an operation name"))?
@@ -37257,6 +37297,8 @@ impl VbcCodegen {
             self.ctx.free_temp(dest);
             return Ok(None);
         }
+
+        self.record_concrete_intrinsic_result(intrinsic_info.intrinsic.name, expr_span);
 
         Ok(Some(dest))
     }

@@ -149,7 +149,7 @@ impl VbcCodegen {
         // Both call syntaxes retain the selected producer's declaration.
         // An intrinsic's actual result above is stronger than an unresolved
         // source-method entry; physical register width never supplies a type.
-        if matches!(expr.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. })
+        if matches!(expr.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::MetaFunction { .. })
             && let Some(result) = self.ctx.declared_result_types.get(&expr.span) {
             return result.clone();
         }

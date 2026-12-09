@@ -23,6 +23,11 @@
 )
 module core.math.checked;
 
+mount core.intrinsics.arithmetic.{
+    borrowing_sub, carrying_add, checked_add_u64, checked_mul_u64, checked_sub_u64,
+    widening_mul as intrinsic_widening_mul, widening_mul_signed,
+};
+
 // =============================================================================
 // Result Types
 // =============================================================================
@@ -138,33 +143,27 @@ public fn checked_abs(a: Int64) -> CheckedResult<Int64> {
 // Checked unsigned addition
 @inline(always)
 public fn checked_add_u(a: UInt64, b: UInt64) -> CheckedResult<UInt64> {
-    let (result, overflow) = @intrinsic("overflowing_add", a, b);
-    if overflow {
-        CheckedResult.Overflow
-    } else {
-        CheckedResult.Ok(result)
+    match checked_add_u64(a, b) {
+        Maybe.Some(value) => CheckedResult.Ok(value),
+        Maybe.None => CheckedResult.Overflow,
     }
 }
 
 // Checked unsigned subtraction
 @inline(always)
 public fn checked_sub_u(a: UInt64, b: UInt64) -> CheckedResult<UInt64> {
-    let (result, overflow) = @intrinsic("overflowing_sub", a, b);
-    if overflow {
-        CheckedResult.Overflow
-    } else {
-        CheckedResult.Ok(result)
+    match checked_sub_u64(a, b) {
+        Maybe.Some(value) => CheckedResult.Ok(value),
+        Maybe.None => CheckedResult.Overflow,
     }
 }
 
 // Checked unsigned multiplication
 @inline(always)
 public fn checked_mul_u(a: UInt64, b: UInt64) -> CheckedResult<UInt64> {
-    let (result, overflow) = @intrinsic("llvm.umul.with.overflow.i64", a, b);
-    if overflow {
-        CheckedResult.Overflow
-    } else {
-        CheckedResult.Ok(result)
+    match checked_mul_u64(a, b) {
+        Maybe.Some(value) => CheckedResult.Ok(value),
+        Maybe.None => CheckedResult.Overflow,
     }
 }
 
@@ -186,33 +185,33 @@ public fn checked_div_u(a: UInt64, b: UInt64) -> CheckedResult<UInt64> {
 // Checked 32-bit signed addition
 @inline(always)
 public fn checked_add_i32(a: Int32, b: Int32) -> CheckedResult<Int32> {
-    let (result, overflow) = @intrinsic("llvm.sadd.with.overflow.i32", a, b);
-    if overflow {
+    let sum: Int64 = (a as Int64) + (b as Int64);
+    if sum < (Int32.MIN as Int64) || sum > (Int32.MAX as Int64) {
         CheckedResult.Overflow
     } else {
-        CheckedResult.Ok(result)
+        CheckedResult.Ok(sum as Int32)
     }
 }
 
 // Checked 32-bit signed multiplication
 @inline(always)
 public fn checked_mul_i32(a: Int32, b: Int32) -> CheckedResult<Int32> {
-    let (result, overflow) = @intrinsic("llvm.smul.with.overflow.i32", a, b);
-    if overflow {
+    let prod: Int64 = (a as Int64) * (b as Int64);
+    if prod < (Int32.MIN as Int64) || prod > (Int32.MAX as Int64) {
         CheckedResult.Overflow
     } else {
-        CheckedResult.Ok(result)
+        CheckedResult.Ok(prod as Int32)
     }
 }
 
 // Checked 32-bit unsigned addition
 @inline(always)
 public fn checked_add_u32(a: UInt32, b: UInt32) -> CheckedResult<UInt32> {
-    let (result, overflow) = @intrinsic("llvm.uadd.with.overflow.i32", a, b);
-    if overflow {
+    let sum: UInt64 = (a as UInt64) + (b as UInt64);
+    if sum > (UInt32.MAX as UInt64) {
         CheckedResult.Overflow
     } else {
-        CheckedResult.Ok(result)
+        CheckedResult.Ok(sum as UInt32)
     }
 }
 
@@ -379,13 +378,13 @@ public fn would_mul_overflow(a: Int64, b: Int64) -> Bool {
 // Returns (low, high) parts of the 128-bit result.
 @inline(always)
 public fn widening_mul(a: Int64, b: Int64) -> (Int64, Int64) {
-    @intrinsic("llvm.smul.wide.i64", a, b)
+    widening_mul_signed(a, b)
 }
 
 // Unsigned 64×64 → 128-bit multiplication
 @inline(always)
 public fn widening_mul_u(a: UInt64, b: UInt64) -> (UInt64, UInt64) {
-    @intrinsic("llvm.umul.wide.i64", a, b)
+    intrinsic_widening_mul(a, b)
 }
 
 // =============================================================================
@@ -395,19 +394,13 @@ public fn widening_mul_u(a: UInt64, b: UInt64) -> (UInt64, UInt64) {
 // Add with carry: a + b + carry_in = result + carry_out
 @inline(always)
 public fn adc(a: UInt64, b: UInt64, carry_in: Bool) -> (UInt64, Bool) {
-    let (sum1, overflow1) = @intrinsic("overflowing_add", a, b);
-    let carry_val: UInt64 = if carry_in { 1 } else { 0 };
-    let (sum2, overflow2) = @intrinsic("llvm.uadd.with.overflow.i64", sum1, carry_val);
-    (sum2, overflow1 || overflow2)
+    carrying_add(a, b, carry_in)
 }
 
 // Subtract with borrow: a - b - borrow_in = result - borrow_out
 @inline(always)
 public fn sbb(a: UInt64, b: UInt64, borrow_in: Bool) -> (UInt64, Bool) {
-    let (diff1, borrow1) = @intrinsic("overflowing_sub", a, b);
-    let borrow_val: UInt64 = if borrow_in { 1 } else { 0 };
-    let (diff2, borrow2) = @intrinsic("llvm.usub.with.overflow.i64", diff1, borrow_val);
-    (diff2, borrow1 || borrow2)
+    borrowing_sub(a, b, borrow_in)
 }
 
 // =============================================================================
