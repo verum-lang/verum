@@ -1454,7 +1454,7 @@ impl VbcCodegen {
             }
             self.ctx.declared_result_types.insert(expr.span, declaration);
         }
-        if demand == ResultDemand::Discarded
+        if !demand.is_used()
             && matches!(expr.kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. })
             && let Ok(Some(reg)) = &result
             && let Some(declared) = self.declared_expression_result(
@@ -1551,7 +1551,7 @@ impl VbcCodegen {
 
             // === Operators ===
             ExprKind::Binary { op, left, right } => self.compile_binary(*op, left, right, expr.span),
-            ExprKind::Unary { op, expr: inner } => self.compile_unary(*op, inner),
+            ExprKind::Unary { op, expr: inner } => self.compile_unary_at(*op, inner, Some(expr.span)),
 
             // === Function Calls ===
             ExprKind::Call {
@@ -5249,6 +5249,15 @@ impl VbcCodegen {
     }
 
     fn compile_unary(&mut self, op: UnOp, inner: &Expr) -> CodegenResult<Option<Reg>> {
+        self.compile_unary_at(op, inner, None)
+    }
+
+    fn compile_unary_at(
+        &mut self,
+        op: UnOp,
+        inner: &Expr,
+        span: Option<verum_ast::Span>,
+    ) -> CodegenResult<Option<Reg>> {
         if matches!(op, UnOp::Ref | UnOp::RefMut | UnOp::RefChecked | UnOp::RefCheckedMut | UnOp::RefUnsafe | UnOp::RefUnsafeMut)
             && let Some(slot) = self.declared_static_place(inner)
         {
@@ -5977,7 +5986,7 @@ impl VbcCodegen {
         let dest = self.ctx.alloc_temp();
         if op == UnOp::Neg
             && let Some(operand) = self.declared_expression_result(inner, Some(inner_reg), operand_start, self.ctx.instructions.len())
-            && let Some(member) = self.declared_negation_method(&operand)
+            && let Some(member) = self.proven_negation_method(&operand)
         {
             let member = member?;
             let identity = self.type_by_id(member.owner).and_then(|ty| self.type_declaration_identity(ty))
@@ -5985,10 +5994,29 @@ impl VbcCodegen {
             let receiver = if member.receiver.meta().is_by_value {
                 self.emit_declared_call_argument(Some(&operand), inner, inner_reg, Some(&operand))?
             } else { inner_reg };
+            let receiver_witness = self.runtime_member_witness(operand.clone());
+            if matches!(member.application, crate::types::TypeRef::Instantiated { .. }) {
+                let application_witness = self.runtime_member_witness(member.application);
+                self.ctx.emit(Instruction::BindProtocolReceiver {
+                    receiver: receiver_witness,
+                    application: application_witness,
+                });
+            } else {
+                self.ctx.emit(Instruction::BindMethodReceiver {
+                    type_ref: receiver_witness,
+                });
+            }
             let method_id = self.intern_string(&format!("dyn:{identity}.neg"));
             self.ctx.emit(Instruction::CallM {
                 dst: dest, receiver, method_id, args: crate::instruction::RegRange { start: Reg(0), count: 0 },
             });
+            if let Some(span) = span && span.start < span.end {
+                self.ctx.declared_result_types.insert(span, Some(member.output.clone()));
+            }
+            self.ctx.variable_type_names.insert(
+                format!("__r{}", dest.0),
+                self.type_ref_to_name(&member.output),
+            );
             if receiver != inner_reg { self.ctx.free_temp(receiver); }
             self.ctx.free_temp(inner_reg);
             return Ok(Some(dest));
@@ -12007,7 +12035,7 @@ impl VbcCodegen {
     /// Select the declaration itself, so disambiguation determines both the
     /// runtime type ID and its constructor tag. Unrelated compilation units do
     /// not contribute bare names to the declaring source module.
-    fn select_colliding_constructor(
+    pub(super) fn select_colliding_constructor(
         &self,
         name: &str,
         arity: Option<usize>,
@@ -19147,6 +19175,7 @@ impl VbcCodegen {
         self.ctx.define_label(&loop_ctx.continue_label);
 
         self.ctx.enter_scope();
+        let while_scope = self.ctx.registers.scope_level();
         let earlier_borrows = self.ctx.registers.value_uses.borrowed_callables.last()
             .map_or(0, |owners| owners.len());
         let subject = self.bind_conditional_subject(pattern, scrutinee_expr, &loop_ctx.break_label)?;
@@ -19154,7 +19183,7 @@ impl VbcCodegen {
             .last().into_iter().flat_map(|owners| owners.iter().skip(earlier_borrows))
             .cloned().collect();
         self.acquire_conditional_fields(&subject);
-        self.compile_block_with_demand(body, ResultDemand::Discarded)?;
+        self.compile_block_with_demand(body, ResultDemand::DiscardedExit(while_scope))?;
         for instruction in self.ctx.exit_edge_defers(self.ctx.registers.scope_level(), false) {
             self.ctx.emit(instruction);
         }
@@ -19910,8 +19939,10 @@ impl VbcCodegen {
         span: verum_ast::Span,
     ) -> CodegenResult<Option<Reg>> {
         let subject = Self::named_place_binding(scrutinee);
-        let returning_owner = if demand.is_callable_return() && !self.ctx.has_pending_defers() {
-            subject.and_then(|name| self.ctx.registers.unobserved_return_owner(name))
+        let returning_owner = if !self.ctx.has_pending_defers()
+            && let Some(min_scope) = demand.retiring_scope()
+        {
+            subject.and_then(|name| self.ctx.registers.unobserved_retiring_owner(name, min_scope))
         } else {
             None
         };
@@ -30565,16 +30596,21 @@ impl VbcCodegen {
                                     // is returned. `Maybe` says less than
                                     // `Maybe<Node>` and nothing false;
                                     // `Pair<Int>` says more and gets it wrong.
-                                    let arg_types: Option<Vec<String>> = args
-                                        .iter()
-                                        .map(|arg| self.extract_expr_type_name(arg))
-                                        .collect();
-                                    if let Some(arg_types) = arg_types {
-                                        return Some(format!(
-                                            "{}<{}>",
-                                            parent_type,
-                                            arg_types.join(", ")
-                                        ));
+                                    let parent_arity = self
+                                        .declared_sum_descriptor(parent_type)
+                                        .map(|ty| ty.type_params.len());
+                                    if parent_arity.is_none_or(|n| n > 0 && n == args.len()) {
+                                        let arg_types: Option<Vec<String>> = args
+                                            .iter()
+                                            .map(|arg| self.extract_expr_type_name(arg))
+                                            .collect();
+                                        if let Some(arg_types) = arg_types {
+                                            return Some(format!(
+                                                "{}<{}>",
+                                                parent_type,
+                                                arg_types.join(", ")
+                                            ));
+                                        }
                                     }
                                 }
                                 // No args or can't infer — return bare parent type
@@ -31763,7 +31799,11 @@ impl VbcCodegen {
                             // newtype `.0 → Mov` fast-path at the leaf
                             // (otherwise the leaf emits GetF on a
                             // transparent newtype and null-derefs).
-                            if let Some(first_arg) = args.first()
+                            let parent_arity = self
+                                .declared_sum_descriptor(parent)
+                                .map(|ty| ty.type_params.len());
+                            if parent_arity.is_none_or(|n| n > 0)
+                                && let Some(first_arg) = args.first()
                                 && let Some(inner) = self.infer_expr_type_name(first_arg)
                             {
                                 return Some(format!("{}<{}>", parent, inner));
@@ -46201,10 +46241,24 @@ impl VbcCodegen {
                 return exact(key.as_str());
             }
             let (head, tail) = name.split_once('.')?;
-            if let Some(binding) = self.source_mount_binding(
-                scope.unwrap_or_else(|| self.lexical_type_scope()), head,
-            ) {
-                return exact(&format!("{}.{tail}", binding?));
+            let owner_scope = scope.unwrap_or_else(|| self.lexical_type_scope());
+            if let Some(binding) = self.source_mount_binding(owner_scope, head) {
+                let mounted = binding?;
+                let candidate = format!("{mounted}.{tail}");
+                if let Some(found) = exact(&candidate) {
+                    return Some(found);
+                }
+                if let Some(canonical_owner) = self.resolve_source_type_export(mounted, owner_scope)
+                    && let Some(found) = exact(&format!("{canonical_owner}.{tail}"))
+                {
+                    return Some(found);
+                }
+                if let Ok(Some((_, info))) = self.resolve_source_value_export(&candidate, owner_scope)
+                    && !self.constant_initializers.contains_key(&info.id)
+                {
+                    return Some(info);
+                }
+                return None;
             }
             if let Some(scope) = scope
                 && let Some(info) = self.declared_count_bindings.get(&(scope.into(), name.into())) {

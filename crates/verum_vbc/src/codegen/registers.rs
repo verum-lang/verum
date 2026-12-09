@@ -458,8 +458,11 @@ impl RegisterAllocator {
     }
 
     /// Inspect before compiling the scrutinee, which itself observes the binding.
-    pub(super) fn unobserved_return_owner(&self, name: &str) -> Option<Reg> {
+    pub(super) fn unobserved_retiring_owner(&self, name: &str, min_scope: Option<usize>) -> Option<Reg> {
         let binding = self.variables.get(name)?;
+        if !min_scope.is_none_or(|min| binding.scope_level >= min) {
+            return None;
+        }
         let start = binding.return_owner_start?;
         let observed = binding.lookup_observer.as_ref()?.load(Ordering::Relaxed);
         (start != usize::MAX && start == observed && !binding.is_cell).then_some(binding.reg)

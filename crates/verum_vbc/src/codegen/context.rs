@@ -4440,18 +4440,18 @@ impl CodegenContext {
             Ok(f) => f.is_empty() || f == "1" || dotted.contains(&f),
             Err(_) => false,
         };
-        let accepts = |info: &FunctionInfo| -> bool {
-            // `arity_admits` is deliberately NOT consulted here: this
-            // ladder resolves qualified calls to BODIED functions and
-            // excludes the `u32::MAX` sentinel on the line above, which
-            // is the only kind of declaration a tail can belong to.
-            info.id.0 != u32::MAX && info.param_count == arity
+        let accepts = |key: &str, info: &FunctionInfo| -> bool {
+            if info.foreign_declaration.is_some() {
+                info.param_count == arity || self.arity_admits(key, info, arity)
+            } else {
+                info.id.0 != u32::MAX && info.param_count == arity
+            }
         };
         // Exact-key probe with the `name#arity` alt-key fallback
         // (mirrors `lookup_function_with_arity`'s discipline).
         let probe = |key: &str, stage: &str| -> Option<(String, FunctionInfo)> {
             if let Some(info) = self.functions.get(key)
-                && accepts(info)
+                && accepts(key, info)
             {
                 if trace {
                     eprintln!(
@@ -4463,7 +4463,7 @@ impl CodegenContext {
             }
             let alt = format!("{}#{}", key, arity);
             if let Some(info) = self.functions.get(&alt)
-                && accepts(info)
+                && accepts(&alt, info)
             {
                 if trace {
                     eprintln!(
@@ -4551,7 +4551,7 @@ impl CodegenContext {
         };
         let mut best: Option<(&String, &FunctionInfo)> = None;
         for (key, info) in self.functions.entries_ending_in(&suffix) {
-            if !accepts(info) {
+            if !accepts(key, info) {
                 continue;
             }
             let better = match best {

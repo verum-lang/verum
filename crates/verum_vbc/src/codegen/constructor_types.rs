@@ -387,6 +387,54 @@ impl VbcCodegen {
                 }
                 (id, Vec::new())
             }
+            ExprKind::Call {
+                func,
+                args,
+                type_args,
+            } if type_args.is_empty() => {
+                let ExprKind::Path(path) = &Self::normalized_place(func).kind else {
+                    return None;
+                };
+                let func_name = path.to_string();
+                let expected_name = expected.and_then(|ty| self.declaration_type_name(ty, 0));
+                let info = match self.select_colliding_constructor(
+                    &func_name,
+                    Some(args.len()),
+                    expected_name.as_deref(),
+                    expr.span,
+                ) {
+                    Ok(Some(found)) => found,
+                    Ok(None) => self
+                        .ctx
+                        .lookup_function_with_arity_in_scope(&func_name, args.len())?,
+                    Err(_) => return None,
+                };
+                let tag = info.variant_tag?;
+                let declaration = info
+                    .return_type
+                    .as_ref()
+                    .and_then(TypeRef::base_type_id)
+                    .and_then(|id| self.type_by_id(id))
+                    .filter(|ty| ty.kind == TypeKind::Sum)
+                    .or_else(|| {
+                        info.parent_type_name
+                            .as_deref()
+                            .and_then(|parent| self.declared_sum_descriptor(parent))
+                    })?;
+                let variant = declaration.variants.iter().find(|variant| variant.tag == tag)?;
+                if variant.fields.len() != args.len() {
+                    return None;
+                }
+                let arguments = variant
+                    .fields
+                    .iter()
+                    .zip(args)
+                    .map(|(field, argument)| {
+                        Some((field.declaration_type.as_ref()?, Cow::Borrowed(argument)))
+                    })
+                    .collect::<Option<Vec<_>>>()?;
+                (declaration.id, arguments)
+            }
             _ => return None,
         };
         self.instantiate_constructor_fields_with_owner(
@@ -686,6 +734,38 @@ impl VbcCodegen {
                     .flatten()
             })
             .or_else(|| {
+                use verum_ast::UnOp;
+                if let ExprKind::Unary { op, expr: inner } = &expr.kind
+                    && matches!(
+                        op,
+                        UnOp::Ref
+                            | UnOp::RefMut
+                            | UnOp::RefChecked
+                            | UnOp::RefCheckedMut
+                            | UnOp::RefUnsafe
+                            | UnOp::RefUnsafeMut
+                    )
+                {
+                    let pointee = self.source_expression_declaration(inner, None, depth + 1)?;
+                    let mutability = if matches!(
+                        op,
+                        UnOp::RefMut | UnOp::RefCheckedMut | UnOp::RefUnsafeMut
+                    ) {
+                        crate::types::Mutability::Mutable
+                    } else {
+                        crate::types::Mutability::Immutable
+                    };
+                    let tier = match op {
+                        UnOp::RefChecked | UnOp::RefCheckedMut => crate::types::CbgrTier::Tier1,
+                        UnOp::RefUnsafe | UnOp::RefUnsafeMut => crate::types::CbgrTier::Tier2,
+                        _ => crate::types::CbgrTier::Tier0,
+                    };
+                    return Some(TypeRef::Reference {
+                        inner: Box::new(pointee),
+                        mutability,
+                        tier,
+                    });
+                }
                 self.extract_expr_type_name(expr)
                     .or_else(|| self.infer_expr_type_name(expr))
                     .or_else(|| Self::literal_default_type_name(expr))
@@ -1463,8 +1543,12 @@ impl VbcCodegen {
                 // Dotted free functions and static methods use the same source
                 // namespace grammar. Flatten only namespace paths; a value
                 // receiver needs a separately established self declaration.
-                let owner = self.try_flatten_module_path_resolved(receiver)?.join(".");
-                (format!("{owner}.{}", method.name), type_args, args)
+                let mut parts = self.try_flatten_module_path_resolved(receiver)?;
+                parts.push(method.name.to_string());
+                if let Some((_, function)) = self.resolve_qualified_source_call(&parts, args.len()) {
+                    return output(&function, None, type_args, args);
+                }
+                (parts.join("."), type_args, args)
             }
             _ => return None,
         };

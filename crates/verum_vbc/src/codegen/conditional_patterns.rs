@@ -169,9 +169,22 @@ impl VbcCodegen {
             if binding.reg != field.register {
                 continue;
             }
+            let is_mutable = binding.is_mutable;
             binding.pattern_alias = None;
             binding.conditional_owner = true;
             self.retire_variant_field(subject.register, field.field);
+            if !is_mutable
+                && self
+                    .ctx
+                    .registers
+                    .value_uses
+                    .active
+                    .get(&field.register)
+                    .and_then(|fact| fact.declaration_type.as_ref())
+                    .is_some_and(|ty| self.can_extract_pattern_field(ty))
+            {
+                self.ctx.registers.track_return_owner(&field.name);
+            }
         }
     }
 

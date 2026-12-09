@@ -4108,3 +4108,459 @@ public mount .io;
     cg.finalize_module_from_state()
         .expect("pure submodule mount must not defer as an unresolved callable re-export");
 }
+
+#[test]
+fn while_let_retiring_match_transfers_affine_payload_and_rejects_outer_or_observed() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let ok_src = source(
+        r#"
+module pkg.while_retire_ok;
+
+public type affine Handle is { fd: Int };
+public type Opt<T> is None | Some(T);
+public type Res<T, E> is Ok(T) | Err(E);
+
+fn next_res(k: Int) -> Opt<Res<Handle, Int>> {
+    if k <= 0 {
+        Opt.None
+    } else if k == 2 {
+        Opt.Some(Res.Err(99))
+    } else {
+        Opt.Some(Res.Ok(Handle { fd: k * 10 }))
+    }
+}
+
+fn consume(h: Handle) -> Int { h.fd }
+
+public fn collect_sum(start: Int) -> Int {
+    let mut total = 0;
+    let mut k = start;
+    while let Opt.Some(item) = next_res(k) {
+        k = k - 1;
+        match item {
+            Res.Ok(h) => { total = total + consume(h); }
+            Res.Err(e) => { return -e; }
+        }
+    }
+    total
+}
+
+public fn run_ok() -> Int {
+    let a = collect_sum(1);
+    let b = collect_sum(3);
+    a * 1000 + b
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.while_retire_ok"));
+    cg.collect_owned_unit_declarations(&[("pkg.while_retire_ok", &ok_src)])
+        .expect("collect ok");
+    cg.compile_owned_unit_items(&[("pkg.while_retire_ok", &ok_src)], ItemFailurePolicy::Strict)
+        .expect("exiting match inside while let must retire iteration-scoped affine binding");
+    let module = Arc::new(cg.finalize_module_from_state().expect("finalize"));
+    let fid = module.find_function_by_name("pkg.while_retire_ok.run_ok").expect("run_ok");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    // collect_sum(1) = 10; collect_sum(3) => k=3 (+30), k=2 (returns -99); 10*1000 + (-99) = 9901
+    assert_eq!(vm.execute_function(fid).unwrap().try_as_i64(), Some(9901));
+
+    // Negative control A: matching an OUTER binding inside while let must NOT retire it
+    // because the outer binding outlives the loop iteration.
+    let bad_outer_src = source(
+        r#"
+module pkg.while_retire_outer_bad;
+
+public type affine Handle is { fd: Int };
+public type Opt<T> is None | Some(T);
+public type Res<T, E> is Ok(T) | Err(E);
+
+fn next_flag(k: Int) -> Opt<Int> {
+    if k > 0 { Opt.Some(k) } else { Opt.None }
+}
+fn consume(h: Handle) -> Int { h.fd }
+
+public fn bad_outer() -> Int {
+    let outer: Res<Handle, Int> = Res.Ok(Handle { fd: 7 });
+    let mut k = 1;
+    let mut total = 0;
+    while let Opt.Some(_) = next_flag(k) {
+        k = k - 1;
+        match outer {
+            Res.Ok(h) => { total = total + consume(h); }
+            Res.Err(_) => {}
+        }
+    }
+    total
+}
+"#,
+    );
+    let mut bad_outer_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.while_retire_outer_bad"));
+    bad_outer_cg
+        .collect_owned_unit_declarations(&[("pkg.while_retire_outer_bad", &bad_outer_src)])
+        .expect("collect bad_outer");
+    let err = bad_outer_cg
+        .compile_owned_unit_items(&[("pkg.while_retire_outer_bad", &bad_outer_src)], ItemFailurePolicy::Strict)
+        .expect_err("outer binding matched inside while let must still refuse exclusive transfer");
+    assert!(
+        err.to_string().contains("exclusive value still owned by the scrutinee"),
+        "unexpected error: {err}"
+    );
+
+    // Negative control B: observing `item` before the exiting match inside while let must refuse.
+    let bad_obs_src = source(
+        r#"
+module pkg.while_retire_obs_bad;
+
+public type affine Handle is { fd: Int };
+public type Opt<T> is None | Some(T);
+public type Res<T, E> is Ok(T) | Err(E);
+
+fn next_res(k: Int) -> Opt<Res<Handle, Int>> {
+    if k > 0 { Opt.Some(Res.Ok(Handle { fd: k })) } else { Opt.None }
+}
+fn peek(_r: &Res<Handle, Int>) -> Int { 1 }
+fn consume(h: Handle) -> Int { h.fd }
+
+public fn bad_observed() -> Int {
+    let mut k = 1;
+    let mut total = 0;
+    while let Opt.Some(item) = next_res(k) {
+        k = k - 1;
+        let _ = peek(&item);
+        match item {
+            Res.Ok(h) => { total = total + consume(h); }
+            Res.Err(_) => {}
+        }
+    }
+    total
+}
+"#,
+    );
+    let mut bad_obs_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.while_retire_obs_bad"));
+    bad_obs_cg
+        .collect_owned_unit_declarations(&[("pkg.while_retire_obs_bad", &bad_obs_src)])
+        .expect("collect bad_obs");
+    let err = bad_obs_cg
+        .compile_owned_unit_items(&[("pkg.while_retire_obs_bad", &bad_obs_src)], ItemFailurePolicy::Strict)
+        .expect_err("observing while-let binding before exiting match must still refuse exclusive transfer");
+    assert!(
+        err.to_string().contains("exclusive value still owned by the scrutinee"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn qualified_core_foreign_call_resolves_and_rejects_unknown_foreign_path() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+
+    let raw_src = source(
+        r#"
+module core.sys.raw;
+
+ffi RawApi {
+    @extern("C")
+    fn probe_fd(fd: Int32) -> Int32;
+}
+"#,
+    );
+    let io_src = source(
+        r#"
+module core.sys.io;
+
+public fn probe(fd: Int32) -> Int32 {
+    unsafe { core.sys.raw.probe_fd(fd) }
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.sys"));
+    let files = [("core.sys.raw", &raw_src), ("core.sys.io", &io_src)];
+    cg.collect_owned_unit_declarations(&files)
+        .expect("collect core.sys");
+    cg.compile_owned_unit_items(&files, ItemFailurePolicy::Strict)
+        .expect("qualified core.sys.raw.probe_fd foreign declaration must resolve");
+    let module = cg.finalize_module_from_state().expect("finalize");
+    assert!(module.find_function_by_name("core.sys.io.probe").is_some());
+
+    // Negative control: calling a non-existent qualified foreign function must still fail.
+    let bad_io_src = source(
+        r#"
+module core.sys.io_bad;
+
+public fn probe_missing(fd: Int32) -> Int32 {
+    unsafe { core.sys.raw.nonexistent_fd(fd) }
+}
+"#,
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("core.sys"));
+    let bad_files = [("core.sys.raw", &raw_src), ("core.sys.io_bad", &bad_io_src)];
+    bad_cg
+        .collect_owned_unit_declarations(&bad_files)
+        .expect("collect bad");
+    bad_cg
+        .compile_owned_unit_items(&bad_files, ItemFailurePolicy::Strict)
+        .expect_err("unknown qualified foreign function must still be rejected");
+}
+
+#[test]
+fn conditional_negation_protocol_proves_bounds_and_rejects_unsatisfied_operand() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let ok_src = source(
+        r#"
+module pkg.complex_neg;
+
+public type Add<Rhs = Self> is protocol {
+    type Output;
+    fn add(self, rhs: Rhs) -> Self.Output;
+};
+
+public type Neg is protocol {
+    type Output;
+    fn neg(self) -> Self.Output;
+};
+
+implement Add<Float> for Float {
+    type Output = Float;
+    fn add(self, rhs: Float) -> Float { self + rhs }
+}
+
+implement Neg for Float {
+    type Output = Float;
+    fn neg(self) -> Float { -self }
+}
+
+public type Complex<T> is { re: T, im: T };
+
+implement<T: Add<Output = T>> Add<Complex<T>> for Complex<T> {
+    type Output = Complex<T>;
+    fn add(self, rhs: Complex<T>) -> Complex<T> {
+        Complex { re: self.re + rhs.re, im: self.im + rhs.im }
+    }
+}
+
+implement<T: Neg<Output = T>> Neg for Complex<T> {
+    type Output = Complex<T>;
+    fn neg(self) -> Complex<T> {
+        Complex { re: -self.re, im: -self.im }
+    }
+}
+
+public fn add_inverse_re(r: Float, i: Float) -> Int {
+    let z: Complex<Float> = Complex { re: r, im: i };
+    let sum = z + (-z);
+    sum.re as Int
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.complex_neg"));
+    cg.collect_owned_unit_declarations(&[("pkg.complex_neg", &ok_src)])
+        .expect("collect complex_neg");
+    cg.compile_owned_unit_items(&[("pkg.complex_neg", &ok_src)], ItemFailurePolicy::Strict)
+        .expect("conditional Neg impl on Complex<Float> must resolve and type `-z` inside `z + (-z)`");
+    let module = Arc::new(cg.finalize_module_from_state().expect("finalize"));
+    let fid = module
+        .find_function_by_name("pkg.complex_neg.add_inverse_re")
+        .expect("add_inverse_re");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    let out = vm
+        .execute_function_with_args(
+            fid,
+            &[verum_vbc::Value::from_f64(3.5), verum_vbc::Value::from_f64(-2.0)],
+        )
+        .expect("execute");
+    assert_eq!(out.try_as_i64(), Some(0));
+
+    // Negative control: `Complex<NoNeg>` does NOT satisfy `T: Neg<Output = T>`, so `-z` must fail
+    // when used as a typed Complex<NoNeg> argument.
+    let bad_src = source(
+        r#"
+module pkg.complex_neg_bad;
+
+public type Neg is protocol {
+    type Output;
+    fn neg(self) -> Self.Output;
+};
+public type NoNeg is { raw: Int };
+public type Complex<T> is { re: T, im: T };
+implement<T: Neg<Output = T>> Neg for Complex<T> {
+    type Output = Complex<T>;
+    fn neg(self) -> Complex<T> {
+        Complex { re: -self.re, im: -self.im }
+    }
+}
+fn id<T>(c: T) -> T { c }
+public fn bad_neg() -> Complex<NoNeg> {
+    let z: Complex<NoNeg> = Complex { re: NoNeg { raw: 1 }, im: NoNeg { raw: 2 } };
+    id(-z)
+}
+"#,
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.complex_neg_bad"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("pkg.complex_neg_bad", &bad_src)])
+        .expect("collect bad");
+    let err = bad_cg
+        .compile_owned_unit_items(&[("pkg.complex_neg_bad", &bad_src)], ItemFailurePolicy::Strict)
+        .expect_err("unsatisfied conditional Neg bound on Complex<NoNeg> must not type `-z`");
+    assert!(
+        err.to_string().contains("missing source argument evidence"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn reexported_nominal_associated_constant_resolves_across_facade_module() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::{ItemFailurePolicy, SourceExports};
+    use verum_vbc::interpreter::Interpreter;
+
+    let frame_src = source(
+        r#"
+module pkg.http2.frame;
+
+public type SettingId is ();
+implement SettingId {
+    public const MAX_CONCURRENT_STREAMS: UInt16 = 3;
+}
+"#,
+    );
+    let facade_src = source(
+        r#"
+module pkg.http2;
+
+public mount .frame.SettingId;
+"#,
+    );
+    let weft_src = source(
+        r#"
+module pkg.weft;
+
+mount pkg.http2.SettingId;
+
+fn take_pair(p: (UInt16, UInt32)) -> Int {
+    (p.0 as Int) * 100 + (p.1 as Int)
+}
+
+public fn build_setting() -> Int {
+    take_pair((SettingId.MAX_CONCURRENT_STREAMS, 42_u32))
+}
+"#,
+    );
+    let all_files = [
+        ("pkg.http2.frame", &frame_src),
+        ("pkg.http2", &facade_src),
+        ("pkg.weft", &weft_src),
+    ];
+    let mut iface_cg = VbcCodegen::with_config(CodegenConfig::new("pkg"));
+    let _iface = iface_cg
+        .collect_owned_declaration_interface(&all_files)
+        .expect("collect interface");
+    let mut exports = SourceExports::default();
+    iface_cg.publish_source_exports(&mut exports);
+    let exports = Arc::new(exports);
+
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg"));
+    cg.set_source_exports(exports);
+    cg.collect_owned_unit_declarations(&all_files)
+        .expect("collect all");
+    cg.resolve_pending_imports();
+    cg.compile_owned_unit_items(&all_files, ItemFailurePolicy::Strict)
+        .expect("re-exported SettingId.MAX_CONCURRENT_STREAMS must resolve as UInt16");
+    let module = Arc::new(cg.finalize_module_from_state().expect("finalize"));
+    let fid = module
+        .find_function_by_name("pkg.weft.build_setting")
+        .expect("build_setting");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    assert_eq!(vm.execute_function(fid).unwrap().try_as_i64(), Some(342));
+}
+
+#[test]
+fn bare_non_generic_tuple_variant_and_borrowed_qualified_call_preserve_declared_types() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let hash_src = source(
+        r#"
+module pkg.hash;
+
+public fn digest(n: Byte) -> [Byte; 4] { [n, n + 1, n + 2, n + 3] }
+"#,
+    );
+    let app_src = source(
+        r#"
+module pkg.app;
+
+mount pkg.hash;
+
+public type Opt<T> is None | Some(T);
+public type Payload is { count: Int };
+public type OldTuple is
+    | Full(Payload)
+    | KeyOnly(Payload);
+
+fn unwrap_old(x: Opt<OldTuple>) -> Int {
+    match x {
+        Opt.Some(OldTuple.KeyOnly(p)) => p.count,
+        Opt.Some(OldTuple.Full(p)) => p.count + 100,
+        Opt.None => 0,
+    }
+}
+
+fn read_digest(bytes: &[Byte]) -> Int {
+    bytes.len()
+}
+
+public fn run_app(flag: Bool) -> Int {
+    let lifted = if flag {
+        Opt.Some(KeyOnly(Payload { count: 11 }))
+    } else {
+        Opt.None
+    };
+    let a = unwrap_old(lifted);
+    let b = read_digest(&pkg.hash.digest(30_u8));
+    a * 100 + b
+}
+"#,
+    );
+    let files = [("pkg.hash", &hash_src), ("pkg.app", &app_src)];
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg"));
+    cg.collect_owned_unit_declarations(&files)
+        .expect("collect pkg");
+    cg.compile_owned_unit_items(&files, ItemFailurePolicy::Strict)
+        .expect("bare non-generic tuple variant KeyOnly(...) and &pkg.hash.digest(...) must preserve exact types");
+    let module = Arc::new(cg.finalize_module_from_state().expect("finalize"));
+    let fid = module.find_function_by_name("pkg.app.run_app").expect("run_app");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    let out = vm
+        .execute_function_with_args(fid, &[verum_vbc::Value::from_bool(true)])
+        .expect("execute");
+    assert_eq!(out.try_as_i64(), Some(1104));
+
+    // Negative control: passing unborrowed `pkg.hash.digest(30_u8)` ([Byte; 4]) where
+    // `bytes: &[Byte]` is required must fail rather than conflating value and reference.
+    let bad_app_src = source(
+        r#"
+module pkg.app_bad;
+
+mount pkg.hash;
+
+fn read_digest(bytes: &[Byte]) -> Int { bytes.len() }
+public fn bad_borrow() -> Int {
+    read_digest(pkg.hash.digest(30_u8))
+}
+"#,
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("pkg"));
+    let bad_files = [("pkg.hash", &hash_src), ("pkg.app_bad", &bad_app_src)];
+    bad_cg
+        .collect_owned_unit_declarations(&bad_files)
+        .expect("collect bad");
+    bad_cg
+        .compile_owned_unit_items(&bad_files, ItemFailurePolicy::Strict)
+        .expect_err("unborrowed qualified call result [Byte; 4] must not satisfy &[Byte] parameter");
+}

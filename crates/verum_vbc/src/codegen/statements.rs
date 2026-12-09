@@ -74,7 +74,7 @@ impl VbcCodegen {
                     self.ctx.emit(Instruction::BranchHint { likely });
                 }
                 let expression_demand = if *has_semi {
-                    ResultDemand::Discarded
+                    demand.as_discarded()
                 } else {
                     demand
                 };

@@ -715,6 +715,10 @@ impl<'a> MountedSourceFiles<'a> {
 pub(super) enum ResultDemand {
     Used,
     Discarded,
+    /// Trailing statement of a conditional-pattern scope (`while let`/`if let`)
+    /// whose own detached bindings (`scope_level >= level`) retire immediately
+    /// after this statement executes.
+    DiscardedExit(usize),
     /// The value crosses this callable's declared return boundary. Only
     /// value-forwarding syntax carries this demand into nested expressions.
     CallableReturn,
@@ -732,12 +736,29 @@ pub(super) enum ResultBoundary {
 }
 
 impl ResultDemand {
-    fn is_used(self) -> bool {
-        self != Self::Discarded
+    pub(super) fn is_used(self) -> bool {
+        !matches!(self, Self::Discarded | Self::DiscardedExit(_))
+    }
+
+    pub(super) fn as_discarded(self) -> Self {
+        match self {
+            Self::DiscardedExit(level) => Self::DiscardedExit(level),
+            _ => Self::Discarded,
+        }
     }
 
     fn is_callable_return(self) -> bool {
         matches!(self, Self::CallableReturn | Self::Branch(ResultBoundary::CallableReturn))
+    }
+
+    pub(super) fn retiring_scope(self) -> Option<Option<usize>> {
+        if self.is_callable_return() {
+            Some(None)
+        } else if let Self::DiscardedExit(level) = self {
+            Some(Some(level))
+        } else {
+            None
+        }
     }
 
     fn for_branch(self) -> Self {
@@ -7202,9 +7223,16 @@ impl VbcCodegen {
             TypeId::BOOL => "Bool",
             TypeId::TEXT => "Text",
             TypeId::CHAR => "Char",
-            TypeId::U8 => "Byte",
+            TypeId::I8 => "Int8",
+            TypeId::I16 => "Int16",
             TypeId::I32 => "Int32",
+            TypeId::I128 => "Int128",
+            TypeId::U8 => "Byte",
+            TypeId::U16 => "UInt16",
+            TypeId::U32 => "UInt32",
             TypeId::U64 => "UInt64",
+            TypeId::U128 => "UInt128",
+            TypeId::F32 => "Float32",
             _ => return None,
         })
     }

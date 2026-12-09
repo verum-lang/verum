@@ -720,6 +720,22 @@ impl VbcCodegen {
         self.applied_operator_method(&subject, owner, "neg", &[], List::from_single(applied))
     }
 
+    pub(super) fn proven_negation_method(&mut self, operand: &TypeRef) -> Maybe<CodegenResult<ProtocolMethod>> {
+        let subject = self.protocol_bound_subject(operand)?;
+        if matches!(&subject, TypeRef::Concrete(id) if id.is_numeric()) { return None; }
+        let owner = self.nominal_type_id("core.base.protocols.Neg").or_else(|| self.nominal_type_id("Neg"))?;
+        if let Some(bounds) = self.receiver_protocol_bounds(&subject)
+            && let Some(method) = self.applied_operator_method(&subject, owner, "neg", &[], bounds)
+        {
+            return Some(method);
+        }
+        let mut remaining = crate::types::MAX_TYPE_REF_NODES;
+        let output = self.proven_protocol_member(&subject, owner, &[], "Output", 0, &mut remaining)?;
+        let mut applied = BoundProtocol::from(TypeRef::Concrete(owner));
+        applied.associated.insert("Output".into(), output);
+        self.applied_operator_method(&subject, owner, "neg", &[], List::from_single(applied))
+    }
+
     fn applied_operator_method(
         &self, receiver: &TypeRef, owner: TypeId, method: &str, inputs: &[TypeRef], bounds: List<BoundProtocol>,
     ) -> Maybe<CodegenResult<ProtocolMethod>> {

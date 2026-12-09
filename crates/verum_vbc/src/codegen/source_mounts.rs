@@ -382,9 +382,12 @@ impl VbcCodegen {
             let target = binding?;
             let path = format!("{target}.{}", parts[1..].join("."));
             return self.resolve_source_value_export(&path, scope).ok().flatten()
-                .filter(|(_, info)| {
-                    (info.id.0 != u32::MAX || info.foreign_declaration.is_some())
-                        && info.param_count == arity
+                .filter(|(key, info)| {
+                    if info.foreign_declaration.is_some() {
+                        info.param_count == arity || self.ctx.arity_admits(key, info, arity)
+                    } else {
+                        info.id.0 != u32::MAX && info.param_count == arity
+                    }
                 });
         }
         self.ctx.resolve_qualified_dotted_call_in_scope(parts, arity, Some(scope))
@@ -837,6 +840,18 @@ impl VbcCodegen {
         matches!(owner, "core.base" | "core.base.primitives")
             && name.starts_with(|c: char| c.is_ascii_uppercase())
             && verum_common::well_known_types::type_names::is_primitive_value_type(name)
+    }
+
+    pub(super) fn resolve_source_type_export(&self, path: &str, consumer: &str) -> Option<String> {
+        let candidates = self.source_export_candidates_in(
+            path,
+            Some(consumer),
+            Some(DeclarationNamespace::Type),
+        );
+        if candidates.inaccessible {
+            return None;
+        }
+        candidates.nominal().cloned()
     }
 
     fn source_export_candidates(&self, path: &str, consumer: Option<&str>) -> ExportCandidates {
