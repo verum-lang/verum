@@ -2660,9 +2660,10 @@ fn every_stdlib_proof_item_produces_valid_published_source_signature() {
     use verum_ast::source_signature;
 
     let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
-    let mut stack = vec![root];
-    let mut checked = 0usize;
-    let mut failures = Vec::new();
+    let mut stack = vec![root.clone()];
+    let mut parsed_modules = Vec::new();
+    let empty_bindings = verum_common::OrderedMap::new();
+    let mut pure_outputs = source_signature::NominalPureOutputs::new(&empty_bindings, false);
     while let Some(dir) = stack.pop() {
         let Ok(entries) = std::fs::read_dir(&dir) else { continue };
         for entry in entries.flatten() {
@@ -2680,84 +2681,111 @@ fn every_stdlib_proof_item_produces_valid_published_source_signature() {
             else {
                 continue;
             };
-            for item in &module.items {
-                let (name, visibility, generics, params, return_type, span) = match &item.kind {
-                    ItemKind::Theorem(t) | ItemKind::Lemma(t) | ItemKind::Corollary(t) => (
-                        &t.name,
-                        &t.visibility,
-                        &t.generics,
-                        &t.params,
-                        t.return_type.as_ref(),
-                        t.span,
-                    ),
-                    ItemKind::Axiom(a) => (
-                        &a.name,
-                        &a.visibility,
-                        &a.generics,
-                        &a.params,
-                        a.return_type.as_ref(),
-                        a.span,
-                    ),
-                    _ => continue,
-                };
-                checked += 1;
-                let mut sig = FunctionDecl {
-                    visibility: visibility.clone(),
-                    is_async: false,
-                    is_meta: false,
-                    stage_level: 0,
-                    is_pure: false,
-                    is_generator: false,
-                    is_cofix: false,
-                    is_unsafe: false,
-                    is_transparent: false,
-                    extern_abi: verum_common::Maybe::None,
-                    is_variadic: false,
-                    name: name.clone(),
-                    generics: generics.clone(),
-                    params: params.clone(),
-                    return_type: return_type.cloned().into(),
-                    throws_clause: verum_common::Maybe::None,
-                    std_attr: verum_common::Maybe::None,
-                    contexts: verum_common::List::new(),
-                    generic_where_clause: verum_common::Maybe::None,
-                    meta_where_clause: verum_common::Maybe::None,
-                    decreases: verum_common::List::new(),
-                    requires: verum_common::List::new(),
-                    ensures: verum_common::List::new(),
-                    attributes: verum_common::List::new(),
-                    body: verum_common::Maybe::None,
-                    span,
-                };
-                if source_signature::needs_checked_receiver_results(&sig) {
-                    source_signature::set_checked_receiver_results(&mut sig, &[]);
-                }
-                if source_signature::needs_checked_callable_results(&sig)
-                    || source_signature::needs_pure_callable_results(&sig)
-                {
-                    source_signature::set_checked_callable_results(&mut sig, &[]);
-                }
-                if source_signature::needs_checked_consumed_results(&sig) {
-                    source_signature::set_checked_consumed_results(&mut sig, &[]);
-                    source_signature::set_checked_borrowed_parameter_results(&mut sig, &[]);
-                }
-                if !source_signature::borrowed_callback_parameters(&sig).is_empty() {
-                    source_signature::set_checked_borrowed_callback_results(&mut sig, &[]);
-                }
-                if source_signature::needs_checked_consumed_results(&sig)
-                    || source_signature::needs_checked_slot_applications(&sig)
-                {
-                    source_signature::set_checked_consumed_applications(&mut sig, &[]);
-                }
-                if !source_signature::result_mutator_parameters(&sig).is_empty() {
-                    source_signature::set_checked_receiver_writes(
-                        &mut sig,
-                        source_signature::ReceiverWriteContract::default(),
-                    );
-                }
-                if let Err(err) = source_signature::validate_published_source_signature(&sig, false) {
-                    failures.push(format!("{}:{}: {err}", path.display(), name.name));
-                }
+            let rel = path.strip_prefix(&root).unwrap_or(&path);
+            let owner = format!(
+                "core.{}",
+                rel.with_extension("")
+                    .to_string_lossy()
+                    .replace('/', ".")
+            );
+            parsed_modules.push((path, owner, module));
+        }
+    }
+    for (_, owner, module) in &parsed_modules {
+        for item in &module.items {
+            if let ItemKind::Type(ty) = &item.kind {
+                let key = verum_common::qualified_name::qualify_module_name(owner, ty.name.as_str());
+                pure_outputs.add(key, ty);
+            }
+        }
+    }
+    let mut checked = 0usize;
+    let mut failures = Vec::new();
+    for (path, owner, module) in &parsed_modules {
+        for item in &module.items {
+            let (name, visibility, generics, params, return_type, span) = match &item.kind {
+                ItemKind::Theorem(t) | ItemKind::Lemma(t) | ItemKind::Corollary(t) => (
+                    &t.name,
+                    &t.visibility,
+                    &t.generics,
+                    &t.params,
+                    t.return_type.as_ref(),
+                    t.span,
+                ),
+                ItemKind::Axiom(a) => (
+                    &a.name,
+                    &a.visibility,
+                    &a.generics,
+                    &a.params,
+                    a.return_type.as_ref(),
+                    a.span,
+                ),
+                _ => continue,
+            };
+            checked += 1;
+            let mut sig = FunctionDecl {
+                visibility: visibility.clone(),
+                is_async: false,
+                is_meta: false,
+                stage_level: 0,
+                is_pure: false,
+                is_generator: false,
+                is_cofix: false,
+                is_unsafe: false,
+                is_transparent: false,
+                extern_abi: verum_common::Maybe::None,
+                is_variadic: false,
+                name: name.clone(),
+                generics: generics.clone(),
+                params: params.clone(),
+                return_type: return_type.cloned().into(),
+                throws_clause: verum_common::Maybe::None,
+                std_attr: verum_common::Maybe::None,
+                contexts: verum_common::List::new(),
+                generic_where_clause: verum_common::Maybe::None,
+                meta_where_clause: verum_common::Maybe::None,
+                decreases: verum_common::List::new(),
+                requires: verum_common::List::new(),
+                ensures: verum_common::List::new(),
+                attributes: verum_common::List::new(),
+                body: verum_common::Maybe::None,
+                span,
+            };
+            if source_signature::needs_checked_receiver_results(&sig) {
+                source_signature::set_checked_receiver_results(&mut sig, &[]);
+            }
+            if source_signature::needs_checked_callable_results(&sig)
+                || source_signature::needs_pure_callable_results(&sig)
+            {
+                source_signature::set_checked_callable_results(&mut sig, &[]);
+            }
+            if source_signature::needs_checked_consumed_results(&sig) {
+                source_signature::set_checked_consumed_results(&mut sig, &[]);
+                source_signature::set_checked_borrowed_parameter_results(&mut sig, &[]);
+            }
+            if !source_signature::borrowed_callback_parameters(&sig).is_empty() {
+                source_signature::set_checked_borrowed_callback_results(&mut sig, &[]);
+            }
+            if source_signature::needs_checked_consumed_results(&sig)
+                || source_signature::needs_checked_slot_applications(&sig)
+            {
+                source_signature::set_checked_consumed_applications(&mut sig, &[]);
+            }
+            if !source_signature::result_mutator_parameters(&sig).is_empty() {
+                source_signature::set_checked_receiver_writes(
+                    &mut sig,
+                    source_signature::ReceiverWriteContract::default(),
+                );
+            }
+            source_signature::set_pure_write_evidence(
+                &mut sig,
+                source_signature::PureWriteEvidence::Output,
+            );
+            if let Err(err) = source_signature::validate_published_source_signature(&sig, false) {
+                failures.push(format!("{}:{}: {err}", path.display(), name.name));
+            }
+            if let Err(err) = pure_outputs.check(owner, &sig, None, false) {
+                failures.push(format!("{}:{} (pure-outputs): {err}", path.display(), name.name));
             }
         }
     }

@@ -20431,6 +20431,10 @@ impl VbcCodegen {
                 verum_ast::source_signature::ReceiverWriteContract::default(),
             );
         }
+        verum_ast::source_signature::set_pure_write_evidence(
+            &mut proof_signature,
+            verum_ast::source_signature::PureWriteEvidence::Output,
+        );
         descriptor.declaration_identity = Some(crate::module::CallableDeclarationIdentity {
             source_name: StringId(self.intern_string(decl_ident.name.as_str())),
             lexical_parent: self.current_source_callable_parent,
