@@ -115,13 +115,13 @@ implement<Msg> Command<Msg> {
             }
             (Command.Batch(mut xs), rhs) => { xs.push(rhs); Command.Batch(xs) }
             (lhs, Command.Batch(ys)) => {
-                let mut xs = List.new();
+                let mut xs: List<Command<Msg>> = List.new();
                 xs.push(lhs);
                 for y in ys { xs.push(y); }
                 Command.Batch(xs)
             }
             (lhs, rhs) => {
-                let mut xs = List.new();
+                let mut xs: List<Command<Msg>> = List.new();
                 xs.push(lhs);
                 xs.push(rhs);
                 Command.Batch(xs)
@@ -140,13 +140,13 @@ implement<Msg> Command<Msg> {
             }
             (Command.Sequence(mut xs), rhs) => { xs.push(rhs); Command.Sequence(xs) }
             (lhs, Command.Sequence(ys)) => {
-                let mut xs = List.new();
+                let mut xs: List<Command<Msg>> = List.new();
                 xs.push(lhs);
                 for y in ys { xs.push(y); }
                 Command.Sequence(xs)
             }
             (lhs, rhs) => {
-                let mut xs = List.new();
+                let mut xs: List<Command<Msg>> = List.new();
                 xs.push(lhs);
                 xs.push(rhs);
                 Command.Sequence(xs)

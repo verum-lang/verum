@@ -538,7 +538,7 @@ fn parse_partial(
     if patch.is_none() && (prerelease.is_some() || build.is_some()) {
         return Result.Err(SemVerConstraintError.InvalidConstraint("suffix requires a complete version".to_text()));
     }
-    let pre_release = match &prerelease {
+    let pre_release: List<Text> = match &prerelease {
         Maybe.Some(text) => parse_identifiers(text, true)?,
         Maybe.None => List.new(),
     };

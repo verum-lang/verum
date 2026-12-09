@@ -2004,7 +2004,7 @@ implement<T> From<List<T>> for Deque<T> {
 public fn deque<T>(values: &[T]) -> Deque<T>
 where T: Clone
 {
-    let mut d = Deque.with_capacity(values.len());
+    let mut d: Deque<T> = Deque.with_capacity(values.len());
     // Direct index access to avoid associated type issues
     for i in range(0, values.len()) {
         let v: &T = &values[i];

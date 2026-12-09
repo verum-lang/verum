@@ -3076,7 +3076,7 @@ implement<T> IntoIterator for List<T> {
 
 implement<T> FromIterator<T> for List<T> {
     fn from_iter<I: Iterator<Item = T>>(mut iter: I) -> List<T> {
-        let mut list = List.new();
+        let mut list: List<T> = List.new();
         while let Maybe.Some(item) = iter.next() {
             list.push(item);
         }
@@ -3333,7 +3333,7 @@ implement<T> FusedIterator for Drain<T> {}
 
 // Create list from array literal.
 public fn list<T>(items: [T; _]) -> List<T> {
-    let mut l = List.with_capacity(items.len());
+    let mut l: List<T> = List.with_capacity(items.len());
     for item in items {
         l.push(item);
     }

@@ -265,8 +265,8 @@ public fn compute_pointwise_lan(
     // exist iff K(c) = d (and the morphism is the identity).
     // In the general case, we use the provided morphisms.
 
-    let mut comma_objects = List.new();
-    let mut contributing = List.new();
+    let mut comma_objects: List<CommaObject> = List.new();
+    let mut contributing: List<Int> = List.new();
 
     if morphisms.is_empty() {
         // Discrete case: only identity morphisms
@@ -337,8 +337,8 @@ public fn compute_pointwise_ran(
 
     // Build the co-comma category (d ↓ K):
     // Objects are (c, d → K(c)).
-    let mut cocomma_objects = List.new();
-    let mut contributing = List.new();
+    let mut cocomma_objects: List<Int> = List.new();
+    let mut contributing: List<Int> = List.new();
 
     if morphisms.is_empty() {
         let mut i = 0;
@@ -384,8 +384,8 @@ public fn compute_full_kan_extension(
     target_objects: &List<Int>,
     direction: KanDirection,
 ) -> List<KanExtensionResult> {
-    let mut results = List.new();
-    let empty_morphisms = List.new();
+    let mut results: List<KanExtensionResult> = List.new();
+    let empty_morphisms: List<(Int, Int, Int)> = List.new();
 
     for target in target_objects.iter() {
         let result = match direction {
@@ -455,8 +455,8 @@ public fn compute_obstruction(
         };
     }
 
-    let empty_morphisms = List.new();
-    let mut points = List.new();
+    let empty_morphisms: List<(Int, Int, Int)> = List.new();
+    let mut points: List<ObstructionPoint> = List.new();
     let mut total_severity: Float = 0.0;
     let mut max_severity: Float = 0.0;
 

@@ -31,7 +31,7 @@ mount core.math.elementary.{log, exp};
 // Sample n uniform values in [0, 1)
 public fn uniform_vec(key: RandomKey, n: USize) -> Vector<Float> {
     let keys = key.split_n(n);
-    let mut v = Vector.zeros(n);
+    let mut v: Vector<Float> = Vector.zeros(n as Int);
     for i in 0..n {
         v.set(i, uniform_01(keys[i]));
     }
@@ -41,7 +41,7 @@ public fn uniform_vec(key: RandomKey, n: USize) -> Vector<Float> {
 // Sample n uniform values in [low, high)
 public fn uniform_range_vec(key: RandomKey, n: USize, low: Float, high: Float) -> Vector<Float> {
     let keys = key.split_n(n);
-    let mut v = Vector.zeros(n);
+    let mut v: Vector<Float> = Vector.zeros(n as Int);
     for i in 0..n {
         v.set(i, uniform(keys[i], low, high));
     }
@@ -51,7 +51,7 @@ public fn uniform_range_vec(key: RandomKey, n: USize, low: Float, high: Float) -
 // Sample n values from standard normal distribution
 public fn normal_vec(key: RandomKey, n: USize) -> Vector<Float> {
     let keys = key.split_n(n);
-    let mut v = Vector.zeros(n);
+    let mut v: Vector<Float> = Vector.zeros(n as Int);
     for i in 0..n {
         v.set(i, normal_01(keys[i]));
     }
@@ -61,7 +61,7 @@ public fn normal_vec(key: RandomKey, n: USize) -> Vector<Float> {
 // Sample n values from normal distribution
 public fn normal_vec_params(key: RandomKey, n: USize, mean: Float, std: Float) -> Vector<Float> {
     let keys = key.split_n(n);
-    let mut v = Vector.zeros(n);
+    let mut v: Vector<Float> = Vector.zeros(n as Int);
     for i in 0..n {
         v.set(i, normal(keys[i], mean, std));
     }
@@ -71,7 +71,7 @@ public fn normal_vec_params(key: RandomKey, n: USize, mean: Float, std: Float) -
 // Sample n values from exponential distribution
 public fn exponential_vec(key: RandomKey, n: USize, rate: Float) -> Vector<Float> {
     let keys = key.split_n(n);
-    let mut v = Vector.zeros(n);
+    let mut v: Vector<Float> = Vector.zeros(n as Int);
     for i in 0..n {
         v.set(i, exponential(keys[i], rate));
     }
@@ -87,19 +87,19 @@ public fn categorical(key: RandomKey, probs: &Vector<Float>) -> USize {
     for i in 0..probs.len() {
         cumsum = cumsum + probs.get(i);
         if u < cumsum {
-            return i;
+            return i as USize;
         }
     }
 
     // Edge case: return last index
-    probs.len() - 1
+    (probs.len() - 1) as USize
 }
 
 // Sample from categorical distribution given log-probabilities (numerically stable)
 public fn categorical_logits(key: RandomKey, logits: &Vector<Float>) -> USize {
     // Gumbel-max trick: argmax(logits + gumbel_noise)
     let n = logits.len();
-    let keys = key.split_n(n);
+    let keys = key.split_n(n as USize);
 
     let mut max_val = -1e300;
     let mut max_idx = 0;
@@ -116,18 +116,18 @@ public fn categorical_logits(key: RandomKey, logits: &Vector<Float>) -> USize {
         }
     }
 
-    max_idx
+    max_idx as USize
 }
 
 // Sample from multinomial distribution
 // Returns counts for each category
 public fn multinomial(key: RandomKey, probs: &Vector<Float>, n: USize) -> Vector<Float> {
     let k = probs.len();
-    let mut counts = Vector.zeros(k);
+    let mut counts: Vector<Float> = Vector.zeros(k);
     let keys = key.split_n(n);
 
     for i in 0..n {
-        let idx = categorical(keys[i], probs);
+        let idx = categorical(keys[i], probs) as Int;
         counts.set(idx, counts.get(idx) + 1.0);
     }
 

@@ -1307,7 +1307,7 @@ implement<T> MaybeUninit<T> {
     /// Returns a mutable reference to the now-initialized value.
     public fn write(&mut self, value: T) -> &mut T {
         unsafe {
-            ptr_write(&self.value as &unsafe T, value);
+            ptr_write(&mut self.value as &unsafe mut T, value);
         }
         &mut self.value
     }

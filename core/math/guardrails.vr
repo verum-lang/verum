@@ -316,7 +316,7 @@ implement PIIFilter {
     // Returns (redacted_text, list_of_redactions)
     public fn redact(&self, text: &Text) -> (Text, List<Text>) {
         let mut result = text.clone();
-        let mut redactions = List.new();
+        let mut redactions: List<Text> = List.new();
 
         for pattern in &self.patterns {
             let matches = pattern.find_all(&result);

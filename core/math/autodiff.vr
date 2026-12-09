@@ -670,8 +670,8 @@ public fn memory_efficient_attention_pullback<T: AutodiffScalar>(
     let values_t: DynTensor<T> = transpose(v);
     let mut dq_rows: List<DynTensor<T>> = List.with_capacity(q.dim(2) as Int);
     for i in 0..q.dim(2) {
-        let query: DynTensor<T> = narrow(q, 2, i, 1);
-        let seed: DynTensor<T> = narrow(grad_output, 2, i, 1);
+        let query: DynTensor<T> = narrow(q, 2, i as USize, 1);
+        let seed: DynTensor<T> = narrow(grad_output, 2, i as USize, 1);
         let p: DynTensor<T> = attention_row_probabilities(&query, &keys_t, scale);
         let dp: DynTensor<T> = matmul(&seed, &values_t);
         let mean_dp: DynTensor<T> = sum_keepdim(&mul(&p, &dp), -1);
@@ -791,8 +791,8 @@ public fn checkpointed_sequential<T: RealField>(
     let _ = checkpoint_every;
     let mut current = x.clone();
     let mut i: USize = 0;
-    while i < layers.len() {
-        let layer = layers[i];
+    while i < layers.len() as USize {
+        let layer = layers[i as Int];
         current = layer(&current);
         i += 1;
     }
@@ -808,7 +808,7 @@ public fn optimal_checkpoint<T: RealField>(
     layers: &[fn(&DynTensor<T>) -> DynTensor<T>],
     x: &DynTensor<T>,
 ) -> DynTensor<T> {
-    let n = layers.len();
+    let n = layers.len() as USize;
     let num_checkpoints = ((n as Float).sqrt().ceil()) as USize;
     let segment_size = (n + num_checkpoints - 1) / num_checkpoints;
 
@@ -886,7 +886,7 @@ public fn memory_efficient_attention<T: AutodiffScalar>(
     let keys_t: DynTensor<T> = transpose(k);
     let mut rows: List<DynTensor<T>> = List.with_capacity(q.dim(2) as Int);
     for i in 0..q.dim(2) {
-        let query: DynTensor<T> = narrow(q, 2, i, 1);
+        let query: DynTensor<T> = narrow(q, 2, i as USize, 1);
         let p: DynTensor<T> = attention_row_probabilities(&query, &keys_t, scale);
         rows.push(matmul(&p, v));
     }

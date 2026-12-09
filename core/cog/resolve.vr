@@ -1150,8 +1150,8 @@ async fn choose_next_package<P: DependencyProvider>(
         if candidates[j].2 < candidates[best].2 { best = j; }
         j = j + 1;
     }
-    let (pkg, term, _) = candidates[best].clone();
-    Result.Ok(Maybe.Some((pkg, term)))
+    let best_entry = &candidates[best];
+    Result.Ok(Maybe.Some((best_entry.0.clone(), best_entry.1.clone())))
 }
 
 async fn make_decision<P: DependencyProvider>(

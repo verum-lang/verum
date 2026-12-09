@@ -181,8 +181,8 @@ public fn eye(n: USize) -> SimpleTensor using [ComputeDevice] {
 // let x = from_floats(&[1.0, 2.0, 3.0]);
 // ```
 public fn tensor(values: &[Float]) -> SimpleTensor using [ComputeDevice] {
-    let shape = [values.len()];
-    tensor_from_list(values, &shape)
+    let shape: [USize; 1] = [values.len() as USize];
+    tensor_from_list(values, &shape[..])
 }
 
 // =============================================================================
@@ -511,7 +511,7 @@ public fn info(a: &SimpleTensor) {
     let mut shape_str = Text.new();
     for axis in 0..a.rank() {
         if axis > 0 { shape_str.push_str(&", "); }
-        shape_str.push_str(&f"{a.dim(axis)}");
+        shape_str.push_str(&f"{a.dim(axis as USize)}");
     }
     let placement = match a.device() {
         Device.CPU => "CPU",

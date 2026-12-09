@@ -264,8 +264,8 @@ implement<k: meta USize{k > 0}> EpistemicHilbertSpace<k> {
     /// Construct the canonical k-dimensional space with the standard basis.
     /// The standard basis satisfies ⟨eᵢ, eⱼ⟩ = δᵢⱼ by construction.
     public fn canonical() -> Self {
-        let mut basis_re = Matrix.zeros(k, k);
-        let basis_im = Matrix.zeros(k, k);
+        let mut basis_re: Matrix<Float> = Matrix.zeros(k as Int, k as Int);
+        let basis_im: Matrix<Float> = Matrix.zeros(k as Int, k as Int);
         for i in 0..k {
             basis_re.set(i, i, 1.0);
         }
@@ -512,8 +512,8 @@ implement<k: meta USize{k > 0}> EpistemicProjector<k> {
 
     /// Complementary projector: P^⊥ = I − P.
     public fn complement(&self) -> EpistemicProjector<k> {
-        let mut re = Matrix.zeros(self.dim, self.dim);
-        let mut im = Matrix.zeros(self.dim, self.dim);
+        let mut re: Matrix<Float> = Matrix.zeros(self.dim as Int, self.dim as Int);
+        let mut im: Matrix<Float> = Matrix.zeros(self.dim as Int, self.dim as Int);
         for i in 0..self.dim {
             for j in 0..self.dim {
                 let diag = if i == j { 1.0 } else { 0.0 };
@@ -648,8 +648,8 @@ public fn commutator<k: meta USize{k > 0}>(
     let ab = mat_mul_complex(a_re, a_im, b_re, b_im, dim);
     let ba = mat_mul_complex(b_re, b_im, a_re, a_im, dim);
 
-    let mut c_re = Matrix.zeros(dim, dim);
-    let mut c_im = Matrix.zeros(dim, dim);
+    let mut c_re: Matrix<Float> = Matrix.zeros(dim as Int, dim as Int);
+    let mut c_im: Matrix<Float> = Matrix.zeros(dim as Int, dim as Int);
     for i in 0..dim {
         for j in 0..dim {
             c_re.set(i, j, ab.0.get(i, j) - ba.0.get(i, j));
@@ -721,7 +721,7 @@ implement<k: meta USize{k > 0}> SpectralDecomposition<k> {
     /// Reconstruct the matrix from its spectral decomposition:
     ///  H = V Λ V† where V = eigenvector matrix, Λ = diagonal eigenvalues.
     public fn reconstruct_re(&self) -> Matrix<Float> {
-        let mut result: Matrix<Float> = Matrix.zeros(self.dim, self.dim);
+        let mut result: Matrix<Float> = Matrix.zeros(self.dim as Int, self.dim as Int);
         for l in 0..self.dim {
             let lambda = self.eigenvalues[l];
             for i in 0..self.dim {
@@ -766,8 +766,8 @@ public fn spectral_decompose<k: meta USize{k > 0}>(
     // For diagonal density matrices (the canonical UHM case), the spectral
     // decomposition is read directly from the diagonal.
     let mut evals: List<Float> = List.new();
-    let mut evecs_re = Matrix.zeros(rho.dim, rho.dim);
-    let evecs_im = Matrix.zeros(rho.dim, rho.dim);
+    let mut evecs_re: Matrix<Float> = Matrix.zeros(rho.dim as Int, rho.dim as Int);
+    let evecs_im: Matrix<Float> = Matrix.zeros(rho.dim as Int, rho.dim as Int);
     for i in 0..rho.dim {
         evals.push(rho.rho_re.get(i, i));
         evecs_re.set(i, i, 1.0);
@@ -928,8 +928,8 @@ implement<k: meta USize{k > 0}> CptpChannel<k> {
         if self.kraus_re.len() != self.num_kraus || self.kraus_im.len() != self.num_kraus {
             return false;
         }
-        let mut sum_re: Matrix<Float> = Matrix.zeros(dim, dim);
-        let mut sum_im: Matrix<Float> = Matrix.zeros(dim, dim);
+        let mut sum_re: Matrix<Float> = Matrix.zeros(dim as Int, dim as Int);
+        let mut sum_im: Matrix<Float> = Matrix.zeros(dim as Int, dim as Int);
 
         for n in 0..self.num_kraus {
             let k_re = &self.kraus_re[n];
@@ -978,8 +978,8 @@ public fn apply_cptp<k: meta USize{k > 0}>(
     rho: &EpistemicState<k>,
 ) -> EpistemicState<k> {
     let dim = rho.dim;
-    let mut out_re: Matrix<Float> = Matrix.zeros(dim, dim);
-    let mut out_im: Matrix<Float> = Matrix.zeros(dim, dim);
+    let mut out_re: Matrix<Float> = Matrix.zeros(dim as Int, dim as Int);
+    let mut out_im: Matrix<Float> = Matrix.zeros(dim as Int, dim as Int);
 
     for n in 0..channel.num_kraus {
         let k_re = &channel.kraus_re[n];
@@ -1125,8 +1125,8 @@ public fn construct_epistemic_space() -> EpistemicHilbertSpace<7> {
 /// Spec: verum-ext-2.md §3.1.9
 public fn status_projector(status: &EpistemicStatus) -> EpistemicProjector<7> {
     let idx = epistemic_status_index(status);
-    let mut p_re = Matrix.zeros(7, 7);
-    let p_im = Matrix.zeros(7, 7);
+    let mut p_re: Matrix<Float> = Matrix.zeros(7, 7);
+    let p_im: Matrix<Float> = Matrix.zeros(7, 7);
     p_re.set(idx, idx, 1.0);
     EpistemicProjector {
         p_re,
@@ -1154,8 +1154,8 @@ public fn status_projector(status: &EpistemicStatus) -> EpistemicProjector<7> {
 /// Spec: verum-ext-2.md §3.1.10
 public fn initial_epistemic_state(status: &EpistemicStatus) -> EpistemicState<7> {
     let idx = epistemic_status_index(status);
-    let mut rho_re = Matrix.zeros(7, 7);
-    let rho_im = Matrix.zeros(7, 7);
+    let mut rho_re: Matrix<Float> = Matrix.zeros(7, 7);
+    let rho_im: Matrix<Float> = Matrix.zeros(7, 7);
     rho_re.set(idx, idx, 1.0);
     EpistemicState { rho_re, rho_im, dim: 7 }
 }
@@ -1187,8 +1187,8 @@ public fn superposition(weights: &List<Float>) -> EpistemicState<7> {
     assert((total - 1.0).abs() < 1e-10,
         "superposition: weights must sum to 1.0");
 
-    let mut rho_re = Matrix.zeros(7, 7);
-    let rho_im = Matrix.zeros(7, 7);
+    let mut rho_re: Matrix<Float> = Matrix.zeros(7, 7);
+    let rho_im: Matrix<Float> = Matrix.zeros(7, 7);
     for i in 0..7 {
         rho_re.set(i, i, weights[i]);
     }
@@ -1218,8 +1218,8 @@ fn mat_mul_complex(
     b_re: &Matrix<Float>, b_im: &Matrix<Float>,
     dim: USize,
 ) -> (Matrix<Float>, Matrix<Float>) {
-    let mut c_re = Matrix.zeros(dim, dim);
-    let mut c_im = Matrix.zeros(dim, dim);
+    let mut c_re: Matrix<Float> = Matrix.zeros(dim as Int, dim as Int);
+    let mut c_im: Matrix<Float> = Matrix.zeros(dim as Int, dim as Int);
     for i in 0..dim {
         for j in 0..dim {
             let mut re = 0.0;
@@ -1242,7 +1242,7 @@ fn mat_mul_complex(
 
 /// Transpose a dim×dim matrix.
 fn mat_transpose(m: &Matrix<Float>, dim: USize) -> Matrix<Float> {
-    let mut t = Matrix.zeros(dim, dim);
+    let mut t: Matrix<Float> = Matrix.zeros(dim as Int, dim as Int);
     for i in 0..dim {
         for j in 0..dim {
             t.set(i, j, m.get(j, i));
@@ -1253,7 +1253,7 @@ fn mat_transpose(m: &Matrix<Float>, dim: USize) -> Matrix<Float> {
 
 /// Element-wise negation of a matrix.
 fn mat_negate(m: Matrix<Float>, dim: USize) -> Matrix<Float> {
-    let mut n = Matrix.zeros(dim, dim);
+    let mut n: Matrix<Float> = Matrix.zeros(dim as Int, dim as Int);
     for i in 0..dim {
         for j in 0..dim {
             n.set(i, j, -m.get(i, j));

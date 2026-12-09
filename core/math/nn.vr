@@ -599,7 +599,7 @@ implement Module<DynTensor<Float>, DynTensor<Float>> for LayerNorm {
     @differentiable
     fn forward(&self, input: DynTensor<Float>) -> DynTensor<Float> {
         let rank = input.rank();
-        let norm_dims = self.normalized_shape.len();
+        let norm_dims = self.normalized_shape.len() as USize;
         let mut reduce_axes: List<USize> = [];
         let mut i = rank - norm_dims;
         while i < rank {
@@ -1571,7 +1571,7 @@ fn classification_classes(logits: &DynTensor<Float>, labels: &DynTensor<USize>) 
     let classes = logits.dim(1);
     assert(classes > 0, "classification requires at least one class");
     for sample in 0..labels.numel() {
-        assert(labels.class_index(sample) < classes, "class index out of bounds");
+        assert(labels.class_index(sample as USize) < classes, "class index out of bounds");
     }
     classes
 }
@@ -1581,7 +1581,7 @@ public(in core.math) fn classification_correct(logits: &DynTensor<Float>, labels
     let predicted = super.tensor.argmax_axis(logits, 1);
     let mut correct: USize = 0;
     for sample in 0..labels.numel() {
-        if predicted.class_index(sample) == labels.class_index(sample) { correct += 1; }
+        if predicted.class_index(sample as USize) == labels.class_index(sample as USize) { correct += 1; }
     }
     correct
 }
@@ -1653,14 +1653,14 @@ public fn binary_cross_entropy_with_logits(
 fn transpose_last2(x: &DynTensor<Float>) -> DynTensor<Float> {
     let rank = x.rank();
     assert(rank >= 2, "transpose_last2 requires tensor rank >= 2");
-    let mut dims: List<USize> = List.with_capacity(rank);
+    let mut dims: List<USize> = List.with_capacity(rank as Int);
     let mut i: USize = 0;
     while i < rank {
         dims.push(i);
         i += 1;
     }
-    dims[rank - 2] = rank - 1;
-    dims[rank - 1] = rank - 2;
+    dims[(rank - 2) as Int] = rank - 1;
+    dims[(rank - 1) as Int] = rank - 2;
     permute(x, dims.as_slice())
 }
 

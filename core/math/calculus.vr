@@ -260,7 +260,7 @@ where F: fn(Float) -> Float
 public fn romberg<F>(f: F, a: Float, b: Float, max_iter: USize, tol: Float) -> Float
 where F: fn(Float) -> Float
 {
-    let mut r = Matrix.zeros(max_iter, max_iter);
+    let mut r: Matrix<Float> = Matrix<Float>.zeros(max_iter as Int, max_iter as Int);
 
     // Initial trapezoidal estimate
     r.set(0, 0, (b - a) * 0.5 * (f(a) + f(b)));
@@ -288,7 +288,7 @@ where F: fn(Float) -> Float
         }
     }
 
-    r.get(max_iter - 1, max_iter - 1)
+    r.get((max_iter - 1) as Int, (max_iter - 1) as Int)
 }
 
 // Gauss-Legendre quadrature nodes and weights (2-point)
@@ -1093,7 +1093,7 @@ where
     let mut g = grad_f(&x);
 
     // Initialize inverse Hessian approximation as identity
-    let mut h_inv = Matrix.eye(n);
+    let mut h_inv: Matrix<Float> = Matrix<Float>.eye(n);
 
     for iter in 0..max_iter {
         let g_norm = g.norm_l2<Float>();

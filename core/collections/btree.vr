@@ -2367,7 +2367,7 @@ implement<T: Ord> BTreeSet<T> {
 
     /// Applies a function to each element and collects results into a new ordered set.
     public fn map<U: Ord, F: fn(&T) -> U>(&self, f: F) -> BTreeSet<U> {
-        let mut result = BTreeSet.new();
+        let mut result: BTreeSet<U> = BTreeSet.new();
         for v in self.iter() {
             result.insert(f(v));
         }
@@ -2403,7 +2403,7 @@ implement<T: Ord> BTreeSet<T> {
 
     /// Applies a function to each element, collecting Some results into a new set.
     public fn filter_map<U: Ord, F: fn(&T) -> Maybe<U>>(&self, f: F) -> BTreeSet<U> {
-        let mut result = BTreeSet.new();
+        let mut result: BTreeSet<U> = BTreeSet.new();
         for v in self.iter() {
             if let Maybe.Some(u) = f(v) {
                 result.insert(u);

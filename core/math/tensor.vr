@@ -471,7 +471,7 @@ implement DynTensor<USize> {
         let count = vector.dim(0);
         let mut values: List<USize> = List.with_capacity(count as Int);
         for index in 0..count {
-            values.push(vector.class_index(index));
+            values.push(vector.class_index(index as USize));
         }
         values
     }
@@ -609,7 +609,7 @@ implement<T: RealField> DynTensor<T> {
     public(in core.math) fn has_nonfinite(&self) -> Bool {
         let count = self.numel();
         for index in 0..count {
-            let value: Float = scalar_at(self, index);
+            let value: Float = scalar_at(self, index as USize);
             if !value.is_finite() { return true; }
         }
         false
@@ -1317,7 +1317,7 @@ public fn cosine_similarity_loss<T: RealField>(
 public(in core.math) fn require_same_shape<A, B>(a: &DynTensor<A>, b: &DynTensor<B>) {
     assert(a.rank() == b.rank(), "tensor ranks must match");
     for axis in 0..a.rank() {
-        assert(a.dim(axis) == b.dim(axis), "tensor shapes must match");
+        assert(a.dim(axis as USize) == b.dim(axis as USize), "tensor shapes must match");
     }
 }
 
@@ -1330,7 +1330,7 @@ public fn accuracy<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>) -> 
     require_same_shape(pred, target);
     let mut matched: USize = 0;
     for index in 0..pred.numel() {
-        if scalar_at(pred, index) == scalar_at(target, index) { matched += 1; }
+        if scalar_at(pred, index as USize) == scalar_at(target, index as USize) { matched += 1; }
     }
     (matched as Float) / (pred.numel() as Float)
 }
@@ -1348,7 +1348,7 @@ public fn top_k_accuracy<T: RealField>(
     assert(k > 0 && k <= classes, "top_k_accuracy requires 1 <= k <= classes");
     let mut matched: USize = 0;
     for row in 0..pred.dim(0) {
-        let label = target.class_index(row);
+        let label = target.class_index(row as USize);
         assert(label < classes, "class index out of bounds");
         let start = (row as USize) * classes;
         let score = scalar_at(pred, start + label);
@@ -1367,8 +1367,8 @@ fn count_sign_pairs<T: RealField>(pred: &DynTensor<T>, target: &DynTensor<T>,
     require_same_shape(pred, target);
     let mut count: USize = 0;
     for index in 0..pred.numel() {
-        let score = scalar_at(pred, index);
-        let label = scalar_at(target, index);
+        let score = scalar_at(pred, index as USize);
+        let label = scalar_at(target, index as USize);
         let prediction_matches = if positive_prediction { score > 0.0 } else { score <= 0.0 };
         let target_matches = if positive_target { label > 0.0 } else { label <= 0.0 };
         if prediction_matches && target_matches { count += 1; }
@@ -1936,7 +1936,7 @@ public fn cumprod<T: RealField>(x: &DynTensor<T>, axis: ISize) -> DynTensor<T> {
 public fn count_nonzero<T: RealField>(x: &DynTensor<T>) -> USize {
     let mut count: USize = 0;
     for index in 0..x.numel() {
-        if scalar_at(x, index) != 0.0 { count += 1; }
+        if scalar_at(x, index as USize) != 0.0 { count += 1; }
     }
     count
 }
@@ -1988,8 +1988,9 @@ public fn tensor_slice_axis<T: RealField>(
     assert(start <= end && end <= x.dim(target), "tensor slice is outside its axis");
     let mut bounds: List<USize> = List.with_capacity((2 * x.rank()) as Int);
     for d in 0..x.rank() {
-        let lower: USize = if d == target { start } else { 0 };
-        let upper: USize = if d == target { end } else { x.dim(d) };
+        let d_u = d as USize;
+        let lower: USize = if d_u == target { start } else { 0 };
+        let upper: USize = if d_u == target { end } else { x.dim(d_u) };
         bounds.push(lower);
         bounds.push(upper);
     }
@@ -2330,7 +2331,8 @@ public fn transpose_dims<T: RealField>(x: &DynTensor<T>, dim0: USize, dim1: USiz
     assert(dim0 < n && dim1 < n, "transpose axis out of bounds");
     let mut dims: List<USize> = List.with_capacity(n as Int);
     for axis in 0..n {
-        let selected: USize = if axis == dim0 { dim1 } else if axis == dim1 { dim0 } else { axis };
+        let axis_u = axis as USize;
+        let selected: USize = if axis_u == dim0 { dim1 } else if axis_u == dim1 { dim0 } else { axis_u };
         dims.push(selected);
     }
     permute(x, dims.as_slice())
@@ -2361,7 +2363,7 @@ public fn unsqueeze<T: RealField>(x: &DynTensor<T>, dim: ISize) -> DynTensor<T> 
 public fn squeeze<T: RealField>(x: &DynTensor<T>) -> DynTensor<T> {
     let mut shape: List<USize> = List.with_capacity(x.rank() as Int);
     for axis in 0..x.rank() {
-        let extent = x.dim(axis);
+        let extent = x.dim(axis as USize);
         if extent != 1 { shape.push(extent); }
     }
     reshape(x, shape.as_slice())
@@ -2373,7 +2375,8 @@ public fn squeeze_dim<T: RealField>(x: &DynTensor<T>, dim: ISize) -> DynTensor<T
     assert(x.dim(axis) == 1, "squeeze_dim: dimension must be 1");
     let mut shape: List<USize> = List.with_capacity((x.rank() - 1) as Int);
     for i in 0..x.rank() {
-        if i != axis { shape.push(x.dim(i)); }
+        let i_u = i as USize;
+        if i_u != axis { shape.push(x.dim(i_u)); }
     }
     reshape<T>(x, shape.as_slice())
 }
@@ -2407,15 +2410,16 @@ public fn pad_constant<T: RealField>(
         return x.clone();
     }
     // Build per-dim shapes for the pad slabs: same as `x` except on `axis`.
-    let mut before_shape: List<USize> = List.with_capacity(x.rank());
-    let mut after_shape: List<USize> = List.with_capacity(x.rank());
+    let mut before_shape: List<USize> = List.with_capacity(x.rank() as Int);
+    let mut after_shape: List<USize> = List.with_capacity(x.rank() as Int);
     for d in 0..x.rank() {
-        if d == target {
+        let d_u = d as USize;
+        if d_u == target {
             before_shape.push(pad_before);
             after_shape.push(pad_after);
         } else {
-            before_shape.push(x.dim(d));
-            after_shape.push(x.dim(d));
+            before_shape.push(x.dim(d_u));
+            after_shape.push(x.dim(d_u));
         }
     }
     let mut parts: List<&DynTensor<T>> = List.with_capacity(3);
@@ -2705,8 +2709,8 @@ public fn slice<T: RealField>(
     let mut bounds: List<USize> = List.with_capacity((2 * x.rank()) as Int);
     for axis in 0..ranges.len() {
         let start: USize = match ranges[axis].0 { Maybe.Some(n) => n, Maybe.None => 0 };
-        let end: USize = match ranges[axis].1 { Maybe.Some(n) => n, Maybe.None => x.dim(axis) };
-        assert(start <= end && end <= x.dim(axis), "tensor slice is outside its axis");
+        let end: USize = match ranges[axis].1 { Maybe.Some(n) => n, Maybe.None => x.dim(axis as USize) };
+        assert(start <= end && end <= x.dim(axis as USize), "tensor slice is outside its axis");
         bounds.push(start);
         bounds.push(end);
     }
@@ -2802,23 +2806,25 @@ public fn repeat_interleave<T: RealField>(
     // the original.
     let unsq = unsqueeze(x, (target as ISize) + 1);
     // Build expanded shape: same as unsq except slot (target+1) = repeats.
-    let mut shape: List<USize> = List.with_capacity(unsq.rank());
+    let mut shape: List<USize> = List.with_capacity(unsq.rank() as Int);
     for d in 0..unsq.rank() {
-        if d == target + 1 {
+        let d_u = d as USize;
+        if d_u == target + 1 {
             shape.push(repeats);
         } else {
-            shape.push(unsq.dim(d));
+            shape.push(unsq.dim(d_u));
         }
     }
     let expanded = expand(&unsq, shape.as_slice());
     // Reshape: collapse axes (target, target+1) → (target * repeats).
-    let mut new_shape: List<USize> = List.with_capacity(x.rank());
+    let mut new_shape: List<USize> = List.with_capacity(x.rank() as Int);
     for d in 0..x.rank() {
-        if d == target {
-            assert(x.dim(d) <= ~(0 as USize) / repeats, "repeated tensor dimension exceeds USize");
-            new_shape.push(x.dim(d) * repeats);
+        let d_u = d as USize;
+        if d_u == target {
+            assert(x.dim(d_u) <= ~(0 as USize) / repeats, "repeated tensor dimension exceeds USize");
+            new_shape.push(x.dim(d_u) * repeats);
         } else {
-            new_shape.push(x.dim(d));
+            new_shape.push(x.dim(d_u));
         }
     }
     reshape(&expanded, new_shape.as_slice())
@@ -2951,7 +2957,7 @@ public fn one_hot<T: RealField>(indices: &DynTensor<USize>, num_classes: USize) 
     assert(indices.rank() == 1, "one-hot labels must be a vector");
     assert(num_classes > 0, "one-hot encoding requires at least one class");
     for row in 0..indices.numel() {
-        assert(indices.class_index(row) < num_classes, "class index out of bounds");
+        assert(indices.class_index(row as USize) < num_classes, "class index out of bounds");
     }
     let dtype = real_dtype_tag(dtype_of<T>());
     let storage: TensorStorage = @vbc(TENSOR_ONE_HOT, indices.data.storage, num_classes, dtype);
@@ -3014,8 +3020,8 @@ public fn matmul<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<
     let right_inner: USize = b.dim(right_dims);
     let cols: USize = if right_rank == 1 { 1 } else { b.dim(right_rank - 1) };
     assert(inner == right_inner, "matrix product inner dimensions must match");
-    let left_shape: List<USize> = [a.dim(i) for i in 0..left_dims];
-    let right_shape: List<USize> = [b.dim(i) for i in 0..right_dims];
+    let left_shape: List<USize> = [a.dim(i as USize) for i in 0..left_dims];
+    let right_shape: List<USize> = [b.dim(i as USize) for i in 0..right_dims];
     let dims: USize = if left_dims >= right_dims { left_dims } else { right_dims };
     let mut batch_shape: List<USize> = List.with_capacity(dims as Int);
     for i in 0..dims {
@@ -3036,8 +3042,8 @@ public fn matmul<T: RealField>(a: &DynTensor<T>, b: &DynTensor<T>) -> DynTensor<
     let right: DynTensor<T> = b.reshape(&[shape_element_count(right_shape.as_slice()), inner, cols]);
     let mut products: List<DynTensor<T>> = List.with_capacity(batches as Int);
     for batch in 0..batches {
-        let li: USize = matmul_batch_index(batch_shape.as_slice(), left_shape.as_slice(), batch);
-        let ri: USize = matmul_batch_index(batch_shape.as_slice(), right_shape.as_slice(), batch);
+        let li: USize = matmul_batch_index(batch_shape.as_slice(), left_shape.as_slice(), batch as USize);
+        let ri: USize = matmul_batch_index(batch_shape.as_slice(), right_shape.as_slice(), batch as USize);
         let left_slice: DynTensor<T> = narrow(&left, 0, li, 1);
         let right_slice: DynTensor<T> = narrow(&right, 0, ri, 1);
         let l: DynTensor<T> = left_slice.reshape(&[rows, inner]);
@@ -3252,7 +3258,7 @@ public fn topk<T: RealField>(x: &DynTensor<T>, k: USize) -> (DynTensor<T>, DynTe
 
 /// Create tensor from a slice of values.
 public fn from_slice<T: RealField>(data: &[T]) -> DynTensor<T> {
-    let shape = [data.len()];
+    let shape: [USize; 1] = [data.len() as USize];
     data_on_cpu<T>(data, &shape[..])
 }
 

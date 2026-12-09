@@ -168,7 +168,7 @@ public fn retry_with_strategy<T, E, F: fn() -> Result<T, E>>(
                 if attempt + 1 >= config.max_attempts || !(config.should_retry)(&error) {
                     return Err(error);
                 }
-                sleep_ms(config.strategy.delay_for_attempt(attempt));
+                sleep_ms(config.strategy.delay_for_attempt(attempt) as UInt64);
                 attempt += 1;
             }
         }

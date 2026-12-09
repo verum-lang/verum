@@ -206,7 +206,7 @@ public fn all_reduce<T>(t: &mut DynTensor<T>, group: &ProcessGroup, op: Collecti
 // Gather adds the participant axis even when it has just one member.
 fn one_gathered_tensor<T>(t: &DynTensor<T>) -> DynTensor<T> {
     let mut shape: List<USize> = List.of(1 as USize);
-    for i in 0..t.rank() { shape.push(t.dim(i)); }
+    for i in 0..t.rank() { shape.push(t.dim(i as USize)); }
     t.reshape(shape.as_slice())
 }
 
@@ -412,9 +412,9 @@ fn shard_width(features: USize, group: &ProcessGroup) -> USize {
 fn gather_linear_features(output: &DynTensor<Float>, group: &ProcessGroup) -> DynTensor<Float> {
     let gathered = all_gather(output, group);
     let rank: USize = output.rank();
-    let axes: List<USize> = [if i + 1 < rank { i + 1 } else if i + 1 == rank { 0 } else { rank } for i in 0..(rank + 1)];
+    let axes: List<USize> = [if (i as USize) + 1 < rank { (i as USize) + 1 } else if (i as USize) + 1 == rank { 0 as USize } else { rank } for i in 0..(rank + 1)];
     let grouped = permute(&gathered, axes.as_slice());
-    let shape: List<USize> = [if i + 1 == rank { output.dim(i) * group.size() } else { output.dim(i) } for i in 0..rank];
+    let shape: List<USize> = [if (i as USize) + 1 == rank { output.dim(i as USize) * group.size() } else { output.dim(i as USize) } for i in 0..rank];
     grouped.reshape(shape.as_slice())
 }
 

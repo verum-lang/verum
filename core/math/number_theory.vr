@@ -193,7 +193,7 @@ public fn is_composite(n: Int) -> Bool {
 
 /// Sieve of Eratosthenes: list all primes up to n.
 public fn primes_up_to(n: Int) -> List<Int> {
-    let mut sieve = List.new();
+    let mut sieve: List<Bool> = List.new();
     let mut i = 0;
     while i <= n {
         sieve.push(true);

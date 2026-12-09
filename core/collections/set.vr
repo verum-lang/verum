@@ -499,7 +499,7 @@ implement<T: Hash + Eq> Set<T> {
     /// Applies a function to each element and collects results into a new set.
     /// Duplicate mapped values will be deduplicated.
     public fn map<U: Hash + Eq, F: fn(&T) -> U>(&self, f: F) -> Set<U> {
-        let mut result = Set.new();
+        let mut result: Set<U> = Set.new();
         for v in self.iter() {
             result.insert(f(v));
         }
@@ -536,7 +536,7 @@ implement<T: Hash + Eq> Set<T> {
 
     /// Applies a function to each element and collects results, filtering out Maybe.None.
     public fn filter_map<U: Hash + Eq, F: fn(&T) -> Maybe<U>>(&self, f: F) -> Set<U> {
-        let mut result = Set.new();
+        let mut result: Set<U> = Set.new();
         for v in self.iter() {
             if let Maybe.Some(u) = f(v) {
                 result.insert(u);
@@ -926,7 +926,7 @@ implement<T: Hash + Eq> Hash for Set<T> {
 public fn set<T: Hash + Eq>(values: &[T]) -> Set<T>
 where T: Clone
 {
-    let mut s = Set.with_capacity(values.len());
+    let mut s: Set<T> = Set.with_capacity(values.len());
     // Direct index access to avoid associated type issues
     for i in range(0, values.len()) {
         let v: &T = &values[i];
