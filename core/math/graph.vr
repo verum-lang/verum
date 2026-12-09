@@ -355,7 +355,7 @@ public fn dfs<V, L, G>(g: &G, start: V) -> List<V>
 public fn reachable<V, L, G>(g: &G, start: V, target: V) -> Bool
     where type G: Graph<V, L>, type V: Eq + Clone
 {
-    let visited = bfs(g, start);
+    let visited = bfs<V, L, G>(g, start);
     visited.contains(&target)
 }
 
@@ -570,7 +570,7 @@ public fn laplacian_matrix<V, G>(g: &G) -> Matrix<Float>
 public fn laplacian_spectrum<V, G>(g: &G) -> List<Float>
     where type G: WeightedGraph<V, Float>
 {
-    let l: Matrix<Float> = laplacian_matrix(g);
+    let l: Matrix<Float> = laplacian_matrix<V, G>(g);
     let decomp: EigenDecomposition<Float> = eigh(&l);
     decomp.into_eigenvalues()
 }
@@ -590,7 +590,7 @@ public fn laplacian_spectrum<V, G>(g: &G) -> List<Float>
 public fn algebraic_connectivity<V, G>(g: &G) -> Float
     where type G: WeightedGraph<V, Float>
 {
-    let spectrum: List<Float> = laplacian_spectrum(g);
+    let spectrum: List<Float> = laplacian_spectrum<V, G>(g);
     let n: Int = spectrum.len();
     assert(n >= 2, "algebraic connectivity requires at least two vertices");
 
