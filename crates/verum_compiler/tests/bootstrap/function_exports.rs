@@ -77,3 +77,64 @@ fn source_publication_replaces_stubs_and_keeps_existing_real_entries() {
             .is_some_and(|name| name.ends_with("select"))
     }));
 }
+
+#[test]
+fn source_publication_strips_producer_pool_nominal_types_from_global_registry() {
+    use verum_vbc::types::{TypeId, TypeRef};
+
+    let mut session = Session::new(Default::default());
+    let config = CoreConfig::new(".");
+    let mut pipeline = CompilationPipeline::new_core(&mut session, config.clone());
+    let module = StdlibModule {
+        name: "bundle".into(),
+        source_files: List::new().into(),
+        dependencies: List::new().into(),
+    };
+    let bag = Parser::new(
+        r#"
+module bag;
+public type Bag<T> is { n: Int };
+implement<T> Bag<T> {
+    public fn make() -> Bag<T> { Bag { n: 0 } }
+    public fn push(&mut self, value: T) { let _ = value; self.n = self.n + 1; }
+    public fn count(&self) -> Int { self.n }
+}
+"#,
+    )
+    .parse_module()
+    .unwrap();
+    let (_artifact, count) = pipeline
+        .compile_core_module_from_ast(
+            &module,
+            &[("bundle.bag", &bag)],
+            &config,
+            &verum_ast::cfg::TargetConfig::host(),
+            &[],
+        )
+        .expect("compile bag");
+    assert!(count >= 3);
+
+    let push = &pipeline.global_function_registry["bundle.bag.Bag.push"];
+    assert!(
+        push.callable_signature.is_none(),
+        "global_function_registry must not retain producer-pool callable_signature: {:?}",
+        push.callable_signature
+    );
+    let make = &pipeline.global_function_registry["bundle.bag.Bag.make"];
+    assert!(
+        make.callable_signature.is_none(),
+        "global_function_registry must not retain producer-pool callable_signature"
+    );
+    assert!(
+        make.return_type.is_none(),
+        "global_function_registry must not retain producer-pool nominal return_type: {:?}",
+        make.return_type
+    );
+    let count_fn = &pipeline.global_function_registry["bundle.bag.Bag.count"];
+    assert!(count_fn.callable_signature.is_none());
+    assert_eq!(
+        count_fn.return_type,
+        Some(TypeRef::Concrete(TypeId::INT)),
+        "pool-independent builtin return_type (Int) should be preserved"
+    );
+}

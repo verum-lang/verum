@@ -6058,3 +6058,191 @@ public fn bad_spawn() -> Bool {
         .compile_owned_unit_items(&[("core.shell_bad_output", &bad_output_src)], ItemFailurePolicy::Strict)
         .expect_err("conflicting associated output Bool vs Int must fail closed");
 }
+
+#[test]
+fn bootstrap_omitted_return_method_does_not_leak_foreign_pool_callable_signature() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::types::TypeRef;
+
+    let pad_src = source(
+        r#"
+module core.pad;
+public type PadA is { a: Int };
+public type PadB is { b: Int };
+public type PadC is { c: Int };
+public type Marker is protocol {
+    fn mark(&self) -> Int { 1 }
+};
+"#,
+    );
+    let coll_src = source(
+        r#"
+module core.collections.bucket;
+
+mount core.pad.Marker;
+
+public type Bucket<T> is { count: Int };
+
+implement<T> Marker for Bucket<T> {}
+
+implement<T> Bucket<T> {
+    public fn new() -> Bucket<T> {
+        Bucket { count: 0 }
+    }
+    public fn push(&mut self, value: T) {
+        let _ = value;
+        self.count = self.count + 1;
+    }
+}
+"#,
+    );
+
+    // Pass 1: umbrella declaration interface (`core`) where Bucket gets one TypeId
+    // and `Bucket.push` (omitted return type, non-empty body) has `semantic_return: None`.
+    let mut decl_cg = VbcCodegen::with_config(CodegenConfig::new("core"));
+    let decl_iface = decl_cg
+        .collect_owned_declaration_interface(&[
+            ("core.pad", &pad_src),
+            ("core.collections.bucket", &coll_src),
+        ])
+        .expect("declaration interface");
+    let decl_bucket_id = decl_iface
+        .types
+        .iter()
+        .find(|t| decl_iface.strings.get(t.name) == Some("Bucket"))
+        .expect("decl Bucket")
+        .id;
+
+    // Pass 2: compile `core.collections` in an independent TypeId pool with extra
+    // local padding types so `Bucket` gets a DIFFERENT numeric TypeId, and compiling
+    // `Bucket.push`'s body populates `info.callable_signature` with that Pass-2 TypeId.
+    let extra_pad = source(
+        r#"
+module core.collections.extra;
+public type E1 is { x: Int };
+public type E2 is { x: Int };
+public type E3 is { x: Int };
+public type E4 is { x: Int };
+public type E5 is { x: Int };
+"#,
+    );
+    let mut pass2_cg = VbcCodegen::with_config(CodegenConfig::new("core.collections"));
+    pass2_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[
+                ("core.collections.extra", &extra_pad),
+                ("core.collections.bucket", &coll_src),
+            ],
+            &[&decl_iface],
+            |name| Some(verum_common::Text::from(name)),
+        )
+        .expect("pass2 bootstrap");
+    pass2_cg
+        .collect_owned_unit_declarations(&[
+            ("core.collections.extra", &extra_pad),
+            ("core.collections.bucket", &coll_src),
+        ])
+        .expect("pass2 collect");
+    pass2_cg
+        .compile_owned_unit_items(
+            &[
+                ("core.collections.extra", &extra_pad),
+                ("core.collections.bucket", &coll_src),
+            ],
+            ItemFailurePolicy::Strict,
+        )
+        .expect("pass2 compile");
+    let pass2_mod = pass2_cg.finalize_module_from_state().expect("pass2 finalize");
+    let pass2_bucket_id = pass2_mod
+        .types
+        .iter()
+        .find(|t| pass2_mod.strings.get(t.name) == Some("Bucket"))
+        .expect("pass2 Bucket")
+        .id;
+    assert_ne!(
+        decl_bucket_id, pass2_bucket_id,
+        "fixture must place Bucket at distinct TypeIds across declaration interface and Pass-2 module"
+    );
+
+    // Pass-2 export naturally carries `pass2_bucket_id` in `callable_signature`
+    // after body compilation infers `Bucket.push`'s Unit return type.
+    let seeded = pass2_cg.export_functions();
+    let push_sig = seeded
+        .get("core.collections.bucket.Bucket.push")
+        .expect("Bucket.push export")
+        .callable_signature
+        .as_ref()
+        .expect("Pass-2 Bucket.push must carry its Pass-2 callable_signature");
+    assert!(
+        matches!(
+            push_sig,
+            TypeRef::Function { params, .. }
+                if matches!(
+                    params.first(),
+                    Some(TypeRef::Reference { inner, .. })
+                        if matches!(inner.as_ref(), TypeRef::Instantiated { base, .. } if *base == pass2_bucket_id)
+                )
+        ),
+        "expected Pass-2 callable_signature to carry pass2_bucket_id {pass2_bucket_id:?}, got {push_sig:?}"
+    );
+
+    // Positive control: consumer imports Bucket from `decl_iface` (omitted return type)
+    // while `seeded` carries Pass-2's foreign-pool `callable_signature`. Calling
+    // `b.push(42)` must bind against consumer's remapped `Bucket<Int>`, NOT `pass2_bucket_id`.
+    let consumer_src = source(
+        r#"
+module core.consumer;
+mount core.collections.bucket.Bucket;
+
+public fn use_bucket() -> Int {
+    let mut b: Bucket<Int> = Bucket.new();
+    b.push(42);
+    b.count
+}
+"#,
+    );
+    let mut consumer_cg = VbcCodegen::with_config(CodegenConfig::new("core.consumer"));
+    consumer_cg.import_functions(&seeded);
+    consumer_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[("core.consumer", &consumer_src)],
+            &[&decl_iface],
+            |name| Some(verum_common::Text::from(name)),
+        )
+        .expect("consumer bootstrap");
+    consumer_cg
+        .collect_owned_unit_declarations(&[("core.consumer", &consumer_src)])
+        .expect("consumer collect");
+    consumer_cg
+        .compile_owned_unit_items(&[("core.consumer", &consumer_src)], ItemFailurePolicy::Strict)
+        .expect("Bucket.push must not leak Pass-2 TypeId through stale callable_signature");
+
+    // Negative control: mismatched element type (`Bool` pushed into `Bucket<Int>`)
+    // must still fail closed via remapped `semantic_fn_params`.
+    let bad_consumer_src = source(
+        r#"
+module core.consumer_bad;
+mount core.collections.bucket.Bucket;
+
+public fn use_bucket_bad() {
+    let mut b: Bucket<Int> = Bucket.new();
+    b.push(true);
+}
+"#,
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("core.consumer_bad"));
+    bad_cg.import_functions(&seeded);
+    bad_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[("core.consumer_bad", &bad_consumer_src)],
+            &[&decl_iface],
+            |name| Some(verum_common::Text::from(name)),
+        )
+        .expect("bad consumer bootstrap");
+    bad_cg
+        .collect_owned_unit_declarations(&[("core.consumer_bad", &bad_consumer_src)])
+        .expect("bad consumer collect");
+    bad_cg
+        .compile_owned_unit_items(&[("core.consumer_bad", &bad_consumer_src)], ItemFailurePolicy::Strict)
+        .expect_err("pushing Bool into Bucket<Int> must still fail closed");
+}

@@ -1172,12 +1172,12 @@ impl VbcCodegen {
                 self.retain_declared_callable(descriptor)?;
                 let roster = self.imported_callable_generic_roster(module, function, &maps[mi]);
                 self.source_callable_rosters.insert(FunctionId(id), roster);
-                // Forward registrations may have no source signature yet.
-                // The declaration interface owns the exact semantic result
-                // and parameters; ABI return types are not evidence.
-                let callable = super::formal_parameters::remapped_callable(function, &maps[mi]).or_else(|| {
-                    info.callable_signature.as_ref().map(|ty| remap_type_ref_archive(ty, &maps[mi]))
-                });
+                // Forward registrations may have no source signature yet, or
+                // may have been seeded from another compilation unit's TypeId
+                // pool. The selected module's declaration owns the exact
+                // semantic result and parameters; never remap another pool's
+                // `info.callable_signature` through `maps[mi]`.
+                let callable = super::formal_parameters::remapped_callable(function, &maps[mi]);
                 // Pattern and overload lookup still consume a type spelling.
                 // Derive it from the remapped source signature (or semantic_return
                 // for contextual `using [...]` callables), so an optional forward

@@ -1305,7 +1305,10 @@ one module and therefore never seeded",
             if info.foreign_declaration.as_deref().and_then(|key| key.rsplit_once('#'))
                 .is_some_and(|(path, _)| path == name.as_str())
             {
-                self.global_function_registry.insert(name.to_string(), (*info).clone());
+                self.global_function_registry.insert(
+                    name.to_string(),
+                    sanitize_global_function_info(info),
+                );
             }
         }
         for method in &interface.functions {
@@ -1354,24 +1357,6 @@ one module and therefore never seeded",
             // Nominal IDs belong to the declaration interface's pool. Its
             // importer remaps them; this name registry carries only builtin-only
             // types (scalars and builtin arrays/slices/tuples/refs such as `[Byte; N]`).
-            fn type_ref_is_builtin_only(root: &verum_vbc::types::TypeRef) -> bool {
-                use verum_vbc::types::TypeRef;
-                let mut stack = vec![root];
-                let mut steps = 0usize;
-                while let Some(ty) = stack.pop() {
-                    steps += 1;
-                    if steps > 64 { return false; }
-                    match ty {
-                        TypeRef::Concrete(id) if id.is_builtin() => {}
-                        TypeRef::Array { element, .. }
-                        | TypeRef::Slice(element)
-                        | TypeRef::Reference { inner: element, .. } => stack.push(element),
-                        TypeRef::Tuple(parts) => stack.extend(parts.iter()),
-                        _ => return false,
-                    }
-                }
-                true
-            }
             if !info.return_type.as_ref().is_some_and(type_ref_is_builtin_only) {
                 info.return_type = None;
             }
@@ -2241,13 +2226,16 @@ one module and therefore never seeded",
                 self.global_function_registry.get(name.as_str()),
                 Some(existing) if is_in_stub_range(existing.id.0)
             );
+            // Consumer-pool signatures come from the interface importer, never
+            // this compilation unit's numeric TypeIds. Strip producer-pool
+            // nominal TypeRefs before publishing into the shared registry.
             if is_stub {
                 self.global_function_registry
-                    .insert(name.into_string(), info.clone());
+                    .insert(name.into_string(), sanitize_global_function_info(info));
             } else {
                 self.global_function_registry
                     .entry(name.into_string())
-                    .or_insert_with(|| info.clone());
+                    .or_insert_with(|| sanitize_global_function_info(info));
             }
         }
 
@@ -2352,6 +2340,56 @@ one module and therefore never seeded",
 
         Ok(builder.finish())
     }
+}
+
+/// Pool-independent built-in type predicate for `global_function_registry`.
+/// Nominal IDs belong to the producing compilation unit's pool and must be
+/// remapped by `import_core_nominal_dependencies`; the shared name registry
+/// carries only built-in scalars and built-in arrays/slices/tuples/refs
+/// (e.g. `[Byte; N]`).
+fn type_ref_is_builtin_only(root: &verum_vbc::types::TypeRef) -> bool {
+    use verum_vbc::types::TypeRef;
+    let mut stack = vec![root];
+    let mut steps = 0usize;
+    while let Some(ty) = stack.pop() {
+        steps += 1;
+        if steps > 64 {
+            return false;
+        }
+        match ty {
+            TypeRef::Concrete(id) if id.is_builtin() => {}
+            TypeRef::Array { element, .. }
+            | TypeRef::Slice(element)
+            | TypeRef::Reference { inner: element, .. } => stack.push(element),
+            TypeRef::Tuple(parts) => stack.extend(parts.iter()),
+            _ => return false,
+        }
+    }
+    true
+}
+
+/// Strip producer-pool nominal `TypeId`s before publishing a `FunctionInfo`
+/// into the cross-module `global_function_registry`.
+fn sanitize_global_function_info(
+    info: &verum_vbc::codegen::FunctionInfo,
+) -> verum_vbc::codegen::FunctionInfo {
+    let mut sanitized = info.clone();
+    sanitized.callable_signature = None;
+    if !sanitized
+        .return_type
+        .as_ref()
+        .is_some_and(type_ref_is_builtin_only)
+    {
+        sanitized.return_type = None;
+    }
+    if !sanitized
+        .yield_type
+        .as_ref()
+        .is_some_and(type_ref_is_builtin_only)
+    {
+        sanitized.yield_type = None;
+    }
+    sanitized
 }
 
 #[cfg(test)]
