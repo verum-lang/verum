@@ -711,3 +711,43 @@ fn a_parameter_projected_result_must_survive_parameter_cleanup() {
         }
     "#);
 }
+
+#[test]
+fn refined_return_call_storage_supports_primitive_arithmetic_and_assignment() {
+    let source = r#"
+        fn abs_val(x: Float) -> Float{it >= 0.0 || it != it} {
+            if x < 0.0 { -x } else { x }
+        }
+        fn probe() -> Int {
+            let mut err = 0.0;
+            let e = abs_val(-6.0);
+            let scale = 2.0 * (if abs_val(-1.5) > 1.0 { abs_val(-1.5) } else { 1.0 });
+            let e_scaled = e / scale;
+            if e_scaled > err {
+                err = e_scaled;
+            }
+            let direct = abs_val(-71.0);
+            let mut acc = 0.0;
+            acc = direct;
+            if err == 2.0 && acc == 71.0 { 73 } else { 0 }
+        }
+    "#;
+    run(source);
+
+    // Negative control: refined return storage must never leak into generic
+    // argument inference as an unrefined declared type.
+    let bad = r#"
+        fn abs_val(x: Float) -> Float{it >= 0.0 || it != it} {
+            if x < 0.0 { -x } else { x }
+        }
+        fn generic_id<T>(value: T) -> T { value }
+        fn probe() -> Int {
+            let e = abs_val(-3.0);
+            let _ = generic_id(e);
+            73
+        }
+    "#;
+    for unit in [false, true] {
+        compile(bad, unit).expect_err("refined call result must not bind unconstrained generic T");
+    }
+}

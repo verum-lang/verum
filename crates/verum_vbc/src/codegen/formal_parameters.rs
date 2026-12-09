@@ -370,7 +370,15 @@ impl VbcCodegen {
         index: usize,
     ) -> Option<TypeRef> {
         use verum_ast::TypeKind;
-        let descriptor = self.declared_callable_descriptors.get(&function.id)?;
+        let descriptor = self
+            .declared_callable_descriptors
+            .get(&function.id)
+            .or_else(|| {
+                self.functions
+                    .iter()
+                    .find(|body| body.descriptor.id == function.id)
+                    .map(|body| &body.descriptor)
+            })?;
         let signature = descriptor.source_signature.as_ref()?;
         let FunctionParamKind::Regular { ty, .. } = &signature.params.get(index)?.kind
             else { return None; };
@@ -388,7 +396,15 @@ impl VbcCodegen {
         function: &super::FunctionInfo,
     ) -> Option<TypeRef> {
         use verum_ast::TypeKind;
-        let descriptor = self.declared_callable_descriptors.get(&function.id)?;
+        let descriptor = self
+            .declared_callable_descriptors
+            .get(&function.id)
+            .or_else(|| {
+                self.functions
+                    .iter()
+                    .find(|body| body.descriptor.id == function.id)
+                    .map(|body| &body.descriptor)
+            })?;
         let signature = descriptor.source_signature.as_ref()?;
         let ty = signature.return_type.as_ref()?;
         if !matches!(ty.kind, TypeKind::Refined { .. }) {

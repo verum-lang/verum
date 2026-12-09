@@ -644,6 +644,44 @@ impl VbcCodegen {
         self.ctx.declared_result_types.insert(span, declaration);
     }
 
+    /// Record the storage-only base carrier for a call returning a concrete
+    /// refined type (e.g. `abs(x: Float) -> Float{it >= 0.0 || it != it}`) so
+    /// downstream primitive arithmetic and place-copy elision keep the scalar
+    /// carrier without exposing an erased unrefined type to generic inference.
+    fn record_refined_call_storage(
+        &mut self,
+        span: verum_ast::Span,
+        reg: Reg,
+        start: usize,
+        end: usize,
+    ) {
+        if span.start >= span.end
+            || self
+                .ctx
+                .declared_result_types
+                .get(&span)
+                .and_then(Option::as_ref)
+                .is_some()
+            || self.ctx.refined_storage_results.contains_key(&span)
+        {
+            return;
+        }
+        let Some((_, producer)) = self.copy_result_producer(reg, start, end) else {
+            return;
+        };
+        let callee_id = match producer {
+            Instruction::Call { func_id, .. } | Instruction::CallG { func_id, .. } => *func_id,
+            _ => return,
+        };
+        if let Some(callee) = self
+            .ctx
+            .lookup_function_by_id(crate::module::FunctionId(callee_id))
+            && let Some(carrier) = self.refined_return_carrier(callee)
+        {
+            self.ctx.refined_storage_results.insert(span, carrier);
+        }
+    }
+
     /// Best-effort parent-type extraction from a path / dotted-name
     /// like "ShellError.SpawnFailed" or "Result::Err". Returns the
     /// LEFT side of the rightmost separator, when that side is a
@@ -1566,6 +1604,9 @@ impl VbcCodegen {
             } => {
                 let output = self.compile_call(func, args, type_args)?;
                 let end = self.ctx.instructions.len();
+                if let Some(reg) = output {
+                    self.record_refined_call_storage(expr.span, reg, start, end);
+                }
                 // A selected call ending in an unconditional trap has no normal
                 // result, even when compiling its arguments emitted other paths.
                 // A jump to the end could bypass that trap.
@@ -1588,13 +1629,20 @@ impl VbcCodegen {
                 method,
                 args,
                 type_args,
-            } => self.compile_method_call(
-                receiver,
-                method,
-                args,
-                expr.resolved_call_target.as_ref(),
-                type_args,
-            ),
+            } => {
+                let output = self.compile_method_call(
+                    receiver,
+                    method,
+                    args,
+                    expr.resolved_call_target.as_ref(),
+                    type_args,
+                )?;
+                let end = self.ctx.instructions.len();
+                if let Some(reg) = output {
+                    self.record_refined_call_storage(expr.span, reg, start, end);
+                }
+                Ok(output)
+            }
 
             // === Control Flow ===
             ExprKind::If {

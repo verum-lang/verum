@@ -740,22 +740,15 @@ impl VbcCodegen {
     }
 
     /// Recover the concrete primitive scalar carrier (`Int`, `Float`, `Bool`,
-    /// sized integers) stored in `refinement_storage` for a refined parameter
-    /// when it participates as an operand of a primitive arithmetic, bitwise,
-    /// or logical operator (`n - 1` where `n: Int{>= 1}`). Does NOT expose
-    /// refined carriers for bare parameter forwarding so generic refinement
-    /// checks remain strict.
+    /// sized integers) stored in `refinement_storage` or `refined_storage_results`
+    /// for a refined parameter, local, or call result when it participates as an
+    /// operand of a primitive arithmetic, bitwise, or logical operator
+    /// (`n - 1` where `n: Int{>= 1}`, or `e / scale` where `e = abs(...)`).
+    /// Does NOT expose refined carriers for bare forwarding or generic inference
+    /// so generic refinement checks remain strict.
     pub(super) fn refined_primitive_operand_type(&self, expr: &Expr) -> Option<TypeRef> {
-        let name = Self::expr_ident_name(Self::normalized_place(expr))?;
-        let binding = self.ctx.lookup_var(&name)?;
-        if binding.kind != super::RegisterKind::Parameter {
-            return None;
-        }
-        let fact = self.ctx.registers.value_uses.active.get(&binding.reg)?;
-        if fact.id != binding.binding_id {
-            return None;
-        }
-        let expanded = self.expand_declared_alias(fact.refinement_storage.as_deref()?.clone())?;
+        let carrier = self.expr_refined_storage(expr)?;
+        let expanded = self.expand_declared_alias(carrier)?;
         matches!(expanded, TypeRef::Concrete(id) if id.is_numeric() || id == crate::types::TypeId::BOOL)
             .then_some(expanded)
     }
