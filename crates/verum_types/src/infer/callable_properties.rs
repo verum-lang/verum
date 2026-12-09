@@ -92,6 +92,110 @@ pub(super) fn intrinsic_unit_result(declaration: &FunctionDecl) -> Option<Type> 
         .then_some(Type::Unit)
 }
 
+/// A function with no explicit return type whose block body has no tail
+/// expression, no value-carrying `return <expr>`/`?`/`throw`, and no top-level
+/// diverging statement always evaluates to `Unit`. Publishing `Unit` instead
+/// of an unconstrained `Type::Var` prevents imported unit procedures (such as
+/// `core.io.stdio.println`) from unifying with arbitrary caller types or
+/// triggering false `E312` temporary-escape diagnostics in `match`/`if` arms.
+pub(super) fn statement_only_unit_result(declaration: &FunctionDecl) -> Option<Type> {
+    if declaration.return_type.is_some()
+        || declaration.throws_clause.is_some()
+        || declaration.is_generator
+    {
+        return None;
+    }
+    let Some(verum_ast::FunctionBody::Block(block)) = declaration.body.as_ref() else {
+        return None;
+    };
+    if block.expr.is_some() {
+        return None;
+    }
+    for stmt in &block.stmts {
+        if let verum_ast::StmtKind::Expr { expr, .. } = &stmt.kind
+            && top_level_stmt_may_diverge(expr)
+        {
+            return None;
+        }
+    }
+    struct ValueReturnScan {
+        uncertain: bool,
+        depth: usize,
+        budget: usize,
+    }
+    impl Visitor for ValueReturnScan {
+        fn visit_item(&mut self, _item: &verum_ast::Item) {}
+
+        fn visit_stmt(&mut self, stmt: &verum_ast::Stmt) {
+            if self.uncertain || self.depth >= 64 || self.budget == 0 {
+                self.uncertain = true;
+                return;
+            }
+            self.depth += 1;
+            self.budget -= 1;
+            walk_stmt(self, stmt);
+            self.depth -= 1;
+        }
+
+        fn visit_expr(&mut self, expr: &Expr) {
+            if self.uncertain || self.depth >= 64 || self.budget == 0 {
+                self.uncertain = true;
+                return;
+            }
+            match &expr.kind {
+                ExprKind::Closure { .. } | ExprKind::Async(_) | ExprKind::Spawn { .. } => return,
+                ExprKind::Return(Maybe::Some(_))
+                | ExprKind::Throw(_)
+                | ExprKind::Try(_)
+                | ExprKind::Yield(_) => {
+                    self.uncertain = true;
+                    return;
+                }
+                _ => {}
+            }
+            self.depth += 1;
+            self.budget -= 1;
+            walk_expr(self, expr);
+            self.depth -= 1;
+        }
+    }
+    let mut scan = ValueReturnScan {
+        uncertain: false,
+        depth: 0,
+        budget: 2048,
+    };
+    for stmt in &block.stmts {
+        scan.visit_stmt(stmt);
+        if scan.uncertain {
+            return None;
+        }
+    }
+    Some(Type::Unit)
+}
+
+fn top_level_stmt_may_diverge(mut expr: &Expr) -> bool {
+    let mut steps = 0usize;
+    while let ExprKind::Paren(inner) = &expr.kind {
+        steps += 1;
+        if steps > 64 {
+            return true;
+        }
+        expr = inner;
+    }
+    match &expr.kind {
+        ExprKind::Loop { .. } | ExprKind::Return(_) | ExprKind::Throw(_) => true,
+        ExprKind::Call { func, .. } => matches!(
+            &func.kind,
+            ExprKind::Path(path)
+                if path.as_ident().is_some_and(|id| matches!(
+                    id.name.as_str(),
+                    "panic" | "unreachable" | "todo" | "unimplemented" | "abort" | "exit"
+                ))
+        ),
+        _ => false,
+    }
+}
+
 /// A registered volatile load returns the pointed-to value directly. Its
 /// implementation cannot select a mutating method on the result parameter.
 pub(super) fn is_volatile_pointee_load(function: &FunctionDecl) -> bool {

@@ -1735,3 +1735,52 @@ fn module_alias_mount_does_not_hijack_explicit_numeric_mount() {
         "explicit scalar sqrt must reject Bool argument"
     );
 }
+
+#[test]
+fn imported_statement_only_unit_procedure_publishes_unit_not_free_type_var() {
+    let modules = [(
+        "demo.stdio",
+        r#"
+            public fn println(s: &Text) {
+                let copy = s;
+                let _ = copy;
+                let _ = || { return 1; };
+            }
+            public fn answer() {
+                42
+            }
+        "#,
+    )];
+    // Positive control 1: calling imported statement-only `println(&temp)` in
+    // a match arm alongside `return v` in a generic function must typecheck as
+    // Unit and never trigger a false E312 temporary-escape error.
+    let positive = r#"
+        mount demo.stdio.{println, answer};
+        public type Res<T, E> is Ok(T) | Err(E);
+        public fn input_validated<T>(validator: fn(Text) -> Res<T, Text>) -> T {
+            let _n: Int = answer();
+            loop {
+                let raw = "x";
+                match validator(raw) {
+                    Res.Ok(v) => return v,
+                    Res.Err(msg) => println(&f"x {msg}"),
+                }
+            }
+        }
+    "#;
+    let (_, errors) = check_with_checker(positive, &modules);
+    assert!(errors.is_empty(), "{errors:?}");
+    // Negative control: imported statement-only `println` has return type Unit,
+    // so treating its result as `Int` must be rejected (no leaked Type::Var).
+    let wrong_return = r#"
+        mount demo.stdio.{println};
+        fn bad(s: &Text) -> Int {
+            println(s)
+        }
+    "#;
+    let (_, bad_errors) = check_with_checker(wrong_return, &modules);
+    assert!(
+        !bad_errors.is_empty(),
+        "imported statement-only unit procedure must not unify with Int"
+    );
+}

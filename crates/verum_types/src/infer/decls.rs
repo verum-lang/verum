@@ -6387,7 +6387,9 @@ impl TypeChecker {
         let (param_types, declared_output) = self.callable_term_telescope(func, true)?;
         let return_type = if let Some(ty) = declared_output {
             ty
-        } else if let Some(result) = super::callable_properties::intrinsic_unit_result(func) {
+        } else if let Some(result) = super::callable_properties::intrinsic_unit_result(func)
+            .or_else(|| super::callable_properties::statement_only_unit_result(func))
+        {
             result
         } else {
             // No explicit return type - use a fresh type variable
