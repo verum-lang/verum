@@ -138,3 +138,51 @@ implement<T> Bag<T> {
         "pool-independent builtin return_type (Int) should be preserved"
     );
 }
+
+#[test]
+fn source_publication_skips_synthetic_nominal_constructors_in_global_registry() {
+    let mut session = Session::new(Default::default());
+    let config = CoreConfig::new(".");
+    let mut pipeline = CompilationPipeline::new_core(&mut session, config.clone());
+    let module = StdlibModule {
+        name: "bundle".into(),
+        source_files: List::new().into(),
+        dependencies: List::new().into(),
+    };
+    let sys = Parser::new(
+        r#"
+module sys;
+public type FileDesc is (Int32);
+implement FileDesc {
+    public fn make(raw: Int32) -> FileDesc { FileDesc(raw) }
+    public fn raw(&self) -> Int32 { self.0 }
+}
+"#,
+    )
+    .parse_module()
+    .unwrap();
+    let (_artifact, count) = pipeline
+        .compile_core_module_from_ast(
+            &module,
+            &[("bundle.sys", &sys)],
+            &config,
+            &verum_ast::cfg::TargetConfig::host(),
+            &[],
+        )
+        .expect("compile sys");
+    assert!(count >= 2);
+    assert!(
+        !pipeline.global_function_registry.contains_key("FileDesc"),
+        "synthetic nominal constructor bare alias must not leak into global_function_registry"
+    );
+    assert!(
+        !pipeline.global_function_registry.contains_key("bundle.sys.FileDesc"),
+        "synthetic nominal constructor must not leak into global_function_registry"
+    );
+    assert!(
+        pipeline
+            .global_function_registry
+            .contains_key("bundle.sys.FileDesc.raw"),
+        "real methods on the newtype must still be published"
+    );
+}

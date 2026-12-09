@@ -706,19 +706,78 @@ impl VbcCodegen {
             let limit = self.source_expression_declaration(end, Some(&item), depth + 1)?;
             return (item == limit).then(|| TypeRef::Instantiated { base: range, args: vec![item] });
         }
-        if let ExprKind::Array(array) = &expr.kind
-            && let Some(owner) = expected
-            && let Some(target) = self.expand_declared_alias(owner.clone())
-            && matches!(target, TypeRef::Instantiated { .. } | TypeRef::Concrete(_))
-        {
-            let element = self.array_literal_element(&target)?;
-            let matches = |item: &Expr|
-                self.source_expression_declaration(item, Some(element), depth + 1).as_ref() == Some(element);
-            let valid = match array {
-                verum_ast::ArrayExpr::List(items) => items.iter().all(matches),
-                verum_ast::ArrayExpr::Repeat { value, .. } => matches(value),
-            };
-            return valid.then(|| owner.clone());
+        if let ExprKind::Array(array) = &expr.kind {
+            if let Some(owner) = expected {
+                if let Some(target) = self.expand_declared_alias(owner.clone()) {
+                    if let Some((element, extent)) = target.fixed_array_parts() {
+                        let matches = |item: &Expr| {
+                            self.source_expression_declaration(item, Some(element), depth + 1)
+                                .as_ref()
+                                == Some(element)
+                        };
+                        let valid = match array {
+                            verum_ast::ArrayExpr::List(items) => {
+                                matches!(extent, crate::types::ArrayExtent::Known(len) if items.len() as u64 == len)
+                                    && items.iter().all(matches)
+                            }
+                            verum_ast::ArrayExpr::Repeat { value, count } => {
+                                let len = self
+                                    .const_eval_i64(count)
+                                    .ok()
+                                    .flatten()
+                                    .and_then(|n| u64::try_from(n).ok());
+                                matches!(extent, crate::types::ArrayExtent::Known(expected_len) if len == Some(expected_len))
+                                    && matches(value)
+                            }
+                        };
+                        return valid.then(|| owner.clone());
+                    }
+                    if matches!(target, TypeRef::Instantiated { .. } | TypeRef::Concrete(_)) {
+                        let element = self.array_literal_element(&target)?;
+                        let matches = |item: &Expr| {
+                            self.source_expression_declaration(item, Some(element), depth + 1)
+                                .as_ref()
+                                == Some(element)
+                        };
+                        let valid = match array {
+                            verum_ast::ArrayExpr::List(items) => items.iter().all(matches),
+                            verum_ast::ArrayExpr::Repeat { value, .. } => matches(value),
+                        };
+                        return valid.then(|| owner.clone());
+                    }
+                }
+            } else {
+                // An unconstrained array literal has fixed-length carrier `[T; N]`.
+                // Verify every element against the inferred element type and fail
+                // closed on empty, heterogeneous, or non-constant repeat literals.
+                return match array {
+                    verum_ast::ArrayExpr::List(items) => {
+                        let first = items.first()?;
+                        let element = self.source_expression_declaration(first, None, depth + 1)?;
+                        let all_match = items.iter().skip(1).all(|item| {
+                            self.source_expression_declaration(item, Some(&element), depth + 1)
+                                .as_ref()
+                                == Some(&element)
+                        });
+                        all_match.then(|| TypeRef::Array {
+                            element: Box::new(element),
+                            length: items.len() as u64,
+                        })
+                    }
+                    verum_ast::ArrayExpr::Repeat { value, count } => {
+                        let element = self.source_expression_declaration(value, None, depth + 1)?;
+                        let length = self
+                            .const_eval_i64(count)
+                            .ok()
+                            .flatten()
+                            .and_then(|n| u64::try_from(n).ok())?;
+                        Some(TypeRef::Array {
+                            element: Box::new(element),
+                            length,
+                        })
+                    }
+                };
+            }
         }
         if let Some(result) = self.lexical_call_result(expr) {
             return result;

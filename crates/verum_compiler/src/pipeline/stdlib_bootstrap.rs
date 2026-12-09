@@ -2217,9 +2217,12 @@ one module and therefore never seeded",
             // An importing module may have created local alias entries or
             // specialized a forward declaration in its own type pool. Only an
             // actual definition may be published or replace an existing forward;
-            // publishing any stub leaks local type IDs and orphaned stub IDs
-            // into later modules (including the declaring module itself).
-            if is_in_stub_range(info.id.0) {
+            // publishing any stub or synthetic nominal constructor leaks local
+            // type IDs or strips the constructor's nominal return_type before
+            // downstream consumers register their own local constructor.
+            if is_in_stub_range(info.id.0)
+                || info.id == verum_vbc::module::FunctionId(u32::MAX / 2)
+            {
                 continue;
             }
             let is_stub = matches!(

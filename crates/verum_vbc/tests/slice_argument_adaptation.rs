@@ -492,3 +492,40 @@ fn a_bounded_method_on_a_field_establishes_its_fresh_output_list() {
         assert!(error.to_string().contains("slice"), "unit={unit}: {error}");
     }
 }
+
+#[test]
+fn borrowed_fixed_array_literals_bind_generic_slice_parameters() {
+    let source = r#"
+        fn count_slice<T>(slice: &[T]) -> Int { slice.len() }
+        fn weighted<T>(slice: &[T], pick: fn(T) -> Int) -> Int {
+            slice.len() * 100 + pick(slice[0]) + pick(slice[slice.len() - 1])
+        }
+        fn probe() -> Int {
+            let a = count_slice(&[-0.5773502691896257, 0.5773502691896257]);
+            let b = weighted(&[-3.0, 0.0, 5.0], |v| if v < 0.0 { 1 } else { 7 });
+            let c = weighted(&[11; 3], |v| v);
+            a + b + c
+        }
+    "#;
+    // a = 2; b = 300 + 1 + 7 = 308; c = 300 + 11 + 11 = 322 => total = 632
+    run(source, 632);
+
+    for bad_body in [
+        "count_slice(&[1.0, true])",
+        "count_slice(&[])",
+    ] {
+        let bad = format!(
+            "fn count_slice<T>(slice: &[T]) -> Int {{ slice.len() }}\nfn probe() -> Int {{ {bad_body} }}"
+        );
+        for unit in [false, true] {
+            let error = compile(&bad, unit)
+                .expect_err("heterogeneous or empty unconstrained slice literal must fail closed");
+            assert!(
+                error.to_string().contains("slice")
+                    || error.to_string().contains("evidence")
+                    || error.to_string().contains("infer"),
+                "unit={unit}, bad={bad_body}: {error}"
+            );
+        }
+    }
+}

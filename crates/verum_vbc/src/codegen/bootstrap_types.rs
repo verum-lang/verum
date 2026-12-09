@@ -1095,10 +1095,16 @@ impl VbcCodegen {
                     Text::from(key.as_str()),
                     |id| self.ctx.strings.get(id.0 as usize).map(String::as_str),
                 );
+                let is_replaceable_nominal_ctor = |existing: &FunctionInfo| {
+                    existing.nominal_constructor_type().is_some()
+                        || (!existing.has_source_body
+                            && existing.variant_tag.is_none()
+                            && existing.id == FunctionId(u32::MAX / 2))
+                };
                 let replace_canonical = self
                     .ctx
                     .lookup_function(key)
-                    .is_none_or(|existing| existing.nominal_constructor_type().is_some());
+                    .is_none_or(is_replaceable_nominal_ctor);
                 if replace_canonical {
                     self.ctx.register_function_authoritative(key.clone(), info.clone());
                 }
@@ -1106,7 +1112,7 @@ impl VbcCodegen {
                     && self
                         .ctx
                         .lookup_function(leaf)
-                        .is_none_or(|existing| existing.nominal_constructor_type().is_some());
+                        .is_none_or(is_replaceable_nominal_ctor);
                 if bind_leaf {
                     self.ctx.register_function_authoritative(leaf.to_owned(), info);
                 }

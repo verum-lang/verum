@@ -6246,3 +6246,112 @@ public fn use_bucket_bad() {
         .compile_owned_unit_items(&[("core.consumer_bad", &bad_consumer_src)], ItemFailurePolicy::Strict)
         .expect_err("pushing Bool into Bucket<Int> must still fail closed");
 }
+
+#[test]
+fn imported_transparent_newtype_constructor_replaces_sanitized_sentinel() {
+    use verum_vbc::codegen::{FunctionInfo, ItemFailurePolicy};
+    use verum_vbc::module::FunctionId;
+
+    let provider_src = source(
+        r#"
+module core.sys.common;
+public type FileDesc is (Int32);
+implement FileDesc {
+    public fn from_raw(raw: Int32) -> FileDesc { FileDesc(raw) }
+    public fn as_raw(&self) -> Int32 { self.0 }
+}
+"#,
+    );
+    let consumer_src = source(
+        r#"
+module core.consumer;
+mount core.sys.common.FileDesc;
+public fn wrap(fd: Int32) -> FileDesc {
+    FileDesc(fd)
+}
+"#,
+    );
+    let bad_consumer_src = source(
+        r#"
+module core.consumer_bad;
+mount core.sys.common.FileDesc;
+public fn wrap_bad() -> FileDesc {
+    FileDesc(1_i32, 2_i32)
+}
+"#,
+    );
+
+    let mut decl_cg = VbcCodegen::with_config(CodegenConfig::new("core"));
+    let decl_iface = decl_cg
+        .collect_owned_declaration_interface(&[
+            ("core.sys.common", &provider_src),
+            ("core.consumer", &consumer_src),
+            ("core.consumer_bad", &bad_consumer_src),
+        ])
+        .expect("declaration interface");
+    let mut source_exports = verum_vbc::codegen::SourceExports::default();
+    decl_cg.publish_source_exports(&mut source_exports);
+    let source_exports = std::sync::Arc::new(source_exports);
+
+    let mut provider_cg = VbcCodegen::with_config(CodegenConfig::new("core.sys"));
+    provider_cg.set_source_exports(source_exports.clone());
+    provider_cg
+        .collect_owned_unit_declarations(&[("core.sys.common", &provider_src)])
+        .expect("provider collect");
+    provider_cg
+        .compile_owned_unit_items(&[("core.sys.common", &provider_src)], ItemFailurePolicy::Strict)
+        .expect("provider compile");
+    let provider_mod = provider_cg
+        .finalize_module_from_state()
+        .expect("provider finalize");
+
+    // Seed a stripped synthetic nominal constructor sentinel (the exact
+    // shape that previously blocked consumer-local constructor registration).
+    let mut poisoned = std::collections::HashMap::new();
+    let sentinel = FunctionInfo {
+        id: FunctionId(u32::MAX / 2),
+        param_count: 1,
+        has_source_body: false,
+        variant_tag: None,
+        return_type: None,
+        callable_signature: None,
+        is_transparent_wrapper: true,
+        ..Default::default()
+    };
+    poisoned.insert("core.sys.common.FileDesc".to_owned(), sentinel.clone());
+    poisoned.insert("FileDesc".to_owned(), sentinel);
+
+    let mut consumer_cg = VbcCodegen::with_config(CodegenConfig::new("core.consumer"));
+    consumer_cg.set_source_exports(source_exports.clone());
+    consumer_cg.import_functions(&poisoned);
+    consumer_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[("core.consumer", &consumer_src)],
+            &[&provider_mod, &decl_iface],
+            |_| None,
+        )
+        .expect("consumer bootstrap");
+    consumer_cg
+        .collect_owned_unit_declarations(&[("core.consumer", &consumer_src)])
+        .expect("consumer collect");
+    consumer_cg
+        .compile_owned_unit_items(&[("core.consumer", &consumer_src)], ItemFailurePolicy::Strict)
+        .expect("imported FileDesc(fd) constructor must replace stripped sentinel and compile");
+
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("core.consumer_bad"));
+    bad_cg.set_source_exports(source_exports);
+    bad_cg.import_functions(&poisoned);
+    bad_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[("core.consumer_bad", &bad_consumer_src)],
+            &[&provider_mod, &decl_iface],
+            |_| None,
+        )
+        .expect("bad consumer bootstrap");
+    bad_cg
+        .collect_owned_unit_declarations(&[("core.consumer_bad", &bad_consumer_src)])
+        .expect("bad consumer collect");
+    bad_cg
+        .compile_owned_unit_items(&[("core.consumer_bad", &bad_consumer_src)], ItemFailurePolicy::Strict)
+        .expect_err("wrong-arity FileDesc(1_i32, 2_i32) must fail closed");
+}
