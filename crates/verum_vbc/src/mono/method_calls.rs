@@ -19,28 +19,200 @@ pub(crate) fn unify(pattern: &TypeRef, actual: &TypeRef, bindings: &mut TypeSubs
 }
 
 fn match_types(pattern: &TypeRef, actual: &TypeRef, bindings: &mut TypeSubstitution, concrete_only: bool) -> bool {
+    match_types_scoped(pattern, actual, bindings, concrete_only, 0, 0)
+}
+
+/// Strengthen `ty` out of `drop_binders` intervening de Bruijn binders.
+/// Rejects any occurrence of a local binder (`local_binders .. local_binders + drop_binders`)
+/// so a bound skolem/existential `Self` can never escape into an outer generic slot.
+fn lower_from_binders(ty: &TypeRef, drop_binders: u32) -> Option<TypeRef> {
+    if drop_binders == 0 {
+        return Some(ty.clone());
+    }
+    let mut budget = crate::types::MAX_TYPE_REF_NODES;
+    fn lower_inner(ty: &TypeRef, local_binders: u32, drop_binders: u32, depth: usize, budget: &mut usize) -> Option<TypeRef> {
+        if depth > crate::types::MAX_TYPE_REF_DEPTH || *budget == 0 {
+            return None;
+        }
+        *budget -= 1;
+        use TypeRef as T;
+        Some(match ty {
+            T::Generic(id) => {
+                let idx = u32::from(id.0);
+                if idx < local_binders {
+                    T::Generic(*id)
+                } else if idx < local_binders.checked_add(drop_binders)? {
+                    return None;
+                } else {
+                    let shifted = u16::try_from(idx - drop_binders).ok()?;
+                    T::Generic(crate::types::TypeParamId(shifted))
+                }
+            }
+            T::Concrete(_) | T::ConstValue(_) | T::ConstSequence(_) | T::RecordFieldProjection { .. } => ty.clone(),
+            T::Instantiated { base, args } => {
+                let mut lowered = Vec::with_capacity(args.len());
+                for arg in args {
+                    lowered.push(lower_inner(arg, local_binders, drop_binders, depth + 1, budget)?);
+                }
+                T::Instantiated { base: *base, args: lowered }
+            }
+            T::Reference { inner, mutability, tier } => T::Reference {
+                inner: Box::new(lower_inner(inner, local_binders, drop_binders, depth + 1, budget)?),
+                mutability: *mutability,
+                tier: *tier,
+            },
+            T::Slice(inner) => T::Slice(Box::new(lower_inner(inner, local_binders, drop_binders, depth + 1, budget)?)),
+            T::Array { element, length } => T::Array {
+                element: Box::new(lower_inner(element, local_binders, drop_binders, depth + 1, budget)?),
+                length: *length,
+            },
+            T::Tuple(parts) => {
+                let mut lowered = Vec::with_capacity(parts.len());
+                for part in parts {
+                    lowered.push(lower_inner(part, local_binders, drop_binders, depth + 1, budget)?);
+                }
+                T::Tuple(lowered)
+            }
+            T::Function { is_async, params, return_type, contexts } => {
+                let mut lowered = Vec::with_capacity(params.len());
+                for param in params {
+                    lowered.push(lower_inner(param, local_binders, drop_binders, depth + 1, budget)?);
+                }
+                T::Function {
+                    is_async: *is_async,
+                    params: lowered,
+                    return_type: Box::new(lower_inner(return_type, local_binders, drop_binders, depth + 1, budget)?),
+                    contexts: contexts.clone(),
+                }
+            }
+            T::Rank2Function { is_async, type_param_count, params, return_type, contexts } => {
+                let inner_binders = local_binders.checked_add(u32::from(*type_param_count))?;
+                let mut lowered = Vec::with_capacity(params.len());
+                for param in params {
+                    lowered.push(lower_inner(param, inner_binders, drop_binders, depth + 1, budget)?);
+                }
+                T::Rank2Function {
+                    is_async: *is_async,
+                    type_param_count: *type_param_count,
+                    params: lowered,
+                    return_type: Box::new(lower_inner(return_type, inner_binders, drop_binders, depth + 1, budget)?),
+                    contexts: contexts.clone(),
+                }
+            }
+            T::Dynamic(object) => {
+                let inner_binders = local_binders.checked_add(1)?;
+                let mut bounds = verum_common::List::with_capacity(object.bounds.len());
+                for bound in &object.bounds {
+                    let mut args = Vec::with_capacity(bound.args.len());
+                    for arg in &bound.args {
+                        args.push(lower_inner(arg, inner_binders, drop_binders, depth + 1, budget)?);
+                    }
+                    bounds.push(crate::types::ProtocolApplication { protocol: bound.protocol, args });
+                }
+                let mut bindings = verum_common::List::with_capacity(object.bindings.len());
+                for binding in &object.bindings {
+                    let mut owner_args = Vec::with_capacity(binding.owner.args.len());
+                    for arg in &binding.owner.args {
+                        owner_args.push(lower_inner(arg, inner_binders, drop_binders, depth + 1, budget)?);
+                    }
+                    bindings.push(crate::types::DynamicAssociatedBinding {
+                        owner: crate::types::ProtocolApplication { protocol: binding.owner.protocol, args: owner_args },
+                        member: binding.member.clone(),
+                        value: lower_inner(&binding.value, inner_binders, drop_binders, depth + 1, budget)?,
+                    });
+                }
+                T::Dynamic(crate::types::DynamicProtocolType { bounds, bindings })
+            }
+            T::AssociatedProjection { qualifier, args, base, assoc } => {
+                let lowered_qualifier = match qualifier {
+                    Some(app) => {
+                        let mut qargs = Vec::with_capacity(app.args.len());
+                        for arg in &app.args {
+                            qargs.push(lower_inner(arg, local_binders, drop_binders, depth + 1, budget)?);
+                        }
+                        Some(crate::types::ProtocolApplication { protocol: app.protocol, args: qargs })
+                    }
+                    None => None,
+                };
+                let mut lowered_args = Vec::with_capacity(args.len());
+                for arg in args {
+                    lowered_args.push(lower_inner(arg, local_binders, drop_binders, depth + 1, budget)?);
+                }
+                T::AssociatedProjection {
+                    qualifier: lowered_qualifier,
+                    args: lowered_args,
+                    base: Box::new(lower_inner(base, local_binders, drop_binders, depth + 1, budget)?),
+                    assoc: assoc.clone(),
+                }
+            }
+        })
+    }
+    lower_inner(ty, 0, drop_binders, 0, &mut budget)
+}
+
+fn match_protocol_application(
+    pattern: &crate::types::ProtocolApplication,
+    actual: &crate::types::ProtocolApplication,
+    bindings: &mut TypeSubstitution,
+    concrete_only: bool,
+    binders: u32,
+    depth: usize,
+) -> bool {
+    pattern.protocol == actual.protocol
+        && pattern.args.len() == actual.args.len()
+        && pattern.args.iter().zip(&actual.args).all(|(p, a)| {
+            match_types_scoped(p, a, bindings, concrete_only, binders, depth + 1)
+        })
+}
+
+fn match_types_scoped(
+    pattern: &TypeRef,
+    actual: &TypeRef,
+    bindings: &mut TypeSubstitution,
+    concrete_only: bool,
+    binders: u32,
+    depth: usize,
+) -> bool {
+    if depth > crate::types::MAX_TYPE_REF_DEPTH {
+        return false;
+    }
     use TypeRef as T;
     match (pattern, actual) {
-        (T::Generic(id), _) => match bindings.get(*id) {
-            Some(bound) => bound == actual,
-            None if !concrete_only || discovery::concrete(actual) => {
-                bindings.bind(*id, actual.clone());
-                true
+        (T::Generic(id), _) => {
+            let idx = u32::from(id.0);
+            if idx < binders {
+                return actual == pattern;
             }
-            _ => false,
-        },
+            let Ok(outer_raw) = u16::try_from(idx - binders) else {
+                return false;
+            };
+            let outer = crate::types::TypeParamId(outer_raw);
+            let Some(lowered) = lower_from_binders(actual, binders) else {
+                return false;
+            };
+            match bindings.get(outer) {
+                Some(bound) => bound == &lowered,
+                None if !concrete_only || discovery::concrete(&lowered) => {
+                    bindings.bind(outer, lowered);
+                    true
+                }
+                _ => false,
+            }
+        }
         (T::Instantiated { base, args }, T::Array { element, length }) if *base == TypeId::ARRAY => {
             match args.as_slice() {
-                [expected] => match_types(expected, element, bindings, concrete_only),
+                [expected] => match_types_scoped(expected, element, bindings, concrete_only, binders, depth + 1),
                 [expected, extent] => i64::try_from(*length).is_ok_and(|count| {
-                    match_types(expected, element, bindings, concrete_only)
-                        && match_types(extent, &T::ConstValue(count), bindings, concrete_only)
+                    match_types_scoped(expected, element, bindings, concrete_only, binders, depth + 1)
+                        && match_types_scoped(extent, &T::ConstValue(count), bindings, concrete_only, binders, depth + 1)
                 }),
                 _ => false,
             }
         }
         (T::Instantiated { base: p, args: pa }, T::Instantiated { base: a, args: aa }) => {
-            p == a && pa.len() == aa.len() && pa.iter().zip(aa).all(|(p, a)| match_types(p, a, bindings, concrete_only))
+            p == a && pa.len() == aa.len() && pa.iter().zip(aa).all(|(p, a)| {
+                match_types_scoped(p, a, bindings, concrete_only, binders, depth + 1)
+            })
         }
         (
             T::Reference {
@@ -53,9 +225,11 @@ fn match_types(pattern: &TypeRef, actual: &TypeRef, bindings: &mut TypeSubstitut
                 mutability: am,
                 tier: at,
             },
-        ) => pm == am && pt == at && match_types(p, a, bindings, concrete_only),
+        ) => pm == am && pt == at && match_types_scoped(p, a, bindings, concrete_only, binders, depth + 1),
         (T::Tuple(p), T::Tuple(a)) => {
-            p.len() == a.len() && p.iter().zip(a).all(|(p, a)| match_types(p, a, bindings, concrete_only))
+            p.len() == a.len() && p.iter().zip(a).all(|(p, a)| {
+                match_types_scoped(p, a, bindings, concrete_only, binders, depth + 1)
+            })
         }
         (
             T::Function {
@@ -73,8 +247,77 @@ fn match_types(pattern: &TypeRef, actual: &TypeRef, bindings: &mut TypeSubstitut
         ) => {
             py == ay && pc == ac
                 && p.len() == a.len()
-                && p.iter().zip(a).all(|(p, a)| match_types(p, a, bindings, concrete_only))
-                && match_types(pr, ar, bindings, concrete_only)
+                && p.iter().zip(a).all(|(p, a)| {
+                    match_types_scoped(p, a, bindings, concrete_only, binders, depth + 1)
+                })
+                && match_types_scoped(pr, ar, bindings, concrete_only, binders, depth + 1)
+        }
+        (
+            T::Rank2Function {
+                is_async: py,
+                type_param_count: pk,
+                params: p,
+                return_type: pr,
+                contexts: pc,
+            },
+            T::Rank2Function {
+                is_async: ay,
+                type_param_count: ak,
+                params: a,
+                return_type: ar,
+                contexts: ac,
+            },
+        ) if !concrete_only => {
+            let Some(inner_binders) = binders.checked_add(u32::from(*pk)) else {
+                return false;
+            };
+            py == ay && pk == ak && pc == ac
+                && p.len() == a.len()
+                && p.iter().zip(a).all(|(p, a)| {
+                    match_types_scoped(p, a, bindings, concrete_only, inner_binders, depth + 1)
+                })
+                && match_types_scoped(pr, ar, bindings, concrete_only, inner_binders, depth + 1)
+        }
+        (T::Dynamic(p), T::Dynamic(a)) => {
+            let Some(inner_binders) = binders.checked_add(1) else {
+                return false;
+            };
+            p.bounds.len() == a.bounds.len()
+                && p.bindings.len() == a.bindings.len()
+                && p.bounds.iter().zip(&a.bounds).all(|(pb, ab)| {
+                    match_protocol_application(pb, ab, bindings, concrete_only, inner_binders, depth)
+                })
+                && p.bindings.iter().zip(&a.bindings).all(|(pb, ab)| {
+                    pb.member == ab.member
+                        && match_protocol_application(&pb.owner, &ab.owner, bindings, concrete_only, inner_binders, depth)
+                        && match_types_scoped(&pb.value, &ab.value, bindings, concrete_only, inner_binders, depth + 1)
+                })
+        }
+        (
+            T::AssociatedProjection {
+                qualifier: pq,
+                args: pa,
+                base: pb,
+                assoc: pn,
+            },
+            T::AssociatedProjection {
+                qualifier: aq,
+                args: aa,
+                base: ab,
+                assoc: an,
+            },
+        ) if !concrete_only => {
+            pn == an
+                && pa.len() == aa.len()
+                && match (pq, aq) {
+                    (Some(p), Some(a)) => match_protocol_application(p, a, bindings, concrete_only, binders, depth),
+                    (None, None) => true,
+                    _ => false,
+                }
+                && match_types_scoped(pb, ab, bindings, concrete_only, binders, depth + 1)
+                && pa.iter().zip(aa).all(|(p, a)| {
+                    match_types_scoped(p, a, bindings, concrete_only, binders, depth + 1)
+                })
         }
         (
             T::Array {
@@ -85,8 +328,8 @@ fn match_types(pattern: &TypeRef, actual: &TypeRef, bindings: &mut TypeSubstitut
                 element: a,
                 length: al,
             },
-        ) => pl == al && match_types(p, a, bindings, concrete_only),
-        (T::Slice(p), T::Slice(a)) => match_types(p, a, bindings, concrete_only),
+        ) => pl == al && match_types_scoped(p, a, bindings, concrete_only, binders, depth + 1),
+        (T::Slice(p), T::Slice(a)) => match_types_scoped(p, a, bindings, concrete_only, binders, depth + 1),
         _ => pattern == actual && (!concrete_only || discovery::concrete(actual)),
     }
 }

@@ -163,6 +163,40 @@ impl VbcCodegen {
             else {
                 unreachable!("collected receiver edge");
             };
+            if matches!(
+                expr.resolved_call_target,
+                Some(verum_ast::expr::ResolvedCallTarget::ValueCopy)
+            ) && args.is_empty()
+                && type_args.is_empty()
+            {
+                if let Some(mut carrier) = types
+                    .callable
+                    .clone()
+                    .or_else(|| self.projection_operand_declaration(receiver))
+                {
+                    let mut refs = 0usize;
+                    while refs < 64 {
+                        match carrier {
+                            TypeRef::Reference { inner, .. } => {
+                                refs += 1;
+                                carrier = *inner;
+                            }
+                            other => {
+                                carrier = other;
+                                break;
+                            }
+                        }
+                    }
+                    let name = self.callable_result_name(&carrier);
+                    types = ExpressionTypes {
+                        callable: Some(carrier),
+                        name: name.clone(),
+                        chain: name.clone(),
+                        declared: name,
+                    };
+                    continue;
+                }
+            }
             // Namespace resolution selects one declaration for every query
             // view. A missing explicit target cannot borrow method evidence
             // from an unrelated value with the same spelling.

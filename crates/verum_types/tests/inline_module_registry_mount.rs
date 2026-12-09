@@ -339,3 +339,68 @@ fn enclosing_types_require_visibility_and_an_actual_inline_body() {
         assert!(errors.iter().any(|e| (e.contains("TypeNotFound") || e.contains("VisibilityError")) && e.contains("Batch")), "{source}: {errors:?}");
     }
 }
+
+#[test]
+fn out_of_line_submodule_declaration_resolves_mounts_from_file_registry() {
+    use verum_ast::FileId;
+    use verum_fast_parser::FastParser;
+    use verum_modules::{ModuleId, ModuleInfo, ModulePath, ModuleRegistry, extract_exports_from_module};
+
+    let parser = FastParser::new();
+    let child_src = r#"
+module demo.cfg.format;
+public type FormatRegistry is { public count: Int };
+public fn registry_new() -> FormatRegistry { FormatRegistry { count: 7 } }
+fn secret_helper() -> Int { 99 }
+"#;
+    let parent_src = r#"
+module demo.cfg;
+public module format;
+public mount demo.cfg.format.{FormatRegistry, registry_new};
+static REG: FormatRegistry = registry_new();
+public fn count() -> Int { REG.count }
+"#;
+    let parent_bad_src = r#"
+module demo.cfg;
+public module format;
+public mount demo.cfg.format.{secret_helper};
+public fn leak() -> Int { secret_helper() }
+"#;
+
+    let run = |parent_code: &str| -> List<Text> {
+        let child_ast = parser.parse_module_str(child_src, FileId::new(1)).unwrap();
+        let parent_ast = parser.parse_module_str(parent_code, FileId::new(2)).unwrap();
+        let mut registry = ModuleRegistry::new();
+        for (idx, (owner, ast)) in [("demo.cfg.format", child_ast), ("demo.cfg", parent_ast.clone())].into_iter().enumerate() {
+            let id = ModuleId::new(idx as u32);
+            let path = ModulePath::from_str(owner);
+            let exports = extract_exports_from_module(&ast, id, &path).unwrap();
+            let file_id = ast.file_id;
+            let mut info = ModuleInfo::new(id, path, ast, file_id, Text::new());
+            info.exports = exports;
+            registry.register(info);
+        }
+        let mut checker = TypeChecker::new();
+        checker.register_primitives();
+        checker.set_current_module_path("demo.cfg");
+        checker.set_module_registry_direct(registry);
+        let mut errors = checker.prepare_module_declarations(&parent_ast);
+        for item in &parent_ast.items {
+            if let Err(error) = checker.check_item(item) {
+                errors.push(error);
+            }
+        }
+        errors.extend(checker.take_deferred_errors());
+        errors
+            .iter()
+            .chain(checker.diagnostic_sources().iter())
+            .map(|e| format!("{e:?}").into())
+            .collect()
+    };
+
+    let ok_errors = run(parent_src);
+    assert!(ok_errors.is_empty(), "public mount from out-of-line submodule must resolve: {ok_errors:?}");
+
+    let bad_errors = run(parent_bad_src);
+    assert!(!bad_errors.is_empty(), "private item in out-of-line submodule must still be rejected");
+}

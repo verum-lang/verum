@@ -9966,15 +9966,19 @@ impl VbcCodegen {
         let definition = if matches!(&item.kind, ItemKind::Impl(_)) {
             Some(self.implementation_source_definition(item)?)
         } else { None };
-        let previous = match &item.kind {
-            ItemKind::Impl(declaration) => Some(self.current_impl_ast_generics.replace(self.implementation_source_parameters(declaration)?)),
-            _ => None,
+        let (previous, previous_where) = match &item.kind {
+            ItemKind::Impl(declaration) => (
+                Some(self.current_impl_ast_generics.replace(self.implementation_source_parameters(declaration)?)),
+                Some(std::mem::replace(&mut self.current_impl_where_clause, declaration.generic_where_clause.clone())),
+            ),
+            _ => (None, None),
         };
         let previous_definition = definition.map(|definition| self.current_impl_definition.replace(definition));
         let previous_preference = self.ctx.prefer_existing_functions;
         let result = self.collect_declarations_in_source_scope(item);
         if let Some(previous) = previous_definition { self.current_impl_definition = previous; }
         self.ctx.prefer_existing_functions = previous_preference;
+        if let Some(previous_where) = previous_where { self.current_impl_where_clause = previous_where; }
         if let Some(previous) = previous { self.current_impl_ast_generics = previous; }
         result
     }
@@ -11942,21 +11946,20 @@ impl VbcCodegen {
                     // A module may both declare a child submodule (`public module compile;`)
                     // and publicly re-export a same-named callable (`public mount .compile.{compile};`).
                     // Preserve namespace precedence while still binding any exported callable.
-                    match self.resolve_source_value_export(&written, &source_owner) {
-                        Ok(Some((key, info))) => {
-                            let pending_local_stub = crate::stub_ranges::is_stub_id(info.id.0)
-                                && key.rsplit_once('.').is_some_and(|(owner_mod, _)| {
-                                    self.unit_module_paths.contains(owner_mod)
-                                })
-                                && !self.decl_installed_qualified_keys.contains(&key);
-                            if pending_local_stub {
-                                self.defer_named_mount(full_path, alias_name);
-                            } else {
-                                self.bind_mounted_function(&alias_name, &func_name, &key, info);
-                            }
+                    // Pure submodules (no value export) return Err/Ok(None) and stay namespaces.
+                    if let Ok(Some((key, info))) =
+                        self.resolve_source_value_export(&written, &source_owner)
+                    {
+                        let pending_local_stub = crate::stub_ranges::is_stub_id(info.id.0)
+                            && key.rsplit_once('.').is_some_and(|(owner_mod, _)| {
+                                self.unit_module_paths.contains(owner_mod)
+                            })
+                            && !self.decl_installed_qualified_keys.contains(&key);
+                        if pending_local_stub {
+                            self.defer_named_mount(full_path, alias_name);
+                        } else {
+                            self.bind_mounted_function(&alias_name, &func_name, &key, info);
                         }
-                        Ok(None) => {}
-                        Err(_) => self.defer_named_mount(full_path, alias_name),
                     }
                     return Ok(());
                 }
@@ -18324,7 +18327,8 @@ impl VbcCodegen {
             &ty.kind,
             TypeKind::Path(path)
                 if path.segments.len() == 1
-                    && matches!(path.segments[0], PathSegment::SelfValue)
+                    && (matches!(path.segments[0], PathSegment::SelfValue)
+                        || matches!(&path.segments[0], PathSegment::Name(ident) if ident.name.as_str() == "Self"))
         )
     }
 
@@ -19151,14 +19155,15 @@ impl VbcCodegen {
                 let signature = self.semantic_formal_type(
                     bound, &self.ctx.current_generic_param_ids, &declared_ids,
                 )?;
-                matches!(signature, crate::types::TypeRef::Function { .. }).then_some((id, signature))
+                matches!(signature, crate::types::TypeRef::Function { .. } | crate::types::TypeRef::Rank2Function { .. })
+                    .then_some((id, signature))
             }).collect();
         // The retained interface also owns implementation-level callable
         // bounds. Method-local binders use separate slots in this telescope.
         if let Some(declaration) = self.declared_callable_descriptors.get(&func_info.id) {
             for parameter in &declaration.type_params {
                 for bound in &parameter.type_bounds {
-                    if matches!(bound, TypeRef::Function { .. })
+                    if matches!(bound, TypeRef::Function { .. } | TypeRef::Rank2Function { .. })
                         && formal_parameters::resolved(bound, &declared_ids, 0)
                     {
                         self.ctx.registers.callable_bound_signatures.entry(parameter.id)
@@ -20424,6 +20429,11 @@ impl VbcCodegen {
             let semantic_result = self.declared_block_result(
                 block, result, block_start, self.ctx.instructions.len(),
             );
+            if semantic_result.is_none()
+                && let Some(storage) = block.expr.as_ref().and_then(|expr| self.expr_refined_storage(expr))
+            {
+                self.ctx.refined_storage_results.insert(block.span, storage);
+            }
             self.ctx.declared_result_types.insert(block.span, semantic_result);
             let result_type = block.expr.as_ref().and_then(|expr| {
                 self.extract_expr_type_name(expr)
@@ -20667,6 +20677,7 @@ impl VbcCodegen {
         // more than once with different substitutions. Span caches and an
         // enclosing initializer's expected type cannot select its result.
         let result_types = std::mem::take(&mut self.ctx.declared_result_types);
+        let refined_storage = std::mem::take(&mut self.ctx.refined_storage_results);
         let nullary_variants = std::mem::take(&mut self.ctx.nullary_result_variants);
         let block_types = std::mem::take(&mut self.ctx.compiled_block_result_types);
         let closures = std::mem::take(&mut self.ctx.compiled_closures);
@@ -20726,8 +20737,31 @@ impl VbcCodegen {
         self.ctx.compiled_closures = closures;
         self.ctx.compiled_block_result_types = block_types;
         self.ctx.nullary_result_variants = nullary_variants;
+        self.ctx.refined_storage_results = refined_storage;
         self.ctx.declared_result_types = result_types;
         result.map(|_| ())
+    }
+
+    /// Storage-only carrier for a refined expression (never generic type evidence).
+    pub(super) fn expr_refined_storage(&self, expr: &verum_ast::Expr) -> Option<TypeRef> {
+        let value = Self::normalized_place(expr);
+        if let Some(storage) = self.ctx.refined_storage_results.get(&value.span) {
+            return Some(storage.clone());
+        }
+        let name = Self::named_place_binding(value)?;
+        let binding = self.ctx.lookup_var(name)?;
+        if binding.is_cell
+            || !matches!(binding.kind, RegisterKind::Local | RegisterKind::Parameter)
+            || self.ctx.reference_bindings.contains(name)
+            || self.ctx.is_raw_pointer(binding.reg)
+        {
+            return None;
+        }
+        let fact = self.ctx.registers.value_uses.active.get(&binding.reg)?;
+        if fact.id != binding.binding_id || fact.declaration_type.is_some() {
+            return None;
+        }
+        fact.refinement_storage.as_deref().cloned()
     }
 
     /// T0262: emit runtime refinement Asserts for a `let` binding's type
@@ -20779,6 +20813,9 @@ impl VbcCodegen {
             // ordinary named types.
             (PatternKind::Ident { .. }, TypeKind::Refined { .. } | TypeKind::Path(_) | TypeKind::Generic { .. }) => {
                 let obligations = self.refinements_of_annotation(ty)?;
+                if obligations.is_empty() {
+                    return Ok(());
+                }
                 let Some(var_name) = self.extract_pattern_name(pattern) else {
                     return Ok(());
                 };

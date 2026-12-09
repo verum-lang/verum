@@ -382,7 +382,10 @@ impl VbcCodegen {
             let target = binding?;
             let path = format!("{target}.{}", parts[1..].join("."));
             return self.resolve_source_value_export(&path, scope).ok().flatten()
-                .filter(|(_, info)| info.id.0 != u32::MAX && info.param_count == arity);
+                .filter(|(_, info)| {
+                    (info.id.0 != u32::MAX || info.foreign_declaration.is_some())
+                        && info.param_count == arity
+                });
         }
         self.ctx.resolve_qualified_dotted_call_in_scope(parts, arity, Some(scope))
     }

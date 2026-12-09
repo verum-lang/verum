@@ -393,8 +393,10 @@ fn is_free_function(codegen: &VbcCodegen, info: &FunctionInfo) -> bool {
     // Registry operations and foreign declarations have their own selected
     // declaration paths. An unproved FunctionInfo is not a free source body.
     info.intrinsic_name.as_deref().is_some_and(|name| lookup_intrinsic(name).is_some())
-        || info.foreign_declaration.as_ref()
-            .is_some_and(|identity| codegen.ffi_function_map.contains_key(identity.as_ref()))
+        || info.foreign_declaration.as_ref().is_some_and(|identity| {
+            codegen.ffi_function_map.contains_key(identity.as_ref())
+                || codegen.foreign_interfaces.entries.contains_key(identity.as_ref())
+        })
 }
 
 /// Check if a name is a known type name (primitive or semantic numeric type).
@@ -3446,19 +3448,30 @@ impl VbcCodegen {
         let right_unknown = right_type.is_none() && right_type_name.is_none();
         // A match binding and an imported constant can both have exact scalar
         // declarations even when their expression spellings carry no type.
-        let declared_scalar_equality = matches!(op, BinOp::Eq | BinOp::Ne)
-            && [&left_declaration, &right_declaration].into_iter().all(|operand| {
-                use crate::types::{TypeId, TypeRef};
-                let Some(TypeRef::Concrete(id)) = operand.clone().and_then(|ty| self.expand_declared_alias(ty)) else {
-                    return false;
-                };
-                id.is_integer() || matches!(id, TypeId::BOOL | TypeId::CHAR)
-            });
-        let is_primitive = declared_scalar_equality || (left_is_prim && right_is_prim)
+        let declared_scalar_cmp = matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        ) && [&left_declaration, &right_declaration].into_iter().all(|operand| {
+            use crate::types::{TypeId, TypeRef};
+            let Some(TypeRef::Concrete(id)) = operand.clone().and_then(|ty| self.expand_declared_alias(ty)) else {
+                return false;
+            };
+            id.is_integer() || matches!(id, TypeId::BOOL | TypeId::CHAR)
+        });
+        let is_primitive = declared_scalar_cmp || (left_is_prim && right_is_prim)
             || (left_is_prim && right_unknown)
             || (left_unknown && right_is_prim);
         // Check if either operand is unsigned — ordering comparisons need CmpU
-        let is_unsigned = self.infer_expr_is_unsigned(left) || self.infer_expr_is_unsigned(right);
+        let declared_unsigned = [&left_declaration, &right_declaration].into_iter().any(|operand| {
+            use crate::types::{TypeId, TypeRef};
+            matches!(
+                operand.clone().and_then(|ty| self.expand_declared_alias(ty)),
+                Some(TypeRef::Concrete(TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64 | TypeId::U128))
+            )
+        });
+        let is_unsigned = declared_unsigned
+            || self.infer_expr_is_unsigned(left)
+            || self.infer_expr_is_unsigned(right);
 
         // Operator overloading: check if the left operand's type has a matching method
         // (e.g., Vec2.add for `+`, Vec2.sub for `-`, etc.)
@@ -11519,6 +11532,9 @@ impl VbcCodegen {
                 let source = self.compile_expr(&operand)?
                     .or_internal("value-copy receiver has no value")?;
                 let result = self.ctx.alloc_temp();
+                if let Some(span) = self.ctx.selected_call_result_span {
+                    self.ctx.declared_result_types.insert(span, Some(type_ref.clone()));
+                }
                 self.ctx.emit(Instruction::CloneTyped { dst: result, src: source, type_ref });
                 self.ctx.free_temp(source);
                 Ok(Some(result))
@@ -14314,11 +14330,18 @@ impl VbcCodegen {
             let canonical = |id| self.declared_runtime_carrier(id)
                 == Some(verum_common::well_known_types::WellKnownType::List);
             if owner.as_ref().and_then(crate::types::TypeRef::base_type_id).is_none_or(canonical) {
-                let element = owner.as_ref().or(expected).and_then(|owner| match owner {
-                    crate::types::TypeRef::Instantiated { base, args } if canonical(*base) => args.first().cloned(),
+                let resolved_owner = owner.as_ref().or(expected).and_then(|owner| match owner {
+                    crate::types::TypeRef::Instantiated { base, args } if canonical(*base) => {
+                        args.first().map(|elem| (owner.clone(), elem.clone()))
+                    }
                     _ => None,
                 });
-                return self.compile_empty_list(element.as_ref(), args.first()).map(Some);
+                let element = resolved_owner.as_ref().map(|(_, elem)| elem);
+                let result = self.compile_empty_list(element, args.first())?;
+                if let (Some(span), Some((declared, _))) = (self.ctx.selected_call_result_span, resolved_owner) {
+                    self.ctx.declared_result_types.insert(span, Some(declared));
+                }
+                return Ok(Some(result));
             }
         }
         // A declared Set owns its layout and constructors. The flat bootstrap
@@ -16485,12 +16508,18 @@ impl VbcCodegen {
         };
         let exact_receiver_target = specialized.as_ref().filter(|info| info.has_source_body)
             .map(|info| info.id.0);
-        let instance_method = specialized.or_else(|| self
-            .ctx
-            .lookup_function_with_arity(&effective_method_name, args.len() + 1)
-            .filter(|fi| fi.param_count == args.len() + 1
-                && fi.param_names.first().is_some_and(|name| name == "self"))
-            .cloned());
+        let instance_method = specialized.or_else(|| {
+            if !effective_method_name.contains('.') {
+                return None;
+            }
+            self.ctx
+                .lookup_function_with_arity(&effective_method_name, args.len() + 1)
+                .filter(|fi| {
+                    fi.param_count == args.len() + 1
+                        && fi.param_names.first().is_some_and(|name| name == "self")
+                })
+                .cloned()
+        });
         let static_method = if instance_method.is_none() {
             receiver_result_declaration.as_ref().map(|receiver|
                 self.declared_static_receiver_method(receiver, method.name.as_str(), args.len()))
@@ -18700,6 +18729,27 @@ impl VbcCodegen {
             } else {
                 self.ctx.emit(Instruction::LoadUnit { dst: result });
             }
+            if span.start < span.end {
+                let then_refined = self.ctx.refined_storage_results.get(&then_branch.span).cloned();
+                let else_refined = self.expr_refined_storage(else_expr);
+                if then_refined.is_some() || else_refined.is_some() {
+                    let then_storage = self.ctx.declared_result_types
+                        .get(&then_branch.span)
+                        .and_then(Option::as_ref)
+                        .cloned()
+                        .or(then_refined);
+                    let else_storage = self.ctx.declared_result_types
+                        .get(&Self::normalized_place(else_expr).span)
+                        .and_then(Option::as_ref)
+                        .cloned()
+                        .or(else_refined);
+                    if let Some(joined) = super::place_copies::join_result_types(then_storage, else_storage)
+                        && joined != crate::types::TypeRef::Concrete(crate::types::TypeId::NEVER)
+                    {
+                        self.ctx.refined_storage_results.insert(span, joined);
+                    }
+                }
+            }
         } else {
             self.ctx.emit(Instruction::LoadUnit { dst: result });
         }
@@ -19878,8 +19928,10 @@ impl VbcCodegen {
             && scrutinee_type.as_ref().is_some_and(|ty| self.can_extract_pattern_field(ty));
         let owned_shell = scrutinee_type.as_ref().filter(|ty| temporary
             && !matches!(ty, crate::TypeRef::Reference { .. })
-            && (self.can_extract_record_field(ty) || ty.base_type_id().and_then(|id| self.type_by_id(id))
-                .is_some_and(|decl| decl.kind == crate::types::TypeKind::Sum)));
+            && (self.can_extract_record_field(ty)
+                || matches!(ty, crate::TypeRef::Tuple(parts) if !parts.is_empty())
+                || ty.base_type_id().and_then(|id| self.type_by_id(id))
+                    .is_some_and(|decl| decl.kind == crate::types::TypeKind::Sum)));
         let scrutinee_reg = if let Some(ty) = owned_shell {
             self.ctx.enter_scope();
             self.own_pattern_subject(scrutinee_reg, ty)
@@ -20379,7 +20431,11 @@ impl VbcCodegen {
         }
         for (name, ty, path) in bindings {
             let Some(binding) = self.ctx.lookup_var(name) else { continue };
-            if path.is_empty() || binding.pattern_alias != Some(super::registers::PatternAlias::Scrutinee) { continue; }
+            if (path.is_empty() && !retires_without_subject)
+                || binding.pattern_alias != Some(super::registers::PatternAlias::Scrutinee)
+            {
+                continue;
+            }
             let (reg, id) = (binding.reg, binding.binding_id);
             let final_use = names.get(&name) == Some(&1);
             if let Some(fact) = self.ctx.registers.value_uses.active.get_mut(&reg)
@@ -20393,7 +20449,7 @@ impl VbcCodegen {
         if retires_without_subject {
             for (name, ty, path) in mut_bindings {
                 let Some(binding) = self.ctx.lookup_var(name) else { continue };
-                if path.is_empty() || binding.pattern_alias != Some(super::registers::PatternAlias::Scrutinee) {
+                if binding.pattern_alias != Some(super::registers::PatternAlias::Scrutinee) {
                     continue;
                 }
                 let (reg, id) = (binding.reg, binding.binding_id);

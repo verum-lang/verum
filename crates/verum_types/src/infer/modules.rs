@@ -897,10 +897,13 @@ impl TypeChecker {
                 continue;
             }
 
-            // Try the module name as-is
+            // Try the module name as-is. Only real inline modules (`items.is_some()`)
+            // carry an AST body here; out-of-line `public module foo;` declarations
+            // live in `module_registry` and must not shadow their backing file.
             if self
                 .inline_modules
-                .contains_key(&verum_common::Text::from(module_part))
+                .get(&verum_common::Text::from(module_part))
+                .is_some_and(|module| module.items.is_some())
             {
                 return Some((
                     self.inline_module_declaration_path(module_part),
@@ -913,7 +916,8 @@ impl TypeChecker {
                 let cog_prefixed = format!("cog.{}", module_part);
                 if self
                     .inline_modules
-                    .contains_key(&verum_common::Text::from(cog_prefixed.as_str()))
+                    .get(&verum_common::Text::from(cog_prefixed.as_str()))
+                    .is_some_and(|module| module.items.is_some())
                 {
                     return Some((cog_prefixed, item_part.to_string()));
                 }

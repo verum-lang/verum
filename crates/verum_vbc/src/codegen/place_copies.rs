@@ -408,6 +408,23 @@ impl VbcCodegen {
                 },
             }),
             ExprKind::MethodCall { receiver, method, type_args, args } => {
+                if matches!(expr.resolved_call_target, Some(verum_ast::expr::ResolvedCallTarget::ValueCopy))
+                    && args.is_empty()
+                    && type_args.is_empty()
+                {
+                    let mut carrier = self
+                        .projection_operand_declaration(receiver)
+                        .or_else(|| nested(receiver, None))?;
+                    let mut refs = 0usize;
+                    while let TypeRef::Reference { inner, .. } = carrier {
+                        refs += 1;
+                        if refs > 64 {
+                            return None;
+                        }
+                        carrier = *inner;
+                    }
+                    return Some(carrier);
+                }
                 // A structural length has an Int result when queried before
                 // emission as well as after selecting Len, SliceLen or LoadI.
                 if method.name == "len" && args.is_empty() && type_args.is_empty()

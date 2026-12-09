@@ -108,3 +108,39 @@ fn concrete_unifier_still_refuses_unresolved_actuals() {
         &mut bindings
     ));
 }
+
+#[test]
+fn dynamic_protocol_matching_unshifts_outer_generics_and_rejects_escaping_self() {
+    use crate::types::{DynamicProtocolType, ProtocolApplication, ProtocolId};
+
+    let dyn_app = |arg: TypeRef| {
+        TypeRef::Dynamic(DynamicProtocolType {
+            bounds: verum_common::List::from_iter([ProtocolApplication {
+                protocol: ProtocolId(29),
+                args: vec![arg],
+            }]),
+            bindings: verum_common::List::new(),
+        })
+    };
+
+    // Inside `dyn AppFuture<Msg>`, existential `Self` occupies index 0 and outer `Msg` (0) is shifted to index 1.
+    let pattern = dyn_app(generic(1));
+    let actual_same_binder = dyn_app(generic(1));
+    let mut bindings = TypeSubstitution::empty();
+    assert!(match_declared_types(&pattern, &actual_same_binder, &mut bindings));
+    assert_eq!(bindings.get(TypeParamId(0)), Some(&generic(0)));
+    assert_eq!(bindings.apply(&pattern).unwrap(), actual_same_binder);
+
+    // Concrete instantiation: `dyn AppFuture<Int>` binds outer `Msg = Int`.
+    let actual_int = dyn_app(TypeRef::Concrete(TypeId::INT));
+    let mut concrete_bindings = TypeSubstitution::empty();
+    assert!(unify(&pattern, &actual_int, &mut concrete_bindings));
+    assert_eq!(concrete_bindings.get(TypeParamId(0)), Some(&TypeRef::Concrete(TypeId::INT)));
+
+    // Negative control (skolem escape): `dyn AppFuture<Self>` (Generic(0) inside Dynamic)
+    // must NEVER bind outer `Msg` to the existential `Self` binder.
+    let escaping_self = dyn_app(generic(0));
+    let mut bad_bindings = TypeSubstitution::empty();
+    assert!(!match_declared_types(&pattern, &escaping_self, &mut bad_bindings));
+    assert!(bad_bindings.get(TypeParamId(0)).is_none());
+}

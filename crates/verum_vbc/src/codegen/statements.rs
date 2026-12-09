@@ -461,7 +461,7 @@ impl VbcCodegen {
         // codec is immediate. Display/emission categories do not establish
         // immutable ownership: a Text place can own a mutable byte buffer.
         let declared = self.ctx.lookup_var(name)
-            .and_then(|binding| self.ctx.registers.value_uses.captured_declaration(binding))
+            .and_then(|binding| self.ctx.registers.value_uses.captured_ownership_storage(binding))
             .and_then(|ty| self.expand_declared_alias(ty));
         !matches!(declared, Some(crate::types::TypeRef::Concrete(id))
             if id.builtin_value_storage() == Some(crate::types::BuiltinValueStorage::Immediate))
@@ -621,12 +621,15 @@ impl VbcCodegen {
         }
         // A call or branching expression returns its result to this scope. A fresh
         // binding can pass its field on at function exit until user code observes it.
-        if value.is_some_and(|value| matches!(Self::normalized_place(value).kind,
+        if value.is_some_and(|value| match &Self::normalized_place(value).kind {
             verum_ast::ExprKind::Call { .. }
                 | verum_ast::ExprKind::MethodCall { .. }
                 | verum_ast::ExprKind::Match { .. }
                 | verum_ast::ExprKind::If { .. }
-                | verum_ast::ExprKind::Record { base: None, .. }))
+                | verum_ast::ExprKind::Record { base: None, .. } => true,
+            verum_ast::ExprKind::Tuple(elements) => !elements.is_empty(),
+            _ => false,
+        })
         {
             for index in first..self.ctx.registers.current_scope_names().len() {
                 let name = &self.ctx.registers.current_scope_names()[index];
@@ -1728,9 +1731,20 @@ impl VbcCodegen {
                     }
                     self.ctx.registers.value_uses.set_type(reg, inferred, discipline);
                 }
-            } else if ty.is_none() && let Some(fact) = source_value_fact {
-                if let (Some(ty), Some(reg)) = (fact.declaration_type, self.ctx.lookup_var(name.name.as_str()).map(|v| v.reg)) {
-                    self.ctx.registers.value_uses.set_type(reg, ty, fact.discipline);
+            } else if ty.is_none() {
+                if let Some(reg) = self.ctx.lookup_var(name.name.as_str()).map(|v| v.reg) {
+                    if let Some(fact) = source_value_fact {
+                        if let Some(ty) = fact.declaration_type {
+                            self.ctx.registers.value_uses.set_type(reg, ty, fact.discipline);
+                        } else if let Some(storage) = fact.refinement_storage {
+                            let carrier = (*storage).clone();
+                            let discipline = self.value_resource_discipline(&carrier);
+                            self.ctx.registers.value_uses.set_refinement_storage(reg, carrier, discipline);
+                        }
+                    } else if let Some(carrier) = value.and_then(|expr| self.expr_refined_storage(expr)) {
+                        let discipline = self.value_resource_discipline(&carrier);
+                        self.ctx.registers.value_uses.set_refinement_storage(reg, carrier, discipline);
+                    }
                 }
             }
         }

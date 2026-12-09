@@ -134,6 +134,16 @@ pub(super) struct BindingFact {
     /// sum on a consuming edge. Until that edge the shell keeps its drop obligation.
     pub(super) retiring_variant_field: Option<RetiringVariantField>,
 }
+
+impl BindingFact {
+    /// Storage carrier for ownership cleanup/copying without exposing refined
+    /// values as unrefined generic type arguments (`declaration_type`).
+    pub(super) fn ownership_storage(&self) -> Option<&TypeRef> {
+        self.declaration_type
+            .as_ref()
+            .or(self.refinement_storage.as_deref())
+    }
+}
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct ReturnUseCapture {
     pub unhandled: bool,
@@ -160,6 +170,20 @@ pub(super) struct ValueUseRecorder {
     pub(super) borrowed_callables: List<List<(Reg, TypeRef)>>,
 }
 impl ValueUseRecorder {
+    pub(super) fn captured_ownership_storage(&self, binding: &super::RegisterInfo) -> Maybe<TypeRef> {
+        self.active.get(&binding.reg)
+            .filter(|fact| fact.id == binding.binding_id)
+            .and_then(|fact| fact.ownership_storage().cloned())
+    }
+
+    pub(super) fn set_refinement_storage(&mut self, reg: Reg, storage: TypeRef, discipline: ResourceDiscipline) {
+        if let Some(fact) = self.active.get_mut(&reg) {
+            fact.declaration_type = None;
+            fact.refinement_storage = Some(verum_common::Shared::new(storage));
+            fact.discipline = discipline;
+        }
+    }
+
     pub(super) fn captured_declaration(&self, binding: &super::RegisterInfo) -> Maybe<TypeRef> {
         self.active.get(&binding.reg)
             .filter(|fact| fact.id == binding.binding_id)
@@ -850,7 +874,9 @@ impl super::VbcCodegen {
     }
 
     pub(super) fn can_extract_pattern_field(&self, ty: &TypeRef) -> bool {
-        self.can_extract_sum_field(ty) || self.can_extract_record_field(ty)
+        self.can_extract_sum_field(ty)
+            || self.can_extract_record_field(ty)
+            || matches!(ty, TypeRef::Tuple(parts) if !parts.is_empty())
     }
 
     pub(super) fn owns_pattern_temporary(&self, expr: &verum_ast::Expr, reg: Reg) -> bool {
@@ -858,6 +884,7 @@ impl super::VbcCodegen {
         let value = Self::normalized_place(expr);
         match &value.kind {
             ExprKind::Call { .. } | ExprKind::MethodCall { .. } | ExprKind::Record { base: None, .. } => true,
+            ExprKind::Tuple(elements) => !elements.is_empty(),
             ExprKind::Await(_) => self.ctx.declared_result_types.get(&value.span)
                 .and_then(Option::as_ref)
                 .is_some_and(|output| self.can_extract_pattern_field(output)),
@@ -907,7 +934,7 @@ impl super::VbcCodegen {
         {
             return None;
         }
-        let declaration = self.ctx.registers.value_uses.captured_declaration(binding)?;
+        let declaration = self.ctx.registers.value_uses.captured_ownership_storage(binding)?;
         let ty = self.local_drop_declaration(&declaration);
         (!crate::drop_plan::has_trivial_cleanup(&ty))
             .then_some((binding.unboxed_home.unwrap_or(binding.reg), ty))
@@ -1328,7 +1355,7 @@ impl super::VbcCodegen {
             })
         } else { value };
         let has_owners = independent && self.ctx.registers.value_uses.active.values().any(|fact| {
-            fact.declaration_type.as_ref().is_some_and(|ty| self.declaration_requires_drop(ty))
+            fact.ownership_storage().is_some_and(|ty| self.declaration_requires_drop(ty))
         });
         if has_defers || has_owners {
             let mut bindings = self.ctx.registers.function_exit_bindings().into_iter().peekable();
@@ -1348,7 +1375,7 @@ impl super::VbcCodegen {
                     }
                     if let Some(fact) = self.ctx.registers.value_uses.active.get(&binding.reg)
                         && fact.id == binding.binding_id
-                        && let Some(ty) = fact.declaration_type.clone()
+                        && let Some(ty) = fact.ownership_storage().cloned()
                         && self.declaration_requires_drop(&ty)
                     {
                         self.emit_local_drop(binding.reg, Some(&ty));
@@ -1451,7 +1478,7 @@ impl super::VbcCodegen {
                 continue;
             }
             let declared = self.ctx.registers.value_uses.active.get(&binding.reg)
-                .and_then(|fact| fact.declaration_type.clone());
+                .and_then(|fact| fact.ownership_storage().cloned());
             self.emit_local_drop(binding.reg, declared.as_ref());
         }
         if let Some(fact) = returned_fact {

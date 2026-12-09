@@ -41,11 +41,11 @@ impl ImplementationAttachment {
 /// A bootstrap interface can contribute the same source row with provisional
 /// function IDs. Only a complete local definition of that very declaration can
 /// replace it. Distinct local bodies and conflicting associated facts stay visible.
-pub(super) fn finish_protocol_slots(
-    target: &mut TypeDescriptor, functions: &std::collections::HashMap<u32, u32>,
+pub(super) fn prune_superseded_provisional_protocol_rows(
+    target: &mut TypeDescriptor,
+    is_local: impl Fn(&u32) -> bool,
 ) {
-    let local = |id: &u32| *id != u32::MAX && functions.contains_key(id);
-    let completed = |row: &ProtocolImpl| !row.methods.is_empty() && row.methods.iter().all(local);
+    let completed = |row: &ProtocolImpl| !row.methods.is_empty() && row.methods.iter().all(&is_local);
     if target.protocols.len() > 1 && target.protocols.iter().any(|row| !completed(row)) {
         let mut definitions: std::collections::HashMap<_, Vec<_>> = std::collections::HashMap::new();
         for row in target.protocols.iter().filter(|row| completed(row)) {
@@ -64,12 +64,18 @@ pub(super) fn finish_protocol_slots(
                     && row.type_param_fn_bounds == definition.type_param_fn_bounds
                     && row.methods.len() == definition.methods.len()
                     && row.methods.iter().zip(&definition.methods)
-                        .all(|(before, after)| !local(before) || before == after)
+                        .all(|(before, after)| !is_local(before) || before == after)
             }))
         }).collect();
         let mut keep = keep.into_iter();
         target.protocols.retain(|_| keep.next().expect("one decision per protocol row"));
     }
+}
+
+pub(super) fn finish_protocol_slots(
+    target: &mut TypeDescriptor, functions: &std::collections::HashMap<u32, u32>,
+) {
+    prune_superseded_provisional_protocol_rows(target, |id| *id != u32::MAX && functions.contains_key(id));
     for row in target.protocols.iter_mut().chain(&mut target.blanket_implementations) {
         for slot in &mut row.methods {
             if let Some(&id) = functions.get(slot) { *slot = id; }

@@ -538,7 +538,7 @@ impl RegisterAllocator {
             // declarations of one name in a block each own a distinct slot.
             for name in scope.scope_vars.into_iter().rev() {
                 if let Some(info) = self.variables.remove(&name) {
-                    let ty = self.value_uses.forget(info.reg).and_then(|fact| fact.declaration_type);
+                    let ty = self.value_uses.forget(info.reg).and_then(|fact| fact.ownership_storage().cloned());
                     if let Some(home) = info.unboxed_home {
                         self.value_uses.forget(home);
                     }

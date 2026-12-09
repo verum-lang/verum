@@ -383,7 +383,20 @@ impl VbcCodegen {
                                 is_method_level: bool,
                                 name_is_banded: bool|
              -> CodegenResult<Option<TypeRef>> {
-                use verum_ast::ty::{GenericParamKind, TypeBoundKind, TypeKind};
+                use verum_ast::ty::{GenericParamKind, TypeBoundKind, TypeKind, WhereClause, WherePredicateKind};
+                let probe_bounds = |bounds: &verum_common::List<verum_ast::ty::TypeBound>|
+                 -> Option<verum_ast::ty::Type> {
+                    for b in bounds.iter() {
+                        let TypeBoundKind::Callable(bound_ty) = &b.kind else { continue };
+                        if matches!(
+                            bound_ty.kind.callable_form(),
+                            TypeKind::Function { .. } | TypeKind::Rank2Function { .. }
+                        ) {
+                            return Some(bound_ty.clone());
+                        }
+                    }
+                    None
+                };
                 let probe = |gps: &verum_common::List<verum_ast::ty::GenericParam>|
                  -> Option<verum_ast::ty::Type> {
                     for gp in gps.iter() {
@@ -394,22 +407,36 @@ impl VbcCodegen {
                             GenericParamKind::HigherKinded { name, bounds, .. } => {
                                 (name.name.as_str(), bounds)
                             }
+                            GenericParamKind::KindAnnotated { name, bounds, .. } => {
+                                (name.name.as_str(), bounds)
+                            }
                             _ => continue,
                         };
                         if n != gname {
                             continue;
                         }
-                        for b in bounds.iter() {
-                            let TypeBoundKind::Callable(bound_ty) = &b.kind else { continue };
-                            if matches!(bound_ty.kind.callable_form(), TypeKind::Function { .. } | TypeKind::Rank2Function { .. }) {
-                                return Some(bound_ty.clone());
-                            }
+                        if let Some(found) = probe_bounds(bounds) {
+                            return Some(found);
+                        }
+                    }
+                    None
+                };
+                let probe_where = |clause: Option<&WhereClause>|
+                 -> Option<verum_ast::ty::Type> {
+                    let clause = clause?;
+                    for pred in clause.predicates.iter() {
+                        let WherePredicateKind::Type { ty, bounds } = &pred.kind else { continue };
+                        let TypeKind::Path(path) = &ty.kind else { continue };
+                        if path.as_ident().is_some_and(|ident| ident.name.as_str() == gname)
+                            && let Some(found) = probe_bounds(bounds)
+                        {
+                            return Some(found);
                         }
                     }
                     None
                 };
                 let ast_bound = if is_method_level {
-                    probe(&func.generics)
+                    probe(&func.generics).or_else(|| probe_where(func.generic_where_clause.as_ref()))
                 } else if name_is_banded {
                     // T0701 (inspect leg): the dense slot of a
                     // COLLIDING name must never read the method's
@@ -419,11 +446,14 @@ impl VbcCodegen {
                     self.current_impl_ast_generics
                         .as_ref()
                         .and_then(|gps| probe(gps))
+                        .or_else(|| probe_where(self.current_impl_where_clause.as_ref()))
                 } else {
                     self.current_impl_ast_generics
                         .as_ref()
                         .and_then(|gps| probe(gps))
+                        .or_else(|| probe_where(self.current_impl_where_clause.as_ref()))
                         .or_else(|| probe(&func.generics))
+                        .or_else(|| probe_where(func.generic_where_clause.as_ref()))
                 };
                 ast_bound.map(|ty| {
                     let map = if is_method_level {

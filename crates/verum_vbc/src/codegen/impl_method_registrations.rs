@@ -174,17 +174,75 @@ impl VbcCodegen {
         }
         // Imported overloaded operator families (e.g. `Instant.sub` for `Sub<Duration>`
         // and `Instant.sub#impl2` for `Sub<Instant>`) are not in `impl_method_registrations`,
-        // which only records locally compiled impls. Select uniquely from imported `#implN`
-        // siblings using their retained semantic parameter declarations.
+        // which only records locally compiled impls. Select uniquely from `#implN`
+        // siblings using their retained semantic parameter declarations, filtered by
+        // the operator's declared protocol so sibling protocols (e.g. `Ord.gt` vs
+        // blanket `PartialOrd.gt`) never collide while same-protocol overloads still compete.
         if self.ctx.lookup_function(&format!("{family}#impl2")).is_none() {
             return Ok(None);
         }
+        let protocol_id = self.nominal_type_id(protocol);
+        let owner_base_id = receiver.base_type_id();
+        let belongs_to_protocol = |candidate_id: FunctionId| -> bool {
+            let Some(wanted) = protocol_id else {
+                return true;
+            };
+            if let Some(owner_proto) = self
+                .default_method_protocols
+                .get(&candidate_id)
+                .and_then(|app| app.protocol)
+            {
+                return owner_proto.0 == wanted.0;
+            }
+            let Some(base_id) = owner_base_id else {
+                return true;
+            };
+            let mut bound_in_any_protocol = false;
+            let mut bound_in_wanted = false;
+            let candidate_scope = self
+                .declared_callable_descriptors
+                .get(&candidate_id)
+                .and_then(|desc| desc.source_definition)
+                .and_then(|def| def.implementation_scope);
+            let mut scope_in_any_protocol = false;
+            let mut scope_in_wanted = false;
+            for desc in self.types.iter().filter(|ty| ty.id == base_id) {
+                for row in &desc.protocols {
+                    if row.methods.contains(&candidate_id.0) {
+                        bound_in_any_protocol = true;
+                        if row.protocol.0 == wanted.0 {
+                            bound_in_wanted = true;
+                        }
+                    }
+                    if let Some(scope) = candidate_scope
+                        && row.application.as_ref().is_some_and(|app| app.scope == scope)
+                    {
+                        scope_in_any_protocol = true;
+                        if row.protocol.0 == wanted.0 {
+                            scope_in_wanted = true;
+                        }
+                    }
+                }
+            }
+            if bound_in_any_protocol {
+                return bound_in_wanted;
+            }
+            if scope_in_any_protocol {
+                return scope_in_wanted;
+            }
+            true
+        };
         let mut selected: Option<(FunctionId, String)> = None;
         let mut key = family.to_owned();
         let mut n = 1u32;
         loop {
             match self.ctx.lookup_function(&key) {
                 Some(candidate) => {
+                    if !belongs_to_protocol(candidate.id) {
+                        n += 1;
+                        key = format!("{family}#impl{n}");
+                        continue;
+                    }
                     if let Some(params) = self.ctx.semantic_fn_params.get(&candidate.id)
                         && let Some(Some(self_param)) = params.first()
                     {
@@ -356,9 +414,6 @@ impl VbcCodegen {
 
     pub(super) fn bind_deferred_protocol_slots(&mut self) {
         let pending = std::mem::take(&mut self.pending_protocol_method_slots);
-        if pending.is_empty() {
-            return;
-        }
         let resolved: std::collections::HashMap<_, Vec<_>> = pending
             .into_iter()
             .map(|(source, (scope, slots))| {
@@ -372,23 +427,36 @@ impl VbcCodegen {
                 (source, ids)
             })
             .collect();
+        let has_local_callable = |id: &u32| {
+            *id != u32::MAX
+                && !crate::stub_ranges::is_stub_id(*id)
+                && self.declared_callable_descriptors.contains_key(&FunctionId(*id))
+        };
         for ty in &mut self.types {
-            for implementation in &mut ty.protocols {
-                let Some(slots) = implementation
-                    .source_implementation
-                    .as_ref()
-                    .and_then(|source| resolved.get(source))
-                else {
-                    continue;
-                };
-                for &(slot, id) in slots {
-                    if let Some(method) = implementation.methods.get_mut(slot)
-                        && *method == u32::MAX
-                    {
-                        *method = id;
+            if !resolved.is_empty() {
+                for implementation in &mut ty.protocols {
+                    let Some(slots) = implementation
+                        .source_implementation
+                        .as_ref()
+                        .and_then(|source| resolved.get(source))
+                    else {
+                        continue;
+                    };
+                    for &(slot, id) in slots {
+                        if let Some(method) = implementation.methods.get_mut(slot)
+                            && *method == u32::MAX
+                        {
+                            *method = id;
+                        }
                     }
                 }
             }
+            // Drop superseded bootstrap provisional rows before default-method
+            // bodies resolve `Self.<method>` against `owner.protocols`.
+            super::protocol_attachments::prune_superseded_provisional_protocol_rows(
+                ty,
+                &has_local_callable,
+            );
         }
     }
 }

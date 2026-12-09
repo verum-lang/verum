@@ -3899,3 +3899,212 @@ public fn initialize_builtin_registry(registry: &FormatRegistry) -> Bool {
     cg.compile_owned_unit_items(&files, ItemFailurePolicy::Strict)
         .expect("deref-projected pub(in core.configuration) field method should supply self argument evidence");
 }
+
+#[test]
+fn impl_where_callable_bound_and_bare_self_constructor_compile_cleanly() {
+    use std::sync::Arc;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        r#"
+module pkg.weft_self;
+
+public type Boxed<T> is { val: T };
+implement<T> Boxed<T> {
+    public fn wrap(v: T) -> Boxed<T> { Boxed { val: v } }
+}
+
+public type Handler is protocol {
+    fn handle(&self, req: Int) -> Int;
+};
+
+public type ClosureHandler<F> is { f: F };
+
+implement<F> Handler for ClosureHandler<F>
+    where F: fn(Int) -> Int
+{
+    fn handle(&self, req: Int) -> Int {
+        (self.f)(req)
+    }
+}
+
+public type ChildState is { count: Int };
+implement ChildState {
+    public fn make(n: Int) -> Boxed<Self> {
+        Boxed.wrap(Self { count: n })
+    }
+}
+
+public fn run_check() -> Int {
+    let h: ClosureHandler<fn(Int) -> Int> = ClosureHandler { f: |x: Int| -> Int { x * 3 } };
+    let c = ChildState.make(4);
+    h.handle(c.val.count)
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.weft_self"));
+    let compiled = cg
+        .compile_module(&src)
+        .expect("where-clause callable bound and Self record literal must compile");
+    let fid = compiled
+        .find_function_by_name("pkg.weft_self.run_check")
+        .expect("run_check");
+    let value = Interpreter::new(Arc::new(compiled))
+        .execute_function(fid)
+        .expect("execute");
+    assert_eq!(value.as_i64(), 12);
+}
+
+#[test]
+fn refined_if_storage_propagates_to_refined_callee_and_still_rejects_generic_erasure() {
+    use std::sync::Arc;
+    use verum_vbc::interpreter::Interpreter;
+
+    let ok_src = source(
+        r#"
+module pkg.kernel_level;
+
+fn accept_level(level: Int{>= 0}) -> Int { level + 1 }
+
+public fn pi_level(n: Int{>= 0}, m: Int{>= 0}) -> Int {
+    let max_level = if n >= m { n } else { m };
+    accept_level(max_level)
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.kernel_level"));
+    let compiled = cg
+        .compile_module(&ok_src)
+        .expect("refined if-branch local must propagate storage carrier to refined callee");
+    let fid = compiled
+        .find_function_by_name("pkg.kernel_level.pi_level")
+        .expect("pi_level");
+    let value = Interpreter::new(Arc::new(compiled))
+        .execute_function_with_args(
+            fid,
+            &[verum_vbc::Value::from_i64(2), verum_vbc::Value::from_i64(5)],
+        )
+        .expect("execute");
+    assert_eq!(value.as_i64(), 6);
+
+    // Negative control: refined storage must NOT silently satisfy an unbound generic `T`.
+    let bad_src = source(
+        r#"
+module pkg.kernel_bad;
+
+fn erase<T>(x: T) -> T { x }
+
+public fn bad_level(n: Int{>= 0}, m: Int{>= 0}) -> Int {
+    let max_level = if n >= m { n } else { m };
+    erase(max_level)
+}
+"#,
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.kernel_bad"));
+    let err = bad_cg
+        .compile_module(&bad_src)
+        .expect_err("refined if-branch local must not silently erase refinement into generic T");
+    assert!(
+        err.to_string().contains("missing source argument evidence"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn retiring_tuple_whole_ident_and_typed_let_transfer_affine_values_cleanly() {
+    use std::sync::Arc;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        r#"
+module pkg.retire_sweep6;
+
+public type affine Token is { id: Int };
+public type PairTerm is Leaf(Token) | Both { a: Token, b: Token };
+public type Pol<T> is Pending | Ready(T);
+
+fn consume(t: Token) -> Int { t.id }
+
+fn consume_term(t: PairTerm) -> Int {
+    match t {
+        PairTerm.Leaf(tok) => consume(tok),
+        PairTerm.Both { a, b } => consume(a) + consume(b),
+    }
+}
+
+public fn identity_or_extract(t: PairTerm) -> PairTerm {
+    match t {
+        PairTerm.Both { a, b } => PairTerm.Both { a, b },
+        other => other,
+    }
+}
+
+public fn compare_pair(a: PairTerm, b: PairTerm) -> Int {
+    match (a, b) {
+        (PairTerm.Leaf(ta), PairTerm.Leaf(tb)) => consume(ta) + consume(tb),
+        (other, _) => consume_term(identity_or_extract(other)),
+    }
+}
+
+public fn typed_let_retire(flag: Bool) -> Int {
+    let msg: Pol<Token> = if flag { Pol.Ready(Token { id: 19 }) } else { Pol.Pending };
+    match msg {
+        Pol.Ready(msg) => consume(msg),
+        Pol.Pending => 0,
+    }
+}
+
+public fn run_all() -> Int {
+    let r1 = compare_pair(
+        PairTerm.Leaf(Token { id: 3 }),
+        PairTerm.Leaf(Token { id: 4 }),
+    );
+    let r2 = typed_let_retire(true);
+    r1 + r2
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.retire_sweep6"));
+    let compiled = cg
+        .compile_module(&src)
+        .expect("tuple retiring pattern, whole-subject ident, and typed let must compile");
+    let fid = compiled
+        .find_function_by_name("pkg.retire_sweep6.run_all")
+        .expect("run_all");
+    let value = Interpreter::new(Arc::new(compiled))
+        .execute_function(fid)
+        .expect("execute");
+    assert_eq!(value.as_i64(), 26);
+}
+
+#[test]
+fn pure_submodule_mount_stays_namespace_without_unresolved_callable_error() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::{ItemFailurePolicy, SourceExports};
+
+    let child_src = source(
+        r#"
+module pkg.monads.io;
+public type IoTag is { id: Int };
+"#,
+    );
+    let parent_src = source(
+        r#"
+module pkg.monads;
+public module io;
+public mount .io;
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.monads"));
+    let files = [("pkg.monads", &parent_src), ("pkg.monads.io", &child_src)];
+    cg.collect_owned_unit_declarations(&files)
+        .expect("collect pkg.monads");
+    let mut exports = SourceExports::default();
+    cg.publish_source_exports(&mut exports);
+    let _ = Arc::new(exports);
+    cg.resolve_pending_imports();
+    cg.compile_owned_unit_items(&files, ItemFailurePolicy::Strict)
+        .expect("compile pkg.monads");
+    cg.finalize_module_from_state()
+        .expect("pure submodule mount must not defer as an unresolved callable re-export");
+}
