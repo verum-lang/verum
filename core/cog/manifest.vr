@@ -508,7 +508,7 @@ fn parse_dep_spec(v: &ConfigValue, dep_name: &Text) -> Result<DependencySpec, Ma
                 };
                 DependencySource.Registry { registry_url: reg }
             };
-            let features = match table_get(t, &"features".to_text()) {
+            let features: List<Text> = match table_get(t, &"features".to_text()) {
                 Maybe.Some(ConfigValue.ConfigArray(a)) => string_array(a),
                 _ => List.new(),
             };

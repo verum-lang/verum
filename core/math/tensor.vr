@@ -733,11 +733,19 @@ implement<T: RealField> TensorView<T> {
         strides: &[ISize],
         offset: USize,
     ) -> Self {
+        let mut shape_list: List<USize> = List.with_capacity(shape.len());
+        for s in shape {
+            shape_list.push(*s);
+        }
+        let mut strides_list: List<ISize> = List.with_capacity(strides.len());
+        for st in strides {
+            strides_list.push(*st);
+        }
         TensorView {
             base: base.clone(),
             offset,
-            shape: List.from(shape),
-            strides: List.from(strides),
+            shape: shape_list,
+            strides: strides_list,
         }
     }
 

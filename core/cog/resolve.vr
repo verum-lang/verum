@@ -1033,7 +1033,7 @@ fn find_most_recent_satisfier(
         let mut found_cause: Maybe<Incompatibility> = Maybe.None;
         while a_i < sol.assignments.len() {
             let a = &sol.assignments[a_i];
-            let contributing = match a {
+            let contributing: Maybe<(Term, Maybe<Incompatibility>)> = match a {
                 Assignment.Decision { package, version, .. } => {
                     if package == &t.package {
                         Maybe.Some((term_positive(package.clone(), range_exact(version.clone())), Maybe.None))

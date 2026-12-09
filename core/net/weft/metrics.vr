@@ -147,7 +147,7 @@ implement WeftMetricsRegistry {
         let mut out: core.collections.list.List<(Text, Int)> = [];
         let cs = self.counters.lock().unwrap_or_else(|p| p.into_inner());
         for (name, counter) in cs.iter() {
-            out.push((name, counter.value()));
+            out.push((name.clone(), counter.value()));
         }
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         out
@@ -159,7 +159,7 @@ implement WeftMetricsRegistry {
         let histograms = self.histograms.lock().unwrap_or_else(|p| p.into_inner());
         for (name, histogram) in histograms.iter() {
             let (distribution, sum_ms) = histogram.snapshot();
-            out.push((name, OtlpHistogramSnapshot.from_milliseconds(&distribution, sum_ms)));
+            out.push((name.clone(), OtlpHistogramSnapshot.from_milliseconds(&distribution, sum_ms)));
         }
         out.sort_unstable_by(|a, b| a.0.cmp(&b.0));
         out

@@ -483,8 +483,8 @@ fn matmul_vjp<T: RealField>(
 fn softmax_vjp<T: RealField>(x: &DynTensor<T>, grad_z: &DynTensor<T>) -> DynTensor<T> {
     let z = softmax(x, -1);
     let gz_times_z = mul(grad_z, &z);
-    let sum_gz_z = sum_axis(&gz_times_z, x.rank() - 1);
-    let sum_expanded = unsqueeze(&sum_gz_z, x.rank() - 1);
+    let sum_gz_z = sum_axis(&gz_times_z, (x.rank() - 1) as ISize);
+    let sum_expanded = unsqueeze(&sum_gz_z, (x.rank() - 1) as ISize);
     mul(&z, &sub(grad_z, &sum_expanded))
 }
 
@@ -501,7 +501,7 @@ fn sum_axis_vjp<T: RealField>(
     axis: USize,
     grad_out: &DynTensor<T>,
 ) -> DynTensor<T> {
-    let expanded = unsqueeze(grad_out, axis);
+    let expanded = unsqueeze(grad_out, axis as ISize);
     broadcast_to(&expanded, x.shape())
 }
 
@@ -521,7 +521,7 @@ fn mean_axis_vjp<T: AutodiffScalar>(
 ) -> DynTensor<T> {
     let n = x.shape()[axis] as Float;
     let scaled = div(grad_out, &full_like(grad_out, T.from_float(n)));
-    let expanded = unsqueeze(&scaled, axis);
+    let expanded = unsqueeze(&scaled, axis as ISize);
     broadcast_to(&expanded, x.shape())
 }
 
@@ -1081,11 +1081,15 @@ implement ComputeGraph {
 
     // Record an operation in the graph
     fn record_op(&mut self, op: OpType, inputs: &[AutodiffTensorId], output: AutodiffTensorId) {
-        let node_id = NodeId(self.nodes.len());
+        let node_id = NodeId(self.nodes.len() as USize);
+        let mut recorded_inputs: List<AutodiffTensorId> = List.with_capacity(inputs.len());
+        for input in inputs {
+            recorded_inputs.push(*input);
+        }
         let node = GraphNode {
             id: node_id,
             op,
-            inputs: List.from(inputs),
+            inputs: recorded_inputs,
             output,
             vjp_rule: op.default_vjp(),
             jvp_rule: op.default_jvp(),
@@ -1159,7 +1163,7 @@ fn reduce_to_shape<T: RealField>(grad: &DynTensor<T>, target_shape: &[USize]) ->
         rank -= 1;
     }
     for axis in 0..target_rank {
-        let extent = result.dim(axis);
+        let extent = result.dim(axis as USize);
         if target_shape[axis] != extent {
             assert(target_shape[axis] == 1, "gradient shape cannot be reduced to the operand");
             result = sum_keepdim(&result, axis as ISize);

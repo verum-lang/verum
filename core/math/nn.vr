@@ -663,7 +663,7 @@ implement Module<DynTensor<Float>, DynTensor<Float>> for RMSNorm {
     @differentiable
     fn forward(&self, input: DynTensor<Float>) -> DynTensor<Float> {
         let sq = mul(&input, &input);
-        let ms = mean_axis(&sq, input.rank() - 1);
+        let ms = mean_axis(&sq, (input.rank() - 1) as ISize);
         let rms = tensor_sqrt(&add(&ms, &full_like(&ms, self.eps)));
         let rms_expanded = unsqueeze(&rms, input.rank() - 1);
         let x_norm = div(&input, &rms_expanded);
@@ -1671,7 +1671,7 @@ fn mean_axes(x: &DynTensor<Float>, axes: &[USize]) -> DynTensor<Float> {
     let mut remaining = axes.len();
     while remaining > 0 {
         remaining -= 1;
-        result = mean_axis(&result, axes[remaining]);
+        result = mean_axis(&result, axes[remaining] as ISize);
     }
     result
 }
