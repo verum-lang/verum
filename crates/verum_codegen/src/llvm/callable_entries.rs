@@ -71,7 +71,13 @@ impl<'ctx> CallableEntries<'ctx> {
         if callee.requires_intrinsic_implementation() || (inputs.is_empty() && places.is_empty()) {
             return Ok(original);
         }
-        let id = callee.id;
+        self.private_entry(module, callee.id, original, inputs, places)
+    }
+
+    fn private_entry(
+        &mut self, module: &Module<'ctx>, id: FunctionId, original: FunctionValue<'ctx>,
+        inputs: Inputs, places: List<Reg>,
+    ) -> Result<FunctionValue<'ctx>> {
         if let Some(previous) = self.entries.get(&(id, inputs.clone(), places.clone())) {
             return Ok(*previous);
         }
@@ -110,18 +116,44 @@ pub(super) fn select_call<'ctx>(
         return Ok(original);
     };
     let mut inputs = Inputs::new();
-    for (index, (param, reg)) in params.iter().zip(registers).enumerate() {
+    let mut stored = List::new();
+    let mut all_carriers_available = true;
+    let mut registers = registers;
+    for (index, param) in params.iter().enumerate() {
+        let reg = registers.next().flatten();
         let Some(signature @ TypeRef::Function { .. }) = param else {
             continue;
         };
-        let Some(reg) = reg else { continue };
+        let Some(reg) = reg else {
+            all_carriers_available = false;
+            continue;
+        };
         let Some(producer) = ctx.callable_producer(reg) else {
+            stored.push((reg, signature));
             continue;
         };
         // A proven capture-free formation also has a complete lifecycle.
         // Unowned captured carriers never receive a CallableProducer.
         ctx.require_callable_copy(reg, signature)?;
         inputs.push((Reg(index as u16), entries.borrow_mut().intern(producer)));
+    }
+    // A real internal call can hold a callback read from storage after the
+    // static producer ceased to be visible. Authenticate the owned carrier at
+    // that call and use a private entry. An external call to the original
+    // symbol supplies no such evidence. Unannotated closure calls still need
+    // their original producer's calling convention.
+    if !stored.is_empty() && all_carriers_available && entries.borrow().registry.is_some()
+        && !callee.requires_intrinsic_implementation() && callee.owned_value_parameters
+        && callee.type_params.is_empty() && callee.closure_capture_count.is_none()
+        && callee.instructions.as_ref().is_some_and(|body| !body.is_empty()
+            && !body.iter().any(|op| matches!(op, Instruction::CallClosure { .. })))
+        && stored.iter().all(|(_, signature)| matches!(signature,
+            TypeRef::Function { is_async: false, contexts, .. } if contexts.is_empty() && !signature.is_generic()))
+    {
+        for (reg, signature) in stored {
+            super::instruction::check_owned_callable_argument(ctx, reg, signature)?;
+        }
+        return entries.borrow_mut().private_entry(ctx.get_module(), callee.id, original, inputs, List::new());
     }
     entries
         .borrow_mut()

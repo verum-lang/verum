@@ -2488,6 +2488,11 @@ fn validate_stored_callback(ctx: &FunctionContext<'_, '_>, carrier: PointerValue
     check_stored_contract(ctx, carrier, expected, Some(arguments))
 }
 
+pub(super) fn check_owned_callable_argument(ctx: &FunctionContext<'_, '_>, argument: Reg, expected: &TypeRef) -> Result<()> {
+    let carrier = as_ptr(ctx, ctx.get_register(argument.0)?, "stored_callable_argument")?;
+    check_stored_contract(ctx, carrier, expected, None)
+}
+
 fn check_stored_contract(ctx: &FunctionContext<'_, '_>, carrier: PointerValue<'_>, expected: &TypeRef,
     arguments: Option<&verum_vbc::instruction::RegRange>) -> Result<()> {
     let registry = ctx.callable_entries.and_then(|entries| entries.borrow().registry)

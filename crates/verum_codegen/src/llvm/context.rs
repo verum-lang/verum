@@ -3211,6 +3211,34 @@ impl<'a, 'ctx> FunctionContext<'a, 'ctx> {
         }
     }
 
+    /// Zero a register's runtime slot before running its destructor without
+    /// wiping compile-time type marks (which remain live on sibling fall-through
+    /// basic blocks when `DropTyped` runs on an early-return or unwind edge).
+    pub fn consume_register_slot(&mut self, reg: u16) {
+        if self.register_write_error.is_some() {
+            return;
+        }
+        if self.alloca_mode {
+            if let Some(cell) = self.addressed_scalars.get(&reg).copied() {
+                if let Err(error) = cell.store(self, self.types.i64_type().const_zero().into()) {
+                    self.register_write_error = Some(error);
+                }
+                return;
+            }
+            if let Some(&slot) = self.alloca_registers.get(&reg) {
+                let slot_ty = self
+                    .alloca_register_types
+                    .get(&reg)
+                    .copied()
+                    .unwrap_or_else(|| self.types.i64_type().into());
+                let _ = self.builder.build_store(slot, slot_ty.const_zero());
+            }
+        } else {
+            self.registers
+                .insert(reg, self.types.i64_type().const_zero().into());
+        }
+    }
+
     /// Set a register value.
     /// In alloca mode, stores to the alloca slot; otherwise stores the SSA value directly.
     /// All alloca slots uniformly use i64 type. This ensures that VBC registers reused

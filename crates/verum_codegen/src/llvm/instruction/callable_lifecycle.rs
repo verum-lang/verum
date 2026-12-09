@@ -83,12 +83,12 @@ pub(super) fn release<'ctx>(ctx: &mut FunctionContext<'_, 'ctx>, src: Reg,
     ctx.require_callable_copy(src, expected)?;
     if producer.owned_captures.is_none() {
         // The exact producer has no environment and no owner counter.
-        ctx.set_register(src.0, ctx.types().i64_type().const_zero().into());
+        ctx.consume_register_slot(src.0);
         return Ok(true);
     }
     let module = ctx.vbc_module().or_internal("callable cleanup requires declarations")?;
     let value = ctx.get_register(src.0)?;
-    ctx.set_register(src.0, ctx.types().i64_type().const_zero().into());
+    ctx.consume_register_slot(src.0);
     let mut pending = verum_common::List::from_iter([Work::Release(value, producer)]);
     let mut visits = 0usize;
     while let Some(step) = pending.pop() {

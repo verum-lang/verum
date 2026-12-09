@@ -22,7 +22,9 @@ pub(super) fn lower<'ctx>(
         ctx.unmark_owned_text_register(src.0);
     }
     // Consume before invoking any user code, as in the interpreter.
-    ctx.set_register(src.0, ctx.types().i64_type().const_zero().into());
+    // Use consume_register_slot so early-return/unwind cleanup blocks zero the
+    // runtime slot without wiping compile-time type marks for sibling fall-through blocks.
+    ctx.consume_register_slot(src.0);
     match plan {
         Ok(plan) => emit(ctx, value, &plan),
         Err(reason) if !ty.is_generic() => Err(LlvmLoweringError::UnprovenOwnedDestruction(reason)),

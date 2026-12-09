@@ -1,0 +1,18 @@
+module stored_argument;
+
+type Slot is { action: fn(Int) -> Int, alternate: fn(Bool) -> Int };
+
+fn increment(n: Int) -> Int { n + 1 }
+fn alternate(flag: Bool) -> Int { if flag { 31 } else { 42 } }
+fn apply(action: fn(Int) -> Int, n: Int) -> Int { action(n) }
+fn from_slot(slot: &Slot, n: Int) -> Int { apply(slot.action, n) }
+
+fn probe_calls() -> Int {
+    if apply(increment, 8) != 9 { return 11; }
+    let delta = 3;
+    let slot = Slot { action: move |n: Int| n + delta, alternate };
+    if from_slot(&slot, 17) != 20 { return 12; }
+    from_slot(&slot, 70)
+}
+
+fn main() -> Int { probe_calls() }
