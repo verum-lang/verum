@@ -6946,7 +6946,12 @@ impl TypeChecker {
 
     /// Bind the selected callable's complete contract to both spellings.
     fn bind_imported_callable(&mut self, local: &str, scheme: TypeScheme, key: Text) {
-        if self.insert_fn_scheme_guarded(local, scheme.clone()) {
+        // Always register the qualified declaring key: a bare-slot guard
+        // protecting polymorphic builtins (`print`, `pow`, `sqrt`, ...) from
+        // downgrade must never drop the declaring module's qualified binding,
+        // which `mount_authoritative_fn_scheme` and qualified calls read.
+        self.ctx.env.insert_value(key.clone(), scheme.clone());
+        if self.insert_fn_scheme_guarded(local, scheme) {
             let local = Text::from(local);
             if let Some(&required) = self.function_required_params.get(&key) {
                 self.function_required_params.insert(local.clone(), required);
@@ -6957,8 +6962,9 @@ impl TypeChecker {
             if let Some(levels) = self.function_param_classifications.get(&key).cloned() {
                 self.function_param_classifications.insert(local.clone(), levels);
             }
-            self.ctx.env.insert_value(key.clone(), scheme);
             self.record_mount_binding(&local, &key);
+        } else if self.glob_imports_in_progress.is_empty() && self.explicit_imports.contains(local) {
+            self.record_mount_binding(local, &key);
         }
     }
 

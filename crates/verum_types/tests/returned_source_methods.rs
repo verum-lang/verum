@@ -1663,29 +1663,46 @@ fn module_alias_mount_does_not_hijack_explicit_numeric_mount() {
     let modules = [
         (
             "demo.intrinsics_float",
-            "public fn pow<T>(x: T, y: T) -> T { x }",
+            r#"
+                public fn pow<T>(x: T, y: T) -> T { x }
+                public fn sqrt<T>(x: T) -> T { x }
+                public fn cos<T>(x: T) -> T { x }
+            "#,
         ),
         (
             "demo.elementary",
-            "public fn pow(x: Float, y: Float) -> Float { x * y }",
+            r#"
+                public fn pow(x: Float, y: Float) -> Float { x * y }
+                public fn sqrt(x: Float) -> Float { x }
+                public fn cos(x: Float) -> Float { x }
+            "#,
         ),
     ];
+    // Mirrors `core/math/tensor.vr`: module alias of generic float intrinsics,
+    // explicit mounts of concrete scalar `sqrt`/`cos`/`pow`, and same-module
+    // generic `sqrt`/`cos` aliases for a wrapper type.
     let source = r#"
         mount demo.intrinsics_float as float_intrinsics;
+        mount demo.elementary.{sqrt, cos};
         mount demo.elementary.{pow};
+        public type Wrapper<T> is { value: T };
+        public fn sqrt<T>(x: &Wrapper<T>) -> Wrapper<T> { Wrapper { value: x.value } }
+        public fn cos<T>(x: &Wrapper<T>) -> Wrapper<T> { Wrapper { value: x.value } }
         fn compute(a: Float, b: Float) -> Float {
-            pow(a, b)
+            pow(sqrt(a), cos(b))
         }
     "#;
     let (mut checker, errors) = check_with_checker(source, &modules);
     assert!(errors.is_empty(), "{errors:?}");
     let bindings = checker.take_resolved_mount_bindings();
-    assert_ne!(
-        bindings.get(&Text::from("pow")).map(Text::as_str),
-        Some("demo.intrinsics_float.pow"),
-        "module alias mount leaked demo.intrinsics_float.pow into explicit pow binding: {bindings:?}"
-    );
-    // Negative control: explicitly mounting demo.intrinsics_float.{pow} DOES bind it.
+    for name in ["pow", "sqrt", "cos"] {
+        assert_eq!(
+            bindings.get(&Text::from(name)).map(Text::as_str),
+            Some(format!("demo.elementary.{name}").as_str()),
+            "explicit mount of '{name}' must bind to demo.elementary.{name}, got: {bindings:?}"
+        );
+    }
+    // Negative control 1: explicitly mounting demo.intrinsics_float.{pow} DOES bind it.
     let explicit_intrinsics = r#"
         mount demo.intrinsics_float.{pow};
         fn compute(a: Float, b: Float) -> Float {
@@ -1700,5 +1717,21 @@ fn module_alias_mount_does_not_hijack_explicit_numeric_mount() {
             .get(&Text::from("pow"))
             .map(Text::as_str),
         Some("demo.intrinsics_float.pow"),
+    );
+    // Negative control 2: explicit scalar `sqrt` rejects non-Float arguments
+    // rather than silently falling back to the polymorphic intrinsic or Wrapper fn.
+    let wrong_arg = r#"
+        mount demo.intrinsics_float as float_intrinsics;
+        mount demo.elementary.{sqrt};
+        public type Wrapper<T> is { value: T };
+        public fn sqrt<T>(x: &Wrapper<T>) -> Wrapper<T> { Wrapper { value: x.value } }
+        fn bad(flag: Bool) -> Float {
+            sqrt(flag)
+        }
+    "#;
+    let (_, bad_errors) = check_with_checker(wrong_arg, &modules);
+    assert!(
+        !bad_errors.is_empty(),
+        "explicit scalar sqrt must reject Bool argument"
     );
 }
