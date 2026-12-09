@@ -105,20 +105,127 @@ fn validate_implementation_method_ids(module: &VbcModule) -> Result<verum_common
 /// Executable ABI entries are not all module-level source declarations. These
 /// roles are explicit producer carriers; linkage names and format versions
 /// cannot establish that a missing source header had no call obligations.
-fn validate_callable_publication_authority(module: &VbcModule) -> Result<(), Text> {
+/// Returns the set of validated non-declaration executable helper IDs that
+/// must stay in the runtime archive without being published into `CoreMetadata`.
+fn validate_callable_publication_authority(
+    module: &VbcModule,
+) -> Result<verum_common::Set<u32>, Text> {
+    use verum_vbc::instruction::Instruction;
+
+    let global_ctors: verum_common::Set<u32> =
+        module.global_ctors.iter().map(|(id, _)| id.0).collect();
+
+    // Scan module bytecode once to classify internal `Spawn` / `GenCreate`
+    // synthetic helper targets and reject any function also reached by an
+    // ordinary direct call or closure constructor.
+    let mut spawn_targets: verum_common::Map<u32, Option<usize>> = verum_common::Map::new();
+    let mut gen_targets: verum_common::Map<u32, Option<usize>> = verum_common::Map::new();
+    let mut direct_call_targets: verum_common::Set<u32> = verum_common::Set::new();
+    let record_arity =
+        |map: &mut verum_common::Map<u32, Option<usize>>, id: u32, arity: usize| {
+            map.entry(id)
+                .and_modify(|slot| {
+                    if *slot != Some(arity) {
+                        *slot = None;
+                    }
+                })
+                .or_insert(Some(arity));
+        };
+    for function in &module.functions {
+        let decoded;
+        let instrs = if let Some(body) = function.instructions.as_deref() {
+            body
+        } else if function.bytecode_length == 0 {
+            &[]
+        } else {
+            let end = function
+                .bytecode_offset
+                .checked_add(function.bytecode_length)
+                .ok_or_else(|| Text::from("function bytecode range overflows"))?;
+            let bytes = module
+                .bytecode
+                .get(function.bytecode_offset as usize..end as usize)
+                .ok_or_else(|| Text::from("function bytecode range out of bounds"))?;
+            decoded = verum_vbc::bytecode::decode_instructions(bytes)
+                .map_err(|err| Text::from(format!("failed to decode function bytecode: {err}")))?;
+            decoded.as_slice()
+        };
+        for instr in instrs {
+            match instr {
+                Instruction::Spawn { func_id, args, .. } => {
+                    record_arity(&mut spawn_targets, *func_id, usize::from(args.count));
+                }
+                Instruction::GenCreate { func_id, args, .. } => {
+                    record_arity(&mut gen_targets, *func_id, usize::from(args.count));
+                }
+                Instruction::Call { func_id, .. }
+                | Instruction::TailCall { func_id, .. }
+                | Instruction::CallG { func_id, .. }
+                | Instruction::NewClosure { func_id, .. } => {
+                    direct_call_targets.insert(*func_id);
+                }
+                Instruction::ProvideContextMethods { methods, .. } => {
+                    for target in methods {
+                        direct_call_targets.insert(target.0);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut non_exported_helpers = verum_common::Set::new();
     for function in &module.functions {
         let has_source = function.source_signature.is_some();
         let has_identity = function.declaration_identity.is_some();
         let is_closure = function.closure_capture_count.is_some();
+        let is_global_ctor = global_ctors.contains(&function.id.0);
+        let is_spawn_helper = !has_source
+            && !has_identity
+            && !is_closure
+            && !function.is_const
+            && !function.is_generator
+            && function.parent_type.is_none()
+            && function.type_params.is_empty()
+            && !direct_call_targets.contains(&function.id.0)
+            && spawn_targets.get(&function.id.0) == Some(&Some(function.params.len()));
+        let is_gen_helper = !has_source
+            && !has_identity
+            && !is_closure
+            && !function.is_const
+            && function.is_generator
+            && function.parent_type.is_none()
+            && function.type_params.is_empty()
+            && !direct_call_targets.contains(&function.id.0)
+            && gen_targets.get(&function.id.0) == Some(&Some(function.params.len()));
         let valid = if function.is_const {
             // Value initializers are registered as values, never callable
             // schemes. Generic value domains still need a source carrier.
-            !has_source && !has_identity && !is_closure
+            !has_source && !has_identity && !is_closure && !is_global_ctor
                 && function.params.is_empty() && function.type_params.is_empty()
         } else if is_closure {
             // The generated closure ABI has an environment parameter. Its
             // body stays executable but is not a module source export.
-            !has_source && !has_identity && !function.params.is_empty()
+            !has_source && !has_identity && !is_global_ctor && !function.params.is_empty()
+        } else if is_global_ctor {
+            // Static cell initializers run before `main` via `global_ctors`;
+            // they are runtime startup entries, never module-callable exports.
+            let ok = !has_source
+                && !has_identity
+                && !direct_call_targets.contains(&function.id.0)
+                && function.parent_type.is_none()
+                && function.params.is_empty()
+                && function.type_params.is_empty();
+            if ok {
+                non_exported_helpers.insert(function.id.0);
+            }
+            ok
+        } else if is_spawn_helper || is_gen_helper {
+            // Internal bodies materialized exclusively for `spawn { ... }` or
+            // generator comprehension expressions stay executable without
+            // publishing a module-level declaration.
+            non_exported_helpers.insert(function.id.0);
+            true
         } else {
             has_source && has_identity
         };
@@ -129,7 +236,7 @@ fn validate_callable_publication_authority(module: &VbcModule) -> Result<(), Tex
             ).into());
         }
     }
-    Ok(())
+    Ok(non_exported_helpers)
 }
 
 fn validate_projection_metadata_carriers(module: &VbcModule) -> Result<(), Text> {
@@ -361,7 +468,7 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
             }
         }
         verum_vbc::callable_identity::validate_module(&module)?;
-        validate_callable_publication_authority(&module)?;
+        let non_exported_helpers = validate_callable_publication_authority(&module)?;
         let open_methods = validate_implementation_method_ids(&module)?;
         for function in &module.functions {
             if let Some(signature) = &function.source_signature {
@@ -439,7 +546,15 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
                 archive_type_names.insert(t.id.0, Some(n.to_string()));
             }
         }
-        register_module_metadata(&module, &entry.name, &mut meta, &mut declarations, &mut implementations, &open_methods);
+        register_module_metadata(
+            &module,
+            &entry.name,
+            &mut meta,
+            &mut declarations,
+            &mut implementations,
+            &open_methods,
+            &non_exported_helpers,
+        );
     }
     meta.implementations = implementations.into_iter().collect();
     reconcile_type_declarations(&mut meta, &declarations);
@@ -693,6 +808,7 @@ fn register_module_metadata(
     declarations: &mut std::collections::BTreeMap<Text, TypeDescriptor>,
     implementations: &mut IndexSet<ImplementationDescriptor>,
     open_methods: &verum_common::Set<u32>,
+    non_exported_helpers: &verum_common::Set<u32>,
 ) {
     let type_id_to_name: HashMap<u32, String> = module
         .types
@@ -1458,7 +1574,9 @@ fn register_module_metadata(
     for fn_desc in &module.functions {
         // The implementation telescope publishes its generic member. No
         // nominal type or module-level declaration owns this executable slot.
-        if open_methods.contains(&fn_desc.id.0) { continue; }
+        if open_methods.contains(&fn_desc.id.0) || non_exported_helpers.contains(&fn_desc.id.0) {
+            continue;
+        }
         if fn_desc.closure_capture_count.is_some() {
             // Generated closure bodies have no module-level declaration. The
             // validated role does not remove them from the executable archive.

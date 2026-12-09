@@ -20369,7 +20369,12 @@ impl VbcCodegen {
         if let Some(ref rt) = return_type_name {
             descriptor.return_type_name = Some(StringId(self.intern_string(rt)));
         }
-        let proof_signature = FunctionDecl {
+        descriptor.visibility = if matches!(visibility, verum_ast::Visibility::Public) {
+            crate::types::Visibility::Public
+        } else {
+            crate::types::Visibility::Private
+        };
+        let mut proof_signature = FunctionDecl {
             visibility: visibility.clone(),
             is_async: false,
             is_meta: false,
@@ -20397,9 +20402,41 @@ impl VbcCodegen {
             body: verum_common::Maybe::None,
             span,
         };
-        let mut declared_descriptor = descriptor.clone();
-        declared_descriptor.source_signature = Some(proof_signature);
-        self.declared_callable_descriptors.insert(id, declared_descriptor);
+        // Proof items either return `true` (proposition) or panic (axiom)
+        // without borrowing, mutating, or invoking any parameter; attach
+        // empty checked evidence wherever publication requires it.
+        if verum_ast::source_signature::needs_checked_receiver_results(&proof_signature) {
+            verum_ast::source_signature::set_checked_receiver_results(&mut proof_signature, &[]);
+        }
+        if verum_ast::source_signature::needs_checked_callable_results(&proof_signature)
+            || verum_ast::source_signature::needs_pure_callable_results(&proof_signature)
+        {
+            verum_ast::source_signature::set_checked_callable_results(&mut proof_signature, &[]);
+        }
+        if verum_ast::source_signature::needs_checked_consumed_results(&proof_signature) {
+            verum_ast::source_signature::set_checked_consumed_results(&mut proof_signature, &[]);
+            verum_ast::source_signature::set_checked_borrowed_parameter_results(&mut proof_signature, &[]);
+        }
+        if !verum_ast::source_signature::borrowed_callback_parameters(&proof_signature).is_empty() {
+            verum_ast::source_signature::set_checked_borrowed_callback_results(&mut proof_signature, &[]);
+        }
+        if verum_ast::source_signature::needs_checked_consumed_results(&proof_signature)
+            || verum_ast::source_signature::needs_checked_slot_applications(&proof_signature)
+        {
+            verum_ast::source_signature::set_checked_consumed_applications(&mut proof_signature, &[]);
+        }
+        if !verum_ast::source_signature::result_mutator_parameters(&proof_signature).is_empty() {
+            verum_ast::source_signature::set_checked_receiver_writes(
+                &mut proof_signature,
+                verum_ast::source_signature::ReceiverWriteContract::default(),
+            );
+        }
+        descriptor.declaration_identity = Some(crate::module::CallableDeclarationIdentity {
+            source_name: StringId(self.intern_string(decl_ident.name.as_str())),
+            lexical_parent: self.current_source_callable_parent,
+        });
+        descriptor.source_signature = Some(proof_signature);
+        self.declared_callable_descriptors.insert(id, descriptor.clone());
         let vbc_func = VbcFunction::new(descriptor, instructions);
         self.push_function_dedup(vbc_func);
         Ok(())

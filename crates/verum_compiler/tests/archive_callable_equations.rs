@@ -2568,6 +2568,203 @@ fn borrowed_protocol_method_with_a_generic_callable_publishes() {
     }
 }
 
+#[test]
+fn non_declaration_static_init_spawn_and_proof_items_publish_and_preserve_controls() {
+    let source = r#"
+        module archive.equalities;
+        static mut REGISTRY: Int = 7;
+        public fn launch(seed: Int) -> Int {
+            let _ = spawn { seed + 1 };
+            seed
+        }
+        public theorem trivial(x: Int) -> Bool proof by auto;
+        public axiom apply_ax<A, B>(f: fn(A) -> B, x: &A) -> B;
+    "#;
+    let ast = parse(source);
+    let mut generator = VbcCodegen::with_config(CodegenConfig::new(OWNER));
+    let raw = generator.compile_module(&ast).expect("compile static + spawn + proof module");
+    let bytes = verum_vbc::serialize::serialize_module(&raw).unwrap();
+    let module = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+
+    let ctor_id = module
+        .global_ctors
+        .first()
+        .map(|(id, _)| *id)
+        .expect("static initializer in global_ctors");
+    let ctor_name = module
+        .get_string(module.get_function(ctor_id).unwrap().name)
+        .unwrap()
+        .to_string();
+    let spawn_fn = module
+        .functions
+        .iter()
+        .find(|f| {
+            module
+                .get_string(f.name)
+                .is_some_and(|n| n.contains("$spawn$"))
+        })
+        .expect("spawn helper function");
+    let spawn_name = module.get_string(spawn_fn.name).unwrap().to_string();
+
+    let metadata = publish(&module).unwrap_or_else(|e| panic!("expected valid publication: {e}"));
+    // Neither startup initializers nor spawn helpers may leak into CoreMetadata.
+    assert!(
+        metadata
+            .functions
+            .values()
+            .all(|f| f.name.as_str() != ctor_name && f.name.as_str() != spawn_name),
+        "internal helpers leaked into metadata"
+    );
+
+    // Negative control 1: removing a static initializer from global_ctors
+    // strips its explicit non-declaration role and must be rejected.
+    let mut missing_ctor_role = module.clone();
+    missing_ctor_role.global_ctors.clear();
+    assert!(
+        publish(&missing_ctor_role)
+            .unwrap_err()
+            .contains("declaration-owned source signature"),
+        "orphan __tls_init without global_ctors role must be rejected"
+    );
+
+    // Negative control 2: forging a global_ctor role on a parameterized
+    // declaration after stripping its source header must be rejected.
+    let mut forged_ctor = module.clone();
+    let launch_id = forged_ctor
+        .functions
+        .iter_mut()
+        .find(|f| {
+            f.source_signature
+                .as_ref()
+                .is_some_and(|s| s.name.name == "launch")
+        })
+        .map(|f| {
+            f.source_signature = None;
+            f.declaration_identity = None;
+            f.id
+        })
+        .unwrap();
+    forged_ctor.global_ctors.push((launch_id, 65535));
+    assert!(
+        publish(&forged_ctor)
+            .unwrap_err()
+            .contains("declaration-owned source signature"),
+        "forged global_ctor on parameterized fn must be rejected"
+    );
+}
+
+#[test]
+fn every_stdlib_proof_item_produces_valid_published_source_signature() {
+    use verum_ast::ItemKind;
+    use verum_ast::decl::FunctionDecl;
+    use verum_ast::source_signature;
+
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../core");
+    let mut stack = vec![root];
+    let mut checked = 0usize;
+    let mut failures = Vec::new();
+    while let Some(dir) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if path.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            if path.extension().and_then(|e| e.to_str()) != Some("vr") {
+                continue;
+            }
+            let Ok(text) = std::fs::read_to_string(&path) else { continue };
+            let Ok(module) =
+                verum_fast_parser::FastParser::new().parse_module_str(&text, verum_ast::FileId::new(0))
+            else {
+                continue;
+            };
+            for item in &module.items {
+                let (name, visibility, generics, params, return_type, span) = match &item.kind {
+                    ItemKind::Theorem(t) | ItemKind::Lemma(t) | ItemKind::Corollary(t) => (
+                        &t.name,
+                        &t.visibility,
+                        &t.generics,
+                        &t.params,
+                        t.return_type.as_ref(),
+                        t.span,
+                    ),
+                    ItemKind::Axiom(a) => (
+                        &a.name,
+                        &a.visibility,
+                        &a.generics,
+                        &a.params,
+                        a.return_type.as_ref(),
+                        a.span,
+                    ),
+                    _ => continue,
+                };
+                checked += 1;
+                let mut sig = FunctionDecl {
+                    visibility: visibility.clone(),
+                    is_async: false,
+                    is_meta: false,
+                    stage_level: 0,
+                    is_pure: false,
+                    is_generator: false,
+                    is_cofix: false,
+                    is_unsafe: false,
+                    is_transparent: false,
+                    extern_abi: verum_common::Maybe::None,
+                    is_variadic: false,
+                    name: name.clone(),
+                    generics: generics.clone(),
+                    params: params.clone(),
+                    return_type: return_type.cloned().into(),
+                    throws_clause: verum_common::Maybe::None,
+                    std_attr: verum_common::Maybe::None,
+                    contexts: verum_common::List::new(),
+                    generic_where_clause: verum_common::Maybe::None,
+                    meta_where_clause: verum_common::Maybe::None,
+                    decreases: verum_common::List::new(),
+                    requires: verum_common::List::new(),
+                    ensures: verum_common::List::new(),
+                    attributes: verum_common::List::new(),
+                    body: verum_common::Maybe::None,
+                    span,
+                };
+                if source_signature::needs_checked_receiver_results(&sig) {
+                    source_signature::set_checked_receiver_results(&mut sig, &[]);
+                }
+                if source_signature::needs_checked_callable_results(&sig)
+                    || source_signature::needs_pure_callable_results(&sig)
+                {
+                    source_signature::set_checked_callable_results(&mut sig, &[]);
+                }
+                if source_signature::needs_checked_consumed_results(&sig) {
+                    source_signature::set_checked_consumed_results(&mut sig, &[]);
+                    source_signature::set_checked_borrowed_parameter_results(&mut sig, &[]);
+                }
+                if !source_signature::borrowed_callback_parameters(&sig).is_empty() {
+                    source_signature::set_checked_borrowed_callback_results(&mut sig, &[]);
+                }
+                if source_signature::needs_checked_consumed_results(&sig)
+                    || source_signature::needs_checked_slot_applications(&sig)
+                {
+                    source_signature::set_checked_consumed_applications(&mut sig, &[]);
+                }
+                if !source_signature::result_mutator_parameters(&sig).is_empty() {
+                    source_signature::set_checked_receiver_writes(
+                        &mut sig,
+                        source_signature::ReceiverWriteContract::default(),
+                    );
+                }
+                if let Err(err) = source_signature::validate_published_source_signature(&sig, false) {
+                    failures.push(format!("{}:{}: {err}", path.display(), name.name));
+                }
+            }
+        }
+    }
+    assert!(checked > 500, "expected >500 stdlib proof items, checked {checked}");
+    assert!(failures.is_empty(), "proof signature validation failures ({}/{}):\n{}", failures.len(), checked, failures.join("\n"));
+}
+
 #[path = "fixtures/named_callable_inputs.rs"]
 mod named_callable_inputs;
 
