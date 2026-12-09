@@ -14136,13 +14136,26 @@ impl VbcCodegen {
         }
 
         // ──────────────────────────────────────────────────────────
-        // `value.into()` uses the declared target's `from(value)` method.
-        // Ordinary call lowering supplies the same generic witnesses and
-        // argument handling as the explicit spelling.
+        // `value.into()` uses the declared target's `from(value)` method for
+        // concrete receivers whose target conversion has a retained declaration.
+        // Generic, projected, and dynamic receivers (e.g. `N: Into<Text>`) must
+        // keep protocol dispatch through `Into.into` instead of hijacking to an
+        // unrelated concrete `Target.from`.
         if method.name.as_str() == "into" && args.is_empty()
+            && !self.source_expression_declaration(receiver, None, 0).is_some_and(|ty| {
+                matches!(
+                    crate::receiver_methods::pointee(&ty),
+                    crate::types::TypeRef::Generic(_)
+                        | crate::types::TypeRef::AssociatedProjection { .. }
+                        | crate::types::TypeRef::Dynamic(_)
+                )
+            })
             && let Some(target) = self.ctx.current_return_type_name.as_deref()
             && let Some(key) = self.registered_receiver_method(target, "from")
             && let Some(conversion) = self.ctx.lookup_qualified_function(&key).cloned()
+            && (!self.ctx.registers.emits_owned_parameter_calls
+                || conversion.external_intrinsic().is_some()
+                || self.declared_callable_descriptors.contains_key(&conversion.id))
         {
             let arguments = std::iter::once(receiver.clone()).collect();
             return self.compile_static_method_call(&conversion, &arguments, type_args);

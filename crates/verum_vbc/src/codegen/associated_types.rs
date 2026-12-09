@@ -208,10 +208,412 @@ impl VbcCodegen {
     pub(super) fn selected_protocol_implementation_member(
         &self, actual: &TypeRef, protocol: TypeId, protocol_arguments: &[TypeRef], member: &str,
     ) -> Option<TypeRef> {
+        let mut visited = Set::new();
+        self.selected_protocol_implementation_member_bounded(
+            actual, protocol, protocol_arguments, member, 0, &mut visited,
+        )
+    }
+
+    fn selected_protocol_implementation_member_bounded(
+        &self,
+        actual: &TypeRef,
+        protocol: TypeId,
+        protocol_arguments: &[TypeRef],
+        member: &str,
+        depth: usize,
+        visited: &mut Set<(TypeRef, TypeId, Vec<TypeRef>)>,
+    ) -> Option<TypeRef> {
+        if depth >= 8 {
+            return None;
+        }
         match self.implementation_evidence(actual, protocol, protocol_arguments, Some(member))?.1 {
             ImplementationEvidence::Known(value) => Some(value),
-            ImplementationEvidence::UnconditionalHead | ImplementationEvidence::Conditional { .. } => None,
+            ImplementationEvidence::UnconditionalHead => None,
+            ImplementationEvidence::Conditional { source, target, carried } => {
+                let key = (actual.clone(), protocol, protocol_arguments.to_vec());
+                if !visited.insert(key.clone()) {
+                    return None;
+                }
+                let result = self
+                    .prove_conditional_implementation_premises(
+                        &source,
+                        actual,
+                        protocol,
+                        protocol_arguments,
+                        depth + 1,
+                        visited,
+                    )
+                    .and_then(|bindings| {
+                        let value = bindings.apply(&target).ok()?;
+                        if !self.declared_type_in_scope(&value)
+                            || carried.is_some_and(|other| other != value)
+                        {
+                            return None;
+                        }
+                        Some(value)
+                    });
+                visited.remove(&key);
+                result
+            }
         }
+    }
+
+    fn prove_conditional_implementation_premises(
+        &self,
+        source: &verum_ast::source_implementation::AssociatedImplementationSource,
+        actual: &TypeRef,
+        protocol: TypeId,
+        protocol_arguments: &[TypeRef],
+        depth: usize,
+        visited: &mut Set<(TypeRef, TypeId, Vec<TypeRef>)>,
+    ) -> Option<TypeSubstitution> {
+        use super::{
+            formal_parameters::DeclarationTypeScope,
+            source_substitution::SourceTypeSubstitution,
+        };
+        use crate::{mono::match_declared_types, types::TypeParamId};
+        use verum_ast::{
+            decl::ImplKind,
+            ty::{GenericArg, GenericParamKind, TypeBoundKind, WherePredicateKind},
+        };
+
+        if depth >= 8 {
+            return None;
+        }
+        let id = actual.base_type_id()?;
+        let implementation = source.declaration().ok()?;
+        if implementation.specialize_attr.is_some() || implementation.meta_where_clause.is_some() {
+            return None;
+        }
+        let ImplKind::Protocol {
+            protocol: path,
+            protocol_args,
+            for_type,
+        } = &implementation.kind
+        else {
+            return None;
+        };
+        if self.nominal_type_id_in_scope(&Self::format_type_path(path), source.origin_module())
+            != Some(protocol)
+        {
+            return None;
+        }
+        let mut names = Vec::new();
+        for parameter in &implementation.generics {
+            match &parameter.kind {
+                GenericParamKind::Type { name, .. } => {
+                    if names.len() >= usize::from(u16::MAX) {
+                        return None;
+                    }
+                    names.push(name.name.to_string());
+                }
+                GenericParamKind::Lifetime { .. } => {}
+                _ => return None,
+            }
+        }
+        let parameters = self.impl_generic_scope_for_owner(Some(id), &names);
+        if parameters.len() != names.len() {
+            return None;
+        }
+        let ids: List<_> = parameters.values().copied().map(TypeParamId).collect();
+        let empty = SourceTypeSubstitution::default();
+        let lexical = DeclarationTypeScope {
+            owner: source.origin_module(),
+            substitution: &empty,
+            receiver: None,
+        };
+        let head = self.semantic_formal_type_in_declaration(
+            for_type,
+            &parameters,
+            &ids,
+            &Default::default(),
+            &lexical,
+        )?;
+        let mut bindings = TypeSubstitution::empty();
+        if !match_declared_types(&head, actual, &mut bindings)
+            || bindings.apply(&head).ok()?.ne(actual)
+        {
+            return None;
+        }
+        let receiver = super::ImplReceiverWitness {
+            ty: head,
+            semantic: true,
+        };
+        let lexical = DeclarationTypeScope {
+            receiver: Some(&receiver),
+            ..lexical
+        };
+        let mut declared_arguments = List::new();
+        for argument in protocol_args {
+            let argument = argument.type_for_declared_slot()?;
+            let declared = self.semantic_formal_type_in_declaration(
+                &argument,
+                &parameters,
+                &ids,
+                &Default::default(),
+                &lexical,
+            )?;
+            declared_arguments.push(declared);
+        }
+        let declared_arguments = self
+            .complete_nominal_arguments(
+                protocol,
+                declared_arguments.into(),
+                implementation.span,
+                &[],
+                Some(actual),
+            )
+            .ok()?;
+        if declared_arguments.len() != protocol_arguments.len()
+            || !declared_arguments
+                .iter()
+                .zip(protocol_arguments)
+                .all(|(pattern, expected)| {
+                    match_declared_types(pattern, expected, &mut bindings)
+                        && bindings.apply(pattern).ok().as_ref() == Some(expected)
+                })
+        {
+            return None;
+        }
+        if ids.iter().any(|param| bindings.get(*param).is_none()) {
+            return None;
+        }
+
+        let mut obligations = Vec::new();
+        for parameter in &implementation.generics {
+            if let GenericParamKind::Type { name, bounds, .. } = &parameter.kind {
+                let param_id = TypeParamId(*parameters.get(name.name.as_str())?);
+                let subject = TypeRef::Generic(param_id);
+                for bound in bounds {
+                    obligations.push((subject.clone(), bound));
+                }
+            }
+        }
+        if let Some(clause) = &implementation.generic_where_clause {
+            for predicate in &clause.predicates {
+                let WherePredicateKind::Type { ty, bounds } = &predicate.kind else {
+                    return None;
+                };
+                let subject = self.semantic_formal_type_in_declaration(
+                    ty,
+                    &parameters,
+                    &ids,
+                    &Default::default(),
+                    &lexical,
+                )?;
+                for bound in bounds {
+                    obligations.push((subject.clone(), bound));
+                }
+            }
+        }
+
+        for (formal_subject, bound) in obligations {
+            let instantiated = bindings.apply(&formal_subject).ok()?;
+            let subject = self.body_declaration_type(&instantiated)?;
+            match &bound.kind {
+                TypeBoundKind::Protocol(bound_path) => {
+                    let bound_proto = self.nominal_type_id_in_scope(
+                        &Self::format_type_path(bound_path),
+                        source.origin_module(),
+                    )?;
+                    let bound_args = self
+                        .complete_nominal_arguments(
+                            bound_proto,
+                            Vec::new(),
+                            bound_path.span,
+                            &[],
+                            Some(&subject),
+                        )
+                        .ok()?;
+                    if !self.satisfies_protocol_obligation_pure(
+                        &subject,
+                        bound_proto,
+                        &bound_args,
+                        &[],
+                        depth,
+                        visited,
+                    ) {
+                        return None;
+                    }
+                }
+                TypeBoundKind::GenericProtocol(ty) => {
+                    let (bound_path, bound_generic_args) =
+                        Self::protocol_application_parts(ty).ok()?;
+                    let bound_proto = self.nominal_type_id_in_scope(
+                        &Self::format_type_path(bound_path),
+                        source.origin_module(),
+                    )?;
+                    let mut pos_args = Vec::new();
+                    let mut assocs = Vec::new();
+                    for arg in bound_generic_args {
+                        match arg {
+                            GenericArg::Binding(binding) => {
+                                let rhs_formal = self.semantic_formal_type_in_declaration(
+                                    &binding.ty,
+                                    &parameters,
+                                    &ids,
+                                    &Default::default(),
+                                    &lexical,
+                                )?;
+                                let rhs = bindings.apply(&rhs_formal).ok()?;
+                                assocs.push((binding.name.name.as_str(), rhs));
+                            }
+                            _ => {
+                                let slot_ty = arg.type_for_declared_slot()?;
+                                let formal_arg = self.semantic_formal_type_in_declaration(
+                                    &slot_ty,
+                                    &parameters,
+                                    &ids,
+                                    &Default::default(),
+                                    &lexical,
+                                )?;
+                                pos_args.push(bindings.apply(&formal_arg).ok()?);
+                            }
+                        }
+                    }
+                    let bound_args = self
+                        .complete_nominal_arguments(
+                            bound_proto,
+                            pos_args,
+                            ty.span,
+                            &[],
+                            Some(&subject),
+                        )
+                        .ok()?;
+                    if !self.satisfies_protocol_obligation_pure(
+                        &subject,
+                        bound_proto,
+                        &bound_args,
+                        &assocs,
+                        depth,
+                        visited,
+                    ) {
+                        return None;
+                    }
+                }
+                TypeBoundKind::Equality(rhs) => {
+                    let rhs_formal = self.semantic_formal_type_in_declaration(
+                        rhs,
+                        &parameters,
+                        &ids,
+                        &Default::default(),
+                        &lexical,
+                    )?;
+                    let rhs_actual = self.body_declaration_type(&bindings.apply(&rhs_formal).ok()?)?;
+                    if subject != rhs_actual {
+                        return None;
+                    }
+                }
+                _ => return None,
+            }
+        }
+        Some(bindings)
+    }
+
+    fn satisfies_protocol_obligation_pure(
+        &self,
+        subject: &TypeRef,
+        protocol: TypeId,
+        args: &[TypeRef],
+        assocs: &[(&str, TypeRef)],
+        depth: usize,
+        visited: &mut Set<(TypeRef, TypeId, Vec<TypeRef>)>,
+    ) -> bool {
+        if depth >= 8 {
+            return false;
+        }
+        let key = (subject.clone(), protocol, args.to_vec());
+        if !visited.insert(key.clone()) {
+            return false;
+        }
+        let application = if args.is_empty() {
+            TypeRef::Concrete(protocol)
+        } else {
+            TypeRef::instantiated(protocol, args.iter().cloned())
+        };
+        let proved = 'proof: {
+            if let Some(bounds) = self.receiver_protocol_bounds(subject) {
+                for bound in bounds {
+                    let Some(hierarchy) =
+                        self.protocol_hierarchy(List::from_iter([bound]), Some(subject))
+                    else {
+                        continue;
+                    };
+                    if !hierarchy.iter().any(|entry| entry.application == application) {
+                        continue;
+                    }
+                    let assocs_ok = assocs.iter().all(|(member, expected)| {
+                        self.declared_bound_associated_target(subject, &application, member)
+                            .as_ref()
+                            == Some(expected)
+                    });
+                    if assocs_ok {
+                        break 'proof true;
+                    }
+                }
+            }
+            if matches!(
+                self.implementation_evidence(subject, protocol, args, None),
+                Some((_, ImplementationEvidence::UnconditionalHead))
+            ) {
+                let assocs_ok = assocs.iter().all(|(member, expected)| {
+                    self.selected_protocol_implementation_member_bounded(
+                        subject,
+                        protocol,
+                        args,
+                        member,
+                        depth + 1,
+                        visited,
+                    )
+                    .as_ref()
+                        == Some(expected)
+                });
+                if assocs_ok {
+                    break 'proof true;
+                }
+            }
+            if let Some(owner) = subject.base_type_id().and_then(|id| self.type_by_id(id)) {
+                for row in owner
+                    .protocols
+                    .iter()
+                    .filter(|row| TypeId(row.protocol.0) == protocol)
+                {
+                    let Some(cond_source) = row.source_implementation.as_ref() else {
+                        continue;
+                    };
+                    if self
+                        .prove_conditional_implementation_premises(
+                            cond_source,
+                            subject,
+                            protocol,
+                            args,
+                            depth + 1,
+                            visited,
+                        )
+                        .is_some()
+                    {
+                        let assocs_ok = assocs.iter().all(|(member, expected)| {
+                            self.selected_protocol_implementation_member_bounded(
+                                subject,
+                                protocol,
+                                args,
+                                member,
+                                depth + 1,
+                                visited,
+                            )
+                            .as_ref()
+                                == Some(expected)
+                        });
+                        if assocs_ok {
+                            break 'proof true;
+                        }
+                    }
+                }
+            }
+            false
+        };
+        visited.remove(&key);
+        proved
     }
 
     /// Inference may expose the carried equation before emission proves the

@@ -5736,3 +5736,325 @@ public fn touch(x: ReadyFuture<Int>) -> ReadyFuture<Int> {
         "expected InvalidSourceSignature on tampered trigger scope, got: {err}"
     );
 }
+
+#[test]
+fn unimported_blanket_derived_protocol_skips_conditional_default_materialization() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+
+    let provider_src = source(
+        r#"
+module core.async_stream_sim;
+
+public type Marker is protocol {};
+
+public type Stream is protocol {
+    type Item;
+    fn poll_next(&mut self) -> Maybe<Self.Item>;
+};
+
+public type StreamExt is protocol extends Stream {
+    fn tag_marked(&self) -> Int
+    where Self.Item: Marker
+    {
+        1
+    }
+};
+
+implement<S: Stream> StreamExt for S {}
+"#,
+    );
+    let mut provider_cg = VbcCodegen::with_config(CodegenConfig::new("core.async_stream_sim"));
+    provider_cg
+        .collect_owned_unit_declarations(&[("core.async_stream_sim", &provider_src)])
+        .expect("collect stream provider");
+    provider_cg
+        .compile_owned_unit_items(&[("core.async_stream_sim", &provider_src)], ItemFailurePolicy::Strict)
+        .expect("compile stream provider");
+    let provider_protocols = provider_cg.export_protocols();
+    let provider_blankets = provider_cg.blanket_impls().to_vec();
+    let provider_mod = provider_cg
+        .finalize_module_from_state()
+        .expect("finalize stream provider");
+
+    // Consumer imports `Stream` ONLY (omitting `StreamExt`), while global
+    // protocol declarations and blankets carry `StreamExt` from `core.async_stream_sim`.
+    let consumer_src = source(
+        r#"
+module core.term_event_sim;
+
+mount core.async_stream_sim.Stream;
+
+public type EventStream is { done: Bool };
+
+implement Stream for EventStream {
+    type Item = Int;
+    fn poll_next(&mut self) -> Maybe<Int> {
+        Maybe.None
+    }
+}
+
+public fn check() -> Int { 7 }
+"#,
+    );
+    let mut consumer_cg = VbcCodegen::with_config(CodegenConfig::new("core.term_event_sim"));
+    consumer_cg.import_protocol_declarations(&provider_protocols);
+    consumer_cg.import_blanket_impls(&provider_blankets);
+    consumer_cg
+        .import_bootstrap_nominal_dependencies(&[&consumer_src], &[&provider_mod])
+        .expect("import Stream");
+    consumer_cg
+        .collect_owned_unit_declarations(&[("core.term_event_sim", &consumer_src)])
+        .expect("unimported blanket derived protocol StreamExt must not fail conditional default materialization");
+    consumer_cg
+        .compile_owned_unit_items(&[("core.term_event_sim", &consumer_src)], ItemFailurePolicy::Strict)
+        .expect("compile consumer");
+    consumer_cg
+        .compile_default_methods_with_policy(ItemFailurePolicy::Strict)
+        .expect("compile consumer defaults");
+    consumer_cg.finalize_module_from_state().expect("finalize consumer");
+}
+
+#[test]
+fn generic_into_receiver_preserves_protocol_dispatch_instead_of_hijacking_target_from() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let base_src = source(
+        r#"
+module core.base_into_sim;
+
+public type From<T> is protocol {
+    fn from(value: T) -> Self;
+};
+
+public type Into<T> is protocol {
+    fn into(self) -> T;
+};
+
+public type Opt<T> is Empty | Present(T);
+
+implement<T> From<T> for Opt<T> {
+    fn from(value: T) -> Opt<T> {
+        Opt.Present(value)
+    }
+}
+"#,
+    );
+    let mut base_cg = VbcCodegen::with_config(CodegenConfig::new("core.base_into_sim"));
+    base_cg
+        .collect_owned_unit_declarations(&[("core.base_into_sim", &base_src)])
+        .expect("collect base_into_sim");
+    base_cg
+        .compile_owned_unit_items(&[("core.base_into_sim", &base_src)], ItemFailurePolicy::Strict)
+        .expect("compile base_into_sim");
+    let base_exports = base_cg
+        .export_function_view()
+        .into_iter()
+        .map(|(k, v)| (k.into_string(), v.clone()))
+        .collect::<std::collections::HashMap<_, _>>();
+    let base_protocols = base_cg.export_protocols();
+    let base_mod = base_cg
+        .finalize_module_from_state()
+        .expect("finalize base_into_sim");
+
+    let runtime_src = source(
+        r#"
+module core.runtime_sim;
+
+mount core.base_into_sim.{Into, Opt};
+
+public type Config is { label: Opt<Int> };
+
+implement Config {
+    public fn new() -> Self {
+        Self { label: Opt.Empty }
+    }
+
+    public fn with_label<N: Into<Int>>(mut self, value: N) -> Self {
+        self.label = Opt.Present(value.into());
+        self
+    }
+}
+
+public type Code is { raw: Int };
+
+implement Into<Int> for Code {
+    fn into(self) -> Int {
+        self.raw + 10
+    }
+}
+
+public fn run_generic_into() -> Int {
+    let cfg = Config.new().with_label(Code { raw: 32 });
+    match cfg.label {
+        Opt.Present(v) => v,
+        Opt.Empty => -1,
+    }
+}
+"#,
+    );
+    let mut runtime_cg = VbcCodegen::with_config(CodegenConfig::new("core.runtime_sim"));
+    runtime_cg.import_functions(&base_exports);
+    runtime_cg.import_protocol_declarations(&base_protocols);
+    runtime_cg
+        .import_bootstrap_nominal_dependencies(&[&runtime_src], &[&base_mod])
+        .expect("import base_into_sim");
+    runtime_cg
+        .collect_owned_unit_declarations(&[("core.runtime_sim", &runtime_src)])
+        .expect("collect runtime_sim");
+    runtime_cg
+        .compile_owned_unit_items(&[("core.runtime_sim", &runtime_src)], ItemFailurePolicy::Strict)
+        .expect("generic N: Into<Int> receiver must dispatch via Into.into rather than hijacking Opt.from");
+    let module = Arc::new(
+        runtime_cg
+            .finalize_module_from_state()
+            .expect("finalize runtime_sim"),
+    );
+    let fid = module
+        .find_function_by_name("core.runtime_sim.run_generic_into")
+        .expect("run_generic_into");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    assert_eq!(vm.execute_function(fid).unwrap().try_as_i64(), Some(42));
+}
+
+#[test]
+fn conditional_protocol_associated_output_proves_satisfied_premise_and_rejects_unsatisfied() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let ok_src = source(
+        r#"
+module core.shell_sim;
+
+public type Future is protocol {
+    type Output;
+    fn poll(&mut self) -> Self.Output;
+};
+
+public type ProcessCancellation is protocol {
+    fn code(&self) -> Int;
+};
+
+public type JobCancellation is { tag: Int };
+
+implement ProcessCancellation for JobCancellation {
+    fn code(&self) -> Int { self.tag }
+}
+
+public type ProcessFuture<C> is { cancel: C };
+
+implement<C: ProcessCancellation> Future for ProcessFuture<C> {
+    type Output = Int;
+    fn poll(&mut self) -> Int { self.cancel.code() }
+}
+
+public fn drive<T, F: Future<Output = T>>(mut future: F) -> T {
+    future.poll()
+}
+
+public fn run_spawn() -> Int {
+    let p = ProcessFuture { cancel: JobCancellation { tag: 99 } };
+    drive<Int, ProcessFuture<JobCancellation>>(p)
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.shell_sim"));
+    cg.collect_owned_unit_declarations(&[("core.shell_sim", &ok_src)])
+        .expect("collect shell_sim");
+    cg.compile_owned_unit_items(&[("core.shell_sim", &ok_src)], ItemFailurePolicy::Strict)
+        .expect("satisfied conditional premise JobCancellation: ProcessCancellation must prove ProcessFuture.Output = Int");
+    let module = Arc::new(cg.finalize_module_from_state().expect("finalize shell_sim"));
+    let fid = module
+        .find_function_by_name("core.shell_sim.run_spawn")
+        .expect("run_spawn");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    assert_eq!(vm.execute_function(fid).unwrap().try_as_i64(), Some(99));
+
+    // Negative control 1: FakeCancel does NOT implement ProcessCancellation -> must fail closed.
+    let bad_premise_src = source(
+        r#"
+module core.shell_bad_premise;
+
+public type Future is protocol {
+    type Output;
+    fn poll(&mut self) -> Self.Output;
+};
+
+public type ProcessCancellation is protocol {
+    fn code(&self) -> Int;
+};
+
+public type FakeCancel is { tag: Int };
+
+public type ProcessFuture<C> is { cancel: C };
+
+implement<C: ProcessCancellation> Future for ProcessFuture<C> {
+    type Output = Int;
+    fn poll(&mut self) -> Int { self.cancel.code() }
+}
+
+public fn drive<T, F: Future<Output = T>>(mut future: F) -> T {
+    future.poll()
+}
+
+public fn bad_spawn() -> Int {
+    let p = ProcessFuture { cancel: FakeCancel { tag: 1 } };
+    drive<Int, ProcessFuture<FakeCancel>>(p)
+}
+"#,
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("core.shell_bad_premise"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("core.shell_bad_premise", &bad_premise_src)])
+        .expect("collect bad_premise");
+    bad_cg
+        .compile_owned_unit_items(&[("core.shell_bad_premise", &bad_premise_src)], ItemFailurePolicy::Strict)
+        .expect_err("unsatisfied conditional premise FakeCancel: ProcessCancellation must fail closed");
+
+    // Negative control 2: wrong explicit Output type `Bool` vs declared `Output = Int` must fail closed.
+    let bad_output_src = source(
+        r#"
+module core.shell_bad_output;
+
+public type Future is protocol {
+    type Output;
+    fn poll(&mut self) -> Self.Output;
+};
+
+public type ProcessCancellation is protocol {
+    fn code(&self) -> Int;
+};
+
+public type JobCancellation is { tag: Int };
+
+implement ProcessCancellation for JobCancellation {
+    fn code(&self) -> Int { self.tag }
+}
+
+public type ProcessFuture<C> is { cancel: C };
+
+implement<C: ProcessCancellation> Future for ProcessFuture<C> {
+    type Output = Int;
+    fn poll(&mut self) -> Int { self.cancel.code() }
+}
+
+public fn drive<T, F: Future<Output = T>>(mut future: F) -> T {
+    future.poll()
+}
+
+public fn bad_spawn() -> Bool {
+    let p = ProcessFuture { cancel: JobCancellation { tag: 1 } };
+    drive<Bool, ProcessFuture<JobCancellation>>(p)
+}
+"#,
+    );
+    let mut bad_out_cg = VbcCodegen::with_config(CodegenConfig::new("core.shell_bad_output"));
+    bad_out_cg
+        .collect_owned_unit_declarations(&[("core.shell_bad_output", &bad_output_src)])
+        .expect("collect bad_output");
+    bad_out_cg
+        .compile_owned_unit_items(&[("core.shell_bad_output", &bad_output_src)], ItemFailurePolicy::Strict)
+        .expect_err("conflicting associated output Bool vs Int must fail closed");
+}

@@ -586,7 +586,7 @@ impl VbcCodegen {
 
     /// Walk outward from the generic subject. Each projected member can use
     /// only the requirements of its own declaration in the proven hierarchy.
-    fn receiver_protocol_bounds(&self, receiver: &TypeRef) -> Maybe<List<BoundProtocol>> {
+    pub(super) fn receiver_protocol_bounds(&self, receiver: &TypeRef) -> Maybe<List<BoundProtocol>> {
         let mut projections = List::new();
         let mut root = receiver;
         while let TypeRef::AssociatedProjection { base, .. } = root {

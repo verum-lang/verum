@@ -3694,6 +3694,9 @@ impl VbcCodegen {
                     blanket.source_module.clone(), blanket_substitution.clone(), Some(receiver.clone()),
                     |cg| cg.resolve_protocol_application(protocol, protocol_args, &HashMap::new(), &declared_ids, &blanket.declaration.generics, &receiver),
                 )?;
+                if derived.protocol.is_none() {
+                    continue;
+                }
                 // T0623: monomorphise the blanket impl's OWN BODY onto this
                 // concrete implementor.  The loop further down replays only
                 // the DERIVED PROTOCOL's default bodies, and `overrides`
