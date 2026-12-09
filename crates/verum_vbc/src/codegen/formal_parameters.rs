@@ -361,9 +361,39 @@ impl VbcCodegen {
         Ok(ty)
     }
 
-    /// A refinement restricts admissible values without changing how its
-    /// declared base is transferred or destroyed. This witness is used only
-    /// by the ownership boundary, never as the parameter's semantic type.
+    /// Storage carrier for a non-refined dependent/cubical/universe parameter
+    /// (e.g. `cm: IsContrMap<A, B>(f)` -> `IsContrMap<A, B>`, `p: HottPath<A>(a, b)`
+    /// -> `Unit`, `s: (a: A, B(a))` -> `(A, B)`). Explicitly rejects refinement
+    /// predicates so refined bindings keep `declaration_type = None`.
+    pub(super) fn dependent_parameter_carrier(
+        &self,
+        function: &super::FunctionInfo,
+        index: usize,
+    ) -> Option<TypeRef> {
+        use verum_ast::TypeKind;
+        let descriptor = self
+            .declared_callable_descriptors
+            .get(&function.id)
+            .or_else(|| {
+                self.functions
+                    .iter()
+                    .find(|body| body.descriptor.id == function.id)
+                    .map(|body| &body.descriptor)
+            })?;
+        let signature = descriptor.source_signature.as_ref()?;
+        let FunctionParamKind::Regular { ty, .. } = &signature.params.get(index)?.kind
+            else { return None; };
+        if matches!(ty.kind, TypeKind::Pointer { .. } | TypeKind::VolatilePointer { .. }) {
+            return None;
+        }
+        self.storage_only_formal_type_with_mode(function, descriptor, signature, ty, false)
+    }
+
+    /// A refinement, universe level, cubical path/glue primitive, or dependent
+    /// type application restricts or indexes values without changing how its
+    /// declared storage carrier is transferred or destroyed. This witness is
+    /// used only by the ownership and handoff boundary, never published as the
+    /// parameter's semantic type.
     pub(super) fn refined_parameter_carrier(
         &self,
         function: &super::FunctionInfo,
@@ -382,9 +412,514 @@ impl VbcCodegen {
         let signature = descriptor.source_signature.as_ref()?;
         let FunctionParamKind::Regular { ty, .. } = &signature.params.get(index)?.kind
             else { return None; };
-        if !matches!(ty.kind, TypeKind::Refined { .. }) { return None; }
-        let carrier = Self::parameter_storage_base(ty).ok()?;
-        self.retained_formal_type(function, descriptor, signature, carrier)
+        // Raw pointers keep their dedicated `ParameterOwnership::RawAddress` path.
+        if matches!(ty.kind, TypeKind::Pointer { .. } | TypeKind::VolatilePointer { .. }) {
+            return None;
+        }
+        self.storage_only_formal_type_with_mode(function, descriptor, signature, ty, true)
+    }
+
+    /// Storage carrier for a non-refined dependent/cubical/universe return type
+    /// (e.g. `refl<A>(x: A) -> HottPath<A>(x, x)` -> `Unit`, or
+    /// `fiber<A, B>(...) -> Fiber<A, B>(f, b)` -> `Fiber<A, B>`).
+    /// Explicitly rejects any refinement predicate so refined values can never
+    /// silently bind generic type parameters.
+    pub(super) fn dependent_return_carrier(
+        &self,
+        function: &super::FunctionInfo,
+    ) -> Option<TypeRef> {
+        let descriptor = self
+            .declared_callable_descriptors
+            .get(&function.id)
+            .or_else(|| {
+                self.functions
+                    .iter()
+                    .find(|body| body.descriptor.id == function.id)
+                    .map(|body| &body.descriptor)
+            })?;
+        let signature = descriptor.source_signature.as_ref()?;
+        let ty = signature.return_type.as_ref()?;
+        self.storage_only_formal_type_with_mode(function, descriptor, signature, ty, false)
+    }
+
+    fn type_ends_in_universe(mut ty: &verum_ast::Type) -> bool {
+        use verum_ast::TypeKind;
+        for _ in 0..64 {
+            match &ty.kind {
+                TypeKind::Universe { .. } => return true,
+                TypeKind::Refined { base, .. }
+                | TypeKind::PureCallable(base)
+                | TypeKind::CallableInput { domain: base, .. } => ty = base,
+                TypeKind::Function { return_type, .. }
+                | TypeKind::Rank2Function { return_type, .. } => ty = return_type,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn valid_universe_level(
+        level: &verum_ast::ty::UniverseLevelExpr,
+        levels: &std::collections::HashSet<String>,
+        depth: usize,
+    ) -> bool {
+        use verum_ast::ty::UniverseLevelExpr;
+        if depth > 64 {
+            return false;
+        }
+        match level {
+            UniverseLevelExpr::Concrete(_) => true,
+            UniverseLevelExpr::Variable(ident) => levels.contains(ident.name.as_str()),
+            UniverseLevelExpr::Max(a, b) => {
+                Self::valid_universe_level(a, levels, depth + 1)
+                    && Self::valid_universe_level(b, levels, depth + 1)
+            }
+            UniverseLevelExpr::Succ(inner) => Self::valid_universe_level(inner, levels, depth + 1),
+        }
+    }
+
+    /// Resolve a storage-only carrier for formal types containing refinements,
+    /// universe levels, cubical path/glue markers, value-indexed nominal types,
+    /// or dependent type-family applications. Every referenced nominal type,
+    /// generic slot, universe level, and dependent index arity is verified
+    /// against the declaring signature.
+    pub(super) fn storage_only_formal_type_with_mode(
+        &self,
+        function: &super::FunctionInfo,
+        descriptor: &crate::module::FunctionDescriptor,
+        signature: &FunctionDecl,
+        ty: &verum_ast::Type,
+        allow_refinements: bool,
+    ) -> Option<TypeRef> {
+        use verum_ast::ty::{GenericArg, GenericParamKind, TypeKind};
+        let roster = self.callable_generic_roster(function)?;
+        let scope: std::collections::HashMap<String, u16> = roster
+            .iter()
+            .filter_map(|parameter| Some((parameter.name.clone(), parameter.witness_slot?.0)))
+            .collect();
+        let owner = match descriptor.origin_module {
+            Some(id) => self.ctx.strings.get(id.0 as usize)?.as_str(),
+            None => self.config.module_name.as_str(),
+        };
+        let receiver = descriptor.source_receiver.as_ref().map(|ty| {
+            super::ImplReceiverWitness { ty: ty.clone(), semantic: true }
+        });
+        let declaration = DeclarationTypeScope {
+            owner,
+            substitution: &Default::default(),
+            receiver: receiver.as_ref(),
+        };
+        let values = Self::source_value_binders(signature);
+        let mut levels = std::collections::HashSet::new();
+        let mut type_family_values = std::collections::HashSet::new();
+        for param in &signature.generics {
+            match &param.kind {
+                GenericParamKind::Level { name } => {
+                    levels.insert(name.name.to_string());
+                }
+                GenericParamKind::HigherKinded { name, .. }
+                | GenericParamKind::KindAnnotated { name, .. } => {
+                    if !scope.contains_key(name.name.as_str()) {
+                        type_family_values.insert(name.name.to_string());
+                    }
+                }
+                GenericParamKind::Const { name, ty }
+                | GenericParamKind::Meta { name, ty, .. }
+                    if Self::type_ends_in_universe(ty) =>
+                {
+                    type_family_values.insert(name.name.to_string());
+                }
+                _ => {}
+            }
+        }
+        for param in &signature.params {
+            if let FunctionParamKind::Regular { pattern, ty, .. } = &param.kind
+                && let verum_ast::PatternKind::Ident { name, .. } = &pattern.kind
+                && Self::type_ends_in_universe(ty)
+            {
+                type_family_values.insert(name.name.to_string());
+            }
+        }
+
+        fn resolve_generic_args(
+            cg: &VbcCodegen,
+            args: &[GenericArg],
+            scope: &std::collections::HashMap<String, u16>,
+            declared_ids: &[TypeParamId],
+            values: &std::collections::HashSet<String>,
+            levels: &std::collections::HashSet<String>,
+            type_family_values: &std::collections::HashSet<String>,
+            declaration: &DeclarationTypeScope<'_>,
+            depth: usize,
+            budget: &mut usize,
+            binders: u32,
+            allow_refinements: bool,
+        ) -> Option<Vec<TypeRef>> {
+            let mut out = Vec::with_capacity(args.len());
+            for arg in args {
+                match arg {
+                    GenericArg::Type(inner) => {
+                        out.push(lower(
+                            cg, inner, scope, declared_ids, values, levels,
+                            type_family_values, declaration, depth + 1, budget, binders,
+                            allow_refinements,
+                        )?);
+                    }
+                    GenericArg::Const(expr) => {
+                        let receiver = declaration.receiver.map(|r| &r.ty);
+                        let resolved = declaration
+                            .substitution
+                            .elaborate(scope, receiver, |s, val_scope| val_scope.argument(expr, s))
+                            .ok()?;
+                        out.push(resolved);
+                    }
+                    GenericArg::Lifetime(_) => {}
+                    _ => return None,
+                }
+            }
+            Some(out)
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn lower(
+            cg: &VbcCodegen,
+            ty: &verum_ast::Type,
+            scope: &std::collections::HashMap<String, u16>,
+            declared_ids: &[TypeParamId],
+            values: &std::collections::HashSet<String>,
+            levels: &std::collections::HashSet<String>,
+            type_family_values: &std::collections::HashSet<String>,
+            declaration: &DeclarationTypeScope<'_>,
+            depth: usize,
+            budget: &mut usize,
+            binders: u32,
+            allow_refinements: bool,
+        ) -> Option<TypeRef> {
+            if depth > 64 || *budget == 0 {
+                return None;
+            }
+            *budget -= 1;
+            if binders == 0
+                && let Some(semantic) = cg.semantic_formal_type_in_declaration(
+                    ty, scope, declared_ids, values, declaration,
+                )
+            {
+                return Some(semantic);
+            }
+            match &ty.kind {
+                TypeKind::Int => Some(TypeRef::Concrete(TypeId::INT)),
+                TypeKind::Float => Some(TypeRef::Concrete(TypeId::FLOAT)),
+                TypeKind::Bool => Some(TypeRef::Concrete(TypeId::BOOL)),
+                TypeKind::Text => Some(TypeRef::Concrete(TypeId::TEXT)),
+                TypeKind::Char => Some(TypeRef::Concrete(TypeId::CHAR)),
+                TypeKind::Unit => Some(TypeRef::Concrete(TypeId::UNIT)),
+                TypeKind::Never => Some(TypeRef::Concrete(TypeId::NEVER)),
+                TypeKind::Refined { base, predicate } => {
+                    let is_unpredicated_sigma = predicate.binding.is_some()
+                        && matches!(
+                            &predicate.expr.kind,
+                            verum_ast::ExprKind::Literal(lit)
+                                if matches!(lit.kind, verum_ast::literal::LiteralKind::Bool(true))
+                        );
+                    if !allow_refinements && !is_unpredicated_sigma {
+                        return None;
+                    }
+                    let target = if allow_refinements {
+                        VbcCodegen::parameter_storage_base(ty).ok()?
+                    } else {
+                        base.as_ref()
+                    };
+                    lower(
+                        cg, target, scope, declared_ids, values, levels,
+                        type_family_values, declaration, depth + 1, budget, binders,
+                        allow_refinements,
+                    )
+                }
+                TypeKind::PureCallable(domain) | TypeKind::CallableInput { domain, .. } => lower(
+                    cg, domain, scope, declared_ids, values, levels,
+                    type_family_values, declaration, depth + 1, budget, binders,
+                    allow_refinements,
+                ),
+                TypeKind::Universe { level } => level
+                    .as_ref()
+                    .is_none_or(|l| VbcCodegen::valid_universe_level(l, levels, 0))
+                    .then_some(TypeRef::Concrete(TypeId::UNIT)),
+                TypeKind::PathType { carrier, .. } => {
+                    lower(
+                        cg, carrier, scope, declared_ids, values, levels,
+                        type_family_values, declaration, depth + 1, budget, binders,
+                        allow_refinements,
+                    )?;
+                    Some(TypeRef::Concrete(TypeId::UNIT))
+                }
+                TypeKind::DependentApp { carrier, value_args } => {
+                    if let TypeKind::Path(path) = &carrier.kind
+                        && path.is_single()
+                    {
+                        let name = path.to_string();
+                        if let Some(&id) = scope.get(&name)
+                            && !values.contains(&name)
+                        {
+                            let index = u32::from(id);
+                            if index < binders
+                                || declared_ids.contains(&TypeParamId((index - binders) as u16))
+                            {
+                                return Some(TypeRef::Generic(TypeParamId(id)));
+                            }
+                            return None;
+                        }
+                        if type_family_values.contains(&name) {
+                            return Some(TypeRef::Concrete(TypeId::UNIT));
+                        }
+                    }
+                    let (base_ty, generic_args): (&verum_ast::Type, &[GenericArg]) =
+                        match &carrier.kind {
+                            TypeKind::Path(_) => (carrier.as_ref(), &[]),
+                            TypeKind::Generic { base, args } => (base.as_ref(), args.as_slice()),
+                            _ => return None,
+                        };
+                    let TypeKind::Path(base_path) = &base_ty.kind else {
+                        return None;
+                    };
+                    if !cg.nominal_path_is_declared_in_scope(base_ty, declaration.owner) {
+                        return None;
+                    }
+                    let base_name = base_path.to_string().replace("::", ".");
+                    let base_id = cg.nominal_type_id_in_scope(&base_name, declaration.owner)?;
+                    if base_id == TypeId::PTR || base_id == TypeId::RESERVED {
+                        return None;
+                    }
+                    let desc = cg.type_by_id(base_id)?;
+                    let source_decl = desc.source_declaration.as_ref()?;
+                    if source_decl.value_params.len() != value_args.len() {
+                        return None;
+                    }
+                    let arg_refs = resolve_generic_args(
+                        cg, generic_args, scope, declared_ids, values, levels,
+                        type_family_values, declaration, depth, budget, binders,
+                        allow_refinements,
+                    )?;
+                    let receiver = declaration.receiver.map(|r| &r.ty);
+                    let arg_refs = cg
+                        .complete_nominal_arguments(base_id, arg_refs, ty.span, &[], receiver)
+                        .ok()?;
+                    if matches!(
+                        &source_decl.body,
+                        verum_ast::TypeDeclBody::Alias(target)
+                            if verum_ast::ty::CubicalTypePrimitive::of_target(target).is_some()
+                    ) {
+                        return Some(TypeRef::Concrete(TypeId::UNIT));
+                    }
+                    if matches!(
+                        desc.kind,
+                        crate::types::TypeKind::Record
+                            | crate::types::TypeKind::Sum
+                            | crate::types::TypeKind::Newtype
+                    ) {
+                        return Some(if arg_refs.is_empty() {
+                            TypeRef::Concrete(base_id)
+                        } else {
+                            TypeRef::Instantiated {
+                                base: base_id,
+                                args: arg_refs,
+                            }
+                        });
+                    }
+                    None
+                }
+                TypeKind::Generic { base, args } => {
+                    let TypeKind::Path(base_path) = &base.kind else {
+                        return None;
+                    };
+                    if !cg.nominal_path_is_declared_in_scope(base, declaration.owner) {
+                        return None;
+                    }
+                    let base_name = base_path.to_string().replace("::", ".");
+                    let base_id = cg.nominal_type_id_in_scope(&base_name, declaration.owner)?;
+                    if base_id == TypeId::PTR || base_id == TypeId::RESERVED {
+                        return None;
+                    }
+                    let arg_refs = resolve_generic_args(
+                        cg, args.as_slice(), scope, declared_ids, values, levels,
+                        type_family_values, declaration, depth, budget, binders,
+                        allow_refinements,
+                    )?;
+                    let receiver = declaration.receiver.map(|r| &r.ty);
+                    let arg_refs = cg
+                        .complete_nominal_arguments(base_id, arg_refs, ty.span, &[], receiver)
+                        .ok()?;
+                    Some(if arg_refs.is_empty() {
+                        TypeRef::Concrete(base_id)
+                    } else {
+                        TypeRef::Instantiated {
+                            base: base_id,
+                            args: arg_refs,
+                        }
+                    })
+                }
+                TypeKind::Tuple(parts) => {
+                    if parts.is_empty() {
+                        return Some(TypeRef::Concrete(TypeId::UNIT));
+                    }
+                    let mut out = Vec::with_capacity(parts.len());
+                    for part in parts {
+                        out.push(lower(
+                            cg, part, scope, declared_ids, values, levels,
+                            type_family_values, declaration, depth + 1, budget, binders,
+                            allow_refinements,
+                        )?);
+                    }
+                    Some(TypeRef::Tuple(out))
+                }
+                TypeKind::Reference { inner, mutable } => Some(TypeRef::Reference {
+                    inner: Box::new(lower(
+                        cg, inner, scope, declared_ids, values, levels,
+                        type_family_values, declaration, depth + 1, budget, binders,
+                        allow_refinements,
+                    )?),
+                    tier: CbgrTier::Tier0,
+                    mutability: if *mutable { Mutability::Mutable } else { Mutability::Immutable },
+                }),
+                TypeKind::CheckedReference { inner, mutable } => Some(TypeRef::Reference {
+                    inner: Box::new(lower(
+                        cg, inner, scope, declared_ids, values, levels,
+                        type_family_values, declaration, depth + 1, budget, binders,
+                        allow_refinements,
+                    )?),
+                    tier: CbgrTier::Tier1,
+                    mutability: if *mutable { Mutability::Mutable } else { Mutability::Immutable },
+                }),
+                TypeKind::UnsafeReference { inner, mutable } => Some(TypeRef::Reference {
+                    inner: Box::new(lower(
+                        cg, inner, scope, declared_ids, values, levels,
+                        type_family_values, declaration, depth + 1, budget, binders,
+                        allow_refinements,
+                    )?),
+                    tier: CbgrTier::Tier2,
+                    mutability: if *mutable { Mutability::Mutable } else { Mutability::Immutable },
+                }),
+                TypeKind::Slice(inner) => Some(TypeRef::Slice(Box::new(lower(
+                    cg, inner, scope, declared_ids, values, levels,
+                    type_family_values, declaration, depth + 1, budget, binders,
+                    allow_refinements,
+                )?))),
+                TypeKind::Function {
+                    is_async,
+                    params,
+                    return_type,
+                    contexts,
+                    calling_convention,
+                    ..
+                } => {
+                    if calling_convention.is_some() || !contexts.requirements.is_empty() {
+                        return None;
+                    }
+                    let mut p_refs = Vec::with_capacity(params.len());
+                    for p in params {
+                        p_refs.push(lower(
+                            cg, p, scope, declared_ids, values, levels,
+                            type_family_values, declaration, depth + 1, budget, binders,
+                            allow_refinements,
+                        )?);
+                    }
+                    let ret_ref = lower(
+                        cg, return_type, scope, declared_ids, values, levels,
+                        type_family_values, declaration, depth + 1, budget, binders,
+                        allow_refinements,
+                    )?;
+                    Some(TypeRef::Function {
+                        is_async: *is_async,
+                        params: p_refs,
+                        return_type: Box::new(ret_ref),
+                        contexts: Default::default(),
+                    })
+                }
+                TypeKind::Rank2Function {
+                    is_async,
+                    type_params,
+                    params,
+                    return_type,
+                    contexts,
+                    calling_convention,
+                    where_clause,
+                } => {
+                    if calling_convention.is_some()
+                        || !contexts.requirements.is_empty()
+                        || where_clause
+                            .as_ref()
+                            .is_some_and(|clause| !clause.predicates.is_empty())
+                    {
+                        return None;
+                    }
+                    let (count, inner_scope) =
+                        VbcCodegen::rank2_type_scope(type_params, scope, ty.span).ok()?;
+                    let next_binders = binders.checked_add(u32::from(count))?;
+                    let mut p_refs = Vec::with_capacity(params.len());
+                    for p in params {
+                        p_refs.push(lower(
+                            cg, p, &inner_scope, declared_ids, values, levels,
+                            type_family_values, declaration, depth + 1, budget, next_binders,
+                            allow_refinements,
+                        )?);
+                    }
+                    let ret_ref = lower(
+                        cg, return_type, &inner_scope, declared_ids, values, levels,
+                        type_family_values, declaration, depth + 1, budget, next_binders,
+                        allow_refinements,
+                    )?;
+                    Some(TypeRef::Rank2Function {
+                        is_async: *is_async,
+                        type_param_count: count,
+                        params: p_refs,
+                        return_type: Box::new(ret_ref),
+                        contexts: Default::default(),
+                    })
+                }
+                TypeKind::Path(path) => {
+                    if path.is_single() {
+                        let name = path.to_string();
+                        if let Some(&id) = scope.get(&name)
+                            && !values.contains(&name)
+                        {
+                            let index = u32::from(id);
+                            return (index < binders
+                                || declared_ids.contains(&TypeParamId((index - binders) as u16)))
+                            .then_some(TypeRef::Generic(TypeParamId(id)));
+                        }
+                    }
+                    if !cg.nominal_path_is_declared_in_scope(ty, declaration.owner) {
+                        return None;
+                    }
+                    let resolved = cg
+                        .declaration_signature_type(ty, scope, declaration, &mut |_| None)
+                        .ok()?;
+                    resolved_in_scope(
+                        &resolved,
+                        &mut |id| declared_ids.contains(&id),
+                        depth + 1,
+                        binders,
+                        false,
+                    )
+                    .then_some(resolved)
+                }
+                _ => None,
+            }
+        }
+
+        lower(
+            self,
+            ty,
+            &scope,
+            &function.type_param_ids,
+            &values,
+            &levels,
+            &type_family_values,
+            &declaration,
+            0,
+            &mut 4096,
+            0,
+            allow_refinements,
+        )
     }
 
     /// Concrete storage base for a non-generic refined return type (e.g.

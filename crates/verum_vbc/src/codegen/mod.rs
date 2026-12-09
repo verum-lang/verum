@@ -10647,14 +10647,16 @@ impl VbcCodegen {
             }
             ItemKind::Theorem(thm) | ItemKind::Lemma(thm) | ItemKind::Corollary(thm) => {
                 self.register_proof_declaration(
-                    &thm.name.name, &thm.params, ProofRuntime::Proposition,
+                    &thm.name, &thm.visibility, &thm.generics, &thm.params,
+                    thm.return_type.as_ref(), thm.span, ProofRuntime::Proposition,
                 )?;
             }
             ItemKind::Tactic(_) => {}
             ItemKind::Axiom(ax) => {
                 let result = ax.return_type.as_ref().and_then(|ty| self.extract_type_name(ty));
                 self.register_proof_declaration(
-                    &ax.name.name, &ax.params, ProofRuntime::Axiom(result),
+                    &ax.name, &ax.visibility, &ax.generics, &ax.params,
+                    ax.return_type.as_ref(), ax.span, ProofRuntime::Axiom(result),
                 )?;
             }
             // Catch-all for any future item kinds
@@ -11878,6 +11880,13 @@ impl VbcCodegen {
                 qualified_alias,
             ));
         }
+        self.scoped_count_imports.insert(
+            (
+                verum_common::Text::from(owning_module.unwrap_or_default()),
+                verum_common::Text::from(alias_name),
+            ),
+            func_info.is_const.then(|| func_info.clone()),
+        );
         self.ctx
             .register_function(alias_name.to_string(), func_info);
         // MOUNT-FN-AUTHORITY-1 (T0148): same carried mount intent as
@@ -17654,6 +17663,47 @@ impl VbcCodegen {
                 nominal_defaults,
             );
         }
+        if let TypeKind::DependentApp { carrier, value_args } = &ty.kind {
+            // A value-indexed nominal record/sum/newtype (e.g. `Fiber<A, B>(f, b)`,
+            // `IsContrMap<A, B>(f)`) keeps its real nominal storage layout, while
+            // cubical proof markers (`HottPath`, `Glue`) erase to `Unit` and generic
+            // type-family parameters (`B(a)`) keep their generic slot.
+            if let TypeKind::Path(path) = &carrier.kind
+                && path.segments.len() == 1
+                && let Some(verum_ast::ty::PathSegment::Name(ident)) = path.segments.first()
+                && let Some(&param_idx) = generic_param_map.get(ident.name.as_str())
+                && !values.contains(param_idx)
+            {
+                return Ok(TypeRef::Generic(crate::types::TypeParamId(param_idx)));
+            }
+            let base_ty = match &carrier.kind {
+                TypeKind::Generic { base, .. } => base.as_ref(),
+                _ => carrier.as_ref(),
+            };
+            if let TypeKind::Path(base_path) = &base_ty.kind {
+                let scope_owner = declaration_scope.unwrap_or_else(|| self.lexical_type_scope());
+                let base_name = base_path.to_string().replace("::", ".");
+                if let Some(base_id) = self.nominal_type_id_in_scope(&base_name, scope_owner)
+                    && let Some(desc) = self.type_by_id(base_id)
+                    && desc
+                        .source_declaration
+                        .as_ref()
+                        .is_some_and(|decl| decl.value_params.len() == value_args.len())
+                    && matches!(
+                        desc.kind,
+                        crate::types::TypeKind::Record
+                            | crate::types::TypeKind::Sum
+                            | crate::types::TypeKind::Newtype
+                    )
+                {
+                    return self.resolve_type_ref_in_scope(
+                        carrier, generic_param_map, preserve_refs, declaration_scope,
+                        array_count, self_type, values, nominal_defaults,
+                    );
+                }
+            }
+            return Ok(TypeRef::Concrete(TypeId::UNIT));
+        }
         // Generic instantiation: recurse into args with the same map
         // so nested type-param references (`Result<T, E>` from
         // `type IoResult<T> is Result<T, StreamError>;`) preserve
@@ -18946,7 +18996,8 @@ impl VbcCodegen {
             _ => self
                 .declared_callable_descriptors
                 .get(&func_info.id)
-                .and_then(|descriptor| descriptor.semantic_return.clone()),
+                .and_then(|descriptor| descriptor.semantic_return.clone())
+                .or_else(|| self.dependent_return_carrier(&func_info)),
         };
         // Inner generics of the return type drive variant disambiguation
         // for `Err(InnerVariant(...))` inside `Result<_, E>` returners
@@ -19249,6 +19300,12 @@ impl VbcCodegen {
                     verum_ast::FunctionParamKind::Regular { ty, .. } => Some(ty),
                     _ => None,
                 };
+                if ty.is_none() && let Some(carrier) = self.dependent_parameter_carrier(&func_info, index) {
+                    let discipline = self.value_resource_discipline(&carrier);
+                    self.ctx.registers.value_uses.set_type(reg, carrier.clone(), discipline);
+                    self.establish_parameter_owner(reg, &carrier)?;
+                    continue;
+                }
                 if ty.is_none() && let Some(carrier) = self.refined_parameter_carrier(&func_info, index) {
                     let discipline = self.value_resource_discipline(&carrier);
                     if let Some(fact) = self.ctx.registers.value_uses.active.get_mut(&reg) {
@@ -19259,7 +19316,7 @@ impl VbcCodegen {
                     continue;
                 }
                 let ownership = self.parameter_ownership(ty.as_ref(), written)
-                    .map_err(|error| error.at_source(param.span))?;
+                    .map_err(|error| error.at_source(param.span).with_context(format!("in function {} (parameter '{}')", lookup_name, name)))?;
                 if ownership == value_uses::ParameterOwnership::RawAddress {
                     self.ctx.mark_raw_pointer(reg);
                     continue;
@@ -19271,7 +19328,9 @@ impl VbcCodegen {
                 if owns_parameters { self.establish_parameter_owner(reg, &ty)?; }
             } else if owns_parameters {
                 return Err(CodegenError::unsupported_expr(
-                    "owned parameter requires a complete declaration and binding inventory").at_source(param.span));
+                    "owned parameter requires a complete declaration and binding inventory")
+                    .at_source(param.span)
+                    .with_context(format!("in function {} (parameter '{}')", lookup_name, name)));
             }
         }
 
@@ -20067,11 +20126,18 @@ impl VbcCodegen {
     /// assumption has no implementation that can supply an ordinary value.
     fn register_proof_declaration(
         &mut self,
-        decl_name: &verum_common::Text,
+        decl_ident: &verum_ast::Ident,
+        visibility: &verum_ast::Visibility,
+        generics: &verum_common::List<verum_ast::ty::GenericParam>,
         params: &verum_common::List<verum_ast::decl::FunctionParam>,
+        return_type: Option<&verum_ast::ty::Type>,
+        span: verum_ast::Span,
         proof: ProofRuntime,
     ) -> CodegenResult<()> {
-        let name = decl_name.to_string();
+        use crate::types::{CbgrTier, Mutability};
+        use verum_ast::{FunctionParamKind, ty::TypeKind};
+
+        let name = decl_ident.name.to_string();
         let return_type_name = match &proof {
             ProofRuntime::Proposition => Some("Bool".to_owned()),
             ProofRuntime::Axiom(result) => result.clone(),
@@ -20086,12 +20152,127 @@ impl VbcCodegen {
             })
             .collect();
 
+        // Build the axiom/theorem's own generic scope so its parameters carry
+        // their real declared types (e.g. `Equiv<A, B>`, `&Equiv<A, B>`, `B`)
+        // in `ctx.semantic_fn_params` without fabricating `Unit` for nominal
+        // value parameters (which would poison contextual record typing at call
+        // sites such as `ua(Equiv { ... })`), and without emitting free generic
+        // slots onto the non-generic wire descriptor.
+        let mut proof_generic_scope = std::collections::HashMap::new();
+        let mut proof_generic_ids = Vec::new();
+        for param in generics {
+            let generic_name = match &param.kind {
+                verum_ast::ty::GenericParamKind::Type { name, .. }
+                | verum_ast::ty::GenericParamKind::HigherKinded { name, .. }
+                | verum_ast::ty::GenericParamKind::KindAnnotated { name, .. }
+                | verum_ast::ty::GenericParamKind::Context { name } => Some(name.name.to_string()),
+                _ => None,
+            };
+            if let Some(gname) = generic_name {
+                let slot = proof_generic_ids.len() as u16;
+                proof_generic_scope.insert(gname, slot);
+                proof_generic_ids.push(crate::types::TypeParamId(slot));
+            }
+        }
+        let mut param_carriers: verum_common::List<Option<TypeRef>> =
+            verum_common::List::with_capacity(params.len());
+        let mut descriptor_params: Vec<crate::module::ParamDescriptor> =
+            Vec::with_capacity(params.len());
+        for (i, param) in params.iter().enumerate() {
+            let (carrier, desc_ty) = match &param.kind {
+                FunctionParamKind::Regular { ty, .. } => {
+                    if matches!(ty.kind, TypeKind::Pointer { .. } | TypeKind::VolatilePointer { .. }) {
+                        (None, TypeRef::Concrete(TypeId::PTR))
+                    } else if let Some(semantic) =
+                        self.semantic_formal_type(ty, &proof_generic_scope, &proof_generic_ids)
+                    {
+                        let wire_ty = if semantic.is_generic() {
+                            TypeRef::Concrete(TypeId::UNIT)
+                        } else {
+                            semantic.clone()
+                        };
+                        (Some(semantic), wire_ty)
+                    } else {
+                        match &ty.kind {
+                            TypeKind::Reference { mutable, .. } => {
+                                let tr = TypeRef::Reference {
+                                    inner: Box::new(TypeRef::Concrete(TypeId::UNIT)),
+                                    tier: CbgrTier::Tier0,
+                                    mutability: if *mutable { Mutability::Mutable } else { Mutability::Immutable },
+                                };
+                                (Some(tr.clone()), tr)
+                            }
+                            TypeKind::CheckedReference { mutable, .. } => {
+                                let tr = TypeRef::Reference {
+                                    inner: Box::new(TypeRef::Concrete(TypeId::UNIT)),
+                                    tier: CbgrTier::Tier1,
+                                    mutability: if *mutable { Mutability::Mutable } else { Mutability::Immutable },
+                                };
+                                (Some(tr.clone()), tr)
+                            }
+                            TypeKind::UnsafeReference { mutable, .. } => {
+                                let tr = TypeRef::Reference {
+                                    inner: Box::new(TypeRef::Concrete(TypeId::UNIT)),
+                                    tier: CbgrTier::Tier2,
+                                    mutability: if *mutable { Mutability::Mutable } else { Mutability::Immutable },
+                                };
+                                (Some(tr.clone()), tr)
+                            }
+                            _ => (
+                                Some(TypeRef::Concrete(TypeId::UNIT)),
+                                TypeRef::Concrete(TypeId::UNIT),
+                            ),
+                        }
+                    }
+                }
+                _ => (
+                    Some(TypeRef::Concrete(TypeId::UNIT)),
+                    TypeRef::Concrete(TypeId::UNIT),
+                ),
+            };
+            param_carriers.push(carrier);
+            let pname = &params_with_mutability[i].0;
+            descriptor_params.push(crate::module::ParamDescriptor {
+                name: StringId(self.intern_string(pname)),
+                type_ref: desc_ty,
+                is_mut: params_with_mutability[i].1,
+                default: None,
+                type_name: StringId::EMPTY,
+            });
+        }
+
+        // For non-generic proof/axiom declarations (e.g. `bool_true_neq_false`),
+        // compute a concrete callable signature so function-value uses (such as
+        // `Result.Err(bool_true_neq_false)`) carry exact return/parameter types.
+        let proof_return_ref = match &proof {
+            ProofRuntime::Proposition => Some(TypeRef::Concrete(TypeId::BOOL)),
+            ProofRuntime::Axiom(_) => match return_type {
+                Some(ty) if generics.is_empty() => self
+                    .semantic_formal_type(ty, &Default::default(), &[])
+                    .or_else(|| Some(TypeRef::Concrete(TypeId::UNIT))),
+                _ => Some(TypeRef::Concrete(TypeId::UNIT)),
+            },
+        };
+        let callable_signature = if generics.is_empty()
+            && let Some(ret) = &proof_return_ref
+            && param_carriers.iter().all(Option::is_some)
+        {
+            Some(TypeRef::Function {
+                is_async: false,
+                params: param_carriers.iter().filter_map(Clone::clone).collect(),
+                return_type: Box::new(ret.clone()),
+                contexts: Default::default(),
+            })
+        } else {
+            None
+        };
+
         let id = FunctionId(self.next_func_id);
         self.next_func_id = self.next_func_id.saturating_add(1);
         let info = FunctionInfo {
             has_source_body: false,
             foreign_declaration: None,
-            callable_signature: None,
+            callable_signature: callable_signature.clone(),
             type_param_ids: Vec::new(),
             explicit_type_param_ids: Vec::new(),
             id,
@@ -20101,7 +20282,7 @@ impl VbcCodegen {
             is_async: false,
             is_generator: false,
             contexts: vec![],
-            return_type: None,
+            return_type: proof_return_ref.clone(),
             yield_type: None,
             intrinsic_name: None,
             variant_tag: None,
@@ -20115,15 +20296,13 @@ impl VbcCodegen {
             is_transparent_wrapper: false,
             param_closure_return_type_names: Vec::new(),
         };
-        // Bare + module-qualified mirror keys come from
-        // register_function's own discipline.
-        self.ctx.register_function(name.clone(), info);
 
         let effective_module = self
             .ctx
             .current_source_module
             .as_deref()
-            .unwrap_or(&self.config.module_name);
+            .unwrap_or(&self.config.module_name)
+            .to_owned();
         let descriptor_name = if !effective_module.is_empty()
             && effective_module != "main"
             && !name.contains('.')
@@ -20132,6 +20311,28 @@ impl VbcCodegen {
         } else {
             name.clone()
         };
+
+        // Match register_function's exact scoped + qualified key discipline so
+        // same-module and mounted calls resolve through `scoped_functions` and
+        // qualified module paths without hitting `UndefinedFunction`.
+        self.ctx.register_function(name.clone(), info.clone());
+        if self.nested_function_scope.is_empty() {
+            self.ctx.register_source_function(&name, &info);
+            let owner = self.mount_alias_source_key(&name, self.ctx.current_source_module.as_deref());
+            self.decl_installed_qualified_keys.insert(owner);
+            if !effective_module.is_empty()
+                && effective_module != "main"
+                && !name.contains('.')
+                && !name.contains("::")
+            {
+                let dot_qualified = format!("{effective_module}.{name}");
+                let colon_qualified = effective_module.replace('.', "::") + "::" + &name;
+                self.ctx.register_function(dot_qualified, info.clone());
+                self.ctx.register_function(colon_qualified, info.clone());
+            }
+        }
+        self.ctx.semantic_fn_params.insert(id, param_carriers.clone());
+
         self.ctx.begin_function(&name, &params_with_mutability, None);
         match proof {
             ProofRuntime::Proposition => {
@@ -20150,11 +20351,50 @@ impl VbcCodegen {
         let name_id = StringId(self.intern_string(&descriptor_name));
         let mut descriptor = self.new_fn_descriptor(name_id);
         descriptor.id = id;
+        descriptor.params = descriptor_params.into();
+        if generics.is_empty() {
+            descriptor.semantic_params = Some(param_carriers);
+            descriptor.semantic_return = proof_return_ref.clone();
+        }
+        if let Some(ret) = proof_return_ref {
+            descriptor.return_type = ret;
+        }
         descriptor.register_count = register_count;
         descriptor.locals_count = params_with_mutability.len() as u16;
         if let Some(ref rt) = return_type_name {
             descriptor.return_type_name = Some(StringId(self.intern_string(rt)));
         }
+        let proof_signature = FunctionDecl {
+            visibility: visibility.clone(),
+            is_async: false,
+            is_meta: false,
+            stage_level: 0,
+            is_pure: false,
+            is_generator: false,
+            is_cofix: false,
+            is_unsafe: false,
+            is_transparent: false,
+            extern_abi: verum_common::Maybe::None,
+            is_variadic: false,
+            name: decl_ident.clone(),
+            generics: generics.clone(),
+            params: params.clone(),
+            return_type: return_type.cloned().into(),
+            throws_clause: verum_common::Maybe::None,
+            std_attr: verum_common::Maybe::None,
+            contexts: verum_common::List::new(),
+            generic_where_clause: verum_common::Maybe::None,
+            meta_where_clause: verum_common::Maybe::None,
+            decreases: verum_common::List::new(),
+            requires: verum_common::List::new(),
+            ensures: verum_common::List::new(),
+            attributes: verum_common::List::new(),
+            body: verum_common::Maybe::None,
+            span,
+        };
+        let mut declared_descriptor = descriptor.clone();
+        declared_descriptor.source_signature = Some(proof_signature);
+        self.declared_callable_descriptors.insert(id, declared_descriptor);
         let vbc_func = VbcFunction::new(descriptor, instructions);
         self.push_function_dedup(vbc_func);
         Ok(())

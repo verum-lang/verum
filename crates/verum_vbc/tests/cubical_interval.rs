@@ -92,3 +92,103 @@ fn cubical_instructions_refuse_invalid_coordinates_and_bytecode_operands() {
         assert!(error.to_string().contains(expected), "{error}");
     }
 }
+
+#[test]
+fn real_hott_and_cubical_modules_compile_with_dependent_storage_and_reject_invalid_formals() {
+    use verum_ast::{
+        FileId, ItemKind,
+        source_signature::{PureWriteEvidence, set_pure_write_evidence},
+    };
+    use verum_fast_parser::FastParser;
+    use verum_vbc::codegen::{ItemFailurePolicy, VbcCodegen};
+
+    #[path = "support/selected_stdlib.rs"]
+    mod selected_stdlib;
+
+    let symbols = concat!(
+        "mod.vr prelude\n",
+        "base/mod.vr mount:Heap mount:Clone mount:Copy mount:Result\n",
+        "base/result.vr Result\n",
+        "base/protocols.vr Clone Copy\n",
+        "mem/header.vr HEADER_SIZE GEN_OFFSET EPOCH_CAPS_OFFSET\n",
+        "intrinsics/atomic.vr atomic_load_u32 ORDERING_ACQUIRE\n",
+        "base/memory.vr Heap Heap<T>.as_ref Heap<T>.validate_cbgr Heap<T>.header_generation Heap<T>.current_epoch\n",
+        "math/logic.vr Void absurd\n",
+        "math/hott.vr *\n",
+        "math/cubical.vr *",
+    );
+    let mut units: verum_common::List<_> = symbols
+        .lines()
+        .enumerate()
+        .map(|(index, line)| {
+            let (path, names) = line.split_once(' ').unwrap();
+            let mut unit = selected_stdlib::source_unit(path, names, index);
+            // Mirror verum_types::infer::core stamping of pure-write evidence
+            // on parsed `pure fn` items so wire serialization + validation
+            // also run over the entire compiled hott + cubical image.
+            for item in &mut unit.items {
+                if let ItemKind::Function(func) = &mut item.kind {
+                    let evidence = PureWriteEvidence::supplied(func);
+                    set_pure_write_evidence(func, evidence);
+                }
+            }
+            unit
+        })
+        .collect();
+    let parser = FastParser::new();
+    units.push(
+        parser
+            .parse_module_str("module cubical_smoke; fn main() -> Int { 0 }", FileId::new(100))
+            .unwrap(),
+    );
+    let inputs: verum_common::List<_> = units.iter().collect();
+    let mut codegen = VbcCodegen::new();
+    codegen.initialize();
+    codegen.collect_unit_declarations(&inputs).unwrap();
+    codegen.resolve_pending_imports();
+    codegen
+        .compile_unit_items(&inputs, ItemFailurePolicy::Strict)
+        .unwrap();
+    let mut module = codegen.finalize_module().unwrap();
+    module.resolve_protocol_dispatch();
+    verum_vbc::validate::validate_module(&module).unwrap();
+    for expected in [
+        "core.math.hott.transport",
+        "core.math.hott.fiber",
+        "core.math.hott.equiv_from_contr_map",
+        "core.math.hott.ua_inv",
+        "core.math.hott.propext",
+        "core.math.hott.sigma_path",
+        "core.math.hott.sigma_path_fst",
+        "core.math.cubical.comp",
+        "core.math.cubical.unglue",
+        "core.math.cubical.connection_and",
+        "core.math.cubical.connection_or",
+    ] {
+        assert!(
+            module.find_function_by_name(expected).is_some(),
+            "missing compiled stdlib function `{expected}`"
+        );
+    }
+
+    // Negative controls: undeclared path carrier, undeclared dependent family,
+    // wrong value-arg arity, non-indexed nominal value app, undeclared universe
+    // level, and non-empty fn context must all still refuse.
+    for bad in [
+        "fn bad_path(a: Int, b: Int, p: Path<Undeclared>(a, b)) -> Int { 1 }",
+        "fn bad_app(x: Undeclared(1)) -> Int { 1 }",
+        "type Plain is { v: Int }; fn bad_non_indexed(x: Plain(1)) -> Int { 1 }",
+        "public type Route<A>(a: A, b: A) is @builtin_path; fn bad_arity(p: Route<Int>(1)) -> Int { 1 }",
+        "fn bad_level(t: Type(undeclared_level)) -> Int { 1 }",
+        "context Gate { fn open(); } fn bad_ctx(f: fn(Int) -> Int using [Gate]) -> Int { 1 }",
+    ] {
+        let ast = parser.parse_module_str(bad, FileId::new(9)).unwrap();
+        let err = VbcCodegen::new().compile_module(&ast).unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("owned parameter requires a complete declaration")
+                || msg.contains("unbound or wrong-kind universe binder"),
+            "{bad}: {err}"
+        );
+    }
+}

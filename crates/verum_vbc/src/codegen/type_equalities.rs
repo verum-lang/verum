@@ -127,7 +127,11 @@ impl<'a> Normalizer<'a> {
         let ty = map_children(ty, binders, &mut |child, scope| self.resolve(child, scope, depth + 1))?;
         if matches!(&ty, TypeRef::Concrete(_) | TypeRef::Instantiated { .. })
             && ty.base_type_id().and_then(|id| self.codegen.type_by_id(id))
-                .is_some_and(|declaration| declaration.kind == crate::types::TypeKind::Alias)
+                .is_some_and(|declaration| {
+                    declaration.kind == crate::types::TypeKind::Alias
+                        && !(declaration.alias_target.is_none()
+                            && declaration.alias_storage_target().is_some())
+                })
         {
             let expanded = self.codegen.expand_declared_alias(ty.clone())
                 .ok_or_else(|| invalid("declared type equality requires a complete acyclic alias application"))?;

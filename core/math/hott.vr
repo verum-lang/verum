@@ -629,8 +629,8 @@ public axiom transport_coherence_law<A, B>(
 /// `@framework(hott, ...)` transport roundtrip and coherence laws.
 public fn ua_inv<A, B>(p: HottPath<Type>(A, B)) -> Equiv<A, B> {
     let q = sym_type(p);
-    let fwd = move |a: A| transport(p, a);
-    let bwd = move |b: B| transport(q, b);
+    let fwd = move |a: A| -> B { transport(p, a) };
+    let bwd = move |b: B| -> A { transport(q, b) };
     Equiv {
         forward: fwd,
         backward: bwd,

@@ -561,7 +561,43 @@ impl VbcCodegen {
                 &value,
                 known.then_some(&contextual),
                 depth + 1,
-            );
+            ).or_else(|| {
+                // An uncompiled closure literal cannot supply bindings for open
+                // owner parameters, but once the field's function signature is
+                // already fully bound we can validate its explicit signature
+                // annotations here and defer body checking to `compile_record`.
+                if !known { return None; }
+                let ExprKind::Closure { async_, params, return_type, .. } =
+                    &Self::normalized_place(&value).kind
+                else { return None; };
+                let TypeRef::Function {
+                    is_async,
+                    params: expected_params,
+                    return_type: expected_return,
+                    contexts,
+                } = &contextual
+                else { return None; };
+                if !contexts.is_empty() || (*async_ && !*is_async) || params.len() != expected_params.len() {
+                    return None;
+                }
+                for (param, expected_param) in params.iter().zip(expected_params) {
+                    if let Some(ty) = param.ty.as_ref() {
+                        let actual_param = self.source_type_in_current_scope(ty)
+                            .or_else(|| self.resolve_signature_type_ref(ty, &self.ctx.current_generic_param_ids).ok())?;
+                        if self.body_declaration_type(&actual_param) != self.body_declaration_type(expected_param) {
+                            return None;
+                        }
+                    }
+                }
+                if let Some(ret) = return_type.as_ref() {
+                    let actual_ret = self.source_type_in_current_scope(ret)
+                        .or_else(|| self.resolve_signature_type_ref(ret, &self.ctx.current_generic_param_ids).ok())?;
+                    if self.body_declaration_type(&actual_ret) != self.body_declaration_type(expected_return) {
+                        return None;
+                    }
+                }
+                Some(contextual.clone())
+            });
             if std::env::var_os("VERUM_TRACE_MONO").is_some() {
                 let bound: verum_common::List<_> = owner_ids.iter().map(|id| (id, bindings.get(*id))).collect();
                 eprintln!("[constructor-field] owner={owner:?} formal={field:?} actual={actual:?} bindings={bound:?}");
@@ -1656,9 +1692,22 @@ impl VbcCodegen {
         expected: Option<&TypeRef>,
         depth: usize,
     ) -> Option<TypeRef> {
-        let (_, return_type) = self.declared_call_signature(function)?;
-        let bindings = self.source_call_bindings(function, receiver, type_args, args, expected, depth)?;
-        fully_bound(&return_type, &bindings).then(|| bindings.apply(&return_type).ok()).flatten()
+        if let Some((_, return_type)) = self.declared_call_signature(function) {
+            let bindings =
+                self.source_call_bindings(function, receiver, type_args, args, expected, depth)?;
+            return fully_bound(&return_type, &bindings)
+                .then(|| bindings.apply(&return_type).ok())
+                .flatten();
+        }
+        // Non-refined dependent/cubical return types (e.g. `HottPath<A>(x, x)`
+        // -> `Unit`) erase no refinement predicate and carry a fixed storage
+        // carrier when independent of free generic parameters.
+        if let Some(carrier) = self.dependent_return_carrier(function)
+            && !carrier.is_generic()
+        {
+            return Some(carrier);
+        }
+        None
     }
 
     pub(super) fn source_call_bindings(

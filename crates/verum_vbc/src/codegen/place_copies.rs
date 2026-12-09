@@ -21,7 +21,19 @@ impl VbcCodegen {
     fn constant_expression_result(&self, expression: &Expr) -> Maybe<TypeRef> {
         let scope = self.current_count_module_scope();
         if let Some(name) = Self::named_place_binding(expression) {
-            return self.scoped_constant_binding(name, scope, None, true)?.return_type;
+            if let Some(ty) = self
+                .scoped_constant_binding(name, scope, None, true)
+                .and_then(|info| info.return_type)
+            {
+                return Some(ty);
+            }
+            if let Some(Ok(selected)) = self.source_mounted_value(name)
+                && selected.function.is_const
+                && selected.function.param_count == 0
+            {
+                return selected.function.return_type.clone();
+            }
+            return None;
         }
         let path = Self::constant_path(expression)?;
         self.scoped_constant_binding(&path, scope, None, true)?.return_type
@@ -605,6 +617,14 @@ impl VbcCodegen {
         };
         let info = self.ctx.lookup_function_by_id(crate::module::FunctionId(id))?;
         let Some((params, return_type)) = self.declared_call_signature(info) else {
+            // Non-refined dependent/cubical return carriers (e.g. `HottPath<...>(...)`
+            // -> `Unit`) are independent of free generic parameters and carry no
+            // erased refinement predicate.
+            if let Some(carrier) = self.dependent_return_carrier(info)
+                && !carrier.is_generic()
+            {
+                return Some(carrier);
+            }
             // The emitted call identifies the declaration. An independent
             // codomain can be exact even when a parameter has a refinement
             // that cannot be represented as a complete function TypeRef.
