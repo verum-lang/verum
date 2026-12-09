@@ -12839,30 +12839,43 @@ impl VbcCodegen {
     ) -> Option<String> {
         let declared = self.extract_expr_type_name(receiver)
             .or_else(|| self.infer_expr_type_name(receiver))?;
-        let owner = self.resolve_type_alias(Self::method_receiver_type_name(&declared));
-        let carrier = self.nominal_type_id(&owner)?;
+        let direct = Self::method_receiver_type_name(&declared).to_string();
+        let aliased = self.resolve_type_alias(&direct);
+        let carrier = self
+            .nominal_type_id(&aliased)
+            .or_else(|| self.nominal_type_id(&direct))?;
         // Pointer-sized integers share PTR in VBC. This only classifies the
         // carrier; the source name below remains the method-owner authority.
         if !(carrier.is_numeric() || carrier == crate::types::TypeId::PTR) {
             return None;
         }
-        let candidate = if let Some(mounted) = self.mounted_type_path(&owner) {
-            // A mount names the declaration. Equal scalar IDs are not proof
-            // that another owner with the same storage width is its alias.
-            format!("{mounted}.{method}")
-        } else if !owner.contains('.')
-            && let Some(module) = self.ctx.current_source_module.as_ref()
-            && self.ctx.lookup_qualified_function(&format!("{module}.{owner}.{method}")).is_some()
-        {
-            format!("{module}.{owner}.{method}")
-        } else {
-            format!("{owner}.{method}")
-        };
-        let info = self.ctx.lookup_qualified_function(&candidate)?;
-        (info.has_source_body
-            && usize::from(info.param_count) == argument_count + 1
-            && info.variant_tag.is_none())
-            .then_some(candidate)
+        let mut owners = Vec::with_capacity(2);
+        owners.push(direct.as_str());
+        if aliased != direct {
+            owners.push(aliased.as_str());
+        }
+        for owner in owners {
+            let candidate = if let Some(mounted) = self.mounted_type_path(owner) {
+                // A mount names the declaration. Equal scalar IDs are not proof
+                // that another owner with the same storage width is its alias.
+                format!("{mounted}.{method}")
+            } else if !owner.contains('.')
+                && let Some(module) = self.ctx.current_source_module.as_ref()
+                && self.ctx.lookup_qualified_function(&format!("{module}.{owner}.{method}")).is_some()
+            {
+                format!("{module}.{owner}.{method}")
+            } else {
+                format!("{owner}.{method}")
+            };
+            if let Some(info) = self.ctx.lookup_qualified_function(&candidate)
+                && info.has_source_body
+                && usize::from(info.param_count) == argument_count + 1
+                && info.variant_tag.is_none()
+            {
+                return Some(candidate);
+            }
+        }
+        None
     }
 
     /// Reference bindings already carry their pointee's nominal name. A
@@ -16514,9 +16527,8 @@ impl VbcCodegen {
                 || self.expand_declared_alias(receiver.clone())
                     .is_some_and(|expanded| crate::receiver_methods::pointee(&expanded) == &owner))
         {
-            owner.base_type_id().and_then(|id| self.type_by_id(id))
-                .and_then(|descriptor| self.type_declaration_identity(descriptor))
-                .and_then(|name| self.registered_receiver_method(&name, method.name.as_str()))
+            owner.base_type_id()
+                .and_then(|id| self.registered_owner_receiver_method(id, method.name.as_str()))
                 .map(|name| (name, owner))
         } else { None };
         let (effective_method_name, receiver_result_declaration) = typed_receiver
@@ -19675,15 +19687,28 @@ impl VbcCodegen {
             return Err(CodegenError::with_span(CodegenErrorKind::InvalidSourceSignature(
                 "generic for-loop operand requires its declared Iterator or IntoIterator protocol".into()), iter.span));
         }
-        if converted.is_some() || bounded_step.is_some() || (borrowed.is_none() && self.is_custom_iterator_type(iter)) {
-            return self.begin_protocol_iteration(label, pattern, iter, converted, bounded_step);
-        }
-
-        if let Some(array) = iterable.as_ref().and_then(|ty| self.expand_declared_alias(ty.clone()))
-            && let Some(item) = array.runtime_array_element().or_else(|| array.fixed_array_parts().map(|(ty, _)| ty))
+        let owned_array = iterable
+            .as_ref()
+            .and_then(|ty| self.expand_declared_alias(ty.clone()))
+            .and_then(|array| {
+                let item = array
+                    .runtime_array_element()
+                    .or_else(|| array.fixed_array_parts().map(|(ty, _)| ty))?
+                    .clone();
+                Some((array, item))
+            });
+        if let Some((array, item)) = &owned_array
+            && converted.is_none()
+            && bounded_step.is_none()
             && self.declaration_requires_drop(item)
         {
-            return self.begin_owned_array_iteration(label, pattern, iter, &array, item);
+            return self.begin_owned_array_iteration(label, pattern, iter, array, item);
+        }
+        if converted.is_some()
+            || bounded_step.is_some()
+            || (borrowed.is_none() && owned_array.is_none() && self.is_custom_iterator_type(iter))
+        {
+            return self.begin_protocol_iteration(label, pattern, iter, converted, bounded_step);
         }
 
         // Compile iterator (built-in collections: List, Map, Set, Deque, Range)
@@ -33045,6 +33070,20 @@ impl VbcCodegen {
                 Some(format!("{}.{assoc}", render(base)?).into())
             }
             TypeRef::Concrete(_) => self.render_field_type_ref(ty, scope.is_some()).map(Into::into),
+            TypeRef::Instantiated { .. } if ty.runtime_array_element().is_some() => {
+                render(ty.runtime_array_element()?)
+                    .map(|name| format!("[{name}; _]").into())
+            }
+            TypeRef::Instantiated { .. } if ty.fixed_array_parts().is_some() => {
+                let (element, extent) = ty.fixed_array_parts()?;
+                let length = match extent {
+                    crate::types::ArrayExtent::Known(n) => verum_common::Text::from(n.to_string()),
+                    crate::types::ArrayExtent::Parameter(id) => {
+                        self.scoped_callable_type_name(&TypeRef::Generic(id), scope)?
+                    }
+                };
+                render(element).map(|name| format!("[{name}; {length}]").into())
+            }
             TypeRef::Instantiated { base, args } => Some(format!("{}<{}>",
                 render(&TypeRef::Concrete(*base))?,
                 args.iter().map(render).collect::<Option<verum_common::List<_>>>()?.join(", ")).into()),

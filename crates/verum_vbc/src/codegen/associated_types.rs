@@ -773,7 +773,17 @@ impl VbcCodegen {
         for implementation in &descriptor.protocols {
             for (name, target) in &implementation.associated_types {
                 if self.ctx.strings.get(name.0 as usize).map(String::as_str) != Some(assoc.as_str()) { continue; }
-                let target = substitution.apply(target).ok()?;
+                let mut target = substitution.apply(target).ok()?;
+                if target == *ty { continue; }
+                // A blanket implementation forwarding an existing qualified
+                // projection (e.g. `IntoFuture::Output = <F as Future>.Output`)
+                // resolves to the same target rather than conflicting with it.
+                if let TypeRef::AssociatedProjection { qualifier: Some(_), .. } = &target
+                    && let Some(resolved) = self.declared_associated_projection_target(&target)
+                {
+                    target = resolved;
+                }
+                if target == *ty { continue; }
                 if binding.as_ref().is_some_and(|previous| previous != &target) { return None; }
                 binding = Some(target);
             }

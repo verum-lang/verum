@@ -2229,15 +2229,19 @@ one module and therefore never seeded",
         // only when this publication accepts it; most imports already exist.
         let new_functions = codegen.export_function_view();
         for (name, info) in new_functions {
+            // An importing module may have created local alias entries or
+            // specialized a forward declaration in its own type pool. Only an
+            // actual definition may be published or replace an existing forward;
+            // publishing any stub leaks local type IDs and orphaned stub IDs
+            // into later modules (including the declaring module itself).
+            if is_in_stub_range(info.id.0) {
+                continue;
+            }
             let is_stub = matches!(
                 self.global_function_registry.get(name.as_str()),
                 Some(existing) if is_in_stub_range(existing.id.0)
             );
-            // An importing module may have specialized a forward declaration
-            // in its own type pool. Only an actual definition may replace the
-            // original forward. Publishing another forward leaks local type IDs
-            // into every later consumer of the same declaration.
-            if is_stub && !is_in_stub_range(info.id.0) {
+            if is_stub {
                 self.global_function_registry
                     .insert(name.into_string(), info.clone());
             } else {

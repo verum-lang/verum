@@ -4564,3 +4564,264 @@ public fn bad_borrow() -> Int {
         .compile_owned_unit_items(&bad_files, ItemFailurePolicy::Strict)
         .expect_err("unborrowed qualified call result [Byte; 4] must not satisfy &[Byte] parameter");
 }
+
+#[test]
+fn byte_alias_inherited_default_ne_resolves_and_executes() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        r#"
+module core.base.byte_eq_test;
+
+public type Byte is UInt8;
+
+public type PartialEq is protocol {
+    fn eq(&self, other: &Self) -> Bool;
+    fn ne(&self, other: &Self) -> Bool {
+        !self.eq(other)
+    }
+};
+
+implement PartialEq for Byte {
+    fn eq(&self, other: &Byte) -> Bool {
+        *self == *other
+    }
+}
+
+public fn check_ne(a: Byte, b: Byte) -> Int {
+    if a.ne(&b) { 1 } else { 0 }
+}
+
+public fn run_byte_ne() -> Int {
+    let diff = check_ne(3_u8, 4_u8);
+    let same = check_ne(5_u8, 5_u8);
+    diff * 10 + same
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.base"));
+    cg.collect_owned_unit_declarations(&[("core.base.byte_eq_test", &src)])
+        .expect("collect byte_eq_test");
+    cg.compile_owned_unit_items(&[("core.base.byte_eq_test", &src)], ItemFailurePolicy::Strict)
+        .expect("compile byte_eq_test items");
+    cg.compile_default_methods_with_policy(ItemFailurePolicy::Strict)
+        .expect("inherited default Byte.ne must resolve Byte.eq cleanly");
+    let module = Arc::new(cg.finalize_module_from_state().expect("finalize"));
+    let fid = module
+        .find_function_by_name("core.base.byte_eq_test.run_byte_ne")
+        .expect("run_byte_ne");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    assert_eq!(vm.execute_function(fid).unwrap().try_as_i64(), Some(10));
+}
+
+#[test]
+fn owned_generic_array_for_loop_preserves_item_type_even_with_array_protocol_impl() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+
+    let proto_src = source(
+        r#"
+module core.base.protocols;
+
+public type PartialEq is protocol {
+    fn eq(&self, other: &Self) -> Bool;
+};
+
+implement<T: PartialEq, const N: Int> PartialEq for [T; N] {
+    fn eq(&self, other: &[T; N]) -> Bool {
+        let _ = other;
+        true
+    }
+}
+"#,
+    );
+    let list_src = source(
+        r#"
+module core.collections.list_from_test;
+
+public type Sink<T> is { count: Int };
+implement<T> Sink<T> {
+    public fn new() -> Sink<T> { Sink { count: 0 } }
+    public fn push(&mut self, item: T) {
+        let _ = item;
+        self.count = self.count + 1;
+    }
+    public fn from(array: [T; _]) -> Sink<T> {
+        let mut out: Sink<T> = Sink.new();
+        for item in array {
+            out.push(item);
+        }
+        out
+    }
+}
+"#,
+    );
+    let files = [
+        ("core.base.protocols", &proto_src),
+        ("core.collections.list_from_test", &list_src),
+    ];
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.collections"));
+    cg.collect_owned_unit_declarations(&files)
+        .expect("collect array for-loop test");
+    cg.compile_owned_unit_items(&files, ItemFailurePolicy::Strict)
+        .expect("for item in [T; _] must route to owned array iteration even when PartialEq for [T; N] exists");
+    cg.finalize_module_from_state().expect("finalize");
+
+    // Negative control: iterating an unconstrained generic `T` must still fail closed.
+    let bad_src = source(
+        r#"
+module core.collections.bad_for;
+
+public fn bad_iter<T>(xs: T) -> Int {
+    let mut n = 0;
+    for _x in xs {
+        n = n + 1;
+    }
+    n
+}
+"#,
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("core.collections"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("core.collections.bad_for", &bad_src)])
+        .expect("collect bad_for");
+    let err = bad_cg
+        .compile_owned_unit_items(&[("core.collections.bad_for", &bad_src)], ItemFailurePolicy::Strict)
+        .expect_err("unbounded generic for-loop operand must still be rejected");
+    assert!(
+        err.to_string().contains("generic for-loop operand requires its declared Iterator or IntoIterator protocol"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn blanket_into_future_output_projection_agrees_with_future_and_rejects_true_conflict() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::ItemFailurePolicy;
+    use verum_vbc::interpreter::Interpreter;
+
+    let ok_src = source(
+        r#"
+module pkg.sem_future_ok;
+
+public type Pol<T> is Pending | Ready(T);
+public type Res<T, E> is Ok(T) | Err(E);
+public type SemErr is Closed;
+
+public type Future is protocol {
+    type Output;
+    fn poll(&mut self) -> Pol<Self.Output>;
+};
+
+public type IntoFuture is protocol {
+    type Output;
+    type IntoFut: Future<Output = Self.Output>;
+    fn into_future(self) -> Self.IntoFut;
+};
+
+implement<F: Future> IntoFuture for F {
+    type Output = F.Output;
+    type IntoFut = F;
+    fn into_future(self) -> F { self }
+}
+
+public type PermitWait is { fail: Bool };
+implement Future for PermitWait {
+    type Output = Res<(), SemErr>;
+    fn poll(&mut self) -> Pol<Self.Output> {
+        if self.fail { Pol.Ready(Res.Err(SemErr.Closed)) } else { Pol.Ready(Res.Ok(())) }
+    }
+}
+
+public type SemaphoreFuture is { wait: PermitWait };
+implement Future for SemaphoreFuture {
+    type Output = Res<Int, SemErr>;
+    fn poll(&mut self) -> Pol<Self.Output> {
+        match self.wait.poll() {
+            Pol.Pending => Pol.Pending,
+            Pol.Ready(Res.Err(error)) => Pol.Ready(Res.Err(error)),
+            Pol.Ready(Res.Ok(())) => Pol.Ready(Res.Ok(42)),
+        }
+    }
+}
+
+public fn run_poll() -> Int {
+    let mut ok_fut = SemaphoreFuture { wait: PermitWait { fail: false } };
+    let mut err_fut = SemaphoreFuture { wait: PermitWait { fail: true } };
+    let a = match ok_fut.poll() {
+        Pol.Ready(Res.Ok(v)) => v,
+        _ => 0,
+    };
+    let b = match err_fut.poll() {
+        Pol.Ready(Res.Err(SemErr.Closed)) => 1,
+        _ => 0,
+    };
+    a * 10 + b
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.sem_future_ok"));
+    cg.collect_owned_unit_declarations(&[("pkg.sem_future_ok", &ok_src)])
+        .expect("collect sem_future_ok");
+    cg.compile_owned_unit_items(&[("pkg.sem_future_ok", &ok_src)], ItemFailurePolicy::Strict)
+        .expect("blanket IntoFuture self-projection must not conflict with concrete Future::Output");
+    let module = Arc::new(cg.finalize_module_from_state().expect("finalize"));
+    let fid = module
+        .find_function_by_name("pkg.sem_future_ok.run_poll")
+        .expect("run_poll");
+    let mut vm = Interpreter::try_new_validated(module).expect("vm");
+    assert_eq!(vm.execute_function(fid).unwrap().try_as_i64(), Some(421));
+
+    // Negative control: two protocols with genuinely conflicting concrete `Output` types
+    // must still refuse unqualified `Self.Output` resolution.
+    let bad_src = source(
+        r#"
+module pkg.sem_future_conflict;
+
+public type Pol<T> is Pending | Ready(T);
+public type Res<T, E> is Ok(T) | Err(E);
+public type ErrA is A;
+public type ErrB is B;
+
+public type ProtoA is protocol {
+    type Output;
+    fn step_a(&mut self) -> Pol<Self.Output>;
+};
+public type ProtoB is protocol {
+    type Output;
+    fn step_b(&mut self) -> Pol<Self.Output>;
+};
+
+public type Dual is { tag: Int };
+implement ProtoA for Dual {
+    type Output = Res<(), ErrA>;
+    fn step_a(&mut self) -> Pol<Res<(), ErrA>> { Pol.Ready(Res.Err(ErrA.A)) }
+}
+implement ProtoB for Dual {
+    type Output = Res<(), ErrB>;
+    fn step_b(&mut self) -> Pol<Res<(), ErrB>> { Pol.Ready(Res.Err(ErrB.B)) }
+}
+implement Dual {
+    pub fn ambig(&mut self) -> Pol<Self.Output> { self.step_a() }
+}
+public fn probe_conflict(d: &mut Dual) -> Int {
+    match d.ambig() {
+        Pol.Ready(Res.Err(e)) => {
+            let copied = e;
+            let _ = copied;
+            1
+        }
+        _ => 0,
+    }
+}
+"#,
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.sem_future_conflict"));
+    bad_cg
+        .collect_owned_unit_declarations(&[("pkg.sem_future_conflict", &bad_src)])
+        .expect("collect conflict");
+    bad_cg
+        .compile_owned_unit_items(&[("pkg.sem_future_conflict", &bad_src)], ItemFailurePolicy::Strict)
+        .expect_err("genuinely conflicting Output associated types across ProtoA and ProtoB must fail closed");
+}

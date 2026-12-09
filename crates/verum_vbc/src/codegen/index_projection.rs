@@ -134,37 +134,7 @@ impl VbcCodegen {
             let Some(owner_id) = owner.base_type_id() else {
                 return Ok(None);
             };
-            let Some(descriptor) = self.type_by_id(owner_id) else {
-                return Ok(None);
-            };
-            let Some(name) = self.type_declaration_identity(descriptor) else { return Ok(None); };
-            let resolved_key = self.registered_receiver_method(&name, method).or_else(|| {
-                if !owner_id.is_builtin() {
-                    return None;
-                }
-                // Built-in scalars (Int, Float, Bool, ...) can acquire local
-                // impl carriers (e.g. `core.text.format.Int`) that shadow
-                // `core.base.primitives.Int` in `type_index`. Probe every
-                // primitive carrier sharing this built-in `TypeId`, then the
-                // canonical scalar spelling.
-                for other in &self.types {
-                    if other.id != owner_id || other.kind != crate::types::TypeKind::Primitive {
-                        continue;
-                    }
-                    let Some(other_name) = self.type_declaration_identity(other) else {
-                        continue;
-                    };
-                    if other_name == name {
-                        continue;
-                    }
-                    if let Some(found) = self.registered_receiver_method(&other_name, method) {
-                        return Some(found);
-                    }
-                }
-                owner_id
-                    .well_known_name()
-                    .and_then(|scalar| self.registered_receiver_method(scalar, method))
-            });
+            let resolved_key = self.registered_owner_receiver_method(owner_id, method);
             if let Some(key) = resolved_key {
                 if let Some(application) = self.applied_receiver_method(&key, &owner, call, false)? {
                     return Ok(Some(DeclaredReceiverMethod::Application(application)));
@@ -183,6 +153,41 @@ impl VbcCodegen {
             owner = next;
         }
         Ok(None)
+    }
+
+    /// Resolve a receiver method key for `owner_id`, probing every primitive
+    /// carrier sharing a built-in `TypeId` (e.g. `Byte` / `UInt8`, or local
+    /// `core.text.format.Int` shadowing `core.base.primitives.Int`) before
+    /// falling back to the canonical scalar spelling.
+    pub(super) fn registered_owner_receiver_method(
+        &self,
+        owner_id: crate::types::TypeId,
+        method: &str,
+    ) -> Option<String> {
+        let descriptor = self.type_by_id(owner_id)?;
+        let name = self.type_declaration_identity(descriptor)?;
+        self.registered_receiver_method(&name, method).or_else(|| {
+            if !owner_id.is_builtin() {
+                return None;
+            }
+            for other in &self.types {
+                if other.id != owner_id || other.kind != crate::types::TypeKind::Primitive {
+                    continue;
+                }
+                let Some(other_name) = self.type_declaration_identity(other) else {
+                    continue;
+                };
+                if other_name == name {
+                    continue;
+                }
+                if let Some(found) = self.registered_receiver_method(&other_name, method) {
+                    return Some(found);
+                }
+            }
+            owner_id
+                .well_known_name()
+                .and_then(|scalar| self.registered_receiver_method(scalar, method))
+        })
     }
 
     /// Runtime carrier identity follows the defining descriptor, even when a
