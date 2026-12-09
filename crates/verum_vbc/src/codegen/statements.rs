@@ -619,10 +619,14 @@ impl VbcCodegen {
         {
             local.foreign_record_owner = Some(owner);
         }
-        // A call returns its result to this scope. A fresh binding can pass its
-        // field on at function exit until user code observes the binding.
+        // A call or branching expression returns its result to this scope. A fresh
+        // binding can pass its field on at function exit until user code observes it.
         if value.is_some_and(|value| matches!(Self::normalized_place(value).kind,
-            verum_ast::ExprKind::Call { .. } | verum_ast::ExprKind::MethodCall { .. }))
+            verum_ast::ExprKind::Call { .. }
+                | verum_ast::ExprKind::MethodCall { .. }
+                | verum_ast::ExprKind::Match { .. }
+                | verum_ast::ExprKind::If { .. }
+                | verum_ast::ExprKind::Record { base: None, .. }))
         {
             for index in first..self.ctx.registers.current_scope_names().len() {
                 let name = &self.ctx.registers.current_scope_names()[index];

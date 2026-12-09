@@ -4675,11 +4675,21 @@ impl CodegenContext {
         // parent carries duplicate registrations). Canonical: key order.
         let mut matches: List<_> = self.functions.entries_ending_in(&suffix)
             .filter(|(_, info)| info.param_count == arg_count)
-            .filter_map(|(key, info)| Some((key, info.variant_tag?, &info.parent_type_name)))
+            .filter_map(|(key, info)| Some((key, info.variant_tag?, info.id, &info.parent_type_name)))
             .collect();
         matches.sort_unstable_by(|a, b| a.0.cmp(b.0));
         if matches.len() == 1 {
             return Some(matches[0].1);
+        }
+        // A single variant constructor is often registered under both its simple
+        // parent (`Parent.Var`) and module-qualified parent (`mod.Parent.Var`).
+        // Collapse exact duplicate aliases pointing to the same `(tag, FunctionId)`.
+        if matches.len() > 1 {
+            let first_tag = matches[0].1;
+            let first_id = matches[0].2;
+            if matches.iter().all(|(_, tag, id, _)| *tag == first_tag && *id == first_id) {
+                return Some(first_tag);
+            }
         }
         if matches.len() > 1 {
             // Disambiguate using the enclosing function's declared return type.
@@ -4690,7 +4700,7 @@ impl CodegenContext {
             // both call sites converge on the same disambiguation discipline.
             if let Some(ref ret_type) = self.current_return_type_name {
                 let base = ret_type.split('<').next().unwrap_or(ret_type.as_str());
-                for (_, tag, parent) in &matches {
+                for (_, tag, _, parent) in &matches {
                     if parent.as_deref() == Some(base) {
                         return Some(*tag);
                     }
@@ -4705,7 +4715,7 @@ impl CodegenContext {
             if let Some(ref inner) = self.current_return_type_inner {
                 for inner_name in inner {
                     let base = inner_name.split('<').next().unwrap_or(inner_name.as_str());
-                    for (_, tag, parent) in &matches {
+                    for (_, tag, _, parent) in &matches {
                         if parent.as_deref() == Some(base) {
                             return Some(*tag);
                         }
@@ -4720,7 +4730,7 @@ impl CodegenContext {
                     .split('<')
                     .next()
                     .unwrap_or(scrutinee_type.as_str());
-                for (_, tag, parent) in &matches {
+                for (_, tag, _, parent) in &matches {
                     if parent.as_deref() == Some(base) {
                         return Some(*tag);
                     }
@@ -4731,13 +4741,13 @@ impl CodegenContext {
             // above are absent.
             let mut user_matches = matches
                 .iter()
-                .filter(|(_, _, parent)| {
+                .filter(|(_, _, _, parent)| {
                     parent
                         .as_ref()
                         .map(|p| self.user_defined_types.contains(p))
                         .unwrap_or(false)
                 })
-                .map(|(_, tag, _)| *tag);
+                .map(|(_, tag, _, _)| *tag);
             let first = user_matches.next()?;
             return user_matches.next().is_none().then_some(first);
         }

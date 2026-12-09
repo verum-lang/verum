@@ -11939,6 +11939,25 @@ impl VbcCodegen {
                 if self.declared_namespace_mount(&written, &source_owner)?
                     || self.unit_module_paths.contains(&written)
                 {
+                    // A module may both declare a child submodule (`public module compile;`)
+                    // and publicly re-export a same-named callable (`public mount .compile.{compile};`).
+                    // Preserve namespace precedence while still binding any exported callable.
+                    match self.resolve_source_value_export(&written, &source_owner) {
+                        Ok(Some((key, info))) => {
+                            let pending_local_stub = crate::stub_ranges::is_stub_id(info.id.0)
+                                && key.rsplit_once('.').is_some_and(|(owner_mod, _)| {
+                                    self.unit_module_paths.contains(owner_mod)
+                                })
+                                && !self.decl_installed_qualified_keys.contains(&key);
+                            if pending_local_stub {
+                                self.defer_named_mount(full_path, alias_name);
+                            } else {
+                                self.bind_mounted_function(&alias_name, &func_name, &key, info);
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => self.defer_named_mount(full_path, alias_name),
+                    }
                     return Ok(());
                 }
 

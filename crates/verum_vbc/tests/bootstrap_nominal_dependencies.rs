@@ -3385,3 +3385,517 @@ fn imported_structural_inherited_default_recovers_exact_array_and_tuple_owner_ro
         "unexpected error: {err}"
     );
 }
+
+fn stage1_stubs_for(modules: &[&VbcModule]) -> std::collections::HashMap<String, verum_vbc::codegen::FunctionInfo> {
+    use std::collections::HashMap;
+    use verum_vbc::codegen::FunctionInfo;
+    use verum_vbc::module::FunctionId;
+
+    let mut stubs = HashMap::new();
+    let mut idx = 0u32;
+    for module in modules {
+        for func in &module.functions {
+            let name = module.get_string(func.name).unwrap_or("");
+            let owner = func
+                .origin_module
+                .and_then(|id| module.get_string(id))
+                .unwrap_or(&module.name);
+            let key = verum_vbc::module::qualify_module_name(owner, name);
+            stubs.insert(
+                key,
+                FunctionInfo {
+                    id: FunctionId(verum_vbc::stub_ranges::STAGE1_BASE - idx),
+                    param_count: func.params.len(),
+                    param_names: (0..func.params.len()).map(|i| format!("_arg{i}")).collect(),
+                    param_type_names: vec![String::new(); func.params.len()],
+                    is_async: false,
+                    is_generator: false,
+                    contexts: vec![],
+                    return_type: None,
+                    yield_type: None,
+                    intrinsic_name: None,
+                    variant_tag: None,
+                    parent_type_name: None,
+                    variant_payload_types: None,
+                    is_partial_pattern: false,
+                    takes_self_mut_ref: false,
+                    return_type_name: None,
+                    return_type_inner: None,
+                    is_const: false,
+                    is_transparent_wrapper: false,
+                    param_closure_return_type_names: vec![],
+                    type_param_ids: vec![],
+                    explicit_type_param_ids: vec![],
+                    callable_signature: None,
+                    foreign_declaration: None,
+                    has_source_body: true,
+                },
+            );
+            idx += 1;
+        }
+    }
+    stubs
+}
+
+#[test]
+fn block_local_mount_imports_bootstrap_function_and_rejects_unmounted_sibling() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::{ItemFailurePolicy, SourceExports};
+
+    let provider_src = source(
+        r#"
+module pkg.driver;
+
+public fn make_driver() -> Int { 42 }
+public fn other_driver() -> Int { 99 }
+"#,
+    );
+    let mut prov_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.driver"));
+    prov_cg
+        .collect_owned_unit_declarations(&[("pkg.driver", &provider_src)])
+        .expect("collect provider");
+    let mut exports = SourceExports::default();
+    prov_cg.publish_source_exports(&mut exports);
+    prov_cg
+        .compile_owned_unit_items(&[("pkg.driver", &provider_src)], ItemFailurePolicy::Strict)
+        .expect("compile provider");
+    let provider = prov_cg.finalize_module_from_state().expect("finalize provider");
+    let exports = Arc::new(exports);
+    let stubs = stage1_stubs_for(&[&provider]);
+
+    let consumer_src = source(
+        r#"
+module pkg.consumer;
+
+public fn create() -> Int {
+    mount pkg.driver.{make_driver};
+    make_driver()
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.consumer"));
+    cg.import_functions(&stubs);
+    cg.set_source_exports(Arc::clone(&exports));
+    cg.import_owned_bootstrap_nominal_dependencies_with_resolver(
+        &[("pkg.consumer", &consumer_src)],
+        &[&provider],
+        |_| None,
+    )
+    .expect("bootstrap body-local mount");
+    cg.collect_owned_unit_declarations(&[("pkg.consumer", &consumer_src)])
+        .expect("collect declarations");
+    cg.compile_owned_unit_items(&[("pkg.consumer", &consumer_src)], ItemFailurePolicy::Strict)
+        .expect("compile body-local mount call");
+    let compiled = cg.finalize_module_from_state().expect("finalize");
+    assert!(compiled.find_function_by_name("pkg.consumer.create").is_some());
+
+    // Negative control: body-local mount of `make_driver` must not leak `other_driver`
+    // into a sibling function that did not mount it.
+    let bad_consumer = source(
+        r#"
+module pkg.bad_consumer;
+
+public fn first() -> Int {
+    mount pkg.driver.{make_driver};
+    make_driver()
+}
+
+public fn second() -> Int {
+    other_driver()
+}
+"#,
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.bad_consumer"));
+    bad_cg.import_functions(&stubs);
+    bad_cg.set_source_exports(Arc::clone(&exports));
+    bad_cg
+        .import_owned_bootstrap_nominal_dependencies_with_resolver(
+            &[("pkg.bad_consumer", &bad_consumer)],
+            &[&provider],
+            |_| None,
+        )
+        .expect("bootstrap bad consumer");
+    bad_cg
+        .collect_owned_unit_declarations(&[("pkg.bad_consumer", &bad_consumer)])
+        .expect("collect bad consumer");
+    let err = bad_cg
+        .compile_owned_unit_items(&[("pkg.bad_consumer", &bad_consumer)], ItemFailurePolicy::Strict)
+        .expect_err("unmounted sibling function must fail");
+    assert!(
+        err.to_string().contains("undefined function"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn submodule_and_same_named_reexported_callable_preserve_both_bindings() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::{ItemFailurePolicy, SourceExports};
+
+    let sub_mod = source(
+        r#"
+module pkg.sql.compile;
+
+public fn compile(x: Int) -> Int { x + 1 }
+"#,
+    );
+    let parent_mod = source(
+        r#"
+module pkg.sql;
+
+public module compile;
+public mount .compile.{compile};
+"#,
+    );
+    let mut sql_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.sql"));
+    let sql_files = [("pkg.sql", &parent_mod), ("pkg.sql.compile", &sub_mod)];
+    sql_cg
+        .collect_owned_unit_declarations(&sql_files)
+        .expect("collect pkg.sql");
+    let mut exports = SourceExports::default();
+    sql_cg.publish_source_exports(&mut exports);
+    sql_cg
+        .compile_owned_unit_items(&sql_files, ItemFailurePolicy::Strict)
+        .expect("compile pkg.sql");
+    let sql = sql_cg.finalize_module_from_state().expect("finalize pkg.sql");
+    let exports = Arc::new(exports);
+    let stubs = stage1_stubs_for(&[&sql]);
+
+    let consumer_src = source(
+        r#"
+module pkg.session;
+
+mount pkg.sql.{compile};
+
+public fn prepare(n: Int) -> Int {
+    compile(n)
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.session"));
+    cg.import_functions(&stubs);
+    cg.set_source_exports(Arc::clone(&exports));
+    cg.import_owned_bootstrap_nominal_dependencies_with_resolver(
+        &[("pkg.session", &consumer_src)],
+        &[&sql],
+        |_| None,
+    )
+    .expect("bootstrap pkg.session");
+    cg.collect_owned_unit_declarations(&[("pkg.session", &consumer_src)])
+        .expect("collect pkg.session");
+    cg.compile_owned_unit_items(&[("pkg.session", &consumer_src)], ItemFailurePolicy::Strict)
+        .expect("compile pkg.session");
+    let compiled = cg.finalize_module_from_state().expect("finalize pkg.session");
+    assert!(compiled.find_function_by_name("pkg.session.prepare").is_some());
+}
+
+#[test]
+fn bare_record_variant_resolves_unique_sum_and_rejects_unknown_field() {
+    let good_src = source(
+        r#"
+module pkg.tuf;
+
+public type TufError is
+    | Expired { role: Int }
+    | Rollback { expected: Int, actual: Int };
+
+public fn check_ver(e: Int, a: Int) -> TufError {
+    Rollback { expected: e, actual: a }
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.tuf"));
+    let compiled = cg.compile_module(&good_src).expect("compile bare record variant");
+    assert!(compiled.find_function_by_name("pkg.tuf.check_ver").is_some());
+
+    // Negative control: undeclared field on a bare record variant must be rejected.
+    let bad_src = source(
+        r#"
+module pkg.tuf_bad;
+
+public type TufError is
+    | Rollback { expected: Int, actual: Int };
+
+public fn check_bad(e: Int) -> TufError {
+    Rollback { expected: e, nonexistent: 0 }
+}
+"#,
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.tuf_bad"));
+    let err = bad_cg
+        .compile_module(&bad_src)
+        .expect_err("undeclared field on bare record variant must be rejected");
+    assert!(
+        err.to_string().contains("undeclared field") || err.to_string().contains("field"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn imported_overloaded_binary_operator_selects_rhs_sibling_by_declaration() {
+    use std::sync::Arc;
+    use verum_vbc::codegen::{ItemFailurePolicy, SourceExports};
+
+    let time_src = source(
+        r#"
+module pkg.time;
+
+public type Sub<Rhs> is protocol {
+    type Output;
+    fn sub(self, rhs: Rhs) -> Self.Output;
+};
+
+public type Duration is { nanos: Int };
+public type Instant is { nanos: Int };
+
+implement Sub<Duration> for Instant {
+    type Output = Instant;
+    fn sub(self, rhs: Duration) -> Instant {
+        Instant { nanos: self.nanos - rhs.nanos }
+    }
+}
+
+implement Sub<Instant> for Instant {
+    type Output = Duration;
+    fn sub(self, rhs: Instant) -> Duration {
+        Duration { nanos: self.nanos - rhs.nanos }
+    }
+}
+"#,
+    );
+    let mut time_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.time"));
+    time_cg
+        .collect_owned_unit_declarations(&[("pkg.time", &time_src)])
+        .expect("collect pkg.time");
+    let mut exports = SourceExports::default();
+    time_cg.publish_source_exports(&mut exports);
+    time_cg
+        .compile_owned_unit_items(&[("pkg.time", &time_src)], ItemFailurePolicy::Strict)
+        .expect("compile pkg.time");
+    let time_mod = time_cg.finalize_module_from_state().expect("finalize pkg.time");
+    let exports = Arc::new(exports);
+    let stubs = stage1_stubs_for(&[&time_mod]);
+
+    let net_src = source(
+        r#"
+module pkg.net;
+
+mount pkg.time.{Instant, Duration};
+
+fn take_dur(d: Duration) -> Int { d.nanos }
+fn take_inst(i: Instant) -> Int { i.nanos }
+
+public fn diff() -> Int {
+    let a = Instant { nanos: 100 };
+    let b = Instant { nanos: 35 };
+    let remaining = a - b;
+    let chosen = if remaining.nanos < 50 { remaining } else { Duration { nanos: 50 } };
+    let shifted = a - chosen;
+    take_dur(chosen) + take_inst(shifted)
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.net"));
+    cg.import_functions(&stubs);
+    cg.set_source_exports(Arc::clone(&exports));
+    cg.import_owned_bootstrap_nominal_dependencies_with_resolver(
+        &[("pkg.net", &net_src)],
+        &[&time_mod],
+        |_| None,
+    )
+    .expect("bootstrap pkg.net");
+    cg.collect_owned_unit_declarations(&[("pkg.net", &net_src)])
+        .expect("collect pkg.net");
+    cg.compile_owned_unit_items(&[("pkg.net", &net_src)], ItemFailurePolicy::Strict)
+        .expect("compile pkg.net with imported overloaded Instant.sub");
+    cg.finalize_module_from_state().expect("finalize pkg.net");
+}
+
+#[test]
+fn reference_formal_preprobe_and_uninstantiated_generic_record_bind_contextually() {
+    use std::sync::Arc;
+    use verum_vbc::interpreter::Interpreter;
+
+    let src = source(
+        r#"
+module pkg.ctx_bind;
+
+public type Inner<W> is { val: W };
+implement<W> Inner<W> {
+    public fn get_ref(&self) -> &W { &self.val }
+}
+
+public type Outer<W> is { inner: Inner<W> };
+implement<W> Outer<W> {
+    public fn get_ref(&self) -> &W { self.inner.get_ref() }
+}
+
+public type Edge<N, E> is { from: N, to: N, label: E };
+public type World is { id: Int };
+
+fn accept_edge(e: Edge<World, ()>) -> Int { e.from.id }
+
+public fn build() -> Int {
+    let w = World { id: 7 };
+    let o = Outer { inner: Inner { val: w } };
+    let _r = o.get_ref();
+    accept_edge(pkg.ctx_bind.Edge { from: World { id: 1 }, to: World { id: 2 }, label: () })
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.ctx_bind"));
+    let compiled = cg.compile_module(&src).expect("compile contextual generic record and ref formal");
+    let fid = compiled.find_function_by_name("pkg.ctx_bind.build").expect("build fn");
+    let value = Interpreter::new(Arc::new(compiled))
+        .execute_function(fid)
+        .expect("execute");
+    assert_eq!(value.as_i64(), 1);
+}
+
+#[test]
+fn retiring_pattern_field_allows_shadowed_scrutinee_and_rejects_live_outer_use() {
+    use std::sync::Arc;
+    use verum_vbc::interpreter::Interpreter;
+
+    let ok_src = source(
+        r#"
+module pkg.shadow_match;
+
+public type affine Token is { id: Int };
+public type Opt<T> is None | Some(T);
+public type Pol<T> is Pending | Ready(T);
+
+fn consume(t: Token) -> Int { t.id }
+
+public fn poll_once(flag: Bool) -> Int {
+    let message = if flag { Pol.Ready(Opt.Some(Token { id: 11 })) } else { Pol.Pending };
+    match message {
+        Pol.Ready(Opt.Some(message)) => consume(message),
+        _ => 0,
+    }
+}
+"#,
+    );
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("pkg.shadow_match"));
+    let compiled = cg
+        .compile_module(&ok_src)
+        .expect("shadowed scrutinee binding should transfer retiring payload");
+    let fid = compiled
+        .find_function_by_name("pkg.shadow_match.poll_once")
+        .expect("poll_once");
+    let value = Interpreter::new(Arc::new(compiled))
+        .execute_function_with_args(fid, &[verum_vbc::Value::from_bool(true)])
+        .expect("execute");
+    assert_eq!(value.as_i64(), 11);
+
+    // Negative control: observing the outer affine scrutinee inside the arm must still
+    // prevent transferring its exclusive payload out of the live shell.
+    let bad_src = source(
+        r#"
+module pkg.shadow_bad;
+
+public type affine Token is { id: Int };
+public type Opt<T> is None | Some(T);
+
+fn consume(t: Token) -> Int { t.id }
+fn peek(_x: &Opt<Token>) -> Int { 1 }
+
+public fn poll_bad() -> Int {
+    let message = Opt.Some(Token { id: 5 });
+    match message {
+        Opt.Some(inner) => {
+            let _p = peek(&message);
+            consume(inner)
+        }
+        Opt.None => 0,
+    }
+}
+"#,
+    );
+    let mut bad_cg = VbcCodegen::with_config(CodegenConfig::new("pkg.shadow_bad"));
+    let err = bad_cg
+        .compile_module(&bad_src)
+        .expect_err("observing live scrutinee must block exclusive payload transfer");
+    assert!(
+        err.to_string().contains("exclusive value still owned by the scrutinee"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn shared_rwlock_field_deref_read_compiles_cleanly() {
+    use verum_vbc::codegen::ItemFailurePolicy;
+
+    let proto_src = source(
+        r#"
+module core.base.protocols;
+
+public type Deref is protocol {
+    type Target;
+    fn deref(&self) -> &Self.Target;
+};
+"#,
+    );
+    let format_src = source(
+        r#"
+module core.configuration.format;
+
+mount core.base.protocols.Deref;
+
+public type ConfigFormat is protocol {
+    fn id(&self) -> Int;
+};
+
+public type Shared<T> is { inner: T };
+implement<T> Deref for Shared<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.inner }
+}
+
+public type RwLock<T> is { val: T };
+public type RwLockReadGuard<T> is { val: T };
+implement<T> Deref for RwLockReadGuard<T> {
+    type Target = T;
+    fn deref(&self) -> &T { &self.val }
+}
+implement<T> RwLock<T> {
+    public fn read(&self) -> RwLockReadGuard<T> { RwLockReadGuard { val: self.val } }
+}
+
+public type Map<K, V> is { count: Int };
+implement<K, V> Map<K, V> {
+    public fn is_empty(&self) -> Bool { self.count == 0 }
+}
+
+public type FormatId is Int where |x| x >= 0;
+
+public type FormatRegistry is {
+    pub(in core.configuration) formats: Shared<RwLock<Map<FormatId, Shared<dyn ConfigFormat>>>>,
+};
+"#,
+    );
+    let mod_src = source(
+        r#"
+module core.configuration;
+
+public module format;
+mount core.base.protocols.Deref;
+mount core.configuration.format.{FormatRegistry};
+
+public fn initialize_builtin_registry(registry: &FormatRegistry) -> Bool {
+    let guard = registry.formats.read();
+    guard.is_empty()
+}
+"#,
+    );
+    let files = [
+        ("core.base.protocols", &proto_src),
+        ("core.configuration.format", &format_src),
+        ("core.configuration", &mod_src),
+    ];
+    let mut cg = VbcCodegen::with_config(CodegenConfig::new("core.configuration"));
+    cg.collect_owned_unit_declarations(&files)
+        .expect("collect core.configuration");
+    cg.compile_owned_unit_items(&files, ItemFailurePolicy::Strict)
+        .expect("deref-projected pub(in core.configuration) field method should supply self argument evidence");
+}

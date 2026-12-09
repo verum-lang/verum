@@ -311,8 +311,15 @@ impl VbcCodegen {
             };
         }
         let Some(actual) = actual else { return Ok(None); };
+        let has_local_impls = self
+            .impl_method_registrations
+            .get(family)
+            .is_some_and(|rows| !rows.is_empty());
         let mut candidates = verum_common::List::new();
-        for candidate in siblings.filter(|candidate| candidate.param_count == arity) {
+        for candidate in siblings.filter(|candidate| {
+            candidate.param_count == arity
+                && !(has_local_impls && crate::stub_ranges::is_stub_id(candidate.id.0))
+        }) {
             if self.has_declared_method_receiver(candidate)? != takes_receiver {
                 continue;
             }

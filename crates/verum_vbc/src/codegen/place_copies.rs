@@ -348,6 +348,12 @@ impl VbcCodegen {
                 }
                 let ast = verum_ast::Type::new(verum_ast::ty::TypeKind::Path(path.clone()), expr.span);
                 self.semantic_formal_type(&ast, &self.ctx.current_generic_param_ids, &[])
+                    .filter(|ty| match ty {
+                        TypeRef::Concrete(id) => self
+                            .type_by_id(*id)
+                            .is_none_or(|desc| desc.type_params.is_empty()),
+                        _ => true,
+                    })
             }
             ExprKind::Field { expr: receiver, field } => {
                 if let Some(slot) = self.declared_static_place(expr) {

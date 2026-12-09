@@ -22,7 +22,7 @@ impl VbcCodegen {
         }
         let ExprKind::Record { path, fields, .. } = &Self::normalized_place(value).kind else { return None };
         let result = self.expand_declared_alias(expected.clone())?;
-        let declared = self.semantic_type_in_current_scope(&path.to_string())?;
+        let declared = self.path_type_in_current_scope(path)?;
         let owner = self.type_by_id(result.base_type_id()?)?;
         if owner.kind != TypeKind::Record || declared.base_type_id() != Some(owner.id) { return None; }
         for field in fields {
@@ -323,8 +323,7 @@ impl VbcCodegen {
             } if type_args.is_empty() => {
                 let id = match &receiver.kind {
                     ExprKind::Path(path) => {
-                        let name = path.to_string();
-                        self.semantic_type_in_current_scope(&name)?.base_type_id()?
+                        self.path_type_in_current_scope(path)?.base_type_id()?
                     }
                     ExprKind::TypeExpr(ty) => {
                         let explicit = self.explicit_type_witness(ty, expected)?;
@@ -363,8 +362,7 @@ impl VbcCodegen {
             } => {
                 let id = match &receiver.kind {
                     ExprKind::Path(path) => {
-                        let name = path.to_string();
-                        self.semantic_type_in_current_scope(&name)?.base_type_id()?
+                        self.path_type_in_current_scope(path)?.base_type_id()?
                     }
                     ExprKind::TypeExpr(ty) => {
                         let explicit = self.explicit_type_witness(ty, expected)?;
@@ -401,19 +399,24 @@ impl VbcCodegen {
         )
     }
 
+    fn path_type_in_current_scope(&self, path: &verum_ast::Path) -> Option<TypeRef> {
+        let ast = verum_ast::Type::new(verum_ast::ty::TypeKind::Path(path.clone()), path.span);
+        self.source_type_in_current_scope(&ast)
+    }
+
     /// Named records and named sum payloads use the same field telescope.
     /// The constructor's selected owner supplies its generic parameters; the
     /// payload is not an independent nominal type with an erased application.
     fn named_constructor_fields(
         &self, path: &verum_ast::Path, expected: Option<&TypeRef>,
     ) -> Option<(TypeId, &[crate::types::FieldDescriptor])> {
-        let name = path.to_string();
-        if let Some(record) = self.semantic_type_in_current_scope(&name)
+        if let Some(record) = self.path_type_in_current_scope(path)
             .and_then(|ty| ty.base_type_id()).and_then(|id| self.type_by_id(id))
             .filter(|declaration| declaration.kind == TypeKind::Record)
         {
             return Some((record.id, &record.fields));
         }
+        let name = path.to_string();
         let name = self.resolve_variant_path_alias(&name.replace("::", "."));
         let owner = name.rsplit_once('.')
             .and_then(|(qualifier, _)| self.declared_sum_descriptor(qualifier))
@@ -989,7 +992,16 @@ impl VbcCodegen {
                 Self::normalized_place(arg).kind, ExprKind::Call { .. } | ExprKind::MethodCall { .. }
                     | ExprKind::Field { .. } | ExprKind::Array(_)
             ) {
-                self.source_expression_declaration(arg, expected.as_ref(), 0)
+                if matches!(formal, TypeRef::Reference { .. }) {
+                    self.source_expression_declaration(arg, None, 0)
+                        .or_else(|| {
+                            expected
+                                .as_ref()
+                                .and_then(|_| self.source_expression_declaration(arg, expected.as_ref(), 0))
+                        })
+                } else {
+                    self.source_expression_declaration(arg, expected.as_ref(), 0)
+                }
             } else {
                 self.compiled_callable_signature(arg).cloned().or_else(||
                     self.declared_expression_result(arg, None, 0, 0)).or_else(|| {

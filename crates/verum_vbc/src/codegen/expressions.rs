@@ -6843,8 +6843,20 @@ impl VbcCodegen {
         let bare_name = !func_name.contains('.') && !func_name.contains("::");
         let unit_declares_this_name = bare_name
             && self.ctx.lookup_declared_function(&func_name).is_some();
-        let source_binds_this_name = unit_declares_this_name
-            || (bare_name && self.source_mounted_function(&func_name, args.len()).transpose()?.is_some());
+        let source_mounted_lookup = if bare_name {
+            self.source_mounted_value(&func_name)
+                .transpose()?
+                .map(|selected| {
+                    let resolved = self
+                        .ctx
+                        .lookup_function_with_arity(&selected.key, args.len())
+                        .unwrap_or(selected.function);
+                    (selected.key, resolved.clone())
+                })
+        } else {
+            None
+        };
+        let source_binds_this_name = unit_declares_this_name || source_mounted_lookup.is_some();
         if !source_binds_this_name
             && let Some(result) = self.try_compile_builtin(&func_name, args, type_args)?
         {
@@ -7589,6 +7601,7 @@ impl VbcCodegen {
             })
             .or(mount_scoped_lookup)
             .or_else(|| module_qualified_lookup.filter(|(_, info)| is_free_fn(info)))
+            .or_else(|| source_mounted_lookup.filter(|(_, info)| is_free_fn(info)))
             // The pinned rule above applies to EVERY layer: the
             // type-aware overload scan walks qualified `.name` keys and
             // was returning impl INSTANCE methods for bare-name calls —
@@ -8754,6 +8767,45 @@ impl VbcCodegen {
         explicit: &[verum_ast::ty::GenericArg],
     ) -> Option<CallInstantiation> {
         self.infer_call_instantiation_with_declarations(func_id, receiver, args, None, explicit)
+    }
+
+    /// Derive generic witnesses for compiler-synthesized `Display.fmt(&value, &mut formatter)`
+    /// calls in `try_emit_display_dispatch`. Supplies the synthesized `&mut Formatter`
+    /// argument declaration for parameter 2 without relaxing user call arity checks.
+    fn infer_display_dispatch_instantiation(
+        &self,
+        func_id: u32,
+        receiver: &Expr,
+        formatter_new_id: u32,
+    ) -> Option<CallInstantiation> {
+        let info = self.ctx.lookup_function_by_id(crate::module::FunctionId(func_id))?;
+        if info.param_count == 2 {
+            let formatter_ty = self
+                .ctx
+                .lookup_function_by_id(crate::module::FunctionId(formatter_new_id))
+                .and_then(|ctor| ctor.return_type.clone())
+                .or_else(|| {
+                    self.semantic_type_in_current_scope("core.base.protocols.Formatter")
+                        .or_else(|| self.semantic_type_in_current_scope("Formatter"))
+                });
+            if let Some(formatter_ty) = formatter_ty {
+                let formatter_ref = crate::types::TypeRef::reference(
+                    formatter_ty,
+                    crate::types::Mutability::Mutable,
+                    crate::types::CbgrTier::Tier0,
+                );
+                let captured = [None, Some(formatter_ref)];
+                let dummy_arg = [receiver.clone()];
+                return self.infer_call_instantiation_with_declarations(
+                    func_id,
+                    Some(receiver),
+                    &dummy_arg,
+                    Some(&captured),
+                    &[],
+                );
+            }
+        }
+        self.infer_call_instantiation(func_id, Some(receiver), &[], &[])
     }
 
     fn infer_call_instantiation_with_declarations(
@@ -14524,6 +14576,13 @@ impl VbcCodegen {
                         .map(|part| PathSegment::Name(verum_ast::Ident::new(part, receiver.span))).collect(),
                         receiver.span)), receiver.span);
                     return self.compile_call(&callable, args, type_args);
+                } else if self.source_module_owners.is_module(&owner, scope, self.source_module_root())
+                    && let Ok(Some((selected, _))) = self.resolve_source_value_export(&format!("{owner}.{}", method.name), scope)
+                {
+                    let callable = Expr::new(ExprKind::Path(Path::new(selected.split('.')
+                        .map(|part| PathSegment::Name(verum_ast::Ident::new(part, receiver.span))).collect(),
+                        receiver.span)), receiver.span);
+                    return self.compile_call(&callable, args, type_args);
                 }
             }
             parts.push(method.name.to_string());
@@ -18317,6 +18376,8 @@ impl VbcCodegen {
         }
 
         // Compile arguments
+        let mut generic_operand_declarations: Vec<Option<crate::types::TypeRef>> =
+            Vec::with_capacity(args.len());
         let args_start = if !args.is_empty() {
             let mut arg_results: Vec<Reg> = Vec::with_capacity(args.len());
             let contexts = self.contextual_call_parameters(func_info, type_args, args, None)?;
@@ -18355,6 +18416,7 @@ impl VbcCodegen {
                     .compile_invocation_operand(arg, parameter)?
                     .or_internal("static method arg has no value")?;
                 let actual = self.copy_source_type(arg, arg_val, argument_start, self.ctx.instructions.len());
+                generic_operand_declarations.push(actual.clone());
                 let arg_val = self.emit_owned_call_argument(func_info, i, arg, arg_val, actual.as_ref(), parameter)?;
                 if let Some(saved) = saved_disambig {
                     self.ctx.pop_disambig_context(saved);
@@ -18403,10 +18465,12 @@ impl VbcCodegen {
             start: args_start,
             count: args.len() as u8,
         };
+        let captured = (!generic_operand_declarations.is_empty())
+            .then_some(generic_operand_declarations.as_slice());
         let mut inferred_type_args = if let Some(owner) = owner {
             let mut bindings = crate::mono::TypeSubstitution::empty();
             self.bind_source_type_arguments(func_info, type_args, &mut bindings)?;
-            let selected = self.selected_argument_bindings_in(func_info, args.len(), args.iter(), None, bindings)
+            let selected = self.selected_argument_bindings_in(func_info, args.len(), args.iter(), captured, bindings)
                 .map(|ordinary| {
                     let (owner, fixed) = match owner {
                         FactoryReceiver::ExplicitSelf(owner) => (owner, true),
@@ -18425,7 +18489,7 @@ impl VbcCodegen {
                 });
             Some(CallInstantiation::declared(func_info, selected))
         } else {
-            self.infer_call_instantiation(func_info.id.0, None, args, type_args)
+            self.infer_call_instantiation_with_declarations(func_info.id.0, None, args, captured, type_args)
         };
         if let Some(staged) = staged_type_args {
             let inferred = inferred_type_args.get_or_insert_with(CallInstantiation::default);
@@ -20171,6 +20235,17 @@ impl VbcCodegen {
         // A straight-line result can hand an owned operand directly to its
         // declared destination. Captures, repeated evaluation, and observing
         // the original owner all keep the ownership obligation in its shell.
+        // If this arm's own pattern shadowed the scrutinee name (e.g.
+        // `match message { Poll.Ready(Maybe.Some(message)) => ... }`), any
+        // reference to `name` in `body` refers to the newly bound payload
+        // rather than the outer scrutinee shell.
+        let subject_shadowed = subject.is_some_and(|name| {
+            self.ctx.lookup_var(name).is_some_and(|binding| {
+                binding.reg != owner
+                    && binding.pattern_alias == Some(super::registers::PatternAlias::Scrutinee)
+            })
+        });
+        let live_subject = if subject_shadowed { None } else { subject };
         let mut pending = vec![body];
         let mut names = verum_common::Map::<&str, u8>::new();
         'uses: while let Some(expr) = pending.pop() {
@@ -20181,7 +20256,7 @@ impl VbcCodegen {
                         Some(verum_ast::PathSegment::SelfValue) => "self",
                         _ => continue,
                     };
-                    if subject == Some(name) { names.clear(); break; }
+                    if live_subject == Some(name) { names.clear(); break; }
                     let count = names.entry(name).or_default();
                     *count = count.saturating_add(1);
                 }
@@ -20201,7 +20276,7 @@ impl VbcCodegen {
                             pending.push(value);
                         } else {
                             let name = field.name.as_str();
-                            if subject == Some(name) { names.clear(); break 'uses; }
+                            if live_subject == Some(name) { names.clear(); break 'uses; }
                             let count = names.entry(name).or_default();
                             *count = count.saturating_add(1);
                         }
@@ -20214,10 +20289,12 @@ impl VbcCodegen {
         // `record_retiring_pattern_fields` runs only when `can_transfer` holds,
         // meaning either `temporary` is true or `returning_owner` proved the
         // named scrutinee is dead at return. When the arm body never observes
-        // `subject`, retiring-owner fields obey the same slot-clearing contract
-        // as an owned temporary even across blocks/conditionals.
-        let retires_without_subject =
-            temporary || subject.is_some_and(|name| !Self::expr_references_binding(body, name));
+        // `subject` (or the arm pattern shadowed `subject`), retiring-owner
+        // fields obey the same slot-clearing contract as an owned temporary
+        // even across blocks/conditionals.
+        let retires_without_subject = temporary
+            || subject_shadowed
+            || live_subject.is_some_and(|name| !Self::expr_references_binding(body, name));
         self.record_owned_pattern_fields(pattern, owner, ty, retires_without_subject, &names)
     }
 
@@ -26707,21 +26784,54 @@ impl VbcCodegen {
         // `global_function_registry` and the type-descriptor scan are both
         // authoritative.
         let scoped_tag: Option<u32> = if !path_is_qualified {
-            self.ctx
-                .current_impl_type_name
-                .clone()
-                .or_else(|| self.ctx.current_return_type_name.clone())
-                .and_then(|t| {
-                    let base = Self::strip_generic_args(&t).to_string();
-                    if let Some((tag, parent, decl)) =
-                        self.find_variant_in_type_descriptors(&base, &variant_name)
-                    {
-                        descriptor_match = Some((parent, decl));
-                        Some(tag)
-                    } else {
-                        self.ctx.find_variant_by_type_and_name(&base, &variant_name)
-                    }
-                })
+            let expected_sum_tag = self
+                .ctx
+                .expected_value_type
+                .as_ref()
+                .and_then(|ty| self.expand_declared_alias(ty.clone()))
+                .and_then(|ty| ty.base_type_id())
+                .and_then(|id| self.type_by_id(id))
+                .filter(|desc| desc.kind == crate::types::TypeKind::Sum)
+                .and_then(|desc| {
+                    let parent = self.type_declaration_identity(desc)?.into_string();
+                    let variant = desc.variants.iter().find(|v| {
+                        self.ctx.strings.get(v.name.0 as usize).map(String::as_str)
+                            == Some(variant_name.as_str())
+                            && v.fields.len() == fields.len()
+                            && literal_field_names.iter().all(|fname| {
+                                v.fields.iter().any(|vf| {
+                                    self.ctx.strings.get(vf.name.0 as usize).map(String::as_str)
+                                        == Some(*fname)
+                                })
+                            })
+                    })?;
+                    let decl_fields: Vec<String> = variant
+                        .fields
+                        .iter()
+                        .filter_map(|vf| self.ctx.strings.get(vf.name.0 as usize).cloned())
+                        .collect();
+                    Some((variant.tag, parent, decl_fields))
+                });
+            if let Some((tag, parent, decl)) = expected_sum_tag {
+                descriptor_match = Some((parent, decl));
+                Some(tag)
+            } else {
+                self.ctx
+                    .current_impl_type_name
+                    .clone()
+                    .or_else(|| self.ctx.current_return_type_name.clone())
+                    .and_then(|t| {
+                        let base = Self::strip_generic_args(&t).to_string();
+                        if let Some((tag, parent, decl)) =
+                            self.find_variant_in_type_descriptors(&base, &variant_name)
+                        {
+                            descriptor_match = Some((parent, decl));
+                            Some(tag)
+                        } else {
+                            self.ctx.find_variant_by_type_and_name(&base, &variant_name)
+                        }
+                    })
+            }
         } else {
             None
         };
@@ -26780,6 +26890,58 @@ impl VbcCodegen {
                             descriptor_match = Some((parent_canonical, decl_field_names));
                             return Some(tag);
                         }
+                    } else if !path_is_qualified {
+                        // Unqualified record variant inside its declaring module:
+                        // check local sum descriptors for a unique variant with
+                        // matching name and declared field set.
+                        let current_owner = self
+                            .ctx
+                            .current_source_module
+                            .as_deref()
+                            .unwrap_or(self.config.module_name.as_str());
+                        let mut local_matches: Vec<(u32, String, Vec<String>)> = Vec::new();
+                        for desc in &self.types {
+                            if desc.kind != crate::types::TypeKind::Sum {
+                                continue;
+                            }
+                            let owner = desc
+                                .origin_module
+                                .and_then(|sid| self.ctx.strings.get(sid.0 as usize))
+                                .map(String::as_str)
+                                .unwrap_or(self.config.module_name.as_str());
+                            if owner != current_owner {
+                                continue;
+                            }
+                            for v in &desc.variants {
+                                if self.ctx.strings.get(v.name.0 as usize).map(String::as_str)
+                                    != Some(variant_name.as_str())
+                                    || v.fields.len() != fields.len()
+                                {
+                                    continue;
+                                }
+                                if !literal_field_names.iter().all(|fname| {
+                                    v.fields.iter().any(|vf| {
+                                        self.ctx.strings.get(vf.name.0 as usize).map(String::as_str)
+                                            == Some(*fname)
+                                    })
+                                }) {
+                                    continue;
+                                }
+                                if let Some(parent) = self.type_declaration_identity(desc) {
+                                    let decl_fields: Vec<String> = v
+                                        .fields
+                                        .iter()
+                                        .filter_map(|vf| self.ctx.strings.get(vf.name.0 as usize).cloned())
+                                        .collect();
+                                    local_matches.push((v.tag, parent.into_string(), decl_fields));
+                                }
+                            }
+                        }
+                        if local_matches.len() == 1 {
+                            let (tag, parent, decl) = local_matches.into_iter().next().unwrap();
+                            descriptor_match = Some((parent, decl));
+                            return Some(tag);
+                        }
                     }
                     None
                 })
@@ -26832,6 +26994,9 @@ impl VbcCodegen {
             // registry, remap each literal field to the declared
             // index; otherwise fall back to literal order (the
             // historical behaviour, valid for in-order writes).
+            let mut authoritative_declared_order = descriptor_match
+                .as_ref()
+                .is_some_and(|(_, names)| !names.is_empty());
             let declared_order: Option<Vec<String>> =
                 descriptor_match.as_ref().map(|(_, names)| names.clone());
             // **MATCH-DESTRUCTURE-VARIANT-OFFSET-1 (T0243), construction
@@ -26855,23 +27020,27 @@ impl VbcCodegen {
                     .next()
                     .unwrap_or(&variant_name);
                 let parent = self.parent_type_from_qualified_name(&dot_name);
-                parent
+                if let Some(decl) = parent
                     .as_deref()
                     .and_then(|p| {
                         self.find_variant_in_type_descriptors(p, simple)
                             .map(|(_, _, decl)| decl)
                             .filter(|decl| !decl.is_empty())
                     })
-                    // User-defined variants register their record fields into
-                    // `type_field_layouts` under the QUALIFIED `Parent.Variant`
-                    // key (register_type_constructors) — collision-free — before
-                    // the bare simple-name key. Prefer the qualified key.
-                    .or_else(|| {
-                        parent.as_deref().and_then(|p| {
-                            self.type_field_layouts
-                                .get(&format!("{}.{}", p, simple))
-                                .cloned()
-                        })
+                {
+                    authoritative_declared_order = true;
+                    return Some(decl);
+                }
+                // User-defined variants register their record fields into
+                // `type_field_layouts` under the QUALIFIED `Parent.Variant`
+                // key (register_type_constructors) — collision-free — before
+                // the bare simple-name key. Prefer the qualified key.
+                parent
+                    .as_deref()
+                    .and_then(|p| {
+                        self.type_field_layouts
+                            .get(&format!("{}.{}", p, simple))
+                            .cloned()
                     })
                     // Last resort: the bare simple-name layout. First-wins
                     // across same-named sibling variants, but preserved for
@@ -26896,9 +27065,23 @@ impl VbcCodegen {
                     shorthand = Expr::ident(field.name.clone());
                     &shorthand
                 };
-                let position = declared_order.as_ref()
+                let position = match declared_order
+                    .as_ref()
                     .and_then(|order| order.iter().position(|name| name == field.name.name.as_str()))
-                    .unwrap_or(literal_idx) as u32;
+                {
+                    Some(idx) => idx as u32,
+                    None if authoritative_declared_order => {
+                        self.pop_field_type_context(saved_field_type);
+                        return Err(CodegenError::with_span(
+                            CodegenErrorKind::InvalidSourceSignature(format!(
+                                "variant construction selected an undeclared field `{}`",
+                                field.name.name
+                            )),
+                            field.name.span,
+                        ));
+                    }
+                    None => literal_idx as u32,
+                };
                 let destination = selected_owner.as_ref().and_then(|owner|
                     self.projected_variant_field(owner, tag, position));
                 let compiled = self.compile_variant_field(
@@ -26958,8 +27141,17 @@ impl VbcCodegen {
                 // registration in `generate_*`/`register_archive_type`.
                 if type_id_opt.is_none_or(|id| id.0 == 0) {
                     let base = Self::strip_generic_args(&type_name).to_string();
-                    if let Some(field_names) =
-                        self.type_field_layouts.get(&base).filter(|f| !f.is_empty()).cloned()
+                    let matches_sum_variant = !path_is_qualified
+                        && self.types.iter().any(|t| {
+                            t.kind == crate::types::TypeKind::Sum
+                                && t.variants.iter().any(|v| {
+                                    self.ctx.strings.get(v.name.0 as usize).map(String::as_str)
+                                        == Some(base.as_str())
+                                })
+                        });
+                    if !matches_sum_variant
+                        && let Some(field_names) =
+                            self.type_field_layouts.get(&base).filter(|f| !f.is_empty()).cloned()
                         && !self.type_name_to_id.contains_key(&base)
                         && base
                             .chars()
@@ -36696,6 +36888,21 @@ impl VbcCodegen {
             self.ctx.free_temp(*reg);
         }
 
+        let diverges = intrinsic_info.intrinsic.return_count == 0
+            && matches!(
+                self.ctx.instructions.last(),
+                Some(
+                    Instruction::Panic { .. }
+                        | Instruction::PanicValue { .. }
+                        | Instruction::PanicAt { .. }
+                        | Instruction::Unreachable
+                )
+            );
+        if diverges {
+            self.ctx.free_temp(dest);
+            return Ok(None);
+        }
+
         Ok(Some(dest))
     }
 
@@ -36817,6 +37024,21 @@ impl VbcCodegen {
         // Free argument registers
         for reg in arg_regs.iter().rev() {
             self.ctx.free_temp(*reg);
+        }
+
+        let diverges = intrinsic_info.intrinsic.return_count == 0
+            && matches!(
+                self.ctx.instructions.last(),
+                Some(
+                    Instruction::Panic { .. }
+                        | Instruction::PanicValue { .. }
+                        | Instruction::PanicAt { .. }
+                        | Instruction::Unreachable
+                )
+            );
+        if diverges {
+            self.ctx.free_temp(dest);
+            return Ok(None);
         }
 
         Ok(Some(dest))
@@ -37159,6 +37381,21 @@ impl VbcCodegen {
         // Free argument registers
         for reg in arg_regs.iter().rev() {
             self.ctx.free_temp(*reg);
+        }
+
+        let diverges = info.intrinsic.return_count == 0
+            && matches!(
+                self.ctx.instructions.last(),
+                Some(
+                    Instruction::Panic { .. }
+                        | Instruction::PanicValue { .. }
+                        | Instruction::PanicAt { .. }
+                        | Instruction::Unreachable
+                )
+            );
+        if diverges {
+            self.ctx.free_temp(dest);
+            return Ok(None);
         }
 
         Ok(Some(dest))
@@ -38379,7 +38616,6 @@ impl VbcCodegen {
             }
             Opcode::Unreachable => {
                 self.ctx.emit(Instruction::Unreachable);
-                self.ctx.emit(Instruction::LoadNil { dst: dest });
             }
 
             // Debug
@@ -45398,7 +45634,9 @@ impl VbcCodegen {
             // callees and unresolved receivers derive nothing and keep
             // the plain `Call` unchanged.
             let fmt_type_args = if type_name.contains('<') {
-                let call = self.infer_call_instantiation(fid, Some(expr), &[], &[]).unwrap_or_default();
+                let call = self
+                    .infer_display_dispatch_instantiation(fid, expr, formatter_new_id)
+                    .unwrap_or_default();
                 self.call_witnesses_for(Some(fid), call)?
             } else {
                 None

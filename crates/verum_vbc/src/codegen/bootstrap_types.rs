@@ -491,6 +491,8 @@ impl VbcCodegen {
             };
             let mut bindings = HashMap::new();
             let mut globs = Vec::new();
+            let mut body_mount_targets = Vec::new();
+            let mut body_mount_globs = Vec::new();
             for item in items {
                 if !self.should_compile_item(item) { continue; }
                 if let ItemKind::Module(child) = &item.kind && let Some(items) = &child.items {
@@ -511,6 +513,8 @@ impl VbcCodegen {
                             Self::resolve_module_path_head_in_scope(&parts, &owner)
                                 .unwrap_or(parts).join(".")
                         }));
+                } else {
+                    self.collect_body_mounts(item, &owner, &mut body_mount_targets, &mut body_mount_globs);
                 }
             }
             let discovered_names = paths.names;
@@ -519,23 +523,23 @@ impl VbcCodegen {
             }
             scalar_ids.extend(paths.scalar_ids);
             self.ctx.current_source_module = previous_source_module;
-            for target in bindings.values() {
+            for target in bindings.values().chain(body_mount_targets.iter()) {
                 let qualified = qualify(target.clone());
                 scoped_value_names.insert((owner.clone(), qualified.clone()));
                 names.insert(qualified);
             }
             for name in discovered_names {
                 let (head, tail) = name.split_once('.').unwrap_or((&name, ""));
-                if !bindings.contains_key(head) && (!globs.is_empty() || prelude.is_some()) {
+                if !bindings.contains_key(head) && (!globs.is_empty() || !body_mount_globs.is_empty() || prelude.is_some()) {
                     if tail.is_empty() {
-                        for glob in globs.iter().map(String::as_str).chain(prelude) {
+                        for glob in globs.iter().chain(body_mount_globs.iter()).map(String::as_str).chain(prelude) {
                             scoped_value_names.insert((owner.clone(), format!("{glob}.{head}")));
                         }
                     }
                     // Resolve only the written glob's public exports. Retain
                     // its source authority so semantic signatures see the
                     // same binding while collecting and compiling this file.
-                    let candidates: BTreeSet<_> = globs.iter().map(String::as_str).chain(prelude).filter_map(|glob| {
+                    let candidates: BTreeSet<_> = globs.iter().chain(body_mount_globs.iter()).map(String::as_str).chain(prelude).filter_map(|glob| {
                         let written = format!("{glob}.{head}");
                         let declared = resolve_export(&written)
                             .or_else(|| resolve_export(&format!("core.{written}")))?;
@@ -618,37 +622,47 @@ impl VbcCodegen {
                 }
             }
         }
-        // Built-in scalar types (Int, Float, Bool, Char, ...) are parser-level
-        // keywords whose methods live in `core.base.primitives`. Select one
-        // canonical scalar carrier per referenced built-in ID so downstream
-        // modules inherit its protocol-impl method descriptors (e.g. `Int.cmp`,
-        // `Int.fmt_debug`, `Float.partial_cmp`) independently of compile order.
+        // Built-in scalar types (Int, Float, Bool, Char, ...) and their
+        // language scalar aliases (Byte -> UInt8, Int64 -> Int, Float64 -> Float,
+        // ISize -> Int, ...) are parser-level primitives whose methods live in
+        // `core.base.primitives`. Select one canonical scalar carrier per
+        // distinct primitive spelling mapping to each referenced built-in ID so
+        // downstream modules inherit all protocol-impl method descriptors
+        // (e.g. `Int.cmp`, `Byte.fmt_debug`, `Float.partial_cmp`) independently
+        // of compile order.
         for &raw_scalar_id in &scalar_ids {
             let scalar_id = TypeId(raw_scalar_id);
-            let Some(canonical_leaf) = scalar_id.well_known_name() else {
-                continue;
-            };
-            let best = catalog
-                .iter()
-                .filter(|&(key, &(mi, ti))| {
-                    let ty = &available[mi].types[ti];
-                    let owner = ty
-                        .origin_module
-                        .and_then(|id| available[mi].strings.get(id))
-                        .unwrap_or(&available[mi].name);
-                    !local_owners.contains(owner)
-                        && declared_name(available[mi], ty) == Some(canonical_leaf)
-                        && ty.canonical_scalar_type_id(canonical_leaf) == Some(scalar_id)
-                        && key.starts_with("core.base.")
-                })
-                .max_by_key(|&(key, &(mi, ti))| {
-                    (
-                        key.as_str() == format!("core.base.primitives.{canonical_leaf}"),
-                        type_rank(mi, &available[mi].types[ti], key),
-                    )
-                })
-                .map(|(key, _)| key.clone());
-            if let Some(key) = best {
+            let mut best_by_spelling: BTreeMap<String, _> = BTreeMap::new();
+            for (key, &(mi, ti)) in &catalog {
+                if !key.starts_with("core.base.") {
+                    continue;
+                }
+                let ty = &available[mi].types[ti];
+                let owner = ty
+                    .origin_module
+                    .and_then(|id| available[mi].strings.get(id))
+                    .unwrap_or(&available[mi].name);
+                if local_owners.contains(owner) {
+                    continue;
+                }
+                let Some(spelling) = declared_name(available[mi], ty) else {
+                    continue;
+                };
+                if ty.canonical_scalar_type_id(spelling) != Some(scalar_id) {
+                    continue;
+                }
+                let score = (
+                    key.as_str() == format!("core.base.primitives.{spelling}"),
+                    type_rank(mi, ty, key),
+                );
+                let replace = best_by_spelling
+                    .get(spelling)
+                    .is_none_or(|(_, old_score)| score > *old_score);
+                if replace {
+                    best_by_spelling.insert(spelling.to_owned(), (key.clone(), score));
+                }
+            }
+            for (_, (key, _)) in best_by_spelling {
                 selected.insert(key);
             }
         }
@@ -1198,20 +1212,38 @@ impl VbcCodegen {
                     if parent_tid.is_builtin()
                         && let Some(leaf) = parent_tid.well_known_name()
                         && canonical.starts_with("core.base.")
-                        && let Some(member) = canonical
-                            .strip_prefix(&format!("core.base.primitives.{leaf}."))
+                    {
+                        let prim_parts = canonical
+                            .strip_prefix("core.base.primitives.")
+                            .and_then(|rest| rest.split_once('.'))
+                            .filter(|(alias, _)| TypeId::from_well_known_scalar_name(alias) == Some(parent_tid));
+                        let member = prim_parts
+                            .map(|(_, member)| member)
                             .or_else(|| {
                                 source_key(mi, parent_tid)
                                     .and_then(|p| canonical.strip_prefix(&format!("{p}.")))
-                            })
-                    {
-                        let short = format!("{leaf}.{member}");
-                        if self
-                            .ctx
-                            .lookup_function(&short)
-                            .is_none_or(|existing| crate::stub_ranges::is_stub_id(existing.id.0))
-                        {
-                            callable_exports.push((short, canonical));
+                            });
+                        if let Some(member) = member {
+                            let short = format!("{leaf}.{member}");
+                            if self
+                                .ctx
+                                .lookup_function(&short)
+                                .is_none_or(|existing| crate::stub_ranges::is_stub_id(existing.id.0))
+                            {
+                                callable_exports.push((short, canonical.clone()));
+                            }
+                            if let Some((alias, _)) = prim_parts
+                                && alias != leaf
+                            {
+                                let alias_short = format!("{alias}.{member}");
+                                if self
+                                    .ctx
+                                    .lookup_function(&alias_short)
+                                    .is_none_or(|existing| crate::stub_ranges::is_stub_id(existing.id.0))
+                                {
+                                    callable_exports.push((alias_short, canonical));
+                                }
+                            }
                         }
                     }
                 }
@@ -1467,6 +1499,148 @@ impl VbcCodegen {
         self.ctx
             .functions
             .get(&function_identity(module, function)?)
+    }
+
+    /// Extract block-local `ItemKind::Mount` declarations nested inside
+    /// function/impl bodies using a bounded explicit worklist so bootstrap
+    /// imports their nominal targets and free functions (respecting `@cfg`).
+    fn collect_body_mounts(
+        &self,
+        root: &verum_ast::Item,
+        owner: &str,
+        out_targets: &mut Vec<String>,
+        out_globs: &mut Vec<String>,
+    ) {
+        use verum_ast::{
+            Expr, ExprKind, Item, Stmt, StmtKind,
+            decl::{FunctionBody, ImplItemKind},
+        };
+        enum Work<'a> {
+            Item(&'a Item),
+            Block(&'a verum_ast::expr::Block),
+            Stmt(&'a Stmt),
+            Expr(&'a Expr),
+        }
+        let mut stack: Vec<Work<'_>> = Vec::new();
+        let mut remaining: usize = 16_384;
+        stack.push(Work::Item(root));
+        while let Some(node) = stack.pop() {
+            if remaining == 0 {
+                break;
+            }
+            remaining -= 1;
+            match node {
+                Work::Item(item) => {
+                    if !self.should_compile_item(item) {
+                        continue;
+                    }
+                    match &item.kind {
+                        ItemKind::Mount(decl) => {
+                            visit_named_mounts(&decl.tree, decl.alias.as_ref(), &mut |_alias, target| {
+                                out_targets.push(target);
+                            });
+                            out_globs.extend(Self::extract_glob_mount_paths(&decl.tree).into_iter().map(
+                                |parts| {
+                                    Self::resolve_module_path_head_in_scope(&parts, owner)
+                                        .unwrap_or(parts)
+                                        .join(".")
+                                },
+                            ));
+                        }
+                        ItemKind::Function(func) => {
+                            if let Some(body) = &func.body {
+                                match body {
+                                    FunctionBody::Block(block) => stack.push(Work::Block(block)),
+                                    FunctionBody::Expr(expr) => stack.push(Work::Expr(expr)),
+                                }
+                            }
+                        }
+                        ItemKind::Impl(impl_decl) => {
+                            for impl_item in &impl_decl.items {
+                                if !self.cfg_evaluator.should_include(&impl_item.attributes) {
+                                    continue;
+                                }
+                                if let ImplItemKind::Function(func) = &impl_item.kind
+                                    && let Some(body) = &func.body
+                                {
+                                    match body {
+                                        FunctionBody::Block(block) => stack.push(Work::Block(block)),
+                                        FunctionBody::Expr(expr) => stack.push(Work::Expr(expr)),
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                Work::Block(block) => {
+                    if let Some(tail) = &block.expr {
+                        stack.push(Work::Expr(tail));
+                    }
+                    for stmt in block.stmts.iter().rev() {
+                        stack.push(Work::Stmt(stmt));
+                    }
+                }
+                Work::Stmt(stmt) => {
+                    if !self.cfg_evaluator.should_include(&stmt.attributes) {
+                        continue;
+                    }
+                    match &stmt.kind {
+                        StmtKind::Item(item) => stack.push(Work::Item(item)),
+                        StmtKind::Expr { expr, .. } => stack.push(Work::Expr(expr)),
+                        StmtKind::Let { value, .. } => {
+                            if let Some(expr) = value {
+                                stack.push(Work::Expr(expr));
+                            }
+                        }
+                        StmtKind::LetElse { value, else_block, .. } => {
+                            stack.push(Work::Block(else_block));
+                            stack.push(Work::Expr(value));
+                        }
+                        StmtKind::Defer(expr) | StmtKind::Errdefer(expr) => {
+                            stack.push(Work::Expr(expr));
+                        }
+                        StmtKind::Provide { value, .. } => stack.push(Work::Expr(value)),
+                        StmtKind::ProvideScope { value, block, .. } => {
+                            stack.push(Work::Expr(block));
+                            stack.push(Work::Expr(value));
+                        }
+                        StmtKind::Empty => {}
+                    }
+                }
+                Work::Expr(expr) => match &expr.kind {
+                    ExprKind::Block(block)
+                    | ExprKind::Unsafe(block)
+                    | ExprKind::Async(block)
+                    | ExprKind::Meta(block) => stack.push(Work::Block(block)),
+                    ExprKind::If { then_branch, else_branch, .. } => {
+                        if let Some(else_expr) = else_branch {
+                            stack.push(Work::Expr(else_expr));
+                        }
+                        stack.push(Work::Block(then_branch));
+                    }
+                    ExprKind::Match { expr: scrutinee, arms } => {
+                        for arm in arms {
+                            stack.push(Work::Expr(&arm.body));
+                        }
+                        stack.push(Work::Expr(scrutinee));
+                    }
+                    ExprKind::Loop { body, .. }
+                    | ExprKind::While { body, .. }
+                    | ExprKind::For { body, .. }
+                    | ExprKind::ForAwait { body, .. } => stack.push(Work::Block(body)),
+                    ExprKind::Closure { body, .. }
+                    | ExprKind::Spawn { expr: body, .. }
+                    | ExprKind::Paren(body)
+                    | ExprKind::Try(body)
+                    | ExprKind::Await(body) => stack.push(Work::Expr(body)),
+                    ExprKind::Return(Some(inner)) | ExprKind::Break { value: Some(inner), .. } => {
+                        stack.push(Work::Expr(inner));
+                    }
+                    _ => {}
+                },
+            }
+        }
     }
 }
 
