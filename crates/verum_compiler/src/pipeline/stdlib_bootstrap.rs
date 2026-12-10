@@ -2103,7 +2103,17 @@ one module and therefore never seeded",
             trace_lazy_layout.then(|| codegen.export_type_layouts().into_iter().collect());
 
         codegen.compile_owned_unit_items(ast_modules, ItemFailurePolicy::Strict)
-            .map_err(|e| anyhow::anyhow!("compiling stdlib bodies for {}: {e}", module.name))?;
+            .map_err(|e| {
+                // Name the exact source location; a bare message cannot point
+                // at the declaration whose annotation failed to resolve.
+                let location = e.span.and_then(|span| {
+                    let file = self.session.get_source(span.file_id)?;
+                    let line = file.line_starts.partition_point(|start| *start <= span.start).max(1);
+                    let column = span.start - file.line_starts[line - 1] + 1;
+                    Some(format!(" at {}:{line}:{column}", file.name))
+                }).unwrap_or_default();
+                anyhow::anyhow!("compiling stdlib bodies for {}: {e}{location}", module.name)
+            })?;
         let merged_vbc = codegen
             .finalize_module_from_state()
             .map_err(|e| anyhow::anyhow!("finalize stdlib module {}: {}", module.name, e))?;

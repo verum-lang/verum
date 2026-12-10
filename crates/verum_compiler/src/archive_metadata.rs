@@ -616,6 +616,7 @@ pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreM
         blanket_impls: List::new(),
         declared_context_owners: Default::default(),
         declaration_context_bindings: OrderedMap::new(),
+        count_constants: OrderedMap::new(),
     };
 
     // METADATA-DETERMINISM-1 (the live #17-ph2 root): the archive index
@@ -914,9 +915,11 @@ fn resolve_implementation_owners(
 /// Concrete checked array counts normalize to nonnegative decimal literals;
 /// symbolic or dependent extents (`[T; N]`, `[Byte; SIZE]`) erase to `[T]`
 /// because the full dependent extent lives in `source_declaration`.
+/// Unqualified associated projections (`I.Item`) use descriptor form
+/// (`::Item<I>`) so archive callable and extent validators parse them cleanly.
 fn format_source_abi_type(ty: &verum_ast::Type) -> String {
     let normalized = normalize_source_abi_type(ty, 0);
-    verum_ast::pretty::format_type(&normalized).to_string()
+    verum_ast::pretty::format_descriptor_type(&normalized).to_string()
 }
 
 fn eval_abi_array_extent(expr: &verum_ast::Expr) -> Option<i128> {
@@ -2092,17 +2095,36 @@ fn register_module_metadata(
                     || repairs_degraded(existing, &descriptor)
             }
         };
-        let insert_qualified = meta.types.get(&qualified_key)
-            .is_none_or(|existing| prefer_qualified(&qualified_key, existing));
-        if insert_qualified {
-            meta.types.insert(qualified_key, descriptor.clone());
+        let is_archive_owner_module = |archive_module: &str, origin_module: &str| -> bool {
+            let matches_prefix = |parent: &str, child: &str| {
+                child == parent
+                    || child
+                        .strip_prefix(parent)
+                        .is_some_and(|rest| rest.starts_with('.'))
+            };
+            let norm_archive = archive_module.strip_prefix("core.").unwrap_or(archive_module);
+            let norm_origin = origin_module.strip_prefix("core.").unwrap_or(origin_module);
+            matches_prefix(archive_module, origin_module) || matches_prefix(norm_archive, norm_origin)
+        };
+        // Only publish `<module_name>.<Type>` when `module_name` actually owns
+        // `ty` (directly or as its directory bundle). Imported prelude/foreign
+        // copies carried in a consumer VBC module's type table belong to their
+        // declaring `ty_module_path`, never to the importing consumer module;
+        // publishing them under every consumer's prefix bloats `CoreMetadata`
+        // by ~180k duplicate AST entries (~600 MB) and exceeds the byte budget.
+        if !builtin && is_archive_owner_module(module_name, ty_module_path.as_str()) {
+            let insert_qualified = meta.types.get(&qualified_key)
+                .is_none_or(|existing| prefer_qualified(&qualified_key, existing));
+            if insert_qualified {
+                meta.types.insert(qualified_key, descriptor.clone());
+            }
         }
         // v2.12 TYPE-ORIGIN-MODULE (T0555): ALSO register under the FILE
         // submodule's qualified key (`...native.ext.hooks.AuthAction`) so
         // mount-scoped consumers of the file submodule resolve; the
         // entry-level key above stays for compatibility. Same ranked
         // collision policy.
-        if ty_module_path.as_str() != module_name {
+        if !builtin && ty_module_path.as_str() != module_name {
             let file_qualified: Text =
                 format!("{}.{}", ty_module_path, type_name).into();
             let insert_file_q = meta.types.get(&file_qualified)

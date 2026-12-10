@@ -2009,3 +2009,575 @@ implement H3Client {
         "expected TypeNotFound for missing re-export, got: {err:?}"
     );
 }
+
+#[test]
+fn private_type_implementations_validate_in_their_declaring_module_after_visibility_marking() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_dir = dir.path().join("core");
+    let output = dir.path().join("private_impl.vbca");
+    std::fs::create_dir_all(core_dir.join("term/app")).unwrap();
+    std::fs::write(core_dir.join("mod.vr"), "module core;\npublic module term;\n").unwrap();
+    std::fs::write(core_dir.join("term/mod.vr"), "module core.term;\npublic module app;\n").unwrap();
+    std::fs::write(
+        core_dir.join("term/app/mod.vr"),
+        "module core.term.app;\npublic module prompt;\npublic mount .prompt.{confirm};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("term/app/prompt.vr"),
+        r#"
+module core.term.app.prompt;
+
+type PromptTerminal is protocol {
+    fn width(&self) -> Int;
+};
+
+type InteractiveTerminal is { columns: Int };
+
+implement InteractiveTerminal {
+    fn new() -> InteractiveTerminal {
+        InteractiveTerminal { columns: 80 }
+    }
+}
+
+implement PromptTerminal for InteractiveTerminal {
+    fn width(&self) -> Int { self.columns }
+}
+
+public fn confirm() -> Int {
+    let terminal = InteractiveTerminal.new();
+    terminal.width()
+}
+"#,
+    )
+    .unwrap();
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile private_impl archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = verum_compiler::precompile::build_core_metadata_for_archive(
+        &archive,
+        &core_dir,
+        blake3::hash(b"private_impl"),
+        false,
+    )
+    .unwrap_or_else(|e| {
+        panic!("private type implementations must validate in their declaring module: {e:?}")
+    });
+    let descriptor = metadata
+        .types
+        .get(&Text::from("core.term.app.prompt.InteractiveTerminal"))
+        .expect("private descriptor retained");
+    assert!(!descriptor.is_public, "visibility marking must keep the type private");
+
+    // Negative control: another module still cannot name the private type.
+    let bad = consumer_errors(
+        &metadata,
+        r#"
+        fn probe() -> Int {
+            let t: core.term.app.prompt.InteractiveTerminal = core.term.app.prompt.InteractiveTerminal.new();
+            0
+        }
+        "#,
+        false,
+    );
+    assert!(!bad.is_empty(), "a private stdlib type must stay unnameable outside its module");
+}
+
+#[test]
+fn archived_array_extent_named_by_module_constant_resolves_from_published_constants() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_dir = dir.path().join("core");
+    let output = dir.path().join("count_const.vbca");
+    std::fs::create_dir_all(core_dir.join("event")).unwrap();
+    std::fs::write(core_dir.join("mod.vr"), "module core;\npublic module event;\n").unwrap();
+    std::fs::write(
+        core_dir.join("event/mod.vr"),
+        "module core.event;\npublic module stream;\npublic mount .stream.{EventStream};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("event/stream.vr"),
+        r#"
+module core.event.stream;
+
+const READ_BUF_SIZE: Int = 16;
+
+public type EventStream is {
+    fd: Int,
+    read_buf: [Byte; READ_BUF_SIZE],
+};
+
+implement EventStream {
+    public fn new(fd: Int) -> EventStream {
+        EventStream { fd: fd, read_buf: [0; READ_BUF_SIZE] }
+    }
+    public fn fd(&self) -> Int { self.fd }
+}
+"#,
+    )
+    .unwrap();
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile count_const archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = verum_compiler::precompile::build_core_metadata_for_archive(
+        &archive,
+        &core_dir,
+        blake3::hash(b"count_const"),
+        false,
+    )
+    .unwrap_or_else(|e| panic!("archived array extent must resolve its module constant: {e:?}"));
+    assert_eq!(
+        metadata.count_constants.get(&Text::from("core.event.stream.READ_BUF_SIZE")),
+        Some(&16),
+        "the checked module constant must be published"
+    );
+
+    // Negative control: without the published constant the archived extent
+    // cannot be re-elaborated and admission refuses it.
+    let mut stripped = metadata.clone();
+    stripped.count_constants.remove(&Text::from("core.event.stream.READ_BUF_SIZE"));
+    let error = verum_types::TypeChecker::validate_source_implementation_metadata(Arc::new(stripped))
+        .expect_err("an unresolved archived array extent must be refused");
+    assert!(format!("{error:?}").contains("array length"), "{error:?}");
+}
+
+#[test]
+fn transparent_scalar_alias_protocol_impl_validates_under_declared_owner() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_dir = dir.path().join("core");
+    let output = dir.path().join("alias_proto_impl.vbca");
+    std::fs::create_dir_all(core_dir.join("base")).unwrap();
+    std::fs::create_dir_all(core_dir.join("sys")).unwrap();
+    std::fs::write(core_dir.join("mod.vr"), "module core;\npublic module base;\npublic module sys;\n").unwrap();
+    std::fs::write(
+        core_dir.join("base/mod.vr"),
+        r#"
+module core.base;
+public type IntCoercible is protocol {};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("sys/mod.vr"),
+        "module core.sys;\npublic module io_engine;\npublic mount .io_engine.{Port, OtherPort};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("sys/io_engine.vr"),
+        r#"
+module core.sys.io_engine;
+mount core.base.{IntCoercible};
+
+public type Port is UInt16;
+public type OtherPort is UInt16;
+
+implement IntCoercible for Port {}
+"#,
+    )
+    .unwrap();
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile alias_proto_impl archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = verum_compiler::precompile::build_core_metadata_for_archive(
+        &archive,
+        &core_dir,
+        blake3::hash(b"alias_proto_impl"),
+        false,
+    )
+    .unwrap_or_else(|e| panic!("transparent scalar alias protocol impl must validate: {e:?}"));
+
+    // Negative control 1: attaching an impl targeting the underlying scalar
+    // `UInt16` to alias owner `core.sys.io_engine.Port` must be refused.
+    let mut forged_scalar = metadata.clone();
+    for implementation in &mut forged_scalar.implementations {
+        if implementation.protocol.as_str().ends_with("IntCoercible")
+            && implementation.target_type.as_str().ends_with("Port")
+        {
+            let source = implementation
+                .source_implementation
+                .as_ref()
+                .expect("source impl");
+            let mut decl = source.declaration().expect("parse source impl");
+            if let verum_ast::decl::ImplKind::Protocol { for_type, .. } = &mut decl.kind {
+                *for_type = verum_ast::Type::new(
+                    verum_ast::TypeKind::Path(verum_ast::Path::single(verum_ast::Ident::new(
+                        "UInt16",
+                        for_type.span,
+                    ))),
+                    for_type.span,
+                );
+            }
+            let forged = verum_ast::source_implementation::AssociatedImplementationSource::new(
+                source.origin_module().into(),
+                &decl,
+            )
+            .expect("rebuild forged scalar source");
+            implementation.source_implementation = Some(forged);
+        }
+    }
+    let error = verum_types::TypeChecker::validate_source_implementation_metadata(Arc::new(forged_scalar))
+        .expect_err("forged scalar target for transparent alias owner must be refused");
+    assert!(format!("{error:?}").contains("E405"), "{error:?}");
+
+    // Negative control 2: attaching an impl targeting a sibling alias
+    // `OtherPort` (same underlying `UInt16`) to owner `Port` must be refused.
+    let mut forged_sibling = metadata.clone();
+    for implementation in &mut forged_sibling.implementations {
+        if implementation.protocol.as_str().ends_with("IntCoercible")
+            && implementation.target_type.as_str().ends_with("Port")
+        {
+            let source = implementation
+                .source_implementation
+                .as_ref()
+                .expect("source impl");
+            let mut decl = source.declaration().expect("parse source impl");
+            if let verum_ast::decl::ImplKind::Protocol { for_type, .. } = &mut decl.kind {
+                *for_type = verum_ast::Type::new(
+                    verum_ast::TypeKind::Path(verum_ast::Path::single(verum_ast::Ident::new(
+                        "OtherPort",
+                        for_type.span,
+                    ))),
+                    for_type.span,
+                );
+            }
+            let forged = verum_ast::source_implementation::AssociatedImplementationSource::new(
+                source.origin_module().into(),
+                &decl,
+            )
+            .expect("rebuild forged sibling source");
+            implementation.source_implementation = Some(forged);
+        }
+    }
+    let error = verum_types::TypeChecker::validate_source_implementation_metadata(Arc::new(forged_sibling))
+        .expect_err("forged sibling alias target must be refused");
+    assert!(format!("{error:?}").contains("E405"), "{error:?}");
+}
+
+#[test]
+fn homonym_pure_variant_copy_impl_loads_declared_resource_discipline() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_dir = dir.path().join("core");
+    let output = dir.path().join("homonym_copy_discipline.vbca");
+    std::fs::create_dir_all(core_dir.join("base")).unwrap();
+    std::fs::create_dir_all(core_dir.join("net")).unwrap();
+    std::fs::create_dir_all(core_dir.join("types")).unwrap();
+    std::fs::write(
+        core_dir.join("mod.vr"),
+        "module core;\npublic module base;\npublic module net;\npublic module types;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("base/mod.vr"),
+        r#"
+module core.base;
+public module protocols;
+public mount .protocols.{Copy, Drop};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("base/protocols.vr"),
+        r#"
+module core.base.protocols;
+public type Copy is protocol {};
+public type Drop is protocol {
+    fn drop(&mut self);
+};
+"#,
+    )
+    .unwrap();
+    // Alphabetically earlier module takes the simple-name slot `Layer` with a protocol.
+    std::fs::write(
+        core_dir.join("net/mod.vr"),
+        r#"
+module core.net;
+public type Layer<Inner> is protocol {
+    fn wrap(&self, inner: Inner) -> Inner;
+};
+"#,
+    )
+    .unwrap();
+    // Later module declares a pure payload-free variant also named `Layer` with
+    // no inherent impls, only a `Copy` protocol impl.
+    std::fs::write(
+        core_dir.join("types/mod.vr"),
+        "module core.types;\npublic module two_level;\npublic mount .two_level.{Layer};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("types/two_level.vr"),
+        r#"
+module core.types.two_level;
+mount core.base.protocols.{Copy};
+
+public type Layer is Fibrant | Strict;
+implement Copy for Layer {}
+"#,
+    )
+    .unwrap();
+
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile homonym_copy_discipline archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = verum_compiler::precompile::build_core_metadata_for_archive(
+        &archive,
+        &core_dir,
+        blake3::hash(b"homonym_copy_discipline"),
+        false,
+    )
+    .unwrap_or_else(|e| {
+        panic!("homonym pure variant Copy impl must load its declared resource discipline: {e:?}")
+    });
+
+    // Negative control 1: tampering the descriptor's resource_discipline to
+    // Unknown must still be refused by Copy validation.
+    let mut unknown_meta = metadata.clone();
+    for td in unknown_meta.types.values_mut() {
+        if td.name == "Layer"
+            && td.origin_module_path.as_deref().unwrap_or(td.module_path.as_str())
+                == "core.types.two_level"
+        {
+            td.resource_discipline = verum_common::ResourceDiscipline::Unknown;
+        }
+    }
+    let err_unknown = verum_types::TypeChecker::validate_source_implementation_metadata(Arc::new(unknown_meta))
+        .expect_err("Copy for type with Unknown resource discipline must be refused");
+    assert!(format!("{err_unknown:?}").contains("Unknown resource discipline"), "{err_unknown:?}");
+
+    // Negative control 2: tampering the descriptor's resource_discipline to
+    // Affine must still be refused by Copy validation.
+    let mut affine_meta = metadata.clone();
+    for td in affine_meta.types.values_mut() {
+        if td.name == "Layer"
+            && td.origin_module_path.as_deref().unwrap_or(td.module_path.as_str())
+                == "core.types.two_level"
+        {
+            td.resource_discipline = verum_common::ResourceDiscipline::Affine;
+        }
+    }
+    let err_affine = verum_types::TypeChecker::validate_source_implementation_metadata(Arc::new(affine_meta))
+        .expect_err("Copy for Affine type must be refused");
+    assert!(format!("{err_affine:?}").contains("Affine resource discipline"), "{err_affine:?}");
+}
+
+#[test]
+fn rank2_callable_field_with_associated_projection_encodes_and_decodes_metadata() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_dir = dir.path().join("core");
+    let output = dir.path().join("rank2_assoc_field.vbca");
+    std::fs::create_dir_all(core_dir.join("base")).unwrap();
+    std::fs::write(core_dir.join("mod.vr"), "module core;\npublic module base;\n").unwrap();
+    std::fs::write(
+        core_dir.join("base/mod.vr"),
+        r#"
+module core.base;
+
+public type Maybe<T> is None | Some(T);
+
+public type Iterator is protocol {
+    type Item;
+    fn next(&mut self) -> Maybe<Self.Item>;
+};
+
+public type ReduceResult<R> is Continue(R) | Reduced(R);
+
+public type TransducedIter<I: Iterator, B> is {
+    source: I,
+    transform: async fn<R>(R, I.Item, async fn(R, B) -> ReduceResult<R>) -> ReduceResult<R>,
+};
+"#,
+    )
+    .unwrap();
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile rank2_assoc_field archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = verum_compiler::precompile::build_core_metadata_for_archive(
+        &archive,
+        &core_dir,
+        blake3::hash(b"rank2_assoc_field"),
+        false,
+    )
+    .unwrap_or_else(|e| panic!("rank-2 associated-projection field must validate: {e:?}"));
+    let encoded = verum_compiler::embedded_stdlib_metadata::encode_metadata(&metadata)
+        .unwrap_or_else(|e| panic!("rank-2 associated-projection descriptor must encode: {e:?}"));
+    let decoded = verum_compiler::embedded_stdlib_metadata::decode_metadata(&encoded)
+        .expect("decode rank-2 associated-projection metadata");
+    let td = decoded
+        .types
+        .get(&Text::from("core.base.TransducedIter"))
+        .expect("TransducedIter descriptor");
+    let verum_types::core_metadata::TypeDescriptorKind::Record { fields } = &td.kind else {
+        panic!("expected record descriptor for TransducedIter");
+    };
+    let transform_ty = fields
+        .iter()
+        .find(|f| f.name == "transform")
+        .expect("transform field")
+        .ty
+        .as_str();
+    assert!(
+        transform_ty.contains("::Item<I>") && !transform_ty.contains("<I as >::Item"),
+        "expected descriptor projection `::Item<I>`, got: {transform_ty:?}"
+    );
+
+    // Negative control: malformed `<I as >::Item` inside a callable field must
+    // still be refused by metadata encoding.
+    let mut corrupted = metadata.clone();
+    for td in corrupted.types.values_mut() {
+        if td.name == "TransducedIter"
+            && let verum_types::core_metadata::TypeDescriptorKind::Record { fields } = &mut td.kind
+        {
+            for field in fields.iter_mut() {
+                if field.name == "transform" {
+                    field.ty = "async fn<R>(R, <I as >::Item, async fn(R, B) -> ReduceResult<R>) -> ReduceResult<R>".into();
+                }
+            }
+        }
+    }
+    let err = verum_compiler::embedded_stdlib_metadata::encode_metadata(&corrupted)
+        .expect_err("malformed `<I as >::Item` callable field must be refused");
+    assert!(err.contains("invalid archive callable type"), "{err}");
+}
+
+#[test]
+fn imported_types_are_not_republished_under_foreign_consumer_module_keys() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_dir = dir.path().join("core");
+    let output = dir.path().join("no_foreign_type_dups.vbca");
+    std::fs::create_dir_all(core_dir.join("owner")).unwrap();
+    std::fs::create_dir_all(core_dir.join("consumer")).unwrap();
+    std::fs::write(
+        core_dir.join("mod.vr"),
+        "module core;\npublic module owner;\npublic module consumer;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("owner/mod.vr"),
+        r#"
+module core.owner;
+public module widget;
+public mount .widget.{Widget};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("owner/widget.vr"),
+        r#"
+module core.owner.widget;
+public type Widget<T> is {
+    public item: T,
+};
+implement<T> Widget<T> {
+    public fn get(&self) -> &T { &self.item }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("consumer/mod.vr"),
+        r#"
+module core.consumer;
+mount core.owner.widget.{Widget};
+public fn wrap_int(v: Int) -> Widget<Int> {
+    Widget { item: v }
+}
+"#,
+    )
+    .unwrap();
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile no_foreign_type_dups archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = verum_compiler::precompile::build_core_metadata_for_archive(
+        &archive,
+        &core_dir,
+        blake3::hash(b"no_foreign_type_dups"),
+        false,
+    )
+    .unwrap_or_else(|e| panic!("build_core_metadata_for_archive failed: {e:?}"));
+    assert!(
+        metadata.types.contains_key(&Text::from("core.owner.widget.Widget")),
+        "declaring submodule key must be published"
+    );
+    assert!(
+        metadata.types.contains_key(&Text::from("core.owner.Widget")),
+        "owning directory bundle key must be published"
+    );
+    assert!(
+        !metadata.types.contains_key(&Text::from("core.consumer.Widget")),
+        "imported type must not be duplicated under foreign consumer module prefix"
+    );
+    let encoded = verum_compiler::embedded_stdlib_metadata::encode_metadata(&metadata).expect("encode");
+    let decoded = verum_compiler::embedded_stdlib_metadata::decode_metadata(&encoded).expect("decode");
+    let ok = consumer_errors(
+        &decoded,
+        r#"
+        mount core.consumer.{wrap_int};
+        fn probe() -> Int {
+            let w = wrap_int(42);
+            *w.get()
+        }
+        "#,
+        false,
+    );
+    assert!(ok.is_empty(), "consumer using Widget via core.consumer must typecheck cleanly: {ok:?}");
+}

@@ -98,6 +98,20 @@ impl TypeChecker {
             msg: format!("cannot implement Copy for `{receiver}`: {reason}").into(),
             span,
         };
+        if let Some(key) = self.resource_nominal_key(receiver)
+            && self.ctx.lookup_type(&key).is_none()
+            && self.ctx.lookup_type(&format!("__struct_fields_{key}")).is_none()
+            && let Some(metadata) = self.core_metadata.clone()
+            && let Some(desc) = Self::metadata_type_with_declaring_key(&metadata, &key)
+        {
+            self.register_metadata_resource_discipline(desc);
+            if desc.source_declaration.is_some() {
+                self.register_metadata_source_type(&key, desc);
+            } else {
+                let ty = self.type_descriptor_to_type(desc);
+                self.ctx.define_type(key, ty);
+            }
+        }
         let mut owners = List::new();
         self.check_resource_layout(
             receiver,

@@ -4572,6 +4572,65 @@ impl TypeChecker {
             ).into(), span })
     }
 
+    fn validate_transparent_alias_target_owner(
+        &mut self,
+        target: &verum_ast::Type,
+        actual: &Type,
+        expected: &Type,
+        span: Span,
+    ) -> Result<()> {
+        let Type::Named { path: expected_path, .. } = expected else {
+            return Ok(());
+        };
+        if self.unifier.normalize_aliases(expected) == *expected {
+            return Ok(());
+        }
+        let mut head = target;
+        while let verum_ast::ty::TypeKind::Reference { inner, .. }
+            | verum_ast::ty::TypeKind::CheckedReference { inner, .. }
+            | verum_ast::ty::TypeKind::UnsafeReference { inner, .. }
+            | verum_ast::ty::TypeKind::Pointer { inner, .. } = &head.kind
+        {
+            head = inner;
+        }
+        let head_path = match &head.kind {
+            verum_ast::ty::TypeKind::Path(path) => Some(path),
+            verum_ast::ty::TypeKind::Generic { base, .. } => match &base.kind {
+                verum_ast::ty::TypeKind::Path(path) => Some(path),
+                _ => None,
+            },
+            _ => None,
+        };
+        let expected_key = self.path_to_string(expected_path);
+        let resolved_owner = head_path
+            .and_then(|path| self.resolve_qualified_type_with_parameter_key(path, head.span).ok())
+            .and_then(|(_, owner)| owner)
+            .map(|declaration| {
+                if declaration.as_str().contains('.') {
+                    declaration
+                } else {
+                    self.core_metadata
+                        .as_ref()
+                        .and_then(|metadata| metadata.types.get(&declaration))
+                        .map(Self::metadata_declaring_key)
+                        .unwrap_or(declaration)
+                }
+            });
+        if resolved_owner.as_ref() != Some(&expected_key) {
+            return Err(TypeError::OtherWithCodeSpanned {
+                code: "E405".into(),
+                msg: format!(
+                    "source implementation differs from its metadata protocol or target owner: source `{}`, metadata `{}`",
+                    actual.to_text(),
+                    expected.to_text(),
+                )
+                .into(),
+                span,
+            });
+        }
+        Ok(())
+    }
+
     fn register_impl_block_expected(
         &mut self,
         impl_decl: &verum_ast::decl::ImplDecl,
@@ -4583,10 +4642,22 @@ impl TypeChecker {
             && !matches!(declaration.kind, verum_ast::decl::ImplKind::Inherent(_)) {
             return Err(TypeError::Other("inherent metadata contains a protocol implementation".into()));
         }
-        if matches!(declaration.kind, verum_ast::decl::ImplKind::Protocol { .. }) {
-            let registry = self.protocol_checker.read();
-            if let Some(implementation) = registry.source_impl(&self.current_module_path, declaration)? {
-                if let Some(ExpectedImplementation::Protocol(protocol, target)) = expected { self.validate_impl_owner(implementation, (protocol, target))?; }
+        if let verum_ast::decl::ImplKind::Protocol { for_type, .. } = &declaration.kind {
+            let cached = {
+                let registry = self.protocol_checker.read();
+                if let Some(implementation) = registry.source_impl(&self.current_module_path, declaration)? {
+                    if let Some(ExpectedImplementation::Protocol(protocol, target)) = expected {
+                        self.validate_impl_owner(implementation, (protocol, target))?;
+                    }
+                    Some((implementation.for_type.clone(), implementation.span))
+                } else {
+                    None
+                }
+            };
+            if let Some((for_type_resolved, impl_span)) = cached {
+                if let Some(ExpectedImplementation::Protocol(_, ImplementationReceiver::Attached(target))) = expected {
+                    self.validate_transparent_alias_target_owner(for_type, &for_type_resolved, target, impl_span)?;
+                }
                 return Ok(());
             }
         } else if matches!(expected, Some(ExpectedImplementation::Protocol(_, _))) {
@@ -4878,52 +4949,7 @@ impl TypeChecker {
                 if let Some(ExpectedImplementation::Inherent(expected)) = expected {
                     let actual = self.checked_impl_receiver(target)?;
                     self.validate_impl_target(&actual, expected, impl_decl.span)?;
-                    if let Type::Named { path: expected_path, .. } = expected
-                        && self.unifier.normalize_aliases(expected) != *expected
-                    {
-                        let mut head = target;
-                        while let verum_ast::ty::TypeKind::Reference { inner, .. }
-                            | verum_ast::ty::TypeKind::CheckedReference { inner, .. }
-                            | verum_ast::ty::TypeKind::UnsafeReference { inner, .. } = &head.kind
-                        {
-                            head = inner;
-                        }
-                        let head_path = match &head.kind {
-                            verum_ast::ty::TypeKind::Path(path) => Some(path),
-                            verum_ast::ty::TypeKind::Generic { base, .. } => match &base.kind {
-                                verum_ast::ty::TypeKind::Path(path) => Some(path),
-                                _ => None,
-                            },
-                            _ => None,
-                        };
-                        let expected_key = self.path_to_string(expected_path);
-                        let resolved_owner = head_path
-                            .and_then(|path| self.resolve_qualified_type_with_parameter_key(path, head.span).ok())
-                            .and_then(|(_, owner)| owner)
-                            .map(|declaration| {
-                                if declaration.as_str().contains('.') {
-                                    declaration
-                                } else {
-                                    self.core_metadata
-                                        .as_ref()
-                                        .and_then(|metadata| metadata.types.get(&declaration))
-                                        .map(Self::metadata_declaring_key)
-                                        .unwrap_or(declaration)
-                                }
-                            });
-                        if resolved_owner.as_ref() != Some(&expected_key) {
-                            return Err(TypeError::OtherWithCodeSpanned {
-                                code: "E405".into(),
-                                msg: format!(
-                                    "source implementation differs from its metadata protocol or target owner: source `{}`, metadata `{}`",
-                                    actual.to_text(),
-                                    expected.to_text(),
-                                )
-                                .into(),
-                                span: impl_decl.span,
-                            });
-                        }
-                    }
+                    self.validate_transparent_alias_target_owner(target, &actual, expected, impl_decl.span)?;
                 }
                 self.register_inherent_impl_methods(impl_decl, &names, &clauses, &callables)
             }
@@ -6034,7 +6060,17 @@ impl TypeChecker {
                     //  protocol_impl.for_type, protocol_impl.where_clauses);
                     // }
 
-                    if let Some(expected) = expected { self.validate_impl_owner(&protocol_impl, expected)?; }
+                    if let Some(expected) = expected {
+                        self.validate_impl_owner(&protocol_impl, expected)?;
+                        if let ImplementationReceiver::Attached(expected_target) = expected.1 {
+                            self.validate_transparent_alias_target_owner(
+                                for_type,
+                                &protocol_impl.for_type,
+                                expected_target,
+                                impl_decl.span,
+                            )?;
+                        }
+                    }
                     self.check_source_impl_signatures(impl_decl, &protocol_impl, owner_frame)?;
                     let publication = self.protocol_checker.write().register_source_impl(
                         &self.current_module_path, impl_decl, protocol_impl,

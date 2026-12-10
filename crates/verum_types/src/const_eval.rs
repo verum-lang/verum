@@ -409,6 +409,17 @@ impl ConstEvaluator {
         Ok(())
     }
 
+    /// Record a constant value checked by the producer of an archive. It is a
+    /// declaration-owned fact of `owner`, resolved exactly like a source item.
+    pub fn declare_count_value(&mut self, owner: &str, name: &str, value: i64) {
+        let scope = Self::count_scope(owner);
+        self.count_modules.declare(scope.as_str());
+        self.count_values.insert(
+            format!("{scope}.{name}").into(),
+            Ok(verum_ast::checked_const::Scalar::Int(value)),
+        );
+    }
+
     /// Normalize only the checked-count domain: compiler file paths omit the
     /// explicit cog prefix, while direct checker scopes may already include it.
     fn count_scope(scope: &str) -> Text {
@@ -423,7 +434,7 @@ impl ConstEvaluator {
         self.declare_count_file_selected(items, scope, &Default::default());
     }
 
-    pub(crate) fn declare_count_file_selected(
+    pub fn declare_count_file_selected(
         &mut self, items: &[verum_ast::Item], scope: &str, cfg: &verum_ast::cfg::CfgEvaluator,
     ) {
         if let Some(header) = items.iter().find_map(|item| match &item.kind {

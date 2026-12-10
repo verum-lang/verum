@@ -11413,11 +11413,18 @@ impl VbcCodegen {
                 format!("selected variant owner `{parent}` has no exact declaration"),
             )));
         };
-        let scope = sum.type_params.is_empty().then(|| self.nominal_refinement_scope(sum, &[]))
-            .transpose()?;
         let Some(source) = sum.source_declaration.as_ref() else {
             return Ok(());
         };
+        // Payload annotations belong to the sum's own declaration scope. A
+        // generic sum binds its parameters to its own declared slots; the
+        // constructing function's generic parameters never name them.
+        let own_parameters: Vec<crate::types::TypeRef> = sum
+            .type_params
+            .iter()
+            .map(|parameter| crate::types::TypeRef::Generic(parameter.id))
+            .collect();
+        let scope = Some(self.nominal_refinement_scope(sum, &own_parameters)?);
         let verum_ast::TypeDeclBody::Variant(cases) = &source.body else {
             return Ok(());
         };

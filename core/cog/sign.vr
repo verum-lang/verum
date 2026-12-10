@@ -69,13 +69,13 @@ mount time.rfc3339.{Rfc3339Time, now_utc};
 @derive(Serialize, Deserialize, Eq)
 public type CogSignature is {
     /// Ed25519 public key, hex-encoded (64 chars).
-    public_key: Text { len == 64 },
+    public_key: Text { self.len() == 64 },
     /// Ed25519 signature, hex-encoded (128 chars).
-    signature: Text { len == 128 },
+    signature: Text { self.len() == 128 },
     /// SHA-256 of the canonical manifest JSON, hex-encoded (64 chars).
-    manifest_sha256: Text { len == 64 },
+    manifest_sha256: Text { self.len() == 64 },
     /// SHA-256 of the source archive bytes, hex-encoded (64 chars).
-    source_sha256: Text { len == 64 },
+    source_sha256: Text { self.len() == 64 },
     /// Wall-clock timestamp at signing.
     signed_at: Rfc3339Time,
 };

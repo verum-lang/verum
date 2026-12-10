@@ -385,6 +385,7 @@ pub fn build_core_metadata_for_archive(
         // file-declared dotted module key, rebuilding the descriptor
         // from the AST so collision-dropped functions are recovered.
         inject_declared_module_free_fn_keys(&mut metadata, root, verbose)?;
+        scan_count_constants(&mut metadata, root, verbose)?;
 
         // **Audit-driven fundamental fix (Task #44)** — capture
         // `extends` clause from every protocol declaration so
@@ -1788,7 +1789,7 @@ fn scan_implementation_protocol_args(
 
     fn render_generic_arg(arg: &GenericArg) -> Option<String> {
         match arg {
-            GenericArg::Type(ty) => Some(pretty::format_type(ty).as_str().to_string()),
+            GenericArg::Type(ty) => Some(pretty::format_descriptor_type(ty).as_str().to_string()),
             GenericArg::Lifetime(_) | GenericArg::Const(_) | GenericArg::Binding(_) => None,
         }
     }
@@ -3777,3 +3778,69 @@ version = "0.1.0"
 #[cfg(test)]
 #[path = "../tests/unit/precompile_reexports.rs"]
 mod reexport_tests;
+
+/// Publish integer module constants evaluated in their declaring file module.
+/// Archived declarations may spell array extents with them, and the archive
+/// does not ship their source. Only constants the checked scalar evaluator
+/// resolves for the bake's target configuration are recorded.
+fn scan_count_constants(
+    metadata: &mut verum_types::core_metadata::CoreMetadata,
+    root: &Path,
+    verbose: bool,
+) -> Result<()> {
+    let target = Session::new(CompilerOptions::default()).target_config().clone();
+    let cfg = verum_ast::cfg::CfgEvaluator::with_config(target);
+    let mut pending = vec![root.to_path_buf()];
+    let mut published = 0usize;
+    while let Some(dir) = pending.pop() {
+        for entry in std::fs::read_dir(&dir).with_context(|| format!("read constant source directory {}", dir.display()))? {
+            let path = entry?.path();
+            let name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if name.starts_with('.') || name.starts_with('_') || name == "target" {
+                continue;
+            }
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if path.extension().and_then(|s| s.to_str()) != Some("vr") {
+                continue;
+            }
+            let content = std::fs::read_to_string(&path)
+                .with_context(|| format!("read constant source {}", path.display()))?;
+            if !content.contains("const ") {
+                continue;
+            }
+            let Ok(module) = verum_fast_parser::Parser::new(&content).parse_module() else { continue };
+            let Ok(rel) = path.strip_prefix(root) else { continue };
+            let owner = crate::stdlib_index::file_path_to_module_path(&rel.to_string_lossy().replace('\\', "/"));
+            let mut evaluator = verum_types::const_eval::ConstEvaluator::new();
+            evaluator.declare_count_file_selected(&module.items, &owner, &cfg);
+            for item in &module.items {
+                if !cfg.should_include_item(item) {
+                    continue;
+                }
+                let verum_ast::ItemKind::Const(declaration) = &item.kind else { continue };
+                if !declaration.generics.is_empty() {
+                    continue;
+                }
+                let span = declaration.name.span;
+                let leaf = verum_ast::Expr::new(
+                    verum_ast::ExprKind::Path(verum_ast::ty::Path::single(declaration.name.clone())),
+                    span,
+                );
+                if let Ok(value) = evaluator.eval_array_count(&leaf, &owner) {
+                    metadata.count_constants.insert(
+                        verum_common::qualified_name::qualify_module_name(&owner, &declaration.name.name),
+                        value,
+                    );
+                    published += 1;
+                }
+            }
+        }
+    }
+    if verbose {
+        eprintln!("verum stdlib precompile: published {published} checked module constants");
+    }
+    Ok(())
+}

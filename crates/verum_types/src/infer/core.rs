@@ -1864,7 +1864,7 @@ impl TypeChecker {
             .map(|_| Self::metadata_declaring_key(descriptor))
     }
 
-    fn register_metadata_source_type(
+    pub(super) fn register_metadata_source_type(
         &mut self,
         name: &Text,
         descriptor: &crate::core_metadata::TypeDescriptor,
@@ -2104,25 +2104,41 @@ impl TypeChecker {
             return None;
         };
         let declaring_key = self.metadata_registration_key(key, descriptor);
-        let key = declaring_key.as_ref().unwrap_or(key);
+        let registration_key = declaring_key.as_ref().unwrap_or(key);
+        let canonical_key = Self::metadata_declaring_key(descriptor);
         let target_ty = parse_descriptor_type_string(target.as_str());
         if crate::env_flag_set!("VERUM_TRACE_ALIAS") {
             eprintln!(
                 "[alias-trace] lazy register alias '{}' -> '{}' (parsed: {:?})",
-                key, target, target_ty
+                registration_key, target, target_ty
             );
         }
-        self.ctx.define_alias(key.clone(), target_ty.clone());
-        self.unifier.register_type_alias(key.clone(), target_ty);
-        let parameters: List<Text> = descriptor.generic_params.iter()
-            .map(|parameter| parameter.name.clone()).collect();
-        if !parameters.is_empty() {
-            self.unifier.register_type_alias_params(key.clone(), parameters);
+        let parameters: List<Text> = descriptor
+            .generic_params
+            .iter()
+            .map(|parameter| parameter.name.clone())
+            .collect();
+        let mut publish = |alias_key: Text| {
+            self.ctx.define_alias(alias_key.clone(), target_ty.clone());
+            self.unifier
+                .register_type_alias(alias_key.clone(), target_ty.clone());
+            if !parameters.is_empty() {
+                self.unifier
+                    .register_type_alias_params(alias_key, parameters.clone());
+            }
+        };
+        publish(registration_key.clone());
+        // A bundled submodule alias (whose `origin_module_path` differs from
+        // its archive `module_path`) may be indexed only under its bare or
+        // archive-bundle keys. Always publish its canonical declaring owner so
+        // qualified alias expansion resolves the declaration itself.
+        if canonical_key != *registration_key {
+            publish(canonical_key);
         }
         Some(target.clone())
     }
 
-    fn register_metadata_resource_discipline(&mut self, descriptor: &crate::core_metadata::TypeDescriptor) {
+    pub(super) fn register_metadata_resource_discipline(&mut self, descriptor: &crate::core_metadata::TypeDescriptor) {
         self.affine_tracker.register_resource_discipline(
             Self::metadata_declaring_key(descriptor), descriptor.resource_discipline,
         );
@@ -2130,7 +2146,17 @@ impl TypeChecker {
 
     /// Declaration fact only; Unknown is not permission to copy or destroy.
     pub fn declared_resource_discipline(&self, owner_key: &str) -> verum_common::ResourceDiscipline {
-        self.affine_tracker.resource_discipline(owner_key)
+        let discipline = self.affine_tracker.resource_discipline(owner_key);
+        if discipline != verum_common::ResourceDiscipline::Unknown {
+            return discipline;
+        }
+        self.core_metadata
+            .as_ref()
+            .and_then(|metadata| {
+                Self::metadata_type_with_declaring_key(metadata, &Text::from(owner_key))
+            })
+            .map(|descriptor| descriptor.resource_discipline)
+            .unwrap_or(verum_common::ResourceDiscipline::Unknown)
     }
 
     pub fn ensure_stdlib_type_loaded(
@@ -2191,7 +2217,22 @@ impl TypeChecker {
         // qualified key before giving up.  A name with no public
         // declaration anywhere still misses, which is the case A94
         // measured and the 182 private-only names it covers.
-        let type_desc = if type_desc.is_public {
+        // A private declaration remains nameable inside its own declaring
+        // module (and wherever its restricted visibility reaches): that is
+        // where its inherent and protocol implementations are checked.
+        let declared_here = !type_desc.is_public && {
+            let owner = type_desc
+                .origin_module_path
+                .as_ref()
+                .filter(|owner| !owner.is_empty())
+                .unwrap_or(&type_desc.module_path)
+                .clone();
+            !owner.is_empty()
+                && self
+                    .check_archived_type_visibility(type_desc, &owner, &type_desc.name, Span::dummy())
+                    .is_ok()
+        };
+        let type_desc = if type_desc.is_public || declared_here {
             type_desc
         } else {
             let suffix = format!(".{}", name.as_str());
@@ -2712,6 +2753,7 @@ impl TypeChecker {
         if require_visible {
             self.check_archived_type_visibility(&desc, &declared_module, &declared_name, Span::dummy()).ok()?;
         }
+        self.register_metadata_resource_discipline(&desc);
         if desc.source_declaration.is_some() {
             let loaded = self.register_metadata_source_type(&direct_key, &desc);
             if loaded.is_some() {
@@ -3218,6 +3260,7 @@ impl TypeChecker {
         } else {
             let descriptor = metadata.types.get(&descriptor.target_type)
                 .ok_or_else(|| TypeError::Other("source implementation has no declared target owner".into()))?;
+            self.register_metadata_resource_discipline(descriptor);
             self.register_metadata_type_authority(descriptor);
             target = Self::metadata_implementation_target(descriptor);
             ImplementationReceiver::Attached(&target)
@@ -3242,18 +3285,37 @@ impl TypeChecker {
         checker.set_core_metadata(metadata.clone());
         if let Some(error) = checker.take_deferred_errors().into_iter().next() { return Err(error); }
         checker.register_primitives();
+        // Each declaration is admitted from its own declaring module, so a
+        // private target and its implementations resolve exactly as they did
+        // in their source, while remaining unnameable everywhere else.
+        let declaring_module = |descriptor: &crate::core_metadata::TypeDescriptor| -> Text {
+            descriptor
+                .origin_module_path
+                .as_ref()
+                .filter(|owner| !owner.is_empty())
+                .unwrap_or(&descriptor.module_path)
+                .clone()
+        };
+        let ambient_module = checker.current_module_path.clone();
         for owner in metadata.inherent_implementations.keys() {
             let descriptor = Self::metadata_type_with_declaring_key(&metadata, owner)
                 .ok_or_else(|| TypeError::Other("inherent implementation has no target declaration".into()))?;
+            let module = declaring_module(descriptor);
+            checker.current_module_path = if module.is_empty() { ambient_module.clone() } else { module };
             checker.ensure_stdlib_type_loaded_transitive(owner);
             if let Some(error) = checker.take_deferred_errors().into_iter().next() {
                 return Err(error);
             }
             checker.register_metadata_inherent_sources(owner, descriptor)?;
         }
+        checker.current_module_path = ambient_module.clone();
         if let Some(error) = checker.take_deferred_errors().into_iter().next() { return Err(error); }
         for (position, implementation) in metadata.implementations.iter().enumerate() {
             if implementation.source_implementation.is_none() { continue; }
+            checker.current_module_path = Self::metadata_type_with_declaring_key(&metadata, implementation.attachment_owner())
+                .map(declaring_module)
+                .filter(|module| !module.is_empty())
+                .unwrap_or_else(|| ambient_module.clone());
             checker.register_stdlib_impls_for_target(implementation.attachment_owner());
             if let Some(error) = checker.take_deferred_errors().into_iter().next() {
                 return Err(error);

@@ -286,10 +286,30 @@ impl TypeChecker {
                 path = candidate.rsplit_once('.').map(|(parent, _)| parent);
             }
             // Standalone inline modules can be prepared without a registry.
-            self.inline_modules.get(&self.current_module_path)
+            let inline = self.inline_modules.get(&self.current_module_path)
                 .filter(|module| module.span.file_id == expr.span.file_id)
                 .and_then(|module| module.items.as_deref())
-                .map(|items| from_items(items, owner))
+                .map(|items| from_items(items, owner));
+            if inline.is_some() {
+                return inline;
+            }
+            // An archived declaration's source is not shipped; its module
+            // constants were checked by the producer in the same owner chain.
+            let metadata = self.core_metadata.as_ref()?;
+            let mut constants = crate::const_eval::ConstEvaluator::new();
+            let mut any = false;
+            let mut ancestor = Some(owner);
+            while let Some(candidate) = ancestor {
+                let prefix = format!("{candidate}.");
+                for (key, value) in metadata.count_constants.range(Text::from(prefix.as_str())..) {
+                    let Some(name) = key.as_str().strip_prefix(prefix.as_str()) else { break };
+                    if name.contains('.') { continue; }
+                    constants.declare_count_value(candidate, name, *value);
+                    any = true;
+                }
+                ancestor = candidate.rsplit_once('.').map(|(parent, _)| parent);
+            }
+            any.then_some(constants)
         })
     }
 

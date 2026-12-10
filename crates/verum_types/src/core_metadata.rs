@@ -46,7 +46,8 @@ mod source_signature_wire;
 // Schema 41 enforces result storage requirements inferred for pure callbacks.
 // Schema 42 requires checked assignment storage on exported purity contracts.
 // Schema 43 carries archive-owned context declaration identities for lexical using-clause validation.
-pub const CORE_METADATA_VERSION: u32 = 43;
+// Schema 44 publishes evaluated integer module constants used by archived array extents.
+pub const CORE_METADATA_VERSION: u32 = 44;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";
@@ -600,6 +601,13 @@ pub struct CoreMetadata {
     /// `declaration_type_bindings` (which is restricted to the type namespace).
     #[serde(default)]
     pub declaration_context_bindings: OrderedMap<Text, OrderedMap<Text, Option<Text>>>,
+
+    /// Evaluated integer module constants (`owner.NAME -> value`), checked by
+    /// the bake in their declaring module. Archived declarations that spell an
+    /// array extent with a module constant (`[Byte; READ_BUF_SIZE]`) re-elaborate
+    /// it from this table, since the constant's source is not shipped.
+    #[serde(default)]
+    pub count_constants: OrderedMap<Text, i64>,
 }
 
 /// Descriptor for a type definition in stdlib
