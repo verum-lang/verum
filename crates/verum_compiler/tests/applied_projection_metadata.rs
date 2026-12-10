@@ -63,3 +63,76 @@ fn source_carrier_cannot_hide_a_qualifier_behind_an_unqualified_wire_type() {
     let error = verum_vbc::serialize::serialize_module(&module).unwrap_err();
     assert!(error.to_string().contains("qualified associated projection requires a typed protocol application carrier"), "{error}");
 }
+
+#[test]
+fn protocol_default_semantic_return_qualifier_publishes_and_rejects_forged_qualifier() {
+    let source = r#"
+        module core.projections;
+        public type Holder<T> is Empty | Full(T);
+        public type Driver is protocol {
+            type Value;
+            fn read(&mut self) -> Holder<Self.Value>;
+            fn peek(&mut self) -> Holder<Self.Value> { self.read() }
+        };
+        public type FakeProto is protocol {
+            type Other;
+        };
+        public type Boxed<X> is { inner: X };
+        implement<X: Driver> Driver for Boxed<X> {
+            type Value = X.Value;
+            fn read(&mut self) -> Holder<X.Value> { self.inner.read() }
+        }
+    "#;
+    let mut parsed = Parser::new(source).parse_module().unwrap();
+    let mut checker = verum_types::TypeChecker::with_minimal_context();
+    checker.set_current_module_path("core.projections");
+    checker.register_primitives();
+    let prep_errors = checker.prepare_module_declarations(&parsed);
+    assert!(prep_errors.is_empty(), "{prep_errors:?}");
+    for item in &parsed.items {
+        checker.check_item(item).unwrap();
+    }
+    checker.commit_resolved_call_targets(&mut parsed);
+    let module = VbcCodegen::with_config(CodegenConfig::new("core.projections"))
+        .compile_module(&parsed)
+        .unwrap();
+    let peek = module
+        .functions
+        .iter()
+        .find(|f| f.source_signature.as_ref().is_some_and(|s| s.name.name == "peek") && f.parent_type.is_some())
+        .expect("materialized Driver.peek on Boxed");
+    let peek_id = peek.id.0;
+    assert!(
+        peek.semantic_return.is_some(),
+        "materialized default should carry semantic_return"
+    );
+    // Positive: T3352-qualified semantic_return on a source-backed protocol default publishes.
+    let _metadata = publish(&module).expect("protocol default with T3352 semantic_return qualifier should publish");
+
+    // Negative control 1: forging an unrelated protocol ID into semantic_return must be refused.
+    let fake_proto_id = module
+        .types
+        .iter()
+        .find(|ty| module.get_string(ty.name) == Some("FakeProto"))
+        .expect("FakeProto")
+        .id
+        .0;
+    let mut forged_proto = module.clone();
+    let f = forged_proto.functions.iter_mut().find(|f| f.id.0 == peek_id).unwrap();
+    f.semantic_return = Some(TypeRef::AssociatedProjection {
+        base: Box::new(f.source_receiver.clone().unwrap()),
+        qualifier: Some(ProtocolApplication { protocol: ProtocolId(fake_proto_id), args: vec![] }),
+        assoc: "Other".into(),
+        args: vec![],
+    });
+    let err = publish(&forged_proto).expect_err("unrelated protocol qualifier must be refused");
+    assert!(err.contains("qualified associated projection requires a typed metadata carrier"), "{err}");
+
+    // Negative control 2: stripping source_signature must be refused even for matching protocol.
+    let mut no_source = module.clone();
+    let f = no_source.functions.iter_mut().find(|f| f.id.0 == peek_id).unwrap();
+    f.source_signature = None;
+    f.declaration_identity = None;
+    let err = publish(&no_source).expect_err("qualified semantic_return without source_signature must be refused");
+    assert!(err.contains("qualified associated projection") || err.contains("source signature"), "{err}");
+}

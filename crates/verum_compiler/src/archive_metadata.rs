@@ -269,6 +269,63 @@ fn validate_callable_publication_authority(
     Ok(non_exported_helpers)
 }
 
+fn type_ref_contains_qualified_projection(ty: &TypeRef) -> bool {
+    let mut pending = verum_common::List::from_iter([ty]);
+    let mut remaining = verum_vbc::types::MAX_TYPE_REF_NODES;
+    while let Some(current) = pending.pop() {
+        if remaining == 0 {
+            return true;
+        }
+        remaining -= 1;
+        if let TypeRef::AssociatedProjection { qualifier: Some(_), .. } = current {
+            return true;
+        }
+        current.for_each_child(|child| pending.push(child));
+    }
+    false
+}
+
+fn protocol_declares_associated_type(protocol: &verum_vbc::types::TypeDescriptor, assoc: &str) -> bool {
+    let Some(source) = &protocol.source_declaration else {
+        return false;
+    };
+    let body = match &source.body {
+        verum_ast::TypeDeclBody::Protocol(body) | verum_ast::TypeDeclBody::Coinductive(body) => body,
+        _ => return false,
+    };
+    body.items.iter().any(|item| match &item.kind {
+        verum_ast::decl::ProtocolItemKind::Type { name, .. } => name.as_str() == assoc,
+        _ => false,
+    })
+}
+
+fn protocol_hierarchy_declares_associated_type(
+    root: verum_vbc::types::ProtocolId,
+    qualifier: verum_vbc::types::ProtocolId,
+    assoc: &str,
+    protocols: &HashMap<verum_vbc::types::TypeId, &verum_vbc::types::TypeDescriptor>,
+) -> bool {
+    let mut queue = verum_common::List::from_iter([verum_vbc::types::TypeId(root.0)]);
+    let mut visited = verum_common::Set::new();
+    while let Some(id) = queue.pop() {
+        if !visited.insert(id) {
+            continue;
+        }
+        let Some(desc) = protocols.get(&id).copied() else {
+            continue;
+        };
+        if id.0 == qualifier.0 && protocol_declares_associated_type(desc, assoc) {
+            return true;
+        }
+        for edge in &desc.protocols {
+            if is_superprotocol_edge(desc, edge) {
+                queue.push(verum_vbc::types::TypeId(edge.protocol.0));
+            }
+        }
+    }
+    false
+}
+
 fn validate_projection_metadata_carriers(module: &VbcModule) -> Result<(), Text> {
     fn contains(ty: &TypeRef, depth: usize, qualified_only: bool) -> bool {
         if depth > 128 { return true; }
@@ -283,7 +340,37 @@ fn validate_projection_metadata_carriers(module: &VbcModule) -> Result<(), Text>
             _ => false,
         }
     }
-    let check = |ty: &TypeRef, has_source: bool| {
+    let protocols: HashMap<_, _> = module
+        .types
+        .iter()
+        .filter(|ty| ty.kind == TypeKind::Protocol)
+        .map(|ty| (ty.id, ty))
+        .collect();
+    // Map each method FunctionId to the source-backed ProtocolImpl rows that
+    // own it on its receiver type (including open protocol templates).
+    let mut method_protocols: HashMap<u32, verum_common::List<(verum_vbc::types::TypeId, verum_vbc::types::ProtocolId)>> =
+        HashMap::new();
+    for descriptor in &module.types {
+        for implementation in descriptor
+            .protocols
+            .iter()
+            .chain(&descriptor.blanket_implementations)
+            .filter(|entry| !is_superprotocol_edge(descriptor, entry))
+        {
+            if implementation.source_implementation.is_none() {
+                continue;
+            }
+            for &method_id in &implementation.methods {
+                if method_id != u32::MAX {
+                    method_protocols
+                        .entry(method_id)
+                        .or_default()
+                        .push((descriptor.id, implementation.protocol));
+                }
+            }
+        }
+    }
+    let check_common = |ty: &TypeRef, has_source: bool| -> Result<(), Text> {
         let mut pending = verum_common::List::from_iter([ty]);
         let mut remaining = verum_vbc::types::MAX_TYPE_REF_NODES;
         while let Some(ty) = pending.pop() {
@@ -302,14 +389,98 @@ fn validate_projection_metadata_carriers(module: &VbcModule) -> Result<(), Text>
             }
             ty.for_each_child(|child| pending.push(child));
         }
+        Ok(())
+    };
+    let check = |ty: &TypeRef, has_source: bool| -> Result<(), Text> {
+        check_common(ty, has_source)?;
         if contains(ty, 0, true) {
             Err(Text::from("qualified associated projection requires a typed metadata carrier; publication refused"))
         } else if !has_source && contains(ty, 0, false) {
             Err(Text::from("applied associated projection lacks its declaration-owned source signature; publication refused"))
         } else { Ok(()) }
     };
+    let check_semantic_return = |function: &verum_vbc::FunctionDescriptor, ty: &TypeRef| -> Result<(), Text> {
+        let has_source = function.source_signature.is_some();
+        check_common(ty, has_source)?;
+        if !has_source && contains(ty, 0, false) {
+            return Err(Text::from("applied associated projection lacks its declaration-owned source signature; publication refused"));
+        }
+        if !contains(ty, 0, true) {
+            return Ok(());
+        }
+        // T3352 `deferred_protocol_result` attaches the declaring protocol onto
+        // `semantic_return` for materialized protocol default methods so VBC
+        // specialization keeps exact associated-type ownership across archives.
+        // CoreMetadata replays the declaration-owned `source_signature` directly,
+        // so permit such qualifiers only when backed by both `source_signature`
+        // and a matching protocol implementation slot whose hierarchy declares
+        // the projected associated member on the method's own receiver.
+        if !has_source {
+            return Err(Text::from("qualified associated projection requires a typed metadata carrier; publication refused"));
+        }
+        let owners = method_protocols
+            .get(&function.id.0)
+            .filter(|entries| !entries.is_empty())
+            .ok_or_else(|| Text::from("qualified associated projection requires a typed metadata carrier; publication refused"))?;
+        let mut pending = verum_common::List::from_iter([ty]);
+        let mut remaining = verum_vbc::types::MAX_TYPE_REF_NODES;
+        while let Some(current) = pending.pop() {
+            if remaining == 0 {
+                return Err(Text::from("metadata type resource limit exceeded"));
+            }
+            remaining -= 1;
+            if let TypeRef::AssociatedProjection { base, qualifier: Some(app), assoc, .. } = current {
+                let receiver_matches = function
+                    .source_receiver
+                    .as_ref()
+                    .is_some_and(|recv| base.as_ref() == recv)
+                    || (function.parent_type.is_some()
+                        && base.base_type_id() == function.parent_type);
+                let protocol_matches = owners.iter().any(|(owner_ty, root_proto)| {
+                    (function.parent_type.is_none_or(|parent| parent == *owner_ty)
+                        || protocols.contains_key(owner_ty))
+                        && protocol_hierarchy_declares_associated_type(
+                            *root_proto,
+                            app.protocol,
+                            assoc.as_str(),
+                            &protocols,
+                        )
+                });
+                if !receiver_matches || !protocol_matches {
+                    return Err(Text::from("qualified associated projection requires a typed metadata carrier; publication refused"));
+                }
+            }
+            current.for_each_child(|child| pending.push(child));
+        }
+        Ok(())
+    };
     for function in &module.functions {
-        for ty in function.type_references() { check(ty, function.source_signature.is_some())?; }
+        let has_source = function.source_signature.is_some();
+        for ty in function
+            .params
+            .iter()
+            .map(|parameter| &parameter.type_ref)
+            .chain(std::iter::once(&function.return_type))
+            .chain(function.yield_type.iter())
+            .chain(function.source_receiver.iter())
+            .chain(
+                function
+                    .semantic_params
+                    .iter()
+                    .flat_map(|parameters| parameters.iter().filter_map(Option::as_ref)),
+            )
+            .chain(
+                function
+                    .type_params
+                    .iter()
+                    .flat_map(|parameter| parameter.default.iter().chain(parameter.type_bounds.iter())),
+            )
+        {
+            check(ty, has_source)?;
+        }
+        if let Some(semantic_return) = &function.semantic_return {
+            check_semantic_return(function, semantic_return)?;
+        }
     }
     for descriptor in &module.types {
         let types = descriptor.fields.iter().flat_map(|field| std::iter::once(&field.type_ref).chain(field.declaration_type.iter()))
@@ -445,7 +616,8 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
         if module.header.version_minor < 33 {
             return Err(format!("module {} predates declaration-owned protocol dispatch; rebuild the archive", entry.name).into());
         }
-        validate_projection_metadata_carriers(&module)?;
+        validate_projection_metadata_carriers(&module)
+            .map_err(|error| Text::from(format!("module {}: {error}", entry.name)))?;
         let descriptors: HashMap<_, _> = module.types.iter().map(|ty| (ty.id, ty)).collect();
         for ty in &module.types {
             for implementation in ty.protocols.iter().chain(&ty.blanket_implementations).filter(|entry| !is_superprotocol_edge(ty, entry)) {
@@ -2363,7 +2535,9 @@ fn declaration_type_to_text(
     ty: &TypeRef,
     names: &verum_common::Map<u32, Text>,
 ) -> Maybe<Text> {
-    if ty.contains_record_field_projection() { return Maybe::None; }
+    if ty.contains_record_field_projection() || type_ref_contains_qualified_projection(ty) {
+        return Maybe::None;
+    }
     let complete = std::cell::Cell::new(true);
     let rendered = render_type_ref(ty, &|id| {
         let name = names.get(&id).map(|name| name.to_string());
