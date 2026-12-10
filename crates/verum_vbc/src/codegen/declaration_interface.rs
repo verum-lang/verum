@@ -51,32 +51,35 @@ impl VbcCodegen {
     ) -> Option<TypeId> {
         let name = parent?;
         match &self.current_impl_receiver {
-            Some(receiver) => match receiver.ty.structural_receiver_kind() {
-                Some(kind) => self
-                    .declared_callable_descriptors
-                    .get(&func_id)
-                    .and_then(|declaration| declaration.parent_type)
-                    .filter(|parent| {
-                        self.type_by_id(*parent)
-                            .and_then(|catalogue| catalogue.structural_method_kind())
-                            == Some(kind)
-                    })
-                    .or_else(|| {
-                        let owner = self
-                            .ctx
-                            .current_source_module
-                            .as_deref()
-                            .unwrap_or(&self.config.module_name);
-                        self.nominal_type_id(&format!("{owner}.{name}"))
-                            .or_else(|| self.nominal_type_id(name))
-                            .filter(|parent| {
-                                self.type_by_id(*parent)
-                                    .and_then(|catalogue| catalogue.structural_method_kind())
-                                    == Some(kind)
-                            })
-                    }),
-                None => receiver.ty.base_type_id(),
-            },
+            Some(receiver) => {
+                let target = crate::receiver_methods::pointee(&receiver.ty);
+                match target.structural_receiver_kind() {
+                    Some(kind) => self
+                        .declared_callable_descriptors
+                        .get(&func_id)
+                        .and_then(|declaration| declaration.parent_type)
+                        .filter(|parent| {
+                            self.type_by_id(*parent)
+                                .and_then(|catalogue| catalogue.structural_method_kind())
+                                == Some(kind)
+                        })
+                        .or_else(|| {
+                            let owner = self
+                                .ctx
+                                .current_source_module
+                                .as_deref()
+                                .unwrap_or(&self.config.module_name);
+                            self.nominal_type_id(&format!("{owner}.{name}"))
+                                .or_else(|| self.nominal_type_id(name))
+                                .filter(|parent| {
+                                    self.type_by_id(*parent)
+                                        .and_then(|catalogue| catalogue.structural_method_kind())
+                                        == Some(kind)
+                                })
+                        }),
+                    None => target.base_type_id(),
+                }
+            }
             None => self
                 .type_name_to_id
                 .get(name)

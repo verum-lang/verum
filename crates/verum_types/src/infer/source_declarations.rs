@@ -852,10 +852,28 @@ impl TypeChecker {
                 }
                 return Err(TypeError::UniverseBinding { message, span });
             }
-            if !self.source_type_registration.pending.contains_key(&key) {
+            let is_pending = self.source_type_registration.pending.contains_key(&key);
+            if !is_pending {
                 self.require_source_dependencies(&key, span)?;
             }
-            let result = self.ctx.lookup_type(key.as_str()).cloned()
+            let result = self
+                .ctx
+                .lookup_type(key.as_str())
+                .cloned()
+                .or_else(|| {
+                    // A pending nominal declaration may still be elaborating its
+                    // header bounds (e.g. `type ListSerializer<S: Serializer>`)
+                    // when that protocol's method signatures reference this same
+                    // nominal type (`Result<ListSerializer<Self>, Self.Error>`).
+                    // Transparent aliases still never receive a forward nominal head.
+                    (is_pending
+                        && !matches!(declaration.body, verum_ast::TypeDeclBody::Alias(_))
+                        && self.variant_decl_alias_target(declaration).is_none())
+                    .then(|| Type::Named {
+                        path: Self::text_to_path(&key),
+                        args: Default::default(),
+                    })
+                })
                 .map(|ty| (ty, key.clone()))
                 .ok_or_else(|| TypeError::TypeNotFound { name: key, span });
             if self.source_type_registration.depth != 0 && let Err(error) = &result {

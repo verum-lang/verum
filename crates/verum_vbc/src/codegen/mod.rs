@@ -3069,6 +3069,11 @@ impl VbcCodegen {
                         // This descriptor is the context's ABI, not a semantic
                         // declaration for a same-named protocol in another file.
                         origin_module: Some(StringId(self.ctx.intern_string_raw(&source_owner))),
+                        visibility: match ctx_decl.visibility {
+                            verum_ast::Visibility::Public => crate::types::Visibility::Public,
+                            verum_ast::Visibility::PublicCrate => crate::types::Visibility::Cog,
+                            _ => crate::types::Visibility::Private,
+                        },
                         ..Default::default()
                     };
                     for method in ctx_decl.methods.iter() {
@@ -6115,7 +6120,7 @@ impl VbcCodegen {
                 }
             }
             ItemKind::Impl(impl_decl) => {
-                if self.retains_blanket_declaration(impl_decl) {
+                if self.skips_unowned_blanket_declaration(impl_decl) {
                     return Ok(());
                 }
                 let selected_items = self.selected_impl_items(impl_decl)?;
@@ -10108,7 +10113,7 @@ impl VbcCodegen {
                 }
 
                 self.record_blanket_impl(item, self.ctx.current_source_module.clone())?;
-                if self.retains_blanket_declaration(impl_decl) {
+                if self.skips_unowned_blanket_declaration(impl_decl) {
                     return Ok(());
                 }
 
@@ -24097,29 +24102,10 @@ impl VbcCodegen {
                     })
                 })?;
             }
-            // Remap drop_fn from sparse ID to contiguous 0-based ID.
-            //
-            // TYPE-ID-COLLISION-3 (FUNDAMENTAL). A drop_fn/clone_fn that is
-            // NOT present in func_id_remap (its function was not linked into
-            // the final module — e.g. a lazily-loaded stdlib type whose Drop
-            // impl the reference-walker didn't pull in) must be CLEARED to
-            // None, NOT left at its stale sparse id. The old `if let …` left a
-            // dangling id: at runtime `module.functions[stale_id]` resolves to
-            // whatever unrelated function now occupies that contiguous slot,
-            // and DropRef executes it. Concretely `List` (id 512) kept
-            // drop_fn=1231 which, after the func-id space shifted, pointed at
-            // `child_setup_stdio` — dropping any `List<Byte>` ran process-spawn
-            // syscalls and faulted. Clearing to None falls through to the
-            // builtin List/tuple/CBGR cleanup, which is correct. Root of the
-            // net/cidr slice_text crash surfaced once the drop handler began
-            // resolving descriptors by id (TYPE-ID-COLLISION-2).
-            if let Some(drop_fn) = remapped_ty.drop_fn {
-                remapped_ty.drop_fn = func_id_remap.get(&drop_fn).copied();
-            }
-            if let Some(clone_fn) = remapped_ty.clone_fn {
-                remapped_ty.clone_fn = func_id_remap.get(&clone_fn).copied();
-            }
-            protocol_attachments::finish_protocol_slots(&mut remapped_ty, &func_id_remap);
+            // drop_fn, clone_fn, and protocol method slots are remapped together
+            // below once `xmod_band` is built so local IDs map to [0, N), named
+            // external targets re-home into the disjoint xmod band, and unlinked
+            // raw sparse IDs are cleared rather than colliding with local slots.
             module.add_type(remapped_ty);
         }
 
@@ -24170,6 +24156,8 @@ impl VbcCodegen {
         // blowup seen with the full-stub approach (commit a36f164af
         // reverted that path).
         let mut external_seen: std::collections::HashSet<u32> =
+            std::collections::HashSet::new();
+        let mut call_external_ids: std::collections::HashSet<u32> =
             std::collections::HashSet::new();
         let mut external_pending: Vec<u32> = Vec::new();
         const EXTERN_SENTINEL_THRESHOLD: u32 = u32::MAX / 4;
@@ -24234,13 +24222,34 @@ impl VbcCodegen {
                 if external_seen.insert(fid) {
                     external_pending.push(fid);
                 }
+                call_external_ids.insert(fid);
             }
         }
 
-        // Glue is an executable dependency even if no Call instruction names
-        // it. Its codegen-global identity uses the same named external carrier.
+        // Lifecycle glue and imported protocol method slots are executable
+        // dependencies even if no Call instruction names them directly. Collect
+        // their cross-module IDs into the same named xmod band so external
+        // slots stay disjoint from local contiguous function IDs [0, N).
         for ty in &self.types {
-            for fid in [ty.drop_fn, ty.clone_fn].into_iter().flatten() {
+            for fid in [ty.drop_fn, ty.clone_fn]
+                .into_iter()
+                .flatten()
+                .chain(
+                    ty.protocols
+                        .iter()
+                        .chain(&ty.blanket_implementations)
+                        .flat_map(|row| row.methods.iter().copied()),
+                )
+            {
+                if fid == u32::MAX {
+                    continue;
+                }
+                if is_stage_stub(fid) {
+                    if external_seen.insert(fid) {
+                        external_pending.push(fid);
+                    }
+                    continue;
+                }
                 if !func_id_remap.contains_key(&fid)
                     && fid < EXTERN_SENTINEL_THRESHOLD
                     && external_seen.insert(fid)
@@ -24358,31 +24367,38 @@ impl VbcCodegen {
             external_pending
                 .iter()
                 .filter(|fid| !is_stage_stub(**fid))
-                .map(|fid| {
+                .filter_map(|fid| {
                     if ext_id_to_name.contains_key(fid) {
                         let band = crate::module::XMOD_CALL_ID_BAND_BASE + seq;
                         seq += 1;
-                        (*fid, band)
-                    } else {
+                        Some((*fid, band))
+                    } else if call_external_ids.contains(fid) {
                         nameless_externals.push(*fid);
-                        (*fid, crate::stub_ranges::REMAP_POISON_ID)
+                        Some((*fid, crate::stub_ranges::REMAP_POISON_ID))
+                    } else {
+                        // Unlinked/nameless lifecycle glue or protocol slot:
+                        // cleared to None / u32::MAX in the type pass below.
+                        None
                     }
                 })
                 .collect()
         };
-        // The type pass above preserves local glue and clears unresolved raw
-        // numbers. Restore only externally named targets in the disjoint band.
+        // Remap drop_fn, clone_fn, and protocol/blanket method slots: local
+        // targets map to contiguous [0, N), named cross-module targets map to
+        // the disjoint xmod band, and unlinked raw sparse IDs are cleared so
+        // they can never collide with a local contiguous function ID.
         for ty in &mut module.types {
-            if let Some(source) = self.type_by_id(ty.id) {
-                if ty.drop_fn.is_none() {
-                    ty.drop_fn = source.drop_fn.and_then(|id| xmod_band.get(&id).copied())
-                        .filter(|id| !crate::stub_ranges::is_remap_poison(*id));
-                }
-                if ty.clone_fn.is_none() {
-                    ty.clone_fn = source.clone_fn.and_then(|id| xmod_band.get(&id).copied())
-                        .filter(|id| !crate::stub_ranges::is_remap_poison(*id));
-                }
-            }
+            let remap_optional = |id: u32| -> Option<u32> {
+                func_id_remap.get(&id).copied().or_else(|| {
+                    xmod_band
+                        .get(&id)
+                        .copied()
+                        .filter(|mapped| !crate::stub_ranges::is_remap_poison(*mapped))
+                })
+            };
+            ty.drop_fn = ty.drop_fn.and_then(remap_optional);
+            ty.clone_fn = ty.clone_fn.and_then(remap_optional);
+            protocol_attachments::finish_protocol_slots(ty, &func_id_remap, &xmod_band);
         }
 
         if !nameless_externals.is_empty() {
@@ -25110,7 +25126,7 @@ impl VbcCodegen {
         module_prefix: Option<&str>,
     ) {
         self.import_archive_type_with_carrier_eligibility(
-            ty, archive_strings, protocol_id_remap, None, module_prefix, None,
+            ty, archive_strings, protocol_id_remap, None, module_prefix, None, false,
         );
     }
 
@@ -25122,6 +25138,7 @@ impl VbcCodegen {
         data_type_remap: Option<&std::collections::HashMap<u32, u32>>,
         module_prefix: Maybe<&str>,
         original_carrier_eligible: Maybe<bool>,
+        preserve_protocol_methods: bool,
     ) {
         if self.check_source_declaration_error().is_err() {
             return;
@@ -25404,7 +25421,11 @@ impl VbcCodegen {
             crate::types::ProtocolImpl {
                 source_implementation: pi.source_implementation.clone(),
                 protocol: new_protocol,
-                methods: pi.methods.clone(),
+                methods: if preserve_protocol_methods {
+                    pi.methods.clone()
+                } else {
+                    Vec::new()
+                },
                 // Import-remap preserves the carried bindings as-is
                 // (TypeParamIds are parent-type-local, unaffected by
                 // the protocol-id remap).

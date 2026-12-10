@@ -268,16 +268,34 @@ impl TypeChecker {
                             }
                         }
                     }
-                    let fields: Text = format!("__struct_fields_{key}").into();
-                    let layout = self
-                        .ctx
-                        .lookup_type(&fields)
-                        .or_else(|| self.ctx.lookup_type(&format!("__newtype_inner_{key}")))
-                        .or_else(|| self.ctx.lookup_type(&format!("__tuple_fields_{key}")))
-                        .or_else(|| self.ctx.type_aliases.get(&key))
-                        .or_else(|| self.ctx.lookup_type(&key))
-                        .ok_or_else(|| Text::from(format!("layout of `{key}` is unavailable")))?;
-                    let instantiated = self.substitute_with_params(&key, layout, args);
+                    let lookup_layout = |lookup_key: &Text| {
+                        let fields: Text = format!("__struct_fields_{lookup_key}").into();
+                        self.ctx
+                            .lookup_type(&fields)
+                            .or_else(|| {
+                                self.ctx
+                                    .lookup_type(&format!("__newtype_inner_{lookup_key}"))
+                            })
+                            .or_else(|| {
+                                self.ctx
+                                    .lookup_type(&format!("__tuple_fields_{lookup_key}"))
+                            })
+                            .or_else(|| self.ctx.type_aliases.get(lookup_key))
+                            .or_else(|| self.ctx.lookup_type(lookup_key))
+                    };
+                    let (layout_key, layout) = if let Some(layout) = lookup_layout(&key) {
+                        (key.clone(), layout)
+                    } else if let Some(bare_key) = self.core_metadata.as_ref().and_then(|metadata| {
+                        let desc = Self::metadata_type_with_declaring_key(metadata, &key)?;
+                        let simple = metadata.types.get(&desc.name)?;
+                        (Self::metadata_declaring_key(simple) == key).then(|| desc.name.clone())
+                    }) && let Some(layout) = lookup_layout(&bare_key)
+                    {
+                        (bare_key, layout)
+                    } else {
+                        return Err(Text::from(format!("layout of `{key}` is unavailable")));
+                    };
+                    let instantiated = self.substitute_with_params(&layout_key, layout, args);
                     if instantiated == ty {
                         return Err(format!("layout of `{key}` is opaque").into());
                     }

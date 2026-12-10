@@ -16,6 +16,42 @@ impl VbcCodegen {
         })
     }
 
+    /// A protocol implementation whose receiver is a generic parameter (or
+    /// reference/pointer to one) has no nominal owner for a standalone method
+    /// body unless it is an unconstrained open blanket stored on the protocol.
+    pub(super) fn skips_unowned_blanket_declaration(&self, declaration: &ImplDecl) -> bool {
+        if self.retains_blanket_declaration(declaration) {
+            return true;
+        }
+        if verum_ast::source_implementation::unconstrained_receiver(declaration).is_some() {
+            return false;
+        }
+        let ImplKind::Protocol { for_type, .. } = &declaration.kind else {
+            return false;
+        };
+        let mut inner = for_type;
+        loop {
+            match &inner.kind {
+                verum_ast::ty::TypeKind::Reference { inner: target, .. }
+                | verum_ast::ty::TypeKind::CheckedReference { inner: target, .. }
+                | verum_ast::ty::TypeKind::UnsafeReference { inner: target, .. }
+                | verum_ast::ty::TypeKind::Pointer { inner: target, .. }
+                | verum_ast::ty::TypeKind::VolatilePointer { inner: target, .. } => {
+                    inner = target;
+                }
+                _ => break,
+            }
+        }
+        Self::for_type_generic_param_name(inner).is_some_and(|bare| {
+            declaration.generics.iter().any(|g| {
+                matches!(
+                    &g.kind,
+                    GenericParamKind::Type { name, .. } if name.name.as_str() == bare.as_str()
+                )
+            })
+        })
+    }
+
     /// Both collection paths retain the same declaration and receiver binder.
     pub(super) fn record_blanket_impl(
         &mut self,

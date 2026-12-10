@@ -19,19 +19,30 @@ use verum_common::{List, Map, Text};
 #[derive(Clone, Copy)]
 pub(super) enum ProtocolMethodReceiver<'a> {
     Call(&'a Type),
+    /// Inspecting a protocol method on a declared signature's generic receiver
+    /// under that signature's own protocol premises, before a body scope
+    /// installs them into `type_var_bounds`.
+    DeclaredCall {
+        receiver: &'a Type,
+        premises: &'a [crate::protocol::WhereClause],
+    },
     Conformance { declared: &'a Type, implementing: &'a Type },
 }
 
 impl<'a> ProtocolMethodReceiver<'a> {
     fn declared(self) -> &'a Type {
         match self {
-            Self::Call(ty) | Self::Conformance { declared: ty, .. } => ty,
+            Self::Call(ty)
+            | Self::DeclaredCall { receiver: ty, .. }
+            | Self::Conformance { declared: ty, .. } => ty,
         }
     }
 
     fn implementing(self) -> &'a Type {
         match self {
-            Self::Call(ty) | Self::Conformance { implementing: ty, .. } => ty,
+            Self::Call(ty)
+            | Self::DeclaredCall { receiver: ty, .. }
+            | Self::Conformance { implementing: ty, .. } => ty,
         }
     }
 }
@@ -809,7 +820,11 @@ impl TypeChecker {
         // Erasure binds a method's Self projections to its exact declaring
         // application. Substitute them before argument types enter the signature.
         let mut object_method;
-        let method = if let ProtocolMethodReceiver::Call(subject @ Type::DynProtocol { .. }) = receiver
+        let method = if let ProtocolMethodReceiver::Call(subject @ Type::DynProtocol { .. })
+            | ProtocolMethodReceiver::DeclaredCall {
+                receiver: subject @ Type::DynProtocol { .. },
+                ..
+            } = receiver
             && method.ty.contains_type(|ty| ty.self_projection_name().is_some())
         {
             object_method = method.clone();
@@ -825,8 +840,10 @@ impl TypeChecker {
         let mut applied = method
             .apply_owner(arguments, receiver.declared())
             .map_err(|message| invalid(span, message))?;
-        let resolve_signature = matches!(receiver, ProtocolMethodReceiver::Call(_))
-            && self.has_associated_projection(&method.ty);
+        let resolve_signature = matches!(
+            receiver,
+            ProtocolMethodReceiver::Call(_) | ProtocolMethodReceiver::DeclaredCall { .. }
+        ) && self.has_associated_projection(&method.ty);
         if !resolve_signature && !method.type_param_bounds.values().flatten()
             .any(|bound| self.has_associated_projection(bound))
         {
@@ -863,6 +880,19 @@ impl TypeChecker {
             .map_err(|message| invalid(span, message))?;
         let caller = match receiver {
             ProtocolMethodReceiver::Call(_) => None,
+            ProtocolMethodReceiver::DeclaredCall { receiver, premises } => {
+                let mut caller: List<_> = premises.iter().cloned().collect();
+                let owner_clause = crate::protocol::WhereClause {
+                    ty: receiver.clone(),
+                    bounds: List::from_single(crate::protocol::ProtocolBound::positive(
+                        Self::text_to_path(owner), arguments.iter().cloned().collect(),
+                    )),
+                };
+                if !caller.contains(&owner_clause) {
+                    caller.push(owner_clause);
+                }
+                Some(caller)
+            }
             ProtocolMethodReceiver::Conformance { declared, .. } => {
                 let mut premises = self.caller_protocol_premises();
                 premises.push(crate::protocol::WhereClause {
@@ -881,7 +911,10 @@ impl TypeChecker {
             span,
         };
         let unapplied = match (&declared.scope, receiver) {
-            (Some(method), ProtocolMethodReceiver::Call(_)) => method.binders.local.as_slice(),
+            (
+                Some(method),
+                ProtocolMethodReceiver::Call(_) | ProtocolMethodReceiver::DeclaredCall { .. },
+            ) => method.binders.local.as_slice(),
             _ => &[],
         };
         if resolve_signature {

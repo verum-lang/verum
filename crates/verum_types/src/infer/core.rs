@@ -1498,7 +1498,12 @@ impl TypeChecker {
         metadata: &crate::core_metadata::CoreMetadata,
     ) {
         for impl_desc in metadata.implementations.iter() {
-            let proto = impl_desc.protocol.as_str();
+            let proto = impl_desc
+                .protocol
+                .as_str()
+                .rsplit('.')
+                .next()
+                .unwrap_or(impl_desc.protocol.as_str());
             let target = impl_desc.target_type.clone();
             if target.as_str().is_empty() {
                 continue;
@@ -1960,6 +1965,49 @@ impl TypeChecker {
         self.register_metadata_parameters(&owner, descriptor);
     }
 
+    /// Pure metadata variants (e.g. `Ordering`, `Maybe`, `Result`) omit
+    /// `source_declaration`, so they bypass `with_source_type_registration`.
+    /// Publish their nominal declaration kind + arity into `protocol_checker`'s
+    /// type authority so head-disjointness and Copy/Drop overlap proofs
+    /// distinguish them from built-in types like `Text` and other nominal heads.
+    fn register_metadata_type_authority(
+        &mut self,
+        descriptor: &crate::core_metadata::TypeDescriptor,
+    ) {
+        if !matches!(
+            descriptor.kind,
+            crate::core_metadata::TypeDescriptorKind::Variant { .. }
+        ) {
+            return;
+        }
+        let declaring_key = Self::metadata_declaring_key(descriptor);
+        if !declaring_key.contains(".")
+            && self
+                .current_module_declared_types
+                .contains(declaring_key.as_str())
+        {
+            return;
+        }
+        let arity = Some(descriptor.generic_params.len());
+        let mut registry = self.protocol_checker.write();
+        registry.register_type_declaration_kind(
+            declaring_key.clone(),
+            verum_ast::decl::TypeDeclBodyKind::Variant,
+            arity,
+            None,
+        );
+        if self.ctx.builtin_type_definition(&descriptor.name).is_some()
+            && descriptor.name != declaring_key
+        {
+            registry.register_type_declaration_kind(
+                descriptor.name.clone(),
+                verum_ast::decl::TypeDeclBodyKind::Variant,
+                arity,
+                None,
+            );
+        }
+    }
+
     /// Preserve the variables minted for a nominal metadata template in its
     /// declaration order. Alias and variant payloads have their own parameter
     /// registration paths and must not borrow this template's variables.
@@ -2179,6 +2227,7 @@ impl TypeChecker {
         self.register_metadata_resource_discipline(type_desc);
         if type_desc.source_declaration.is_some() {
             if self.register_metadata_source_type(name, type_desc).is_some()
+                && self.source_type_registration.depth == 0
                 && self.stdlib_tail_registered.insert(name.clone())
             {
                 pending.extend(self.register_inherent_methods_from_metadata(name, type_desc, &metadata));
@@ -2187,6 +2236,7 @@ impl TypeChecker {
             return;
         }
         self.register_metadata_record_shape(type_desc);
+        self.register_metadata_type_authority(type_desc);
         // A registered alias does not prove its target was loaded: eager
         // registration and lazy dependency loading are separate operations.
         if let crate::core_metadata::TypeDescriptorKind::Alias { target } = &type_desc.kind {
@@ -2444,11 +2494,6 @@ impl TypeChecker {
             return;
         }
 
-        let referenced = self.register_inherent_methods_from_metadata(name, &type_desc, &metadata);
-        for r in referenced {
-            pending.push(r);
-        }
-
         // #130 — When the loaded type is itself a Protocol, register
         // its body (methods / super-protocols / type-params) into
         // `protocol_checker` so impl-registration consumers can look
@@ -2461,6 +2506,21 @@ impl TypeChecker {
             crate::core_metadata::TypeDescriptorKind::Protocol { .. }
         ) {
             self.register_stdlib_protocol_for_name(name, &metadata);
+        }
+
+        // Never admit inherent methods or protocol implementations while a
+        // `with_source_type_registration` transaction is still active (`depth != 0`):
+        // mutually recursive protocols (e.g. `Iterator` <-> `IntoIterator`) are
+        // not yet committed to `protocol_checker`, and tail admissions are not
+        // journaled for rollback. Leaving `name` out of `stdlib_tail_registered`
+        // ensures the tail runs cleanly once the outer transaction commits.
+        if self.source_type_registration.depth != 0 {
+            return;
+        }
+
+        let referenced = self.register_inherent_methods_from_metadata(name, &type_desc, &metadata);
+        for r in referenced {
+            pending.push(r);
         }
 
         // #130 — register protocol implementations that target this
@@ -2663,6 +2723,7 @@ impl TypeChecker {
             return loaded;
         }
         self.register_metadata_record_shape(&desc);
+        self.register_metadata_type_authority(&desc);
 
         // Run the standard SIMPLE-name lazy load first (bounded
         // transitive drain, mirror of `resolve_type_name` step 1.5).
@@ -3157,6 +3218,7 @@ impl TypeChecker {
         } else {
             let descriptor = metadata.types.get(&descriptor.target_type)
                 .ok_or_else(|| TypeError::Other("source implementation has no declared target owner".into()))?;
+            self.register_metadata_type_authority(descriptor);
             target = Self::metadata_implementation_target(descriptor);
             ImplementationReceiver::Attached(&target)
         };
@@ -3184,6 +3246,9 @@ impl TypeChecker {
             let descriptor = Self::metadata_type_with_declaring_key(&metadata, owner)
                 .ok_or_else(|| TypeError::Other("inherent implementation has no target declaration".into()))?;
             checker.ensure_stdlib_type_loaded_transitive(owner);
+            if let Some(error) = checker.take_deferred_errors().into_iter().next() {
+                return Err(error);
+            }
             checker.register_metadata_inherent_sources(owner, descriptor)?;
         }
         if let Some(error) = checker.take_deferred_errors().into_iter().next() { return Err(error); }
@@ -3288,6 +3353,16 @@ impl TypeChecker {
             }
 
             if impl_desc.source_implementation.is_some() {
+                if self.source_type_registration.depth != 0
+                    && let Some(protocol_key) = metadata
+                        .types
+                        .get(&impl_desc.protocol)
+                        .map(Self::metadata_declaring_key)
+                    && self.types_being_registered.contains(&protocol_key)
+                {
+                    self.metadata_source_impl_loading.remove(&position);
+                    continue;
+                }
                 let result = self.register_metadata_source_impl(impl_desc, &metadata);
                 self.metadata_source_impl_loading.remove(&position);
                 match result {
@@ -4853,6 +4928,7 @@ impl TypeChecker {
                 continue;
             }
             self.register_metadata_record_shape(type_desc);
+        self.register_metadata_type_authority(type_desc);
             // Publish defaults before the generic-sum branch can finish this
             // descriptor. Eager and lazy registration share the same contract.
             self.register_metadata_parameters(name, type_desc);

@@ -275,16 +275,14 @@ fn write_symbol_graph_alongside_archive(
 /// the metadata sidecar.  Single point where the typecheck data
 /// lifecycle is materialised; replacing the source-driven path
 /// requires this sidecar to land on disk.
-fn write_core_metadata_alongside_archive(
-    archive_path: &Path,
+pub fn build_core_metadata_for_archive(
     archive: &verum_vbc::archive::VbcArchive,
     root: &Path,
     source_hash: blake3::Hash,
     verbose: bool,
-) -> Result<()> {
-    let metadata = {
-        let mut metadata = crate::archive_metadata::archive_to_core_metadata(archive)
-            .map_err(|error| anyhow::anyhow!("{error}"))?;
+) -> Result<verum_types::core_metadata::CoreMetadata> {
+    let mut metadata = crate::archive_metadata::archive_to_core_metadata_raw(archive)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
         let (names, decl_nodes, declaring_modules) = scan_context_declarations(root);
         metadata.context_declarations = names;
         metadata.context_declaring_modules = declaring_modules;
@@ -403,13 +401,25 @@ fn write_core_metadata_alongside_archive(
         // implements `Eq` fails MethodNotFound despite the default
         // declaration on PartialEq.
         scan_protocol_supers(&mut metadata, root, verbose);
-        metadata
-    };
-    // Re-export expansion and source signature injection both change the published
-    // surface. Validate the finished table with the compiler's actual module loader.
+    // Re-export expansion, visibility marking, and source signature injection all
+    // shape the published metadata surface. Validate both implementation contracts
+    // and final module exports on the finished table before encoding.
+    let metadata = crate::archive_metadata::validate_core_metadata_implementations(metadata)
+        .map_err(|error| anyhow::anyhow!("{error}"))?;
     let registry = verum_modules::ModuleRegistry::new();
     verum_types::module_projection::project_modules(&metadata, None, |_| registry.allocate_id())
         .context("validate final module exports before publishing stdlib metadata")?;
+    Ok(metadata)
+}
+
+fn write_core_metadata_alongside_archive(
+    archive_path: &Path,
+    archive: &verum_vbc::archive::VbcArchive,
+    root: &Path,
+    source_hash: blake3::Hash,
+    verbose: bool,
+) -> Result<()> {
+    let metadata = build_core_metadata_for_archive(archive, root, source_hash, verbose)?;
     let bytes = crate::embedded_stdlib_metadata::encode_metadata(&metadata)
         .map_err(|error| anyhow::anyhow!("encode CoreMetadata sidecar: {error}"))?;
 
@@ -2541,6 +2551,13 @@ fn bind_source_declarations(
         (key == &canonical).then(|| (canonical, ty.clone()))
     }).collect();
     for descriptor in metadata.types.values_mut() {
+        // Built-in scalar and structural method carriers intentionally have
+        // empty `module_path` and `origin_module_path = None` so they stay
+        // global owners across multi-file stdlib impls. Never rebind them to
+        // a file module that happens to spell the same name.
+        if descriptor.module_path.is_empty() && descriptor.origin_module_path.is_none() {
+            continue;
+        }
         let declared = descriptor
             .origin_module_path
             .as_ref()
@@ -2568,6 +2585,9 @@ fn bind_source_declarations(
         }
     }
     for descriptor in metadata.protocols.values_mut() {
+        if descriptor.module_path.is_empty() && descriptor.origin_module_path.is_none() {
+            continue;
+        }
         let declared = descriptor
             .origin_module_path
             .as_ref()
@@ -3184,6 +3204,10 @@ fn inject_declared_module_free_fn_keys(
     fn visit_dir(
         root: &Path,
         dir: &Path,
+        prefix: &str,
+        inherited: crate::module_utils::SourceModuleSelection,
+        target: &verum_ast::cfg::TargetConfig,
+        runtime_gates: &crate::module_utils::RuntimeGatedModules,
         metadata: &mut verum_types::core_metadata::CoreMetadata,
         injected: &mut usize,
     ) -> Result<()> {
@@ -3191,21 +3215,80 @@ fn inject_declared_module_free_fn_keys(
         use verum_common::{List, Maybe, Text};
         use verum_types::core_metadata::{FunctionDescriptor, GenericParam, ParamDescriptor};
 
+        let owner = if prefix.is_empty() { "core" } else { prefix };
+        let header = dir.join("mod.vr");
+        let mut selection = if header.is_file() {
+            let header_content = std::fs::read_to_string(&header)
+                .with_context(|| format!("read signature module header {}", header.display()))?;
+            crate::module_utils::source_module_selection(&header_content, owner, target)
+                .map_err(|error| anyhow::anyhow!("{error}"))?
+        } else {
+            crate::module_utils::SourceModuleSelection::unrestricted()
+        };
+        selection.intersect(inherited);
+        if !selection.include {
+            return Ok(());
+        }
+
+        let cfg_evaluator = verum_ast::cfg::CfgEvaluator::with_config(target.clone());
         let entries = std::fs::read_dir(dir).with_context(|| format!("read signature source directory {}", dir.display()))?;
         for entry in entries {
             let entry = entry?;
             let path = entry.path();
-            if path.file_name().and_then(|n| n.to_str()) == Some("target") {
+            let file_name = path.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+            if file_name.starts_with('.') || file_name.starts_with('_') || file_name == "target" {
                 continue;
             }
             if path.is_dir() {
-                visit_dir(root, &path, metadata, injected)?;
+                if !selection.includes_child(file_name) {
+                    continue;
+                }
+                let rel_dir = path
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| format!("{}/", p.to_string_lossy().replace('\\', "/")))
+                    .unwrap_or_default();
+                if runtime_gates.excludes(&rel_dir) {
+                    continue;
+                }
+                let child_prefix = format!("{owner}.{file_name}");
+                let child_selection = selection.for_child(file_name);
+                visit_dir(
+                    root,
+                    &path,
+                    &child_prefix,
+                    child_selection,
+                    target,
+                    runtime_gates,
+                    metadata,
+                    injected,
+                )?;
                 continue;
             }
             if path.extension().and_then(|s| s.to_str()) != Some("vr") {
                 continue;
             }
+            let rel_path = match path.strip_prefix(root) {
+                Ok(p) => p,
+                Err(_) => continue,
+            };
+            let rel_str = rel_path.to_string_lossy().replace('\\', "/");
+            if runtime_gates.excludes(&rel_str) {
+                continue;
+            }
+            let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+            if stem != "mod" && !selection.includes_child(stem) {
+                continue;
+            }
             let content = std::fs::read_to_string(&path).with_context(|| format!("read signature source {}", path.display()))?;
+            let source_module = crate::stdlib_index::file_path_to_module_path(&rel_str);
+            if stem != "mod"
+                && !crate::module_utils::source_module_selection(&content, &source_module, target)
+                    .map_err(|error| anyhow::anyhow!("{error}"))?
+                    .include
+            {
+                continue;
+            }
             // Quick filter: no public fn and no public static, nothing to do.
             //
             // `public static` was added to the filter, not just to the item
@@ -3221,19 +3304,18 @@ fn inject_declared_module_free_fn_keys(
             // string or a comment, and so parsing a file with no public
             // functions at all — is a defect in the opposite direction and
             // belongs to the bake-gap audit (T0640), not here.
-            if !content.contains("public fn ") && !content.contains("public static ") {
+            if !content.contains("public ")
+                || (!content.contains("fn ") && !content.contains("static "))
+            {
                 continue;
             }
             let mut parser = verum_fast_parser::Parser::new(&content);
             let module = parser.parse_module().map_err(|error| anyhow::anyhow!("cannot parse signature source {}: {error:?}", path.display()))?;
-            let rel_path = match path.strip_prefix(root) {
-                Ok(p) => p,
-                Err(_) => continue,
-            };
-            let rel_str = rel_path.to_string_lossy().replace('\\', "/");
-            let source_module = crate::stdlib_index::file_path_to_module_path(&rel_str);
 
-            for (item_index, item) in module.items.iter().enumerate() {
+            for item in &module.items {
+                if !cfg_evaluator.should_include_item(item) {
+                    continue;
+                }
                 // A module-level `public static` is recorded in its own
                 // channel (T1088).  It has no proxy among the descriptors
                 // below: a `const` reaches `metadata.functions` because
@@ -3301,27 +3383,7 @@ fn inject_declared_module_free_fn_keys(
                     // This is a second parse of the same snapshot. The checked
                     // declaring body supplies its inferred requirements. All
                     // source-written bounds and the declaring owner must agree.
-                    if let Some(conditions) = verum_ast::source_signature::checked_receiver_results(signature) {
-                        verum_ast::source_signature::set_checked_receiver_results(&mut source_signature, conditions);
-                    }
-                    if let Some(conditions) = verum_ast::source_signature::checked_callable_results(signature) {
-                        verum_ast::source_signature::set_checked_callable_results(&mut source_signature, conditions);
-                    }
-                    if let Some(conditions) = verum_ast::source_signature::checked_borrowed_callback_results(signature) {
-                        verum_ast::source_signature::set_checked_borrowed_callback_results(&mut source_signature, conditions);
-                        if let Some(captured) = verum_ast::source_signature::checked_captured_callback_results(signature) {
-                            verum_ast::source_signature::set_checked_captured_callback_results(&mut source_signature, captured);
-                        }
-                    }
-                    if let Some(conditions) = verum_ast::source_signature::checked_consumed_results(signature) {
-                        verum_ast::source_signature::set_checked_consumed_results(&mut source_signature, conditions);
-                    }
-                    if let Some(conditions) = verum_ast::source_signature::checked_consumed_applications(signature) {
-                        verum_ast::source_signature::set_checked_consumed_applications(&mut source_signature, conditions);
-                    }
-                    if let Some(conditions) = verum_ast::source_signature::checked_borrowed_parameter_results(signature) {
-                        verum_ast::source_signature::set_checked_borrowed_parameter_results(&mut source_signature, conditions);
-                    }
+                    verum_ast::source_signature::copy_checked_signature_evidence(&mut source_signature, signature);
                     if !verum_ast::source_signature::semantically_equal_signatures(&source_signature, signature, false)
                         .map_err(|error| anyhow::anyhow!("{qualified}: {error}"))?
                     {
@@ -3451,7 +3513,18 @@ fn inject_declared_module_free_fn_keys(
     }
 
     let mut injected: usize = 0;
-    visit_dir(root, root, metadata, &mut injected)?;
+    let target = Session::new(CompilerOptions::default()).target_config().clone();
+    let runtime_gates = crate::module_utils::runtime_gated_modules(root);
+    visit_dir(
+        root,
+        root,
+        "",
+        crate::module_utils::SourceModuleSelection::unrestricted(),
+        &target,
+        &runtime_gates,
+        metadata,
+        &mut injected,
+    )?;
     if verbose {
         eprintln!(
             "verum stdlib precompile: injected {} file-module-qualified free-fn keys",

@@ -457,11 +457,22 @@ impl TypeChecker {
         required_protocol: Option<&Text>, span: Span,
     ) -> crate::Result<Option<(Text, crate::protocol::ProtocolMethod)>> {
         let actual = Type::Var(subject);
+        let premises = super::call_obligations::declaration_premises(
+            &scheme.var_protocol_bounds,
+            &scheme.where_clauses,
+        );
         let mut found = Map::new();
         for bound in scheme.var_protocol_bounds.get(&subject).into_iter().flatten().filter(|bound| !bound.is_negative) {
             let owner = self.path_to_string(&bound.protocol);
             let methods = self.applied_protocol_methods_in_hierarchy(
-                &owner, &bound.args, super::protocol_methods::ProtocolMethodReceiver::Call(&actual), name, span,
+                &owner,
+                &bound.args,
+                super::protocol_methods::ProtocolMethodReceiver::DeclaredCall {
+                    receiver: &actual,
+                    premises: premises.as_slice(),
+                },
+                name,
+                span,
             );
             let methods = match methods {
                 Ok(methods) => methods,

@@ -448,18 +448,76 @@ impl TypeChecker {
                 }
             }
         }
-        if !self
-            .source_method_carriers_equal(
-                &expected.ty,
-                &actual_type,
-                implementation,
-                owner,
-                self_markers,
-                &assumptions,
-                0,
-            )
-            .map_err(|e| invalid(span, e))?
-        {
+        let compatible = match (&expected.ty, &actual_type) {
+            (
+                Type::Function {
+                    params: ep,
+                    return_type: er,
+                    contexts: ec,
+                    type_params: et,
+                    property_requirement: eq,
+                    ..
+                },
+                Type::Function {
+                    params: ap,
+                    return_type: ar,
+                    contexts: ac,
+                    type_params: at,
+                    property_requirement: aq,
+                    ..
+                },
+            ) => {
+                // An implementation method may promise a strictly stronger
+                // computational-property bound than its protocol declaration
+                // (e.g. `pure fn clone` implementing `fn clone`), while nested
+                // callable parameters and associated carriers stay invariant.
+                ec == ac
+                    && et == at
+                    && aq.implies(eq)
+                    && ep.len() == ap.len()
+                    && ep
+                        .iter()
+                        .zip(ap)
+                        .try_fold(true, |ok, (e, a)| {
+                            if !ok {
+                                return Ok(false);
+                            }
+                            self.source_method_carriers_equal(
+                                e,
+                                a,
+                                implementation,
+                                owner,
+                                self_markers,
+                                &assumptions,
+                                1,
+                            )
+                        })
+                        .map_err(|e| invalid(span, e))?
+                    && self
+                        .source_method_carriers_equal(
+                            er,
+                            ar,
+                            implementation,
+                            owner,
+                            self_markers,
+                            &assumptions,
+                            1,
+                        )
+                        .map_err(|e| invalid(span, e))?
+            }
+            _ => self
+                .source_method_carriers_equal(
+                    &expected.ty,
+                    &actual_type,
+                    implementation,
+                    owner,
+                    self_markers,
+                    &assumptions,
+                    0,
+                )
+                .map_err(|e| invalid(span, e))?,
+        };
+        if !compatible {
             return Err(invalid(
                 span,
                 format!(
@@ -568,6 +626,29 @@ impl TypeChecker {
             .map(Some)
     }
 
+    /// Map bare well-known stdlib nominal spellings (e.g. `Result`, `Maybe`,
+    /// `List`, `Text`) to their canonical stdlib declaring owner
+    /// (`core.base.result.Result`, …) when backed by `core_metadata` or
+    /// language builtins, without ever stripping qualified paths or collapsing
+    /// foreign homonyms.
+    fn canonical_carrier_owner(&self, name: &str) -> Text {
+        if !name.contains('.')
+            && let Some(owner) =
+                verum_common::well_known_types::WellKnownType::declaring_source_module(name)
+        {
+            let expected = verum_common::qualified_name::qualify_module_name(owner, name);
+            let matches_metadata = self
+                .core_metadata
+                .as_ref()
+                .and_then(|metadata| metadata.types.get(&Text::from(name)))
+                .is_some_and(|desc| Self::metadata_declaring_key(desc) == expected);
+            if matches_metadata || self.ctx.builtin_type_definition(name).is_some() {
+                return expected;
+            }
+        }
+        Text::from(name)
+    }
+
     /// Equality of instantiated carriers never uses assignment coercion or
     /// wildcard unification. In particular neither Never nor a local Var can
     /// identify two different declared carriers.
@@ -664,14 +745,46 @@ impl TypeChecker {
                 },
             ) => ec == ac && et == at && eq == aq && sequence(ep, ap)? && same(er, ar)?,
             (Type::Tuple(e), Type::Tuple(a)) => sequence(e, a)?,
-            (Type::Generic { name: en, args: ea }, Type::Generic { name: an, args: aa }) => {
-                en == an && sequence(ea, aa)?
+            (Type::Generic { name: en, args: ea }, Type::Generic { name: an, args: aa })
+                if !en.starts_with("::") && !an.starts_with("::") =>
+            {
+                (en == an || self.canonical_carrier_owner(en) == self.canonical_carrier_owner(an))
+                    && sequence(ea, aa)?
             }
             (Type::Named { path: en, args: ea }, Type::Named { path: an, args: aa }) => {
                 // Applied Self and source annotations may retain different
-                // path representations of the same declared owner.
-                let same_owner = self.protocol_checker.read().paths_equal(en, an);
+                // path representations of the same declared owner, and builtin
+                // constructors (`Result`) agree with their canonical owner
+                // (`core.base.result.Result`) without aliasing foreign homonyms.
+                let same_owner = self.protocol_checker.read().paths_equal(en, an)
+                    || self.canonical_carrier_owner(&self.path_to_string(en))
+                        == self.canonical_carrier_owner(&self.path_to_string(an));
                 same_owner && sequence(ea, aa)?
+            }
+            (Type::Named { path: en, args: ea }, Type::Generic { name: an, args: aa })
+                if !an.starts_with("::") =>
+            {
+                let e_str = self.path_to_string(en);
+                (e_str == *an
+                    || self.canonical_carrier_owner(&e_str) == self.canonical_carrier_owner(an))
+                    && sequence(ea, aa)?
+            }
+            (Type::Generic { name: en, args: ea }, Type::Named { path: an, args: aa })
+                if !en.starts_with("::") =>
+            {
+                let a_str = self.path_to_string(an);
+                (*en == a_str
+                    || self.canonical_carrier_owner(en) == self.canonical_carrier_owner(&a_str))
+                    && sequence(ea, aa)?
+            }
+            (ty, Type::Named { path, args }) | (Type::Named { path, args }, ty)
+                if args.is_empty()
+                    && !matches!(ty, Type::Unknown)
+                    && ty.primitive_name().is_some() =>
+            {
+                ty.primitive_name().is_some_and(|prim| {
+                    self.canonical_carrier_owner(prim) == self.path_to_string(path)
+                })
             }
             (
                 Type::TypeApp {

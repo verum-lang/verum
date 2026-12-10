@@ -259,6 +259,210 @@ fn has_implicit_call_boundary(function: &FunctionDecl) -> bool {
         || !function.requires.is_empty() || !function.ensures.is_empty()
 }
 
+/// A registered volatile store writes the pointed-to value directly and
+/// returns Unit without invoking any protocol method on the stored type.
+pub(super) fn is_volatile_pointee_store(function: &FunctionDecl) -> bool {
+    use verum_ast::TypeKind;
+    use verum_vbc::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
+
+    if function.body.is_some()
+        || has_implicit_call_computation(function)
+        || function.is_variadic
+        || function.is_meta
+        || function.throws_clause.is_some()
+    {
+        return false;
+    }
+    let [address, value] = function.params.as_slice() else {
+        return false;
+    };
+    let (
+        verum_ast::FunctionParamKind::Regular {
+            ty: ptr_ty,
+            default_value: None,
+            ..
+        },
+        verum_ast::FunctionParamKind::Regular {
+            ty: val_ty,
+            default_value: None,
+            ..
+        },
+    ) = (&address.kind, &value.kind)
+    else {
+        return false;
+    };
+    if !address.attributes.is_empty() || !value.attributes.is_empty() {
+        return false;
+    }
+    let TypeKind::VolatilePointer { inner, .. } = &ptr_ty.kind else {
+        return false;
+    };
+    let (TypeKind::Path(pointee), TypeKind::Path(stored)) = (&inner.kind, &val_ty.kind) else {
+        return false;
+    };
+    let unit_return = function
+        .return_type
+        .as_ref()
+        .is_none_or(|ty| matches!(ty.kind, TypeKind::Unit));
+    unit_return
+        && pointee
+            .as_ident()
+            .zip(stored.as_ident())
+            .is_some_and(|(a, b)| a.name == b.name)
+        && crate::core_pipeline::extract_intrinsic_name(function)
+            .and_then(|name| lookup_intrinsic(&name))
+            .is_some_and(|entry| {
+                matches!(
+                    entry.intrinsic.strategy,
+                    CodegenStrategy::InlineSequence(
+                        InlineSequenceId::VolatileStore | InlineSequenceId::VolatileStoreRelease
+                    )
+                )
+            })
+}
+
+/// A registered `catch_unwind` intrinsic (sync or async) invokes its single
+/// callback immediately without returning a closure that captures it.
+pub(super) fn is_unwind_callback_intrinsic(function: &FunctionDecl) -> bool {
+    use verum_ast::TypeKind;
+    use verum_vbc::intrinsics::registry::{CodegenStrategy, InlineSequenceId};
+
+    let has_extra_computation = function.is_generator
+        || function.extern_abi.is_some()
+        || !function.contexts.is_empty()
+        || function.std_attr.is_some()
+        || !function.requires.is_empty()
+        || !function.ensures.is_empty()
+        || function.params.iter().any(|param| {
+            matches!(
+                &param.kind,
+                verum_ast::FunctionParamKind::Regular {
+                    default_value: Some(_),
+                    ..
+                }
+            )
+        });
+    if function.params.len() != 1
+        || function.body.is_some()
+        || has_extra_computation
+        || function.is_variadic
+        || function.is_unsafe
+        || function.is_meta
+        || function.throws_clause.is_some()
+    {
+        return false;
+    }
+    let returns_result = function.return_type.as_ref().is_some_and(|ty| {
+        matches!(
+            &ty.kind,
+            TypeKind::Generic { base, args }
+                if args.len() == 2
+                    && matches!(
+                        &base.kind,
+                        TypeKind::Path(path)
+                            if path.segments.last().is_some_and(|seg| matches!(
+                                seg,
+                                verum_ast::ty::PathSegment::Name(id) if id.name.as_str() == "Result"
+                            ))
+                    )
+        )
+    });
+    returns_result
+        && crate::core_pipeline::extract_intrinsic_name(function)
+            .and_then(|name| lookup_intrinsic(&name))
+            .is_some_and(|entry| {
+                matches!(
+                    entry.intrinsic.strategy,
+                    CodegenStrategy::InlineSequence(InlineSequenceId::CatchUnwind)
+                )
+            })
+}
+
+/// Registered VM scripting boundary marshalers operate on dynamic script
+/// values without invoking Verum protocol methods or returning slot borrows.
+pub(super) fn is_scripting_marshal_intrinsic(function: &FunctionDecl) -> bool {
+    use verum_vbc::instruction::ExtendedSubOpcode;
+    use verum_vbc::intrinsics::registry::CodegenStrategy;
+
+    if function.body.is_some()
+        || has_implicit_call_computation(function)
+        || function.is_variadic
+        || function.is_meta
+        || function.throws_clause.is_some()
+    {
+        return false;
+    }
+    crate::core_pipeline::extract_intrinsic_name(function)
+        .and_then(|name| lookup_intrinsic(&name))
+        .is_some_and(|entry| {
+            usize::from(entry.intrinsic.param_count) == function.params.len()
+                && matches!(
+                    entry.intrinsic.strategy,
+                    CodegenStrategy::ExtendedSubOp(
+                        ExtendedSubOpcode::ScriptEngineCallArgs
+                            | ExtendedSubOpcode::ScriptGlobalMap
+                            | ExtendedSubOpcode::ScriptSetMap
+                    )
+                )
+        })
+}
+
+/// Typed async runtime driver intrinsics (`async_spawn`,
+/// `async_executor_spawn`, `async_block_on`) consume a single `F: Future`
+/// parameter and drive its `Future.poll` method to completion. Returns the
+/// generic telescope ordinal of `F` so its `Future.poll` borrowed-parameter
+/// obligation is retained for call-site loan checking.
+pub(super) fn future_driver_intrinsic_param(function: &FunctionDecl) -> Option<u16> {
+    use verum_ast::ty::{GenericParamKind, PathSegment, TypeBoundKind, TypeKind};
+
+    if function.body.is_some()
+        || has_implicit_call_computation(function)
+        || function.is_variadic
+        || function.is_meta
+        || function.throws_clause.is_some()
+    {
+        return None;
+    }
+    let intrinsic = crate::core_pipeline::extract_intrinsic_name(function)?;
+    if !matches!(
+        intrinsic.as_str(),
+        "async_spawn" | "async_executor_spawn" | "async_block_on"
+    ) {
+        return None;
+    }
+    let future_name = verum_common::well_known_types::WellKnownProtocol::Future.as_str();
+    let mut found = None;
+    for (index, param) in function.generics.iter().enumerate() {
+        let GenericParamKind::Type { name, bounds, .. } = &param.kind else {
+            continue;
+        };
+        let is_future = bounds.iter().any(|bound| match &bound.kind {
+            TypeBoundKind::Protocol(path) => path
+                .segments
+                .last()
+                .is_some_and(|seg| matches!(seg, PathSegment::Name(id) if id.name.as_str() == future_name)),
+            _ => false,
+        });
+        if !is_future {
+            continue;
+        }
+        let passed_by_value = function.params.iter().any(|p| {
+            matches!(
+                &p.kind,
+                verum_ast::FunctionParamKind::Regular { ty, default_value: None, .. }
+                    if matches!(&ty.kind, TypeKind::Path(path) if path.as_ident().is_some_and(|id| id.name == name.name))
+            )
+        });
+        if passed_by_value {
+            if found.is_some() {
+                return None;
+            }
+            found = u16::try_from(index).ok();
+        }
+    }
+    found
+}
+
 /// This registered operation consumes its only callback and invokes it once.
 /// A guard, default, or context lookup can run before or after that call.
 pub(super) fn consumes_unwind_callback_once(function: &FunctionDecl) -> bool {

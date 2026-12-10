@@ -320,6 +320,32 @@ fn qualified_function_shells_bind_only_to_top_level_declarations_of_the_same_kin
 }
 
 #[test]
+fn bind_source_declarations_preserves_builtin_scalar_and_structural_owners() {
+    let root = tempfile::tempdir().unwrap();
+    std::fs::write(
+        root.path().join("primitives.vr"),
+        "public type Int8 is ();\npublic type Slice is ();\n",
+    )
+    .unwrap();
+    let mut metadata = CoreMetadata::default();
+    let mut int8 = ty("", None);
+    int8.name = "Int8".into();
+    int8.kind = TypeDescriptorKind::Opaque;
+    metadata.types.insert("Int8".into(), int8);
+    let mut slice = ty("", None);
+    slice.name = "Slice".into();
+    slice.kind = TypeDescriptorKind::Opaque;
+    metadata.types.insert("Slice".into(), slice);
+
+    bind_source_declarations(&mut metadata, root.path(), &[], false);
+
+    assert_eq!(metadata.types.get(&Text::from("Int8")).unwrap().module_path.as_str(), "");
+    assert_eq!(metadata.types.get(&Text::from("Int8")).unwrap().origin_module_path, None);
+    assert_eq!(metadata.types.get(&Text::from("Slice")).unwrap().module_path.as_str(), "");
+    assert_eq!(metadata.types.get(&Text::from("Slice")).unwrap().origin_module_path, None);
+}
+
+#[test]
 #[ignore = "requires VERUM_TEST_LIBRARY_METADATA and VERUM_TEST_METADATA_OUTPUT artifact paths"]
 fn refresh_release_reexports_with_production_scanner() {
     let input = std::env::var_os("VERUM_TEST_LIBRARY_METADATA").expect("input release metadata");

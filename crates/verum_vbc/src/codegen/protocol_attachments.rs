@@ -73,12 +73,29 @@ pub(super) fn prune_superseded_provisional_protocol_rows(
 }
 
 pub(super) fn finish_protocol_slots(
-    target: &mut TypeDescriptor, functions: &std::collections::HashMap<u32, u32>,
+    target: &mut TypeDescriptor,
+    functions: &std::collections::HashMap<u32, u32>,
+    external_band: &std::collections::HashMap<u32, u32>,
 ) {
     prune_superseded_provisional_protocol_rows(target, |id| *id != u32::MAX && functions.contains_key(id));
     for row in target.protocols.iter_mut().chain(&mut target.blanket_implementations) {
         for slot in &mut row.methods {
-            if let Some(&id) = functions.get(slot) { *slot = id; }
+            if *slot == u32::MAX || crate::stub_ranges::is_stub_id(*slot) {
+                continue;
+            }
+            if let Some(&id) = functions.get(slot) {
+                *slot = id;
+            } else if let Some(&band_id) = external_band
+                .get(slot)
+                .filter(|id| !crate::stub_ranges::is_remap_poison(**id))
+            {
+                *slot = band_id;
+            } else {
+                *slot = u32::MAX;
+            }
+        }
+        if !row.methods.is_empty() && row.methods.iter().all(|&id| id == u32::MAX) {
+            row.methods.clear();
         }
     }
 }
@@ -252,8 +269,11 @@ impl VbcCodegen {
                 for imported in &mut target.protocols {
                     if imported.protocol.0 == protocol.0
                         && imported.source_implementation == row.source_implementation
-                        && imported.methods.get(slot) == Some(&source_id)
+                        && (imported.methods.get(slot) == Some(&source_id) || imported.methods.is_empty())
                     {
+                        if imported.methods.is_empty() {
+                            imported.methods.resize(row.methods.len(), u32::MAX);
+                        }
                         imported.methods[slot] = target_id;
                     }
                 }
@@ -361,16 +381,25 @@ mod tests {
             type_param_fn_bounds: vec![],
         };
         let local = std::collections::HashMap::from([(20, 0), (21, 1), (22, 2)]);
+        let ext_slot = crate::module::XMOD_CALL_ID_BAND_BASE;
+        let external = std::collections::HashMap::from([
+            (100, ext_slot),
+            (101, crate::stub_ranges::REMAP_POISON_ID),
+        ]);
         let mut receiver = TypeDescriptor::default();
         receiver.protocols.extend([
             row("source", &[20, 100], TypeId::INT),
             row("source", &[20, 21], TypeId::INT),
             row("source", &[22, 100], TypeId::INT),
             row("source", &[20, 100], TypeId::BOOL),
-            row("other", &[20, 100], TypeId::INT),
+            row("other", &[20, 101], TypeId::INT),
+            row("unlinked", &[101, 999], TypeId::INT),
         ]);
-        finish_protocol_slots(&mut receiver, &local);
+        finish_protocol_slots(&mut receiver, &local, &external);
         let result: Vec<_> = receiver.protocols.iter().map(|p| p.methods.as_slice()).collect();
-        assert_eq!(result, [&[0, 1][..], &[2, 100], &[0, 100], &[0, 100]]);
+        assert_eq!(
+            result,
+            [&[0, 1][..], &[2, ext_slot], &[0, ext_slot], &[0, u32::MAX], &[]]
+        );
     }
 }

@@ -271,7 +271,20 @@ impl TypeChecker {
                     return Ok(resolved);
                 }
                 if let Some(declaration) = declaration {
-                    let segments = declaration.as_str().split('.')
+                    let owner = if !self.resolving_source_signature
+                        || declaration.as_str().contains('.')
+                    {
+                        None
+                    } else {
+                        self.core_metadata
+                            .as_ref()
+                            .and_then(|metadata| metadata.types.get(&declaration))
+                            .map(Self::metadata_declaring_key)
+                    };
+                    let target = owner.as_ref().unwrap_or(&declaration);
+                    let segments = target
+                        .as_str()
+                        .split('.')
                         .map(|part| verum_ast::ty::PathSegment::Name(Ident::new(part, ast_ty.span)))
                         .collect();
                     return Ok(Type::Named {
@@ -1135,6 +1148,12 @@ fn substitute_refinement_binder(
             verum_ast::ty::TypeKind::Generic { .. } =>
                 self.elaborate_generic_application(receiver, None, ApplicationForm::Nominal),
             verum_ast::ty::TypeKind::Path(_) => self.ast_to_type_for_protocol_impl(receiver),
+            verum_ast::ty::TypeKind::Reference { mutable, inner } =>
+                Ok(Type::reference(*mutable, self.checked_impl_receiver(inner)?)),
+            verum_ast::ty::TypeKind::CheckedReference { mutable, inner } =>
+                Ok(Type::checked_reference(*mutable, self.checked_impl_receiver(inner)?)),
+            verum_ast::ty::TypeKind::UnsafeReference { mutable, inner } =>
+                Ok(Type::unsafe_reference(*mutable, self.checked_impl_receiver(inner)?)),
             _ => self.ast_to_type(receiver),
         }
     }

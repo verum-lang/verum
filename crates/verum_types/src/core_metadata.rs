@@ -45,7 +45,8 @@ mod source_signature_wire;
 // Schema 40 checks receiver borrow contracts when replaying declarations.
 // Schema 41 enforces result storage requirements inferred for pure callbacks.
 // Schema 42 requires checked assignment storage on exported purity contracts.
-pub const CORE_METADATA_VERSION: u32 = 42;
+// Schema 43 carries archive-owned context declaration identities for lexical using-clause validation.
+pub const CORE_METADATA_VERSION: u32 = 43;
 
 /// Framed sidecars reject stale schemas before decoding their AST payloads.
 pub const CORE_METADATA_MAGIC: &[u8; 8] = b"VRMETA\0\0";
@@ -584,7 +585,21 @@ pub struct CoreMetadata {
     #[serde(default)]
     pub blanket_impls: List<(Text, Text, Text)>,
 
+    /// Canonical qualified keys (`owner.Name`) of `context Name { ... }`
+    /// declarations carried by the archive (backed by VBC
+    /// `structural_context_methods`). Used together with `source_declaration`
+    /// (`ProtocolBody.is_context`) and `declaration_type_bindings` to resolve
+    /// lexical `using [...]` contexts during archive validation and metadata
+    /// method loading without leaking private or unmounted contexts.
+    #[serde(default)]
+    pub declared_context_owners: verum_common::OrderedSet<Text>,
 
+    /// Lexical context bindings (`owner -> (written_name -> Some(canonical_owner) | None)`)
+    /// resolved from VBC callable/protocol `ContextRef`s in each module's own
+    /// lexical scope. Keeps standalone `context` bindings separate from
+    /// `declaration_type_bindings` (which is restricted to the type namespace).
+    #[serde(default)]
+    pub declaration_context_bindings: OrderedMap<Text, OrderedMap<Text, Option<Text>>>,
 }
 
 /// Descriptor for a type definition in stdlib

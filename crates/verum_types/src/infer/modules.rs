@@ -9561,9 +9561,14 @@ impl TypeChecker {
         self.source_type_registration.callable_assumptions.truncate(callable_depth);
         self.source_type_registration.type_equalities.truncate(equality_depth);
         self.unifier.exit_rigid_scope(saved_rigid);
+        let complete = result.is_ok()
+            && self.deferred_soundness_errors.len() == deferred_before
+            && !self
+                .diagnostics
+                .iter()
+                .skip(diagnostics_before)
+                .any(|entry| entry.is_error());
         if func.body.is_some() {
-            let complete = result.is_ok() && self.deferred_soundness_errors.len() == deferred_before
-                && !self.diagnostics.iter().skip(diagnostics_before).any(|entry| entry.is_error());
             if unary_mutator || result_mutator {
                 self.type_registry.finish_receiver_writes(&func.name, pending_mutator_contract.filter(|_|complete));
             }
@@ -9593,8 +9598,77 @@ impl TypeChecker {
                 || (self.in_impl_block && self.applied_consumption_scope(func).is_some()) {
                 self.type_registry.complete_consumed_application_check(func.span, complete);
             }
+        } else if complete && !self.in_impl_block {
+            self.complete_bodyless_intrinsic_evidence(func);
         }
         result.map(Some)
+    }
+
+    /// Attach sound checked-evidence contracts for recognized body-less
+    /// `@intrinsic(...)` prototypes whose runtime behavior is fixed by the VBC
+    /// intrinsic contract rather than a Verum body.
+    fn complete_bodyless_intrinsic_evidence(&mut self, func: &verum_ast::FunctionDecl) {
+        let mut complete_non_mutating_result = false;
+        if super::callable_properties::is_volatile_pointee_load(func) {
+            complete_non_mutating_result = true;
+            if verum_ast::source_signature::needs_checked_receiver_results(func) {
+                self.type_registry.complete_receiver_result_check(func.span, true);
+            }
+        }
+        if super::callable_properties::is_volatile_pointee_store(func) {
+            self.type_registry.complete_consumed_result_check(func.span, true);
+        }
+        if super::callable_properties::is_unwind_callback_intrinsic(func) {
+            self.type_registry.complete_callable_result_check(func.span, true);
+            if verum_ast::source_signature::needs_checked_receiver_results(func) {
+                self.type_registry.complete_receiver_result_check(func.span, true);
+            }
+            if verum_ast::source_signature::needs_checked_consumed_results(func) {
+                self.type_registry.complete_consumed_result_check(func.span, true);
+            }
+            complete_non_mutating_result = true;
+        }
+        if super::callable_properties::is_scripting_marshal_intrinsic(func) {
+            if verum_ast::source_signature::needs_checked_receiver_results(func) {
+                self.type_registry.complete_receiver_result_check(func.span, true);
+            }
+            if verum_ast::source_signature::needs_checked_consumed_results(func) {
+                self.type_registry.complete_consumed_result_check(func.span, true);
+            }
+            complete_non_mutating_result = true;
+        }
+        if let Some(future_param) = super::callable_properties::future_driver_intrinsic_param(func) {
+            let future = verum_common::well_known_types::WellKnownProtocol::Future;
+            let owner = future
+                .canonical_archive_modules()
+                .first()
+                .copied()
+                .unwrap_or("core.async.future");
+            let protocol: Text = format!("{owner}.{}", future.as_str()).into();
+            self.type_registry.retain_borrowed_parameter_result(
+                func.span,
+                verum_ast::ty::ReceiverResultCondition {
+                    parameter: future_param,
+                    protocol,
+                    method: "poll".into(),
+                },
+            );
+            if verum_ast::source_signature::needs_checked_receiver_results(func) {
+                self.type_registry.complete_receiver_result_check(func.span, true);
+            }
+            if verum_ast::source_signature::needs_checked_consumed_results(func) {
+                self.type_registry.complete_consumed_result_check(func.span, true);
+            }
+            complete_non_mutating_result = true;
+        }
+        if complete_non_mutating_result
+            && !verum_ast::source_signature::result_mutator_parameters(func).is_empty()
+        {
+            self.type_registry.finish_receiver_writes(
+                &func.name,
+                Some(verum_ast::source_signature::ReceiverWriteContract::default()),
+            );
+        }
     }
 
     /// Inner implementation of check_function

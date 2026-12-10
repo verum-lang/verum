@@ -168,3 +168,74 @@ fn checked_test_units_execute_the_default_from_the_selected_stdlib_source() {
         assert_eq!(value.try_as_i64(), Some(answer));
     }
 }
+
+#[test]
+fn variant_and_alias_with_applied_dynamic_protocol_retain_source_declaration() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("core");
+    std::fs::create_dir(&source).unwrap();
+    for (file, text) in [
+        (
+            "mod.vr",
+            "module core; public module app;",
+        ),
+        (
+            "app.vr",
+            r#"
+            module core.app;
+            public type AppFuture<Msg> is protocol {
+                fn poll_msg(&mut self) -> Msg;
+            };
+            public type Boxed<T> is { ptr: &T };
+            public type Command<Msg> is
+                | Noop
+                | Async(Boxed<dyn AppFuture<Msg>>);
+            public type FutureBox<Msg> is Boxed<dyn AppFuture<Msg>>;
+            public fn noop<Msg>() -> Command<Msg> { Command.Noop }
+            "#,
+        ),
+    ] {
+        std::fs::write(source.join(file), text).unwrap();
+    }
+    let output = root.path().join("dynamic_variant.vbca");
+    let mut session = Session::new(CompilerOptions {
+        input: source.join("mod.vr"),
+        ..Default::default()
+    });
+    let result =
+        CompilationPipeline::new_core(&mut session, CoreConfig::new(&source).with_output(&output))
+            .compile_core()
+            .unwrap();
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = read_archive_from_file(&output).unwrap();
+    let module = archive.load_module("core").unwrap();
+    validate_module(&module).unwrap();
+    for ty_name in ["Command", "FutureBox"] {
+        let ty = module
+            .types
+            .iter()
+            .find(|t| module.get_string(t.name) == Some(ty_name))
+            .unwrap_or_else(|| panic!("missing type {ty_name}"));
+        assert!(
+            ty.source_declaration.is_some(),
+            "{ty_name} with applied dynamic protocol must retain source_declaration"
+        );
+    }
+    let metadata = archive_to_core_metadata(&archive)
+        .unwrap_or_else(|e| panic!("variant/alias with applied dyn protocol must publish: {e}"));
+    assert!(metadata.types.contains_key(&Text::from("core.app.Command")));
+    assert!(metadata.types.contains_key(&Text::from("core.app.FutureBox")));
+
+    // Negative control: stripping source_declaration from Command must still be refused.
+    let mut incomplete = module.clone();
+    incomplete
+        .types
+        .iter_mut()
+        .find(|t| module.get_string(t.name) == Some("Command"))
+        .unwrap()
+        .source_declaration = None;
+    let mut builder = verum_vbc::archive::ArchiveBuilder::stdlib();
+    builder.add_module("core", &incomplete, &[]).unwrap();
+    let error = archive_to_core_metadata(&builder.finish()).unwrap_err();
+    assert!(error.contains("applied dynamic contract lacks"), "{error}");
+}

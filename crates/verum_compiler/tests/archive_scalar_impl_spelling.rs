@@ -262,3 +262,67 @@ fn a_nominal_byte_method_cannot_rewrite_its_uint8_result_to_the_receiver() {
     assert_eq!(method.parent_type.as_ref().unwrap().as_str(), "forms.Byte");
     assert_eq!(method.return_type.as_str(), "UInt8");
 }
+
+#[test]
+fn multi_file_submodule_scalar_inherent_methods_retain_scalar_owner() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let root = tempfile::tempdir().unwrap();
+    let core_dir = root.path().join("core");
+    std::fs::create_dir_all(core_dir.join("base")).unwrap();
+    std::fs::write(core_dir.join("mod.vr"), "module core; public module base;").unwrap();
+    std::fs::write(
+        core_dir.join("base/mod.vr"),
+        "module core.base; public module primitives;",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("base/primitives.vr"),
+        r#"
+        module primitives;
+        implement Bool {
+            public fn and_then(self, other: Bool) -> Bool {
+                if self { other } else { false }
+            }
+        }
+        implement ISize {
+            public fn is_nonneg(self) -> Bool { self >= 0 }
+        }
+        implement USize {
+            public fn is_nonzero(self) -> Bool { self > 0 }
+        }
+        "#,
+    )
+    .unwrap();
+    let output = root.path().join("scalar_submod.vbca");
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile multi-file scalar submodule");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let meta = archive_to_core_metadata(&archive)
+        .unwrap_or_else(|e| panic!("multi-file scalar inherent impl must publish cleanly: {e}"));
+    for (owner, member) in [
+        ("Bool", "and_then"),
+        ("ISize", "is_nonneg"),
+        ("USize", "is_nonzero"),
+    ] {
+        let method = meta
+            .functions
+            .get(&format!("{owner}.{member}").into())
+            .unwrap_or_else(|| panic!("{owner}.{member} must be indexed under scalar key"));
+        assert_eq!(method.parent_type.as_ref().unwrap().as_str(), owner);
+        assert!(
+            !meta
+                .functions
+                .contains_key(&format!("core.base.primitives.{owner}.{member}").into()),
+            "scalar method {owner}.{member} must not leak module-qualified duplicate key"
+        );
+    }
+}

@@ -56,9 +56,110 @@ impl Visitor for SourceArrays<'_> {
 struct Scope<'a> {
     metadata: &'a CoreMetadata,
     module: &'a str,
+    generics: &'a [verum_ast::ty::GenericParam],
+    where_clause: Option<&'a verum_ast::ty::WhereClause>,
 }
 
-impl Scope<'_> {
+impl<'a> Scope<'a> {
+    fn new(metadata: &'a CoreMetadata, module: &'a str) -> Self {
+        Self {
+            metadata,
+            module,
+            generics: &[],
+            where_clause: None,
+        }
+    }
+
+    fn with_bounds(
+        &self,
+        generics: &'a [verum_ast::ty::GenericParam],
+        where_clause: Option<&'a verum_ast::ty::WhereClause>,
+    ) -> Self {
+        Self {
+            metadata: self.metadata,
+            module: self.module,
+            generics,
+            where_clause,
+        }
+    }
+
+    fn callable_bound(&self, name: &str) -> Option<&'a verum_ast::Type> {
+        use verum_ast::ty::{GenericParamKind, TypeBoundKind, WherePredicateKind};
+        let mut found: Option<&'a verum_ast::Type> = None;
+        for param in self.generics {
+            if let GenericParamKind::Type {
+                name: ident,
+                bounds,
+                ..
+            } = &param.kind
+                && ident.name.as_str() == name
+            {
+                for bound in bounds {
+                    if let TypeBoundKind::Callable(ty) = &bound.kind {
+                        if found.is_some() {
+                            return None;
+                        }
+                        found = Some(ty);
+                    }
+                }
+            }
+        }
+        if let Some(clause) = self.where_clause {
+            for pred in &clause.predicates {
+                if let WherePredicateKind::Type { ty, bounds } = &pred.kind
+                    && let TypeKind::Path(path) = &ty.kind
+                    && path.as_ident().is_some_and(|id| id.name.as_str() == name)
+                {
+                    for bound in bounds {
+                        if let TypeBoundKind::Callable(bound_ty) = &bound.kind {
+                            if found.is_some() {
+                                return None;
+                            }
+                            found = Some(bound_ty);
+                        }
+                    }
+                }
+            }
+        }
+        found
+    }
+
+    fn resolve_type_key(&self, head: &verum_ast::ty::Path) -> Option<Text> {
+        let name = head.to_string().replace("::", ".");
+        let (first, tail) = name.split_once('.').unwrap_or((name.as_str(), ""));
+        if let Some(bindings) = self
+            .metadata
+            .declaration_type_bindings
+            .get(&Text::from(self.module))
+            && let Some(binding) = bindings.get(&Text::from(first))
+        {
+            // Retain an ambiguous or unresolved lexical binding as a refusal.
+            let target = binding.as_ref()?;
+            return Some(if tail.is_empty() {
+                target.clone()
+            } else {
+                format!("{target}.{tail}").into()
+            });
+        }
+        let local = verum_common::qualified_name::qualify_module_name(self.module, &name);
+        if crate::TypeChecker::metadata_type_with_declaring_key(self.metadata, &local).is_some() {
+            return Some(local);
+        }
+        if name.contains('.') {
+            let qualified = Text::from(name.as_str());
+            if crate::TypeChecker::metadata_type_with_declaring_key(self.metadata, &qualified)
+                .is_some()
+            {
+                return Some(qualified);
+            }
+            return None;
+        }
+        self.metadata
+            .types
+            .get(&Text::from(name.as_str()))
+            .map(super::nominal_declaring_key)
+    }
+
     // Bracket syntax in a generic argument can also denote a repeated value.
     // Only the selected declaration's parameter kind can grant it a type role.
     fn bracket_type(
@@ -72,26 +173,36 @@ impl Scope<'_> {
         {
             return None;
         }
-        let name = head.to_string().replace("::", ".");
-        let key = if let Some(bindings) = self
-            .metadata
-            .declaration_type_bindings
-            .get(&Text::from(self.module))
-            && let Some(binding) = bindings.get(&Text::from(name.as_str()))
-        {
-            binding.clone()?
+        let key = self.resolve_type_key(head)?;
+        let descriptor =
+            crate::TypeChecker::metadata_type_with_declaring_key(self.metadata, &key)?;
+        let is_declared_type_slot = if let Some(decl) = descriptor.source_declaration.as_ref() {
+            i < count
+                && count <= decl.generics.len()
+                && decl.generics.as_slice()[count..].iter().all(|p| {
+                    matches!(
+                        p.kind,
+                        verum_ast::ty::GenericParamKind::Type {
+                            default: Some(_),
+                            ..
+                        }
+                    )
+                })
+                && matches!(
+                    decl.generics[i].kind,
+                    verum_ast::ty::GenericParamKind::Type { .. }
+                )
         } else {
-            verum_common::qualified_name::qualify_module_name(self.module, &name)
+            // `source_type_declaration` retains a source carrier for every
+            // declaration with const, meta, or defaulted generic parameters
+            // and for every record/protocol/newtype/tuple/unit type. A `Variant`
+            // without a source carrier (such as `Maybe<T>` or `Result<T, E>`)
+            // declares exclusively ordinary type parameters.
+            matches!(descriptor.kind, TypeDescriptorKind::Variant { .. })
+                && descriptor.generic_params.len() == count
+                && i < count
         };
-        let decl = crate::TypeChecker::metadata_type_with_declaring_key(self.metadata, &key)?
-            .source_declaration
-            .as_ref()?;
-        if decl.generics.len() == count
-            && matches!(
-                decl.generics[i].kind,
-                verum_ast::ty::GenericParamKind::Type { .. }
-            )
-        {
+        if is_declared_type_slot {
             arg.type_for_declared_slot()
         } else {
             None
@@ -99,12 +210,27 @@ impl Scope<'_> {
     }
 }
 
+const MAX_ALIAS_EXPANSION_DEPTH: usize = 16;
+
 fn compare(
     source: &verum_ast::Type,
     abi: &verum_ast::Type,
     matched: &mut usize,
     scope: &Scope,
 ) -> Result<(), Text> {
+    compare_inner(source, abi, matched, scope, 0)
+}
+
+fn compare_inner(
+    source: &verum_ast::Type,
+    abi: &verum_ast::Type,
+    matched: &mut usize,
+    scope: &Scope,
+    depth: usize,
+) -> Result<(), Text> {
+    if depth >= MAX_ALIAS_EXPANSION_DEPTH {
+        return Ok(());
+    }
     match (&source.kind, &abi.kind) {
         (
             TypeKind::Array { element, size },
@@ -133,14 +259,14 @@ fn compare(
                     );
                 }
             }
-            compare(element, other, matched, scope)?;
+            compare_inner(element, other, matched, scope, depth)?;
         }
         (TypeKind::Slice(_), TypeKind::Array { size: Some(_), .. }) => {
             return Err("source slice disagrees with a fixed archive array".into());
         }
         (TypeKind::Array { element, .. } | TypeKind::Slice(element), TypeKind::Slice(other)) => {
             // The legacy slice spelling provides no evidence about this dimension.
-            compare(element, other, matched, scope)?;
+            compare_inner(element, other, matched, scope, depth)?;
         }
         (TypeKind::Reference { inner, .. }, TypeKind::Reference { inner: other, .. })
         | (
@@ -151,12 +277,15 @@ fn compare(
             TypeKind::UnsafeReference { inner, .. },
             TypeKind::UnsafeReference { inner: other, .. },
         )
-        | (TypeKind::Pointer { inner, .. }, TypeKind::Pointer { inner: other, .. }) => {
-            compare(inner, other, matched, scope)?
-        }
+        | (TypeKind::Ownership { inner, .. }, TypeKind::Ownership { inner: other, .. })
+        | (TypeKind::Pointer { inner, .. }, TypeKind::Pointer { inner: other, .. })
+        | (
+            TypeKind::VolatilePointer { inner, .. },
+            TypeKind::VolatilePointer { inner: other, .. },
+        ) => compare_inner(inner, other, matched, scope, depth)?,
         (TypeKind::Tuple(items), TypeKind::Tuple(others)) if items.len() == others.len() => {
             for (item, other) in items.iter().zip(others) {
-                compare(item, other, matched, scope)?;
+                compare_inner(item, other, matched, scope, depth)?;
             }
         }
         (
@@ -184,9 +313,9 @@ fn compare(
             },
         ) if params.len() == others.len() => {
             for (item, other) in params.iter().zip(others) {
-                compare(item, other, matched, scope)?;
+                compare_inner(item, other, matched, scope, depth)?;
             }
-            compare(return_type, result, matched, scope)?;
+            compare_inner(return_type, result, matched, scope, depth)?;
         }
         (
             TypeKind::Generic { base, args },
@@ -196,25 +325,75 @@ fn compare(
             },
         ) if let TypeKind::Path(head) = &base.kind
             && let TypeKind::Path(path) = &other_base.kind
-            && head.to_string() == path.to_string()
+            && (head.to_string() == path.to_string()
+                || scope
+                    .resolve_type_key(head)
+                    .is_some_and(|key| Some(key) == scope.resolve_type_key(path)))
             && args.len() == others.len() =>
         {
             for (i, (arg, other)) in args.iter().zip(others).enumerate() {
                 match (arg, other) {
                     (GenericArg::Type(ty), GenericArg::Type(other)) => {
-                        compare(ty, other, matched, scope)?
+                        compare_inner(ty, other, matched, scope, depth)?;
+                    }
+                    (GenericArg::Type(ty), other) => {
+                        if let Some(abi_ty) = scope.bracket_type(path, others.len(), i, other) {
+                            compare_inner(ty, &abi_ty, matched, scope, depth)?;
+                        }
+                    }
+                    (arg, GenericArg::Type(other)) => {
+                        if let Some(src_ty) = scope.bracket_type(head, args.len(), i, arg) {
+                            compare_inner(&src_ty, other, matched, scope, depth)?;
+                        }
                     }
                     (arg, other) => {
                         let source = scope.bracket_type(head, args.len(), i, arg);
-                        let abi = scope.bracket_type(head, others.len(), i, other);
+                        let abi = scope.bracket_type(path, others.len(), i, other);
                         if let (Some(source), Some(abi)) = (source, abi) {
-                            compare(&source, &abi, matched, scope)?;
+                            compare_inner(&source, &abi, matched, scope, depth)?;
                         }
                     }
                 }
             }
         }
-        (TypeKind::PureCallable(base) | TypeKind::CallableInput { domain: base, .. } | TypeKind::Refined { base, .. }, _) => compare(base, abi, matched, scope)?,
+        (TypeKind::Path(head), abi_kind) => {
+            if matches!(
+                abi_kind,
+                TypeKind::Function { .. } | TypeKind::Rank2Function { .. }
+            ) && let Some(ident) = head.as_ident()
+                && let Some(bound_ty) = scope.callable_bound(ident.name.as_str())
+            {
+                compare_inner(bound_ty, abi, matched, scope, depth + 1)?;
+            } else if let Some(key) = scope.resolve_type_key(head)
+                && let Some(desc) =
+                    crate::TypeChecker::metadata_type_with_declaring_key(scope.metadata, &key)
+                && desc.generic_params.is_empty()
+            {
+                let alias_scope = Scope::new(
+                    scope.metadata,
+                    desc.origin_module_path
+                        .as_ref()
+                        .filter(|p| !p.is_empty())
+                        .unwrap_or(&desc.module_path),
+                );
+                if let Some(TypeDeclBody::Alias(target)) =
+                    desc.source_declaration.as_ref().map(|d| &d.body)
+                {
+                    compare_inner(target, abi, matched, &alias_scope, depth + 1)?;
+                } else if let TypeDescriptorKind::Alias { target } = &desc.kind
+                    && let Ok(parsed) = verum_fast_parser::FastParser::new()
+                        .parse_descriptor_type_str(target.as_str(), verum_ast::FileId::new(0))
+                {
+                    compare_inner(&parsed, abi, matched, &alias_scope, depth + 1)?;
+                }
+            }
+        }
+        (
+            TypeKind::PureCallable(base)
+            | TypeKind::CallableInput { domain: base, .. }
+            | TypeKind::Refined { base, .. },
+            _,
+        ) => compare_inner(base, abi, matched, scope, depth)?,
         _ => (),
     }
     Ok(())
@@ -268,6 +447,10 @@ fn callable(
     if source_params.len() != params.len() {
         return Err("source argument count disagrees with its archive descriptor".into());
     }
+    let fn_scope = scope.with_bounds(
+        source.generics.as_slice(),
+        source.generic_where_clause.as_ref(),
+    );
     for (param, abi) in source_params.iter().zip(params) {
         let self_type = receiver.and_then(|target| {
             use FunctionParamKind::*;
@@ -284,10 +467,10 @@ fn callable(
             FunctionParamKind::Regular { ty, .. } => Some(ty),
             _ => self_type.as_ref(),
         };
-        compare_spelling(ty, &abi.ty, scope)?;
-        compare_spelling(ty, &abi.declared_ty, scope)?;
+        compare_spelling(ty, &abi.ty, &fn_scope)?;
+        compare_spelling(ty, &abi.declared_ty, &fn_scope)?;
     }
-    compare_spelling(source.return_type.as_ref(), result, scope)
+    compare_spelling(source.return_type.as_ref(), result, &fn_scope)
 }
 
 pub(super) fn function(
@@ -301,14 +484,18 @@ pub(super) fn function(
         source,
         descriptor.parent_type.is_some(),
     )?;
-    let scope = Scope {
+    let scope = Scope::new(
         metadata,
-        module: descriptor
+        descriptor
             .origin_module_path
             .as_ref()
             .filter(|p| !p.is_empty())
             .unwrap_or(&descriptor.module_path),
-    };
+    )
+    .with_bounds(
+        source.generics.as_slice(),
+        source.generic_where_clause.as_ref(),
+    );
     let mut arrays = SourceArrays {
         scope: &scope,
         error: None,
@@ -366,14 +553,18 @@ pub(super) fn nominal(descriptor: &TypeDescriptor, metadata: &CoreMetadata) -> R
         return Ok(());
     };
     verum_ast::source_signature::validate_source_type_declaration(source)?;
-    let scope = &Scope {
+    let scope = &Scope::new(
         metadata,
-        module: descriptor
+        descriptor
             .origin_module_path
             .as_ref()
             .filter(|p| !p.is_empty())
             .unwrap_or(&descriptor.module_path),
-    };
+    )
+    .with_bounds(
+        source.generics.as_slice(),
+        source.generic_where_clause.as_ref(),
+    );
     let mut arrays = SourceArrays { scope, error: None };
     arrays.visit_type_decl(source);
     if let Some(err) = arrays.error {
@@ -498,10 +689,10 @@ pub(super) fn protocol(
     if let Some(source) = crate::TypeChecker::metadata_type_with_declaring_key(metadata, &key)
         .and_then(|d| d.source_declaration.as_ref())
     {
-        let scope = Scope {
-            metadata,
-            module: owner,
-        };
+        let scope = Scope::new(metadata, owner).with_bounds(
+            source.generics.as_slice(),
+            source.generic_where_clause.as_ref(),
+        );
         protocol_methods(
             source,
             desc.required_methods.iter().chain(&desc.default_methods),
@@ -518,10 +709,7 @@ mod callable_array_tests {
     #[test]
     fn fixed_arrays_in_contextual_and_ranked_callables_use_source_structure() {
         let metadata = CoreMetadata::default();
-        let scope = Scope {
-            metadata: &metadata,
-            module: "sample",
-        };
+        let scope = Scope::new(&metadata, "sample");
         for source in [
             "async fn([Int; 4]) -> Int using [Clock]",
             "fn<T>(T, [Int; 4]) -> [Int; 4]",

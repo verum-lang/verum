@@ -356,3 +356,93 @@ fn result_and_declared_parameter_spelling_supply_independent_dimension_claims() 
         assert!(encode_metadata(&metadata).is_err());
     }
 }
+
+#[test]
+fn pure_variant_containers_and_fixed_array_aliases_preserve_extent_checks() {
+    let maybe_td = TypeDescriptor {
+        name: "Maybe".into(),
+        module_path: "core.base.maybe".into(),
+        origin_module_path: None,
+        source_declaration: None,
+        generic_params: List::from_single(GenericParam {
+            name: "T".into(),
+            bounds: List::new(),
+            default: None,
+            type_bounds: List::new(),
+            pid: None,
+        }),
+        kind: TypeDescriptorKind::Variant { cases: List::new() },
+        size: None,
+        alignment: None,
+        methods: List::new(),
+        implements: List::new(),
+        decl_span: None,
+        is_public: true,
+        is_transparent_wrapper: false,
+        resource_discipline: verum_common::ResourceDiscipline::Unrestricted,
+    };
+    for (source, abi, admit) in [
+        ("Maybe<[Byte; 16]>", "Maybe<[Byte; 16]>", true),
+        ("Maybe<[Byte; 16]>", "core.base.maybe.Maybe<[Byte; 16]>", true),
+        ("Maybe<[Byte; 16]>", "core.base.maybe.Maybe<[Byte; 32]>", false),
+        ("Maybe<[Byte; 16]>", "other.Maybe<[Byte; 16]>", false),
+    ] {
+        let mut m = with_array_signature(source, abi);
+        m.types.insert("Maybe".into(), maybe_td.clone());
+        m.types.insert("core.base.maybe.Maybe".into(), maybe_td.clone());
+        assert_eq!(encode_metadata(&m).is_ok(), admit, "{source} vs {abi}");
+    }
+
+    let alias_td = TypeDescriptor {
+        name: "Digest".into(),
+        module_path: "test.provider".into(),
+        origin_module_path: None,
+        source_declaration: None,
+        generic_params: List::new(),
+        kind: TypeDescriptorKind::Alias {
+            target: "[Byte; 32]".into(),
+        },
+        size: None,
+        alignment: None,
+        methods: List::new(),
+        implements: List::new(),
+        decl_span: None,
+        is_public: true,
+        is_transparent_wrapper: false,
+        resource_discipline: verum_common::ResourceDiscipline::Unrestricted,
+    };
+    for (abi, admit) in [("[Byte; 32]", true), ("[Byte; 64]", false)] {
+        let mut m = with_array_signature("Digest", abi);
+        m.types.insert("test.provider.Digest".into(), alias_td.clone());
+        assert_eq!(encode_metadata(&m).is_ok(), admit, "Digest vs {abi}");
+    }
+
+    // Callable-bounded generic parameters (e.g. `F: fn(&[Byte; 16]) -> [Byte; 16]`)
+    // carry their structural callable bound on the ABI channel and must match
+    // the declared bound's fixed array extents while rejecting mismatches or unbounded params.
+    for (bound, abi, admit) in [
+        (": fn(&[Byte; 16]) -> [Byte; 16]", "fn(&[UInt8; 16]) -> [UInt8; 16]", true),
+        (": fn(&[Byte; 16]) -> [Byte; 16]", "fn(&[UInt8; 16]) -> [UInt8; 32]", false),
+        ("", "fn(&[UInt8; 16]) -> [UInt8; 16]", false),
+    ] {
+        let module = parse(&format!(
+            "public fn retain<universe u, F{bound}>(f: F) -> Int {{ 0 }}"
+        ));
+        let ItemKind::Function(f) = &module.items[0].kind else {
+            panic!("function")
+        };
+        let mut sig = verum_ast::source_signature::source_signature(f, false)
+            .unwrap()
+            .unwrap();
+        if !verum_ast::source_signature::borrowed_callback_parameters(&sig).is_empty() {
+            verum_ast::source_signature::set_checked_borrowed_callback_results(&mut sig, &[]);
+        }
+        let mut m = metadata(sig);
+        let descriptor = m.functions.values_mut().next().unwrap();
+        descriptor.params[0].ty = abi.into();
+        descriptor.params[0].declared_ty = "F".into();
+        descriptor.return_type = "Int".into();
+        let res = encode_metadata(&m);
+        assert_eq!(res.is_ok(), admit, "F{bound} vs {abi}: {res:?}");
+    }
+}

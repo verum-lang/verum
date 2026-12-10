@@ -147,12 +147,23 @@ impl TypeChecker {
             )
         };
         let mut arguments = None;
-        for bound in bounds.filter(|bound| !bound.is_negative) {
+        let positive_bounds: List<ProtocolBound> = bounds
+            .filter(|bound| !bound.is_negative)
+            .cloned()
+            .collect();
+        let premises = [crate::protocol::WhereClause {
+            ty: receiver.clone(),
+            bounds: positive_bounds.clone(),
+        }];
+        for bound in &positive_bounds {
             let name = self.path_to_string(&bound.protocol);
             let Ok(candidates) = self.applied_protocol_methods_in_hierarchy(
                 &name,
                 &bound.args,
-                ProtocolMethodReceiver::Call(receiver),
+                ProtocolMethodReceiver::DeclaredCall {
+                    receiver,
+                    premises: &premises,
+                },
                 &condition.method,
                 site,
             ) else {

@@ -117,11 +117,26 @@ fn validate_implementation_method_ids(module: &VbcModule) -> Result<verum_common
                 } else {
                     owner == source.origin_module()
                 };
-                if !module.implementation_owns_method_receiver(target, implementation, function)
-                    || !owner_matches
-                    || *member != signature
-                {
-                    return Err(format!("implementation signature for {} on its declared receiver disagrees with method ID {id}", signature.name.name).into());
+                let owns_receiver = module.implementation_owns_method_receiver(target, implementation, function);
+                let sig_matches = *member == signature;
+                if !owns_receiver || !owner_matches || !sig_matches {
+                    let target_name = module.get_string(target.name).unwrap_or("?");
+                    let fn_name = module.get_string(function.name).unwrap_or("?");
+                    return Err(format!(
+                        "implementation signature for {} on its declared receiver disagrees with method ID {id} (module={}, target={}[{:?}], fn={}, parent={:?}, owner={}, source_owner={}, blanket={}, owns_receiver={}, owner_matches={}, sig_matches={})",
+                        signature.name.name,
+                        module.name,
+                        target_name,
+                        target.id,
+                        fn_name,
+                        function.parent_type,
+                        owner,
+                        source.origin_module(),
+                        materialized_blanket,
+                        owns_receiver,
+                        owner_matches,
+                        sig_matches,
+                    ).into());
                 }
                 if (is_open_blanket && source.unconstrained_receiver().is_some()) || materialized_blanket {
                     open_methods.insert(*id);
@@ -148,19 +163,22 @@ fn validate_callable_publication_authority(
     // Scan module bytecode once to classify internal `Spawn` / `GenCreate`
     // synthetic helper targets and reject any function also reached by an
     // ordinary direct call or closure constructor.
-    let mut spawn_targets: verum_common::Map<u32, Option<usize>> = verum_common::Map::new();
+    let mut spawn_targets: verum_common::Map<u32, Option<(usize, usize)>> = verum_common::Map::new();
     let mut gen_targets: verum_common::Map<u32, Option<usize>> = verum_common::Map::new();
     let mut direct_call_targets: verum_common::Set<u32> = verum_common::Set::new();
-    let record_arity =
-        |map: &mut verum_common::Map<u32, Option<usize>>, id: u32, arity: usize| {
-            map.entry(id)
-                .and_modify(|slot| {
-                    if *slot != Some(arity) {
-                        *slot = None;
-                    }
-                })
-                .or_insert(Some(arity));
-        };
+    fn record_arity<T: PartialEq>(
+        map: &mut verum_common::Map<u32, Option<T>>,
+        id: u32,
+        arity: T,
+    ) {
+        map.entry(id)
+            .and_modify(|slot| {
+                if slot.as_ref() != Some(&arity) {
+                    *slot = None;
+                }
+            })
+            .or_insert(Some(arity));
+    }
     for function in &module.functions {
         let decoded;
         let instrs = if let Some(body) = function.instructions.as_deref() {
@@ -182,8 +200,17 @@ fn validate_callable_publication_authority(
         };
         for instr in instrs {
             match instr {
-                Instruction::Spawn { func_id, args, .. } => {
-                    record_arity(&mut spawn_targets, *func_id, usize::from(args.count));
+                Instruction::Spawn {
+                    func_id,
+                    lexical_types,
+                    args,
+                    ..
+                } => {
+                    record_arity(
+                        &mut spawn_targets,
+                        *func_id,
+                        (usize::from(args.count), lexical_types.len()),
+                    );
                 }
                 Instruction::GenCreate { func_id, args, .. } => {
                     record_arity(&mut gen_targets, *func_id, usize::from(args.count));
@@ -216,9 +243,9 @@ fn validate_callable_publication_authority(
             && !function.is_const
             && !function.is_generator
             && function.parent_type.is_none()
-            && function.type_params.is_empty()
             && !direct_call_targets.contains(&function.id.0)
-            && spawn_targets.get(&function.id.0) == Some(&Some(function.params.len()));
+            && spawn_targets.get(&function.id.0)
+                == Some(&Some((function.params.len(), function.type_params.len())));
         let is_gen_helper = !has_source
             && !has_identity
             && !is_closure
@@ -552,6 +579,11 @@ fn render_param_default(
 /// Publication requires every module and semantic signature to validate.
 /// A failed decode cannot silently publish an incomplete declaration set.
 pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Text> {
+    let meta = archive_to_core_metadata_raw(archive)?;
+    validate_core_metadata_implementations(meta)
+}
+
+pub(crate) fn archive_to_core_metadata_raw(archive: &VbcArchive) -> Result<CoreMetadata, Text> {
     let mut meta = CoreMetadata {
         types: OrderedMap::new(),
         type_declaration_order: List::new(),
@@ -582,6 +614,8 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
         // recovers the blankets from source — the archive itself carries
         // no blanket descriptor to convert here.
         blanket_impls: List::new(),
+        declared_context_owners: Default::default(),
+        declaration_context_bindings: OrderedMap::new(),
     };
 
     // METADATA-DETERMINISM-1 (the live #17-ph2 root): the archive index
@@ -604,8 +638,10 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
     let mut archive_type_names: HashMap<u32, Option<String>> = HashMap::new();
     let mut declarations = std::collections::BTreeMap::new();
     // Bootstrap carriers replay complete implementations across archive modules.
-    // Preserve the first occurrence of each exact descriptor, including its bounds.
-    let mut implementations = IndexSet::new();
+    // Preserve the first occurrence of each exact descriptor, including its bounds,
+    // together with its nominal declaring owner keys so homonym types and protocols
+    // qualify cleanly after declaration reconciliation.
+    let mut implementations = IndexSet::<CollectedImplementation>::new();
     // A repeated owner is a replay only if its complete semantic declaration
     // agrees. Check before descriptor selection can enrich or replace its ABI.
     let mut semantic_declarations = std::collections::BTreeMap::new();
@@ -758,11 +794,15 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
             &non_exported_helpers,
         );
     }
-    meta.implementations = implementations.into_iter().collect();
     reconcile_type_declarations(&mut meta, &declarations);
     resolve_opaque_type_ids_in_alias_targets(&mut meta, &archive_type_names);
+    meta.implementations = resolve_implementation_owners(implementations, &meta);
     attach_declared_methods(&mut meta);
     verum_types::core_metadata::validate_source_callable_owners(&meta)?;
+    Ok(meta)
+}
+
+pub(crate) fn validate_core_metadata_implementations(meta: CoreMetadata) -> Result<CoreMetadata, Text> {
     if !meta.inherent_implementations.is_empty() || meta.implementations.iter().any(|implementation| implementation.source_implementation.is_some()) {
         let shared = std::sync::Arc::new(meta);
         verum_types::TypeChecker::validate_source_implementation_metadata(shared.clone())
@@ -773,18 +813,366 @@ pub fn archive_to_core_metadata(archive: &VbcArchive) -> Result<CoreMetadata, Te
     Ok(meta)
 }
 
+fn record_declared_context_bindings(
+    owner: &Text,
+    written: &[verum_ast::context::ContextRequirement],
+    resolved: &[Text],
+    bindings: &mut OrderedMap<Text, OrderedMap<Text, Option<Text>>>,
+) {
+    let positive: Vec<&verum_ast::context::ContextRequirement> = written
+        .iter()
+        .filter(|req| !req.is_negative && req.condition.is_none())
+        .collect();
+    if positive.len() != resolved.len() {
+        return;
+    }
+    let scope = bindings.entry(owner.clone()).or_default();
+    for (req, target) in positive.into_iter().zip(resolved.iter()) {
+        let Some(ident) = req.path.as_ident() else {
+            continue;
+        };
+        let key = ident.name.clone();
+        match scope.get_mut(&key) {
+            Some(existing) => {
+                if existing.as_ref() != Some(target) {
+                    *existing = None;
+                }
+            }
+            None => {
+                scope.insert(key, Some(target.clone()));
+            }
+        }
+    }
+}
+
 /// Imported carriers can precede their source declaration, including inside
 /// the owning bundle. Every binding of one declaration must expose the same
 /// signature; a qualified spelling is not evidence of greater authority.
 /// Keep the existing binding keys (and homonym policy), but select their body
 /// from the declaration's owner using the same order as bootstrap linking.
+#[derive(PartialEq, Eq, Hash)]
+struct CollectedImplementation {
+    descriptor: ImplementationDescriptor,
+    target_declaring_key: Option<Text>,
+    protocol_declaring_key: Option<Text>,
+}
+
+/// Qualify an implementation's target or protocol only when the bare simple
+/// name in `meta.types` belongs to a different nominal homonym. Unambiguous
+/// types, scalars, structural owners, and blanket parameters preserve their
+/// canonical bare spelling while colliding nominal types resolve to their
+/// exact declaration owner.
+fn resolve_implementation_owner_name(
+    current: &Text,
+    declaring_key: Option<&Text>,
+    meta: &CoreMetadata,
+) -> Text {
+    let Some(key) = declaring_key else {
+        return current.clone();
+    };
+    let Some(resolved) = meta.types.get(key) else {
+        return current.clone();
+    };
+    let canonical = type_declaration_key(resolved);
+    if meta.types.get(current).map(type_declaration_key).as_ref() == Some(&canonical) {
+        return current.clone();
+    }
+    if meta.types.contains_key(&canonical) {
+        canonical
+    } else {
+        key.clone()
+    }
+}
+
+fn resolve_implementation_owners(
+    implementations: IndexSet<CollectedImplementation>,
+    meta: &CoreMetadata,
+) -> List<ImplementationDescriptor> {
+    let mut resolved = IndexSet::with_capacity(implementations.len());
+    for CollectedImplementation {
+        mut descriptor,
+        target_declaring_key,
+        protocol_declaring_key,
+    } in implementations
+    {
+        descriptor.target_type = resolve_implementation_owner_name(
+            &descriptor.target_type,
+            target_declaring_key.as_ref(),
+            meta,
+        );
+        descriptor.protocol = resolve_implementation_owner_name(
+            &descriptor.protocol,
+            protocol_declaring_key.as_ref(),
+            meta,
+        );
+        resolved.insert(descriptor);
+    }
+    resolved.into_iter().collect()
+}
+
+/// Render a source-declaration field type onto the textual ABI channel.
+/// Concrete checked array counts normalize to nonnegative decimal literals;
+/// symbolic or dependent extents (`[T; N]`, `[Byte; SIZE]`) erase to `[T]`
+/// because the full dependent extent lives in `source_declaration`.
+fn format_source_abi_type(ty: &verum_ast::Type) -> String {
+    let normalized = normalize_source_abi_type(ty, 0);
+    verum_ast::pretty::format_type(&normalized).to_string()
+}
+
+fn eval_abi_array_extent(expr: &verum_ast::Expr) -> Option<i128> {
+    use verum_ast::checked_const::{Scalar, evaluate};
+    match evaluate(expr, 0, &mut |_, _| Ok::<_, ()>(None)) {
+        Ok(Scalar::Int(n)) if usize::try_from(n).is_ok() => Some(i128::from(n)),
+        _ => None,
+    }
+}
+
+fn normalize_abi_const_array_expr(expr: &verum_ast::Expr, depth: usize) -> verum_ast::Expr {
+    use verum_ast::expr::{ArrayExpr, Expr, ExprKind};
+    use verum_ast::literal::Literal;
+    if depth >= 128 {
+        return expr.clone();
+    }
+    match &expr.kind {
+        ExprKind::Array(ArrayExpr::Repeat { value, count }) => {
+            let value = normalize_abi_const_array_expr(value, depth + 1);
+            if let Some(n) = eval_abi_array_extent(count) {
+                Expr::new(
+                    ExprKind::Array(ArrayExpr::Repeat {
+                        value: verum_common::Heap::new(value),
+                        count: verum_common::Heap::new(Expr::literal(Literal::int(n, count.span))),
+                    }),
+                    expr.span,
+                )
+            } else {
+                Expr::new(
+                    ExprKind::Array(ArrayExpr::List(List::from_single(value))),
+                    expr.span,
+                )
+            }
+        }
+        ExprKind::Array(ArrayExpr::List(items)) => Expr::new(
+            ExprKind::Array(ArrayExpr::List(
+                items
+                    .iter()
+                    .map(|item| normalize_abi_const_array_expr(item, depth + 1))
+                    .collect(),
+            )),
+            expr.span,
+        ),
+        _ => expr.clone(),
+    }
+}
+
+fn normalize_source_abi_type(ty: &verum_ast::Type, depth: usize) -> verum_ast::Type {
+    use verum_ast::expr::Expr;
+    use verum_ast::literal::Literal;
+    use verum_ast::ty::{GenericArg, Type, TypeBinding, TypeKind};
+    if depth >= 128 {
+        return ty.clone();
+    }
+    let next = depth + 1;
+    let rec = |t: &Type| normalize_source_abi_type(t, next);
+    let rec_box = |t: &verum_common::Heap<Type>| verum_common::Heap::new(rec(t));
+    let kind = match &ty.kind {
+        TypeKind::Array { element, size } => {
+            let elem = rec_box(element);
+            match size.as_deref().and_then(eval_abi_array_extent) {
+                Some(n) => TypeKind::Array {
+                    element: elem,
+                    size: Maybe::Some(verum_common::Heap::new(Expr::literal(Literal::int(
+                        n,
+                        size.as_deref().map_or(ty.span, |e| e.span),
+                    )))),
+                },
+                None => TypeKind::Slice(elem),
+            }
+        }
+        TypeKind::Slice(inner) => TypeKind::Slice(rec_box(inner)),
+        TypeKind::Tuple(items) => TypeKind::Tuple(items.iter().map(rec).collect()),
+        TypeKind::PathType { carrier, lhs, rhs } => TypeKind::PathType {
+            carrier: rec_box(carrier),
+            lhs: lhs.clone(),
+            rhs: rhs.clone(),
+        },
+        TypeKind::DependentApp { carrier, value_args } => TypeKind::DependentApp {
+            carrier: rec_box(carrier),
+            value_args: value_args.clone(),
+        },
+        TypeKind::Function {
+            is_async,
+            params,
+            return_type,
+            calling_convention,
+            contexts,
+        } => TypeKind::Function {
+            is_async: *is_async,
+            params: params.iter().map(rec).collect(),
+            return_type: rec_box(return_type),
+            calling_convention: calling_convention.clone(),
+            contexts: contexts.clone(),
+        },
+        TypeKind::Rank2Function {
+            is_async,
+            type_params,
+            params,
+            return_type,
+            calling_convention,
+            contexts,
+            where_clause,
+        } => TypeKind::Rank2Function {
+            is_async: *is_async,
+            type_params: type_params.clone(),
+            params: params.iter().map(rec).collect(),
+            return_type: rec_box(return_type),
+            calling_convention: calling_convention.clone(),
+            contexts: contexts.clone(),
+            where_clause: where_clause.clone(),
+        },
+        TypeKind::Reference { mutable, inner } => TypeKind::Reference {
+            mutable: *mutable,
+            inner: rec_box(inner),
+        },
+        TypeKind::CheckedReference { mutable, inner } => TypeKind::CheckedReference {
+            mutable: *mutable,
+            inner: rec_box(inner),
+        },
+        TypeKind::UnsafeReference { mutable, inner } => TypeKind::UnsafeReference {
+            mutable: *mutable,
+            inner: rec_box(inner),
+        },
+        TypeKind::Ownership { mutable, inner } => TypeKind::Ownership {
+            mutable: *mutable,
+            inner: rec_box(inner),
+        },
+        TypeKind::Pointer { mutable, inner } => TypeKind::Pointer {
+            mutable: *mutable,
+            inner: rec_box(inner),
+        },
+        TypeKind::VolatilePointer { mutable, inner } => TypeKind::VolatilePointer {
+            mutable: *mutable,
+            inner: rec_box(inner),
+        },
+        TypeKind::Generic { base, args } => TypeKind::Generic {
+            base: rec_box(base),
+            args: args
+                .iter()
+                .map(|arg| match arg {
+                    GenericArg::Type(t) => GenericArg::Type(rec(t)),
+                    GenericArg::Const(e) => {
+                        GenericArg::Const(verum_common::Heap::new(
+                            normalize_abi_const_array_expr(e, next),
+                        ))
+                    }
+                    GenericArg::Lifetime(l) => GenericArg::Lifetime(l.clone()),
+                    GenericArg::Binding(b) => GenericArg::Binding(TypeBinding {
+                        name: b.name.clone(),
+                        ty: rec(&b.ty),
+                        span: b.span,
+                    }),
+                })
+                .collect(),
+        },
+        TypeKind::Qualified {
+            self_ty,
+            trait_ref,
+            assoc_name,
+        } => TypeKind::Qualified {
+            self_ty: rec_box(self_ty),
+            trait_ref: trait_ref.clone(),
+            assoc_name: assoc_name.clone(),
+        },
+        TypeKind::Refined { base, predicate } => TypeKind::Refined {
+            base: rec_box(base),
+            predicate: predicate.clone(),
+        },
+        TypeKind::Bounded { base, bounds } => TypeKind::Bounded {
+            base: rec_box(base),
+            bounds: bounds.clone(),
+        },
+        TypeKind::DynProtocol { bounds, bindings } => TypeKind::DynProtocol {
+            bounds: bounds.clone(),
+            bindings: bindings.as_ref().map(|items| {
+                items
+                    .iter()
+                    .map(|b| TypeBinding {
+                        name: b.name.clone(),
+                        ty: rec(&b.ty),
+                        span: b.span,
+                    })
+                    .collect()
+            }),
+        },
+        TypeKind::GenRef { inner } => TypeKind::GenRef {
+            inner: rec_box(inner),
+        },
+        TypeKind::Tensor {
+            element,
+            shape,
+            layout,
+        } => TypeKind::Tensor {
+            element: rec_box(element),
+            shape: shape.clone(),
+            layout: *layout,
+        },
+        TypeKind::AssociatedType { base, assoc } => TypeKind::AssociatedType {
+            base: rec_box(base),
+            assoc: assoc.clone(),
+        },
+        TypeKind::CapabilityRestricted { base, capabilities } => TypeKind::CapabilityRestricted {
+            base: rec_box(base),
+            capabilities: capabilities.clone(),
+        },
+        TypeKind::Record { fields, row_var } => TypeKind::Record {
+            fields: fields
+                .iter()
+                .map(|f| {
+                    let mut cloned = f.clone();
+                    cloned.ty = rec(&f.ty);
+                    cloned
+                })
+                .collect(),
+            row_var: row_var.clone(),
+        },
+        TypeKind::Meta { inner } => TypeKind::Meta {
+            inner: rec_box(inner),
+        },
+        TypeKind::PureCallable(inner) => TypeKind::PureCallable(rec_box(inner)),
+        TypeKind::CallableInput { name, domain } => TypeKind::CallableInput {
+            name: name.clone(),
+            domain: rec_box(domain),
+        },
+        TypeKind::TypeLambda { params, body } => TypeKind::TypeLambda {
+            params: params.clone(),
+            body: rec_box(body),
+        },
+        TypeKind::Unit
+        | TypeKind::Never
+        | TypeKind::Unknown
+        | TypeKind::Inferred
+        | TypeKind::Bool
+        | TypeKind::Int
+        | TypeKind::Float
+        | TypeKind::Char
+        | TypeKind::Text
+        | TypeKind::Path(_)
+        | TypeKind::TypeConstructor { .. }
+        | TypeKind::Existential { .. }
+        | TypeKind::Universe { .. } => ty.kind.clone(),
+    };
+    Type::new(kind, ty.span)
+}
+
 fn reconcile_type_declarations(
     meta: &mut CoreMetadata,
     declarations: &std::collections::BTreeMap<Text, TypeDescriptor>,
 ) {
     for ty in meta.types.values_mut() {
         if let Some(declaration) = declarations.get(&type_declaration_key(ty))
-            && type_declaration_priority(declaration) > type_declaration_priority(ty)
+            && (type_declaration_priority(declaration) > type_declaration_priority(ty)
+                || (type_declaration_priority(declaration) == type_declaration_priority(ty)
+                    && declaration.source_declaration.is_some()
+                    && ty.source_declaration.is_none()))
         {
             ty.clone_from(declaration);
         }
@@ -1008,7 +1396,7 @@ fn register_module_metadata(
     module_name: &str,
     meta: &mut CoreMetadata,
     declarations: &mut std::collections::BTreeMap<Text, TypeDescriptor>,
-    implementations: &mut IndexSet<ImplementationDescriptor>,
+    implementations: &mut IndexSet<CollectedImplementation>,
     open_methods: &verum_common::Set<u32>,
     non_exported_helpers: &verum_common::Set<u32>,
 ) {
@@ -1122,9 +1510,12 @@ fn register_module_metadata(
                         });
                         // The validated AST binds dependent field names and
                         // universes. Text is a display channel, not a substitute
-                        // for that semantic declaration.
+                        // for that semantic declaration — symbolic array extents
+                        // (`[T; N]`, `[Byte; SIZE]`) erase to slice shape on the
+                        // ABI display channel while checked constant expressions
+                        // (`[Byte; 2 + 2]`) normalize to decimal literals.
                         let ty = if let Some(field) = source_field {
-                            verum_ast::pretty::format_type(&field.ty).to_string()
+                            format_source_abi_type(&field.ty)
                         } else if rendered.contains("__opaque_type_")
                             || rendered == "__opaque_typeref"
                         {
@@ -1440,6 +1831,37 @@ fn register_module_metadata(
                         ty_module_path.as_str(), type_name.as_str(),
                     ).into());
                 }
+                if ty.structural_context_methods.is_some() {
+                    meta.declared_context_owners.insert(
+                        verum_common::qualified_name::qualify_module_name(
+                            ty_module_path.as_str(),
+                            type_name.as_str(),
+                        ),
+                    );
+                }
+                if let Some(verum_ast::TypeDeclBody::Protocol(body)) =
+                    ty.source_declaration.as_ref().map(|decl| &decl.body)
+                {
+                    for item in &body.items {
+                        let verum_ast::decl::ProtocolItemKind::Function { decl, .. } = &item.kind else {
+                            continue;
+                        };
+                        if decl.contexts.is_empty() {
+                            continue;
+                        }
+                        if let Some(method) = required_methods
+                            .iter()
+                            .find(|m| m.name == decl.name.name && !m.contexts.is_empty())
+                        {
+                            record_declared_context_bindings(
+                                &ty_module_path,
+                                &decl.contexts,
+                                &method.contexts,
+                                &mut meta.declaration_context_bindings,
+                            );
+                        }
+                    }
+                }
                 TypeDescriptorKind::Protocol {
                     super_protocols,
                     associated_types: List::new(),
@@ -1650,7 +2072,10 @@ fn register_module_metadata(
         // homonym while a qualified slot already contains an imported copy.
         let declaration_key = type_declaration_key(&descriptor);
         let score = |ty: &TypeDescriptor| (
-            type_declaration_priority(ty), rank(&ty.kind, &ty.name), field_fidelity(&ty.kind),
+            type_declaration_priority(ty),
+            ty.source_declaration.is_some(),
+            rank(&ty.kind, &ty.name),
+            field_fidelity(&ty.kind),
         );
         if declarations.get(&declaration_key).is_none_or(|known| score(&descriptor) > score(known)) {
             declarations.insert(declaration_key, descriptor.clone());
@@ -1708,7 +2133,7 @@ fn register_module_metadata(
             meta.type_declaration_order.push(type_name);
         }
 
-        collect_type_impls(ty, module, implementations, &type_id_to_name);
+        collect_type_impls(ty, module, module_name, implementations, &type_id_to_name);
     }
 
     // Pass 2: functions.
@@ -1812,13 +2237,47 @@ fn register_module_metadata(
             Some(None) => continue,
             slot => slot.copied().flatten(),
         };
-        let spelled_scalar = simple_name.as_str().rsplit_once('.').and_then(|(name, _)|
-            verum_vbc::types::TypeId::from_well_known_scalar_name(name).map(|id| (name, id)));
+        let fn_origin = fn_desc
+            .origin_module
+            .and_then(|sid| module.strings.get(sid));
+        let spelled_scalar = simple_name
+            .as_str()
+            .rsplit_once('.')
+            .and_then(|(owner_prefix, _)| {
+                let scalar_leaf = match owner_prefix.rsplit_once('.') {
+                    None => owner_prefix,
+                    Some((mod_prefix, leaf))
+                        if Some(mod_prefix) == fn_origin || mod_prefix == module_name =>
+                    {
+                        leaf
+                    }
+                    Some(_) => return None,
+                };
+                verum_vbc::types::TypeId::from_well_known_scalar_name(scalar_leaf)
+                    .map(|id| (scalar_leaf, id))
+            });
         let receiver_name = receiver.and_then(|ty| module.get_string(ty.name));
-        let scalar_receiver = spelled_scalar.and_then(|(name, id)|
-            (fn_desc.parent_type == Some(id) && receiver.is_none_or(|ty|
-                receiver_name.and_then(|declared| ty.canonical_scalar_type_id(declared)) == Some(id)))
-                .then_some(name));
+        let scalar_receiver = spelled_scalar.and_then(|(name, id)| {
+            // Pointer-sized integers (`ISize`/`USize`) share ABI carrier
+            // `TypeId::PTR (14)`, while declaration-interface receivers lower
+            // them to their signed/unsigned numeric identity (`I64`/`U64`).
+            let declared_id = if id == verum_vbc::types::TypeId::PTR {
+                verum_vbc::types::TypeId::from_well_known_scalar_name(
+                    verum_common::well_known_types::type_names::canonical_identity_name(name),
+                )
+                .unwrap_or(id)
+            } else {
+                id
+            };
+            let matching_id =
+                fn_desc.parent_type.filter(|&pid| pid == id || pid == declared_id)?;
+            receiver
+                .is_none_or(|ty| {
+                    receiver_name.and_then(|declared| ty.canonical_scalar_type_id(declared))
+                        == Some(matching_id)
+                })
+                .then_some(name)
+        });
         let parent_type: Maybe<Text> = scalar_receiver.map(Text::from).or_else(|| {
             let receiver = receiver?;
             let name = receiver_name?;
@@ -2160,6 +2619,27 @@ fn register_module_metadata(
                 format!("{parent}.{member}").into(),
             _ => simple_name.clone(),
         };
+        let contexts: List<Text> = fn_desc
+            .contexts
+            .iter()
+            .filter_map(|cref| {
+                module
+                    .context_names
+                    .get(cref.0 as usize)
+                    .and_then(|sid| module.strings.get(*sid))
+                    .map(Text::from)
+            })
+            .collect();
+        if !contexts.is_empty()
+            && let Some(sig) = fn_desc.source_signature.as_ref()
+        {
+            record_declared_context_bindings(
+                &fn_module_path,
+                &sig.contexts,
+                &contexts,
+                &mut meta.declaration_context_bindings,
+            );
+        }
         let descriptor = FunctionDescriptor {
             source_signature: fn_desc.source_signature.clone(),
             is_public: matches!(
@@ -2176,7 +2656,7 @@ fn register_module_metadata(
             generic_params: convert_generic_params(&fn_desc.type_params, module),
             params,
             return_type,
-            contexts: List::new(),
+            contexts,
             is_async: fn_desc
                 .properties
                 .contains(verum_vbc::types::PropertySet::ASYNC),
@@ -2203,6 +2683,7 @@ fn register_module_metadata(
         // (`with_capacity`), so the inherent_methods bucket lookup
         // never matched — every `text.with_capacity(n)` call site
         // failed `no method named with_capacity found for type Text`.
+        let mut stored_under_declared = false;
         if let (Some(parent_name), Some(declaring_parent)) = (&parent_type, &declaring_parent) {
             let simple_method_name: Text = source_member
                 .unwrap_or_else(|| simple_name.as_str().rsplit('.').next().unwrap_or(simple_name.as_str())).into();
@@ -2210,7 +2691,12 @@ fn register_module_metadata(
             // A bare Container.new slot cannot distinguish alpha.Container from
             // beta.Container, even when both type descriptors survived import.
             let declaring_key: Text = format!("{declaring_parent}.{simple_method_name}").into();
-            register_declared_function(meta, declaring_key, &descriptor);
+            register_declared_function(meta, declaring_key.clone(), &descriptor);
+            stored_under_declared = meta.functions.get(&declaring_key).is_some_and(|existing| {
+                existing.source_signature == descriptor.source_signature
+                    && existing.origin_module_path == descriptor.origin_module_path
+                    && existing.module_path == descriptor.module_path
+            });
             // Also alias the descriptor under the qualified key so
             // `register_inherent_methods_from_metadata`'s
             // `metadata.functions.get("Text.with_capacity")` finds it.
@@ -2259,7 +2745,10 @@ fn register_module_metadata(
         // Simple-name slot is first-wins (preserves the existing
         // discipline; collisions are resolved at use-sites via the
         // qualified key registered above).
-        if !simple_already_registered && (spelled_scalar.is_none() || parent_type.is_some()) {
+        if !simple_already_registered
+            && (scalar_receiver.is_none() || !stored_under_declared)
+            && (spelled_scalar.is_none() || parent_type.is_some())
+        {
             meta.functions.entry(simple_name).or_insert(descriptor);
         }
     }
@@ -2360,12 +2849,27 @@ fn convert_generic_params(
 fn collect_type_impls(
     ty: &verum_vbc::types::TypeDescriptor,
     module: &VbcModule,
-    impls: &mut IndexSet<ImplementationDescriptor>,
+    module_name: &str,
+    impls: &mut IndexSet<CollectedImplementation>,
     type_id_to_name: &HashMap<u32, String>,
 ) {
     let target_name = match module.strings.get(ty.name) {
         Some(s) => Text::from(s),
         None => return,
+    };
+    let nominal_target_key = if ty.canonical_scalar_type_id(target_name.as_str()).is_some()
+        || is_structural_method_owner(ty, target_name.as_str())
+    {
+        None
+    } else {
+        let owner = ty
+            .origin_module
+            .and_then(|id| module.strings.get(id))
+            .unwrap_or(module_name);
+        Some(verum_common::qualified_name::qualify_module_name(
+            owner,
+            target_name.as_str(),
+        ))
     };
     for (is_open_blanket, proto_impl) in ty
         .protocols
@@ -2379,7 +2883,7 @@ fn collect_type_impls(
         // and the typechecker's `metadata.implementations` consumer
         // at infer.rs:2401 silently registered every impl under a
         // blank protocol name.
-        let protocol_name = match type_id_to_name.get(&proto_impl.protocol.0) {
+        let (protocol_name, is_shadow_proto) = match type_id_to_name.get(&proto_impl.protocol.0) {
             // Canonicalize the bake-internal shadow-stub spelling
             // (`shadowed$FromResidual$137` — a foreign protocol
             // referenced by an impl before/without its declaring
@@ -2394,11 +2898,27 @@ fn collect_type_impls(
                 .strip_prefix("shadowed$")
                 .and_then(|rest| rest.rsplit_once('$'))
             {
-                Some((canon, _id)) => Text::from(canon),
-                None => Text::from(s.as_str()),
+                Some((canon, _id)) => (Text::from(canon), true),
+                None => (Text::from(s.as_str()), false),
             },
             None => continue,
         };
+        let protocol_declaring_key = module
+            .get_type(verum_vbc::types::TypeId(proto_impl.protocol.0))
+            .and_then(|proto_ty| {
+                let origin = proto_ty
+                    .origin_module
+                    .and_then(|id| module.strings.get(id));
+                let owner = match origin {
+                    Some(owner) => owner,
+                    None if !is_shadow_proto => module_name,
+                    None => return None,
+                };
+                Some(verum_common::qualified_name::qualify_module_name(
+                    owner,
+                    protocol_name.as_str(),
+                ))
+            });
         // Pillar-3 increment 1 (ARRAY-ITER-CONCRETIZE-1) — render the
         // impl block's carried associated-type bindings (`type Item =
         // &T;` → `"&__generic_0"`).  The `__generic_i` ids follow the
@@ -2458,6 +2978,11 @@ fn collect_type_impls(
         // the blanket's own type parameter under the declaring protocol. Dropping the
         // per-concrete specialized bindings and method names lets all materialized
         // instances deduplicate into one canonical blanket descriptor.
+        let target_declaring_key = if blanket_target.is_some() {
+            None
+        } else {
+            nominal_target_key.clone()
+        };
         let is_materialized_blanket = !is_open_blanket && blanket_target.is_some();
         let descriptor = ImplementationDescriptor {
             source_implementation: proto_impl.source_implementation.clone(),
@@ -2500,7 +3025,11 @@ fn collect_type_impls(
                 .filter_map(|sid| module.strings.get(*sid).map(Text::from))
                 .collect(),
         };
-        impls.insert(descriptor);
+        impls.insert(CollectedImplementation {
+            descriptor,
+            target_declaring_key,
+            protocol_declaring_key,
+        });
     }
 }
 

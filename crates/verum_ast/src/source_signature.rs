@@ -192,6 +192,63 @@ pub fn validate_published_source_signature(function: &FunctionDecl, is_method: b
     Ok(())
 }
 
+/// Copy checked typechecker evidence predicates from a validated published
+/// `source` signature onto a freshly-parsed `target` signature of the same
+/// declaring source, preserving predicate order so `semantically_equal_signatures`
+/// verifies exact source-written agreement.
+pub fn copy_checked_signature_evidence(target: &mut FunctionDecl, source: &FunctionDecl) {
+    let Some(source_clause) = &source.generic_where_clause else {
+        return;
+    };
+    let span = target.span;
+    for predicate in &source_clause.predicates {
+        if is_checked_evidence_predicate(&predicate.kind) {
+            let clause = target
+                .generic_where_clause
+                .get_or_insert_with(|| crate::ty::WhereClause::empty(span));
+            clause.predicates.push(crate::ty::WherePredicate {
+                kind: predicate.kind.clone(),
+                span,
+            });
+        }
+    }
+}
+
+fn is_checked_evidence_predicate(kind: &WherePredicateKind) -> bool {
+    match kind {
+        WherePredicateKind::Type { .. }
+        | WherePredicateKind::Meta { .. }
+        | WherePredicateKind::Value { .. }
+        | WherePredicateKind::Ensures { .. } => false,
+        WherePredicateKind::ReceiverResults(_)
+        | WherePredicateKind::CallableResults(_)
+        | WherePredicateKind::ConsumedResults(_)
+        | WherePredicateKind::ConsumedApplications(_)
+        | WherePredicateKind::BorrowedCallbackResults(_)
+        | WherePredicateKind::BorrowedParameterResults(_)
+        | WherePredicateKind::ConsumedReceiverResults(_)
+        | WherePredicateKind::StaticBorrowedParameterResults(_)
+        | WherePredicateKind::ImplementationParameterResults(_)
+        | WherePredicateKind::ForwardedBorrowedCall(_)
+        | WherePredicateKind::AwaitedParameterResults { .. }
+        | WherePredicateKind::ImplementationReceiverApplications(_)
+        | WherePredicateKind::RetainedCallbackResults(_)
+        | WherePredicateKind::NestedCallbackResults(_)
+        | WherePredicateKind::ConsumedFactoryResult(_)
+        | WherePredicateKind::ReceiverWrites(_)
+        | WherePredicateKind::SharedReceiverOrigin(_)
+        | WherePredicateKind::ReborrowedFieldCall(_)
+        | WherePredicateKind::ConsumedReceiverBorrows
+        | WherePredicateKind::DelegatedReceiverResults(_)
+        | WherePredicateKind::CapturedCallbackResults { .. }
+        | WherePredicateKind::PureCallableResults(_)
+        | WherePredicateKind::ProtocolPureCallableResults
+        | WherePredicateKind::CheckedPureWrites
+        | WherePredicateKind::ProtocolPureWrites
+        | WherePredicateKind::CheckedPureOutput => true,
+    }
+}
+
 pub fn set_checked_receiver_results(
     function: &mut FunctionDecl,
     conditions: &[crate::ty::ReceiverResultCondition],
@@ -373,6 +430,7 @@ pub fn type_declaration_needs_semantic_carrier(declaration: &crate::TypeDecl) ->
     Ok(universes
         || !matches!(declaration.visibility, crate::Visibility::Public | crate::Visibility::Private)
         || scan.uses_applied_projection
+        || scan.uses_applied_dynamic
         || scan.uses_rank_two
         || scan.uses_tuple_inputs
         || scan.uses_callable_inputs
@@ -644,7 +702,7 @@ pub fn source_signature(function: &FunctionDecl, is_method: bool) -> Result<Opti
         clause.predicates.iter().any(|predicate| matches!(&predicate.kind,
             crate::ty::WherePredicateKind::Type { bounds, .. }
                 if bounds.iter().any(|bound| matches!(bound.kind, crate::ty::TypeBoundKind::Equality(_))))));
-    if !needs_pure_write_evidence(function) && !needs.uses_pure_writes && !needs.uses_scoped_borrows && !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_rank_two
+    if !needs_pure_write_evidence(function) && !needs.uses_pure_writes && !needs.uses_scoped_borrows && !needs.uses_universes && !needs.uses_applied_projection && !needs.uses_applied_dynamic && !needs.uses_rank_two
         && !needs.uses_callable_contexts && !needs.requires_constraint_classification
         && !needs.uses_tuple_inputs && !needs.uses_callable_inputs && !needs.uses_pure_callables && !has_owned_parameter_header && !has_type_equalities && !needs.uses_receiver_result && !needs.uses_callable_result && !needs.uses_consumed_result && !needs.uses_consumed_applications && !needs.uses_borrowed_callback_results && !needs.uses_retained_callback_results && !needs.uses_nested_callback_results && !needs.uses_captured_callback_results && !needs.uses_consumed_factory_result && !needs.uses_receiver_writes && !needs.uses_borrowed_parameter_results
         && !needs.uses_static_borrowed_parameter_results && !needs.uses_implementation_parameter_results && !needs.uses_forwarded_borrowed_call
@@ -743,6 +801,7 @@ struct SignatureScan {
     validate: bool,
     uses_universes: bool,
     uses_applied_projection: bool,
+    uses_applied_dynamic: bool,
     uses_rank_two: bool,
     uses_callable_contexts: bool,
     requires_constraint_classification: bool,
@@ -834,6 +893,7 @@ impl SignatureScan {
             validate,
             uses_universes: false,
             uses_applied_projection: false,
+            uses_applied_dynamic: false,
             uses_rank_two: false,
             uses_callable_contexts: false,
             requires_constraint_classification: false,
@@ -1547,6 +1607,20 @@ impl Visitor for SignatureScan {
             TypeKind::Tuple(elements) => self.declared_inputs(elements, true),
             TypeKind::CallableInput { .. } => self.fail("a callable value input belongs directly in its parameter list"),
             TypeKind::Existential { bounds, .. } => self.bounds(bounds),
+            TypeKind::DynProtocol { bounds, bindings } => {
+                if bindings.as_ref().is_some_and(|list| !list.is_empty())
+                    || bounds.iter().any(|bound| matches!(
+                        bound.kind,
+                        TypeBoundKind::GenericProtocol(_)
+                            | TypeBoundKind::AssociatedTypeBound { .. }
+                            | TypeBoundKind::AssociatedTypeEquality { .. }
+                    ))
+                {
+                    self.uses_applied_dynamic = true;
+                }
+                self.bounds(bounds);
+                walk_type(self, ty);
+            }
             _ => walk_type(self, ty),
         }
     }

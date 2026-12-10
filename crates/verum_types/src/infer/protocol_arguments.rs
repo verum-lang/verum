@@ -340,7 +340,7 @@ impl TypeChecker {
                     .map(|parameter| self.checked_protocol_type_argument(parameter))
                     .collect::<Result<List<_>>>()?;
                 let checked_result = self.checked_protocol_type_argument(return_type)?;
-                let mut resolved = self.ast_to_type(annotation)?;
+                let mut resolved = self.declared_type(annotation)?;
                 let Type::Function {
                     params,
                     return_type,
@@ -367,7 +367,7 @@ impl TypeChecker {
             | TypeKind::Array { element: inner, .. }
             | TypeKind::Refined { base: inner, .. } => {
                 let checked_inner = self.checked_protocol_type_argument(inner)?;
-                let mut resolved = self.ast_to_type(annotation)?;
+                let mut resolved = self.declared_type(annotation)?;
                 match &mut resolved {
                     Type::Reference { inner, .. }
                     | Type::CheckedReference { inner, .. }
@@ -399,7 +399,7 @@ impl TypeChecker {
             | TypeKind::Int
             | TypeKind::Float
             | TypeKind::Char
-            | TypeKind::Text => self.ast_to_type(annotation)?,
+            | TypeKind::Text => self.declared_type(annotation)?,
             _ => {
                 return Err(invalid(
                     annotation.span,
@@ -610,13 +610,75 @@ impl TypeChecker {
                 return Ok((declaration.generics.clone(), declared_owner));
             }
         }
-        if let Some(declaration) = self
-            .core_metadata
-            .as_ref()
-            .and_then(|metadata| Self::metadata_type_with_declaring_key(metadata, key))
-            .and_then(|descriptor| descriptor.source_declaration.as_ref())
-        {
-            return Ok((declaration.generics.clone(), owner.into()));
+        if let Some(metadata) = self.core_metadata.as_ref() {
+            let descriptor = if key.contains(".") {
+                Self::metadata_type_with_declaring_key(metadata, key)
+            } else {
+                let local_qualified = if self.current_module_path.is_empty() {
+                    None
+                } else {
+                    Some(Text::from(format!("{}.{}", self.current_module_path, key)))
+                };
+                local_qualified
+                    .as_ref()
+                    .and_then(|q| Self::metadata_type_with_declaring_key(metadata, q))
+                    .or_else(|| {
+                        verum_common::well_known_types::WellKnownType::declaring_source_module(
+                            key.as_str(),
+                        )
+                        .and_then(|module_owner| {
+                            let qualified = Text::from(format!("{module_owner}.{key}"));
+                            Self::metadata_type_with_declaring_key(metadata, &qualified)
+                        })
+                    })
+                    .or_else(|| {
+                        self.ctx
+                            .lookup_type(key.as_str())
+                            .and_then(|_| metadata.types.get(key))
+                            .filter(|descriptor| descriptor.name == *key)
+                    })
+            };
+            if let Some(descriptor) = descriptor {
+                let declaring_key = Self::metadata_declaring_key(descriptor);
+                let declaring_owner = declaring_key
+                    .as_str()
+                    .rsplit_once('.')
+                    .map_or("", |(owner, _)| owner);
+                if let Some(declaration) = descriptor.source_declaration.as_ref() {
+                    return Ok((declaration.generics.clone(), declaring_owner.into()));
+                }
+                // Pure Variant / Alias declarations with exclusively ordinary,
+                // unbounded, default-free type parameters legally omit
+                // `source_declaration` (matching `type_declaration_needs_semantic_carrier`).
+                // Records, protocols, and any parameter with bounds or defaults
+                // still require their full declaration-owned header.
+                if matches!(
+                    descriptor.kind,
+                    crate::core_metadata::TypeDescriptorKind::Variant { .. }
+                        | crate::core_metadata::TypeDescriptorKind::Alias { .. }
+                ) && !descriptor.generic_params.is_empty()
+                    && descriptor.generic_params.iter().all(|gp| {
+                        gp.bounds.is_empty() && gp.type_bounds.is_empty() && gp.default.is_none()
+                    })
+                {
+                    let parameters = descriptor
+                        .generic_params
+                        .iter()
+                        .map(|gp| {
+                            GenericParam {
+                                kind: GenericParamKind::Type {
+                                    name: verum_ast::Ident::new(gp.name.clone(), span),
+                                    bounds: List::new(),
+                                    default: verum_common::Maybe::None,
+                                },
+                                is_implicit: false,
+                                span,
+                            }
+                        })
+                        .collect();
+                    return Ok((parameters, declaring_owner.into()));
+                }
+            }
         }
         Err(invalid(
             span,

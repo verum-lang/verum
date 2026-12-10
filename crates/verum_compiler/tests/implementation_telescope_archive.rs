@@ -468,3 +468,1544 @@ fn materialized_blanket_impl_on_concrete_receiver_publishes_and_rejects_forged_s
         "unexpected error: {err}"
     );
 }
+
+#[test]
+fn reference_receiver_protocol_impl_retains_nominal_parent_type() {
+    let source = r#"
+        module core.impl_telescope;
+        public type Combine<Rhs> is protocol {
+            type Output;
+            fn combine(self, rhs: Rhs) -> Self.Output;
+        };
+        public type Bucket<T> is { item: T };
+        implement<T> Combine<&Bucket<T>> for &Bucket<T> {
+            type Output = Int;
+            fn combine(self, _rhs: &Bucket<T>) -> Int { 7 }
+        }
+    "#;
+    let module = source_module(source);
+    let bucket_id = module
+        .types
+        .iter()
+        .find(|t| module.get_string(t.name) == Some("Bucket"))
+        .expect("Bucket descriptor")
+        .id;
+    let combine = module
+        .functions
+        .iter()
+        .find(|f| {
+            f.source_signature
+                .as_ref()
+                .is_some_and(|s| s.name.name == "combine")
+        })
+        .expect("combine method");
+    assert_eq!(
+        combine.parent_type,
+        Some(bucket_id),
+        "reference-receiver impl `for &Bucket<T>` must resolve parent_type to Bucket"
+    );
+    publish(&module).unwrap_or_else(|e| panic!("reference-receiver impl should publish: {e}"));
+}
+
+#[test]
+fn non_unconstrained_blanket_templates_do_not_emit_orphan_method_bodies() {
+    let source = r#"
+        module core.impl_telescope;
+        public type FromProto<T> is protocol { fn from_val(v: T) -> Self; };
+        public type IntoProto<U> is protocol { fn into_val(self) -> U; };
+        public type ShowProto is protocol { fn show(&self) -> Int; };
+        implement<T> FromProto<T> for T {
+            fn from_val(v: T) -> T { v }
+        }
+        implement<T, U: FromProto<T>> IntoProto<U> for T {
+            fn into_val(self) -> U { U.from_val(self) }
+        }
+        implement<T: ShowProto> ShowProto for &T {
+            fn show(&self) -> Int { (*self).show() }
+        }
+        implement<T: ShowProto> ShowProto for &mut T {
+            fn show(&self) -> Int { (*self).show() }
+        }
+    "#;
+    let module = source_module(source);
+    for orphan in ["into_val", "show"] {
+        assert!(
+            !module.functions.iter().any(|f| {
+                f.source_signature
+                    .as_ref()
+                    .is_some_and(|s| s.name.name == orphan)
+            }),
+            "constrained blanket template must not emit orphan `{orphan}` body"
+        );
+    }
+    let from_proto = module
+        .types
+        .iter()
+        .find(|t| module.get_string(t.name) == Some("FromProto"))
+        .expect("FromProto descriptor");
+    assert!(
+        !from_proto.blanket_implementations.is_empty(),
+        "unconstrained open blanket `implement<T> FromProto<T> for T` must still publish on FromProto"
+    );
+    publish(&module).unwrap_or_else(|e| panic!("blanket module should publish cleanly: {e}"));
+}
+
+#[test]
+fn imported_type_protocol_slots_rehome_into_xmod_band_without_local_collision() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let root = tempfile::tempdir().unwrap();
+    let core_dir = root.path().join("core");
+    std::fs::create_dir_all(core_dir.join("mod_a")).unwrap();
+    std::fs::create_dir_all(core_dir.join("mod_b")).unwrap();
+    std::fs::write(
+        core_dir.join("mod.vr"),
+        "module core; public module mod_a; public module mod_b;",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("mod_a/mod.vr"),
+        r#"
+        module core.mod_a;
+        public type DebugA is protocol { fn fmt_a(&self) -> Int; };
+        public type FrameA is { code: Int };
+        implement DebugA for FrameA { fn fmt_a(&self) -> Int { self.code } }
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("mod_b/mod.vr"),
+        r#"
+        module core.mod_b;
+        mount core.mod_a.{DebugA, FrameA};
+        public type TaskB is { id: Int };
+        implement DebugA for TaskB { fn fmt_a(&self) -> Int { self.id } }
+        public fn helper0() -> Int { 0 }
+        public fn helper1() -> Int { 1 }
+        public fn helper2() -> Int { 2 }
+        public fn touch(frame: FrameA, task: TaskB) -> Int { frame.fmt_a() + task.fmt_a() }
+        "#,
+    )
+    .unwrap();
+    let output = root.path().join("xmod_slots.vbca");
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile two-module core archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    for entry in &archive.index {
+        let m = archive.load_module(&entry.name).unwrap();
+        if let Some(frame) = m
+            .types
+            .iter()
+            .find(|t| m.get_string(t.name) == Some("FrameA") && m.name != "core.mod_a")
+        {
+            for row in &frame.protocols {
+                for &slot in &row.methods {
+                    assert!(
+                        slot == u32::MAX || verum_vbc::stub_ranges::in_xmod_call_band(slot),
+                        "imported FrameA slot {slot} in {} must be u32::MAX or in xmod band, never a local ID",
+                        m.name
+                    );
+                }
+            }
+        }
+    }
+    archive_to_core_metadata(&archive)
+        .unwrap_or_else(|e| panic!("two-module imported protocol slots should publish cleanly: {e}"));
+
+    let mut linker = verum_vbc::linker::VbcLinker::new("aarch64-apple-darwin");
+    linker
+        .add_archive(&archive)
+        .expect("linked archive must resolve xmod protocol slots");
+    let _linked = linker.finalize();
+}
+
+#[test]
+fn homonym_nominal_types_keep_distinct_protocol_implementation_owners() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    // Module `aaa` declares a `Database` protocol (sorts first and claims the
+    // bare `Database` slot in `meta.types`), while `zzz` declares a record
+    // homonym `Database` implementing `Render` — AND a second colliding
+    // protocol `Render` in `zzz` vs `aaa`. Both target and protocol homonyms
+    // must keep their exact declaration owners through publication, validation,
+    // and lazy/eager consumption.
+    let root = tempfile::tempdir().unwrap();
+    let core_dir = root.path().join("core");
+    std::fs::create_dir_all(core_dir.join("aaa")).unwrap();
+    std::fs::create_dir_all(core_dir.join("zzz")).unwrap();
+    std::fs::write(
+        core_dir.join("mod.vr"),
+        "module core; public module aaa; public module zzz;",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("aaa/mod.vr"),
+        r#"
+        module core.aaa;
+        public type Render is protocol { fn render(&self) -> Int; };
+        public type Database is protocol { fn ping(&self) -> Int; };
+        "#,
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("zzz/mod.vr"),
+        r#"
+        module core.zzz;
+        mount core.aaa.Render as BaseRender;
+        public type Render is protocol { fn alt_render(&self) -> Int; };
+        public type Database is { handle: Int };
+        implement BaseRender for Database {
+            fn render(&self) -> Int { self.handle }
+        }
+        implement Render for Database {
+            fn alt_render(&self) -> Int { self.handle + 1 }
+        }
+        "#,
+    )
+    .unwrap();
+    let output = root.path().join("homonyms.vbca");
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile homonym two-module core archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = std::sync::Arc::new(
+        archive_to_core_metadata(&archive)
+            .unwrap_or_else(|e| panic!("homonym nominal impls must publish cleanly: {e}")),
+    );
+    assert!(
+        metadata
+            .implementations
+            .iter()
+            .any(|imp| imp.target_type == "core.zzz.Database" && imp.protocol == "core.aaa.Render"),
+        "expected core.zzz.Database impl of core.aaa.Render, got {:?}",
+        metadata
+            .implementations
+            .iter()
+            .map(|imp| (imp.target_type.as_str(), imp.protocol.as_str()))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        metadata
+            .implementations
+            .iter()
+            .any(|imp| imp.target_type == "core.zzz.Database" && imp.protocol == "core.zzz.Render"),
+        "expected core.zzz.Database impl of colliding core.zzz.Render, got {:?}",
+        metadata
+            .implementations
+            .iter()
+            .map(|imp| (imp.target_type.as_str(), imp.protocol.as_str()))
+            .collect::<Vec<_>>()
+    );
+    let encoded = verum_types::core_metadata::encode_metadata(&metadata)
+        .expect("encode homonym metadata");
+    let decoded = std::sync::Arc::new(
+        verum_types::core_metadata::decode_metadata(&encoded)
+            .expect("decode homonym metadata"),
+    );
+    for eager in [false, true] {
+        let mut registry = verum_modules::ModuleRegistry::new();
+        for (id, path) in [(0, "core.aaa"), (1, "core.zzz")] {
+            registry.register(verum_modules::ModuleInfo::new(
+                verum_modules::ModuleId::new(id),
+                verum_modules::ModulePath::from_str(path),
+                Parser::new("").parse_module().unwrap(),
+                verum_ast::FileId::new(id),
+                Text::new(),
+            ));
+        }
+        let mut checker = if eager {
+            TypeChecker::with_minimal_context()
+        } else {
+            TypeChecker::new_with_core(decoded.clone())
+        };
+        checker.register_primitives();
+        checker.set_current_module_path("consumer");
+        checker.set_module_registry_direct(registry);
+        if eager {
+            checker.load_core_eager(decoded.clone());
+        }
+        let errors = diagnostics(
+            &mut checker,
+            r#"
+            mount core.aaa.Render as BaseRender;
+            mount core.zzz.{Database, Render};
+            fn use_homonym(db: Database) -> Int {
+                db.render() + db.alt_render()
+            }
+            "#,
+        );
+        assert!(errors.is_empty(), "eager={eager}: homonym consumer failed: {errors:?}");
+    }
+}
+
+#[test]
+fn dependent_record_symbolic_array_field_publishes_erased_abi_and_keeps_source_extent() {
+    let source = r#"
+    module core.impl_telescope;
+    public type VecLike<T, N: meta Int> is {
+        public lanes: [T; N],
+        public fixed: [Byte; 2 + 2],
+        public nested: [[T; N]; 4],
+    };
+    "#;
+    let module = source_module(source);
+    let metadata = publish(&module)
+        .unwrap_or_else(|e| panic!("symbolic array field in dependent record must publish cleanly: {e}"));
+    let key = Text::from("core.impl_telescope.VecLike");
+    let desc = metadata
+        .types
+        .get(&key)
+        .expect("VecLike descriptor");
+    assert!(desc.source_declaration.is_some());
+    let verum_types::core_metadata::TypeDescriptorKind::Record { fields } = &desc.kind else {
+        panic!("expected Record kind");
+    };
+    let field_ty = |name: &str| {
+        fields
+            .iter()
+            .find(|f| f.name == name)
+            .map(|f| f.ty.as_str())
+            .unwrap()
+    };
+    assert_eq!(field_ty("lanes"), "[T]");
+    assert_eq!(field_ty("fixed"), "[Byte; 4]");
+    assert_eq!(field_ty("nested"), "[[T]; 4]");
+    // Negative controls: raw symbolic extent or disagreeing concrete extent on ABI channel must be rejected.
+    let mut bad_symbolic = metadata.clone();
+    if let verum_types::core_metadata::TypeDescriptorKind::Record { fields } =
+        &mut bad_symbolic.types.get_mut(&key).unwrap().kind
+    {
+        fields[0].ty = Text::from("[T; N]");
+    }
+    assert!(
+        verum_types::core_metadata::encode_metadata(&bad_symbolic).is_err(),
+        "forged symbolic array extent on ABI field must be rejected"
+    );
+    let mut bad_mismatch = metadata.clone();
+    if let verum_types::core_metadata::TypeDescriptorKind::Record { fields } =
+        &mut bad_mismatch.types.get_mut(&key).unwrap().kind
+    {
+        fields[1].ty = Text::from("[Byte; 5]");
+    }
+    assert!(
+        verum_types::core_metadata::encode_metadata(&bad_mismatch).is_err(),
+        "disagreeing concrete array extent on ABI field must be rejected"
+    );
+}
+
+#[test]
+fn pure_variant_inherent_and_borrowed_protocol_impls_retain_declared_identity() {
+    let source = r#"
+    module core.impl_telescope;
+    public type Status is Idle | Failed(Int);
+    public type Describe is protocol { fn code(self) -> Int; };
+    implement Status {
+        public fn is_idle(&self) -> Bool {
+            match self {
+                Idle => true,
+                Failed(_) => false,
+            }
+        }
+    }
+    implement Describe for &Status {
+        fn code(self) -> Int {
+            match *self {
+                Idle => 0,
+                Failed(n) => n,
+            }
+        }
+    }
+    "#;
+    let module = source_module(source);
+    let metadata = publish(&module).unwrap_or_else(|e| {
+        panic!("pure Variant inherent and borrowed protocol impls must publish cleanly: {e}")
+    });
+    for eager in [false, true] {
+        let good = consumer_errors(
+            &metadata,
+            r#"
+            mount core.impl_telescope.{Describe, Status};
+            fn require_describe<T: Describe>(x: T) -> Int { x.code() }
+            fn probe(s: &Status) -> Int {
+                if s.is_idle() { 0 } else { require_describe(s) }
+            }
+            "#,
+            eager,
+        );
+        assert!(good.is_empty(), "eager={eager}: {good:?}");
+        let bad = consumer_errors(
+            &metadata,
+            r#"
+            mount core.impl_telescope.{Describe, Status};
+            fn require_describe<T: Describe>(x: T) -> Int { x.code() }
+            fn probe(s: Status) -> Int { require_describe(s) }
+            "#,
+            eager,
+        );
+        assert!(
+            !bad.is_empty(),
+            "owned Status must not satisfy borrowed-only `implement Describe for &Status`, eager={eager}"
+        );
+    }
+}
+
+#[test]
+fn mutually_recursive_protocols_defer_blanket_impl_until_declaration_commits() {
+    let source = r#"
+    module core.impl_telescope;
+    public type StreamLike is protocol {
+        type Item;
+        fn flatten<U>(self) -> U
+            where Self.Item: IntoStreamLike<IntoStream = U>;
+    };
+    public type IntoStreamLike is protocol {
+        type Item;
+        type IntoStream: StreamLike<Item = Self.Item>;
+        fn into_stream(self) -> Self.IntoStream;
+    };
+    implement<I: StreamLike> IntoStreamLike for I {
+        type Item = I.Item;
+        type IntoStream = I;
+        fn into_stream(self) -> I { self }
+    }
+    public type Counter is { n: Int };
+    implement StreamLike for Counter {
+        type Item = Int;
+        fn flatten<U>(self) -> U
+            where Self.Item: IntoStreamLike<IntoStream = U>
+        {
+            unreachable()
+        }
+    }
+    "#;
+    let module = source_module(source);
+    let metadata = publish(&module).unwrap_or_else(|e| {
+        panic!("mutually recursive protocols with blanket impl must publish cleanly: {e}")
+    });
+    for eager in [false, true] {
+        let good = consumer_errors(
+            &metadata,
+            r#"
+            mount core.impl_telescope.{Counter, IntoStreamLike};
+            fn require_into<T: IntoStreamLike>(x: T) -> T { x }
+            fn probe(c: Counter) -> Counter { require_into(c) }
+            "#,
+            eager,
+        );
+        assert!(good.is_empty(), "eager={eager}: {good:?}");
+        let bad = consumer_errors(
+            &metadata,
+            r#"
+            mount core.impl_telescope.IntoStreamLike;
+            fn require_into<T: IntoStreamLike>(x: T) -> T { x }
+            fn probe(x: Int) -> Int { require_into(x) }
+            "#,
+            eager,
+        );
+        assert!(
+            !bad.is_empty(),
+            "Int does not implement StreamLike so blanket IntoStreamLike must reject it, eager={eager}"
+        );
+    }
+}
+
+#[test]
+fn pure_variant_constructor_in_protocol_argument_retains_ordinary_type_arity() {
+    let source = r#"
+    module core.impl_telescope;
+    public type Opt<T> is Empty | Full(T);
+    public type Boxed<T> is { value: T };
+    public type Residual<R> is protocol {
+        fn recover(r: R) -> Self;
+    };
+    implement<T> Residual<Opt<Never>> for Opt<T> {
+        fn recover(_r: Opt<Never>) -> Opt<T> { Empty }
+    }
+    implement<T> Residual<Boxed<T>> for Boxed<T> {
+        fn recover(r: Boxed<T>) -> Boxed<T> { r }
+    }
+    "#;
+    let module = source_module(source);
+    let metadata = publish(&module).unwrap_or_else(|e| {
+        panic!("pure Variant and Record protocol application arguments must publish cleanly: {e}")
+    });
+    let opt_key = Text::from("core.impl_telescope.Opt");
+    assert!(
+        metadata.types.get(&opt_key).unwrap().source_declaration.is_none(),
+        "pure Variant Opt<T> should omit source_declaration"
+    );
+    // Negative control 1: stripping source_declaration from Record `Boxed<T>` must still be rejected.
+    let mut forged = metadata.clone();
+    let boxed_key = Text::from("core.impl_telescope.Boxed");
+    for key in [Text::from("Boxed"), boxed_key] {
+        if let Some(desc) = forged.types.get_mut(&key) {
+            desc.source_declaration = None;
+        }
+    }
+    let forged_err = verum_types::TypeChecker::validate_source_implementation_metadata(
+        std::sync::Arc::new(forged),
+    )
+    .expect_err("Record constructor without source_declaration must be rejected");
+    assert!(
+        format!("{forged_err:?}").contains("lacks its declaration-owned parameter header"),
+        "expected missing parameter header rejection, got: {forged_err:?}"
+    );
+    // Negative control 2: wrong argument kind or arity on pure Variant Opt must still be rejected.
+    for eager in [false, true] {
+        let good = consumer_errors(
+            &metadata,
+            r#"
+            mount core.impl_telescope.{Opt, Residual};
+            fn need<R, T: Residual<R>>(x: T) -> T { x }
+            fn probe(x: Opt<Int>) -> Opt<Int> { need<Opt<Never>, Opt<Int>>(x) }
+            "#,
+            eager,
+        );
+        assert!(good.is_empty(), "eager={eager}: {good:?}");
+        let bad_value = consumer_errors(
+            &metadata,
+            r#"
+            mount core.impl_telescope.{Opt, Residual};
+            type Dummy is {};
+            implement Residual<Opt<7>> for Dummy {
+                fn recover(_r: Opt<7>) -> Dummy { Dummy {} }
+            }
+            "#,
+            eager,
+        );
+        assert!(
+            !bad_value.is_empty(),
+            "value argument 7 for ordinary type param of Opt must be rejected, eager={eager}"
+        );
+    }
+}
+
+#[test]
+fn generic_protocol_method_borrowed_param_uses_scheme_premises_with_competing_impls() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let root = tempfile::tempdir().unwrap();
+    let core_dir = root.path().join("core");
+    std::fs::create_dir_all(core_dir.join("impl_telescope")).unwrap();
+    std::fs::write(
+        core_dir.join("mod.vr"),
+        "module core; public module impl_telescope;",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("impl_telescope/mod.vr"),
+        r#"
+        module core.impl_telescope;
+        public type Opt<T> is Empty | Full(T);
+        public type IterLike is protocol {
+            type Item;
+            fn next(&mut self) -> Opt<Self.Item>;
+        };
+        public type SingleIter<T> is { item: Opt<T> };
+        implement<T> IterLike for SingleIter<T> {
+            type Item = T;
+            fn next(&mut self) -> Opt<T> { Empty }
+        }
+        public type CollectLike<T> is protocol {
+            fn collect_from<I: IterLike<Item = T>>(iter: I) -> Self;
+        };
+        public type PairBag<K, V> is { dummy: Int };
+        implement<K, V> CollectLike<(K, V)> for PairBag<K, V> {
+            fn collect_from<I: IterLike<Item = (K, V)>>(mut iter: I) -> PairBag<K, V> {
+                let _ = iter.next();
+                PairBag { dummy: 0 }
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let output = root.path().join("scheme_premises.vbca");
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile scheme_premises archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = archive_to_core_metadata(&archive).unwrap_or_else(|e| {
+        panic!(
+            "static generic protocol method with associated-type bound must resolve under scheme premises even when concrete impls exist: {e}"
+        )
+    });
+    let decoded = verum_types::core_metadata::decode_metadata(
+        &verum_types::core_metadata::encode_metadata(&metadata).expect("encode"),
+    )
+    .expect("decode");
+    for eager in [false, true] {
+        let good = consumer_errors(
+            &decoded,
+            r#"
+            mount core.impl_telescope.{CollectLike, Opt, PairBag, SingleIter};
+            fn probe(it: SingleIter<(Int, Bool)>) -> PairBag<Int, Bool> {
+                PairBag.collect_from(it)
+            }
+            "#,
+            eager,
+        );
+        assert!(good.is_empty(), "eager={eager}: {good:?}");
+        let bad = consumer_errors(
+            &decoded,
+            r#"
+            mount core.impl_telescope.{CollectLike, PairBag, SingleIter};
+            fn probe(it: SingleIter<Int>) -> PairBag<Int, Bool> {
+                PairBag.collect_from(it)
+            }
+            "#,
+            eager,
+        );
+        assert!(
+            !bad.is_empty(),
+            "mismatched Item type must still be rejected by CollectLike.collect_from, eager={eager}"
+        );
+    }
+}
+
+#[test]
+fn pure_method_may_implement_unrestricted_protocol_method_but_not_vice_versa() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    // Positive control: `pure fn dup` implementing unrestricted `fn dup` via full pipeline
+    // (so `CheckedPureWrites` is stamped on the pure method).
+    let root = tempfile::tempdir().unwrap();
+    let core_dir = root.path().join("core");
+    std::fs::create_dir_all(core_dir.join("impl_telescope")).unwrap();
+    std::fs::write(
+        core_dir.join("mod.vr"),
+        "module core; public module impl_telescope;",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("impl_telescope/mod.vr"),
+        r#"
+        module core.impl_telescope;
+        public type CopyLike is protocol {
+            fn dup(&self) -> Self;
+        };
+        public type Label is { id: Int };
+        implement CopyLike for Label {
+            pure fn dup(&self) -> Label { Label { id: self.id } }
+        }
+        "#,
+    )
+    .unwrap();
+    let output = root.path().join("pure_impl.vbca");
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile pure_impl archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    archive_to_core_metadata(&archive).unwrap_or_else(|e| {
+        panic!("pure method implementing unrestricted protocol method must pass: {e}")
+    });
+
+    // Negative control 1: non-pure impl method must NOT satisfy a `pure fn` protocol requirement.
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path("core.impl_telescope");
+    let weaker_errors = diagnostics(
+        &mut checker,
+        r#"
+        public type PureProto is protocol {
+            pure fn read(&self) -> Int;
+        };
+        public type Label is { id: Int };
+        implement PureProto for Label {
+            fn read(&self) -> Int { self.id }
+        }
+        "#,
+    );
+    assert!(
+        weaker_errors.iter().any(|e| e.contains("method `read` has carrier")),
+        "non-pure implementation must not satisfy pure protocol method, got: {weaker_errors:?}"
+    );
+
+    // Negative control 2: nested callable parameter stays invariant (cannot strengthen callback to `pure fn`).
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path("core.impl_telescope");
+    let contra_errors = diagnostics(
+        &mut checker,
+        r#"
+        public type Mapper is protocol {
+            fn apply(&self, f: fn(Int) -> Int) -> Int;
+        };
+        public type Label is { id: Int };
+        implement Mapper for Label {
+            fn apply(&self, f: pure fn(Int) -> Int) -> Int { f(self.id) }
+        }
+        "#,
+    );
+    assert!(
+        contra_errors.iter().any(|e| e.contains("method `apply` has carrier")),
+        "strengthening nested callback parameter to pure fn must be rejected, got: {contra_errors:?}"
+    );
+}
+
+#[test]
+fn pure_variant_copy_impl_is_disjoint_from_builtin_drop_impl() {
+    let source = r#"
+    module core.base.protocols;
+    public type Clone is protocol { fn clone(&self) -> Self; };
+    public type Copy is protocol extends Clone {};
+    public type Drop is protocol { fn drop(&mut self); };
+    public type Order is Less | Equal | Greater;
+    implement Clone for Order {
+        fn clone(&self) -> Order {
+            match *self {
+                Less => Less,
+                Equal => Equal,
+                Greater => Greater,
+            }
+        }
+    }
+    implement Copy for Order {}
+    implement Drop for Text {
+        fn drop(&mut self) {}
+    }
+    "#;
+    let module = source_module(source);
+    let metadata = publish(&module).unwrap_or_else(|e| {
+        panic!("Copy on pure Variant Order must be disjoint from Drop on Text: {e}")
+    });
+    assert!(
+        metadata
+            .types
+            .get(&Text::from("core.base.protocols.Order"))
+            .unwrap()
+            .source_declaration
+            .is_none(),
+        "Order must remain a pure Variant without source_declaration"
+    );
+
+    // Negative control: implementing Drop on the SAME pure Variant Order that implements Copy must still fail!
+    let conflicting = source_module(
+        r#"
+        module core.base.protocols;
+        public type Clone is protocol { fn clone(&self) -> Self; };
+        public type Copy is protocol extends Clone {};
+        public type Drop is protocol { fn drop(&mut self); };
+        public type Order is Less | Equal | Greater;
+        implement Clone for Order {
+            fn clone(&self) -> Order {
+                match *self {
+                    Less => Less,
+                    Equal => Equal,
+                    Greater => Greater,
+                }
+            }
+        }
+        implement Copy for Order {}
+        implement Drop for Order {
+            fn drop(&mut self) {}
+        }
+        "#,
+    );
+    let err = publish(&conflicting)
+        .expect_err("Drop on the same Copy pure Variant must still be rejected");
+    assert!(
+        err.contains("the same storage implements Copy"),
+        "expected Copy/Drop conflict on Order, got: {err}"
+    );
+}
+
+#[test]
+fn associated_type_obligation_loads_target_impls_from_metadata_regardless_of_order() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let root = tempfile::tempdir().unwrap();
+    let core_dir = root.path().join("core");
+    std::fs::create_dir_all(core_dir.join("impl_telescope")).unwrap();
+    std::fs::write(
+        core_dir.join("mod.vr"),
+        "module core; public module impl_telescope;",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("impl_telescope/mod.vr"),
+        r#"
+        module core.impl_telescope;
+        public type StepIter is protocol {
+            type Item;
+            fn step(&mut self) -> Self.Item;
+        };
+        public type IntoStep is protocol {
+            type Item;
+            type IntoIter: StepIter<Item = Self.Item>;
+            fn into_step(self) -> Self.IntoIter;
+        };
+        public type Bag<T> is { value: T };
+        public type BagIter<T> is { value: T };
+        implement<T> IntoStep for Bag<T> {
+            type Item = T;
+            type IntoIter = BagIter<T>;
+            fn into_step(self) -> BagIter<T> { BagIter { value: self.value } }
+        }
+        implement<T> StepIter for BagIter<T> {
+            type Item = T;
+            fn step(&mut self) -> T { self.value }
+        }
+        "#,
+    )
+    .unwrap();
+    let output = root.path().join("assoc_order.vbca");
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile assoc_order archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = archive_to_core_metadata(&archive).unwrap_or_else(|e| {
+        panic!("associated type obligation must lazily load BagIter's metadata impls: {e}")
+    });
+    // Negative control: removing BagIter's StepIter impl must fail validation.
+    let mut missing = metadata.clone();
+    missing
+        .implementations
+        .retain(|imp| !imp.target_type.as_str().contains("BagIter"));
+    let err = verum_types::TypeChecker::validate_source_implementation_metadata(
+        std::sync::Arc::new(missing),
+    )
+    .expect_err("missing StepIter impl for BagIter must fail associated type obligation");
+    assert!(
+        format!("{err:?}").contains("BagIter"),
+        "expected BagIter obligation failure, got: {err:?}"
+    );
+}
+
+#[test]
+fn recursive_variant_through_metadata_indirect_container_avoids_false_type_cycle() {
+    let source = r#"
+    module core.impl_telescope;
+    public type PtrBox<T> is { ptr: &unsafe mut T };
+    public type Tree is Leaf(Int) | Branch(PtrBox<Tree>);
+    implement Tree {
+        public fn tag(&self) -> Int { 1 }
+    }
+    "#;
+    let module = source_module(source);
+    let mut metadata = publish(&module).unwrap_or_else(|e| {
+        panic!("recursive Variant through metadata indirect container must not false-cycle: {e}")
+    });
+    // Force Tree to carry a source_declaration (just like restricted-visibility or
+    // dependent recursive Variants such as SQLite's PlanNode) and validate under
+    // metadata-only replay (empty module_registry).
+    let parsed = Parser::new(source).parse_module().unwrap();
+    let tree_decl = parsed
+        .items
+        .iter()
+        .find_map(|item| match &item.kind {
+            verum_ast::ItemKind::Type(td) if td.name.name == "Tree" => Some(td.clone()),
+            _ => None,
+        })
+        .expect("Tree AST");
+    for key in [Text::from("Tree"), Text::from("core.impl_telescope.Tree")] {
+        if let Some(desc) = metadata.types.get_mut(&key) {
+            desc.source_declaration = Some(tree_decl.clone());
+        }
+    }
+    verum_types::TypeChecker::validate_source_implementation_metadata(std::sync::Arc::new(
+        metadata.clone(),
+    ))
+    .unwrap_or_else(|e| {
+        panic!("metadata-only replay of recursive Tree via PtrBox must prove indirection: {e:?}")
+    });
+
+    // Negative control: replacing PtrBox with an inline wrapper must still fail with TypeCycle
+    // under the exact same metadata-only replay path!
+    let inline_decl = Parser::new("public type PtrBox<T> is { value: T };")
+        .parse_module()
+        .unwrap()
+        .items
+        .into_iter()
+        .find_map(|item| match item.kind {
+            verum_ast::ItemKind::Type(td) => Some(td),
+            _ => None,
+        })
+        .expect("inline PtrBox AST");
+    let mut inline_meta = metadata;
+    for key in [Text::from("PtrBox"), Text::from("core.impl_telescope.PtrBox")] {
+        if let Some(desc) = inline_meta.types.get_mut(&key) {
+            desc.source_declaration = Some(inline_decl.clone());
+        }
+    }
+    let cycle_err = verum_types::TypeChecker::validate_source_implementation_metadata(
+        std::sync::Arc::new(inline_meta),
+    )
+    .expect_err("inline recursive wrapper must still be rejected as a TypeCycle");
+    assert!(
+        format!("{cycle_err:?}").contains("TypeCycle"),
+        "expected TypeCycle for inline recursive wrapper, got: {cycle_err:?}"
+    );
+}
+
+#[test]
+fn mutually_recursive_protocol_and_bounded_record_resolve_through_metadata() {
+    let source = r#"
+    module core.impl_telescope;
+    public type Enc is protocol {
+        type Err;
+        fn begin_list(&mut self) -> ListEnc<Self>;
+    };
+    public type ListEnc<S: Enc> is {
+        enc: &mut S,
+    };
+    implement<S: Enc> ListEnc<S> {
+        public fn done(&mut self) -> Int { 0 }
+    }
+    "#;
+    let module = source_module(source);
+    let metadata = publish(&module).unwrap_or_else(|e| {
+        panic!(
+            "bounded record `ListEnc<S: Enc>` mutually recursive with protocol `Enc` must publish cleanly: {e}"
+        )
+    });
+    for eager in [false, true] {
+        let good = consumer_errors(
+            &metadata,
+            r#"
+            mount core.impl_telescope.{Enc, ListEnc};
+            fn finish<S: Enc>(e: &mut ListEnc<S>) -> Int { e.done() }
+            "#,
+            eager,
+        );
+        assert!(good.is_empty(), "eager={eager}: {good:?}");
+    }
+    // Negative controls:
+    // 1. A bounded consumer passing a non-Enc type to ListEnc<Int> must still be rejected.
+    for eager in [false, true] {
+        let bad = consumer_errors(
+            &metadata,
+            r#"
+            mount core.impl_telescope.ListEnc;
+            fn bad(e: &mut ListEnc<Int>) -> Int { e.done() }
+            "#,
+            eager,
+        );
+        assert!(
+            !bad.is_empty(),
+            "ListEnc<Int> must still reject Int not implementing Enc, eager={eager}"
+        );
+    }
+    // 2. A cyclic transparent alias must still be rejected (never given a forward nominal head).
+    let mut checker = TypeChecker::with_minimal_context();
+    checker.register_primitives();
+    checker.set_current_module_path("core.impl_telescope");
+    let alias_errors = diagnostics(
+        &mut checker,
+        "public type LoopA<T> is LoopB<T>; public type LoopB<T> is LoopA<T>;",
+    );
+    assert!(
+        !alias_errors.is_empty(),
+        "cyclic transparent alias must still be rejected"
+    );
+}
+
+#[test]
+fn refined_alias_protocol_impl_matches_its_declared_alias_owner() {
+    let source = r#"
+    module core.impl_telescope;
+    public type TagId is Int where |n| n > 0;
+    public type OtherTag is Int where |n| n < 0;
+    public type Marker is protocol {};
+    public type Dup is protocol {
+        fn dup(&self) -> Self;
+    };
+    implement Marker for TagId {}
+    implement Dup for TagId {
+        fn dup(&self) -> TagId { *self }
+    }
+    "#;
+    let module = source_module(source);
+    let metadata = publish(&module).unwrap_or_else(|e| {
+        panic!("refined alias protocol impl must publish cleanly under its declared alias owner: {e}")
+    });
+    // Negative control 1: forging target_type to a refined alias with a different predicate must fail.
+    let mut wrong_pred = metadata.clone();
+    for imp in &mut wrong_pred.implementations {
+        if imp.target_type.as_str().contains("TagId") {
+            imp.target_type = Text::from("core.impl_telescope.OtherTag");
+        }
+    }
+    assert!(
+        verum_types::TypeChecker::validate_source_implementation_metadata(std::sync::Arc::new(
+            wrong_pred
+        ))
+        .is_err(),
+        "refined alias with different predicate must be rejected as mismatched target"
+    );
+    // Negative control 2: forging target_type to unrefined base `Int` must fail.
+    let mut unrefined = metadata;
+    for imp in &mut unrefined.implementations {
+        if imp.target_type.as_str().contains("TagId") {
+            imp.target_type = Text::from("Int");
+        }
+    }
+    assert!(
+        verum_types::TypeChecker::validate_source_implementation_metadata(std::sync::Arc::new(
+            unrefined
+        ))
+        .is_err(),
+        "unrefined base type must not match a refined alias implementation"
+    );
+}
+
+#[test]
+fn record_field_bounded_container_loads_private_key_impls_during_type_registration() {
+    let source = r#"
+    module core.impl_telescope;
+    public type KeyHash is protocol {
+        fn hash_code(&self) -> Int;
+    };
+    public type Table<K: KeyHash, V> is {
+        key_ptr: &unsafe mut K,
+        val_ptr: &unsafe mut V,
+    };
+    type PrivateKey is { id: Int };
+    implement KeyHash for PrivateKey {
+        fn hash_code(&self) -> Int { self.id }
+    }
+    public type Cache is {
+        entries: Table<PrivateKey, Int>,
+    };
+    implement Cache {
+        public fn count(&self) -> Int { 0 }
+    }
+    "#;
+    let module = source_module(source);
+    let metadata = publish(&module).unwrap_or_else(|e| {
+        panic!("record field Table<PrivateKey, Int> must load PrivateKey's KeyHash impl during Cache registration: {e}")
+    });
+    // Negative control: removing PrivateKey's KeyHash impl must fail validation.
+    let mut missing = metadata;
+    missing
+        .implementations
+        .retain(|imp| !imp.target_type.as_str().contains("PrivateKey"));
+    let err = verum_types::TypeChecker::validate_source_implementation_metadata(
+        std::sync::Arc::new(missing),
+    )
+    .expect_err("missing KeyHash impl for PrivateKey must fail Table<PrivateKey, Int> bound check");
+    assert!(
+        format!("{err:?}").contains("PrivateKey"),
+        "expected PrivateKey bound failure, got: {err:?}"
+    );
+}
+
+#[test]
+fn builtin_carrier_spelling_matches_canonical_stdlib_declaring_owner_but_not_homonym() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let root = tempfile::tempdir().unwrap();
+    let core_dir = root.path().join("core");
+    std::fs::create_dir_all(core_dir.join("base")).unwrap();
+    std::fs::create_dir_all(core_dir.join("io")).unwrap();
+    std::fs::create_dir_all(core_dir.join("other")).unwrap();
+    std::fs::write(
+        core_dir.join("mod.vr"),
+        "module core; public module base; public module io; public module other;",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("base/mod.vr"),
+        "module core.base; public module result;",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("base/result.vr"),
+        "module core.base.result; public type Result<T, E> is Ok(T) | Err(E);",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("other/mod.vr"),
+        "module core.other; public type Result<T, E> is Good(T) | Bad(E);",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("io/mod.vr"),
+        r#"
+        module core.io;
+        mount core.base.result.{Result, Ok, Err};
+        public type StreamError is { code: Int };
+        public type IoResult<T> is Result<T, StreamError>;
+        public type Read is protocol {
+            fn read(&mut self) -> IoResult<Int>;
+        };
+        public type Pipe is { fd: Int };
+        implement Read for Pipe {
+            fn read(&mut self) -> core.base.result.Result<Int, StreamError> {
+                Ok(self.fd)
+            }
+        }
+        "#,
+    )
+    .unwrap();
+    let output = root.path().join("builtin_owner.vbca");
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile builtin_owner archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = archive_to_core_metadata(&archive).unwrap_or_else(|e| {
+        panic!("builtin Result must match canonical core.base.result.Result in protocol impls: {e}")
+    });
+    // Negative control: a foreign homonym `core.other.Result` must NOT satisfy builtin `Result`.
+    let bad = consumer_errors(
+        &metadata,
+        r#"
+        mount core.io.{Read, StreamError};
+        type BadPipe is { fd: Int };
+        implement Read for BadPipe {
+            fn read(&mut self) -> core.other.Result<Int, StreamError> {
+                core.other.Result.Good(self.fd)
+            }
+        }
+        "#,
+        false,
+    );
+    assert!(
+        bad.iter().any(|e| e.contains("method `read` has carrier")),
+        "foreign homonym core.other.Result must not satisfy builtin Result, got: {bad:?}"
+    );
+}
+
+#[test]
+fn pure_variant_path_in_protocol_argument_retains_nominal_sum_identity() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_dir = dir.path().join("core");
+    let output = dir.path().join("variant_proto_arg.vbca");
+    std::fs::create_dir_all(core_dir.join("base")).unwrap();
+    std::fs::create_dir_all(core_dir.join("cred")).unwrap();
+    std::fs::create_dir_all(core_dir.join("tls")).unwrap();
+    std::fs::write(
+        core_dir.join("mod.vr"),
+        "module core;\npublic module base;\npublic module cred;\npublic module tls;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("base/mod.vr"),
+        r#"
+module core.base;
+public type FromLike<T> is protocol {
+    fn from_val(value: T) -> Self;
+};
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("cred/mod.vr"),
+        r#"
+module core.cred;
+public type CredErr is BadCert(Int) | BadKey(Int);
+public type OtherErr is BadCert(Int) | BadKey(Int);
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("tls/mod.vr"),
+        r#"
+module core.tls;
+mount core.base.FromLike;
+mount core.cred.CredErr;
+
+public type TlsErr is Handshake(Int) | Credential(CredErr);
+
+implement FromLike<CredErr> for TlsErr {
+    fn from_val(err: CredErr) -> TlsErr {
+        TlsErr.Credential(err)
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile variant_proto_arg archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = archive_to_core_metadata(&archive).unwrap_or_else(|e| {
+        panic!("pure Variant path in protocol argument must keep its declared sum identity: {e}")
+    });
+    // Negative control: a structurally identical distinct sum type `OtherErr`
+    // must NOT satisfy `FromLike<CredErr>`.
+    let bad = consumer_errors(
+        &metadata,
+        r#"
+        mount core.base.FromLike;
+        mount core.cred.{CredErr, OtherErr};
+        type BadTls is Failed(Int);
+        implement FromLike<CredErr> for BadTls {
+            fn from_val(err: OtherErr) -> BadTls {
+                match err {
+                    OtherErr.BadCert(n) => BadTls.Failed(n),
+                    OtherErr.BadKey(n) => BadTls.Failed(n),
+                }
+            }
+        }
+        "#,
+        false,
+    );
+    assert!(
+        bad.iter().any(|e| e.contains("method `from_val` has carrier")),
+        "distinct sum OtherErr must not satisfy FromLike<CredErr>, got: {bad:?}"
+    );
+}
+
+#[test]
+fn archived_context_protocol_and_context_using_clauses_respect_scope_and_visibility() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_dir = dir.path().join("core");
+    let output = dir.path().join("ctx_using.vbca");
+    std::fs::create_dir_all(core_dir.join("gpu")).unwrap();
+    std::fs::create_dir_all(core_dir.join("rand")).unwrap();
+    std::fs::create_dir_all(core_dir.join("math")).unwrap();
+    std::fs::write(
+        core_dir.join("mod.vr"),
+        "module core;\npublic module gpu;\npublic module rand;\npublic module math;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("gpu/mod.vr"),
+        r#"
+module core.gpu;
+public context protocol ComputeDev {
+    fn device_id() -> Int;
+}
+public type PlainProto is protocol {
+    fn tag() -> Int;
+};
+context SecretCtx {
+    fn secret() -> Int;
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("rand/mod.vr"),
+        r#"
+module core.rand;
+public context Rng {
+    fn next_int() -> Int;
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("math/mod.vr"),
+        r#"
+module core.math;
+mount core.gpu.{ComputeDev, PlainProto};
+mount core.rand.{Rng};
+
+context LocalPrivateCtx {
+    fn channel() -> Int;
+}
+
+public type TensorDev is { id: Int };
+
+implement TensorDev {
+    public fn current() -> Self using [ComputeDev] {
+        TensorDev { id: ComputeDev.device_id() }
+    }
+    public fn random_dev() -> Self using [Rng, ComputeDev] {
+        TensorDev { id: Rng.next_int() + ComputeDev.device_id() }
+    }
+    public fn local_only(&self) -> Int using [LocalPrivateCtx] {
+        self.id + LocalPrivateCtx.channel()
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile ctx_using archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = archive_to_core_metadata(&archive).unwrap_or_else(|e| {
+        panic!("mounted context protocol, public context, and own private context must validate: {e}")
+    });
+    assert!(
+        metadata.declared_context_owners.contains(&verum_common::Text::from("core.rand.Rng")),
+        "public context owner must be recorded"
+    );
+    assert!(
+        metadata.declared_context_owners.contains(&verum_common::Text::from("core.math.LocalPrivateCtx")),
+        "own private context owner must be recorded"
+    );
+
+    // Negative controls on mutated metadata:
+    // 1. Removing the lexical binding for `ComputeDev` from `core.math` must reject unmounted context.
+    let mut unmounted = metadata.clone();
+    if let Some(bindings) = unmounted.declaration_type_bindings.get_mut(&verum_common::Text::from("core.math")) {
+        bindings.remove(&verum_common::Text::from("ComputeDev"));
+    }
+    if let Some(bindings) = unmounted.declaration_context_bindings.get_mut(&verum_common::Text::from("core.math")) {
+        bindings.remove(&verum_common::Text::from("ComputeDev"));
+    }
+    let err_unmounted = verum_types::TypeChecker::validate_source_implementation_metadata(
+        std::sync::Arc::new(unmounted),
+    )
+    .expect_err("unmounted context must not resolve globally");
+    assert!(
+        format!("{err_unmounted:?}").contains("UndefinedContext")
+            && format!("{err_unmounted:?}").contains("ComputeDev"),
+        "expected UndefinedContext for unmounted ComputeDev, got: {err_unmounted:?}"
+    );
+
+    // 2. Rebinding `ComputeDev` in `core.math` to non-context `PlainProto` must be rejected.
+    let mut non_ctx = metadata.clone();
+    for map in [
+        &mut non_ctx.declaration_type_bindings,
+        &mut non_ctx.declaration_context_bindings,
+    ] {
+        map.entry(verum_common::Text::from("core.math"))
+            .or_default()
+            .insert(
+                verum_common::Text::from("ComputeDev"),
+                Some(verum_common::Text::from("core.gpu.PlainProto")),
+            );
+    }
+    let err_non_ctx = verum_types::TypeChecker::validate_source_implementation_metadata(
+        std::sync::Arc::new(non_ctx),
+    )
+    .expect_err("constraint protocol must not satisfy using clause");
+    assert!(
+        format!("{err_non_ctx:?}").contains("UndefinedContext")
+            || format!("{err_non_ctx:?}").contains("NonContextProtocolInUsing"),
+        "expected context rejection for PlainProto, got: {err_non_ctx:?}"
+    );
+
+    // 3. Rebinding `Rng` in `core.math` to cross-module private `core.gpu.SecretCtx` must be rejected.
+    let mut private_cross = metadata.clone();
+    private_cross
+        .declaration_context_bindings
+        .entry(verum_common::Text::from("core.math"))
+        .or_default()
+        .insert(
+            verum_common::Text::from("Rng"),
+            Some(verum_common::Text::from("core.gpu.SecretCtx")),
+        );
+    let err_private = verum_types::TypeChecker::validate_source_implementation_metadata(
+        std::sync::Arc::new(private_cross),
+    )
+    .expect_err("cross-module private context must be rejected");
+    assert!(
+        format!("{err_private:?}").contains("UndefinedContext"),
+        "expected UndefinedContext for inaccessible cross-module SecretCtx, got: {err_private:?}"
+    );
+}
+
+#[test]
+fn transparent_scalar_alias_inherent_impl_matches_own_alias_only() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_dir = dir.path().join("core");
+    let output = dir.path().join("scalar_alias_impl.vbca");
+    std::fs::create_dir_all(core_dir.join("num")).unwrap();
+    std::fs::write(core_dir.join("mod.vr"), "module core;\npublic module num;\n").unwrap();
+    std::fs::write(
+        core_dir.join("num/mod.vr"),
+        r#"
+module core.num;
+
+public type BoxedVal is U64;
+public type OtherVal is U64;
+
+implement BoxedVal {
+    public fn zero() -> Self {
+        0 as U64
+    }
+    public fn raw(self) -> U64 {
+        self
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile scalar_alias_impl archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = archive_to_core_metadata(&archive).unwrap_or_else(|e| {
+        panic!("transparent scalar alias inherent impl must validate under its declared alias owner: {e}")
+    });
+
+    // Negative controls: mutate ONLY the impl target (`U64` / `OtherVal`) while keeping
+    // the exact original method signatures so we specifically verify the alias owner check.
+    let orig_decl = metadata
+        .inherent_implementations
+        .get(&verum_common::Text::from("core.num.BoxedVal"))
+        .unwrap()[0]
+        .declaration()
+        .unwrap();
+    for (bad_target, label) in [("U64", "forged `implement U64`"), ("OtherVal", "sibling alias `implement OtherVal`")] {
+        let mut forged = metadata.clone();
+        let parsed = Parser::new(&format!("implement {bad_target} {{}}")).parse_module().unwrap();
+        let verum_ast::ItemKind::Impl(target_only) = &parsed.items[0].kind else { panic!("impl") };
+        let mut mutated = orig_decl.clone();
+        mutated.kind = target_only.kind.clone();
+        let source = verum_ast::source_implementation::AssociatedImplementationSource::new(
+            verum_common::Text::from("core.num"),
+            &mutated,
+        )
+        .unwrap();
+        forged.inherent_implementations.insert(
+            verum_common::Text::from("core.num.BoxedVal"),
+            verum_common::List::from_iter([source]),
+        );
+        let err = verum_types::TypeChecker::validate_source_implementation_metadata(
+            std::sync::Arc::new(forged),
+        )
+        .expect_err(&format!("{label} must not attach to transparent alias BoxedVal"));
+        assert!(
+            format!("{err:?}").contains("source implementation differs from its metadata"),
+            "expected exact owner refusal for {label}, got: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn qualified_reexport_path_in_archived_method_validates_after_reexport_scan() {
+    use verum_compiler::{CompilationPipeline, CompilerOptions, CoreConfig, Session};
+    let dir = tempfile::tempdir().expect("tempdir");
+    let core_dir = dir.path().join("core");
+    let output = dir.path().join("reexport_param.vbca");
+    std::fs::create_dir_all(core_dir.join("net/handshake")).unwrap();
+    std::fs::create_dir_all(core_dir.join("net/h3")).unwrap();
+    std::fs::write(core_dir.join("mod.vr"), "module core;\npublic module net;\n").unwrap();
+    std::fs::write(
+        core_dir.join("net/mod.vr"),
+        "module core.net;\npublic module handshake;\npublic module h3;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("net/handshake/mod.vr"),
+        "module core.net.handshake;\npublic module resumption;\npublic mount .resumption.{ClientSession};\n",
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("net/handshake/resumption.vr"),
+        r#"
+module core.net.handshake.resumption;
+public type ClientSession is { public limit: Int };
+public type UnexportedSession is { public limit: Int };
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        core_dir.join("net/h3/mod.vr"),
+        r#"
+module core.net.h3;
+public type H3Client is { ok: Bool };
+implement H3Client {
+    public fn resume(session: core.net.handshake.ClientSession) -> Int {
+        session.limit
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    let mut session = Session::new(CompilerOptions {
+        input: core_dir.join("mod.vr"),
+        ..Default::default()
+    });
+    let result = CompilationPipeline::new_core(
+        &mut session,
+        CoreConfig::new(&core_dir).with_output(&output),
+    )
+    .compile_core()
+    .expect("compile reexport_param archive");
+    assert!(result.errors.is_empty(), "{:?}", result.errors);
+    let archive = verum_vbc::archive::read_archive_from_file(&output).unwrap();
+    let metadata = verum_compiler::precompile::build_core_metadata_for_archive(
+        &archive,
+        &core_dir,
+        blake3::hash(b"reexport_param"),
+        false,
+    )
+    .unwrap_or_else(|e| {
+        panic!("qualified public re-export path in archived method must validate after reexport scan: {e}")
+    });
+
+    // Negative control: dropping the re-export entry from `module_reexports` must reject
+    // `core.net.handshake.ClientSession` as TypeNotFound (no unexported submodule traversal).
+    let mut no_reexport = metadata.clone();
+    no_reexport.module_reexports.remove(&verum_common::Text::from("core.net.handshake"));
+    let err = verum_types::TypeChecker::validate_source_implementation_metadata(
+        std::sync::Arc::new(no_reexport),
+    )
+    .expect_err("without public re-export, core.net.handshake.ClientSession must be rejected");
+    assert!(
+        format!("{err:?}").contains("TypeNotFound")
+            && format!("{err:?}").contains("core.net.handshake.ClientSession"),
+        "expected TypeNotFound for missing re-export, got: {err:?}"
+    );
+}

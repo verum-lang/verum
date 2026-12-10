@@ -221,10 +221,73 @@ impl TypeChecker {
             self.qualified_source_declaration(&self.path_to_string(path), span)?
                 .and_then(|(_, source)| source)
         };
-        Ok(selected.map(|(source, owner)| Declaration {
-            key: Self::source_type_declaration_key(&owner, &source.name.name),
-            source,
+        if let Some((source, owner)) = selected {
+            return Ok(Some(Declaration {
+                key: Self::source_type_declaration_key(&owner, &source.name.name),
+                source,
+                owner,
+                span,
+            }));
+        }
+        // Metadata-only replay has no enclosing source AST in `module_registry`.
+        // Follow archive-published `source_declaration` layouts (e.g. `Heap<T>`,
+        // `List<T>`, `Shared<T>`, `Map<K, V>`) so real pointer/reference
+        // indirection is proven from the container's declaration instead of
+        // misclassifying recursive types through `Heap<Self>` as inline cycles.
+        let Some(metadata) = self.core_metadata.as_ref() else {
+            return Ok(None);
+        };
+        let has_source_file = self
+            .get_module_with_path_aliases(&self.current_module_path, &self.module_registry.read())
+            .is_some_and(|module| !module.ast.items.is_empty());
+        if has_source_file {
+            return Ok(None);
+        }
+        let descriptor = if let Some(ident) = path.as_ident() {
+            let mut found = None;
+            let mut prefix = self.current_module_path.as_str();
+            while !prefix.is_empty() {
+                let candidate = Text::from(format!("{prefix}.{}", ident.name));
+                if let Some(desc) = Self::metadata_type_with_declaring_key(metadata, &candidate)
+                    .or_else(|| metadata.types.get(&candidate))
+                {
+                    found = Some(desc);
+                    break;
+                }
+                prefix = prefix.rsplit_once('.').map_or("", |(parent, _)| parent);
+            }
+            found
+                .or_else(|| {
+                    verum_common::well_known_types::WellKnownType::declaring_source_module(
+                        ident.name.as_str(),
+                    )
+                    .and_then(|owner| {
+                        let q = Text::from(format!("{owner}.{}", ident.name));
+                        Self::metadata_type_with_declaring_key(metadata, &q)
+                    })
+                })
+                .or_else(|| metadata.types.get(&ident.name))
+        } else {
+            Self::metadata_type_with_declaring_key(metadata, &self.path_to_string(path))
+        };
+        let Some(descriptor) = descriptor else {
+            return Ok(None);
+        };
+        let Some(declaration) = descriptor.source_declaration.as_ref() else {
+            return Ok(None);
+        };
+        if matches!(
+            declaration.body,
+            TypeDeclBody::Protocol(_) | TypeDeclBody::Coinductive(_)
+        ) {
+            return Ok(None);
+        }
+        let key = Self::metadata_declaring_key(descriptor);
+        let owner: Text = key.as_str().rsplit_once('.').map_or("", |(o, _)| o).into();
+        Ok(Some(Declaration {
+            key,
             owner,
+            source: SourceTypeDeclaration::Owned(Shared::new(declaration.clone())),
             span,
         }))
     }

@@ -667,7 +667,30 @@ impl TypeChecker {
         owner: &str,
     ) -> crate::Result<crate::context::TypeScheme> {
         let key = verum_common::qualified_name::qualify_module_name(owner, &source.name.name);
-        self.with_source_signature_scope(owner, |checker| {
+        // Individual check_item calls can follow a completed preparation without
+        // keeping its frame active. Resolve the signature in that same snapshot.
+        let prepared = self
+            .source_type_registration
+            .prepared_source
+            .as_ref()
+            .filter(|(path, ast)| {
+                path.as_str() == owner
+                    && path == &self.current_module_path
+                    && ast.file_id == source.span.file_id
+                    && !self
+                        .source_type_registration
+                        .local_declarations
+                        .iter()
+                        .any(|(path, _)| path.as_str() == owner)
+            })
+            .cloned();
+        let entered = prepared.is_some();
+        if let Some(snapshot) = prepared {
+            self.source_type_registration
+                .local_declarations
+                .push(snapshot);
+        }
+        let result = self.with_source_signature_scope(owner, |checker| {
             checker.push_decl_param_frame(indexmap::IndexMap::new());
             checker.ctx.enter_scope();
             let result = checker.register_function_signature_as(source, &key).and_then(|()| {
@@ -680,7 +703,11 @@ impl TypeChecker {
             checker.ctx.exit_scope();
             checker.pop_decl_param_frame();
             result
-        })
+        });
+        if entered {
+            self.source_type_registration.local_declarations.pop();
+        }
+        result
     }
 
     fn legacy_scheme_from_function_descriptor(

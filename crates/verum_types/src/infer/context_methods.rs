@@ -32,7 +32,10 @@ impl TypeChecker {
         let owner_path = ModulePath::from_str(owner);
         let mut explicit = verum_common::Set::<Text>::new();
         let mut glob = verum_common::Set::<Text>::new();
-        let Some(module) = module else { return Ok(None); };
+        let Some(module) = module else {
+            drop(registry);
+            return Ok(self.metadata_context_identity(name));
+        };
         for item in &module.ast.items {
             if !self.cfg_evaluator.should_include_item(item) { continue; }
             match &item.kind {
@@ -74,6 +77,84 @@ impl TypeChecker {
         Ok(selected.into_iter().next())
     }
 
+    fn metadata_accessible_context(&self, qualified: &Text) -> bool {
+        let Some(metadata) = self.core_metadata.as_ref() else { return false };
+        let Some((decl_owner, leaf)) = qualified.rsplit_once('.') else { return false };
+        let decl_owner_text = Text::from(decl_owner);
+        let leaf_text = Text::from(leaf);
+        if let Some(desc) = metadata.types.get(qualified)
+            && Self::metadata_declaring_key(desc) == *qualified
+        {
+            let is_context_protocol = matches!(
+                desc.source_declaration.as_ref().map(|d| &d.body),
+                Some(verum_ast::TypeDeclBody::Protocol(body)) if body.is_context
+            );
+            let is_context_decl = metadata.declared_context_owners.contains(qualified);
+            if is_context_protocol || is_context_decl {
+                return self
+                    .check_archived_type_visibility(desc, &decl_owner_text, &leaf_text, Span::dummy())
+                    .is_ok();
+            }
+        }
+        if metadata
+            .context_declaring_modules
+            .get(&leaf_text)
+            .is_some_and(|owner| owner.as_str() == decl_owner)
+            && let Some(decl) = metadata.context_decl_nodes.get(&leaf_text)
+        {
+            return self
+                .check_declared_member_visibility(
+                    &decl_owner_text,
+                    &leaf_text,
+                    &Some(decl.visibility.clone()),
+                    Span::dummy(),
+                    || Some(decl.span),
+                )
+                .is_ok();
+        }
+        false
+    }
+
+    fn metadata_canonical_context(&self, target: &Text) -> Option<Text> {
+        let canonical = if let Some((t_owner, t_leaf)) = target.rsplit_once('.') {
+            let (true_name, true_owner) = self
+                .reexport_source_module_for(t_owner, t_leaf)
+                .unwrap_or_else(|| (t_leaf.into(), t_owner.into()));
+            verum_common::qualified_name::qualify_module_name(&true_owner, &true_name)
+        } else {
+            target.clone()
+        };
+        self.metadata_accessible_context(&canonical).then_some(canonical)
+    }
+
+    fn metadata_context_identity(&self, name: &Text) -> Option<Text> {
+        let metadata = self.core_metadata.as_ref()?;
+        let owner = &self.current_module_path;
+        let local = verum_common::qualified_name::qualify_module_name(owner, name);
+        if self.metadata_accessible_context(&local) {
+            return Some(local);
+        }
+        if let Some(binding) = metadata
+            .declaration_context_bindings
+            .get(owner)
+            .and_then(|bindings| bindings.get(name))
+        {
+            return binding
+                .as_ref()
+                .and_then(|target| self.metadata_canonical_context(target));
+        }
+        if let Some(binding) = metadata
+            .declaration_type_bindings
+            .get(owner)
+            .and_then(|bindings| bindings.get(name))
+        {
+            return binding
+                .as_ref()
+                .and_then(|target| self.metadata_canonical_context(target));
+        }
+        None
+    }
+
     pub(super) fn resolve_declared_callable_contexts(
         &mut self,
         contexts: &[verum_ast::context::ContextRequirement],
@@ -83,13 +164,26 @@ impl TypeChecker {
         self.ensure_using_types_registered(contexts);
         let mut written = contexts.to_vec();
         for requirement in &mut written {
-            let Some(name) = requirement.path.as_ident() else { continue };
-            if let Some(identity) = self.source_context_identity(&name.name)? {
-                // Only canonical identities persist across source scopes. A
-                // consumer must never acquire an unmounted name merely because
-                // an imported function mentions it in its own declaration.
-                self.context_resolver.register_protocol_as_context(identity.clone());
-                requirement.path = verum_ast::ty::Path::single(Ident::new(identity, name.span));
+            if let Some(name) = requirement.path.as_ident() {
+                if let Some(identity) = self.source_context_identity(&name.name)? {
+                    // Only canonical identities persist across source scopes. A
+                    // consumer must never acquire an unmounted name merely because
+                    // an imported function mentions it in its own declaration.
+                    self.context_resolver.register_protocol_as_context(identity.clone());
+                    requirement.path = verum_ast::ty::Path::single(Ident::new(identity, name.span));
+                }
+            } else {
+                let path_str = self.path_to_string(&requirement.path);
+                let in_registry = {
+                    let registry = self.module_registry.read();
+                    self.get_module_with_path_aliases(&self.current_module_path, &registry).is_some()
+                };
+                if !in_registry
+                    && let Some(identity) = self.metadata_canonical_context(&path_str)
+                {
+                    self.context_resolver.register_protocol_as_context(identity.clone());
+                    requirement.path = verum_ast::ty::Path::single(Ident::new(identity, requirement.span));
+                }
             }
         }
         let requirement = self.context_resolver.resolve_requirement(&written, span)?;

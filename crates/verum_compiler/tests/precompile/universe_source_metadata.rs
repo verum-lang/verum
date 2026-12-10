@@ -439,6 +439,62 @@ fn inline_factory_origin_survives_sidecar_source_binding() {
     }
 }
 
+#[test]
+fn source_scan_preserves_all_checked_evidence_predicates_in_producer_order() {
+    use verum_ast::source_signature::{
+        PureWriteEvidence, ReceiverWriteContract, set_checked_receiver_results,
+        set_checked_receiver_writes, set_pure_write_evidence,
+    };
+    let source = "public type Word is protocol {}; public pure fn checked_probe<T: Word>(x: T) -> T { x }";
+    let mut metadata = CoreMetadata::default();
+    let ast = Parser::new(source).parse_module().unwrap();
+    let ItemKind::Function(fd) = &ast.items[1].kind else {
+        panic!("expected function");
+    };
+    let mut sig = verum_ast::source_signature::capture_source_signature(fd, false).unwrap();
+    // Simulate producer commit order: pure writes -> receiver writes -> receiver results.
+    set_pure_write_evidence(&mut sig, PureWriteEvidence::Output);
+    set_checked_receiver_writes(&mut sig, ReceiverWriteContract::default());
+    set_checked_receiver_results(&mut sig, &[]);
+    let key = verum_common::Text::from("core.universe_fixture.checked_probe");
+    metadata.functions.insert(
+        key.clone(),
+        verum_types::core_metadata::FunctionDescriptor {
+            source_signature: Some(sig),
+            is_public: true,
+            name: "checked_probe".into(),
+            module_path: "core.universe_fixture".into(),
+            origin_module_path: verum_common::Maybe::None,
+            generic_params: verum_common::List::new(),
+            params: verum_common::List::from_iter([verum_types::core_metadata::ParamDescriptor {
+                name: "x".into(),
+                ty: "T".into(),
+                has_default: false,
+                default_literal: verum_common::Maybe::None,
+                declared_ty: "T".into(),
+            }]),
+            return_type: "T".into(),
+            contexts: verum_common::List::new(),
+            is_async: false,
+            is_unsafe: false,
+            intrinsic_id: verum_common::Maybe::None,
+            parent_type: verum_common::Maybe::None,
+            explicit_type_param_ids: None,
+            impl_generic_names: verum_common::List::new(),
+            is_const: false,
+            decl_span: verum_common::Maybe::None,
+        },
+    );
+    scan(source, &mut metadata).expect("producer-ordered checked evidence predicates must match");
+
+    // Negative control: altering source-written bound must still fail.
+    let changed = "public type Word is protocol {}; public pure fn checked_probe<T>(x: T) -> T { x }";
+    assert!(
+        scan(changed, &mut metadata).is_err(),
+        "source-written bound change must be rejected even with checked evidence copied"
+    );
+}
+
 /// Reuse the publication path on an explicitly supplied, freshly baked archive.
 /// This gate never substitutes a cached artifact or silently skips absent input.
 #[test]

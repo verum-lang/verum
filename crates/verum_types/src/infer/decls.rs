@@ -784,8 +784,23 @@ impl TypeChecker {
         // `types_being_registered` in `register_type_declaration_inner`:
         // the immediately-invoked closure captures every `?`, making the
         // parameter cleanup below unconditional.
+        // Publish the declaration's positional parameter roster before elaborating
+        // header bounds so mutually recursive protocol methods (e.g. `Serializer`
+        // returning `ListSerializer<Self>` while `ListSerializer<S: Serializer>`
+        // elaborates its bound) can validate bounded applications against the
+        // actual parameter roster. Any failure rolls back via the type journal.
+        let arity_result = if !matches!(
+            effective_body,
+            TypeDeclBody::Alias(_) | TypeDeclBody::Protocol(_) | TypeDeclBody::Coinductive(_)
+        ) {
+            self.register_declared_type_arity(&type_name, &type_decl.generics)
+                .map(|_| ())
+        } else {
+            Ok(())
+        };
         let (previous_premises, premises_result) = self.begin_nominal_declaration_premises(type_decl);
         let body_result: Result<()> = (|| {
+        arity_result?;
         premises_result?;
         // Defaults share the declaration's lexical parameter frame and owner.
         // Imported signatures cannot postpone a missing name to the consumer.
@@ -4514,6 +4529,16 @@ impl TypeChecker {
         {
             return Ok(());
         }
+        let expanded_expected = self.unifier.normalize_aliases(expected);
+        if matches!(attachment, Type::Refined { .. })
+            && expanded_expected != *expected
+            && self
+                .protocol_checker
+                .read()
+                .types_structurally_equal(attachment, &expanded_expected)
+        {
+            return Ok(());
+        }
         let target = match attachment {
             Type::Named { path, .. } => Type::Named { path: path.clone(), args: List::new() },
             Type::Generic { name, .. } if !name.starts_with("::") => Type::Generic { name: name.clone(), args: List::new() },
@@ -4521,14 +4546,30 @@ impl TypeChecker {
             _ => return Err(TypeError::OtherWithCodeSpanned { code: "E405".into(),
                 msg: "source implementation metadata requires a declared target identity".into(), span }),
         };
-        if !self.protocol_checker.read().types_structurally_equal(&target, expected) {
-            return Err(TypeError::OtherWithCodeSpanned { code: "E405".into(),
-                msg: format!(
-                    "source implementation differs from its metadata protocol or target owner: source `{}`, metadata `{}`",
-                    target.to_text(), expected.to_text()
-                ).into(), span });
+        if self.protocol_checker.read().types_structurally_equal(&target, expected) {
+            return Ok(());
         }
-        Ok(())
+        if expanded_expected != *expected {
+            let expanded_head = match Self::implementation_attachment_type(&expanded_expected) {
+                Type::Named { path, .. } => Some(Type::Named { path: path.clone(), args: List::new() }),
+                Type::Generic { name, .. } if !name.starts_with("::") => Some(Type::Generic { name: name.clone(), args: List::new() }),
+                ty if !matches!(ty, Type::Unknown) && ty.primitive_name().is_some() => Some(ty.clone()),
+                _ => None,
+            };
+            if let Some(expanded_head) = expanded_head
+                && self
+                    .protocol_checker
+                    .read()
+                    .types_structurally_equal(&target, &expanded_head)
+            {
+                return Ok(());
+            }
+        }
+        Err(TypeError::OtherWithCodeSpanned { code: "E405".into(),
+            msg: format!(
+                "source implementation differs from its metadata protocol or target owner: source `{}`, metadata `{}`",
+                target.to_text(), expected.to_text()
+            ).into(), span })
     }
 
     fn register_impl_block_expected(
@@ -4835,8 +4876,54 @@ impl TypeChecker {
         match &impl_decl.kind {
             ImplKind::Inherent(target) => {
                 if let Some(ExpectedImplementation::Inherent(expected)) = expected {
-                    let actual = self.ast_to_type(target)?;
+                    let actual = self.checked_impl_receiver(target)?;
                     self.validate_impl_target(&actual, expected, impl_decl.span)?;
+                    if let Type::Named { path: expected_path, .. } = expected
+                        && self.unifier.normalize_aliases(expected) != *expected
+                    {
+                        let mut head = target;
+                        while let verum_ast::ty::TypeKind::Reference { inner, .. }
+                            | verum_ast::ty::TypeKind::CheckedReference { inner, .. }
+                            | verum_ast::ty::TypeKind::UnsafeReference { inner, .. } = &head.kind
+                        {
+                            head = inner;
+                        }
+                        let head_path = match &head.kind {
+                            verum_ast::ty::TypeKind::Path(path) => Some(path),
+                            verum_ast::ty::TypeKind::Generic { base, .. } => match &base.kind {
+                                verum_ast::ty::TypeKind::Path(path) => Some(path),
+                                _ => None,
+                            },
+                            _ => None,
+                        };
+                        let expected_key = self.path_to_string(expected_path);
+                        let resolved_owner = head_path
+                            .and_then(|path| self.resolve_qualified_type_with_parameter_key(path, head.span).ok())
+                            .and_then(|(_, owner)| owner)
+                            .map(|declaration| {
+                                if declaration.as_str().contains('.') {
+                                    declaration
+                                } else {
+                                    self.core_metadata
+                                        .as_ref()
+                                        .and_then(|metadata| metadata.types.get(&declaration))
+                                        .map(Self::metadata_declaring_key)
+                                        .unwrap_or(declaration)
+                                }
+                            });
+                        if resolved_owner.as_ref() != Some(&expected_key) {
+                            return Err(TypeError::OtherWithCodeSpanned {
+                                code: "E405".into(),
+                                msg: format!(
+                                    "source implementation differs from its metadata protocol or target owner: source `{}`, metadata `{}`",
+                                    actual.to_text(),
+                                    expected.to_text(),
+                                )
+                                .into(),
+                                span: impl_decl.span,
+                            });
+                        }
+                    }
                 }
                 self.register_inherent_impl_methods(impl_decl, &names, &clauses, &callables)
             }
@@ -5379,7 +5466,7 @@ impl TypeChecker {
                 // `implement Ord for Int { fn cmp(&self, other: &Int) -> Ordering { ... } }`
 
                 // Extract type name - handles both path types and primitive types
-                let resolved_self_type = self.ast_to_type(for_type)?;
+                let resolved_self_type = self.checked_impl_receiver(for_type)?;
                 let resolved_protocol_args = self.protocol_application_arguments(
                     &verum_ast::Path { span: protocol.span, ..Self::text_to_path(&protocol_identity) },
                     protocol_args, Some(&resolved_self_type),

@@ -2577,6 +2577,10 @@ fn non_declaration_static_init_spawn_and_proof_items_publish_and_preserve_contro
             let _ = spawn { seed + 1 };
             seed
         }
+        public fn launch_generic<T>(seed: T) -> Int {
+            let _ = spawn { let _ = seed; 1 };
+            0
+        }
         public theorem trivial(x: Int) -> Bool proof by auto;
         public axiom apply_ax<A, B>(f: fn(A) -> B, x: &A) -> B;
     "#;
@@ -2650,6 +2654,119 @@ fn non_declaration_static_init_spawn_and_proof_items_publish_and_preserve_contro
             .unwrap_err()
             .contains("declaration-owned source signature"),
         "forged global_ctor on parameterized fn must be rejected"
+    );
+
+    // Negative control 3: tampering with a generic spawn helper's type_params
+    // so it disagrees with its Spawn instruction's lexical_types must be rejected.
+    let mut bad_spawn = module.clone();
+    let generic_spawn = bad_spawn
+        .functions
+        .iter_mut()
+        .find(|f| {
+            module
+                .get_string(f.name)
+                .is_some_and(|n| n.contains("launch_generic$spawn$"))
+        })
+        .expect("generic spawn helper");
+    assert!(!generic_spawn.type_params.is_empty());
+    generic_spawn.type_params.clear();
+    assert!(
+        publish(&bad_spawn)
+            .unwrap_err()
+            .contains("declaration-owned source signature"),
+        "generic spawn helper with mismatched lexical type_params must be rejected"
+    );
+}
+
+#[test]
+fn bodyless_registered_intrinsics_publish_sound_evidence_and_reject_forged_prototypes() {
+    let provider = r#"
+        module archive.equalities;
+        public type Copy is protocol {};
+        public type Hash is protocol {};
+        public type Eq is protocol {};
+        public type Context is ();
+        public type Poll<T> is Ready(T) | Pending;
+        public type Future is protocol {
+            type Output;
+            fn poll(&mut self, cx: &mut Context) -> Poll<Self.Output>;
+        };
+        public type JoinHandle<T> is { value: T };
+        public type ExecutorHandle is { id: Int };
+        public type PanicInfo is { msg: Text };
+        public type Result<T, E> is Ok(T) | Err(E);
+        public type RawScriptEngine is (*const Byte);
+        public type RawScriptOutcome is (*const Byte);
+        public type List<T> is { item: T };
+        public type Map<K, V> is { key: K, value: V };
+        @intrinsic("volatile_load")
+        public fn volatile_load<T: Copy>(ptr: *volatile T) -> T;
+        @intrinsic("volatile_store")
+        public fn volatile_store<T: Copy>(ptr: *volatile mut T, value: T);
+        @intrinsic("catch_unwind")
+        public fn catch_unwind<T>(f: fn() -> T) -> Result<T, PanicInfo>;
+        @intrinsic("catch_unwind")
+        public fn catch_unwind_generic<T, F: fn() -> T>(f: F) -> Result<T, PanicInfo>;
+        @intrinsic("catch_unwind")
+        public async fn catch_unwind_async<T>(f: async fn() -> T) -> Result<T, PanicInfo>;
+        @intrinsic("script_engine_call_args")
+        public fn script_engine_call_args<T>(engine: RawScriptEngine, source: Text, fn_name: Text, args: List<T>) -> RawScriptOutcome;
+        @intrinsic("script_global_map")
+        public fn script_global_map<K: Hash + Eq, V>(name: Text) -> Map<K, V>;
+        @intrinsic("script_set_map")
+        public fn script_set_map<K: Hash + Eq, V>(name: Text, value: Map<K, V>);
+        @intrinsic("async_spawn")
+        public fn spawn_with_env<F: Future>(future: F) -> JoinHandle<F.Output>;
+        @intrinsic("async_executor_spawn")
+        public fn executor_spawn<F: Future>(executor: &ExecutorHandle, future: F) -> JoinHandle<F.Output>;
+        @intrinsic("async_block_on")
+        public fn executor_block_on<F: Future>(future: F) -> F.Output;
+    "#;
+    let module = produce(provider, false);
+    let metadata = publish(&module)
+        .unwrap_or_else(|e| panic!("registered bodyless intrinsics should publish: {e}"));
+    // Verify executor_block_on retained its Future.poll borrowed-parameter obligation.
+    let block_on_sig = metadata
+        .functions
+        .values()
+        .find(|f| f.name.as_str() == "executor_block_on" || f.name.ends_with(".executor_block_on"))
+        .and_then(|f| f.source_signature.as_ref())
+        .expect("executor_block_on source_signature");
+    let borrowed = verum_ast::source_signature::checked_borrowed_parameter_results(block_on_sig)
+        .expect("executor_block_on must carry checked_borrowed_parameter_results");
+    assert!(
+        borrowed.iter().any(|c| c.method == "poll" && c.protocol == "core.async.future.Future"),
+        "executor_block_on must record Future.poll obligation: {borrowed:?}"
+    );
+
+    // Negative control 1: unregistered/unrelated @intrinsic cannot synthesize evidence.
+    let forged = r#"
+        module archive.equalities;
+        public type Word is protocol {};
+        @intrinsic("size_of")
+        public fn forged_load<T: Word>(address: *volatile T) -> T;
+    "#;
+    let forged_module = produce(forged, false);
+    assert!(
+        publish(&forged_module)
+            .unwrap_err()
+            .contains("lacks checked result mutator requirements"),
+        "unrelated intrinsic must not obtain volatile_load mutator clearance"
+    );
+
+    // Negative control 2: mismatched pointee on volatile_load must still be refused.
+    let bad_pointee = r#"
+        module archive.equalities;
+        public type Word is protocol {};
+        @intrinsic("volatile_load")
+        public fn bad_load<T: Word>(address: *volatile Int) -> T;
+    "#;
+    let bad_pointee_module = produce(bad_pointee, false);
+    assert!(
+        publish(&bad_pointee_module)
+            .unwrap_err()
+            .contains("lacks checked result mutator requirements"),
+        "mismatched pointee volatile_load must not obtain mutator clearance"
     );
 }
 

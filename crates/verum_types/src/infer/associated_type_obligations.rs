@@ -515,19 +515,54 @@ impl TypeChecker {
             seen.push((subject.clone(), bound.clone()));
             let name = self.path_to_string(&bound.protocol);
             self.ensure_stdlib_type_loaded_transitive(&name);
-            // Scalars have no nominal declaration to trigger lazy loading of
-            // their published implementations. The obligation still needs
-            // the same selected implementation as an eager import.
-            let scalar = self.core_metadata.as_ref().and_then(|_| {
-                self.protocol_checker.read().builtin_source_receiver_name(&subject)
-            });
-            if let Some(scalar) = scalar {
-                let spellings = verum_common::well_known_types::type_names::primitive_identity_spellings(&scalar);
-                let names = std::iter::once(scalar.as_str())
-                    .chain(spellings.iter().copied().filter(|name| *name != scalar.as_str()));
-                for name in names {
-                    for dependency in self.register_stdlib_impls_for_target(&name.into()) {
+            // Load published metadata implementations for the protocol's blanket
+            // impls and for the subject's owner (scalar, nominal, borrowed
+            // nominal, or structural) before checking whether the obligation is
+            // provable. This also runs during bounded record-field elaboration
+            // (`depth > 0`, e.g. `tables: Map<CatalogKey, TableMeta>` inside
+            // `SchemaCache`) as long as the protocol/target itself is not
+            // actively mid-registration.
+            if self.core_metadata.is_some() {
+                if self.protocol_checker.read().has_protocol(&name) {
+                    for dependency in self.register_stdlib_impls_for_target(&name) {
                         self.ensure_stdlib_type_loaded_transitive(&dependency);
+                    }
+                }
+                let scalar = self.protocol_checker.read().builtin_source_receiver_name(&subject);
+                if let Some(scalar) = scalar {
+                    let spellings = verum_common::well_known_types::type_names::primitive_identity_spellings(&scalar);
+                    let names = std::iter::once(scalar.as_str())
+                        .chain(spellings.iter().copied().filter(|name| *name != scalar.as_str()));
+                    for name in names {
+                        for dependency in self.register_stdlib_impls_for_target(&name.into()) {
+                            self.ensure_stdlib_type_loaded_transitive(&dependency);
+                        }
+                    }
+                } else {
+                    let mut target = &subject;
+                    while let Type::Reference { inner, .. }
+                        | Type::CheckedReference { inner, .. }
+                        | Type::UnsafeReference { inner, .. }
+                        | Type::Pointer { inner, .. } = target
+                    {
+                        target = inner;
+                    }
+                    let owner: Option<Text> = match target {
+                        Type::Named { path, .. } => Some(self.path_to_string(path)),
+                        Type::Generic { name, .. } if !name.starts_with("::") => Some(name.clone()),
+                        Type::Slice { .. } => Some(Text::from("Slice")),
+                        Type::Array { .. } => Some(Text::from("Array")),
+                        Type::Tuple(items) if !items.is_empty() => Some(
+                            verum_ast::source_implementation::product_method_catalogue(items.len()),
+                        ),
+                        _ => None,
+                    };
+                    if let Some(owner) = owner
+                        && !self.types_being_registered.contains(&owner)
+                    {
+                        for dependency in self.register_stdlib_impls_for_target(&owner) {
+                            self.ensure_stdlib_type_loaded_transitive(&dependency);
+                        }
                     }
                 }
             }
