@@ -42,6 +42,8 @@ pub struct AssociatedImplementationSource {
     uniform_head: Option<UniformImplementation>,
     #[serde(skip)]
     open_receiver: Option<(usize, Text)>,
+    #[serde(skip)]
+    blanket_receiver: Option<(usize, Text)>,
 }
 
 /// A nominal head covering every receiver argument exactly once. Requirements
@@ -85,6 +87,43 @@ pub fn unconstrained_receiver(declaration: &ImplDecl) -> Option<(usize, &str)> {
         let GenericParamKind::Type { name, bounds, .. } = &parameter.kind else { return None; };
         if !bounds.is_empty() { return None; }
         if name.name == receiver.name && selected.replace((index, name.as_str())).is_some() { return None; }
+    }
+    selected
+}
+
+/// A blanket receiver is a declared type parameter of the implementation's
+/// protocol header, whether constrained by bounds/where-clauses or open.
+/// Its slot ordinal matches `with_impl_parameter_scope`'s binder frame
+/// (counting `Type`, `Meta`, and `Const` parameters in declaration order).
+pub fn blanket_receiver(declaration: &ImplDecl) -> Option<(usize, &str)> {
+    use crate::ty::{GenericParamKind, PathSegment, TypeKind};
+    let ImplKind::Protocol { for_type, .. } = &declaration.kind else { return None; };
+    let TypeKind::Path(path) = &for_type.kind else { return None; };
+    let [PathSegment::Name(receiver)] = path.segments.as_slice() else { return None; };
+    let mut seen = verum_common::Set::new();
+    let mut slot = 0usize;
+    let mut selected = None;
+    for parameter in &declaration.generics {
+        let name = match &parameter.kind {
+            GenericParamKind::Type { name, .. } => {
+                if !seen.insert(name.name.as_str()) {
+                    return None;
+                }
+                if name.name == receiver.name {
+                    selected = Some((slot, name.as_str()));
+                }
+                name
+            }
+            GenericParamKind::Meta { name, .. } | GenericParamKind::Const { name, .. } => {
+                if !seen.insert(name.name.as_str()) {
+                    return None;
+                }
+                name
+            }
+            _ => continue,
+        };
+        let _ = name;
+        slot += 1;
     }
     selected
 }
@@ -135,12 +174,20 @@ impl AssociatedImplementationSource {
             declaration: payload.into(),
             uniform_head: Self::uniform_head(declaration),
             open_receiver: unconstrained_receiver(declaration).map(|(index, name)| (index, name.into())),
+            blanket_receiver: blanket_receiver(declaration).map(|(index, name)| (index, name.into())),
         })
     }
 
-    /// The receiver's ordinal and name in the implementation's type telescope.
+    /// The receiver's ordinal and name in the implementation's type telescope
+    /// when universally applicable without conditions.
     pub fn unconstrained_receiver(&self) -> Option<(usize, &str)> {
         self.open_receiver.as_ref().map(|(index, name)| (*index, name.as_str()))
+    }
+
+    /// The receiver's ordinal and name in the implementation's type telescope
+    /// for any blanket protocol implementation (unconstrained or constrained).
+    pub fn blanket_receiver(&self) -> Option<(usize, &str)> {
+        self.blanket_receiver.as_ref().map(|(index, name)| (*index, name.as_str()))
     }
 
     pub fn origin_module(&self) -> &str {

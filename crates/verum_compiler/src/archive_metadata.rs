@@ -79,23 +79,53 @@ fn validate_implementation_method_ids(module: &VbcModule) -> Result<verum_common
     let mut open_methods = verum_common::Set::new();
     let functions: HashMap<_, _> = module.functions.iter().map(|f| (f.id.0, f)).collect();
     for target in &module.types {
-        for implementation in target.protocols.iter().chain(&target.blanket_implementations).filter(|entry| !entry.methods.is_empty()) {
+        for (is_open_blanket, implementation) in target
+            .protocols
+            .iter()
+            .map(|entry| (false, entry))
+            .chain(target.blanket_implementations.iter().map(|entry| (true, entry)))
+            .filter(|(_, entry)| !entry.methods.is_empty())
+        {
             let Some(source) = &implementation.source_implementation else { continue };
             let declaration = source.declaration()?;
             let members: HashMap<_, _> = declaration.items.iter().filter_map(|item| match &item.kind {
                 ImplItemKind::Function(method) => Some((&method.name.name, method)),
                 _ => None,
             }).collect();
+            let materialized_blanket = !is_open_blanket && source.blanket_receiver().is_some();
             for id in &implementation.methods {
                 let Some(function) = functions.get(id) else { continue };
                 let Some(signature) = &function.source_signature else { continue };
                 // A default supplied by the protocol has its own declaration.
-                let Some(member) = members.get(&signature.name.name) else { continue };
+                let Some(member) = members.get(&signature.name.name) else {
+                    if materialized_blanket
+                        && module.implementation_owns_method_receiver(target, implementation, function)
+                    {
+                        open_methods.insert(*id);
+                    }
+                    continue;
+                };
                 let owner = function.origin_module.and_then(|id| module.get_string(id)).unwrap_or(&module.name);
-                if !module.implementation_owns_method_receiver(target, implementation, function) || owner != source.origin_module() || *member != signature {
+                // Materialized blanket methods are compiled in their trigger impl's
+                // module and tied to `(trigger, blanket)` by the BLAKE3-hashed
+                // `implementation_scope` carried on both `application` and `function`.
+                let owner_matches = if materialized_blanket {
+                    implementation.application.as_ref().is_some_and(|head| {
+                        function.source_definition.and_then(|identity| identity.implementation_scope)
+                            == Some(head.scope)
+                    })
+                } else {
+                    owner == source.origin_module()
+                };
+                if !module.implementation_owns_method_receiver(target, implementation, function)
+                    || !owner_matches
+                    || *member != signature
+                {
                     return Err(format!("implementation signature for {} on its declared receiver disagrees with method ID {id}", signature.name.name).into());
                 }
-                if source.unconstrained_receiver().is_some() { open_methods.insert(*id); }
+                if (is_open_blanket && source.unconstrained_receiver().is_some()) || materialized_blanket {
+                    open_methods.insert(*id);
+                }
             }
         }
     }
@@ -2165,7 +2195,13 @@ fn collect_type_impls(
         Some(s) => Text::from(s),
         None => return,
     };
-    for proto_impl in ty.protocols.iter().chain(&ty.blanket_implementations).filter(|entry| !is_superprotocol_edge(ty, entry)) {
+    for (is_open_blanket, proto_impl) in ty
+        .protocols
+        .iter()
+        .map(|entry| (false, entry))
+        .chain(ty.blanket_implementations.iter().map(|entry| (true, entry)))
+        .filter(|(_, entry)| !is_superprotocol_edge(ty, entry))
+    {
         // #130 — resolve ProtocolId → protocol name via the
         // module's type table.  Pre-fix this was hardcoded empty
         // and the typechecker's `metadata.implementations` consumer
@@ -2239,25 +2275,44 @@ fn collect_type_impls(
                 })
             })
             .collect();
+        let blanket_target = proto_impl
+            .source_implementation
+            .as_ref()
+            .and_then(|source| source.blanket_receiver())
+            .map(|(_, name)| Text::from(name));
+        // A constrained blanket implementation (`implement<T: Display> ToString for T`)
+        // is materialized onto each concrete receiver in `ty.protocols` for VBC
+        // runtime dispatch, but its declaration-owned `CoreMetadata` row belongs to
+        // the blanket's own type parameter under the declaring protocol. Dropping the
+        // per-concrete specialized bindings and method names lets all materialized
+        // instances deduplicate into one canonical blanket descriptor.
+        let is_materialized_blanket = !is_open_blanket && blanket_target.is_some();
         let descriptor = ImplementationDescriptor {
             source_implementation: proto_impl.source_implementation.clone(),
             protocol: protocol_name,
-            target_type: proto_impl.source_implementation.as_ref().and_then(|source| source.unconstrained_receiver())
-                .map(|(_, name)| Text::from(name)).unwrap_or_else(|| target_name.clone()),
+            target_type: blanket_target.unwrap_or_else(|| target_name.clone()),
             generic_params,
             where_clause: List::new(),
-            associated_types,
-            methods: proto_impl
-                .methods
-                .iter()
-                .filter_map(|fn_id| {
-                    module
-                        .functions
-                        .iter()
-                        .find(|f| f.id.0 == *fn_id)
-                        .and_then(|f| module.strings.get(f.name).map(Text::from))
-                })
-                .collect(),
+            associated_types: if is_materialized_blanket {
+                OrderedMap::new()
+            } else {
+                associated_types
+            },
+            methods: if is_materialized_blanket {
+                List::new()
+            } else {
+                proto_impl
+                    .methods
+                    .iter()
+                    .filter_map(|fn_id| {
+                        module
+                            .functions
+                            .iter()
+                            .find(|f| f.id.0 == *fn_id)
+                            .and_then(|f| module.strings.get(f.name).map(Text::from))
+                    })
+                    .collect()
+            },
             // Per-impl carry (ProtocolImpl.protocol_args_text, VBC
             // v2.7): source-rendered protocol type-args straight from
             // the archive record. The post-archive source-walk

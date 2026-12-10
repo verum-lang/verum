@@ -1131,7 +1131,7 @@ impl ImplementationDescriptor {
     /// A receiver parameter belongs to the implementation's telescope. The
     /// declaring protocol owns its lazy registration for every receiver type.
     pub(crate) fn attachment_owner(&self) -> &Text {
-        if self.source_implementation.as_ref().and_then(|source| source.unconstrained_receiver()).is_some() {
+        if self.source_implementation.as_ref().and_then(|source| source.blanket_receiver()).is_some() {
             &self.protocol
         } else {
             &self.target_type

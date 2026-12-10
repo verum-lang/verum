@@ -2108,12 +2108,18 @@ impl VbcModule {
         let Some((_, name)) = row.source_implementation.as_ref().and_then(|source| source.unconstrained_receiver()) else {
             return function.parent_type == Some(owner.id);
         };
-        owner.kind == crate::types::TypeKind::Protocol && row.protocol.0 == owner.id.0
+        if owner.kind == crate::types::TypeKind::Protocol && row.protocol.0 == owner.id.0 {
+            return row.application.as_ref().is_some_and(|head|
+                function.source_definition.and_then(|identity| identity.implementation_scope) == Some(head.scope))
+                && function.type_params.iter().any(|parameter|
+                    self.get_string(parameter.name) == Some(name)
+                        && function.source_receiver == Some(TypeRef::Generic(parameter.id)));
+        }
+        // Materialized blanket row attached to a concrete receiver in `owner.protocols`:
+        // its method must belong to `owner` and carry the exact materialized blanket scope.
+        function.parent_type == Some(owner.id)
             && row.application.as_ref().is_some_and(|head|
                 function.source_definition.and_then(|identity| identity.implementation_scope) == Some(head.scope))
-            && function.type_params.iter().any(|parameter|
-                self.get_string(parameter.name) == Some(name)
-                    && function.source_receiver == Some(TypeRef::Generic(parameter.id)))
     }
 
     fn applied_static_method(

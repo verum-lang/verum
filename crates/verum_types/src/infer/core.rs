@@ -3149,7 +3149,7 @@ impl TypeChecker {
             .ok_or_else(|| TypeError::Other("source implementation has no declared protocol owner".into()))?;
         use super::decls::ImplementationReceiver;
         let target;
-        let receiver = if let Some((slot, name)) = source.unconstrained_receiver() {
+        let receiver = if let Some((slot, name)) = source.blanket_receiver() {
             if name != descriptor.target_type.as_str() {
                 return Err(TypeError::Other("open implementation target differs from its declaration".into()));
             }

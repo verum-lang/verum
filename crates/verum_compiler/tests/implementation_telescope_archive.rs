@@ -327,3 +327,144 @@ fn open_static_implementation_keeps_its_receiver_and_member_across_publication()
     let error = publish(&module).expect_err("a concrete method cannot supply the generic body's slot");
     assert!(error.contains("receiver") || error.contains("implementation"), "{error}");
 }
+
+#[test]
+fn materialized_blanket_impl_on_concrete_receiver_publishes_and_rejects_forged_slots() {
+    let source = r#"
+        module core.impl_telescope;
+        public type Display is protocol {
+            fn fmt(&self) -> Int;
+        };
+        public type ToString is protocol {
+            fn to_string(&self) -> Int;
+            fn to_string_twice(&self) -> Int { self.to_string() + self.to_string() }
+        };
+        implement<T: Display> ToString for T {
+            fn to_string(&self) -> Int { self.fmt() }
+        }
+        public type ParseError is { public code: Int };
+        public type OtherError is { public code: Int };
+        public type PlainNoDisplay is { public code: Int };
+        implement ParseError {
+            public fn to_string_other(&self) -> Int { self.code + 1 }
+        }
+        implement Display for ParseError {
+            fn fmt(&self) -> Int { self.code }
+        }
+        implement Display for OtherError {
+            fn fmt(&self) -> Int { self.code + 10 }
+        }
+    "#;
+    let module = source_module(source);
+    let to_string_proto_id = module
+        .types
+        .iter()
+        .find(|ty| module.get_string(ty.name) == Some("ToString"))
+        .expect("ToString protocol")
+        .id
+        .0;
+    let parse_error = module
+        .types
+        .iter()
+        .find(|ty| module.get_string(ty.name) == Some("ParseError"))
+        .expect("ParseError descriptor");
+    let blanket_row_idx = parse_error
+        .protocols
+        .iter()
+        .position(|row| row.protocol.0 == to_string_proto_id && !row.methods.is_empty())
+        .expect("materialized ToString blanket row on ParseError");
+    let blanket_method_id = parse_error.protocols[blanket_row_idx].methods[0];
+    let bytes = verum_vbc::serialize::serialize_module(&module).unwrap();
+    let decoded = verum_vbc::deserialize::deserialize_module_validated(&bytes).unwrap();
+    let metadata =
+        publish(&decoded).unwrap_or_else(|e| panic!("same-module materialized blanket should publish: {e}"));
+
+    // Multiple concrete Display receivers deduplicate into one canonical blanket descriptor
+    // owned by the blanket's type parameter under the declaring protocol, and concrete
+    // runtime specializations stay out of metadata.functions.
+    let blanket_rows: Vec<_> = metadata
+        .implementations
+        .iter()
+        .filter(|row| row.protocol == "ToString")
+        .collect();
+    assert_eq!(blanket_rows.len(), 1, "expected 1 canonical ToString blanket descriptor: {blanket_rows:?}");
+    assert_eq!(blanket_rows[0].target_type.as_str(), "T");
+    assert!(!metadata.functions.keys().any(|name| name.ends_with(".ParseError.to_string")));
+    assert!(!metadata.functions.keys().any(|name| name.ends_with(".OtherError.to_string")));
+
+    // Eager consumer resolves ToString for Display types and rejects non-Display types.
+    let good = consumer_errors(
+        &metadata,
+        "mount core.impl_telescope.{Display,ToString,ParseError,OtherError}; fn show<X:ToString>(x:X)->Int{x.to_string()} fn probe(a:ParseError,b:OtherError)->Int{show(a)+show(b)}",
+        true,
+    );
+    assert!(good.is_empty(), "eager blanket consumer: {good:?}");
+    let bad = consumer_errors(
+        &metadata,
+        "mount core.impl_telescope.{ToString,PlainNoDisplay}; fn show<X:ToString>(x:X)->Int{x.to_string()} fn probe(x:PlainNoDisplay)->Int{show(x)}",
+        true,
+    );
+    assert!(
+        bad.iter().any(|error| error.contains("ToString") || error.contains("Display")),
+        "PlainNoDisplay must not satisfy ToString without Display: {bad:?}"
+    );
+
+    // Cross-submodule materialized blanket: the trigger `implement Display for ParseError`
+    // lives in a sibling submodule (`core.impl_telescope.errors`) while the blanket
+    // `implement<T: Display> ToString for T` lives in `core.impl_telescope`.
+    let mut cross_sub = decoded.clone();
+    let sub_owner = cross_sub.intern_string("core.impl_telescope.errors");
+    cross_sub
+        .functions
+        .iter_mut()
+        .find(|f| f.id.0 == blanket_method_id)
+        .unwrap()
+        .origin_module = Some(sub_owner);
+    let _metadata_cross = publish(&cross_sub)
+        .unwrap_or_else(|e| panic!("cross-submodule materialized blanket should publish: {e}"));
+
+    // Negative control: forging a different method from ParseError into the
+    // materialized blanket slot must be rejected (implementation_scope disagrees).
+    let other_method = decoded
+        .functions
+        .iter()
+        .find(|f| {
+            f.source_signature
+                .as_ref()
+                .is_some_and(|s| s.name.name == "to_string_other")
+        })
+        .expect("inherent to_string_other")
+        .id
+        .0;
+    let mut forged = decoded.clone();
+    let pe = forged
+        .types
+        .iter_mut()
+        .find(|ty| decoded.get_string(ty.name) == Some("ParseError"))
+        .unwrap();
+    pe.protocols[blanket_row_idx].methods[0] = other_method;
+    let f = forged
+        .functions
+        .iter_mut()
+        .find(|f| f.id.0 == other_method)
+        .unwrap();
+    f.source_signature.as_mut().unwrap().name.name = "to_string".into();
+    f.declaration_identity.as_mut().unwrap().source_name = decoded
+        .functions
+        .iter()
+        .find(|func| {
+            func.source_signature
+                .as_ref()
+                .is_some_and(|s| s.name.name == "to_string")
+        })
+        .unwrap()
+        .declaration_identity
+        .as_ref()
+        .unwrap()
+        .source_name;
+    let err = publish(&forged).expect_err("forged inherent method in materialized blanket slot must fail");
+    assert!(
+        err.contains("disagrees") || err.contains("signature"),
+        "unexpected error: {err}"
+    );
+}
