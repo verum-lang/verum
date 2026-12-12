@@ -1,5 +1,6 @@
 use std::io::{Cursor, ErrorKind};
 
+use verum_common::List;
 use verum_vbc::archive::{ArchiveBuilder, VbcArchive, read_archive, write_archive};
 use verum_vbc::module::VbcModule;
 
@@ -28,6 +29,62 @@ fn unicode_module_names_and_indexed_dependencies_roundtrip() {
     let decoded = read_archive(Cursor::new(encode(&library()))).unwrap();
     assert_eq!(decoded.module_names_ordered(), ["α", "β"]);
     assert_eq!(decoded.index[1].dependencies, [0]);
+}
+
+#[test]
+fn module_hash_binds_each_payload_to_its_index_entry() {
+    for builder in [
+        ArchiveBuilder::new(),
+        ArchiveBuilder::new().with_compression(),
+    ] {
+        let mut builder = builder;
+        for name in ["first", "other"] {
+            builder
+                .add_module(name, &VbcModule::new(name.into()), &[])
+                .unwrap();
+        }
+        let mut archive = read_archive(Cursor::new(encode(&builder.finish()))).unwrap();
+        archive.load_module("first").unwrap();
+        archive.load_module_by_index(1).unwrap();
+        assert_ne!(archive.index[0].content_hash, archive.index[1].content_hash);
+
+        // Both payloads decode independently. Swapping them must still fail.
+        archive.module_data.swap(0, 1);
+        let error = archive.load_module("first").unwrap_err().to_string();
+        assert!(
+            error.contains("hash mismatch") && error.contains("first"),
+            "{error}"
+        );
+        archive.module_data.swap(0, 1);
+        archive.index[1].content_hash ^= 1;
+        let error = archive.load_module_by_index(1).unwrap_err().to_string();
+        assert!(
+            error.contains("hash mismatch") && error.contains("other"),
+            "{error}"
+        );
+        archive.load_module_by_index(0).unwrap();
+    }
+}
+
+#[cfg(feature = "compression")]
+#[test]
+fn compressed_members_enforce_both_size_limits_and_allow_plain_payloads() {
+    use verum_vbc::archive::{compress_data, decompress_data};
+
+    let data: List<u8> = std::iter::repeat_n(7, 8192).collect();
+    let mut frame = compress_data(&data, 1).unwrap();
+    assert!(frame.len() < data.len());
+    assert_eq!(decompress_data(&frame).unwrap(), data.as_slice());
+    for size in [1u32, 8193, u32::MAX - 1] {
+        frame[..4].copy_from_slice(&size.to_le_bytes());
+        assert_eq!(
+            decompress_data(&frame).unwrap_err().kind(),
+            ErrorKind::InvalidData
+        );
+    }
+    let plain = compress_data(b"x", 1).unwrap();
+    assert_eq!(&plain[..4], &u32::MAX.to_le_bytes());
+    assert_eq!(decompress_data(&plain).unwrap(), b"x");
 }
 
 #[test]

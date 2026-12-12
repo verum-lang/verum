@@ -70,29 +70,18 @@ pub const DEFAULT_COMPRESSION_LEVEL: i32 = 3;
 /// Compressed data with size header, or original data if compression doesn't help
 #[cfg(feature = "compression")]
 pub fn compress_data(data: &[u8], level: i32) -> io::Result<Vec<u8>> {
-    use std::io::Cursor;
-
-    // Reserve space for header + compressed data
-    let mut result = Vec::with_capacity(4 + data.len());
-
-    // Store original size first (4 bytes, little-endian)
-    result.extend_from_slice(&(data.len() as u32).to_le_bytes());
-
-    // Compress with zstd
-    let compressed = zstd::encode_all(Cursor::new(data), level)?;
-
-    // Only use compression if it actually saves space
-    if compressed.len() + 4 < data.len() {
-        result.extend_from_slice(&compressed);
-        Ok(result)
-    } else {
-        // Compression didn't help - store uncompressed with marker
-        // Use 0xFFFFFFFF as marker for uncompressed data
-        let mut uncompressed_result = Vec::with_capacity(4 + data.len());
-        uncompressed_result.extend_from_slice(&0xFFFFFFFFu32.to_le_bytes());
-        uncompressed_result.extend_from_slice(data);
-        Ok(uncompressed_result)
+    if data.len() as u64 > MAX_MODULE_DATA_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidInput, "archive member exceeds size limit"));
     }
+    // Keep only the stored size in the archive builder. Reserving the input
+    // size for each member retains the entire uncompressed stdlib's capacity.
+    let compressed = zstd::encode_all(data, level)?;
+    let (marker, payload) = if compressed.len() + 4 < data.len() {
+        (data.len() as u32, compressed.as_slice())
+    } else {
+        (u32::MAX, data)
+    };
+    Ok([marker.to_le_bytes().as_slice(), payload].concat())
 }
 
 /// Decompresses data that was compressed with `compress_data`.
@@ -104,8 +93,6 @@ pub fn compress_data(data: &[u8], level: i32) -> io::Result<Vec<u8>> {
 /// The decompressed data
 #[cfg(feature = "compression")]
 pub fn decompress_data(data: &[u8]) -> io::Result<Vec<u8>> {
-    use std::io::Cursor;
-
     if data.len() < 4 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -122,8 +109,15 @@ pub fn decompress_data(data: &[u8]) -> io::Result<Vec<u8>> {
         return Ok(data[4..].to_vec());
     }
 
-    // Decompress with zstd
-    let decompressed = zstd::decode_all(Cursor::new(&data[4..]))?;
+    // Bound the output before decoding. A corrupt frame can exceed both the
+    // stored size and its declared uncompressed length.
+    if u64::from(size_marker) > MAX_MODULE_DATA_BYTES {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "archive member exceeds size limit"));
+    }
+    let mut decompressed = Default::default();
+    zstd::Decoder::with_buffer(&data[4..])?
+        .take(u64::from(size_marker) + 1)
+        .read_to_end(&mut decompressed)?;
 
     // Verify size matches
     if decompressed.len() != size_marker as usize {
@@ -416,6 +410,12 @@ pub struct ModuleEntry {
     pub dependencies: Vec<u32>,
 }
 
+/// The index records the low 64 bits of BLAKE3 over the serialized member,
+/// independently of how its bytes are stored in the container.
+fn member_hash(bytes: &[u8]) -> u64 {
+    u64::from_le_bytes(blake3::hash(bytes).as_bytes()[..8].try_into().unwrap())
+}
+
 /// VBC Archive - a collection of VBC modules
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VbcArchive {
@@ -486,16 +486,24 @@ impl VbcArchive {
     /// pays per call).  Used by callers that walk the archive index
     /// once and dispatch decoded modules in parallel.
     pub fn load_module_by_index(&self, entry_idx: usize) -> VbcResult<VbcModule> {
+        let entry = self.index.get(entry_idx).ok_or_else(|| {
+            VbcError::ArchiveError(format!("Module index out of bounds: {entry_idx}"))
+        })?;
         let data = self.get_module_data(entry_idx).ok_or_else(|| {
             VbcError::ArchiveError(format!("Module data not found: idx={}", entry_idx))
         })?;
-        if self.is_compressed() {
-            let decompressed = decompress_data(data)
-                .map_err(|e| VbcError::ArchiveError(format!("Decompression error: {}", e)))?;
-            deserialize_module(&decompressed)
+        let decompressed;
+        let bytes = if self.is_compressed() {
+            decompressed = decompress_data(data)
+                .map_err(|e| VbcError::ArchiveError(format!("Decompression error in {}: {e}", entry.name)))?;
+            decompressed.as_slice()
         } else {
-            deserialize_module(data)
+            data
+        };
+        if member_hash(bytes) != entry.content_hash {
+            return Err(VbcError::ArchiveError(format!("Content hash mismatch for module {}", entry.name)));
         }
+        deserialize_module(bytes)
     }
 
     // `load_module_validated` REMOVED (T1073): superseded by
@@ -636,11 +644,7 @@ impl ArchiveBuilder {
             })
             .collect::<VbcResult<Vec<_>>>()?;
 
-        // Compute content hash using blake3 (truncated to u64 for header)
-        let content_hash = {
-            let hash = blake3::hash(&data);
-            u64::from_le_bytes(hash.as_bytes()[..8].try_into().unwrap())
-        };
+        let content_hash = member_hash(&data);
 
         // Compress if flag is set
         let stored_data = if self.archive.header.flags.contains(ArchiveFlags::COMPRESSED) {
