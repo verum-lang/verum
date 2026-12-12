@@ -1,123 +1,110 @@
 #!/usr/bin/env python3
-"""Gate: the shipped stdlib archive must not gain panic-stubs.
+"""Check the exact panic-stub roster in a built standard-library archive.
 
-WHY THE ARTIFACT AND NOT THE LOG. `check-bake-diagnostics` already counts
-panic-stubs — in a BAKE LOG, which it takes as a required argument, so it
-runs only when somebody happens to have one. A stub that arrives between
-bakes is invisible to it until the next person passes a log.
+The lenient compiler interns a diagnostic for each generated panic stub.
+Use the archive decoder in VERUM_BIN to inspect every member's string pool,
+including diagnostics which are absent from descriptor names. No bake log
+is needed. A missing decoder, partial scan or unreadable archive fails closed.
 
-The archive carries the answer itself. The lenient path writes the stub's
-own diagnostic INTO the artifact:
-
-    [lenient] compose_geometric compiled to panic-stub:
-        undefined function: compose_functors (in function compose_geometric)
-
-so `strings runtime.vbca` enumerates every stubbed function, by name, with
-the reason, from a file that exists after any build. No bake, no log, no
-argument.
-
-WHAT A STUB MEANS. The function is in the archive and callable; calling it
-panics with the message above. So the name being present proves nothing
-about the name working — measured 2026-09-10: `compose_geometric` appears
-three times in the archive and is a stub. The INVERSE reads correctly: a
-name absent from the archive is genuinely not there (`frame_address`, the
-intrinsic behind `StackTrace.capture()`, is absent — zero occurrences).
-
-THE ROSTER IS BY NAME, NOT A COUNT. Two stubs that swap identity keep the
-count at two, and a count cannot tell that from nothing happening. Both of
-the entries below are the same defect — a functor pair in `core/math` whose
-helpers are undefined (T1352, T1366) — and both are permitted until that is
-closed, at which point this roster goes empty and stays empty.
-
-Reading the archive as DATA is deliberate and is not the "never trust a
-binary in the shared target/" rule: nothing here executes it.
+    VERUM_BIN=/path/to/verum make check-archive-panic-stubs ARCHIVE=/path/to/runtime.vbca
 """
 from __future__ import annotations
 
-import pathlib
+import argparse
 import re
-import subprocess
 import sys
 
-REPO = pathlib.Path(__file__).resolve().parents[2]
-DEFAULT = REPO / "target" / "precompiled-stdlib" / "runtime.vbca"
-STUB = re.compile(r"\[lenient\] ([A-Za-z_][A-Za-z0-9_]*) compiled to panic-stub: ([^(]*)")
-# A real archive is tens of MB; a truncated or placeholder file must not
-# read as "wonderfully free of stubs".
-MIN_MB = 5.0
+from archive_inspection import MARKER, MIB, MIN_MB, inspect_archive, parse_archive_arguments, validate_report
+from check_archive_size import check_size
 
-KNOWN: dict[str, str] = {
-    "compose_geometric": "undefined function: compose_functors — the functor-composition "
-                         "pair that also produces the bake's two [lenient] SKIPs (T1352/T1366)",
-    "id_geometric": "undefined function: identity_functor — the same pair",
-}
+STUB = re.compile(r"\[lenient\] (.+?) " + re.escape(MARKER) + r"\s*(.+)", re.DOTALL)
+
+# No panic stub is permitted in a shipped archive.
+KNOWN: dict[str, str] = {}
 
 
-def stubs(path: pathlib.Path) -> dict[str, str]:
-    out = subprocess.run(["strings", str(path)], capture_output=True, text=True)
+def stubs(rows: list[tuple[str, int, str]]) -> dict[str, str]:
     found: dict[str, str] = {}
-    for name, why in STUB.findall(out.stdout):
-        found.setdefault(name, why.strip())
+    for owner, sid, text in rows:
+        if "[lenient]" not in text:
+            continue  # ordinary prose mentioning the marker
+        match = STUB.search(text)
+        if not match or not match[1].strip() or not match[2].strip():
+            raise ValueError(f"malformed panic-stub diagnostic in {owner} at {sid}")
+        name, why = match.groups()
+        found.setdefault(name, f"{owner}: {why.strip()}")
     return found
 
 
 def self_test() -> int:
-    bad = 0
-    line = ("[lenient] compose_geometric compiled to panic-stub: undefined "
-            "function: compose_functors (in function compose_geometric)")
-    m = STUB.search(line)
-    if not m or m.group(1) != "compose_geometric":
-        bad += 1
-        print("self-test: the stub line is not parsed", file=sys.stderr)
-    elif "compose_functors" not in m.group(2):
-        bad += 1
-        print("self-test: the REASON is not captured", file=sys.stderr)
-    # the name must stop at the word `compiled`, not swallow it
-    if m and m.group(1).endswith("compiled"):
-        bad += 1
-        print("self-test: the name ran into the message", file=sys.stderr)
-    # a line that merely mentions a stub is not a stub record
-    if STUB.search("a note about compiled to panic-stub behaviour"):
-        bad += 1
-        print("self-test: prose matched as a stub record", file=sys.stderr)
-    print("self-test: ok" if not bad else f"self-test: {bad} FAILED")
-    return bad
+    def parse_report(data: object) -> dict[str, str]:
+        return stubs(validate_report(data))
+
+    line = "[lenient] math.Functor.apply compiled to panic-stub: undefined function: compose\nnext line"
+    row = {"module": "math", "id": 8, "text": line}
+    prose = {"module": "other", "id": 8, "text": f"a note about {MARKER}"}
+    report = {"is_stdlib": True, "module_count": 2, "modules_scanned": 2,
+              "string_count": 9, "match_count": 2, "matches": [row, prose]}
+    if parse_report(report) != {"math.Functor.apply": "math: undefined function: compose\nnext line"}:
+        print("self-test: qualified diagnostic or reason lost", file=sys.stderr)
+        return 1
+    if parse_report({**report, "match_count": 0, "matches": []}):
+        print("self-test: clean scan produced a stub", file=sys.stderr)
+        return 1
+    invalid = [
+        None, {}, {**report, "is_stdlib": False}, {**report, "module_count": 0},
+        {**report, "modules_scanned": 1}, {**report, "matches": []},
+        {**report, "string_count": 1}, {**report, "matches": [row, row]},
+        {**report, "string_count": 3},
+        *({**report, "matches": [prose, {**row, "id": sid}]} for sid in (0, 1, 2, 3, 0xFFFFFFFF)),
+        {**report, "matches": [prose, {**row, "text": f"[lenient] malformed {MARKER}"}]},
+        *({k: v for k, v in report.items() if k != field} for field in report),
+        *({**report, "matches": [prose, {k: v for k, v in row.items() if k != field}]} for field in row),
+    ]
+    for broken in invalid:
+        try:
+            parse_report(broken)
+        except ValueError:
+            continue
+        print(f"self-test: bad report accepted: {broken!r}", file=sys.stderr)
+        return 1
+    print(f"self-test: qualified diagnostics and clean scans checked, {len(invalid)} bad reports rejected")
+    return 0
 
 
 def main() -> int:
-    if "--self-test" in sys.argv:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--self-test", action="store_true")
+    parser.add_argument("--check-size", action="store_true", help="also enforce the archive size limits")
+    args = parse_archive_arguments(parser)
+    if args.self_test:
         return self_test()
-    args = [a for a in sys.argv[1:] if not a.startswith("--")]
-    path = pathlib.Path(args[0]) if args else DEFAULT
+    path = args.archive
 
-    if not path.is_file():
-        print(f"check-archive-panic-stubs: no archive at {path} — REFUSING to "
-              f"report OK. A missing artifact is an unbuilt tree, not a clean "
-              f"one. Build the stdlib, or pass the archive path.", file=sys.stderr)
+    try:
+        size, rows = inspect_archive(path, args.verum)
+        size_status = check_size(size) if args.check_size else 0
+        if size < MIN_MB * MIB:
+            raise ValueError(f"{size} bytes is below the {MIN_MB} MiB stdlib floor")
+        found = stubs(rows)
+    except (OSError, ValueError) as error:
+        print(f"check-archive-panic-stubs: {path}: {error}", file=sys.stderr)
         return 2
-    mb = path.stat().st_size / (1024 * 1024)
-    if mb < MIN_MB:
-        print(f"check-archive-panic-stubs: {path} is {mb:.1f} MB, under the "
-              f"{MIN_MB} MB floor — too small to be a real archive, so "
-              f"'no stubs' would mean 'nothing read'.", file=sys.stderr)
-        return 2
-
-    found = stubs(path)
     print(f"check-archive-panic-stubs: {len(found)} panic-stub(s) in "
-          f"{path.name} ({mb:.1f} MB), roster holds {len(KNOWN)}")
+          f"{path.name} ({size / MIB:.1f} MiB), roster holds {len(KNOWN)}")
     for n in sorted(found):
         mark = "    " if n in KNOWN else "NEW "
         print(f"    {mark} {n}: {found[n]}")
 
     new = sorted(set(found) - set(KNOWN))
     gone = sorted(set(KNOWN) - set(found))
-    rc = 0
+    rc = size_status
     if new:
         rc = 1
         print(f"\n{len(new)} function(s) now ship as a panic-stub and are not on "
               f"the roster: {', '.join(new)}\nA stub is in the archive and "
-              f"callable; calling it panics. Fix the undefined name it reports, "
-              f"or add it to KNOWN in this file with the reason and a task.",
+              f"callable; calling it panics. Correct the reported compilation "
+              f"failure and rebuild the archive.",
               file=sys.stderr)
     if gone:
         rc = 1

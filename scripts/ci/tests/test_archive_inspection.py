@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""Exercise the stdlib gates from another directory with a controlled decoder."""
+
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+import unittest
+
+CI = Path(__file__).resolve().parents[1]
+MAKEFILE = CI.parents[1] / "Makefile"
+SIZE = CI / "check_archive_size.py"
+PANIC = CI / "check_archive_panic_stubs.py"
+MIB = 1024 * 1024
+REPORT = dict(is_stdlib=True, module_count=2, modules_scanned=2,
+              string_count=5, match_count=0, matches=[])
+
+
+class ArchiveInspectionTests(unittest.TestCase):
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="archive gates ")
+        self.addCleanup(scratch.cleanup)
+        self.cwd = Path(scratch.name).resolve()
+        self.target = self.cwd / "private target"
+        self.archive = self.target / "precompiled-stdlib" / "runtime.vbca"
+        self.archive.parent.mkdir(parents=True)
+        self.resize(6 * MIB)
+        self.env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1",
+                        CARGO_TARGET_DIR=self.target.name, VERUM_BIN=sys.executable)
+        # With Python as the selected decoder, vbc-version is its script.
+        # Rust's vbc_version_archive tests cover real compressed members.
+        self.decoder = self.cwd / "vbc-version"
+        self.reply(REPORT)
+
+    def resize(self, size):
+        with self.archive.open("wb") as file:
+            file.truncate(size)
+
+    def reply(self, report, extra=""):
+        self.decoder.write_text(
+            "import sys\n"
+            "assert sys.argv[2:] == ['--find-strings', 'compiled to panic-stub:']\n"
+            "with open('calls', 'a') as log: print(sys.argv[1], file=log)\n"
+            f"{extra}\n"
+            f"print({json.dumps(report)!r})\n",
+            encoding="utf-8",
+        )
+
+    def command(self, *args):
+        return subprocess.run(
+            list(args), cwd=self.cwd, env=self.env, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, text=True, timeout=30,
+        )
+
+    def test_private_target_and_explicit_overrides(self):
+        self.env.update(VERUM_BIN="missing-decoder")
+        for gate in (SIZE, PANIC):
+            result = self.command(sys.executable, gate, "--verum", sys.executable)
+            self.assertEqual(result.returncode, 0, result.stdout)
+            self.assertIn("decoded 2/2 modules", result.stdout)
+        other = self.cwd / "selected archive.vbca"
+        self.archive.rename(other)
+        result = self.command(sys.executable, SIZE, other.name, "--verum", sys.executable, "--check")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.cwd / "calls").read_text().splitlines(),
+                         [str(self.archive), str(self.archive), str(other)])
+
+    def test_only_a_private_target_can_supply_the_decoder_implicitly(self):
+        self.env.pop("VERUM_BIN")
+        # A conflicting installed version must never validate this build.
+        (self.cwd / "verum").symlink_to(sys.executable)
+        self.env["PATH"] = str(self.cwd)
+        for target in ("", str(CI.parents[1] / "target"), self.target.name):
+            self.env["CARGO_TARGET_DIR"] = target
+            result = self.command(sys.executable, SIZE, self.archive)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertIn("VERUM_BIN", result.stdout)
+        self.assertFalse((self.cwd / "calls").exists())
+        binary = self.target / "release" / ("verum.exe" if os.name == "nt" else "verum")
+        binary.parent.mkdir()
+        binary.symlink_to(sys.executable)
+        result = self.command(sys.executable, SIZE, "--check")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertEqual((self.cwd / "calls").read_text().strip(), str(self.archive))
+
+    def test_selected_cargo_binary_implies_its_own_archive(self):
+        self.env.pop("CARGO_TARGET_DIR")
+        for profile, name in (("debug", "verum"), ("release", "verum.exe")):
+            binary = self.target / profile / name
+            binary.parent.mkdir()
+            binary.symlink_to(sys.executable)
+            result = self.command(sys.executable, SIZE, "--verum", binary.relative_to(self.cwd), "--check")
+            self.assertEqual(result.returncode, 0, result.stdout)
+        # No guessing the repository's shared archive for a standalone CLI.
+        result = self.command(sys.executable, SIZE)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("explicit archive path", result.stdout)
+        self.env.pop("VERUM_BIN")
+        result = self.command(sys.executable, SIZE)
+        self.assertEqual(result.returncode, 2, result.stdout)
+        self.assertIn("private CARGO_TARGET_DIR", result.stdout)
+        self.assertEqual((self.cwd / "calls").read_text().splitlines(), [str(self.archive)] * 2)
+
+    def test_rejects_bad_decoder_or_incomplete_scan_at_a_valid_size(self):
+        for gate in (SIZE, PANIC):
+            for case, message in (
+                ("raise SystemExit(4)", "decoder exited with 4"),
+                ("raise SystemExit(0)", "Expecting value"),
+                ("open(sys.argv[1], 'w').close()", "archive changed"),
+            ):
+                self.resize(6 * MIB)
+                self.reply(REPORT, case)
+                result = self.command(sys.executable, gate)
+                self.assertEqual(result.returncode, 2, result.stdout)
+                self.assertIn(message, result.stdout)
+            self.resize(6 * MIB)
+            for fields in ({"is_stdlib": False}, {"modules_scanned": 1}, {"matches": None}):
+                self.reply({**REPORT, **fields})
+                result = self.command(sys.executable, gate)
+                self.assertEqual(result.returncode, 2, result.stdout)
+            result = self.command(sys.executable, gate, "--verum", "missing-decoder")
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertIn("missing-decoder", result.stdout)
+            # The decoder exists but cannot be launched.
+            result = self.command(sys.executable, gate, "--verum", self.decoder)
+            self.assertEqual(result.returncode, 2, result.stdout)
+            self.assertIn(self.decoder.name, result.stdout)
+
+    def test_make_refuses_a_failed_bake_even_with_a_same_named_file(self):
+        (self.cwd / "check-bake-diagnostics").touch()
+        log = self.cwd / "failed bake.log"
+        log.write_text("verum_stdlib_precompiler: precompile_stdlib failed\n", encoding="utf-8")
+        result = self.command("make", "-f", MAKEFILE, "check-bake-diagnostics", f"BAKE_LOG={log}")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("lacks a successful precompile summary", result.stdout)
+
+    def test_size_limits_inclusive_to_the_byte(self):
+        for size, expected in ((5 * MIB - 1, 1), (5 * MIB, 0), (30 * MIB, 0), (30 * MIB + 1, 1)):
+            self.resize(size)
+            result = self.command(sys.executable, SIZE, "--check")
+            self.assertEqual(result.returncode, expected, result.stdout)
+
+    def test_make_defaults_and_joint_checks_decode_once(self):
+        result = self.command("make", "-f", MAKEFILE, "check-archive-size")
+        self.assertEqual(result.returncode, 0, result.stdout)
+        self.assertIn(str(self.archive), result.stdout)
+        other = self.cwd / "oversize archive.vbca"
+        self.resize(31 * MIB)
+        self.archive.rename(other)
+        row = dict(module="core.math", id=4, text="[lenient] Functor.apply compiled to panic-stub: reason")
+        self.reply({**REPORT, "match_count": 1, "matches": [row]})
+        result = self.command("make", "-f", MAKEFILE, "-j2", "check-archive-panic-stubs",
+                              "check-archive-size", f"ARCHIVE={other.name}", f"VERUM_BIN={sys.executable}")
+        self.assertNotEqual(result.returncode, 0, result.stdout)
+        self.assertIn("over the 30.0 MiB ceiling", result.stdout)
+        self.assertIn("Functor.apply", result.stdout)
+        self.assertEqual((self.cwd / "calls").read_text().splitlines(),
+                         [str(self.archive), str(other)])
+
+
+if __name__ == "__main__":
+    unittest.main()

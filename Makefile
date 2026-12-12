@@ -47,10 +47,13 @@ check-op-bytes: ## Gate (T0198): .vr op-byte doc comments match the instruction.
 check-stdlib-proofs: ## Gate (T0230): stdlib theorem-proof ratchet — clean files stay clean, proved counts never fall
 	python3 scripts/ci/proof_gate.py
 
+STDLIB_CHECKS := $(dir $(abspath $(firstword $(MAKEFILE_LIST))))scripts/ci
+
+.PHONY: check-bake-diagnostics
 check-bake-diagnostics: ## Gate (T0723): FIELD-GUESS + panic-stub counts in a bake log
 	@test -n "$(BAKE_LOG)" || { echo "usage: make check-bake-diagnostics BAKE_LOG=<path>"; exit 2; }
-	python3 scripts/ci/check_bake_diagnostics.py --self-test
-	python3 scripts/ci/check_bake_diagnostics.py "$(BAKE_LOG)" --check
+	python3 "$(STDLIB_CHECKS)/check_bake_diagnostics.py" --self-test
+	python3 "$(STDLIB_CHECKS)/check_bake_diagnostics.py" "$(BAKE_LOG)" --check
 
 .PHONY: check-stage5-stub-sharing
 check-stage5-stub-sharing: ## Gate (T1172): stage-5 stub ids standing for several names — needs VERUM_TRACE_QCALL=1 in the bake
@@ -58,12 +61,19 @@ check-stage5-stub-sharing: ## Gate (T1172): stage-5 stub ids standing for severa
 	python3 scripts/ci/check_stage5_stub_sharing.py --self-test
 	python3 scripts/ci/check_stage5_stub_sharing.py "$(BAKE_LOG)" --check
 
-check-archive-size: ## Gate (T0737): embedded stdlib archive size — a per-module duplication shows up as a MULTIPLE
-	python3 scripts/ci/check_archive_size.py "$(or $(ARCHIVE),target/precompiled-stdlib/runtime.vbca)" --check
+.PHONY: check-archive-size
+# Let both policies consume one verified scan when requested together.
+check-archive-size: ## Gate (T0737): verify the stdlib format and embedded size (ARCHIVE=... VERUM_BIN=...)
+ifneq ($(filter check-archive-panic-stubs,$(MAKECMDGOALS)),)
+check-archive-size: check-archive-panic-stubs
+else
+	VERUM_BIN="$(VERUM_BIN)" python3 "$(STDLIB_CHECKS)/check_archive_size.py" --check $(if $(ARCHIVE),"$(ARCHIVE)")
+endif
 
-check-archive-panic-stubs: ## Gate: the shipped archive must not gain panic-stubs — reads the ARTIFACT, no bake log needed
-	python3 scripts/ci/check_archive_panic_stubs.py --self-test
-	python3 scripts/ci/check_archive_panic_stubs.py "$(or $(ARCHIVE),target/precompiled-stdlib/runtime.vbca)"
+check-archive-panic-stubs: ## Gate: inspect a built stdlib archive (ARCHIVE=... VERUM_BIN=...); no bake log needed
+	python3 "$(STDLIB_CHECKS)/check_archive_panic_stubs.py" --self-test
+	VERUM_BIN="$(VERUM_BIN)" python3 "$(STDLIB_CHECKS)/check_archive_panic_stubs.py" \
+		$(if $(filter check-archive-size,$(MAKECMDGOALS)),--check-size) $(if $(ARCHIVE),"$(ARCHIVE)")
 
 check-barename-collisions: ## Gate (T0538): free-fn (name,arity) collisions across core/ — ratchet
 	python3 scripts/ci/check_barename_collisions.py --self-test

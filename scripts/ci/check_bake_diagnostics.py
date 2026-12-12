@@ -1,25 +1,12 @@
 #!/usr/bin/env python3
-"""Ratchet: FIELD-GUESS-HARD-1 diagnostics and panic stubs in a stdlib bake.
+"""Verify diagnostics from one completed standard library build.
 
-Both counts are the visible surface of defects that do NOT fail the build:
+FIELD-GUESS-HARD-1 reports inferred field positions. The lenient compiler
+logs SKIP when it replaces a function with a runtime panic. Capture stdout
+and stderr together with warnings enabled to include both channels.
 
-  * `error[FIELD-GUESS-HARD-1]` — a field's position was GUESSED by scanning
-    every type in the program and taking the most-fields candidate. The
-    message says "error", the bake proceeds, and the emitted index may be a
-    foreign slot or out of bounds. 167 of these were real defects: a variant
-    the type never declared, a field renamed at the declaration and not at the
-    call, a type name resolving nowhere.
-
-  * `[lenient] SKIP` — a function that FAILED to compile and was replaced by a
-    stub that panics at runtime. 31 of these shipped in the archive.
-
-Neither number can be read off the source tree; both come from running a bake.
-The gate therefore takes a bake log rather than re-baking (a bake is ~12
-minutes), and CI is expected to pass the log it already produced.
-
-Usage:
     check_bake_diagnostics.py <bake-log>            # report
-    check_bake_diagnostics.py <bake-log> --check    # ratchet, exit 1 on drift
+    check_bake_diagnostics.py <bake-log> --check    # reject changes
 """
 
 from __future__ import annotations
@@ -28,66 +15,13 @@ import pathlib
 import re
 import sys
 
-# FIELD-GUESS reached ZERO on 2026-08-14. The last site was not an unwritten
-# design after all: `theory_topos()` assembled a record literal for
-# `SheafInfinityTopos`, which is a PROTOCOL, while the same module already
-# built that object correctly through the protocol's own constructor
-# (`theory_universe`). A duplicate that had drifted, not a gap.
-#
-# The two panic stubs remain and ARE that class: `compose_geometric` and
-# `id_geometric` over `InfinityFunctor`. Writing them from a call site would
-# be inventing a design nobody wrote.
-#
-# `QuicStream` used to be counted here and was NOT that class: api/stream.vr
-# declares `QuicApiStream` with exactly the three fields the call sites build,
-# and the bare name resolved to the unrelated transport-level record. Renaming
-# the uses took FIELD-GUESS from 2 to 1 — hence this baseline moving in the
-# same commit that earned it.
-# Lower these in the same commit that earns it.
+# These limits describe the last verified warning-enabled log. The separate
+# archive check verifies the string pools of the exact artifact being tested.
 BASELINE_FIELD_GUESS = 0
 BASELINE_PANIC_STUBS = 2
-
-
-# THE COUNT GAINED A ROSTER, 2026-09-09 (T1330) — AND THE BASELINE STAYS
-# AT TWO.  `nightly.yml` records the standing decision in as many words:
-# "THE BASELINE MUST NOT BE RAISED TO MATCH: a ratchet lowered by argument
-# is not a ratchet, and raising this one would bless nine regressions in
-# the act of repairing the gate."  So this roster is NOT a baseline.  It
-# describes the current RED by name, and the gate stays red at 11 > 2.
-#
-# What it buys, which the count could not: a twelfth stub, or a swap that
-# keeps the total at eleven while replacing one name with another, is
-# reported as a NAME rather than hidden inside an unchanged number.  The
-# population is T1315's, whose taxonomy is six causes; this file only has
-# to notice membership changing.
-#
-# 11 -> 9 on 2026-09-09: `QuicPath.on_bytes_sent` and `on_bytes_received`
-# left, and the roster is how that was checked. The gate reported
-# `0 new, 2 gone` and named both, against a prediction of exactly those
-# two written down before the bake started. A count would have said `9`
-# and left "which two" to be taken on trust.
-#
-# 5 -> 2 on 2026-09-09, and TWO is the baseline: the ratchet is GREEN
-# for the first time since it landed. `DbConnectionPool.try_acquire`
-# and both `verify_cog` functions left when their shared-name variants
-# were qualified (T1342). Again `0 new`, again the departures named.
-#
-# The two that remain are the ORIGINAL baseline and are not a
-# regression: `compose_geometric` and `id_geometric` call
-# `compose_functors` / `identity_functor`, which nothing in the tree
-# declares, and the neighbouring `*_handle` functions return
-# `FunctorHandle` where the fields are `InfinityFunctor<Y, X>`.
-# Writing them from a call site would be inventing a design nobody
-# wrote. See T1344.
-#
-# 9 -> 5 on 2026-09-09: the four `Notification` constructors left, again
-# against a prediction written before the bake — `0 new, 4 gone`, and the
-# gate named all four. Root cause T1337 (a method call on an associated
-# const), worked around at the four call sites.
 OBSERVED = {
-    # name                                cause, as the bake itself prints it
-    "id_geometric":                       "undefined function: identity_functor",
-    "compose_geometric":                  "undefined function: compose_functors",
+    "id_geometric": "undefined function: identity_functor",
+    "compose_geometric": "undefined function: compose_functors",
 }
 
 # TWO SPELLINGS, and reading only one made the pattern miss half a
@@ -96,10 +30,29 @@ OBSERVED = {
 #   WARN   [lenient] SKIP top-level fn verify_cog (bug-class): …
 #   DEBUG  [lenient] SKIP top-level fn verify_cog: …
 #
-# The name is what sits between the marker and either the class or the
-# colon, with `top-level fn ` dropped. Both forms name the same function,
-# which is why the count is taken over the SET.
-SKIP_NAME = re.compile(r"\[lenient\] SKIP (?:top-level fn )?([A-Za-z_][\w.]*)\s*[(:]")
+# Inherited bodies use "default-body Type.method". Strip the kind
+# prefix and optional error class before comparing names.
+SKIP_NAME = re.compile(r"\[lenient\] SKIP (?:top-level fn |default-body )?([^\s:(]+)[ \t]*(?:\([^)\n]+\))?:")
+
+
+def completed_bake(text: str) -> bool:
+    """Recognise the success summaries of both producers, including coloured CLI output."""
+    plain = re.sub(r"\x1b\[[\d;]*m", "", text)
+    if re.search(r"\b(?:precompile_stdlib|stdlib precompile) failed\b", plain, re.IGNORECASE):
+        return False
+    # verum_stdlib_precompiler also prefixes *errors* with its name.
+    bootstrap = re.search(
+        r"verum_stdlib_precompiler: [1-9]\d* modules, [1-9]\d* functions in [^,\n]+, [1-9]\d* bytes\s*$",
+        plain, re.MULTILINE,
+    )
+    # "verum cog precompile" prints the same three totals. A stdout-only
+    # transcript also loses warnings, so require the stdlib stderr banner.
+    _, banner, output = plain.rpartition("Precompiling stdlib to VBC archive")
+    cli = banner and re.search(
+        r"^\s*Modules compiled\s+[1-9]\d*\s+Functions compiled\s+[1-9]\d*\s+Archive size\s+[1-9]\d* bytes\s*$",
+        output, re.MULTILINE,
+    )
+    return bool(bootstrap or cli)
 
 
 def counts(log_text: str) -> tuple[int, int]:
@@ -143,12 +96,16 @@ def self_test() -> int:
     sample = (
         "[lenient] SKIP top-level fn verify_cog (bug-class): undefined variable\n"
         "[lenient] SKIP QuicPath.on_bytes_sent (bug-class): cannot assign\n"
+        "[lenient] SKIP default-body Foo.bar (bug-class): unresolved call\n"
     )
     got = skipped_names(sample)
-    if got != {"verify_cog", "QuicPath.on_bytes_sent"}:
-        print(f"self-test: SKIP_NAME read {sorted(got)} from two lines — the "
-              "top-level and method spellings are not both handled",
+    if got != {"verify_cog", "QuicPath.on_bytes_sent", "Foo.bar"}:
+        print(f"self-test: SKIP_NAME missed a declaration kind: {sorted(got)}",
               file=sys.stderr)
+        bad += 1
+    verbose = sample + "[lenient] SKIP top-level fn verify_cog: undefined variable\n"
+    if counts(verbose) != (0, 3):
+        print("self-test: verbose diagnostics changed the function count", file=sys.stderr)
         bad += 1
     if len(got) != sum(1 for l in sample.splitlines() if "[lenient] SKIP" in l):
         print("self-test: the parsed names and the line count disagree on a "
@@ -165,11 +122,24 @@ def self_test() -> int:
               file=sys.stderr)
         bad += 1
 
+    success = "verum_stdlib_precompiler: 3 modules, 12 functions in 1.234s, 1234 bytes"
+    failure = "verum_stdlib_precompiler: precompile_stdlib failed"
+    totals = "\x1b[1mModules compiled\x1b[0m 3\nFunctions compiled 12\nArchive size 1234 bytes\n"
+    cli = "    --> Precompiling stdlib to VBC archive\n" + totals
+    for text, expected in (
+        (success, True), (cli, True), (failure, False), (success + "\n" + failure, False),
+        (totals, False), (cli.replace("stdlib", "cog example 0.1.0"), False),
+        ("Modules compiled 3", False), ("Archive size 1234 bytes", False),
+        (success.replace("3 modules", "0 modules"), False),
+    ):
+        if completed_bake(text) != expected:
+            print(f"self-test: incorrect completion verdict for {text!r}", file=sys.stderr)
+            bad += 1
+
     if bad:
         return 1
-    print(f"[ok] self-test: SKIP_NAME reads {len(got)} name(s) from two "
-          f"spellings; roster holds {len(OBSERVED)}, baseline stays at "
-          f"{BASELINE_PANIC_STUBS}; a same-size swap is reported")
+    print(f"[ok] self-test: {len(got)} declaration kinds, completion checks and same-size "
+          f"swap checked. Roster {len(OBSERVED)}, baseline {BASELINE_PANIC_STUBS}")
     return 0
 
 
@@ -190,25 +160,10 @@ def main() -> int:
     text = path.read_text(encoding="utf-8", errors="ignore")
     guesses, stubs = counts(text)
 
-    # A log that contains NEITHER marker is far more likely to be the wrong
-    # file — or a bake that died early — than a perfect bake. Refuse to report
-    # a clean sheet we cannot distinguish from an empty one.
-    # A completed bake announces itself one of two ways: the build-script
-    # wrapper prints "Modules compiled"/"Archive size", and the precompiler
-    # binary run directly ends with
-    # "verum_stdlib_precompiler: 590 modules, 49956 functions in …s, … bytes".
-    # The second form was missing here, so a genuine 3092-line bake log was
-    # rejected as "not a bake" — the refusal was right in spirit and wrong in
-    # its list.
-    completed = (
-        "Modules compiled" in text
-        or "Archive size" in text
-        or "verum_stdlib_precompiler:" in text
-    )
-    if not completed:
+    if not completed_bake(text):
         print(
-            f"{path} does not look like a completed bake log (no 'Modules compiled' "
-            f"or 'Archive size' line). Refusing to read 0/0 as success.",
+            f"{path} lacks a successful precompile summary with module, function "
+            f"and byte counts. Refusing to read 0/0 as success.",
             file=sys.stderr,
         )
         return 2
@@ -256,10 +211,8 @@ def main() -> int:
     if appeared or disappeared:
         print(
             f"MEMBERSHIP CHANGED: {len(appeared)} new, {len(disappeared)} gone. "
-            f"The roster in this file is a description of the current red, not "
-            f"a baseline — update it in the commit that changes the population, "
-            f"and do NOT raise BASELINE_PANIC_STUBS to match (nightly.yml "
-            f"records why). The population is T1315's.",
+            "Investigate the named failures. Retire a resolved entry only after "
+            "checking a complete warning-enabled build. Never raise the threshold.",
             file=sys.stderr,
         )
         failed = True
