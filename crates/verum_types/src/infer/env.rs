@@ -614,6 +614,30 @@ impl TypeChecker {
             }
             if metadata.inherent_implementations.contains_key(&key) {
                 self.register_inherent_methods_from_metadata(&key, owner, metadata);
+                // The header belongs to the qualified source declaration.
+                // Primitive methods are registered on the language type itself.
+                // Use that slot only if the replayed owner and declaration match.
+                if let Some(source) = fd.source_signature.as_ref().filter(|source| !source.is_method())
+                    && let Some(primitive) = Self::metadata_implementation_target(owner).primitive_name()
+                {
+                    let origin = fd.origin_module_path.as_ref().filter(|path| !path.is_empty())
+                        .unwrap_or(&fd.module_path);
+                    let slot: Text = format!("$static${}", source.name.name).into();
+                    if !fd.is_const
+                        && fd.name == verum_common::qualified_name::qualify_module_name(&key, &source.name.name)
+                        && let Some(scheme) = self.inherent_methods.read().get(&Text::from(primitive))
+                            .and_then(|methods| methods.get(&slot))
+                            .filter(|scheme| scheme.callable_source.as_ref().is_some_and(|(path, declaration)|
+                                path == origin && &**declaration == source))
+                    {
+                        return Some(scheme.clone());
+                    }
+                    self.deferred_soundness_errors.push(TypeError::UniverseBinding {
+                        message: "primitive method differs from its owned source declaration".into(),
+                        span: source.span,
+                    });
+                    return None;
+                }
                 let method = fd.name.as_str().rsplit('.').next().unwrap_or(fd.name.as_str());
                 if let Some(scheme) = self.inherent_methods.read().get(&key)
                     .and_then(|methods| methods.get(&Text::from(format!("$static${}", method)))).cloned() {

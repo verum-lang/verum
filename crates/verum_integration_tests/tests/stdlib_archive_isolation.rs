@@ -109,6 +109,11 @@ fn embedded_declarations_survive_file_and_project_registration() {
     for (source, expected_error) in [
         (r#"fn main() { print("smoke"); }"#, None),
         (
+            "fn fresh(n: Int) -> Text { Text.with_capacity(n) }
+             fn main() { let t: Text = Text.new(); print(fresh(8)); }",
+            None,
+        ),
+        (
             "mount core.collections.list.List;
              fn count(items: List<Int>) -> Int { items.len() }
              fn main() { print(42); }",
@@ -264,5 +269,75 @@ fn consecutive_checks_respect_the_selected_archive() {
         assert!(owner.file_id.is_dummy() && owner.ast.file_id.is_dummy());
         assert!(registry.get_by_path(&format!("core.{other}")).is_none());
         assert!(get_cached_stdlib_registry().is_none());
+    }
+}
+
+#[test]
+fn primitive_factory_lookup_checks_the_source_slot_including_its_parent() {
+    use verum_common::Text;
+    use verum_types::{TypeChecker, core_metadata::CoreMetadata};
+
+    fn accepts(metadata: Arc<CoreMetadata>, source: &str) -> bool {
+        let mut ast = verum_fast_parser::Parser::new(source)
+            .parse_module()
+            .unwrap();
+        verum_ast::prelude::inject_implicit_prelude_mount(&mut ast);
+        let mut registry = verum_modules::ModuleRegistry::new();
+        for module in verum_types::module_projection::project_modules(&metadata, None, |_| {
+            registry.allocate_id()
+        })
+        .unwrap()
+        {
+            registry.register(module);
+        }
+        let mut checker = TypeChecker::new_with_core(metadata);
+        checker.set_module_registry_direct(registry);
+        checker.set_current_module_path("factory_client.main");
+        checker.seed_module_properties(&ast.items);
+        checker.register_builtins();
+        checker.register_stdlib_types_for_module(&ast);
+        let mut errors = checker.prepare_module_declarations(&ast);
+        for item in &ast.items {
+            if let Err(error) = checker.check_item(item) {
+                errors.push(error);
+            }
+        }
+        errors.extend(checker.take_deferred_errors());
+        errors.is_empty() && !checker.diagnostics().iter().any(|d| d.is_error())
+    }
+
+    let mut metadata = Arc::new(decode_metadata(runtime_metadata_bytes()).unwrap());
+    let source = "fn make() -> Text { Text.new() }";
+    assert!(accepts(metadata.clone(), source));
+    assert!(accepts(
+        metadata.clone(),
+        "fn make(n: Int) -> Text { Text.with_capacity(n) }"
+    ));
+    assert!(!accepts(
+        metadata.clone(),
+        "fn make() -> Text { Text.with_capacity(false) }"
+    ));
+    let name = Text::from("core.text.text.Text.new");
+    let key = Text::from("Text.new");
+    let descriptor = metadata.functions.get(&name).unwrap().clone();
+    assert_eq!(descriptor.name, name);
+    assert_eq!(metadata.functions.get(&key).unwrap().name, name);
+    for mutation in ["name", "parent", "declaration"] {
+        let mut changed = descriptor.clone();
+        match mutation {
+            "name" => changed.name = "core.text.text.Other.new".into(),
+            "parent" => changed.parent_type = Some("core.collections.list.List".into()),
+            "declaration" => {
+                changed.source_signature.as_mut().unwrap().name.name = "with_capacity".into();
+            }
+            _ => unreachable!(),
+        }
+        let entries = &mut Arc::get_mut(&mut metadata).unwrap().functions;
+        entries.insert(key.clone(), changed.clone());
+        entries.insert(name.clone(), changed);
+        assert!(
+            !accepts(metadata.clone(), source),
+            "accepted altered {mutation}"
+        );
     }
 }
